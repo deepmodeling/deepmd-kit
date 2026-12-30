@@ -234,12 +234,24 @@ __forceinline__ __device__ void load_polynomial_params(
     const int& table_idx,
     const int& idx,
     const int& last_layer_size) {
-  var[0] = table[table_idx * last_layer_size * 6 + idx * 6 + 0];
-  var[1] = table[table_idx * last_layer_size * 6 + idx * 6 + 1];
-  var[2] = table[table_idx * last_layer_size * 6 + idx * 6 + 2];
-  var[3] = table[table_idx * last_layer_size * 6 + idx * 6 + 3];
-  var[4] = table[table_idx * last_layer_size * 6 + idx * 6 + 4];
-  var[5] = table[table_idx * last_layer_size * 6 + idx * 6 + 5];
+  const FPTYPE* ptr = table +
+                      static_cast<size_t>(table_idx) * last_layer_size * 6 +
+                      static_cast<size_t>(idx) * 6;
+#if GOOGLE_CUDA
+  var[0] = __ldg(ptr + 0);
+  var[1] = __ldg(ptr + 1);
+  var[2] = __ldg(ptr + 2);
+  var[3] = __ldg(ptr + 3);
+  var[4] = __ldg(ptr + 4);
+  var[5] = __ldg(ptr + 5);
+#else
+  var[0] = ptr[0];
+  var[1] = ptr[1];
+  var[2] = ptr[2];
+  var[3] = ptr[3];
+  var[4] = ptr[4];
+  var[5] = ptr[5];
+#endif
 }
 
 template <typename FPTYPE>
@@ -261,11 +273,47 @@ __forceinline__ __device__ FPTYPE polynomial5_grad(const FPTYPE var[6],
                       xx;
 }
 
+__forceinline__ __device__ void polynomial5_with_grad(const float var[6],
+                                                      const float& xx,
+                                                      float& res,
+                                                      float& res_grad) {
+  // In FP32, keep separate weighted Horner evaluation of p'(x) so severe
+  // cancellation in p(x) cannot round away lower-order coefficients needed
+  // for p'(x) (FP32 throughput on GPUs is not FMA-bound).
+  res = polynomial5(var, xx);
+  res_grad = polynomial5_grad(var, xx);
+}
+
+__forceinline__ __device__ void polynomial5_with_grad(const double var[6],
+                                                      const double& xx,
+                                                      double& res,
+                                                      double& res_grad) {
+  // Simultaneous Horner-Briot-Ruffini evaluation of p(x) and p'(x) in FP64:
+  // 9 FMAs total (eliminates 4 constant multiplications & extra registers).
+  double p = var[5];
+  double dp = p;
+  p = p * xx + var[4];
+  dp = dp * xx + p;
+  p = p * xx + var[3];
+  dp = dp * xx + p;
+  p = p * xx + var[2];
+  dp = dp * xx + p;
+  p = p * xx + var[1];
+  dp = dp * xx + p;
+  p = p * xx + var[0];
+  res = p;
+  res_grad = dp;
+}
+
 template <typename FPTYPE>
 __forceinline__ __device__ FPTYPE extrapolated_polynomial5(
     const FPTYPE var[6], const FPTYPE& xx, const FPTYPE& extrapolate_delta) {
-  const FPTYPE grad = polynomial5_grad(var, xx);
-  return polynomial5(var, xx) + grad * extrapolate_delta;
+  const FPTYPE val = polynomial5(var, xx);
+  // Warp/block-uniform branch: skip derivative evaluation for in-range inputs.
+  if (extrapolate_delta == (FPTYPE)0.) {
+    return val;
+  }
+  return val + polynomial5_grad(var, xx) * extrapolate_delta;
 }
 
 template <typename FPTYPE>
@@ -286,13 +334,13 @@ __forceinline__ __device__ void warp_reduce(FPTYPE& val) {
   }
 }
 
-template <typename FPTYPE, int MTILE, int KTILE>
+template <typename FPTYPE, int MTILE, int KTILE, bool ENABLE_SE_ATTEN>
 __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
-    FPTYPE* out,
-    const FPTYPE* table,
-    const FPTYPE* em_x,
-    const FPTYPE* em,
-    const FPTYPE* two_embed,
+    FPTYPE* __restrict__ out,
+    const FPTYPE* __restrict__ table,
+    const FPTYPE* __restrict__ em_x,
+    const FPTYPE* __restrict__ em,
+    const FPTYPE* __restrict__ two_embed,
     const FPTYPE lower,
     const FPTYPE upper,
     const FPTYPE max,
@@ -301,7 +349,6 @@ __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
     const int nnei,
     const int last_layer_size,
     const bool is_sorted) {
-  bool enable_se_atten = two_embed != nullptr;
 #if TENSORFLOW_USE_ROCM
   GPU_DYNAMIC_SHARED_MEM_DECL(int, _data)
 #endif
@@ -328,9 +375,9 @@ __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
   FPTYPE var[6];
   for (int ii = 0; ii < nnei; ii++) {
     FPTYPE xx = em_x[block_idx * nnei + ii];
-    const int em_base = block_idx * nnei * MTILE + ii * MTILE;
-    if (xx == ago && em[em_base + 1] == 0. && em[em_base + 2] == 0. &&
-        em[em_base + 3] == 0. && is_sorted) {
+    const int_64 em_base = block_idx * nnei * MTILE + ii * MTILE;
+    if (is_sorted && xx == ago && em[em_base + 1] == 0. &&
+        em[em_base + 2] == 0. && em[em_base + 3] == 0.) {
       unloop = true;
       breakpoint = ii;
     }
@@ -343,12 +390,28 @@ __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
                              last_layer_size);
     }
     FPTYPE res = extrapolated_polynomial5(var, xx, extrapolate_delta);
-    if (enable_se_atten) {
+    if (ENABLE_SE_ATTEN) {
       FPTYPE t = two_embed[block_idx * nnei * last_layer_size +
                            ii * last_layer_size + thread_idx];
       res = res * t + res;
     }
 
+    if (unloop) {
+      const FPTYPE rep_f = static_cast<FPTYPE>(nnei - breakpoint);
+#pragma unroll
+      for (int kk = 0; kk < MTILE; kk++) {
+#if GOOGLE_CUDA
+        sum[kk]
+#elif TENSORFLOW_USE_ROCM
+        iteratorC[kk * last_layer_size + thread_idx]
+#else
+#error "should not touch here"
+#endif
+            += (rep_f * em[em_base + kk]) * res;
+      }
+      break;
+    }
+#pragma unroll
     for (int kk = 0; kk < MTILE; kk++) {
 #if GOOGLE_CUDA
       sum[kk]
@@ -357,13 +420,11 @@ __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
 #else
 #error "should not touch here"
 #endif
-          += (nnei - breakpoint) * em[em_base + kk] * res;
-    }
-    if (unloop) {
-      break;
+          += em[em_base + kk] * res;
     }
     mark_table_idx = table_idx;
   }
+#pragma unroll
   for (int ii = 0; ii < MTILE; ii++) {
     out[block_idx * MTILE * last_layer_size + ii * last_layer_size +
         thread_idx] =
@@ -377,16 +438,20 @@ __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
   }
 }
 
-template <typename FPTYPE, int MTILE, int KTILE, bool CACHE_DY>
+template <typename FPTYPE,
+          int MTILE,
+          int KTILE,
+          bool CACHE_DY,
+          bool ENABLE_SE_ATTEN>
 __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
-    FPTYPE* dy_dem_x,
-    FPTYPE* dy_dem,
-    FPTYPE* dy_dtwo,
-    const FPTYPE* table,
-    const FPTYPE* em_x,
-    const FPTYPE* em,
-    const FPTYPE* two_embed,
-    const FPTYPE* dy,
+    FPTYPE* __restrict__ dy_dem_x,
+    FPTYPE* __restrict__ dy_dem,
+    FPTYPE* __restrict__ dy_dtwo,
+    const FPTYPE* __restrict__ table,
+    const FPTYPE* __restrict__ em_x,
+    const FPTYPE* __restrict__ em,
+    const FPTYPE* __restrict__ two_embed,
+    const FPTYPE* __restrict__ dy,
     const FPTYPE lower,
     const FPTYPE upper,
     const FPTYPE max,
@@ -395,7 +460,6 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
     const int nnei,
     const int last_layer_size,
     const bool is_sorted) {
-  bool enable_se_atten = two_embed != nullptr;
   GPU_DYNAMIC_SHARED_MEM_DECL(int, _data);
   const int_64 block_idx = blockIdx.x;  // nloc
   const int thread_idx = threadIdx.x;   // KTILE * WARP_SIZE, usually 128 here~
@@ -415,16 +479,42 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
     iteratorA = shared_dy;
   }
   // Sorted padding must be folded at the first sentinel for the whole atom,
-  // exactly as in the sequential CPU implementation. A warp-local search can
-  // select several later sentinels because neighbor indices are striped over
-  // KTILE warps, producing duplicate tail contributions and overlapping
-  // dy_dtwo writes.
+  // exactly as in the sequential CPU implementation.
+#if GOOGLE_CUDA
+  if (is_sorted) {
+    if (thread_idx < WARP_SIZE) {
+      const FPTYPE ago = em_x[block_idx * nnei + nnei - 1];
+      int found = nnei;
+      for (int base = 0; base < nnei; base += WARP_SIZE) {
+        const int ii = base + thread_idx;
+        bool is_pad = false;
+        if (ii < nnei) {
+          const int_64 em_base = block_idx * nnei * MTILE + ii * MTILE;
+          is_pad =
+              (ago == em_x[block_idx * nnei + ii] &&
+               em[em_base + 1] == (FPTYPE)0. && em[em_base + 2] == (FPTYPE)0. &&
+               em[em_base + 3] == (FPTYPE)0.);
+        }
+        const unsigned mask = __ballot_sync(FULL_MASK, is_pad);
+        if (mask != 0U) {
+          found = base + (__ffs(mask) - 1);
+          break;
+        }
+      }
+      if (thread_idx == 0) {
+        breakpoint = found;
+      }
+    }
+  } else if (thread_idx == 0) {
+    breakpoint = nnei;
+  }
+#else
   if (thread_idx == 0) {
-    breakpoint = nnei;  // nnei means that no padding sentinel was found.
+    breakpoint = nnei;
     if (is_sorted) {
       const FPTYPE ago = em_x[block_idx * nnei + nnei - 1];
       for (int ii = 0; ii < nnei; ++ii) {
-        const int em_base = block_idx * nnei * MTILE + ii * MTILE;
+        const int_64 em_base = block_idx * nnei * MTILE + ii * MTILE;
         if (ago == em_x[block_idx * nnei + ii] && em[em_base + 1] == 0. &&
             em[em_base + 2] == 0. && em[em_base + 3] == 0.) {
           breakpoint = ii;
@@ -433,6 +523,7 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
       }
     }
   }
+#endif
   __syncthreads();
 
   // Keep the tile loop uniform across the block. GpuSyncThreads is a warp
@@ -441,14 +532,16 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
   for (int tile = 0; tile < nnei && tile <= breakpoint; tile += KTILE) {
     const int ii = tile + warp_idx;
     const bool active = ii < nnei && ii <= breakpoint;
-    const int em_base = block_idx * nnei * MTILE + ii * MTILE;
+    const int_64 em_base = block_idx * nnei * MTILE + ii * MTILE;
+    const bool is_folded = (ii == breakpoint);
+    const FPTYPE rep_f = static_cast<FPTYPE>(is_folded ? nnei - breakpoint : 1);
     FPTYPE Csub = (FPTYPE)0.;
     FPTYPE sum[MTILE] = {(FPTYPE)0.};
     if (active) {
-      const int repeat_count = ii == breakpoint ? nnei - breakpoint : 1;
       FPTYPE xx = em_x[block_idx * nnei + ii];
       int table_idx = 0;
       FPTYPE reg_em[MTILE];
+#pragma unroll
       for (int kk = 0; kk < MTILE; ++kk) {
         reg_em[kk] = em[em_base + kk];
       }
@@ -457,44 +550,85 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
                      extrapolate_delta);
 
       FPTYPE var[6];
-      for (int jj = lane_idx; jj < last_layer_size; jj += WARP_SIZE) {
-        load_polynomial_params(var, table, table_idx, jj, last_layer_size);
-        FPTYPE res_grad = polynomial5_grad(var, xx);
-        FPTYPE res = polynomial5(var, xx) + res_grad * extrapolate_delta;
-        FPTYPE oldres = res;
-        FPTYPE t;
-        if (enable_se_atten) {
-          t = two_embed[block_idx * nnei * last_layer_size +
-                        ii * last_layer_size + jj];
-          res = res * t + res;
-        }
+      if (!is_folded) {
+        for (int jj = lane_idx; jj < last_layer_size; jj += WARP_SIZE) {
+          load_polynomial_params(var, table, table_idx, jj, last_layer_size);
+          FPTYPE res, res_grad;
+          polynomial5_with_grad(var, xx, res, res_grad);
+          res += res_grad * extrapolate_delta;
 
-        for (int kk = 0; kk < MTILE; kk++) {
-          sum[kk] += repeat_count * iteratorA[kk * last_layer_size + jj] * res;
+          if (ENABLE_SE_ATTEN) {
+            const FPTYPE oldres = res;
+            const FPTYPE t = two_embed[block_idx * nnei * last_layer_size +
+                                       ii * last_layer_size + jj];
+            res = res * t + res;
+            FPTYPE dot_em_dy = (FPTYPE)0.;
+#pragma unroll
+            for (int kk = 0; kk < MTILE; kk++) {
+              const FPTYPE dy_val = iteratorA[kk * last_layer_size + jj];
+              sum[kk] += dy_val * res;
+              dot_em_dy += reg_em[kk] * dy_val;
+            }
+            Csub += res_grad * (dot_em_dy * t + dot_em_dy);
+            dy_dtwo[block_idx * nnei * last_layer_size + ii * last_layer_size +
+                    jj] = oldres * dot_em_dy;
+          } else {
+            FPTYPE dot_em_dy = (FPTYPE)0.;
+#pragma unroll
+            for (int kk = 0; kk < MTILE; kk++) {
+              const FPTYPE dy_val = iteratorA[kk * last_layer_size + jj];
+              sum[kk] += dy_val * res;
+              dot_em_dy += reg_em[kk] * dy_val;
+            }
+            Csub += res_grad * dot_em_dy;
+          }
         }
-        res = (FPTYPE)0.;
-        for (int kk = 0; kk < MTILE; ++kk) {
-          res += reg_em[kk] * iteratorA[kk * last_layer_size + jj];
-        }
-        Csub +=
-            repeat_count * res_grad * (enable_se_atten ? res * t + res : res);
-        if (enable_se_atten) {
-          // Forward folds the complete padding tail using only this first
-          // sentinel's two-embedding value. Its gradient therefore owns the
-          // full repeat count; later padding entries are independent of the
-          // folded output and keep the zero written before the launch.
-          dy_dtwo[block_idx * nnei * last_layer_size + ii * last_layer_size +
-                  jj] = repeat_count * oldres * res;
+      } else {
+        for (int jj = lane_idx; jj < last_layer_size; jj += WARP_SIZE) {
+          load_polynomial_params(var, table, table_idx, jj, last_layer_size);
+          FPTYPE res, res_grad;
+          polynomial5_with_grad(var, xx, res, res_grad);
+          res += res_grad * extrapolate_delta;
+
+          if (ENABLE_SE_ATTEN) {
+            const FPTYPE oldres = res;
+            const FPTYPE t = two_embed[block_idx * nnei * last_layer_size +
+                                       ii * last_layer_size + jj];
+            res = res * t + res;
+            FPTYPE dot_em_dy = (FPTYPE)0.;
+#pragma unroll
+            for (int kk = 0; kk < MTILE; kk++) {
+              const FPTYPE dy_val =
+                  rep_f * iteratorA[kk * last_layer_size + jj];
+              sum[kk] += dy_val * res;
+              dot_em_dy += reg_em[kk] * dy_val;
+            }
+            Csub += res_grad * (dot_em_dy * t + dot_em_dy);
+            dy_dtwo[block_idx * nnei * last_layer_size + ii * last_layer_size +
+                    jj] = oldres * dot_em_dy;
+          } else {
+            FPTYPE dot_em_dy = (FPTYPE)0.;
+#pragma unroll
+            for (int kk = 0; kk < MTILE; kk++) {
+              const FPTYPE dy_val =
+                  rep_f * iteratorA[kk * last_layer_size + jj];
+              sum[kk] += dy_val * res;
+              dot_em_dy += reg_em[kk] * dy_val;
+            }
+            Csub += res_grad * dot_em_dy;
+          }
         }
       }
     }
     GpuSyncThreads();
     if (active) {
+#pragma unroll
       for (int kk = 0; kk < MTILE; kk++) {
         warp_reduce(sum[kk]);
       }
       warp_reduce(Csub);
       if (lane_idx == 0) {
+#pragma unroll
         for (int kk = 0; kk < MTILE; kk++) {
           dy_dem[em_base + kk] = sum[kk];
         }
@@ -1114,11 +1248,19 @@ template <typename FPTYPE>
 template <int MTILE>
 void TabulateSeAGpu<FPTYPE>::launch_forward(FPTYPE* out) const {
   const SeAColumnLaunch launch(nloc, last_layer_size, sizeof(FPTYPE) * MTILE);
-  tabulate_fusion_se_a_fifth_order_polynomial<FPTYPE, MTILE, KK>
-      <<<launch.grid, launch.threads, launch.shared_bytes, stream>>>(
-          out, table, em_x, em, two_embed, table_info[0], table_info[1],
-          table_info[2], table_info[3], table_info[4], nnei, last_layer_size,
-          is_sorted);
+  if (two_embed != nullptr) {
+    tabulate_fusion_se_a_fifth_order_polynomial<FPTYPE, MTILE, KK, true>
+        <<<launch.grid, launch.threads, launch.shared_bytes, stream>>>(
+            out, table, em_x, em, two_embed, table_info[0], table_info[1],
+            table_info[2], table_info[3], table_info[4], nnei, last_layer_size,
+            is_sorted);
+  } else {
+    tabulate_fusion_se_a_fifth_order_polynomial<FPTYPE, MTILE, KK, false>
+        <<<launch.grid, launch.threads, launch.shared_bytes, stream>>>(
+            out, table, em_x, em, two_embed, table_info[0], table_info[1],
+            table_info[2], table_info[3], table_info[4], nnei, last_layer_size,
+            is_sorted);
+  }
 }
 
 #if GOOGLE_CUDA
@@ -1152,30 +1294,54 @@ bool can_cache_gradient(Kernel kernel, size_t bytes) {
 }  // namespace
 #endif
 
+namespace {
+
+template <typename FPTYPE, int MTILE, bool ENABLE_SE_ATTEN>
+void launch_se_a_grad_impl(const TabulateSeAGpu<FPTYPE>& op,
+                           FPTYPE* dy_dem_x,
+                           FPTYPE* dy_dem,
+                           FPTYPE* dy_dtwo,
+                           const FPTYPE* dy) {
+  const size_t shared_memory = sizeof(FPTYPE) * MTILE * op.last_layer_size;
+#if GOOGLE_CUDA
+  auto kernel =
+      tabulate_fusion_se_a_grad_fifth_order_polynomial<FPTYPE, MTILE, KK, true,
+                                                       ENABLE_SE_ATTEN>;
+  if (!can_cache_gradient(kernel, shared_memory)) {
+    tabulate_fusion_se_a_grad_fifth_order_polynomial<FPTYPE, MTILE, KK, false,
+                                                     ENABLE_SE_ATTEN>
+        <<<op.nloc, KK * WARP_SIZE, 0, op.stream>>>(
+            dy_dem_x, dy_dem, dy_dtwo, op.table, op.em_x, op.em, op.two_embed,
+            dy, op.table_info[0], op.table_info[1], op.table_info[2],
+            op.table_info[3], op.table_info[4], op.nnei, op.last_layer_size,
+            op.is_sorted);
+    return;
+  }
+#endif
+  tabulate_fusion_se_a_grad_fifth_order_polynomial<FPTYPE, MTILE, KK, true,
+                                                   ENABLE_SE_ATTEN>
+      <<<op.nloc, KK * WARP_SIZE, shared_memory, op.stream>>>(
+          dy_dem_x, dy_dem, dy_dtwo, op.table, op.em_x, op.em, op.two_embed, dy,
+          op.table_info[0], op.table_info[1], op.table_info[2],
+          op.table_info[3], op.table_info[4], op.nnei, op.last_layer_size,
+          op.is_sorted);
+}
+
+}  // namespace
+
 template <typename FPTYPE>
 template <int MTILE>
 void TabulateSeAGpu<FPTYPE>::launch_grad(FPTYPE* dy_dem_x,
                                          FPTYPE* dy_dem,
                                          FPTYPE* dy_dtwo,
                                          const FPTYPE* dy) const {
-  const size_t shared_memory = sizeof(FPTYPE) * MTILE * last_layer_size;
-#if GOOGLE_CUDA
-  auto kernel =
-      tabulate_fusion_se_a_grad_fifth_order_polynomial<FPTYPE, MTILE, KK, true>;
-  if (!can_cache_gradient(kernel, shared_memory)) {
-    tabulate_fusion_se_a_grad_fifth_order_polynomial<FPTYPE, MTILE, KK, false>
-        <<<nloc, KK * WARP_SIZE, 0, stream>>>(
-            dy_dem_x, dy_dem, dy_dtwo, table, em_x, em, two_embed, dy,
-            table_info[0], table_info[1], table_info[2], table_info[3],
-            table_info[4], nnei, last_layer_size, is_sorted);
-    return;
+  if (two_embed != nullptr) {
+    launch_se_a_grad_impl<FPTYPE, MTILE, true>(*this, dy_dem_x, dy_dem, dy_dtwo,
+                                               dy);
+  } else {
+    launch_se_a_grad_impl<FPTYPE, MTILE, false>(*this, dy_dem_x, dy_dem,
+                                                dy_dtwo, dy);
   }
-#endif
-  tabulate_fusion_se_a_grad_fifth_order_polynomial<FPTYPE, MTILE, KK, true>
-      <<<nloc, KK * WARP_SIZE, shared_memory, stream>>>(
-          dy_dem_x, dy_dem, dy_dtwo, table, em_x, em, two_embed, dy,
-          table_info[0], table_info[1], table_info[2], table_info[3],
-          table_info[4], nnei, last_layer_size, is_sorted);
 }
 
 template <typename FPTYPE>
