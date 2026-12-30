@@ -50,6 +50,8 @@ struct ModelKokkosStep {
   int edges = 0;
   bool deviation = false;
   bool retain = false;
+  bool force_only = false;
+  int packed_owned = 0;
 
   bool buffered() const {
     return retain || !direct || partitioned || partition.retry;
@@ -198,6 +200,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
            compact_view_bytes(d_atom_energy) + compact_view_bytes(d_out_force) +
            compact_view_bytes(d_out_force_mag) +
            compact_view_bytes(d_atom_virial) +
+           compact_view_bytes(d_pair_virial) +
            compact_view_bytes(d_graph_virial) +
            compact_view_bytes(d_local_energy) + compact_view_bytes(d_target) +
            compact_view_bytes(d_magnetic_target) +
@@ -257,8 +260,12 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     current = next;
   }
 
-  void bind_forces(bool reverse) {
+  void bind_forces(bool reverse, bool writeback) {
     this->atomKK->sync(this->execution_space, force_mask);
+    // Packed writeback adds to owners and overwrites every ghost directly.
+    if (writeback) {
+      return;
+    }
     const auto f = this->atomKK->k_f.template view<DeviceType>();
     const int rows = compact_graph.nodes.total;
     bind_target(d_target, force_target,
@@ -347,10 +354,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     }
     auto values = energy;
     if (compact_graph.nodes.owned != nlocal || scale != 1.0) {
-      if (d_local_energy.extent(0) < static_cast<std::size_t>(nlocal)) {
-        d_local_energy = Kokkos::View<double*, DeviceType>(
-            "compact_canonical:eatom", nlocal);
-      }
+      compact_reserve(d_local_energy, "compact_canonical:eatom", nlocal);
       auto mapped = d_local_energy;
       auto loc2model = compact_graph.nodes.d_loc2model;
       Kokkos::parallel_for(
@@ -415,10 +419,11 @@ class PairModelKokkos : public HostPair, public KokkosBase {
 
   ModelKokkosStep request_step(int eflag, int vflag, bool retain = false) {
     this->ev_init(eflag, vflag);
-    if (this->vflag_atom) {
+    const bool atom_tally = this->cvflag_atom || this->vflag_atom;
+    if (this->vflag_atom && !pair_stress) {
       this->error->all(
           FLERR,
-          "6-element atomic virial is not supported. Use compute "
+          "Pair stress requires a compressed short-range DPA4C model. Use "
           "centroid/stress/atom command for 9-element atomic virial.");
     }
     void* const stream =
@@ -435,14 +440,12 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     const bool global = this->vflag_global || deviation || fixed;
     const bool energy_requested =
         !direct || retain || fixed || this->eflag_global || this->eflag_atom;
-    ModelKokkosStep frame{stream,
-                          direct,
-                          requirements.source_csr || this->cvflag_atom,
-                          energy_requested,
-                          global,
-                          this->cvflag_atom || (!canonical_graph && global)};
+    ModelKokkosStep frame{
+        stream,           direct, requirements.source_csr || atom_tally,
+        energy_requested, global, atom_tally || (!canonical_graph && global)};
     frame.deviation = deviation;
     frame.retain = retain;
+    frame.force_only = !eflag && !vflag;
     return frame;
   }
 
@@ -505,7 +508,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     };
 
     for (;;) {
-      if (frame.direct && !frame.partitioned) {
+      if (frame.direct && !frame.partitioned && !frame.packed_owned) {
         prepare_step(step, frame.buffered());
       }
       evaluate();
@@ -542,7 +545,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     // ghost forces once for all substyles, even for a full neighbor list.
     const bool reverse_forces =
         multi_rank && !frame.partition.fold && !this->force->newton;
-    bind_forces(reverse_forces);
+    bind_forces(reverse_forces, frame.packed_owned != 0);
 
     double energy = 0.;
     std::vector<double> virial;
@@ -559,7 +562,8 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     if (reuse) {
       tally();
     } else {
-      evaluate_device(style, model, frame, input, this->cvflag_atom, tally);
+      evaluate_device(style, model, frame, input,
+                      this->cvflag_atom || this->vflag_atom, tally);
     }
     style.apply_forces(frame, reverse_forces);
     this->atomKK->modified(this->execution_space, force_mask);
@@ -575,9 +579,15 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     if (this->eflag_atom) {
       copy_local_energies(scale * unit);
     }
+    if (this->vflag_atom) {
+      // Split each directed contribution equally between its two endpoints.
+      ghost_fold.tally_virial(this->lmp, this, compact_graph.nodes,
+                              d_pair_virial, 0.5 * scale * unit, this->vatom,
+                              6);
+    }
     if (this->cvflag_atom) {
-      ghost_fold.tally_centroid(this->lmp, this, compact_graph.nodes,
-                                d_atom_virial, scale * unit, this->cvatom);
+      ghost_fold.tally_virial(this->lmp, this, compact_graph.nodes,
+                              d_atom_virial, scale * unit, this->cvatom, 9);
     }
     if (frame.deviation) {
       auto& outputs = this->model_deviation;
@@ -600,8 +610,11 @@ class PairModelKokkos : public HostPair, public KokkosBase {
   CanonicalRequirements requirements;
   bool canonical_graph = true;
   bool multi_rank = false;
+  bool pair_stress = false;
+  bool packed_images = false;
 
-  Values d_atom_energy, d_out_force, d_out_force_mag, d_atom_virial;
+  Values d_atom_energy, d_out_force, d_out_force_mag, d_atom_virial,
+      d_pair_virial;
   Kokkos::View<double[9], DeviceType> d_graph_virial;
 
   template <class Style, class Model>
@@ -613,10 +626,22 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     const bool short_range = frame.direct && !requirements.long_range;
     frame.independent = short_range && !multi_rank && requirements.source_csr;
     if (canonical_graph) {
-      compact_graph.nodes.prepare(list, multi_rank);
-      frame.partition =
-          halo_exchange.partition(this->lmp, compact_graph, *list, requirements,
-                                  frame.direct, frame.per_atom);
+      compact_graph.nodes.refresh(multi_rank);
+      if constexpr (!Magnetic) {
+        if (packed_images && frame.direct && !frame.source_csr) {
+          style.prepare_images(*list, frame);
+        }
+      }
+      if (!frame.packed_owned) {
+        compact_graph.nodes.count_candidates(*list);
+      }
+      // Every independent domain returns its physical ghost forces through
+      // LAMMPS, even if a rank with no centers cannot pack this step.
+      if (!packed_images) {
+        frame.partition =
+            halo_exchange.partition(this->lmp, compact_graph, *list,
+                                    requirements, frame.direct, frame.per_atom);
+      }
       if constexpr (!Magnetic) {
         frame.partitioned =
             frame.independent && requirements.single_model && style.slabs &&
@@ -625,7 +650,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
       if (frame.partitioned) {
         this->global_atoms.require();
         frame.rows = compact_graph.nodes.total;
-      } else {
+      } else if (!frame.packed_owned) {
         frame.rows = compact_graph.materialize(
             list, this->cutoff, this->dist_unit_cvt_factor, frame.source_csr,
             multi_rank && !frame.partition.halo && !requirements.long_range,
@@ -668,20 +693,28 @@ class PairModelKokkos : public HostPair, public KokkosBase {
         frame.partition.fold ? compact_graph.nodes.owned : frame.rows;
     // Ownership and total node count can grow independently. Folded force
     // buffers cover only owners, even when a model reads halo features.
-    const auto local = static_cast<std::size_t>(this->atom->nlocal);
-    const auto force_size = 3 * static_cast<std::size_t>(scatter_rows);
+    const auto local = static_cast<std::size_t>(
+        std::max(this->atom->nlocal, frame.packed_owned));
+    // Packed evaluations write XYZ directly to the atom view. Their
+    // staging pointer holds just the scalar ownership seed.
+    const auto force_size =
+        (frame.packed_owned ? 1 : 3) * static_cast<std::size_t>(scatter_rows);
     const auto virial_size = 9 * static_cast<std::size_t>(frame.rows);
-    if (frame.energy && d_atom_energy.extent(0) < local) {
-      d_atom_energy = Values("deepmd/kk:atom_energy", local);
+    if (frame.energy) {
+      compact_reserve(d_atom_energy, "deepmd/kk:atom_energy", local);
     }
-    if (frame.buffered() && d_out_force.extent(0) < force_size) {
-      d_out_force = Values("deepmd/kk:out_force", force_size);
+    if (frame.buffered() || frame.packed_owned) {
+      compact_reserve(d_out_force, "deepmd/kk:out_force", force_size);
       if constexpr (Magnetic) {
-        d_out_force_mag = Values("dpa4spin/kk:out_force_mag", force_size);
+        compact_reserve(d_out_force_mag, "dpa4spin/kk:out_force_mag",
+                        force_size);
       }
     }
-    if (frame.per_atom && d_atom_virial.extent(0) < virial_size) {
-      d_atom_virial = Values("deepmd/kk:atom_virial", virial_size);
+    if (frame.per_atom) {
+      compact_reserve(d_atom_virial, "deepmd/kk:atom_virial", virial_size);
+    }
+    if (this->vflag_atom) {
+      compact_reserve(d_pair_virial, "deepmd/kk:pair_virial", virial_size);
     }
   }
 

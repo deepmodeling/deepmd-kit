@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -11,6 +12,85 @@
 #endif
 
 namespace LAMMPS_NS {
+
+// A neighbor slot names a physical image, even when several images share
+// one model row. Form displacements before mapping the endpoint to its owner.
+struct CanonicalNeighborRow {
+  // Eight adjacent centers share a 32-byte sector of neighbor indices.
+  static constexpr int lanes = 32;
+  static constexpr int warps = 32 / sizeof(int);
+  static constexpr int threads = lanes * warps;
+
+  struct Bond {
+    int image;
+    double dx, dy, dz;
+    KOKKOS_INLINE_FUNCTION double squared() const {
+      return dx * dx + dy * dy + dz * dz;
+    }
+  };
+
+  double x, y, z;
+  template <class Positions>
+  KOKKOS_INLINE_FUNCTION CanonicalNeighborRow(const Positions& p,
+                                              int i,
+                                              bool active = true)
+      : x(active ? p(i, 0) : 0.),
+        y(active ? p(i, 1) : 0.),
+        z(active ? p(i, 2) : 0.) {}
+
+  template <class Positions>
+  KOKKOS_INLINE_FUNCTION Bond read(const Positions& p, int slot) const {
+    const int j = slot & NEIGHMASK;
+    return {j, p(j, 0) - x, p(j, 1) - y, p(j, 2) - z};
+  }
+
+  // Count and emit in neighbor order. The packed capacity bound includes
+  // the rounded boundary and all images, including any unmapped sources.
+  template <bool Inclusive,
+            class Positions,
+            class Neighbors,
+            class Emit = std::nullptr_t>
+  KOKKOS_INLINE_FUNCTION static int visit(int i,
+                                          int degree,
+                                          const Positions& x,
+                                          const Neighbors& neighbors,
+                                          double cutsq,
+                                          const int* mapping = nullptr,
+                                          Emit emit = nullptr) {
+    const CanonicalNeighborRow row(x, i);
+    int count = 0;
+    for (int k = 0; k < degree; ++k) {
+      const auto bond = row.read(x, neighbors(i, k));
+      const int node = mapping ? mapping[bond.image] : bond.image;
+      const double r2 = bond.squared();
+      if (node >= 0 && (Inclusive ? r2 <= cutsq : r2 < cutsq)) {
+        if constexpr (!std::is_same_v<Emit, std::nullptr_t>) {
+          emit(node, bond.dx, bond.dy, bond.dz);
+        }
+        ++count;
+      }
+    }
+    return count;
+  }
+};
+
+// Both builders store round(x / step) modulo 2^32. Reduce translations
+// outside the int64 range before conversion. At 2^84 and above every
+// representable double is already a multiple of 2^32.
+KOKKOS_INLINE_FUNCTION int compact_image_coordinate(double scaled) {
+  if (!(scaled > -0x1p63 && scaled < 0x1p63)) {
+    if (!(scaled > -0x1p84 && scaled < 0x1p84)) {
+      return 0;
+    }
+    scaled -= Kokkos::nearbyint(scaled * 0x1p-32) * 0x1p32;
+  }
+#if defined(__CUDA_ARCH__)
+  const auto rounded = __double2ll_rn(scaled);
+#else
+  const auto rounded = static_cast<std::int64_t>(Kokkos::nearbyint(scaled));
+#endif
+  return static_cast<int>(static_cast<std::uint32_t>(rounded));
+}
 
 // A quantized distance and a candidate slot occupy one word. A LAMMPS
 // tag occupies another one or two words. Preserve all three fields so
@@ -228,6 +308,45 @@ __device__ __forceinline__ unsigned long long compact_canonical_look_back(
     base -= 32;
   }
   return prefix;
+}
+
+// Every warp, including inactive rows, contributes to the block scan.
+// Ticket order keeps all look-back dependencies acyclic.
+struct CanonicalRowRange {
+  unsigned long long begin, block_end;
+};
+template <int Warps, class Count = unsigned>
+__device__ __forceinline__ CanonicalRowRange compact_canonical_row_range(
+    int block, int lane, int warp, unsigned count, unsigned long long* status) {
+  constexpr unsigned long long kInclusive = 1ull << 63;
+  __shared__ unsigned center_count[Warps];
+  __shared__ unsigned long long block_offset;
+  if (lane == 0) {
+    center_count[warp] = count;
+  }
+  __syncthreads();
+  Count row_offset = 0, block_total = 0;
+#pragma unroll
+  for (int w = 0; w < Warps; ++w) {
+    const unsigned value = center_count[w];
+    row_offset += w < warp ? value : 0u;
+    block_total += value;
+  }
+  if (warp == 0) {
+    CompactCanonicalStatus word(status[block]);
+    if (lane == 0 && block != 0) {
+      word.store(static_cast<unsigned long long>(block_total) + 1ull,
+                 cuda::memory_order_relaxed);
+    }
+    const auto prefix = compact_canonical_look_back(block, lane, status);
+    if (lane == 0) {
+      word.store(kInclusive | (prefix + block_total),
+                 cuda::memory_order_relaxed);
+      block_offset = prefix;
+    }
+  }
+  __syncthreads();
+  return {block_offset + row_offset, block_offset + block_total};
 }
 
 // Order, place and emit one destination row of the single-pass build from the
@@ -537,7 +656,6 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
   constexpr int kSlot = kCompactCanonicalSlotBits<K>;
   // Highest length level of a survivor, one below the levels the key holds.
   constexpr std::uint32_t kTopLevel = (std::uint32_t{1} << (32 - kSlot)) - 2u;
-  constexpr unsigned long long kInclusive = 1ull << 63;
   // Candidate slots of one row; the row stride adds four, which spreads the
   // stores of a warp, eight centers by four slots, over all 32 banks.
   constexpr int kSlots = 32 * K;
@@ -547,8 +665,6 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
   const int lane = rank & 31;
   const int warp = rank >> 5;
   __shared__ unsigned long long block_ticket;
-  __shared__ unsigned center_count[Warps];
-  __shared__ unsigned long long block_offset;
   __shared__ alignas(16) int slot_atom[Warps][kSlotStride];
   // Survivors that a sort on fewer registers than ``K`` compacts: up to 32
   // times the widest such sort.
@@ -667,42 +783,14 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
       count += __popc(__ballot_sync(kFull, key[k] != kRejected));
     }
   }
-  if (lane == 0) {
-    center_count[warp] = count;
-  }
-  __syncthreads();
-  unsigned row_offset = 0;
-  unsigned block_total = 0;
-#pragma unroll
-  for (int w = 0; w < Warps; ++w) {
-    const unsigned value = center_count[w];
-    row_offset += w < warp ? value : 0u;
-    block_total += value;
-  }
-
-  // === Resolve the prefix before the warps enter different sort networks ===
-  // Every warp, including a partial block's inactive rows, participates in
-  // the handoff. The ticket order makes all look-back dependencies acyclic.
-  if (warp == 0) {
-    CompactCanonicalStatus word(status[block]);
-    if (lane == 0 && block != 0) {
-      word.store(static_cast<unsigned long long>(block_total) + 1ull,
-                 cuda::memory_order_relaxed);
-    }
-    const auto prefix = compact_canonical_look_back(block, lane, status);
-    if (lane == 0) {
-      word.store(kInclusive | (prefix + block_total),
-                 cuda::memory_order_relaxed);
-      block_offset = prefix;
-    }
-  }
-  __syncthreads();
+  const auto range =
+      compact_canonical_row_range<Warps>(block, lane, warp, count, status);
   if (!active) {
     return;
   }
 
   // === Place, order and emit the row on the fewest registers that hold it ===
-  const std::int64_t prefix = block_offset + row_offset;
+  const std::int64_t prefix = range.begin;
 #define DEEPMD_COMPACT_CANONICAL_FINISH(KS)                                 \
   compact_canonical_finish_row<KS, K>(                                      \
       key, count, prefix, lane, staging[warp], slot_atom[warp], center, mi, \

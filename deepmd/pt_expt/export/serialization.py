@@ -136,6 +136,7 @@ def deserialize_to_file(
     lower_kind: str | None = None,
     *,
     with_comm: bool = True,
+    fitting_precision: str = "auto",
 ) -> list[str]:
     """Deserialize a dictionary to a .pte or .pt2 model file.
 
@@ -184,6 +185,11 @@ def deserialize_to_file(
         Include a communication artifact in ``.pt2`` exports for models with
         cross-rank message passing, by default True. Disable for
         single-process inference.
+    fitting_precision : str, optional
+        For compressed DPA4C CUDA exports, ``"auto"`` uses six split FP16
+        products with FP32 accumulation when supported. Use ``"fp32"`` to
+        disable split fitting, or ``"fp16x3"`` or ``"fp16x6"`` to require
+        a particular split. All programs in the archive use the same choice.
 
     Returns
     -------
@@ -223,6 +229,7 @@ def deserialize_to_file(
             snapshot,
             do_atomic_virial=do_atomic_virial or snapshot.graph,
             with_comm=with_comm,
+            fitting_precision=fitting_precision,
         )
         lower = trace_lower(prepared)
         with pt2_package_path(model_file) as path:

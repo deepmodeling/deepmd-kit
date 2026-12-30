@@ -26,7 +26,7 @@ from mpi4py import (
 )
 
 
-def check_domain_rows(lmp: lammps, model: str, reusable: bool) -> None:
+def check_domain_rows(lmp: lammps, model: str, reusable: bool, packed: bool) -> None:
     """Check the force return and the associated node extent on this rank."""
     from pathlib import (
         Path,
@@ -52,12 +52,19 @@ def check_domain_rows(lmp: lammps, model: str, reusable: bool) -> None:
         if step == 1:
             assert lmp.get_thermo("nbuild") == int(not reusable)
         nodes = lmp.extract_setting("nlocal") + lmp.extract_setting("nghost")
-        padded = (nodes + 255) // 256 * 256
-        assert padded > nodes and lmp.extract_setting("nghost") > 0
-        expected = nodes if reusable else padded
+        assert lmp.extract_setting("nghost") > 0
+        if packed:
+            # On this small lattice the packed layout reserves 64 owner
+            # slots for migration and one eighth of the image extent.
+            expected = nodes + 64 + nodes // 8
+        else:
+            padded = (nodes + 255) // 256 * 256
+            assert padded > nodes
+            expected = nodes if reusable else padded
         if step == 0:
             folded = any(e.name == "deepmd::border_accumulate_" for e in prof.events())
-            assert folded == reusable
+            # Packed images always return ghost forces through LAMMPS.
+            assert folded == (reusable and not packed)
         # The atype tensor has one entry for each model row supplied by deepmd/kk.
         rows = [
             event.input_shapes[7][0]
@@ -226,7 +233,9 @@ parser.add_argument(
 )
 parser.add_argument(
     "--check-domain-rows",
-    action="store_true",
+    nargs="?",
+    const="packed",
+    choices=("packed", "mapped"),
     help="Check single-block force return with a reused or rebuilt neighbor list.",
 )
 parser.add_argument(
@@ -269,7 +278,8 @@ if not args.no_atom_map:
     lmp.command("atom_modify map yes")
 lmp.command("neighbor 2.0 bin")
 lmp.command(f"neigh_modify every {args.neigh_every} delay 0 check no")
-lmp.command(f"read_data {args.DATAFILE}")
+extra = " extra/atom/types 1" if args.check_domain_rows == "mapped" else ""
+lmp.command(f"read_data {args.DATAFILE}{extra}")
 lmp.command("mass 1 16")
 lmp.command("mass 2 2")
 if args.mass3 is not None:
@@ -299,7 +309,12 @@ lmp.command(f"pair_coeff {args.pair_coeff}")
 if args.check_domain_rows or args.check_ghost_regrowth is not None:
     try:
         if args.check_domain_rows:
-            check_domain_rows(lmp, args.PB_FILE, args.neigh_every > 1)
+            check_domain_rows(
+                lmp,
+                args.PB_FILE,
+                args.neigh_every > 1,
+                packed=args.check_domain_rows == "packed",
+            )
         else:
             check_ghost_regrowth(lmp, args.check_ghost_regrowth)
     finally:

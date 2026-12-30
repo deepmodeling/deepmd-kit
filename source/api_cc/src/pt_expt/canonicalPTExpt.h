@@ -2,6 +2,7 @@
 #pragma once
 
 #include <c10/core/DeviceGuard.h>
+#include <c10/util/bit_cast.h>
 
 #include "longRangePTExpt.h"
 #include "modelPTExpt.h"
@@ -153,6 +154,9 @@ struct CanonicalRequest {
   const double* box = nullptr;
   const float* spin = nullptr;
   double* magnetic = nullptr;
+  DirectEdges* direct = DirectEdges::Binding::lookup(source);
+  DirectWriteback* sink = direct ? direct->writeback : nullptr;
+  PairVirial* pair = PairVirial::Binding::lookup(edge_vec);
 
   using Mesh = std::array<std::int64_t, 3>;
   using Tally = LocalNodeExtent::Tally;
@@ -172,16 +176,29 @@ struct CanonicalRequest {
       throw deepmd_exception("invalid compact canonical graph dimensions.");
     }
     check_canonical_index(source, width, total);
-    if (step && (!step->bind_stream || !step->consume || !stream ||
+    if (step && (!step->bind_stream || (!sink && !step->consume) || !stream ||
                  !step->layout || step->layout_size <= 0)) {
       throw deepmd_exception(
           "A canonical engine step requires a stream, consumer and nonempty "
           "layout key.");
     }
-    if (!atype || !source || !edge_vec || !destination_rows ||
+    if (!atype || !source || (!edge_vec && !direct) || !destination_rows ||
         (native_spin && !spin)) {
       throw deepmd_exception(
           "compute_canonical_graph_gpu: missing graph or moment input.");
+    }
+    if (pair && (!atom_virial || !pair->output || native_spin)) {
+      throw deepmd_exception("Endpoint stress requires an atomic virial.");
+    }
+    if (direct &&
+        (native_spin || !step || halo || !local || edge_vec || atom_virial ||
+         source_rows || width != DP_CANONICAL_INDEX32 || edges < 3 ||
+         !direct->reciprocal || !direct->packed_images ||
+         address_key(direct->packed_images) % 16 || !sink || !sink->prepare ||
+         !force || !atom_energy || !virial || !sink->buffers.forces ||
+         sink->buffers.forces == force || !sink->buffers.active ||
+         !sink->buffers.expired)) {
+      throw deepmd_exception("Invalid packed canonical writeback.");
     }
     if (!step &&
         (!force || (local && !atom_energy) || (native_spin && !magnetic))) {
@@ -197,6 +214,14 @@ struct CanonicalRequest {
     }
   }
 
+  // The forward only reads these borrowed inputs. Construct every view
+  // inside capture so the driver's pointer queries are skipped on replay.
+  static at::Tensor view(const void* data,
+                         at::IntArrayRef size,
+                         const at::TensorOptions& options) {
+    return torch::from_blob(const_cast<void*>(data), size, options);
+  }
+
   template <class Backend>
   CanonicalGraphTensorPack wrap(const Backend& model,
                                 const CanonicalExecution& execution,
@@ -204,26 +229,30 @@ struct CanonicalRequest {
                                 const torch::TensorOptions& i64) const {
     const auto index = i64.dtype(width == DP_CANONICAL_INDEX32 ? torch::kInt32
                                                                : torch::kInt64);
-    // The forward only reads caller storage. Wrapping it queries the driver,
-    // so these views are constructed inside capture and skipped on replay.
     CanonicalGraphTensorPack graph;
-    graph.atype =
-        torch::from_blob(const_cast<std::int64_t*>(atype), {total}, i64);
-    graph.source = torch::from_blob(const_cast<void*>(source), {edges}, index);
-    graph.edge_vec = torch::from_blob(const_cast<float*>(edge_vec), {edges, 3},
-                                      i64.dtype(torch::kFloat32));
-    graph.destination_row_ptr = torch::from_blob(
-        const_cast<std::int64_t*>(destination_rows), {total + 1}, i64);
-    graph.source_row_ptr =
-        source_rows ? torch::from_blob(const_cast<std::int64_t*>(source_rows),
-                                       {total + 1}, i64)
-                    : model.source_row_placeholder_;
-    graph.source_order =
-        source_order ? torch::from_blob(const_cast<std::int64_t*>(source_order),
-                                        {edges}, i64)
-                     : model.source_order_placeholder_;
-    graph.n_node = exchange ? exchange->n_node : torch::full({1}, total, i64);
-    graph.n_local = exchange ? exchange->n_local : execution.count(local, i64);
+    graph.atype = view(atype, {total}, i64);
+    // Only the bound operator reads these image indices. Expose three slots
+    // to the archive instead of materializing a displacement per candidate.
+    graph.source = view(source, {direct ? 3 : edges}, index);
+    const auto f32 = i64.dtype(torch::kFloat32);
+    graph.edge_vec =
+        direct ? torch::empty({3, 3}, f32) : view(edge_vec, {edges, 3}, f32);
+    // Until the operator has consumed a binding, lend the cleared force
+    // scratch as an empty CSR. Its first total + 1 words fit even for N=1.
+    graph.destination_row_ptr =
+        direct && !execution.parameters
+            ? view(sink->workspace.force, {total + 1}, i64).zero_()
+            : view(destination_rows, {total + 1}, i64);
+    graph.source_row_ptr = source_rows ? view(source_rows, {total + 1}, i64)
+                                       : model.source_row_placeholder_;
+    graph.source_order = source_order ? view(source_order, {edges}, i64)
+                                      : model.source_order_placeholder_;
+    graph.n_node = direct     ? execution.packed.nodes
+                   : exchange ? exchange->n_node
+                              : torch::full({1}, total, i64);
+    graph.n_local = direct     ? execution.packed.owned
+                    : exchange ? exchange->n_local
+                               : execution.count(local, i64);
     return graph;
   }
 
@@ -274,6 +303,9 @@ struct CanonicalRequest {
     bool long_range = false;
     bool replicated = false;
     if constexpr (!native) {
+      if (direct && !model.supports_direct_graph()) {
+        throw deepmd_exception("The model cannot consume packed images.");
+      }
       long_range = model.long_range_;
       if (long_range) {
         if (box) {
@@ -324,8 +356,8 @@ struct CanonicalRequest {
     auto& execution = *model.canonical_execution_;
     execution.acquire();
     execution.prepare_species(request, model.condition_generation_);
-    execution.prepare(!halo && !long_range, local, total, stream, i64,
-                      atom_energy != nullptr);
+    execution.prepare(!direct && !halo && !long_range, local, total, stream,
+                      i64, atom_energy != nullptr);
     const auto* exchange =
         halo && !replicated ? &execution.prepare_halo(*halo, device, world,
                                                       local, total, long_range)
@@ -362,15 +394,49 @@ struct CanonicalRequest {
       model.source_order_placeholder_ = model.source_row_placeholder_;
     }
     auto& program = CanonicalInputs::select(model, total, edges);
-    execution.prepare_workspace(&program, total, edges, gpu,
-                                replicated || (halo && halo->nswap),
-                                destination_rows, edge_vec, mesh);
+    execution.prepare_workspace(
+        &program, total, edges, gpu, replicated || (halo && halo->nswap),
+        destination_rows, edge_vec, mesh, direct ? stream : nullptr);
+    if (direct) {
+      direct->parameters = &execution.parameters;
+      if (direct->graphs) {
+        *direct->graphs = {};
+      }
+      sink->force_only_launched = sink->written = false;
+    }
     CanonicalWorkspace piece;
     piece.replicated = true;
     piece.panel_bytes = execution.replica_panel_bytes;
     auto* workspace = replicated ? &piece : &execution.workspace;
     const auto evaluate = [&] {
-      if (step && step->fill) {
+      if (pair) {
+        pair->written = false;
+      }
+      torch::Tensor fixed;
+      if (direct) {
+#ifdef DEEPMD_TORCH_HAS_CUDA
+        // Keep the type summary with the fixed-point accumulator. Only the
+        // scalar seed is borrowed from the caller.
+        using Work = dpa4c::DirectWorkspace;
+        using Words = dpa4c::EvaluationWords;
+        const auto size = total * Work::force_words;
+        constexpr std::int64_t extra = (sizeof(Words) + 7) / 8;
+        fixed = torch::empty({size + extra}, i64);
+        auto* data = fixed.data_ptr<std::int64_t>();
+        auto* words = reinterpret_cast<Words*>(data + size);
+        // The canonical call owns the row and output extents.
+        direct->source = source;
+        direct->row_ptr = destination_rows;
+        direct->storage = edges;
+        sink->buffers.energies = atom_energy;
+        sink->buffers.virial = virial;
+        sink->workspace = {data, force, words, model.ntypes};
+        direct->used = sink->written = sink->force_only_launched = false;
+        sink->prepare(step->context,
+                      c10::cuda::getCurrentCUDAStream(gpu).stream(),
+                      sink->workspace);
+#endif
+      } else if (step && step->fill) {
         step->fill(step->context);
       }
       const auto graph = wrap(model, execution, exchange, i64);
@@ -382,30 +448,55 @@ struct CanonicalRequest {
       CanonicalInputs inputs{
           graph, model.canonical_charge_spin_, world, exchange, {}, {}, cell};
       if (spin) {
-        inputs.spin = torch::from_blob(const_cast<float*>(spin), {total, 3},
-                                       i64.dtype(torch::kFloat32));
+        inputs.spin = view(spin, {total, 3}, i64.dtype(torch::kFloat32));
       }
       if (long_range) {
-        inputs.coord = torch::from_blob(const_cast<double*>(coord), {total, 3},
-                                        i64.dtype(torch::kFloat64));
+        inputs.coord = view(coord, {total, 3}, i64.dtype(torch::kFloat64));
       }
       std::map<std::string, at::Tensor> output;
       extract_outputs(
           output, model.output_keys,
           inputs.run(program, reads_halo, model.global_count_.get()));
+      if (direct) {
+        if (!direct->used || !sink->written ||
+            sink->force_only_launched != sink->force_only) {
+          throw deepmd_exception("Missing or incompatible direct writeback.");
+        }
+        return;
+      }
+      if (pair && !pair->written) {
+        throw deepmd_exception("The operator did not produce endpoint stress.");
+      }
       execution.deliver(step, output, total, atom_energy, force, virial,
                         atom_virial, submission.fold_force ? exchange : nullptr,
                         magnetic);
     };
 
-    if (allow_replay && execution.can_replay(local, total, halo)) {
+    if (allow_replay && (direct ? execution.workspace.replayable
+                                : execution.can_replay(local, total, halo))) {
       // The placeholders never move. Null keys distinguish them from a
       // caller's source ordering without performing a driver pointer query.
-      auto key = execution.key(atom_energy, step ? nullptr : force, virial,
-                               atom_virial, atype, source, edge_vec,
+      auto key = execution.key(atom_energy, step && !direct ? nullptr : force,
+                               virial, atom_virial, atype, source, edge_vec,
                                destination_rows, source_rows, source_order);
       key.insert(key.end(), {address_key(&program), model.condition_generation_,
-                             address_key(stream), step && step->fill});
+                             address_key(stream),
+                             address_key(pair ? pair->output : nullptr)});
+      if (direct) {
+        const auto& out = sink->buffers;
+        const auto bits = [](double d) {
+          return c10::bit_cast<std::int64_t>(d);
+        };
+        key.insert(
+            key.end(),
+            {address_key(step->context), address_key(direct->packed_images),
+             bits(direct->length_scale), bits(direct->cutoff2),
+             address_key(out.forces), address_key(out.active),
+             address_key(out.overflow), address_key(out.local),
+             address_key(out.thermo), address_key(out.expired), bits(out.scale),
+             bits(out.energy_scale),
+             reinterpret_cast<std::intptr_t>(sink->prepare)});
+      }
       if (halo) {
         key.push_back(submission.fold_force);
       }
@@ -419,9 +510,12 @@ struct CanonicalRequest {
         key.insert(key.end(), mesh.begin(), mesh.end());
       }
       execution.run(std::move(key), total, edges, width, gpu, evaluate, step,
-                    halo, submission.retry);
+                    halo, submission.retry, direct);
     } else if (!submission.retry || !submission.retry->overflow()) {
       evaluate();
+    }
+    if (pair) {
+      pair->written = true;
     }
     execution.copy_energy(atom_energy, local);
     if (replicated) {
@@ -433,7 +527,7 @@ struct CanonicalRequest {
         model.long_range_cell_->record();
       }
     }
-    execution.finish(stream, gpu);
+    execution.finish(stream, gpu, direct ? direct->graphs : nullptr);
   }
 };
 

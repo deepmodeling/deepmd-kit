@@ -6,6 +6,12 @@
 #include <cstdint>
 #include <cstring>
 
+// Shared with deepmd.pt_expt.kernels.graph_fitting.
+constexpr int kFittingTanh = 0;
+constexpr int kFittingSilu = 1;
+constexpr int kFittingSwiGLU = 2;
+constexpr int kFittingGelu = 3;
+
 namespace deepmd {
 
 // Vectorizable float32 transcendentals for the fitting epilogues.
@@ -95,7 +101,15 @@ inline float fast_sigmoid(float x) { return 1.0F / (1.0F + fast_exp(-x)); }
  * @param x Argument.
  * @return tanh(x), to one unit in the last place.
  */
-inline float fast_tanh(float x) {
+#if defined(__CUDACC__) || defined(__MUSACC__)
+#define DP_FITTING_INLINE __host__ __device__ __forceinline__
+#else
+#define DP_FITTING_INLINE inline
+#endif
+DP_FITTING_INLINE float fast_tanh(float x) {
+#if defined(__CUDA_ARCH__) || defined(__MUSA_ARCH__)
+  return tanhf(x);
+#else
   //: Below this magnitude the polynomial branch is the accurate one.
   constexpr float kCrossover = 0.625F;
   constexpr float kP0 = -5.70498872745e-03F;
@@ -126,6 +140,61 @@ inline float fast_tanh(float x) {
   const float pick =
       0.5F * (1.0F + std::copysign(1.0F, magnitude - kCrossover));
   return pick * std::copysign(saturating, x) + (1.0F - pick) * central;
+#endif
 }
+
+// Graph fitting activation codes. One tanh supplies both the value and the
+// derivative. Saturate DeePMD's tanh GELU before evaluating its cubic.
+struct FittingActivation {
+  float x, y;
+};
+
+DP_FITTING_INLINE FittingActivation activation(int act, float z) {
+  if (act == kFittingSilu) {
+#if defined(__CUDA_ARCH__) || defined(__MUSA_ARCH__)
+    const float s = 0.5f * (1.f + fast_tanh(0.5f * z));
+#else
+    const float s = fast_sigmoid(z);
+#endif
+    return {z * s, s * (1.f + z * (1.f - s))};
+  }
+  if (act == kFittingTanh) {
+    const float a = fast_tanh(z);
+    return {a, 1.f - a * a};
+  }
+  if (fabsf(z) >= 10.f) {
+    return z > 0.f ? FittingActivation{z, 1.f} : FittingActivation{0.f, 0.f};
+  }
+  const float t =
+      fast_tanh(0.7978845608028654f * z * (1.f + 0.044715f * z * z));
+  return {0.5f * z * (1.f + t),
+          0.5f * (1.f + t) + 0.3989422804014327f * z * (1.f - t * t) *
+                                 (1.f + 0.134145f * z * z)};
+}
+
+struct SwiGLUPair {
+  float value;
+  float gate;
+  float sigmoid;
+
+  DP_FITTING_INLINE SwiGLUPair(float v, float g) : value(v), gate(g) {
+#if defined(__CUDA_ARCH__) || defined(__MUSA_ARCH__)
+    sigmoid = 1.f / (1.f + expf(-g));
+#else
+    sigmoid = fast_sigmoid(g);
+#endif
+  }
+
+  DP_FITTING_INLINE float activation() const {
+    return value * (gate * sigmoid);
+  }
+
+  DP_FITTING_INLINE void pullback(float seed, float& dv, float& dg) const {
+    dv = seed * gate * sigmoid;
+    dg = seed * value * sigmoid * fmaf(gate, 1.f - sigmoid, 1.f);
+  }
+};
+
+#undef DP_FITTING_INLINE
 
 }  // namespace deepmd

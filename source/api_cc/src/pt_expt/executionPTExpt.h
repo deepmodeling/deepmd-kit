@@ -524,9 +524,11 @@ class CanonicalExecution {
   // caller may have destroyed its stream since the last evaluation.
   void acquire() {
 #ifdef DEEPMD_TORCH_HAS_CUDA
-    if (cache_stream_ && *cache_stream_ != c10::cuda::getCurrentCUDAStream()) {
+    if (cache_stream_ &&
+        (borrowed_ || *cache_stream_ != c10::cuda::getCurrentCUDAStream())) {
       cache_done_.synchronize();
       cache_stream_.reset();
+      borrowed_ = false;
     }
 #endif
   }
@@ -546,6 +548,7 @@ class CanonicalExecution {
     }
     retire_workspace();
     species.tables.reset();
+    parameters.reset();
     workspace = {};
     replica_panel_bytes = 0;
     species.generation = generation;
@@ -557,6 +560,10 @@ class CanonicalExecution {
 
   LocalNodeExtent::Species species;
   CanonicalWorkspace workspace;
+  std::shared_ptr<DirectEdges::Parameters> parameters;
+  struct {
+    torch::Tensor owned, nodes;
+  } packed;
   std::int64_t replica_panel_bytes = 0;
 
   // Optional tally outputs change the graph key but share the same
@@ -569,14 +576,15 @@ class CanonicalExecution {
                          bool exchange,
                          const void* destination_rows,
                          const void* vectors,
-                         std::array<std::int64_t, 3> mesh = {}) {
+                         std::array<std::int64_t, 3> mesh,
+                         void* packed_stream) {
     // The degree bound is part of the allocation contract. A wider
     // producer invalidates graphs even if its edge bucket stays fixed.
     const auto bound = CanonicalRowBound::lookup(destination_rows);
     const auto owner = std::make_tuple(program, device, exchange);
     // The reciprocal mesh reserves device memory before the descriptor
     // chooses its policy. A different shape can change that budget.
-    const auto shape = std::make_tuple(rows, total, edges, mesh);
+    const auto shape = std::make_tuple(rows, total, edges, mesh, packed_stream);
     const bool same_capacity =
         owner == workspace_owner_ && std::get<1>(workspace_shape_) == total &&
         std::get<3>(workspace_shape_) == mesh && vectors == workspace_vectors_;
@@ -586,18 +594,22 @@ class CanonicalExecution {
     }
     // The number of live bonds may change inside one producer allocation.
     // A different grid or buffer needs its budget before the eager warmup.
-    workspace_vectors_ = vectors;
     retire_workspace(same_capacity ? GraphReplay::Pool::Retain
                                    : GraphReplay::Pool::Release);
-    if (workspace.storage) {
-      if (owner != workspace_owner_) {
-        workspace = {};
-      } else {
-        workspace.ready = false;
-        workspace.panel_bytes = 0;
-        workspace.replayable = true;
-      }
+    if (packed_stream) {
+      // Both direct slots read these exact counts without a fill on replay.
+      const auto i64 = at::device(at::kCUDA).dtype(at::kLong);
+      packed = {torch::full({1}, rows, i64), torch::full({1}, total, i64)};
     }
+    if (owner != workspace_owner_) {
+      parameters.reset();
+      workspace = {};
+    } else if (workspace.storage) {
+      workspace.ready = false;
+      workspace.panel_bytes = 0;
+      workspace.replayable = true;
+    }
+    workspace_vectors_ = vectors;
     workspace.row_bound = bound;
     workspace_owner_ = owner;
     workspace_shape_ = shape;
@@ -710,15 +722,21 @@ class CanonicalExecution {
 
   // A synchronous submission leaves no pending work. For a caller stream,
   // one event covers the graph pool, borrowed storage and final output copies.
-  void finish(void* stream, int device) {
+  void finish(void* stream, int device, DirectGraphView* view = nullptr) {
     if (!stream) {
       synchronize_current_accelerator_stream(device);
-      return;
+      if (!view) {
+        return;
+      }
     }
 #ifdef DEEPMD_TORCH_HAS_CUDA
     const auto current = c10::cuda::getCurrentCUDAStream(device);
     cache_done_.record(current);
     cache_stream_ = current;
+    if (view && (view->full || view->force_only)) {
+      view->completion = cache_done_.event();
+      borrowed_ = true;
+    }
 #endif
   }
 
@@ -819,6 +837,7 @@ class CanonicalExecution {
   void invalidate(GraphReplay::Pool pool = GraphReplay::Pool::Release) {
     full_graph_.invalidate(pool);
     domain_graph_.invalidate(pool);
+    force_graph_.invalidate(pool);
 #if defined(DEEPMD_TORCH_HAS_CUDA) && defined(USE_MPI)
     epoch_.invalidate(pool);
 #endif
@@ -844,7 +863,8 @@ class CanonicalExecution {
            Evaluate&& evaluate,
            const DP_CanonicalStep* step = nullptr,
            const DP_HaloExchange* plan = nullptr,
-           CanonicalRetry* retry = nullptr) {
+           CanonicalRetry* retry = nullptr,
+           DirectEdges* direct = nullptr) {
     key.insert(key.end(),
                {rows, total, edges, index_width, device, workspace.row_bound});
     if (step) {
@@ -862,6 +882,33 @@ class CanonicalExecution {
       const bool fixed = CanonicalHaloEpoch::lookup(plan) == generation_;
       epoch_.run(key, device, step, halo_.tensors().swaps, workspace.replayable,
                  fixed, retry, evaluate);
+      return;
+    }
+#endif
+#ifdef DEEPMD_TORCH_HAS_CUDA
+    if (direct) {
+      auto& sink = *direct->writeback;
+      auto* view = direct->graphs;
+      auto& slot = sink.force_only ? force_graph_ : full_graph_;
+      key.push_back(view != nullptr);
+      if (view) {
+        // A different native caller must start a new generation.
+        key.push_back(
+            address_key(c10::cuda::getCurrentCUDAStream(device).stream()));
+      }
+      if (!slot.matches(key)) {
+        (sink.force_only ? full_graph_ : force_graph_).make_room();
+      }
+      slot.run(key, device, evaluate, replay_producer(step), view != nullptr);
+      // A replay bypasses evaluate(). Each slot owns one writeback mode.
+      sink.force_only_launched = sink.force_only;
+      sink.written = true;
+      if (view) {
+        view->full = full_graph_.source(key);
+        view->force_only = force_graph_.source(key);
+        // Either slot can recycle the previous graph's numeric handle.
+        view->generation = full_graph_.revision() + force_graph_.revision();
+      }
       return;
     }
 #endif
@@ -893,7 +940,8 @@ class CanonicalExecution {
   std::tuple<std::int64_t,
              std::int64_t,
              std::int64_t,
-             std::array<std::int64_t, 3>>
+             std::array<std::int64_t, 3>,
+             void*>
       workspace_shape_{};
   bool domain_ = false;
   std::int64_t domain_nodes_ = 0;
@@ -906,6 +954,7 @@ class CanonicalExecution {
 #ifdef DEEPMD_TORCH_HAS_CUDA
   std::optional<c10::cuda::CUDAStream> cache_stream_;
   at::cuda::CUDAEvent cache_done_;
+  bool borrowed_ = false;
 #endif
   std::uint64_t generation_ = 0;
 #if defined(DEEPMD_TORCH_HAS_CUDA) && defined(USE_MPI)
@@ -913,9 +962,10 @@ class CanonicalExecution {
   CollectiveReplay epoch_{cache_done_};
 #endif
 #ifdef DEEPMD_TORCH_HAS_CUDA
-  GraphReplay full_graph_{cache_done_}, domain_graph_{cache_done_};
+  GraphReplay full_graph_{cache_done_}, domain_graph_{cache_done_},
+      force_graph_{cache_done_};
 #else
-  GraphReplay full_graph_, domain_graph_;
+  GraphReplay full_graph_, domain_graph_, force_graph_;
 #endif
 };
 

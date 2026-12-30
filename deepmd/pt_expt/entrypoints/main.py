@@ -494,6 +494,7 @@ def freeze(
     *,
     with_comm: bool = True,
     compress: bool = False,
+    fitting_precision: str = "auto",
 ) -> None:
     """Freeze a pt_expt checkpoint into a .pte/.pt2 exported model.
 
@@ -518,6 +519,9 @@ def freeze(
         default settings of ``dp compress`` and selects the accelerated graph
         schema for eligible ``.pt2`` models without compiling an intermediate
         artifact.
+    fitting_precision : str, optional
+        Fitting arithmetic for compressed DPA4C exports, as in
+        :func:`deepmd.pt_expt.export.serialization.deserialize_to_file`.
     """
     from deepmd.pt_expt.export.checkpoint import (
         export_checkpoint,
@@ -530,6 +534,7 @@ def freeze(
         lower_kind=lower_kind,
         with_comm=with_comm,
         compress=compress,
+        fitting_precision=fitting_precision,
     )
     log_citations(keys)
 
@@ -734,6 +739,7 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
             lower_kind=FLAGS.lower_kind,
             compress=FLAGS.compress,
             with_comm=not FLAGS.no_comm_artifact,
+            fitting_precision=getattr(FLAGS, "fitting_precision", "auto"),
         )
     elif FLAGS.command == "change-bias":
         change_bias(
@@ -777,6 +783,7 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
             check_frequency=FLAGS.frequency,
             training_script=FLAGS.training_script,
             recompute_min_nbor_dist=FLAGS.recompute_min_nbor_dist,
+            fitting_precision=getattr(FLAGS, "fitting_precision", "auto"),
         )
     else:
         raise RuntimeError(

@@ -462,9 +462,14 @@ def test_automatic_freeze_reuses_kernel_policy(
         expected = ("2", "0" if override is None else override[1])
 
     def capture(
-        selected: snapshot.ExportSnapshot, *, do_atomic_virial: bool, with_comm: bool
+        selected: snapshot.ExportSnapshot,
+        *,
+        do_atomic_virial: bool,
+        with_comm: bool,
+        fitting_precision: str,
     ) -> None:
         assert selected.graph and do_atomic_virial and not with_comm
+        assert fitting_precision == "auto"
         assert tuple(kernel_setting(name) for name in _LEVELS[:2]) == expected
         assert tuple(os.environ.get(name) for name in _LEVELS[:2]) == (
             override or (None, None)

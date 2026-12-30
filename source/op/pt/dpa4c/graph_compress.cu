@@ -12,6 +12,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/ops/_assert_async.h>
 #include <ATen/record_function.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -33,17 +34,21 @@
 #include <vector>
 
 #include "block_launch.h"
+#include "canonical_binding.h"
 #include "comm/border_exchange.h"
 #include "comm/communicator.h"
 #include "comm/halo_plan.h"
 #include "device/cuda_device_profile.h"
 #include "fitting/fitting_runs.h"
+#include "fold_readout.h"
+#include "fused_node/launch.h"
 #include "graph/canonical_index.h"
 #include "graph/canonical_pair.h"
 #include "graph/edge_force_virial.h"
 #include "graph/node_type_summary.h"
 #include "graph_compress.cuh"
 #include "graph_compress_launch.h"
+#include "half_scan.cuh"
 #include "local_node_extent.h"
 #include "long_range/charge_readout.h"
 #include "long_range/domain_exchange.h"
@@ -53,7 +58,35 @@
 #define DEEPMD_ENABLE_DPA4_ALL_SHAPES 0
 #endif
 
+struct deepmd::DirectEdges::Parameters {
+  std::optional<torch::Tensor> radial, readout, packed, transpose;
+};
+
 namespace {
+
+using Parameters = deepmd::DirectEdges::Parameters;
+
+// The model serializes preparation. A later graph can be captured on a
+// different stream, so finish building the immutable table before publishing.
+template <class Prepare>
+const torch::Tensor& direct_constant(std::optional<torch::Tensor>& slot,
+                                     Prepare prepare) {
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  if (!slot) {
+    cudaStreamCaptureStatus status;
+    C10_CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+    TORCH_CHECK(status == cudaStreamCaptureStatusNone,
+                "dpa4c: prepare immutable constants outside graph capture");
+    torch::NoGradGuard guard;
+    auto table = prepare();
+    stream.synchronize();
+    slot = std::move(table);
+  } else if (slot->defined()) {
+    c10::cuda::CUDACachingAllocator::recordStream(slot->storage().data_ptr(),
+                                                  stream);
+  }
+  return *slot;
+}
 
 namespace lr = deepmd::long_range;
 using deepmd::FittingNetwork;
@@ -71,6 +104,10 @@ using deepmd_dpa4c::kForceRangeWord;
 using deepmd_dpa4c::kForceWords;
 using deepmd_dpa4c::kTypeWords;
 using deepmd_dpa4c::Profile;
+
+using deepmd_dpa4c::FrameCheck;
+using deepmd_dpa4c::HalfScan;
+using deepmd_dpa4c::hermite_suffix;
 
 #define DPA4C_CHECK_LAUNCH(name)                                              \
   do {                                                                        \
@@ -696,40 +733,9 @@ void add_pair_energy(const Payload& payload,
       mask.data_ptr<int>(), table.data_ptr<float>(), nullptr,
       energy.data_ptr<double>());
 }
-
-/// Words that one scan of the node types of a canonical system writes,
-/// allocated cleared, for the edge kernels that follow it: whether any node
-/// carries a type other than that of node zero, which selects the folded scans
-/// (`Arguments::type_mismatch`), and the bitmap of the node types, which
-/// numbers the types of a system for the slotted scans
-/// (`Arguments::type_present`).
-struct NodeTypeWords {
-  int type_mismatch;
-  unsigned type_present[kTypeWords];
-};
-
-/// Fold the node types that the threads of a block have scanned into `words`.
-/// Every thread of the block takes part: `same` tells whether all of the
-/// thread's nodes carry the type of node zero, and `present` the bitmap of
-/// their types.
-__device__ __forceinline__ void publish_node_types(
-    bool same, const unsigned (&present)[kTypeWords], NodeTypeWords* words) {
-  constexpr int kLanes = 32;
-#pragma unroll
-  for (int word = 0; word < kTypeWords; ++word) {
-    unsigned bits = present[word];
-#pragma unroll
-    for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
-      bits |= __shfl_xor_sync(0xffffffffu, bits, offset);
-    }
-    if (threadIdx.x % kLanes == 0 && bits != 0) {
-      atomicOr(&words->type_present[word], bits);
-    }
-  }
-  if (!__syncthreads_and(same) && threadIdx.x == 0) {
-    atomicOr(&words->type_mismatch, 1);
-  }
-}
+using deepmd::dpa4c::NodeTypeWords;
+using deepmd::dpa4c::publish_node_types;
+static_assert(kTypeWords == NodeTypeWords::count);
 
 // Scan the node types of a canonical system into `words`.
 __global__ void node_type_kernel(long count,
@@ -1267,13 +1273,8 @@ Extent::Tally frame_tally(const torch::Tensor& n_local, bool source_rows) {
              : request;
 }
 
-/// Words of one evaluation, allocated cleared: those of the scan of the node
-/// types, which the prologue performs, and the arrivals counted by the
-/// last-block reduction of the epilogue.
-struct EvaluationWords {
-  NodeTypeWords node_types;
-  unsigned int arrivals;
-};
+using deepmd::dpa4c::EvaluationWords;
+static_assert(deepmd::dpa4c::DirectWorkspace::force_words == kForceWords);
 
 __device__ __forceinline__ double fixed_point_value(unsigned long long word) {
   return static_cast<double>(static_cast<long long>(word)) *
@@ -1365,8 +1366,21 @@ struct ExplicitTerms {
   const double* frame_virial;
 };
 
-template <class Real, int Totals>
-__global__ void __launch_bounds__(kEpilogueThreads* Totals)
+// Full frames share a block with ten reductions. Three extra warps
+// convert all owned and ghost forces through their grid-stride loop.
+constexpr int kWritebackThreads = 3 * 32;
+constexpr int kForceOnlyThreads = 256;
+// Preserve pre-existing owned forces. Ghost slots belong to this
+// pair's reverse exchange and must not carry over from a prior step.
+__device__ __forceinline__ void write_direct_force(double& dst,
+                                                   double value,
+                                                   bool owned) {
+  dst = owned ? dst + value : value;
+}
+
+template <class Real, int Totals, bool Writeback = false>
+__global__ void __launch_bounds__(kEpilogueThreads* Totals +
+                                  (Writeback ? kWritebackThreads : 0))
     energy_force_epilogue_kernel(
         long node_count,
         const long* __restrict__ n_node,
@@ -1383,68 +1397,102 @@ __global__ void __launch_bounds__(kEpilogueThreads* Totals)
         double* __restrict__ partial,
         EvaluationWords* __restrict__ words,
         double* __restrict__ energy,
-        double* __restrict__ virial) {
+        double* __restrict__ virial,
+        deepmd::DirectBuffers output) {
   constexpr int kWarps = kEpilogueThreads / 32;
-  const long frame_end = n_node[0];
-  const int total = threadIdx.x / kEpilogueThreads;
-  const int logical = threadIdx.x % kEpilogueThreads;
-  const int lane = threadIdx.x % 32;
-  const int warp = logical / 32;
-  // Total 0 is the energy and total 1 + c the virial component c; the warps
-  // of totals 1 to 3 also write force component total - 1.
-  const int component = total - 1;
-  double sum = 0.0;
-  for (long node = blockIdx.x * static_cast<long>(kEpilogueThreads) + logical;
-       node < node_count;
-       node += static_cast<long>(kEpilogueThreads) * gridDim.x) {
-    if (Totals == 1 || total == 0) {
-      // A node whose force contributions left the range of the fixed-point
-      // totals reports its energy as not a number, which marks the forces of
-      // its frame.
-      double value = raw_energy[node] * seed[node];
-      if constexpr (Totals > 1) {
-        if (force_fixed[node * kForceWords + kForceRangeWord] != 0) {
-          value = CUDART_NAN;
-        }
-      }
-      if (node < extra.count) {
-        value += extra.energy[node];
-      }
-      atom_energy[node] = value;
-      if (node < frame_end) {
-        sum += value;
-      }
-      continue;
+  const long frame_end =
+      Writeback ? min(int(n_node[0]), *output.active) : n_node[0];
+  const long owned = Writeback && output.local ? *output.local : node_count;
+  if constexpr (Writeback) {
+    if (output.overflow && *output.overflow) {
+      return;
     }
-    if (component < 3) {
-      double value =
-          fixed_point_value(force_fixed[node * kForceWords + component]);
-      if (node < extra.count) {
-        value += static_cast<double>(extra.force[node * 3 + component]);
-      }
-      force[node * 3 + component] = value;
-      if (force_mag != nullptr) {
-        // The magnetic force is minus the energy gradient with respect to the
-        // moment: its on-site part and the neighbour part of its sources.
-        force_mag[node * 3 + component] =
-            -(static_cast<double>(spin_gradient[node * 3 + component]) +
-              fixed_point_value(spin_fixed[node * kForceWords + component]));
-      }
+    // All source rows must finish before the conversion. A packed direct
+    // evaluation has no extra energy, force or virial terms.
+    const long tid = blockIdx.x * kWritebackThreads + threadIdx.x;
+    if (tid == 0) {
+      *output.expired = 0;
     }
-    if (node < frame_end) {
-      sum += static_cast<double>(node_virial[node * 9 + component]);
+    for (long i = tid; threadIdx.x < kWritebackThreads && i < frame_end;
+         i += kWritebackThreads * gridDim.x) {
+      const long model = i < owned ? i : i + node_count - owned;
+      const auto* row = force_fixed + model * kForceWords;
+      if (row[kForceRangeWord]) {
+        atomicExch(&words->bad_force, 1);
+      }
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        double& dst = output.forces[3 * i + k];
+        const double value = output.scale * fixed_point_value(row[k]);
+        write_direct_force(dst, value, i < owned);
+      }
     }
   }
-
-  // === Block totals in a fixed order ===
+  const int lane = threadIdx.x % 32;
   __shared__ double warp_totals[kWarps][Totals];
   __shared__ bool last_block;
+  const int row = int(threadIdx.x) - (Writeback ? kWritebackThreads : 0);
+  if (row >= 0) {
+    const int total = row / kEpilogueThreads;
+    const int logical = row % kEpilogueThreads;
+    const int warp = logical / 32;
+    // Total 0 is energy and total 1 + c is virial component c.
+    const int component = total - 1;
+    double sum = 0.0;
+    for (long node = blockIdx.x * static_cast<long>(kEpilogueThreads) + logical;
+         node < owned;
+         node += static_cast<long>(kEpilogueThreads) * gridDim.x) {
+      if (Totals == 1 || total == 0) {
+        // A node whose force contributions left the range of the fixed-point
+        // totals reports its energy as not a number, which marks the forces of
+        // its frame.
+        double value =
+            (Writeback ? atom_energy[node] : raw_energy[node]) * seed[node];
+        if constexpr (Totals > 1) {
+          if (force_fixed[node * kForceWords + kForceRangeWord] != 0) {
+            value = CUDART_NAN;
+          }
+        }
+        if (node < extra.count) {
+          value += extra.energy[node];
+        }
+        atom_energy[node] = value;
+        if constexpr (Writeback) {
+          output.energies[node] = value;
+        }
+        if (node < frame_end) {
+          sum += value;
+        }
+        continue;
+      }
+      if (!Writeback && component < 3) {
+        double value =
+            fixed_point_value(force_fixed[node * kForceWords + component]);
+        if (node < extra.count) {
+          value += static_cast<double>(extra.force[node * 3 + component]);
+        }
+        force[node * 3 + component] = value;
+        if (force_mag != nullptr) {
+          // The magnetic force is minus the energy gradient with respect to the
+          // moment: its on-site part and the neighbour part of its sources.
+          force_mag[node * 3 + component] =
+              -(static_cast<double>(spin_gradient[node * 3 + component]) +
+                fixed_point_value(spin_fixed[node * kForceWords + component]));
+        }
+      }
+      if (node < frame_end) {
+        sum += static_cast<double>(node_virial[node * 9 + component]);
+      }
+    }
+
+    // === Block totals in a fixed order ===
 #pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    sum += __shfl_down_sync(0xffffffffu, sum, offset);
-  }
-  if (lane == 0) {
-    warp_totals[warp][total] = sum;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    }
+    if (lane == 0) {
+      warp_totals[warp][total] = sum;
+    }
   }
   __syncthreads();
   if (threadIdx.x < Totals) {
@@ -1486,6 +1534,16 @@ __global__ void __launch_bounds__(kEpilogueThreads* Totals)
         energy[0] = value;
       } else {
         virial[fold - 1] = value;
+        if constexpr (Writeback) {
+          output.virial[fold - 1] = value;
+        }
+      }
+      if constexpr (Writeback) {
+        // Energy followed by xx, yy, zz, xy, xz, yz in LAMMPS order.
+        constexpr int slot[] = {0, 1, -1, -1, 4, 2, -1, 5, 6, 3};
+        if (output.thermo && slot[fold] >= 0) {
+          output.thermo[slot[fold]] = output.energy_scale * value;
+        }
       }
     }
   }
@@ -1499,20 +1557,68 @@ __global__ void __launch_bounds__(kEpilogueThreads* Totals)
   // frame whose totals are not finite reports every force of its nodes as
   // not a number. Nodes past the frame belong to none and keep their forces,
   // as in the multi-frame path.
-  bool finite = true;
+  bool finite = !Writeback || !__ldcg(&words->bad_force);
 #pragma unroll
   for (int index = 0; index < Totals; ++index) {
     finite = finite && isfinite(totals[index]);
   }
   if (!finite) {
     const long frame_entries =
-        3 * (frame_end < node_count ? frame_end : node_count);
+        3 * (Writeback || frame_end < node_count ? frame_end : node_count);
     for (long index = threadIdx.x; index < frame_entries; index += blockDim.x) {
-      force[index] = CUDART_NAN;
+      (Writeback ? output.forces : force)[index] = CUDART_NAN;
       if (force_mag != nullptr) {
         force_mag[index] = CUDART_NAN;
       }
     }
+  }
+}
+
+// The force-only half scan publishes these failures during its pullback.
+// Other scans record them per node. Check the whole frame before scattering.
+__global__ void check_direct_force(long owned,
+                                   const long* n_node,
+                                   const unsigned long long* force_fixed,
+                                   const double* energy,
+                                   EvaluationWords* words,
+                                   deepmd::DirectBuffers out) {
+  const long live = min(int(*n_node), *out.active);
+  const long local = out.local ? *out.local : owned;
+  for (long i = blockIdx.x * blockDim.x + threadIdx.x; i < live;
+       i += gridDim.x * blockDim.x) {
+    const long row = i < local ? i : i + owned - local;
+    if (force_fixed[row * kForceWords + kForceRangeWord] ||
+        (i < local && !isfinite(energy[i]))) {
+      atomicExch(&words->bad_force, 1);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kForceOnlyThreads)
+    force_only_epilogue_kernel(long owned,
+                               const long* n_node,
+                               const unsigned long long* force_fixed,
+                               const EvaluationWords* words,
+                               deepmd::DirectBuffers out) {
+  if (out.overflow && *out.overflow) {
+    return;
+  }
+  const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid == 0) {
+    *out.expired = 0;
+  }
+  // Three blocks per group advance the grid by whole XYZ triples.
+  static_assert(kForceWords == 4);
+  const long live = min(int(*n_node), *out.active);
+  const long local = out.local ? *out.local : owned;
+  const long shift = kForceWords * (owned - local);
+  const unsigned step = gridDim.x * blockDim.x;
+  const bool bad = words->bad_force != 0;
+  for (long i = tid / 3, k = tid; i < live; i += step / 3, k += step) {
+    const auto word = k + i + (i < local ? 0 : shift);
+    const double value =
+        bad ? CUDART_NAN : out.scale * fixed_point_value(force_fixed[word]);
+    write_direct_force(out.forces[k], value, i < local);
   }
 }
 
@@ -1675,7 +1781,7 @@ void finish_energy_force(cudaStream_t stream,
               extra, force.data_ptr<double>(), force_mag,
               atom_energy.data_ptr<double>(), partial.data_ptr<double>(),
               step.evaluation_words, energy.data_ptr<double>(),
-              virial.data_ptr<double>());
+              virial.data_ptr<double>(), {});
     };
     if (force_words) {
       launch(std::integral_constant<int, kEpilogueTotals>{});
@@ -2119,6 +2225,11 @@ class BlockScans {
  public:
   template <class Pass>
   explicit BlockScans(const Pass& pass) : halo_(pass.halo) {
+    // Packed images keep the original rows and evaluate block cutoffs in
+    // the panel. They never cross a feature-exchange boundary.
+    if (pass.direct) {
+      return;
+    }
     const long blocks = pass.records.size(0);
     graphs_.reserve(blocks);
     for (long b = 0; b < blocks; ++b) {
@@ -2156,6 +2267,9 @@ class BlockScans {
   }
 
   Arguments edges(long b, Arguments args) const {
+    if (args.packed_images) {
+      return args;
+    }
     const EdgeGraph& graph = graphs_[b];
     args.destination_row_ptr = graph.row_ptr.data_ptr<long>() + args.node_begin;
     args.edge_index = graph.source.data_ptr();
@@ -2220,6 +2334,18 @@ class BlockScans {
 
 // A local energy fitting can retire a descriptor tile in place. A head
 // that borrows the original features receives a separate gradient tile.
+struct TerminalReadout {
+  const float* gain = nullptr;
+  const float* tensor = nullptr;
+  const float* vector = nullptr;
+
+  void attach(Arguments& a) const {
+    a.readout_gain = gain;
+    a.tensor_probe = tensor;
+    a.vector_probe = vector;
+  }
+};
+
 struct EnergyFitting {
   const FittingRuns& runs;
   cudaStream_t stream;
@@ -2227,15 +2353,17 @@ struct EnergyFitting {
   const long* types;
   const double* seed;
   double* energy;
+  long folded_width = 0;
 
   void operator()(long begin,
                   long count,
                   const float* rows,
                   float* gradient) const {
-    runs.output_and_cotangent(stream, begin, count, rows,
-                              seed ? gradient : nullptr, widths.output_width,
-                              types + begin, seed ? seed + begin : nullptr,
-                              energy + begin, widths.output_stride);
+    runs.output_and_cotangent(
+        stream, begin, count, rows, seed ? gradient : nullptr,
+        folded_width ? folded_width : widths.output_width, types + begin,
+        seed ? seed + begin : nullptr, energy + begin,
+        folded_width ? folded_width : widths.output_stride);
   }
 };
 
@@ -2246,6 +2374,7 @@ struct BlockHead {
   const EnergyFitting& run;
   std::function<void()> all;
   bool gradients;
+  TerminalReadout readout{};
 };
 
 /// What the further blocks of a descriptor share with the run loop of the
@@ -2275,6 +2404,9 @@ struct BlockPass {
   const torch::Tensor& spin_gradient;
   unsigned long long* force;
   cudaStream_t stream;
+  bool direct = false;
+  double* destination_virial = nullptr;
+  const HalfScan* half = nullptr;
 };
 
 /// The descriptor of several blocks (block_launch.h) with what it feeds and
@@ -2366,6 +2498,19 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
                        ? torch::empty({run, sizes.transport}, f32)
                        : torch::Tensor();
 
+  // Retain intermediate invariants for the map pullback only while the
+  // complete checkpoint fits in L2. Larger frames recompute them per run.
+  const long stride = pass.widths.output_stride;
+  const bool save =
+      gradients && owned &&
+      owned <= at::cuda::getCurrentDeviceProperties()->l2CacheSize /
+                   long(sizeof(float)) / stride / block_count;
+  auto saved =
+      save ? torch::empty({block_count, owned, stride}, f32) : torch::Tensor();
+  const auto checkpoint = [&](long block, long begin) {
+    return saved.data_ptr<float>() + (block * owned + begin) * stride;
+  };
+
   const auto rows = [](const torch::Tensor& buffer, long begin) {
     return buffer.data_ptr<float>() + begin * buffer.size(-1);
   };
@@ -2380,8 +2525,6 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
     block.moment_width = pass.widths.moment_width;
     block.state_width = static_cast<int>(state_width);
     block.state_stride = static_cast<int>(state_stride);
-    block.source_stride = sizes.source;
-    block.cotangent_stride = sizes.cotangent;
     block.first_state = first_state.data_ptr<float>();
     block.previous_state = b == 0 ? first_state.data_ptr<float>()
                                   : states[b - 1].data_ptr<float>();
@@ -2439,7 +2582,15 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
     const long count = std::min(run, owned - begin);
     Arguments first = first_arguments(begin, count);
     first.state_out = rows(first_state, begin);
-    dispatch(channels, false, first, stream);
+    if (save) {
+      first.descriptor = checkpoint(0, begin);
+    }
+    if (pass.half) {
+      (*pass.half)(first, stream);
+      dispatch_first_stage(channels, FirstStage::Readout, first, stream);
+    } else {
+      dispatch(channels, false, first, stream);
+    }
     BlockArguments maps = block_arguments(first, 0);
     maps.descriptor = first.descriptor;
     dispatch_block(channels, BlockStage::Maps, maps, stream);
@@ -2455,6 +2606,11 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
       scans.run(BlockStage::Forward, block, b, begin, sources[b], launch);
       edges.state_out = block.state_out;
       edges.divisors = rows(divisors, begin);
+      if (last) {
+        pass.head.readout.attach(edges);
+      } else if (save) {
+        edges.descriptor = checkpoint(b + 1, begin);
+      }
       dispatch_first_stage(channels, FirstStage::Readout, edges, stream);
       if (!last) {
         BlockArguments maps = block_arguments(edges, b + 1);
@@ -2504,6 +2660,7 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
       BlockArguments block = block_arguments(edges, b);
       block.source_gradient = source_gradient.data_ptr<float>();
       block.source_virial = rows(block_virial, begin);
+      block.destination_virial = pass.destination_virial;
       scans.run(BlockStage::Backward, block, b, begin, cotangents[b % 2],
                 launch);
 
@@ -2511,7 +2668,11 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
       // block read, then their cotangent.
       edges.state_out = rows(input, begin);
       edges.divisors = rows(divisors, begin);
-      dispatch_first_stage(channels, FirstStage::Readout, edges, stream);
+      if (save) {
+        edges.descriptor = checkpoint(b, begin);
+      } else {
+        dispatch_first_stage(channels, FirstStage::Readout, edges, stream);
+      }
       block.descriptor = edges.descriptor;
       block.descriptor_gradient = edges.descriptor;
       block.keys_gradient = keys_gradient.data_ptr<float>();
@@ -2535,7 +2696,11 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
       Arguments first = first_arguments(begin, count);
       first.moment_gradient = state;
       attach_force(first, begin, count);
-      dispatch_first_stage(channels, FirstStage::EdgeBackward, first, stream);
+      if (pass.half) {
+        (*pass.half)(first, stream);
+      } else {
+        dispatch_first_stage(channels, FirstStage::EdgeBackward, first, stream);
+      }
     }
   }
 
@@ -2642,7 +2807,14 @@ dpa4c_canonical_compress_energy_force(
     std::optional<torch::Tensor> halo_swaps,
     std::optional<torch::Tensor> communicator,
     std::optional<std::vector<double>> block_rcut,
-    std::optional<std::vector<torch::Tensor>> split_tensors) {
+    std::optional<std::vector<torch::Tensor>> split_tensors,
+    int64_t products,
+    std::optional<torch::Tensor> packed_weights,
+    std::optional<torch::Tensor> folded_readout,
+    std::optional<torch::Tensor> packed_images,
+    double image_scale,
+    bool force_only) {
+  check_fitting_products(products);
   check_split_tensors(split_tensors);
   const bool source_rows = deepmd::check_canonical_inputs(
       "dpa4c_canonical_compress_energy_force", edge_vec, source,
@@ -2650,6 +2822,8 @@ dpa4c_canonical_compress_energy_force(
       atype);
   const c10::cuda::CUDAGuard device_guard(edge_vec.device());
   const long node_count = atype.size(0);
+  TORCH_CHECK_INDEX(!node_count || bias_atom_e.numel(),
+                    "dpa4c_canonical_compress_energy_force: empty atomic bias");
   const int channels = static_cast<int>(type_embedding.size(1));
   const bool has_spin = spin.dim() == 2;
   const Dimensions widths = profile_dimensions(
@@ -2663,6 +2837,30 @@ dpa4c_canonical_compress_energy_force(
       halo_plan("dpa4c_canonical_compress_energy_force", halo_send, halo_swaps,
                 communicator, node_count, frame_count, block_count, n_local);
   const long owned = halo.owned;
+  TORCH_CHECK(!force_only || packed_images,
+              "dpa4c: force_only requires reciprocal packed images");
+  if (packed_images) {
+    const auto& images = *packed_images;
+    TORCH_CHECK(!source_rows && !has_spin && !block_count && frame_count == 1 &&
+                    !pair_table.numel() && !contact_edges.numel() &&
+                    index_kind_of(source) == IndexKind::Bits32 &&
+                    images.device() == edge_vec.device() &&
+                    images.scalar_type() == torch::kInt32 &&
+                    images.dim() == 2 && images.size(1) == 4 &&
+                    images.size(0) >= node_count && images.is_contiguous() &&
+                    reinterpret_cast<std::uintptr_t>(images.data_ptr()) %
+                            alignof(uint4) ==
+                        0 &&
+                    std::isnormal(float(image_scale)) && image_scale > 0.0,
+                "dpa4c: packed images require contiguous int32 [images,4], "
+                "positive scale and one reciprocal single-block frame without "
+                "source CSR, spin, pair potential or contact clamp");
+    const auto owners = images.select(1, 3);
+    const auto ids = source.view(torch::kInt32);
+    at::_assert_async(((owners >= 0) & (owners < node_count)).all() &
+                          ((ids >= 0) & (ids < images.size(0))).all(),
+                      "dpa4c: packed source or owner outside its row extent");
+  }
   const auto f32 = edge_vec.options().dtype(torch::kFloat32);
   const auto f64 = edge_vec.options().dtype(torch::kFloat64);
   const auto i64 = edge_vec.options().dtype(torch::kInt64);
@@ -2671,32 +2869,66 @@ dpa4c_canonical_compress_energy_force(
 
   // Every output receives its own allocation, so that no two of the seven
   // unannotated results share storage.
+  auto* direct = deepmd::DirectEdges::Binding::lookup(source.data_ptr());
+  auto* sink = direct ? direct->writeback : nullptr;
+  const auto* work = sink ? &sink->workspace : nullptr;
+  if (direct) {
+    TORCH_CHECK(!packed_images && work && work->force && work->words &&
+                    work->seed && direct->row_ptr && direct->packed_images &&
+                    !source_rows && !has_spin && frame_count == 1 &&
+                    index_kind_of(source) == IndexKind::Bits32 &&
+                    direct->storage >= source.numel() &&
+                    work->type_count <=
+                        std::min(type_embedding.size(0), bias_atom_e.numel()),
+                "dpa4c: incompatible packed canonical buffers");
+    direct->used = true;
+    if (direct->parameters && !*direct->parameters) {
+      *direct->parameters = std::make_shared<Parameters>();
+    }
+  }
+  auto* parameters =
+      direct && direct->parameters ? direct->parameters->get() : nullptr;
   torch::Tensor energy, virial;
   auto atom_energy = torch::empty({node_count, 1}, f64);
-  auto force = torch::empty({node_count, 3}, f64);
+  // A packed caller consumes the writeback buffers. Its program still
+  // declares force and mask outputs with the full node shape.
+  auto force = work ? torch::empty({}, f64).expand({node_count, 3})
+                    : torch::empty({node_count, 3}, f64);
   // A pointer-output caller that omits the atomic tally never reads this
   // result. Preserve its declared dimensions without a dense zero buffer.
   const auto tally = frame_tally(n_local, source_rows);
   const bool gradients = Extent::forces(tally);
+  TORCH_CHECK(!packed_images || gradients,
+              "dpa4c: reciprocal packed images require force evaluation");
   const bool atom_virial = tally == Extent::Tally::Atomic;
   auto atom_virial_output =
-      atom_virial ? torch::empty({node_count, 3, 3}, f32)
-                  : torch::zeros({}, f32).expand({node_count, 3, 3});
+      (atom_virial || sink) ? torch::empty({node_count, 3, 3}, f32)
+                            : torch::zeros({}, f32).expand({node_count, 3, 3});
   auto force_mag =
       has_spin ? torch::empty({node_count, 3}, f64) : torch::empty({0}, f32);
-  auto mask =
-      torch::empty({node_count}, edge_vec.options().dtype(torch::kInt32));
+  const auto i32 = edge_vec.options().dtype(torch::kInt32);
+  auto mask = work ? torch::empty({}, i32).expand({node_count})
+                   : torch::empty({node_count}, i32);
 
   // With further blocks the runs cover the owned rows alone, and every node
   // backward adds its on-site magnetic gradient, so the node buffers the
   // epilogue reads start cleared.
-  const bool clear_rows = block_count > 0 || owned < node_count;
-  auto raw_energy = node_buffer(clear_rows, {node_count}, f64);
-  auto seed = torch::empty({node_count}, f64);
-  auto node_type = torch::empty({node_count}, i64);
+  const bool clear_rows = block_count > 0 || (!sink && owned < node_count);
+  auto raw_energy = sink ? atom_energy.view({node_count})
+                         : node_buffer(clear_rows, {node_count}, f64);
+  auto seed = work ? torch::from_blob(work->seed, {node_count}, f64)
+                   : torch::empty({node_count}, f64);
+  auto node_type = sink ? atype : torch::empty({node_count}, i64);
   const auto reverse_rows = gradients ? node_count : 0;
-  auto force_fixed = torch::empty({reverse_rows, kForceWords}, i64);
-  auto node_virial = node_buffer(clear_rows, {reverse_rows, 9}, f32);
+  auto force_fixed =
+      work ? torch::from_blob(work->force, {node_count, kForceWords}, i64)
+           : torch::empty({reverse_rows, kForceWords}, i64);
+  auto node_virial = sink ? atom_virial_output.view({node_count, 9})
+                          : node_buffer(clear_rows, {reverse_rows, 9}, f32);
+  if (sink && clear_rows) {
+    raw_energy.zero_();
+    node_virial.zero_();
+  }
   // The on-site magnetic gradient is node local, so a run writes only its own
   // rows. The neighbour part belongs to source nodes that other runs own and
   // accumulates in fixed point like the force.
@@ -2710,12 +2942,15 @@ dpa4c_canonical_compress_energy_force(
   if (atom_virial && owned == 0) {
     edge_gradient.zero_();
   }
-  const int blocks_of_epilogue = epilogue_blocks(node_count);
+  const int blocks_of_epilogue = epilogue_blocks(sink ? owned : node_count);
   auto words =
-      torch::zeros({static_cast<long>(sizeof(EvaluationWords) / sizeof(int))},
-                   edge_vec.options().dtype(torch::kInt32));
+      work ? torch::Tensor()
+           : torch::zeros(
+                 {static_cast<long>(sizeof(EvaluationWords) / sizeof(int))},
+                 i32);
   auto* evaluation_words =
-      reinterpret_cast<EvaluationWords*>(words.data_ptr<int>());
+      work ? work->words
+           : reinterpret_cast<EvaluationWords*>(words.data_ptr<int>());
   if (node_count == 0) {
     energy = torch::zeros({frame_count, 1}, f64);
     virial = torch::zeros({frame_count, 3, 3}, f64);
@@ -2724,33 +2959,124 @@ dpa4c_canonical_compress_energy_force(
   }
   const torch::Tensor frame_row_ptr =
       frame_count > 1 ? frame_row_pointer(n_node) : torch::Tensor();
-  energy_force_prologue_kernel<<<blocks_of_epilogue, kEpilogueThreads, 0,
-                                 stream>>>(
-      node_count, frame_count, n_local.data_ptr<long>(),
-      frame_count > 1 ? frame_row_ptr.data_ptr<long>() : nullptr,
-      atype.data_ptr<long>(), node_type.data_ptr<long>(),
-      seed.data_ptr<double>(), mask.data_ptr<int>(), nullptr,
-      reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
-      has_spin ? reinterpret_cast<unsigned long long*>(
-                     spin_fixed.data_ptr<int64_t>())
-               : nullptr,
-      evaluation_words);
-  DPA4C_CHECK_LAUNCH("dpa4c energy-force prologue");
+  if (!work) {
+    energy_force_prologue_kernel<<<blocks_of_epilogue, kEpilogueThreads, 0,
+                                   stream>>>(
+        node_count, frame_count, n_local.data_ptr<long>(),
+        frame_count > 1 ? frame_row_ptr.data_ptr<long>() : nullptr,
+        atype.data_ptr<long>(), node_type.data_ptr<long>(),
+        seed.data_ptr<double>(), mask.data_ptr<int>(), nullptr,
+        reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
+        has_spin ? reinterpret_cast<unsigned long long*>(
+                       spin_fixed.data_ptr<int64_t>())
+                 : nullptr,
+        evaluation_words);
+    DPA4C_CHECK_LAUNCH("dpa4c energy-force prologue");
+  }
 
   const auto wt = take_transposed_weights(ws, bs.size());
-  const FittingLayerPlan plan = fitting_layer_plan(ws);
+  const auto plan = fitting_layer_plan(ws, act);
   TORCH_CHECK(plan.n_layer > 0 && ws[0].size(0) == widths.output_width,
               "dpa4c_canonical_compress_energy_force: first fitting weight "
               "does not match the descriptor width");
   const long run = tile > 0 ? std::max<long>(1, std::min<long>(tile, owned))
                             : std::max<long>(1, owned);
-  auto descriptor = torch::empty({run, widths.output_stride}, f32);
-  auto state = torch::empty({run, widths.state_stride}, f32);
-  const FittingNetwork fitting{plan,   ws,     wt,          bs, resnets,
-                               w_head, b_head, bias_atom_e, act};
+  auto* cached =
+      parameters && !wt && !products ? &parameters->transpose : nullptr;
+  FittingNetwork fitting{plan,
+                         ws,
+                         cached ? *cached : wt,
+                         bs,
+                         resnets,
+                         w_head,
+                         b_head,
+                         bias_atom_e,
+                         act,
+                         products,
+                         std::move(packed_weights)};
+  const auto width = plan.width_max;
+  const auto original_first = ws.front();
+  auto folded = folded_readout.value_or(torch::Tensor());
+  const deepmd_dpa4c::ReadoutLayout layout{
+      widths.output_width - channels, width, type_embedding.size(0),
+      widths.degree_one, deepmd_dpa4c::degree_two_width(channels)};
+  // Older programs supply only the original weights. Rebuild their frozen
+  // projection once per program and charge state, before stream capture.
+  if (parameters && products && !fitting.packed_weights && !folded.defined()) {
+    const bool uniform =
+        std::all_of(ws.begin() + 1, ws.end(), [&](const auto& w) {
+          return w.size(0) == plan.hidden_width() && w.size(1) == width;
+        });
+    if (uniform && width % 16 == 0 &&
+        output_mean.numel() == original_first.size(0) &&
+        !(resnets.front() && original_first.size(0) == width)) {
+      const auto& projection = direct_constant(parameters->readout, [&] {
+        return deepmd_dpa4c::fold_readout(readout_matrices, output_mean,
+                                          output_inv_std, type_embedding,
+                                          original_first, bs.front());
+      });
+      if (projection.numel()) {
+        folded = projection;
+      }
+    }
+    const auto& packed = direct_constant(parameters->packed, [&] {
+      auto weights = ws;
+      if (folded.defined()) {
+        weights.front() = layout.weight(folded);
+      }
+      return fitting_split(plan, weights, products, std::nullopt, 0,
+                           plan.gated())
+          .weights;
+    });
+    if (packed.defined()) {
+      fitting.packed_weights = packed;
+    }
+  }
+  FittingSplit prepared_split;
+  TerminalReadout readout;
+  dpa4c_fused_node::LaunchPlan node_plan;
+  bool node_fused = false;
+  if (folded.defined()) {
+    TORCH_CHECK(
+        products && !has_spin && !resnets.empty() &&
+            !(resnets.front() && ws.front().size(0) == width) &&
+            folded.dim() == 1 && folded.device() == edge_vec.device() &&
+            folded.scalar_type() == torch::kFloat32 && folded.is_contiguous() &&
+            (folded.numel() == layout.size() ||
+             (layout.c1 == layout.c2 && folded.numel() == layout.vector())),
+        "dpa4c: incompatible frozen readout");
+    const bool fits = gradients && !block_count && run <= INT_MAX - 32 &&
+                      dpa4c_fused_node::fits(
+                          channels, lmax, width, plan.n_layer, products, act,
+                          *at::cuda::getCurrentDeviceProperties(), node_plan);
+    ws.front() = layout.weight(folded);
+    prepared_split = fitting_split(plan, ws, products, fitting.packed_weights,
+                                   fits ? 0 : run, plan.gated());
+    TORCH_CHECK(prepared_split.weights.defined(),
+                "dpa4c: cannot execute the requested folded fitting");
+    const auto* params = folded.data_ptr<float>();
+    prepared_split.first_bias = params + layout.bias();
+    readout.gain = params + layout.gain();
+    readout.tensor = params + layout.tensor();
+    if (folded.numel() == layout.size()) {
+      readout.vector = params + layout.vector();
+    }
+    node_fused = fits && !prepared_split.row_major();
+    // The reduced width may equal H, but no new residual is implied.
+    resnets.front() = 0;
+  }
   const FittingRuns runs(stream, fitting, run, owned, std::move(fitting_routes),
                          f32,
-                         gradients ? Derivative::Immediate : Derivative::None);
+                         gradients ? Derivative::Immediate : Derivative::None,
+                         std::move(prepared_split));
+  // Only a fused FP32 pullback materializes a missing archive transpose.
+  if (cached && runs.transpose().defined()) {
+    direct_constant(*cached, [&] { return runs.transpose(); });
+  }
+  const long folded_width = readout.gain ? layout.rows : 0;
+  auto descriptor =
+      torch::empty({run, node_fused ? 2 : widths.output_stride}, f32);
+  auto state = torch::empty({run, widths.state_stride}, f32);
 
   auto empty_index = torch::empty({0}, source.options());
   auto empty_mask = torch::empty({0}, edge_vec.options().dtype(torch::kBool));
@@ -2786,9 +3112,30 @@ dpa4c_canonical_compress_energy_force(
   // The launch bundle of the first block over the run of ``count`` owned rows
   // from ``begin``, into the run buffers.
   const auto first_arguments = [&](long begin, long count) {
-    return first_block_run(payload, edge_vec_float, channels, widths, owned,
-                           begin, count, descriptor.data_ptr<float>(),
-                           state.data_ptr<float>(), evaluation_words);
+    Arguments args =
+        first_block_run(payload, edge_vec_float, channels, widths, owned, begin,
+                        count, descriptor.data_ptr<float>(),
+                        state.data_ptr<float>(), evaluation_words);
+    if (direct) {
+      // The exported model receives an empty graph with a short view of
+      // source. The real image rows use global offsets, even in tiled runs.
+      args.edge_count = direct->storage;
+      args.edge_index = direct->source;
+      args.destination_row_ptr = direct->row_ptr + begin;
+      args.edge_vec = nullptr;
+      args.prefetch_bonds = false;
+      args.cutoff_squared = static_cast<float>(direct->cutoff2);
+      args.packed_images = direct->packed_images;
+      args.length_scale = direct->length_scale;
+    }
+    if (packed_images) {
+      args.edge_vec = nullptr;
+      args.prefetch_bonds = false;
+      args.cutoff_squared = static_cast<float>(rcut * rcut);
+      args.packed_images = packed_images->data_ptr<std::int32_t>();
+      args.length_scale = static_cast<float>(image_scale);
+    }
+    return args;
   };
   // The force assembly of the edge backward of the first block over a run,
   // and the analytical pair term: the fitting forward has assigned the energy
@@ -2822,11 +3169,45 @@ dpa4c_canonical_compress_energy_force(
       widths,
       node_type.data_ptr<long>(),
       gradients ? seed.data_ptr<double>() : nullptr,
-      raw_energy.data_ptr<double>()};
+      raw_energy.data_ptr<double>(),
+      folded_width};
+  HalfScan half;
+  const bool modes = pair_mixing.numel() != 0;
+  // A single species shares one mode projection across every bond of a
+  // row. With several ordered type pairs, use the directed type slots.
+  const auto* species = Extent::species(n_local.data_ptr());
+  const bool shared_modes = modes && species && species->types.size() == 1;
+  if (owned && (packed_images ||
+                (direct && direct->reciprocal && !pair_table.numel() &&
+                 !contact_edges.numel() &&
+                 (modes ? shared_modes && products : !basis_table.numel())))) {
+    half.prepare(channels, lmax, modes, block_count && run < owned ? 0 : run,
+                 i32);
+    half.force_only =
+        half && !block_count && (force_only || (sink && sink->force_only));
+    TORCH_CHECK(!packed_images || (half && gradients),
+                "dpa4c: unsupported reciprocal scan profile");
+    if (parameters && half && !modes && runs.split().weights.defined()) {
+      const auto args = first_arguments(0, std::min(owned, run));
+      auto prepare = [&] { return hermite_suffix(table, pair_film, args); };
+      half.use_table(direct_constant(parameters->radial, prepare),
+                     args.interval_count);
+    }
+  }
+  auto* pair = atom_virial
+                   ? deepmd::PairVirial::Binding::lookup(edge_vec.data_ptr())
+                   : nullptr;
+  torch::Tensor pair_output;
+  if (pair) {
+    pair_output = torch::from_blob(pair->output, {node_count, 9}, f64);
+    if (block_count) {
+      pair_output.zero_();
+    }
+  }
   torch::Tensor block_virial;
   if (block_count > 0) {
     const EdgeGraph graph{destination_row_ptr, source, edge_vec_float};
-    const BlockHead head{energy_fitting, nullptr, gradients};
+    const BlockHead head{energy_fitting, nullptr, gradients, readout};
     const BlockPass pass{
         "dpa4c_canonical_compress_energy_force",
         further.records,
@@ -2845,28 +3226,138 @@ dpa4c_canonical_compress_energy_force(
         state,
         spin_gradient,
         reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
-        stream};
+        stream,
+        direct != nullptr,
+        pair ? pair->output : nullptr,
+        half ? &half : nullptr};
     block_virial = evaluate_further_blocks(pass, first_arguments, attach_force);
   } else {
+    const FittingSplit& split = runs.split();
+    const bool packed = half.packed();
+    auto adjoint = packed || node_fused ? torch::empty_like(state) : state;
     for (long begin = 0; begin < owned; begin += run) {
       const long count = std::min(run, owned - begin);
       Arguments arguments = first_arguments(begin, count);
       RECORD_USER_SCOPE_WITH_INPUTS(
           "deepmd::canonical_local_run",
           c10::ArrayRef<c10::IValue>({arguments.node_count}));
-      dispatch(channels, false, arguments, stream);
-
-      energy_fitting(begin, count, arguments.descriptor, arguments.descriptor);
-      if (!gradients) {
-        continue;
+      arguments.defer_readout = node_fused;
+      if (!node_fused) {
+        readout.attach(arguments);
+      }
+      arguments.paired_adjoint = packed;
+      if (half) {
+        half(arguments, stream);
+        if (!node_fused) {
+          dispatch_first_stage(channels, FirstStage::Readout, arguments,
+                               stream);
+        }
+      } else {
+        dispatch(channels, false, arguments, stream);
       }
 
+      const bool skip_energy = node_fused && half.force_only;
+      const FrameCheck check{
+          &evaluation_words->bad_force,
+          skip_energy ? nullptr : raw_energy.data_ptr<double>() + begin,
+          seed.data_ptr<double>() + begin};
+      if (node_fused) {
+        dpa4c_fused_node::Launch fused(arguments);
+        fused.sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+        fused.vector_probe = readout.vector;
+        fused.tensor_probe = readout.tensor;
+        fused.gain = readout.gain;
+        fused.unscaled_weight = original_first.data_ptr<float>();
+        fused.unscaled_bias =
+            bs.front().numel() ? bs.front().data_ptr<float>() : nullptr;
+        fused.layers = plan.n_layer;
+        fused.width = width;
+        fused.act = act;
+        for (int l = 0; l < plan.n_layer; ++l) {
+          const float* bias = bs[l].numel() ? bs[l].data_ptr<float>() : nullptr;
+          fused.w[l] = ws[l].data_ptr<float>();
+          fused.b[l] = l ? bias : split.first_bias;
+          fused.dt[l] =
+              bs[l].dim() == 2 && bs[l].size(0) == 2 ? bias + width : nullptr;
+          fused.residual[l] = l && resnets[l];
+        }
+        fused.w_head = w_head.data_ptr<float>();
+        fused.b_head = b_head.numel() ? b_head.data_ptr<float>() : nullptr;
+        fused.atom_bias = bias_atom_e.data_ptr<double>();
+        fused.ntypes = std::min(bias_atom_e.numel(), type_embedding.size(0));
+        fused.packed =
+            reinterpret_cast<const __half*>(split.weights.data_ptr<at::Half>());
+        fused.products = static_cast<int>(products);
+        fused.atom_energy = raw_energy.data_ptr<double>() + begin;
+        fused.dmom = adjoint.data_ptr<float>();
+        fused.paired_adjoint = packed ? fused.dmom : nullptr;
+        fused.seed = seed.data_ptr<double>() + begin;
+        fused.bad_force = skip_energy ? check.bad_force : nullptr;
+        C10_CUDA_CHECK(dpa4c_fused_node::launch(fused, node_plan, stream));
+      } else {
+        energy_fitting(begin, count, arguments.descriptor,
+                       arguments.descriptor);
+        if (!gradients) {
+          continue;
+        }
+      }
       arguments.descriptor_gradient = descriptor.data_ptr<float>();
       arguments.state = state.data_ptr<float>();
-      arguments.moment_gradient = state.data_ptr<float>();
+      arguments.moment_gradient = adjoint.data_ptr<float>();
       attach_force(arguments, begin, count);
-      dispatch(channels, true, arguments, stream);
+      if (half) {
+        if (!node_fused) {
+          dispatch_first_stage(channels, FirstStage::NodeBackward, arguments,
+                               stream);
+        }
+        half(arguments, stream, check);
+      } else if (node_fused) {
+        dispatch_first_stage(channels, FirstStage::EdgeBackward, arguments,
+                             stream);
+      } else {
+        dispatch(channels, true, arguments, stream);
+      }
     }
+  }
+
+  if (sink) {
+    energy = torch::empty({frame_count, 1}, f64);
+    virial = torch::empty({frame_count, 3, 3}, f64);
+  }
+  if (sink && sink->force_only) {
+    const auto* fixed =
+        reinterpret_cast<const unsigned long long*>(work->force);
+    if (!half.force_only) {
+      check_direct_force<<<blocks_of_epilogue, kForceOnlyThreads, 0, stream>>>(
+          owned, n_node.data_ptr<long>(), fixed, raw_energy.data_ptr<double>(),
+          evaluation_words, sink->buffers);
+      DPA4C_CHECK_LAUNCH("dpa4c direct force check");
+    }
+    force_only_epilogue_kernel<<<3 * blocks_of_epilogue, kForceOnlyThreads, 0,
+                                 stream>>>(
+        owned, n_node.data_ptr<long>(), fixed, evaluation_words, sink->buffers);
+    DPA4C_CHECK_LAUNCH("dpa4c direct force epilogue");
+    sink->written = sink->force_only_launched = true;
+    return {energy,    atom_energy, force, virial, atom_virial_output,
+            force_mag, mask};
+  }
+
+  if (force_only) {
+    // Preserve the seven-output ABI without reading skipped energy or virial
+    // rows.
+    const auto xyz = force_fixed.narrow(1, 0, 3);
+    force.copy_(xyz);
+    force.mul_(1.0 / deepmd_dpa4c::kForceFixedScale);
+    const auto flag = offsetof(EvaluationWords, bad_force) / sizeof(int);
+    force.masked_fill_(words.narrow(0, flag, 1).ne(0), NAN);
+    atom_energy.zero_();
+    return {torch::zeros({1, 1}, f64),
+            atom_energy,
+            force,
+            torch::zeros({1, 3, 3}, f64),
+            atom_virial_output,
+            force_mag,
+            mask};
   }
 
   if (!gradients) {
@@ -2885,10 +3376,40 @@ dpa4c_canonical_compress_energy_force(
   const SpinTerms spin_terms{spin_fixed, spin_gradient, force_mag};
   const SourceVirialTerms source_terms{edge_gradient, edge_vec_float,
                                        source_row_ptr, source_order};
+  if (pair) {
+    if (block_count) {
+      pair_output.add_(node_virial);
+    } else {
+      pair_output.copy_(node_virial);
+    }
+  }
+  if (sink) {
+    auto partial = torch::empty({blocks_of_epilogue, kEpilogueTotals}, f64);
+    constexpr int threads =
+        kWritebackThreads + kEpilogueThreads * kEpilogueTotals;
+    energy_force_epilogue_kernel<float, kEpilogueTotals, true>
+        <<<blocks_of_epilogue, threads, 0, stream>>>(
+            owned, n_node.data_ptr<long>(),
+            reinterpret_cast<const unsigned long long*>(work->force), nullptr,
+            nullptr, nullptr, seed.data_ptr<double>(),
+            node_virial.data_ptr<float>(), {}, nullptr, nullptr,
+            atom_energy.data_ptr<double>(), partial.data_ptr<double>(),
+            evaluation_words, energy.data_ptr<double>(),
+            virial.data_ptr<double>(), sink->buffers);
+    DPA4C_CHECK_LAUNCH("dpa4c direct epilogue");
+    sink->written = true;
+    return {energy,    atom_energy, force, virial, atom_virial_output,
+            force_mag, mask};
+  }
   finish_energy_force(stream, node_count, blocks_of_epilogue, step,
                       has_spin ? &spin_terms : nullptr,
                       atom_virial ? &source_terms : nullptr, nullptr, energy,
                       atom_energy, force, virial, atom_virial_output);
+  if (pair) {
+    // LAMMPS scales the sum by one half for stress/atom.
+    pair_output.add_(atom_virial_output.view({node_count, 9}));
+    pair->written = true;
+  }
   if (block_virial.defined() && atom_virial) {
     atom_virial_output.add_(block_virial.reshape({node_count, 3, 3}));
   }

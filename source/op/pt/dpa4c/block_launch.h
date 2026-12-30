@@ -202,9 +202,6 @@ struct BlockArguments {
   int moment_width = 0;
   int state_width = 0;
   int state_stride = 0;
-  /// Row strides of the halo-exchanged source and cotangent buffers.
-  int source_stride = 0;
-  int cotangent_stride = 0;
   /// Destination rows per block of the edge scans for which the grid of a
   /// launch provides; the blocks take as many or more (scan_block_rows).
   int grid_rows = 0;
@@ -252,6 +249,8 @@ struct BlockArguments {
   float* source_gradient = nullptr;
   /// Virial of the edges every row emits, which the backward adds, (run, 9).
   float* source_virial = nullptr;
+  /// Optional second endpoint of the pair tally, over all (owned + halo) rows.
+  double* destination_virial = nullptr;
   /// Cotangent of the invariants of block k - 1, (run, OutputWidth); it may
   /// take the place of ``descriptor``.
   float* descriptor_gradient = nullptr;

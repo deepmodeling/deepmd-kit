@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #ifdef LMPPLUGIN
@@ -28,6 +29,29 @@ size_t compact_view_bytes(const View& view) {
   return view.is_allocated()
              ? view.span() * sizeof(typename View::non_const_value_type)
              : 0;
+}
+
+// Only grow scratch space. Retire the old allocation before reserving its
+// replacement so a large graph never needs two full lists at once.
+template <bool Initialize = true, class View, std::size_t N>
+bool compact_reserve(View& view,
+                     const char (&label)[N],
+                     std::size_t count,
+                     std::size_t reserve = 0) {
+  if (view.extent(0) >= count) {
+    return false;
+  }
+  const auto size = std::max(count, reserve);
+  if (view.is_allocated()) {
+    typename View::execution_space().fence("compact_canonical:resize");
+    view = {};
+  }
+  if constexpr (Initialize) {
+    view = View(label, size);
+  } else {
+    view = View(Kokkos::view_alloc(Kokkos::WithoutInitializing, label), size);
+  }
+  return true;
 }
 
 template <class Dual>
@@ -66,6 +90,7 @@ class CanonicalNodesKokkos : protected Pointers {
   struct Candidates {
     int longest = -1;
     std::int64_t total = 0;
+    bool bounded = false;
   } candidates;
 
   // A replicated domain retains the original candidate slots and image
@@ -149,13 +174,14 @@ class CanonicalNodesKokkos : protected Pointers {
 
   // A neighbor list bounds every fill until its centers or their membership
   // change. The longest list selects the kernel and the total bounds storage.
-  void prepare(NeighListKokkos<DeviceType>* list, bool sync_membership) {
-    refresh(sync_membership);
-    if (refreshed || candidates.longest < 0) {
+  void count_candidates(const NeighListKokkos<DeviceType>& list) {
+    // An atomic virial can request exact rows between two packed steps.
+    if (refreshed || candidates.longest < 0 || candidates.bounded) {
+      candidates.bounded = false;
       Kokkos::parallel_reduce(
           "compact_canonical:candidates",
-          Kokkos::RangePolicy<DeviceType>(0, list->inum),
-          CountCandidates{list->d_ilist, list->d_numneigh, d_loc2model},
+          Kokkos::RangePolicy<DeviceType>(0, list.inum),
+          CountCandidates{list.d_ilist, list.d_numneigh, d_loc2model},
           Kokkos::Max<int>(candidates.longest),
           Kokkos::Sum<std::int64_t>(candidates.total));
     }
@@ -222,13 +248,8 @@ class CanonicalNodesKokkos : protected Pointers {
   void index_nodes(int nlocal, int nall) {
     owned = nlocal;
     total = extended ? nall : nlocal;
-    const bool grow = d_identity.extent(0) < std::size_t(nall);
-    if (grow) {
-      d_identity = typename AT::t_int_1d(
-          Kokkos::view_alloc(Kokkos::WithoutInitializing,
-                             "compact_canonical:identity"),
-          nall);
-    }
+    const bool grow =
+        compact_reserve<false>(d_identity, "compact_canonical:identity", nall);
     if (grow || cached_nlocal_ < 0 || (!extended && cached_nlocal_ != nlocal)) {
       const auto indices = d_identity;
       const bool keep_ghosts = extended;
