@@ -1266,12 +1266,16 @@ class DescrptDPA2(BaseDescriptor):
         """Resolve RepInit and Repformer capacities for the active blocks."""
         repinit = config["repinit"].copy()
         repformer = config["repformer"].copy()
-        for block in (repinit, repformer):
-            block["nsel"] = selector.update_one_sel(
-                block["rcut"], block["nsel"], mixed_type=True
-            )
+        initial = selector.child("repinit")
+        repinit["nsel"] = initial.capacity(repinit, mixed_type=True, field="nsel")
+        repformer["nsel"] = selector.child("repformer").capacity(
+            repformer, mixed_type=True, field="nsel"
+        )
         if repinit.get("use_three_body"):
-            repinit["three_body_sel"] = selector.update_one_sel(
-                repinit["three_body_rcut"], repinit["three_body_sel"], mixed_type=True
+            repinit["three_body_sel"] = initial.capacity(
+                repinit,
+                mixed_type=True,
+                field="three_body_sel",
+                cutoff="three_body_rcut",
             )
         return {**config, "repinit": repinit, "repformer": repformer}

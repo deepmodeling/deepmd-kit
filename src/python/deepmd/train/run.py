@@ -334,7 +334,11 @@ class Trainer:
 
         # === Step 2. Bind readers, models and objectives in task order ===
         configs = prepare_task_configs(
-            config, compute_neighbor_stats=compute_neighbor_stats
+            config,
+            compute_neighbor_stats=compute_neighbor_stats,
+            recorded=source.model_params
+            if source is not None and source.mode == "restart"
+            else None,
         )
         # Descriptor construction and the precision policy read the same
         # validation defaults, scoped to this training run.

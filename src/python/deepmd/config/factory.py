@@ -13,7 +13,6 @@ from typing import (
 )
 
 from deepmd.components import (
-    DESCRIPTOR_TYPE_ALIASES,
     DPA4_DESCRIPTOR_TYPES,
     DPA4_FITTINGS,
     DPA4_TYPES,
@@ -63,6 +62,7 @@ from deepmd.dpmodel.spin import (
     is_native_spin_scheme,
     normalize_spin_use_spin,
     spin_selection,
+    virtual_neighbor_slots,
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
@@ -440,11 +440,10 @@ class ModelFactory:
         # per type, including one virtual type for each physical type.
         for leaf in descriptor_leaves(data["descriptor"]):
             leaf["exclude_types"] = pairs
-            if (
-                leaf["type"] in ("se_e2_a", *DESCRIPTOR_TYPE_ALIASES["se_e2_a"])
-                and len(leaf["sel"]) == spin.ntypes_real
-            ):
-                leaf["sel"] = leaf["sel"] * 2
+            if isinstance(leaf.get("sel"), list):
+                leaf["sel"] = virtual_neighbor_slots(
+                    leaf["type"], leaf["sel"], spin.ntypes_real
+                )
         data["atom_exclude_types"] = spin.get_atom_exclude_types(
             exclude_types=data.get("atom_exclude_types")
         )

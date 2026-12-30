@@ -111,7 +111,7 @@ def model_args(
     extra_model_types: list[Argument] | None = None,
 ) -> Argument:
     defaults = learned_model_defaults()
-    doc_type_map = "Atom names in type-index order. If omitted, all systems must use the same type indices in type.raw."
+    doc_type_map = "Atom names in type-index order. Each training task needs a type map, supplied directly or by its preset. Terms of a composition inherit the parent order unless they specify their own."
     doc_data_stat_nbatch = (
         "Maximum number of batches sampled per system for normalization statistics."
     )

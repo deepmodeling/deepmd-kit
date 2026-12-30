@@ -18,6 +18,11 @@ from typing import (
 from deepmd.dpmodel.neighbor.neighbor_stat import (
     NeighborStat,
 )
+from deepmd.dpmodel.spin import (
+    DEFAULT_SPIN_SCHEME,
+    is_native_spin_scheme,
+    virtual_neighbor_slots,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -63,10 +68,17 @@ class UpdateSel:
         self,
         get_data: Callable[[], NeighborStatData] | None = None,
         type_map: list[str] | None = None,
+        *,
+        recorded: dict | None = None,
     ) -> None:
         self._get_data = cache(get_data) if get_data is not None else None
         self._data_types = type_map or []
         self._model_types = self._data_types
+        self._recorded = recorded or {}
+        spin = self._recorded.get("spin")
+        self._virtual = spin is not None and not is_native_spin_scheme(
+            spin.get("scheme", DEFAULT_SPIN_SCHEME)
+        )
         self._stats: dict[tuple[float, bool], tuple[float, np.ndarray]] = {}
 
     @property
@@ -74,34 +86,54 @@ class UpdateSel:
         """Smallest measured distance in Å, or None for an unmeasured task."""
         return min((distance for distance, _ in self._stats.values()), default=None)
 
-    def for_types(self, type_map: list[str] | None) -> UpdateSel:
-        """Share the task survey while presenting counts in a component's order."""
-        if not type_map or type_map == self._model_types:
+    def child(
+        self, key: str, index: int | None = None, *, type_map: list[str] | None = None
+    ) -> UpdateSel:
+        """Share measured data and bind a child's element order and saved layout."""
+        recorded = self._recorded.get(key)
+        if index is not None:
+            recorded = recorded[index] if recorded and index < len(recorded) else None
+        types = type_map or self._model_types
+        if not self._recorded and types == self._model_types:
             return self
         component = copy(self)
-        component._model_types = type_map
+        component._model_types = types
+        component._recorded = recorded or {}
         return component
 
-    def update_one_sel(
+    def capacity(
         self,
-        rcut: float,
-        sel: int | list[int] | str,
+        config: dict,
         *,
         mixed_type: bool,
+        field: str = "sel",
+        cutoff: str = "rcut",
     ) -> int | list[int]:
-        """Estimate automatic capacities or check supplied limits for overflow."""
+        """Preserve saved neighbor slots or estimate the capacity of a fresh model."""
+        rcut, sel = config[cutoff], config[field]
+        saved = self._recorded.get(field)
         if isinstance(sel, str):
             ratio = parse_auto_sel_ratio(sel)
-            counts = self._counts(rcut, mixed_type)
-            limits = [self.wrap_up_4(count * ratio) for count in counts]
-            return limits[0] if mixed_type else limits
+            if not isinstance(saved, (int, list)):
+                counts = self._counts(rcut, mixed_type)
+                limits = [self.wrap_up_4(count * ratio) for count in counts]
+                return limits[0] if mixed_type else limits
+            sel = copy(saved)
+        elif isinstance(saved, (int, list)):
+            # Equal total widths can still allocate different species to the
+            # statistics and weights of a bounded descriptor.
+            if self._limits(sel, mixed_type, config) != self._limits(
+                saved, mixed_type, config
+            ):
+                raise ValueError(
+                    f"Cannot restart with {field}={sel}. "
+                    f"The checkpoint requires {field}={saved}."
+                )
         if self._get_data is None:
             return sel
 
         counts = self._counts(rcut, mixed_type)
-        limits = [sel] if isinstance(sel, int) else sel
-        if mixed_type:
-            limits = [sum(limits)]
+        limits = self._limits(sel, mixed_type, config)
         for index, (count, limit) in enumerate(zip(counts, limits, strict=False)):
             # A zero quota explicitly excludes a species.
             if limit and count > limit:
@@ -114,6 +146,18 @@ class UpdateSel:
                     limit,
                 )
         return sel
+
+    def _limits(
+        self, sel: int | list[int], mixed_type: bool, config: dict
+    ) -> list[int]:
+        limits = [sel] if isinstance(sel, int) else sel
+        if mixed_type:
+            return [sum(limits)]
+        if self._virtual:
+            return virtual_neighbor_slots(
+                config["type"], limits, len(self._model_types)
+            )
+        return limits
 
     def _counts(self, rcut: float, mixed_type: bool) -> np.ndarray | list[int]:
         if self._get_data is None:

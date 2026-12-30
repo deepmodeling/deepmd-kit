@@ -124,18 +124,28 @@ def _neighbor_data(task: TrainingTaskConfig) -> NeighborStatData:
 
 
 def prepare_task_configs(
-    config: dict[str, Any], *, compute_neighbor_stats: bool
+    config: dict[str, Any],
+    *,
+    compute_neighbor_stats: bool,
+    recorded: dict[str, Any] | None = None,
 ) -> dict[str, TrainingTaskConfig]:
     """Resolve each task once, keeping measured selections in the run script."""
+    saved = recorded or {}
+    branches = saved.get("model_dict", {DEFAULT_TASK_KEY: saved})
     tasks = {}
     for task in iter_training_task_configs(config):
+        if not task.model_params.get("type_map"):
+            raise ValueError(
+                f"Training task {task.key!r} requires a nonempty model.type_map."
+            )
         selector = UpdateSel(
             partial(_neighbor_data, task) if compute_neighbor_stats else None,
-            task.model_params.get("type_map"),
+            task.model_params["type_map"],
+            recorded=branches.get(task.key),
         )
         model = BaseModel.update_sel(dict(task.model_params), selector)
         minimum = selector.min_nbor_dist
-        if minimum is not None:
+        if minimum is not None or recorded is not None:
             task = replace(task, model_params=model, min_nbor_dist=minimum)
             if "model_dict" in config["model"]:
                 config["model"]["model_dict"][task.key] = model

@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from typing import (
-    TYPE_CHECKING,
-)
-
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     DPZBLLinearEnergyAtomicModel,
 )
@@ -13,11 +9,6 @@ from deepmd.dpmodel.model.base_model import (
 from .dp_model import (
     DPModel,
 )
-
-if TYPE_CHECKING:
-    from deepmd.dpmodel.neighbor.update_sel import (
-        UpdateSel,
-    )
 
 
 @BaseModel.register("zbl")
@@ -50,9 +41,3 @@ class DPZBLModel(DPModel):
 
     output_kind = "ener"
     atomic_model_cls = DPZBLLinearEnergyAtomicModel
-
-    @classmethod
-    def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
-        """The switch and pair table share the learned model's neighborhood."""
-        learned = super().update_sel(config["dpmodel"], selector)
-        return {**config, "dpmodel": learned}

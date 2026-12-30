@@ -430,7 +430,13 @@ class TestLinearEnergyInputs(unittest.TestCase):
                 },
                 {
                     "type_map": ["H", "B", "O"],
-                    "descriptor": {"type": "se_e2_a", "sel": "auto", "rcut": 5.0},
+                    "descriptor": {
+                        "type": "hybrid",
+                        "list": [
+                            {"type": "se_atten", "sel": [4, 0, 8], "rcut": 4.0},
+                            {"type": "se_e2_a", "sel": "auto", "rcut": 5.0},
+                        ],
+                    },
                 },
                 {
                     "type": "dpa4",
@@ -444,12 +450,21 @@ class TestLinearEnergyInputs(unittest.TestCase):
         result = LinearEnergyModel.update_sel(config, selector)
         hybrid, reordered, dpa4, dpa4c = [m["descriptor"] for m in result["models"]]
         self.assertEqual([d["sel"] for d in hybrid["list"]], [12, [24, 8]])
-        self.assertEqual(reordered["sel"], [8, 0, 24])
+        self.assertEqual(reordered["list"][1]["sel"], [8, 0, 24])
         self.assertEqual(dpa4["sel"], "auto")
         self.assertNotIn("sel", dpa4c)
         self.assertEqual(selector.min_nbor_dist, 0.4)
         self.assertEqual([call.args[2] for call in stats.call_args_list], [4.0, 5.0])
         self.assertEqual(config, before)
+
+        # A restart uses the checkpoint's slots even when the input asks
+        # for automatic selection. Equal totals do not imply equal assignments.
+        restart = UpdateSel(type_map=config["type_map"], recorded=result)
+        self.assertEqual(LinearEnergyModel.update_sel(config, restart), result)
+        changed = copy.deepcopy(config)
+        changed["models"][1]["descriptor"]["list"][1]["sel"] = [24, 0, 8]
+        with self.assertRaisesRegex(ValueError, "checkpoint requires sel"):
+            LinearEnergyModel.update_sel(changed, restart)
 
 
 if __name__ == "__main__":

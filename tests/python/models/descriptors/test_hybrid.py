@@ -90,7 +90,7 @@ def test_hybrid_ranked_graph() -> None:
     attention = DescrptDPA1(
         3.0,
         0.5,
-        2,
+        [1, 1, 0],
         3,
         neuron=[4, 8],
         axis_neuron=2,

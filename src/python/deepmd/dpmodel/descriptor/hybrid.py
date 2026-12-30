@@ -146,36 +146,25 @@ class DescrptHybrid(BaseDescriptor):
             self.nlist_cut_idx = None
             self.sel_no_mixed_types = None
             return
-        # If the hybrid selection is larger, slice each type for each child.
+        # Mixed children consume one distance-ordered prefix, even when
+        # their total capacity was supplied as a sum of per-type counts.
+        by_type = [
+            child.get_sel() for child in self.descrpt_list if not child.mixed_types()
+        ]
+        capacities = np.max(by_type, axis=0).tolist() if by_type else None
+        self.sel_no_mixed_types = capacities if self.mixed_types() else None
         nlist_cut_idx: list[Array] = []
-        if self.mixed_types() and not all(
-            descrpt.mixed_types() for descrpt in self.descrpt_list
-        ):
-            self.sel_no_mixed_types = np.max(
-                [
-                    descrpt.get_sel()
-                    for descrpt in self.descrpt_list
-                    if not descrpt.mixed_types()
-                ],
-                axis=0,
-            ).tolist()
-        else:
-            self.sel_no_mixed_types = None
-        for ii in range(self.numb_descrpt):
-            if self.mixed_types() == self.descrpt_list[ii].mixed_types():
-                hybrid_sel = self.get_sel()
+        for child in self.descrpt_list:
+            if child.mixed_types():
+                cut_idx = np.arange(child.get_nsel(), dtype=np.int64)
             else:
-                assert self.sel_no_mixed_types is not None
-                hybrid_sel = self.sel_no_mixed_types
-            sub_sel = self.descrpt_list[ii].get_sel()
-            start_idx = np.cumsum(np.pad(hybrid_sel, (1, 0), "constant"))[:-1]
-            end_idx = start_idx + np.array(sub_sel)
-            cut_idx = np.concatenate(
-                [
-                    np.arange(ss, ee, dtype=np.int64)
-                    for ss, ee in zip(start_idx, end_idx, strict=True)
-                ]
-            )
+                starts = np.cumsum([0, *capacities[:-1]])
+                cut_idx = np.concatenate(
+                    [
+                        np.arange(start, start + count, dtype=np.int64)
+                        for start, count in zip(starts, child.get_sel(), strict=True)
+                    ]
+                )
             nlist_cut_idx.append(cut_idx)
         self.nlist_cut_idx = buffer_list(self, nlist_cut_idx)
 
@@ -640,8 +629,8 @@ class DescrptHybrid(BaseDescriptor):
     def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
         """Resolve each child with its own cutoff and type grouping."""
         children = [
-            cls._descriptor_base.resolve_selection(child, selector)
-            for child in config["list"]
+            cls._descriptor_base.resolve_selection(child, selector.child("list", i))
+            for i, child in enumerate(config["list"])
         ]
         return {**config, "list": children}
 

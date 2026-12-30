@@ -115,9 +115,9 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--skip-neighbor-stat",
         action="store_true",
         help=(
-            "Skip the neighbor survey for models that need it. Supply explicit "
-            "neighbor counts. Full-neighborhood DPA4 and DPA4C models skip "
-            "this survey by default."
+            "Skip the neighbor survey. Supply explicit capacities for a fresh "
+            "bounded model. Restart can reuse checkpoint values. DPA4 and "
+            "DPA4C never require this survey."
         ),
     )
     train.add_argument(

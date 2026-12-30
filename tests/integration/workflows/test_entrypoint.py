@@ -92,7 +92,7 @@ def test_train_and_resume_from_prefix(
     assert minimum is not None and minimum > 0
 
     # A restart reads the saved definition even if the named preset is absent.
-    resolved["model"] = {"preset": "archived-model"}
+    resolved["model"] = {"preset": "archived-model", "descriptor": {"sel": "auto"}}
     resolved["training"]["numb_steps"] = 2
     Path("resume.json").write_text(json.dumps(resolved))
     main(["train", "resume.json", "--restart", "model.ckpt-1", "--skip-neighbor-stat"])

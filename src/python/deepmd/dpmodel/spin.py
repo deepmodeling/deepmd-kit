@@ -10,6 +10,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.components import (
+    DESCRIPTOR_TYPE_ALIASES,
+)
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
@@ -43,6 +46,13 @@ def parse_spin_scheme(scheme: str) -> str | None:
             "or native:nonsoc (aliases: native, native:orbit, native:exchange)"
         )
     return schemes[scheme]
+
+
+def virtual_neighbor_slots(kind: str, sel: list[int], ntypes: int) -> list[int]:
+    """Expand a real-species SE-A quota to include the corresponding virtual types."""
+    if kind in ("se_e2_a", *DESCRIPTOR_TYPE_ALIASES["se_e2_a"]) and len(sel) == ntypes:
+        return sel * 2
+    return sel
 
 
 def normalize_spin_use_spin(use_spin: list, type_map: list[str]) -> list[bool]:

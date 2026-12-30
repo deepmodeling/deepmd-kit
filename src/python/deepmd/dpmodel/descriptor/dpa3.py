@@ -945,8 +945,9 @@ class DescrptDPA3(BaseDescriptor):
     def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
         """Resolve the edge and angle capacities at their respective cutoffs."""
         options = config["repflow"].copy()
+        flow = selector.child("repflow")
         for cutoff, capacity in (("e_rcut", "e_sel"), ("a_rcut", "a_sel")):
-            options[capacity] = selector.update_one_sel(
-                options[cutoff], options[capacity], mixed_type=True
+            options[capacity] = flow.capacity(
+                options, mixed_type=True, field=capacity, cutoff=cutoff
             )
         return {**config, "repflow": options}

@@ -39,7 +39,8 @@ Investigate an unexpectedly small distance before training. Check the length uni
 For [DPA-1](../representations/dpa1.md#neighbor-selection) and [DPA-2](../representations/dpa2.md#neighbor-selection), keep the training values for normalization and check whether the selected export limits the number of neighbors.
 
 For bounded descriptors that support `"auto"`, training can determine the capacity from the data.
-Inspect `sel` in the resolved training input (`out.json` by default, or the file named with `-o`). If you skip neighbor statistics, provide explicit counts.
+Inspect `sel` in the resolved training input (`out.json` by default, or the file named with `-o`). For a fresh run with `--skip-neighbor-stat`, provide explicit counts.
+Each component uses its own element order. On restart, `"auto"` reuses the counts saved in the checkpoint. Explicit capacities must match those counts.
 
 Include configurations as dense as those expected during simulation.
 When the capacity is exceeded, a closer neighbor can displace a more distant one inside the cutoff and introduce a discontinuity.

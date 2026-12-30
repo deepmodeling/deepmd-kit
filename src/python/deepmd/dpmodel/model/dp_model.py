@@ -174,9 +174,13 @@ class DPModelBase:
     @classmethod
     def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
         """Resolve the learned and tabulated terms of one task."""
-        selector = selector.for_types(config.get("type_map"))
         if "models" in config:
-            children = [cls.update_sel(child, selector) for child in config["models"]]
+            children = [
+                cls.update_sel(
+                    child, selector.child("models", i, type_map=child.get("type_map"))
+                )
+                for i, child in enumerate(config["models"])
+            ]
             return {**config, "models": children}
 
         if "descriptor" not in config:
@@ -184,15 +188,15 @@ class DPModelBase:
             # analytical interaction uses its learned sibling's geometry.
             if "sel" not in config:
                 return config
-            sel = selector.update_one_sel(
-                config["rcut"], config["sel"], mixed_type=True
-            )
+            sel = selector.capacity(config, mixed_type=True)
             return {**config, "sel": sel}
 
         descriptor = config["descriptor"]
         if "type" not in descriptor and config.get("type") in DPA4_TYPES:
             descriptor = {"type": "dpa4", **descriptor}
-        descriptor = cls._descriptor_base.resolve_selection(descriptor, selector)
+        descriptor = cls._descriptor_base.resolve_selection(
+            descriptor, selector.child("descriptor")
+        )
         return {**config, "descriptor": descriptor}
 
     def get_fitting_net(self) -> BaseFitting:

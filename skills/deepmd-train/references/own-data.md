@@ -65,8 +65,10 @@ Omit `sel` on DPA4 and DPA4.5. Even `"auto"` and `"auto:1.2"` have no
 effect on their full neighborhoods or the training survey. DPA4C has
 no `sel` setting. Bounded models still check their limits and resolve
 automatic counts as needed. In a mixed run only tasks requiring
-measurements trigger a scan. To inspect distances independently,
-read `dp skills read deepmd-data`.
+measurements trigger a scan. Each term uses the order of its own
+`type_map`. When restarting a bounded model, `"auto"` reuses the saved
+capacities. Keep explicit counts consistent with the checkpoint.
+To inspect distances independently, read `dp skills read deepmd-data`.
 
 The template keeps constant unit weights for energies and forces.
 For energy labels alone, set both `loss.start_pref_f` and

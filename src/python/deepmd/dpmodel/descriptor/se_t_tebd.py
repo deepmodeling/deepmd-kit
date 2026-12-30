@@ -1165,5 +1165,5 @@ class DescrptSeTTebd(BaseDescriptor):
     @classmethod
     def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
         """Resolve the total three-body neighborhood capacity."""
-        sel = selector.update_one_sel(config["rcut"], config["sel"], mixed_type=True)
+        sel = selector.capacity(config, mixed_type=True)
         return {**config, "sel": sel}

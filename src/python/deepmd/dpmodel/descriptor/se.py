@@ -354,7 +354,7 @@ class SpeciesSE(BaseDescriptor):
     @classmethod
     def update_sel(cls, config: dict, selector: UpdateSel) -> dict:
         """Resolve the neighbor capacity for each species."""
-        sel = selector.update_one_sel(config["rcut"], config["sel"], mixed_type=False)
+        sel = selector.capacity(config, mixed_type=False)
         return {**config, "sel": sel}
 
 
