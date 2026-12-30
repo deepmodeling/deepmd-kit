@@ -12,6 +12,7 @@ deepmd_add_api_test(
   test_select_real_atoms.cc
   test_select_real_atoms_sendlist.cc)
 
-if(TARGET deepmd_backend_ptexpt)
-  target_include_directories(runUnitTests_cc PRIVATE ../../op/pt/runtime)
+if(TARGET deepmd_runtime)
+  target_include_directories(runUnitTests_cc PRIVATE ../src/runtime
+                                                     ../../op/pt/runtime)
 endif()

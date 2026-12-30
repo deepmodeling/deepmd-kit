@@ -1,12 +1,5 @@
 set -e
 
-if [ -n "${LAMMPS_SOURCE_ROOT:-}" ]; then
-	set -- -ULAMMPS_VERSION "-DLAMMPS_SOURCE_ROOT=${LAMMPS_SOURCE_ROOT}"
-else
-	set -- -ULAMMPS_SOURCE_ROOT -DLAMMPS_VERSION=stable_22Jul2025_update2
-fi
-#------------------
-
 SCRIPT_PATH=$(dirname "$(realpath -s "$0")")
 . "${SCRIPT_PATH}/build_native.sh"
 if [ -z "$INSTALL_PREFIX" ]; then
@@ -22,7 +15,6 @@ mkdir -p "${BUILD_TMP_DIR}"
 cd "${BUILD_TMP_DIR}"
 build_native_sdk -DENABLE_PYTORCH=ON \
 	-DUSE_PT_PYTHON_LIBS=TRUE \
-	"$@" \
 	${CMAKE_ARGS:-}
 
 #------------------

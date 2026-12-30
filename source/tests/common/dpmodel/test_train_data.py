@@ -11,7 +11,7 @@ from deepmd.data.stat_file import (
 from deepmd.dpmodel.stats.bias import (
     compute_output_stats,
 )
-from deepmd.dpmodel.train.data import (
+from deepmd.train.data import (
     iter_training_task_configs,
     next_training_batch,
     print_data_summaries,
@@ -25,7 +25,7 @@ def test_print_data_summaries() -> None:
         def print_summary(self, name: str) -> None:
             calls.append(name)
 
-    print_data_summaries({"task": Summary()}, {"task": Summary()})
+    print_data_summaries({"task": (Summary(), Summary())})
     assert calls == ["training", "validation"]
 
 
@@ -35,7 +35,7 @@ def test_print_summary_does_not_swallow_internal_type_error() -> None:
             raise TypeError("internal summary failure")
 
     with pytest.raises(TypeError, match="internal summary failure"):
-        print_data_summaries({"task": BrokenSummary()}, {})
+        print_data_summaries({"task": (BrokenSummary(), None)})
 
 
 def test_training_task_config_preserves_stat_file_mode() -> None:

@@ -179,15 +179,6 @@ class DeepPot(DeepEval):
             (nframes, 3 * natoms, 3 * natoms). Both axes follow atom order
             with x, y, z per atom. When present, it follows all other outputs.
         """
-        (
-            coords,
-            cells,
-            atom_types,
-            fparam,
-            aparam,
-            nframes,
-            natoms,
-        ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
         default_hessian = self.has_hessian
         if hessian and not default_hessian:
             if not self.supports_hessian:
@@ -207,6 +198,8 @@ class DeepPot(DeepEval):
             **kwargs,
         )
 
+        nframes = len(results["energy_redu"])
+        natoms = results["energy_derv_r"].shape[-2]
         energy = results["energy_redu"].reshape(nframes, 1)
         force = results["energy_derv_r"].reshape(nframes, natoms, 3)
         # A calculator may defer lattice derivatives until a stress request.

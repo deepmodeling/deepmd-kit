@@ -14,7 +14,7 @@ from .case_single_frame_with_nlist import (
 
 
 class TestAtomExcludeMask(unittest.TestCase):
-    def test_build_type_exclude_mask(self) -> None:
+    def test_exclusion_mask(self) -> None:
         nf = 2
         nt = 3
         exclude_types = [0, 2]
@@ -32,7 +32,7 @@ class TestAtomExcludeMask(unittest.TestCase):
             ]
         ).reshape([nf, -1])
         des = AtomExcludeMask(nt, exclude_types=exclude_types)
-        mask = des.build_type_exclude_mask(atype)
+        mask = des(atype)
         np.testing.assert_equal(mask, expected_mask)
 
 
@@ -40,7 +40,7 @@ class TestPairExcludeMask(unittest.TestCase, TestCaseSingleFrameWithNlist):
     def setUp(self) -> None:
         TestCaseSingleFrameWithNlist.setUp(self)
 
-    def test_build_type_exclude_mask(self) -> None:
+    def test_exclusion_mask(self) -> None:
         exclude_types = [[0, 1]]
         expected_mask = np.array(
             [
@@ -53,7 +53,7 @@ class TestPairExcludeMask(unittest.TestCase, TestCaseSingleFrameWithNlist):
             ]
         ).reshape(self.nf, self.nloc, sum(self.sel))
         des = PairExcludeMask(self.nt, exclude_types=exclude_types)
-        mask = des.build_type_exclude_mask(
+        mask = des(
             self.nlist,
             self.atype_ext,
         )

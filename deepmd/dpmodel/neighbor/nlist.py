@@ -107,7 +107,7 @@ def apply_pair_exclusion_nlist(
     if pair_excl is None or len(pair_excl.get_exclude_types()) == 0:
         return nlist
     xp = array_api_compat.array_namespace(nlist, atype_ext)
-    pair_mask = pair_excl.build_type_exclude_mask(nlist, atype_ext)
+    pair_mask = pair_excl(nlist, atype_ext)
     return xp.where(pair_mask == 1, nlist, xp.full_like(nlist, -1))
 
 

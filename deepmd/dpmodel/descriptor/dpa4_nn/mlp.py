@@ -6,6 +6,7 @@ from __future__ import (
 )
 
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -16,11 +17,12 @@ from deepmd.dpmodel import (
     PRECISION_DICT,
     NativeOP,
 )
+from deepmd.dpmodel.binding import (
+    layers,
+    module_list,
+)
 from deepmd.dpmodel.common import (
     to_numpy_array,
-)
-from deepmd.dpmodel.nn.network import (
-    NativeLayer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -32,6 +34,11 @@ from deepmd.utils.version import (
 from .activation import (
     SwiGLU,
 )
+
+if TYPE_CHECKING:
+    from deepmd.dpmodel.nn.network import (
+        NativeLayer,
+    )
 
 
 def resolve_swiglu_hidden_width(width: int, multiple: int = 8) -> int:
@@ -83,6 +90,8 @@ class SwiGLUMLP(NativeOP):
         Random seed.
     """
 
+    _activation_cls = SwiGLU
+
     def __init__(
         self,
         mlp_layers: list[int],
@@ -101,13 +110,13 @@ class SwiGLUMLP(NativeOP):
         self.precision = str(precision)
         self.trainable = bool(trainable)
 
-        layers = []
+        self.layers = module_list(self, [])
         for index, (width_in, width_out) in enumerate(
             zip(self.mlp_layers[:-1], self.mlp_layers[1:], strict=True)
         ):
             is_output = index == len(self.mlp_layers) - 2
-            layers.append(
-                NativeLayer(
+            self.layers.append(
+                layers(self).NativeLayer(
                     width_in,
                     width_out if is_output else 2 * width_out,
                     bias=False,
@@ -116,8 +125,7 @@ class SwiGLUMLP(NativeOP):
                     trainable=self.trainable,
                 )
             )
-        self.layers = layers
-        self.activation = SwiGLU()
+        self.activation = self._activation_cls()
 
     def call(self, inputs: Any) -> Any:
         """Evaluate the SwiGLU MLP.
@@ -258,20 +266,23 @@ class SwiGLUMLP(NativeOP):
             raise ValueError("Invalid serialized class for SwiGLUMLP")
         variables = data.pop("@variables")
         obj = cls(**data)
-        layers = obj._parameter_slots()
-        if variables.keys() != layers.keys():
+        obj._load_variables(variables)
+        return obj
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        slots = self._parameter_slots()
+        if variables.keys() != slots.keys():
             raise ValueError(
                 "Invalid parameters for SwiGLUMLP: "
-                f"missing {sorted(layers.keys() - variables.keys())}, "
-                f"unexpected {sorted(variables.keys() - layers.keys())}."
+                f"missing {sorted(slots.keys() - variables.keys())}, "
+                f"unexpected {sorted(variables.keys() - slots.keys())}."
             )
-        dtype = PRECISION_DICT[obj.precision]
-        for key, layer in layers.items():
+        dtype = PRECISION_DICT[self.precision]
+        for key, layer in slots.items():
             matrix = np.asarray(variables[key], dtype=dtype)
             if matrix.shape != layer.w.shape:
                 raise ValueError(
                     f"Invalid shape for SwiGLUMLP.{key}: "
                     f"expected {layer.w.shape}, got {matrix.shape}."
                 )
-            layer.w = matrix
-        return obj
+            layer["w"] = matrix

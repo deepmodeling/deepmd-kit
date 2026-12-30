@@ -55,7 +55,7 @@ for ii in "${BUILD_TMP_DIR}"/libdeepmd_c/lib/*.so*; do
 	patchelf --set-rpath \$ORIGIN "$ii"
 done
 
-if [ ! -f "${BUILD_TMP_DIR}/libdeepmd_c/lib/libdeepmd_backend_ptexpt.so" ]; then
+if [ ! -f "${BUILD_TMP_DIR}/libdeepmd_c/lib/libdeepmd_runtime.so" ]; then
 	unset PYTORCH_RUNTIME_DOWNLOAD_URL
 elif [ -z "${PYTORCH_RUNTIME_DOWNLOAD_URL:-}" ] && [ -n "${PYTHON_BIN:-}" ]; then
 	PYTORCH_RUNTIME_DOWNLOAD_URL=$(
@@ -150,7 +150,7 @@ echo "  . ${SCRIPT_DIR}/libtorch_env.sh"
 EOF
 	sed -i "s#__PYTORCH_RUNTIME_DOWNLOAD_URL__#${PYTORCH_RUNTIME_DOWNLOAD_URL}#g" "${BUILD_TMP_DIR}/libdeepmd_c/download_libtorch.sh"
 	chmod +x "${BUILD_TMP_DIR}/libdeepmd_c/download_libtorch.sh"
-elif [ -f "${BUILD_TMP_DIR}/libdeepmd_c/lib/libdeepmd_backend_ptexpt.so" ]; then
+elif [ -f "${BUILD_TMP_DIR}/libdeepmd_c/lib/libdeepmd_runtime.so" ]; then
 	echo "Cannot determine the libtorch download URL. Set PYTORCH_RUNTIME_DOWNLOAD_URL or PYTHON_BIN to include the runtime helper." >&2
 fi
 

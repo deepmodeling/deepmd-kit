@@ -16,12 +16,11 @@ of the encoder these make up the five pretraining objectives.
 
 import array_api_compat
 
+from deepmd.dpmodel.binding import (
+    layers,
+)
 from deepmd.dpmodel.common import (
     NativeOP,
-)
-from deepmd.dpmodel.nn.network import (
-    LayerNorm,
-    NativeLayer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -50,17 +49,17 @@ class MaskLMHead(NativeOP):
         self.output_dim = output_dim
         self.activation_function = activation_function
         self.precision = precision
-        self.dense = NativeLayer(
+        self.dense = layers(self).NativeLayer(
             embed_dim,
             embed_dim,
             activation_function=activation_function,
             precision=precision,
             seed=child_seed(seed, 0),
         )
-        self.layer_norm = LayerNorm(
+        self.layer_norm = layers(self).LayerNorm(
             embed_dim, precision=precision, seed=child_seed(seed, 1)
         )
-        self.out_proj = NativeLayer(
+        self.out_proj = layers(self).NativeLayer(
             embed_dim,
             output_dim,
             bias=True,
@@ -106,9 +105,9 @@ class MaskLMHead(NativeOP):
         data = data.copy()
         parts = {k: data.pop(k) for k in ("dense", "layer_norm", "out_proj")}
         obj = cls(**data)
-        obj.dense = NativeLayer.deserialize(parts["dense"])
-        obj.layer_norm = LayerNorm.deserialize(parts["layer_norm"])
-        obj.out_proj = NativeLayer.deserialize(parts["out_proj"])
+        obj.dense = layers(cls).NativeLayer.deserialize(parts["dense"])
+        obj.layer_norm = layers(cls).LayerNorm.deserialize(parts["layer_norm"])
+        obj.out_proj = layers(cls).NativeLayer.deserialize(parts["out_proj"])
         return obj
 
 
@@ -129,17 +128,17 @@ class DistanceHead(NativeOP):
         self.heads = heads
         self.activation_function = activation_function
         self.precision = precision
-        self.dense = NativeLayer(
+        self.dense = layers(self).NativeLayer(
             heads,
             heads,
             activation_function=activation_function,
             precision=precision,
             seed=child_seed(seed, 0),
         )
-        self.layer_norm = LayerNorm(
+        self.layer_norm = layers(self).LayerNorm(
             heads, precision=precision, seed=child_seed(seed, 1)
         )
-        self.out_proj = NativeLayer(
+        self.out_proj = layers(self).NativeLayer(
             heads, 1, bias=True, precision=precision, seed=child_seed(seed, 2)
         )
 
@@ -165,9 +164,9 @@ class DistanceHead(NativeOP):
         data = data.copy()
         parts = {k: data.pop(k) for k in ("dense", "layer_norm", "out_proj")}
         obj = cls(**data)
-        obj.dense = NativeLayer.deserialize(parts["dense"])
-        obj.layer_norm = LayerNorm.deserialize(parts["layer_norm"])
-        obj.out_proj = NativeLayer.deserialize(parts["out_proj"])
+        obj.dense = layers(cls).NativeLayer.deserialize(parts["dense"])
+        obj.layer_norm = layers(cls).LayerNorm.deserialize(parts["layer_norm"])
+        obj.out_proj = layers(cls).NativeLayer.deserialize(parts["out_proj"])
         return obj
 
 

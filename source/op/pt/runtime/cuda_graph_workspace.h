@@ -9,7 +9,7 @@
 #include "cuda_workspace.h"
 #include "local_node_extent.h"
 
-namespace deepmd::ptexpt {
+namespace deepmd::runtime {
 struct PersistentAllocation;
 }
 
@@ -54,7 +54,7 @@ class GraphWorkspace : public CanonicalWorkspace::Storage {
  private:
   struct CacheReservation;
   const c10::DeviceIndex device_;
-  std::unique_ptr<ptexpt::PersistentAllocation> buffer_;
+  std::unique_ptr<runtime::PersistentAllocation> buffer_;
   Index bytes_ = 0;
   std::optional<ExecutionStream> branch_;
   at::cuda::CUDAEvent ready_, complete_;

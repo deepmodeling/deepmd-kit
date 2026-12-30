@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """DPA tools — fine-tuning, descriptor extraction, cross-validation, and data
-utilities for DPA-3 pretrained models.
+utilities for pretrained DPA models.
 
 All public names are lazily imported: ``import dpa_adapt`` does not load
 torch, dpdata, or any other heavy dependency until you actually access
@@ -21,7 +21,7 @@ _LAZY = {
     "load_dataset": (".data", "load_dataset"),
     "smiles_to_npy": (".data", "smiles_to_npy"),
     "DPAFineTuner": (".finetuner", "DPAFineTuner"),
-    "extract_descriptors": (".finetuner", "extract_descriptors"),
+    "extract_descriptors": (".descriptors", "extract_descriptors"),
     "MFTFineTuner": (".mft", "MFTFineTuner"),
     "DPAPredictor": (".predictor", "DPAPredictor"),
     "DPATrainer": (".trainer", "DPATrainer"),

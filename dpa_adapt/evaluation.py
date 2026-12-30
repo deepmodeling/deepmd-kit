@@ -8,6 +8,9 @@ from pathlib import (
 
 import numpy as np
 
+from dpa_adapt.data.errors import (
+    DPADataError,
+)
 from dpa_adapt.utils.dotdict import (
     DotDict,
 )
@@ -15,18 +18,17 @@ from dpa_adapt.utils.dotdict import (
 
 def latest_checkpoint(output_dir: str) -> tuple[Path | None, int]:
     """Return the latest numbered checkpoint and its training step."""
-    from deepmd.dpmodel.train.checkpoint import (
+    from deepmd.train.storage import (
         CheckpointStore,
     )
 
     store = CheckpointStore(Path(output_dir) / "model.ckpt")
-    steps = (
-        step
-        for path in store.directory.glob("model.ckpt-*.pt")
-        if (step := store.step_of(path)) is not None
+    candidates = (
+        (path, step)
+        for path in store.directory.glob(f"{store.prefix.name}-*{store.suffix}")
+        if (step := store.step_of(path)) is not None and path.is_file()
     )
-    step = max(steps, default=None)
-    return (None, 0) if step is None else (store.path_for(step), step)
+    return max(candidates, key=lambda entry: entry[1], default=(None, 0))
 
 
 def training_checkpoint(output_dir: str) -> str:
@@ -115,3 +117,39 @@ def evaluate_checkpoint(
             "n_systems": len(systems),
         }
     )
+
+
+def r2_score(predicted: np.ndarray, reference: np.ndarray) -> float:
+    """Return the fraction of variance explained across all supplied values."""
+    residual = np.sum((predicted - reference) ** 2)
+    total = np.sum((reference - reference.mean()) ** 2)
+    return float(1.0 - residual / total) if total > 0 else float("nan")
+
+
+def evaluate_regressor(
+    predictions: np.ndarray, labels: np.ndarray, target_key: str | list[str]
+) -> DotDict:
+    """Score named properties separately or one vector-valued target jointly."""
+    from deepmd.evaluation.metrics import (
+        compute_error_stat,
+    )
+
+    labels = labels.reshape(len(labels), -1)
+    if predictions.shape != labels.shape:
+        raise DPADataError(
+            f"Shape mismatch: predictions {predictions.shape} vs labels {labels.shape}."
+        )
+    result = DotDict(predictions=predictions, labels=labels)
+    if isinstance(target_key, list):
+        result.update(mae={}, rmse={}, r2={})
+        for key, pred, ref in zip(target_key, predictions.T, labels.T, strict=True):
+            errors = compute_error_stat(pred, ref)
+            result.mae[key] = errors.mae
+            result.rmse[key] = errors.rmse
+            result.r2[key] = r2_score(pred, ref)
+    else:
+        errors = compute_error_stat(predictions, labels)
+        result.update(
+            mae=errors.mae, rmse=errors.rmse, r2=r2_score(predictions, labels)
+        )
+    return result

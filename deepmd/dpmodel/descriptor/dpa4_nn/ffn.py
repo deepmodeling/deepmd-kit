@@ -28,6 +28,9 @@ from deepmd.dpmodel.array_api import (
     xp_einsum,
     xp_matmul,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+)
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
@@ -153,14 +156,10 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         Random seed for weight initialization.
     """
 
-    # Freeze-time compositions of the learned maps. They are resolved from the
-    # parameters by ``prepare_inference_weights`` and never serialized.
-    CONFIG_DERIVED_ARRAYS = (
-        "_folded_weight",
-        "_folded_bias",
-        "_folded_scalar_weight",
-        "_folded_scalar_bias",
-    )
+    _linear_cls = SO3Linear
+    _so3_grid_cls = SO3GridNet
+    _s2_grid_cls = S2GridNet
+    _gated_activation_cls = GatedActivation
 
     def __init__(
         self,
@@ -235,7 +234,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
                 else self.hidden_channels
             )
         self.so3_linear_1 = linear_with_experts(
-            SO3Linear,
+            self._linear_cls,
             self.experts,
             lmax=self.lmax,
             in_channels=self.channels,
@@ -255,7 +254,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
                 else ("mlp" if self.use_grid_mlp else "glu")
             )
             if self.ffn_so3_grid:
-                self.act = SO3GridNet(
+                self.act = self._so3_grid_cls(
                     parity=self.parity,
                     lmax=self.lmax,
                     kmax=self.kmax,
@@ -272,7 +271,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
                     seed=seed_act,
                 )
             else:
-                self.act = S2GridNet(
+                self.act = self._s2_grid_cls(
                     parity=self.parity,
                     lmax=self.lmax,
                     channels=self.hidden_channels,
@@ -291,7 +290,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
                     seed=seed_act,
                 )
         else:
-            self.act = GatedActivation(
+            self.act = self._gated_activation_cls(
                 lmax=self.lmax,
                 channels=self.hidden_channels,
                 precision=self.compute_precision,
@@ -306,7 +305,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         # === Second SO3Linear for channel mixing ===
         # Zero-initialized so residual path starts near-identity.
         self.so3_linear_2 = linear_with_experts(
-            SO3Linear,
+            self._linear_cls,
             self.experts,
             lmax=self.lmax,
             in_channels=self.grid_n_frames * self.hidden_channels,
@@ -467,23 +466,27 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         # Each (degree, frame, operand) batch multiplies all input channels
         # by one projection. The folded columns retain operand-major order.
         folded = (weight.swapaxes(1, 3) @ proj).swapaxes(1, 3)
-        self._folded_weight = folded.astype(dtype, order="C").reshape(
+        folded = folded.astype(dtype, order="C").reshape(
             self.lmax + 1, self.channels, 1, -1
         )
+        set_buffer(self, "_folded_weight", folded, persistent=False)
         # === Step 2. Keep the unprojected scalar pair as an l=0 map ===
-        self._folded_scalar_weight = (
+        scalar_weight = (
             weight[0, :, :, frame_zero, :]
             .reshape(self.channels, 2 * hidden)
             .astype(dtype)
         )
+        set_buffer(self, "_folded_scalar_weight", scalar_weight, persistent=False)
         if self.mlp_bias:
             bias = (
                 to_numpy_array(self.so3_linear_1.bias)
                 .astype(np.float64)
                 .reshape(2, n_frames, hidden)
             )
-            self._folded_bias = (bias @ proj).reshape(-1).astype(dtype)
-            self._folded_scalar_bias = bias[:, frame_zero, :].reshape(-1).astype(dtype)
+            folded_bias = (bias @ proj).reshape(-1).astype(dtype)
+            scalar_bias = bias[:, frame_zero, :].reshape(-1).astype(dtype)
+            set_buffer(self, "_folded_bias", folded_bias, persistent=False)
+            set_buffer(self, "_folded_scalar_bias", scalar_bias, persistent=False)
 
     def _has_foldable_input(self) -> bool:
         """Whether the branch input projections compose with ``so3_linear_1``."""
@@ -497,10 +500,10 @@ class EquivariantFFN(ExpertContainer, NativeOP):
 
     def _clear_folded_weights(self) -> None:
         """Discard the evaluation-only composed input maps."""
-        self._folded_weight = None
-        self._folded_bias = None
-        self._folded_scalar_weight = None
-        self._folded_scalar_bias = None
+        set_buffer(self, "_folded_weight", None, persistent=False)
+        set_buffer(self, "_folded_bias", None, persistent=False)
+        set_buffer(self, "_folded_scalar_weight", None, persistent=False)
+        set_buffer(self, "_folded_scalar_bias", None, persistent=False)
 
     def _activate_folded(self, x: Any, *, scalar_only: bool) -> Any:
         """Evaluate the branch grid nonlinearity through the composed input map.

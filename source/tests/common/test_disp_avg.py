@@ -116,7 +116,7 @@ def test_display_matches_optimization_metrics(
     validation: bool,
 ) -> None:
     """Unequal task counts, unseen tasks and window resets preserve batch order."""
-    from deepmd.pt_expt.entrypoints.main import (
+    from deepmd.train.commands import (
         get_trainer,
     )
 
@@ -139,7 +139,7 @@ def test_display_matches_optimization_metrics(
         sampling = patch.object(
             trainer,
             "select_task",
-            side_effect=[trainer.training_tasks[key] for key in task_order],
+            side_effect=[trainer.tasks[key] for key in task_order],
         )
     with (
         sampling,
@@ -190,7 +190,7 @@ def test_restart_starts_a_fresh_metric_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An unfinished pre-checkpoint window does not affect resumed averages."""
-    from deepmd.pt_expt.entrypoints.main import (
+    from deepmd.train.commands import (
         get_trainer,
     )
 
@@ -198,7 +198,7 @@ def test_restart_starts_a_fresh_metric_window(
     config = _config(multi_task=True, validation=False, disp_avg=True)
     config["training"].update(numb_steps=2, save_freq=2)
     initial = get_trainer(deepcopy(config))
-    with patch.object(initial, "select_task", return_value=initial.training_tasks["a"]):
+    with patch.object(initial, "select_task", return_value=initial.tasks["a"]):
         initial.run()
 
     config["training"]["numb_steps"] = 3
@@ -214,7 +214,7 @@ def test_restart_starts_a_fresh_metric_window(
         return result
 
     with (
-        patch.object(resumed, "select_task", return_value=resumed.training_tasks["b"]),
+        patch.object(resumed, "select_task", return_value=resumed.tasks["b"]),
         patch.object(resumed.wrapper, "forward", side_effect=record_forward),
     ):
         resumed.run()

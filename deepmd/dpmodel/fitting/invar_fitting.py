@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
     Any,
+    ClassVar,
     NoReturn,
 )
 
@@ -125,6 +126,8 @@ class InvarFitting(GeneralFitting):
         depend on the task of the model and on the element of the atom (see
         :class:`~deepmd.dpmodel.fitting.general_fitting.GeneralFitting`).
     """
+
+    output_kind: ClassVar[str] = "ener"
 
     def __init__(
         self,

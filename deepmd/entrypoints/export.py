@@ -13,11 +13,14 @@ from .arguments import (
 
 
 def _freeze(args: argparse.Namespace) -> None:
-    from deepmd.pt_expt.entrypoints.main import (
-        freeze,
+    from deepmd.export.checkpoint import (
+        export_checkpoint,
+    )
+    from deepmd.utils.bibliography import (
+        log_citations,
     )
 
-    freeze(
+    keys = export_checkpoint(
         args.checkpoint_folder,
         args.output,
         head=args.head,
@@ -25,10 +28,23 @@ def _freeze(args: argparse.Namespace) -> None:
         with_comm=not args.no_comm_artifact,
         compress=args.compress,
     )
+    log_citations(keys)
+
+
+def _archive_path(path: str) -> str:
+    suffix = Path(path).suffix
+    if not suffix:
+        return f"{path}.pte"
+    if suffix in (".pte", ".pt2"):
+        return path
+    raise ValueError(
+        f"dp compress requires .pte or .pt2 files, got {path!r}. "
+        "To compress a training checkpoint, use dp freeze --compress -c MODEL.pt."
+    )
 
 
 def _compress(args: argparse.Namespace) -> None:
-    from deepmd.infer.reader import (
+    from deepmd.export.reader import (
         is_portable_model,
         resolve_model_path,
     )
@@ -41,8 +57,8 @@ def _compress(args: argparse.Namespace) -> None:
         "training_script": args.training_script,
     }
     if is_portable_model(source):
-        from deepmd.dpmodel.entrypoints.compress import (
-            enable_compression,
+        from deepmd.dpmodel.compression.portable import (
+            compress_file,
         )
 
         output = args.output if Path(args.output).suffix else args.output + ".dp"
@@ -54,18 +70,22 @@ def _compress(args: argparse.Namespace) -> None:
             raise ValueError(
                 "--recompute-min-nbor-dist requires a .pte or .pt2 archive."
             )
-        enable_compression(source, output, **options)
+        compress_file(source, output, **options)
     else:
-        from deepmd.pt_expt.entrypoints.compress import (
-            enable_compression,
+        from deepmd.export.compress import (
+            compress_file,
+        )
+        from deepmd.utils.bibliography import (
+            log_citations,
         )
 
-        enable_compression(
-            source,
-            args.output,
+        keys = compress_file(
+            input_file=_archive_path(source),
+            output=_archive_path(args.output),
             recompute_min_nbor_dist=args.recompute_min_nbor_dist,
             **options,
         )
+        log_citations(keys)
 
 
 def add_commands(commands: argparse._SubParsersAction) -> None:

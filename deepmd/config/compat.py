@@ -416,17 +416,21 @@ def migrate_training_warmup(
 def update_deepmd_input(
     jdata: dict[str, Any], warning: bool = True, dump: str | Path | None = None
 ) -> dict[str, Any]:
-    def is_deepmd_v0_input(jdata: dict[str, Any]) -> bool:
-        return "model" not in jdata.keys()
+    """Expand model presets and translate a training script to the current schema."""
+    if "model" in jdata:
+        jdata["model"] = expand_model_preset(jdata["model"])
+    return migrate_training_input(jdata, warning=warning, dump=dump)
 
-    def is_deepmd_v1_input(jdata: dict[str, Any]) -> bool:
-        return "systems" in jdata["training"].keys()
 
-    if is_deepmd_v0_input(jdata):
+def migrate_training_input(
+    jdata: dict[str, Any], warning: bool = True, dump: str | Path | None = None
+) -> dict[str, Any]:
+    """Translate historical inputs after model sharing and inheritance are resolved."""
+    if "model" not in jdata:
         jdata = convert_input_v0_v1(jdata, warning, None)
         jdata = convert_input_v1_v2(jdata, False, None)
         jdata = deprecate_numb_test(jdata, False, dump)
-    elif is_deepmd_v1_input(jdata):
+    elif "systems" in jdata["training"]:
         jdata = convert_input_v1_v2(jdata, warning, None)
         jdata = deprecate_numb_test(jdata, False, dump)
     else:
@@ -434,7 +438,7 @@ def update_deepmd_input(
 
     jdata = migrate_training_warmup(jdata, warning=warning)
     jdata = convert_optimizer_v31_to_v32(jdata, warning=warning)
-    model = resolve_preset_out_bias_tables(expand_model_preset(jdata["model"]))
+    model = resolve_preset_out_bias_tables(jdata["model"])
     jdata["model"] = drop_retired_window_options(model)
     return jdata
 
@@ -459,21 +463,16 @@ def convert_optimizer_v31_to_v32(
     dict[str, Any]
         converted output with optimizer section
     """
-    # Default optimizer values (must match argcheck.py defaults)
-    default_optimizer = {
-        "type": "Adam",
-        "adam_beta1": 0.9,
-        "adam_beta2": 0.999,
-        "weight_decay": 0.0,
-    }
+    from deepmd.config.arguments.optimization import (
+        ADAM_DEFAULTS,
+    )
 
     training_cfg = jdata.get("training", {})
     optimizer_cfg = jdata.get("optimizer", {})
     if not isinstance(optimizer_cfg, dict):
         raise ValueError(f"optimizer must be a mapping, got {optimizer_cfg!r}.")
 
-    # === Step 1. Extract legacy optimizer parameters from training ===
-    optimizer_keys = [
+    keys = (
         "opt_type",
         "weight_decay",
         "momentum",
@@ -482,21 +481,12 @@ def convert_optimizer_v31_to_v32(
         "adam_beta2",
         "lr_adjust",
         "lr_adjust_coeff",
-    ]
-    has_legacy_optimizer = any(key in training_cfg for key in optimizer_keys)
-    if has_legacy_optimizer:
-        extracted_cfg = {}
-        for key in optimizer_keys:
-            if key in training_cfg:
-                extracted_cfg[key] = training_cfg.pop(key)
-
-        # Convert opt_type to type for new format
-        if "opt_type" in extracted_cfg:
-            extracted_cfg["type"] = extracted_cfg.pop("opt_type")
-
-        # Merge with existing optimizer config (conversion takes precedence)
-        optimizer_cfg = {**optimizer_cfg, **extracted_cfg}
-
+    )
+    legacy = {key: training_cfg.pop(key) for key in keys if key in training_cfg}
+    if legacy:
+        if "opt_type" in legacy:
+            legacy["type"] = legacy.pop("opt_type")
+        optimizer_cfg = {**optimizer_cfg, **legacy}
         if warning:
             warnings.warn(
                 "Placing optimizer parameters (opt_type, adam_beta1, etc.) in the training section "
@@ -505,19 +495,12 @@ def convert_optimizer_v31_to_v32(
                 stacklevel=2,
             )
 
-    # === Step 2. Fill in missing defaults ===
-    if "type" not in optimizer_cfg:
-        optimizer_cfg["type"] = default_optimizer["type"]
-
-    # Fill in defaults for Adam optimizer type
-    if optimizer_cfg["type"] in ("Adam", "AdamW"):
-        for key, value in default_optimizer.items():
-            if key not in optimizer_cfg:
-                optimizer_cfg[key] = value
-
-    # Set/update the optimizer section
+    # Migrated inputs use the historical Adam defaults for both optimizers.
+    # In particular, an omitted AdamW decay in a training script is zero.
+    if optimizer_cfg.setdefault("type", "Adam") in ("Adam", "AdamW"):
+        for key, value in ADAM_DEFAULTS.items():
+            optimizer_cfg.setdefault(key, value)
     jdata["optimizer"] = optimizer_cfg
-
     return jdata
 
 

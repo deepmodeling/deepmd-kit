@@ -18,7 +18,6 @@ from deepmd.dpmodel.loss.loss import (
 from deepmd.dpmodel.loss.reduction import (
     absolute_error,
     label_atoms,
-    label_frames,
     mask_rows,
     safe_vector_norm,
     smooth_l1_error,
@@ -29,11 +28,16 @@ from deepmd.dpmodel.neighbor.graph.graph import (
 from deepmd.dpmodel.neighbor.graph.segment import (
     segment_sum,
 )
+from deepmd.evaluation.reduction import (
+    Diagnostic,
+    label_frames,
+)
 from deepmd.utils.version import (
     check_version_compatibility,
 )
 
 
+@Loss.register("population")
 class PopulationLoss(Loss):
     r"""Supervise electron populations and spin per atom and per frame.
 
@@ -202,12 +206,15 @@ class PopulationLoss(Loss):
         return loss, metrics
 
     @property
-    def training_metric_names(self) -> tuple[str, ...]:
-        return (
-            "spin_total",
-            *(f"{name}_loss" for name in self.prefactors),
-            *(name for name in ("mae", "rmse") if name in self.metric),
-        )
+    def training_metrics(self) -> dict[str, Diagnostic]:
+        """Population errors count atoms and the mean total spin counts frames."""
+        metrics = {"spin_total": Diagnostic("frame")}
+        for name in self.prefactors:
+            metrics[f"{name}_loss"] = Diagnostic("physical")
+        for name in ("mae", "rmse"):
+            if name in self.metric:
+                metrics[name] = Diagnostic("atom")
+        return metrics
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:

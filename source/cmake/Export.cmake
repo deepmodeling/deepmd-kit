@@ -1,4 +1,5 @@
 include(CMakePackageConfigHelpers)
+list(TRANSFORM DEEPMD_C_HEADERS PREPEND "${PROJECT_SOURCE_DIR}/api_c/include/")
 set(targets_export_name ${PROJECT_NAME}Targets)
 set(generated_dir "${PROJECT_BINARY_DIR}/generated")
 set(cmake_files_install_dir "lib/cmake/${PROJECT_NAME}")
@@ -11,8 +12,8 @@ configure_package_config_file(cmake/Config.cmake.in "${config_file}"
 # Imported packages retain their own compatibility policy.
 set(package_version "0.0.0")
 if(DEEPMD_C_ROOT)
-  set(imported_version
-      "${BACKEND_LIBRARY_PATH}/cmake/${PROJECT_NAME}/${version_name}")
+  set(imported_dir "${DEEPMD_C_LIBRARY_DIR}/cmake/${PROJECT_NAME}")
+  set(imported_version "${imported_dir}/${version_name}")
 elseif(SKBUILD_PROJECT_VERSION)
   set(package_version "${SKBUILD_PROJECT_VERSION}")
 elseif(GIT_SUMM MATCHES "^v?([0-9]+[.][0-9]+[.][0-9]+)")
@@ -28,18 +29,31 @@ else()
 endif()
 
 if(DEEPMD_INSTALL_SDK)
-  install(
-    FILES "${version_file}" "${config_file}"
-    DESTINATION "${cmake_files_install_dir}"
-    ${DEEPMD_SDK_COMPONENT})
   if(DEEPMD_C_ROOT)
-    configure_file(cmake/DeePMDImportedTargets.cmake.in
-                   "${generated_dir}/${targets_export_name}.cmake" @ONLY)
+    set(imported_targets "${generated_dir}/${targets_export_name}.cmake")
+    configure_file(cmake/DeePMDImportedTargets.cmake.in "${imported_targets}"
+                   @ONLY)
+    # A plugin installed alongside its SDK must preserve the SDK's C++ exports.
+    # A separate client prefix exposes the selected C library to find_package.
+    string(
+      CONFIGURE
+        [[
+      file(REAL_PATH "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}" deepmd_destination_prefix)
+      file(REAL_PATH "@DEEPMD_C_ROOT@" deepmd_external_prefix)
+      if(NOT deepmd_destination_prefix STREQUAL deepmd_external_prefix
+         OR NOT EXISTS "@imported_dir@/@targets_export_name@.cmake")
+        file(INSTALL DESTINATION "${CMAKE_INSTALL_PREFIX}/@cmake_files_install_dir@"
+             TYPE FILE FILES "@version_file@" "@config_file@" "@imported_targets@")
+      endif()
+    ]]
+        install_client_config
+      @ONLY)
+    install(CODE "${install_client_config}" ${DEEPMD_SDK_COMPONENT})
+  else()
     install(
-      FILES "${generated_dir}/${targets_export_name}.cmake"
+      FILES "${version_file}" "${config_file}"
       DESTINATION "${cmake_files_install_dir}"
       ${DEEPMD_SDK_COMPONENT})
-  else()
     install(
       EXPORT ${targets_export_name}
       NAMESPACE ${PROJECT_NAME}::
@@ -50,15 +64,8 @@ if(DEEPMD_INSTALL_SDK)
       DESTINATION include/deepmd
       ${DEEPMD_SDK_COMPONENT})
     set(DEEPMD_RUNTIME_PREFIX "@CMAKE_INSTALL_PREFIX@")
-    configure_file(api_cc/include/version.h.in generated/version.h.in @ONLY)
-    install(
-      CODE "
-      configure_file(\"${generated_dir}/version.h.in\" \"${generated_dir}/version.h\" @ONLY)
-    "
-      ${DEEPMD_SDK_COMPONENT})
-    install(
-      FILES "${generated_dir}/version.h"
-      DESTINATION include/deepmd
+    deepmd_install_config(
+      api_cc/include/version.h.in "${generated_dir}/version.h" include/deepmd
       ${DEEPMD_SDK_COMPONENT})
   endif()
 
@@ -94,7 +101,12 @@ if(PACKAGE_C)
   set(package_root "${PROJECT_BINARY_DIR}/libdeepmd_c")
   set(packaged_targets
       "${generated_dir}/libdeepmd_c/${targets_export_name}.cmake")
-  configure_file(cmake/DeePMDPackagedTargets.cmake.in "${packaged_targets}"
+  # The archive exports the same C target relative to its extraction directory.
+  set(DEEPMD_INCLUDE_C_DIR "\${PACKAGE_PREFIX_DIR}/include")
+  set(_deepmd_c_library
+      "\${PACKAGE_PREFIX_DIR}/lib/${CMAKE_SHARED_LIBRARY_PREFIX}${LIB_DEEPMD_C}${CMAKE_SHARED_LIBRARY_SUFFIX}"
+  )
+  configure_file(cmake/DeePMDImportedTargets.cmake.in "${packaged_targets}"
                  @ONLY)
   # Stage only this configuration's targets and their runtime closure.
   install(

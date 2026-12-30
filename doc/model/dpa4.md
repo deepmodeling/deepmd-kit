@@ -29,8 +29,7 @@ dp freeze -c model.ckpt.pt -o frozen_model.pt2
 dp test -m frozen_model.pt2 -s ../data/data_3
 ```
 
-Replace `model.ckpt.pt` with the checkpoint you want to use. The export
-compiles the model and takes a few minutes.
+Choose the checkpoint you want to use and export it on the target device type.
 
 The [example input](../../examples/water/dpa4/input_preset.json) is a complete
 training configuration. To use your own data, change `model.type_map` and the

@@ -22,6 +22,7 @@ class EnergyOutput:
     """Energy derivatives requested from an instance of a model."""
 
     output_kind: ClassVar[str] = "ener"
+    fitting_type = InvarFitting
     hess_fitting_def: FittingOutputDef | None = None
 
     @property
@@ -66,5 +67,3 @@ class EnergyModel(EnergyOutput, DPModel):
     where :math:`\mathbf{F}_i` is the force on atom :math:`i` and
     :math:`\boldsymbol{\Xi}` is the virial tensor.
     """
-
-    fitting_type = InvarFitting

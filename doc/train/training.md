@@ -7,6 +7,14 @@ cd "$deepmd_source_dir/examples/water/se_e2_a"
 dp train input.json
 ```
 
+To start the same run from Python, call `train` in the input directory.
+
+```python
+from deepmd.train.commands import train
+
+train("input.json")
+```
+
 This example uses three training systems and one validation system. To train on your own data, set {ref}`training_data.systems <training/training_data/systems>` and {ref}`validation_data.systems <training/validation_data/systems>` to your [system paths](../data/system.md). Both accept [LMDB datasets](../data/system.md#lmdb-datasets).
 
 ## Read the learning curve

@@ -1431,6 +1431,10 @@ bool DP_DeepPotCanonicalGraphRequiresHalo(DP_DeepPot* dp) {
   }
 }
 
+DP_CanonicalSlab DP_DeepPotGetCanonicalSlab(const DP_DeepPot* dp) {
+  return dp->dp.canonical_slab();
+}
+
 bool DP_DeepPotHasLongRange(DP_DeepPot* dp) {
   try {
     return dp->dp.has_long_range();
@@ -1890,6 +1894,11 @@ bool DP_DeepSpinCanonicalGraphRequiresHalo(DP_DeepSpin* dp) {
     dp->exception = std::string(ex.what());
     return false;
   }
+}
+
+const double* DP_DeepSpinGetVirtualScale(const DP_DeepSpin* dp) {
+  const auto& values = dp->dp.virtual_scale();
+  return values.empty() ? nullptr : values.data();
 }
 
 bool DP_DeepSpinUsesNativeSpinScheme(DP_DeepSpin* dp) {

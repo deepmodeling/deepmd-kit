@@ -27,6 +27,11 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
 )
+from deepmd.dpmodel.binding import (
+    layers,
+    module_list,
+    set_parameter,
+)
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
@@ -93,6 +98,9 @@ class RadialMLP(NativeOP):
     restores C^3 smoothness at the cutoff.
     """
 
+    _norm_cls = RMSNorm
+    _activation = staticmethod(get_activation_fn)
+
     def __init__(
         self,
         mlp_layers: list[int],
@@ -111,10 +119,11 @@ class RadialMLP(NativeOP):
         self.trainable = bool(trainable)
         self.radial_norm = bool(radial_norm)
 
-        modules: list = []
+        modules: list[Any] = []
+        linear_cls = layers(self).NativeLayer
         n_layers = len(mlp_layers)
         for i in range(n_layers - 1):
-            linear = NativeLayer(
+            linear = linear_cls(
                 mlp_layers[i],
                 mlp_layers[i + 1],
                 bias=False,
@@ -124,19 +133,19 @@ class RadialMLP(NativeOP):
                 trainable=trainable,
             )
             modules.append(linear)
-            # Last layer: no RMSNorm/activation
-            if i < n_layers - 2:
-                if self.radial_norm:
-                    modules.append(
-                        RMSNorm(
-                            channels=mlp_layers[i + 1],
-                            precision=self.precision,
-                            trainable=trainable,
-                        )
+            if i == n_layers - 2:
+                break
+            if self.radial_norm:
+                modules.append(
+                    self._norm_cls(
+                        channels=mlp_layers[i + 1],
+                        precision=self.precision,
+                        trainable=trainable,
                     )
-                modules.append(get_activation_fn(self.activation_function))
+                )
+            modules.append(self._activation(self.activation_function))
 
-        self.net = modules
+        self.net = module_list(self, modules)
 
     def call(self, x: Any) -> Any:
         """
@@ -180,6 +189,13 @@ class RadialMLP(NativeOP):
             },
         }
 
+    def _load_variables(self, variables: dict[str, Any]) -> None:
+        prec = PRECISION_DICT[self.precision.lower()]
+        for key, layer, attr in self._parameter_slots():
+            if variables.get(key) is None:
+                raise ValueError(f"Missing RadialMLP parameter `{key}`.")
+            layer._load_variables({attr: np.asarray(variables[key], dtype=prec)})
+
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> RadialMLP:
         """Deserialize a RadialMLP from a dict."""
@@ -192,11 +208,7 @@ class RadialMLP(NativeOP):
         variables = data.pop("@variables")
         data["precision"] = data.pop("dtype")
         obj = cls(**data)
-        prec = PRECISION_DICT[obj.precision.lower()]
-        for key, layer, attr in obj._parameter_slots():
-            if variables.get(key) is None:
-                raise ValueError(f"Missing RadialMLP parameter `{key}`.")
-            setattr(layer, attr, np.asarray(variables[key], dtype=prec))
+        obj._load_variables(variables)
         return obj
 
 
@@ -309,8 +321,7 @@ class RadialBasis(NativeOP):
     """
     Radial basis with an optional C^3 cutoff envelope.
 
-    The trainable radial parameters are stored in ``adam_freqs`` so HybridMuon
-    routes them to Adam without weight decay.
+    HybridMuon updates the radial parameters without weight decay.
 
     Notes
     -----
@@ -349,7 +360,11 @@ class RadialBasis(NativeOP):
     exponent : int, optional
         Exponent for the C^3 cutoff envelope polynomial. Zero disables the
         envelope. Default is 7.
+    trainable : bool, optional
+        Whether to train the frequencies of a non-fixed basis.
     """
+
+    _envelope_cls = C3CutoffEnvelope
 
     def __init__(
         self,
@@ -358,6 +373,8 @@ class RadialBasis(NativeOP):
         n_radial: int = 10,
         precision: str = DEFAULT_PRECISION,
         exponent: int = 7,
+        *,
+        trainable: bool = True,
     ) -> None:
         self.rcut = float(rcut)
         if self.rcut <= 0.0:
@@ -366,26 +383,26 @@ class RadialBasis(NativeOP):
         if self.n_radial <= 0:
             raise ValueError("`n_radial` must be positive")
         self.basis_type = str(basis_type).lower()
-        # Parameter promotion uses this flag to identify fixed frequencies.
         self.basis_family, fixed = parse_basis_type(self.basis_type)
-        self.trainable = not fixed
+        self.trainable = trainable and not fixed
         self.precision = precision
         self.exponent = int(exponent)
         prec = PRECISION_DICT[self.precision.lower()]
         self.pi_tensor = math.pi
 
         # Frequencies: n*π/rcut, n=1..n_radial
-        # Shape: (1, n_radial), stored as a trainable array.
+        # Shape: (1, n_radial), shared across edges.
         if self.basis_family == "bessel":
             freqs = np.arange(1, self.n_radial + 1, dtype=prec) * (math.pi / self.rcut)
         else:
             freqs = np.linspace(0.0, self.rcut, self.n_radial, dtype=prec)
-        self.adam_freqs = np.reshape(freqs.astype(prec), (1, self.n_radial))
+        freqs = np.asarray(freqs, dtype=prec).reshape(1, self.n_radial)
+        set_parameter(self, "adam_freqs", freqs, trainable=self.trainable)
         gaussian_width = self.rcut / max(self.n_radial - 1, 1)
         self.gaussian_coeff = -0.5 / (gaussian_width * gaussian_width)
 
         self.envelope = (
-            C3CutoffEnvelope(
+            self._envelope_cls(
                 rcut=self.rcut,
                 exponent=self.exponent,
                 precision=self.precision,
@@ -455,9 +472,17 @@ class RadialBasis(NativeOP):
             "@variables": {"adam_freqs": to_numpy_array(self.adam_freqs)},
         }
 
+    def _load_variables(self, variables: dict[str, Any]) -> None:
+        freqs = np.asarray(
+            variables["adam_freqs"], dtype=PRECISION_DICT[self.precision.lower()]
+        )
+        set_parameter(self, "adam_freqs", freqs, trainable=self.trainable)
+
     @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> RadialBasis:
-        """Deserialize RadialBasis including trainable frequencies."""
+    def deserialize(
+        cls, data: dict[str, Any], *, trainable: bool = True
+    ) -> RadialBasis:
+        """Restore the radial basis under the owning descriptor's training policy."""
         data = data.copy()
         data_cls = data.pop("@class")
         if data_cls != "RadialBasis":
@@ -477,8 +502,8 @@ class RadialBasis(NativeOP):
                 else int(config.get("exponent", 7))
             ),
             precision=precision,
+            trainable=trainable,
         )
         if variables is not None:
-            prec = PRECISION_DICT[precision.lower()]
-            obj.adam_freqs = np.asarray(variables["adam_freqs"], dtype=prec)
+            obj._load_variables(variables)
         return obj

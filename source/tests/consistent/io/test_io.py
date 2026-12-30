@@ -25,14 +25,14 @@ from deepmd.infer.deep_eval import (
 )
 
 from ..common import (
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
 )
 from ..model.common import (
     _water_inputs,
 )
 
 
-@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
 class TestDeepPot(unittest.TestCase):
     fitting: ClassVar[dict] = {"type": "ener", "atom_ener": []}
     options: ClassVar[dict] = {}
@@ -79,11 +79,11 @@ class TestDeepPot(unittest.TestCase):
         """Reload a checkpoint and a NumPy record with the same weights."""
         import torch
 
-        from deepmd.pt_expt.export.serialization import (
+        from deepmd.export.serialization import (
             deserialize_model,
             serialize_from_file,
         )
-        from deepmd.pt_expt.model.state import (
+        from deepmd.model.state import (
             ModelState,
         )
 

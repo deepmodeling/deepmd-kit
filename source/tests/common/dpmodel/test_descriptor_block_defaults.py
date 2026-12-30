@@ -4,13 +4,11 @@
 import numpy as np
 
 from deepmd.dpmodel.descriptor import (
+    BaseDescriptor,
     DescrptSeA,
 )
 from deepmd.dpmodel.descriptor.descriptor import (
     DescriptorBlock,
-)
-from deepmd.dpmodel.descriptor.make_base_descriptor import (
-    make_base_descriptor,
 )
 from deepmd.dpmodel.stats.env_mat import (
     merge_env_stat,
@@ -18,7 +16,7 @@ from deepmd.dpmodel.stats.env_mat import (
 
 
 def test_stat_defaults() -> None:
-    for cls in (DescriptorBlock, make_base_descriptor(np.ndarray, "call")):
+    for cls in (DescriptorBlock, BaseDescriptor):
         assert not cls.set_davg_zero
         assert not cls.set_stddev_constant
 

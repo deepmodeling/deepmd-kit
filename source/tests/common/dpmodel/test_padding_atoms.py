@@ -12,8 +12,8 @@ from deepmd.dpmodel.descriptor.se_e2_a import (
 from deepmd.dpmodel.fitting import (
     PropertyFittingNet,
 )
-from deepmd.dpmodel.model.property_model import (
-    PropertyModel,
+from deepmd.dpmodel.model.dp_model import (
+    DPModel,
 )
 
 
@@ -63,7 +63,7 @@ class TestPaddingAtoms(unittest.TestCase, TestCaseSingleFrameWithoutNlist):
             intensive=True,
         )
         type_map = ["foo", "bar"]
-        model = PropertyModel(ds, ft, type_map=type_map)
+        model = DPModel(ds, ft, type_map=type_map)
         var_name = model.get_var_name()
         args = [self.coord, self.atype, self.cell]
         result = model.call(*args)

@@ -37,11 +37,8 @@ from gen_dpa4_spin import (
     check_native_spin_metadata,
 )
 
-# Stored fallback used whenever the caller passes no charge_spin. Written to
-# the .pt2 metadata as ``default_chg_spin`` and read back by
-# ``NativeSpinPTExpt::init`` into ``default_chg_spin_``; an EMPTY runtime
-# charge_spin must reproduce exactly this. Same value as gen_chg_spin.py's
-# non-spin DPA3 fixture, for cross-fixture consistency.
+# An empty DeepSpin charge_spin argument selects the archive's
+# default_chg_spin, shared with the non-spin DPA3 fixture.
 _DEFAULT_CHG_SPIN = [0.0, 1.0]
 
 # Explicit runtime probe. Distinct in BOTH components from the default:
@@ -163,7 +160,7 @@ def _eval_one(dp, cell, charge_spin, label: str) -> tuple[dict, float]:
 def main() -> None:
     prepare_runtime()
 
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 

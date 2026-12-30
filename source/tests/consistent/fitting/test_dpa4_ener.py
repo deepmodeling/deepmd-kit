@@ -12,8 +12,7 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     ArrayAPITest,
     parameterized_cases,
 )
@@ -21,19 +20,12 @@ from .common import (
     FittingCase,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.fitting.dpa4_ener import (
-        SeZMEnergyFittingNet as SeZMEnerFittingPTExpt,
+if INSTALLED_TORCH:
+    from deepmd.model.fitting.dpa4_ener import (
+        SeZMEnergyFittingNet as SeZMEnerFittingTorch,
     )
 else:
-    SeZMEnerFittingPTExpt = None
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.fitting.dpa4_ener import (
-        SeZMEnergyFittingNet as SeZMEnerFittingStrict,
-    )
-else:
-    SeZMEnerFittingStrict = None
-
+    SeZMEnerFittingTorch = None
 
 DPA4_ENER_FITTING_CURATED_CASES = (
     ("float64", [0]),
@@ -61,8 +53,7 @@ class TestDPA4Ener(FittingCase, ArrayAPITest, unittest.TestCase):
         }
 
     dp_class = SeZMEnerFittingDP
-    pt_expt_class = SeZMEnerFittingPTExpt
-    array_api_strict_class = SeZMEnerFittingStrict
+    torch_class = SeZMEnerFittingTorch
     args = fitting_sezm_ener()
 
     def setUp(self) -> None:

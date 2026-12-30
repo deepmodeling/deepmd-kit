@@ -19,13 +19,16 @@ the two virtual tokens among the columns, so the output is padded to
 ``max_atoms + 2`` columns and the loss masks it back down.
 """
 
+from typing import (
+    ClassVar,
+)
+
 import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
 )
 from deepmd.dpmodel.common import (
-    NativeOP,
     safe_cast_array,
 )
 from deepmd.dpmodel.descriptor.unimol_nn import (
@@ -50,7 +53,7 @@ from deepmd.utils.version import (
 
 
 @BaseFitting.register("unimol_pretrain")
-class UniMolPretrainFitting(NativeOP, BaseFitting):
+class UniMolPretrainFitting(BaseFitting):
     r"""The three self-supervised heads of Uni-Mol v1.
 
     Parameters
@@ -80,6 +83,12 @@ class UniMolPretrainFitting(NativeOP, BaseFitting):
         Random seed for initialization.
     """
 
+    output_kind: ClassVar[str] = "unimol_pretrain"
+
+    _lm_head_cls = MaskLMHead
+    _coord_head_cls = NonLinearHead
+    _distance_head_cls = DistanceHead
+
     def __init__(
         self,
         ntypes: int,
@@ -106,7 +115,7 @@ class UniMolPretrainFitting(NativeOP, BaseFitting):
         self.activation_function = activation_function
         self.precision = precision
         self.lm_head = (
-            MaskLMHead(
+            self._lm_head_cls(
                 dim_descrpt,
                 n_token,
                 activation_function,
@@ -117,7 +126,7 @@ class UniMolPretrainFitting(NativeOP, BaseFitting):
             else None
         )
         self.pair2coord_proj = (
-            NonLinearHead(
+            self._coord_head_cls(
                 attention_heads,
                 1,
                 activation_function,
@@ -129,7 +138,7 @@ class UniMolPretrainFitting(NativeOP, BaseFitting):
             else None
         )
         self.dist_head = (
-            DistanceHead(
+            self._distance_head_cls(
                 attention_heads, activation_function, precision, child_seed(seed, 2)
             )
             if dist_head
@@ -243,7 +252,7 @@ class UniMolPretrainFitting(NativeOP, BaseFitting):
             )
         return FittingOutputDef(variables)
 
-    def call_tokens(self, backbone: dict[str, Array]) -> dict[str, Array]:
+    def call(self, backbone: dict[str, Array]) -> dict[str, Array]:
         """Run the heads on the token-resolution backbone output.
 
         Parameters
@@ -315,18 +324,6 @@ class UniMolPretrainFitting(NativeOP, BaseFitting):
             kk: safe_cast_array(vv, self.precision, "global") for kk, vv in out.items()
         }
 
-    def call(self, descriptor: Array, atype: Array, **kwargs) -> dict[str, Array]:  # noqa: ANN003
-        """Not reachable: the heads need token-resolution inputs.
-
-        The pretraining path goes through :meth:`call_tokens`, driven by the
-        Uni-Mol atomic model, because the two virtual tokens and the pair
-        channel do not fit the descriptor's five-tuple.
-        """
-        raise NotImplementedError(
-            "unimol_pretrain reads token-resolution backbone output; it is driven "
-            "through call_tokens by the unimol atomic model"
-        )
-
     def serialize(self) -> dict:
         """Serialize the fitting."""
         return {
@@ -365,9 +362,11 @@ class UniMolPretrainFitting(NativeOP, BaseFitting):
         }
         obj = cls(**data)
         if parts["lm_head"] is not None:
-            obj.lm_head = MaskLMHead.deserialize(parts["lm_head"])
+            obj.lm_head = cls._lm_head_cls.deserialize(parts["lm_head"])
         if parts["pair2coord_proj"] is not None:
-            obj.pair2coord_proj = NonLinearHead.deserialize(parts["pair2coord_proj"])
+            obj.pair2coord_proj = cls._coord_head_cls.deserialize(
+                parts["pair2coord_proj"]
+            )
         if parts["dist_head_net"] is not None:
-            obj.dist_head = DistanceHead.deserialize(parts["dist_head_net"])
+            obj.dist_head = cls._distance_head_cls.deserialize(parts["dist_head_net"])
         return obj

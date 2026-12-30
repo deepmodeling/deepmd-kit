@@ -13,10 +13,8 @@ from dpa_adapt.data.errors import (
 )
 from dpa_adapt.data.loader import (
     load_data,
-)
-from dpa_adapt.finetuner import (
-    _load_labels,
-    _load_npy_system,
+    load_labels,
+    system_inputs,
 )
 
 
@@ -60,12 +58,12 @@ class TestSetDirSorting:
             np.save(sd / "energy.npy", np.array([val]))
 
         system = load_data(str(root))[0]
-        labels = _load_labels([system], "energy")
+        labels = load_labels([system], "energy")
         assert list(labels) == [0.0, 1.0, 10.0, 100.0], (
             f"Expected [0, 1, 10, 100], got {list(labels)}"
         )
 
-    def test_sorted_order_in_load_npy_system(self, tmp_path):
+    def test_sorted_order_in_system_inputs(self, tmp_path):
         root = tmp_path / "sys"
         root.mkdir()
         (root / "type.raw").write_text("0\n")
@@ -78,7 +76,7 @@ class TestSetDirSorting:
             np.save(sd / "box.npy", np.eye(3).reshape(1, 9))
 
         system = load_data(str(root))[0]
-        coords, _, _ = _load_npy_system(system)
+        coords, _, _ = system_inputs(system)
         frame_values = coords[:, 0].tolist()  # first atom, first coord axis
         assert frame_values == [0.0, 1.0, 10.0, 100.0], (
             f"Expected [0, 1, 10, 100], got {frame_values}"
@@ -389,12 +387,12 @@ class TestAttachLabels:
 
 
 # ---------------------------------------------------------------------------
-# _load_labels — custom label key fallback
+# load_labels — custom label key fallback
 # ---------------------------------------------------------------------------
 
 
 class TestLoadLabelsCustomKey:
-    """_load_labels falls back to set.*/key.npy when key not in dpdata's store."""
+    """load_labels falls back to set.*/key.npy when key not in dpdata's store."""
 
     def test_custom_label_key_loaded_from_npy(self, tmp_path):
         """target_key="property" loads set.000/property.npy directly."""
@@ -412,7 +410,7 @@ class TestLoadLabelsCustomKey:
         [system] = load_data(str(root))
         assert "property" not in system.data
 
-        labels = _load_labels([system], "property")
+        labels = load_labels([system], "property")
         np.testing.assert_array_equal(labels, [10.0, 20.0, 30.0])
 
     def test_custom_key_not_found_raises_clear_error(self, tmp_path):
@@ -429,4 +427,4 @@ class TestLoadLabelsCustomKey:
         [system] = load_data(str(root))
 
         with pytest.raises(DPADataError, match="nonexistent"):
-            _load_labels([system], "nonexistent")
+            load_labels([system], "nonexistent")

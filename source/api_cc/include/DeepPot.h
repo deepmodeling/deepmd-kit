@@ -266,6 +266,7 @@ class DeepPotBackend : public DeepBaseModelBackend {
   virtual bool canonical_graph_requires_source_csr() const = 0;
   virtual bool canonical_graph_requires_halo() const = 0;
   virtual bool has_long_range() const = 0;
+  virtual DP_CanonicalSlab canonical_slab() const noexcept = 0;
 };
 
 /**
@@ -739,6 +740,9 @@ class DeepPot : public DeepBaseModel {
    * nodes from their owners through the halo exchange of the node set.
    */
   bool canonical_graph_requires_halo() const;
+
+  /** Canonical subdivision plan, with zero hops when unavailable. */
+  DP_CanonicalSlab canonical_slab() const noexcept;
 
   /**
    * @brief Whether the model carries a long-range module.

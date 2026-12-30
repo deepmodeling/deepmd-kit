@@ -67,7 +67,7 @@ def build_tree(tmp_path):
     op.write_text("custom op from this build")
     c_api = root / "dp_test/lib/libdeepmd_c.so"
     c_api.touch()
-    (c_api.parent / "libdeepmd_backend_ptexpt.so").touch()
+    (c_api.parent / "libdeepmd_runtime.so").touch()
     fake_package = tmp_path / "packages/deepmd"
     fake_package.mkdir(parents=True)
     (fake_package / "__init__.py").touch()
@@ -75,7 +75,7 @@ def build_tree(tmp_path):
         "import os\nfrom pathlib import Path\n"
         'SHARED_LIB_DIR = Path(os.environ["MOCK_SHARED_LIB_DIR"])\n'
     )
-    runtime = fake_package / "pt_expt/runtime"
+    runtime = fake_package / "execution/runtime"
     runtime.mkdir(parents=True)
     (runtime / "cxx_op.py").write_text(
         "from deepmd.env import SHARED_LIB_DIR\n"
@@ -434,7 +434,7 @@ def test_kokkos_models_reject_missing_cuda_or_pytorch(build_tree, override):
     [
         "dp_test/lib/libdeepmd_c.so",
         "dp_test/lib/libdeepmd_op_pt.so",
-        "dp_test/lib/libdeepmd_backend_ptexpt.so",
+        "dp_test/lib/libdeepmd_runtime.so",
     ],
 )
 def test_kokkos_models_require_the_existing_build(build_tree, missing):

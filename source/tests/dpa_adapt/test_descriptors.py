@@ -27,10 +27,7 @@ from dpa_adapt.data import (
     read_checkpoint_type_map,
 )
 from dpa_adapt.data.desc_cache import (
-    get_per_system_descriptor,
-)
-from dpa_adapt.finetuner import (
-    ensure_per_system_cache,
+    descriptor_path,
 )
 
 
@@ -78,8 +75,9 @@ def test_descriptor_pooling_and_predictor(
     tuner.fit(systems_npy, target_key="gap")
     with pytest.raises(ValueError, match="predictor bundle"):
         DPAPredictor(pretrained)
-    with pytest.raises(ValueError, match="predictor bundle"):
-        tuner.freeze(str(tmp_path / "predictor.pt"))
+    for suffix in (".pt", ".pte", ".pt2", ".dp", ".yaml", ".yml"):
+        with pytest.raises(ValueError, match="predictor bundle"):
+            tuner.freeze(str(tmp_path / f"predictor{suffix}"))
     bundle = tuner.freeze(str(tmp_path / "predictor.pth"))
     predicted = DPAPredictor(bundle).predict(systems_npy)
     np.testing.assert_allclose(
@@ -118,14 +116,12 @@ def test_conditioned_descriptor_cache(
     assert not np.allclose(expected[0], changed[0])
 
     np.testing.assert_allclose(extract_descriptors(root, pretrained, "first"), expected)
-    ensure_per_system_cache([system], pretrained, "first")
     np.testing.assert_allclose(
-        get_per_system_descriptor(system, pretrained, "first"), expected
+        np.load(descriptor_path(system, pretrained, "first")), expected
     )
     np.save(first / "charge_spin.npy", states[:2])
+    assert not descriptor_path(system, pretrained, "first").exists()
     np.testing.assert_allclose(extract_descriptors(root, pretrained, "first"), changed)
-    with pytest.raises(FileNotFoundError):
-        get_per_system_descriptor(system, pretrained, "first")
 
     system.data["charge_spin"] = states
     tuner = DPAFineTuner(

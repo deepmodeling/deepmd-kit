@@ -39,9 +39,7 @@ if TYPE_CHECKING:
 
 _SOURCE_ATTR = "_dpa_source"
 
-# Backward-compat key aliases: old code used "energy"/"force" but dpdata
-# stores them as "energies"/"forces".  Single source of truth — all other
-# modules import from here.
+# dpdata uses plural field names for energies and forces.
 _LABEL_KEY_ALIASES = {
     "energy": "energies",
     "force": "forces",
@@ -49,7 +47,7 @@ _LABEL_KEY_ALIASES = {
 
 
 def _resolve_label_key(key: str) -> str:
-    """Map legacy label keys to dpdata's canonical names."""
+    """Map DeePMD labels to dpdata field names."""
     return _LABEL_KEY_ALIASES.get(key, key)
 
 
@@ -265,3 +263,41 @@ def load_data(
     setattr(system, _SOURCE_ATTR, str(Path(path).resolve()))
 
     return [system]
+
+
+def load_labels(
+    systems: list[dpdata.System],
+    target_key: str | list[str],
+) -> np.ndarray:
+    """Read labels in system order, stacking named scalar properties as columns."""
+    keys = [target_key] if isinstance(target_key, str) else target_key
+    columns = []
+    for key in keys:
+        resolved = _resolve_label_key(key)
+        labels = []
+        for system in systems:
+            if resolved in system.data:
+                labels.append(np.asarray(system.data[resolved]))
+                continue
+            source = _get_source(system)
+            paths = _find_label_npys(source, resolved) if source else []
+            if not paths:
+                raise DPADataError(
+                    f"Label {key!r} not found in {source or 'the supplied system'}. "
+                    f"Available fields: {sorted(system.data)}."
+                )
+            labels.extend(np.load(path) for path in paths)
+        columns.append(np.concatenate(labels))
+    return columns[0] if len(columns) == 1 else np.column_stack(columns)
+
+
+def system_inputs(
+    system: dpdata.System,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+    """Return flattened coordinates, optional cells and local species indices."""
+    data = system.data
+    coords = np.asarray(data["coords"]).reshape(len(system), -1)
+    boxes = np.asarray(data["cells"]).reshape(len(system), 9)
+    if data.get("nopbc", False) or np.allclose(boxes, 0):
+        boxes = None
+    return coords, boxes, np.asarray(data["atom_types"])

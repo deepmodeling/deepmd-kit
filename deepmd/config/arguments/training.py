@@ -17,7 +17,7 @@ from .data import (
 
 def _check_enable_amp(spec: str | None) -> bool:
     if spec is not None:
-        from deepmd.dpmodel.train.amp import (
+        from deepmd.train.precision import (
             AmpSchedule,
         )
 

@@ -94,6 +94,10 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+    set_parameter,
+)
 from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
@@ -226,8 +230,6 @@ class SpinChannels(NativeOP):
         If ``use_spin`` does not have one entry per real atom type.
     """
 
-    CONFIG_DERIVED_ARRAYS = ("spin_mask",)
-
     def __init__(
         self,
         ntypes: int,
@@ -257,17 +259,24 @@ class SpinChannels(NativeOP):
         precision_dtype = PRECISION_DICT[self.precision.lower()]
 
         # === Per-type spin gate ===
-        # Deterministic from the configuration (hence ``CONFIG_DERIVED_ARRAYS``),
-        # so it is rebuilt rather than serialized. The trailing row is the
-        # padding type.
-        self.spin_mask = np.asarray(
-            [1.0 if flag else 0.0 for flag in self.use_spin] + [0.0],
-            dtype=precision_dtype,
+        # The configuration determines the mask, including the padding row.
+        set_buffer(
+            self,
+            "spin_mask",
+            np.asarray(
+                [1.0 if flag else 0.0 for flag in self.use_spin] + [0.0],
+                dtype=precision_dtype,
+            ),
+            persistent=False,
         )
         # Per-type reference magnitude in the units of the dataset. Measured
         # by the descriptor calibration and therefore persistent; a unit
         # reference leaves the raw spin untouched.
-        self.spin_reference = np.ones(self.ntypes + 1, dtype=precision_dtype)
+        set_buffer(
+            self,
+            "spin_reference",
+            np.ones(self.ntypes + 1, dtype=precision_dtype),
+        )
 
         # === On-site weights ===
         # One channel each, so a per-type scalar. The invariants they enter
@@ -275,12 +284,18 @@ class SpinChannels(NativeOP):
         # the centre type embedding, so additional on-site channels would only
         # rescale the same quantities.
         rng = np.random.default_rng(child_seed(seed, 0))
-        self.adam_spin_vector_weight = rng.normal(
-            0.0, 1.0, size=(self.ntypes + 1,)
-        ).astype(precision_dtype)
-        self.adam_spin_quadrupole_weight = rng.normal(
-            0.0, 1.0, size=(self.ntypes + 1,)
-        ).astype(precision_dtype)
+        set_parameter(
+            self,
+            "adam_spin_vector_weight",
+            rng.normal(0.0, 1.0, size=(self.ntypes + 1,)).astype(precision_dtype),
+            trainable=self.trainable,
+        )
+        set_parameter(
+            self,
+            "adam_spin_quadrupole_weight",
+            rng.normal(0.0, 1.0, size=(self.ntypes + 1,)).astype(precision_dtype),
+            trainable=self.trainable,
+        )
 
         # === Branch gate ===
         # One scalar on the whole branch, the only place all of it passes
@@ -292,23 +307,30 @@ class SpinChannels(NativeOP):
         # ``DescrptDPA4C._readout``), so a closed gate contributes exactly
         # zero whatever the measured calibration is, and the compressed path
         # carries it as a factor on the inverse deviation alone.
-        self.spin_gate = np.zeros((1,), dtype=precision_dtype)
+        set_parameter(
+            self,
+            "spin_gate",
+            np.zeros((1,), dtype=precision_dtype),
+            trainable=self.trainable,
+        )
 
         # Isometric half-vectorization of the two spin Grams. The quadrupole
         # block drops entry zero, its on-site self-term: the harmonic blocks
         # are homogeneous, so |B_2(s)|^2 = |s|^4 exactly and that entry is a
         # per-type constant times the square of the on-site self-term the
         # vector block already emits.
-        self.vector_gram_index, self.vector_gram_scale = half_gram_layout(
+        vector_index, vector_scale = half_gram_layout(
             self.vector_width,
             precision_dtype,
         )
+        set_buffer(self, "vector_gram_index", vector_index)
+        set_buffer(self, "vector_gram_scale", vector_scale)
         quadrupole_index, quadrupole_scale = half_gram_layout(
             self.quadrupole_width,
             precision_dtype,
         )
-        self.quadrupole_gram_index = quadrupole_index[1:]
-        self.quadrupole_gram_scale = quadrupole_scale[1:]
+        set_buffer(self, "quadrupole_gram_index", quadrupole_index[1:])
+        set_buffer(self, "quadrupole_gram_scale", quadrupole_scale[1:])
 
     def call(self, spin_moments: Array, degree_two: Array) -> Array:
         r"""Contract the spin moments into invariants of even spin order.
@@ -731,13 +753,24 @@ class SpinChannels(NativeOP):
         # Routed through the setter so a restored checkpoint cannot weaken the
         # strictly-positive reference invariant that ``conditioned_spin`` relies on.
         self.set_spin_reference(variables["spin_reference"])
-        self.adam_spin_vector_weight = np.asarray(
-            variables["adam_spin_vector_weight"], dtype=precision_dtype
+        set_parameter(
+            self,
+            "adam_spin_vector_weight",
+            np.asarray(variables["adam_spin_vector_weight"], dtype=precision_dtype),
+            trainable=self.trainable,
         )
-        self.adam_spin_quadrupole_weight = np.asarray(
-            variables["adam_spin_quadrupole_weight"], dtype=precision_dtype
+        set_parameter(
+            self,
+            "adam_spin_quadrupole_weight",
+            np.asarray(variables["adam_spin_quadrupole_weight"], dtype=precision_dtype),
+            trainable=self.trainable,
         )
-        self.spin_gate = np.asarray(variables["spin_gate"], dtype=precision_dtype)
+        set_parameter(
+            self,
+            "spin_gate",
+            np.asarray(variables["spin_gate"], dtype=precision_dtype),
+            trainable=self.trainable,
+        )
 
     def set_spin_reference(self, reference: np.ndarray) -> None:
         """Store the per-type reference magnitudes.
@@ -766,4 +799,8 @@ class SpinChannels(NativeOP):
                 "DPA4C spin reference must be finite and strictly positive, "
                 f"got {reference.tolist()}"
             )
-        self.spin_reference = reference.astype(PRECISION_DICT[self.precision.lower()])
+        set_buffer(
+            self,
+            "spin_reference",
+            reference.astype(PRECISION_DICT[self.precision.lower()]),
+        )

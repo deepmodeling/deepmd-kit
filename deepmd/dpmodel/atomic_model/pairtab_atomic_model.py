@@ -14,6 +14,12 @@ from deepmd.dpmodel.array_api import (
     xp_take_first_n,
     xp_take_rows,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+)
+from deepmd.dpmodel.common import (
+    to_numpy_array,
+)
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_sqrt,
 )
@@ -85,6 +91,8 @@ class PairTabAtomicModel(BaseAtomicModel):
     """
 
     uses_neighbor_slots = True
+    tab_info: Array
+    tab_data: Array
 
     def __init__(
         self,
@@ -100,21 +108,9 @@ class PairTabAtomicModel(BaseAtomicModel):
         self.tab_file = tab_file
         self.rcut = rcut
 
-        self.tab = PairTab(self.tab_file, rcut=rcut)
         self.ntypes = len(type_map)
         self.rcond = rcond
-
-        if self.tab_file is not None:
-            tab_info, tab_data = self.tab.get()
-            nspline, ntypes_tab = tab_info[-2:].astype(int)
-            self.tab_info = tab_info
-            self.tab_data = tab_data.reshape(ntypes_tab, ntypes_tab, nspline, 4)
-            if self.ntypes != ntypes_tab:
-                raise ValueError(
-                    "The `type_map` provided does not match the number of columns in the table."
-                )
-        else:
-            self.tab_info, self.tab_data = None, None
+        self._set_table(PairTab(self.tab_file, rcut=rcut))
 
         if isinstance(sel, int):
             self.sel = sel
@@ -122,6 +118,20 @@ class PairTabAtomicModel(BaseAtomicModel):
             self.sel = sum(sel)
         else:
             raise TypeError("sel must be int or list[int]")
+
+    def _set_table(self, tab: PairTab) -> None:
+        """Bind the spline coefficients and grid metadata to the model device."""
+        self.tab = tab
+        info, data = tab.get()
+        if info is not None:
+            nspline, ntypes = info[-2:].astype(int)
+            if self.ntypes != ntypes:
+                raise ValueError(
+                    "The `type_map` provided does not match the number of columns in the table."
+                )
+            data = data.reshape(ntypes, ntypes, nspline, 4)
+        set_buffer(self, "tab_info", info)
+        set_buffer(self, "tab_data", data)
 
     def fitting_output_def(self) -> FittingOutputDef:
         return FittingOutputDef(
@@ -199,13 +209,18 @@ class PairTabAtomicModel(BaseAtomicModel):
         )
 
     def serialize(self) -> dict:
-        dd = BaseAtomicModel.serialize(self)
+        # The source file supplies the metadata. A checkpoint owns the active
+        # grid and spline coefficients, stored flat in the portable record.
+        tab = self.tab.serialize()
+        tab["@variables"]["tab_info"] = to_numpy_array(self.tab_info)
+        tab["@variables"]["tab_data"] = to_numpy_array(self.tab_data).reshape(-1)
+        dd = super().serialize()
         dd.update(
             {
                 "@class": "Model",
                 "type": "pairtab",
                 "@version": 2,
-                "tab": self.tab.serialize(),
+                "tab": tab,
                 "rcut": self.rcut,
                 "sel": self.sel,
                 "type_map": self.type_map,
@@ -223,12 +238,7 @@ class PairTabAtomicModel(BaseAtomicModel):
         data["tab_file"] = None
         tab_model = super().deserialize(data)
 
-        tab_model.tab = tab
-        # Extract nspline/ntypes from the numpy source before setting on the
-        # model, because dpmodel_setattr may convert to torch tensor.
-        nspline, ntypes = tab.tab_info[-2:].astype(int)
-        tab_model.tab_info = tab.tab_info
-        tab_model.tab_data = tab.tab_data.reshape(ntypes, ntypes, nspline, 4)
+        tab_model._set_table(tab)
         return tab_model
 
     def compute_or_load_stat(

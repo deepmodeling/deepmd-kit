@@ -287,15 +287,15 @@ class TestStandardScalerConsistency:
             StandardScaler,
         )
 
-        from dpa_adapt.cv import (
-            _build_sklearn_head,
+        from dpa_adapt.utils.sklearn_heads import (
+            build_regressor,
         )
 
         rng = np.random.default_rng(42)
         X = rng.normal(size=(100, 32))
         y = rng.normal(size=(100,))
 
-        head1 = make_pipeline(StandardScaler(), _build_sklearn_head("ridge", seed=42))
+        head1 = build_regressor("ridge", seed=42)
         head1.fit(X, y)
         pred1 = head1.predict(X)
 
@@ -307,16 +307,26 @@ class TestStandardScalerConsistency:
 
 
 @pytest.fixture
-def fold_model(monkeypatch):
+def fold_model(monkeypatch, tmp_path):
     from types import (
         SimpleNamespace,
     )
 
-    monkeypatch.setattr(
-        "dpa_adapt.data.desc_cache.get_per_system_descriptor",
-        lambda system, **kwargs: system.features,
+    model = SimpleNamespace(
+        pretrained="model", model_branch=None, pooling="mean", cached=[]
     )
-    return SimpleNamespace(pretrained="model", model_branch=None, pooling="mean")
+
+    def cache(systems: list, **kwargs: object) -> list[Path]:
+        model.cached.extend(systems)
+        paths = []
+        for index, system in enumerate(systems):
+            path = tmp_path / f"features_{index}.npy"
+            np.save(path, system.features)
+            paths.append(path)
+        return paths
+
+    monkeypatch.setattr("dpa_adapt.descriptors.cache_descriptors", cache)
+    return model
 
 
 class TestManifestCV:
@@ -325,7 +335,7 @@ class TestManifestCV:
     )
     @pytest.mark.parametrize("label_key", ["energy", "bandgap"])
     def test_manifest_folds(
-        self, tmp_path, monkeypatch, granularity, expected, fold_model, label_key
+        self, tmp_path, granularity, expected, fold_model, label_key
     ):
         systems = _write_oer_tree(str(tmp_path), ["A", "B", "C", "D"], nsets=2)
         manifest = _make_manifest([["A"], ["B"], ["C"]], test=["D"])
@@ -336,11 +346,6 @@ class TestManifestCV:
                 Path(system._dpa_source) / "set.000" / "bandgap.npy",
                 system.data["energies"],
             )
-        cached = []
-        monkeypatch.setattr(
-            "dpa_adapt.finetuner.ensure_per_system_cache",
-            lambda selected, **kwargs: cached.extend(selected),
-        )
         model = fold_model
         result = cross_validate(
             model,
@@ -350,7 +355,7 @@ class TestManifestCV:
             min_groups_warn=4,
             granularity=granularity,
         )
-        assert sorted(_formula_to_group(cached)) == ["A", "A", "B", "B", "C", "C"]
+        assert sorted(_formula_to_group(model.cached)) == ["A", "A", "B", "B", "C", "C"]
         assert result["n_independent"] == 3
         assert any("Only 3 independent" in warning for warning in result["warnings"])
         np.testing.assert_allclose(result["test_mae"], expected, atol=1e-12)
@@ -394,7 +399,7 @@ def test_composition_pooling_weights_frames(fold_model, sizes):
     np.testing.assert_allclose(targets, [3])
 
 
-def test_half_precision_labels(tmp_path, monkeypatch, fold_model):
+def test_half_precision_labels(tmp_path, fold_model):
     from dpa_adapt.cv import (
         _fold_reader,
     )
@@ -405,9 +410,6 @@ def test_half_precision_labels(tmp_path, monkeypatch, fold_model):
         system.data["energies"] = np.tile(
             np.array([-1024, -1104], dtype=np.float16), 64
         )
-    monkeypatch.setattr(
-        "dpa_adapt.finetuner.ensure_per_system_cache", lambda *args, **kwargs: None
-    )
     result = cross_validate(
         fold_model,
         systems,
@@ -431,11 +433,11 @@ def test_sidecar_matches_each_coordinate_set(tmp_path, fold_model, sizes):
     from dpa_adapt.cv import (
         _fold_reader,
     )
+    from dpa_adapt.data.errors import (
+        DPADataError,
+    )
     from dpa_adapt.data.loader import (
         _SOURCE_ATTR,
-    )
-    from dpa_adapt.finetuner import (
-        DPADataError,
     )
 
     for idx, size in enumerate(sizes):
@@ -460,8 +462,8 @@ def test_standard_energy_matches_each_set(tmp_path: Path, fmt: str | None) -> No
     from dpa_adapt.data.errors import (
         DPADataError,
     )
-    from dpa_adapt.finetuner import (
-        _load_labels,
+    from dpa_adapt.data.loader import (
+        load_labels,
     )
 
     _write_system(str(tmp_path))
@@ -469,7 +471,7 @@ def test_standard_energy_matches_each_set(tmp_path: Path, fmt: str | None) -> No
     second = copytree(first, tmp_path / "set.001")
     systems = load_data(tmp_path, fmt=fmt)
     for key in ("energy", "energies"):
-        assert _load_labels(systems, key).size == 6
+        assert load_labels(systems, key).size == 6
     for folder, size in [(first, 2), (second, 4)]:
         np.save(folder / "energy.npy", np.ones((size, 1)))
     with pytest.raises(DPADataError, match=r"energy\.npy"):

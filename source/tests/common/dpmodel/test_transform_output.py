@@ -35,7 +35,7 @@ def _output_def(*, intensive: bool) -> FittingOutputDef:
 
 def test_mixed_precision_ghost_derivatives() -> None:
     """Fold two images of one owner into its FP32 force, virial and Hessian."""
-    from deepmd.pt_expt.model.edge_transform_output import (
+    from deepmd.model.edge_transform_output import (
         fit_output_to_model_output_graph as torch_output,
     )
 

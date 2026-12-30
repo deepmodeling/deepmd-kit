@@ -2,25 +2,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Generate the .pt2 test models of the compact canonical lower.
 
-A model frozen with the compact canonical lower is served by two entry
-points: the host ones, which build the compact canonical graph from
-coordinates, and the device-resident ``compute_canonical_graph_gpu``, which
-LAMMPS + Kokkos calls with the graph and the outputs already on the model
-device. Energy models reach it through ``DeepPotPTExpt`` and native-spin
-models through ``NativeSpinPTExpt``. The C++ cases built on them
-(``dpa4c_canonical_test_common.h``) evaluate the graph of the host entry
-points through the device-resident one, including the replay of repeated
-evaluations of a graph without halo nodes and a charge state applied at run
-time, and check the host entry points against the references written here.
+The host entry points construct the compact graph from coordinates.
+LAMMPS with Kokkos supplies the graph and output buffers on the model's
+device through ``compute_canonical_graph_gpu``. The DeepPot and DeepSpin
+cases in ``dpa4c_canonical_test_common.h`` compare both entry points and
+check the host outputs against the references generated here.
 
-Two model families are frozen. The fused operators of a compressed DPA4C
-evaluate it: its single-block descriptors are charge-conditioned and carry
-the rebuild of their frozen tables that ``set_charge_spin`` runs, and
-two-block counterparts without conditioning exercise halo exchange in the
-C/C++ and Kokkos suites. The graph forward of a DPA4 evaluates it: its
-two-block descriptors read the charge/spin condition as an input and the
-features of halo nodes through the border plan. The operators are fp32 CUDA
-kernels, so the fixtures are generated only where the suite has a GPU.
+Compressed single-block DPA4C models exercise graph replay without halos
+and the table rebuild triggered by ``set_charge_spin``. Two-block DPA4C
+models use the same fused kernels with halo exchange and no conditioning.
+The two-block DPA4 models read the charge and spin condition directly and
+exchange halo features through the border plan. All fixtures require the
+single-precision CUDA kernels.
 """
 
 from __future__ import (
@@ -169,7 +162,7 @@ def _make_dpa4c(
     config: dict, n_blocks: int, charge_conditioned: bool
 ) -> torch.nn.Module:
     """Use the smallest preset width compiled for each depth by default."""
-    from deepmd.pt_expt.model.get_model import (
+    from deepmd.model.factory import (
         get_model,
     )
 
@@ -222,7 +215,7 @@ def _build_dpa4(
     config: dict, n_blocks: int, charge_conditioned: bool
 ) -> torch.nn.Module:
     """Build a DPA4 model of ``config`` and open its zero-initialized parameters."""
-    from deepmd.pt_expt.model.get_model import (
+    from deepmd.model.factory import (
         get_model,
     )
 
@@ -312,9 +305,7 @@ def _check_metadata(
         assert md["dim_chg_spin"] == 2
         assert not md.get("charge_state_constants")
     if spin:
-        # The dispatch serves a native-spin archive without a with-comm
-        # artifact through NativeSpinPTExpt, whose device entry is the one
-        # the spin cases reach.
+        # The native-spin device entry point returns magnetic forces.
         assert md["spin_scheme"] == "native"
         assert "force_mag" in md["output_keys"]
 
@@ -396,7 +387,7 @@ def _write_ref(
 def main() -> None:
     prepare_runtime()
 
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 

@@ -17,13 +17,13 @@ from deepmd.config.type_map import (
 from deepmd.data.system import (
     DeepmdDataSystem,
 )
-from deepmd.dpmodel import (
-    NativeOP,
-)
 from deepmd.dpmodel.array_api import (
     Array,
     xp_take_first_n,
     xp_take_rows,
+)
+from deepmd.dpmodel.binding import (
+    layers,
 )
 from deepmd.dpmodel.common import (
     cast_precision,
@@ -54,11 +54,6 @@ from deepmd.dpmodel.neighbor.nlist import (
 from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
-from deepmd.dpmodel.nn.network import (
-    Identity,
-    NativeLayer,
-    NetworkCollection,
-)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -84,13 +79,13 @@ from .descriptor import (
 from .dpa1 import (
     DescrptBlockSeAtten,
     attention_tables,
+    load_attention_tables,
 )
-from .make_base_descriptor import (
+from .features import (
     GraphFeatures,
 )
 from .repformers import (
     DescrptBlockRepformers,
-    RepformerLayer,
 )
 from .se_t_tebd import (
     DescrptBlockSeTTebd,
@@ -396,7 +391,7 @@ class RepformerArgs:
 
 
 @BaseDescriptor.register("dpa2")
-class DescrptDPA2(NativeOP, BaseDescriptor):
+class DescrptDPA2(BaseDescriptor):
     r"""The DPA-2 descriptor[1]_.
 
     The DPA-2 descriptor combines a repinit block and a repformer block to extract
@@ -469,6 +464,10 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
        Comput Mater 10, 293 (2024). https://doi.org/10.1038/s41524-024-01493-2
     """
 
+    _repinit_cls = DescrptBlockSeAtten
+    _repinit_three_body_cls = DescrptBlockSeTTebd
+    _repformers_cls = DescrptBlockRepformers
+    _type_embedding_cls = TypeEmbedNet
     _update_sel_cls = UpdateSel
     _tabulate_points = staticmethod(tabulate_points)
 
@@ -505,7 +504,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         self.repinit_args = init_subclass_params(repinit, RepinitArgs)
         self.repformer_args = init_subclass_params(repformer, RepformerArgs)
 
-        self.repinit = DescrptBlockSeAtten(
+        self.repinit = self._repinit_cls(
             self.repinit_args.rcut,
             self.repinit_args.rcut_smth,
             self.repinit_args.nsel,
@@ -528,7 +527,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         )
         self.use_three_body = self.repinit_args.use_three_body
         if self.use_three_body:
-            self.repinit_three_body = DescrptBlockSeTTebd(
+            self.repinit_three_body = self._repinit_three_body_cls(
                 self.repinit_args.three_body_rcut,
                 self.repinit_args.three_body_rcut_smth,
                 self.repinit_args.three_body_sel,
@@ -548,7 +547,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             )
         else:
             self.repinit_three_body = None
-        self.repformers = DescrptBlockRepformers(
+        self.repformers = self._repformers_cls(
             self.repformer_args.rcut,
             self.repformer_args.rcut_smth,
             self.repformer_args.nsel,
@@ -605,7 +604,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         self.use_econf_tebd = use_econf_tebd
         self.use_tebd_bias = use_tebd_bias
         self.type_map = type_map
-        self.type_embedding = TypeEmbedNet(
+        self.type_embedding = self._type_embedding_cls(
             ntypes=ntypes,
             neuron=[self.repinit_args.tebd_dim],
             padding=True,
@@ -635,9 +634,9 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             self.repinit_out_dim += self.repinit_three_body.dim_out
 
         if self.repinit_out_dim == self.repformers.dim_in:
-            self.g1_shape_tranform = Identity()
+            self.g1_shape_tranform = layers(self).Identity()
         else:
-            self.g1_shape_tranform = NativeLayer(
+            self.g1_shape_tranform = layers(self).NativeLayer(
                 self.repinit_out_dim,
                 self.repformers.dim_in,
                 bias=False,
@@ -647,7 +646,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             )
         self.tebd_transform = None
         if self.add_tebd_to_repinit_out:
-            self.tebd_transform = NativeLayer(
+            self.tebd_transform = layers(self).NativeLayer(
                 self.repinit_args.tebd_dim,
                 self.repformers.dim_in,
                 bias=False,
@@ -766,7 +765,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         Array
             The ``(ntypes + 1, tebd_dim)`` table from ``type_embedding``.
         """
-        return self.type_embedding.call()
+        return self.type_embedding()
 
     def uses_compact_edge_pairs(self) -> bool:
         """Return whether any Repformer layer consumes pairs of edges."""
@@ -891,8 +890,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         if self.use_three_body:
             descrpt_list.append(self.repinit_three_body)
         for ii, descrpt in enumerate(descrpt_list):
-            descrpt.mean = mean[ii]
-            descrpt.stddev = stddev[ii]
+            descrpt.set_stat_mean_and_stddev(mean[ii], stddev[ii])
 
     def get_stat_mean_and_stddev(
         self,
@@ -986,7 +984,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             self.rcut_list,
             self.nsel_list,
         )
-        type_embedding = self.type_embedding.call()
+        type_embedding = self.type_embedding()
         g1_ext = xp.reshape(
             take_type_embedding(type_embedding, xp.reshape(atype_ext, (-1,))),
             (nframes, nall, self.tebd_dim),
@@ -1058,7 +1056,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             Flat atom types with shape (N,), including any halo rows.
         type_embedding
             (ntypes_with_padding, tebd_dim) type-embedding table. Defaults
-            to ``self.type_embedding.call()`` when not provided.
+            to ``self.type_embedding()`` when not provided.
         static_nnei
             Width of a shape-static, center-major graph from the fixed-width
             adapter. Compact graphs have no static width.
@@ -1115,13 +1113,13 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             return sliced, ns, None
 
         tebd_table = (
-            type_embedding if type_embedding is not None else self.type_embedding.call()
+            type_embedding if type_embedding is not None else self.type_embedding()
         )
         # The table remains on the gradient tape during the type lookup.
         atype_local = xp.asarray(atype, device=dev)
         g1_inp = take_type_embedding(tebd_table, atype_local)
         repinit_graph, repinit_width, repinit_slots = _block_graph(self.repinit)
-        g1, _ = self.repinit.call_graph(
+        g1, _ = self.repinit(
             repinit_graph,
             atype,
             type_embedding=tebd_table,
@@ -1134,15 +1132,13 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             three_graph, _, three_slots = _block_graph(three_body)
             if three_slots is None:
                 raise ValueError("Three-body RepInit requires a ranked neighborhood.")
-            g1_three = three_body.call_graph(
-                three_graph, atype, tebd_table, three_slots
-            )
+            g1_three = three_body(three_graph, atype, tebd_table, three_slots)
             g1 = xp.concat([g1, g1_three], axis=-1)
         g1 = self._project_repinit(g1, g1_inp)
         repformer_graph, repformer_width, repformer_slots = _block_graph(
             self.repformers
         )
-        g1, _, _, rot_mat, _ = self.repformers.call_graph(
+        g1, _, _, rot_mat, _ = self.repformers(
             repformer_graph,
             atype,
             g1,
@@ -1163,10 +1159,23 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         """Return whether geometric tabulated compression is active."""
         return self.geo_compress
 
+    @staticmethod
+    def _repinit_variables(block: DescrptBlockSeAtten | DescrptBlockSeTTebd) -> dict:
+        """Record the input statistics and networks common to both RepInit blocks."""
+        variables = {
+            "embeddings": block.embeddings.serialize(),
+            "env_mat": EnvMat(block.rcut, block.rcut_smth).serialize(),
+            "@variables": {
+                "davg": to_numpy_array(block["davg"]),
+                "dstd": to_numpy_array(block["dstd"]),
+            },
+        }
+        if block.tebd_input_mode == "strip":
+            variables["embeddings_strip"] = block.embeddings_strip.serialize()
+        return variables
+
     def serialize(self) -> dict:
-        repinit = self.repinit
         repformers = self.repformers
-        repinit_three_body = self.repinit_three_body
         data = {
             "@class": "Descriptor",
             "type": "dpa2",
@@ -1188,25 +1197,10 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             "g1_shape_tranform": self.g1_shape_tranform.serialize(),
         }
         if self.add_tebd_to_repinit_out:
-            data.update(
-                {
-                    "tebd_transform": self.tebd_transform.serialize(),
-                }
-            )
-        repinit_variable = {
-            "embeddings": repinit.embeddings.serialize(),
-            "env_mat": EnvMat(repinit.rcut, repinit.rcut_smth).serialize(),
-            "@variables": {
-                "davg": to_numpy_array(repinit["davg"]),
-                "dstd": to_numpy_array(repinit["dstd"]),
-            },
-        }
+            data["tebd_transform"] = self.tebd_transform.serialize()
+        repinit_variable = self._repinit_variables(self.repinit)
         if self._graph_lower_disabled:
             repinit_variable["@variables"]["graph_lower_disabled"] = True
-        if repinit.tebd_input_mode in ["strip"]:
-            repinit_variable.update(
-                {"embeddings_strip": repinit.embeddings_strip.serialize()}
-            )
         if self.compress:
             compress_dict: dict = {
                 "@variables": {
@@ -1222,7 +1216,8 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
                     to_numpy_array(i) for i in self.compress_info
                 ]
             repinit_variable["compress"] = compress_dict
-        repformers_variable = {
+        data["repinit_variable"] = repinit_variable
+        data["repformers_variable"] = {
             "g2_embd": repformers.g2_embd.serialize(),
             "repformer_layers": [layer.serialize() for layer in repformers.layers],
             "env_mat": EnvMat(repformers.rcut, repformers.rcut_smth).serialize(),
@@ -1231,33 +1226,9 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
                 "dstd": to_numpy_array(repformers["dstd"]),
             },
         }
-        data.update(
-            {
-                "repinit_variable": repinit_variable,
-                "repformers_variable": repformers_variable,
-            }
-        )
-        if self.use_three_body:
-            repinit_three_body_variable = {
-                "embeddings": repinit_three_body.embeddings.serialize(),
-                "env_mat": EnvMat(
-                    repinit_three_body.rcut, repinit_three_body.rcut_smth
-                ).serialize(),
-                "@variables": {
-                    "davg": to_numpy_array(repinit_three_body["davg"]),
-                    "dstd": to_numpy_array(repinit_three_body["dstd"]),
-                },
-            }
-            if repinit_three_body.tebd_input_mode in ["strip"]:
-                repinit_three_body_variable.update(
-                    {
-                        "embeddings_strip": repinit_three_body.embeddings_strip.serialize()
-                    }
-                )
-            data.update(
-                {
-                    "repinit_three_body_variable": repinit_three_body_variable,
-                }
+        if self.repinit_three_body is not None:
+            data["repinit_three_body_variable"] = self._repinit_variables(
+                self.repinit_three_body
             )
         return data
 
@@ -1268,92 +1239,44 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         check_version_compatibility(version, 4, 1)
         data.pop("@class")
         data.pop("type")
-        repinit_variable = data.pop("repinit_variable").copy()
-        repformers_variable = data.pop("repformers_variable").copy()
-        repinit_three_body_variable = (
-            data.pop("repinit_three_body_variable").copy()
-            if "repinit_three_body_variable" in data
-            else None
-        )
+        repinit_variable = data.pop("repinit_variable")
+        repformers_variable = data.pop("repformers_variable")
+        repinit_three_body_variable = data.pop("repinit_three_body_variable", None)
         type_embedding = data.pop("type_embedding")
         g1_shape_tranform = data.pop("g1_shape_tranform")
         tebd_transform = data.pop("tebd_transform", None)
-        add_tebd_to_repinit_out = data["add_tebd_to_repinit_out"]
+        repformer = data.pop("repformer_args").copy()
         if version < 3:
-            # compat with old version
-            data["repformer_args"]["use_sqrt_nnei"] = False
-            data["repformer_args"]["g1_out_conv"] = False
-            data["repformer_args"]["g1_out_mlp"] = False
+            repformer.update(use_sqrt_nnei=False, g1_out_conv=False, g1_out_mlp=False)
         data["repinit"] = RepinitArgs(**data.pop("repinit_args"))
-        data["repformer"] = RepformerArgs(**data.pop("repformer_args"))
-        # compat with version 1
-        if "use_tebd_bias" not in data:
-            data["use_tebd_bias"] = True
-        compress = repinit_variable.pop("compress", None)
+        data["repformer"] = RepformerArgs(**repformer)
+        data.setdefault("use_tebd_bias", True)
+        compress = repinit_variable.get("compress")
         obj = cls(**data)
-        obj.type_embedding = TypeEmbedNet.deserialize(type_embedding)
-        if add_tebd_to_repinit_out:
+        obj.type_embedding = cls._type_embedding_cls.deserialize(type_embedding)
+        linear = layers(cls).NativeLayer
+        if obj.add_tebd_to_repinit_out:
             assert isinstance(tebd_transform, dict)
-            obj.tebd_transform = NativeLayer.deserialize(tebd_transform)
+            obj.tebd_transform = linear.deserialize(tebd_transform)
         if obj.repinit_out_dim != obj.repformers.dim_in:
-            obj.g1_shape_tranform = NativeLayer.deserialize(g1_shape_tranform)
+            obj.g1_shape_tranform = linear.deserialize(g1_shape_tranform)
 
-        # deserialize repinit
-        statistic_repinit = repinit_variable.pop("@variables")
-        if statistic_repinit.get("graph_lower_disabled", False):
+        if repinit_variable["@variables"].get("graph_lower_disabled", False):
             obj.disable_graph_lower()
-        env_mat = repinit_variable.pop("env_mat")
-        tebd_input_mode = data["repinit"].tebd_input_mode
-        obj.repinit.embeddings = NetworkCollection.deserialize(
-            repinit_variable.pop("embeddings")
-        )
-        if tebd_input_mode in ["strip"]:
-            obj.repinit.embeddings_strip = NetworkCollection.deserialize(
-                repinit_variable.pop("embeddings_strip")
-            )
-        obj.repinit["davg"] = statistic_repinit["davg"]
-        obj.repinit["dstd"] = statistic_repinit["dstd"]
-
-        if data["repinit"].use_three_body:
-            # deserialize repinit_three_body
-            statistic_repinit_three_body = repinit_three_body_variable.pop("@variables")
-            env_mat = repinit_three_body_variable.pop("env_mat")
-            tebd_input_mode = data["repinit"].tebd_input_mode
-            obj.repinit_three_body.embeddings = NetworkCollection.deserialize(
-                repinit_three_body_variable.pop("embeddings")
-            )
-            if tebd_input_mode in ["strip"]:
-                obj.repinit_three_body.embeddings_strip = NetworkCollection.deserialize(
-                    repinit_three_body_variable.pop("embeddings_strip")
+        for block, record in (
+            (obj.repinit, repinit_variable),
+            (obj.repinit_three_body, repinit_three_body_variable),
+        ):
+            if block is not None:
+                block._restore_embeddings(
+                    record["@variables"],
+                    record["embeddings"],
+                    record.get("embeddings_strip"),
                 )
-            obj.repinit_three_body["davg"] = statistic_repinit_three_body["davg"]
-            obj.repinit_three_body["dstd"] = statistic_repinit_three_body["dstd"]
-
-        # deserialize repformers
-        statistic_repformers = repformers_variable.pop("@variables")
-        env_mat = repformers_variable.pop("env_mat")
-        repformer_layers = repformers_variable.pop("repformer_layers")
-        obj.repformers.g2_embd = NativeLayer.deserialize(
-            repformers_variable.pop("g2_embd")
-        )
-        obj.repformers["davg"] = statistic_repformers["davg"]
-        obj.repformers["dstd"] = statistic_repformers["dstd"]
-        obj.repformers.layers = [
-            RepformerLayer.deserialize(layer) for layer in repformer_layers
-        ]
+        obj.repformers._restore_variables(repformers_variable)
         if compress is not None:
-            obj._load_compress_data(compress)
+            load_attention_tables(obj, compress)
         return obj
-
-    def _load_compress_data(self, compress: dict) -> None:
-        """Load compression state from serialized data."""
-        variables = compress["@variables"]
-        self.type_embd_data = variables["type_embd_data"]
-        self.geo_compress = compress.get("geo_compress", False)
-        if self.geo_compress:
-            self.compress_data = variables["compress_data"]
-            self.compress_info = variables["compress_info"]
-        self.compress = True
 
     @classmethod
     def update_sel(

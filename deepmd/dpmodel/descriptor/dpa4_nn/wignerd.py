@@ -31,6 +31,9 @@ from deepmd.dpmodel.array_api import (
     xp_matmul,
     xp_take_along_axis,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+)
 from deepmd.dpmodel.common import (
     get_xp_precision,
 )
@@ -131,51 +134,21 @@ class WignerPolynomialCoefficients:
         self.derived_sign = derived_sign
 
 
-class WignerSmallOrderCoefficients:
+def _small_order_kernel_names(lmax: int) -> tuple[str, ...]:
+    """Name the polynomial tables through degree ten in increasing degree order.
+
+    The degree-two table contracts four quaternion components directly.
+    Higher degrees use monomial coefficients and their exponent tables.
+    Each even degree also stores the preceding odd degree in the same
+    monomial basis for a single matrix product.
     """
-    Precomputed low-order quaternion polynomial kernels in the SeZM packed basis.
-
-    Only kernels required by the owning ``WignerDCalculator`` are registered:
-
-    - ``C_l2`` stores the degree-4 tensor-contraction coefficients.
-    - ``C_l3`` .. ``C_l10`` store flattened monomial coefficient matrices.
-    - ``C_combined_l3l4`` lifts the ``l=3`` basis to degree 8 and stacks it with
-      ``l=4`` so both blocks can be produced by one matrix multiply.
-    - ``C_combined_l5l6`` applies the same degree-12 stacking for ``l=5,6``.
-    - ``C_combined_l7l8`` applies the same degree-16 stacking for ``l=7,8``.
-    - ``C_combined_l9l10`` applies the same degree-20 stacking for ``l=9,10``.
-    - ``exp_l3`` .. ``exp_l10`` store the monomial exponent tables used by the
-      runtime gather/prod path.
-    """
-
-    _EXTRA_KERNELS_BY_LMAX: ClassVar[tuple[tuple[int, tuple[str, ...]], ...]] = (
-        (3, ("C_l3", "exp_l3")),
-        (4, ("C_l4", "C_combined_l3l4", "exp_l4")),
-        (5, ("C_l5", "exp_l5")),
-        (6, ("C_l6", "C_combined_l5l6", "exp_l6")),
-        (7, ("C_l7", "exp_l7")),
-        (8, ("C_l8", "C_combined_l7l8", "exp_l8")),
-        (9, ("C_l9", "exp_l9")),
-        (10, ("C_l10", "C_combined_l9l10", "exp_l10")),
-    )
-
-    def __init__(
-        self,
-        *,
-        lmax: int,
-        kernels: dict[str, np.ndarray],
-    ) -> None:
-        for name in self.required_kernel_names(lmax):
-            setattr(self, name, kernels[name])
-
-    @classmethod
-    def required_kernel_names(cls, lmax: int) -> tuple[str, ...]:
-        """Return low-order kernel names required for ``lmax``."""
-        names = ["C_l2"]
-        for threshold, extra_names in cls._EXTRA_KERNELS_BY_LMAX:
-            if lmax >= threshold:
-                names.extend(extra_names)
-        return tuple(names)
+    names = ["C_l2"]
+    for degree in range(3, min(lmax, 10) + 1):
+        names.append(f"C_l{degree}")
+        if degree % 2 == 0:
+            names.append(f"C_combined_l{degree - 1}l{degree}")
+        names.append(f"exp_l{degree}")
+    return tuple(names)
 
 
 def _safe_norm_nd(x: Any, eps: float = 1e-7) -> Any:
@@ -427,12 +400,9 @@ class WignerDCalculator(NativeOP):
         self.poly_lmin = 11
         self.poly_offset = self.poly_lmin * self.poly_lmin
 
-        self.l1_perm = np.array([1, 2, 0], dtype=np.int64)
+        set_buffer(self, "l1_perm", np.array([1, 2, 0], dtype=np.int64))
         l1_sign = np.array([-1.0, -1.0, 1.0], dtype=np.float64)
-        self.l1_sign_outer = np.outer(l1_sign, l1_sign)
-
-        if self.lmax >= 2:
-            self.small_order_kernels = self._build_small_order_kernels(lmax=self.lmax)
+        set_buffer(self, "l1_sign_outer", np.outer(l1_sign, l1_sign))
 
         if self.lmax >= self.poly_lmin:
             self.poly_coeffs = self._precompute_wigner_coefficients(
@@ -446,10 +416,10 @@ class WignerDCalculator(NativeOP):
             U_re, U_im, U_re_t, U_im_t = self._assemble_block_diagonal_real_basis(
                 blocks
             )
-            self.poly_u_re = U_re
-            self.poly_u_im = U_im
-            self.poly_u_re_t = U_re_t
-            self.poly_u_im_t = U_im_t
+            set_buffer(self, "poly_u_re", U_re)
+            set_buffer(self, "poly_u_im", U_im)
+            set_buffer(self, "poly_u_re_t", U_re_t)
+            set_buffer(self, "poly_u_im_t", U_im_t)
 
         # Functional block-diagonal assembly: precompute a gather index mapping each
         # flat ``(row, col)`` of ``D_full`` to its slot in the concatenated per-degree
@@ -472,7 +442,11 @@ class WignerDCalculator(NativeOP):
             src = base + (local[:, None] * block_dim + local[None, :])
             full_idx[(rows * dim + cols).reshape(-1)] = src.reshape(-1)
             base += block_dim * block_dim
-        self.full_gather_idx = full_idx
+        set_buffer(self, "full_gather_idx", full_idx)
+
+        if self.lmax >= 2:
+            kernels = self._get_small_order_cache_cpu_fp64(self.lmax)
+            self._set_small_order_kernels(kernels)
 
     def call(self, edge_quaternion: Any) -> tuple[Any, Any]:
         """
@@ -702,26 +676,15 @@ class WignerDCalculator(NativeOP):
         if cls._SMALL_ORDER_CACHE_CPU_FP64 is None:
             cls._SMALL_ORDER_CACHE_CPU_FP64 = {}
         cache = cls._SMALL_ORDER_CACHE_CPU_FP64
-        required_names = WignerSmallOrderCoefficients.required_kernel_names(target_lmax)
+        required_names = _small_order_kernel_names(target_lmax)
         if any(name not in cache for name in required_names):
             cache.update(cls._generate_small_order_cache_cpu_fp64(target_lmax))
         return cache
 
-    @classmethod
-    def _build_small_order_kernels(
-        cls,
-        *,
-        lmax: int,
-    ) -> WignerSmallOrderCoefficients:
-        """Instantiate the specialized ``l=2..10`` kernels on the requested device/dtype."""
-        cache = cls._get_small_order_cache_cpu_fp64(lmax)
-        kernels = {}
-        for name in WignerSmallOrderCoefficients.required_kernel_names(lmax):
-            kernels[name] = cache[name]
-        return WignerSmallOrderCoefficients(
-            lmax=lmax,
-            kernels=kernels,
-        )
+    def _set_small_order_kernels(self, kernels: dict[str, np.ndarray]) -> None:
+        """Bind only the tables for the configured degrees on the calculator."""
+        for name in _small_order_kernel_names(self.lmax):
+            set_buffer(self, f"_small_order_{name}", kernels[name], persistent=False)
 
     @classmethod
     def _generate_small_order_cache_cpu_fp64(cls, lmax: int) -> dict[str, np.ndarray]:
@@ -1032,7 +995,7 @@ class WignerDCalculator(NativeOP):
         return self._build_monomial_matrix(
             powers,
             xp_asarray_nodetach(
-                xp, getattr(self.small_order_kernels, exp_name), device=device
+                xp, getattr(self, f"_small_order_{exp_name}"), device=device
             ),
         )
 
@@ -1057,7 +1020,7 @@ class WignerDCalculator(NativeOP):
         q4 = q2[..., :, :, None, None] * q2[..., None, None, :, :]
         c_l2 = xp_asarray_nodetach(
             xp,
-            self.small_order_kernels.C_l2,
+            self._small_order_C_l2,
             dtype=edge_quaternion.dtype,
             device=device,
         )
@@ -1075,7 +1038,7 @@ class WignerDCalculator(NativeOP):
         monomials = self._monomial_matrix(edge_quaternion, "exp_l3", 6)
         c = xp_asarray_nodetach(
             xp,
-            self.small_order_kernels.C_l3,
+            self._small_order_C_l3,
             dtype=edge_quaternion.dtype,
             device=device,
         )
@@ -1093,7 +1056,7 @@ class WignerDCalculator(NativeOP):
         monomials = self._monomial_matrix(edge_quaternion, "exp_l4", 8)
         c = xp_asarray_nodetach(
             xp,
-            self.small_order_kernels.C_combined_l3l4,
+            self._small_order_C_combined_l3l4,
             dtype=edge_quaternion.dtype,
             device=device,
         )
@@ -1110,7 +1073,7 @@ class WignerDCalculator(NativeOP):
         monomials = self._monomial_matrix(edge_quaternion, "exp_l5", 10)
         c = xp_asarray_nodetach(
             xp,
-            self.small_order_kernels.C_l5,
+            self._small_order_C_l5,
             dtype=edge_quaternion.dtype,
             device=device,
         )
@@ -1128,7 +1091,7 @@ class WignerDCalculator(NativeOP):
         monomials = self._monomial_matrix(edge_quaternion, "exp_l6", 12)
         c = xp_asarray_nodetach(
             xp,
-            self.small_order_kernels.C_combined_l5l6,
+            self._small_order_C_combined_l5l6,
             dtype=edge_quaternion.dtype,
             device=device,
         )
@@ -1145,11 +1108,11 @@ class WignerDCalculator(NativeOP):
         powers = self._precompute_powers(edge_quaternion, 14)
         monomials = self._build_monomial_matrix(
             powers,
-            xp_asarray_nodetach(xp, self.small_order_kernels.exp_l7, device=device),
+            xp_asarray_nodetach(xp, self._small_order_exp_l7, device=device),
         )
         c = xp_asarray_nodetach(
             xp,
-            self.small_order_kernels.C_l7,
+            self._small_order_C_l7,
             dtype=edge_quaternion.dtype,
             device=device,
         )
@@ -1167,11 +1130,11 @@ class WignerDCalculator(NativeOP):
         powers = self._precompute_powers(edge_quaternion, 16)
         monomials = self._build_monomial_matrix(
             powers,
-            xp_asarray_nodetach(xp, self.small_order_kernels.exp_l8, device=device),
+            xp_asarray_nodetach(xp, self._small_order_exp_l8, device=device),
         )
         c = xp_asarray_nodetach(
             xp,
-            self.small_order_kernels.C_combined_l7l8,
+            self._small_order_C_combined_l7l8,
             dtype=edge_quaternion.dtype,
             device=device,
         )
@@ -1188,11 +1151,11 @@ class WignerDCalculator(NativeOP):
         powers = self._precompute_powers(edge_quaternion, 18)
         monomials = self._build_monomial_matrix(
             powers,
-            xp_asarray_nodetach(xp, self.small_order_kernels.exp_l9, device=device),
+            xp_asarray_nodetach(xp, self._small_order_exp_l9, device=device),
         )
         c = xp_asarray_nodetach(
             xp,
-            self.small_order_kernels.C_l9,
+            self._small_order_C_l9,
             dtype=edge_quaternion.dtype,
             device=device,
         )
@@ -1210,11 +1173,11 @@ class WignerDCalculator(NativeOP):
         powers = self._precompute_powers(edge_quaternion, 20)
         monomials = self._build_monomial_matrix(
             powers,
-            xp_asarray_nodetach(xp, self.small_order_kernels.exp_l10, device=device),
+            xp_asarray_nodetach(xp, self._small_order_exp_l10, device=device),
         )
         c = xp_asarray_nodetach(
             xp,
-            self.small_order_kernels.C_combined_l9l10,
+            self._small_order_C_combined_l9l10,
             dtype=edge_quaternion.dtype,
             device=device,
         )

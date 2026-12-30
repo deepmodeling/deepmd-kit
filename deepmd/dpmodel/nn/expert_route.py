@@ -72,6 +72,10 @@ from deepmd.dpmodel.array_api import (
     xp_sigmoid,
     xp_softmax,
 )
+from deepmd.dpmodel.binding import (
+    parameter_list,
+    set_parameter,
+)
 from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
@@ -83,6 +87,10 @@ from deepmd.dpmodel.nn.expert_linear import (
     load_task_variables,
     pair_task_increments,
     task_variables,
+)
+from deepmd.dpmodel.nn.parameters import (
+    restore_parameters,
+    serialize_parameters,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -835,8 +843,7 @@ class ConditionRouter(NativeOP):
         Whether parameters are trainable.
     """
 
-    # Arrays that a backend trains.
-    PARAMETER_ATTRIBUTES = (
+    parameter_names = (
         "adamw_chg_spin",
         "adamw_element",
         "adamw_hidden",
@@ -868,35 +875,44 @@ class ConditionRouter(NativeOP):
         self.trainable = bool(trainable)
         prec = PRECISION_DICT[self.precision.lower()]
         rng = np.random.default_rng(seed)
+
+        def weight(name: str, value: np.ndarray | None) -> None:
+            set_parameter(self, name, value, trainable=self.trainable)
+
         # Unit-variance embeddings make ``u`` of order one.
-        self.adamw_chg_spin = (
+        weight(
+            "adamw_chg_spin",
             rng.normal(
                 0.0, 1.0 / math.sqrt(self.chg_spin_dim), (self.chg_spin_dim, self.dim)
             ).astype(prec)
             if self.chg_spin_dim
-            else None
+            else None,
         )
-        self.adamw_element = (
+        weight(
+            "adamw_element",
             rng.normal(0.0, 1.0, (self.n_elements, self.dim)).astype(prec)
             if self.n_elements
-            else None
+            else None,
         )
         n_hidden = self.layers - 1
-        self.adamw_hidden = (
+        weight(
+            "adamw_hidden",
             rng.normal(
                 0.0, 1.0 / math.sqrt(self.dim), (n_hidden, self.dim, self.dim)
             ).astype(prec)
             if n_hidden
-            else None
+            else None,
         )
-        self.hidden_bias = (
-            np.zeros((n_hidden, self.dim), dtype=prec) if n_hidden else None
+        weight(
+            "hidden_bias",
+            np.zeros((n_hidden, self.dim), dtype=prec) if n_hidden else None,
         )
         n_out = self.n_units * self.n_experts
-        self.adamw_head = rng.normal(
-            0.0, 1.0 / math.sqrt(self.dim), (self.dim, n_out)
-        ).astype(prec)
-        self.head_bias = np.zeros((n_out,), dtype=prec)
+        weight(
+            "adamw_head",
+            rng.normal(0.0, 1.0 / math.sqrt(self.dim), (self.dim, n_out)).astype(prec),
+        )
+        weight("head_bias", np.zeros((n_out,), dtype=prec))
 
     def call(
         self,
@@ -968,10 +984,6 @@ class ConditionRouter(NativeOP):
 
     def serialize(self) -> dict[str, Any]:
         """Serialize the router to a dict."""
-        variables = {}
-        for name in self.PARAMETER_ATTRIBUTES:
-            if getattr(self, name) is not None:
-                variables[name] = to_numpy_array(getattr(self, name))
         return {
             "@class": "ConditionRouter",
             "@version": 1,
@@ -986,7 +998,7 @@ class ConditionRouter(NativeOP):
                 "trainable": self.trainable,
                 "seed": None,
             },
-            "@variables": variables,
+            "@variables": serialize_parameters(self),
         }
 
     @classmethod
@@ -998,9 +1010,7 @@ class ConditionRouter(NativeOP):
             raise ValueError(f"Invalid class for ConditionRouter: {data_cls}")
         check_version_compatibility(int(data.pop("@version")), 1, 1)
         obj = cls(**data.pop("config"))
-        prec = PRECISION_DICT[obj.precision.lower()]
-        for name, value in data.pop("@variables").items():
-            setattr(obj, name, np.asarray(value, dtype=prec))
+        restore_parameters(obj, data.pop("@variables"))
         return obj
 
 
@@ -1025,6 +1035,7 @@ class ExpertComponent:
     :meth:`_scenario_charge_spin`.
     """
 
+    router_cls = ConditionRouter
     moe: dict[str, Any] | None
     ntypes: int
     type_map: list[str] | None
@@ -1097,11 +1108,17 @@ class ExpertComponent:
 
     # === Task and router ===
 
+    def _set_task_increments(
+        self, weights: list[np.ndarray], biases: list[np.ndarray]
+    ) -> None:
+        self.task_weight = parameter_list(self, weights, trainable=self._task_trainable)
+        self.task_bias = parameter_list(self, biases, trainable=self._task_trainable)
+
     def _reset_task_and_router(self) -> None:
         """Give every expert map a zero task increment and remove the router."""
-        self.task_weight, self.task_bias = init_task_increments(self._expert_maps())
+        self._set_task_increments(*init_task_increments(self._expert_maps()))
         self.expert_router: ConditionRouter | None = None
-        self.adam_task_embedding = None
+        set_parameter(self, "adam_task_embedding", None)
 
     def _init_task_and_router(
         self,
@@ -1126,11 +1143,12 @@ class ExpertComponent:
         trainable
             Whether the router is trainable.
         """
+        self._task_trainable = trainable
         self._reset_task_and_router()
         if self.moe is None or not self.moe["n_experts"]:
             return
         dim = self.moe["router"]["dim"]
-        self.expert_router = ConditionRouter(
+        self.expert_router = self.router_cls(
             n_units=len(self._expert_units()),
             n_experts=self.moe["n_experts"],
             dim=dim,
@@ -1141,8 +1159,11 @@ class ExpertComponent:
             seed=seed,
             trainable=trainable,
         )
-        self.adam_task_embedding = np.zeros(
-            (dim,), dtype=PRECISION_DICT[precision.lower()]
+        set_parameter(
+            self,
+            "adam_task_embedding",
+            np.zeros((dim,), dtype=PRECISION_DICT[precision.lower()]),
+            trainable=trainable,
         )
 
     def has_experts(self) -> bool:
@@ -1192,25 +1213,6 @@ class ExpertComponent:
         if router is not None and router.adamw_element is not None:
             banks.append(router.adamw_element)
         return banks, list(self.element_slot)
-
-    def adam_route_patterns(self) -> list[str]:
-        """
-        Name patterns, relative to the component, of the tensors that take the
-        AdamW path under HybridMuon.
-
-        The task increments of the maps are part of it: a task constrains them
-        only on the geometries its own data covers, so an orthogonalized step,
-        which moves every row of a matrix at the same rate, would grow them
-        into the directions no task labels. Adam moves a row in proportion to
-        its own gradient history, and the decoupled decay pulls an increment
-        that no data pushes back toward the shared weights.
-
-        Returns
-        -------
-        list[str]
-            One pattern naming the task increments, or nothing without MoE.
-        """
-        return [] if self.moe is None else ["task_weight."]
 
     # === Charge/spin state of the frames ===
 
@@ -1453,7 +1455,7 @@ class ExpertComponent:
         """
         variables = task_variables(self.task_weight, self.task_bias)
         if self.expert_router is not None:
-            for key, value in self.expert_router.serialize()["@variables"].items():
+            for key, value in serialize_parameters(self.expert_router).items():
                 variables[f"expert_router.{key}"] = value
             variables["adam_task_embedding"] = to_numpy_array(self.adam_task_embedding)
         return variables
@@ -1473,22 +1475,28 @@ class ExpertComponent:
         dict
             The variables that are not part of the task and the router.
         """
-        own = set(self._task_and_router_variables())
-        self.task_weight, self.task_bias = load_task_variables(
-            self._expert_maps(), variables
-        )
+        weights, biases = load_task_variables(self._expert_maps(), variables)
+        self._set_task_increments(weights, biases)
+        own = {f"task_weight.{i}" for i in range(len(weights))}
+        own.update(f"task_bias.{i}" for i in range(len(biases)))
         if self.expert_router is not None:
             prefix = "expert_router."
-            record = self.expert_router.serialize()
-            record["@variables"] = {
+            router_variables = {
                 key[len(prefix) :]: value
                 for key, value in variables.items()
                 if key.startswith(prefix)
             }
-            self.expert_router = type(self.expert_router).deserialize(record)
-            self.adam_task_embedding = np.asarray(
-                variables["adam_task_embedding"],
-                dtype=PRECISION_DICT[self.expert_router.precision.lower()],
+            restore_parameters(self.expert_router, router_variables)
+            own.update(prefix + name for name in router_variables)
+            own.add("adam_task_embedding")
+            set_parameter(
+                self,
+                "adam_task_embedding",
+                np.asarray(
+                    variables["adam_task_embedding"],
+                    dtype=PRECISION_DICT[self.expert_router.precision.lower()],
+                ),
+                trainable=self._task_trainable,
             )
         return {key: value for key, value in variables.items() if key not in own}
 

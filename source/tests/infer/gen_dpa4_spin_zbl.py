@@ -361,7 +361,7 @@ def _eval_and_check(dp, cell, label: str) -> dict:
 def main() -> None:
     prepare_runtime()
 
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 

@@ -146,8 +146,7 @@ class DescrptSeAttenV2(DescrptDPA1):
         seed: int | list[int] | None = None,
         lmax: int = 1,
     ) -> None:
-        DescrptDPA1.__init__(
-            self,
+        super().__init__(
             rcut,
             rcut_smth,
             sel,
@@ -184,7 +183,6 @@ class DescrptSeAttenV2(DescrptDPA1):
             seed=seed,
             lmax=lmax,
         )
-        self.compress = False
 
     def serialize(self) -> dict:
         """Serialize the descriptor with the fixed strip and smooth modes implicit."""

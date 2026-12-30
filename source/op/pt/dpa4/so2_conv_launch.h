@@ -9,10 +9,8 @@
 // head count -- is a runtime argument, which keeps the instantiation count at
 // ``lmax x focus_width`` rather than the product of the whole design family.
 //
-// Each ``(lmax, focus width)`` pair is explicitly instantiated in its own
-// translation unit (``so2_conv_c{32,64}_l{1..6}.cu``) so the twelve
-// instantiations compile in parallel; a single unit per width serializes six
-// degrees behind one ``nvcc`` invocation and dominates the build.
+// Each direction and shape in ``so2_conv_shapes.def`` has its own translation
+// unit so the expensive template instantiations can compile in parallel.
 
 #pragma once
 
@@ -21,10 +19,6 @@
 #include "so2_conv.cuh"
 
 namespace dpa4 {
-
-/// Focus widths with an instantiation.
-constexpr int kFocusDim32 = 32;
-constexpr int kFocusDim64 = 64;
 
 /// Weight-panel budget in floats. The double-buffered panel is the largest
 /// shared-memory allocation, so the budget is what holds several blocks
@@ -156,21 +150,15 @@ void conv_backward_launch(const ConvArgs& args,
                           float* g_alpha,
                           cudaStream_t stream);
 
-/// Expand ``macro(L, CF)`` over every instantiated shape.
-#define DPA4_CONV_FOR_EACH_SHAPE(macro)                                \
-  macro(1, 32) macro(2, 32) macro(3, 32) macro(4, 32) macro(5, 32)     \
-      macro(6, 32) macro(1, 64) macro(2, 64) macro(3, 64) macro(4, 64) \
-          macro(5, 64) macro(6, 64)
-
-#define DPA4_CONV_DECLARE(LV, CFV)                                    \
+#define DPA4_CONV(LV, CFV)                                            \
   extern template void conv_forward_launch<LV, CFV>(                  \
       const ConvArgs&, int, float*, float*, cudaStream_t);            \
   extern template void conv_backward_launch<LV, CFV>(                 \
       const ConvArgs&, int, const float*, const float*, const float*, \
       const float*, float*, float*, float*, float*, cudaStream_t);
 
-DPA4_CONV_FOR_EACH_SHAPE(DPA4_CONV_DECLARE)
+#include "so2_conv_shapes.def"
 
-#undef DPA4_CONV_DECLARE
+#undef DPA4_CONV
 
 }  // namespace dpa4

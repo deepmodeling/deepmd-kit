@@ -15,23 +15,17 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.nn.type_embed import TypeEmbedNet as TypeEmbedNetDP
 
 from .common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     ArrayAPITest,
     parameterized_cases,
 )
 
-if INSTALLED_PT_EXPT:
+if INSTALLED_TORCH:
     import torch
 
-    from deepmd.pt_expt.nn.type_embed import TypeEmbedNet as TypeEmbedNetPTExpt
+    from deepmd.model.nn.type_embed import TypeEmbedNet as TypeEmbedNetTorch
 else:
-    TypeEmbedNetPTExpt = None
-if INSTALLED_ARRAY_API_STRICT:
-    from ..array_api_strict.utils.type_embed import TypeEmbedNet as TypeEmbedNetStrict
-else:
-    TypeEmbedNetStrict = None
-
+    TypeEmbedNetTorch = None
 
 TYPE_EMBEDDING_CASE_FIELDS = (
     "resnet_dt",
@@ -98,8 +92,7 @@ class TestTypeEmbedding(ArrayAPITest, unittest.TestCase):
         }
 
     dp_class = TypeEmbedNetDP
-    pt_expt_class = TypeEmbedNetPTExpt
-    array_api_strict_class = TypeEmbedNetStrict
+    torch_class = TypeEmbedNetTorch
 
     @property
     def additional_data(self) -> dict:
@@ -115,13 +108,16 @@ class TestTypeEmbedding(ArrayAPITest, unittest.TestCase):
             self.rtol = self.atol = 1e-4
 
     def evaluate(self, model: Any, asarray: Callable) -> np.ndarray:
-        result = to_numpy_array(model())
+        # A type embedding has no array input to select its namespace.
+        table = model()
+        self.assertIsInstance(table, type(asarray(np.empty(0))))
+        result = to_numpy_array(table)
         if self.additional_data["padding"]:
             np.testing.assert_array_equal(result[-1], 0.0)
         return result
 
 
-@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
 class TestDpmodelElectronicConfigurationBackend(unittest.TestCase):
     """Exercise dpmodel with backend weights but portable NumPy constants."""
 

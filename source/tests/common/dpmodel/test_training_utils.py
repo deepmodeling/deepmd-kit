@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import pytest
 
-from deepmd.dpmodel.train.probability import (
+from deepmd.train.probability import (
     resolve_model_prob,
 )
 

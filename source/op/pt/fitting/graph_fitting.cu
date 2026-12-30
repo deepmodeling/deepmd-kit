@@ -104,7 +104,7 @@ __device__ __forceinline__ float sigmoid(float z) {
 }
 
 // Activation codes follow
-// deepmd.pt_expt.kernels.triton.dpa1.activation.ACT_CODES (0 = tanh, 1 = silu).
+// deepmd.kernels.triton.dpa1.activation.ACT_CODES (0 = tanh, 1 = silu).
 // Value and derivative are separate because the forward needs only the former
 // and the backward only the latter.
 template <int ACT>
@@ -3385,7 +3385,7 @@ torch::Tensor graph_fitting_energy_gradient(torch::Tensor x,
 namespace {
 
 // Queries of the freeze-time measurement of the fitting routes
-// (deepmd/pt_expt/kernels/fitting_routes.py) and of its tests. They answer for
+// (deepmd/kernels/fitting_routes.py) and of its tests. They answer for
 // CUDA device ``device``.
 
 /// The fingerprint that a fitting-route table measured on the device carries.

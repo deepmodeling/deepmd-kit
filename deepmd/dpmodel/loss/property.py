@@ -20,16 +20,20 @@ from deepmd.dpmodel.loss.loss import (
 from deepmd.dpmodel.loss.reduction import (
     absolute_error,
     frame_atom_counts,
-    label_frames,
     mask_rows,
     observed_mean,
     smooth_l1_error,
+)
+from deepmd.evaluation.reduction import (
+    Diagnostic,
+    label_frames,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
 )
 
 
+@Loss.register("property")
 class PropertyLoss(Loss):
     r"""Loss on property predictions.
 
@@ -209,13 +213,13 @@ class PropertyLoss(Loss):
         return loss, more_loss
 
     @property
-    def training_metric_names(self) -> tuple[str, ...]:
+    def training_metrics(self) -> dict[str, Diagnostic]:
         """Return the selected property metrics."""
-        return tuple(
-            name
+        return {
+            name: Diagnostic("frame")
             for name in ("smooth_mae", "mae", "mse", "rmse", "mape")
             if name in self.metric
-        )
+        }
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:

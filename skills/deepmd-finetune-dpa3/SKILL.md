@@ -38,7 +38,7 @@ dp train input.json --finetune pretrained.pt --use-pretrain-script
 For a multi-task source, choose the fitting head with the desired label definition and reference method. Replace `SOURCE_HEAD` with the inspected name or alias.
 
 ```bash
-dp train input.json --finetune pretrained.pt --model-branch SOURCE_HEAD --use-pretrain-script
+dp train input.json --finetune pretrained.pt --task SOURCE_HEAD --use-pretrain-script
 ```
 
 With a multi-task source and no selected branch, the first source branch supplies the descriptor and the fitting network is initialized afresh. `RANDOM` explicitly requests a fresh fitting network. Supply the target fitting configuration in that case.
@@ -60,9 +60,9 @@ Check the first updates and validation metrics for each task, including tasks wh
 Select the adapted checkpoint using validation data. For a multi-task target, explicitly select the same head for testing and freezing.
 
 ```bash
-dp test -m model.ckpt.pt --head TARGET_HEAD -s test_system -n 30
-dp freeze -c model.ckpt.pt --head TARGET_HEAD -o adapted.pt2
+dp test -m model.ckpt.pt --task TARGET_HEAD -s test_system -n 30
+dp freeze -c model.ckpt.pt --task TARGET_HEAD -o adapted.pt2
 dp test -m adapted.pt2 -s test_system -n 30
 ```
 
-Omit `--head` for a single-task target. Compare predictions before and after export and use [complete held-out evaluation](../deepmd-python-inference/references/held-out-evaluation.md) for the final report.
+Omit `--task` for a single-task target. Compare predictions before and after export and use [complete held-out evaluation](../deepmd-python-inference/references/held-out-evaluation.md) for the final report.

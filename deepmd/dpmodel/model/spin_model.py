@@ -11,6 +11,9 @@ from typing import (
 )
 
 import array_api_compat
+from typing_extensions import (
+    Self,
+)
 
 from deepmd.common import (
     get_hash,
@@ -23,6 +26,10 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_asarray_nodetach,
     xp_take_rows,
+)
+from deepmd.dpmodel.binding import (
+    set_buffer,
+    set_module,
 )
 from deepmd.dpmodel.common import (
     NativeOP,
@@ -102,7 +109,7 @@ class SpinModelBase:
 
     output_kind = "ener"
     full_graph_head = False
-    CONFIG_DERIVED_ARRAYS = ("spin_mask", "virtual_scale_mask")
+    _model_base = BaseModel
 
     def __init__(
         self,
@@ -110,6 +117,11 @@ class SpinModelBase:
         spin: Spin,
     ) -> None:
         super().__init__()
+        if backbone_model.atomic_model.requires_full_neighbor_list():
+            raise ValueError(
+                "Full-neighborhood descriptors require a native spin model. "
+                "Set spin.scheme to 'native' instead of 'deepspin'."
+            )
         if not backbone_model.atomic_output_def().is_energy():
             raise ValueError("Virtual spin requires a differentiable scalar energy.")
         if backbone_model.atomic_model.has_long_range():
@@ -117,7 +129,7 @@ class SpinModelBase:
                 "the virtual-atom spin scheme is not supported for a model with "
                 "a long-range module"
             )
-        self.backbone_model = backbone_model
+        set_module(self, "backbone_model", backbone_model)
         self.spin = spin
         # Virtual sites consume the backbone's finite neighbor slots.
         # Its statistics and vacuum reference use the same convention.
@@ -129,8 +141,10 @@ class SpinModelBase:
         self.ntypes_real = self.spin.ntypes_real
         # Both per-type tables follow from ``use_spin`` and ``virtual_scale``,
         # so they are rebuilt here rather than adopted from a checkpoint.
-        self.virtual_scale_mask = self.spin.get_virtual_scale_mask()
-        self.spin_mask = self.spin.get_spin_mask()
+        set_buffer(
+            self, "virtual_scale_mask", spin.get_virtual_scale_mask(), persistent=False
+        )
+        set_buffer(self, "spin_mask", spin.get_spin_mask(), persistent=False)
 
     @staticmethod
     def _to_xp(arr: Any, xp: Any, ref_arr: Any) -> Any:
@@ -219,7 +233,7 @@ class SpinModelBase:
             xp = array_api_compat.array_namespace(atype)
             pairs = xp.stack((index.real, index.virtual), axis=1)
             comm_dict = {**comm_dict, "site_index": pairs}
-        values = self.atomic_model.forward_common_atomic_graph(
+        values = self.atomic_model(
             sites,
             atype,
             fparam=fparam,
@@ -302,18 +316,6 @@ class SpinModelBase:
             stat_file_path,
             preset_observed_type=preset_observed_type,
         )
-
-    def adam_route_patterns(self) -> list[str]:
-        """Prefix the backbone's AdamW patterns with its parameter path."""
-        return [
-            f"backbone_model.{p}" for p in self.backbone_model.adam_route_patterns()
-        ]
-
-    def adamw_route_patterns(self) -> list[str]:
-        """Prefix the backbone's explicit AdamW override patterns with its parameter path."""
-        return [
-            f"backbone_model.{p}" for p in self.backbone_model.adamw_route_patterns()
-        ]
 
     def get_type_map(self) -> list[str]:
         """Get the type map."""
@@ -493,6 +495,14 @@ class SpinModelBase:
             "spin": self.spin.serialize(),
         }
 
+    @classmethod
+    def deserialize(cls, data: dict) -> Self:
+        """Restore the backbone and the virtual-site geometry together."""
+        return cls(
+            backbone_model=cls._model_base.deserialize(data["backbone_model"]),
+            spin=Spin.deserialize(data["spin"]),
+        )
+
     def _translate_eager_call(
         self,
         model_ret: dict[str, Array],
@@ -515,21 +525,11 @@ class SpinModelBase:
         return self.model_output_def().translated(self.output_kind)
 
 
+@BaseModel.register("spin_ener")
 class SpinModel(SpinModelBase, NativeOP):
     """NumPy energy predictions on paired spin sites."""
 
     call_lower_graph = Model.call_lower_graph
-
-    @classmethod
-    def deserialize(cls, data: dict) -> "SpinModel":
-        data = data.copy()
-        data.pop("type", None)
-        backbone_model_obj = BaseModel.deserialize(data["backbone_model"])
-        spin = Spin.deserialize(data["spin"])
-        return cls(
-            backbone_model=backbone_model_obj,
-            spin=spin,
-        )
 
     def forward_common_atomic_graph(
         self,

@@ -25,10 +25,9 @@ import numpy as np
 from deepmd.data.fields import (
     batch_find_flag,
     frame_point_count,
+    requirement_dtype,
 )
 from deepmd.env import (
-    GLOBAL_ENER_FLOAT_PRECISION,
-    GLOBAL_NP_FLOAT_PRECISION,
     LRU_CACHE_SIZE,
 )
 from deepmd.utils.path import (
@@ -197,13 +196,7 @@ class SetRows:
     ) -> tuple[np.float32, np.ndarray]:
         """Resolve one stored or defaulted column in model atom order."""
         column = self.source.column(key, requirement["must"])
-        dtype = requirement["dtype"]
-        if dtype is None:
-            dtype = (
-                GLOBAL_ENER_FLOAT_PRECISION
-                if requirement["high_prec"]
-                else GLOBAL_NP_FLOAT_PRECISION
-            )
+        dtype = requirement_dtype(requirement)
         ndof = requirement["ndof"]
         special = requirement.get("special_shape")
         if special == "frame_major":

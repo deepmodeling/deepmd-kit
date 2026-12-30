@@ -15,8 +15,7 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .common import (
@@ -24,18 +23,10 @@ from .common import (
     DescriptorTest,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.descriptor.se_e2_a import DescrptSeA as DescrptSeAPTExpt
+if INSTALLED_TORCH:
+    from deepmd.model.descriptor.se_e2_a import DescrptSeA as DescrptSeATorch
 else:
-    DescrptSeAPTExpt = None
-
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.descriptor.se_e2_a import (
-        DescrptSeA as DescrptSeAArrayAPIStrict,
-    )
-else:
-    DescrptSeAArrayAPIStrict = None
-
+    DescrptSeATorch = None
 
 SE_A_CASE_FIELDS = (
     "resnet_dt",
@@ -78,8 +69,7 @@ SE_A_CURATED_CASES = (
 @parameterized_cases(*SE_A_CURATED_CASES)
 class TestSeA(DescriptorAPITest, DescriptorTest, unittest.TestCase):
     dp_class = DescrptSeADP
-    pt_expt_class = DescrptSeAPTExpt
-    array_api_strict_class = DescrptSeAArrayAPIStrict
+    torch_class = DescrptSeATorch
     args = descrpt_se_a_args()
 
     @property
@@ -123,8 +113,7 @@ SE_A_STAT_CASES = (
 @parameterized_cases(*SE_A_STAT_CASES)
 class TestSeAStat(DescriptorTest, unittest.TestCase):
     dp_class = DescrptSeADP
-    pt_expt_class = DescrptSeAPTExpt
-    array_api_strict_class = DescrptSeAArrayAPIStrict
+    torch_class = DescrptSeATorch
     args = descrpt_se_a_args()
 
     @property

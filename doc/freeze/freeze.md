@@ -2,7 +2,8 @@
 
 Use `dp freeze` to export one trained model for inference. Keep the original
 `.pt` checkpoint if you need to resume training, fine-tune the model or
-export it for another device.
+export it for another device. When upgrading to DeePMD-kit 4, regenerate
+`.pt2` packages from the checkpoint on the target installation.
 
 ```bash
 dp freeze -c model.pt -o model.pt2
@@ -15,6 +16,15 @@ branch with `--task` (also accepted as `--head` or `--model-branch`).
 
 ```bash
 dp freeze -c multitask.pt --task water -o water.pt2
+```
+
+In Python, use `head` to select the same task. The function writes the
+model and returns the citation keys for that task.
+
+```python
+from deepmd.export.checkpoint import export_checkpoint
+
+citations = export_checkpoint("multitask.pt", "water.pt2", head="water")
 ```
 
 For a mixture-of-experts model with an active router, [merge the experts](../model/dpa4.md#merging-an-moe-model)

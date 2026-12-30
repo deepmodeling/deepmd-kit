@@ -37,21 +37,26 @@ them. A failing check is not permission to relax a goal.
 
 ## Locate the work
 
-| Concern                                              | Start in                                                                                     |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| User commands, inputs and presets                    | `deepmd/entrypoints/`, `deepmd/config/`                                                      |
-| Model mathematics, graph inputs and physical outputs | `deepmd/dpmodel/`                                                                            |
-| Parameters, execution and device implementations     | `deepmd/pt_expt/model/`, `deepmd/pt_expt/execution/`, `deepmd/pt_expt/kernels/`              |
-| Sampling, objectives, restart and metrics            | `deepmd/data/`, `deepmd/dpmodel/train/`, `deepmd/pt_expt/train/`, `deepmd/evaluation/`       |
-| Public predictions and frozen programs               | `deepmd/infer/`, `deepmd/pt_expt/infer/`, `deepmd/pt_expt/export/`                           |
-| Native algorithms, operators, SDK and simulators     | `source/lib/`, `source/op/`, `source/api_c/`, `source/api_cc/`, `source/lmp/`, `source/ipi/` |
+Start with a matching input, such as [SE-A water](examples/water/se_e2_a/input.json)
+or [DPA4 multi-task training](examples/water/dpa4/input_multitask_preset.json).
+Use `dp doc-train-input --out-type json_schema` for the accepted fields and
+`dp show model.pt --json` for a checkpoint's recorded tasks. Python test
+paths below are relative to `source/tests/`.
 
-Use `CONTRIBUTING.md` for setup, checks and contribution conventions.
-`skills/` contains the user workflows distributed with DeePMD-kit.
-Use the nearest behavior test under `source/tests/` or beside the native
-consumer. Run tests that write models in a scratch directory.
-For transferred scientific tasks, `source/tests/reference/` records
-independent inputs, parameters, predictions and derivative conventions.
+| Concern                       | Start in                                                       | First check                                                        |
+| ----------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------ |
+| Commands, inputs and presets  | `deepmd/main.py`, `deepmd/entrypoints/`, `deepmd/config/`      | Normalize an example in `common/test_examples.py`.                 |
+| Graphs, features and outputs  | `deepmd/dpmodel/`                                              | Check a small geometry in `common/dpmodel/` or `universal/`.       |
+| Parameters and execution      | `deepmd/model/`, `deepmd/execution/`, `deepmd/kernels/`        | Compare outputs in `consistent/` or gradients in `production/`.    |
+| Data, training and metrics    | `deepmd/data/`, `deepmd/train/`, `deepmd/evaluation/`          | Resume one step in `production/test_data_progress_restart.py`.     |
+| Predictions and deployment    | `deepmd/infer/`, `deepmd/export/`                              | Reload and predict in `production/infer/` or `production/export/`. |
+| Algorithms, operators and SDK | `source/lib/`, `source/op/`, `source/api_c/`, `source/api_cc/` | Load the built library in a client under `source/api_cc/tests/`.   |
+| Simulators                    | `source/lmp/`, `source/ipi/`                                   | Run the affected simulator case in its `tests/` directory.         |
+
+Use [CONTRIBUTING.md](CONTRIBUTING.md) for setup and checks. Run tests that
+write models from a scratch directory. Use `source/tests/reference/` for
+independent inputs, weights and physical predictions. The [user workflows](skills/)
+ship with the package.
 
 ## Deliver the change
 

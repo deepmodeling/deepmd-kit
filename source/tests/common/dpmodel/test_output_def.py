@@ -17,9 +17,6 @@ from deepmd.dpmodel.output_def import (
     apply_operation,
     check_var,
 )
-from deepmd.infer.deep_eval import (
-    ModelEvaluator,
-)
 
 
 class TestDef(unittest.TestCase):
@@ -44,7 +41,7 @@ class TestDef(unittest.TestCase):
         self.assertNotIn("energy_derv_c_mag", model_def.keys_derv_r())
         self.assertIn("energy_derv_c_mag_redu", model_def.keys_derv_c_redu())
         self.assertEqual(
-            ModelEvaluator._OUTPUT_KEYS["energy_derv_c_mag_redu"],
+            model_def.public_keys("ener")["energy_derv_c_mag_redu"][0],
             "virial_mag",
         )
         reduced_def = model_def["energy_derv_c_mag_redu"]
@@ -149,7 +146,6 @@ class TestDef(unittest.TestCase):
                 OutputVariableDef("energy", [1], **options)
 
     def test_model_decorator(self) -> None:
-        @model_check_output
         class Model(NativeOP):
             def output_def(self) -> ModelOutputDef:
                 energy = OutputVariableDef(
@@ -171,7 +167,9 @@ class TestDef(unittest.TestCase):
             "energy_derv_r": np.zeros((nf, nall, 1, 3)),
             "energy_derv_c": np.zeros((nf, nall, 1, 9)),
         }
-        model = Model()
+        checked = model_check_output(Model)
+        self.assertIs(checked, Model)
+        model = checked()
         self.assertIs(model(outputs), outputs)
         for key, shape in (
             ("energy_redu", (nf, nloc, 1)),
@@ -179,6 +177,7 @@ class TestDef(unittest.TestCase):
             ("energy_derv_r", (nf, nloc, 1)),
             ("energy_derv_r", (nf, nloc, 1, 3, 3)),
             ("energy_derv_r", (nf, nloc, 1, 4)),
+            ("energy_derv_c", (nf, nall, 1, 3)),
         ):
             with self.assertRaisesRegex(ValueError, "not matching"):
                 model({**outputs, key: np.zeros(shape)})
@@ -187,7 +186,6 @@ class TestDef(unittest.TestCase):
             model(outputs)
 
     def test_fitting_decorator(self) -> None:
-        @fitting_check_output
         class Fitting(NativeOP):
             def output_def(self) -> FittingOutputDef:
                 return FittingOutputDef([OutputVariableDef("energy", [1])])
@@ -195,7 +193,9 @@ class TestDef(unittest.TestCase):
             def call(self, energy: np.ndarray) -> dict:
                 return {"energy": energy}
 
-        fitting = Fitting()
+        checked = fitting_check_output(Fitting)
+        self.assertIs(checked, Fitting)
+        fitting = checked()
         energy = np.zeros((2, 3, 1))
         self.assertIs(fitting(energy)["energy"], energy)
         for shape in ((2, 1), (2, 3, 2)):

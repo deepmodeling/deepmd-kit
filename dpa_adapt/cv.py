@@ -10,7 +10,6 @@ from __future__ import (
 )
 
 import json
-import logging
 from pathlib import (
     Path,
 )
@@ -20,23 +19,22 @@ from typing import (
 )
 
 import numpy as np
-from sklearn.pipeline import (
-    make_pipeline,
-)
-from sklearn.preprocessing import (
-    StandardScaler,
-)
 
 from dpa_adapt.data.loader import (
     _get_source,
+    load_labels,
+)
+from dpa_adapt.evaluation import (
+    r2_score,
+)
+from dpa_adapt.utils.sklearn_heads import (
+    build_regressor,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
     )
-
-_LOG = logging.getLogger("dpa_adapt.cv")
 
 
 # ---------------------------------------------------------------------------
@@ -110,23 +108,6 @@ def _build_fold_groups(
 
 
 # ---------------------------------------------------------------------------
-# internal: sklearn head builder (delegates to shared factory)
-# ---------------------------------------------------------------------------
-
-
-def _build_sklearn_head(predictor_type: str, seed: int = 42) -> Any:
-    """Map a predictor type string to an sklearn estimator.
-
-    Delegates to ``dpa_adapt.utils.sklearn_heads.build_sklearn_head``.
-    """
-    from dpa_adapt.utils.sklearn_heads import (
-        build_sklearn_head,
-    )
-
-    return build_sklearn_head(predictor_type, seed=seed)
-
-
-# ---------------------------------------------------------------------------
 # internal: per-system lazy assembly (avoids loading all descriptors at once)
 # ---------------------------------------------------------------------------
 
@@ -153,22 +134,21 @@ def _fold_reader(
     systems: list, groups: list[str], label_key: str, granularity: str, model: Any
 ) -> Callable[[set[str]], tuple[np.ndarray, np.ndarray]]:
     """Pool compositions once or read frame descriptors on demand."""
-    from dpa_adapt.data.desc_cache import (
-        get_per_system_descriptor,
-    )
-    from dpa_adapt.finetuner import (
-        _load_labels,
+    from dpa_adapt.descriptors import (
+        cache_descriptors,
     )
 
-    def read(system: Any) -> tuple[np.ndarray, np.ndarray]:
-        desc = get_per_system_descriptor(
-            system,
-            pretrained=model.pretrained,
-            model_branch=model.model_branch,
-            pooling=model.pooling,
-            type_map=getattr(model, "type_map", None),
-        )
-        labels = _load_labels([system], label_key)
+    paths = cache_descriptors(
+        systems,
+        pretrained=model.pretrained,
+        model_branch=model.model_branch,
+        pooling=model.pooling,
+        type_map=getattr(model, "type_map", None),
+    )
+
+    def read(index: int) -> tuple[np.ndarray, np.ndarray]:
+        desc = np.load(paths[index])
+        labels = load_labels([systems[index]], label_key)
         if labels.shape not in ((len(desc),), (len(desc), 1)):
             raise ValueError(
                 f"Cross-validation requires one scalar per frame for {label_key!r}, got {labels.shape}."
@@ -180,7 +160,7 @@ def _fold_reader(
         for group, indices in _group_indices(groups).items():
             features, target, count = 0, 0, 0
             for index in indices:
-                x, y = read(systems[index])
+                x, y = read(index)
                 features = features + x.sum(axis=0, keepdims=True)
                 target += y.sum()
                 count += len(x)
@@ -191,9 +171,7 @@ def _fold_reader(
             rows = [pooled[group] for group in sorted(selected)]
         else:
             rows = [
-                read(system)
-                for system, group in zip(systems, groups, strict=True)
-                if group in selected
+                read(index) for index, group in enumerate(groups) if group in selected
             ]
         x, y = zip(*rows, strict=True)
         return np.concatenate(x), np.concatenate(y)
@@ -332,28 +310,19 @@ def cross_validate(
 ) -> dict:
     """Leak-proof cross-validation for dpdata systems.
 
-    For ``frozen_sklearn`` (the default code path for now), descriptors are
-    extracted **once** and a cheap sklearn head is trained per fold — even
-    ``cv=5`` completes in seconds.
-
-    Training paradigms (``frozen_head`` / ``finetune`` / ``mft``)
-    are expensive: each fold re-trains a full DeePMD model.  To prevent
-    accidental hour-long runs, *allow_expensive_cv* must be explicitly set
-    to ``True`` for those strategies when *cv* is an integer >= 2.  Otherwise
-    a ``ValueError`` is raised.  Non-blocking warnings about estimated runtime
-    are printed regardless.
+    Extract descriptors once, then fit a separate scikit-learn pipeline on
+    the training groups of each fold. Only ``frozen_sklearn`` is supported.
 
     Parameters
     ----------
     model : DPAFineTuner
         Estimator instance with a ``strategy`` attribute.
-    systems : list[str]
-        Validated system directory paths.
+    systems : list[dpdata.System]
+        Systems returned by ``load_dataset``.
     label_key : str
         Label filename under ``set.*/`` (default ``"energy"``).
     cv : str or int
-        ``"holdout"`` — single train/valid split.  Training paradigms default
-        to this.
+        ``"holdout"`` — single train/valid split.
         ``int >= 2`` — k-fold GroupKFold CV.  ``frozen_sklearn`` defaults to 5.
     group_by : str or list[str] or None
         ``"formula"`` (default) — extract formula from system path.
@@ -364,8 +333,7 @@ def cross_validate(
         ``"composition"`` — average descriptors and labels over all frames in
         each group selected by ``group_by``, yielding one prediction per group.
     allow_expensive_cv : bool
-        Must be ``True`` to run k-fold CV on a training paradigm.  Ignored
-        for ``frozen_sklearn``.
+        Ignored for ``frozen_sklearn``. Retraining DeePMD models is unsupported.
     min_groups_warn : int
         Emit a warning when the number of independent groups is below this
         threshold.  Default 30 is an empirical guideline (small-sample CV
@@ -387,7 +355,6 @@ def cross_validate(
     """
     # ---- resolve strategy ----
     strategy = getattr(model, "strategy", "frozen_sklearn")
-    is_cheap = strategy == "frozen_sklearn"
 
     if granularity not in ("frame", "composition"):
         raise ValueError(
@@ -420,22 +387,14 @@ def cross_validate(
     else:
         raise ValueError(f"cv must be 'holdout' or an int >= 2; got {cv!r}.")
 
-    # ---- expensive-cv guard (NON-interactive!) ----
-    if not is_cheap and n_splits >= 2 and not allow_expensive_cv:
-        raise ValueError(
-            f"{strategy} {n_splits}-fold CV requires re-training the model "
-            f"{n_splits} times, which may take hours on a single GPU. "
-            f"Pass allow_expensive_cv=True to proceed, or use "
-            f"cv='holdout' for a single train/valid split."
-        )
-    if not is_cheap and n_splits >= 2:
-        _LOG.warning(
-            "%s %d-fold CV will train %d models. "
-            "Estimated %s. This is a non-blocking warning — training proceeds.",
-            strategy,
-            n_splits,
-            n_splits,
-            _estimate_runtime(strategy, n_splits),
+    if strategy != "frozen_sklearn":
+        if n_splits >= 2 and not allow_expensive_cv:
+            raise ValueError(
+                f"{strategy} requires retraining for every fold. "
+                "allow_expensive_cv is disabled."
+            )
+        raise NotImplementedError(
+            "cross_validate supports only the frozen_sklearn strategy."
         )
 
     # ---- build fold assignments ----
@@ -469,72 +428,30 @@ def cross_validate(
                 train_groups = set(groups_sorted[:start]) | set(groups_sorted[end:])
                 fold_assignments.append((train_groups, val_groups))
 
-    # ---- ensure per-system descriptor cache (once, lazy) ----
-    # This reuses existing desc_mean.npy when present, extracts only missing
-    # systems one-by-one.  Peak memory is one system's descriptors at a time.
-    assemble = None
-    if is_cheap:
-        from dpa_adapt.finetuner import (
-            ensure_per_system_cache,
-        )
-
-        ensure_per_system_cache(
-            systems,
-            pretrained=model.pretrained,
-            model_branch=model.model_branch,
-            pooling=model.pooling,
-            type_map=getattr(model, "type_map", None),
-        )
-
-        assemble = _fold_reader(systems, groups, label_key, granularity, model)
-
-    # ---- per-fold loop (reads per-system cache on demand) ----
+    assemble = _fold_reader(systems, groups, label_key, granularity, model)
+    predictor_type = getattr(
+        model, "predictor_type", getattr(model, "predictor", "linear")
+    )
     train_mae_list, test_mae_list = [], []
     test_rmse_list, test_r2_list = [], []
 
     for train_groups, val_groups in fold_assignments:
-        if assemble is not None:
-            Xtr, ytr = assemble(train_groups)
-            Xva, yva = assemble(val_groups)
-            if Xtr.shape[0] == 0 or Xva.shape[0] == 0:
-                continue
+        Xtr, ytr = assemble(train_groups)
+        Xva, yva = assemble(val_groups)
+        if Xtr.shape[0] == 0 or Xva.shape[0] == 0:
+            continue
+        head = build_regressor(predictor_type, seed)
+        head.fit(Xtr, ytr)
 
-            predictor_type = getattr(model, "_predictor_type", None)
-            if predictor_type is None:
-                predictor_type = getattr(model, "predictor", "linear")
-                # Map the public API name to the internal _predictor_type
-                if predictor_type == "ridge":
-                    predictor_type = "linear"
-            head = make_pipeline(
-                StandardScaler(),
-                _build_sklearn_head(predictor_type, seed=seed),
-            )
-            head.fit(Xtr, ytr)
+        pred_tr = head.predict(Xtr)
+        pred_va = head.predict(Xva)
+        train_mae_list.append(float(np.mean(np.abs(pred_tr - ytr))))
+        test_mae_list.append(float(np.mean(np.abs(pred_va - yva))))
+        test_rmse_list.append(float(np.sqrt(np.mean((pred_va - yva) ** 2))))
+        test_r2_list.append(r2_score(pred_va, yva) if len(yva) >= 3 else float("nan"))
 
-            pred_tr = head.predict(Xtr)
-            pred_va = head.predict(Xva)
-
-            train_mae_list.append(float(np.mean(np.abs(pred_tr - ytr))))
-            test_mae_list.append(float(np.mean(np.abs(pred_va - yva))))
-            test_rmse_list.append(float(np.sqrt(np.mean((pred_va - yva) ** 2))))
-            if len(yva) >= 3:
-                ss_res = np.sum((pred_va - yva) ** 2)
-                ss_tot = np.sum((yva - yva.mean()) ** 2)
-                r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else float("nan")
-            else:
-                r2 = float("nan")
-            test_r2_list.append(r2)
-
-            # Release fold arrays before the next fold
-            del Xtr, ytr, Xva, yva, pred_tr, pred_va
-        else:
-            # Training paradigms — delegate to per-fold fit/evaluate.
-            # Phase 2 will wire this to DPATrainer / MFTFineTuner.
-            raise NotImplementedError(
-                "cross_validate for training paradigms "
-                "(frozen_head / finetune / mft) is not yet "
-                "implemented. Use frozen_sklearn for now."
-            )
+        # Release fold arrays before loading the next partition.
+        del Xtr, ytr, Xva, yva, pred_tr, pred_va
 
     # ---- warnings ----
     warnings: list[str] = []
@@ -572,17 +489,3 @@ def cross_validate(
         "warnings": warnings,
         "granularity": granularity,
     }
-
-
-# ---------------------------------------------------------------------------
-# internal: runtime estimate
-# ---------------------------------------------------------------------------
-
-
-def _estimate_runtime(strategy: str, n_splits: int) -> str:
-    per_run = {
-        "frozen_head": "~5-15 min/run",
-        "finetune": "~10-30 min/run",
-        "mft": "~20-60 min/run",
-    }.get(strategy, "unknown")
-    return f"{n_splits} x {per_run}"

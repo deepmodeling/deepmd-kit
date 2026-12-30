@@ -22,7 +22,7 @@ from deepmd.data.sampling import (
 from deepmd.data.system import (
     DeepmdDataSystem,
 )
-from deepmd.dpmodel.train.data import (
+from deepmd.train.data import (
     next_training_batch,
 )
 from deepmd.utils import random as dp_random

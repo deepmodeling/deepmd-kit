@@ -1,72 +1,47 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-# utils/sklearn_heads.py
-#
-# Single source of truth for building sklearn predictor heads.
-# Used by DPAFineTuner._fit_sklearn() and cv._build_sklearn_head().
+"""Scikit-learn pipelines shared by adaptation and cross-validation."""
 
-from typing import (
-    Any,
+from __future__ import (
+    annotations,
 )
 
+from typing import (
+    TYPE_CHECKING,
+)
 
-def build_sklearn_head(predictor_type: str, seed: int = 42, n_outputs: int = 1) -> Any:
-    """Build an sklearn estimator for the given predictor type.
+if TYPE_CHECKING:
+    from sklearn.pipeline import (
+        Pipeline,
+    )
 
-    Parameters
-    ----------
-    predictor_type : str
-        One of ``"rf"``, ``"linear"`` / ``"ridge"``, or ``"mlp"``.
-    seed : int
-        Random seed for reproducibility.
-    n_outputs : int
-        Number of output dimensions.  When > 1, ``"rf"`` and ``"ridge"``
-        are automatically wrapped in ``MultiOutputRegressor``.  ``"mlp"``
-        supports multi-output natively and ignores this parameter.
 
-    Returns
-    -------
-    estimator
-        An sklearn-compatible regressor (NOT wrapped in a Pipeline).
+def build_regressor(predictor_type: str, seed: int, n_outputs: int = 1) -> Pipeline:
+    """Scale pooled features and fit one estimator per output or a joint MLP."""
+    from sklearn.pipeline import (
+        make_pipeline,
+    )
+    from sklearn.preprocessing import (
+        StandardScaler,
+    )
 
-    Raises
-    ------
-    ValueError
-        If *predictor_type* is not recognised.
-    """
     if predictor_type in ("linear", "ridge"):
         from sklearn.linear_model import (
             Ridge,
         )
 
-        est = Ridge(alpha=1.0, random_state=seed)
-        if n_outputs > 1:
-            from sklearn.multioutput import (
-                MultiOutputRegressor,
-            )
-
-            return MultiOutputRegressor(est)
-        return est
-
-    if predictor_type == "rf":
+        estimator = Ridge(alpha=1.0, random_state=seed)
+    elif predictor_type == "rf":
         from sklearn.ensemble import (
             RandomForestRegressor,
         )
 
-        est = RandomForestRegressor(n_estimators=100, random_state=seed)
-        if n_outputs > 1:
-            from sklearn.multioutput import (
-                MultiOutputRegressor,
-            )
-
-            return MultiOutputRegressor(est)
-        return est
-
-    if predictor_type == "mlp":
+        estimator = RandomForestRegressor(n_estimators=100, random_state=seed)
+    elif predictor_type == "mlp":
         from sklearn.neural_network import (
             MLPRegressor,
         )
 
-        return MLPRegressor(
+        estimator = MLPRegressor(
             hidden_layer_sizes=(512, 512, 256),
             max_iter=2000,
             alpha=0.0,
@@ -76,8 +51,16 @@ def build_sklearn_head(predictor_type: str, seed: int = 42, n_outputs: int = 1) 
             validation_fraction=0.1,
             n_iter_no_change=20,
         )
+    else:
+        raise ValueError(
+            f"Unknown predictor type: {predictor_type!r}. "
+            "Supported: 'rf', 'linear'/'ridge', 'mlp'."
+        )
 
-    raise ValueError(
-        f"Unknown predictor type: {predictor_type!r}. "
-        "Supported: 'rf', 'linear'/'ridge', 'mlp'."
-    )
+    if n_outputs > 1 and predictor_type != "mlp":
+        from sklearn.multioutput import (
+            MultiOutputRegressor,
+        )
+
+        estimator = MultiOutputRegressor(estimator)
+    return make_pipeline(StandardScaler(), estimator)

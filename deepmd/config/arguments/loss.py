@@ -17,6 +17,7 @@ from deepmd.config.loss import (
 
 from .plugin import (
     ArgsPlugin,
+    ComponentVariant,
 )
 
 
@@ -746,10 +747,8 @@ def loss_variant_type_args() -> Variant:
         "Use `population` for per-atom electron populations."
     )
 
-    return Variant(
-        "type",
-        loss_args_plugin.get_all_argument(),
-        optional=True,
+    return ComponentVariant(
+        loss_args_plugin,
         default_tag="ener",
         doc=doc_loss,
     )

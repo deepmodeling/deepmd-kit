@@ -12,7 +12,8 @@ from deepmd.dpmodel.descriptor import (
 from deepmd.dpmodel.fitting import (
     InvarFitting,
 )
-from deepmd.dpmodel.model.spin_model import (
+from deepmd.dpmodel.model import (
+    EnergyModel,
     SpinModel,
 )
 from deepmd.dpmodel.spin import (
@@ -58,22 +59,8 @@ def _make_spin_model(
         default_fparam=default_fparam,
     )
 
-    from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-        DPAtomicModel,
-    )
-    from deepmd.dpmodel.common import (
-        NativeOP,
-    )
-    from deepmd.dpmodel.model.base_model import (
-        BaseModel,
-    )
-    from deepmd.dpmodel.model.make_model import (
-        make_model,
-    )
-
-    CM = make_model(DPAtomicModel, T_Bases=(NativeOP, BaseModel))
     spin = Spin(use_spin=use_spin, virtual_scale=virtual_scale)
-    backbone = CM(
+    backbone = EnergyModel(
         descriptor,
         fitting,
         type_map=type_map_backbone,

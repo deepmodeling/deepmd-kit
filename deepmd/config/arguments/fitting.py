@@ -22,6 +22,7 @@ from .experts import (
 )
 from .plugin import (
     ArgsPlugin,
+    ComponentVariant,
 )
 
 doc_vacuum_ref = (
@@ -685,10 +686,8 @@ def fitting_unimol_pretrain() -> list[Argument]:
 def fitting_variant_type_args() -> Variant:
     doc_descrpt_type = "The type of the fitting."
 
-    return Variant(
-        "type",
-        fitting_args_plugin.get_all_argument(),
-        optional=True,
+    return ComponentVariant(
+        fitting_args_plugin,
         default_tag="ener",
         doc=doc_descrpt_type,
     )

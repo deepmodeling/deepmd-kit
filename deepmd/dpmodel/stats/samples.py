@@ -16,6 +16,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.batch import (
+    normalize_training_batch,
+)
 from deepmd.data.distance import (
     select_frames,
 )
@@ -23,9 +26,6 @@ from deepmd.data.group import (
     _get_stat_batch,
     _get_stat_nsystems,
     _get_stat_pass_length,
-)
-from deepmd.dpmodel.batch import (
-    normalize_training_batch,
 )
 
 log = logging.getLogger(__name__)

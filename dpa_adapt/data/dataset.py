@@ -10,29 +10,23 @@ from __future__ import (
 )
 
 import logging
-from pathlib import (
-    Path,
+from typing import (
+    TYPE_CHECKING,
 )
-
-import dpdata
 
 from dpa_adapt.data.errors import (
     DPADataError,
 )
 from dpa_adapt.data.loader import (
+    _DataInput,
     _resolve_label_key,
     load_data,
 )
 
-_LOG = logging.getLogger("dpa_adapt.data.dataset")
+if TYPE_CHECKING:
+    import dpdata
 
-_DataInput = (
-    str
-    | Path
-    | dpdata.System
-    | dpdata.LabeledSystem
-    | list[str | Path | dpdata.System | dpdata.LabeledSystem]
-)
+_LOG = logging.getLogger(__name__)
 
 
 def load_dataset(
@@ -85,7 +79,7 @@ def load_dataset(
 
         # Fallback: custom labels such as "homo.npy"/"bandgap.npy" under set.*/
         # are not generally loaded into dpdata.System.data, so check for the
-        # label file directly (shared discovery with _load_labels()).
+        # label file directly (shared discovery with load_labels()).
         source = _get_source(system)
         if source is not None and _find_label_npys(source, resolved_key):
             validated.append(system)

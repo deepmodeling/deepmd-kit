@@ -40,38 +40,9 @@ from deepmd.dpmodel.neighbor.graph.graph import (
 from deepmd.dpmodel.neighbor.graph.segment import (
     segment_sum,
 )
-
-
-def _as_mask(value: Array | float) -> Array | bool:
-    if isinstance(value, (int, float)) or (
-        array_api_compat.is_numpy_array(value) and value.ndim == 0
-    ):
-        return bool(value)
-    xp = array_api_compat.array_namespace(value)
-    return xp.astype(value, xp.bool, copy=False)
-
-
-def label_frames(labels: Mapping[str, Any], *keys: str) -> Array | bool:
-    """Intersect available labels and real frames for one loss term.
-
-    Homogeneous batches keep a scalar flag. A mixed field or a frame mask
-    produces a boolean array with shape (nf,). The intersection is taken
-    before reducing over frames, since dependent labels must occur together.
-    """
-    mask = labels.get("frame_mask")
-    if mask is not None:
-        mask = _as_mask(mask)
-    for key in keys:
-        found = _as_mask(labels.get("find_" + key, False))
-        mask = found if mask is None else mask & found
-    return True if mask is None else mask
-
-
-def has_labels(frames: Array | bool) -> Array | bool:
-    """Return a scalar availability flag on the original device."""
-    if getattr(frames, "ndim", 0) == 0:
-        return frames
-    return array_api_compat.array_namespace(frames).any(frames)
+from deepmd.evaluation.reduction import (
+    as_mask,
+)
 
 
 def frame_atom_counts(
@@ -111,7 +82,7 @@ def label_atoms(
         xp = array_api_compat.array_namespace(frames)
         if frame_id is None:
             if mask is not None:
-                active = xp.reshape(_as_mask(mask), (frames.shape[0], -1))
+                active = xp.reshape(as_mask(mask), (frames.shape[0], -1))
                 return xp.reshape(active & frames[:, None], (-1,))
             nodes = xp.reshape(
                 xp.broadcast_to(frames[:, None], (frames.shape[0], natoms)), (-1,)
@@ -121,7 +92,7 @@ def label_atoms(
     if mask is None:
         return nodes
     xp = array_api_compat.array_namespace(mask)
-    active = xp.reshape(_as_mask(mask), (-1,))
+    active = xp.reshape(as_mask(mask), (-1,))
     return active if nodes is True else active & nodes
 
 
@@ -222,7 +193,7 @@ def masked_atom_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
     """
     xp = array_api_compat.array_namespace(elem)
     values = xp.reshape(elem, (-1, ncomp))
-    rows = xp.reshape(_as_mask(maskf), (-1,))
+    rows = xp.reshape(as_mask(maskf), (-1,))
     return observed_mean(mask_rows(values, rows), rows)
 
 
@@ -230,7 +201,7 @@ def mask_pairs(elem: Array, mask: Array, ncomp: int) -> Array:
     """Exclude rows and columns belonging to absent sites of a pair matrix."""
     xp = array_api_compat.array_namespace(elem)
     nf, natoms = mask.shape
-    active = _as_mask(mask)
+    active = as_mask(mask)
     pairs = active[:, :, None, None, None] & active[:, None, None, :, None]
     matrix = xp.reshape(elem, (nf, natoms, ncomp, natoms, ncomp))
     return xp.reshape(xp.where(pairs, matrix, 0.0), elem.shape)

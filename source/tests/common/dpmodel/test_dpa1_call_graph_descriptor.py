@@ -43,7 +43,7 @@ def _assert_ranked_features(
     xyz = ext_coord.reshape(*ext_atype.shape, 3)
     neighbors = xyz[np.arange(len(xyz))[:, None, None], nlist]
     distance = np.linalg.norm(neighbors - xyz[:, : atype.shape[1], None], axis=-1)
-    valid = (nlist >= 0) & dd.se_atten.emask.build_type_exclude_mask(nlist, ext_atype)
+    valid = (nlist >= 0) & dd.se_atten.emask(nlist, ext_atype)
     expected = compute_smooth_weight(distance, dd.get_rcut_smth(), dd.get_rcut())
     np.testing.assert_allclose(sw[..., 0], expected * valid, rtol=1e-12, atol=1e-12)
 

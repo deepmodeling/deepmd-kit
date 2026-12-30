@@ -28,6 +28,7 @@ from .base_model import (
 )
 
 
+@BaseModel.register("frozen")
 class FrozenModel(NativeOP, BaseModel):
     """Load model from a frozen model file, which cannot be trained.
 
@@ -51,7 +52,7 @@ class FrozenModel(NativeOP, BaseModel):
         from deepmd.dpmodel.serialization import (
             deserialize_model,
         )
-        from deepmd.infer.reader import (
+        from deepmd.export.reader import (
             read_model,
         )
 

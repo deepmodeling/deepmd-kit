@@ -9,15 +9,15 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .common import (
     LossTest,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.runtime.tensor import (
+if INSTALLED_TORCH:
+    from deepmd.execution.runtime.tensor import (
         to_torch_tensor,
     )
 
@@ -99,6 +99,6 @@ class TestEnerSpin(LossTest, unittest.TestCase):
         outputs = self._evaluate(self._loss(), self.predict, self.label)
         for key in expected:
             self.assertEqual(float(outputs[key]), 0.0)
-        if INSTALLED_PT_EXPT:
+        if INSTALLED_TORCH:
             predict = {k: to_torch_tensor(v) for k, v in self.predict.items()}
             self._check_outputs(predict, to_torch_tensor)

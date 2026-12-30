@@ -2,7 +2,6 @@
 """Shared parameters and task-specific settings for multi-task models."""
 
 from collections.abc import (
-    Callable,
     Collection,
     Iterator,
     Mapping,
@@ -37,7 +36,6 @@ def cascade_top_level_defaults(model_config: dict[str, Any]) -> None:
 
 def preprocess_shared_params(
     model_config: dict[str, Any],
-    get_class_name: Callable[[str, dict[str, Any]], type],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Expand ``shared_dict`` references and generate runtime sharing links.
 
@@ -48,101 +46,66 @@ def preprocess_shared_params(
         ``shared_dict``. String references to shared components and settings
         are replaced in-place by their configurations. Top-level defaults
         apply to every branch without an explicit value.
-    get_class_name : Callable[[str, dict[str, Any]], type]
-        Resolve the class of a shared component.
 
     Returns
     -------
     model_config : dict[str, Any]
         The input configuration with shared references expanded.
     shared_links : dict[str, Any]
-        Each referenced component of ``shared_dict`` maps to its resolved
-        class and the branches linked to it, sorted by sharing level.
+        Each referenced component of ``shared_dict`` maps to its ordered
+        task links. Its implementation is selected when building the model.
 
     Raises
     ------
     ValueError
         If branches do not all define the same type map in the same order.
     """
-    assert "model_dict" in model_config, "only multi-task model can use this method!"
     cascade_top_level_defaults(model_config)
-
+    branches = model_config["model_dict"]
     shared_dict = model_config.get("shared_dict", {})
     shared_links: dict[str, Any] = {}
 
-    def replace_one_item(
-        params_dict: dict[str, Any] | list[Any],
-        model_key: str,
-        key_type: str,
-        key_in_dict: str,
-        suffix: str = "",
-        index: int | None = None,
-    ) -> None:
-        shared_type = key_type
-        shared_key = key_in_dict
-        shared_level = 0
-        if ":" in key_in_dict:
-            shared_key = key_in_dict.split(":")[0]
-            shared_level = int(key_in_dict.split(":")[1])
-        assert shared_key in shared_dict, (
-            f"Appointed {shared_type} {shared_key} are not in the shared_dict! "
-            "Please check the input params."
-        )
-        if index is None:
-            assert isinstance(params_dict, dict)
-            params_dict[shared_type] = deepcopy(shared_dict[shared_key])
-        else:
-            params_dict[index] = deepcopy(shared_dict[shared_key])
-        if shared_type in SHARED_COMPONENTS:
-            if shared_key not in shared_links:
-                shared_links[shared_key] = {
-                    "type": get_class_name(shared_type, shared_dict[shared_key]),
-                    "links": [],
-                }
-            shared_links[shared_key]["links"].append(
+    def resolve(reference: str, task: str, field: str, suffix: str = "") -> Any:
+        name, separator, level = reference.partition(":")
+        if name not in shared_dict:
+            raise ValueError(
+                f"Task {task!r} references {field} {name!r} missing from shared_dict."
+            )
+        if field in SHARED_COMPONENTS:
+            group = shared_links.setdefault(name, {"links": []})
+            group["links"].append(
                 {
-                    "model_key": model_key,
-                    "shared_type": shared_type + suffix,
-                    "shared_level": shared_level,
+                    "model_key": task,
+                    "shared_type": field + suffix,
+                    "shared_level": int(level) if separator else 0,
                 }
             )
+        return deepcopy(shared_dict[name])
 
-    for model_key in model_config["model_dict"]:
-        model_params_item = model_config["model_dict"][model_key]
-        for item_key in model_params_item:
-            if item_key not in SHARED_ENTRIES:
+    for task, branch in branches.items():
+        for field, value in branch.items():
+            if field not in SHARED_ENTRIES:
                 continue
-            item_params = model_params_item[item_key]
-            if isinstance(item_params, str):
-                replace_one_item(model_params_item, model_key, item_key, item_params)
-            elif (
-                isinstance(item_params, dict)
-                and item_params.get("type", "") == "hybrid"
-            ):
-                for ii, hybrid_item in enumerate(item_params["list"]):
-                    if isinstance(hybrid_item, str):
-                        replace_one_item(
-                            model_params_item[item_key]["list"],
-                            model_key,
-                            item_key,
-                            hybrid_item,
-                            suffix=f"_hybrid_{ii}",
-                            index=ii,
-                        )
+            if isinstance(value, str):
+                branch[field] = resolve(value, task, field)
+            elif isinstance(value, dict) and value.get("type") == "hybrid":
+                value["list"] = [
+                    resolve(item, task, field, f"_hybrid_{index}")
+                    if isinstance(item, str)
+                    else item
+                    for index, item in enumerate(value["list"])
+                ]
 
     # Spin models provide more general type embeddings and precede other
     # branches when selecting the base for parameter sharing.
-    for shared_key in shared_links:
-        shared_links[shared_key]["links"] = sorted(
-            shared_links[shared_key]["links"],
-            key=lambda x: (
-                x["shared_level"]
-                - ("spin" in model_config["model_dict"][x["model_key"]]) * 100
-            ),
+    for group in shared_links.values():
+        group["links"].sort(
+            key=lambda link: (
+                "spin" not in branches[link["model_key"]],
+                link["shared_level"],
+            )
         )
-    type_maps = [
-        params.get("type_map") for params in model_config["model_dict"].values()
-    ]
+    type_maps = [params.get("type_map") for params in branches.values()]
     if (
         not type_maps
         or type_maps[0] is None

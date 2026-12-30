@@ -2,19 +2,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Generate ``deeppot_*_corrupt_with_comm.pt2`` fixtures.
 
-The fixtures are copies of the corresponding multi-rank ``.pt2`` archives
-in which the nested ``model/data/deepmd/forward_lower_with_comm.pt2`` entry has
-been overwritten with garbage bytes. The outer metadata still claims
-``has_comm_artifact: true``, so:
-
-- ``DeepPotPTExpt::init`` / ``DeepSpinPTExpt::init`` exercise the
-  try/catch fallback path on the with-comm AOTI loader.
-- Single-rank dispatch (``nswap == 0``) keeps working via the regular
-  artifact.
-- Multi-rank dispatch (``nswap > 0``) rejects the unavailable MPI
-  ghost-embedding exchange.
-
-Consumed by ``source/api_cc/tests/test_with_comm_load_failure_ptexpt.cc``.
+Each archive declares a communication program but contains invalid bytes
+in its nested ``forward_lower_with_comm.pt2``. The potential and virtual-spin
+models can still run the ordinary program on one rank. Requests with
+``nprocs > 1`` must reject the unavailable program, even on ranks without
+local swaps. See ``source/api_cc/tests/test_with_comm_load_failure.cc``.
 """
 
 import os

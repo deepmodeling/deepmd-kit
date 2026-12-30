@@ -123,10 +123,10 @@ dp train input.json --restart model.ckpt.pt
 Choose the checkpoint by validation results. The following commands compare a single-head energy model and its compiled export on a small labeled sample.
 
 ```bash
-dp show model.ckpt.pt descriptor fitting-net type-map
+dp show model.ckpt.pt descriptor fitting-net type-map --json
 dp test -m model.ckpt.pt -s test_system -n 30 -d checkpoint_sample
 dp freeze -c model.ckpt.pt -o model.pt2
 dp test -m model.pt2 -s test_system -n 30 -d exported_sample
 ```
 
-For a multi-task checkpoint, inspect `dp show model.ckpt.pt model-branch` and specify `--head NAME` when testing the checkpoint and freezing. The export contains one head. Use the [artifact guide](../deepmd-python-inference/references/model-artifacts.md) for export options. Check [all held-out data](../deepmd-python-inference/references/held-out-evaluation.md) before reporting generalization errors.
+For a multi-task checkpoint, inspect `dp show model.ckpt.pt model-branch` and specify `--task NAME` when testing the checkpoint and freezing. The export contains one head. Use the [artifact guide](../deepmd-python-inference/references/model-artifacts.md) for export options. Check [all held-out data](../deepmd-python-inference/references/held-out-evaluation.md) before reporting generalization errors.

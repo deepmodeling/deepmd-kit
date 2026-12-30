@@ -23,10 +23,12 @@ from deepmd.data.stat_file import (
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
-    NativeOP,
 )
 from deepmd.dpmodel.array_api import (
     Array,
+)
+from deepmd.dpmodel.binding import (
+    set_buffer,
 )
 from deepmd.dpmodel.common import (
     get_xp_precision,
@@ -42,7 +44,6 @@ from deepmd.dpmodel.nn.expert_route import (
 )
 from deepmd.dpmodel.nn.network import (
     ExpertFittingNet,
-    FittingNet,
     NetworkCollection,
 )
 from deepmd.dpmodel.nn.seed import (
@@ -81,7 +82,7 @@ def require_rotation_matrix(gr: Array | None, descriptor: Array, width: int) -> 
     return xp.astype(gr, descriptor.dtype, copy=False)
 
 
-class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
+class GeneralFitting(ExpertComponent, BaseFitting):
     r"""General fitting class.
 
     Parameters
@@ -161,11 +162,27 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         ``mixed_types`` and excludes the case embedding.
     """
 
-    # Deployment constants kept out of checkpoints; see
-    # :meth:`fold_vacuum_reference`. A subclass extends this tuple rather than
-    # replacing it.
-    CONFIG_DERIVED_ARRAYS = ("vacuum_table",)
+    _atom_exclude_mask_cls = AtomExcludeMask
+    _network_collection = NetworkCollection
+    _variable_names = (
+        "bias_atom_e",
+        "fparam_avg",
+        "fparam_inv_std",
+        "aparam_avg",
+        "aparam_inv_std",
+        "case_embd",
+        "scale",
+        "default_fparam_tensor",
+    )
     atom_ener: list[float | None] | None = None
+    bias_atom_e: Array
+    fparam_avg: Array | None
+    fparam_inv_std: Array | None
+    aparam_avg: Array | None
+    aparam_inv_std: Array | None
+    default_fparam_tensor: Array | None
+    case_embd: Array | None
+    vacuum_table: Array | None
 
     def __init__(
         self,
@@ -223,8 +240,8 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         self.use_aparam_as_mask = use_aparam_as_mask
         self.spin = spin
         self.mixed_types = mixed_types
-        # order matters, should be place after the assignment of ntypes
-        self.reinit_exclude(exclude_types)
+        self.exclude_types = exclude_types
+        self.emask = self._atom_exclude_mask_cls(self.ntypes, self.exclude_types)
         if self.spin is not None:
             raise NotImplementedError("spin is not supported")
         self.remove_vaccum_contribution = remove_vaccum_contribution
@@ -244,39 +261,43 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             )
 
         net_dim_out = self._net_out_dim()
-        # init constants
         if bias_atom_e is None:
-            self.bias_atom_e = np.zeros(
-                [self.ntypes, net_dim_out], dtype=GLOBAL_NP_FLOAT_PRECISION
+            bias_atom_e = np.zeros(
+                (self.ntypes, net_dim_out), dtype=GLOBAL_NP_FLOAT_PRECISION
             )
         else:
             assert bias_atom_e.shape == (self.ntypes, net_dim_out)
-            self.bias_atom_e = bias_atom_e.astype(GLOBAL_NP_FLOAT_PRECISION)
-        if self.numb_fparam > 0:
-            self.fparam_avg = np.zeros(self.numb_fparam, dtype=self.prec)
-            self.fparam_inv_std = np.ones(self.numb_fparam, dtype=self.prec)
-        else:
-            self.fparam_avg, self.fparam_inv_std = None, None
-        if self.numb_aparam > 0:
-            self.aparam_avg = np.zeros(self.numb_aparam, dtype=self.prec)
-            self.aparam_inv_std = np.ones(self.numb_aparam, dtype=self.prec)
-        else:
-            self.aparam_avg, self.aparam_inv_std = None, None
-        if self.dim_case_embd > 0:
-            self.case_embd = np.zeros(self.dim_case_embd, dtype=self.prec)
-        else:
-            self.case_embd = None
-        self.vacuum_table = None
+            bias_atom_e = bias_atom_e.astype(GLOBAL_NP_FLOAT_PRECISION)
+        set_buffer(self, "bias_atom_e", bias_atom_e)
+        for name, size in (("fparam", self.numb_fparam), ("aparam", self.numb_aparam)):
+            set_buffer(
+                self, f"{name}_avg", np.zeros(size, dtype=self.prec) if size else None
+            )
+            set_buffer(
+                self,
+                f"{name}_inv_std",
+                np.ones(size, dtype=self.prec) if size else None,
+            )
+        set_buffer(
+            self,
+            "case_embd",
+            np.zeros(self.dim_case_embd, dtype=self.prec)
+            if self.dim_case_embd
+            else None,
+        )
+        set_buffer(self, "vacuum_table", None, persistent=False)
+        if self.default_fparam is not None and self.numb_fparam > 0:
+            assert len(self.default_fparam) == self.numb_fparam, (
+                "default_fparam length mismatch!"
+            )
+        set_buffer(
+            self,
+            "default_fparam_tensor",
+            None
+            if self.default_fparam is None
+            else np.array(self.default_fparam, dtype=self.prec),
+        )
 
-        if self.default_fparam is not None:
-            if self.numb_fparam > 0:
-                assert len(self.default_fparam) == self.numb_fparam, (
-                    "default_fparam length mismatch!"
-                )
-            self.default_fparam_tensor = np.array(self.default_fparam, dtype=self.prec)
-        else:
-            self.default_fparam_tensor = None
-        # init networks
         in_dim = (
             self.dim_descrpt
             + self.numb_fparam
@@ -286,21 +307,21 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         self.nets = self._make_networks(in_dim, net_dim_out, seed)
         self._init_experts(seed)
 
-    _network_collection = NetworkCollection
-
     def _make_networks(
         self, in_dim: int, net_dim_out: int, seed: int | list[int] | None
     ) -> NetworkCollection:
         """Build the readout networks for the conditioned input width."""
+        network_type = (
+            "fitting_network" if self.moe is None else "expert_fitting_network"
+        )
+        net_cls = self._network_collection.NETWORK_TYPE_MAP[network_type]
         net_kwargs = {} if self.moe is None else {"experts": self._expert_counts()}
         return self._network_collection(
             1 if not self.mixed_types else 0,
             self.ntypes,
-            network_type=(
-                "fitting_network" if self.moe is None else "expert_fitting_network"
-            ),
+            network_type=network_type,
             networks=[
-                (FittingNet if self.moe is None else ExpertFittingNet)(
+                net_cls(
                     in_dim,
                     net_dim_out,
                     self.neuron,
@@ -365,9 +386,12 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             The network output with shape (R, dim_out).
         """
         net = self.nets[()]
-        hidden = net.call_until_last(route.enter(x), route=route)
-        out = route.leave(net.call_last(hidden, route=route))
-        return (route.leave(hidden) if return_middle else None), out
+        rows = route.enter(x)
+        if not return_middle:
+            return None, route.leave(net(rows, route=route))
+        hidden = net.call_until_last(rows, route=route)
+        out = net.call_last(hidden, route=route)
+        return route.leave(hidden), route.leave(out)
 
     def _call_experts(
         self,
@@ -496,26 +520,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
                     self._save_param_stats_to_file(
                         stat_file_path, "fparam", fparam_stats
                     )
-            self._param_stats["fparam"] = fparam_stats
-            fparam_avg = np.array(
-                [s.compute_avg() for s in fparam_stats], dtype=np.float64
-            )
-            fparam_std = np.array(
-                [s.compute_std(protection=protection) for s in fparam_stats],
-                dtype=np.float64,
-            )
-            fparam_inv_std = 1.0 / fparam_std
-            xp = array_api_compat.array_namespace(self.fparam_avg)
-            self.fparam_avg = xp.asarray(
-                fparam_avg,
-                dtype=self.fparam_avg.dtype,
-                device=array_api_compat.device(self.fparam_avg),
-            )
-            self.fparam_inv_std = xp.asarray(
-                fparam_inv_std,
-                dtype=self.fparam_inv_std.dtype,
-                device=array_api_compat.device(self.fparam_inv_std),
-            )
+            self._set_input_stats("fparam", fparam_stats, protection)
         # stat aparam
         if self.numb_aparam > 0:
             cached = load_required_items(stat_file_path, ["aparam"])
@@ -560,25 +565,22 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
                     self._save_param_stats_to_file(
                         stat_file_path, "aparam", aparam_stats
                     )
-            self._param_stats["aparam"] = aparam_stats
-            aparam_avg = np.array(
-                [s.compute_avg() for s in aparam_stats], dtype=np.float64
-            )
-            aparam_std = np.array(
-                [s.compute_std(protection=protection) for s in aparam_stats],
-                dtype=np.float64,
-            )
-            aparam_inv_std = 1.0 / aparam_std
-            xp = array_api_compat.array_namespace(self.aparam_avg)
-            self.aparam_avg = xp.asarray(
-                aparam_avg,
-                dtype=self.aparam_avg.dtype,
-                device=array_api_compat.device(self.aparam_avg),
-            )
-            self.aparam_inv_std = xp.asarray(
-                aparam_inv_std,
-                dtype=self.aparam_inv_std.dtype,
-                device=array_api_compat.device(self.aparam_inv_std),
+            self._set_input_stats("aparam", aparam_stats, protection)
+
+    def _set_input_stats(
+        self, name: str, stats: list[StatItem], protection: float
+    ) -> None:
+        """Store normalization constants in the input buffers' precision."""
+        self._param_stats[name] = stats
+        avg = np.array([s.compute_avg() for s in stats], dtype=np.float64)
+        std = np.array(
+            [s.compute_std(protection=protection) for s in stats], dtype=np.float64
+        )
+        for key, value in ((f"{name}_avg", avg), (f"{name}_inv_std", 1.0 / std)):
+            current = self[key]
+            xp = array_api_compat.array_namespace(current)
+            self[key] = xp.asarray(
+                value, dtype=current.dtype, device=array_api_compat.device(current)
             )
 
     @staticmethod
@@ -683,7 +685,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         Set the case embedding of this fitting net by the given case_idx,
         typically concatenated with the output of the descriptor and fed into the fitting net.
         """
-        self.case_embd = np.eye(self.dim_case_embd, dtype=self.prec)[case_idx]
+        self["case_embd"] = np.eye(self.dim_case_embd, dtype=self.prec)[case_idx]
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
@@ -704,65 +706,35 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         # reference belongs to the shared network and survives a subset.
         if self.atom_ener:
             self.atom_ener = map_atom_ener(self.atom_ener, remap_index)
+        bias = self.bias_atom_e
         if has_new_type:
-            xp = array_api_compat.array_namespace(self.bias_atom_e)
-            extend_shape = [len(type_map), *list(self.bias_atom_e.shape[1:])]
+            xp = array_api_compat.array_namespace(bias)
             extend_bias_atom_e = xp.zeros(
-                extend_shape,
-                dtype=self.bias_atom_e.dtype,
-                device=array_api_compat.device(self.bias_atom_e),
+                (len(type_map), *bias.shape[1:]),
+                dtype=bias.dtype,
+                device=array_api_compat.device(bias),
             )
-            self.bias_atom_e = xp.concat([self.bias_atom_e, extend_bias_atom_e], axis=0)
-        self.bias_atom_e = remap_type_rows(self.bias_atom_e, remap_index)
-        # the stored references belong to the old type map
-        self.vacuum_table = None
+            bias = xp.concat([bias, extend_bias_atom_e], axis=0)
+        set_buffer(self, "bias_atom_e", remap_type_rows(bias, remap_index))
+        # Stored references belong to the original type map.
+        set_buffer(self, "vacuum_table", None, persistent=False)
 
     def __setitem__(self, key: str, value: Any) -> None:
-        if key in ["bias_atom_e"]:
-            self.bias_atom_e = value
-        elif key in ["fparam_avg"]:
-            self.fparam_avg = value
-        elif key in ["fparam_inv_std"]:
-            self.fparam_inv_std = value
-        elif key in ["aparam_avg"]:
-            self.aparam_avg = value
-        elif key in ["aparam_inv_std"]:
-            self.aparam_inv_std = value
-        elif key in ["case_embd"]:
-            self.case_embd = value
-        elif key in ["scale"]:
-            self.scale = value
-        elif key in ["default_fparam_tensor"]:
-            self.default_fparam_tensor = value
-        else:
+        if key not in self._variable_names:
             raise KeyError(key)
+        set_buffer(self, key, value)
 
     def __getitem__(self, key: str) -> Any:
-        if key in ["bias_atom_e"]:
-            return self.bias_atom_e
-        elif key in ["fparam_avg"]:
-            return self.fparam_avg
-        elif key in ["fparam_inv_std"]:
-            return self.fparam_inv_std
-        elif key in ["aparam_avg"]:
-            return self.aparam_avg
-        elif key in ["aparam_inv_std"]:
-            return self.aparam_inv_std
-        elif key in ["case_embd"]:
-            return self.case_embd
-        elif key in ["scale"]:
-            return self.scale
-        elif key in ["default_fparam_tensor"]:
-            return self.default_fparam_tensor
-        else:
+        if key not in self._variable_names:
             raise KeyError(key)
+        return getattr(self, key)
 
     def reinit_exclude(
         self,
         exclude_types: list[int] = [],
     ) -> None:
         self.exclude_types = exclude_types
-        self.emask = AtomExcludeMask(self.ntypes, self.exclude_types)
+        self.emask.reinit(self.ntypes, self.exclude_types)
 
     def serialize(self) -> dict:
         """Serialize the fitting to dict."""
@@ -1053,6 +1025,10 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             (nf, nloc, vacuum_property.shape[-1]),
         )
 
+    def _case_args(self) -> tuple[Array, ...]:
+        """Case codes passed separately to the network instead of as input columns."""
+        return ()
+
     def vacuum_property(self, vacuum_descriptor: Array | None) -> Array:
         """Network output on the vacuum descriptor of every type.
 
@@ -1083,20 +1059,22 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             dtype=xp.int64,
             device=array_api_compat.device(vacuum_descriptor),
         )
+        case_args = self._case_args()
         xx_vac = self.vacuum_input(
             xp.astype(vacuum_descriptor, get_xp_precision(xp, self.precision)),
             atype,
             None,
+            include_case_embedding=not case_args,
         )
         if self.moe is not None:
             (route,) = self._unit_routes(self._expert_route(atype, None))
             out = self._run_expert_net(xx_vac, route)[1]
         elif self.mixed_types:
-            out = self.nets[()](xx_vac)
+            out = self.nets[()](xx_vac, *case_args)
         else:
             out = xp.concat(
                 [
-                    self.nets[(type_i,)](xx_vac[type_i : type_i + 1, :])
+                    self.nets[(type_i,)](xx_vac[type_i : type_i + 1, :], *case_args)
                     for type_i in range(self.ntypes)
                 ],
                 axis=0,
@@ -1125,7 +1103,12 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         if not self.vacuum_ref:
             return
         if not self.uniform_conditioning():
-            self.vacuum_table = to_numpy_array(vacuum_descriptor)
+            set_buffer(
+                self,
+                "vacuum_table",
+                to_numpy_array(vacuum_descriptor),
+                persistent=False,
+            )
             return
         reference = to_numpy_array(self.vacuum_property(vacuum_descriptor)).astype(
             GLOBAL_NP_FLOAT_PRECISION
@@ -1159,26 +1142,33 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
                 return
         case_embd = to_numpy_array(self.case_embd).astype(np.float64)
         for net in networks:
-            data = net[0].serialize()
-            variables = data["@variables"]
-            weight = variables["w"]
+            layer = net[0]
+            weight = to_numpy_array(layer.w)
             kept = weight.shape[0] - self.dim_case_embd
-            variables["b"] = (
-                variables["b"].astype(np.float64)
+            layer["bias"] = (
+                to_numpy_array(layer.b).astype(np.float64)
                 + case_embd @ weight[kept:].astype(np.float64)
             ).astype(weight.dtype)
-            variables["w"] = weight[:kept]
-            # The residual is inactive at the original input width, checked
-            # above; clearing it keeps the narrower input from activating it.
-            data["resnet"] = False
-            net[0] = type(net[0]).deserialize(data)
+            layer["matrix"] = weight[:kept].copy()
+            # The narrower input may activate an originally inactive residual.
+            layer.resnet = False
             net.in_dim = kept
         self.dim_case_embd = 0
-        self.case_embd = None
+        set_buffer(self, "case_embd", None)
 
     def _output_bias(self, bias: Array) -> Array:
         """Map stored per-type biases to output units."""
         return bias
+
+    @staticmethod
+    def _evaluate_net(
+        net: Any, xx: Array, case_args: tuple[Array, ...], return_middle: bool
+    ) -> tuple[Array | None, Array]:
+        """Read the input of the final projection only when requested."""
+        if not return_middle:
+            return None, net(xx, *case_args)
+        hidden = net.call_until_last(xx, *case_args)
+        return hidden, net.call_last(hidden)
 
     def _call_common(
         self,
@@ -1232,12 +1222,8 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         xp = array_api_compat.array_namespace(descriptor, atype)
         nf, nloc, nd = descriptor.shape
         net_dim_out = self._net_out_dim()
-        # check input dim
         if nd != self.dim_descrpt:
-            raise ValueError(
-                "get an input descriptor of dim {nd},"
-                "which is not consistent with {self.dim_descrpt}."
-            )
+            raise ValueError(f"Expected descriptor width {self.dim_descrpt}, got {nd}.")
         return_middle_output = return_middle_output or self.eval_return_middle_output
 
         # === Step 1. Assemble the fitting input ===
@@ -1245,7 +1231,10 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         # references, so that the reference of an atom differs from the atom
         # in its descriptor only.
         xx = descriptor
-        cond = self.conditioning_columns(descriptor, fparam, aparam)
+        case_args = self._case_args()
+        cond = self.conditioning_columns(
+            descriptor, fparam, aparam, include_case_embedding=not case_args
+        )
         # ``remove_vaccum_contribution`` subtracts the network output for a zero
         # descriptor under the same conditioning columns.
         xx_zeros = (
@@ -1255,7 +1244,9 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             xx = xp.concat([xx, cond], axis=-1)
             if xx_zeros is not None:
                 xx_zeros = xp.concat([xx_zeros, cond], axis=-1)
-        xx_vac = self.vacuum_input(vacuum_descriptor, atype, cond)
+        xx_vac = self.vacuum_input(
+            vacuum_descriptor, atype, cond, include_case_embedding=not case_args
+        )
 
         # === Step 2. Evaluate the fitting networks ===
         # Each network evaluates its hidden layers once, and the output layer
@@ -1279,14 +1270,16 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
                     xp.reshape((atype == type_i), (nf, nloc, 1)),
                     (1, 1, net_dim_out),
                 )
-                hidden = self.nets[(type_i,)].call_until_last(xx)
-                atom_property = self.nets[(type_i,)].call_last(hidden)
+                net = self.nets[(type_i,)]
+                hidden, atom_property = self._evaluate_net(
+                    net, xx, case_args, return_middle_output
+                )
                 if self.remove_vaccum_contribution is not None and not (
                     len(self.remove_vaccum_contribution) > type_i
                     and not self.remove_vaccum_contribution[type_i]
                 ):
                     assert xx_zeros is not None
-                    atom_property -= self.nets[(type_i,)](xx_zeros)
+                    atom_property -= net(xx_zeros, *case_args)
                 if xx_vac is not None:
                     # The mask below keeps the atoms of type ``type_i`` alone, so
                     # the network of the type runs on its own reference row when
@@ -1295,7 +1288,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
                     reference = (
                         xx_vac if xx_vac.ndim == 3 else xx_vac[type_i : type_i + 1]
                     )
-                    atom_property = atom_property - self.nets[(type_i,)](reference)
+                    atom_property = atom_property - net(reference, *case_args)
                 atom_property = xp.where(
                     mask, atom_property, xp.zeros_like(atom_property)
                 )
@@ -1313,12 +1306,14 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
                 xx, xx_zeros, xx_vac, atype, condition, return_middle_output
             )
         else:
-            middle_outs = self.nets[()].call_until_last(xx)
-            outs = self.nets[()].call_last(middle_outs)
+            net = self.nets[()]
+            middle_outs, outs = self._evaluate_net(
+                net, xx, case_args, return_middle_output
+            )
             if xx_zeros is not None:
-                outs -= self.nets[()](xx_zeros)
+                outs -= net(xx_zeros, *case_args)
             if xx_vac is not None:
-                outs = outs - self.vacuum_output(self.nets[()](xx_vac), atype)
+                outs = outs - self.vacuum_output(net(xx_vac, *case_args), atype)
         bias_atom_e = xp.asarray(
             self.bias_atom_e,
             dtype=outs.dtype,
@@ -1333,7 +1328,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             (nf, nloc, net_dim_out),
         )
         # nf x nloc
-        exclude_mask = self.emask.build_type_exclude_mask(atype)
+        exclude_mask = self.emask(atype)
         exclude_mask = xp.astype(exclude_mask, xp.bool)
         # nf x nloc x nod
         outs = xp.where(exclude_mask[:, :, None], outs, xp.zeros_like(outs))

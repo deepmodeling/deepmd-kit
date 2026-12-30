@@ -29,7 +29,7 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
 )
 from .common import (
     ModelAPITest,
@@ -39,15 +39,13 @@ from .common import (
     _water_inputs,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.common import (
-        to_torch_array,
+if INSTALLED_TORCH:
+    from deepmd.execution.runtime.tensor import (
+        to_torch_tensor,
     )
-    from deepmd.pt_expt.model.spin_ener_model import (
-        SpinEnergyModel as SpinEnergyModelPTExpt,
-    )
+    from deepmd.model import SpinModel as SpinModelTorch
 else:
-    SpinEnergyModelPTExpt = None
+    SpinModelTorch = None
 
 
 SPIN_DATA = {
@@ -91,7 +89,7 @@ class _SpinEner(ModelTest):
         return SPIN_DATA
 
     dp_class = SpinModelDP
-    pt_expt_class = SpinEnergyModelPTExpt
+    torch_class = SpinModelTorch
     args = model_args()
 
     def setUp(self) -> None:
@@ -143,18 +141,18 @@ class _SpinEner(ModelTest):
             aparam=self.aparam.reshape(len(self.atype), -1),
         )
 
-    def eval_pt_expt(self, pt_expt_obj: Any) -> Any:
-        coord_tensor = to_torch_array(self.coords)
+    def eval_torch(self, torch_obj: Any) -> Any:
+        coord_tensor = to_torch_tensor(self.coords)
         coord_tensor.requires_grad_(True)
         return {
             kk: vv.detach().cpu().numpy()
-            for kk, vv in pt_expt_obj(
+            for kk, vv in torch_obj(
                 coord_tensor,
-                to_torch_array(self.atype),
-                to_torch_array(self.spin),
-                box=to_torch_array(self.box),
-                fparam=to_torch_array(self.fparam),
-                aparam=to_torch_array(self.aparam),
+                to_torch_tensor(self.atype),
+                to_torch_tensor(self.spin),
+                box=to_torch_tensor(self.box),
+                fparam=to_torch_tensor(self.fparam),
+                aparam=to_torch_tensor(self.aparam),
             ).items()
         }
 
@@ -211,40 +209,38 @@ class TestSpinEnerLower(_SpinEner, unittest.TestCase):
         )
         return model._translate_eager_call(raw, self.types)
 
-    def eval_pt_expt(self, model: Any) -> dict:
-        from deepmd.pt_expt.execution.graph import (
+    def eval_torch(self, model: Any) -> dict:
+        from deepmd.execution.graph import (
             GraphInputs,
         )
-        from deepmd.pt_expt.model.spin_graph import (
-            build_spin_graph as build_torch_graph,
-        )
+        from deepmd.model.spin_graph import build_spin_graph as build_torch_graph
 
-        atype = to_torch_array(self.types)
+        atype = to_torch_tensor(self.types)
         nloc = self.atype.shape[1]
-        spin = to_torch_array(self.moments)
+        spin = to_torch_tensor(self.moments)
         batch = build_torch_graph(
             model,
-            to_torch_array(self.images),
+            to_torch_tensor(self.images),
             atype,
             spin,
             atype.new_tensor([atype.numel()]),
             atype.new_tensor([nloc]),
-            to_torch_array(self.edges),
-            to_torch_array(self.edge_mask),
+            to_torch_tensor(self.edges),
+            to_torch_tensor(self.edge_mask),
         )
         inputs = GraphInputs.from_graph(
             batch.graph,
             batch.atype,
             n_local=batch.graph.n_local,
             spin=spin,
-            fparam=to_torch_array(self.fparam),
-            aparam=to_torch_array(self.atom_params),
+            fparam=to_torch_tensor(self.fparam),
+            aparam=to_torch_tensor(self.atom_params),
         )
         output = inputs.evaluate(model, {})
         return {name: to_numpy_array(value) for name, value in output.items()}
 
 
-@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
 class TestSpinEnerComputeOrLoadStat(ModelStatTest, unittest.TestCase):
     """Check saved statistics for spin models with frame and atom parameters."""
 
@@ -254,7 +250,7 @@ class TestSpinEnerComputeOrLoadStat(ModelStatTest, unittest.TestCase):
             trim_pattern="_*",
         )
 
-        self._build_models(data, SpinEnergyModelPTExpt)
+        self._build_models(data, SpinModelTorch)
 
         self.coords, _, self.box = _water_inputs()
         self.atype = np.array([[0, 0, 1, 0, 1, 1]], dtype=np.int32)
@@ -346,18 +342,18 @@ class TestSpinEnerComputeOrLoadStat(ModelStatTest, unittest.TestCase):
             aparam=self.aparam,
         )
 
-    def _eval_pt_expt(self) -> dict:
-        coord_t = to_torch_array(self.coords)
+    def _eval_torch(self) -> dict:
+        coord_t = to_torch_tensor(self.coords)
         coord_t.requires_grad_(True)
         return {
             k: v.detach().cpu().numpy()
-            for k, v in self.pt_expt_model(
+            for k, v in self.torch_model(
                 coord_t,
-                to_torch_array(self.atype),
-                to_torch_array(self.spin),
-                box=to_torch_array(self.box),
-                fparam=to_torch_array(self.fparam),
-                aparam=to_torch_array(self.aparam),
+                to_torch_tensor(self.atype),
+                to_torch_tensor(self.spin),
+                box=to_torch_tensor(self.box),
+                fparam=to_torch_tensor(self.fparam),
+                aparam=to_torch_tensor(self.aparam),
             ).items()
         }
 
@@ -365,7 +361,7 @@ class TestSpinEnerComputeOrLoadStat(ModelStatTest, unittest.TestCase):
         self._check_statistics(self.np_sample, self.pt_sample)
 
 
-@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
 class TestSpinEnerModelAPIs(ModelAPITest, unittest.TestCase):
     """Check metadata for a magnetic model restored from NumPy weights."""
 
@@ -376,32 +372,28 @@ class TestSpinEnerModelAPIs(ModelAPITest, unittest.TestCase):
         )
         self.dp_model = get_model_dp(data)
         serialized = self.dp_model.serialize()
-        self.pt_expt_model = SpinEnergyModelPTExpt.deserialize(serialized)
+        self.torch_model = SpinModelTorch.deserialize(serialized)
 
     def test_model_metadata(self) -> None:
-        self.assertEqual(self.dp_model.get_rcut(), self.pt_expt_model.get_rcut())
+        self.assertEqual(self.dp_model.get_rcut(), self.torch_model.get_rcut())
         self.assertAlmostEqual(self.dp_model.get_rcut(), 4.0)
-        self.assertEqual(
-            self.dp_model.get_type_map(), self.pt_expt_model.get_type_map()
-        )
+        self.assertEqual(self.dp_model.get_type_map(), self.torch_model.get_type_map())
         self.assertEqual(self.dp_model.get_type_map(), ["O", "H", "B"])
-        self.assertEqual(self.dp_model.get_ntypes(), self.pt_expt_model.get_ntypes())
+        self.assertEqual(self.dp_model.get_ntypes(), self.torch_model.get_ntypes())
         self.assertEqual(self.dp_model.get_ntypes(), 3)
+        self.assertEqual(self.dp_model.get_sel_type(), self.torch_model.get_sel_type())
         self.assertEqual(
-            self.dp_model.get_sel_type(), self.pt_expt_model.get_sel_type()
-        )
-        self.assertEqual(
-            self.dp_model.get_dim_fparam(), self.pt_expt_model.get_dim_fparam()
+            self.dp_model.get_dim_fparam(), self.torch_model.get_dim_fparam()
         )
         self.assertEqual(self.dp_model.get_dim_fparam(), 2)
         self.assertEqual(
-            self.dp_model.get_dim_aparam(), self.pt_expt_model.get_dim_aparam()
+            self.dp_model.get_dim_aparam(), self.torch_model.get_dim_aparam()
         )
         self.assertEqual(self.dp_model.get_dim_aparam(), 3)
-        self.assertEqual(self.dp_model.get_nnei(), self.pt_expt_model.get_nnei())
-        self.assertEqual(self.dp_model.get_nsel(), self.pt_expt_model.get_nsel())
+        self.assertEqual(self.dp_model.get_nnei(), self.torch_model.get_nnei())
+        self.assertEqual(self.dp_model.get_nsel(), self.torch_model.get_nsel())
         self.assertEqual(
-            self.dp_model.is_aparam_nall(), self.pt_expt_model.is_aparam_nall()
+            self.dp_model.is_aparam_nall(), self.torch_model.is_aparam_nall()
         )
         self.assertTrue(self.dp_model.has_spin())
-        self.assertTrue(self.pt_expt_model.has_spin())
+        self.assertTrue(self.torch_model.has_spin())

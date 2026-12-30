@@ -41,9 +41,8 @@ from deepmd.dpmodel.atomic_model.inner_potential import (
     ELEMENT_TO_Z,
 )
 
-from .adapter import (
+from .matrix_graph import (
     GraphBatch,
-    Predictions,
 )
 
 if TYPE_CHECKING:
@@ -57,6 +56,10 @@ if TYPE_CHECKING:
     )
     from typing_extensions import (
         Self,
+    )
+
+    from .adapter import (
+        Predictions,
     )
 
 
@@ -176,14 +179,14 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         fparam_key: str = "fparam",
         aparam_key: str = "aparam",
     ) -> None:
-        from deepmd.pt_expt.infer.nvalchemi_adapter import (
-            PTExptAdapter,
+        from .adapter import (
+            GraphAdapter,
         )
 
         super().__init__()
         if not np.isfinite(neighbor_skin) or neighbor_skin < 0:
             raise ValueError("neighbor_skin must be finite and non-negative")
-        self.adapter = PTExptAdapter(
+        self.adapter = GraphAdapter(
             os.fspath(model) if isinstance(model, os.PathLike) else model,
             device=torch.device(device) if device is not None else None,
             head=head,

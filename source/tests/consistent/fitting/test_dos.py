@@ -10,8 +10,7 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     ArrayAPITest,
     parameterized_cases,
 )
@@ -19,16 +18,10 @@ from .common import (
     FittingCase,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.fitting.dos_fitting import DOSFittingNet as DOSFittingPTExpt
+if INSTALLED_TORCH:
+    from deepmd.model.fitting.dos_fitting import DOSFittingNet as DOSFittingTorch
 else:
-    DOSFittingPTExpt = None
-
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.fitting.fitting import DOSFittingNet as DOSFittingStrict
-else:
-    DOSFittingStrict = None
-
+    DOSFittingTorch = None
 
 DOS_FITTING_CASE_FIELDS = (
     "resnet_dt",
@@ -99,8 +92,7 @@ class TestDOS(FittingCase, ArrayAPITest, unittest.TestCase):
         }
 
     dp_class = DOSFittingDP
-    pt_expt_class = DOSFittingPTExpt
-    array_api_strict_class = DOSFittingStrict
+    torch_class = DOSFittingTorch
     args = fitting_dos()
 
     @property

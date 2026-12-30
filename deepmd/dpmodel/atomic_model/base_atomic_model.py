@@ -1,18 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import dataclasses
 import math
+from abc import (
+    abstractmethod,
+)
 from collections.abc import (
     Callable,
 )
 from typing import (
-    TYPE_CHECKING,
     Any,
 )
-
-if TYPE_CHECKING:
-    from deepmd.dpmodel.neighbor.graph import (
-        NeighborGraph,
-    )
 
 import array_api_compat
 import numpy as np
@@ -34,6 +31,9 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_take_first_n,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+)
 from deepmd.dpmodel.common import (
     NativeOP,
     to_numpy_array,
@@ -41,6 +41,9 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.neighbor.exclusions import (
     AtomExcludeMask,
     PairExcludeMask,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
@@ -55,15 +58,14 @@ from deepmd.env import (
 from deepmd.utils.path import (
     DPPath,
 )
-
-from .make_base_atomic_model import (
-    make_base_atomic_model,
+from deepmd.utils.plugin import (
+    PluginRegistry,
+    PluginVariant,
+    check_graph_implementation,
 )
 
-BaseAtomicModel_ = make_base_atomic_model(np.ndarray)
 
-
-class BaseAtomicModel(BaseAtomicModel_, NativeOP):
+class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic model"):
     """Base interface mapping local atomic environments to per-atom outputs.
 
     The local environment includes the selected neighbor indices and the
@@ -74,6 +76,18 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
     """
 
     uses_neighbor_slots = False
+    _atom_exclude_mask_cls = AtomExcludeMask
+    _pair_exclude_mask_cls = PairExcludeMask
+    out_bias: Array
+    out_std: Array
+
+    @staticmethod
+    def _validate_plugin(cls: type) -> None:
+        """Require graph equations for each overridden atomic prediction."""
+        check_graph_implementation(cls, "forward_atomic_graph", ("forward_atomic",))
+        check_graph_implementation(
+            cls, "forward_common_atomic_graph", ("forward_common_atomic",)
+        )
 
     def __init__(
         self,
@@ -92,6 +106,130 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         self.preset_out_bias = normalize_preset_out_bias(preset_out_bias, type_map)
         self.data_stat_protect = data_stat_protect
         self._observed_type: list[str] | None = None
+
+    @abstractmethod
+    def fitting_output_def(self) -> FittingOutputDef:
+        """Describe the raw atomic outputs."""
+
+    @abstractmethod
+    def get_rcut(self) -> float:
+        """Return the cutoff radius."""
+
+    def get_ntypes(self) -> int:
+        """Return the number of atom types."""
+        return len(self.get_type_map())
+
+    @abstractmethod
+    def get_sel(self) -> list[int]:
+        """Return the neighbor capacities by type."""
+
+    @abstractmethod
+    def set_case_embd(self, case_idx: int) -> None:
+        """Set the task embedding used by the model."""
+
+    def get_nsel(self) -> int:
+        """Return the total neighbor capacity."""
+        return sum(self.get_sel())
+
+    def get_nnei(self) -> int:
+        """Return the total neighbor capacity."""
+        return self.get_nsel()
+
+    def get_pair_exclude_types(self) -> list[tuple[int, int]]:
+        """Return the excluded atom-type pairs."""
+        return self.pair_exclude_types
+
+    @abstractmethod
+    def get_dim_fparam(self) -> int:
+        """Return the dimension of the frame parameters."""
+
+    @abstractmethod
+    def get_dim_aparam(self) -> int:
+        """Return the dimension of the atomic parameters."""
+
+    @abstractmethod
+    def get_sel_type(self) -> list[int]:
+        """Return the contributing atom types, or an empty list for all types."""
+
+    @abstractmethod
+    def is_aparam_nall(self) -> bool:
+        """Whether atomic parameters include halo sites."""
+
+    @abstractmethod
+    def mixed_types(self) -> bool:
+        """Whether each neighbor row mixes atom types."""
+
+    @abstractmethod
+    def has_message_passing(self) -> bool:
+        """Whether the model exchanges messages between sites."""
+
+    @abstractmethod
+    def need_sorted_nlist_for_lower(self) -> bool:
+        """Whether bounded neighbor rows must be sorted by distance."""
+
+    @abstractmethod
+    def forward_atomic_graph(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        fparam: Array | None = None,
+        aparam: Array | None = None,
+        charge_spin: Array | None = None,
+        spin: Array | None = None,
+        comm_dict: dict | None = None,
+        topologies: dict[str, Any] | None = None,
+        node_mask: Array | None = None,
+    ) -> dict[str, Array]:
+        """Compute raw atomic outputs on the flat graph node axis."""
+
+    @abstractmethod
+    def forward_atomic(
+        self,
+        extended_coord: Array,
+        extended_atype: Array,
+        nlist: Array,
+        mapping: Array | None = None,
+        fparam: Array | None = None,
+        aparam: Array | None = None,
+        comm_dict: dict | None = None,
+        charge_spin: Array | None = None,
+    ) -> dict[str, Array]:
+        """Compute raw outputs from preselected neighbor rows."""
+
+    def make_atom_mask(self, atype: Array) -> Array:
+        """Identify real atoms, excluding negative-type padding sites."""
+        return atype >= 0
+
+    def do_grad_r(self, var_name: str | None = None) -> bool:
+        """Whether the named output or any output admits coordinate derivatives."""
+        outputs = self.fitting_output_def()
+        if var_name is None:
+            return any(outputs[key].r_differentiable for key in outputs.keys())
+        return outputs[var_name].r_differentiable
+
+    def do_grad_c(self, var_name: str | None = None) -> bool:
+        """Whether the named output or any output admits cell derivatives."""
+        outputs = self.fitting_output_def()
+        if var_name is None:
+            return any(outputs[key].c_differentiable for key in outputs.keys())
+        return outputs[var_name].c_differentiable
+
+    def enable_compression(
+        self,
+        min_nbor_dist: float,
+        table_extrapolate: float = 5,
+        table_stride_1: float = 0.01,
+        table_stride_2: float = 0.1,
+        check_frequency: int = -1,
+    ) -> None:
+        """Tabulate the model's geometric functions."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support compression."
+        )
+
+    def compression_needs_min_nbor_dist(self) -> bool:
+        """Whether compression requires the minimum neighbor distance."""
+        return True
 
     @property
     def observed_type(self) -> list[str] | None:
@@ -150,8 +288,8 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         out_std_data = np.ones(
             [self.n_out, ntypes, self.max_out_size], dtype=GLOBAL_NP_FLOAT_PRECISION
         )
-        self.out_bias = out_bias_data
-        self.out_std = out_std_data
+        set_buffer(self, "out_bias", out_bias_data)
+        set_buffer(self, "out_std", out_std_data)
 
     def _check_output_bias(
         self, preset: dict | None, distinguish_types: bool | None = None
@@ -171,15 +309,12 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
 
     def set_out_bias(self, out_bias: Array) -> None:
         """Set the output bias."""
-        self.out_bias = out_bias
+        set_buffer(self, "out_bias", out_bias)
 
     def __setitem__(self, key: str, value: Array) -> None:
-        if key in ["out_bias"]:
-            self.out_bias = value
-        elif key in ["out_std"]:
-            self.out_std = value
-        else:
+        if key not in ("out_bias", "out_std"):
             raise KeyError(key)
+        set_buffer(self, key, value)
 
     def __getitem__(self, key: str) -> Array:
         if key in ["out_bias"]:
@@ -375,7 +510,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         """
         return False
 
-    def check_graph_selection(self, graph: "NeighborGraph") -> None:
+    def check_graph_selection(self, graph: NeighborGraph) -> None:
         """Validate the selection against the physical model before using edges."""
         if graph.selection is None:
             if not self.uses_neighbor_slots:
@@ -463,20 +598,28 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         exclude_types: list[int] = [],
     ) -> None:
         self.atom_exclude_types = exclude_types
-        if exclude_types == []:
+        if not exclude_types:
             self.atom_excl = None
+        elif getattr(self, "atom_excl", None) is None:
+            self.atom_excl = self._atom_exclude_mask_cls(
+                self.get_ntypes(), exclude_types, like=getattr(self, "out_bias", None)
+            )
         else:
-            self.atom_excl = AtomExcludeMask(self.get_ntypes(), self.atom_exclude_types)
+            self.atom_excl.reinit(self.get_ntypes(), exclude_types)
 
     def reinit_pair_exclude(
         self,
         exclude_types: list[tuple[int, int]] = [],
     ) -> None:
         self.pair_exclude_types = exclude_types
-        if exclude_types == []:
+        if not exclude_types:
             self.pair_excl = None
+        elif getattr(self, "pair_excl", None) is None:
+            self.pair_excl = self._pair_exclude_mask_cls(
+                self.get_ntypes(), exclude_types, like=getattr(self, "out_bias", None)
+            )
         else:
-            self.pair_excl = PairExcludeMask(self.get_ntypes(), self.pair_exclude_types)
+            self.pair_excl.reinit(self.get_ntypes(), exclude_types)
 
     def atomic_output_def(self) -> FittingOutputDef:
         """Attach the validity mask on the same axis as the fitted outputs."""
@@ -498,22 +641,17 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             map_pair_exclude_types(self.pair_exclude_types, remap_index)
         )
         self.preset_out_bias = remap_preset_out_bias(self.preset_out_bias, remap_index)
+        bias, std = self.out_bias, self.out_std
         if has_new_type:
-            xp = array_api_compat.array_namespace(self.out_bias)
-            extend_shape = [
-                self.out_bias.shape[0],
-                len(type_map),
-                *list(self.out_bias.shape[2:]),
-            ]
-            device = array_api_compat.device(self.out_bias)
-            extend_bias = xp.zeros(
-                extend_shape, dtype=self.out_bias.dtype, device=device
-            )
-            self.out_bias = xp.concat([self.out_bias, extend_bias], axis=1)
-            extend_std = xp.ones(extend_shape, dtype=self.out_std.dtype, device=device)
-            self.out_std = xp.concat([self.out_std, extend_std], axis=1)
-        self.out_bias = self.out_bias[:, remap_index, :]
-        self.out_std = self.out_std[:, remap_index, :]
+            xp = array_api_compat.array_namespace(bias)
+            extend_shape = (bias.shape[0], len(type_map), *bias.shape[2:])
+            device = array_api_compat.device(bias)
+            extend_bias = xp.zeros(extend_shape, dtype=bias.dtype, device=device)
+            extend_std = xp.ones(extend_shape, dtype=std.dtype, device=device)
+            bias = xp.concat([bias, extend_bias], axis=1)
+            std = xp.concat([std, extend_std], axis=1)
+        set_buffer(self, "out_bias", bias[:, remap_index, :])
+        set_buffer(self, "out_std", std[:, remap_index, :])
 
     def forward_common_atomic(
         self,
@@ -585,7 +723,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         if self.atom_excl is None:
             return mask
         xp = array_api_compat.array_namespace(mask)
-        keep = self.atom_excl.build_type_exclude_mask(safe_atype)
+        keep = self.atom_excl(safe_atype)
         return xp.logical_and(mask, xp.astype(keep, xp.bool, copy=False))
 
     def _prepare_graph_nodes(
@@ -613,9 +751,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             )
         return atype_clamped, self._exclude_atoms(output_mask, atype_clamped)
 
-    def bind_frame_counts(
-        self, graph: "NeighborGraph", atype: Array
-    ) -> "NeighborGraph":
+    def bind_frame_counts(self, graph: NeighborGraph, atype: Array) -> NeighborGraph:
         """Resolve intensive counts before clamping virtual types on the outer graph.
 
         A positive global count takes precedence. Prefix differences count
@@ -636,10 +772,10 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
 
     def _prepare_graph_inputs(
         self,
-        graph: "NeighborGraph",
+        graph: NeighborGraph,
         atype: Array,
         node_mask: Array | None = None,
-    ) -> tuple["NeighborGraph", Array, Array]:
+    ) -> tuple[NeighborGraph, Array, Array]:
         """Apply graph masks shared by the standard, fused and embedding forwards.
 
         ``node_mask`` is the flat mask of the nodes an enclosing model counts;
@@ -661,7 +797,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
 
     def forward_common_atomic_graph(
         self,
-        graph: "NeighborGraph",
+        graph: NeighborGraph,
         atype: Array,
         fparam: Array | None = None,
         aparam: Array | None = None,
@@ -733,7 +869,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
 
     def forward_common_embedding_graph(
         self,
-        graph: "NeighborGraph",
+        graph: NeighborGraph,
         atype: Array,
         fparam: Array | None = None,
         aparam: Array | None = None,
@@ -811,7 +947,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
 
     def forward_embedding_graph(
         self,
-        graph: "NeighborGraph",
+        graph: NeighborGraph,
         atype: Array,
         node_mask: Array,
         fparam: Array | None = None,
@@ -888,7 +1024,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         # keep == 0 marks an excluded type pair; a pre-excluded nlist has already
         # set those neighbours to -1, so any *real* (>= 0) neighbour with keep==0
         # is a leak (the build seam was skipped).
-        keep = self.pair_excl.build_type_exclude_mask(nlist, extended_atype)
+        keep = self.pair_excl(nlist, extended_atype)
         leaked = xp.astype(nlist != -1, xp.bool) & (keep == 0)
         if bool(xp.any(leaked)):
             n_leak = int(xp.sum(xp.astype(leaked, xp.int64)))
@@ -898,7 +1034,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
                 "present. Apply pair_exclude_types when building the neighbor list."
             )
 
-    def _assert_graph_pair_excluded(self, graph: "NeighborGraph", atype: Array) -> None:
+    def _assert_graph_pair_excluded(self, graph: NeighborGraph, atype: Array) -> None:
         """Fail-safe graph analogue of :meth:`_assert_nlist_pair_excluded`.
 
         A pre-excluded graph has ``edge_mask == False`` on every excluded edge,
@@ -971,25 +1107,12 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         ret_dict["mask"] = xp.astype(atom_mask, xp.int32)
         return ret_dict
 
-    def call(
-        self,
-        extended_coord: Array,
-        extended_atype: Array,
-        nlist: Array,
-        mapping: Array | None = None,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        charge_spin: Array | None = None,
-    ) -> dict[str, Array]:
-        return self.forward_common_atomic(
-            extended_coord,
-            extended_atype,
-            nlist,
-            mapping=mapping,
-            fparam=fparam,
-            aparam=aparam,
-            charge_spin=charge_spin,
-        )
+    def call(self, *args: Any, **kwargs: Any) -> dict[str, Array]:
+        """Evaluate a graph or preselected neighbor rows in the reference model."""
+        graph = args[0] if args else kwargs.get("graph")
+        if isinstance(graph, NeighborGraph):
+            return self.forward_common_atomic_graph(*args, **kwargs)
+        return self.forward_common_atomic(*args, **kwargs)
 
     def get_intensive(self) -> bool:
         """Whether the fitting property is intensive."""
@@ -998,6 +1121,11 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
     def get_compute_stats_distinguish_types(self) -> bool:
         """Get whether the fitting net computes stats which are not distinguished between different types of atoms."""
         return True
+
+    def compute_fitting_input_stats(
+        self, sampled_func: Callable[[], list[dict]] | list[dict]
+    ) -> None:
+        """Calibrate learned input features. Fixed pair potentials have none."""
 
     def compute_or_load_stat(
         self,
@@ -1246,8 +1374,8 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
                 out_bias_data[idx, :, :size] += out_bias[kk].reshape(ntypes, size)
             if out_std is not None:
                 out_std_data[idx, :, :size] = out_std[kk].reshape(ntypes, size)
-        self.out_bias = out_bias_data
-        self.out_std = out_std_data
+        set_buffer(self, "out_bias", out_bias_data)
+        set_buffer(self, "out_std", out_std_data)
 
     def _predict_for_bias(
         self,
@@ -1292,7 +1420,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         atom_params, moments, topologies = prepare_graph_fields(
             self, graph, types, index, coord, box, aparam, spin
         )
-        result = self.forward_common_atomic_graph(
+        result = self(
             graph,
             types,
             fparam=fparam,
@@ -1355,12 +1483,15 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict) -> "BaseAtomicModel":
-        # do not deep copy Descriptor and Fitting class
+        """Restore a portable record or bind the statistics of a concrete model."""
+        if cls is cls._registry_owner:
+            return cls.get_class_by_type(data["type"]).deserialize(data)
+        # A shallow copy preserves the identity of the restored components.
         data = data.copy()
         variables = data.pop("@variables")
         obj = cls(**data)
-        for kk in variables.keys():
-            obj[kk] = variables[kk]
+        for name, value in variables.items():
+            obj[name] = value
         return obj
 
     def apply_out_stat(

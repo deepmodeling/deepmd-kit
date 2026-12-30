@@ -27,8 +27,10 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
 )
-from deepmd.dpmodel.nn.network import (
-    NativeLayer,
+from deepmd.dpmodel.binding import (
+    layers,
+    module_list,
+    set_buffer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -99,6 +101,7 @@ class InvariantReadout(NativeOP):
         self.lmax = len(self.degree_channels) - 1
         self.precision = str(precision)
         self.trainable = bool(trainable)
+        dtype = PRECISION_DICT[self.precision]
         self.degree_offsets = degree_offsets(self.degree_channels)
 
         # === Step 1. Degree-local full channel alignment ===
@@ -106,7 +109,7 @@ class InvariantReadout(NativeOP):
         # derived profiles (width == 1 for l >= 3), this builds identical
         # layers for degrees 1 and 2 only.
         alignment_seed = child_seed(seed, 0)
-        self.channel_alignment = []
+        self.channel_alignment = module_list(self, [])
         self._aligned_degrees: tuple[int, ...] = tuple(
             degree
             for degree in range(1, self.lmax + 1)
@@ -115,7 +118,7 @@ class InvariantReadout(NativeOP):
         for degree in self._aligned_degrees:
             width = self.degree_channels[degree]
             self.channel_alignment.append(
-                NativeLayer(
+                layers(self).NativeLayer(
                     width,
                     width,
                     bias=False,
@@ -137,9 +140,11 @@ class InvariantReadout(NativeOP):
             gram_index_parts.append((row * width + column).astype(np.int64))
             gram_scale_parts.append(np.where(row == column, 1.0, math.sqrt(2.0)))
             gram_offsets.append(gram_offsets[-1] + row.size)
-        self.gram_index = np.concatenate(gram_index_parts)
-        self.gram_scale = np.concatenate(gram_scale_parts).astype(
-            PRECISION_DICT[self.precision]
+        set_buffer(self, "gram_index", np.concatenate(gram_index_parts))
+        set_buffer(
+            self,
+            "gram_scale",
+            np.concatenate(gram_scale_parts).astype(dtype),
         )
         self.gram_offsets = tuple(gram_offsets)
 
@@ -151,17 +156,15 @@ class InvariantReadout(NativeOP):
         self.degree_triples = layout.degree_triples
         self.coupling_offsets = layout.coupling_offsets
         self.probe_offsets = layout.probe_offsets
-        self.bispectrum_coupling = layout.coupling.astype(
-            PRECISION_DICT[self.precision]
-        )
-        self.probe_index = layout.probe_index
-        self.probe_scale = layout.probe_scale.astype(PRECISION_DICT[self.precision])
+        set_buffer(self, "bispectrum_coupling", layout.coupling.astype(dtype))
+        set_buffer(self, "probe_index", layout.probe_index)
+        set_buffer(self, "probe_scale", layout.probe_scale.astype(dtype))
 
         # Equal widths need no projection. Otherwise the probes start
         # orthonormal when the input has enough channels. A narrower input
         # requires one unit vector per probe to preserve the contraction layout.
         probe_seed = child_seed(seed, 1)
-        self.probe_projections = []
+        self.probe_projections = module_list(self, [])
         for degree, (width, rank) in enumerate(
             zip(self.degree_channels[1:], self.bispectrum_ranks, strict=True),
             start=1,
@@ -170,7 +173,7 @@ class InvariantReadout(NativeOP):
                 self.probe_projections.append(None)
                 continue
             degree_seed = child_seed(probe_seed, degree)
-            projection = NativeLayer(
+            projection = layers(self).NativeLayer(
                 width,
                 rank,
                 bias=False,
@@ -180,11 +183,11 @@ class InvariantReadout(NativeOP):
             )
             # The projection weights are overwritten below, so the basis draw
             # reuses the same child seed to stay reproducible.
-            projection.w = orthonormal_columns(
+            projection["w"] = orthonormal_columns(
                 width,
                 rank,
                 np.random.default_rng(degree_seed),
-                PRECISION_DICT[self.precision],
+                dtype,
             )
             self.probe_projections.append(projection)
 
@@ -208,7 +211,7 @@ class InvariantReadout(NativeOP):
         for degree, projection in zip(
             self._aligned_degrees, self.channel_alignment, strict=True
         ):
-            aligned[degree] = projection.call(blocks[degree])
+            aligned[degree] = projection(blocks[degree])
         return aligned
 
     def call(
@@ -240,7 +243,7 @@ class InvariantReadout(NativeOP):
         if aligned is None:
             aligned = self.aligned_blocks(moments)
         projected = [
-            block if projection is None else projection.call(block)
+            block if projection is None else projection(block)
             for projection, block in zip(
                 self.probe_projections,
                 aligned[1:],
@@ -557,11 +560,9 @@ class InvariantReadout(NativeOP):
             raise ValueError("Serialized alignment projection count is invalid.")
         if len(probes) != len(obj.probe_projections):
             raise ValueError("Serialized probe projection count is invalid.")
-        obj.channel_alignment = [
-            NativeLayer.deserialize(projection) for projection in alignment
-        ]
-        obj.probe_projections = [
-            None if projection is None else NativeLayer.deserialize(projection)
-            for projection in probes
-        ]
+        load_layer = layers(cls).NativeLayer.deserialize
+        obj.channel_alignment = module_list(obj, [load_layer(r) for r in alignment])
+        obj.probe_projections = module_list(
+            obj, [None if r is None else load_layer(r) for r in probes]
+        )
         return obj

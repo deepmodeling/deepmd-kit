@@ -9,8 +9,7 @@ import numpy as np
 from deepmd.dpmodel.descriptor.se_atten_v2 import DescrptSeAttenV2 as DescrptSeAttenV2DP
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .common import (
@@ -18,18 +17,12 @@ from .common import (
     DescriptorTest,
 )
 
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.descriptor.se_atten_v2 import (
-        DescrptSeAttenV2 as DescrptSeAttenV2Strict,
+if INSTALLED_TORCH:
+    from deepmd.model.descriptor.se_atten_v2 import (
+        DescrptSeAttenV2 as DescrptSeAttenV2Torch,
     )
 else:
-    DescrptSeAttenV2Strict = None
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.descriptor.se_atten_v2 import (
-        DescrptSeAttenV2 as DescrptSeAttenV2PTExpt,
-    )
-else:
-    DescrptSeAttenV2PTExpt = None
+    DescrptSeAttenV2Torch = None
 
 SE_ATTEN_V2_CASE_FIELDS = (
     "tebd_dim",
@@ -103,8 +96,7 @@ SE_ATTEN_V2_CURATED_CASES = (
 class TestSeAttenV2(DescriptorAPITest, DescriptorTest, unittest.TestCase):
     mixed_types = True
     dp_class = DescrptSeAttenV2DP
-    pt_expt_class = DescrptSeAttenV2PTExpt
-    array_api_strict_class = DescrptSeAttenV2Strict
+    torch_class = DescrptSeAttenV2Torch
 
     @property
     def data(self) -> dict:

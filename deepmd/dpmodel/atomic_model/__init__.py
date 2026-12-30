@@ -14,9 +14,6 @@ from .linear_atomic_model import (
     DPZBLLinearEnergyAtomicModel,
     LinearEnergyAtomicModel,
 )
-from .make_base_atomic_model import (
-    make_base_atomic_model,
-)
 from .pairtab_atomic_model import (
     PairTabAtomicModel,
 )
@@ -32,5 +29,4 @@ __all__ = [
     "InnerPotentialAtomicModel",
     "LinearEnergyAtomicModel",
     "PairTabAtomicModel",
-    "make_base_atomic_model",
 ]

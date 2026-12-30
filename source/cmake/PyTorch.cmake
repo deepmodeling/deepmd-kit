@@ -177,8 +177,6 @@ message(STATUS "PyTorch CXX11 ABI: ${OP_CXX_ABI}")
 
 get_target_property(_torch_location torch LOCATION)
 get_filename_component(PyTorch_LIBRARY_PATH "${_torch_location}" DIRECTORY)
-set(BACKEND_LIBRARY_PATH "${PyTorch_LIBRARY_PATH}")
-set(BACKEND_INCLUDE_DIRS "${TORCH_INCLUDE_DIRS}")
 if((USE_PT_PYTHON_LIBS OR BUILD_PY_IF)
    AND IS_DIRECTORY "${PyTorch_LIBRARY_PATH}/../../torch.libs")
   target_link_directories(torch INTERFACE

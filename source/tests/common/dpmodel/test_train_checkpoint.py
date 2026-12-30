@@ -9,12 +9,12 @@ from pathlib import (
 
 import pytest
 
-from deepmd.dpmodel.train import (
+from deepmd.train import (
     CheckpointStore,
     build_checkpoint_stores,
     resolve_keep_ckpt_count,
 )
-from deepmd.dpmodel.train.checkpoint import (
+from deepmd.train.storage import (
     checkpoint_files,
 )
 

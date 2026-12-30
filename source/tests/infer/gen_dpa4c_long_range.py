@@ -152,7 +152,7 @@ def _periodic(config: dict, *, bridged: bool = False) -> dict:
 def _model_dict(config: dict) -> dict:
     """Perturb the learned model without changing analytical parameters or biases."""
     if config.get("type") == "dpa4":
-        from deepmd.pt_expt.model.get_model import (
+        from deepmd.model.factory import (
             get_model,
         )
     else:
@@ -244,7 +244,7 @@ def _write_mesh_ref(config: dict, ref_path: str) -> None:
         build_mesh_grid,
         empty_mesh_grid,
     )
-    from deepmd.pt_expt.model.model import (
+    from deepmd.model.model import (
         BaseModel,
     )
 
@@ -273,10 +273,10 @@ def _write_mesh_ref(config: dict, ref_path: str) -> None:
 
 def _export_compressed(pt2_path: str, config: dict) -> None:
     """Compress the fp32 model and export it for the CUDA device."""
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
-    from deepmd.pt_expt.model.model import (
+    from deepmd.model.model import (
         BaseModel,
     )
 
@@ -293,7 +293,7 @@ def _export_compressed(pt2_path: str, config: dict) -> None:
 def _export_graph(
     stem: str, config: dict, periodic: bool, *, message_passing: bool = False
 ) -> None:
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 
@@ -310,7 +310,7 @@ def _export_graph(
 def main(*, compressed_only: bool = False) -> None:
     prepare_runtime()
 
-    from deepmd.pt_expt.execution.capabilities import (
+    from deepmd.execution.capabilities import (
         mesh_freeze_supported,
     )
 

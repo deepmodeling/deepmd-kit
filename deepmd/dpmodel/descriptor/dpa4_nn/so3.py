@@ -14,6 +14,7 @@ from __future__ import (
 import math
 from typing import (
     Any,
+    ClassVar,
 )
 
 import array_api_compat
@@ -29,11 +30,14 @@ from deepmd.dpmodel.array_api import (
     xp_einsum,
     xp_matmul,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+    set_parameter,
+)
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
 from deepmd.dpmodel.nn.expert_linear import (
-    EXPERT_VARIANTS,
     ExpertWeights,
 )
 from deepmd.dpmodel.nn.seed import (
@@ -52,7 +56,42 @@ from .utils import (
 )
 
 
-class FocusLinear(NativeOP):
+def _channel_weight(
+    shape: tuple[int, int],
+    seed: int | list[int] | None,
+    init_std: float | None,
+) -> np.ndarray:
+    """Initialize a channel projection with the requested fan-in or scale."""
+    rng = np.random.default_rng(seed)
+    if init_std is not None:
+        return rng.normal(0.0, float(init_std), size=shape)
+    bound = 1.0 / math.sqrt(shape[0])
+    return rng.uniform(-bound, bound, size=shape)
+
+
+class _AffineMap(NativeOP):
+    """Shared affine state with focus folded into the output axis."""
+
+    precision: str
+    trainable: bool
+
+    def _init_affine(self, weight: np.ndarray, use_bias: bool) -> None:
+        prec = PRECISION_DICT[self.precision.lower()]
+        bias = np.zeros(weight.shape[-1], dtype=prec) if use_bias else None
+        weight = np.asarray(weight, dtype=prec)
+        set_parameter(self, "weight", weight, trainable=self.trainable)
+        set_parameter(self, "bias", bias, trainable=self.trainable)
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        prec = PRECISION_DICT[self.precision.lower()]
+        weight = np.asarray(variables["weight"], dtype=prec)
+        set_parameter(self, "weight", weight, trainable=self.trainable)
+        if self.bias is not None:
+            bias = np.asarray(variables["bias"], dtype=prec)
+            set_parameter(self, "bias", bias, trainable=self.trainable)
+
+
+class FocusLinear(_AffineMap):
     """
     Per-focus linear projection on the last feature axis.
 
@@ -84,6 +123,8 @@ class FocusLinear(NativeOP):
         Useful for gate projections where small initial logits are desired.
     """
 
+    expert_cls: ClassVar[type[ExpertFocusLinear]]
+
     def __init__(
         self,
         *,
@@ -102,21 +143,9 @@ class FocusLinear(NativeOP):
         self.precision = precision
         self.trainable = bool(trainable)
         self.use_bias = bool(bias)
-        prec = PRECISION_DICT[self.precision.lower()]
-        rng = np.random.default_rng(seed)
         shape = (self.in_channels, self.n_focus * self.out_channels)
-        if init_std is not None:
-            weight = rng.normal(0.0, float(init_std), size=shape)
-        else:
-            bound = 1.0 / math.sqrt(self.in_channels)
-            weight = rng.uniform(-bound, bound, size=shape)
-        self.weight = weight.astype(prec)
-        if self.use_bias:
-            self.bias: np.ndarray | None = np.zeros(
-                (self.n_focus * self.out_channels,), dtype=prec
-            )
-        else:
-            self.bias = None
+        weight = _channel_weight(shape, seed, init_std)
+        self._init_affine(weight, self.use_bias)
 
     def call(self, x: Any) -> Any:
         """
@@ -180,23 +209,12 @@ class FocusLinear(NativeOP):
         check_version_compatibility(version, 1, 1)
         config = data.pop("config")
         variables = data.pop("@variables")
-        obj = cls(
-            in_channels=int(config["in_channels"]),
-            out_channels=int(config["out_channels"]),
-            n_focus=int(config["n_focus"]),
-            precision=str(config["precision"]),
-            bias=bool(config["bias"]),
-            trainable=bool(config["trainable"]),
-            seed=config.get("seed"),
-        )
-        prec = PRECISION_DICT[obj.precision.lower()]
-        obj.weight = np.asarray(variables["weight"], dtype=prec)
-        if obj.use_bias:
-            obj.bias = np.asarray(variables["bias"], dtype=prec)
+        obj = cls(**config)
+        obj._load_variables(variables)
         return obj
 
 
-class ChannelLinear(NativeOP):
+class ChannelLinear(_AffineMap):
     """
     Channel-only linear projection on the last feature axis.
 
@@ -226,6 +244,8 @@ class ChannelLinear(NativeOP):
         Useful for gate projections where small initial logits are desired.
     """
 
+    expert_cls: ClassVar[type[ExpertChannelLinear]]
+
     def __init__(
         self,
         *,
@@ -242,19 +262,9 @@ class ChannelLinear(NativeOP):
         self.precision = precision
         self.trainable = bool(trainable)
         self.use_bias = bool(bias)
-        prec = PRECISION_DICT[self.precision.lower()]
-        rng = np.random.default_rng(seed)
         shape = (self.in_channels, self.out_channels)
-        if init_std is not None:
-            weight = rng.normal(0.0, float(init_std), size=shape)
-        else:
-            bound = 1.0 / math.sqrt(self.in_channels)
-            weight = rng.uniform(-bound, bound, size=shape)
-        self.weight = weight.astype(prec)
-        if self.use_bias:
-            self.bias: np.ndarray | None = np.zeros((self.out_channels,), dtype=prec)
-        else:
-            self.bias = None
+        weight = _channel_weight(shape, seed, init_std)
+        self._init_affine(weight, self.use_bias)
 
     def call(self, x: Any) -> Any:
         """
@@ -306,22 +316,12 @@ class ChannelLinear(NativeOP):
         check_version_compatibility(version, 1, 1)
         config = data.pop("config")
         variables = data.pop("@variables")
-        obj = cls(
-            in_channels=int(config["in_channels"]),
-            out_channels=int(config["out_channels"]),
-            precision=str(config["precision"]),
-            bias=bool(config["bias"]),
-            trainable=bool(config["trainable"]),
-            seed=config.get("seed"),
-        )
-        prec = PRECISION_DICT[obj.precision.lower()]
-        obj.weight = np.asarray(variables["weight"], dtype=prec)
-        if obj.use_bias:
-            obj.bias = np.asarray(variables["bias"], dtype=prec)
+        obj = cls(**config)
+        obj._load_variables(variables)
         return obj
 
 
-class SO3Linear(NativeOP):
+class SO3Linear(_AffineMap):
     """
     Focus-aware degree-wise linear self-interaction.
 
@@ -361,6 +361,8 @@ class SO3Linear(NativeOP):
         If given, use normal(0, init_std) for all weights instead of default
         trunc-normal fan-in/fan-out init. Use 0.0 for zero initialization.
     """
+
+    expert_cls: ClassVar[type[ExpertSO3Linear]]
 
     def __init__(
         self,
@@ -404,18 +406,12 @@ class SO3Linear(NativeOP):
                     weight[l_idx],
                     child_seed(seed, 1000 + l_idx),
                 )
-        self.weight = weight
 
         # === Step 2. Bias only for l=0 (scalar components) ===
-        if self.mlp_bias:
-            self.bias: np.ndarray | None = np.zeros(
-                (self.n_focus * self.out_channels,), dtype=prec
-            )
-        else:
-            self.bias = None
+        self._init_affine(weight, self.mlp_bias)
 
         # === Step 3. Precompute expand_index for weight lookup ===
-        self.expand_index = map_degree_idx(self.lmax)
+        set_buffer(self, "expand_index", map_degree_idx(self.lmax))
 
     def call(self, x: Any) -> Any:
         """
@@ -534,22 +530,17 @@ class SO3Linear(NativeOP):
         check_version_compatibility(version, 1, 1)
         config = data.pop("config")
         variables = data.pop("@variables")
-        obj = cls(
-            lmax=int(config["lmax"]),
-            in_channels=int(config["in_channels"]),
-            out_channels=int(config["out_channels"]),
-            n_focus=int(config["n_focus"]),
-            precision=str(config["precision"]),
-            mlp_bias=bool(config["mlp_bias"]),
-            trainable=bool(config["trainable"]),
-            seed=config.get("seed"),
-        )
-        prec = PRECISION_DICT[obj.precision.lower()]
-        obj.expand_index = np.asarray(variables["expand_index"], dtype=np.int64)
-        obj.weight = np.asarray(variables["weight"], dtype=prec)
-        if obj.mlp_bias:
-            obj.bias = np.asarray(variables["bias"], dtype=prec)
+        obj = cls(**config)
+        obj._load_variables(variables)
         return obj
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        super()._load_variables(variables)
+        set_buffer(
+            self,
+            "expand_index",
+            np.asarray(variables["expand_index"], dtype=np.int64),
+        )
 
 
 class ExpertChannelLinear(ExpertWeights, ChannelLinear):
@@ -694,10 +685,6 @@ class ExpertSO3Linear(ExpertWeights, SO3Linear):
         return outs[0] if len(outs) == 1 else xp.concat(outs, axis=2)
 
 
-EXPERT_VARIANTS.update(
-    {
-        ChannelLinear: ExpertChannelLinear,
-        FocusLinear: ExpertFocusLinear,
-        SO3Linear: ExpertSO3Linear,
-    }
-)
+ChannelLinear.expert_cls = ExpertChannelLinear
+FocusLinear.expert_cls = ExpertFocusLinear
+SO3Linear.expert_cls = ExpertSO3Linear

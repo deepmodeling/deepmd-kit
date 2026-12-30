@@ -119,7 +119,7 @@ WorkspaceArena GraphWorkspace::arena() const {
 
 Index GraphWorkspace::budget() const {
   warmup_stream(device_);
-  const ptexpt::GraphMemoryBudget memory(device_);
+  const runtime::GraphMemoryBudget memory(device_);
   const Index extra =
       memory.available - std::min(memory.available, memory.margin);
   return extra + (buffer_ ? buffer_->data.numel() : 0);
@@ -135,7 +135,7 @@ void GraphWorkspace::reserve(Index bytes,
     buffer_.reset();
     bytes_ = 0;
     if (bytes) {
-      buffer_ = std::make_unique<ptexpt::PersistentAllocation>(stream, bytes);
+      buffer_ = std::make_unique<runtime::PersistentAllocation>(stream, bytes);
     }
   }
   bytes_ = bytes;

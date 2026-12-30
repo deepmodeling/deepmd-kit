@@ -206,15 +206,7 @@ def test_capability_flags() -> None:
 
 
 def test_supports_native_spin_capability_gate() -> None:
-    """Pin DPA4's ``True`` branch of the spin-capability contract.
-
-    ``supports_native_spin``/``supports_charge_spin`` are declared on
-    ``BaseDescriptor`` (``make_base_descriptor``) with a concrete default of
-    ``False``; DPA4 overrides both to ``True`` and ``DPAtomicModel`` caches
-    the answers via direct method calls in ``__init__``. The
-    inherited-default (``False``) branch is pinned in
-    ``test_base_descriptor_capabilities.py``.
-    """
+    """The atomic model inherits both spin capabilities from DPA4."""
     dd = make_descriptor()
     assert dd.supports_native_spin() is True
     assert dd.supports_charge_spin() is True

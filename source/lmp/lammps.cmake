@@ -56,8 +56,7 @@ set(DEEPMD_LMP_SOURCES
     pair_base.cpp
     pair_deepmd.cpp
     pair_deepspin.cpp
-    pair_dpa4spin.cpp
-    pt2_metadata.cpp)
+    pair_dpa4spin.cpp)
 set(DEEPMD_LMP_KOKKOS_SOURCES pair_deepmd_kokkos.cpp pair_dpa4spin_kokkos.cpp)
 list(TRANSFORM DEEPMD_LMP_SOURCES PREPEND "${CMAKE_CURRENT_LIST_DIR}/")
 list(TRANSFORM DEEPMD_LMP_KOKKOS_SOURCES PREPEND "${CMAKE_CURRENT_LIST_DIR}/")
@@ -68,9 +67,6 @@ function(deepmd_lammps_sources target src version kokkos ttm)
   set(root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
   deepmd_citation_header("${CMAKE_CURRENT_BINARY_DIR}/deepmd_citations.h")
   configure_file("${root}/deepmd_version.h.in" deepmd_version.h @ONLY)
-  if(NOT EXISTS "${src}/json.h")
-    configure_file("${root}/../3rdparty/json.hpp" deepmd_json.h COPYONLY)
-  endif()
   target_sources(${target} PRIVATE ${DEEPMD_LMP_SOURCES})
   target_compile_features(${target} PRIVATE cxx_std_17)
   target_compile_definitions(${target}

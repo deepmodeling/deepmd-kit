@@ -26,6 +26,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
 )
+from deepmd.dpmodel.binding import (
+    set_parameter,
+)
 from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
@@ -39,6 +42,10 @@ from .norm import (
 )
 from .so3 import (
     ChannelLinear,
+)
+from .variables import (
+    collect_module_variables,
+    restore_module_variables,
 )
 
 if TYPE_CHECKING:
@@ -87,6 +94,9 @@ class DepthAttnRes(NativeOP):
         Random seed reserved for consistency with other modules.
     """
 
+    _key_norm_cls = ScalarRMSNorm
+    _query_proj_cls = ChannelLinear
+
     if TYPE_CHECKING:
         query_proj: ChannelLinear
         adamw_pseudo_query: Array
@@ -109,7 +119,7 @@ class DepthAttnRes(NativeOP):
         self.precision = precision
         prec = PRECISION_DICT[self.precision.lower()]
 
-        self.key_norm = ScalarRMSNorm(
+        self.key_norm = self._key_norm_cls(
             channels=self.channels,
             n_focus=1,
             eps=self.eps,
@@ -117,7 +127,7 @@ class DepthAttnRes(NativeOP):
             trainable=trainable,
         )
         if self.input_dependent:
-            self.query_proj = ChannelLinear(
+            self.query_proj = self._query_proj_cls(
                 in_channels=self.channels,
                 out_channels=self.channels,
                 precision=self.precision,
@@ -127,7 +137,12 @@ class DepthAttnRes(NativeOP):
                 init_std=0.0,
             )
         else:
-            self.adamw_pseudo_query = np.zeros(self.channels, dtype=prec)
+            set_parameter(
+                self,
+                "adamw_pseudo_query",
+                np.zeros(self.channels, dtype=prec),
+                trainable=trainable,
+            )
 
         self.trainable = bool(trainable)
 
@@ -210,13 +225,12 @@ class DepthAttnRes(NativeOP):
             aggregated = aggregated + xp.reshape(alpha[:, index], broadcast) * value
         return xp.astype(aggregated, value_dtype)
 
+    def _checkpoint_modules(self) -> tuple[str, ...]:
+        return ("key_norm", "query_proj") if self.input_dependent else ("key_norm",)
+
     def serialize(self) -> dict[str, Any]:
-        variables = {"key_norm.adam_scale": to_numpy_array(self.key_norm.adam_scale)}
-        if self.input_dependent:
-            variables["query_proj.weight"] = to_numpy_array(self.query_proj.weight)
-            if self.query_bias:
-                variables["query_proj.bias"] = to_numpy_array(self.query_proj.bias)
-        else:
+        variables = collect_module_variables(self, self._checkpoint_modules())
+        if not self.input_dependent:
             variables["adamw_pseudo_query"] = to_numpy_array(self.adamw_pseudo_query)
         return {
             "@class": "DepthAttnRes",
@@ -244,20 +258,16 @@ class DepthAttnRes(NativeOP):
         config = data.pop("config")
         variables = data.pop("@variables")
         obj = cls(**config)
-        prec = PRECISION_DICT[obj.precision.lower()]
-        obj.key_norm.adam_scale = np.asarray(
-            variables["key_norm.adam_scale"], dtype=prec
-        )
-        if obj.input_dependent:
-            obj.query_proj.weight = np.asarray(
-                variables["query_proj.weight"], dtype=prec
-            )
-            if obj.query_bias:
-                obj.query_proj.bias = np.asarray(
-                    variables["query_proj.bias"], dtype=prec
-                )
-        else:
-            obj.adamw_pseudo_query = np.asarray(
-                variables["adamw_pseudo_query"], dtype=prec
-            )
+        obj._load_variables(variables)
         return obj
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        restore_module_variables(self, variables, self._checkpoint_modules())
+        if not self.input_dependent:
+            prec = PRECISION_DICT[self.precision.lower()]
+            set_parameter(
+                self,
+                "adamw_pseudo_query",
+                np.asarray(variables["adamw_pseudo_query"], dtype=prec),
+                trainable=self.trainable,
+            )

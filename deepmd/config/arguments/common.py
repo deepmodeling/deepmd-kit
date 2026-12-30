@@ -17,8 +17,8 @@ from deepmd.common import (
     VALID_PRECISION,
 )
 
-ACTIVATION_FN_DICT = dict.fromkeys(VALID_ACTIVATION)
-PRECISION_DICT = dict.fromkeys(VALID_PRECISION)
+ACTIVATION_FN_DICT = dict.fromkeys(sorted(VALID_ACTIVATION))
+PRECISION_DICT = dict.fromkeys(sorted(VALID_PRECISION))
 
 
 def list_to_doc(xx: Iterable[Any]) -> str:

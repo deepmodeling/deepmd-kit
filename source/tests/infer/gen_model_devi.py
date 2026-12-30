@@ -63,7 +63,7 @@ def main() -> None:
     # (same arch + different seeds produces near-identical small random forces).
     fitting_neurons = [[5, 5, 5], [10, 10, 10]]
 
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 

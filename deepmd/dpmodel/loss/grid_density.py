@@ -13,15 +13,19 @@ from deepmd.dpmodel.loss.loss import (
     Loss,
 )
 from deepmd.dpmodel.loss.reduction import (
-    label_frames,
     mask_rows,
     observed_mean,
+)
+from deepmd.evaluation.reduction import (
+    Diagnostic,
+    label_frames,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
 )
 
 
+@Loss.register("grid_density")
 class GridDensityLoss(Loss):
     """Average squared density residuals over valid points, then over frames.
 
@@ -76,9 +80,10 @@ class GridDensityLoss(Loss):
         return loss, {"rmse": xp.sqrt(loss), "rmse_d": xp.sqrt(mse), "mae_d": mae_d}
 
     @property
-    def training_metric_names(self) -> tuple[str, ...]:
-        """Return the configured training metrics."""
-        return ("rmse", "rmse_d", "mae_d") if self.has_d else ("rmse",)
+    def training_metrics(self) -> dict[str, Diagnostic]:
+        """Each frame contributes a mean over its own valid query points."""
+        names = ("rmse", "rmse_d", "mae_d") if self.has_d else ("rmse",)
+        return dict.fromkeys(names, Diagnostic("frame"))
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:

@@ -22,7 +22,7 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .common import (
@@ -32,13 +32,13 @@ from .common import (
     _water_inputs,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.common import (
-        to_torch_array,
+if INSTALLED_TORCH:
+    from deepmd.execution.runtime.tensor import (
+        to_torch_tensor,
     )
-    from deepmd.pt_expt.model import DPZBLModel as DPZBLModelPTExpt
+    from deepmd.model import DPZBLModel as DPZBLModelTorch
 else:
-    DPZBLModelPTExpt = None
+    DPZBLModelTorch = None
 
 TABLE = str(
     Path(__file__).parents[2] / "data/water/zbl_tab_potential/H2O_tab_potential.txt"
@@ -98,11 +98,11 @@ class TestEner(ModelTest, unittest.TestCase):
         }
 
     dp_class = DPZBLModelDP
-    pt_expt_class = DPZBLModelPTExpt
+    torch_class = DPZBLModelTorch
     args = model_args()
 
 
-@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
 class TestZBLEnerModelAPIs(OutputStatTest, unittest.TestCase):
     """Check metadata and atomic outputs for a combined energy and ZBL model."""
 
@@ -145,52 +145,48 @@ class TestZBLEnerModelAPIs(OutputStatTest, unittest.TestCase):
         self.config = deepcopy(data)
         self.dp_model = get_model_dp(data)
         serialized = self.dp_model.serialize()
-        self.pt_expt_model = DPZBLModelPTExpt.deserialize(serialized)
+        self.torch_model = DPZBLModelTorch.deserialize(serialized)
 
         self.coords, self.atype, self.box = _water_inputs()
 
     def test_model_metadata(self) -> None:
-        self.assertEqual(self.dp_model.get_rcut(), self.pt_expt_model.get_rcut())
-        self.assertEqual(
-            self.dp_model.get_type_map(), self.pt_expt_model.get_type_map()
-        )
+        self.assertEqual(self.dp_model.get_rcut(), self.torch_model.get_rcut())
+        self.assertEqual(self.dp_model.get_type_map(), self.torch_model.get_type_map())
         self.assertEqual(self.dp_model.get_type_map(), ["O", "H", "B"])
-        self.assertEqual(self.dp_model.get_sel(), self.pt_expt_model.get_sel())
-        self.assertEqual(self.dp_model.get_nsel(), self.pt_expt_model.get_nsel())
-        self.assertEqual(self.dp_model.get_nnei(), self.pt_expt_model.get_nnei())
-        self.assertEqual(self.dp_model.mixed_types(), self.pt_expt_model.mixed_types())
+        self.assertEqual(self.dp_model.get_sel(), self.torch_model.get_sel())
+        self.assertEqual(self.dp_model.get_nsel(), self.torch_model.get_nsel())
+        self.assertEqual(self.dp_model.get_nnei(), self.torch_model.get_nnei())
+        self.assertEqual(self.dp_model.mixed_types(), self.torch_model.mixed_types())
         # DPZBLModel (LinearEnergyAtomicModel) always uses mixed types
         self.assertTrue(self.dp_model.mixed_types())
         self.assertEqual(
             self.dp_model.has_message_passing(),
-            self.pt_expt_model.has_message_passing(),
+            self.torch_model.has_message_passing(),
         )
         self.assertFalse(self.dp_model.has_message_passing())
         self.assertEqual(
             self.dp_model.need_sorted_nlist_for_lower(),
-            self.pt_expt_model.need_sorted_nlist_for_lower(),
+            self.torch_model.need_sorted_nlist_for_lower(),
         )
         self.assertEqual(
-            self.dp_model.get_dim_fparam(), self.pt_expt_model.get_dim_fparam()
+            self.dp_model.get_dim_fparam(), self.torch_model.get_dim_fparam()
         )
         self.assertEqual(self.dp_model.get_dim_fparam(), 0)
         self.assertEqual(
-            self.dp_model.get_dim_aparam(), self.pt_expt_model.get_dim_aparam()
+            self.dp_model.get_dim_aparam(), self.torch_model.get_dim_aparam()
         )
         self.assertEqual(self.dp_model.get_dim_aparam(), 0)
+        self.assertEqual(self.dp_model.get_sel_type(), self.torch_model.get_sel_type())
         self.assertEqual(
-            self.dp_model.get_sel_type(), self.pt_expt_model.get_sel_type()
-        )
-        self.assertEqual(
-            self.dp_model.is_aparam_nall(), self.pt_expt_model.is_aparam_nall()
+            self.dp_model.is_aparam_nall(), self.torch_model.is_aparam_nall()
         )
         self.assertFalse(self.dp_model.is_aparam_nall())
-        self.assertEqual(self.dp_model.get_ntypes(), self.pt_expt_model.get_ntypes())
+        self.assertEqual(self.dp_model.get_ntypes(), self.torch_model.get_ntypes())
         self.assertEqual(self.dp_model.get_ntypes(), 3)
 
     def test_output_bias(self) -> None:
         dp_bias = to_numpy_array(self.dp_model.get_out_bias())
-        pt_bias = to_numpy_array(self.pt_expt_model.get_out_bias())
+        pt_bias = to_numpy_array(self.torch_model.get_out_bias())
         np.testing.assert_allclose(dp_bias, pt_bias, rtol=1e-10, atol=1e-10)
         # Verify shape: ntypes=3 for ZBL model
         self.assertEqual(dp_bias.shape[1], 3)
@@ -204,9 +200,9 @@ class TestZBLEnerModelAPIs(OutputStatTest, unittest.TestCase):
             rtol=1e-10,
             atol=1e-10,
         )
-        self.pt_expt_model.set_out_bias(to_torch_array(new_bias))
+        self.torch_model.set_out_bias(to_torch_tensor(new_bias))
         np.testing.assert_allclose(
-            to_numpy_array(self.pt_expt_model.get_out_bias()),
+            to_numpy_array(self.torch_model.get_out_bias()),
             new_bias,
             rtol=1e-10,
             atol=1e-10,
@@ -221,7 +217,7 @@ class TestZBLEnerModelAPIs(OutputStatTest, unittest.TestCase):
         from deepmd.dpmodel.model.base_model import (
             BaseModel,
         )
-        from deepmd.pt_expt.model import BaseModel as BaseModelPTExpt
+        from deepmd.model import BaseModel as BaseModelTorch
 
         mock_min_nbor_dist = 0.5
         mock_sel = [30]
@@ -250,10 +246,10 @@ class TestZBLEnerModelAPIs(OutputStatTest, unittest.TestCase):
             dp_result, dp_min_dist = BaseModel.update_sel(None, type_map, local_jdata)
 
         with patch(
-            "deepmd.pt_expt.neighbor.selection.UpdateSel.get_nbor_stat",
+            "deepmd.execution.neighbor.selection.UpdateSel.get_nbor_stat",
             return_value=(mock_min_nbor_dist, mock_sel),
         ):
-            pt_result, pt_min_dist = BaseModelPTExpt.update_sel(
+            pt_result, pt_min_dist = BaseModelTorch.update_sel(
                 None, type_map, local_jdata
             )
 
@@ -263,7 +259,7 @@ class TestZBLEnerModelAPIs(OutputStatTest, unittest.TestCase):
 
 
 @parameterized_cases(*ZBL_MODEL_STAT_CURATED_CASES)
-@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
 class TestZBLComputeOrLoadStat(ModelStatTest, unittest.TestCase):
     """Check descriptor statistics and output bias for a combined ZBL model."""
 
@@ -307,7 +303,7 @@ class TestZBLComputeOrLoadStat(ModelStatTest, unittest.TestCase):
             trim_pattern="_*",
         )
 
-        self._build_models(data, DPZBLModelPTExpt)
+        self._build_models(data, DPZBLModelTorch)
 
         self.coords, self.atype, self.box = _water_inputs()
 
@@ -327,7 +323,7 @@ class TestZBLComputeOrLoadStat(ModelStatTest, unittest.TestCase):
         )  # 3 types: O=2, H=4, B=0
         energy_stat = rng.normal(size=(nframes, 1)).astype(GLOBAL_NP_FLOAT_PRECISION)
 
-        # dp / pt_expt sample (numpy)
+        # dp / torch sample (numpy)
         np_sample = {
             "coord": coords_stat,
             "atype": atype_stat,
@@ -342,15 +338,15 @@ class TestZBLComputeOrLoadStat(ModelStatTest, unittest.TestCase):
     def _eval_dp(self) -> dict:
         return self.dp_model(self.coords, self.atype, box=self.box)
 
-    def _eval_pt_expt(self) -> dict:
-        coord_t = to_torch_array(self.coords)
+    def _eval_torch(self) -> dict:
+        coord_t = to_torch_tensor(self.coords)
         coord_t.requires_grad_(True)
         return {
             k: v.detach().cpu().numpy()
-            for k, v in self.pt_expt_model(
+            for k, v in self.torch_model(
                 coord_t,
-                to_torch_array(self.atype),
-                box=to_torch_array(self.box),
+                to_torch_tensor(self.atype),
+                box=to_torch_tensor(self.box),
                 do_atomic_virial=True,
             ).items()
         }

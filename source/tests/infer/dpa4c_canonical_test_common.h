@@ -41,8 +41,7 @@
 #include <string>
 #include <vector>
 
-#include "DeepPotPTExpt.h"
-#include "commonPT.h"
+#include "../../api_cc/src/runtime/graph_tensors.h"
 #include "expected_ref.h"
 #include "test_utils.h"
 #ifdef DEEPMD_TORCH_HAS_CUDA
@@ -286,7 +285,7 @@ class CaptureElsewhere {
 
 /// The device-resident entry point of the model of ``Case``.
 template <class Case>
-class TestInferDpa4cCanonicalPtExpt : public ::testing::Test {
+class TestInferDpa4cCanonical : public ::testing::Test {
  protected:
   using Evaluator = typename Case::Evaluator;
 
@@ -684,9 +683,9 @@ class TestInferDpa4cCanonicalPtExpt : public ::testing::Test {
   }
 };
 
-TYPED_TEST_SUITE_P(TestInferDpa4cCanonicalPtExpt);
+TYPED_TEST_SUITE_P(TestInferDpa4cCanonical);
 
-TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt, output_layouts_and_replay) {
+TYPED_TEST_P(TestInferDpa4cCanonical, output_layouts_and_replay) {
   this->expect_reference(this->host, "default_state");
   this->check_replay("initial outputs");
 
@@ -716,8 +715,7 @@ TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt, output_layouts_and_replay) {
   }
 }
 
-TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt,
-             a_caller_stream_orders_the_evaluation) {
+TYPED_TEST_P(TestInferDpa4cCanonical, a_caller_stream_orders_the_evaluation) {
 #ifdef DEEPMD_TORCH_HAS_CUDA
   // The outputs are reset and read back on the caller's stream alone, after
   // the stream is held back, while the current stream of the thread stays
@@ -743,8 +741,7 @@ TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt,
 #endif
 }
 
-TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt,
-             a_replay_reads_the_inputs_in_place) {
+TYPED_TEST_P(TestInferDpa4cCanonical, a_replay_reads_the_inputs_in_place) {
   // The system is strained, as a barostat rescales it between two neighbor
   // list rebuilds of an MD run, then the types of the atoms change, and for
   // the spin model then the moments. Each configuration is rewritten into the
@@ -793,7 +790,7 @@ TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt,
   }
 }
 
-TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt,
+TYPED_TEST_P(TestInferDpa4cCanonical,
              a_graph_with_halo_nodes_matches_the_host_entry) {
   // The unfolded graph gives every ghost atom a node, whose forces the caller
   // adds to those of its owner, as the reverse communication of domain
@@ -890,7 +887,7 @@ TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt,
       std::exception);
 }
 
-TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt, a_capture_elsewhere_stays_valid) {
+TYPED_TEST_P(TestInferDpa4cCanonical, a_capture_elsewhere_stays_valid) {
 #ifdef DEEPMD_TORCH_HAS_CUDA
   // Another thread holds a capture of its own open while this thread replays
   // the graph of one rank and evaluates a graph with halo nodes eagerly, both
@@ -924,7 +921,7 @@ TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt, a_capture_elsewhere_stays_valid) {
 #endif
 }
 
-TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt, a_charge_state_reaches_the_replay) {
+TYPED_TEST_P(TestInferDpa4cCanonical, a_charge_state_reaches_the_replay) {
   // A fresh instance evaluated through the host entry points is the
   // reference under the other state.
   typename TypeParam::Evaluator other;
@@ -945,7 +942,7 @@ TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt, a_charge_state_reaches_the_replay) {
   }
 }
 
-REGISTER_TYPED_TEST_SUITE_P(TestInferDpa4cCanonicalPtExpt,
+REGISTER_TYPED_TEST_SUITE_P(TestInferDpa4cCanonical,
                             output_layouts_and_replay,
                             a_caller_stream_orders_the_evaluation,
                             a_replay_reads_the_inputs_in_place,
@@ -954,8 +951,7 @@ REGISTER_TYPED_TEST_SUITE_P(TestInferDpa4cCanonicalPtExpt,
                             a_charge_state_reaches_the_replay);
 
 template <class Case>
-class TestInferDpa4cCanonicalHalo : public TestInferDpa4cCanonicalPtExpt<Case> {
-};
+class TestInferDpa4cCanonicalHalo : public TestInferDpa4cCanonical<Case> {};
 
 TYPED_TEST_SUITE_P(TestInferDpa4cCanonicalHalo);
 

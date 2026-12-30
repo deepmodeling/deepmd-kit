@@ -15,15 +15,19 @@ from deepmd.dpmodel.loss.loss import (
     Loss,
 )
 from deepmd.dpmodel.loss.reduction import (
+    tensor_mse,
+)
+from deepmd.evaluation.reduction import (
+    Diagnostic,
     has_labels,
     label_frames,
-    tensor_mse,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
 )
 
 
+@Loss.register("dos")
 class DOSLoss(Loss):
     r"""Loss on DOS (density of states) for both local and global predictions.
 
@@ -168,28 +172,18 @@ class DOSLoss(Loss):
         return loss, more_loss
 
     @property
-    def training_metric_names(self) -> tuple[str, ...]:
-        """Return configured global and atomic DOS/CDF metrics."""
-        names = tuple(
-            name
-            for name, enabled in (
-                ("rmse_global_dos", self.has_dos),
-                ("rmse_global_cdf", self.has_cdf),
-                ("rmse_local_dos", self.has_ados),
-                ("rmse_local_cdf", self.has_acdf),
-            )
-            if enabled
-        )
-        return ("rmse", *names)
-
-    @property
-    def metric_labels(self) -> dict[str, tuple[str, ...]]:
-        """DOS and its cumulative distribution share the same labels."""
-        return {
-            name: ("atom_dos",) if name.startswith("rmse_local_") else ("dos",)
-            for name in self.training_metric_names
-            if name != "rmse"
-        }
+    def training_metrics(self) -> dict[str, Diagnostic]:
+        """DOS and its cumulative distribution share labels and sampling units."""
+        metrics = {"rmse": Diagnostic("objective")}
+        for scope, key, unit, dos, cdf in (
+            ("global", "dos", "populated", self.has_dos, self.has_cdf),
+            ("local", "atom_dos", "atom", self.has_ados, self.has_acdf),
+        ):
+            if dos:
+                metrics[f"rmse_{scope}_dos"] = Diagnostic(unit, (key,))
+            if cdf:
+                metrics[f"rmse_{scope}_cdf"] = Diagnostic(unit, (key,))
+        return metrics
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:

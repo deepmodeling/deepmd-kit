@@ -5,7 +5,6 @@
 
 #include "compact_canonical_graph_kokkos.h"
 #include "domain.h"
-#include "pt2_metadata.h"
 
 namespace LAMMPS_NS {
 
@@ -22,7 +21,7 @@ class CanonicalSlabsKokkos : protected Pointers {
   using Policy = Kokkos::RangePolicy<DeviceType>;
   using Keys = Kokkos::View<std::uint64_t*, DeviceType>;
 
-  CanonicalSlabsKokkos(LAMMPS* lmp, SlabProfile profile)
+  CanonicalSlabsKokkos(LAMMPS* lmp, DP_CanonicalSlab profile)
       : Pointers(lmp), graph(lmp), profile(profile) {}
 
   // A selected edge requires one source word, a vector, a source-order
@@ -47,7 +46,7 @@ class CanonicalSlabsKokkos : protected Pointers {
     // A measured CSR can grow to the candidate bound before the list
     // changes. Express the larger of the current and retained workspace
     // shortfalls in node rows, without multiplying an untrusted row size.
-    std::int64_t shortfall(const SlabProfile& profile,
+    std::int64_t shortfall(const DP_CanonicalSlab& profile,
                            std::int64_t available,
                            int nodes,
                            std::int64_t extent,
@@ -68,7 +67,9 @@ class CanonicalSlabsKokkos : protected Pointers {
       return std::max(prior, nodes - slots);
     }
 
-    void append(const SlabProfile& profile, int nodes, std::int64_t extent) {
+    void append(const DP_CanonicalSlab& profile,
+                int nodes,
+                std::int64_t extent) {
       edges = std::max(edges, extent);
       workspace =
           std::max(workspace, nodes * profile.node_bytes + extent * sender);
@@ -496,7 +497,7 @@ class CanonicalSlabsKokkos : protected Pointers {
   }
 
  private:
-  const SlabProfile profile;
+  const DP_CanonicalSlab profile;
   std::vector<Piece> pieces;
   std::int64_t budget = 0;
   Values forces, local_energy, local_atomic;

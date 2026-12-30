@@ -27,7 +27,7 @@ from deepmd.dpmodel.model.model import (
 from deepmd.dpmodel.stats.bias import (
     compute_output_stats,
 )
-from deepmd.dpmodel.train.trainer import (
+from deepmd.train.distributed import (
     run_on_chief,
 )
 from deepmd.utils.path import (

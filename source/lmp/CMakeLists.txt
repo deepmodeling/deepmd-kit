@@ -13,33 +13,23 @@ if(LAMMPS_SOURCE_ROOT)
   deepmd_lammps_version("${lmp_src}/version.h" LAMMPS_VERSION_NUMBER)
   message(
     STATUS "LAMMPS plugin for version ${LAMMPS_VERSION_NUMBER} at ${lmp_src}")
-  add_subdirectory(plugin)
-
-  # The slab reader uses the host JSON header and no Kokkos runtime.
-  if(BUILD_TESTING
-     AND TARGET deepmd_backend_ptexpt
-     AND EXISTS "${lmp_src}/json.h")
-    deepmd_add_native_test(runUnitTests_lmp runUnitTest_lmp
-                           tests/test_pt2_metadata.cc pt2_metadata.cpp)
-    target_compile_features(runUnitTests_lmp PRIVATE cxx_std_17)
-    target_compile_definitions(runUnitTests_lmp PRIVATE LMP_KOKKOS)
-    target_include_directories(runUnitTests_lmp PRIVATE "${lmp_src}")
-    target_link_libraries(runUnitTests_lmp PRIVATE "${TORCH_LIBRARIES}")
+  if(NOT LAMMPS_VERSION)
+    set(LAMMPS_VERSION
+        "${LAMMPS_VERSION_NUMBER}"
+        PARENT_SCOPE)
   endif()
+  add_subdirectory(plugin)
 endif()
 
 # The traditional make package is staged only on explicit request.
 set(package_dir "${CMAKE_BINARY_DIR}/USER-DEEPMD")
-set(lmp_paths ${BACKEND_LIBRARY_PATH})
 if(DEEPMD_C_ROOT)
+  set(lmp_libdir "${DEEPMD_C_LIBRARY_DIR}")
   set(lmp_include "${DEEPMD_INCLUDE_C_DIR}")
 else()
   set(lmp_include "@sdk_prefix@/include")
-  deepmd_delivery_paths(lmp_paths ${lmp_paths})
-  list(PREPEND lmp_paths "@sdk_prefix@/lib")
+  set(lmp_libdir "@sdk_prefix@/lib")
 endif()
-list(JOIN lmp_paths " -L" lmp_link_path)
-list(JOIN lmp_paths " -Wl,-rpath=" lmp_rpath)
 if(DP_USING_C_API)
   set(lmp_library "${LIB_DEEPMD_C}")
 else()
@@ -87,10 +77,6 @@ add_custom_target(
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${package_dir}"
   COMMAND "${CMAKE_COMMAND}" "-Doutput=${package_dir}/deepmd_citations.h" -P
           "${CMAKE_CURRENT_SOURCE_DIR}/citations.cmake"
-  COMMAND
-    "${CMAKE_COMMAND}" -E copy_if_different
-    "${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/json.hpp"
-    "${package_dir}/deepmd_json.h"
   COMMAND
     "${CMAKE_COMMAND}" -E copy_if_different ${DEEPMD_LMP_SOURCES}
     ${DEEPMD_LMP_KOKKOS_SOURCES} ${lmp_headers}

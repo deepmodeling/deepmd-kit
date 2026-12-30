@@ -8,17 +8,17 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .common import (
     ModelTest,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.model import EnergyModel as EnergyModelPTExpt
+if INSTALLED_TORCH:
+    from deepmd.model import EnergyModel as EnergyModelTorch
 else:
-    EnergyModelPTExpt = None
+    EnergyModelTorch = None
 
 
 DPA1_ENER_CURATED_CASES = (
@@ -68,11 +68,11 @@ class TestDPA1Ener(ModelTest, unittest.TestCase):
         }
 
     dp_class = EnergyModelDP
-    pt_expt_class = EnergyModelPTExpt
+    torch_class = EnergyModelTorch
     args = model_args()
 
 
-@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
 class TestDPA1EnerModelAPIs(unittest.TestCase):
     """Test translated_output_def consistency across NumPy and Torch."""
 
@@ -104,12 +104,12 @@ class TestDPA1EnerModelAPIs(unittest.TestCase):
         )
         self.dp_model = get_model_dp(data)
         serialized = self.dp_model.serialize()
-        self.pt_expt_model = EnergyModelPTExpt.deserialize(serialized)
+        self.torch_model = EnergyModelTorch.deserialize(serialized)
 
     def test_translated_output_def(self) -> None:
         """translated_output_def should return the same keys on NumPy and Torch."""
         dp_def = self.dp_model.translated_output_def()
-        pt_expt_def = self.pt_expt_model.translated_output_def()
-        self.assertEqual(set(dp_def.keys()), set(pt_expt_def.keys()))
+        torch_def = self.torch_model.translated_output_def()
+        self.assertEqual(set(dp_def.keys()), set(torch_def.keys()))
         for key in dp_def:
-            self.assertEqual(dp_def[key].shape, pt_expt_def[key].shape)
+            self.assertEqual(dp_def[key].shape, torch_def[key].shape)

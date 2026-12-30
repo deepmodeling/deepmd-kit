@@ -14,16 +14,23 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.loss.ener import (
     EnergyLoss,
 )
+from deepmd.dpmodel.loss.loss import (
+    Loss,
+)
 from deepmd.dpmodel.loss.reduction import (
     label_atoms,
-    label_frames,
     mask_rows,
+)
+from deepmd.evaluation.reduction import (
+    Diagnostic,
+    label_frames,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
 )
 
 
+@Loss.register("ener_spin")
 class EnergySpinLoss(EnergyLoss):
     r"""Loss on energy, real force, magnetic force and virial for spin models.
 
@@ -181,24 +188,12 @@ class EnergySpinLoss(EnergyLoss):
             mask_rows(diff, nodes), nodes, frames, "fm", metrics, mae
         )
 
-    @property
-    def metric_labels(self) -> dict[str, tuple[str, ...]]:
-        """Magnetic and real forces are independently labeled."""
-        labels = super().metric_labels
+    def _force_metrics(self, prefix: str) -> dict[str, Diagnostic]:
+        """Magnetic and real forces have independent labels and site selections."""
+        metrics = super()._force_metrics(prefix)
         if self.has_fm:
-            labels["rmse_fm"] = labels["mae_fm"] = ("force_mag",)
-        return labels
-
-    @property
-    def training_metric_names(self) -> tuple[str, ...]:
-        """Return configured energy and real/magnetic force metrics."""
-        prefix = "rmse" if self.loss_func == "mse" else "mae"
-        names = ("rmse",)
-        return names + tuple(
-            f"{prefix}_{term}"
-            for term in ("e", "fr", "fm", "v", "ae")
-            if getattr(self, f"has_{term}")
-        )
+            metrics[f"{prefix}_fm"] = Diagnostic("magnetic", ("force_mag",))
+        return metrics
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:

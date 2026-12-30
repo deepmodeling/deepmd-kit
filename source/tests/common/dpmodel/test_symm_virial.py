@@ -18,9 +18,9 @@ from deepmd.dpmodel.loss.ener_spin import (
     EnergySpinLoss,
 )
 from deepmd.evaluation.metrics import (
+    ENERGY_FULL_VALIDATION_PROFILE,
+    SPIN_FULL_VALIDATION_PROFILE,
     compute_energy_type_metrics,
-    compute_full_validation_energy_metrics,
-    compute_full_validation_spin_metrics,
 )
 from deepmd.infer.model_test.base import (
     ChunkContext,
@@ -81,8 +81,8 @@ def test_symmetric_metrics_use_nine_components() -> None:
     assert result.virial.rmse == pytest.approx(np.sqrt(1 / 3))
     assert result.stress.mae == pytest.approx(1 / 24)
     for compute in (
-        compute_full_validation_energy_metrics,
-        compute_full_validation_spin_metrics,
+        ENERGY_FULL_VALIDATION_PROFILE.compute_system_metrics,
+        SPIN_FULL_VALIDATION_PROFILE.compute_system_metrics,
     ):
         full = compute(prediction, labels, 2, True, symm_virial=True)
         assert full["rmse_v_per_atom"][0] == pytest.approx(result.virial_per_atom.rmse)

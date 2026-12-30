@@ -28,11 +28,13 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
 )
+from deepmd.dpmodel.binding import (
+    layers,
+    module_list,
+    parameter_list,
+)
 from deepmd.dpmodel.common import (
     to_numpy_array,
-)
-from deepmd.dpmodel.nn.network import (
-    Identity,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -309,6 +311,11 @@ class SeZMInteractionBlock(NativeOP):
         Whether parameters are trainable.
     """
 
+    _equivariant_norm_cls = EquivariantRMSNorm
+    _convolution_cls = SO2Convolution
+    _ffn_cls = EquivariantFFN
+    _depth_attention_cls = DepthAttnRes
+
     def __init__(
         self,
         *,
@@ -369,6 +376,7 @@ class SeZMInteractionBlock(NativeOP):
         seed: int | list[int] | None,
         trainable: bool,
     ) -> None:
+        self.trainable = bool(trainable)
         self.parity = bool(parity)
         self.experts = None if experts is None else [int(n) for n in experts]
         self.lmax = int(lmax)
@@ -477,30 +485,12 @@ class SeZMInteractionBlock(NativeOP):
         seed_block_attn = child_seed(seed, 3)
 
         # === Step 1. SO(2) convolution branch norms ===
-        if self.so2_pre_norm:
-            self.pre_so2_norm = EquivariantRMSNorm(
-                self.lmax,
-                self.channels,
-                n_focus=1,
-                precision=self.compute_precision,
-                trainable=trainable,
-            )
-        else:
-            self.pre_so2_norm = Identity()
+        self.pre_so2_norm = self._residual_norm(self.so2_pre_norm, self.lmax)
+        self.post_so2_norm = self._residual_norm(
+            self.so2_post_norm, self.lmax, eps=self.so2_post_norm_eps
+        )
 
-        if self.so2_post_norm:
-            self.post_so2_norm = EquivariantRMSNorm(
-                self.lmax,
-                self.channels,
-                n_focus=1,
-                eps=self.so2_post_norm_eps,
-                precision=self.compute_precision,
-                trainable=trainable,
-            )
-        else:
-            self.post_so2_norm = Identity()
-
-        self.so2_conv = SO2Convolution(
+        self.so2_conv = self._convolution_cls(
             parity=self.parity,
             lmax=self.lmax,
             mmax=self.mmax,
@@ -542,41 +532,17 @@ class SeZMInteractionBlock(NativeOP):
         )
 
         # === Step 2. FFN subblock sequence ===
-        pre_ffn_norms: list = []
-        post_ffn_norms: list = []
+        pre_ffn_norms: list[NativeOP] = []
+        post_ffn_norms: list[NativeOP] = []
         ffns: list[EquivariantFFN] = []
 
         for i in range(self.ffn_blocks):
-            seed_ffn_i = child_seed(seed_ffn, i)
-
-            if self.ffn_pre_norm:
-                pre_ffn_norms.append(
-                    EquivariantRMSNorm(
-                        self.node_lmax,
-                        self.channels,
-                        n_focus=1,
-                        precision=self.compute_precision,
-                        trainable=trainable,
-                    )
-                )
-            else:
-                pre_ffn_norms.append(Identity())
-
-            if self.ffn_post_norm:
-                post_ffn_norms.append(
-                    EquivariantRMSNorm(
-                        self.node_lmax,
-                        self.channels,
-                        n_focus=1,
-                        precision=self.compute_precision,
-                        trainable=trainable,
-                    )
-                )
-            else:
-                post_ffn_norms.append(Identity())
-
+            pre_ffn_norms.append(self._residual_norm(self.ffn_pre_norm, self.node_lmax))
+            post_ffn_norms.append(
+                self._residual_norm(self.ffn_post_norm, self.node_lmax)
+            )
             ffns.append(
-                EquivariantFFN(
+                self._ffn_cls(
                     parity=self.parity,
                     lmax=self.node_lmax,
                     channels=self.channels,
@@ -593,79 +559,64 @@ class SeZMInteractionBlock(NativeOP):
                     mlp_bias=self.mlp_bias,
                     experts=self.experts,
                     trainable=trainable,
-                    seed=seed_ffn_i,
+                    seed=child_seed(seed_ffn, i),
                 )
             )
 
-        self.pre_ffn_norms = pre_ffn_norms
-        self.post_ffn_norms = post_ffn_norms
-        self.ffns = ffns
+        self.pre_ffn_norms = module_list(self, pre_ffn_norms)
+        self.post_ffn_norms = module_list(self, post_ffn_norms)
+        self.ffns = module_list(self, ffns)
 
         # Optional per-channel LayerScale on each FFN residual branch
         if self.layer_scale:
-            self.adam_ffn_layer_scales = [
-                np.ones((self.channels,), dtype=PRECISION_DICT[self.precision]) * 1e-3
+            scales = [
+                np.full(self.channels, 1e-3, dtype=PRECISION_DICT[self.precision])
                 for _ in range(self.ffn_blocks)
             ]
+            self.adam_ffn_layer_scales = parameter_list(
+                self, scales, trainable=trainable
+            )
         else:
             self.adam_ffn_layer_scales = None
 
-        # === Step 3. Optional full attention residuals for block inputs ===
-        if self.use_full_attn_res:
-            self.full_attn_res_so2: DepthAttnRes | None = DepthAttnRes(
-                channels=self.channels,
-                input_dependent=self.full_attn_res_mode == "dependent",
-                eps=self.eps,
-                bias=self.mlp_bias,
-                precision=self.compute_precision,
-                trainable=trainable,
-                seed=child_seed(seed_full_attn, 0),
-            )
-            self.full_attn_res_ffns: list | None = [
-                DepthAttnRes(
-                    channels=self.channels,
-                    input_dependent=self.full_attn_res_mode == "dependent",
-                    eps=self.eps,
-                    bias=self.mlp_bias,
-                    precision=self.compute_precision,
-                    trainable=trainable,
-                    seed=child_seed(seed_full_attn, i + 1),
-                )
-                for i in range(self.ffn_blocks)
-            ]
-            self.block_attn_res_so2 = None
-            self.block_attn_res_ffns = None
-        elif self.use_block_attn_res:
-            self.full_attn_res_so2 = None
-            self.full_attn_res_ffns = None
-            self.block_attn_res_so2: DepthAttnRes | None = DepthAttnRes(
-                channels=self.channels,
-                input_dependent=self.block_attn_res_mode == "dependent",
-                eps=self.eps,
-                bias=self.mlp_bias,
-                precision=self.compute_precision,
-                trainable=trainable,
-                seed=child_seed(seed_block_attn, 0),
-            )
-            self.block_attn_res_ffns: list | None = [
-                DepthAttnRes(
-                    channels=self.channels,
-                    input_dependent=self.block_attn_res_mode == "dependent",
-                    eps=self.eps,
-                    bias=self.mlp_bias,
-                    precision=self.compute_precision,
-                    trainable=trainable,
-                    seed=child_seed(seed_block_attn, i + 1),
-                )
-                for i in range(self.ffn_blocks)
-            ]
-        else:
-            self.full_attn_res_so2 = None
-            self.full_attn_res_ffns = None
-            self.block_attn_res_so2 = None
-            self.block_attn_res_ffns = None
+        # === Step 3. Depth attention before the convolution and each FFN ===
+        self.full_attn_res_so2, self.full_attn_res_ffns = self._depth_attention(
+            self.full_attn_res_mode, seed_full_attn
+        )
+        self.block_attn_res_so2, self.block_attn_res_ffns = self._depth_attention(
+            self.block_attn_res_mode, seed_block_attn
+        )
 
-        self.trainable = bool(trainable)
+    def _residual_norm(self, enabled: bool, lmax: int, eps: float = 1e-5) -> NativeOP:
+        if not enabled:
+            return layers(self).Identity()
+        return self._equivariant_norm_cls(
+            lmax,
+            self.channels,
+            n_focus=1,
+            eps=eps,
+            precision=self.compute_precision,
+            trainable=self.trainable,
+        )
+
+    def _depth_attention(
+        self, mode: str, seed: int | list[int] | None
+    ) -> tuple[DepthAttnRes | None, Sequence[DepthAttnRes] | None]:
+        if mode == "none":
+            return None, None
+        projections = [
+            self._depth_attention_cls(
+                channels=self.channels,
+                input_dependent=mode == "dependent",
+                eps=self.eps,
+                bias=self.mlp_bias,
+                precision=self.compute_precision,
+                trainable=self.trainable,
+                seed=child_seed(seed, i),
+            )
+            for i in range(self.ffn_blocks + 1)
+        ]
+        return projections[0], module_list(self, projections[1:])
 
     def call(
         self,
@@ -817,14 +768,14 @@ class SeZMInteractionBlock(NativeOP):
         source, edge_cache = self.so2_conv.project_endpoints(pre, edge_cache)
         if comm_dict is not None:
             source = self._exchange_features(source, comm_dict)
-        return self._run_projected_so2(source[:, :, 0, :], edge_cache, radial_feat)
+        return self._run_projected_so2(source, edge_cache, radial_feat)
 
     def _run_projected_so2(
         self, source: Array, edge_cache: EdgeCache, radial_feat: Array
     ) -> Array:
         """Apply the convolution to the projected node features."""
         xp = array_api_compat.array_namespace(source)
-        update = self.so2_conv.call_projected(source, edge_cache, radial_feat)
+        update = self.so2_conv(source, edge_cache, radial_feat)
         update = update[:, :, None, :]
         if self.so2_post_norm:
             update = self.post_so2_norm(update)
@@ -1101,13 +1052,16 @@ class SeZMInteractionBlock(NativeOP):
             self, variables, self._checkpoint_modules(), self._FFN_LISTS
         )
         if self.adam_ffn_layer_scales is not None:
-            self.adam_ffn_layer_scales = [
+            scales = [
                 np.asarray(
                     variables[f"adam_ffn_layer_scales.{i}"],
                     dtype=PRECISION_DICT[self.precision],
                 )
-                for i in range(len(self.adam_ffn_layer_scales))
+                for i in range(self.ffn_blocks)
             ]
+            self.adam_ffn_layer_scales = parameter_list(
+                self, scales, trainable=self.trainable
+            )
         restore_module_variables(
             self, variables, self._ATTENTION_MODULES, self._ATTENTION_LISTS
         )

@@ -12,6 +12,9 @@ from deepmd.config.type_map import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+)
 from deepmd.dpmodel.common import (
     PRECISION_DICT,
     NativeOP,
@@ -156,6 +159,8 @@ class TypeEmbedNet(NativeOP):
         A list of strings. Give the name to each type of atoms.
     """
 
+    embedding_cls = EmbeddingNet
+
     def __init__(
         self,
         *,
@@ -184,10 +189,11 @@ class TypeEmbedNet(NativeOP):
         self.type_map = type_map
         embed_input_dim = ntypes
         if self.use_econf_tebd:
-            self.econf_tebd, embed_input_dim = get_econf_tebd(
+            econf, embed_input_dim = get_econf_tebd(
                 self.type_map, precision=self.precision
             )
-        self.embedding_net = EmbeddingNet(
+            set_buffer(self, "econf_tebd", econf)
+        self.embedding_net = self.embedding_cls(
             embed_input_dim,
             self.neuron,
             self.activation_function,
@@ -211,10 +217,6 @@ class TypeEmbedNet(NativeOP):
                 )
             )
         else:
-            # Electronic configurations are stored as NumPy for portable
-            # serialization. Materialize them beside the network parameters
-            # at call time so NativeLayer selects the active array backend
-            # instead of accidentally pulling device-backed weights to NumPy.
             backend_econf_tebd = xp.asarray(
                 self.econf_tebd,
                 dtype=sample_array.dtype,
@@ -249,7 +251,7 @@ class TypeEmbedNet(NativeOP):
         data_cls = data.pop("@class")
         assert data_cls == "TypeEmbedNet", f"Invalid class {data_cls}"
 
-        embedding_net = EmbeddingNet.deserialize(data.pop("embedding"))
+        embedding_net = cls.embedding_cls.deserialize(data.pop("embedding"))
         # compat with version 1
         if "use_tebd_bias" not in data:
             data["use_tebd_bias"] = True
@@ -349,11 +351,10 @@ class TypeEmbedNet(NativeOP):
                 )
 
             self.embedding_net.layers[0].num_in = new_ntypes
-            self.embedding_net.layers[0].w = first_layer_matrix
+            self.embedding_net.layers[0]["w"] = first_layer_matrix
         else:
-            self.econf_tebd, embed_input_dim = get_econf_tebd(
-                type_map, precision=self.precision
-            )
+            econf, _ = get_econf_tebd(type_map, precision=self.precision)
+            set_buffer(self, "econf_tebd", econf)
         self.type_map = type_map
         self.ntypes = len(type_map)
 

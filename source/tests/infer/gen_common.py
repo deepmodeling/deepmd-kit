@@ -106,7 +106,7 @@ def export_yaml(source: str, target: str) -> None:
     from deepmd.dpmodel.serialization import (
         load_dp_model,
     )
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 
@@ -163,7 +163,7 @@ def reuse_pt2(
     serialized weight before copying an archive from the same run.
     Creation timestamps may differ between equivalent source records.
     """
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         serialize_from_file,
     )
 
@@ -229,7 +229,7 @@ def prepare_runtime() -> None:
     """Load the native operators and configure the compiler before model export."""
     import torch
 
-    from deepmd.pt_expt.runtime.cxx_op import (
+    from deepmd.execution.runtime.cxx_op import (
         ENABLE_CUSTOMIZED_OP,
     )
 

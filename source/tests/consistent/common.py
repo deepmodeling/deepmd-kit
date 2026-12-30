@@ -24,7 +24,7 @@ from dargs import (
     Argument,
 )
 
-INSTALLED_PT_EXPT = find_spec("torch") is not None
+INSTALLED_TORCH = find_spec("torch") is not None
 INSTALLED_ARRAY_API_STRICT = find_spec("array_api_strict") is not None
 
 
@@ -74,14 +74,14 @@ class NumPyTest:
     def extract_ret(self, ret: Any) -> Any:
         return ret
 
-    def _check_reference(self, cls: type, evaluate: Callable) -> None:
+    def _reference_outputs(self, cls: type, evaluate: Callable) -> tuple[Any, Any]:
+        """Evaluate a NumPy model and the target with identical portable state."""
         model = self.init_model(self.dp_class)
-        expected = self.extract_ret(self.eval_dp(model))
+        expected = self.eval_dp(model)
         record = model.serialize()
         target = cls.deserialize(deepcopy(record))
         np.testing.assert_equal(record, target.serialize())
-        actual = self.extract_ret(evaluate(target))
-        self._compare(expected, actual)
+        return expected, evaluate(target)
 
     def _check_round_trip(self, cls: type, evaluate: Callable) -> None:
         model = self.init_model(cls)
@@ -99,47 +99,53 @@ class NumPyTest:
 class CommonTest(NumPyTest):
     """Compare NumPy and PyTorch on the same portable weights."""
 
-    pt_expt_class: ClassVar[type]
+    torch_class: ClassVar[type]
 
-    def eval_pt_expt(self, model: Any) -> Any:
-        from deepmd.pt_expt.common import (
-            to_torch_array,
+    def eval_torch(self, model: Any) -> Any:
+        from deepmd.execution.runtime.tensor import (
+            to_torch_tensor,
         )
 
-        return self.evaluate(model, to_torch_array)
+        return self.evaluate(model, to_torch_tensor)
 
-    if INSTALLED_PT_EXPT:
+    if INSTALLED_TORCH:
 
         def test_torch_from_numpy(self) -> None:
-            self._check_reference(self.pt_expt_class, self.eval_pt_expt)
+            expected, actual = self._reference_outputs(
+                self.torch_class, self.eval_torch
+            )
+            self._compare(self.extract_ret(expected), self.extract_ret(actual))
 
         @pytest.mark.cpu_ci
         def test_torch_round_trip(self) -> None:
-            self._check_round_trip(self.pt_expt_class, self.eval_pt_expt)
+            self._check_round_trip(self.torch_class, self.eval_torch)
 
 
 class ArrayAPITest(CommonTest):
     """Check the Array API contract with strict arrays."""
 
-    array_api_strict_class: ClassVar[type]
-
     def eval_array_api_strict(self, model: Any) -> Any:
         import array_api_strict
 
-        return self.evaluate(model, array_api_strict.asarray)
+        from ..array_api_strict.common import (
+            convert_array_api_strict_value,
+        )
+
+        return self.evaluate(
+            convert_array_api_strict_value(model), array_api_strict.asarray
+        )
 
     if INSTALLED_ARRAY_API_STRICT:
 
         def test_strict_from_numpy(self) -> None:
-            self._check_reference(
-                self.array_api_strict_class, self.eval_array_api_strict
+            expected, actual = self._reference_outputs(
+                self.dp_class, self.eval_array_api_strict
             )
+            self._compare(expected, actual)
 
         @pytest.mark.cpu_ci
         def test_strict_round_trip(self) -> None:
-            self._check_round_trip(
-                self.array_api_strict_class, self.eval_array_api_strict
-            )
+            self._check_round_trip(self.dp_class, self.eval_array_api_strict)
 
 
 def _parameter_name(value: Any) -> str:

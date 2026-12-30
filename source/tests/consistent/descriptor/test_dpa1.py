@@ -9,8 +9,7 @@ import numpy as np
 from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1DP
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .common import (
@@ -18,14 +17,10 @@ from .common import (
     DescriptorTest,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1PTExpt
+if INSTALLED_TORCH:
+    from deepmd.model.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1Torch
 else:
-    DescrptDPA1PTExpt = None
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.descriptor.dpa1 import DescrptDPA1 as DescriptorDPA1Strict
-else:
-    DescriptorDPA1Strict = None
+    DescrptDPA1Torch = None
 
 DPA1_CASE_FIELDS = (
     "tebd_dim",
@@ -101,8 +96,7 @@ class TestDPA1(DescriptorAPITest, DescriptorTest, unittest.TestCase):
     mixed_types = True
 
     dp_class = DescrptDPA1DP
-    pt_expt_class = DescrptDPA1PTExpt
-    array_api_strict_class = DescriptorDPA1Strict
+    torch_class = DescrptDPA1Torch
 
     @property
     def data(self) -> dict:

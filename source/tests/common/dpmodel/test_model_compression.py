@@ -8,6 +8,9 @@ from pathlib import (
 
 import numpy as np
 
+from deepmd.dpmodel.compression.portable import (
+    compress_file,
+)
 from deepmd.dpmodel.compression.tables import (
     DPTabulate,
 )
@@ -31,9 +34,6 @@ from deepmd.dpmodel.descriptor.se_t import (
 )
 from deepmd.dpmodel.descriptor.se_t_tebd import (
     DescrptSeTTebd,
-)
-from deepmd.dpmodel.entrypoints.compress import (
-    enable_compression,
 )
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
@@ -603,7 +603,7 @@ class TestDPModelCompression(unittest.TestCase):
             source = str(Path(folder) / "model.dp")
             target = str(Path(folder) / "compressed.dp")
             save_dp_model(source, record)
-            enable_compression(source, target)
+            compress_file(source, target)
             record = load_dp_model(target)
             self.assertIn("compress", record["model"]["descriptor"])
             restored = deserialize_model(record)

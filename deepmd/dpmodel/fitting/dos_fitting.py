@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
     TYPE_CHECKING,
+    ClassVar,
 )
 
 import numpy as np
 
 from deepmd.dpmodel.array_api import (
     Array,
+)
+from deepmd.dpmodel.binding import (
+    set_buffer,
 )
 from deepmd.dpmodel.common import (
     DEFAULT_PRECISION,
@@ -38,6 +42,9 @@ class DOSFittingNet(InvarFitting):
 
         """ + (InvarFitting.__doc__ or "")
 
+    output_kind: ClassVar[str] = "dos"
+    bias_dos: Array
+
     def __init__(
         self,
         ntypes: int,
@@ -60,10 +67,13 @@ class DOSFittingNet(InvarFitting):
         seed: int | list[int] | None = None,
         default_fparam: list | None = None,
     ) -> None:
-        if bias_dos is not None:
-            self.bias_dos = bias_dos
-        else:
-            self.bias_dos = np.zeros((ntypes, numb_dos), dtype=DEFAULT_PRECISION)
+        set_buffer(
+            self,
+            "bias_dos",
+            bias_dos
+            if bias_dos is not None
+            else np.zeros((ntypes, numb_dos), dtype=DEFAULT_PRECISION),
+        )
         super().__init__(
             var_name="dos",
             ntypes=ntypes,

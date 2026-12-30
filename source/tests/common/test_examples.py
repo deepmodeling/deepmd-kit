@@ -90,7 +90,7 @@ class TestExamples(unittest.TestCase):
                 normalize(config)
 
     def test_multitask_arguments(self) -> None:
-        from deepmd.pt_expt.train.multi_task import (
+        from deepmd.config.multi_task import (
             preprocess_shared_params,
         )
 

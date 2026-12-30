@@ -249,7 +249,7 @@ def _eval_and_write_ref(
 def main() -> None:
     prepare_runtime()
 
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 

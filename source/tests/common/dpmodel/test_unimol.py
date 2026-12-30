@@ -514,7 +514,7 @@ class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
         _set_linear(fitting.dist_head.out_proj, w, "dist_head.out_proj")
 
         coord, atype, nlist = self.deepmd_inputs()
-        pred = fitting.call_tokens(desc.forward_tokens(coord, atype, nlist))
+        pred = fitting(desc.forward_tokens(coord, atype, nlist))
         labels = self._labels(coord.shape[1], fitting.max_atoms + 2)
         total, more = UniMolLoss().call(1.0, 0, pred, labels)
 

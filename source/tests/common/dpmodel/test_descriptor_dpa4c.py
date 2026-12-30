@@ -2353,7 +2353,7 @@ def test_virtual_atom_spin_scheme_is_refused() -> None:
         get_model,
     )
 
-    with pytest.raises(NotImplementedError, match="deepspin"):
+    with pytest.raises(ValueError, match=r"require a native spin model.*deepspin"):
         get_model(
             {
                 "type_map": ["Ni", "O"],

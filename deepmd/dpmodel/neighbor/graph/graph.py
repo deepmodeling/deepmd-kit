@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Backend-agnostic edge-graph neighbor-list contract (NeighborGraph) and its
-length policy (GraphLayout). See the design discussion wanghan-iapcm/deepmd-kit#4.
+"""Neighbor graph fields and storage capacities.
 
-Node validity (real vs padding) is NOT a stored field: it is derived as
-``arange(N) < sum(n_node)`` because ``n_node`` already encodes the real-node
-count and the layout is compact-prefix (real nodes first, padding suffix).
-``edge_mask`` IS stored because there is no per-axis edge count to derive it from.
+The valid node prefix satisfies ``arange(N) < sum(n_node)``. Edge validity
+is stored explicitly because exclusions can leave holes in the edge axis.
 """
 
 from __future__ import (
@@ -424,15 +421,11 @@ def apply_pair_exclusion(
     *,
     compact: bool = False,
 ) -> NeighborGraph:
-    """Canonical pair-type exclusion transform (decision #18).
+    """Exclude type pairs from a graph and invalidate their incident angles.
 
-    ANDs the per-edge type keep-mask into ``graph.edge_mask`` so excluded
-    type pairs contribute exactly zero to every downstream ``segment_sum``.
-    The search stays purely geometric; this transform is applied ONCE at the
-    atomic-model seam (model-level ``pair_exclude_types``) and, for
-    descriptor-level ``exclude_types``, inside the descriptor's graph
-    forward. Identity (returns ``graph`` itself) when ``pair_excl`` is
-    ``None`` or empty.
+    Model-level ``pair_exclude_types`` and descriptor-level ``exclude_types``
+    use the same type lookup on their respective neighborhoods. An empty
+    exclusion set leaves the graph unchanged.
 
     Parameters
     ----------
@@ -440,8 +433,7 @@ def apply_pair_exclusion(
         The neighbor graph. An angle remains valid only if both of its
         edges survive the exclusion.
     atype
-        (N,) flat node types, clamped >= 0 (virtual atoms already handled
-        by the caller / the builders).
+        Flat node types with shape (N,). Virtual nodes have no active edges.
     pair_excl
         The ``PairExcludeMask`` holding the excluded (ti, tj) set.
     compact
@@ -465,16 +457,9 @@ def apply_pair_exclusion(
 
     Notes
     -----
-    The C++ inference-path mirror is ``applyPairExclusion`` in
-    ``source/api_cc/include/commonPT.h``. It uses the same argument order
-    (edge_index, edge_mask, atype, ...) and the same variable names
-    (``type_ij``, ``keep``): it computes
-    ``type_ij = atype[dst]*(ntypes+1) + atype[src]`` and ANDs the flat
-    ``(ntypes+1)^2`` table lookup into ``edge_mask`` (mask-only mode; no
-    compact variant on the compiled path).
+    The native ``applyPairExclusion`` uses the same flat table index
+    ``atype[dst] * (ntypes + 1) + atype[src]`` for each edge.
     """
-    import dataclasses
-
     if pair_excl is None or len(pair_excl.get_exclude_types()) == 0:
         return graph
     if compact and graph.selection is not None:
@@ -551,8 +536,6 @@ def compact_nodes(
         If the graph carries a halo split, or if some edge is incident on a
         node the mask drops.
     """
-    import dataclasses
-
     from deepmd.dpmodel.neighbor.graph.segment import (
         segment_sum,
     )

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
     Any,
+    ClassVar,
 )
 
 from deepmd.dpmodel.output_def import (
@@ -23,6 +24,7 @@ from .invar_fitting import (
 class DensityFittingNet(InvarFitting):
     """Fit one scalar density per grid-point descriptor row."""
 
+    output_kind: ClassVar[str] = "density"
     uses_output_statistics = False
 
     def __init__(

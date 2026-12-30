@@ -11,8 +11,7 @@ from deepmd.dpmodel.descriptor.dpa2 import (
 )
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .common import (
@@ -20,15 +19,10 @@ from .common import (
     DescriptorTest,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.descriptor.dpa2 import DescrptDPA2 as DescrptDPA2PTExpt
+if INSTALLED_TORCH:
+    from deepmd.model.descriptor.dpa2 import DescrptDPA2 as DescrptDPA2Torch
 else:
-    DescrptDPA2PTExpt = None
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.descriptor.dpa2 import DescrptDPA2 as DescrptDPA2Strict
-else:
-    DescrptDPA2Strict = None
-
+    DescrptDPA2Torch = None
 
 DPA2_CASE_FIELDS = (
     "repinit_tebd_input_mode",
@@ -135,8 +129,7 @@ class TestDPA2(DescriptorAPITest, DescriptorTest, unittest.TestCase):
     atol = 1e-6
 
     dp_class = DescrptDPA2DP
-    pt_expt_class = DescrptDPA2PTExpt
-    array_api_strict_class = DescrptDPA2Strict
+    torch_class = DescrptDPA2Torch
 
     @property
     def data(self) -> dict:

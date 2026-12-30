@@ -17,13 +17,13 @@ from deepmd.dpmodel.neighbor.exclusions import (
 
 from .common import (
     INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
 )
 
 if INSTALLED_ARRAY_API_STRICT:
     import array_api_strict as strict
 
-if INSTALLED_PT_EXPT:
+if INSTALLED_TORCH:
     import torch
 
 
@@ -166,7 +166,7 @@ class TestArrayAPIStrictDefaultNeighborList(_CellListTest, unittest.TestCase):
         )
 
 
-@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
 class TestTorchDefaultNeighborList(_CellListTest, unittest.TestCase):
     """Validate PyTorch gradients, dispatch thresholds, and supported devices."""
 

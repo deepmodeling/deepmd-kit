@@ -12,6 +12,7 @@ from dargs import (
 
 from .plugin import (
     ArgsPlugin,
+    ComponentVariant,
 )
 
 lr_args_plugin = ArgsPlugin()
@@ -258,10 +259,8 @@ def learning_rate_wsd() -> list[Argument]:
 def learning_rate_variant_type_args() -> Variant:
     doc_lr = "The type of the learning rate."
 
-    return Variant(
-        "type",
-        lr_args_plugin.get_all_argument(),
-        optional=True,
+    return ComponentVariant(
+        lr_args_plugin,
         default_tag="exp",
         doc=doc_lr,
     )
@@ -364,94 +363,60 @@ def learning_rate_args(fold_subdoc: bool = False) -> Argument:
 opt_args_plugin = ArgsPlugin()
 
 
-@opt_args_plugin.register("Adam")
-def optimizer_adam() -> list[Argument]:
-    doc_adam_beta1 = "Adam beta1 coefficient for first moment decay."
-    doc_adam_beta2 = "Adam beta2 coefficient for second moment decay."
-    doc_adam_eps = "Epsilon added to the denominator for numerical stability."
-    doc_weight_decay = (
-        "Weight decay coefficient for Adam, applied as an L2 penalty to gradients."
-    )
+ADAM_DEFAULTS = {"adam_beta1": 0.9, "adam_beta2": 0.999, "weight_decay": 0.0}
+
+
+def _adam_arguments(name: str, weight_decay: float, decay_doc: str) -> list[Argument]:
     return [
         Argument(
             "adam_beta1",
             float,
             optional=True,
-            default=0.9,
-            doc=doc_adam_beta1,
+            default=ADAM_DEFAULTS["adam_beta1"],
+            doc=f"{name} beta1 coefficient for first moment decay.",
         ),
         Argument(
             "adam_beta2",
             float,
             optional=True,
-            default=0.999,
-            doc=doc_adam_beta2,
+            default=ADAM_DEFAULTS["adam_beta2"],
+            doc=f"{name} beta2 coefficient for second moment decay.",
         ),
         Argument(
             "adam_eps",
             float,
             optional=True,
             default=1e-8,
-            doc=doc_adam_eps,
+            doc="Epsilon added to the denominator for numerical stability.",
         ),
         Argument(
-            "weight_decay",
-            float,
-            optional=True,
-            default=0.0,
-            doc=doc_weight_decay,
+            "weight_decay", float, optional=True, default=weight_decay, doc=decay_doc
         ),
     ]
+
+
+@opt_args_plugin.register("Adam")
+def optimizer_adam() -> list[Argument]:
+    return _adam_arguments(
+        "Adam",
+        ADAM_DEFAULTS["weight_decay"],
+        "Weight decay coefficient for Adam, applied as an L2 penalty to gradients.",
+    )
 
 
 @opt_args_plugin.register("AdamW")
 def optimizer_adamw() -> list[Argument]:
-    doc_adam_beta1 = "AdamW beta1 coefficient for first moment decay."
-    doc_adam_beta2 = "AdamW beta2 coefficient for second moment decay."
-    doc_adam_eps = "Epsilon added to the denominator for numerical stability."
-    doc_weight_decay = "Decoupled weight decay coefficient for the AdamW optimizer."
-    return [
-        Argument(
-            "adam_beta1",
-            float,
-            optional=True,
-            default=0.9,
-            doc=doc_adam_beta1,
-        ),
-        Argument(
-            "adam_beta2",
-            float,
-            optional=True,
-            default=0.999,
-            doc=doc_adam_beta2,
-        ),
-        Argument(
-            "adam_eps",
-            float,
-            optional=True,
-            default=1e-8,
-            doc=doc_adam_eps,
-        ),
-        Argument(
-            "weight_decay",
-            float,
-            optional=True,
-            default=0.001,
-            doc=doc_weight_decay,
-        ),
-    ]
+    return _adam_arguments(
+        "AdamW", 0.001, "Decoupled weight decay coefficient for the AdamW optimizer."
+    )
 
 
 @opt_args_plugin.register(
     "HybridMuon",
-    doc="HybridMuon optimizer (DeePMD-kit custom implementation). "
-    + "This is a Hybrid optimizer that automatically combines Muon and Adam. "
-    + "For matrix params: Muon update with Newton-Schulz based on selected muon_mode. "
-    + "For 1D params: Standard Adam. "
-    + "Name-based Adam routing is enabled: final effective parameter name segment containing 'bias' "
-    + "or starting with 'adam_' (case-insensitive) always uses Adam (no weight decay); "
-    + "segment starting with 'adamw_' (case-insensitive) uses AdamW-style decoupled decay. "
-    + "Trailing numeric ParameterList indices are ignored when deriving the effective segment.",
+    doc="HybridMuon applies Muon to eligible matrices and Adam to vectors. "
+    "The model can assign specific parameters to Adam or AdamW, including "
+    "biases and sparsely updated embedding tables. Shared parameters use "
+    "one update rule across all tasks.",
 )
 def optimizer_hybrid_muon() -> list[Argument]:
     return [
@@ -469,22 +434,21 @@ def optimizer_hybrid_muon() -> list[Argument]:
             float,
             optional=True,
             default=0.9,
-            doc="Adam beta1 coefficient for 1D parameters (biases, norms).",
+            doc="First moment decay coefficient for Adam and AdamW.",
         ),
         Argument(
             "adam_beta2",
             float,
             optional=True,
             default=0.95,
-            doc="Adam beta2 coefficient for 1D parameters (biases, norms).",
+            doc="Second moment decay coefficient for Adam and AdamW.",
         ),
         Argument(
             "weight_decay",
             float,
             optional=True,
             default=0.001,
-            doc="Weight decay coefficient. Applied to Muon-routed parameters and "
-            + "the AdamW-style decay path for matrix parameters.",
+            doc="Decoupled weight decay coefficient for Muon and AdamW.",
         ),
         Argument(
             "lr_adjust",
@@ -510,11 +474,11 @@ def optimizer_hybrid_muon() -> list[Argument]:
             str,
             optional=True,
             default="slice",
-            doc="Muon routing mode. "
-            + "'2d': only effective-rank-2 params are eligible for Muon; effective rank >2 goes to AdamW-style decoupled decay path. "
-            + "'flat': effective-rank >=2 params are flattened to matrix-view (prod(shape[:-1]), shape[-1]) for Muon. "
-            + "'slice' (default): effective-rank >=3 params use per-slice Muon on the last two dimensions; no cross-slice mixing. "
-            + "Routing uses effective shape after removing singleton dimensions.",
+            doc="How Muon treats eligible tensors after removing singleton "
+            "dimensions. `2d` applies Muon only to matrices and AdamW to "
+            "higher-rank tensors. `flat` combines all leading dimensions "
+            "into one matrix dimension. `slice` applies Muon independently "
+            "to matrices along the final two dimensions.",
         ),
         Argument(
             "enable_gram",
@@ -548,10 +512,8 @@ def optimizer_hybrid_muon() -> list[Argument]:
 
 def optimizer_variant_type_args() -> Variant:
     doc_opt_type = "The type of optimizer to use."
-    return Variant(
-        "type",
-        opt_args_plugin.get_all_argument(),
-        optional=True,
+    return ComponentVariant(
+        opt_args_plugin,
         default_tag="Adam",
         doc=doc_opt_type,
     )

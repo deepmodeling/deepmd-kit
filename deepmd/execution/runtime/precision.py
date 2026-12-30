@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Active PyTorch precision and derivative scopes."""
+
+from __future__ import (
+    annotations,
+)
+
+from contextlib import (
+    contextmanager,
+    nullcontext,
+)
+from contextvars import (
+    ContextVar,
+)
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
+
+import torch
+
+from deepmd.execution.policy import (
+    infer_matmul_precision,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+    from contextlib import (
+        AbstractContextManager,
+    )
+
+
+# Bindings describe available operators. The active objective determines
+# which derivative orders an invocation of a shared module must support.
+_hvp_method: ContextVar[str | None] = ContextVar("hvp_method", default=None)
+
+
+@contextmanager
+def hvp_scope(method: str) -> Iterator[None]:
+    """Select the coordinate derivative contract of one objective."""
+    token = _hvp_method.set(method)
+    try:
+        yield
+    finally:
+        _hvp_method.reset(token)
+
+
+@torch.compiler.assume_constant_result
+def hvp_method() -> str | None:
+    """Return the active Hessian projection method, if any."""
+    return _hvp_method.get()
+
+
+# None leaves the model in control. Explicit FP32 overrides a BF16 descriptor.
+_training_dtype: ContextVar[torch.dtype | None] = ContextVar(
+    "training_dtype", default=None
+)
+
+
+@torch.compiler.assume_constant_result
+def training_dtype() -> torch.dtype | None:
+    """Read the precision fixed for one trace. A cutoff retraces the training lower."""
+    return _training_dtype.get()
+
+
+@contextmanager
+def precision_scope(dtype: torch.dtype | None) -> Iterator[None]:
+    """Override descriptor precision for the duration of one computation."""
+    if dtype is None:
+        yield
+        return
+    token = _training_dtype.set(dtype)
+    try:
+        yield
+    finally:
+        _training_dtype.reset(token)
+
+
+def amp_device_error(dtype: torch.dtype, device: torch.device) -> str | None:
+    """Describe an unsupported CUDA precision for trainer and direct model calls."""
+    major, _ = torch.cuda.get_device_capability(device)
+    mode, minimum = ("bf16", 8) if dtype is torch.bfloat16 else ("fp16", 7)
+    if major >= minimum:
+        return None
+    hint = "Use 'fp16' instead." if major >= 7 else "Disable mixed precision."
+    return f"{mode} requires CUDA compute capability {minimum}.0 or higher. {hint}"
+
+
+def resolve_amp_mode(descriptor: Any) -> torch.dtype | None:
+    """Select an autocast dtype without changing the serialized descriptor."""
+    if hvp_method() is not None:
+        return None
+    if not descriptor.training:
+        return torch.bfloat16 if descriptor.use_amp_infer else None
+    override = training_dtype()
+    if override is None:
+        return torch.bfloat16 if descriptor.use_amp else None
+    return None if override is torch.float32 else override
+
+
+def supports_block_kernels(training: bool) -> bool:
+    """Check the derivative order and precision of one descriptor invocation."""
+    if not training:
+        return hvp_method() is None
+    return (
+        hvp_method() != "exact"
+        and training_dtype() is not torch.float16
+        and not (
+            torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") is torch.float16
+        )
+    )
+
+
+def descriptor_amp_context(descriptor: Any) -> AbstractContextManager:
+    """Autocast the descriptor alone for models without a narrower precision region."""
+    if not descriptor.training or descriptor.manages_amp:
+        return nullcontext()
+    dtype = training_dtype()
+    if dtype in (None, torch.float32):
+        return nullcontext()
+    return torch.autocast("cuda", dtype=dtype)
+
+
+class MatmulPrecisionPolicy:
+    """
+    The fp32 matmul precision that each forward mode runs at.
+
+    Training follows ``training.enable_tf32`` and evaluation follows
+    ``DP_TF32_INFER``. This allows training with TF32 and validation at
+    full precision in the same run.
+
+    The eval level is sampled at construction, which must therefore happen
+    while the ``validating`` section's environment defaults are in scope; see
+    :func:`deepmd.execution.policy.scoped_env_defaults`.
+
+    Parameters
+    ----------
+    enable_tf32 : bool
+        Whether training forwards may use TF32 tensor cores.
+
+    Attributes
+    ----------
+    train_precision : str
+        Matmul precision of training forwards.
+    eval_precision : str
+        Matmul precision of evaluation forwards.
+    """
+
+    def __init__(self, enable_tf32: bool) -> None:
+        self.train_precision = "high" if enable_tf32 else "highest"
+        self.eval_precision = infer_matmul_precision()
+
+    @contextmanager
+    def projected(self, method: str) -> Iterator[None]:
+        """Keep coordinate second derivatives and their parameter pullbacks at model precision."""
+        if hvp_method() == method:
+            yield
+            return
+        with (
+            hvp_scope(method),
+            precision_scope(torch.float32),
+            self.applied(training=True),
+        ):
+            yield
+
+    @contextmanager
+    def applied(self, *, training: bool) -> Iterator[None]:
+        """
+        Run a block at the matmul precision of the requested mode.
+
+        The previous process-wide level is restored on exit, so a caller that
+        evaluates in the middle of training does not disturb the surrounding
+        training precision. The setting only reaches CUDA matmuls, so on a
+        CPU-only build the block runs unchanged.
+
+        Parameters
+        ----------
+        training : bool
+            Whether the block is a training forward.
+
+        Yields
+        ------
+        None
+            Control returns to the caller with the precision in effect.
+        """
+        if not torch.cuda.is_available():
+            yield
+            return
+        previous = torch.get_float32_matmul_precision()
+        precision = self.train_precision if training else self.eval_precision
+        if hvp_method() is not None:
+            precision = "highest"
+        if previous == precision:
+            yield
+            return
+        torch.set_float32_matmul_precision(precision)
+        try:
+            yield
+        finally:
+            torch.set_float32_matmul_precision(previous)

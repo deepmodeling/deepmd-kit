@@ -10,7 +10,6 @@ of the atomic model therefore evaluates the complete potential.
 from .base_long_range import (
     BaseLongRange,
     check_long_range_support,
-    make_base_long_range,
 )
 from .kernel import (
     COULOMB_CONSTANT,
@@ -30,5 +29,4 @@ __all__ = [
     "LatentChargeLongRange",
     "SOGKernel",
     "check_long_range_support",
-    "make_base_long_range",
 ]

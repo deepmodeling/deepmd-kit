@@ -12,8 +12,7 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .common import (
@@ -21,14 +20,10 @@ from .common import (
     DescriptorTest,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.descriptor.se_t import DescrptSeT as DescrptSeTPTExpt
+if INSTALLED_TORCH:
+    from deepmd.model.descriptor.se_t import DescrptSeT as DescrptSeTTorch
 else:
-    DescrptSeTPTExpt = None
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.descriptor.se_t import DescrptSeT as DescrptSeTStrict
-else:
-    DescrptSeTStrict = None
+    DescrptSeTTorch = None
 
 SE_T_CASE_FIELDS = (
     "resnet_dt",
@@ -63,8 +58,7 @@ SE_T_CURATED_CASES = (
 @parameterized_cases(*SE_T_CURATED_CASES)
 class TestSeT(DescriptorAPITest, DescriptorTest, unittest.TestCase):
     dp_class = DescrptSeTDP
-    pt_expt_class = DescrptSeTPTExpt
-    array_api_strict_class = DescrptSeTStrict
+    torch_class = DescrptSeTTorch
     args = descrpt_se_t_args()
 
     @property

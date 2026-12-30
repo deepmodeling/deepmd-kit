@@ -16,7 +16,7 @@ from dargs.dargs import (
 from deepmd.config.compat import (
     drop_inert_checkpoint_options,
 )
-from deepmd.dpmodel.train.amp import (
+from deepmd.train.precision import (
     AmpSchedule,
 )
 from deepmd.utils.argcheck import (

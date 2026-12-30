@@ -21,7 +21,7 @@ def generator(monkeypatch):
 
 def test_bounded_reference_omits_exchange_and_atomic_virials(generator, monkeypatch):
     pytest.importorskip("torch")
-    from deepmd.pt_expt.export import (
+    from deepmd.export import (
         serialization,
     )
 

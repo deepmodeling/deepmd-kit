@@ -222,7 +222,7 @@ def test_node_summary_does_not_take_checkpoint_ownership(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    from deepmd.dpmodel.train import (
+    from deepmd.train import (
         build_checkpoint_stores,
         resolve_step_schedule,
     )

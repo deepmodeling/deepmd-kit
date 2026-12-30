@@ -17,28 +17,28 @@ mkdir -p "${BUILD_TMP_DIR}"
 cd "${BUILD_TMP_DIR}"
 build_native_sdk -DDEEPMD_C_ROOT="${DEEPMD_C_ROOT}" \
 	-DDP_USING_C_API=ON \
-	-UENABLE_PYTORCH -UUSE_PT_PYTHON_LIBS \
-	-UUSE_CUDA_TOOLKIT -UUSE_ROCM_TOOLKIT \
-	-ULAMMPS_SOURCE_ROOT -DLAMMPS_VERSION=stable_22Jul2025_update2
+	-UENABLE_PYTORCH -UUSE_PT_PYTHON_LIBS
 
 CONSUMER_TMP_DIR="${BUILD_TMP_DIR}/cmake-consumer"
 mkdir -p "${CONSUMER_TMP_DIR}"
 cat >"${CONSUMER_TMP_DIR}/CMakeLists.txt" <<'EOF'
 cmake_minimum_required(VERSION 3.25)
-project(deepmd_c_consumer LANGUAGES CXX)
+project(deepmd_c_consumer LANGUAGES C)
 find_package(DeePMD REQUIRED CONFIG)
 find_package(DeePMD REQUIRED CONFIG)
 if(NOT TARGET DeePMD::deepmd_c)
   message(FATAL_ERROR "DeePMD::deepmd_c target is missing")
 endif()
-add_executable(deepmd_c_consumer main.cc)
+add_executable(deepmd_c_consumer main.c)
 target_link_libraries(deepmd_c_consumer PRIVATE DeePMD::deepmd_c)
 EOF
-cat >"${CONSUMER_TMP_DIR}/main.cc" <<'EOF'
+cat >"${CONSUMER_TMP_DIR}/main.c" <<'EOF'
+#include <stddef.h>
+
 #include <deepmd/c_api.h>
 
-int main() {
-  DP_Nlist* list = DP_NewNlist(0, nullptr, nullptr, nullptr);
+int main(void) {
+  DP_Nlist* list = DP_NewNlist(0, NULL, NULL, NULL);
   const char* error = DP_NlistCheckOK(list);
   const int failed = error[0] != '\0';
   DP_DeleteChar(error);

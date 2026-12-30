@@ -18,12 +18,12 @@ from deepmd.config.type_map import (
 from deepmd.data.system import (
     DeepmdDataSystem,
 )
-from deepmd.dpmodel import (
-    NativeOP,
-)
 from deepmd.dpmodel.array_api import (
     Array,
     xp_take_first_n,
+)
+from deepmd.dpmodel.binding import (
+    layers,
 )
 from deepmd.dpmodel.common import (
     cast_precision,
@@ -40,7 +40,6 @@ from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
 from deepmd.dpmodel.nn.network import (
-    NativeLayer,
     get_activation_fn,
 )
 from deepmd.dpmodel.nn.seed import (
@@ -64,12 +63,11 @@ from .base_descriptor import (
 from .descriptor import (
     extend_descrpt_stat,
 )
-from .make_base_descriptor import (
+from .features import (
     GraphFeatures,
 )
 from .repflows import (
     DescrptBlockRepflows,
-    RepFlowLayer,
 )
 
 
@@ -340,7 +338,7 @@ class RepFlowArgs:
 
 
 @BaseDescriptor.register("dpa3")
-class DescrptDPA3(NativeOP, BaseDescriptor):
+class DescrptDPA3(BaseDescriptor):
     r"""The DPA3 descriptor[1]_.
 
     The DPA-3 descriptor uses a repflow block to iteratively update node, edge, and angle
@@ -405,6 +403,8 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
        arXiv preprint arXiv:2506.01686 (2025).
     """
 
+    _repflows_cls = DescrptBlockRepflows
+    _type_embedding_cls = TypeEmbedNet
     _update_sel_cls = UpdateSel
 
     uses_neighbor_slots = True
@@ -444,7 +444,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         self.repflow_args = init_subclass_params(repflow, RepFlowArgs)
         self.activation_function = activation_function
 
-        self.repflows = DescrptBlockRepflows(
+        self.repflows = self._repflows_cls(
             self.repflow_args.e_rcut,
             self.repflow_args.e_rcut_smth,
             self.repflow_args.e_sel,
@@ -493,7 +493,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         self.use_loc_mapping = use_loc_mapping
         self.type_map = type_map
         self.tebd_dim = self.repflow_args.n_dim
-        self.type_embedding = TypeEmbedNet(
+        self.type_embedding = self._type_embedding_cls(
             ntypes=ntypes,
             neuron=[self.tebd_dim],
             padding=True,
@@ -510,7 +510,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
 
         if self.add_chg_spin_ebd:
             self.cs_activation_fn = get_activation_fn(activation_function)
-            self.chg_embedding = TypeEmbedNet(
+            self.chg_embedding = self._type_embedding_cls(
                 ntypes=CHARGE_TABLE_ROWS,
                 neuron=[self.tebd_dim],
                 padding=True,
@@ -518,7 +518,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
                 precision=precision,
                 seed=child_seed(seed, 3),
             )
-            self.spin_embedding = TypeEmbedNet(
+            self.spin_embedding = self._type_embedding_cls(
                 ntypes=MULTIPLICITY_TABLE_ROWS,
                 neuron=[self.tebd_dim],
                 padding=True,
@@ -526,7 +526,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
                 precision=precision,
                 seed=child_seed(seed, 4),
             )
-            self.mix_cs_mlp = NativeLayer(
+            self.mix_cs_mlp = layers(self).NativeLayer(
                 2 * self.tebd_dim,
                 self.tebd_dim,
                 precision=precision,
@@ -709,10 +709,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         stddev: list[Array],
     ) -> None:
         """Update mean and stddev for descriptor."""
-        descrpt_list = [self.repflows]
-        for ii, descrpt in enumerate(descrpt_list):
-            descrpt.mean = mean[ii]
-            descrpt.stddev = stddev[ii]
+        self.repflows.set_stat_mean_and_stddev(mean[0], stddev[0])
 
     def get_stat_mean_and_stddev(self) -> tuple[list[Array], list[Array]]:
         """Get mean and stddev for descriptor."""
@@ -768,7 +765,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         nframes, nloc, nnei = nlist.shape
         nall = xp.reshape(coord_ext, (nframes, -1)).shape[1] // 3
 
-        type_embedding = self.type_embedding.call()
+        type_embedding = self.type_embedding()
         if self.use_loc_mapping:
             node_ebd_ext = xp.reshape(
                 take_type_embedding(
@@ -836,7 +833,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         """
         xp = array_api_compat.array_namespace(graph.edge_vec, atype)
         if type_embedding is None:
-            type_embedding = self.type_embedding.call()
+            type_embedding = self.type_embedding()
         node_input = take_type_embedding(type_embedding, atype)
         if self.add_chg_spin_ebd:
             if charge_spin is None:
@@ -857,9 +854,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
                 self._charge_spin_embedding(states), frame, axis=0
             )
 
-        node_ebd, rot_mat = self.repflows.call_graph(
-            graph, atype, node_input, comm_dict=comm_dict
-        )
+        node_ebd, rot_mat = self.repflows(graph, atype, node_input, comm_dict=comm_dict)
         if self.concat_output_tebd:
             node_ebd = xp.concat([node_ebd, node_input], axis=-1)
         return GraphFeatures.for_fitting(node_ebd, rot_mat)
@@ -870,8 +865,8 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         nframes = charge_spin.shape[0]
         assert self.chg_embedding is not None
         assert self.spin_embedding is not None
-        chg_tebd = self.chg_embedding.call()
-        spin_tebd = self.spin_embedding.call()
+        chg_tebd = self.chg_embedding()
+        spin_tebd = self.spin_embedding()
         charge = xp.astype(charge_spin[:, 0], xp.int64) + CHARGE_OFFSET
         spin = xp.astype(charge_spin[:, 1], xp.int64)
         chg_ebd = xp.reshape(
@@ -883,7 +878,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
             (nframes, self.tebd_dim),
         )
         cs_cat = xp.concat([chg_ebd, spin_ebd], axis=-1)
-        return self.cs_activation_fn(self.mix_cs_mlp.call(cs_cat))
+        return self.cs_activation_fn(self.mix_cs_mlp(cs_cat))
 
     def serialize(self) -> dict:
         repflows = self.repflows
@@ -911,7 +906,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
             data["chg_embedding"] = self.chg_embedding.serialize()
             data["spin_embedding"] = self.spin_embedding.serialize()
             data["mix_cs_mlp"] = self.mix_cs_mlp.serialize()
-        repflow_variable = {
+        data["repflow_variable"] = {
             "edge_embd": repflows.edge_embd.serialize(),
             "angle_embd": repflows.angle_embd.serialize(),
             "repflow_layers": [layer.serialize() for layer in repflows.layers],
@@ -921,11 +916,6 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
                 "dstd": to_numpy_array(repflows["dstd"]),
             },
         }
-        data.update(
-            {
-                "repflow_variable": repflow_variable,
-            }
-        )
         return data
 
     @classmethod
@@ -935,35 +925,21 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         check_version_compatibility(version, 2, 1)
         data.pop("@class")
         data.pop("type")
-        repflow_variable = data.pop("repflow_variable").copy()
+        repflow_variable = data.pop("repflow_variable")
         type_embedding = data.pop("type_embedding")
         chg_embedding = data.pop("chg_embedding", None)
         spin_embedding = data.pop("spin_embedding", None)
         mix_cs_mlp = data.pop("mix_cs_mlp", None)
         data["repflow"] = RepFlowArgs(**data.pop("repflow_args"))
         obj = cls(**data)
-        obj.type_embedding = TypeEmbedNet.deserialize(type_embedding)
+        obj.type_embedding = cls._type_embedding_cls.deserialize(type_embedding)
 
         if obj.add_chg_spin_ebd and chg_embedding is not None:
-            obj.chg_embedding = TypeEmbedNet.deserialize(chg_embedding)
-            obj.spin_embedding = TypeEmbedNet.deserialize(spin_embedding)
-            obj.mix_cs_mlp = NativeLayer.deserialize(mix_cs_mlp)
+            obj.chg_embedding = cls._type_embedding_cls.deserialize(chg_embedding)
+            obj.spin_embedding = cls._type_embedding_cls.deserialize(spin_embedding)
+            obj.mix_cs_mlp = layers(cls).NativeLayer.deserialize(mix_cs_mlp)
 
-        # deserialize repflow
-        statistic_repflows = repflow_variable.pop("@variables")
-        env_mat = repflow_variable.pop("env_mat")
-        repflow_layers = repflow_variable.pop("repflow_layers")
-        obj.repflows.edge_embd = NativeLayer.deserialize(
-            repflow_variable.pop("edge_embd")
-        )
-        obj.repflows.angle_embd = NativeLayer.deserialize(
-            repflow_variable.pop("angle_embd")
-        )
-        obj.repflows["davg"] = statistic_repflows["davg"]
-        obj.repflows["dstd"] = statistic_repflows["dstd"]
-        obj.repflows.layers = [
-            RepFlowLayer.deserialize(layer) for layer in repflow_layers
-        ]
+        obj.repflows._restore_variables(repflow_variable)
         return obj
 
     @classmethod

@@ -3,6 +3,19 @@
 
 #include <stdint.h>
 
+/**
+ * @brief Spatial subdivision of a canonical graph into replicated domains.
+ *
+ * A positive hop count covers the entire dependency neighborhood of each
+ * owned node. The memory estimate excludes graph buffers owned by the caller.
+ * All fields are zero when the model supplies no usable subdivision plan.
+ */
+typedef struct DP_CanonicalSlab {
+  int hops;            /**< Number of neighbor shells around each owner. */
+  int64_t node_bytes;  /**< Workspace per node, including replicas. */
+  int64_t fixed_bytes; /**< Workspace independent of the node count. */
+} DP_CanonicalSlab;
+
 /** Width of node indices in bytes; edge counts and CSR positions are int64. */
 typedef enum DP_CanonicalIndexWidth {
   DP_CANONICAL_INDEX32 = 4,

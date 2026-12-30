@@ -15,34 +15,14 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.evaluation.reduction import (
+    label_frames,
+)
+
 if TYPE_CHECKING:
     from collections.abc import (
-        Callable,
+        Collection,
     )
-
-FULL_VALIDATION_WEIGHTED_METRIC_KEYS = {
-    "energy_per_atom": ("mae_e_per_atom", "rmse_e_per_atom"),
-    "force": ("mae_f", "rmse_f"),
-    "virial_per_atom": ("mae_v_per_atom", "rmse_v_per_atom"),
-    "stress": ("mae_s", "rmse_s"),
-}
-DP_TEST_WEIGHTED_METRIC_KEYS = {
-    "energy": ("mae_e", "rmse_e"),
-    "energy_per_atom": ("mae_ea", "rmse_ea"),
-    "force": ("mae_f", "rmse_f"),
-    "virial": ("mae_v", "rmse_v"),
-    "virial_per_atom": ("mae_va", "rmse_va"),
-}
-DP_TEST_SPIN_WEIGHTED_METRIC_KEYS = {
-    "force_real": ("mae_fr", "rmse_fr"),
-    "force_magnetic": ("mae_fm", "rmse_fm"),
-}
-SPIN_FULL_VALIDATION_WEIGHTED_METRIC_KEYS = {
-    **FULL_VALIDATION_WEIGHTED_METRIC_KEYS,
-    "force": DP_TEST_SPIN_WEIGHTED_METRIC_KEYS["force_real"],
-}
-DP_TEST_WEIGHTED_FORCE_METRIC_KEYS = ("mae_fw", "rmse_fw")
-DP_TEST_HESSIAN_METRIC_KEYS = ("mae_h", "rmse_h")
 
 
 def metric_family_label(family: str, *, symm_virial: bool = False) -> str:
@@ -88,6 +68,10 @@ class EnergyTypeEvalMetrics:
     energy: ErrorStat | None = None
     energy_per_atom: ErrorStat | None = None
     force: ErrorStat | None = None
+    force_magnetic: ErrorStat | None = None
+    force_weighted: ErrorStat | None = None
+    atom_energy: ErrorStat | None = None
+    hessian: ErrorStat | None = None
     virial: ErrorStat | None = None
     virial_per_atom: ErrorStat | None = None
     stress: ErrorStat | None = None
@@ -97,26 +81,6 @@ class EnergyTypeEvalMetrics:
         metric_keys: dict[str, tuple[str, str]],
     ) -> dict[str, tuple[float, float]]:
         """Project shared metrics into caller-specific error dict keys."""
-        errors: dict[str, tuple[float, float]] = {}
-        for metric_name, (mae_key, rmse_key) in metric_keys.items():
-            metric = getattr(self, metric_name)
-            if metric is not None:
-                errors.update(metric.as_weighted_average_errors(mae_key, rmse_key))
-        return errors
-
-
-@dataclass(frozen=True)
-class SpinForceEvalMetrics:
-    """Shared spin-force metrics for one evaluation batch or system."""
-
-    force_real: ErrorStat | None = None
-    force_magnetic: ErrorStat | None = None
-
-    def as_weighted_average_errors(
-        self,
-        metric_keys: dict[str, tuple[str, str]],
-    ) -> dict[str, tuple[float, float]]:
-        """Project shared spin metrics into caller-specific error dict keys."""
         errors: dict[str, tuple[float, float]] = {}
         for metric_name, (mae_key, rmse_key) in metric_keys.items():
             metric = getattr(self, metric_name)
@@ -157,44 +121,14 @@ def compute_weighted_error_stat(
     )
 
 
-def _compute_stress_error_stat(
-    virial_prediction: np.ndarray,
-    virial_reference: np.ndarray,
-    box: np.ndarray | None,
-) -> ErrorStat | None:
-    """Compute the stress error of one evaluation dataset.
+def stress_scale(box: np.ndarray) -> np.ndarray:
+    """Convert virial in eV to tensile-positive stress in eV/Angstrom^3.
 
-    Stress is the negated virial divided by the cell volume, the
-    tensile-positive convention ``dp test`` reports. A frame whose cell is
-    singular carries no stress and is dropped rather than contributing a
-    divergent entry.
-
-    Parameters
-    ----------
-    virial_prediction : np.ndarray
-        Predicted virial with shape (nframes, 9), in eV.
-    virial_reference : np.ndarray
-        Reference virial with shape (nframes, 9), in eV.
-    box : np.ndarray | None
-        Cell vectors with shape (nframes, 9) in Angstrom, or ``None`` when the
-        caller supplies no cell.
-
-    Returns
-    -------
-    ErrorStat | None
-        Stress error in eV/Angstrom^3, or ``None`` when no cell is supplied or
-        no frame has a non-singular cell.
+    A singular cell has undefined stress. It retains a NaN row in the
+    detail file and contributes no components to the reported errors.
     """
-    if box is None:
-        return None
     volume = np.abs(np.linalg.det(np.asarray(box).reshape(-1, 3, 3)))
-    finite = volume > 0.0
-    if not np.any(finite):
-        return None
-    scale = -1.0 / volume[finite, None]
-    return compute_error_stat(
-        virial_prediction[finite] * scale, virial_reference[finite] * scale
-    )
+    return -1.0 / np.where(volume > 0, volume, np.nan)[:, None]
 
 
 def real_atom_mask(atype: np.ndarray, nframes: int, natoms: int) -> np.ndarray:
@@ -219,73 +153,130 @@ def compute_per_atom_error_stat(
 def compute_energy_type_metrics(
     prediction: dict[str, np.ndarray],
     test_data: dict[str, np.ndarray],
-    natoms: int | np.ndarray,
+    natoms: int,
     has_pbc: bool,
     *,
+    extra_metrics: Collection[str] = (),
     symm_virial: bool = False,
 ) -> EnergyTypeEvalMetrics:
-    """Compute shared energy-type metrics for one evaluation dataset.
+    """Evaluate aligned frame and site outputs for validation and ``dp test``.
 
-    ``symm_virial`` projects both virials before any second-rank metric,
-    including stress. The nine-component normalization is retained.
+    Absolute and squared errors use the same independent selection per
+    observable. Energy and virial are normalized within each populated
+    frame. Atomic vector errors pool selected Cartesian components.
+
+    Beyond energy, force, virial and stress, the caller's metric keys
+    select the observables. A shared dataset may contain other labels in
+    their original storage layout, without the requested field transforms.
     """
-    real_atoms = None
-    if np.ndim(natoms) == 0 and "type" in test_data:
-        types = np.asarray(test_data["type"])
-        if np.any(types < 0):
-            nframes = (
-                len(test_data["coord"])
-                if "coord" in test_data
-                else len(prediction["energy"])
-            )
-            real_atoms = real_atom_mask(types, nframes, int(natoms))
-            natoms = real_atoms.sum(axis=1)
-    energy = None
-    energy_per_atom = None
-    force = None
-    virial = None
-    virial_per_atom = None
-    stress = None
+    nframes = len(next(iter(prediction.values())))
+    real = (
+        real_atom_mask(test_data["type"], nframes, natoms)
+        if "type" in test_data
+        else np.ones((nframes, natoms), dtype=bool)
+    )
+    counts = real.sum(axis=1)
 
-    if bool(test_data.get("find_energy", 0.0)):
-        energy = compute_error_stat(
-            prediction["energy"].reshape(-1, 1),
-            test_data["energy"].reshape(-1, 1),
-        )
+    def frames(*keys: str) -> np.ndarray:
+        return np.broadcast_to(label_frames(test_data, *keys), (nframes,))
+
+    energy = energy_per_atom = None
+    selected = frames("energy")
+    if selected.any():
+        pred = prediction["energy"].reshape(-1, 1)[selected]
+        ref = test_data["energy"].reshape(-1, 1)[selected]
+        energy = compute_error_stat(pred, ref)
         # A weighted energy includes only the sites selected by its head.
         # Forces and virials retain their physical atom counts.
-        energy_counts = (
-            np.count_nonzero(prediction["mask"], axis=1)
-            if "mask" in prediction
-            else natoms
-        )
+        energy_counts = counts
+        if "mask" in prediction:
+            mask = prediction["mask"].reshape(real.shape).astype(bool, copy=False)
+            energy_counts = (real & mask).sum(axis=1)
         energy_per_atom = compute_per_atom_error_stat(
-            prediction["energy"].reshape(-1, 1),
-            test_data["energy"].reshape(-1, 1),
-            energy_counts,
+            pred, ref, energy_counts[selected]
         )
 
-    if bool(test_data.get("find_force", 0.0)):
-        force = _force_error_stat(prediction["force"], test_data["force"], real_atoms)
+    force = _force_error_stat(
+        prediction, test_data, "force", real & frames("force")[:, None]
+    )
+    magnetic = None
+    if "force_magnetic" in extra_metrics and (selected := frames("force_mag")).any():
+        if (
+            prediction.get("force_mag") is None
+            or prediction.get("mask_mag") is None
+            or test_data.get("force_mag") is None
+        ):
+            raise RuntimeError(
+                "Spin magnetic force metrics require magnetic force arrays and mask."
+            )
+        sites = prediction["mask_mag"].reshape(real.shape).astype(bool, copy=False)
+        magnetic = _force_error_stat(
+            prediction, test_data, "force_mag", real & sites & selected[:, None]
+        )
 
-    if has_pbc and bool(test_data.get("find_virial", 0.0)):
-        virial_prediction = prediction["virial"].reshape(-1, 9)
-        virial_reference = test_data["virial"].reshape(-1, 9)
+    virial = virial_per_atom = stress = None
+    selected = frames("virial")
+    if has_pbc and selected.any():
+        pred = prediction["virial"].reshape(-1, 9)[selected]
+        ref = test_data["virial"].reshape(-1, 9)[selected]
         if symm_virial:
-            virial_prediction = symmetrize_virial(virial_prediction)
-            virial_reference = symmetrize_virial(virial_reference)
-        virial = compute_error_stat(virial_prediction, virial_reference)
-        virial_per_atom = compute_per_atom_error_stat(
-            virial_prediction, virial_reference, natoms
+            pred = symmetrize_virial(pred)
+            ref = symmetrize_virial(ref)
+        virial = compute_error_stat(pred, ref)
+        virial_per_atom = compute_per_atom_error_stat(pred, ref, counts[selected])
+        box = test_data.get("box")
+        if box is not None:
+            scale = stress_scale(box[selected])
+            valid = np.isfinite(scale[:, 0])
+            if valid.any():
+                stress = compute_error_stat(
+                    pred[valid] * scale[valid], ref[valid] * scale[valid]
+                )
+
+    force_weighted = None
+    if "force_weighted" in extra_metrics and "atom_pref" in test_data:
+        sites = real & frames("force", "atom_pref")[:, None]
+        force_weighted = _force_error_stat(
+            prediction, test_data, "force", sites, weight=test_data["atom_pref"]
         )
-        stress = _compute_stress_error_stat(
-            virial_prediction, virial_reference, test_data.get("box")
-        )
+
+    atom_energy = None
+    if (
+        "atom_energy" in extra_metrics
+        and "atom_energy" in prediction
+        and "atom_ener" in test_data
+    ):
+        # Atomic energies are mandatory for an atomic test. Training data
+        # can also provide them as an optional label.
+        selected = frames("atom_ener") if "find_atom_ener" in test_data else frames()
+        sites = real & selected[:, None]
+        if sites.any():
+            atom_energy = compute_error_stat(
+                prediction["atom_energy"].reshape(real.shape)[sites],
+                test_data["atom_ener"].reshape(real.shape)[sites],
+            )
+
+    hessian = None
+    if "hessian" in extra_metrics and "hessian" in prediction:
+        # Each Cartesian entry counts once when both sites are real.
+        # The Hessian loss instead normalizes its matrix within each frame.
+        sites = real & frames("hessian")[:, None]
+        if sites.any():
+            dof = np.repeat(sites, 3, axis=1)
+            pairs = (dof[:, :, None] & dof[:, None, :]).reshape(nframes, -1)
+            hessian = compute_error_stat(
+                prediction["hessian"].reshape(nframes, -1)[pairs],
+                test_data["hessian"].reshape(nframes, -1)[pairs],
+            )
 
     return EnergyTypeEvalMetrics(
         energy=energy,
         energy_per_atom=energy_per_atom,
         force=force,
+        force_magnetic=magnetic,
+        force_weighted=force_weighted,
+        atom_energy=atom_energy,
+        hessian=hessian,
         virial=virial,
         virial_per_atom=virial_per_atom,
         stress=stress,
@@ -293,131 +284,28 @@ def compute_energy_type_metrics(
 
 
 def _force_error_stat(
-    prediction: np.ndarray | None,
-    reference: np.ndarray | None,
-    mask: np.ndarray | None = None,
+    prediction: dict[str, np.ndarray],
+    reference: dict[str, np.ndarray],
+    key: str,
+    sites: np.ndarray,
+    weight: np.ndarray | None = None,
 ) -> ErrorStat | None:
-    """Select valid vectors before subtraction and omit empty selections."""
-    if prediction is None and reference is None:
+    """Select real labeled vectors before subtraction, excluding NaN padding."""
+    if not sites.any():
         return None
-    if prediction is None or reference is None:
-        raise ValueError("Force metrics require both prediction and reference.")
-    pred = prediction.reshape(-1, 3)
-    ref = reference.reshape(-1, 3)
-    if mask is not None:
-        valid = mask.reshape(-1)
-        pred, ref = pred[valid], ref[valid]
-    return compute_error_stat(pred, ref) if pred.size else None
-
-
-def compute_spin_force_metrics(
-    force_real_prediction: np.ndarray | None,
-    force_real_reference: np.ndarray | None,
-    *,
-    force_magnetic_prediction: np.ndarray | None = None,
-    force_magnetic_reference: np.ndarray | None = None,
-) -> SpinForceEvalMetrics:
-    """Compute independent metrics from aligned real and magnetic forces."""
-    return SpinForceEvalMetrics(
-        force_real=_force_error_stat(force_real_prediction, force_real_reference),
-        force_magnetic=_force_error_stat(
-            force_magnetic_prediction, force_magnetic_reference
-        ),
-    )
-
-
-def compute_full_validation_energy_metrics(
-    prediction: dict[str, np.ndarray],
-    test_data: dict[str, np.ndarray],
-    natoms: int | np.ndarray,
-    has_pbc: bool,
-    *,
-    symm_virial: bool = False,
-) -> dict[str, tuple[float, float]]:
-    """Compute energy-type full validation metrics for one system.
-
-    Parameters
-    ----------
-    prediction : dict[str, np.ndarray]
-        Model predictions containing ``energy``, ``force`` and optionally
-        ``virial``.
-    test_data : dict[str, np.ndarray]
-        Reference labels and ``find_*`` availability flags for one system.
-    natoms : int
-        The number of atoms per frame, used for per-atom normalization.
-    has_pbc : bool
-        Whether the system is periodic, gating the second-rank metrics.
-    symm_virial : bool
-        Compare only the symmetric parts of the virial tensors.
-
-    Returns
-    -------
-    dict[str, tuple[float, float]]
-        Weighted-average-ready ``(value, weight)`` pairs keyed by metric.
-    """
-    metrics = compute_energy_type_metrics(
-        prediction, test_data, natoms, has_pbc, symm_virial=symm_virial
-    )
-    return metrics.as_weighted_average_errors(FULL_VALIDATION_WEIGHTED_METRIC_KEYS)
-
-
-def compute_full_validation_spin_metrics(
-    prediction: dict[str, np.ndarray],
-    test_data: dict[str, np.ndarray],
-    natoms: int | np.ndarray,
-    has_pbc: bool,
-    *,
-    symm_virial: bool = False,
-) -> dict[str, tuple[float, float]]:
-    """Compute spin-energy full validation metrics for one system.
-
-    The energy and second-rank terms come from the shared energy-type metrics.
-    Forces replace the shared plain-force term with a real-atom term over all
-    atoms and a magnetic term over the magnetic atoms selected by ``mask_mag``.
-
-    Parameters
-    ----------
-    prediction : dict[str, np.ndarray]
-        Model predictions containing ``energy``, ``force``, ``force_mag`` and
-        the boolean ``mask_mag``.
-    test_data : dict[str, np.ndarray]
-        Reference labels and ``find_*`` availability flags for one system.
-    natoms : int
-        The number of atoms per frame, used for per-atom normalization.
-    has_pbc : bool
-        Whether the system is periodic, gating the second-rank metrics.
-    symm_virial : bool
-        Compare only the symmetric parts of the virial tensors.
-
-    Returns
-    -------
-    dict[str, tuple[float, float]]
-        Weighted-average-ready ``(value, weight)`` pairs keyed by metric.
-    """
-    metrics = compute_energy_type_metrics(
-        prediction, test_data, natoms, has_pbc, symm_virial=symm_virial
-    )
-    errors = metrics.as_weighted_average_errors(
-        SPIN_FULL_VALIDATION_WEIGHTED_METRIC_KEYS
-    )
-    if test_data.get("find_force_mag"):
-        mask = (
-            prediction["mask_mag"]
-            .reshape(len(prediction["force_mag"]), -1)
-            .astype(bool)
-        )
-        if "type" in test_data:
-            mask &= real_atom_mask(test_data["type"], *mask.shape)
-        magnetic = _force_error_stat(
-            prediction["force_mag"], test_data["force_mag"], mask
-        )
-        if magnetic is not None:
-            errors.update(
-                magnetic.as_weighted_average_errors(
-                    *DP_TEST_SPIN_WEIGHTED_METRIC_KEYS["force_magnetic"]
-                )
-            )
-    return errors
+    shape = (*sites.shape, 3)
+    pred = prediction[key].reshape(shape)
+    ref = reference[key].reshape(shape)
+    if weight is not None:
+        weight = weight.reshape(shape)
+    if not sites.all():
+        pred, ref = pred[sites], ref[sites]
+        if weight is not None:
+            weight = weight[sites]
+    if weight is None:
+        return compute_error_stat(pred, ref)
+    error = compute_weighted_error_stat(pred, ref, weight)
+    return error if error.weight > 0.0 else None
 
 
 @dataclass(frozen=True)
@@ -430,6 +318,8 @@ class MetricFamily:
 
     Attributes
     ----------
+    observable : str
+        Field of the shared energy evaluation result.
     token : str
         Family identifier used in ``validation_metric``, such as ``"e"``.
     mae_key : str
@@ -443,6 +333,7 @@ class MetricFamily:
         trainable.
     """
 
+    observable: str
     token: str
     mae_key: str
     rmse_key: str
@@ -474,19 +365,36 @@ class FullValidationMetricProfile:
         Whether the profile requires spin input and magnetic-force outputs.
     log_header_note : str
         One-line legend describing the metric columns.
-    compute_system_metrics : Callable
-        Routine computing weighted metric pairs for one system, with signature
-        ``(prediction, test_data, natoms, has_pbc, *, symm_virial=False) -> dict``.
     """
 
     name: str
     families: tuple[MetricFamily, ...]
     needs_spin: bool
     log_header_note: str
-    compute_system_metrics: Callable[
-        ...,
-        dict[str, tuple[float, float]],
-    ]
+
+    def compute_system_metrics(
+        self,
+        prediction: dict[str, np.ndarray],
+        test_data: dict[str, np.ndarray],
+        natoms: int,
+        has_pbc: bool,
+        *,
+        symm_virial: bool = False,
+    ) -> dict[str, tuple[float, float]]:
+        """Return the validation columns for a batch with its observed counts."""
+        metric_keys = {
+            family.observable: (family.mae_key, family.rmse_key)
+            for family in self.families
+        }
+        metrics = compute_energy_type_metrics(
+            prediction,
+            test_data,
+            natoms,
+            has_pbc,
+            extra_metrics=metric_keys,
+            symm_virial=symm_virial,
+        )
+        return metrics.as_weighted_average_errors(metric_keys)
 
     @property
     def metric_key_map(self) -> dict[str, str]:
@@ -556,6 +464,7 @@ class FullValidationMetricProfile:
 
 #: Per-atom energy, reported by every profile.
 _ENERGY_FAMILY = MetricFamily(
+    observable="energy_per_atom",
     token="e",
     mae_key="mae_e_per_atom",
     rmse_key="rmse_e_per_atom",
@@ -566,6 +475,7 @@ _ENERGY_FAMILY = MetricFamily(
 #: ahead of the per-atom virial so the table shows stress unless
 #: ``validation_metric`` selects the virial instead.
 _STRESS_FAMILY = MetricFamily(
+    observable="stress",
     token="s",
     mae_key="mae_s",
     rmse_key="rmse_s",
@@ -574,6 +484,7 @@ _STRESS_FAMILY = MetricFamily(
 )
 #: The second-rank response as virial normalized by the atom count.
 _VIRIAL_FAMILY = MetricFamily(
+    observable="virial_per_atom",
     token="v",
     mae_key="mae_v_per_atom",
     rmse_key="rmse_v_per_atom",
@@ -592,6 +503,7 @@ ENERGY_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
     families=(
         _ENERGY_FAMILY,
         MetricFamily(
+            observable="force",
             token="f",
             mae_key="mae_f",
             rmse_key="rmse_f",
@@ -606,7 +518,6 @@ ENERGY_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
         "# E and per-atom V use real atom counts. F uses component-wise force errors, and "
         + _SECOND_RANK_NOTE
     ),
-    compute_system_metrics=compute_full_validation_energy_metrics,
 )
 
 SPIN_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
@@ -614,6 +525,7 @@ SPIN_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
     families=(
         _ENERGY_FAMILY,
         MetricFamily(
+            observable="force",
             token="fr",
             mae_key="mae_fr",
             rmse_key="rmse_fr",
@@ -621,6 +533,7 @@ SPIN_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
             prefactors=("start_pref_fr", "limit_pref_fr"),
         ),
         MetricFamily(
+            observable="force_magnetic",
             token="fm",
             mae_key="mae_fm",
             rmse_key="rmse_fm",
@@ -635,7 +548,6 @@ SPIN_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
         "# E and per-atom V use real atom counts. FR uses component-wise real-atom force "
         "errors, FM uses magnetic-atom force errors, and " + _SECOND_RANK_NOTE
     ),
-    compute_system_metrics=compute_full_validation_spin_metrics,
 )
 
 FULL_VALIDATION_PROFILES: dict[str, FullValidationMetricProfile] = {

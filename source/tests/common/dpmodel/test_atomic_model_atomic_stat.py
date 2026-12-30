@@ -14,9 +14,6 @@ import numpy as np
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
-from deepmd.dpmodel.common import (
-    NativeOP,
-)
 from deepmd.dpmodel.descriptor import (
     DescrptSeA,
 )
@@ -36,7 +33,7 @@ from .case_single_frame_with_nlist import (
 )
 
 
-class FooFitting(NativeOP, BaseFitting):
+class FooFitting(BaseFitting):
     """Test fitting that returns fixed values for testing bias computation."""
 
     def __init__(self):

@@ -50,7 +50,7 @@ def export(cfg: dict, path: str) -> None:
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 

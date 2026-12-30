@@ -13,8 +13,10 @@ import numpy as np
 from deepmd.dpmodel.array_api import (
     Array,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+)
 from deepmd.dpmodel.common import (
-    NativeOP,
     get_xp_precision,
     to_numpy_array,
 )
@@ -77,7 +79,7 @@ when the fitting and descriptor seeds coincide.
 
 
 @BaseLongRange.register("latent_charge")
-class LatentChargeLongRange(NativeOP, BaseLongRange):
+class LatentChargeLongRange(BaseLongRange):
     r"""Energy of interacting latent charges, periodic or not.
 
     A charge network predicts :math:`C` latent charge channels
@@ -165,6 +167,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
     """
 
     charge_fitting_cls = LatentChargeFitting
+    kernel_cls = BaseInteractionKernel
 
     def __init__(
         self,
@@ -199,9 +202,6 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             raise ValueError(
                 f"`kspace_tolerance` must be in (0, 1), got {self.kspace_tolerance}"
             )
-        # The frame charge/spin condition a compressed model is specialized
-        # to; see :meth:`fold_charge_state`.
-        self.charge_state = None
         if k_grid_mode is None:
             k_grid_mode = "pme" if self.periodic else "ragged"
         self.k_grid_mode = str(k_grid_mode)
@@ -241,11 +241,12 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
                     "`k_grid_bounds` must be three non-negative integers, not "
                     f"all zero, got {list(k_grid_bounds)}"
                 )
-            self.k_grid_bounds = bounds
         elif self.k_grid_mode == "fixed":
-            self.k_grid_bounds = np.zeros(3, dtype=np.int64)
+            bounds = np.zeros(3, dtype=np.int64)
         else:
-            self.k_grid_bounds = None
+            bounds = None
+        set_buffer(self, "k_grid_bounds", bounds)
+        set_buffer(self, "charge_state", None)
         # The mesh of a periodic frame, on which training in the "pme" mode
         # and every frozen model evaluate the reciprocal sum.
         if not self.periodic and (pme_spacing is not None or pme_order is not None):
@@ -316,12 +317,37 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         fitting_seed
             The seed of the energy fitting.
         """
-        charge_net, kernel, _ = cls._build_components(
-            config, descriptor, fitting, fitting_seed
+        charge_net_config = {
+            "neuron": CHARGE_NET_NEURON,
+            "activation_function": fitting.activation_function,
+            "resnet_dt": fitting.resnet_dt,
+            "precision": fitting.precision,
+            "seed": child_seed(fitting_seed, CHARGE_NET_SEED_INDEX),
+            **config.get("charge_net", {}),
+        }
+        kernel_config = {
+            "type": "les",
+            "precision": charge_net_config["precision"],
+            **config.get("kernel", {}),
+        }
+        kernel_cls = cls.kernel_cls.get_class_by_type(kernel_config.pop("type"))
+        charge_net = cls.charge_fitting_cls(
+            var_name="latent_charge",
+            ntypes=descriptor.get_ntypes(),
+            dim_descrpt=descriptor.get_dim_out(),
+            dim_out=int(config.get("channels", 1)),
+            numb_fparam=fitting.get_dim_fparam(),
+            numb_aparam=fitting.get_dim_aparam(),
+            dim_case_embd=fitting.dim_case_embd,
+            default_fparam=fitting.get_default_fparam(),
+            use_aparam_as_mask=fitting.use_aparam_as_mask,
+            mixed_types=descriptor.mixed_types(),
+            type_map=fitting.get_type_map(),
+            **charge_net_config,
         )
         return cls(
             charge_net,
-            kernel,
+            kernel_cls(**kernel_config),
             config.get("charge_constraint"),
             **cls._periodic_options(config),
         )
@@ -339,45 +365,6 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             "pme_order",
         )
         return {key: config[key] for key in keys if key in config}
-
-    @classmethod
-    def _build_components(
-        cls,
-        config: dict,
-        descriptor: Any,
-        fitting: Any,
-        fitting_seed: int | list[int] | None,
-    ) -> tuple[LatentChargeFitting, BaseInteractionKernel, int | list[int] | None]:
-        """Match the charge network conditioning to the energy fitting."""
-        charge_net_config = {
-            "neuron": CHARGE_NET_NEURON,
-            "activation_function": fitting.activation_function,
-            "resnet_dt": fitting.resnet_dt,
-            "precision": fitting.precision,
-            "seed": child_seed(fitting_seed, CHARGE_NET_SEED_INDEX),
-            **config.get("charge_net", {}),
-        }
-        kernel_config = {
-            "type": "les",
-            "precision": charge_net_config["precision"],
-            **config.get("kernel", {}),
-        }
-        kernel_cls = BaseInteractionKernel.get_class_by_type(kernel_config.pop("type"))
-        charge_net = cls.charge_fitting_cls(
-            var_name="latent_charge",
-            ntypes=descriptor.get_ntypes(),
-            dim_descrpt=descriptor.get_dim_out(),
-            dim_out=int(config.get("channels", 1)),
-            numb_fparam=fitting.get_dim_fparam(),
-            numb_aparam=fitting.get_dim_aparam(),
-            dim_case_embd=fitting.dim_case_embd,
-            default_fparam=fitting.get_default_fparam(),
-            use_aparam_as_mask=fitting.use_aparam_as_mask,
-            mixed_types=descriptor.mixed_types(),
-            type_map=fitting.get_type_map(),
-            **charge_net_config,
-        )
-        return charge_net, kernel_cls(**kernel_config), charge_net_config["seed"]
 
     def _k_max(self) -> float:
         """The wave-number cutoff selecting the k points of a periodic batch.
@@ -478,7 +465,8 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         """
         # The total charge enters the frame reduction in double precision.
         # The descriptor keeps its own activation-precision conditioning.
-        self.charge_state = np.asarray(charge_spin, dtype=np.float64).reshape(1, 2)
+        state = np.asarray(charge_spin, dtype=np.float64).reshape(1, 2)
+        set_buffer(self, "charge_state", state)
 
     def charge_state_constants(self) -> list[Array]:
         return [] if self.charge_state is None else [self.charge_state]
@@ -489,9 +477,6 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         xp = array_api_compat.array_namespace(charge_spin)
         state = xp.astype(charge_spin, self.charge_state.dtype)
         return [xp.reshape(state, (1, 2))]
-
-    def call(self, *args: Any, **kwargs: Any) -> Array:
-        return self.call_graph(*args, **kwargs)
 
     def call_graph(
         self,
@@ -602,8 +587,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             xp.take(charge, src, axis=0) * xp.take(charge, dst, axis=0), axis=-1
         )
         r_sq = xp.sum(pairs.vec * pairs.vec, axis=-1)
-        coefficients = self.kernel.pair_coefficients(r_sq, src, n)
-        pair_energy = pair_charge * self.kernel.evaluate(r_sq, coefficients)
+        pair_energy = pair_charge * self.kernel(r_sq, pair_nodes=(src, n))
         half_energy = (0.5 * COULOMB_CONSTANT) * xp.where(
             pairs.mask, pair_energy, xp.zeros_like(r_sq)
         )
@@ -745,7 +729,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
                 "but the sampled frames hold no simulation cell; provide "
                 "periodic training data or configure `k_grid_bounds`"
             )
-        self.k_grid_bounds = bounds.astype(np.int64)
+        set_buffer(self, "k_grid_bounds", bounds.astype(np.int64))
 
     def _k_grid_sized(self) -> bool:
         """Whether the fixed integer grid has its bounds."""
@@ -784,21 +768,17 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         return data
 
     @classmethod
-    def _deserialize_components(cls, data: dict) -> dict:
-        """Restore the trainable components and their charge constraint."""
-        return {
-            "charge_net": cls.charge_fitting_cls.deserialize(data["charge_net"]),
-            "kernel": BaseInteractionKernel.deserialize(data["kernel"]),
-            "charge_constraint": data["charge_constraint"],
-        }
-
-    @classmethod
     def deserialize(cls, data: dict) -> "LatentChargeLongRange":
         check_version_compatibility(data["@version"], 1, 1)
         options = cls._periodic_options(data)
         # A periodic record without a mode uses explicit wave numbers.
         options.setdefault("k_grid_mode", "ragged")
-        obj = cls(**cls._deserialize_components(data), **options)
+        obj = cls(
+            charge_net=cls.charge_fitting_cls.deserialize(data["charge_net"]),
+            kernel=cls.kernel_cls.deserialize(data["kernel"]),
+            charge_constraint=data["charge_constraint"],
+            **options,
+        )
         if data.get("frozen_k_max") is not None:
             # The constructor derives the frozen cutoff from the (possibly
             # trained) kernel; the record holds the value the grid was

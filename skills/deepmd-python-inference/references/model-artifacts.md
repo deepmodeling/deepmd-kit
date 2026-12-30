@@ -1,6 +1,6 @@
 # Choose a model artifact
 
-Identify the file by provenance and by loading it. An extension describes a file format. It cannot establish a model family, task or numerical accuracy.
+Check how the file was produced. DeePMD-kit 4 reads `pt_expt` training checkpoints directly. The legacy PT implementation also used `.pt` for incompatible files. For deployment, freeze a compatible checkpoint on the target installation.
 
 | File   | Use                                                                                                                               |
 | ------ | --------------------------------------------------------------------------------------------------------------------------------- |
@@ -12,10 +12,10 @@ Identify the file by provenance and by loading it. An extension describes a file
 ## Inspect the definition
 
 ```bash
-dp show model.pt descriptor fitting-net type-map
+dp show model.pt descriptor fitting-net type-map --json
 ```
 
-For a multi-task checkpoint, use `dp show model.pt model-branch` and select a specific head by name or alias. Check the element order and any required conditioning inputs. A frozen model can expose only the information saved with it.
+Read the `tasks` object by stored task name or `Default` for a single-task checkpoint. For a multi-task checkpoint, list the branches with `dp show model.pt model-branch` and add `--task NAME` to the JSON command to inspect a single head. Check the element order and required conditioning inputs. A frozen model can expose only the information saved with it.
 
 ## Freeze a checkpoint
 
@@ -26,7 +26,7 @@ dp freeze -c model.pt -o model.pt2
 dp test -m model.pt2 -s system -n 30
 ```
 
-Add `--head NAME` when freezing a multi-task checkpoint. Test the same head of the source checkpoint and compare the resulting single-head archive without a branch argument. Frozen energy models include per-atom virials for both neighborhoods.
+Add `--task NAME` when freezing a multi-task checkpoint. Test the same head of the source checkpoint and compare the resulting single-head archive without a branch argument. Frozen energy models include per-atom virials for both neighborhoods.
 
 Choose [DPA4 inference settings](dpa4-freeze-policy.md) before freezing that family. Check the target device, runtime libraries, PyTorch version and intended process count. Use the original checkpoint for feature extraction if a deployed program lacks the corresponding weights or methods.
 

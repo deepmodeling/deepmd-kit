@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
     import torch
 
-    from deepmd.pt_expt.model.dp_model import (
+    from deepmd.model.dp_model import (
         DPModel,
     )
 
@@ -39,11 +39,11 @@ def reference_model(reference: dict) -> DPModel:
     """Construct a model with the weights of the independent calculation."""
     import torch
 
-    from deepmd.pt_expt.model import (
-        get_model,
-    )
-    from deepmd.pt_expt.runtime.env import (
+    from deepmd.execution.runtime.env import (
         DEVICE,
+    )
+    from deepmd.model import (
+        get_model,
     )
 
     model = get_model(reference["model"]).to(DEVICE)

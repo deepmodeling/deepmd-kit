@@ -1266,7 +1266,7 @@ class TestDPModelEnergyLossHessianGradAccum:
         target[:, : 3 * n_real, : 3 * n_real] = residual
         if library == "torch":
             torch = pytest.importorskip("torch")
-            from deepmd.pt_expt.runtime import (
+            from deepmd.execution.runtime import (
                 env,
             )
 
@@ -1836,7 +1836,7 @@ class TestPropertyLossExtensiveGradAccum:
         )
 
     def test_torch_backend_matches_numpy(self):
-        """The array-API path must work with torch tensors (pt_expt runs this).
+        """The array-API path must work with torch tensors (PyTorch runs this).
 
         A padded batch is fed once as numpy and once as torch; the extensive
         per-frame normalization uses xp.sum(mask, axis=-1), which raises under

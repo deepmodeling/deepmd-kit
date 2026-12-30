@@ -12,8 +12,7 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     ArrayAPITest,
     parameterized_cases,
 )
@@ -21,19 +20,12 @@ from .common import (
     FittingCase,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.fitting.property_fitting import (
-        PropertyFittingNet as PropertyFittingPTExpt,
+if INSTALLED_TORCH:
+    from deepmd.model.fitting.property_fitting import (
+        PropertyFittingNet as PropertyFittingTorch,
     )
 else:
-    PropertyFittingPTExpt = None
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.fitting.fitting import (
-        PropertyFittingNet as PropertyFittingStrict,
-    )
-else:
-    PropertyFittingStrict = None
-
+    PropertyFittingTorch = None
 
 PROPERTY_FITTING_CASE_FIELDS = (
     "resnet_dt",
@@ -111,8 +103,7 @@ class TestProperty(FittingCase, ArrayAPITest, unittest.TestCase):
         }
 
     dp_class = PropertyFittingDP
-    pt_expt_class = PropertyFittingPTExpt
-    array_api_strict_class = PropertyFittingStrict
+    torch_class = PropertyFittingTorch
     args = fitting_property()
 
     @property

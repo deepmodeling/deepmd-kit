@@ -31,7 +31,7 @@ def generator(monkeypatch, tmp_path):
     from deepmd.dpmodel import (
         serialization,
     )
-    from deepmd.pt_expt.export import serialization as export_serialization
+    from deepmd.export import serialization as export_serialization
 
     monkeypatch.setattr(module, "__file__", str(tmp_path / "gen_spin.py"))
     monkeypatch.setattr(module, "prepare_runtime", lambda: None)
@@ -259,10 +259,10 @@ def test_committed_model0_reuses_for_baseline_but_seed2_is_rejected(tmp_path):
         load_dp_model,
         model_to_array_records,
     )
-    from deepmd.pt_expt.export.metadata import (
+    from deepmd.export.metadata import (
         archive_metadata,
     )
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_model,
     )
 

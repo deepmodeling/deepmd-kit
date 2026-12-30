@@ -27,6 +27,10 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     xp_sigmoid,
 )
+from deepmd.dpmodel.binding import (
+    layers,
+    set_buffer,
+)
 from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
@@ -36,7 +40,6 @@ from deepmd.dpmodel.nn.expert_linear import (
     linear_with_experts,
 )
 from deepmd.dpmodel.nn.network import (
-    Identity,
     get_activation_fn,
 )
 from deepmd.dpmodel.nn.seed import (
@@ -116,6 +119,8 @@ class GatedActivation(ExpertContainer, NativeOP):
         Random seed for weight initialization.
     """
 
+    _focus_linear_cls = FocusLinear
+
     def __init__(
         self,
         *,
@@ -158,30 +163,21 @@ class GatedActivation(ExpertContainer, NativeOP):
                 degree_index = build_m_major_l_index(self.lmax, self.mmax)
                 expand_index = degree_index[1:] - 1
             self.gate_linear: NativeOP = linear_with_experts(
-                FocusLinear,
+                self._focus_linear_cls,
                 self.experts,
                 in_channels=self.channels,
                 out_channels=self.lmax * self.channels,
                 n_focus=self.n_focus,
                 precision=self.precision,
                 bias=self.mlp_bias,
-                seed=seed,
+                seed=child_seed(seed, 1),
+                init_std=0.01,
                 trainable=trainable,
             )
-
-            prec = PRECISION_DICT[self.precision.lower()]
-            rng = np.random.default_rng(child_seed(seed, 1))
-            self.gate_linear.weight = rng.normal(
-                0.0, 0.01, size=self.gate_linear.weight.shape
-            ).astype(prec)
-            if self.gate_linear.bias is not None:
-                self.gate_linear.bias = np.zeros(
-                    self.gate_linear.bias.shape, dtype=prec
-                )
         else:
             expand_index = np.zeros(0, dtype=np.int64)
-            self.gate_linear = Identity()
-        self.expand_index = expand_index
+            self.gate_linear = layers(self).Identity()
+        set_buffer(self, "expand_index", expand_index)
 
         self.trainable = bool(trainable)
 
@@ -313,13 +309,16 @@ class GatedActivation(ExpertContainer, NativeOP):
         config = data.pop("config")
         variables = data.pop("@variables")
         obj = cls(**config)
+        obj._load_variables(variables)
+        return obj
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
         if not np.array_equal(
-            variables["expand_index"], to_numpy_array(obj.expand_index)
+            variables["expand_index"], to_numpy_array(self.expand_index)
         ):
             raise ValueError("expand_index must match the configured degree layout")
-        if obj.lmax > 0:
-            restore_module_variables(obj, variables, ("gate_linear",))
-        return obj
+        if self.lmax > 0:
+            restore_module_variables(self, variables, ("gate_linear",))
 
 
 class SwiGLU(NativeOP):

@@ -19,10 +19,10 @@ from .common import (
 def test_periodic_energy_derivatives() -> None:
     """Differentiate the scalar energy in local coordinates and homogeneous strain."""
     torch = pytest.importorskip("torch")
-    from deepmd.pt_expt.common import (
-        to_torch_array,
+    from deepmd.execution.runtime.tensor import (
+        to_torch_tensor,
     )
-    from deepmd.pt_expt.model import (
+    from deepmd.model import (
         EnergyModel,
     )
 
@@ -60,9 +60,9 @@ def test_periodic_energy_derivatives() -> None:
     expected = reference(coords, types, box=box)
     model = EnergyModel.deserialize(reference.serialize())
     model.enable_hessian()
-    coord = to_torch_array(coords).requires_grad_(True)
-    atype = to_torch_array(types)
-    cell = to_torch_array(box).reshape(1, 3, 3)
+    coord = to_torch_tensor(coords).requires_grad_(True)
+    atype = to_torch_tensor(types)
+    cell = to_torch_tensor(box).reshape(1, 3, 3)
     output = model(coord, atype, box=cell)
     for key in ("energy", "atom_energy"):
         np.testing.assert_allclose(

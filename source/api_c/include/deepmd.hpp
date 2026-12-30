@@ -1294,6 +1294,11 @@ class DeepPot : public DeepBaseModel {
     return result;
   }
 
+  /** Canonical subdivision plan, with zero hops when unavailable. */
+  DP_CanonicalSlab canonical_slab() const {
+    return DP_DeepPotGetCanonicalSlab(dp);
+  }
+
   /**
    * @brief Query whether the model carries a long-range module, which
    * evaluates complete systems; see DP_DeepPotHasLongRange.
@@ -1915,6 +1920,15 @@ class DeepSpin : public DeepBaseModel {
     const bool result = DP_DeepSpinUsesNativeSpinScheme(dp);
     DP_CHECK_OK(DP_DeepSpinCheckOK, dp);
     return result;
+  }
+
+  /** Per-type virtual displacement multipliers, empty for native spin. */
+  std::vector<double> virtual_scale() const {
+    const double* values = DP_DeepSpinGetVirtualScale(dp);
+    if (!values) {
+      return {};
+    }
+    return {values, values + numb_types()};
   }
 
   /**

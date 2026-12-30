@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from .base_fitting import (
+    BaseFitting,
+)
 from .density import (
     DensityFittingNet,
 )
@@ -20,9 +23,6 @@ from .invar_fitting import (
 from .latent_charge import (
     LatentChargeFitting,
 )
-from .make_base_fitting import (
-    make_base_fitting,
-)
 from .polarizability_fitting import (
     PolarFitting,
 )
@@ -32,8 +32,12 @@ from .population import (
 from .property_fitting import (
     PropertyFittingNet,
 )
+from .unimol_pretrain import (
+    UniMolPretrainFitting,
+)
 
 __all__ = [
+    "BaseFitting",
     "DOSFittingNet",
     "DensityFittingNet",
     "DipoleFitting",
@@ -44,5 +48,5 @@ __all__ = [
     "PopulationFitting",
     "PropertyFittingNet",
     "SeZMEnergyFittingNet",
-    "make_base_fitting",
+    "UniMolPretrainFitting",
 ]

@@ -32,7 +32,7 @@ from .host import (
     search_real_atoms,
 )
 from .selection import (
-    nearest_neighbors,
+    rank_candidate_rows,
 )
 
 if TYPE_CHECKING:
@@ -172,11 +172,18 @@ def build_neighbor_graph_ase(
 
 def image_ranks(offsets: np.ndarray) -> np.ndarray:
     """Rank represented cells in shell order, reserving zero for local sites."""
-    shifts, inverse = np.unique(offsets, axis=0, return_inverse=True)
+    # Linear indices preserve lexicographic order within each shell. The
+    # cell bounds define the strides without allocating the lattice grid.
+    lower = np.array([axis.min(initial=0) for axis in offsets.T])
+    upper = np.array([axis.max(initial=0) for axis in offsets.T])
+    shape = upper - lower + 1
+    indices = np.ravel_multi_index((offsets - lower).T, shape)
+    cells = np.unique(indices)
+    shifts = np.stack(np.unravel_index(cells, shape), axis=1) + lower
     order = image_order(shifts)
     rank = np.empty_like(order)
     rank[order] = np.cumsum(np.any(shifts[order] != 0, axis=1))
-    return rank[inverse.reshape(-1)]
+    return rank[np.searchsorted(cells, indices)]
 
 
 def ase_candidates(
@@ -235,14 +242,44 @@ def ase_candidates(
     if np.any(dst[1:] < dst[:-1]):
         order = np.argsort(dst, kind="stable")
         dst, src, shifts = dst[order], src[order], shifts[order]
-    shifted = np.any(shifts != 0, axis=1)
-    offset = shifts[shifted].dot(cell_3x3)
-    images = positions[src].astype(np.result_type(positions, offset), copy=False)
-    images[shifted] += offset
-    distance = np.linalg.norm(images - positions[dst], axis=-1)
+    dtype = np.result_type(positions, shifts, cell_3x3)
+    images = np.asarray(positions, dtype=dtype).take(src, axis=0)
+    if cell is not None:
+        images += shifts @ cell_3x3
+    dx, dy, dz = (images - positions.take(dst, axis=0)).T
+    distance = np.sqrt(dx * dx + dy * dy + dz * dz)
     valid = (atype[dst] >= 0) & (atype[src] >= 0) & (distance <= rcut)
     distance[~valid] = np.inf
     return dst, src, images, shifts, distance
+
+
+def _bounded_edges(
+    dst: np.ndarray,
+    src: np.ndarray,
+    shifts: np.ndarray | None,
+    distance: np.ndarray,
+    nloc: int,
+    limit: int,
+    radius: float,
+) -> np.ndarray:
+    """Resolve equal distances by image and owner before truncating each row."""
+    # Keep the complete group at the last slot, including ties beyond limit.
+    counts = np.bincount(dst, minlength=nloc)
+    ids, slots = rank_candidate_rows(distance, counts, len(distance), radius)
+    lengths = distance[ids]
+    equal = (slots[1:] != 0) & (lengths[1:] == lengths[:-1])
+    if np.any(equal):
+        # A new row or distance starts a group. Assign its ID before
+        # extending the tie mask to include the group's first edge.
+        tied = np.concatenate(([False], equal))
+        group = np.cumsum(~tied)
+        tied[:-1] |= equal
+        edges = ids[tied]
+        priority = src[edges]
+        if shifts is not None:
+            priority += image_ranks(shifts.take(edges, axis=0)) * nloc
+        ids[tied] = edges[np.lexsort((priority, group[tied]))]
+    return ids[slots < limit]
 
 
 def ase_image_edges(
@@ -288,18 +325,15 @@ def ase_image_edges(
         dst, src, images, offsets, distance = ase_candidates(
             neighbor_list, coords[frame], atype[frame], cell, radius
         )
-        ids = np.flatnonzero(distance <= radius)
-        rank = None if cell is None else image_ranks(offsets[ids])
-        if limit is not None:
-            # Restore extended-index order before stable distance selection.
-            # ASE enumeration depends on the cell bins and the search skin.
-            image = src[ids] if rank is None else rank * nloc + src[ids]
-            ids = ids[np.argsort(image, kind="stable")]
-            ids = ids[nearest_neighbors(dst[ids], distance[ids], nloc, limit)]
-        elif rank is not None:
-            ranks.append(rank)
+        if limit is None:
+            ids = np.flatnonzero(distance <= radius)
+            if cell is not None:
+                ranks.append(image_ranks(offsets.take(ids, axis=0)))
+        else:
+            shifts = offsets if cell is not None else None
+            ids = _bounded_edges(dst, src, shifts, distance, nloc, limit, radius)
         offset = frame * nloc
-        frames.append((dst[ids] + offset, src[ids] + offset, images[ids]))
+        frames.append((dst[ids] + offset, src[ids] + offset, images.take(ids, axis=0)))
 
     def combine(parts: tuple[np.ndarray, ...]) -> np.ndarray:
         return parts[0] if nf == 1 else np.concatenate(parts)

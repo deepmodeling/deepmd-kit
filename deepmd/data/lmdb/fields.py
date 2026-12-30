@@ -1,12 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Frame decoding, type remapping and field requirements."""
 
-import logging
 import math
-from abc import (
-    ABC,
-    abstractmethod,
-)
 from collections.abc import (
     Callable,
 )
@@ -26,10 +21,12 @@ from deepmd.data.distance import (
 )
 from deepmd.data.fields import (
     DataRequirementItem,
+    SampledFrameTransform,
     atomic_source_names,
     canonical_data_key,
     frame_major_extent,
     frame_type_counts,
+    requirement_dtype,
     requirement_source_policy,
     requirement_value,
 )
@@ -37,9 +34,6 @@ from deepmd.env import (
     GLOBAL_ENER_FLOAT_PRECISION,
     GLOBAL_NP_FLOAT_PRECISION,
 )
-
-log = logging.getLogger(__name__)
-
 
 # LMDB key → DeePMD convention
 _KEY_REMAP = {
@@ -144,44 +138,6 @@ def _remap_keys(frame: dict[str, Any]) -> dict[str, Any]:
         _KEY_REMAP.get(key) or canonical_data_key(key): value
         for key, value in frame.items()
     }
-
-
-def _make_type_remap(
-    lmdb_type_map: list[str] | None, type_map: list[str] | None
-) -> np.ndarray | None:
-    """Map declared source types to model indices, marking unsupported entries."""
-    if (
-        lmdb_type_map is None
-        or type_map is None
-        or list(lmdb_type_map) == list(type_map)
-    ):
-        return None
-    remap = np.array(
-        [type_map.index(name) if name in type_map else -1 for name in lmdb_type_map],
-        dtype=np.int32,
-    )
-    log.info(
-        "Type remapping: LMDB %s -> model %s, remap=%s",
-        lmdb_type_map,
-        type_map,
-        remap,
-    )
-    return remap
-
-
-class SampledFrameTransform(ABC):
-    """A pure frame transform keyed by the logical draw, safe to prefetch."""
-
-    @abstractmethod
-    def __call__(
-        self,
-        frame: dict[str, Any],
-        frame_index: int,
-        *,
-        dataset: str = "",
-        draw: tuple[int, ...] = (),
-    ) -> dict[str, Any]:
-        """Return transformed fields independently of the decoder process."""
 
 
 @dataclass
@@ -303,18 +259,6 @@ class LmdbDecodeConfig:
         }
 
 
-def _requirement_dtype(requirement: Any) -> np.dtype:
-    """Resolve a field's explicit dtype or precision policy."""
-    dtype = requirement_value(requirement, "dtype", None)
-    if dtype is not None:
-        return np.dtype(dtype)
-    return np.dtype(
-        GLOBAL_ENER_FLOAT_PRECISION
-        if requirement_value(requirement, "high_prec", False)
-        else GLOBAL_NP_FLOAT_PRECISION
-    )
-
-
 def _field_shape(requirement: Any, natoms: int) -> tuple[int, ...]:
     """Use the same component axes for stored and defaulted fields."""
     ndof = requirement["ndof"]
@@ -325,7 +269,7 @@ def _resolve_frame_dtype(config: LmdbDecodeConfig, key: str) -> np.dtype:
     """Resolve one decoded field's output dtype."""
     requirement = config.data_requirements.get(key)
     if requirement is not None:
-        return _requirement_dtype(requirement)
+        return requirement_dtype(requirement)
     if key in _HIGH_PREC_KEYS:
         return np.dtype(GLOBAL_ENER_FLOAT_PRECISION)
     return np.dtype(GLOBAL_NP_FLOAT_PRECISION)
@@ -430,44 +374,6 @@ def _resolve_derived_requirement(
         dtype=_resolve_frame_dtype(config, key),
     )
     frame[f"find_{key}"] = np.float32(1.0)
-
-
-def compact_hessian(
-    hessian: np.ndarray,
-    present: np.ndarray,
-    frame_index: int,
-    dataset: str,
-) -> np.ndarray:
-    """Read a Cartesian Hessian in real-atom order, removing stored padding."""
-    h = np.asarray(hessian)
-    d = 3 * int(present.sum())
-    if h.size == d * d:
-        return h.reshape(d, d)
-    width = 3 * len(present)
-    if h.size != width * width:
-        raise ValueError(
-            f"Invalid Hessian in frame {frame_index} of {dataset}: "
-            f"expected a {d} by {d} matrix for the real atoms, got {h.shape}"
-        )
-    keep = np.repeat(present, 3)
-    return h.reshape(width, width)[np.ix_(keep, keep)]
-
-
-def padded_hessian(
-    hessian: np.ndarray,
-    present: np.ndarray,
-    width: int,
-    frame_index: int,
-    dataset: str,
-) -> np.ndarray:
-    """Embed a frame's real Hessian into both Cartesian axes of its batch."""
-    matrix = compact_hessian(hessian, present, frame_index, dataset)
-    if matrix.shape[0] == 3 * width:
-        return matrix
-    padded = np.zeros((3 * width, 3 * width), dtype=matrix.dtype)
-    indices = np.flatnonzero(np.repeat(present, 3))
-    padded[np.ix_(indices, indices)] = matrix
-    return padded
 
 
 def _normalize_box(box: np.ndarray, config: LmdbDecodeConfig) -> np.ndarray:
@@ -634,12 +540,12 @@ def decode_lmdb_frame(
             frame[key] = np.full(
                 _field_shape(requirement, frame_natoms),
                 requirement["default"],
-                dtype=_requirement_dtype(requirement),
+                dtype=requirement_dtype(requirement),
             )
         if repeat != 1:
             # Repeated fields have one flattened component axis per frame.
             frame[key] = np.repeat(frame[key], repeat).astype(
-                _requirement_dtype(requirement), copy=False
+                requirement_dtype(requirement), copy=False
             )
 
     if config.frame_major:
@@ -650,7 +556,7 @@ def decode_lmdb_frame(
         )
         for key, requirement in config.frame_major.items():
             shape = (extent, requirement["ndof"])
-            dtype = _requirement_dtype(requirement)
+            dtype = requirement_dtype(requirement)
             if frame[f"find_{key}"]:
                 frame[key] = np.asarray(frame[key], dtype=dtype).reshape(shape)
             else:

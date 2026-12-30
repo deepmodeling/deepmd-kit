@@ -10,8 +10,8 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.model.base_model import (
         BaseModel,
     )
-    from deepmd.dpmodel.neighbor.selection import (
-        BaseUpdateSel,
+    from deepmd.dpmodel.neighbor.update_sel import (
+        UpdateSel,
     )
 
 log = logging.getLogger(__name__)
@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 
 def resolve_min_nbor_dist(
     model: "BaseModel",
-    selector: "BaseUpdateSel",
+    selector: "UpdateSel",
     training_script: str | None,
     *,
     saved: float | None = None,
@@ -52,7 +52,7 @@ def resolve_min_nbor_dist(
     return _measure_min_nbor_dist(training_script, selector)
 
 
-def _measure_min_nbor_dist(training_script: str, selector: "BaseUpdateSel") -> float:
+def _measure_min_nbor_dist(training_script: str, selector: "UpdateSel") -> float:
     from deepmd.common import (
         j_loader,
     )

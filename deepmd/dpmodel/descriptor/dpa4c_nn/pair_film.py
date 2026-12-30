@@ -22,6 +22,10 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+    set_parameter,
+)
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
@@ -154,6 +158,8 @@ class OrderedPairFiLM(NativeOP):
         "adam_spin_shift_anchor",
     )
 
+    _mlp_cls = SwiGLUMLP
+
     def __init__(
         self,
         channels: int,
@@ -200,7 +206,7 @@ class OrderedPairFiLM(NativeOP):
                 raise ValueError(
                     f"`periodic_prior` must have shape (T+1, P), got {prior_arr.shape}"
                 )
-            self.periodic_prior = prior_arr
+            set_buffer(self, "periodic_prior", prior_arr)
             prior_dim = int(prior_arr.shape[1])
         self.prior_dim = prior_dim
         input_dim = 2 * (self.channels + self.prior_dim)
@@ -213,7 +219,7 @@ class OrderedPairFiLM(NativeOP):
             if self.decoupled_spin_head
             else geo_output_dim + 2 * self.spin_channels
         )
-        self.network = SwiGLUMLP(
+        self.network = self._mlp_cls(
             [input_dim, *([self.hidden_dim] * self.n_layers), output_dim],
             output_scale=self._OUTPUT_SCALE,
             precision=self.precision,
@@ -227,13 +233,19 @@ class OrderedPairFiLM(NativeOP):
                 0.0, self.hidden_dim**-0.5, (self.hidden_dim, width)
             ).astype(precision_dtype)
 
-        self.adamw_spin_head = (
+        set_parameter(
+            self,
+            "adamw_spin_head",
             projection(self.spin_channels * (2 + self.radial_modes), 2)
             if self.decoupled_spin_head and self.spin_channels
-            else None
+            else None,
+            trainable=self.trainable,
         )
-        self.adamw_soc_pair_film = (
-            projection(2 * self.soc_channels, 4) if self.soc_channels else None
+        set_parameter(
+            self,
+            "adamw_soc_pair_film",
+            projection(2 * self.soc_channels, 4) if self.soc_channels else None,
+            trainable=self.trainable,
         )
         if self.spin_channels == 0:
             # The anchors exist only alongside the spin head they bias.
@@ -243,8 +255,18 @@ class OrderedPairFiLM(NativeOP):
             rng = np.random.default_rng(child_seed(seed, 1))
             offset = math.atanh(self._SPIN_ANCHOR_MAGNITUDE)
             signs = rng.integers(0, 2, size=(2, self.spin_channels)) * 2.0 - 1.0
-            self.adam_spin_scale_anchor = (offset * signs[0]).astype(precision_dtype)
-            self.adam_spin_shift_anchor = (offset * signs[1]).astype(precision_dtype)
+            set_parameter(
+                self,
+                "adam_spin_scale_anchor",
+                (offset * signs[0]).astype(precision_dtype),
+                trainable=self.trainable,
+            )
+            set_parameter(
+                self,
+                "adam_spin_shift_anchor",
+                (offset * signs[1]).astype(precision_dtype),
+                trainable=self.trainable,
+            )
 
     @property
     def pair_hidden_width(self) -> int:
@@ -546,5 +568,5 @@ class OrderedPairFiLM(NativeOP):
         periodic_prior = variables.pop("periodic_prior", None)
         obj = cls(**data, periodic_prior=periodic_prior)
         restore_parameters(obj, variables)
-        obj.network = SwiGLUMLP.deserialize(network)
+        obj.network = cls._mlp_cls.deserialize(network)
         return obj

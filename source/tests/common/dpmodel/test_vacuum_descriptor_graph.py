@@ -24,7 +24,7 @@ from deepmd.dpmodel.descriptor.dpa4 import (
 from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.dpmodel.descriptor.make_base_descriptor import (
+from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
 )
 from deepmd.dpmodel.fitting import (

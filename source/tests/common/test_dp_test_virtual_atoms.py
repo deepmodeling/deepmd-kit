@@ -21,7 +21,7 @@ from deepmd.dpmodel.serialization import (
     save_dp_model,
 )
 from deepmd.evaluation.metrics import (
-    compute_full_validation_energy_metrics,
+    ENERGY_FULL_VALIDATION_PROFILE,
 )
 from deepmd.evaluation.reduction import (
     merge_weighted_errors,
@@ -269,10 +269,38 @@ def test_missing_force_labels_do_not_report_force():
     assert errors.keys() == {"mae_h", "rmse_h"}
 
 
+def test_extra_force_labels_do_not_request_metrics() -> None:
+    """A shared dataset can carry labels outside an energy model's profile."""
+    force = np.full((1, 6), 2.0)
+    labels = {
+        "type": np.array([[0, 1]]),
+        "coord": np.zeros_like(force),
+        "force": np.zeros_like(force),
+        "find_force": 1.0,
+        "force_mag": np.ones_like(force),
+        "find_force_mag": 1.0,
+        "atom_pref": np.array([[1.0, 2.0]]),
+        "find_atom_pref": 1.0,
+    }
+    validation = ENERGY_FULL_VALIDATION_PROFILE.compute_system_metrics(
+        {"force": force}, labels, 2, False
+    )
+    assert validation == {"mae_f": (2.0, 6), "rmse_f": (2.0, 6)}
+
+    # The test reader repeats each atomic weight across Cartesian components.
+    labels["atom_pref"] = np.repeat(labels["atom_pref"], 3, axis=1)
+    errors = EnerTester(_Evaluator(force, None), atomic=False).evaluate_chunk(
+        SimpleNamespace(mixed_type=True, pbc=False),
+        labels,
+        ChunkContext("energy", None, False, 0),
+    )
+    assert errors == {**validation, "mae_fw": (2.0, 9), "rmse_fw": (2.0, 9)}
+
+
 def test_per_atom_metrics_match_details(tmp_path):
     detail = str(tmp_path / "counts")
     types = np.array([[0, -1], [0, 1], [-1, -1]])
-    validation = compute_full_validation_energy_metrics(
+    validation = ENERGY_FULL_VALIDATION_PROFILE.compute_system_metrics(
         {"energy": np.full((3, 1), 2.0), "virial": np.ones((3, 9))},
         {
             "type": types,
@@ -310,16 +338,9 @@ def test_per_atom_metrics_match_details(tmp_path):
 
 @pytest.mark.parametrize("metric", ["e", "v"])
 def test_resume_per_atom_ranking(tmp_path, metric):
-    from deepmd.dpmodel.train.validation import (
-        FullValidatorBase,
+    from deepmd.train.selection import (
+        FullValidator,
     )
-
-    class Validator(FullValidatorBase):
-        def _predict_outputs(self, **inputs):
-            raise NotImplementedError
-
-        def evaluate_all_systems(self) -> dict[str, float]:
-            return {self.metric_key: score}
 
     state = {
         "full_validation_metric": f"{metric}:mae",
@@ -329,7 +350,9 @@ def test_resume_per_atom_ranking(tmp_path, metric):
     old.write_bytes(b"original")
 
     def resume():
-        return Validator(
+        return FullValidator(
+            batches=(scores,),
+            start_step=0,
             validating_params={
                 "validation_metric": f"{metric}:mae",
                 "full_validation": True,
@@ -345,8 +368,7 @@ def test_resume_per_atom_ranking(tmp_path, metric):
             best_checkpoint_suffix=".pt",
         )
 
-    validator = resume()
-    scores = compute_full_validation_energy_metrics(
+    scores = ENERGY_FULL_VALIDATION_PROFILE.compute_system_metrics(
         {"energy": np.ones((2, 1)), "virial": np.ones((2, 9))},
         {
             "type": np.array([[0, -1], [0, 1]]),
@@ -360,7 +382,7 @@ def test_resume_per_atom_ranking(tmp_path, metric):
     )
     score = scores[f"mae_{metric}_per_atom"][0]
     assert score == pytest.approx(0.75)
-    result = validator.run(
+    result = resume().run(
         step_id=2,
         display_step=2,
         lr=1e-3,

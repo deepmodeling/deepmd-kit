@@ -21,7 +21,7 @@ def test_lammps(tmp_path: Path) -> None:
     from deepmd.dpmodel.serialization import (
         load_dp_model,
     )
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 

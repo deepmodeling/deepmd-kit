@@ -32,12 +32,15 @@ regularisers.
 
 import array_api_compat
 
+from deepmd.dpmodel.array_api import (
+    Array,
+)
+from deepmd.dpmodel.binding import (
+    layers,
+    module_list,
+)
 from deepmd.dpmodel.common import (
     NativeOP,
-)
-from deepmd.dpmodel.nn.network import (
-    LayerNorm,
-    NativeLayer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -60,15 +63,11 @@ def softmax(x, axis: int = -1):  # noqa: ANN001, ANN201
     return e / xp.sum(e, axis=axis, keepdims=True)
 
 
-def dropout(x, p: float, training: bool):  # noqa: ANN001, ANN201
-    """Apply PyTorch dropout during training and leave inference inputs unchanged."""
-    if not training or p <= 0.0:
-        return x
-    if array_api_compat.is_torch_array(x):
-        import torch
-
-        return torch.nn.functional.dropout(x, p=p, training=True)
-    raise NotImplementedError("Training with dropout requires a PyTorch tensor.")
+def _inference_dropout(x: Array, p: float, training: bool) -> Array:
+    """Keep inference deterministic and reject a missing training operation."""
+    if training and p > 0.0:
+        raise NotImplementedError("Training with dropout requires the PyTorch model.")
+    return x
 
 
 def norm_loss(x, eps: float = 1e-10, tolerance: float = 1.0):  # noqa: ANN001, ANN201
@@ -120,14 +119,14 @@ class NonLinearHead(NativeOP):
         self.activation_function = activation_function
         self.hidden = hidden
         self.precision = precision
-        self.linear1 = NativeLayer(
+        self.linear1 = layers(self).NativeLayer(
             input_dim,
             hidden,
             activation_function=activation_function,
             precision=precision,
             seed=child_seed(seed, 0),
         )
-        self.linear2 = NativeLayer(
+        self.linear2 = layers(self).NativeLayer(
             hidden,
             out_dim,
             activation_function=None,
@@ -155,8 +154,8 @@ class NonLinearHead(NativeOP):
         linear1 = data.pop("linear1")
         linear2 = data.pop("linear2")
         obj = cls(**data)
-        obj.linear1 = NativeLayer.deserialize(linear1)
-        obj.linear2 = NativeLayer.deserialize(linear2)
+        obj.linear1 = layers(cls).NativeLayer.deserialize(linear1)
+        obj.linear2 = layers(cls).NativeLayer.deserialize(linear2)
         return obj
 
 
@@ -182,21 +181,17 @@ class GaussianLayer(NativeOP):
         # the released weights reproduce; set False to keep the working dtype.
         self.single_precision_basis = single_precision_basis
         self.precision = precision
-        # All four tables are trained. They are layers rather than bare arrays
-        # because PyTorch registers a bare array as a buffer, and a
-        # buffer never receives a gradient: the whole geometry pathway would
-        # sit frozen at its initial values. Each gets its own seed, or they
-        # would draw identical numbers wherever their shapes agree.
-        self.means = NativeLayer(
+        # Independent seeds keep tables with the same shape distinct.
+        self.means = layers(self).NativeLayer(
             1, k, bias=False, precision=precision, seed=child_seed(seed, 0)
         )
-        self.stds = NativeLayer(
+        self.stds = layers(self).NativeLayer(
             1, k, bias=False, precision=precision, seed=child_seed(seed, 1)
         )
-        self.mul = NativeLayer(
+        self.mul = layers(self).NativeLayer(
             edge_types, 1, bias=False, precision=precision, seed=child_seed(seed, 2)
         )
-        self.bias = NativeLayer(
+        self.bias = layers(self).NativeLayer(
             edge_types, 1, bias=False, precision=precision, seed=child_seed(seed, 3)
         )
 
@@ -240,7 +235,7 @@ class GaussianLayer(NativeOP):
         tables = {key: data.pop(key) for key in ("means", "stds", "mul", "bias")}
         obj = cls(**data)
         for key, value in tables.items():
-            setattr(obj, key, NativeLayer.deserialize(value))
+            setattr(obj, key, layers(cls).NativeLayer.deserialize(value))
         return obj
 
 
@@ -251,6 +246,8 @@ class SelfMultiheadAttention(NativeOP):
     path of upstream is kept, because Uni-Mol always takes it: the pre-softmax
     logits are the pair representation that the next layer biases with.
     """
+
+    _apply_dropout = staticmethod(_inference_dropout)
 
     def __init__(
         self,
@@ -269,14 +266,14 @@ class SelfMultiheadAttention(NativeOP):
         self.head_dim = embed_dim // num_heads
         self.scaling = (self.head_dim * scaling_factor) ** -0.5
         self.precision = precision
-        self.in_proj = NativeLayer(
+        self.in_proj = layers(self).NativeLayer(
             embed_dim,
             embed_dim * 3,
             bias=bias,
             precision=precision,
             seed=child_seed(seed, 0),
         )
-        self.out_proj = NativeLayer(
+        self.out_proj = layers(self).NativeLayer(
             embed_dim,
             embed_dim,
             bias=bias,
@@ -320,7 +317,9 @@ class SelfMultiheadAttention(NativeOP):
         # Upstream adds the bias in place and returns the biased logits, which
         # become the next layer's bias (multihead_attention.py:100-103).
         attn_weights = attn_weights + attn_bias
-        attn = dropout(softmax(attn_weights, axis=-1), self.dropout, training)
+        attn = self._apply_dropout(
+            softmax(attn_weights, axis=-1), self.dropout, training
+        )
         o = attn @ v
         o = xp.reshape(o, (nf, self.num_heads, nt, self.head_dim))
         o = xp.permute_dims(o, (0, 2, 1, 3))
@@ -343,8 +342,8 @@ class SelfMultiheadAttention(NativeOP):
         in_proj = data.pop("in_proj")
         out_proj = data.pop("out_proj")
         obj = cls(**data)
-        obj.in_proj = NativeLayer.deserialize(in_proj)
-        obj.out_proj = NativeLayer.deserialize(out_proj)
+        obj.in_proj = layers(cls).NativeLayer.deserialize(in_proj)
+        obj.out_proj = layers(cls).NativeLayer.deserialize(out_proj)
         return obj
 
 
@@ -354,6 +353,9 @@ class TransformerEncoderLayer(NativeOP):
     Mirrors unicore/modules/transformer_encoder_layer.py:15. Uni-Mol never sets
     ``post_ln``, so only the pre-LN order is implemented.
     """
+
+    _apply_dropout = staticmethod(_inference_dropout)
+    _attention_cls = SelfMultiheadAttention
 
     def __init__(
         self,
@@ -375,31 +377,31 @@ class TransformerEncoderLayer(NativeOP):
         self.activation_dropout = activation_dropout
         self.activation_function = activation_function
         self.precision = precision
-        self.self_attn = SelfMultiheadAttention(
+        self.self_attn = self._attention_cls(
             embed_dim,
             attention_heads,
             dropout=attention_dropout,
             precision=precision,
             seed=child_seed(seed, 0),
         )
-        self.self_attn_layer_norm = LayerNorm(
+        self.self_attn_layer_norm = layers(self).LayerNorm(
             embed_dim, precision=precision, seed=child_seed(seed, 1)
         )
-        self.fc1 = NativeLayer(
+        self.fc1 = layers(self).NativeLayer(
             embed_dim,
             ffn_embed_dim,
             activation_function=activation_function,
             precision=precision,
             seed=child_seed(seed, 2),
         )
-        self.fc2 = NativeLayer(
+        self.fc2 = layers(self).NativeLayer(
             ffn_embed_dim,
             embed_dim,
             activation_function=None,
             precision=precision,
             seed=child_seed(seed, 3),
         )
-        self.final_layer_norm = LayerNorm(
+        self.final_layer_norm = layers(self).LayerNorm(
             embed_dim, precision=precision, seed=child_seed(seed, 4)
         )
 
@@ -407,15 +409,15 @@ class TransformerEncoderLayer(NativeOP):
         residual = x
         x = self.self_attn_layer_norm(x)
         x, attn_weights = self.self_attn(x, attn_bias=attn_bias, training=training)
-        x = dropout(x, self.dropout, training)
+        x = self._apply_dropout(x, self.dropout, training)
         x = residual + x
 
         residual = x
         x = self.final_layer_norm(x)
         # fc1 carries the activation, so the activation dropout sits between
         # the two linears, as upstream has it.
-        x = dropout(self.fc1(x), self.activation_dropout, training)
-        x = dropout(self.fc2(x), self.dropout, training)
+        x = self._apply_dropout(self.fc1(x), self.activation_dropout, training)
+        x = self._apply_dropout(self.fc2(x), self.dropout, training)
         x = residual + x
         return x, attn_weights
 
@@ -450,11 +452,15 @@ class TransformerEncoderLayer(NativeOP):
             )
         }
         obj = cls(**data)
-        obj.self_attn = SelfMultiheadAttention.deserialize(parts["self_attn"])
-        obj.self_attn_layer_norm = LayerNorm.deserialize(parts["self_attn_layer_norm"])
-        obj.fc1 = NativeLayer.deserialize(parts["fc1"])
-        obj.fc2 = NativeLayer.deserialize(parts["fc2"])
-        obj.final_layer_norm = LayerNorm.deserialize(parts["final_layer_norm"])
+        obj.self_attn = cls._attention_cls.deserialize(parts["self_attn"])
+        obj.self_attn_layer_norm = layers(cls).LayerNorm.deserialize(
+            parts["self_attn_layer_norm"]
+        )
+        obj.fc1 = layers(cls).NativeLayer.deserialize(parts["fc1"])
+        obj.fc2 = layers(cls).NativeLayer.deserialize(parts["fc2"])
+        obj.final_layer_norm = layers(cls).LayerNorm.deserialize(
+            parts["final_layer_norm"]
+        )
         return obj
 
 
@@ -466,6 +472,9 @@ class TransformerEncoderWithPair(NativeOP):
     is the running sum of per-layer logits. Returns the node representation, the
     final pair representation, the pair delta, and the two norm regularisers.
     """
+
+    _apply_dropout = staticmethod(_inference_dropout)
+    _block_cls = TransformerEncoderLayer
 
     def __init__(
         self,
@@ -495,21 +504,21 @@ class TransformerEncoderWithPair(NativeOP):
         self.activation_function = activation_function
         self.no_final_head_layer_norm = no_final_head_layer_norm
         self.precision = precision
-        self.emb_layer_norm = LayerNorm(
+        self.emb_layer_norm = layers(self).LayerNorm(
             embed_dim, precision=precision, seed=child_seed(seed, 0)
         )
-        self.final_layer_norm = LayerNorm(
+        self.final_layer_norm = layers(self).LayerNorm(
             embed_dim, precision=precision, seed=child_seed(seed, 1)
         )
         self.final_head_layer_norm = (
             None
             if no_final_head_layer_norm
-            else LayerNorm(
+            else layers(self).LayerNorm(
                 attention_heads, precision=precision, seed=child_seed(seed, 2)
             )
         )
-        self.layers = [
-            TransformerEncoderLayer(
+        blocks = [
+            self._block_cls(
                 embed_dim=embed_dim,
                 ffn_embed_dim=ffn_embed_dim,
                 attention_heads=attention_heads,
@@ -524,6 +533,7 @@ class TransformerEncoderWithPair(NativeOP):
             )
             for index in range(encoder_layers)
         ]
+        self.layers = module_list(self, blocks)
 
     @property
     def active_dropout_options(self) -> set[str]:
@@ -559,7 +569,7 @@ class TransformerEncoderWithPair(NativeOP):
         """
         xp = array_api_compat.array_namespace(emb)
         nf, nt = emb.shape[0], emb.shape[1]
-        x = dropout(self.emb_layer_norm(emb), self.emb_dropout, training)
+        x = self._apply_dropout(self.emb_layer_norm(emb), self.emb_dropout, training)
         pad = xp.astype(padding_mask, x.dtype)
         x = x * (1 - pad[..., None])
 
@@ -632,12 +642,14 @@ class TransformerEncoderWithPair(NativeOP):
         emb_ln = data.pop("emb_layer_norm")
         final_ln = data.pop("final_layer_norm")
         head_ln = data.pop("final_head_layer_norm")
-        layers = data.pop("layers")
+        blocks = data.pop("layers")
         obj = cls(**data)
-        obj.emb_layer_norm = LayerNorm.deserialize(emb_ln)
-        obj.final_layer_norm = LayerNorm.deserialize(final_ln)
+        obj.emb_layer_norm = layers(cls).LayerNorm.deserialize(emb_ln)
+        obj.final_layer_norm = layers(cls).LayerNorm.deserialize(final_ln)
         obj.final_head_layer_norm = (
-            None if head_ln is None else LayerNorm.deserialize(head_ln)
+            None if head_ln is None else layers(cls).LayerNorm.deserialize(head_ln)
         )
-        obj.layers = [TransformerEncoderLayer.deserialize(layer) for layer in layers]
+        obj.layers = module_list(
+            obj, [cls._block_cls.deserialize(block) for block in blocks]
+        )
         return obj

@@ -39,7 +39,7 @@ function(_deepmd_dpa4c_cuda_sources)
       set(_lmax "${CMAKE_MATCH_2}")
       set(_tag "${CMAKE_MATCH_3}")
       set(_layout "${CMAKE_MATCH_4}")
-      set(_header "dpa4c/graph_compress_kernel.cuh")
+      set(_header "dpa4c/infer/graph_compress_kernel.cuh")
       set(_suffix "")
       if(NOT _tag STREQUAL "none")
         set(_suffix "_spin_${_tag}")
@@ -61,7 +61,7 @@ function(_deepmd_dpa4c_cuda_sources)
            "^DPA4C_BISPECTRUM_BLOCK\\(([0-9]+),[ \t]*([0-9]+)\\)$")
       set(_width "${CMAKE_MATCH_1}")
       set(_lmax "${CMAKE_MATCH_2}")
-      set(_header "dpa4c/block_kernel.cuh")
+      set(_header "dpa4c/infer/block_kernel.cuh")
       set(_suffix "_block")
       string(
         CONCAT _declarations
@@ -105,7 +105,7 @@ function(_deepmd_dpa4c_cuda_sources)
     list(APPEND _sources "${_shard}")
   endforeach()
 
-  list(APPEND _sources dpa4c/graph_compress.cu)
+  list(APPEND _sources dpa4c/infer/graph_compress.cu)
   target_sources(deepmd_op_pt PRIVATE ${_sources})
   set_property(
     SOURCE ${_sources}
@@ -113,7 +113,7 @@ function(_deepmd_dpa4c_cuda_sources)
     PROPERTY COMPILE_OPTIONS "--use_fast_math")
   if(DEEPMD_ENABLE_DPA4_ALL_SHAPES)
     set_property(
-      SOURCE dpa4c/graph_compress.cu
+      SOURCE dpa4c/infer/graph_compress.cu
       APPEND
       PROPERTY COMPILE_DEFINITIONS DEEPMD_ENABLE_DPA4_ALL_SHAPES=1)
   endif()
@@ -124,10 +124,12 @@ if(DEEPMD_PT_CUDA)
 endif()
 
 set(_dpa4c_isa_sources
-    dpa4c/graph_compress_cpu_scalar.cc dpa4c/graph_compress_cpu_avx2.cc
-    dpa4c/graph_compress_cpu_avx512.cc)
-target_sources(deepmd_op_pt PRIVATE dpa4c/ops.cc dpa4c/graph_compress_cpu.cc
-                                    ${_dpa4c_isa_sources})
+    dpa4c/infer/graph_compress_cpu_scalar.cc
+    dpa4c/infer/graph_compress_cpu_avx2.cc
+    dpa4c/infer/graph_compress_cpu_avx512.cc)
+target_sources(
+  deepmd_op_pt PRIVATE dpa4c/infer/ops.cc dpa4c/infer/graph_compress_cpu.cc
+                       ${_dpa4c_isa_sources})
 
 # Each CPUID dispatch unit must parse its headers at its own ISA level. The
 # target's native optimization flags and PCH may enable instructions that are
@@ -139,15 +141,15 @@ if(NOT MSVC
   set_source_files_properties(${_dpa4c_isa_sources}
                               PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
   set_property(
-    SOURCE dpa4c/graph_compress_cpu_scalar.cc
+    SOURCE dpa4c/infer/graph_compress_cpu_scalar.cc
     APPEND
     PROPERTY COMPILE_OPTIONS "-march=x86-64")
   set_property(
-    SOURCE dpa4c/graph_compress_cpu_avx2.cc
+    SOURCE dpa4c/infer/graph_compress_cpu_avx2.cc
     APPEND
     PROPERTY COMPILE_OPTIONS "-march=x86-64-v3")
   set_property(
-    SOURCE dpa4c/graph_compress_cpu_avx512.cc
+    SOURCE dpa4c/infer/graph_compress_cpu_avx512.cc
     APPEND
     PROPERTY COMPILE_OPTIONS "-march=x86-64-v4" "-mprefer-vector-width=512"
              "-mtune=native")

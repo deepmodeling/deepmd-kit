@@ -37,6 +37,11 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_matmul,
 )
+from deepmd.dpmodel.binding import (
+    layers,
+    set_buffer,
+    set_parameter,
+)
 from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
@@ -44,9 +49,6 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.elements.prior import (
     ELEMENT_PRIOR_FEATURES,
     element_prior,
-)
-from deepmd.dpmodel.nn.network import (
-    NativeLayer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -161,7 +163,7 @@ class ElementPrior(NativeOP):
 
     Notes
     -----
-    The ``adamw_`` prefix routes the projection to AdamW. The standardization
+    HybridMuon assigns the projection to AdamW. The standardization
     buffers are persistent, non-trainable state: the per-column mean and scale
     document the standardization, and the standardized descriptors are the
     values the projection reads, so a loaded model reproduces the table of the
@@ -196,13 +198,16 @@ class ElementPrior(NativeOP):
 
         # === Step 1. Select standardized rows in model type order ===
         standardized, mean, scale = element_prior(self.type_map)
-        self.prior_features = standardized.astype(prec)
-        self.prior_mean = mean.astype(prec)
-        self.prior_scale = scale.astype(prec)
+        set_buffer(self, "prior_features", standardized.astype(prec))
+        set_buffer(self, "prior_mean", mean.astype(prec))
+        set_buffer(self, "prior_scale", scale.astype(prec))
 
         # === Step 2. Register the projection at zero ===
-        self.adamw_element_prior = np.zeros(
-            (len(ELEMENT_PRIOR_FEATURES), self.embed_dim), dtype=prec
+        set_parameter(
+            self,
+            "adamw_element_prior",
+            np.zeros((len(ELEMENT_PRIOR_FEATURES), self.embed_dim), dtype=prec),
+            trainable=self.trainable,
         )
 
     def call(self) -> Any:
@@ -253,7 +258,11 @@ class ElementPrior(NativeOP):
                     f"Element prior requires {name} with shape {shape}, "
                     f"got {None if value is None else np.shape(value)}."
                 )
-            setattr(self, name, np.asarray(value, dtype=prec))
+            array = np.asarray(value, dtype=prec)
+            if name == "adamw_element_prior":
+                set_parameter(self, name, array, trainable=self.trainable)
+            else:
+                set_buffer(self, name, array)
 
     def _config(self) -> dict[str, Any]:
         return {
@@ -290,7 +299,7 @@ class ElementPrior(NativeOP):
 
 class SeZMTypeEmbedding(NativeOP):
     """
-    Minimal SeZM type embedding with Adam-routed parameter naming.
+    Learned SeZM type table with an optional residual element prior.
 
     Parameters
     ----------
@@ -309,13 +318,9 @@ class SeZMTypeEmbedding(NativeOP):
     element_prior
         Residual prior added to every gathered row (see :class:`ElementPrior`),
         or None for a plain learned table.
-
-    Notes
-    -----
-    The parameter is named with ``adam_`` prefix so HybridMuon routes it to Adam.
     """
 
-    CONFIG_DERIVED_ARRAYS = ("_folded_table",)
+    _element_prior_cls = ElementPrior
 
     def __init__(
         self,
@@ -335,23 +340,13 @@ class SeZMTypeEmbedding(NativeOP):
         self.trainable = bool(trainable)
         self.padding = bool(padding)
         self.element_prior = element_prior
-        # Freeze-time composition of the table and the element prior. It is a
-        # plain attribute, like the folded weight of ``EquivariantFFN``: it is
-        # resolved at export, never serialized, and leaves the parameters and
-        # the checkpoint untouched.
-        self._folded_table: Any | None = None
+        set_buffer(self, "_folded_table", None, persistent=False)
         if self.ntypes <= 0:
             raise ValueError("`ntypes` must be positive")
         if self.embed_dim <= 0:
             raise ValueError("`embed_dim` must be positive")
         prec = PRECISION_DICT[self.precision.lower()]
 
-        # === Step 1. Build the full embedding table in a local array ===
-        # The table is assembled locally and assigned to ``self`` exactly once.
-        # The pt_expt backend converts ``self`` attributes into torch buffers on
-        # assignment, so a later in-place slice write into
-        # ``self.adam_type_embedding`` would raise; the local-then-assign pattern
-        # keeps the produced values identical while staying backend-agnostic.
         n_rows = self.ntypes + int(self.padding)
         init_std = 1.0 / math.sqrt(float(self.ntypes + self.embed_dim))
         rng = np.random.default_rng(child_seed(seed, 0))
@@ -361,22 +356,20 @@ class SeZMTypeEmbedding(NativeOP):
         )
         if self.padding:
             table[self.ntypes] = 0.0
-
-        # === Step 2. Register the embedding table parameter ===
-        self.adam_type_embedding = table
+        set_parameter(self, "adam_type_embedding", table, trainable=self.trainable)
 
     def remap_types(self, selection: TypeSelection) -> None:
         """Keep the learned rows and the exact prior stored in the checkpoint."""
         self._folded_table = None
         self.ntypes = len(selection.indices)
-        self.adam_type_embedding = selection.rows(
-            self.adam_type_embedding, padding=self.padding
-        )
+        table = selection.rows(self.adam_type_embedding, padding=self.padding)
+        set_parameter(self, "adam_type_embedding", table, trainable=self.trainable)
         prior = self.element_prior
         if prior is not None:
             prior.ntypes = self.ntypes
             prior.type_map = selection.type_map
-            prior.prior_features = selection.rows(prior.prior_features, padding=False)
+            features = selection.rows(prior.prior_features, padding=False)
+            set_buffer(prior, "prior_features", features)
 
     def call(self, atype: Any | None = None) -> Any:
         """
@@ -462,9 +455,7 @@ class SeZMTypeEmbedding(NativeOP):
             self.adam_type_embedding[...],
             device=array_api_compat.device(self.adam_type_embedding),
         )
-        # Assign a NumPy array so ``dpmodel_setattr`` registers ``_folded_table``
-        # as a non-persistent buffer on the module's current device in pt_expt.
-        self._folded_table = to_numpy_array(table + prior)
+        self._folded_table = table + prior
 
     def _variables(self) -> dict[str, np.ndarray]:
         variables = {"adam_type_embedding": to_numpy_array(self.adam_type_embedding)}
@@ -479,9 +470,9 @@ class SeZMTypeEmbedding(NativeOP):
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
         prec = PRECISION_DICT[self.precision.lower()]
-        self.adam_type_embedding = np.asarray(
-            variables["adam_type_embedding"], dtype=prec
-        )
+        self._folded_table = None
+        table = np.asarray(variables["adam_type_embedding"], dtype=prec)
+        set_parameter(self, "adam_type_embedding", table, trainable=self.trainable)
         prior = variables_with_prefix(variables, "element_prior.")
         if self.element_prior is not None:
             self.element_prior.load_variables(prior)
@@ -518,7 +509,7 @@ class SeZMTypeEmbedding(NativeOP):
         check_version_compatibility(version, 1, 1)
         config = dict(data.pop("config"))
         if config.get("element_prior") is not None:
-            config["element_prior"] = ElementPrior(**config["element_prior"])
+            config["element_prior"] = cls._element_prior_cls(**config["element_prior"])
         obj = cls(**config)
         obj._load_variables(data.pop("@variables"))
         return obj
@@ -560,9 +551,9 @@ class GeometricInitialEmbedding(NativeOP):
         ) = build_gie_zonal_index(self.lmax)
         # One aligned entry per non-scalar node row: output row, local m=0
         # column, and the matching radial degree slot.
-        self.non_scalar_row_index = node_row_index
-        self.zonal_m0_col_index_for_row = node_zonal_m0_col_index
-        self.radial_slot_index_for_row = node_radial_l_index
+        set_buffer(self, "non_scalar_row_index", node_row_index)
+        set_buffer(self, "zonal_m0_col_index_for_row", node_zonal_m0_col_index)
+        set_buffer(self, "radial_slot_index_for_row", node_radial_l_index)
 
     def call(
         self,
@@ -859,7 +850,8 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         Residual prior of the independent edge type embedding, by default None.
     """
 
-    CONFIG_DERIVED_ARRAYS = ("spin_mask",)
+    _type_embedding_cls = SeZMTypeEmbedding
+    _element_prior_cls = ElementPrior
     # Learned layers; ``spin_output_proj`` exists only with native spin.
     LEARNED_LAYERS = (
         "rbf_proj_layer1",
@@ -925,7 +917,8 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         # Second layer: rbf_out_dim -> rbf_out_dim linear
         self.rbf_out_dim = max(32, self.embed_dim - 2 * self.type_dim)
         seed_rbf_proj = child_seed(seed, 0)
-        self.rbf_proj_layer1 = NativeLayer(
+        linear_cls = layers(self).NativeLayer
+        self.rbf_proj_layer1 = linear_cls(
             self.n_radial,
             self.rbf_out_dim,
             bias=self.mlp_bias,
@@ -934,7 +927,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
             seed=child_seed(seed_rbf_proj, 0),
             trainable=self.trainable,
         )
-        self.rbf_proj_layer2 = NativeLayer(
+        self.rbf_proj_layer2 = linear_cls(
             self.rbf_out_dim,
             self.rbf_out_dim,
             bias=self.mlp_bias,
@@ -947,7 +940,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         # === Independent type embedding: ntypes -> type_dim ===
         # Individual type embedding
         seed_type_embed = child_seed(seed, 1)
-        self.env_type_embed = SeZMTypeEmbedding(
+        self.env_type_embed = self._type_embedding_cls(
             ntypes=self.ntypes,
             embed_dim=self.type_dim,
             precision=self.precision,
@@ -959,7 +952,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         # === G network: (rbf_out_dim + 2*type_dim) -> hidden_dim -> embed_dim ===
         seed_g_net = child_seed(seed, 2)
         g_in_dim = self.rbf_out_dim + 2 * self.type_dim
-        self.g_layer1 = NativeLayer(
+        self.g_layer1 = linear_cls(
             g_in_dim,
             self.hidden_dim,
             bias=self.mlp_bias,
@@ -968,7 +961,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
             seed=child_seed(seed_g_net, 0),
             trainable=self.trainable,
         )
-        self.g_layer2 = NativeLayer(
+        self.g_layer2 = linear_cls(
             self.hidden_dim,
             self.embed_dim,
             bias=self.mlp_bias,
@@ -981,7 +974,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         # === Output projection: embed_dim * axis_dim -> 2*channels ===
         # Zero init so FiLM logits start at zero; strengths control magnitude.
         seed_out = child_seed(seed, 3)
-        self.output_proj = NativeLayer(
+        self.output_proj = linear_cls(
             self.embed_dim * self.axis_dim,
             2 * self.channels,
             bias=False,
@@ -990,20 +983,20 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
             seed=seed_out,
             trainable=self.trainable,
         )
-        # NativeLayer has no ``init="final"``; replicate it by zeroing the weight.
-        self.output_proj.w = np.zeros(
+        self.output_proj["w"] = np.zeros(
             (self.embed_dim * self.axis_dim, 2 * self.channels),
             dtype=PRECISION_DICT[self.precision.lower()],
         )
 
         # === Native spin: masked densities and independent invariant readout ===
         if self.spin_flags is not None:
-            self.spin_mask = np.array(
+            spin_mask = np.array(
                 [*map(float, self.spin_flags), 0.0],
                 dtype=PRECISION_DICT[self.precision.lower()],
             )
+            set_buffer(self, "spin_mask", spin_mask, persistent=False)
             spin_width = self.embed_dim * (1 + 2 * self.axis_dim)
-            self.spin_output_proj = NativeLayer(
+            self.spin_output_proj = linear_cls(
                 spin_width,
                 2 * self.channels,
                 bias=False,
@@ -1012,7 +1005,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
                 seed=child_seed(seed, 4),
                 trainable=self.trainable,
             )
-            self.spin_output_proj.w = np.zeros(
+            self.spin_output_proj["w"] = np.zeros(
                 (spin_width, 2 * self.channels),
                 dtype=PRECISION_DICT[self.precision.lower()],
             )
@@ -1195,29 +1188,17 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Load variables keyed by PyTorch state-dict names."""
         prec = PRECISION_DICT[self.precision.lower()]
-        self.rbf_proj_layer1.w = np.asarray(
-            variables["rbf_proj_layer1.matrix"], dtype=prec
-        )
-        self.rbf_proj_layer2.w = np.asarray(
-            variables["rbf_proj_layer2.matrix"], dtype=prec
-        )
+        for name in ("rbf_proj_layer1", "rbf_proj_layer2", "g_layer1", "g_layer2"):
+            layer = getattr(self, name)
+            layer["w"] = np.asarray(variables[f"{name}.matrix"], dtype=prec)
+            if self.mlp_bias:
+                layer["b"] = np.asarray(variables[f"{name}.bias"], dtype=prec)
         self.env_type_embed._load_variables(
             variables_with_prefix(variables, "env_type_embed.")
         )
-        self.g_layer1.w = np.asarray(variables["g_layer1.matrix"], dtype=prec)
-        self.g_layer2.w = np.asarray(variables["g_layer2.matrix"], dtype=prec)
-        self.output_proj.w = np.asarray(variables["output_proj.matrix"], dtype=prec)
-        if self.mlp_bias:
-            self.rbf_proj_layer1.b = np.asarray(
-                variables["rbf_proj_layer1.bias"], dtype=prec
-            )
-            self.rbf_proj_layer2.b = np.asarray(
-                variables["rbf_proj_layer2.bias"], dtype=prec
-            )
-            self.g_layer1.b = np.asarray(variables["g_layer1.bias"], dtype=prec)
-            self.g_layer2.b = np.asarray(variables["g_layer2.bias"], dtype=prec)
+        self.output_proj["w"] = np.asarray(variables["output_proj.matrix"], dtype=prec)
         if self.spin_flags is not None:
-            self.spin_output_proj.w = np.asarray(
+            self.spin_output_proj["w"] = np.asarray(
                 variables["spin_output_proj.matrix"], dtype=prec
             )
 
@@ -1264,7 +1245,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         if prior_config is not None:
             # The record carries the constructor arguments of the prior; the
             # stored arrays replace its rebuilt standard tables below.
-            config["element_prior"] = ElementPrior(**prior_config)
+            config["element_prior"] = cls._element_prior_cls(**prior_config)
         obj = cls(**config)
         obj._load_variables(variables)
         return obj
@@ -1288,6 +1269,8 @@ class ChargeSpinEmbedding(NativeOP):
         Whether parameters are trainable.
     """
 
+    _type_embedding_cls = SeZMTypeEmbedding
+
     def __init__(
         self,
         *,
@@ -1304,7 +1287,7 @@ class ChargeSpinEmbedding(NativeOP):
         if self.embed_dim <= 0:
             raise ValueError("`embed_dim` must be positive")
 
-        self.charge_embedding = SeZMTypeEmbedding(
+        self.charge_embedding = self._type_embedding_cls(
             ntypes=CHARGE_TABLE_ROWS,
             embed_dim=self.embed_dim,
             precision=self.precision,
@@ -1312,7 +1295,7 @@ class ChargeSpinEmbedding(NativeOP):
             trainable=self.trainable,
             padding=False,
         )
-        self.spin_embedding = SeZMTypeEmbedding(
+        self.spin_embedding = self._type_embedding_cls(
             ntypes=MULTIPLICITY_TABLE_ROWS,
             embed_dim=self.embed_dim,
             precision=self.precision,
@@ -1320,7 +1303,7 @@ class ChargeSpinEmbedding(NativeOP):
             trainable=self.trainable,
             padding=False,
         )
-        self.mix_layer = NativeLayer(
+        self.mix_layer = layers(self).NativeLayer(
             2 * self.embed_dim,
             self.embed_dim,
             activation_function=self.activation_function,
@@ -1366,14 +1349,14 @@ class ChargeSpinEmbedding(NativeOP):
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Load variables keyed by PyTorch state-dict names."""
         prec = PRECISION_DICT[self.precision.lower()]
-        self.charge_embedding.adam_type_embedding = np.asarray(
-            variables["charge_embedding.adam_type_embedding"], dtype=prec
+        self.charge_embedding._load_variables(
+            variables_with_prefix(variables, "charge_embedding.")
         )
-        self.spin_embedding.adam_type_embedding = np.asarray(
-            variables["spin_embedding.adam_type_embedding"], dtype=prec
+        self.spin_embedding._load_variables(
+            variables_with_prefix(variables, "spin_embedding.")
         )
-        self.mix_layer.w = np.asarray(variables["mix_layer.matrix"], dtype=prec)
-        self.mix_layer.b = np.asarray(variables["mix_layer.bias"], dtype=prec)
+        self.mix_layer["w"] = np.asarray(variables["mix_layer.matrix"], dtype=prec)
+        self.mix_layer["b"] = np.asarray(variables["mix_layer.bias"], dtype=prec)
 
     def serialize(self) -> dict[str, Any]:
         """Serialize the ChargeSpinEmbedding to a dict."""
@@ -1452,7 +1435,6 @@ class SpinEmbedding(SharesLearnedLayers, NativeOP):
     Both output maps start at zero to preserve spin-free initialization.
     """
 
-    CONFIG_DERIVED_ARRAYS = ("spin_mask",)
     LEARNED_LAYERS = ("mag_layer1", "mag_layer2", "pair_layer")
 
     def __init__(
@@ -1487,16 +1469,16 @@ class SpinEmbedding(SharesLearnedLayers, NativeOP):
         self.spin_flags = [bool(flag) for flag in use_spin]
 
         # === Per-type spin gate ===
-        # Configuration-derived (hence ``CONFIG_DERIVED_ARRAYS``): rebuilt on
-        # construction and moved with the module, so the deterministic mask
-        # never enters the serialized state.
-        self.spin_mask = np.array([*map(float, use_spin), 0.0], dtype=prec)
+        # The mask follows the target type map even when the weights are shared.
+        spin_mask = np.array([*map(float, use_spin), 0.0], dtype=prec)
+        set_buffer(self, "spin_mask", spin_mask, persistent=False)
 
         # === l=0 magnitude network: |s|^2 -> channels ===
         # The leading ``1 -> channels`` layer carries a singleton input
         # dimension that HybridMuon routes to its Adam path automatically.
         seed_scalar = child_seed(seed, 0)
-        self.mag_layer1 = NativeLayer(
+        linear_cls = layers(self).NativeLayer
+        self.mag_layer1 = linear_cls(
             1,
             self.channels,
             bias=False,
@@ -1505,7 +1487,7 @@ class SpinEmbedding(SharesLearnedLayers, NativeOP):
             seed=child_seed(seed_scalar, 0),
             trainable=self.trainable,
         )
-        self.mag_layer2 = NativeLayer(
+        self.mag_layer2 = linear_cls(
             self.channels,
             self.channels,
             bias=False,
@@ -1514,12 +1496,9 @@ class SpinEmbedding(SharesLearnedLayers, NativeOP):
             seed=child_seed(seed_scalar, 1),
             trainable=self.trainable,
         )
-        self.mag_layer2.w = np.zeros(
-            (self.channels, self.channels),
-            dtype=prec,
-        )
+        self.mag_layer2["w"] = np.zeros((self.channels, self.channels), dtype=prec)
 
-        self.pair_layer = NativeLayer(
+        self.pair_layer = linear_cls(
             3 if spin_mode == "exchange" else 6,
             self.n_radial,
             bias=False,
@@ -1528,7 +1507,7 @@ class SpinEmbedding(SharesLearnedLayers, NativeOP):
             seed=child_seed(seed, 1),
             trainable=self.trainable,
         )
-        self.pair_layer.w = np.zeros(
+        self.pair_layer["w"] = np.zeros(
             (3 if spin_mode == "exchange" else 6, self.n_radial), dtype=prec
         )
 
@@ -1575,8 +1554,9 @@ class SpinEmbedding(SharesLearnedLayers, NativeOP):
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Load the scalar and pair projections."""
         prec = PRECISION_DICT[self.precision.lower()]
-        for name in ("mag_layer1", "mag_layer2", "pair_layer"):
-            getattr(self, name).w = np.asarray(variables[f"{name}.matrix"], dtype=prec)
+        for name in self.LEARNED_LAYERS:
+            layer = getattr(self, name)
+            layer["w"] = np.asarray(variables[f"{name}.matrix"], dtype=prec)
 
     def serialize(self) -> dict[str, Any]:
         """Serialize the SpinEmbedding to a dict."""

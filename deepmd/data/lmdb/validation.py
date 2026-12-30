@@ -17,11 +17,15 @@ from typing import (
 import msgpack
 import numpy as np
 
+from deepmd.data.batch import (
+    padded_hessian,
+)
 from deepmd.data.fields import (
     DataRequirementItem,
     DataRequirementSourcePolicy,
     availability_requirement_keys,
     batch_find_flag,
+    type_remap,
 )
 from deepmd.data.sampling import (
     frames_per_test_chunk,
@@ -38,13 +42,11 @@ from .fields import (
     _decode_value,
     _frame_source_available,
     _is_periodic,
-    _make_type_remap,
     _normalize_box,
     _periodic_cells,
     _remap_keys,
     _resolve_frame_dtype,
     decode_lmdb_frame,
-    padded_hessian,
 )
 from .storage import (
     _close_lmdb,
@@ -96,7 +98,7 @@ class LmdbTestData:
         )
 
         self._lmdb_type_map = meta.get("type_map")
-        self._type_remap = _make_type_remap(self._lmdb_type_map, self._type_map or None)
+        self._type_remap = type_remap(self._lmdb_type_map, self._type_map or None)
 
         # Full validation inherits the reader's selection. Reusing its groups
         # also avoids rescanning files without a frame_nlocs table.

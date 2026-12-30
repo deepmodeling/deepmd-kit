@@ -20,17 +20,17 @@ def test_tensor_prediction(task: str) -> None:
         NeighborGraph,
         NeighborSelection,
     )
-    from deepmd.pt_expt.execution.graph import (
+    from deepmd.execution.graph import (
         GraphInputs,
     )
-    from deepmd.pt_expt.export.archive import (
+    from deepmd.execution.runtime.env import (
+        DEVICE,
+    )
+    from deepmd.export.archive import (
         decode_model_record,
     )
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_model,
-    )
-    from deepmd.pt_expt.runtime.env import (
-        DEVICE,
     )
 
     record = decode_model_record((REFERENCE / f"{task}.json").read_text())

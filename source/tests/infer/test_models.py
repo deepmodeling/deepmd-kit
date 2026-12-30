@@ -13,7 +13,7 @@ from deepmd.infer.deep_pot import (
 )
 
 from ..consistent.common import (
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .case import (
@@ -25,7 +25,7 @@ from .case import (
 _PLACES = {"se_e2_a": 12, "fparam_aparam": 7}
 
 
-@unittest.skipUnless(INSTALLED_PT_EXPT, "Exported inference requires Torch")
+@unittest.skipUnless(INSTALLED_TORCH, "Exported inference requires Torch")
 class DeepPotTestMixin:
     """Shared DeepPotential checks for native and external neighbor lists."""
 

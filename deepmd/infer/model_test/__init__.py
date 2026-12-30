@@ -47,7 +47,6 @@ from deepmd.infer.model_test.dos import (
 )
 from deepmd.infer.model_test.ener import (
     EnerTester,
-    SpinEnerTester,
 )
 from deepmd.infer.model_test.population import (
     PopulationTester,
@@ -71,7 +70,6 @@ __all__ = [
     "PolarTester",
     "PopulationTester",
     "PropertyTester",
-    "SpinEnerTester",
     "TensorTester",
     "build_tester",
     "save_txt_file",
@@ -102,8 +100,7 @@ def build_tester(dp: Any, *, atomic: bool, symm_virial: bool = False) -> ModelTe
         If no tester covers the model class.
     """
     if isinstance(dp, DeepPot):
-        tester = SpinEnerTester if dp.has_spin else EnerTester
-        return tester(dp, atomic=atomic, symm_virial=symm_virial)
+        return EnerTester(dp, atomic=atomic, symm_virial=symm_virial)
     if symm_virial:
         raise ValueError("--symm-virial requires an energy or spin-energy model")
     if isinstance(dp, DeepDOS):

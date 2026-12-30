@@ -121,6 +121,9 @@ class ChargeStateEmbedding(NativeOP):
         If ``channels`` or ``pair_hidden_width`` is not positive.
     """
 
+    _type_embedding_cls = SeZMTypeEmbedding
+    _mlp_cls = SwiGLUMLP
+
     def __init__(
         self,
         channels: int,
@@ -143,7 +146,7 @@ class ChargeStateEmbedding(NativeOP):
         self.precision = str(precision)
         self.trainable = bool(trainable)
 
-        self.charge_embedding = SeZMTypeEmbedding(
+        self.charge_embedding = self._type_embedding_cls(
             ntypes=CHARGE_TABLE_ROWS,
             embed_dim=self.channels,
             precision=self.precision,
@@ -151,7 +154,7 @@ class ChargeStateEmbedding(NativeOP):
             trainable=self.trainable,
             padding=False,
         )
-        self.spin_embedding = SeZMTypeEmbedding(
+        self.spin_embedding = self._type_embedding_cls(
             ntypes=MULTIPLICITY_TABLE_ROWS,
             embed_dim=self.channels,
             precision=self.precision,
@@ -163,7 +166,7 @@ class ChargeStateEmbedding(NativeOP):
             self.channels, multiple=self.swiglu_width_multiple
         )
         output_width = self.channels + self.pair_hidden_width
-        self.network = SwiGLUMLP(
+        self.network = self._mlp_cls(
             [2 * self.channels, hidden_width, output_width],
             precision=self.precision,
             trainable=self.trainable,
@@ -172,7 +175,7 @@ class ChargeStateEmbedding(NativeOP):
         # ``NativeLayer`` has no zero initializer; replicate it by overwriting
         # the output projection, which leaves the condition inert until the
         # optimizer moves it.
-        self.network.layers[-1].w = np.zeros(
+        self.network.layers[-1]["w"] = np.zeros(
             (hidden_width, output_width),
             dtype=PRECISION_DICT[self.precision.lower()],
         )
@@ -197,7 +200,7 @@ class ChargeStateEmbedding(NativeOP):
         xp = array_api_compat.array_namespace(charge_spin)
         charge = xp.astype(charge_spin[:, 0], xp.int64) + CHARGE_OFFSET
         multiplicity = xp.astype(charge_spin[:, 1], xp.int64)
-        logits = self.network.call(
+        logits = self.network(
             xp.concat(
                 (self.charge_embedding(charge), self.spin_embedding(multiplicity)),
                 axis=-1,
@@ -255,9 +258,9 @@ class ChargeStateEmbedding(NativeOP):
         spin_embedding = data.pop("spin_embedding")
         network = data.pop("network")
         obj = cls(**data)
-        obj.charge_embedding = SeZMTypeEmbedding.deserialize(charge_embedding)
-        obj.spin_embedding = SeZMTypeEmbedding.deserialize(spin_embedding)
-        obj.network = SwiGLUMLP.deserialize(network)
+        obj.charge_embedding = cls._type_embedding_cls.deserialize(charge_embedding)
+        obj.spin_embedding = cls._type_embedding_cls.deserialize(spin_embedding)
+        obj.network = cls._mlp_cls.deserialize(network)
         return obj
 
 

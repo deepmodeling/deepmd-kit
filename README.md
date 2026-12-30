@@ -76,7 +76,8 @@ The [quick-start notebook][quick-start] walks through an entire calculation.
 Use a [compatible checkpoint][pretrained] and its model configuration.
 DeePMD-kit 4 reads existing `pt_expt` training checkpoints directly.
 Check the [model format](./doc/troubleshooting/model-compatability.md)
-and selected branch before transferring weights.
+and [inspect the stored tasks](./doc/model/show-model-info.md#json-output)
+with `dp show model.pt --json` before transferring weights.
 
 Prepare `input_finetune.json` with the target systems, validation data and
 learning rate. For a single-task checkpoint, run the following command in
@@ -151,7 +152,9 @@ including its headers. See the [SDK build instructions](./doc/install/install-fr
 > Working with an AI coding or scientific agent? Start with
 > [Install with an AI agent][agent-install], or browse the
 > [official Agent Skills][agent-skills] for model selection, training,
-> fine-tuning, Python inference, and LAMMPS workflows.
+> fine-tuning, Python inference, and LAMMPS workflows. With DeePMD-kit
+> installed, use `dp skills list` and `dp skills read deepmd-train` to
+> read the matching guides offline.
 >
 > ```bash
 > npx -y skills add https://github.com/deepmodeling/deepmd-kit/tree/master/skills \
@@ -176,6 +179,8 @@ including its headers. See the [SDK build instructions](./doc/install/install-fr
 - Browse [examples](./examples) for training, inference, and integrations.
 - Ask questions in [GitHub Discussions](https://github.com/deepmodeling/deepmd-kit/discussions/new?category=q-a) or [report an issue](https://github.com/deepmodeling/deepmd-kit/issues/new/choose).
 - Join development through the [contributing guide](./CONTRIBUTING.md).
+  See the [developer guides](./AGENTS.md) for code locations, descriptor
+  examples and gradient checks.
 
 ## Citation
 

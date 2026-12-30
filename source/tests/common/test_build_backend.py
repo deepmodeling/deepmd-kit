@@ -21,9 +21,6 @@ from packaging.requirements import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import (
-        Iterator,
-    )
     from types import (
         ModuleType,
     )
@@ -34,8 +31,8 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 @pytest.fixture
 def backend_modules(
     monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[tuple[ModuleType, ...]]:
-    """Import checkout-only ``backend`` modules with clean environment and caches."""
+) -> tuple[ModuleType, ...]:
+    """Import the build backend with a clean environment."""
     monkeypatch.syspath_prepend(str(REPO_ROOT))
     monkeypatch.chdir(REPO_ROOT)
     for key in (
@@ -63,11 +60,7 @@ def backend_modules(
         dynamic_metadata,
     )
 
-    config.resolve_build_config.cache_clear()
-    dynamic_metadata.build_state("wheel")
-    yield config, dynamic_metadata, dp_backend
-    config.resolve_build_config.cache_clear()
-    dynamic_metadata.build_state("wheel")
+    return config, dynamic_metadata, dp_backend
 
 
 @pytest.mark.parametrize("interface", ["python", "ipi", "lammps"])
@@ -86,19 +79,22 @@ def test_python_build_interfaces(
         monkeypatch.setenv("DP_LAMMPS_VERSION", "test-version")
 
     resolved = config.resolve_build_config()
-    defines = dict(resolved.cmake_defines)
-    assert defines["ENABLE_PYTORCH"] == "1"
-    assert defines["PYTORCH_ROOT"] == str(tmp_path)
+    defines = resolved.settings
+    assert defines["cmake.define.ENABLE_PYTORCH"] == "1"
+    assert defines["cmake.define.PYTORCH_ROOT"] == str(tmp_path)
     assert resolved.build_requires == ()
     assert resolved.torch_runtime == ("torch==2.11.0.*",)
-    assert defines["BUILD_PY_IF"] == "1"
-    assert defines["BUILD_CPP_IF"] == ("0" if interface == "python" else "1")
-    assert defines["DEEPMD_INSTALL_SDK"] == "0"
-    assert defines["ENABLE_IPI"] == ("1" if interface == "ipi" else "0")
-    assert defines["LAMMPS_VERSION"] == (
+    assert defines["cmake.define.BUILD_PY_IF"] == "1"
+    assert defines["cmake.define.BUILD_CPP_IF"] == (
+        "0" if interface == "python" else "1"
+    )
+    assert defines["cmake.define.DEEPMD_INSTALL_SDK"] == "0"
+    assert defines["cmake.define.ENABLE_IPI"] == ("1" if interface == "ipi" else "0")
+    assert defines["cmake.define.LAMMPS_VERSION"] == (
         "test-version" if interface == "lammps" else ""
     )
-    scripts = metadata.dynamic_metadata({"field": "scripts"}, {})["scripts"]
+    with config.wheel_settings():
+        scripts = metadata.dynamic_metadata({"field": "scripts"}, {})["scripts"]
     assert scripts["dp"] == "deepmd.main:main"
     assert ("dp_ipi" in scripts) == (interface == "ipi")
 
@@ -113,18 +109,16 @@ def test_lammps_kokkos_build_flags(
         config.resolve_build_config()
 
     monkeypatch.setenv("DP_LAMMPS_VERSION", "stable_22Jul2025_update4")
-    config.resolve_build_config.cache_clear()
-    defines = dict(config.resolve_build_config().cmake_defines)
-    assert defines["DEEPMD_LAMMPS_KOKKOS"] == "1"
+    defines = config.resolve_build_config().settings
+    assert defines["cmake.define.DEEPMD_LAMMPS_KOKKOS"] == "1"
 
     for disabled in (None, "0"):
         if disabled is None:
             monkeypatch.delenv("DP_ENABLE_LAMMPS_KOKKOS", raising=False)
         else:
             monkeypatch.setenv("DP_ENABLE_LAMMPS_KOKKOS", disabled)
-        config.resolve_build_config.cache_clear()
-        defines = dict(config.resolve_build_config().cmake_defines)
-        assert defines["DEEPMD_LAMMPS_KOKKOS"] == "0"
+        defines = config.resolve_build_config().settings
+        assert defines["cmake.define.DEEPMD_LAMMPS_KOKKOS"] == "0"
 
 
 def test_no_none_paths_and_strict_booleans(
@@ -132,12 +126,10 @@ def test_no_none_paths_and_strict_booleans(
 ) -> None:
     config, _, _ = backend_modules
     monkeypatch.setattr(config, "find_torch", lambda: None)
-    config.resolve_build_config.cache_clear()
-    defines = dict(config.resolve_build_config().cmake_defines)
-    assert defines["PYTORCH_ROOT"] == ""
+    defines = config.resolve_build_config().settings
+    assert defines["cmake.define.PYTORCH_ROOT"] == ""
 
     monkeypatch.setenv("DP_ENABLE_PYTORCH", "maybe")
-    config.resolve_build_config.cache_clear()
     with pytest.raises(ValueError, match="DP_ENABLE_PYTORCH"):
         config.resolve_build_config()
 
@@ -162,7 +154,6 @@ def test_cuda_version_validation(
     monkeypatch.setenv("DP_ENABLE_PYTORCH", "0")
     monkeypatch.setenv("CIBUILDWHEEL", "1")
     monkeypatch.setenv("CUDA_VERSION", cuda_version)
-    config.resolve_build_config.cache_clear()
     if supported:
         config.resolve_build_config()
     else:
@@ -189,9 +180,10 @@ def test_torch_build_and_runtime_versions(
     expected = f"torch=={version}.*" if version else "torch>=2.1.0"
     assert expected in backend.get_requires_for_build_wheel()
     assert expected in backend.get_requires_for_build_editable()
-    extras = metadata.dynamic_metadata({"field": "optional-dependencies"}, {})[
-        "optional-dependencies"
-    ]
+    with config.wheel_settings():
+        extras = metadata.dynamic_metadata({"field": "optional-dependencies"}, {})[
+            "optional-dependencies"
+        ]
     for name in ("torch", "dpa-adapt", "nvalchemi", "lmp", "ipi"):
         assert [s for s in extras[name] if Requirement(s).name == "torch"] == [expected]
     requirements = {Requirement(s).name: Requirement(s) for s in extras["torch"]}
@@ -232,12 +224,14 @@ def test_python_only_build_and_optional_dependencies(
         backend.get_requires_for_build_editable(),
     ):
         assert all(Requirement(s).name != "torch" for s in requires)
-    defines = dict(config.resolve_build_config().cmake_defines)
-    assert defines["ENABLE_PYTORCH"] == defines["BUILD_CPP_IF"] == "0"
-    assert defines["PYTORCH_ROOT"] == ""
-    extras = dynamic_metadata.dynamic_metadata({"field": "optional-dependencies"}, {})[
-        "optional-dependencies"
-    ]
+    defines = config.resolve_build_config().settings
+    assert defines["cmake.define.ENABLE_PYTORCH"] == "0"
+    assert defines["cmake.define.BUILD_CPP_IF"] == "0"
+    assert defines["cmake.define.PYTORCH_ROOT"] == ""
+    with config.wheel_settings():
+        extras = dynamic_metadata.dynamic_metadata(
+            {"field": "optional-dependencies"}, {}
+        )["optional-dependencies"]
     assert "torch>=2.1.0" in extras["torch"]
     assert set(extras) == {
         "torch",
@@ -307,10 +301,10 @@ def test_cibuildwheel_pins_stay_build_time_only(
     # The actual package takes precedence over the fallback build dependency.
     monkeypatch.setenv("PYTORCH_ROOT", str(tmp_path))
     (tmp_path / "version.py").write_text('__version__ = "2.11.0+cpu"\n')
-    config.scikit_build_settings()
-    extras = dynamic_metadata.dynamic_metadata({"field": "optional-dependencies"}, {})[
-        "optional-dependencies"
-    ]
+    with config.wheel_settings():
+        extras = dynamic_metadata.dynamic_metadata(
+            {"field": "optional-dependencies"}, {}
+        )["optional-dependencies"]
     assert "torch==2.11.0.*" in extras["torch"]
     assert ("mpich" in extras["torch"]) == (sys.platform in {"linux", "darwin"})
 
@@ -319,7 +313,6 @@ def test_cibuildwheel_pins_stay_build_time_only(
         "optional-dependencies": True
     }
     assert dynamic_metadata.dynamic_wheel({"field": "scripts"}) == {"scripts": True}
-    dynamic_metadata.build_state("sdist")
     sdist_extras = dynamic_metadata.dynamic_metadata(
         {"field": "optional-dependencies"}, {}
     )["optional-dependencies"]
@@ -339,12 +332,12 @@ def test_explicit_torch_root_and_version(
     selected = tmp_path / "alternate"
     monkeypatch.setenv("PYTORCH_ROOT", str(selected))
     with pytest.raises(RuntimeError, match="PYTORCH_ROOT"):
-        config.scikit_build_settings()
+        config.resolve_build_config()
 
     selected.mkdir()
     for version in ("2.10.0", "2.11.0"):
         (selected / "version.py").write_text(f"__version__ = {version!r}\n")
-        settings = config.scikit_build_settings()
+        settings = config.resolve_build_config().settings
         assert settings["cmake.define.PYTORCH_ROOT"] == str(selected)
         assert config.resolve_build_config().torch_runtime == (f"torch=={version}.*",)
 
@@ -363,7 +356,7 @@ def test_joint_build_respects_explicit_settings(
         "cmake.define.Torch_DIR": "/custom/torch",
         "install.components": "python",
     }
-    settings = config.scikit_build_settings(user)
+    settings = config.resolve_build_config(user).settings
     assert settings.items() >= user.items()
     assert "wheel.platlib" not in settings
     assert settings["cmake.define.BUILD_PY_IF"] == "1"
@@ -371,7 +364,7 @@ def test_joint_build_respects_explicit_settings(
     assert os.environ["SKBUILD_CMAKE_ARGS"] == "-DDEEPMD_ENABLE_DPA4_FP64=ON"
     assert os.environ["SKBUILD_CMAKE_VERSION"] == ">=3.26"
 
-    wheel = config.scikit_build_settings()
+    wheel = config.resolve_build_config().settings
     assert wheel["wheel.platlib"] == "false"
     assert wheel["cmake.define.DEEPMD_INSTALL_SDK"] == "0"
     assert wheel["cmake.define.BUILD_CPP_IF"] == "0"
@@ -380,21 +373,39 @@ def test_joint_build_respects_explicit_settings(
 def test_wheel_tag_follows_cmake_overrides(
     monkeypatch: pytest.MonkeyPatch, backend_modules: tuple[ModuleType, ...]
 ) -> None:
-    config, _, _ = backend_modules
+    config, metadata, backend = backend_modules
     monkeypatch.setenv("DP_ENABLE_PYTORCH", "0")
     monkeypatch.setenv("SKBUILD_CMAKE_DEFINE", "BUILD_CPP_IF=ON")
-    assert "wheel.platlib" not in config.scikit_build_settings()
+    assert "wheel.platlib" not in config.resolve_build_config().settings
 
     # cmake.args follows definitions. SKBUILD_CMAKE_ARGS replaces that list,
     # and CMAKE_ARGS appends to the effective arguments.
     user = {"cmake.args": ["-D", "BUILD_CPP_IF:BOOL=OFF"]}
-    assert config.scikit_build_settings(user)["wheel.platlib"] == "false"
+    assert config.resolve_build_config(user).settings["wheel.platlib"] == "false"
     monkeypatch.setenv("SKBUILD_CMAKE_ARGS", "-DBUILD_CPP_IF=ON")
-    assert "wheel.platlib" not in config.scikit_build_settings(user)
+    assert "wheel.platlib" not in config.resolve_build_config(user).settings
     monkeypatch.setenv("CMAKE_ARGS", "-DBUILD_CPP_IF=OFF")
-    assert config.scikit_build_settings(user)["wheel.platlib"] == "false"
+    assert config.resolve_build_config(user).settings["wheel.platlib"] == "false"
+    monkeypatch.setattr(config, "find_torch", lambda: None)
+    monkeypatch.setenv("PYTORCH_VERSION", "2.11.0")
     monkeypatch.setenv("CMAKE_ARGS", "-DBUILD_CPP_IF=OFF -DENABLE_PYTORCH=ON")
-    assert "wheel.platlib" not in config.scikit_build_settings(user)
+    assert "wheel.platlib" not in config.resolve_build_config(user).settings
+    for requirements in (
+        backend.get_requires_for_build_wheel,
+        backend.get_requires_for_build_editable,
+    ):
+        assert "torch==2.11.0.*" in requirements(user)
+
+    monkeypatch.setenv("DP_ENABLE_PYTORCH", "1")
+    monkeypatch.setenv("CMAKE_ARGS", "-DENABLE_PYTORCH=OFF -DENABLE_IPI=ON")
+    monkeypatch.setenv("PYTORCH_ROOT", "/unused")
+    assert all(
+        Requirement(spec).name != "torch"
+        for spec in backend.get_requires_for_build_wheel(user)
+    )
+    with config.wheel_settings(user):
+        scripts = metadata.dynamic_metadata({"field": "scripts"}, {})["scripts"]
+        assert scripts["dp_ipi"] == "deepmd.entrypoints.ipi:dp_ipi"
 
 
 def test_dp_backend_import_and_idempotent_rocm_flags(
@@ -412,9 +423,10 @@ def test_dp_backend_import_and_idempotent_rocm_flags(
     monkeypatch.setenv("DP_VARIANT", "rocm")
     monkeypatch.setenv("HIPFLAGS", "-O2")
     monkeypatch.setenv("HIP_HIPCC_FLAGS", "--offload-arch=gfx90a")
-    config.scikit_build_settings()
-    config.scikit_build_settings()
-    assert os.environ["HIPFLAGS"] == "-O2 --offload-arch=gfx90a"
+    for _ in range(2):
+        with config.wheel_settings():
+            assert os.environ["HIPFLAGS"] == "-O2 --offload-arch=gfx90a"
+        assert os.environ["HIPFLAGS"] == "-O2"
 
 
 @pytest.mark.parametrize(

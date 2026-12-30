@@ -29,6 +29,9 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_einsum,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+)
 from deepmd.dpmodel.math.lebedev import (
     LEBEDEV_PRECISION_TO_NPOINTS,
     load_lebedev_rule,
@@ -99,8 +102,12 @@ class BaseGridProjector(NativeOP):
         if self.grid_size != int(from_grid_mat.shape[1]):
             raise ValueError("Projection matrix grid axes `G` do not match")
         prec = PRECISION_DICT[self.precision.lower()]
-        self.to_grid_mat = np.ascontiguousarray(to_grid_mat, dtype=prec)
-        self.from_grid_mat = np.ascontiguousarray(from_grid_mat, dtype=prec)
+        set_buffer(self, "to_grid_mat", np.ascontiguousarray(to_grid_mat, dtype=prec))
+        set_buffer(
+            self,
+            "from_grid_mat",
+            np.ascontiguousarray(from_grid_mat, dtype=prec),
+        )
 
     def call(self, *args: Any, **kwargs: Any) -> Any:
         """Projectors expose ``to_grid``/``from_grid``; there is no forward."""
@@ -444,7 +451,7 @@ class SO3GridProjector(BaseGridProjector):
             n_frames=len(self.frame_set),
             coefficient_layout=coefficient_layout,
         )
-        self.frame_values = np.asarray(self.frame_set, dtype=np.int64)
+        set_buffer(self, "frame_values", np.asarray(self.frame_set, dtype=np.int64))
 
     def _build_projection_mats(
         self,

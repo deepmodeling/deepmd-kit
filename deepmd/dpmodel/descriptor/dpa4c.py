@@ -46,10 +46,14 @@ from deepmd.config.charge_state import (
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
-    NativeOP,
 )
 from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
+)
+from deepmd.dpmodel.binding import (
+    layers,
+    module_list,
+    set_buffer,
 )
 from deepmd.dpmodel.common import (
     cast_precision,
@@ -68,9 +72,6 @@ from deepmd.dpmodel.neighbor.exclusions import (
 from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
-from deepmd.dpmodel.nn.network import (
-    NativeLayer,
-)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -78,25 +79,21 @@ from deepmd.utils.version import (
     check_version_compatibility,
 )
 
+from . import (
+    dpa4c_nn,
+)
 from .base_descriptor import (
     BaseDescriptor,
 )
 from .dpa4_nn import (
-    C3CutoffEnvelope,
-    RadialBasis,
-    SeZMTypeEmbedding,
+    embedding,
+    radial,
+)
+from .dpa4_nn.mlp import (
     SwiGLUMLP,
     resolve_swiglu_hidden_width,
 )
-from .dpa4_nn.embedding import (
-    TypeSelection,
-)
 from .dpa4c_nn import (
-    BlockAttention,
-    ChargeStateEmbedding,
-    InvariantReadout,
-    OrderedPairFiLM,
-    SpinChannels,
     build_angular_basis,
     canonicalize_charge_spin,
     degree_offsets,
@@ -105,7 +102,7 @@ from .dpa4c_nn import (
     derive_spin_channels,
     validate_degree_channels,
 )
-from .make_base_descriptor import (
+from .features import (
     GraphFeatures,
 )
 
@@ -128,7 +125,7 @@ if TYPE_CHECKING:
 
 
 @BaseDescriptor.register("dpa4c")
-class DescrptDPA4C(NativeOP, BaseDescriptor):
+class DescrptDPA4C(BaseDescriptor):
     r"""Construct the Compact and Compressible degree-wise DPA4 descriptor.
 
     Let :math:`\chi(r)` denote the fixed DPA4 C³ envelope and
@@ -274,7 +271,12 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         If ``spin`` is given.
     """
 
-    _type_selection_cls = TypeSelection
+    _components = dpa4c_nn
+    _embedding = embedding
+    _radial = radial
+    _mlp_cls = SwiGLUMLP
+    _contact_clamp_cls = ContactClamp
+    _pair_exclude_mask_cls = PairExcludeMask
     _update_sel_cls = UpdateSel
     _ENVELOPE_EXPONENT = 5
     # Absolute floor of the neighborhood normalizers, read by the default and
@@ -447,7 +449,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         #
         # Child seeds are numbered contiguously in construction order, so each
         # trainable component owns one slot and no two components can collide.
-        self.type_embedding = SeZMTypeEmbedding(
+        self.type_embedding = self._embedding.SeZMTypeEmbedding(
             ntypes=self.ntypes,
             embed_dim=self.channels,
             precision=self.precision,
@@ -455,14 +457,15 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             trainable=self.trainable,
             padding=True,
         )
-        self.radial_basis = RadialBasis(
+        self.radial_basis = self._radial.RadialBasis(
             rcut=self.rcut,
             basis_type=self.basis_type,
             n_radial=self.n_radial,
             precision=self.precision,
             exponent=0,
+            trainable=self.trainable,
         )
-        self.radial_embedding = SwiGLUMLP(
+        self.radial_embedding = self._mlp_cls(
             [self.n_radial, radial_hidden, self.channels],
             precision=self.precision,
             trainable=self.trainable,
@@ -471,7 +474,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         # The mode profiles branch off the shared radial hidden state, so the
         # residual costs one linear head rather than a second trunk.
         self.radial_mode_head = (
-            NativeLayer(
+            layers(self).NativeLayer(
                 radial_hidden,
                 self.radial_modes,
                 bias=False,
@@ -482,7 +485,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             if self.radial_modes > 0
             else None
         )
-        self.edge_envelope = C3CutoffEnvelope(
+        self.edge_envelope = self._radial.C3CutoffEnvelope(
             rcut=self.rcut,
             exponent=self._ENVELOPE_EXPONENT,
             precision=self.precision,
@@ -490,13 +493,13 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         self.contact_clamp = (
             None
             if contact_clamp is None
-            else ContactClamp(
+            else self._contact_clamp_cls(
                 self.type_map, inner=contact_clamp, support=contact_support
             )
         )
         if self.contact_clamp is not None:
             self.contact_clamp.check_cutoff(min(self.block_rcut))
-        self.pair_film = OrderedPairFiLM(
+        self.pair_film = self._components.OrderedPairFiLM(
             self.channels,
             radial_modes=self.radial_modes,
             spin_channels=self.spin_channels,
@@ -505,7 +508,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             trainable=self.trainable,
             seed=child_seed(seed, 3),
         )
-        self.readout = InvariantReadout(
+        self.readout = self._components.InvariantReadout(
             self.channels,
             self.lmax,
             degree_channels=(
@@ -518,7 +521,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         self.spin = (
             None
             if self.use_spin is None
-            else SpinChannels(
+            else self._components.SpinChannels(
                 self.ntypes,
                 self.degree_channels,
                 self.use_spin,
@@ -529,7 +532,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             )
         )
         self.charge_spin_embedding = (
-            ChargeStateEmbedding(
+            self._components.ChargeStateEmbedding(
                 self.channels,
                 self.pair_film.pair_hidden_width,
                 swiglu_width_multiple=self.swiglu_width_multiple,
@@ -545,24 +548,30 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         # previous block, spin invariants included.
         descriptor_dim = self.get_dim_out()
         attention_seed = child_seed(seed, 7)
-        self.attentions = [
-            BlockAttention(
-                self.degree_channels,
-                descriptor_dim,
-                precision=self.precision,
-                trainable=self.trainable,
-                seed=child_seed(attention_seed, block),
-            )
-            for block in range(1, self.n_blocks)
-        ]
-        self.block_envelopes = [
-            C3CutoffEnvelope(
-                rcut=block_cutoff,
-                exponent=self._ENVELOPE_EXPONENT,
-                precision=self.precision,
-            )
-            for block_cutoff in self.block_rcut[1:]
-        ]
+        self.attentions = module_list(
+            self,
+            [
+                self._components.BlockAttention(
+                    self.degree_channels,
+                    descriptor_dim,
+                    precision=self.precision,
+                    trainable=self.trainable,
+                    seed=child_seed(attention_seed, block),
+                )
+                for block in range(1, self.n_blocks)
+            ],
+        )
+        self.block_envelopes = module_list(
+            self,
+            [
+                self._radial.C3CutoffEnvelope(
+                    rcut=block_cutoff,
+                    exponent=self._ENVELOPE_EXPONENT,
+                    precision=self.precision,
+                )
+                for block_cutoff in self.block_rcut[1:]
+            ],
+        )
 
         # === Step 4. Lay out the flat moment payload ===
         # Degree zero owns the leading `channels` entries of the flat layout,
@@ -576,8 +585,8 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             self.get_dim_out(),
             dtype=PRECISION_DICT[self.precision],
         )
-        self.mean = mean
-        self.stddev = np.ones_like(mean)
+        set_buffer(self, "mean", mean)
+        set_buffer(self, "stddev", np.ones_like(mean))
         self.compress = False
         # Mean envelope mass of the training neighborhoods, set by
         # ``compute_input_stats``; one neighbor until then. Only a descriptor
@@ -585,11 +594,16 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         # absolute default keeps the state it had before the floor existed.
         self.density_floor = float(density_floor)
         if self.density_floor > 0.0:
-            self.envelope_mass = np.ones(1, dtype=PRECISION_DICT[self.precision])
+            set_buffer(
+                self,
+                "envelope_mass",
+                np.ones(1, dtype=PRECISION_DICT[self.precision]),
+            )
             # Number of atoms the measured mass averages; it weights the
             # masses of replicas merged by ``share_params``.
             self.envelope_count = 0.0
-        self.reinit_exclude(exclude_types)
+        self.exclude_types = [] if exclude_types is None else list(exclude_types)
+        self.emask = self._pair_exclude_mask_cls(self.ntypes, self.exclude_types)
 
     def _degree_floor(self) -> Any:
         """Floor of the two neighborhood normalizers.
@@ -666,7 +680,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             charge conditioned with neither ``charge_spin`` nor a default.
         """
         if type_embedding is None:
-            type_embedding = self.type_embedding.call()
+            type_embedding = self.type_embedding()
         xp = array_api_compat.array_namespace(graph.edge_vec)
         in_dtype = graph.edge_vec.dtype
         compute_dtype = get_xp_precision(xp, self.precision)
@@ -843,7 +857,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         descriptor, envelope, _, _ = self._evaluate_graph(
             graph,
             atype_local,
-            self.type_embedding.call(),
+            self.type_embedding(),
             None,
             self.require_charge_spin(charge_spin, nf, graph.edge_vec),
         )
@@ -933,7 +947,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         # edge inheriting the frame of the centre it reduces onto.
         type_shift, pair_hidden_bias, edge_hidden_bias = None, None, None
         if self.charge_spin_embedding is not None:
-            type_shift, pair_hidden_bias = self.charge_spin_embedding.call(charge_spin)
+            type_shift, pair_hidden_bias = self.charge_spin_embedding(charge_spin)
             frame_index = frame_id_from_n_node(graph.n_node, n_total)
             edge_hidden_bias = self.gather_rows(
                 pair_hidden_bias,
@@ -1068,7 +1082,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             xp.sum(graph.edge_vec * graph.edge_vec, axis=-1) + self._EPS * self._EPS
         )
         if self.contact_clamp is not None:
-            distance = self.contact_clamp.call(
+            distance = self.contact_clamp(
                 distance,
                 self.gather_rows(atype, dst, xp),
                 self.gather_rows(atype, src, xp),
@@ -1089,8 +1103,8 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             sources = attention.source_features(moments, invariants)
             if comm_dict is not None:
                 sources = self.exchange_ghost_rows(sources, comm_dict)
-            block_env_val = block_envelope.call(distance)
-            block_amplitude, transport = attention.call(
+            block_env_val = block_envelope(distance)
+            block_amplitude, transport = attention(
                 sources,
                 attention.center_features(invariants),
                 amplitude,
@@ -1288,10 +1302,10 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         # the learned energy no longer depends on that separation, and the
         # analytical potential alone carries the repulsion.
         if self.contact_clamp is not None:
-            distance = self.contact_clamp.call(distance, center_type, neighbor_type)
+            distance = self.contact_clamp(distance, center_type, neighbor_type)
         envelope = self.evaluate_cutoff_envelope(distance)
         envelope = envelope * mask
-        radial_basis = self.radial_basis.call(distance)
+        radial_basis = self.radial_basis(distance)
         radial_hidden = self.radial_embedding.call_hidden(radial_basis)
         radial = self.radial_embedding.call_output(radial_hidden)
         pair_index = center_type * (self.ntypes + 1) + neighbor_type
@@ -1579,11 +1593,11 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         """
         xp = array_api_compat.array_namespace(moments)
         device = array_api_compat.device(moments)
-        blocks = [self.readout.call(moments)]
+        blocks = [self.readout(moments)]
         if self.spin is not None:
             geometric_width = self.degree_offsets[-1]
             blocks.append(
-                self.spin.call(
+                self.spin(
                     moments[:, geometric_width:],
                     xp.reshape(
                         moments[:, self.degree_offsets[2] : self.degree_offsets[3]],
@@ -1690,7 +1704,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         Array
             Envelope values with shape ``(E, 1)``.
         """
-        return self.edge_envelope.call(distance)
+        return self.edge_envelope(distance)
 
     def build_angular_basis(self, direction: Array) -> Array:
         """Build real Cartesian harmonics through ``lmax``.
@@ -1756,10 +1770,10 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         if self.density_floor > 0.0:
             # After the merge the mass is a shared statistic, like the
             # calibration of the output.
-            self.envelope_mass = base_class.envelope_mass
+            set_buffer(self, "envelope_mass", base_class.envelope_mass)
             self.envelope_count = base_class.envelope_count
-        self.mean = base_class.mean
-        self.stddev = base_class.stddev
+        set_buffer(self, "mean", base_class.mean)
+        set_buffer(self, "stddev", base_class.stddev)
 
     def structure_signature(self) -> tuple:
         """Return the configuration that must agree between sharing replicas.
@@ -1838,7 +1852,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             return
         if self.compress:
             raise ValueError("Change the DPA4C type map before compression.")
-        selection = self._type_selection_cls(self.type_map, type_map)
+        selection = self._embedding.TypeSelection(self.type_map, type_map)
         selection.apply(self)
         spin = self.spin
         if spin is not None:
@@ -2039,7 +2053,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
                 "invalid output indices "
                 f"{np.array2string(np.flatnonzero(invalid), threshold=16)}"
             )
-        type_table = to_numpy_array(self.type_embedding.call())[: self.ntypes]
+        type_table = to_numpy_array(self.type_embedding())[: self.ntypes]
         target_rms = float(np.sqrt(np.mean(np.square(type_table, dtype=np.float64))))
         if not math.isfinite(target_rms) or target_rms <= 0.0:
             raise ValueError(
@@ -2214,7 +2228,11 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         # Model exclusions apply when building the graph. The descriptor
         # applies its own exclusions to that graph in call_graph.
         pairs = system.get("pair_exclude_types")
-        pair_excl = PairExcludeMask(self.ntypes, pairs) if pairs else None
+        pair_excl = (
+            self._pair_exclude_mask_cls(self.ntypes, pairs, like=self.stddev)
+            if pairs
+            else None
+        )
         indices = np.linspace(
             0,
             nframes - 1,
@@ -2432,7 +2450,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             ),
         )
         if contact_clamp is not None:
-            obj.contact_clamp = ContactClamp.deserialize(contact_clamp)
+            obj.contact_clamp = cls._contact_clamp_cls.deserialize(contact_clamp)
         for name, record in modules.items():
             module = getattr(obj, name)
             if (module is None) != (record is None):
@@ -2440,7 +2458,13 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
                 raise ValueError(
                     f"Serialized DPA4C descriptor has {reason} module `{name}`."
                 )
-            if module is not None:
+            if name == "radial_basis":
+                # The radial record stores fixed basis families. Freezing the
+                # entire descriptor is a separate choice made by its owner.
+                obj.radial_basis = cls._radial.RadialBasis.deserialize(
+                    record, trainable=obj.trainable
+                )
+            elif module is not None:
                 setattr(obj, name, type(module).deserialize(record))
         if len(attentions) != len(obj.attentions):
             raise ValueError(
@@ -2448,14 +2472,20 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
                 f"blocks, but `n_blocks` = {len(obj.attentions) + 1} needs "
                 f"{len(obj.attentions)}."
             )
-        obj.attentions = [BlockAttention.deserialize(record) for record in attentions]
+        obj.attentions = module_list(
+            obj, [cls._components.BlockAttention.deserialize(r) for r in attentions]
+        )
         obj.set_stat_mean_and_stddev(
             variables["mean"],
             variables["stddev"],
         )
         if obj.density_floor > 0.0:
-            obj.envelope_mass = np.asarray(
-                variables["envelope_mass"], dtype=PRECISION_DICT[obj.precision]
+            set_buffer(
+                obj,
+                "envelope_mass",
+                np.asarray(
+                    variables["envelope_mass"], dtype=PRECISION_DICT[obj.precision]
+                ),
             )
         if compression is not None:
             obj._load_compression(compression)
@@ -2720,10 +2750,5 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         exclude_types: list[tuple[int, int]] | None = None,
     ) -> None:
         """Rebuild the ordered pair-exclusion mask."""
-        if exclude_types is None:
-            exclude_types = []
-        self.exclude_types = list(exclude_types)
-        self.emask = PairExcludeMask(
-            self.ntypes,
-            exclude_types=self.exclude_types,
-        )
+        self.exclude_types = [] if exclude_types is None else list(exclude_types)
+        self.emask.reinit(self.ntypes, self.exclude_types)

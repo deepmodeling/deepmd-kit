@@ -57,8 +57,10 @@ without PyTorch installed.
 
 Keep each pull request focused on one behavior or design change. Follow the
 [coding conventions](doc/development/coding-conventions.rst) and update
-affected documentation and examples. For a bug fix, include a regression case
-that fails on the original behavior.
+affected documentation and examples. For model changes, see
+[developing a model component](doc/development/create-a-model.md) for
+registration, training and numerical checks. For a bug fix, include a
+regression case that fails on the original behavior.
 
 Choose tests that exercise the changed code. For example, from the repository
 root, run the argument parser tests after changing CLI options.

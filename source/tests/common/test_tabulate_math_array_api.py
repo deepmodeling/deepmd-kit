@@ -17,9 +17,7 @@ from ..consistent.common import (
 )
 
 if INSTALLED_ARRAY_API_STRICT:
-    from ..array_api_strict.common import (
-        to_array_api_strict_array,
-    )
+    import array_api_strict
 
 
 class TestTabulateMathArrayAPI(unittest.TestCase):
@@ -73,9 +71,9 @@ class TestTabulateMathArrayAPI(unittest.TestCase):
         sys.version_info >= (3, 9), "array_api_strict doesn't support Python<=3.8"
     )
     def test_array_api_strict_tanh_chain_rule(self) -> None:
-        xbar = to_array_api_strict_array(self.xbar_np)
-        y = to_array_api_strict_array(self.y_np)
-        w = to_array_api_strict_array(self.w_np)
+        xbar = array_api_strict.asarray(self.xbar_np)
+        y = array_api_strict.asarray(self.y_np)
+        w = array_api_strict.asarray(self.w_np)
 
         dy_s = tm.unaggregated_dy_dx_s(y, w, xbar, 1)
         dy2_s = tm.unaggregated_dy2_dx_s(y, dy_s, w, xbar, 1)
@@ -108,7 +106,7 @@ class TestTabulateMathArrayAPI(unittest.TestCase):
     )
     def test_array_api_strict_sigmoid_and_silu_gradient(self) -> None:
         xbar_np = np.array([[-1000.0, -1.0, 0.0, 1.0, 1000.0]], dtype=np.float64)
-        xbar = to_array_api_strict_array(xbar_np)
+        xbar = array_api_strict.asarray(xbar_np)
 
         stable = tm._stable_sigmoid(xbar)
         silu_grad = tm.grad(xbar, stable, 7)

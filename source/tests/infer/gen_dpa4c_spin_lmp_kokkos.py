@@ -39,13 +39,13 @@ def _build_model_data() -> dict:
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-    from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+    from deepmd.kernels.dpa4c.graph_compress import (
         mega_eligible,
     )
-    from deepmd.pt_expt.kernels.graph_fitting import (
+    from deepmd.kernels.graph_fitting import (
         fitting_eligible,
     )
-    from deepmd.pt_expt.model.model import (
+    from deepmd.model.model import (
         BaseModel,
     )
 
@@ -94,18 +94,18 @@ def _check_metadata(path: str) -> None:
 def main() -> None:
     prepare_runtime()
 
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.execution.runtime.env import (
+        DEVICE,
+    )
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
-    from deepmd.pt_expt.kernels.dpa4c.canonical import (
+    from deepmd.kernels.dpa4c.canonical import (
         canonical_model_eligible,
         op_available,
     )
-    from deepmd.pt_expt.model.model import (
+    from deepmd.model.model import (
         BaseModel,
-    )
-    from deepmd.pt_expt.runtime.env import (
-        DEVICE,
     )
 
     if DEVICE.type != "cuda":

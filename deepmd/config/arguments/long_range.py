@@ -3,7 +3,6 @@
 
 from dargs import (
     Argument,
-    Variant,
 )
 
 from .common import (
@@ -13,6 +12,7 @@ from .common import (
 )
 from .plugin import (
     ArgsPlugin,
+    ComponentVariant,
 )
 
 long_range_args_plugin = ArgsPlugin()
@@ -98,10 +98,8 @@ def interaction_kernel_arg() -> Argument:
         dict,
         [],
         [
-            Variant(
-                "type",
-                interaction_kernel_args_plugin.get_all_argument(),
-                optional=True,
+            ComponentVariant(
+                interaction_kernel_args_plugin,
                 default_tag="les",
                 doc="The type of the kernel.",
             )
@@ -322,9 +320,8 @@ def long_range_args() -> Argument:
         dict,
         [],
         [
-            Variant(
-                "type",
-                long_range_args_plugin.get_all_argument(),
+            ComponentVariant(
+                long_range_args_plugin,
                 doc="The type of the long-range module.",
             )
         ],

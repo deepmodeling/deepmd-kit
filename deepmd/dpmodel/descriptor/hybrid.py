@@ -20,14 +20,17 @@ from deepmd.data.system import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
+from deepmd.dpmodel.binding import (
+    buffer_list,
+    module_list,
+)
 from deepmd.dpmodel.common import (
-    NativeOP,
     get_xp_precision,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
 )
-from deepmd.dpmodel.descriptor.make_base_descriptor import (
+from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
 )
 from deepmd.dpmodel.neighbor.graph import (
@@ -69,7 +72,7 @@ def _combine_features(features: list[GraphFeatures]) -> GraphFeatures:
 
 
 @BaseDescriptor.register("hybrid")
-class DescrptHybrid(BaseDescriptor, NativeOP):
+class DescrptHybrid(BaseDescriptor):
     r"""Concatenate a list of descriptors to form a new descriptor.
 
     The hybrid descriptor combines multiple descriptors by concatenation:
@@ -87,9 +90,9 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
 
     Parameters
     ----------
-    list : list : list[Union[BaseDescriptor, dict[str, Any]]]
-        Build a descriptor from the concatenation of the list of descriptors.
-        The descriptor can be either an object or a dictionary.
+    list : list[BaseDescriptor | dict[str, Any]]
+        Descriptors in output order. Each entry is a configuration dictionary
+        or a descriptor instance for the same implementation.
     """
 
     _descriptor_base = BaseDescriptor
@@ -102,25 +105,21 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         ntypes: int | None = None,  # to be compat with input
     ) -> None:
         super().__init__()
-        # warning: list is conflict with built-in list
-        descrpt_list = list
-        if descrpt_list == [] or descrpt_list is None:
+        if not list:
             raise RuntimeError(
                 "cannot build descriptor from an empty list of descriptors."
             )
-        formatted_descript_list = []
-        for ii in descrpt_list:
-            if isinstance(ii, (BaseDescriptor, self._descriptor_base)):
-                formatted_descript_list.append(ii)
-            elif isinstance(ii, dict):
-                ii = ii.copy()
-                # only pass if not already set
-                ii.setdefault("type_map", type_map)
-                ii.setdefault("ntypes", ntypes)
-                formatted_descript_list.append(self._descriptor_base(**ii))
-            else:
+        children = []
+        for child in list:
+            if isinstance(child, dict):
+                config = child.copy()
+                config.setdefault("type_map", type_map)
+                config.setdefault("ntypes", ntypes)
+                child = self._descriptor_base(**config)
+            elif not isinstance(child, BaseDescriptor):
                 raise NotImplementedError
-        self.descrpt_list = formatted_descript_list
+            children.append(child)
+        self.descrpt_list = module_list(self, children)
         if any(
             getattr(child, "contact_clamp", None) is not None
             for child in self.descrpt_list
@@ -175,7 +174,7 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
                 ]
             )
             nlist_cut_idx.append(cut_idx)
-        self.nlist_cut_idx = nlist_cut_idx
+        self.nlist_cut_idx = buffer_list(self, nlist_cut_idx)
 
     def requires_full_neighbor_list(self) -> bool:
         """Retain every neighbor required by any component descriptor."""
@@ -333,22 +332,6 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
     def get_type_map(self) -> list[str]:
         """Get the name to each type of atoms."""
         return self.descrpt_list[0].get_type_map()
-
-    def adam_route_patterns(self) -> list[str]:
-        """Collect child AdamW patterns under their indexed parameter paths."""
-        return [
-            f"descrpt_list.{index}.{pattern}"
-            for index, descriptor in enumerate(self.descrpt_list)
-            for pattern in descriptor.adam_route_patterns()
-        ]
-
-    def adamw_route_patterns(self) -> list[str]:
-        """Collect child explicit AdamW override patterns under their indexed parameter paths."""
-        return [
-            f"descrpt_list.{index}.{pattern}"
-            for index, descriptor in enumerate(self.descrpt_list)
-            for pattern in descriptor.adamw_route_patterns()
-        ]
 
     def get_dim_out(self) -> int:
         """Returns the output dimension."""
@@ -640,7 +623,7 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
                 {"charge_spin": charge_spin} if child.supports_charge_spin() else {}
             )
             with self._descriptor_amp_context(child):
-                output = child.call_graph(
+                output = child(
                     view,
                     atype,
                     type_embedding=child.graph_type_embedding_table(),

@@ -4,6 +4,9 @@
 from pathlib import (
     Path,
 )
+from unittest.mock import (
+    Mock,
+)
 
 import numpy as np
 import pytest
@@ -66,10 +69,10 @@ def pretrained(tmp_path: Path) -> str:
     """Create two different descriptors so selecting the first task is observable."""
     import torch
 
-    from deepmd.pt_expt.model import (
+    from deepmd.model import (
         get_model,
     )
-    from deepmd.pt_expt.model.state import (
+    from deepmd.model.state import (
         ModelState,
     )
 
@@ -118,3 +121,23 @@ def systems_npy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
         np.save(data / "gap.npy", np.array(distances)[:, None] * 2)
         systems.append(str(system))
     return systems
+
+
+@pytest.fixture
+def descriptor_session(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Provide deterministic atomic features for independent regressor checks."""
+
+    def descriptors(
+        coords: np.ndarray, boxes: np.ndarray | None, types: np.ndarray
+    ) -> np.ndarray:
+        return np.random.default_rng(0).random((len(coords), len(types), 8))
+
+    session = Mock()
+    model = session.return_value
+    model.get_type_map.return_value = ["Cu", "O", "H"]
+    model.get_dim_fparam.return_value = 0
+    model.get_dim_aparam.return_value = 0
+    model.has_chg_spin_ebd.return_value = False
+    model.eval_descriptor.side_effect = descriptors
+    monkeypatch.setattr("deepmd.infer.DeepEval", session)
+    return session

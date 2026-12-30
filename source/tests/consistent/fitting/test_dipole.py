@@ -10,8 +10,7 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     ArrayAPITest,
     parameterized_cases,
 )
@@ -19,18 +18,10 @@ from .common import (
     FittingCase,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.fitting.dipole_fitting import (
-        DipoleFitting as DipoleFittingPTExpt,
-    )
+if INSTALLED_TORCH:
+    from deepmd.model.fitting.dipole_fitting import DipoleFitting as DipoleFittingTorch
 else:
-    DipoleFittingPTExpt = None
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.fitting.fitting import (
-        DipoleFittingNet as DipoleFittingArrayAPIStrict,
-    )
-else:
-    DipoleFittingArrayAPIStrict = None
+    DipoleFittingTorch = None
 
 DIPOLE_FITTING_CASE_FIELDS = (
     "resnet_dt",
@@ -88,8 +79,7 @@ class TestDipole(FittingCase, ArrayAPITest, unittest.TestCase):
         }
 
     dp_class = DipoleFittingDP
-    pt_expt_class = DipoleFittingPTExpt
-    array_api_strict_class = DipoleFittingArrayAPIStrict
+    torch_class = DipoleFittingTorch
     args = fitting_dipole()
 
     @property

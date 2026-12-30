@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
     Any,
+    ClassVar,
 )
 
 from deepmd.dpmodel.fitting.invar_fitting import (
@@ -20,6 +21,8 @@ class PopulationFitting(InvarFitting):
     change both the electron counts and the spin of a frame.
     """
 
+    output_kind: ClassVar[str] = "population"
+    full_graph_head: ClassVar[bool] = True
     uses_output_statistics = False
 
     def __init__(

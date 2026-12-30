@@ -16,10 +16,7 @@ using Models = ::testing::Types<Potential<deepmd::hpp::DeepPot>,
                                 Spin<deepmd::hpp::DeepSpin>,
                                 Dpa4Potential<deepmd::hpp::DeepPot>,
                                 Dpa4Spin<deepmd::hpp::DeepSpin>>;
-INSTANTIATE_TYPED_TEST_SUITE_P(C,
-                               TestInferDpa4cCanonicalPtExpt,
-                               Models,
-                               CaseNames);
+INSTANTIATE_TYPED_TEST_SUITE_P(C, TestInferDpa4cCanonical, Models, CaseNames);
 
 using HaloModels = ::testing::Types<MultiblockPotential<deepmd::hpp::DeepPot>,
                                     MultiblockSpin<deepmd::hpp::DeepSpin>>;

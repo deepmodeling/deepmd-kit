@@ -40,7 +40,7 @@ dp train input.json --finetune pretrained.pt
 For a multi-task source and single-task target, replace `SOURCE_HEAD` with the inspected name or alias. Omitting the selection can reinitialize the fitting network.
 
 ```bash
-dp train input.json --finetune pretrained.pt --model-branch SOURCE_HEAD
+dp train input.json --finetune pretrained.pt --task SOURCE_HEAD
 ```
 
 Add `--use-pretrain-script` to inherit the selected descriptor and fitting configuration when reusing a source head. Explicitly check the other model-level settings, including the model type, bridging and spin options. For multi-task targets, set `finetune_head` in each target branch and omit the command-line branch selector.
@@ -57,4 +57,4 @@ dp freeze -c model.ckpt.pt -o adapted.pt2
 dp test -m adapted.pt2 -s test_system -n 30 -d exported
 ```
 
-For a multi-task target add `--head TARGET_HEAD` to the checkpoint test and freeze commands. Compare the resulting single-head archive against that checkpoint on the same frames in the target runtime.
+For a multi-task target add `--task TARGET_HEAD` to the checkpoint test and freeze commands. Compare the resulting single-head archive against that checkpoint on the same frames in the target runtime.

@@ -16,17 +16,19 @@ from ..seed import (
 )
 from .common import (
     INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 
-if INSTALLED_PT_EXPT:
+if INSTALLED_TORCH:
     import torch
 
-    from deepmd.pt_expt.nn.network import (
+    from deepmd.execution.runtime.env import (
+        DEVICE,
+    )
+    from deepmd.model.nn.network import (
         _torch_activation,
     )
-    from deepmd.pt_expt.runtime.env import DEVICE as PT_EXPT_DEVICE
 
 
 ACTIVATION_FUNCTION_CURATED_CASES = tuple(
@@ -37,17 +39,17 @@ ACTIVATION_FUNCTION_CURATED_CASES = tuple(
 class TorchActivationTest:
     """Compare PyTorch activation implementations with the dpmodel values."""
 
-    @unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
-    def test_pt_expt_consistent_with_ref(self) -> None:
-        x = torch.tensor(self.random_input, dtype=torch.float64, device=PT_EXPT_DEVICE)
+    @unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
+    def test_torch_consistent_with_ref(self) -> None:
+        x = torch.tensor(self.random_input, dtype=torch.float64, device=DEVICE)
         test = _torch_activation(x, self.activation).detach().cpu().numpy()
         np.testing.assert_allclose(self.ref, test, atol=1e-10)
 
-    @unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+    @unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
     def test_activation_gradient(self) -> None:
         """Avoid the ReLU kink at zero when taking central differences."""
         probe = np.linspace(-3.0, 3.0, 24)
-        x = torch.tensor(probe, device=PT_EXPT_DEVICE, requires_grad=True)
+        x = torch.tensor(probe, device=DEVICE, requires_grad=True)
         (grad,) = torch.autograd.grad(_torch_activation(x, self.activation).sum(), x)
         eps = 1e-6
         ref = get_activation_fn_dp(self.activation)

@@ -4,9 +4,6 @@
 from pathlib import (
     Path,
 )
-from unittest.mock import (
-    patch,
-)
 
 import numpy as np
 import pytest
@@ -32,16 +29,8 @@ def _make_npy_system(root: Path, n_frames: int = 3, n_atoms: int = 2) -> None:
     np.save(set_dir / "energy.npy", np.arange(n_frames, dtype=float))
 
 
+pytestmark = pytest.mark.usefixtures("descriptor_session")
 FEAT_DIM = 8
-
-
-def _mock_extract_features(self, systems):
-    n_frames = sum(s.data["coords"].shape[0] for s in systems)
-    return np.random.default_rng(0).random((n_frames, FEAT_DIM))
-
-
-def _mock_load_descriptor_model(self):
-    self._checkpoint_type_map = ["Cu", "O"]
 
 
 # ---------------------------------------------------------------------------
@@ -57,21 +46,15 @@ class TestPredictRoundtrip:
         system.mkdir()
         _make_npy_system(system, n_frames=4)
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor="linear")
-            ft.fit(str(system), target_key="energy")
-            frozen = ft.freeze(str(tmp_path / "model.pth"))
+        ft = DPAFineTuner(pretrained="fake.pt", predictor="linear")
+        ft.fit(str(system), target_key="energy")
+        frozen = ft.freeze(str(tmp_path / "model.pth"))
 
-            pred = DPAPredictor(frozen)
-            result = pred.predict(str(system))
-            single = DPAPredictor(frozen, n_committee=1).predict(str(system))
-            with pytest.raises(ValueError, match="Ridge regression"):
-                pred.predict(str(system), return_uncertainty=True)
+        pred = DPAPredictor(frozen)
+        result = pred.predict(str(system))
+        single = DPAPredictor(frozen, n_committee=1).predict(str(system))
+        with pytest.raises(ValueError, match="Ridge regression"):
+            pred.predict(str(system), return_uncertainty=True)
 
         assert result.predictions.shape == (4, 1)
         np.testing.assert_allclose(single.predictions, result.predictions)
@@ -85,18 +68,12 @@ class TestEvaluateReturnsMetrics:
         system.mkdir()
         _make_npy_system(system, n_frames=5)
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor="linear")
-            ft.fit(str(system), target_key="energy")
-            frozen = ft.freeze(str(tmp_path / "model.pth"))
+        ft = DPAFineTuner(pretrained="fake.pt", predictor="linear")
+        ft.fit(str(system), target_key="energy")
+        frozen = ft.freeze(str(tmp_path / "model.pth"))
 
-            pred = DPAPredictor(frozen)
-            result = pred.evaluate(str(system))
+        pred = DPAPredictor(frozen)
+        result = pred.evaluate(str(system))
 
         for key in ("mae", "rmse", "r2", "predictions", "labels"):
             assert hasattr(result, key), f"Missing key: {key}"
@@ -113,19 +90,13 @@ class TestFreezeBundle:
         system.mkdir()
         _make_npy_system(system, n_frames=3)
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(
-                pretrained="fake.pt",
-                model_branch="Omat24",
-                predictor="linear",
-            )
-            ft.fit(str(system), target_key="energy")
-            frozen = ft.freeze(str(tmp_path / "model.pth"))
+        ft = DPAFineTuner(
+            pretrained="fake.pt",
+            model_branch="Omat24",
+            predictor="linear",
+        )
+        ft.fit(str(system), target_key="energy")
+        frozen = ft.freeze(str(tmp_path / "model.pth"))
 
         import torch
 
@@ -293,18 +264,12 @@ class TestCommitteeFitPredict:
         _make_npy_system(system, n_frames=20)
         bundle_path = _make_mlp_bundle(tmp_path, n_frames=20)
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            pred = DPAPredictor(bundle_path, n_committee=5)
-            pred.fit(str(system), target_key="energy")
-            assert isinstance(pred.uncertainty_threshold_, float)
-            assert pred.uncertainty_threshold_ > 0
-            default = pred.predict(str(system))
-            result = pred.predict(str(system), return_uncertainty=True)
+        pred = DPAPredictor(bundle_path, n_committee=5)
+        pred.fit(str(system), target_key="energy")
+        assert isinstance(pred.uncertainty_threshold_, float)
+        assert pred.uncertainty_threshold_ > 0
+        default = pred.predict(str(system))
+        result = pred.predict(str(system), return_uncertainty=True)
 
         assert not isinstance(default, tuple)
         assert not hasattr(default, "uncertainty")
@@ -324,14 +289,8 @@ class TestRfUncertainty:
         _make_npy_system(system, n_frames=20)
         bundle_path = _make_rf_bundle(tmp_path, n_frames=20)
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            pred = DPAPredictor(bundle_path)
-            result = pred.predict(str(system), return_uncertainty=True)
+        pred = DPAPredictor(bundle_path)
+        result = pred.predict(str(system), return_uncertainty=True)
 
         assert hasattr(result, "predictions")
         assert hasattr(result, "uncertainty")
@@ -348,14 +307,8 @@ class TestRfUncertainty:
         _make_multi_npy_system(system, n_frames=20)
         bundle_path = _make_multioutput_rf_bundle(tmp_path, n_frames=20)
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            pred = DPAPredictor(bundle_path)
-            result = pred.predict(str(system), return_uncertainty=True)
+        pred = DPAPredictor(bundle_path)
+        result = pred.predict(str(system), return_uncertainty=True)
 
         assert hasattr(result, "predictions")
         assert hasattr(result, "uncertainty")
@@ -395,22 +348,16 @@ class TestMultiPropertyFit:
         system.mkdir()
         _make_multi_npy_system(system, n_frames=n)
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor=predictor_type)
-            ft.fit(str(system), target_key=["homo", "lumo"])
+        ft = DPAFineTuner(pretrained="fake.pt", predictor=predictor_type)
+        ft.fit(str(system), target_key=["homo", "lumo"])
 
-            assert ft._task_dim == 2
-            assert ft._fitted is True
+        assert ft._task_dim == 2
+        assert ft._fitted is True
 
-            result = ft.predict(str(system))
-            assert result.predictions.shape == (n, 2), (
-                f"{predictor_type}: expected ({n},2), got {result.predictions.shape}"
-            )
+        result = ft.predict(str(system))
+        assert result.predictions.shape == (n, 2), (
+            f"{predictor_type}: expected ({n},2), got {result.predictions.shape}"
+        )
 
 
 class TestMultiPropertyEvaluate:
@@ -421,15 +368,9 @@ class TestMultiPropertyEvaluate:
         system.mkdir()
         _make_multi_npy_system(system, n_frames=5)
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor="ridge")
-            ft.fit(str(system), target_key=["homo", "lumo"])
-            result = ft.evaluate(str(system))
+        ft = DPAFineTuner(pretrained="fake.pt", predictor="ridge")
+        ft.fit(str(system), target_key=["homo", "lumo"])
+        result = ft.evaluate(str(system))
 
         assert isinstance(result.mae, dict), (
             f"Expected dict mae, got {type(result.mae)}"
@@ -449,15 +390,9 @@ class TestMultiPropertyEvaluate:
         system.mkdir()
         _make_npy_system(system, n_frames=5)
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor="ridge")
-            ft.fit(str(system), target_key="energy")
-            result = ft.evaluate(str(system))
+        ft = DPAFineTuner(pretrained="fake.pt", predictor="ridge")
+        ft.fit(str(system), target_key="energy")
+        result = ft.evaluate(str(system))
 
         assert isinstance(result.mae, float), (
             f"Expected float mae, got {type(result.mae)}"
@@ -474,18 +409,12 @@ class TestMultiPropertyFreezeRoundtrip:
         system.mkdir()
         _make_multi_npy_system(system, n_frames=5)
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor="ridge")
-            ft.fit(str(system), target_key=["homo", "lumo"])
-            frozen = ft.freeze(str(tmp_path / "model.pth"))
+        ft = DPAFineTuner(pretrained="fake.pt", predictor="ridge")
+        ft.fit(str(system), target_key=["homo", "lumo"])
+        frozen = ft.freeze(str(tmp_path / "model.pth"))
 
-            pred = DPAPredictor(frozen)
-            result = pred.predict(str(system))
+        pred = DPAPredictor(frozen)
+        result = pred.predict(str(system))
 
         assert result.predictions.shape == (5, 2)
         assert pred._target_key == ["homo", "lumo"]
@@ -496,18 +425,12 @@ class TestMultiPropertyFreezeRoundtrip:
         system.mkdir()
         _make_multi_npy_system(system, n_frames=50)
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor="mlp")
-            ft.fit(str(system), target_key=["homo", "lumo"])
-            frozen = ft.freeze(str(tmp_path / "model.pth"))
+        ft = DPAFineTuner(pretrained="fake.pt", predictor="mlp")
+        ft.fit(str(system), target_key=["homo", "lumo"])
+        frozen = ft.freeze(str(tmp_path / "model.pth"))
 
-            pred = DPAPredictor(frozen)
-            metrics = pred.evaluate(str(system))
+        pred = DPAPredictor(frozen)
+        metrics = pred.evaluate(str(system))
 
         assert isinstance(metrics.mae, dict)
         assert set(metrics.mae.keys()) == {"homo", "lumo"}

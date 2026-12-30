@@ -70,7 +70,7 @@ def neighbor_stat(
             NeighborStat,
         )
     else:
-        from deepmd.pt_expt.neighbor.statistics import (
+        from deepmd.execution.neighbor.statistics import (
             NeighborStat,
         )
 

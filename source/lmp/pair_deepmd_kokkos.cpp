@@ -19,7 +19,6 @@
 #include "neigh_list_kokkos.h"
 #include "neigh_request.h"
 #include "neighbor.h"
-#include "pt2_metadata.h"
 
 #ifdef KOKKOS_ENABLE_CUDA
 #include <cuda_runtime.h>
@@ -72,13 +71,9 @@ void PairDeepMDKokkos<DeviceType>::settings(int narg, char** arg) {
   const auto& model = *this->primary;
   this->canonical_graph = model.uses_canonical_graph_inference();
   edge_vec_fp32 = model.uses_fp32_edge_vectors();
-  if (this->comm->nprocs == 1 && this->canonical_graph &&
-      model.canonical_graph_requires_source_csr() &&
-      model.canonical_graph_requires_halo() && !model.has_long_range()) {
-    const auto profile = detect_canonical_slab(arg[0]);
-    if (profile.hops) {
-      slabs.emplace(this->lmp, profile);
-    }
+  const auto profile = model.canonical_slab();
+  if (this->comm->nprocs == 1 && profile.hops) {
+    slabs.emplace(this->lmp, profile);
   }
 }
 

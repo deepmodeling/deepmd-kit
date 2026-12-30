@@ -20,16 +20,13 @@ from deepmd.data.reader import (
     DeepmdData,
 )
 from deepmd.dpmodel.loss.factory import (
-    build_losses,
+    build_loss,
 )
 from deepmd.dpmodel.loss.population import (
     PopulationLoss,
 )
 from deepmd.dpmodel.serialization import (
     save_dp_model,
-)
-from deepmd.dpmodel.train.data import (
-    get_additional_data_requirement,
 )
 from deepmd.infer.deep_eval import (
     DeepEval,
@@ -40,6 +37,9 @@ from deepmd.infer.deep_population import (
 from deepmd.infer.model_test import (
     build_tester,
 )
+from deepmd.train.data import (
+    get_additional_data_requirement,
+)
 
 from ..weights import (
     reference_model,
@@ -47,7 +47,7 @@ from ..weights import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.pt_expt.model.dp_model import (
+    from deepmd.model.dp_model import (
         DPModel,
     )
 
@@ -69,8 +69,7 @@ def test_population_gradients(model: DPModel) -> None:
     """Compare both channels, the five loss terms and all parameter gradients."""
     import torch
 
-    config = {**REFERENCE, "learning_rate": {"start_lr": 1.0}}
-    loss = build_losses(config, {"Default": model})["Default"]
+    loss = build_loss(REFERENCE["loss"], model, start_lr=1.0)
     data = _data()
     data.add_data_requirements(loss.label_requirement)
     data.add_data_requirements(get_additional_data_requirement(model))
@@ -165,7 +164,7 @@ def test_zero_labels_in_unequal_frames() -> None:
 
 def test_population_inference(model: DPModel, tmp_path: Path) -> None:
     """Compare both model formats and their detail files in atom order."""
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
         serialize_model,
     )

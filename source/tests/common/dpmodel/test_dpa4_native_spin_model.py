@@ -155,7 +155,7 @@ class TestNativeSpinConfigForms:
 
     def test_deepspin_scheme_with_dpa4_raises(self):
         cfg = {**NATIVE_SPIN_CONFIG, "spin": {"use_spin": [True, False]}}
-        with pytest.raises(NotImplementedError):
+        with pytest.raises(ValueError, match="require a native spin model"):
             get_model(cfg)
 
     def test_non_native_spin_descriptor_raises(self):

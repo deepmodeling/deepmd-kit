@@ -16,8 +16,8 @@ from packaging.version import (
 )
 
 from .config import (
+    active_wheel,
     read_pyproject,
-    resolve_build_config,
 )
 
 if TYPE_CHECKING:
@@ -25,19 +25,7 @@ if TYPE_CHECKING:
         Mapping,
     )
 
-__all__ = ["build_state", "dynamic_metadata", "dynamic_wheel"]
-
-_BUILD_STATE: str | None = None
-
-
-def __dir__() -> list[str]:
-    return __all__
-
-
-def build_state(state: str) -> None:
-    """Record the active scikit-build-core build phase (sdist vs wheel/editable)."""
-    global _BUILD_STATE
-    _BUILD_STATE = state
+__all__ = ["dynamic_metadata", "dynamic_wheel"]
 
 
 def dynamic_wheel(settings: Mapping[str, object]) -> dict[str, bool]:
@@ -62,7 +50,7 @@ def dynamic_metadata(
 
     backend_cfg = read_pyproject()["tool"]["deepmd_build_backend"]
 
-    config = None if _BUILD_STATE == "sdist" else resolve_build_config()
+    config = active_wheel.get()
     if field == "scripts":
         scripts = dict(backend_cfg["scripts"])
         if config and config.enable_ipi:

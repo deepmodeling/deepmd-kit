@@ -24,10 +24,10 @@ For a multi-task checkpoint, inspect the branches and test one explicitly.
 dp show selected.pt model-branch
 mkdir -p details
 mkdir details/selected_head || exit 1
-dp test -m selected.pt -s held_out/system_000 -n 0 -d details/selected_head/system_000 --head SELECTED_BRANCH
+dp test -m selected.pt -s held_out/system_000 -n 0 -d details/selected_head/system_000 --task SELECTED_BRANCH
 ```
 
-The `-n 0` option selects all frames. For an exported single-head artifact omit `--head`. Avoid dotted prefixes such as `system.000` because the detail writer replaces the suffix. Preserve the command, exit status, log, model checksum and dataset identity.
+The `-n 0` option selects all frames. For an exported single-head artifact omit `--task`. Avoid dotted prefixes such as `system.000` because the detail writer replaces the suffix. Preserve the command, exit status, log, model checksum and dataset identity.
 
 ## Check detail rows
 

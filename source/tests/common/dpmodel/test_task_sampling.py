@@ -8,11 +8,11 @@ from copy import (
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.train import (
+from deepmd.train.data import (
+    TaskSampler,
     TrainingTask,
-    TrainingTaskCollection,
 )
-from deepmd.dpmodel.train.task_sampling import (
+from deepmd.train.task_sampling import (
     make_task_rng,
     restore_task_rng,
     task_rng_checkpoint,
@@ -33,15 +33,15 @@ def test_shared_selection_preserves_existing_sequence(
         task_seed = [task_seed, rank]
     reference = np.random.default_rng(task_seed)
     actual = make_task_rng(sampling, seed, rank)
-    tasks = TrainingTaskCollection(
-        [TrainingTask(key, None) for key in ("first", "second", "third")],
-        probabilities=[0.7, 0.2, 0.1],
-    )
+    keys = ["first", "second", "third"]
+    tasks = {key: TrainingTask(key, None, None) for key in keys}
+    probabilities = np.array([0.7, 0.2, 0.1])
+    sampler = TaskSampler(tasks, probabilities)
     expected = [
-        tasks.keys[int(reference.choice(np.arange(len(tasks)), p=tasks.probabilities))]
+        keys[int(reference.choice(np.arange(len(tasks)), p=probabilities))]
         for _ in range(1000)
     ]
-    assert [tasks.select(choice=actual.choice).key for _ in range(1000)] == expected
+    assert [sampler.select(actual).key for _ in range(1000)] == expected
     assert actual.bit_generator.state == reference.bit_generator.state
 
 
@@ -49,9 +49,10 @@ def test_single_task_does_not_consume_task_rng() -> None:
     assert task_sampling_mode({}, 1) == "synchronized"
     rng = make_task_rng("synchronized", 19, 0)
     before = deepcopy(rng.bit_generator.state)
-    tasks = TrainingTaskCollection.single(None)
+    task = TrainingTask("Default", None, None)
+    sampler = TaskSampler({task.key: task}, None)
     for _ in range(10):
-        assert tasks.select(choice=rng.choice) is tasks[tasks.keys[0]]
+        assert sampler.select(rng) is task
     assert rng.bit_generator.state == before
 
 

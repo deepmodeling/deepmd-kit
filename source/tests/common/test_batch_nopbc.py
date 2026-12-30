@@ -10,12 +10,12 @@ from pathlib import (
 import h5py
 import numpy as np
 
-from deepmd.data.system import (
-    DeepmdDataSystem,
-)
-from deepmd.dpmodel.batch import (
+from deepmd.data.batch import (
     normalize_batch,
     split_batch,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
 )
 
 

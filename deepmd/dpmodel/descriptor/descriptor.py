@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
 from abc import (
-    ABC,
     abstractmethod,
 )
 from collections.abc import (
@@ -18,6 +17,12 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_take_along_axis,
 )
+from deepmd.dpmodel.common import (
+    NativeOP,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+)
 from deepmd.dpmodel.stats.environment import (
     StatItem,
 )
@@ -25,7 +30,7 @@ from deepmd.utils.path import (
     DPPath,
 )
 from deepmd.utils.plugin import (
-    make_plugin_registry,
+    PluginRegistry,
 )
 
 log = logging.getLogger(__name__)
@@ -41,19 +46,25 @@ def neighbor_capacity(sel: list[int], name: str = "sel") -> int:
     return count
 
 
-class DescriptorBlock(ABC, make_plugin_registry("DescriptorBlock")):
-    """The building block of descriptor.
-    Given the input descriptor, provide with the atomic coordinates,
-    atomic types and neighbor list, calculate the new descriptor.
-    """
+class DescriptorOp(NativeOP):
+    """A descriptor or constituent block with graph and neighbor-slot inputs."""
 
-    local_cluster = False
-
-    # Stat-behavior flags with concrete defaults so stat machinery can read
-    # them on any block without getattr probes; blocks that configure them
-    # assign instance attributes in __init__ (issue #5897).
+    # Statistics merging reads the same two constraints on blocks and descriptors.
     set_davg_zero: bool = False
     set_stddev_constant: bool = False
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Evaluate a graph or an independently supplied table of neighbor slots."""
+        graph = args[0] if args else kwargs.get("graph")
+        if isinstance(graph, NeighborGraph):
+            return self.call_graph(*args, **kwargs)
+        return self.call(*args, **kwargs)
+
+
+class DescriptorBlock(DescriptorOp, PluginRegistry, registry="DescriptorBlock"):
+    """A constituent block of a descriptor."""
+
+    local_cluster = False
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Any:
         if cls is DescriptorBlock:

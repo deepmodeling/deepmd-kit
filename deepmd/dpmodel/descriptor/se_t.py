@@ -1,23 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import itertools
-from collections.abc import (
-    Callable,
-)
 from typing import (
     Any,
-    NoReturn,
 )
 
 import array_api_compat
 import numpy as np
 
-from deepmd.data.system import (
-    DeepmdDataSystem,
-)
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
-    NativeOP,
 )
 from deepmd.dpmodel.array_api import (
     Array,
@@ -27,50 +19,21 @@ from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
 )
-from deepmd.dpmodel.compression.tabulate import (
-    tabulate_points,
-)
-from deepmd.dpmodel.neighbor.env_mat import (
-    EnvMat,
-)
-from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
-)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
-)
-from deepmd.dpmodel.neighbor.update_sel import (
-    UpdateSel,
-)
-from deepmd.dpmodel.nn.network import (
-    EmbeddingNet,
-    NetworkCollection,
-)
-from deepmd.dpmodel.nn.seed import (
-    child_seed,
-)
-from deepmd.dpmodel.stats.env_mat import (
-    EnvMatStatSe,
-)
-from deepmd.utils.path import (
-    DPPath,
-)
-from deepmd.utils.version import (
-    check_version_compatibility,
 )
 
 from .base_descriptor import (
     BaseDescriptor,
 )
-from .descriptor import (
-    neighbor_capacity,
-)
-from .make_base_descriptor import (
+from .features import (
     GraphFeatures,
 )
 from .se import (
+    SpeciesSE,
     se_embedding,
     se_graph_env,
+    se_tables,
 )
 from .se_angular import (
     angular_pairs,
@@ -80,9 +43,7 @@ from .se_angular import (
 
 
 @BaseDescriptor.register("se_e3")
-@BaseDescriptor.register("se_at")
-@BaseDescriptor.register("se_a_3be")
-class DescrptSeT(NativeOP, BaseDescriptor):
+class DescrptSeT(SpeciesSE):
     r"""DeepPot-SE constructed from all information (both angular and radial) of atomic
     configurations.
 
@@ -142,11 +103,6 @@ class DescrptSeT(NativeOP, BaseDescriptor):
             Not used in this descriptor, only to be compat with input.
     """
 
-    _update_sel_cls = UpdateSel
-    _tabulate_points = staticmethod(tabulate_points)
-
-    uses_neighbor_slots = True
-
     def __init__(
         self,
         rcut: float,
@@ -162,83 +118,33 @@ class DescrptSeT(NativeOP, BaseDescriptor):
         trainable: bool = True,
         seed: int | list[int] | None = None,
         type_map: list[str] | None = None,
-        ntypes: int | None = None,  # to be compat with input
+        ntypes: int | None = None,
     ) -> None:
         del ntypes
-        self.rcut = rcut
-        self.rcut_smth = rcut_smth
-        self.sel = sel
-        self.nnei = neighbor_capacity(sel)
-        self.neuron = neuron
-        self.filter_neuron = self.neuron
-        self.set_davg_zero = set_davg_zero
-        self.activation_function = activation_function
-        self.precision = precision
-        self.prec = PRECISION_DICT[self.precision]
-        self.resnet_dt = resnet_dt
-        self.env_protection = env_protection
-        self.ntypes = len(sel)
-        self.seed = seed
-        self.type_map = type_map
-        # order matters, placed after the assignment of self.ntypes
-        self.reinit_exclude(exclude_types)
-        self.trainable = trainable
-        self.sel_cumsum = [0, *np.cumsum(self.sel).tolist()]
-        self.compress = False
-
-        in_dim = 1  # not considiering type embedding
-        embeddings = NetworkCollection(
-            ntypes=self.ntypes,
+        super().__init__(
+            rcut=rcut,
+            rcut_smth=rcut_smth,
+            sel=sel,
+            neuron=neuron,
+            resnet_dt=resnet_dt,
+            trainable=trainable,
+            exclude_types=exclude_types,
+            env_protection=env_protection,
+            set_davg_zero=set_davg_zero,
+            activation_function=activation_function,
+            precision=precision,
+            type_map=type_map,
+            seed=seed,
             ndim=2,
-            network_type="embedding_network",
+            components=4,
         )
-        for ii, embedding_idx in enumerate(
-            itertools.product(range(self.ntypes), repeat=embeddings.ndim)
-        ):
-            embeddings[embedding_idx] = EmbeddingNet(
-                in_dim,
-                self.neuron,
-                self.activation_function,
-                self.resnet_dt,
-                self.precision,
-                seed=child_seed(self.seed, ii),
-                trainable=trainable,
-            )
-            # Symmetric type pairs use only the upper triangle.
-            # Center-neighbor exclusions do not remove neighbor-pair networks.
-            if embedding_idx[0] > embedding_idx[1]:
-                embeddings[embedding_idx].clear()
-        self.embeddings = embeddings
-        self.env_mat = EnvMat(self.rcut, self.rcut_smth, protection=self.env_protection)
-        self.davg = np.zeros(
-            [self.ntypes, self.nnei, 4], dtype=PRECISION_DICT[self.precision]
-        )
-        self.dstd = np.ones(
-            [self.ntypes, self.nnei, 4], dtype=PRECISION_DICT[self.precision]
-        )
-        self.orig_sel = self.sel
-        self.ndescrpt = self.nnei * 4
-
-    def __setitem__(self, key: str, value: Array) -> None:
-        if key in ("avg", "data_avg", "davg"):
-            self.davg = value
-        elif key in ("std", "data_std", "dstd"):
-            self.dstd = value
-        else:
-            raise KeyError(key)
-
-    def __getitem__(self, key: str) -> Array:
-        if key in ("avg", "data_avg", "davg"):
-            return self.davg
-        elif key in ("std", "data_std", "dstd"):
-            return self.dstd
-        else:
-            raise KeyError(key)
-
-    @property
-    def dim_out(self) -> int:
-        """Returns the output dimension of this descriptor."""
-        return self.get_dim_out()
+        self.filter_neuron = self.neuron
+        self.prec = PRECISION_DICT[precision]
+        self.seed = seed
+        # Symmetric neighbor pairs only use the upper triangle. The lower
+        # triangle retains its parameter slots, independent of exclusions.
+        for first, second in itertools.combinations(range(self.ntypes), 2):
+            self.embeddings[second, first].clear()
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any = None
@@ -263,113 +169,6 @@ class DescrptSeT(NativeOP, BaseDescriptor):
     def get_rotation_dim(self) -> int:
         """Angular invariants provide no rotation matrix."""
         return 0
-
-    def get_rcut(self) -> float:
-        """Returns cutoff radius."""
-        return self.rcut
-
-    def get_rcut_smth(self) -> float:
-        """Returns the radius where the neighbor information starts to smoothly decay to 0."""
-        return self.rcut_smth
-
-    def get_sel(self) -> list[int]:
-        """Return the neighbor capacity of each species."""
-        return self.sel
-
-    def supports_graph_vacuum(self) -> bool:
-        """Isolated centers retain all normalized vacant slots."""
-        return True
-
-    def mixed_types(self) -> bool:
-        """Returns if the descriptor requires a neighbor list that distinguish different
-        atomic types or not.
-        """
-        return False
-
-    def has_message_passing(self) -> bool:
-        """Returns whether the descriptor has message passing."""
-        return False
-
-    def has_message_passing_across_ranks(self) -> bool:
-        """Returns whether per-layer node embeddings need MPI ghost exchange."""
-        return False
-
-    def need_sorted_nlist_for_lower(self) -> bool:
-        """Whether external neighbor rows require sorting by distance."""
-        return False
-
-    def get_env_protection(self) -> float:
-        """Returns the protection of building environment matrix."""
-        return self.env_protection
-
-    def share_params(
-        self, base_class: Any, shared_level: int, resume: bool = False
-    ) -> NoReturn:
-        """
-        Share the parameters of self to the base_class with shared_level during multitask training.
-        If not start from checkpoint (resume is False),
-        some separated parameters (e.g. mean and stddev) will be re-calculated across different classes.
-        """
-        raise NotImplementedError
-
-    def get_ntypes(self) -> int:
-        """Returns the number of element types."""
-        return self.ntypes
-
-    def get_type_map(self) -> list[str]:
-        """Get the name to each type of atoms."""
-        return self.type_map
-
-    def compute_input_stats(
-        self,
-        merged: Callable[[], list[dict]] | list[dict],
-        path: DPPath | None = None,
-    ) -> None:
-        """
-        Compute the input statistics (e.g. mean and stddev) for the descriptors from packed data.
-
-        Parameters
-        ----------
-        merged : Union[Callable[[], list[dict]], list[dict]]
-            One dictionary of sampled arrays per system, or a callable that
-            loads the samples only when the statistics need to be computed.
-        path : Optional[DPPath]
-            The path to the stat file.
-
-        """
-        env_mat_stat = EnvMatStatSe(self)
-        if path is not None:
-            path = path / env_mat_stat.get_hash()
-        env_mat_stat.load_or_compute_stats(merged, path)
-        self.stats = env_mat_stat.stats
-        mean, stddev = env_mat_stat()
-        xp = array_api_compat.array_namespace(self.dstd)
-        device = array_api_compat.device(self.dstd)
-        if not self.set_davg_zero:
-            self.davg = xp.asarray(
-                mean, dtype=self.davg.dtype, copy=True, device=device
-            )
-        self.dstd = xp.asarray(stddev, dtype=self.dstd.dtype, copy=True, device=device)
-
-    def set_stat_mean_and_stddev(
-        self,
-        mean: Array,
-        stddev: Array,
-    ) -> None:
-        """Update mean and stddev for descriptor."""
-        self.davg = mean
-        self.dstd = stddev
-
-    def get_stat_mean_and_stddev(self) -> tuple[Array, Array]:
-        """Get mean and stddev for descriptor."""
-        return self.davg, self.dstd
-
-    def reinit_exclude(
-        self,
-        exclude_types: list[tuple[int, int]] = [],
-    ) -> None:
-        self.exclude_types = exclude_types
-        self.emask = PairExcludeMask(self.ntypes, exclude_types=exclude_types)
 
     def _pair_scale(self, ti: int, tj: int) -> float:
         """Normalize by the configured pair count, with zero weight for empty blocks."""
@@ -420,7 +219,7 @@ class DescrptSeT(NativeOP, BaseDescriptor):
         del mapping
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         # nf x nloc x nnei x 4
-        rr, diff, ww = self.env_mat.call(
+        rr, diff, ww = self.env_mat(
             coord_ext,
             atype_ext,
             nlist,
@@ -436,7 +235,7 @@ class DescrptSeT(NativeOP, BaseDescriptor):
             dtype=get_xp_precision(xp, self.precision),
             device=array_api_compat.device(coord_ext),
         )
-        exclude_mask = self.emask.build_type_exclude_mask(nlist, atype_ext)
+        exclude_mask = self.emask(nlist, atype_ext)
         # merge nf and nloc axis, so for type_one_side == False,
         # we don't require atype is the same in all frames
         exclude_mask = xp.reshape(exclude_mask, (nf * nloc, nnei))
@@ -537,68 +336,5 @@ class DescrptSeT(NativeOP, BaseDescriptor):
             "trainable": self.trainable,
         }
         if self.compress:
-            data["compress"] = {
-                "@variables": {
-                    "compress_data": [to_numpy_array(d) for d in self.compress_data],
-                    "compress_info": [to_numpy_array(i) for i in self.compress_info],
-                },
-            }
+            data["compress"] = {"@variables": se_tables(self)}
         return data
-
-    @classmethod
-    def deserialize(cls, data: dict) -> "DescrptSeT":
-        """Deserialize from dict."""
-        data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 3, 1)
-        data.pop("@class", None)
-        data.pop("type", None)
-        variables = data.pop("@variables")
-        embeddings = data.pop("embeddings")
-        env_mat = data.pop("env_mat")
-        compress = data.pop("compress", None)
-        obj = cls(**data)
-
-        obj["davg"] = variables["davg"]
-        obj["dstd"] = variables["dstd"]
-        obj.embeddings = NetworkCollection.deserialize(embeddings)
-        if compress is not None:
-            obj._load_compress_data(compress)
-        return obj
-
-    def _load_compress_data(self, compress: dict) -> None:
-        """Load compression state from serialized data."""
-        variables = compress["@variables"]
-        self.compress_data = variables["compress_data"]
-        self.compress_info = variables["compress_info"]
-        self.compress = True
-
-    @classmethod
-    def update_sel(
-        cls,
-        train_data: DeepmdDataSystem,
-        type_map: list[str] | None,
-        local_jdata: dict,
-    ) -> tuple[Array, Array]:
-        """Update the selection and perform neighbor statistics.
-
-        Parameters
-        ----------
-        train_data : DeepmdDataSystem
-            data used to do neighbor statistics
-        type_map : list[str], optional
-            The name of each type of atoms
-        local_jdata : dict
-            The local data refer to the current class
-
-        Returns
-        -------
-        dict
-            The updated local data
-        float
-            The minimum distance between two atoms
-        """
-        local_jdata_cpy = local_jdata.copy()
-        min_nbor_dist, local_jdata_cpy["sel"] = cls._update_sel_cls().update_one_sel(
-            train_data, type_map, local_jdata_cpy["rcut"], local_jdata_cpy["sel"], False
-        )
-        return local_jdata_cpy, min_nbor_dist

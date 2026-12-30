@@ -79,7 +79,7 @@ def test_configure_lammps_environment_without_sdk(
 def native_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Expose the installed SDK library to the plugin discovery code."""
     suffix = ".dylib" if platform.system() == "Darwin" else ".so"
-    (tmp_path / f"libdeepmd_backend_ptexpt{suffix}").touch()
+    (tmp_path / f"libdeepmd_runtime{suffix}").touch()
     monkeypatch.setattr(lmp, "op_dir", str(tmp_path))
 
 
@@ -93,7 +93,7 @@ def test_configure_lammps_environment_adds_torch_paths(
 
     lmp._configure_lammps_environment()
 
-    assert os.environ[lmp.lib_env] == f"/existing/lib:/torch/lib:{lmp.op_dir}"
+    assert os.environ[lmp.lib_env] == f"{lmp.op_dir}:/torch/lib:/existing/lib"
     assert os.environ[lmp.preload_env] == "/existing/preload"
 
 

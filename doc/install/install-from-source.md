@@ -145,13 +145,16 @@ Set to `1` to build the i-PI driver with the Python package.
 :::{envvar} DP_LAMMPS_VERSION
 
 Set to a LAMMPS Git tag to fetch its sources and build the matching
-plugin. For a local source tree, use the native SDK instructions below.
+plugin. To use a local source tree, pass
+`CMAKE_ARGS="-DLAMMPS_SOURCE_ROOT=/path/to/lammps"` when installing the
+Python package.
 :::
 
 :::{envvar} DP_ENABLE_LAMMPS_KOKKOS
 
-Set to `1` with {envvar}`DP_LAMMPS_VERSION` to build the Kokkos plugin
-against a matching Kokkos installation.
+Set to `1` with {envvar}`DP_LAMMPS_VERSION` or
+{cmake:variable}`LAMMPS_SOURCE_ROOT` to build the Kokkos plugin against a
+matching Kokkos installation.
 :::
 
 :::{envvar} DP_ENABLE_NATIVE_OPTIMIZATION
@@ -165,7 +168,9 @@ Enable compilation optimization for the native machine's CPU type. Do not enable
 
 **Type**: string
 
-Additional CMake arguments.
+Additional CMake arguments. Explicit `-D` options override the corresponding
+Python build settings. For example, `-DENABLE_PYTORCH=OFF` disables the
+PyTorch operators even when {envvar}`DP_ENABLE_PYTORCH` is set to `1`.
 :::
 
 :::{envvar} <LANG>FLAGS
@@ -213,10 +218,9 @@ See [linking a C or C++ application](../development/cmake.md),
 
 To build the C and C++ libraries without compiling the model runtime,
 configure a separate build with `-DENABLE_PYTORCH=OFF`. When running a
-model, supply matching `libdeepmd_backend_ptexpt` and `libdeepmd_op_pt`
-libraries from a full build. Place them next to `libdeepmd_cc` or set
-{envvar}`DP_BACKEND_PLUGIN_PATH` to their directory. The dynamic linker
-must also be able to locate their LibTorch dependencies.
+model, supply matching `libdeepmd_runtime` and `libdeepmd_op_pt` libraries
+from a full build. Follow the [runtime search order](../inference/cxx.md#model-runtime)
+and make their LibTorch dependencies available to the dynamic linker.
 
 To compile a client against an existing C library, use
 [Install from a C library](install-from-c-library.md).

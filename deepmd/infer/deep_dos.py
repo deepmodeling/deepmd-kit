@@ -67,8 +67,7 @@ class DeepDOS(DeepEval):
         mixed_type: bool = False,
         **kwargs: Any,
     ) -> tuple[np.ndarray, ...]:
-        """Evaluate energy, force, and virial. If atomic is True,
-        also return atomic energy and atomic virial.
+        """Evaluate the density of states and optional atomic contributions.
 
         Parameters
         ----------
@@ -93,28 +92,12 @@ class DeepDOS(DeepEval):
 
         Returns
         -------
-        energy
-            The energy of the system, in shape (nframes,).
-        force
-            The force of the system, in shape (nframes, natoms, 3).
-        virial
-            The virial of the system, in shape (nframes, 9).
-        atomic_energy
-            The atomic energy of the system, in shape (nframes, natoms). Only returned
-            when atomic is True.
-        atomic_virial
-            The atomic virial of the system, in shape (nframes, natoms, 9). Only returned
-            when atomic is True.
+        dos
+            The density of states with shape (nframes, numb_dos).
+        atomic_dos
+            The atomic contributions with shape (nframes, natoms, numb_dos).
+            Only returned when atomic is True.
         """
-        (
-            coords,
-            cells,
-            atom_types,
-            fparam,
-            aparam,
-            nframes,
-            natoms,
-        ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
         results = self.deep_eval.eval(
             coords,
             cells,
@@ -124,14 +107,10 @@ class DeepDOS(DeepEval):
             aparam=aparam,
             **kwargs,
         )
-        energy = results["dos_redu"].reshape(nframes, self.get_numb_dos())
+        dos = results["dos_redu"].squeeze(-1)
         if atomic:
-            atomic_energy = results["dos"].reshape(nframes, natoms, self.get_numb_dos())
-            return (
-                energy,
-                atomic_energy,
-            )
-        return (energy,)
+            return dos, results["dos"].squeeze(-1)
+        return (dos,)
 
     def get_numb_dos(self) -> int:
         return self.deep_eval.get_numb_dos()

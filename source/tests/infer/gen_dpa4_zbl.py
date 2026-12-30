@@ -82,11 +82,11 @@ def main():
     from deepmd.dpmodel.model.model import (
         get_model,
     )
+    from deepmd.export.serialization import (
+        deserialize_to_file,
+    )
     from deepmd.infer import (
         DeepPot,
-    )
-    from deepmd.pt_expt.export.serialization import (
-        deserialize_to_file,
     )
 
     base_dir = os.path.dirname(__file__)

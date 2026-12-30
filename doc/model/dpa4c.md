@@ -1,17 +1,10 @@
 # Descriptor DPA4C
 
-DPA4C is the compact and compressible degree-wise descriptor of the DPA4
-family. Where DPA4/SeZM targets the accuracy frontier through equivariant
-message passing, DPA4C targets the throughput frontier: by default it reads
-each local environment once, keeps no message-passing state, and compresses
-into an archive that runs fast on GPUs and CPU hosts. A second
-message-passing block makes the model more accurate at a higher cost (see
-[Presets](#presets)).
-
-Choose DPA4C when the run is limited by simulation speed or system size rather
-than by the last increment of accuracy: large-scale molecular dynamics, long
-trajectories, and distillation from a DPA4 teacher. Choose DPA4 when accuracy
-is the binding constraint.
+DPA4C is a compact descriptor in the [DPA4](dpa4.md) family. It supports
+[compression](#model-compression) for CPU and CUDA inference. Start with a
+single-block [preset](#presets) for local environments. A second block
+includes information from the neighbors of each neighbor. Compare validation
+errors and simulation costs on the target system when choosing the depth.
 
 For an energy model, use the standard model with `descriptor.type` set to
 `dpa4c` (alias `DPA4C`) and the standard energy fitting network.
@@ -23,9 +16,9 @@ cd examples/water/dpa4c
 dp train input.json
 ```
 
-`examples/water/dpa4c/input.json` is a complete energy-training input you can
-copy and adapt. See [training energy models](train-energy.md) for the general
-workflow shared by all energy models.
+Copy the [water input](../../examples/water/dpa4c/input.json) and adapt
+the element names and data paths to your system. See
+[training energy models](train-energy.md) for the general workflow.
 
 ## How it works
 
@@ -209,16 +202,13 @@ See [training energy models](train-energy.md) for the general workflow.
 
 ### Mixed precision
 
-{ref}`use_amp <model[standard]/descriptor[dpa4c]/use_amp>` runs the
-per-neighbor computations of the descriptor under bfloat16 automatic mixed
-precision on CUDA during training, which lowers peak memory substantially; the
-per-atom results stay in the descriptor precision. Use it on GPUs with native
-bf16 support.
+Set {ref}`use_amp <model[standard]/descriptor[dpa4c]/use_amp>` to `true` for
+bfloat16 edge computations on CUDA devices with native BF16 support.
+Per-atom results retain the descriptor precision. Native-spin DPA4C uses
+full precision for training.
 
-`use_amp` applies to training only and is not stored in the model; inference
-has its own setting, `DP_AMP_INFER` (see
-[Inference settings](#inference-settings)). A model trained in full precision
-can therefore be evaluated under mixed precision, and the reverse.
+See [mixed precision](../train/training-advanced.md#mixed-precision) for
+training overrides. Inference uses a separate [`DP_AMP_INFER` setting](#inference-settings).
 
 ## Zone bridging
 
@@ -318,9 +308,8 @@ analytical term changes the energy that the learned part must fit.
 
 ## Model compression
 
-Compression is the deployment step: it tabulates the radial functions of the
-model, which makes inference much faster on a GPU or a CPU host. Freeze and
-compress a checkpoint in one operation:
+Compression tabulates the radial functions for inference. Freeze and
+compress a checkpoint in one operation.
 
 ```bash
 dp train input.json
@@ -342,10 +331,9 @@ embedding add up to the width of the first fitting layer or to half of it.
 Such a branch is exported in a slower form, and the export reports it with a
 warning.
 
-On a GPU, compression also tunes the archive for the GPU model it runs on,
-which adds from a few seconds to several minutes. The tuning changes only the
-speed, never the results. On a GPU of another model the archive runs with
-untuned defaults, so compress on the GPU model that will run the simulations.
+For CUDA deployment, compress on the intended GPU model so the exporter can
+tune the archive for that hardware. Compare energies, forces and virials
+against the original checkpoint on representative frames.
 
 To compress an existing frozen archive or choose the spline spacing, use the
 compression command:
@@ -437,39 +425,29 @@ only.
 ### CPU hosts
 
 For CPU inference, freeze and compress on a CPU. On a host with GPUs, set
-`DEVICE=cpu` during export. Run with one thread per physical core.
+`DEVICE=cpu` during export. Start with one thread per physical core
+allocated to each MPI rank. This example assumes eight cores per rank.
 
 ```bash
-export OMP_NUM_THREADS=$(nproc --all)
+export OMP_NUM_THREADS=8
 export DP_INTRA_OP_PARALLELISM_THREADS=$OMP_NUM_THREADS
 export DP_INTER_OP_PARALLELISM_THREADS=1
 lmp -in in.lammps
 ```
 
-The fast CPU path serves compressed models with one message-passing block and
-without native spin. A model with several blocks or with native spin runs on a
-CPU host through the slower general path. Use `deepmd` for models without
+The optimized CPU path supports compressed single-block models without
+native spin. Multi-block and native-spin models use the general CPU path.
+Use `deepmd` for models without
 native spin, or `dpa4spin` with `atom_style spin` for native-spin models.
 The `/kk` pair styles require CUDA.
 
-Two settings are worth knowing:
+Keep the process affinity mask wide enough for the selected thread count.
+A LAMMPS process launched from a threaded Python driver may inherit a mask
+restricted to one core. Check the launcher binding if CPU utilization is low.
 
-- **Thread count.** The C++ interface reads
-  `DP_INTRA_OP_PARALLELISM_THREADS`, not `OMP_NUM_THREADS`, and warns when it
-  is unset. Set both, and prefer one thread per *physical* core.
-- **Processor affinity.** If LAMMPS is launched from a process that has already
-  initialized an OpenMP runtime under `OMP_PROC_BIND` -- a Python driver, for
-  instance -- it inherits that process's affinity mask, which may be a single
-  core, and will then run the model on one thread whatever `OMP_NUM_THREADS`
-  says. The symptom is a low `CPU use` percentage in the LAMMPS timing summary
-  next to a high thread count. Launch LAMMPS directly, or reset the mask in the
-  child.
-
-A CPU run needs roughly 15 to 30 KB of memory per atom, most of it for the
-neighbor list, which grows with `rcut` rather than with the size of the model.
-By default the CPU path also keeps the memory that it reuses from step to step,
-which makes large systems much faster and costs a few hundred megabytes to a
-gigabyte; on a host short of memory, set `DP_CPU_MALLOC_RETAIN=0`.
+On systems using glibc, the operator library retains heap blocks for reuse
+between steps. If resident memory is limited, set `DP_CPU_MALLOC_RETAIN=0`
+before starting the application to use the system allocator defaults.
 
 ### Multiple GPUs
 

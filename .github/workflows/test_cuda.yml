@@ -33,11 +33,11 @@ jobs:
       matrix:
         include:
           - shard: models
-            pytest-args: source/tests/pt_expt/model source/tests/infer
+            pytest-args: source/tests/production/model source/tests/infer
           - shard: pytorch
-            pytest-args: source/tests/pt_expt --ignore=source/tests/pt_expt/model
+            pytest-args: source/tests/production --ignore=source/tests/production/model
           - shard: other
-            pytest-args: source/tests --ignore=source/tests/pt_expt --ignore=source/tests/infer
+            pytest-args: source/tests --ignore=source/tests/production --ignore=source/tests/infer
     # Each shard has its own CUDA build and can take several hours.
     timeout-minutes: 480
     # https://github.com/deepmodeling/deepmd-kit/pull/2884#issuecomment-1744216845
@@ -92,10 +92,10 @@ jobs:
           python - <<'PY'
           import os
 
-          import deepmd.pt_expt.runtime.cxx_op
-          from deepmd.pt_expt.kernels.cuda.dpa4 import so2_conv_train
-          from deepmd.pt_expt.kernels.dpa4c import canonical, graph_compress
-          from deepmd.pt_expt.runtime.env import DEVICE
+          import deepmd.execution.runtime.cxx_op
+          from deepmd.kernels.cuda.dpa4 import so2_conv_train
+          from deepmd.kernels.dpa4c import canonical, graph_compress
+          from deepmd.execution.runtime.env import DEVICE
 
           extended = os.environ["EXPECT_EXTENDED"] == "1"
           assert DEVICE.type == "cuda", DEVICE
@@ -157,8 +157,8 @@ jobs:
           DEVICE: cuda
           NUM_WORKERS: 0
         run: |
-          python -c 'import torch; from deepmd.pt_expt.runtime.env import DEVICE; assert torch.__version__.startswith("2.11."); assert DEVICE.type == "cuda"'
-          suite=source/tests/pt_expt/test_training.py
+          python -c 'import torch; from deepmd.execution.runtime.env import DEVICE; assert torch.__version__.startswith("2.11."); assert DEVICE.type == "cuda"'
+          suite=source/tests/production/test_training.py
           varying="$suite::TestCompiledVaryingNatoms::test_compiled_matches_uncompiled_varying_natoms"
           python -m pytest -q "${varying}_se_e2_a" "${varying}_dpa1_no_attn" "$suite::test_compiled_varying_nframes_with_params" "$suite::test_finalize_compiled_lower_indexing_and_tiling" --junitxml=compile.xml
           python -c 'import xml.etree.ElementTree as ET; suite = ET.parse("compile.xml").find(".//testsuite"); assert int(suite.attrib["tests"]) == 4 and int(suite.attrib["skipped"]) == 0'
@@ -237,7 +237,7 @@ jobs:
           OMP_NUM_THREADS: 1
         run: |
           export LD_LIBRARY_PATH=$MPI_HOME/lib:${LD_LIBRARY_PATH:-}
-          suite=source/tests/pt_expt/neighbor/test_canonical_graph.py
+          suite=source/tests/production/neighbor/test_canonical_graph.py
           timeout 180 "$MPI_HOME/bin/mpiexec" -n 4 source/install/pytest_with_junit.sh canonical-mpi \
             python -m pytest -q -p no:cacheprovider \
             "$suite::test_partition_border_on_empty_and_ghost_only_ranks[False]" \
@@ -263,8 +263,8 @@ jobs:
         run: |
           report=source/build_tests/pytest-reports/dpa4-default.xml
           python -m pytest -q --junitxml="$report" \
-            source/tests/pt_expt/kernels/test_so2_value_train.py::test_unsupported_value_dtypes_are_rejected \
-            source/tests/pt_expt/descriptor/test_dpa4c_cuda.py::test_selective_compilation_preset_union_and_fallback
+            source/tests/production/kernels/test_so2_value_train.py::test_unsupported_value_dtypes_are_rejected \
+            source/tests/production/descriptor/test_dpa4c_cuda.py::test_selective_compilation_preset_union_and_fallback
           python - "$report" <<'PY'
           import sys
           import xml.etree.ElementTree as ET

@@ -37,7 +37,7 @@
 #endif
 
 namespace deepmd {
-namespace ptexpt {
+namespace runtime {
 
 /**
  * @brief Lock of the operations of the backend that capture a CUDA graph or
@@ -667,7 +667,7 @@ class GraphReplay {
 #endif
 };
 
-}  // namespace ptexpt
+}  // namespace runtime
 }  // namespace deepmd
 
 #undef DEEPMD_GRAPH_PRIVATE_POOLS

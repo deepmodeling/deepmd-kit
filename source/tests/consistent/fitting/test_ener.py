@@ -18,8 +18,7 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     ArrayAPITest,
     NumPyTest,
     parameterized_cases,
@@ -28,20 +27,10 @@ from .common import (
     FittingCase,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.fitting.ener_fitting import (
-        EnergyFittingNet as EnerFittingPTExpt,
-    )
+if INSTALLED_TORCH:
+    from deepmd.model.fitting.ener_fitting import EnergyFittingNet as EnerFittingTorch
 else:
-    EnerFittingPTExpt = None
-
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.fitting.fitting import (
-        EnergyFittingNet as EnerFittingStrict,
-    )
-else:
-    EnerFittingStrict = None
-
+    EnerFittingTorch = None
 
 ENER_FITTING_CASE_FIELDS = (
     "resnet_dt",
@@ -115,8 +104,7 @@ class EnergyFittingCase(FittingCase):
         }
 
     dp_class = EnerFittingDP
-    pt_expt_class = EnerFittingPTExpt
-    array_api_strict_class = EnerFittingStrict
+    torch_class = EnerFittingTorch
     args = fitting_ener()
 
     @property

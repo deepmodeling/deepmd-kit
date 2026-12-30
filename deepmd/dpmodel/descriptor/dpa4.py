@@ -50,11 +50,13 @@ from deepmd.config.bridging import (
 from deepmd.config.charge_state import (
     validate_charge_state,
 )
-from deepmd.dpmodel import (
-    NativeOP,
-)
 from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
+)
+from deepmd.dpmodel.binding import (
+    module_list,
+    set_buffer,
+    set_parameter,
 )
 from deepmd.dpmodel.common import (
     PRECISION_DICT,
@@ -95,6 +97,11 @@ from deepmd.utils.version import (
 from .base_descriptor import (
     BaseDescriptor,
 )
+from .dpa4_nn import (
+    embedding,
+    norm,
+    radial,
+)
 from .dpa4_nn.attention import (
     inverse_softplus,
 )
@@ -113,29 +120,11 @@ from .dpa4_nn.edge_cache import (
     restrict_edge_cache,
     store_envelope_mass,
 )
-from .dpa4_nn.embedding import (
-    ChargeSpinEmbedding,
-    ElementPrior,
-    EnvironmentInitialEmbedding,
-    GeometricInitialEmbedding,
-    SeZMTypeEmbedding,
-    SpinEmbedding,
-    TypeSelection,
-)
 from .dpa4_nn.ffn import (
     EquivariantFFN,
 )
 from .dpa4_nn.indexing import (
     get_so3_dim_of_lmax,
-)
-from .dpa4_nn.norm import (
-    EquivariantRMSNorm,
-    ScalarRMSNorm,
-)
-from .dpa4_nn.radial import (
-    C3CutoffEnvelope,
-    RadialBasis,
-    RadialMLP,
 )
 from .dpa4_nn.so2 import (
     radial_mixing,
@@ -147,7 +136,6 @@ from .dpa4_nn.utils import (
 )
 from .dpa4_nn.variables import (
     collect_module_variables,
-    restore_module,
     restore_module_variables,
     variables_with_prefix,
 )
@@ -155,7 +143,7 @@ from .dpa4_nn.wignerd import (
     WignerDCalculator,
     build_edge_quaternion,
 )
-from .make_base_descriptor import (
+from .features import (
     GraphFeatures,
 )
 
@@ -183,11 +171,8 @@ if TYPE_CHECKING:
     )
 
 
-@BaseDescriptor.register("SeZM")
-@BaseDescriptor.register("sezm")
-@BaseDescriptor.register("DPA4")
 @BaseDescriptor.register("dpa4")
-class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
+class DescrptDPA4(ExpertComponent, BaseDescriptor):
     r"""
     SeZM descriptor.
 
@@ -637,7 +622,15 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
     actively used in the forward pass.
     """
 
-    _type_selection_cls = TypeSelection
+    _embedding = embedding
+    _norm = norm
+    _radial = radial
+    _attn_res_cls = DepthAttnRes
+    _block_cls = SeZMInteractionBlock
+    _ffn_cls = EquivariantFFN
+    _wigner_cls = WignerDCalculator
+    _contact_clamp_cls = ContactClamp
+    _pair_exclude_mask_cls = PairExcludeMask
     _update_sel_cls = UpdateSel
     _ENV_DIM: int = 1  # Use se_r style (radial only) for EnvMatStatSe compatibility
     LATEST_VERSION: float = 1.5
@@ -891,7 +884,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         self.contact_clamp = (
             None
             if contact_clamp is None
-            else ContactClamp(
+            else self._contact_clamp_cls(
                 list(type_map), inner=contact_clamp, support=contact_support
             )
         )
@@ -936,8 +929,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         if self.density_floor is not None:
             # Mean envelope mass of the training neighborhoods at every block
             # cutoff, set by ``compute_input_stats``; one neighbor until then.
-            self.envelope_mass = np.ones(
-                len(self.block_rcut), dtype=PRECISION_DICT[self.precision]
+            set_buffer(
+                self,
+                "envelope_mass",
+                np.ones(len(self.block_rcut), dtype=PRECISION_DICT[self.precision]),
             )
             # Number of atoms the measured mass averages; it weights the masses
             # of replicas merged by ``share_params``.
@@ -1065,10 +1060,11 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             )
 
         # === Excluded type pairs ===
-        self.reinit_exclude(exclude_types)
+        self.exclude_types = [] if exclude_types is None else list(exclude_types)
+        self.emask = self._pair_exclude_mask_cls(self.ntypes, self.exclude_types)
 
         # === Type embedding ===
-        self.type_embedding = SeZMTypeEmbedding(
+        self.type_embedding = self._embedding.SeZMTypeEmbedding(
             ntypes=self.ntypes,
             embed_dim=self.channels,
             precision=self.compute_precision,  # force fp32+
@@ -1077,8 +1073,8 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             element_prior=self._make_element_prior(self.channels),
         )
         if self.add_chg_spin_ebd:
-            self.charge_spin_embedding: ChargeSpinEmbedding | None = (
-                ChargeSpinEmbedding(
+            self.charge_spin_embedding: embedding.ChargeSpinEmbedding | None = (
+                self._embedding.ChargeSpinEmbedding(
                     embed_dim=self.channels,
                     activation_function=self.activation_function,
                     precision=self.compute_precision,
@@ -1090,7 +1086,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             self.charge_spin_embedding = None
 
         if self.use_spin is not None:
-            self.spin_embedding: SpinEmbedding | None = SpinEmbedding(
+            self.spin_embedding = self._embedding.SpinEmbedding(
                 ntypes=self.ntypes,
                 channels=self.channels,
                 n_radial=self.n_radial,
@@ -1106,8 +1102,8 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
 
         # === Env FiLM embedding (optional) ===
         if self.use_env_seed:
-            self.env_seed_embedding: EnvironmentInitialEmbedding | None = (
-                EnvironmentInitialEmbedding(
+            self.env_seed_embedding: embedding.EnvironmentInitialEmbedding | None = (
+                self._embedding.EnvironmentInitialEmbedding(
                     ntypes=self.ntypes,
                     n_radial=self.n_radial,
                     channels=self.channels,
@@ -1130,14 +1126,14 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             # cutoff-smoothness issue, so ``edge_norm=False`` also drops these
             # norms (identity pass-through) to keep the FiLM scale/shift smooth.
             if self.film_norm:
-                self.film_scale_norm = ScalarRMSNorm(
+                self.film_scale_norm = self._norm.ScalarRMSNorm(
                     channels=self.channels,
                     n_focus=1,
                     eps=self.eps,
                     precision=self.compute_precision,
                     trainable=self.trainable,
                 )
-                self.film_shift_norm = ScalarRMSNorm(
+                self.film_shift_norm = self._norm.ScalarRMSNorm(
                     channels=self.channels,
                     n_focus=1,
                     eps=self.eps,
@@ -1147,18 +1143,18 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             else:
                 self.film_scale_norm = None
                 self.film_shift_norm = None
-            film_strength_init = 0.01
-            # Use 1D tensor (not scalar) for FSDP2 compatibility
-            self.film_scale_strength_log = np.full(
-                (1,),
-                math.log(film_strength_init),
-                dtype=PRECISION_DICT[self.compute_precision],
-            )
-            self.film_shift_strength_log = np.full(
-                (1,),
-                math.log(film_strength_init),
-                dtype=PRECISION_DICT[self.compute_precision],
-            )
+            # A one-dimensional parameter can be sharded by FSDP.
+            for name in ("film_scale_strength_log", "film_shift_strength_log"):
+                set_parameter(
+                    self,
+                    name,
+                    np.full(
+                        (1,),
+                        math.log(0.01),
+                        dtype=PRECISION_DICT[self.compute_precision],
+                    ),
+                    trainable=self.trainable,
+                )
         else:
             self.env_seed_embedding = None
             self.film_scale_norm = None
@@ -1166,11 +1162,12 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             self.film_scale_strength_log = None
             self.film_shift_strength_log = None
 
-        self.radial_basis = RadialBasis(
+        self.radial_basis = self._radial.RadialBasis(
             rcut=self.rcut,
             basis_type=self.basis_type,
             n_radial=self.n_radial,
             precision=self.compute_precision,  # force fp32+
+            trainable=self.trainable,
             exponent=0 if isinstance(self.env_exp, int) else self.env_exp[0],
         )
 
@@ -1181,7 +1178,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         # Use fp32+ precision (same as RBF output) for numerical stability.
         radial_out_dim = (self.node_init_lmax + 1) * self.channels
         radial_mlp_layers = [self.n_radial, *self.radial_mlp, radial_out_dim]
-        self.radial_embedding = RadialMLP(
+        self.radial_embedding = self._radial.RadialMLP(
             radial_mlp_layers,
             activation_function=self.activation_function,
             precision=self.compute_precision,  # force fp32+
@@ -1191,7 +1188,9 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         )
 
         # === C^3 cutoff envelope for edge weight ===
-        self.edge_envelope = C3CutoffEnvelope(rcut=self.rcut, exponent=edge_env_exp)
+        self.edge_envelope = self._radial.C3CutoffEnvelope(
+            rcut=self.rcut, exponent=edge_env_exp
+        )
 
         # === Edge-aligned Wigner-D calculator ===
         # Cartesian blocks (degree 1 or 2) skip the SO(2) rotations, so the full
@@ -1204,7 +1203,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             self.node_cartesian if l_b in (1, 2) else "none" for l_b in self.l_schedule
         ]
         self._need_full_wigner = not all(block_edge_cartesian)
-        self.wigner_calc = WignerDCalculator(
+        self.wigner_calc = self._wigner_cls(
             lmax=self.mp_init_lmax,
             eps=self.eps,
             precision=self.compute_precision,  # force fp32+
@@ -1212,18 +1211,16 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
 
         self.use_gie = self.use_env_seed and self.node_init_lmax > 0
         if self.use_gie:
-            self.gie = GeometricInitialEmbedding(
+            self.gie = self._embedding.GeometricInitialEmbedding(
                 lmax=self.node_init_lmax,
                 channels=self.channels,
                 precision=self.compute_precision,  # force fp32+
             )
             if self.extra_node_l > 0:
-                self.gie_zonal_wigner_calc: WignerDCalculator | None = (
-                    WignerDCalculator(
-                        lmax=self.node_init_lmax,
-                        eps=self.eps,
-                        precision=self.compute_precision,
-                    )
+                self.gie_zonal_wigner_calc: WignerDCalculator | None = self._wigner_cls(
+                    lmax=self.node_init_lmax,
+                    eps=self.eps,
+                    precision=self.compute_precision,
                 )
             else:
                 self.gie_zonal_wigner_calc = None
@@ -1242,7 +1239,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         ):
             k_b = min(self.kmax, l_b)
             blocks.append(
-                SeZMInteractionBlock(
+                self._block_cls(
                     parity=self.parity,
                     lmax=l_b,
                     node_lmax=node_l_b,
@@ -1300,7 +1297,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
                     trainable=self.trainable,
                 )
             )
-        self.blocks = blocks
+        self.blocks = module_list(self, blocks)
         # The first block of the largest degree builds the packed Wigner runs
         # that the initial embedding of an accelerated backend reads at that
         # degree.
@@ -1319,7 +1316,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         # === Optional descriptor-level attention residuals ===
         self.final_block_attn_res = None
         if self.use_full_attn_res:
-            self.final_full_attn_res: DepthAttnRes | None = DepthAttnRes(
+            self.final_full_attn_res: DepthAttnRes | None = self._attn_res_cls(
                 channels=self.channels,
                 input_dependent=self.full_attn_res_mode == "dependent",
                 eps=self.eps,
@@ -1331,7 +1328,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         else:
             self.final_full_attn_res = None
         if self.use_block_attn_res:
-            self.final_block_attn_res: DepthAttnRes | None = DepthAttnRes(
+            self.final_block_attn_res: DepthAttnRes | None = self._attn_res_cls(
                 channels=self.channels,
                 input_dependent=self.block_attn_res_mode == "dependent",
                 eps=self.eps,
@@ -1370,17 +1367,20 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         # Intermediate tensors preserve natural parity. The final quadratic
         # Haar scalar pairs equal degrees and is intrinsically inversion-even,
         # so its fused evaluation needs no full-tensor parity projection.
-        self.readout_pre_layers = [
-            EquivariantFFN(
-                **readout_ffn_kwargs,
-                parity=self.parity,
-                seed=child_seed(seed_out, layer_index),
-            )
-            for layer_index in range(self.readout_layers - 1)
-        ]
-        self.output_ffn = EquivariantFFN(**readout_ffn_kwargs, seed=seed_out)
+        self.readout_pre_layers = module_list(
+            self,
+            [
+                self._ffn_cls(
+                    **readout_ffn_kwargs,
+                    parity=self.parity,
+                    seed=child_seed(seed_out, layer_index),
+                )
+                for layer_index in range(self.readout_layers - 1)
+            ],
+        )
+        self.output_ffn = self._ffn_cls(**readout_ffn_kwargs, seed=seed_out)
         self.readout_norm = (
-            EquivariantRMSNorm(
+            self._norm.EquivariantRMSNorm(
                 lmax=readout_ffn_kwargs["lmax"],
                 channels=self.channels,
                 eps=1e-5,
@@ -1403,8 +1403,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
 
         # === Statistics buffers (interface compatibility) ===
         self.stats: dict[str, Any] | None = None
-        self.mean = np.zeros(0, dtype=PRECISION_DICT[self.precision])
-        self.stddev = np.ones(0, dtype=PRECISION_DICT[self.precision])
+        self.set_stat_mean_and_stddev(
+            np.zeros(0, dtype=PRECISION_DICT[self.precision]),
+            np.ones(0, dtype=PRECISION_DICT[self.precision]),
+        )
 
     def call(
         self,
@@ -2548,7 +2550,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
     def get_ntypes(self) -> int:
         return self.ntypes
 
-    def _make_element_prior(self, embed_dim: int) -> ElementPrior | None:
+    def _make_element_prior(self, embed_dim: int) -> embedding.ElementPrior | None:
         """Build the element prior of one embedding width when enabled.
 
         Parameters
@@ -2564,7 +2566,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         """
         if not self.use_element_prior:
             return None
-        return ElementPrior(
+        return self._embedding.ElementPrior(
             type_map=list(self.type_map),
             ntypes=self.ntypes,
             embed_dim=embed_dim,
@@ -2689,12 +2691,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
     def has_message_passing_across_ranks(self) -> bool:
         """SeZM reads ghost-neighbour features at every interaction block.
 
-        The GRAPH lower implements the exchange per block (pt_expt
-        ``exchange_ghost_features``), so multi-rank inference always exchanges
-        ghost features: through the with-comm artifact of an energy model, or
-        through the border plan that the main program of a native-spin model
-        or of the compact canonical lower takes. Whether multi-rank is
-        POSSIBLE at all is :meth:`supports_edge_parallel`.
+        Each block exchanges ghost features through the communication
+        artifact of an energy model or the border plan of a native-spin
+        or compact canonical model. See :meth:`supports_edge_parallel`
+        for multi-rank availability.
         """
         return True
 
@@ -2941,7 +2941,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         """
         if self.type_map == type_map:
             return
-        selection = self._type_selection_cls(self.type_map, type_map)
+        selection = self._embedding.TypeSelection(self.type_map, type_map)
         self.remap_element_slots(type_map)
         selection.apply(self)
         env = self.env_seed_embedding
@@ -2957,10 +2957,9 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
     def reinit_exclude(
         self, exclude_types: list[tuple[int, int]] | None = None
     ) -> None:
-        if exclude_types is None:
-            exclude_types = []
-        self.exclude_types = exclude_types
-        self.emask = PairExcludeMask(self.ntypes, exclude_types=exclude_types)
+        """Rebuild both pair axes on the descriptor's current device."""
+        self.exclude_types = [] if exclude_types is None else list(exclude_types)
+        self.emask.reinit(self.ntypes, self.exclude_types)
 
     # =========================================================================
     # Statistics interface (interface compatibility only)
@@ -2973,8 +2972,8 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
 
     def set_stat_mean_and_stddev(self, mean: Array, stddev: Array) -> None:
         """Set mean and stddev (interface compatibility, not used in forward)."""
-        self.mean = mean
-        self.stddev = stddev
+        set_buffer(self, "mean", mean)
+        set_buffer(self, "stddev", stddev)
 
     def get_stat_mean_and_stddev(self) -> tuple[Array, Array]:
         """Get mean and stddev (interface compatibility, not used in forward)."""
@@ -3105,12 +3104,18 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         prec = PRECISION_DICT[self.precision]
         compute_prec = PRECISION_DICT[self.compute_precision]
         # === Descriptor-level statistics buffers ===
-        # ``version_tensor`` and the derived Wigner-D / GIE index tables are
-        # transient: they are rebuilt at construction, so they are ignored here.
-        self.mean = np.asarray(variables["mean"], dtype=prec)
+        # The record header supplies the forward version. The descriptor
+        # configuration determines the Wigner-D and GIE index tables.
+        self.set_stat_mean_and_stddev(
+            np.asarray(variables["mean"], dtype=prec),
+            np.asarray(variables["stddev"], dtype=prec),
+        )
         if self.density_floor is not None:
-            self.envelope_mass = np.asarray(variables["envelope_mass"], dtype=prec)
-        self.stddev = np.asarray(variables["stddev"], dtype=prec)
+            set_buffer(
+                self,
+                "envelope_mass",
+                np.asarray(variables["envelope_mass"], dtype=prec),
+            )
         # === Contact record and data edges (bridged descriptors only) ===
         # A record of an unbridged descriptor holds none, and its clamp keeps
         # the empty record and the covalent bond lengths it starts from.
@@ -3118,21 +3123,22 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             for name in ("edges", "contacts"):
                 key = f"contact_clamp.{name}"
                 if key in variables:
-                    setattr(
+                    set_buffer(
                         self.contact_clamp,
                         name,
                         np.asarray(variables[key], dtype=np.float64),
                     )
         restore_module_variables(self, variables, self._VARIABLE_MODULES)
         if self.use_env_seed:
-            self.film_scale_strength_log = np.asarray(
-                variables["film_scale_strength_log"], dtype=compute_prec
-            )
-            self.film_shift_strength_log = np.asarray(
-                variables["film_shift_strength_log"], dtype=compute_prec
-            )
-        self.radial_embedding = restore_module(
-            self.radial_embedding, variables, "radial_embedding.net"
+            for name in ("film_scale_strength_log", "film_shift_strength_log"):
+                set_parameter(
+                    self,
+                    name,
+                    np.asarray(variables[name], dtype=compute_prec),
+                    trainable=self.trainable,
+                )
+        self.radial_embedding._load_variables(
+            variables_with_prefix(variables, "radial_embedding.net.")
         )
         # === Interaction blocks ===
         for i, block in enumerate(self.blocks):

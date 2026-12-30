@@ -11,7 +11,7 @@ from .arguments import (
 
 
 def _train(args: argparse.Namespace) -> None:
-    from deepmd.pt_expt.entrypoints.main import (
+    from deepmd.train.commands import (
         train,
     )
 
@@ -28,7 +28,7 @@ def _train(args: argparse.Namespace) -> None:
 
 
 def _change_bias(args: argparse.Namespace) -> None:
-    from deepmd.pt_expt.entrypoints.main import (
+    from deepmd.train.commands import (
         change_bias,
     )
 
@@ -45,7 +45,7 @@ def _change_bias(args: argparse.Namespace) -> None:
 
 
 def _merge(args: argparse.Namespace) -> None:
-    from deepmd.pt_expt.entrypoints.moe_merge import (
+    from deepmd.train.moe_merge import (
         moe_merge,
     )
 

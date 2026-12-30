@@ -7,6 +7,7 @@ from pathlib import (
 )
 
 import h5py
+import ml_dtypes
 import numpy as np
 import pytest
 
@@ -141,6 +142,8 @@ def test_saved_arrays_keep_shape_and_dtype(tmp_path: Path, suffix: str) -> None:
         "empty_columns": np.zeros((3, 0), dtype=np.float32),
         "matrix": np.arange(6, dtype=np.float64).reshape(2, 3),
         "scalar": np.array(3.0, dtype=np.float64),
+        "reduced": np.array([-2.5, 0.0, 1.125], dtype=ml_dtypes.bfloat16),
+        "unsigned": np.array([0, 65535], dtype=np.uint16),
     }
     model_file = tmp_path / f"model{suffix}"
     save_dp_model(str(model_file), {"model": {"@variables": dict(arrays)}})

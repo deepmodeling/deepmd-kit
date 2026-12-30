@@ -88,22 +88,23 @@ def test_energy_reference_overrides() -> None:
 
 
 @pytest.mark.parametrize("interaction", ["long_range", "use_srtab", "atom_ener"])
-def test_auxiliary_potential(interaction: str, tmp_path: Path, pretrained: str) -> None:
+def test_auxiliary_potential(
+    interaction: str, tmp_path: Path, pretrained: str, systems_npy: list[str]
+) -> None:
     """Before training, the selected energy, force and virial survive joint setup."""
     import torch
 
-    from deepmd.pt_expt.model import (
+    from deepmd.model import (
         get_model,
     )
-    from deepmd.pt_expt.model.state import (
+    from deepmd.model.state import (
         ModelState,
     )
-    from deepmd.pt_expt.train.finetune import (
-        get_finetune_rules,
-        transfer_finetune_weights,
+    from deepmd.train.commands import (
+        resolve_training,
     )
-    from deepmd.pt_expt.train.multi_task import (
-        preprocess_shared_params,
+    from deepmd.train.finetune import (
+        transfer_finetune_weights,
     )
     from dpa_adapt.trainer import (
         load_pretrained,
@@ -165,11 +166,13 @@ def test_auxiliary_potential(interaction: str, tmp_path: Path, pretrained: str) 
         with pytest.raises(ValueError, match=r"atom_ener.*zero descriptor"):
             MFTConfigManager(tuner).build(params)
         tuner.fitting_net_params["atom_ener"] = [0.0]
-    model, _ = preprocess_shared_params(MFTConfigManager(tuner).build(params)["model"])
-    model, rules = get_finetune_rules(source, model, change_model_params=False)
-    heads = model["model_dict"]
+    tuner.train_data = tuner.aux_data = systems_npy
+    config = MFTConfigManager(tuner).build(params)
+    assert "preset_out_bias" not in config["model"]["model_dict"]["property"]
+    config, _, rules = resolve_training(config, source)
+    heads = config["model"]["model_dict"]
     assert interaction not in heads["property"]
-    assert "preset_out_bias" not in heads["property"]
+    assert heads["property"]["preset_out_bias"] is None
     target = get_model(heads["Default"]).eval()
     transfer_finetune_weights(source, target, heads["Default"], rules["Default"])
     coords = original.atomic_model.out_bias.new_tensor(

@@ -22,6 +22,12 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_sigmoid,
 )
+from deepmd.dpmodel.binding import (
+    layers,
+    module_list,
+    set_buffer,
+    set_parameter,
+)
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
@@ -149,9 +155,8 @@ class BlockAttention(NativeOP):
     LOGIT_CAP = 2.0
     #: Floor of the null mass of the softmax.
     NULL_FLOOR = 1.0e-6
-    #: Sign tables that the constructor rebuilds from the configuration, kept
-    #: out of the state dictionary.
-    CONFIG_DERIVED_ARRAYS = ("head_index", "reflection_sign")
+
+    _mlp_cls = SwiGLUMLP
 
     def __init__(
         self,
@@ -174,7 +179,7 @@ class BlockAttention(NativeOP):
         seeds = itertools.count()
 
         def layer(n_in: int, n_out: int, zero: bool) -> NativeLayer:
-            built = NativeLayer(
+            built = layers(self).NativeLayer(
                 n_in,
                 n_out,
                 bias=False,
@@ -183,32 +188,37 @@ class BlockAttention(NativeOP):
                 seed=child_seed(seed, next(seeds)),
             )
             if zero:
-                built.w = np.zeros((n_in, n_out), dtype=dtype)
+                built["w"] = np.zeros((n_in, n_out), dtype=dtype)
             return built
 
         # === Step 1. Keys with orthonormal columns where the width allows ===
-        self.key_projections = []
+        key_projections = []
         for degree in range(1, n_degree + 1):
             width = self.degree_channels[degree]
             projection = layer(width, heads, zero=False)
-            projection.w = orthonormal_columns(
+            projection["w"] = orthonormal_columns(
                 width,
                 heads,
                 np.random.default_rng(child_seed(seed, next(seeds))),
                 dtype,
                 positive_diagonal=False,
             )
-            self.key_projections.append(projection)
+            key_projections.append(projection)
 
         # === Step 2. Logit terms of the neighbor ===
-        self.adam_field_gain = np.zeros((n_degree, heads), dtype=dtype)
-        self.state_encoder = SwiGLUMLP(
+        set_parameter(
+            self,
+            "adam_field_gain",
+            np.zeros((n_degree, heads), dtype=dtype),
+            trainable=self.trainable,
+        )
+        self.state_encoder = self._mlp_cls(
             [self.descriptor_dim, self.STATE_WIDTH, channels],
             precision=self.precision,
             trainable=self.trainable,
             seed=child_seed(seed, next(seeds)),
         )
-        self.state_encoder.layers[-1].w = np.zeros(
+        self.state_encoder.layers[-1]["w"] = np.zeros(
             (self.STATE_WIDTH, channels), dtype=dtype
         )
         self.hidden_state = layer(self.descriptor_dim, channels, zero=False)
@@ -218,11 +228,14 @@ class BlockAttention(NativeOP):
 
         # === Step 3. Transport of the neighbor keys ===
         self.transport_radial = layer(channels, heads, zero=False)
-        self.transport_outputs = [
-            layer(heads, self.degree_channels[degree], zero=True)
-            for degree in range(1, n_degree + 1)
-        ]
-        self.null_mass = NativeLayer(
+        self.transport_outputs = module_list(
+            self,
+            [
+                layer(heads, self.degree_channels[degree], zero=True)
+                for degree in range(1, n_degree + 1)
+            ],
+        )
+        self.null_mass = layers(self).NativeLayer(
             self.descriptor_dim,
             heads,
             bias=True,
@@ -230,19 +243,31 @@ class BlockAttention(NativeOP):
             trainable=self.trainable,
             seed=child_seed(seed, next(seeds)),
         )
-        self.null_mass.w = np.zeros((self.descriptor_dim, heads), dtype=dtype)
+        self.null_mass["w"] = np.zeros((self.descriptor_dim, heads), dtype=dtype)
         # softplus(0.5413) = 1 gives the null the mass of one full edge.
-        self.null_mass.b = np.full(heads, 0.5413, dtype=dtype)
+        self.null_mass["b"] = np.full(heads, 0.5413, dtype=dtype)
+        # The checkpoint places the per-degree keys after the null-mass head.
+        self.key_projections = module_list(self, key_projections)
 
         # === Step 4. Head assignment and reflection signs ===
         # Amplitude channel c follows head c mod H. The fields read the bond
         # towards the center, and B_l(-u) = (-1)^l B_l(u).
-        self.head_index = np.arange(channels, dtype=np.int64) % heads
-        self.reflection_sign = np.concatenate(
-            [
-                np.full(2 * degree + 1, (-1.0) ** degree, dtype=dtype)
-                for degree in range(1, n_degree + 1)
-            ]
+        set_buffer(
+            self,
+            "head_index",
+            np.arange(channels, dtype=np.int64) % heads,
+            persistent=False,
+        )
+        set_buffer(
+            self,
+            "reflection_sign",
+            np.concatenate(
+                [
+                    np.full(2 * degree + 1, (-1.0) ** degree, dtype=dtype)
+                    for degree in range(1, n_degree + 1)
+                ]
+            ),
+            persistent=False,
         )
 
     @property
@@ -285,7 +310,7 @@ class BlockAttention(NativeOP):
         blocks = []
         for degree, projection in enumerate(self.key_projections, start=1):
             start, end = self.degree_offsets[degree : degree + 2]
-            block = projection.call(
+            block = projection(
                 xp.reshape(
                     moments[:, start:end],
                     (n_node, 2 * degree + 1, self.degree_channels[degree]),
@@ -302,15 +327,15 @@ class BlockAttention(NativeOP):
         return xp.concat(
             [
                 keys,
-                self.state_encoder.call(saturated),
-                self.hidden_state.call(saturated),
+                self.state_encoder(saturated),
+                self.hidden_state(saturated),
             ],
             axis=1,
         )
 
     def center_features(self, invariants: Any) -> Any:
         """Return the null-mass logits of every center with shape ``(N, H)``."""
-        return self.null_mass.call(soft_saturate(invariants, self.STATE_KNEE))
+        return self.null_mass(soft_saturate(invariants, self.STATE_KNEE))
 
     # === Edge evaluation ===
 
@@ -394,14 +419,12 @@ class BlockAttention(NativeOP):
             fields, (n_edge, (len(self.degree_channels) - 1) * heads)
         )
         hidden = (
-            hidden
-            + self.hidden_field.call(flat_fields)
-            + self.hidden_amplitude.call(saturated)
+            hidden + self.hidden_field(flat_fields) + self.hidden_amplitude(saturated)
         )
         logit = (
             xp.take(xp.sum(fields * gain[None], axis=1), head_index, axis=1)
             + state
-            + self.hidden_output.call(hidden * xp_sigmoid(hidden))
+            + self.hidden_output(hidden * xp_sigmoid(hidden))
         )
         rescaled = amplitude * (1.0 + block_envelope[:, None] * xp.tanh(logit))
 
@@ -413,7 +436,7 @@ class BlockAttention(NativeOP):
         denominator = (
             segment_sum(mass, dst, n_node) + softplus_t(centers) + self.NULL_FLOOR
         )
-        weighted = (mass * self.transport_radial.call(saturated))[:, None, :] * keys
+        weighted = (mass * self.transport_radial(saturated))[:, None, :] * keys
         reduced = segment_sum(
             xp.reshape(weighted, (n_edge, self.key_width)), dst, n_node
         )
@@ -427,7 +450,7 @@ class BlockAttention(NativeOP):
             size = 2 * degree + 1
             transported.append(
                 xp.reshape(
-                    output.call(reduced[:, start : start + size, :]),
+                    output(reduced[:, start : start + size, :]),
                     (n_node, size * self.degree_channels[degree]),
                 )
             )
@@ -442,13 +465,13 @@ class BlockAttention(NativeOP):
         dict[str, Any]
             Versioned configuration and parameters.
         """
-        layers: dict[str, Any] = {
+        layer_data: dict[str, Any] = {
             name: [layer.serialize() for layer in getattr(self, name)]
             for name in _LAYER_LISTS
         }
         for name in _SINGLE_LAYERS:
-            layers[name] = getattr(self, name).serialize()
-        layers["state_encoder"] = self.state_encoder.serialize()
+            layer_data[name] = getattr(self, name).serialize()
+        layer_data["state_encoder"] = self.state_encoder.serialize()
         return {
             "@class": "BlockAttention",
             "@version": 1,
@@ -456,7 +479,7 @@ class BlockAttention(NativeOP):
             "descriptor_dim": self.descriptor_dim,
             "precision": self.precision,
             "trainable": self.trainable,
-            "layers": layers,
+            "layers": layer_data,
             "@variables": {"adam_field_gain": to_numpy_array(self.adam_field_gain)},
         }
 
@@ -483,21 +506,27 @@ class BlockAttention(NativeOP):
         check_version_compatibility(data.pop("@version"), 1, 1)
         if data.pop("@class") != "BlockAttention":
             raise ValueError("Invalid serialized class for BlockAttention")
-        layers = data.pop("layers")
+        layer_data = data.pop("layers")
+        load_layer = layers(cls).NativeLayer.deserialize
         variables = data.pop("@variables")
         obj = cls(**data)
         for name in _LAYER_LISTS:
-            records = layers[name]
+            records = layer_data[name]
             if len(records) != len(getattr(obj, name)):
                 raise ValueError(
                     f"Serialized `{name}` holds {len(records)} layers, expected "
                     f"{len(getattr(obj, name))}."
                 )
-            setattr(obj, name, [NativeLayer.deserialize(record) for record in records])
+            setattr(obj, name, module_list(obj, [load_layer(r) for r in records]))
         for name in _SINGLE_LAYERS:
-            setattr(obj, name, NativeLayer.deserialize(layers[name]))
-        obj.state_encoder = SwiGLUMLP.deserialize(layers["state_encoder"])
-        obj.adam_field_gain = np.asarray(
-            variables["adam_field_gain"], dtype=PRECISION_DICT[obj.precision]
+            setattr(obj, name, load_layer(layer_data[name]))
+        obj.state_encoder = cls._mlp_cls.deserialize(layer_data["state_encoder"])
+        set_parameter(
+            obj,
+            "adam_field_gain",
+            np.asarray(
+                variables["adam_field_gain"], dtype=PRECISION_DICT[obj.precision]
+            ),
+            trainable=obj.trainable,
         )
         return obj

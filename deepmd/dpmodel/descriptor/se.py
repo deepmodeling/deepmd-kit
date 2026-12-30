@@ -1,21 +1,49 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Species-resolved environment rows and graph reductions for SE descriptors."""
+"""State, species-resolved environment rows and graph reductions for SE descriptors."""
 
 from __future__ import (
     annotations,
 )
 
+import itertools
 from typing import (
     TYPE_CHECKING,
+    Any,
     NamedTuple,
+    NoReturn,
 )
 
 import array_api_compat
+import numpy as np
 
+from deepmd.dpmodel import (
+    PRECISION_DICT,
+)
 from deepmd.dpmodel.array_api import (
+    Array,
     xp_add_at,
     xp_index_iota,
     xp_take_rows,
+)
+from deepmd.dpmodel.binding import (
+    layers,
+    parameter_list,
+    set_buffer,
+)
+from deepmd.dpmodel.common import (
+    to_numpy_array,
+)
+from deepmd.dpmodel.compression.tables import (
+    DPTabulate,
+)
+from deepmd.dpmodel.compression.tabulate import (
+    tabulate_points,
+)
+from deepmd.dpmodel.neighbor.env_mat import (
+    EnvMat,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
 )
 from deepmd.dpmodel.neighbor.graph.env import (
     slot_env_mat,
@@ -26,28 +54,332 @@ from deepmd.dpmodel.neighbor.graph.segment import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     type_slots,
 )
+from deepmd.dpmodel.neighbor.update_sel import (
+    UpdateSel,
+)
+from deepmd.dpmodel.nn.seed import (
+    child_seed,
+)
+from deepmd.dpmodel.stats.env_mat import (
+    EnvMatStatSe,
+)
+from deepmd.utils.version import (
+    check_version_compatibility,
+)
+
+from .base_descriptor import (
+    BaseDescriptor,
+)
+from .descriptor import (
+    neighbor_capacity,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Iterator,
     )
 
-    from deepmd.dpmodel.array_api import (
-        Array,
+    from deepmd.data.system import (
+        DeepmdDataSystem,
     )
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
+    from deepmd.utils.path import (
+        DPPath,
+    )
 
-    from .se_e2_a import (
-        DescrptSeA,
+    from .se_t_tebd import (
+        DescrptBlockSeTTebd,
+        DescrptSeTTebd,
     )
-    from .se_r import (
-        DescrptSeR,
+
+
+def load_se_tables(descriptor: SpeciesSE | DescrptSeTTebd, variables: dict) -> None:
+    """Restore the frozen spline coefficients and bounds in network order."""
+    descriptor.compress_data = parameter_list(
+        descriptor, variables["compress_data"], trainable=False
     )
-    from .se_t import (
-        DescrptSeT,
+    descriptor.compress_info = parameter_list(
+        descriptor, variables["compress_info"], trainable=False
     )
+    descriptor.compress = True
+
+
+def se_tables(descriptor: SpeciesSE | DescrptSeTTebd) -> dict:
+    """Return the spline arrays of a portable SE record."""
+    return {
+        "compress_data": [to_numpy_array(d) for d in descriptor.compress_data],
+        "compress_info": [to_numpy_array(i) for i in descriptor.compress_info],
+    }
+
+
+def compute_se_stats(
+    descriptor: SpeciesSE | DescrptBlockSeTTebd,
+    merged: Callable[[], list[dict]] | list[dict],
+    path: DPPath | None,
+) -> None:
+    """Normalize each element and slot in the descriptor's working precision."""
+    env_mat_stat = EnvMatStatSe(descriptor)
+    if path is not None:
+        path = path / env_mat_stat.get_hash()
+    env_mat_stat.load_or_compute_stats(merged, path)
+    descriptor.stats = env_mat_stat.stats
+    mean, stddev = env_mat_stat()
+    offset, scale = descriptor.get_stat_mean_and_stddev()
+    xp = array_api_compat.array_namespace(scale)
+    device = array_api_compat.device(scale)
+    if not descriptor.set_davg_zero:
+        offset = xp.asarray(mean, dtype=offset.dtype, copy=True, device=device)
+    scale = xp.asarray(stddev, dtype=scale.dtype, copy=True, device=device)
+    descriptor.set_stat_mean_and_stddev(offset, scale)
+
+
+class SpeciesSE(BaseDescriptor):
+    """Species-indexed scalar networks and normalized slots of SE-A, SE-R and SE-T."""
+
+    _pair_exclude_mask_cls = PairExcludeMask
+    _update_sel_cls = UpdateSel
+    _tabulate_points = staticmethod(tabulate_points)
+    uses_neighbor_slots = True
+
+    def __init__(
+        self,
+        *,
+        rcut: float,
+        rcut_smth: float,
+        sel: list[int],
+        neuron: list[int],
+        resnet_dt: bool,
+        trainable: bool,
+        exclude_types: list[list[int]] | list[tuple[int, int]],
+        env_protection: float,
+        set_davg_zero: bool,
+        activation_function: str,
+        precision: str,
+        type_map: list[str] | None,
+        seed: int | list[int] | None,
+        ndim: int,
+        components: int,
+    ) -> None:
+        self.rcut = rcut
+        self.rcut_smth = rcut_smth
+        self.sel = sel
+        self.nnei = neighbor_capacity(sel)
+        self.ntypes = len(sel)
+        self.neuron = neuron
+        self.resnet_dt = resnet_dt
+        self.trainable = trainable
+        self.env_protection = env_protection
+        self.set_davg_zero = set_davg_zero
+        self.activation_function = activation_function
+        self.precision = precision
+        self.type_map = type_map
+        self.compress = False
+        self.exclude_types = exclude_types
+        self.emask = self._pair_exclude_mask_cls(self.ntypes, self.exclude_types)
+
+        # The seed enumerates the Cartesian product with the last species
+        # varying fastest. NetworkCollection stores the first species fastest.
+        nn = layers(self)
+        embeddings = nn.NetworkCollection(
+            ntypes=self.ntypes, ndim=ndim, network_type="embedding_network"
+        )
+        for index, key in enumerate(itertools.product(range(self.ntypes), repeat=ndim)):
+            embeddings[key] = nn.EmbeddingNet(
+                1,
+                neuron,
+                activation_function,
+                resnet_dt,
+                precision,
+                seed=child_seed(seed, index),
+                trainable=trainable,
+            )
+        self.embeddings = embeddings
+        self.env_mat = EnvMat(rcut, rcut_smth, protection=env_protection)
+        shape = (self.ntypes, self.nnei, components)
+        dtype = PRECISION_DICT[precision]
+        self.set_stat_mean_and_stddev(
+            np.zeros(shape, dtype=dtype), np.ones(shape, dtype=dtype)
+        )
+        self.orig_sel = sel
+        self.sel_cumsum = [0, *np.cumsum(sel).tolist()]
+        self.ndescrpt = self.nnei * components
+
+    def reinit_exclude(
+        self, exclude_types: list[list[int]] | list[tuple[int, int]] = []
+    ) -> None:
+        self.exclude_types = exclude_types
+        self.emask.reinit(self.ntypes, self.exclude_types)
+
+    def __setitem__(self, key: str, value: Array) -> None:
+        if key in ("avg", "data_avg", "davg"):
+            set_buffer(self, "davg", value)
+        elif key in ("std", "data_std", "dstd"):
+            set_buffer(self, "dstd", value)
+        else:
+            raise KeyError(key)
+
+    def __getitem__(self, key: str) -> Array:
+        if key in ("avg", "data_avg", "davg"):
+            return self.davg
+        elif key in ("std", "data_std", "dstd"):
+            return self.dstd
+        else:
+            raise KeyError(key)
+
+    @property
+    def dim_out(self) -> int:
+        """Returns the output dimension of this descriptor."""
+        return self.get_dim_out()
+
+    def get_rcut(self) -> float:
+        """Return the cutoff radius in Å."""
+        return self.rcut
+
+    def get_rcut_smth(self) -> float:
+        """Return the start of the smooth cutoff in Å."""
+        return self.rcut_smth
+
+    def get_sel(self) -> list[int]:
+        """Return the neighbor capacity of each species."""
+        return self.sel
+
+    def supports_graph_vacuum(self) -> bool:
+        """Isolated centers retain all normalized vacant slots."""
+        return True
+
+    def mixed_types(self) -> bool:
+        """Use a separate neighbor quota for each species."""
+        return False
+
+    def has_message_passing(self) -> bool:
+        """SE features depend only on the immediate neighborhood."""
+        return False
+
+    def has_message_passing_across_ranks(self) -> bool:
+        """No layer exchanges node embeddings across ranks."""
+        return False
+
+    def need_sorted_nlist_for_lower(self) -> bool:
+        """External rows need no distance ordering before species selection."""
+        return False
+
+    def get_env_protection(self) -> float:
+        """Return the distance offset in the reciprocal radial feature."""
+        return self.env_protection
+
+    def share_params(
+        self, base_class: Any, shared_level: int, resume: bool = False
+    ) -> NoReturn:
+        """Parameter sharing requires a trainable backend."""
+        raise NotImplementedError
+
+    def get_ntypes(self) -> int:
+        """Return the number of species."""
+        return self.ntypes
+
+    def get_type_map(self) -> list[str] | None:
+        """Return the element names in network order, if specified."""
+        return self.type_map
+
+    def compute_input_stats(
+        self,
+        merged: Callable[[], list[dict]] | list[dict],
+        path: DPPath | None = None,
+    ) -> None:
+        """Estimate per-species environment statistics from samples or a cache."""
+        compute_se_stats(self, merged, path)
+
+    def set_stat_mean_and_stddev(self, mean: Array, stddev: Array) -> None:
+        """Set the per-species normalization for all occupied and vacant slots."""
+        self["davg"] = mean
+        self["dstd"] = stddev
+
+    def get_stat_mean_and_stddev(self) -> tuple[Array, Array]:
+        """Return the slot offsets and scales."""
+        return self.davg, self.dstd
+
+    @classmethod
+    def deserialize(cls, data: dict) -> SpeciesSE:
+        """Restore normalization, networks and optional spline tables."""
+        data = data.copy()
+        check_version_compatibility(data.pop("@version", 1), 3, 1)
+        data.pop("@class", None)
+        data.pop("type", None)
+        variables = data.pop("@variables")
+        embeddings = data.pop("embeddings")
+        data.pop("env_mat")
+        compress = data.pop("compress", None)
+        obj = cls(**data)
+        obj.set_stat_mean_and_stddev(variables["davg"], variables["dstd"])
+        obj.embeddings = layers(cls).NetworkCollection.deserialize(embeddings)
+        if compress is not None:
+            load_se_tables(obj, compress["@variables"])
+        return obj
+
+    @classmethod
+    def update_sel(
+        cls,
+        train_data: DeepmdDataSystem,
+        type_map: list[str] | None,
+        local_jdata: dict,
+    ) -> tuple[dict, float]:
+        """Estimate the neighbor capacity for each species."""
+        config = local_jdata.copy()
+        min_nbor_dist, config["sel"] = cls._update_sel_cls().update_one_sel(
+            train_data, type_map, config["rcut"], config["sel"], False
+        )
+        return config, min_nbor_dist
+
+
+class RadialEmbeddingSE(SpeciesSE):
+    """SE-A and SE-R embed radial inputs indexed by neighbor or center-neighbor type."""
+
+    type_one_side: bool
+
+    def enable_compression(
+        self,
+        min_nbor_dist: float,
+        table_extrapolate: float = 5,
+        table_stride_1: float = 0.01,
+        table_stride_2: float = 0.1,
+        check_frequency: int = -1,
+    ) -> None:
+        """Tabulate the scalar network for each species or ordered species pair."""
+        if self.compress:
+            raise ValueError("Compression is already enabled.")
+        table = DPTabulate(
+            self, self.neuron, self.type_one_side, self.activation_function
+        )
+        lower, upper = table.build(
+            min_nbor_dist, table_extrapolate, table_stride_1, table_stride_2
+        )
+        data = []
+        info = []
+        dtype = self.davg.dtype
+        # NetworkCollection stores the center index as the fastest axis.
+        centers = (-1,) if self.type_one_side else range(self.ntypes)
+        for neighbor, center in itertools.product(range(self.ntypes), centers):
+            key = f"filter_{center}_net_{neighbor}"
+            data.append(np.asarray(table.data[key], dtype=dtype))
+            info.append(
+                np.asarray(
+                    [
+                        lower[key],
+                        upper[key],
+                        upper[key] * table_extrapolate,
+                        table_stride_1,
+                        table_stride_2,
+                        check_frequency,
+                    ],
+                    dtype=dtype,
+                )
+            )
+        self.compress_data = data
+        self.compress_info = info
+        self.compress = True
 
 
 class SeGraphEnv(NamedTuple):
@@ -69,7 +401,7 @@ class SeGraphEnv(NamedTuple):
 
 
 def se_graph_env(
-    descriptor: DescrptSeA | DescrptSeR | DescrptSeT,
+    descriptor: SpeciesSE,
     graph: NeighborGraph,
     atype: Array,
     *,
@@ -127,7 +459,7 @@ def se_graph_env(
 
 
 def se_embedding(
-    descriptor: DescrptSeA | DescrptSeR | DescrptSeT,
+    descriptor: SpeciesSE,
     key: tuple[int, ...],
     inputs: Array,
     *,
@@ -135,7 +467,7 @@ def se_embedding(
 ) -> Array:
     """Evaluate scalar inputs in the species network or its tabulated form."""
     if not descriptor.compress:
-        return descriptor.embeddings[key].call(inputs)
+        return descriptor.embeddings[key](inputs)
 
     # Tables follow NetworkCollection order, with the first species varying
     # fastest. A fully excluded network can have an empty table in a record.
@@ -158,7 +490,7 @@ def se_embedding(
 
 
 def _embed(
-    descriptor: DescrptSeA | DescrptSeR,
+    descriptor: RadialEmbeddingSE,
     species: int,
     group: SeGraphEnv,
     atype: Array,
@@ -263,7 +595,7 @@ def _project_blocks(
 
 
 def _species_sum(
-    descriptor: DescrptSeA | DescrptSeR,
+    descriptor: RadialEmbeddingSE,
     species: int,
     group: SeGraphEnv,
     atype: Array,
@@ -286,7 +618,7 @@ def _species_sum(
 
 
 def se_graph_sum(
-    descriptor: DescrptSeA | DescrptSeR,
+    descriptor: RadialEmbeddingSE,
     graph: NeighborGraph,
     atype: Array,
     *,

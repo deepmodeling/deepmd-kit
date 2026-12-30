@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
     Any,
+    ClassVar,
 )
 
 import array_api_compat
@@ -17,6 +18,9 @@ from deepmd.dpmodel import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
+)
+from deepmd.dpmodel.binding import (
+    set_buffer,
 )
 from deepmd.dpmodel.common import (
     cast_precision,
@@ -126,6 +130,13 @@ class PolarFitting(GeneralFitting):
             this value will be used as the default value for the frame parameter in the fitting net.
     """
 
+    output_kind: ClassVar[str] = "polar"
+    requires_rotation: ClassVar[bool] = True
+
+    _variable_names = (*GeneralFitting._variable_names, "constant_matrix")
+    scale: Array
+    constant_matrix: Array
+
     def __init__(
         self,
         ntypes: int,
@@ -176,9 +187,15 @@ class PolarFitting(GeneralFitting):
                 raise ValueError(
                     "Scale must be a list of float of length ntypes or a float."
                 )
-        self.scale = np.array(scale, dtype=GLOBAL_NP_FLOAT_PRECISION).reshape(ntypes, 1)
+        set_buffer(
+            self,
+            "scale",
+            np.array(scale, dtype=GLOBAL_NP_FLOAT_PRECISION).reshape(ntypes, 1),
+        )
         self.shift_diag = shift_diag
-        self.constant_matrix = np.zeros(ntypes, dtype=GLOBAL_NP_FLOAT_PRECISION)
+        set_buffer(
+            self, "constant_matrix", np.zeros(ntypes, dtype=GLOBAL_NP_FLOAT_PRECISION)
+        )
         super().__init__(
             var_name="polar",
             ntypes=ntypes,
@@ -211,18 +228,6 @@ class PolarFitting(GeneralFitting):
             if self.fit_diag
             else self.embedding_width * self.embedding_width
         )
-
-    def __setitem__(self, key: str, value: Array) -> None:
-        if key in ["constant_matrix"]:
-            self.constant_matrix = value
-        else:
-            super().__setitem__(key, value)
-
-    def __getitem__(self, key: str) -> Array:
-        if key in ["constant_matrix"]:
-            return self.constant_matrix
-        else:
-            return super().__getitem__(key)
 
     def serialize(self) -> dict:
         data = super().serialize()
@@ -269,26 +274,25 @@ class PolarFitting(GeneralFitting):
         assert self.mixed_types, "Only models in mixed types can perform type changing!"
         remap_index, has_new_type = get_index_between_two_maps(self.type_map, type_map)
         super().change_type_map(type_map=type_map)
+        scale, constant = self.scale, self.constant_matrix
         if has_new_type:
-            xp = array_api_compat.array_namespace(self.scale)
+            xp = array_api_compat.array_namespace(scale)
             extend_shape = [len(type_map), *list(self.scale.shape[1:])]
             extend_scale = xp.ones(
                 extend_shape,
                 dtype=self.scale.dtype,
                 device=array_api_compat.device(self.scale),
             )
-            self.scale = xp.concat([self.scale, extend_scale], axis=0)
+            scale = xp.concat([scale, extend_scale], axis=0)
             extend_shape = [len(type_map), *list(self.constant_matrix.shape[1:])]
             extend_constant_matrix = xp.zeros(
                 extend_shape,
                 dtype=self.constant_matrix.dtype,
                 device=array_api_compat.device(self.constant_matrix),
             )
-            self.constant_matrix = xp.concat(
-                [self.constant_matrix, extend_constant_matrix], axis=0
-            )
-        self.scale = self.scale[remap_index]
-        self.constant_matrix = self.constant_matrix[remap_index]
+            constant = xp.concat([constant, extend_constant_matrix], axis=0)
+        set_buffer(self, "scale", scale[remap_index])
+        set_buffer(self, "constant_matrix", constant[remap_index])
 
     @cast_precision
     def call(

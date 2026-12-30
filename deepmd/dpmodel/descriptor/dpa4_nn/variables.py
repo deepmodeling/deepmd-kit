@@ -17,6 +17,7 @@ from deepmd.dpmodel.nn.network import (
 if TYPE_CHECKING:
     from collections.abc import (
         Iterable,
+        Iterator,
     )
 
     import numpy as np
@@ -37,30 +38,29 @@ def variables_with_prefix(
     }
 
 
+def _checkpoint_children(
+    owner: NativeOP, names: Iterable[str], lists: Iterable[str]
+) -> Iterator[tuple[str, Any]]:
+    """Yield the active children in flat checkpoint order."""
+    for name in names:
+        module = getattr(owner, name)
+        if module is not None and not isinstance(module, Identity):
+            yield name, module
+    for name in lists:
+        for index, layer in enumerate(getattr(owner, name) or ()):
+            if layer is not None and not isinstance(layer, Identity):
+                yield f"{name}.{index}", layer
+
+
 def collect_module_variables(
     owner: NativeOP, names: Iterable[str], lists: Iterable[str] = ()
 ) -> dict[str, np.ndarray]:
     """Flatten configured modules and module lists under their state-dict names."""
-    variables = {}
-
-    def collect(name: str, module: Any) -> None:
-        if module is not None and not isinstance(module, Identity):
-            for key, value in module.serialize()["@variables"].items():
-                variables[f"{name}.{key}"] = value
-
-    for name in names:
-        collect(name, getattr(owner, name))
-    for name in lists:
-        for index, layer in enumerate(getattr(owner, name) or ()):
-            collect(f"{name}.{index}", layer)
-    return variables
-
-
-def restore_module(module: Any, variables: dict[str, np.ndarray], name: str) -> Any:
-    """Restore the variables of a module under its checkpoint name."""
-    record = module.serialize()
-    record["@variables"] = variables_with_prefix(variables, f"{name}.")
-    return type(module).deserialize(record)
+    return {
+        f"{name}.{key}": value
+        for name, module in _checkpoint_children(owner, names, lists)
+        for key, value in module.serialize()["@variables"].items()
+    }
 
 
 def restore_module_variables(
@@ -69,15 +69,6 @@ def restore_module_variables(
     names: Iterable[str],
     lists: Iterable[str] = (),
 ) -> None:
-    """Rebuild configured modules with the checkpoint variables and backend types."""
-    for name in names:
-        module = getattr(owner, name)
-        if module is not None:
-            setattr(owner, name, restore_module(module, variables, name))
-    for name in lists:
-        layers = getattr(owner, name)
-        if layers is None:
-            continue
-        for index, layer in enumerate(layers):
-            if layer is not None:
-                layers[index] = restore_module(layer, variables, f"{name}.{index}")
+    """Load the flat checkpoint into the configured children and module lists."""
+    for name, module in _checkpoint_children(owner, names, lists):
+        module._load_variables(variables_with_prefix(variables, f"{name}."))

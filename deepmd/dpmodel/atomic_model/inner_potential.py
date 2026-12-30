@@ -25,6 +25,9 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_asarray_nodetach,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+)
 from deepmd.dpmodel.common import (
     PRECISION_DICT,
     NativeOP,
@@ -301,12 +304,8 @@ class InnerPotential(NativeOP):
         and positive.
     """
 
-    # Rebuilt from ``type_map``, ``mode`` and ``truncation`` by ``__init__``
-    # and ``change_type_map``, so a wrapped backend keeps them out of its
-    # checkpoints.
-    CONFIG_DERIVED_ARRAYS = ("pair_table",)
-
     SUPPORTED_MODES = ("ZBL", "NLH")
+    pair_table: Array
 
     def __init__(
         self,
@@ -329,7 +328,7 @@ class InnerPotential(NativeOP):
         self.precision = np.dtype(get_promoted_dtype(PRECISION_DICT[precision])).name
         self.change_type_map(type_map)
 
-    def _build_table(self, type_map: list[str]) -> Array:
+    def _build_table(self, type_map: list[str]) -> np.ndarray:
         """Build the aligned rows [A, c, R, -V'''(R)/6, padding, A exp(-cR)]."""
         series = self._series_constants(type_map)
         table = np.zeros((series.shape[0], _PAIR_ROW), dtype=np.float64)
@@ -351,7 +350,7 @@ class InnerPotential(NativeOP):
                 f"Bridging truncation {self.truncation} produces non-finite pair "
                 f"coefficients in {self.precision} for type map {type_map}."
             )
-        return self._in_namespace_of(table, getattr(self, "pair_table", None))
+        return table
 
     def _series_constants(self, type_map: list[str]) -> np.ndarray:
         """Build the four amplitudes and inverse screening lengths per pair in FP64.
@@ -381,28 +380,6 @@ class InnerPotential(NativeOP):
         )
         table[:ntypes, :ntypes, _SERIES_TERMS:] = rate
         return table.reshape(-1, 2 * _SERIES_TERMS)
-
-    @staticmethod
-    def _in_namespace_of(table: np.ndarray, like: Array | None) -> Array:
-        """Place a NumPy table in the namespace and device of another array.
-
-        Parameters
-        ----------
-        table : np.ndarray
-            The table to place.
-        like : Array, optional
-            The array whose namespace and device the result adopts. ``None``
-            returns the table unchanged.
-
-        Returns
-        -------
-        Array
-            The table, in ``like``'s namespace and on its device.
-        """
-        if like is None:
-            return table
-        xp = array_api_compat.array_namespace(like)
-        return xp.asarray(table, device=array_api_compat.device(like))
 
     @staticmethod
     def _lookup_from_type_map(type_map: list[str]) -> np.ndarray:
@@ -448,7 +425,8 @@ class InnerPotential(NativeOP):
         table = self._build_table(type_map)
         self.type_map = list(type_map)
         self.ntypes = len(type_map)
-        self.pair_table = table
+        # The element order and truncation fully determine the coefficients.
+        set_buffer(self, "pair_table", table, persistent=False)
 
     def call(
         self,
@@ -557,6 +535,8 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
         If the potential ends at or beyond ``rcut`` for some pair.
     """
 
+    _potential_cls = InnerPotential
+
     def __init__(
         self,
         type_map: list[str],
@@ -568,7 +548,7 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
         **kwargs: Any,
     ) -> None:
         super().__init__(type_map, **kwargs)
-        self.potential = InnerPotential(
+        self.potential = self._potential_cls(
             type_map=list(type_map),
             mode=mode,
             truncation=truncation,
@@ -740,7 +720,7 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
         self.check_graph_selection(graph)
         xp = array_api_compat.array_namespace(graph.edge_vec)
         n_node = atype.shape[0]
-        energy = self.potential.call(
+        energy = self.potential(
             graph.edge_vec,
             graph.edge_index,
             atype,

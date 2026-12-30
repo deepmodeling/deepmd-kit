@@ -53,9 +53,6 @@ namespace dpa4 {
 constexpr unsigned kFullMask = 0xffffffffu;
 constexpr int kWarp = 32;
 
-/// Largest supported spherical-harmonic degree.
-constexpr int kMaxL = 6;
-
 /// Packed SO(3) coefficient count of a node feature, ``(lmax + 1)^2``.
 template <int L>
 constexpr int packed_dim() {

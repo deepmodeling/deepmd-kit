@@ -2,39 +2,32 @@
 #include "pair_deepspin.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <limits>
 
 #include "atom.h"
 #include "error.h"
-#include "pt2_metadata.h"
 
 using namespace LAMMPS_NS;
 
 PairDeepSpin::PairDeepSpin(LAMMPS* lmp)
     : PairModelHost(lmp, ModelStyle::DeepSpin) {}
 
-void PairDeepSpin::parse_options(int narg,
-                                 char** arg,
-                                 int iarg,
-                                 Keyword is_key) {
-  PairDeepBaseModel::parse_options(narg, arg, iarg, is_key);
-  // The driving model and all deviation models share one physical list.
+void PairDeepSpin::settings(int narg, char** arg) {
+  PairModelHost::settings(narg, arg);
+  // A shared physical neighbor list must cover every model's virtual sites.
   virtual_scale.clear();
-  for (int i = 0; i < iarg; ++i) {
-    const auto& model = i == 0 ? *primary : ensemble[i - 1];
-    const std::string path(arg[i]);
-    if (model.uses_native_spin_scheme()) {
-      continue;
-    }
-    const auto values = pt2_virtual_scale(path);
-    if (values.size() != static_cast<std::size_t>(model.numb_types())) {
-      error->one(FLERR, "Cannot read the per-type virtual_scale from " + path);
-    }
+  const auto include = [this](const deepmd_compat::DeepSpin& model) {
+    const auto& values = model.virtual_scale();
     virtual_scale.resize(std::max(virtual_scale.size(), values.size()));
     for (std::size_t t = 0; t < values.size(); ++t) {
       virtual_scale[t] = std::max(virtual_scale[t], std::abs(values[t]));
     }
+  };
+  include(*primary);
+  for (const auto& model : ensemble) {
+    include(model);
   }
 }
 

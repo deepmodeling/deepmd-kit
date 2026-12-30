@@ -10,6 +10,9 @@ from copy import (
 from functools import (
     cached_property,
 )
+from itertools import (
+    count,
+)
 from pathlib import (
     Path,
 )
@@ -19,6 +22,7 @@ from typing import (
 )
 
 import h5py
+import ml_dtypes
 import numpy as np
 import yaml
 
@@ -46,6 +50,7 @@ def model_constants(model: Any) -> dict[str, Any]:
     from deepmd.dpmodel.model.base_model import (
         get_property_var_name,
         graph_model,
+        model_output_kind,
     )
 
     def values(default: Any) -> list[float] | None:
@@ -55,7 +60,8 @@ def model_constants(model: Any) -> dict[str, Any]:
 
     model = graph_model(model)
     variable = get_property_var_name(model)
-    return {
+    metadata = {
+        "output_kind": model_output_kind(model),
         "type_map": list(model.get_type_map()),
         "rcut": model.get_rcut(),
         "sel": list(model.get_sel()),
@@ -68,11 +74,15 @@ def model_constants(model: Any) -> dict[str, Any]:
         "is_spin": model.has_spin(),
         "has_grid": model.has_grid(),
         "dim_chg_spin": model.get_dim_chg_spin(),
+        "has_chg_spin_ebd": model.has_chg_spin_ebd(),
         "default_chg_spin": values(model.get_default_chg_spin()),
         "var_name": variable,
         "task_dim": model.get_task_dim() if variable is not None else None,
         "intensive": model.get_intensive() if variable is not None else False,
     }
+    if metadata["is_spin"]:
+        metadata["use_spin"] = [bool(value) for value in model.spin.use_spin]
+    return metadata
 
 
 def traverse_model_dict(
@@ -304,24 +314,12 @@ def record_to_array(value: Any) -> Any:
     return array.reshape(value.get("shape", array.shape))
 
 
-class Counter:
-    """A callable counter.
-
-    Examples
-    --------
-    >>> counter = Counter()
-    >>> counter()
-    0
-    >>> counter()
-    1
-    """
-
-    def __init__(self) -> None:
-        self.count = -1
-
-    def __call__(self) -> int:
-        self.count += 1
-        return self.count
+def _read_variable(dataset: h5py.Dataset) -> np.ndarray:
+    """Restore annotated storage types that HDF5 cannot represent natively."""
+    value = dataset[()]
+    if value.dtype.type is np.uint16 and dataset.attrs.get("dtype") == "bfloat16":
+        return value.astype(np.uint16, copy=False).view(ml_dtypes.bfloat16)
+    return value
 
 
 def save_dp_model(filename: str, model_dict: dict) -> None:
@@ -345,13 +343,21 @@ def save_dp_model(filename: str, model_dict: dict) -> None:
         "time": str(datetime.datetime.now(tz=datetime.timezone.utc)),
     }
     if filename_extension == ".dp":
-        variable_counter = Counter()
+        index = count()
         with h5py.File(filename, "w") as f:
+
+            def save_variable(value: Any) -> str:
+                name = f"variable_{next(index):04d}"
+                if getattr(value, "dtype", None) == ml_dtypes.bfloat16:
+                    # Store the exact bits with a type tag. HDF5 otherwise
+                    # reads this array as untyped two-byte records.
+                    dataset = f.create_dataset(name, data=value.view(np.uint16))
+                    dataset.attrs["dtype"] = "bfloat16"
+                    return dataset.name
+                return f.create_dataset(name, data=value).name
+
             model_dict = traverse_model_dict(
-                _copy_model_containers(model_dict),
-                lambda x: (
-                    f.create_dataset(f"variable_{variable_counter():04d}", data=x).name
-                ),
+                _copy_model_containers(model_dict), save_variable
             )
             save_dict = {
                 **extra_dict,
@@ -389,7 +395,7 @@ def load_dp_model(filename: str) -> dict:
     if filename_extension == ".dp":
         with h5py.File(filename, "r") as f:
             model_dict = json.loads(f.attrs["json"])
-            model_dict = traverse_model_dict(model_dict, lambda x: f[x][()].copy())
+            model_dict = traverse_model_dict(model_dict, lambda x: _read_variable(f[x]))
     elif filename_extension in {".yaml", ".yml"}:
         with open(filename) as f:
             model_dict = yaml.safe_load(f)

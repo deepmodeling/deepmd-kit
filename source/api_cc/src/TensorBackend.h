@@ -28,8 +28,8 @@ class DeepTensorBackend {
   std::string type_map;
 };
 
-namespace ptexpt {
+namespace runtime {
 class ModelPackage;
 std::shared_ptr<DeepTensorBackend> load_tensor(ModelPackage& package);
-}  // namespace ptexpt
+}  // namespace runtime
 }  // namespace deepmd

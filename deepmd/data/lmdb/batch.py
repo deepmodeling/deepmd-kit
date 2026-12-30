@@ -11,22 +11,24 @@ from typing import (
 import lmdb
 import numpy as np
 
+from deepmd.data.batch import (
+    padded_hessian,
+)
 from deepmd.data.distance import (
     compute_min_pair_margin_batch,
 )
 from deepmd.data.fields import (
     batch_find_flag,
     frame_type_counts,
+    requirement_dtype,
 )
 
 from .fields import (
     LmdbDecodeConfig,
     _derived_half_thresholds,
     _periodic_cells,
-    _requirement_dtype,
     _resolve_frame_dtype,
     decode_lmdb_frame,
-    padded_hessian,
 )
 from .layout import (
     BatchLayout,
@@ -270,9 +272,7 @@ def decode_lmdb_batch(
                     config.dataset,
                 ).reshape(-1)
                 if frame["find_hessian"]
-                else np.zeros(
-                    (3 * layout.width) ** 2, dtype=_requirement_dtype(hessian)
-                )
+                else np.zeros((3 * layout.width) ** 2, dtype=requirement_dtype(hessian))
             )
         if batch is None:
             batch = _allocate_lmdb_batch(frame, batch_size, layout)
@@ -474,7 +474,7 @@ def collate_lmdb_frames(
 ) -> dict[str, Any]:
     """Stack decoded NumPy frames into a single batch dictionary.
 
-    Conventions match :func:`deepmd.dpmodel.batch.normalize_batch`:
+    Conventions match :func:`deepmd.data.batch.normalize_batch`:
     ``fid`` is collected as a list, ``type`` is dropped in favor of
     ``atype``, and arrays are stacked along axis 0. For registered fields,
     a mixed ``find_*`` flag is a vector aligned with the frame axis. An

@@ -240,7 +240,12 @@ class MFTFineTuner:
 
     def checkpoint(self) -> str:
         """Locate the final checkpoint of this joint training run."""
-        path = Path(self.output_dir) / f"model.ckpt-{self.max_steps}.pt"
+        from deepmd.train.storage import (
+            CheckpointStore,
+        )
+
+        store = CheckpointStore(Path(self.output_dir) / "model.ckpt")
+        path = store.path_for(self.max_steps)
         if not path.is_file():
             raise RuntimeError(
                 f"Expected checkpoint {path} not found. Call fit() first."

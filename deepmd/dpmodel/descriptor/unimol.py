@@ -24,6 +24,7 @@ from typing import (
 )
 
 import array_api_compat
+import numpy as np
 
 from deepmd.dpmodel.array_api import (
     Array,
@@ -31,15 +32,18 @@ from deepmd.dpmodel.array_api import (
     xp_take_along_axis,
     xp_take_rows,
 )
+from deepmd.dpmodel.binding import (
+    layers,
+    set_buffer,
+)
 from deepmd.dpmodel.common import (
-    NativeOP,
     cast_precision,
     get_xp_precision,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
 )
-from deepmd.dpmodel.descriptor.make_base_descriptor import (
+from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
 )
 from deepmd.dpmodel.descriptor.unimol_nn import (
@@ -54,9 +58,6 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     expand_node_values,
     frame_id_from_n_node,
-)
-from deepmd.dpmodel.nn.network import (
-    NativeLayer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -90,7 +91,7 @@ def gather_atom_rows(values: Array, rows: Array) -> Array:
 
 
 @BaseDescriptor.register("unimol")
-class DescrptUniMol(NativeOP, BaseDescriptor):
+class DescrptUniMol(BaseDescriptor):
     r"""Uni-Mol v1 transformer backbone.
 
     Every atom attends to every other atom; geometry enters only through
@@ -120,11 +121,8 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
     activation_function : str
         Activation of the blocks and heads. Uni-Mol uses the exact GELU.
     dropout, emb_dropout, attention_dropout, activation_dropout : float
-        Dropout rates. They are applied here, by the shared encoder, when the
-        arrays are torch tensors and the module is in training mode. Inference
-        is the identity, and training on any other array namespace raises
-        ``NotImplementedError`` rather than silently dropping the
-        regularisation (see ``unimol_nn.encoder.dropout``).
+        Dropout rates for PyTorch training. Inference is deterministic.
+        The NumPy encoder rejects training with a nonzero dropout rate.
     no_final_head_layer_norm : bool
         Skip the layer norm on the pair delta. Upstream builds that norm unless
         its weight is negative.
@@ -145,6 +143,10 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
     seed : int, optional
         Random seed for initialization.
     """
+
+    _gaussian_cls = GaussianLayer
+    _projection_cls = NonLinearHead
+    _encoder_cls = TransformerEncoderWithPair
 
     def __init__(
         self,
@@ -171,7 +173,6 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
         **kwargs: float | str | bool,
     ) -> None:
         del kwargs
-        self.type_map = list(type_map)
         self.encoder_layers = encoder_layers
         self.encoder_embed_dim = encoder_embed_dim
         self.encoder_ffn_embed_dim = encoder_ffn_embed_dim
@@ -196,42 +197,30 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
         self.vocabulary = type_map_tokens or unimol_vocabulary()
         self.ntokens = len(self.vocabulary)
 
-        import numpy as np
+        self.change_type_map(type_map)
 
-        token_of = {sym: i for i, sym in enumerate(self.vocabulary)}
-        self.pad_idx = token_of["[PAD]"]
-        self.bos_idx = token_of["[CLS]"]
-        self.eos_idx = token_of["[SEP]"]
-        self.unk_idx = token_of["[UNK]"]
-        # type id -> Uni-Mol token id; unknown elements fall back to [UNK].
-        self.type_to_token = np.array(
-            [token_of.get(sym, self.unk_idx) for sym in self.type_map], dtype=np.int64
-        )
-
-        # A layer exposes the token embedding as trainable weights. PyTorch
-        # registers bare arrays as buffers that receive no gradient.
-        self.embed_tokens = NativeLayer(
+        self.embed_tokens = layers(self).NativeLayer(
             self.ntokens,
             encoder_embed_dim,
             bias=False,
             precision=precision,
             seed=child_seed(seed, 0),
         )
-        self.gbf = GaussianLayer(
+        self.gbf = self._gaussian_cls(
             gaussian_kernels,
             self.ntokens**2,
             single_precision_basis=single_precision_basis,
             precision=precision,
             seed=child_seed(seed, 1),
         )
-        self.gbf_proj = NonLinearHead(
+        self.gbf_proj = self._projection_cls(
             gaussian_kernels,
             encoder_attention_heads,
             activation_function,
             precision=precision,
             seed=child_seed(seed, 2),
         )
-        self.encoder = TransformerEncoderWithPair(
+        self.encoder = self._encoder_cls(
             encoder_layers=encoder_layers,
             embed_dim=encoder_embed_dim,
             ffn_embed_dim=encoder_ffn_embed_dim,
@@ -334,7 +323,7 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
         return [], []
 
     def share_params(self, base_class, shared_level, resume=False) -> None:  # noqa: ANN001
-        """Parameter sharing is implemented by the PyTorch-Exportable wrapper."""
+        """Parameter sharing requires a trainable module."""
         raise NotImplementedError
 
     def change_type_map(
@@ -345,13 +334,14 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
         The token embedding itself is indexed by Uni-Mol token, not by deepmd
         type, so only the lookup table changes.
         """
-        import numpy as np
-
-        token_of = {sym: i for i, sym in enumerate(self.vocabulary)}
         self.type_map = list(type_map)
-        self.type_to_token = np.array(
-            [token_of.get(sym, self.unk_idx) for sym in self.type_map], dtype=np.int64
-        )
+        token_of = {sym: i for i, sym in enumerate(self.vocabulary)}
+        self.pad_idx = token_of["[PAD]"]
+        self.bos_idx = token_of["[CLS]"]
+        self.eos_idx = token_of["[SEP]"]
+        self.unk_idx = token_of["[UNK]"]
+        tokens = [token_of.get(sym, self.unk_idx) for sym in self.type_map]
+        set_buffer(self, "type_to_token", np.asarray(tokens, dtype=np.int64))
 
     @classmethod
     def update_sel(cls, train_data, type_map, local_jdata: dict) -> tuple[dict, None]:  # noqa: ANN001
@@ -437,8 +427,6 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
         else:
             centroid = xp.zeros((nf, 3), dtype=coord.dtype, device=dev)
 
-        # The lookup table is plain integer data rather than a parameter, so it
-        # does not travel with the module and has to be placed explicitly.
         token_table = xp.asarray(self.type_to_token, device=dev)
         atom_tokens = xp.take(token_table, xp.reshape(atype, (-1,)), axis=0)
         atom_tokens = xp.reshape(atom_tokens, (nf, nloc))
@@ -517,8 +505,7 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
         bias = self.gbf_proj(self.gbf(dist, edge_type))
         bias = xp.reshape(xp.permute_dims(bias, (0, 3, 1, 2)), (-1, nt, nt))
 
-        # ``training`` exists only once the PyTorch-Exportable wrapper has made
-        # this a torch module; on the array-API path it is always inference.
+        # The NumPy reference always evaluates without dropout.
         x, pair_rep, delta_pair_rep, x_norm, delta_pair_norm = self.encoder(
             emb, bias, padding_mask, training=bool(getattr(self, "training", False))
         )
@@ -534,14 +521,21 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
             "delta_pair_norm": delta_pair_norm,
         }
 
-    def forward_tokens_graph(
-        self, graph: NeighborGraph, atype: Array, comm_dict: dict | None = None
-    ) -> dict[str, Array]:
-        """Recover each molecule's token sequence from its compact physical nodes.
+    def call_graph(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        type_embedding: Array | None = None,
+        comm_dict: dict | None = None,
+        *,
+        return_tokens: bool = False,
+    ) -> GraphFeatures | dict[str, Array]:
+        """Return physical atom features or complete sequences for pretraining.
 
         The input width fixes the distance columns even when every frame has
-        padding. Only the atom rows are gathered after the heads read the pair
-        channels, so BOS and EOS remain part of the distance predictions.
+        padding. With ``return_tokens=True``, the pretraining heads read the
+        complete pair channels before gathering the physical atom rows, so
+        BOS and EOS remain part of the distance predictions.
         """
         if graph.coord is None or graph.token_mask is None:
             raise ValueError("Uni-Mol requires molecular coordinates and a token mask")
@@ -559,23 +553,15 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
         rows = rows + frame * width - xp_take_rows(starts, frame)
         coord = expand_node_values(graph.coord, rows, nf * width)
         types = expand_node_values(atype, rows, nf * width)
-        return self._encode_tokens(
+        out = self._encode_tokens(
             xp.reshape(coord, (nf, width, 3)),
             xp.reshape(types, (nf, width)),
             counts,
             positions,
             rows,
         )
-
-    def call_graph(
-        self,
-        graph: NeighborGraph,
-        atype: Array,
-        type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
-    ) -> GraphFeatures:
-        """Return one embedding for each physical node in the graph."""
-        out = self.forward_tokens_graph(graph, atype, comm_dict)
+        if return_tokens:
+            return out
         node = gather_atom_rows(out["node_ebd"][:, 1:-1, :], out["atom_rows"])
         return GraphFeatures.for_fitting(node)
 
@@ -646,8 +632,8 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
         gbf_proj = data.pop("gbf_proj")
         encoder = data.pop("encoder")
         obj = cls(**data)
-        obj.embed_tokens = NativeLayer.deserialize(embed_tokens)
-        obj.gbf = GaussianLayer.deserialize(gbf)
-        obj.gbf_proj = NonLinearHead.deserialize(gbf_proj)
-        obj.encoder = TransformerEncoderWithPair.deserialize(encoder)
+        obj.embed_tokens = layers(cls).NativeLayer.deserialize(embed_tokens)
+        obj.gbf = cls._gaussian_cls.deserialize(gbf)
+        obj.gbf_proj = cls._projection_cls.deserialize(gbf_proj)
+        obj.encoder = cls._encoder_cls.deserialize(encoder)
         return obj

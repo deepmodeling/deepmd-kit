@@ -5,10 +5,10 @@ import types
 
 import pytest
 
-from deepmd.dpmodel.train import (
+from deepmd.train import (
     TrainingTimer,
 )
-from deepmd.dpmodel.train import timing as timing_module
+from deepmd.train import timing as timing_module
 
 
 class FakeClock:

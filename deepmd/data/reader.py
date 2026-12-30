@@ -30,6 +30,7 @@ from deepmd.data.fields import (
     canonical_data_key,
     frame_major_extent,
     frame_type_counts,
+    type_remap,
 )
 from deepmd.data.sampling import (
     FrameSelection,
@@ -107,27 +108,21 @@ class DeepmdData:
             assert len(self.type_map) >= max(self.atom_type) + 1
         # check pbc
         self.pbc = self._check_pbc(root)
-        # enforce type_map if necessary
-        self.enforce_type_map = False
-        if type_map is not None and self.type_map is not None and len(type_map):
-            missing_elements = [elem for elem in self.type_map if elem not in type_map]
+        self.type_idx_map = type_remap(self.type_map, type_map)
+        if self.type_idx_map is not None:
+            missing_elements = [
+                name
+                for name, index in zip(self.type_map, self.type_idx_map, strict=True)
+                if index < 0
+            ]
             if missing_elements:
                 raise ValueError(
                     f"Elements {missing_elements} are not present in the provided `type_map`."
                 )
+            # A vacant slot has index -1 in both source and model order.
+            self.type_idx_map = np.append(self.type_idx_map, np.int32(-1))
             if not self.mixed_type:
-                old_to_new_type_idx = np.array(
-                    [type_map.index(name) for name in self.type_map], dtype=np.int32
-                )
-                self.atom_type = old_to_new_type_idx[self.atom_type].astype(np.int32)
-            else:
-                self.enforce_type_map = True
-                sorter = np.argsort(type_map)
-                self.type_idx_map = np.empty(len(self.type_map) + 1, dtype=np.int32)
-                self.type_idx_map[:-1] = sorter[
-                    np.searchsorted(type_map, self.type_map, sorter=sorter)
-                ]
-                self.type_idx_map[-1] = -1  # Virtual atom.
+                self.atom_type = self.type_idx_map[self.atom_type]
             self.type_map = type_map
         # Unnamed mixed systems index the model map; their type.raw contains
         # only placeholders. Non-mixed systems retain their own numeric domain,
@@ -884,19 +879,19 @@ class DeepmdData:
         directory = rows.source.directory
         types = rows.atom_types(self.natoms)
         ntypes = self.get_ntypes()
-        limit = len(self.type_idx_map) - 1 if self.enforce_type_map else ntypes
+        limit = len(self.type_idx_map) - 1 if self.type_idx_map is not None else ntypes
         if types.dtype.kind not in "iuf" or not np.all((types >= -1) & (types < limit)):
             raise ValueError(
                 f"Mixed atom types in {directory} must be integer indices equal to -1 or in [0, {limit})."
             )
         # A frame may be a read-only memory map. Advanced indexing returns an
         # owned array; without remapping the conversion must provide that copy.
-        indices = types.astype(np.int32, copy=not self.enforce_type_map)
+        indices = types.astype(np.int32, copy=self.type_idx_map is None)
         if types.dtype.kind == "f" and not np.array_equal(types, indices):
             raise ValueError(
                 f"Mixed atom types in {directory} must be integer indices."
             )
-        return self.type_idx_map[indices] if self.enforce_type_map else indices
+        return self.type_idx_map[indices] if self.type_idx_map is not None else indices
 
     def _load_type(self, sys_path: DPPath) -> np.ndarray:
         atom_type = (sys_path / "type.raw").load_txt(ndmin=1).astype(np.int32)

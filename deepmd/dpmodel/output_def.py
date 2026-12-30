@@ -45,79 +45,50 @@ def check_var(var: Any, var_def: Any) -> None:
 
 
 def model_check_output(cls: type) -> type:
-    """Check if the output of the Model is consistent with the definition.
+    """Validate a native model's outputs against its construction-time definition."""
+    init = cls.__init__
+    call = cls.__call__
 
-    Two methods are assumed to be provided by the Model:
-    1. Model.output_def that gives the output definition.
-    2. Model.__call__ that defines the forward path of the model.
+    @functools.wraps(init)
+    def initialize(self: Any, *args: Any, **kwargs: Any) -> None:
+        init(self, *args, **kwargs)
+        self.md = self.output_def()
 
-    """
+    @functools.wraps(call)
+    def checked_call(self: Any, *args: Any, **kwargs: Any) -> Any:
+        outputs = call(self, *args, **kwargs)
+        for name in self.md.keys_outp():
+            field = self.md[name]
+            check_var(outputs[name], field)
+            if field.reducible:
+                reduced = get_reduce_name(name)
+                check_var(outputs[reduced], self.md[reduced])
+            if field.r_differentiable:
+                dr, dc = get_deriv_name(name)
+                check_var(outputs[dr], self.md[dr])
+                if field.c_differentiable:
+                    check_var(outputs[dc], self.md[dc])
+        return outputs
 
-    @functools.wraps(cls, updated=())
-    class wrapper(cls):
-        def __init__(
-            self,
-            *args: Any,
-            **kwargs: Any,
-        ) -> None:
-            super().__init__(*args, **kwargs)
-            self.md = self.output_def()
-
-        def __call__(
-            self,
-            *args: Any,
-            **kwargs: Any,
-        ) -> Any:
-            ret = cls.__call__(self, *args, **kwargs)
-            for kk in self.md.keys_outp():
-                dd = self.md[kk]
-                check_var(ret[kk], dd)
-                if dd.reducible:
-                    rk = get_reduce_name(kk)
-                    check_var(ret[rk], self.md[rk])
-                if dd.r_differentiable:
-                    dnr, dnc = get_deriv_name(kk)
-                    check_var(ret[dnr], self.md[dnr])
-                if dd.c_differentiable:
-                    assert dd.r_differentiable
-                    check_var(ret[dnc], self.md[dnc])
-            return ret
-
-    return wrapper
+    cls.__init__ = initialize
+    cls.__call__ = checked_call
+    return cls
 
 
 def fitting_check_output(cls: type) -> type:
-    """Check if the output of the Fitting is consistent with the definition.
+    """Validate the current native fitting outputs, including optional activations."""
+    call = cls.__call__
 
-    Two methods are assumed to be provided by the Fitting:
-    1. Fitting.output_def that gives the output definition.
-    2. Fitting.__call__ defines the forward path of the fitting.
+    @functools.wraps(call)
+    def checked_call(self: Any, *args: Any, **kwargs: Any) -> Any:
+        outputs = call(self, *args, **kwargs)
+        definition = self.output_def()
+        for name in definition.keys():
+            check_var(outputs[name], definition[name])
+        return outputs
 
-    """
-
-    @functools.wraps(cls, updated=())
-    class wrapper(cls):
-        def __init__(
-            self,
-            *args: Any,
-            **kwargs: Any,
-        ) -> None:
-            super().__init__(*args, **kwargs)
-            self.md = self.output_def()
-
-        def __call__(
-            self,
-            *args: Any,
-            **kwargs: Any,
-        ) -> Any:
-            ret = cls.__call__(self, *args, **kwargs)
-            md = self.output_def()
-            for kk in md.keys():
-                dd = md[kk]
-                check_var(ret[kk], dd)
-            return ret
-
-    return wrapper
+    cls.__call__ = checked_call
+    return cls
 
 
 class OutputVariableOperation(IntEnum):
@@ -258,21 +229,25 @@ class OutputVariableDef:
             self.atomic and self.category != OutputVariableCategory.DERV_R_DERV_R.value
         )
 
+    def serialize(self) -> dict[str, Any]:
+        """Return the independent constructor fields of this physical output."""
+        return {
+            "name": self.name,
+            "shape": list(self.shape),
+            "reducible": self.reducible,
+            "r_differentiable": self.r_differentiable,
+            "c_differentiable": self.c_differentiable,
+            "atomic": self.atomic,
+            "category": int(self.category),
+            "r_hessian": self.r_hessian,
+            "magnetic": self.magnetic,
+            "intensive": self.intensive,
+            "query": self.query,
+        }
+
     def copy(self) -> "OutputVariableDef":
         """Return an independent variable definition, including its shape."""
-        return OutputVariableDef(
-            self.name,
-            self.shape,
-            reducible=self.reducible,
-            r_differentiable=self.r_differentiable,
-            c_differentiable=self.c_differentiable,
-            atomic=self.atomic,
-            category=self.category,
-            r_hessian=self.r_hessian,
-            magnetic=self.magnetic,
-            intensive=self.intensive,
-            query=self.query,
-        )
+        return OutputVariableDef(**self.serialize())
 
     def squeeze(self, dim: int) -> None:
         # squeeze the shape on given dimension
@@ -373,7 +348,7 @@ class ModelOutputDef:
     ) -> dict[str, OutputVariableDef]:
         return self.var_defs
 
-    def public_keys(self, output_kind: str) -> dict[str, tuple[str, int]]:
+    def public_keys(self, output_kind: str) -> dict[str, tuple[str, int | None]]:
         """Map internal fields to public names and scalar fitting axes.
 
         A standard head reduces one fitted quantity. Auxiliary outputs such
@@ -382,6 +357,7 @@ class ModelOutputDef:
         global prefix. A property may share their names without adopting
         the tensor interface. The axis is zero for unchanged shapes and
         negative for a fitting dimension preceding Cartesian components.
+        A request with no independent tensor has no axis.
         """
         if not self.def_redu:
             return {name: (name, 0) for name in self.var_defs}
@@ -397,7 +373,7 @@ class ModelOutputDef:
             atomic, frame = output_kind, f"global_{output_kind}"
         else:
             atomic, frame = f"atom_{name}", name
-        keys: dict[str, tuple[str, int]] = {
+        keys: dict[str, tuple[str, int | None]] = {
             name: (atomic, 0),
             get_reduce_name(name): (frame, 0),
         }
@@ -407,8 +383,13 @@ class ModelOutputDef:
             dr, dc = get_deriv_name(name)
             keys[dr] = ("force", -2)
             if field.magnetic:
-                dr_mag, _ = get_deriv_name_mag(name)
+                dr_mag, dc_mag = get_deriv_name_mag(name)
                 keys[dr_mag] = ("force_mag", -2)
+                if field.c_differentiable:
+                    # Spin models have one physical cell response. Inference
+                    # recognizes separate magnetic requests as missing values.
+                    keys[get_reduce_name(dc_mag)] = ("virial_mag", None)
+                    keys[dc_mag] = ("atom_virial_mag", None)
             if field.c_differentiable:
                 keys[get_reduce_name(dc)] = ("virial", -2)
                 keys[dc] = ("atom_virial", -2)
@@ -426,7 +407,7 @@ class ModelOutputDef:
         keys = self.public_keys(output_kind)
         result: dict[str, OutputVariableDef] = {}
         for source, (target, axis) in keys.items():
-            if source not in self.var_defs:
+            if axis is None or source not in self.var_defs:
                 continue
             definition = self.var_defs[source].copy()
             if axis != 0 and source not in self.def_hess_r:
@@ -507,6 +488,8 @@ def translate_output(
     result = {}
     for source, (target, axis) in output_def.public_keys(output_kind).items():
         if request is not None and target not in request and source != "mask":
+            continue
+        if axis is None:
             continue
         if axis == -2 and target == "atom_virial" and not do_atomic_virial:
             continue

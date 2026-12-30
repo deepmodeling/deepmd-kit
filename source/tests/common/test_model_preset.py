@@ -94,6 +94,51 @@ def test_expansion_is_idempotent_and_a_noop_without_preset() -> None:
     assert expand_model_preset(expanded) is expanded
 
 
+def test_restart_resolves_presets_from_recorded_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A restart preserves the saved model and explicit overrides without a catalog."""
+    name = "dpa4.5-nano-v20261111"
+    saved = _normalize_model(
+        expand_model_preset(
+            {
+                "preset": name,
+                "type_map": ["O", "H"],
+                "bridging_method": "nlh",
+                "descriptor": {"rcut": 5.125, "use_amp": True},
+                "pair_exclude_types": [[0, 1]],
+            }
+        )
+    )
+    monkeypatch.delitem(MODEL_PRESETS, name)
+    options = {"preset": name, "bridging_method": "none", "pair_exclude_types": []}
+    single = {**options, "descriptor": {"use_amp": False}}
+    restored = expand_model_preset(single, recorded=saved)
+    assert restored["descriptor"] == {**saved["descriptor"], "use_amp": False}
+    assert restored["bridging_method"] == "none"
+    assert restored["pair_exclude_types"] == []
+    assert saved["bridging_method"] == "nlh"
+    assert saved["descriptor"]["use_amp"]
+
+    shared = {
+        **options,
+        "descriptor": "backbone:0",
+        "shared_dict": {"backbone": single["descriptor"]},
+        "model_dict": {"a": {}, "b": {}},
+    }
+    other = {**saved, "fitting_net": {**saved["fitting_net"], "seed": 0}}
+    expanded = expand_model_preset(
+        shared, recorded={"model_dict": {"a": saved, "b": other}}
+    )
+    processed, links = preprocess_shared_params(expanded)
+    assert set(links) == {"backbone"}
+    assert processed["model_dict"]["a"] == restored
+    assert processed["model_dict"]["b"] == {
+        **restored,
+        "fitting_net": other["fitting_net"],
+    }
+
+
 def test_unknown_or_malformed_preset_raises() -> None:
     with pytest.raises(ValueError, match="Unknown model preset"):
         expand_model_preset({"preset": "dpa4-huge-v20260911"})
@@ -120,7 +165,7 @@ def test_shared_property_and_energy_presets(preset: str, alias: str) -> None:
             "model_dict": {"energy": {}, "gap": {"fitting_net": "output"}},
         }
     )
-    processed, _ = preprocess_shared_params(config, lambda *_: dict)
+    processed, _ = preprocess_shared_params(config)
     energy = processed["model_dict"]["energy"]
     prop = processed["model_dict"]["gap"]
     assert energy["descriptor"] == prop["descriptor"]
@@ -338,9 +383,7 @@ def test_multi_task_preset_passes_shared_param_preprocessing(
         del model["shared_dict"]["type_map"]
         for branch in model["model_dict"].values():
             del branch["type_map"]
-    processed, shared_links = preprocess_shared_params(
-        expand_model_preset(model), lambda item_key, params: dict
-    )
+    processed, shared_links = preprocess_shared_params(expand_model_preset(model))
     assert set(shared_links) == {"descriptor"}
     nano = get_model_preset(model["preset"])
     for branch in processed["model_dict"].values():
@@ -387,12 +430,12 @@ def test_multi_task_checks_resolved_type_maps(
         },
     }
     if valid:
-        processed, _ = preprocess_shared_params(model, lambda key, params: dict)
+        processed, _ = preprocess_shared_params(model)
         for branch in processed["model_dict"].values():
             assert branch["type_map"] == ["O", "H"]
     else:
         with pytest.raises(ValueError, match="same type_map"):
-            preprocess_shared_params(model, lambda key, params: dict)
+            preprocess_shared_params(model)
 
 
 def test_multi_task_top_level_regions_are_branch_defaults() -> None:
@@ -424,7 +467,7 @@ def test_multi_task_top_level_regions_are_branch_defaults() -> None:
     # Preset expansion consumes model defaults before shared parameters resolve.
     assert "descriptor" not in expanded
     assert "preset" not in expanded
-    processed, _ = preprocess_shared_params(expanded, lambda item_key, params: dict)
+    processed, _ = preprocess_shared_params(expanded)
     assert "descriptor" not in processed
 
 
@@ -534,9 +577,7 @@ def test_multi_task_shared_settings_match_inline_entries() -> None:
             "shared_dict": {"descriptor": {"rcut": 6.0}, "spin": spin, "bias": bias},
             "model_dict": {"a": magnetic, "b": magnetic, "c": plain},
         }
-        return preprocess_shared_params(
-            expand_model_preset(copy.deepcopy(model)), lambda item_key, params: dict
-        )
+        return preprocess_shared_params(expand_model_preset(copy.deepcopy(model)))
 
     def normalized_branches(model: dict) -> dict:
         tasks = list(model["model_dict"])
@@ -591,7 +632,7 @@ def test_multi_task_bridging_overrides() -> None:
     }
     expanded = expand_model_preset(model)
     assert "bridging_method" not in expanded
-    processed, shared_links = preprocess_shared_params(expanded, lambda *_: dict)
+    processed, shared_links = preprocess_shared_params(expanded)
     assert set(shared_links) == {"descriptor"}
     config = {
         "model": processed,

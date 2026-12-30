@@ -48,19 +48,14 @@ Open the model once per workload. For a multi-task checkpoint, pass the selected
 
 ## Extract features
 
-Use `model.eval_descriptor(coord, cell, atype)` inside the model context to obtain one descriptor per atom. For a supported non-spin energy checkpoint such as DeepPot-SE, the equivalent CLI command writes one NumPy array per system with shape `(nframes, natoms, ndesc)`.
+Use `model.eval_descriptor(coord, cell, atype)` inside the model context to obtain one descriptor per atom. The [training example](../deepmd-train/SKILL.md) produces a DeepPot-SE checkpoint that supports both commands below. Replace `system` with the path to an evaluation system.
 
 ```bash
 dp eval-desc -m model.ckpt.pt -s system -o descriptors
+dp embed -m model.ckpt.pt -s system -o embedding.hdf5
 ```
 
-Full embedding extraction requires a non-spin model with a compatible fitting network and stored weights. For example, use a non-spin DPA4 energy checkpoint to save descriptors, atomic features, structural features and atom types to HDF5.
-
-```bash
-dp embed -m dpa4.pt -s system -o embedding.hdf5
-```
-
-Use `--head NAME` for multi-task checkpoints. The DeepPot-SE model in the training guide supports both `eval-desc` and `embed`.
+`eval-desc` writes one NumPy array per system with shape `(nframes, natoms, ndesc)`. For a non-spin model with stored weights and a compatible fitting network, `embed` saves descriptors, atomic features, structural features and atom types to HDF5. Use `--task NAME` for multi-task checkpoints.
 
 ## Calculate model deviation
 

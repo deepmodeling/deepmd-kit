@@ -185,15 +185,15 @@ The fraction ranges from 0 to 1 and defaults to 1. Setting `enable_amp` override
 
 ## CUDA training
 
-On NVIDIA GPUs, set {envvar}`DP_CUDA_TRAIN` to `2` to use fused training where supported.
+On NVIDIA GPUs, enable CUDA operators for supported DPA4 and DPA4.5 configurations with {envvar}`DP_CUDA_TRAIN`. For example, run the [DPA4.5 water input](../../examples/water/dpa4/input_dpa45.json) from its directory.
 
 ```bash
-DP_CUDA_TRAIN=2 dp train input.json
+DP_CUDA_TRAIN=1 dp train input_dpa45.json
 ```
 
 To keep DPA4 and DPA4C training in FP32, set `descriptor.use_amp` to `false`, omit `training.enable_amp` and keep `training.enable_tf32` off. See [mixed precision](#mixed-precision) for BF16 and FP16 settings.
 
-For [Hessian-vector products](../model/train-energy-hessian.md#hessian-vector-products), both `exact` and `finite_difference` disable AMP and TF32 for the Hessian calculation. The finite-difference method uses fused force evaluations where supported.
+For [Hessian-vector products](../model/train-energy-hessian.md#hessian-vector-products), both `exact` and `finite_difference` disable AMP and TF32 for the Hessian calculation.
 
 ## Resume training
 

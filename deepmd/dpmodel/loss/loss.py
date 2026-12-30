@@ -18,12 +18,15 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.common import (
     NativeOP,
 )
+from deepmd.evaluation.reduction import (
+    Diagnostic,
+)
 from deepmd.utils.plugin import (
-    make_plugin_registry,
+    PluginRegistry,
 )
 
 
-class Loss(NativeOP, ABC, make_plugin_registry("loss")):
+class Loss(NativeOP, ABC, PluginRegistry, registry="loss"):
     r"""Base interface for objectives :math:`L(\hat y,y)`.
 
     Concrete losses map model outputs and labels to a scalar objective and
@@ -50,20 +53,25 @@ class Loss(NativeOP, ABC, make_plugin_registry("loss")):
         """
 
     @property
-    def training_metric_names(self) -> tuple[str, ...]:
-        """Display columns for the default training call, excluding l2 terms.
-
-        The names depend on the loss configuration, not on whether a task or
-        label has been sampled. Averaged logging uses them without a forward.
-        """
+    def training_metrics(self) -> Mapping[str, Diagnostic]:
+        """Declare the default display columns, their labels and sampling units."""
         raise NotImplementedError(
-            f"{type(self).__name__} must define training_metric_names for disp_avg."
+            f"{type(self).__name__} must define training_metrics for disp_avg."
         )
 
     @property
+    def training_metric_names(self) -> tuple[str, ...]:
+        """Return the configured display columns without evaluating a batch."""
+        return tuple(self.training_metrics)
+
+    @property
     def metric_labels(self) -> Mapping[str, tuple[str, ...]]:
-        """Optional labels that must coexist for a display metric to be valid."""
-        return {}
+        """Return optional label dependencies for training-step averages."""
+        return {
+            name: metric.labels
+            for name, metric in self.training_metrics.items()
+            if metric.labels
+        }
 
     @property
     @abstractmethod

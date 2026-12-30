@@ -25,7 +25,10 @@ e, f, v = dp.eval(coord, cell, atype)
 For a standard energy model, `e` is the total energy in eV with shape
 `(nframes, 1)`, `f` contains forces in eV/Å with shape `(nframes, natoms, 3)`,
 and `v` is the virial in eV with shape `(nframes, 9)`. Forces follow the
-input atom order. Reuse the model instance across frames.
+input atom order. Reuse the same `DeepPot` instance across successive
+frames. For concurrent evaluations, give each worker its own instance
+so it has independent buffers and cached data. Use `with DeepPot("model.pt") as dp:`
+or call `dp.close()` to release resources when finished.
 
 For batched molecular dynamics and relaxation with full neighborhoods, see
 [nvalchemi](../third-party/nvalchemi.md).
@@ -42,11 +45,11 @@ and evaluate its energy on the same frame.
 
 ```python
 from deepmd.dpmodel.serialization import save_dp_model
-from deepmd.infer.reader import read_model
+from deepmd.export.reader import read_model
 
 save_dp_model("model.dp", read_model("model.pt"))
-reference = DeepPot("model.dp")
-energy = reference.eval(coord, cell, atype)[0]
+with DeepPot("model.dp") as reference:
+    energy = reference.eval(coord, cell, atype)[0]
 ```
 
 The portable file omits training state. NumPy does not differentiate the

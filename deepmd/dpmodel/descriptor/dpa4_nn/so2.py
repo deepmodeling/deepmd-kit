@@ -38,12 +38,16 @@ from deepmd.dpmodel.array_api import (
     xp_matmul,
     xp_sigmoid,
 )
+from deepmd.dpmodel.binding import (
+    layers,
+    module_list,
+    parameter_list,
+    set_buffer,
+    set_parameter,
+)
 from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
-)
-from deepmd.dpmodel.nn.network import (
-    Identity,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -210,6 +214,7 @@ class SO2Linear(NativeOP):
     ) -> None:
         self.parity = bool(parity)
         self.lmax = int(lmax)
+        self.trainable = bool(trainable)
         self.mmax = int(self.lmax if mmax is None else mmax)
         if self.mmax < 0:
             raise ValueError("`mmax` must be non-negative")
@@ -232,7 +237,7 @@ class SO2Linear(NativeOP):
         #   m=2+: index  [8]               (l=2   with +m)
         #   => reduced_dim = 9
         m0_size = self.lmax + 1
-        self.m0_idx = np.arange(m0_size, dtype=np.int64)
+        set_buffer(self, "m0_idx", np.arange(m0_size, dtype=np.int64))
 
         pos_indices_list: list[np.ndarray] = []
         neg_indices_list: list[np.ndarray] = []
@@ -255,12 +260,12 @@ class SO2Linear(NativeOP):
         self.reduced_dim = int(offset)
 
         if len(pos_indices_list) > 0:
-            self.pos_indices = np.concatenate(pos_indices_list)
-            self.neg_indices = np.concatenate(neg_indices_list)
+            set_buffer(self, "pos_indices", np.concatenate(pos_indices_list))
+            set_buffer(self, "neg_indices", np.concatenate(neg_indices_list))
             self._m_ranges = m_ranges
         else:
-            self.pos_indices = np.empty(0, dtype=np.int64)
-            self.neg_indices = np.empty(0, dtype=np.int64)
+            set_buffer(self, "pos_indices", np.empty(0, dtype=np.int64))
+            set_buffer(self, "neg_indices", np.empty(0, dtype=np.int64))
             self._m_ranges = []
 
         # === Step 2. Learnable weight parameters ===
@@ -276,10 +281,18 @@ class SO2Linear(NativeOP):
             init_trunc_normal_fan_in_out(
                 weight_m0_view[:, focus_idx, :], child_seed(seed, 1000 + focus_idx)
             )
-        self.weight_m0 = weight_m0.astype(prec)
+        set_parameter(
+            self,
+            "weight_m0",
+            weight_m0.astype(prec),
+            trainable=self.trainable,
+        )
         if self.mlp_bias:
-            self.bias0: np.ndarray | None = np.zeros(
-                self.n_focus * self.out_channels, dtype=prec
+            set_parameter(
+                self,
+                "bias0",
+                np.zeros(self.n_focus * self.out_channels, dtype=prec),
+                trainable=self.trainable,
             )
         else:
             self.bias0 = None
@@ -291,7 +304,7 @@ class SO2Linear(NativeOP):
         #   Scaling by 1/sqrt(2) compensates for the doubled parameter count.
         #   Reflection-preserving layers store only W_u: W_v couples opposite
         #   reflection parities within each real +/-m pair and is absent.
-        self.weight_m: list[np.ndarray] = []
+        weights: list[np.ndarray] = []
         for m in range(1, self.mmax + 1):
             num_l = self.lmax - m + 1
             num_in = num_l * self.in_channels
@@ -306,9 +319,8 @@ class SO2Linear(NativeOP):
             # Apply scaling for SO(2) equivariance
             if not self.parity:
                 weight *= 1.0 / math.sqrt(2.0)
-            self.weight_m.append(weight.astype(prec))
-
-        self.trainable = bool(trainable)
+            weights.append(weight.astype(prec))
+        self.weight_m = parameter_list(self, weights, trainable=self.trainable)
 
         # === Step 3. Precompute flattened slice ranges for _build_so2_weight ===
         # Each |m|>0 group occupies two sub-blocks (neg, pos) in the flattened
@@ -648,18 +660,39 @@ class SO2Linear(NativeOP):
         config = data.pop("config")
         variables = data.pop("@variables")
         obj = cls(**config)
-        prec = PRECISION_DICT[obj.precision.lower()]
-        obj.m0_idx = np.asarray(variables["m0_idx"], dtype=np.int64)
-        obj.pos_indices = np.asarray(variables["pos_indices"], dtype=np.int64)
-        obj.neg_indices = np.asarray(variables["neg_indices"], dtype=np.int64)
-        obj.weight_m0 = np.asarray(variables["weight_m0"], dtype=prec)
-        if obj.mlp_bias:
-            obj.bias0 = np.asarray(variables["bias0"], dtype=prec)
-        obj.weight_m = [
-            np.asarray(variables[f"weight_m.{i}"], dtype=prec)
-            for i in range(len(obj.weight_m))
-        ]
+        obj._load_variables(variables)
         return obj
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        prec = PRECISION_DICT[self.precision.lower()]
+        set_buffer(self, "m0_idx", np.asarray(variables["m0_idx"], dtype=np.int64))
+        set_buffer(
+            self,
+            "pos_indices",
+            np.asarray(variables["pos_indices"], dtype=np.int64),
+        )
+        set_buffer(
+            self,
+            "neg_indices",
+            np.asarray(variables["neg_indices"], dtype=np.int64),
+        )
+        set_parameter(
+            self,
+            "weight_m0",
+            np.asarray(variables["weight_m0"], dtype=prec),
+            trainable=self.trainable,
+        )
+        if self.mlp_bias:
+            set_parameter(
+                self,
+                "bias0",
+                np.asarray(variables["bias0"], dtype=prec),
+                trainable=self.trainable,
+            )
+        weights = [
+            np.asarray(variables[f"weight_m.{i}"], dtype=prec) for i in range(self.mmax)
+        ]
+        self.weight_m = parameter_list(self, weights, trainable=self.trainable)
 
 
 def radial_mixing(mode: str, rank: int) -> tuple[str, int]:
@@ -772,6 +805,7 @@ class DynamicRadialDegreeMixer(NativeOP):
         trainable: bool,
     ) -> None:
         self.lmax = int(lmax)
+        self.trainable = bool(trainable)
         self.mmax = int(self.lmax if mmax is None else mmax)
         if self.mmax < 0:
             raise ValueError("`mmax` must be non-negative")
@@ -803,19 +837,23 @@ class DynamicRadialDegreeMixer(NativeOP):
 
         weight = np.empty((self.input_dim, self.proj_out_dim), dtype=prec)
         init_trunc_normal_fan_in_out(weight, child_seed(seed, 0))
-        self.weight = weight.astype(prec)
+        set_parameter(self, "weight", weight.astype(prec), trainable=self.trainable)
 
         if self.mode == "degree_channel" and self.rank > 0:
             channel_basis = np.empty((self.rank, self.channels), dtype=prec)
             init_trunc_normal_fan_in_out(channel_basis, child_seed(seed, 1))
-            self.channel_basis: np.ndarray | None = channel_basis.astype(prec)
+            set_parameter(
+                self,
+                "channel_basis",
+                channel_basis.astype(prec),
+                trainable=self.trainable,
+            )
         else:
             self.channel_basis = None
 
         compact_idx, dense_idx = self._build_dense_scatter_indices()
-        self.kernel_compact_index = compact_idx
-        self.kernel_dense_index = dense_idx
-        self.trainable = bool(trainable)
+        set_buffer(self, "kernel_compact_index", compact_idx)
+        set_buffer(self, "kernel_dense_index", dense_idx)
 
     def _kernel_entries(self, mmax: int) -> list[tuple[int, int, int, int, int]]:
         """Enumerate dense entries of the compact degree kernel for this mixer."""
@@ -1047,17 +1085,34 @@ class DynamicRadialDegreeMixer(NativeOP):
         config = data.pop("config")
         variables = data.pop("@variables")
         obj = cls(**config)
-        prec = PRECISION_DICT[obj.precision.lower()]
-        obj.weight = np.asarray(variables["weight"], dtype=prec)
-        obj.kernel_compact_index = np.asarray(
-            variables["kernel_compact_index"], dtype=np.int64
-        )
-        obj.kernel_dense_index = np.asarray(
-            variables["kernel_dense_index"], dtype=np.int64
-        )
-        if obj.channel_basis is not None:
-            obj.channel_basis = np.asarray(variables["channel_basis"], dtype=prec)
+        obj._load_variables(variables)
         return obj
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        prec = PRECISION_DICT[self.precision.lower()]
+        set_parameter(
+            self,
+            "weight",
+            np.asarray(variables["weight"], dtype=prec),
+            trainable=self.trainable,
+        )
+        set_buffer(
+            self,
+            "kernel_compact_index",
+            np.asarray(variables["kernel_compact_index"], dtype=np.int64),
+        )
+        set_buffer(
+            self,
+            "kernel_dense_index",
+            np.asarray(variables["kernel_dense_index"], dtype=np.int64),
+        )
+        if self.channel_basis is not None:
+            set_parameter(
+                self,
+                "channel_basis",
+                np.asarray(variables["channel_basis"], dtype=prec),
+                trainable=self.trainable,
+            )
 
 
 def _parse_node_cartesian(spec: str) -> tuple[bool, bool, int]:
@@ -1311,6 +1366,20 @@ class SO2Convolution(NativeOP):
         Whether parameters are trainable.
     """
 
+    _so2_linear_cls = SO2Linear
+    _degree_mixer_cls = DynamicRadialDegreeMixer
+    _channel_linear_cls = ChannelLinear
+    _focus_linear_cls = FocusLinear
+    _so3_linear_cls = SO3Linear
+    _scalar_norm_cls = ScalarRMSNorm
+    _reduced_norm_cls = ReducedEquivariantRMSNorm
+    _gated_activation_cls = GatedActivation
+    _s2_grid_cls = S2GridNet
+    _so3_grid_cls = SO3GridNet
+    _depth_attn_cls = DepthAttnRes
+    _edge_cartesian_cls = EdgeCartesianTensorProduct
+    _node_cartesian_cls = NodeCartesianTensorProduct
+
     def __init__(
         self,
         *,
@@ -1357,6 +1426,7 @@ class SO2Convolution(NativeOP):
     ) -> None:
         self.parity = bool(parity)
         self.lmax = int(lmax)
+        self.trainable = bool(trainable)
         self.mmax = int(self.lmax if mmax is None else mmax)
         if self.mmax < 0:
             raise ValueError("`mmax` must be non-negative")
@@ -1499,7 +1569,7 @@ class SO2Convolution(NativeOP):
 
         # === Step 2. Edge mixing core: SO(2) rotation stack or Cartesian product ===
         if self.edge_cartesian:
-            self.edge_cartesian_tp = EdgeCartesianTensorProduct(
+            self.edge_cartesian_tp = self._edge_cartesian_cls(
                 parity=self.parity,
                 lmax=self.lmax,
                 focus_dim=self.so2_focus_dim,
@@ -1523,7 +1593,7 @@ class SO2Convolution(NativeOP):
         # === Step 2b. Optional per-node Cartesian mixing on the aggregated message ===
         self.node_cartesian_tp: NodeCartesianTensorProduct | None = None
         if self._node_cartesian_enabled:
-            self.node_cartesian_tp = NodeCartesianTensorProduct(
+            self.node_cartesian_tp = self._node_cartesian_cls(
                 lmax=self.lmax,
                 focus_dim=self.so2_focus_dim,
                 n_focus=self.n_focus,
@@ -1548,14 +1618,14 @@ class SO2Convolution(NativeOP):
         self.attn_output_gate_norm: ScalarRMSNorm | None = None
         self.adamw_attn_gate_w: np.ndarray | None = None
         if self.n_atten_head > 0:
-            self.attn_qk_norm = ScalarRMSNorm(
+            self.attn_qk_norm = self._scalar_norm_cls(
                 channels=self.attn_focus_dim,
                 n_focus=self.attn_n_focus,
                 eps=self.eps,
                 precision=self.compute_precision,
                 trainable=trainable,
             )
-            self.attn_q_proj = FocusLinear(
+            self.attn_q_proj = self._focus_linear_cls(
                 in_channels=self.attn_focus_dim,
                 out_channels=self.attn_focus_dim,
                 n_focus=self.attn_n_focus,
@@ -1564,7 +1634,7 @@ class SO2Convolution(NativeOP):
                 seed=child_seed(seed_gate, 0),
                 trainable=trainable,
             )
-            self.attn_k_proj = FocusLinear(
+            self.attn_k_proj = self._focus_linear_cls(
                 in_channels=self.attn_focus_dim,
                 out_channels=self.attn_focus_dim,
                 n_focus=self.attn_n_focus,
@@ -1574,7 +1644,7 @@ class SO2Convolution(NativeOP):
                 trainable=trainable,
             )
             if self.atten_f_mix:
-                self.attn_focus_mix = SO3Linear(
+                self.attn_focus_mix = self._so3_linear_cls(
                     lmax=self.lmax,
                     in_channels=self.hidden_channels,
                     out_channels=self.hidden_channels,
@@ -1585,7 +1655,7 @@ class SO2Convolution(NativeOP):
                     trainable=trainable,
                 )
             if self.use_atten_v_proj:
-                self.attn_v_proj = SO3Linear(
+                self.attn_v_proj = self._so3_linear_cls(
                     lmax=self.lmax,
                     in_channels=self.attn_focus_dim,
                     out_channels=self.attn_focus_dim,
@@ -1596,7 +1666,7 @@ class SO2Convolution(NativeOP):
                     trainable=trainable,
                 )
             if self.use_atten_o_proj:
-                self.attn_o_proj = SO3Linear(
+                self.attn_o_proj = self._so3_linear_cls(
                     lmax=self.lmax,
                     in_channels=self.attn_focus_dim,
                     out_channels=self.attn_focus_dim,
@@ -1606,39 +1676,47 @@ class SO2Convolution(NativeOP):
                     seed=child_seed(seed_gate, 21),
                     trainable=trainable,
                 )
-            self.adamw_attn_logit_w = (
-                np.random.default_rng(child_seed(seed_gate, 2))
-                .normal(
-                    0.0,
-                    0.01,
-                    size=(self.attn_focus_dim, self.attn_n_focus, self.n_atten_head),
-                )
-                .astype(PRECISION_DICT[self.compute_precision])
+            head_shape = (self.attn_focus_dim, self.attn_n_focus, self.n_atten_head)
+            set_parameter(
+                self,
+                "adamw_attn_logit_w",
+                (
+                    np.random.default_rng(child_seed(seed_gate, 2))
+                    .normal(0.0, 0.01, size=head_shape)
+                    .astype(PRECISION_DICT[self.compute_precision])
+                ),
+                trainable=self.trainable,
             )
             # The raw bias is the inverse softplus of the null mass;
             # softplus(0.5413) ~= 1.0 gives balanced initial competition.
-            self.adamw_attn_z_bias_raw = np.full(
-                (self.attn_n_focus, self.n_atten_head),
-                0.5413
-                if atten_null_mass is None
-                else inverse_softplus(atten_null_mass),
-                dtype=PRECISION_DICT[self.compute_precision],
+            set_parameter(
+                self,
+                "adamw_attn_z_bias_raw",
+                np.full(
+                    (self.attn_n_focus, self.n_atten_head),
+                    0.5413
+                    if atten_null_mass is None
+                    else inverse_softplus(atten_null_mass),
+                    dtype=PRECISION_DICT[self.compute_precision],
+                ),
+                trainable=self.trainable,
             )
-            self.attn_output_gate_norm = ScalarRMSNorm(
+            self.attn_output_gate_norm = self._scalar_norm_cls(
                 channels=self.attn_focus_dim,
                 n_focus=self.attn_n_focus,
                 eps=self.eps,
                 precision=self.compute_precision,
                 trainable=trainable,
             )
-            self.adamw_attn_gate_w = (
-                np.random.default_rng(child_seed(seed_gate, 3))
-                .normal(
-                    0.0,
-                    0.01,
-                    size=(self.attn_focus_dim, self.attn_n_focus, self.n_atten_head),
-                )
-                .astype(PRECISION_DICT[self.compute_precision])
+            set_parameter(
+                self,
+                "adamw_attn_gate_w",
+                (
+                    np.random.default_rng(child_seed(seed_gate, 3))
+                    .normal(0.0, 0.01, size=head_shape)
+                    .astype(PRECISION_DICT[self.compute_precision])
+                ),
+                trainable=self.trainable,
             )
 
         # === Step 7.5. Optional cross-focus competition ===
@@ -1650,32 +1728,42 @@ class SO2Convolution(NativeOP):
             # would cross its eps floor as the envelope-gated scalars vanish at
             # rcut); the competition weights then decay smoothly to uniform.
             if self.focus_norm:
-                self.focus_compete_norm = ScalarRMSNorm(
+                self.focus_compete_norm = self._scalar_norm_cls(
                     channels=self.so2_focus_dim,
                     n_focus=self.n_focus,
                     eps=self.eps,
                     precision=self.compute_precision,
                     trainable=trainable,
                 )
-            self.adamw_focus_compete_w = (
-                np.random.default_rng(child_seed(seed_gate, 4))
-                .normal(
-                    0.0,
-                    0.01,
-                    size=(self.so2_focus_dim, self.n_focus),
-                )
-                .astype(PRECISION_DICT[self.compute_precision])
+            set_parameter(
+                self,
+                "adamw_focus_compete_w",
+                (
+                    np.random.default_rng(child_seed(seed_gate, 4))
+                    .normal(
+                        0.0,
+                        0.01,
+                        size=(self.so2_focus_dim, self.n_focus),
+                    )
+                    .astype(PRECISION_DICT[self.compute_precision])
+                ),
+                trainable=self.trainable,
             )
             if self.mlp_bias:
-                self.focus_compete_bias = np.zeros(
-                    self.n_focus,
-                    dtype=PRECISION_DICT[self.compute_precision],
+                set_parameter(
+                    self,
+                    "focus_compete_bias",
+                    np.zeros(
+                        self.n_focus,
+                        dtype=PRECISION_DICT[self.compute_precision],
+                    ),
+                    trainable=self.trainable,
                 )
 
         # === Step 8. Optional radial hidden projection ===
         self.radial_hidden_proj: ChannelLinear | None = None
         if self.use_hidden_projection and not self.radial_preprojected:
-            self.radial_hidden_proj = ChannelLinear(
+            self.radial_hidden_proj = self._channel_linear_cls(
                 in_channels=self.channels,
                 out_channels=self.hidden_channels,
                 precision=self.precision,
@@ -1685,7 +1773,7 @@ class SO2Convolution(NativeOP):
             )
         self.radial_degree_mixer: DynamicRadialDegreeMixer | None = None
         if not self.edge_cartesian and self.radial_so2_mode != "none":
-            self.radial_degree_mixer = DynamicRadialDegreeMixer(
+            self.radial_degree_mixer = self._degree_mixer_cls(
                 lmax=self.lmax,
                 mmax=self.mmax,
                 channels=self.hidden_channels,
@@ -1710,7 +1798,7 @@ class SO2Convolution(NativeOP):
         self.node_wise_grid_product: S2GridNet | SO3GridNet | None = None
         if self.node_wise_s2 or self.node_wise_so3:
             if self.node_wise_so3:
-                self.node_wise_grid_product = SO3GridNet(
+                self.node_wise_grid_product = self._so3_grid_cls(
                     parity=self.parity,
                     lmax=self.lmax,
                     mmax=self.mmax,
@@ -1729,7 +1817,7 @@ class SO2Convolution(NativeOP):
                     seed=seed_node_wise_s2,
                 )
             else:
-                self.node_wise_grid_product = S2GridNet(
+                self.node_wise_grid_product = self._s2_grid_cls(
                     parity=self.parity,
                     lmax=self.lmax,
                     mmax=self.mmax,
@@ -1751,7 +1839,7 @@ class SO2Convolution(NativeOP):
         self.message_node_grid_product: S2GridNet | SO3GridNet | None = None
         if self.message_node_s2 or self.message_node_so3:
             if self.message_node_so3:
-                self.message_node_grid_product = SO3GridNet(
+                self.message_node_grid_product = self._so3_grid_cls(
                     parity=self.parity,
                     lmax=self.lmax,
                     kmax=self.kmax,
@@ -1769,7 +1857,7 @@ class SO2Convolution(NativeOP):
                     seed=seed_message_node_s2,
                 )
             else:
-                self.message_node_grid_product = S2GridNet(
+                self.message_node_grid_product = self._s2_grid_cls(
                     parity=self.parity,
                     lmax=self.lmax,
                     mmax=self.lmax,
@@ -1791,7 +1879,7 @@ class SO2Convolution(NativeOP):
 
         # === Step 9. Pre-focus channel mixing ===
         # This projects the full channel width before the SO(2) focus split.
-        self.pre_focus_mix = SO3Linear(
+        self.pre_focus_mix = self._so3_linear_cls(
             lmax=self.lmax,
             in_channels=self.channels,
             out_channels=self.hidden_channels,
@@ -1803,7 +1891,7 @@ class SO2Convolution(NativeOP):
         )
 
         if self.two_source_message:
-            self.dst_focus_mix = SO3Linear(
+            self.dst_focus_mix = self._so3_linear_cls(
                 lmax=self.lmax,
                 in_channels=self.channels,
                 out_channels=self.hidden_channels,
@@ -1814,7 +1902,7 @@ class SO2Convolution(NativeOP):
             )
 
         # === Step 10. Post-focus channel mixing ===
-        self.post_focus_mix = SO3Linear(
+        self.post_focus_mix = self._so3_linear_cls(
             lmax=self.lmax,
             in_channels=self.hidden_channels,
             out_channels=self.channels,
@@ -1868,7 +1956,7 @@ class SO2Convolution(NativeOP):
         # the pre-rotate-back per-focus local features directly. The pure
         # array-API reference has no such kernel, so it never runs the fused
         # value path: every hook stays ``None`` and ``so2_message`` takes the
-        # dense branch. The ``pt_expt`` backend binds the selected implementation.
+        # dense branch. Production modules bind the selected implementation.
         self._triton_value_path = None
         self._cute_value_path = None
         self._cutile_value_path = None
@@ -1889,34 +1977,6 @@ class SO2Convolution(NativeOP):
         # expression with both hooks unbound.
         self._cuda_value_train = None
         self._flash_atten_train_fn = None
-        self.trainable = bool(trainable)
-
-    def call(
-        self,
-        x: Array,
-        edge_cache: EdgeCache,
-        radial_feat: Array,
-    ) -> Array:
-        """
-        Parameters
-        ----------
-        x
-            Node features with shape (N, D, C), where D=(lmax+1)^2 is the
-            SO(3) coefficient dimension.
-        edge_cache
-            Precomputed edge cache. Must be compatible with this block's lmax.
-        radial_feat
-            Per-edge radial features with shape (E, lmax+1, C), already fused
-            with edge type features.
-
-        Returns
-        -------
-        Array
-            Message updates with shape (N, D, C).
-        """
-        # === Step 1. Pre-focus channel mixing on full width ===
-        source, edge_cache = self.project_endpoints(x[:, :, None, :], edge_cache)
-        return self.call_projected(source[:, :, 0, :], edge_cache, radial_feat)
 
     def project_endpoints(
         self, features: Array, edge_cache: EdgeCache
@@ -1947,10 +2007,43 @@ class SO2Convolution(NativeOP):
             )
         return source, edge_cache
 
-    def call_projected(
-        self, x: Array, edge_cache: EdgeCache, radial_feat: Array
+    def call(
+        self,
+        x: Array,
+        edge_cache: EdgeCache,
+        radial_feat: Array,
     ) -> Array:
-        """Aggregate projected source rows and any cached destination projection."""
+        """
+        Parameters
+        ----------
+        x
+            Node features with shape (N, D, C), where D=(lmax+1)^2 is the
+            SO(3) coefficient dimension. An interaction block passes projected
+            source rows with shape (N, D, 1, C_wide) after halo exchange.
+            The singleton focus axis distinguishes the two layouts even when
+            C_wide equals C.
+        edge_cache
+            Edge geometry for this block's lmax. For projected two-source
+            inputs, the cache also carries the destination projection.
+        radial_feat
+            Per-edge radial features with shape (E, lmax+1, C), already fused
+            with edge type features.
+
+        Returns
+        -------
+        Array
+            Message updates with shape (N, D, C).
+        """
+        # === Step 1. Project standalone inputs before aggregation ===
+        if x.ndim == 3:
+            x, edge_cache = self.project_endpoints(x[:, :, None, :], edge_cache)
+        elif x.ndim != 4 or x.shape[2] != 1:
+            raise ValueError(
+                "Expected node features (N, D, C) or projected source rows "
+                f"(N, D, 1, C_wide), got {x.shape}"
+            )
+        x = x[:, :, 0, :]
+
         # === Step 2. Node update from the edge messages ===
         if self.n_atten_head == 0:
             out = self.forward_envelope(x, edge_cache, radial_feat)
@@ -3125,17 +3218,17 @@ class SO2Convolution(NativeOP):
             mmax=self.mmax,
             degree_index=degree_index_full,
         ).astype(PRECISION_DICT[self.compute_precision])
-        self.coeff_index_m = coeff_index_m
-        self.degree_index_m = degree_index_m
+        set_buffer(self, "coeff_index_m", coeff_index_m)
+        set_buffer(self, "degree_index_m", degree_index_m)
         # Packed (l, m) -> l index, used by the rotation-free radial message to
         # broadcast each degree's radial weight over its orders.
-        self.degree_index_full = degree_index_full
-        self.rotate_inv_rescale_full = rotate_inv_rescale_full
+        set_buffer(self, "degree_index_full", degree_index_full)
+        set_buffer(self, "rotate_inv_rescale_full", rotate_inv_rescale_full)
         self.reduced_dim = int(coeff_index_m.size)
 
         # === Step 3. Multiple SO2Linear layers ===
-        self.so2_linears = [
-            SO2Linear(
+        linears = [
+            self._so2_linear_cls(
                 parity=self.parity,
                 lmax=self.lmax,
                 mmax=self.mmax,
@@ -3153,25 +3246,26 @@ class SO2Convolution(NativeOP):
             )
             for i in range(self.mixing_layers)
         ]
+        self.so2_linears = module_list(self, linears)
 
         # === Step 4. Intermediate norms (the last layer always uses Identity) ===
         inter_norms: list[NativeOP] = []
         for i in range(self.mixing_layers):
             if self.so2_norm and i < self.mixing_layers - 1:
                 inter_norms.append(
-                    ReducedEquivariantRMSNorm(
+                    self._reduced_norm_cls(
                         lmax=self.lmax,
                         mmax=self.mmax,
                         channels=self.so2_focus_dim,
-                        degree_index_m=self.degree_index_m,
+                        degree_index_m=degree_index_m,
                         n_focus=self.n_focus,
                         precision=self.compute_precision,
                         trainable=trainable,
                     )
                 )
             else:
-                inter_norms.append(Identity())
-        self.so2_inter_norms = inter_norms
+                inter_norms.append(layers(self).Identity())
+        self.so2_inter_norms = module_list(self, inter_norms)
 
         # === Step 5. Intermediate non-linearity (the last layer stays linear) ===
         # Both branches run inside the focus-major SO(2) mixing layout, so they are
@@ -3182,10 +3276,10 @@ class SO2Convolution(NativeOP):
         non_linearities: list[NativeOP] = []
         for i in range(self.mixing_layers):
             if i >= self.mixing_layers - 1:
-                non_linearities.append(Identity())
+                non_linearities.append(layers(self).Identity())
             elif self.s2_activation:
                 non_linearities.append(
-                    S2GridNet(
+                    self._s2_grid_cls(
                         parity=self.parity,
                         lmax=self.lmax,
                         mmax=self.mmax,
@@ -3205,7 +3299,7 @@ class SO2Convolution(NativeOP):
                 )
             else:
                 non_linearities.append(
-                    GatedActivation(
+                    self._gated_activation_cls(
                         lmax=self.lmax,
                         mmax=self.mmax,
                         channels=self.so2_focus_dim,
@@ -3218,12 +3312,12 @@ class SO2Convolution(NativeOP):
                         seed=child_seed(seed_non_linearities, i),
                     )
                 )
-        self.non_linearities = non_linearities
+        self.non_linearities = module_list(self, non_linearities)
 
         # === Step 6. Optional depth-wise attention residuals across SO(2) layers ===
         if self.use_so2_attn_res:
-            self.so2_layer_attn_res: list[DepthAttnRes] | None = [
-                DepthAttnRes(
+            attention = [
+                self._depth_attn_cls(
                     channels=self.hidden_channels,
                     input_dependent=self.so2_attn_res_mode == "dependent",
                     eps=self.eps,
@@ -3234,12 +3328,13 @@ class SO2Convolution(NativeOP):
                 )
                 for i in range(self.mixing_layers)
             ]
+            self.so2_layer_attn_res = module_list(self, attention)
         else:
             self.so2_layer_attn_res = None
 
         # === Step 7. Optional per-layer LayerScale for SO(2) residual branches ===
         if self.layer_scale:
-            self.adam_so2_layer_scales = [
+            scales = [
                 np.ones(
                     (self.n_focus, self.so2_focus_dim),
                     dtype=PRECISION_DICT[self.precision.lower()],
@@ -3247,6 +3342,9 @@ class SO2Convolution(NativeOP):
                 * 1e-3
                 for _ in range(self.mixing_layers)
             ]
+            self.adam_so2_layer_scales = parameter_list(
+                self, scales, trainable=self.trainable
+            )
         else:
             self.adam_so2_layer_scales = None
 
@@ -3303,15 +3401,16 @@ class SO2Convolution(NativeOP):
         """Load variables under their PyTorch state-dict names."""
         restore_module_variables(self, variables, *self._checkpoint_modules())
         if not self.edge_cartesian and self.adam_so2_layer_scales is not None:
-            # Assign the entire list so the backend rebuilds its ParameterList
-            # without assigning NumPy arrays to individual parameter slots.
-            self.adam_so2_layer_scales = [
+            scales = [
                 np.asarray(
                     variables[f"adam_so2_layer_scales.{i}"],
                     dtype=PRECISION_DICT[self.precision.lower()],
                 )
                 for i in range(len(self.adam_so2_layer_scales))
             ]
+            self.adam_so2_layer_scales = parameter_list(
+                self, scales, trainable=self.trainable
+            )
         compute_prec = PRECISION_DICT[self.compute_precision]
         for name in self._ATTENTION_VARIABLES:
             value = variables.get(name)
@@ -3320,7 +3419,12 @@ class SO2Convolution(NativeOP):
                     f"SO2Convolution weight {name!r} does not match the configuration"
                 )
             if value is not None:
-                setattr(self, name, np.asarray(value, dtype=compute_prec))
+                set_parameter(
+                    self,
+                    name,
+                    np.asarray(value, dtype=compute_prec),
+                    trainable=self.trainable,
+                )
 
     def serialize(self) -> dict[str, Any]:
         """Serialize the SO2Convolution to a dict."""

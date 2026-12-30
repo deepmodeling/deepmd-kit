@@ -37,6 +37,9 @@ from deepmd.dpmodel.loss.reduction import (
     masked_atom_mean,
     smooth_l1_error,
 )
+from deepmd.evaluation.reduction import (
+    Diagnostic,
+)
 from deepmd.utils.version import (
     check_version_compatibility,
 )
@@ -313,10 +316,10 @@ class UniMolLoss(Loss):
         )
 
     @property
-    def training_metric_names(self) -> tuple[str, ...]:
+    def training_metrics(self) -> dict[str, Diagnostic]:
         """Return the enabled pretraining diagnostics in evaluation order."""
-        return tuple(
-            name
+        return {
+            name: Diagnostic("physical")
             for name, weight in (
                 ("token_loss", self.masked_token_loss),
                 ("coord_loss", self.masked_coord_loss),
@@ -325,7 +328,7 @@ class UniMolLoss(Loss):
                 ("delta_pair_norm_loss", self.delta_pair_repr_norm_loss),
             )
             if weight > 0
-        )
+        }
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:

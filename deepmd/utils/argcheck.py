@@ -112,9 +112,6 @@ from deepmd.evaluation.metrics import (
     normalize_full_validation_metric,
     resolve_full_validation_start_step,
 )
-from deepmd.utils.plugin import (
-    load_components,
-)
 
 __all__ = [
     "ACTIVATION_FN_DICT",
@@ -288,6 +285,7 @@ def gen_json_schema(multi_task: bool = False) -> str:
     return json.dumps(with_model_presets(schema, model_schema, multi_task))
 
 
+@argument_scope()
 def normalize(
     data: dict[str, Any],
     multi_task: bool = False,
@@ -295,7 +293,6 @@ def normalize(
     check: bool = True,
 ) -> dict[str, Any]:
     """Normalize config values and optionally run strict schema checks."""
-    load_components(data)
     training = data.get("training", {})
     _check_enable_amp(training.get("enable_amp"))
     if "model_prob_policy" in training and (

@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
+from typing import (
+    ClassVar,
+)
+
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -70,6 +74,9 @@ class PropertyFittingNet(InvarFitting):
     seed : int, optional
         Random seed for fitting weights.
     """
+
+    output_kind: ClassVar[str] = "property"
+    full_graph_head: ClassVar[bool] = True
 
     def __init__(
         self,

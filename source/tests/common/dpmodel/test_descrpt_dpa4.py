@@ -73,9 +73,9 @@ class TestDescrptDPA4:
         ``random_gamma`` is a training-only augmentation gated by the
         ``_in_training_mode`` runtime hook; dpmodel has no training mode, so
         the hook is ``False`` and two calls of a ``random_gamma=True``
-        descriptor are bit-identical (the pt_expt twin's train-mode
+        descriptor are bit-identical (the PyTorch twin's train-mode
         behavior is pinned in
-        ``source/tests/pt_expt/descriptor/test_dpa4.py::test_random_gamma_train_eval_gate``).
+        ``source/tests/production/descriptor/test_dpa4.py::test_random_gamma_train_eval_gate``).
         """
         dd = make_descriptor(random_gamma=True)
         assert dd._in_training_mode() is False

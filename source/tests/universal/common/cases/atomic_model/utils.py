@@ -93,9 +93,7 @@ class AtomicModelTestCase:
         result, restored = (
             {
                 key: self.convert_to_numpy(value)
-                for key, value in module.forward_common_atomic_graph(
-                    graph, types, **conditions
-                ).items()
+                for key, value in module(graph, types, **conditions).items()
             }
             for module in self.modules_to_test
         )

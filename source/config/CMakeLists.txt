@@ -1,5 +1,5 @@
 # Record only the libraries delivered to Python.
-if(ENABLE_PYTORCH)
+if(TARGET deepmd_op_pt)
   set(ENABLE_PYTORCH 1)
   deepmd_delivery_paths(TORCH_INCLUDE_DIRS ${TORCH_INCLUDE_DIRS})
   deepmd_delivery_paths(PyTorch_LIBRARY_PATH ${PyTorch_LIBRARY_PATH})
@@ -10,14 +10,19 @@ else()
   set(Torch_VERSION "")
   set(OP_CXX_ABI "")
 endif()
-if(USE_CUDA_TOOLKIT)
+if(TARGET deepmd_op_cuda)
   set(DEEPMD_CUDA_VERSION "${CUDAToolkit_VERSION}")
 endif()
-if(NOT SKBUILD)
-  set(DEEPMD_PYTHON_PREFIX "${CMAKE_INSTALL_PREFIX}")
+if(NOT TARGET deepmd_lmpplugin)
+  set(LAMMPS_VERSION "")
 endif()
-configure_file(run_config.ini run_config.ini @ONLY)
+if(NOT SKBUILD)
+  set(DEEPMD_PYTHON_PREFIX "@CMAKE_INSTALL_PREFIX@")
+endif()
+deepmd_install_config(
+  run_config.ini "${CMAKE_CURRENT_BINARY_DIR}/run_config.ini" deepmd/lib
+  COMPONENT python)
 install(
-  FILES "${CMAKE_CURRENT_BINARY_DIR}/run_config.ini" __init__.py
+  FILES __init__.py
   DESTINATION deepmd/lib
   COMPONENT python)

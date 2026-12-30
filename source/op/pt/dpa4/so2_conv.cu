@@ -301,13 +301,13 @@ bool dispatch_forward(const ConvConfig& c,
                       float* out,
                       float* pre_gate,
                       cudaStream_t stream) {
-#define DPA4_CASE(LV, CFV)                                                     \
+#define DPA4_CONV(LV, CFV)                                                     \
   if (c.lmax == LV && c.focus_dim == CFV) {                                    \
     dpa4::conv_forward_launch<LV, CFV>(args, c.n_node, out, pre_gate, stream); \
     return true;                                                               \
   }
-  DPA4_CONV_FOR_EACH_SHAPE(DPA4_CASE)
-#undef DPA4_CASE
+#include "so2_conv_shapes.def"
+#undef DPA4_CONV
   return false;
 }
 
@@ -323,14 +323,14 @@ bool dispatch_backward(const ConvConfig& c,
                        float* g_kc,
                        float* g_alpha,
                        cudaStream_t stream) {
-#define DPA4_CASE(LV, CFV)                                                     \
+#define DPA4_CONV(LV, CFV)                                                     \
   if (c.lmax == LV && c.focus_dim == CFV) {                                    \
     dpa4::conv_backward_launch<LV, CFV>(args, c.n_node, g_out, w0t, w1t, gwt,  \
                                         g_x, g_wigner, g_kc, g_alpha, stream); \
     return true;                                                               \
   }
-  DPA4_CONV_FOR_EACH_SHAPE(DPA4_CASE)
-#undef DPA4_CASE
+#include "so2_conv_shapes.def"
+#undef DPA4_CONV
   return false;
 }
 
@@ -339,8 +339,11 @@ bool dispatch_backward(const ConvConfig& c,
 namespace dpa4 {
 
 bool conv_shape_instantiated(int lmax, int focus_dim) {
-  return 1 <= lmax && lmax <= kMaxL &&
-         (focus_dim == kFocusDim32 || focus_dim == kFocusDim64);
+#define DPA4_CONV(LV, CFV) \
+  if (lmax == LV && focus_dim == CFV) return true;
+#include "so2_conv_shapes.def"
+#undef DPA4_CONV
+  return false;
 }
 
 }  // namespace dpa4

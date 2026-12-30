@@ -29,6 +29,7 @@ from .long_range import (
 )
 from .plugin import (
     ArgsPlugin,
+    ComponentVariant,
     argument_scope,
 )
 
@@ -157,9 +158,9 @@ def model_args(
         "If not set or set to 'RANDOM', the fitting net will be randomly initialized."
     )
 
-    hybrid_models = (
-        [] if exclude_hybrid else hybrid_model_args_plugin.get_all_argument()
-    )
+    registries = (model_args_plugin,)
+    if not exclude_hybrid:
+        registries = (*registries, hybrid_model_args_plugin)
     return Argument(
         "model",
         dict,
@@ -248,15 +249,10 @@ def model_args(
             ),
         ],
         [
-            Variant(
-                "type",
-                [
-                    *model_args_plugin.get_all_argument(),
-                    *hybrid_models,
-                    *(extra_model_types or []),
-                ],
-                optional=True,
+            ComponentVariant(
+                *registries,
                 default_tag="standard",
+                extra_choices=extra_model_types or (),
             ),
         ],
     )

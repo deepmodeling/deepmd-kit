@@ -1,13 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
 import os
-from abc import (
-    ABC,
-    abstractmethod,
-)
-from typing import (
-    ClassVar,
-)
 
 import deepmd
 from deepmd.env import (
@@ -26,20 +19,27 @@ from deepmd.utils.hostlist import (
 log = logging.getLogger(__name__)
 
 
-class SummaryPrinter(ABC):
-    """Print build information and the active training environment."""
+# http://patorjk.com/software/taag. Font:Big"
+_WELCOME = (
+    r" _____               _____   __  __  _____           _     _  _   ",
+    r"|  __ \             |  __ \ |  \/  ||  __ \         | |   (_)| |  ",
+    r"| |  | |  ___   ___ | |__) || \  / || |  | | ______ | | __ _ | |_ ",
+    r"| |  | | / _ \ / _ \|  ___/ | |\/| || |  | ||______|| |/ /| || __|",
+    r"| |__| ||  __/|  __/| |     | |  | || |__| |        |   < | || |_ ",
+    r"|_____/  \___| \___||_|     |_|  |_||_____/         |_|\_\|_| \__|",
+)
 
-    # http://patorjk.com/software/taag. Font:Big"
-    WELCOME = (
-        r" _____               _____   __  __  _____           _     _  _   ",
-        r"|  __ \             |  __ \ |  \/  ||  __ \         | |   (_)| |  ",
-        r"| |  | |  ___   ___ | |__) || \  / || |  | | ______ | | __ _ | |_ ",
-        r"| |  | | / _ \ / _ \|  ___/ | |\/| || |  | ||______|| |/ /| || __|",
-        r"| |__| ||  __/|  __/| |     | |  | || |__| |        |   < | || |_ ",
-        r"|_____/  \___| \___||_|     |_|  |_||_____/         |_|\_\|_| \__|",
+
+def log_training_summary() -> None:
+    """Report the build, execution device and distributed training environment."""
+    import torch
+
+    from deepmd.execution.runtime import (
+        env,
     )
 
-    BUILD: ClassVar = {
+    nodename, nodelist = get_host_names()
+    build_info = {
         "Installed to": "\n".join(deepmd.__path__),
         "Source": GLOBAL_CONFIG["git_summ"],
         "Source Branch": GLOBAL_CONFIG["git_branch"],
@@ -47,91 +47,48 @@ class SummaryPrinter(ABC):
         "Source Commit at": GLOBAL_CONFIG["git_date"],
         "Float Precision": global_float_prec.capitalize(),
         "Build Variant": GLOBAL_CONFIG["dp_variant"].upper(),
+        "PT Ver": f"v{torch.__version__}-g{torch.version.git_version[:11]}",
     }
-
-    def __call__(self) -> None:
-        """Print build and current running cluster configuration summary."""
-        nodename, nodelist = get_host_names()
-        build_info = self.BUILD.copy()
-        build_info.update(self.get_runtime_info())
-        if len(nodelist) > 1:
-            build_info.update(
-                {
-                    "World Size": str(len(nodelist)),
-                    "Node List": ", ".join(set(nodelist)),
-                }
-            )
-        build_info.update(
-            {
-                "Running on": nodename,
-                "Computing Device": self.get_compute_device().upper(),
-            }
+    if len(nodelist) > 1:
+        build_info["World Size"] = str(len(nodelist))
+        build_info["Node List"] = ", ".join(set(nodelist))
+    build_info["Running on"] = nodename
+    build_info["Computing Device"] = str(env.DEVICE).upper()
+    if torch.cuda.is_available():
+        build_info["Device Name"] = torch.cuda.get_device_name()
+    if torch.version.cuda is not None:
+        build_info["CUDA_VISIBLE_DEVICES"] = os.environ.get(
+            "CUDA_VISIBLE_DEVICES", "unset"
         )
-        device_name = self.get_device_name()
-        if device_name:
-            build_info["Device Name"] = device_name
-        if self.is_built_with_cuda():
-            env_value = os.environ.get("CUDA_VISIBLE_DEVICES", "unset")
-            build_info["CUDA_VISIBLE_DEVICES"] = env_value
-        if self.is_built_with_rocm():
-            env_value = os.environ.get("HIP_VISIBLE_DEVICES", "unset")
-            build_info["HIP_VISIBLE_DEVICES"] = env_value
-        if self.is_built_with_cuda() or self.is_built_with_rocm():
-            build_info["Visible GPU Count"] = str(self.get_ngpus())
+    if torch.version.hip is not None:
+        build_info["HIP_VISIBLE_DEVICES"] = os.environ.get(
+            "HIP_VISIBLE_DEVICES", "unset"
+        )
+    if torch.version.cuda is not None or torch.version.hip is not None:
+        build_info["Visible GPU Count"] = str(torch.cuda.device_count())
 
-        world_size = os.environ.get("WORLD_SIZE")
+    world_size = os.environ.get("WORLD_SIZE")
+    if world_size is not None:
+        processes = f"{world_size} total"
         local_world_size = os.environ.get("LOCAL_WORLD_SIZE")
-        if world_size is not None:
-            processes = f"{world_size} total"
-            if local_world_size is not None:
-                processes += f", {local_world_size} on this node"
-            build_info["Distributed Processes"] = processes
+        if local_world_size is not None:
+            processes += f", {local_world_size} on this node"
+        build_info["Distributed Processes"] = processes
 
-        intra, inter = get_default_nthreads()
-        build_info.update(
-            {
-                "Num Intra Threads": str(intra),
-                "Num Inter Threads": str(inter),
-            }
-        )
-        # count the maximum characters in the keys and values
-        max_key_len = max(len(k) for k in build_info) + 2
-        max_val_len = max(
-            len(x) for v in build_info.values() for x in str(v).split("\n")
-        )
-        # print the summary
-        for line in self.WELCOME:
-            log.info(line)
-        log.info("Please cite %s.", bibliography()[SOFTWARE_KEY].split("\n", 1)[0])
-        log.info("-" * (max_key_len + max_val_len))
-        for kk, vv in build_info.items():
-            for iline, vline in enumerate(str(vv).split("\n")):
-                if iline == 0:
-                    log.info(f"{kk + ': ':<{max_key_len}}{vline}")
-                else:
-                    log.info(f"{'':<{max_key_len}}{vline}")
-        log.info("-" * (max_key_len + max_val_len))
-
-    @abstractmethod
-    def is_built_with_cuda(self) -> bool:
-        """Check if the runtime is built with CUDA."""
-
-    @abstractmethod
-    def is_built_with_rocm(self) -> bool:
-        """Check if the runtime is built with ROCm."""
-
-    @abstractmethod
-    def get_compute_device(self) -> str:
-        """Get Compute device."""
-
-    @abstractmethod
-    def get_ngpus(self) -> int:
-        """Get the number of GPUs."""
-
-    @abstractmethod
-    def get_device_name(self) -> str | None:
-        """Get the device name (e.g., NVIDIA A800-SXM4-80GB) if available."""
-
-    def get_runtime_info(self) -> dict:
-        """Get runtime information."""
-        return {}
+    intra, inter = get_default_nthreads()
+    build_info["Num Intra Threads"] = str(intra)
+    build_info["Num Inter Threads"] = str(inter)
+    width = max(map(len, build_info)) + 2
+    value_width = max(
+        len(line) for value in build_info.values() for line in value.split("\n")
+    )
+    divider = "-" * (width + value_width)
+    for line in _WELCOME:
+        log.info(line)
+    log.info("Please cite %s.", bibliography()[SOFTWARE_KEY].split("\n", 1)[0])
+    log.info(divider)
+    for key, value in build_info.items():
+        for index, line in enumerate(value.split("\n")):
+            label = f"{key}: " if index == 0 else ""
+            log.info("%-*s%s", width, label, line)
+    log.info(divider)

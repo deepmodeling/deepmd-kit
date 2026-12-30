@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from .base_descriptor import (
+    BaseDescriptor,
+)
 from .dpa1 import (
     DescrptDPA1,
 )
@@ -16,9 +19,6 @@ from .dpa4c import (
 )
 from .hybrid import (
     DescrptHybrid,
-)
-from .make_base_descriptor import (
-    make_base_descriptor,
 )
 from .se_atten_v2 import (
     DescrptSeAttenV2,
@@ -40,6 +40,7 @@ from .unimol import (
 )
 
 __all__ = [
+    "BaseDescriptor",
     "DescrptDPA1",
     "DescrptDPA2",
     "DescrptDPA3",
@@ -52,5 +53,4 @@ __all__ = [
     "DescrptSeT",
     "DescrptSeTTebd",
     "DescrptUniMol",
-    "make_base_descriptor",
 ]

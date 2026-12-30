@@ -17,13 +17,9 @@ This module adds two things:
   select trainable submodules and fold the low-rank updates into the
   original weights.
 
-Naming convention: the LoRA parameter names -- ``A_by_l``, ``B_by_l``,
-``A_m0``, ``B_m0``, ``A_m``, ``B_m`` -- intentionally do **not** start with
-``adam_`` / ``adamw_`` and do not contain ``bias``.  ``get_adam_route``
-therefore classifies them as ``muon`` and, because the tensors have the
-same rank structure as the corresponding base weights, the slice-mode
-matrix view gives per-``l`` / per-``|m|``-group Newton-Schulz updates that
-match the base training recipe.
+The adapter factors have the same batch dimensions as the original
+matrices. Slice-wise optimization therefore applies an independent
+Newton-Schulz update to each degree or absolute-order group.
 """
 
 from __future__ import (
@@ -51,6 +47,11 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_einsum,
     xp_matmul,
+)
+from deepmd.dpmodel.binding import (
+    parameter_list,
+    set_buffer,
+    set_parameter,
 )
 from deepmd.dpmodel.common import (
     to_numpy_array,
@@ -140,11 +141,11 @@ class LoRASO3(SO3Linear):
         alpha_value = float(lora_alpha) if lora_alpha is not None else float(lora_rank)
         self.lora_alpha = alpha_value
         self.scaling = alpha_value / float(lora_rank)
-        self.lora_scaling = np.array(self.scaling, dtype=prec)
+        set_buffer(self, "lora_scaling", np.array(self.scaling, dtype=prec))
 
         num_l = self.lmax + 1
         rng = np.random.default_rng(seed)
-        self.A_by_l = rng.normal(
+        a = rng.normal(
             0.0,
             1.0 / math.sqrt(self.lora_rank),
             size=(num_l, self.lora_rank, self.in_channels),
@@ -154,9 +155,11 @@ class LoRASO3(SO3Linear):
         # (gradA is zero while B is zero), which is the standard LoRA
         # two-step unlock pattern and is compatible with Newton-Schulz on
         # rectangular matrices.
-        self.B_by_l = np.zeros(
+        b = np.zeros(
             (num_l, self.n_focus * self.out_channels, self.lora_rank), dtype=prec
         )
+        set_parameter(self, "A_by_l", a, trainable=trainable)
+        set_parameter(self, "B_by_l", b, trainable=trainable)
 
     def _compute_delta_weight(self, xp: Any, device: Any) -> Array:
         """Return ``ΔW`` with shape ``(lmax+1, C_in, F*C_out)``."""
@@ -266,14 +269,19 @@ class LoRASO3(SO3Linear):
         config = data.pop("config")
         variables = data.pop("@variables")
         obj = cls(**config)
-        prec = PRECISION_DICT[obj.precision.lower()]
-        obj.expand_index = np.asarray(variables["expand_index"], dtype=np.int64)
-        obj.weight = np.asarray(variables["weight"], dtype=prec)
-        if obj.mlp_bias:
-            obj.bias = np.asarray(variables["bias"], dtype=prec)
-        obj.A_by_l = np.asarray(variables["A_by_l"], dtype=prec)
-        obj.B_by_l = np.asarray(variables["B_by_l"], dtype=prec)
+        obj._load_variables(variables)
         return obj
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        super()._load_variables(variables)
+        prec = PRECISION_DICT[self.precision.lower()]
+        for name in ("A_by_l", "B_by_l"):
+            set_parameter(
+                self,
+                name,
+                np.asarray(variables[name], dtype=prec),
+                trainable=self.trainable,
+            )
 
 
 class LoRASO2(SO2Linear):
@@ -344,27 +352,31 @@ class LoRASO2(SO2Linear):
         alpha_value = float(lora_alpha) if lora_alpha is not None else float(lora_rank)
         self.lora_alpha = alpha_value
         self.scaling = alpha_value / float(lora_rank)
-        self.lora_scaling = np.array(self.scaling, dtype=prec)
+        set_buffer(self, "lora_scaling", np.array(self.scaling, dtype=prec))
 
         rng = np.random.default_rng(seed)
         num_in_m0 = (self.lmax + 1) * self.in_channels
         num_out_m0_per_focus = (self.lmax + 1) * self.out_channels
         focus_num_out_m0 = self.n_focus * num_out_m0_per_focus
-        self.A_m0 = rng.normal(
+        a0 = rng.normal(
             0.0, 1.0 / math.sqrt(self.lora_rank), size=(self.lora_rank, num_in_m0)
         ).astype(prec)
-        self.B_m0 = np.zeros((focus_num_out_m0, self.lora_rank), dtype=prec)
+        b0 = np.zeros((focus_num_out_m0, self.lora_rank), dtype=prec)
+        set_parameter(self, "A_m0", a0, trainable=trainable)
+        set_parameter(self, "B_m0", b0, trainable=trainable)
 
-        self.A_m: list[np.ndarray] = []
-        self.B_m: list[np.ndarray] = []
+        a = []
+        b = []
         for w in self.weight_m:
             num_in, focus_two_num_out = w.shape
             a_m = rng.normal(
                 0.0, 1.0 / math.sqrt(self.lora_rank), size=(self.lora_rank, num_in)
             ).astype(prec)
             b_m = np.zeros((focus_two_num_out, self.lora_rank), dtype=prec)
-            self.A_m.append(a_m)
-            self.B_m.append(b_m)
+            a.append(a_m)
+            b.append(b_m)
+        self.A_m = parameter_list(self, a, trainable=trainable)
+        self.B_m = parameter_list(self, b, trainable=trainable)
 
     def _compute_delta_m0(self, xp: Any, device: Any) -> Array:
         """Return ``ΔW_m0`` with shape ``(num_in_m0, F*num_out_m0)``."""
@@ -450,26 +462,25 @@ class LoRASO2(SO2Linear):
         config = data.pop("config")
         variables = data.pop("@variables")
         obj = cls(**config)
-        prec = PRECISION_DICT[obj.precision.lower()]
-        obj.m0_idx = np.asarray(variables["m0_idx"], dtype=np.int64)
-        obj.pos_indices = np.asarray(variables["pos_indices"], dtype=np.int64)
-        obj.neg_indices = np.asarray(variables["neg_indices"], dtype=np.int64)
-        obj.weight_m0 = np.asarray(variables["weight_m0"], dtype=prec)
-        if obj.mlp_bias:
-            obj.bias0 = np.asarray(variables["bias0"], dtype=prec)
-        obj.weight_m = [
-            np.asarray(variables[f"weight_m.{i}"], dtype=prec)
-            for i in range(len(obj.weight_m))
-        ]
-        obj.A_m0 = np.asarray(variables["A_m0"], dtype=prec)
-        obj.B_m0 = np.asarray(variables["B_m0"], dtype=prec)
-        obj.A_m = [
-            np.asarray(variables[f"A_m.{i}"], dtype=prec) for i in range(len(obj.A_m))
-        ]
-        obj.B_m = [
-            np.asarray(variables[f"B_m.{i}"], dtype=prec) for i in range(len(obj.B_m))
-        ]
+        obj._load_variables(variables)
         return obj
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        super()._load_variables(variables)
+        prec = PRECISION_DICT[self.precision.lower()]
+        for name in ("A_m0", "B_m0"):
+            set_parameter(
+                self,
+                name,
+                np.asarray(variables[name], dtype=prec),
+                trainable=self.trainable,
+            )
+        for name in ("A_m", "B_m"):
+            factors = [
+                np.asarray(variables[f"{name}.{i}"], dtype=prec)
+                for i in range(len(self.weight_m))
+            ]
+            setattr(self, name, parameter_list(self, factors, trainable=self.trainable))
 
 
 # ---------------------------------------------------------------------------
@@ -608,12 +619,7 @@ def _module_state_dict(root: NativeOP) -> dict[str, np.ndarray]:
 
 
 def _leaf_name(param_name: str) -> str:
-    """Return the trailing non-numeric segment of a parameter name.
-
-    ``nn.ParameterList`` children show up as ``foo.0``, ``foo.1``, ...;
-    ``get_adam_route`` strips those numeric indices before routing, so this
-    helper keeps the policy in sync.
-    """
+    """Return the owning field name, omitting any trailing list indices."""
     parts = param_name.split(".")
     i = len(parts) - 1
     while i > 0 and parts[i].isdigit():
@@ -700,29 +706,30 @@ def apply_lora_to_sezm(
     # adapter so apply_lora_to_sezm remains idempotent.
     replacements: list[tuple[Any, str, NativeOP]] = []
     for name, mod in list(_iter_named_modules(model)):
+        if type(mod) not in (SO3Linear, SO2Linear):
+            continue
+        parent_name, _, attr = name.rpartition(".")
+        parent = _get_submodule_or_none(model, parent_name)
+        options = {
+            "lmax": mod.lmax,
+            "in_channels": mod.in_channels,
+            "out_channels": mod.out_channels,
+            "n_focus": mod.n_focus,
+            "precision": mod.precision,
+            "mlp_bias": mod.mlp_bias,
+            "lora_rank": rank,
+            "lora_alpha": alpha,
+        }
         if type(mod) is SO3Linear:
-            parent_name, _, attr = name.rpartition(".")
-            parent = (
-                _get_submodule_or_none(model, parent_name) if parent_name else model
-            )
-            new_mod = LoRASO3(
-                **mod.serialize()["config"], lora_rank=rank, lora_alpha=alpha
-            )
+            new_mod = LoRASO3(**options)
             new_mod.weight = mod.weight
             new_mod.bias = mod.bias
-            replacements.append((parent, attr, new_mod))
-        elif type(mod) is SO2Linear:
-            parent_name, _, attr = name.rpartition(".")
-            parent = (
-                _get_submodule_or_none(model, parent_name) if parent_name else model
-            )
-            new_mod = LoRASO2(
-                **mod.serialize()["config"], lora_rank=rank, lora_alpha=alpha
-            )
+        else:
+            new_mod = LoRASO2(mmax=mod.mmax, parity=mod.parity, **options)
             new_mod.weight_m0 = mod.weight_m0
             new_mod.bias0 = mod.bias0
             new_mod.weight_m = list(mod.weight_m)
-            replacements.append((parent, attr, new_mod))
+        replacements.append((parent, attr, new_mod))
     for parent, attr, new_mod in replacements:
         _swap_submodule(parent, attr, new_mod)
 

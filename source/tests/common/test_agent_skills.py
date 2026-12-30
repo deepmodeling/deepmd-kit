@@ -101,7 +101,7 @@ def test_dpa4c_reference_configuration_initializes_trainer(
     from deepmd.config.compat import (
         update_deepmd_input,
     )
-    from deepmd.pt_expt.entrypoints.main import (
+    from deepmd.train.commands import (
         get_trainer,
     )
     from deepmd.utils.argcheck import (

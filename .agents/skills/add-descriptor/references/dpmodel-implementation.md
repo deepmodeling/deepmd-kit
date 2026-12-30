@@ -1,40 +1,27 @@
 # Descriptor contract
 
-Use `deepmd/dpmodel/descriptor/make_base_descriptor.py` for the current interface. The NumPy and PyTorch descriptor registries use the same contract. Check the neighboring model before adding a capability.
+Read [BaseDescriptor](../../../../deepmd/dpmodel/descriptor/base_descriptor.py) and the consumer in `deepmd/dpmodel/atomic_model/`. Check the required methods and the meaning of each capability before declaring support.
 
 ## Geometry and fitting features
 
-Both model implementations use `call_graph`. Return `GraphFeatures` with one invariant row per node. Fitting rotations, site energy and Cartesian vectors have distinct meanings. Declare whether the model needs complete cutoff neighborhoods, accepts a ranked selection or requires an intact molecular frame. Declare export capability separately. Test the real model factory as well as the descriptor.
+Call the descriptor as `descriptor(graph, atype)` so PyTorch module hooks run. Implement `call_graph` for `NeighborGraph` and a flat array of node types. Return [GraphFeatures](../../../../deepmd/dpmodel/descriptor/features.py) with one invariant row per node. A fitting rotation matrix and Cartesian vector channels serve different consumers. Supply a site energy only when the model defines that contribution.
 
-Use `deepmd/dpmodel/neighbor/graph/` for candidate geometry, stable image order, slot selection and ownership. An external list supplies candidates. Preserve the model's selection limit, per-element quotas and exclusion order. For a full neighborhood, capacity is a storage concern and must never truncate the physical neighbors. Do not add a second model forward for fixed-width lists.
+Distinguish the physical neighborhood from the chosen search and storage layout. Use `deepmd/dpmodel/neighbor/graph/` for image ordering, selection and ownership. A bounded descriptor consumes distance-ranked rows. Test its quotas, exclusion order and vacancy rules with a ranked graph. A full neighborhood must survive a change of storage capacity without losing a neighbor. A molecular model may require an intact frame. Check graph export independently.
 
-An independent descriptor may also accept selected slots through `call`. The neighbor index array has shape `(nframes, nloc, nnei)`. Local centers occupy the first `nloc` rows. Each index selects an extended site or uses `-1` for a vacancy. Keep the vacancy mask through gathering and normalization. In a nonlinear embedding network, evaluating an input of zero and dropping that slot can give different results.
+The standalone `call` contract takes extended coordinates, types and a neighbor table with shape `(nframes, nloc, nnei)`. Each slot selects an extended site or holds `-1` for a vacancy. Carry the mask through gathering and normalization. A nonlinear embedding of a vacant slot can be nonzero. Confirm that a change to the standalone calculation also reaches model evaluation through `call_graph`.
 
-Distinguish centers from sources. A grid point supplies a query row and cannot be a source. An empty neighborhood can still give a valid prediction. Check that changing query coordinates without changing source atoms invalidates the right cached geometry. For message passing, map images to owners and account for cross-partition communication.
+A grid query supplies a center and cannot be a source. An empty neighborhood can still give a valid prediction. Move only the query points and check that geometry is recomputed. For message passing, account for image ownership and cross-partition communication.
 
 ## Shared array operations
 
-Choose the namespace from a live input and allocate on its device. For example, an accumulator for scalar features can be initialized as follows.
+Choose the array namespace from a live input and allocate on its device. Use the descriptor's working precision for internal arithmetic and the required interface precision for outputs. Keep NumPy conversion at the serialization boundary. Make padded distances safe before taking reciprocals.
 
-```python
-import array_api_compat
-
-xp = array_api_compat.array_namespace(coord_ext)
-features = xp.zeros(
-    (nframes, nloc, width),
-    dtype=coord_ext.dtype,
-    device=array_api_compat.device(coord_ext),
-)
-```
-
-Use the descriptor's working precision for internal arithmetic and the required interface precision for outputs. Preserve derivatives by keeping NumPy conversion at the serialization boundary. Use shape-preserving masks where the operation needs a fixed neighbor axis. Make a padded distance safe before taking its reciprocal.
-
-Reuse `deepmd/dpmodel/neighbor/env_mat.py` for the environment matrix, `neighbor/exclusions.py` for pair masks, `nn/network.py` for embedding layers and `stats/env_mat.py` for environment statistics. Check that the statistics have the same element and slot order used in the forward pass. Include a zero-width type block if the descriptor allows it.
+Reuse the geometry, exclusions, network layers and statistics in `deepmd/dpmodel/`. Check that statistics use the same element and slot order as the forward pass. Include a zero-width type block if the descriptor allows it.
 
 ## Persistent state and gradients
 
-In the portable record, preserve the descriptor type, version, configuration, element order, child networks and numerical state. See `DescrptSeR.serialize` and `deserialize` for version validation and the `@variables` dictionary. An initialization seed cannot recover learned weights. When changing the type map, move type-dependent parameters, statistics and exclusions together.
+Declare state where it is created. Use `set_parameter`, `set_buffer` and `module_list` from [the shared bindings](../../../../deepmd/dpmodel/binding.py) for weights, statistics and collections of children. Construct network layers with `layers(self)` and restore them with `layers(cls)`. See `SpeciesSE` in `deepmd/dpmodel/descriptor/se.py` for embedding networks and input statistics. Call submodules directly to preserve hooks and gradient flow.
 
-In `deepmd/pt_expt/common.py`, `torch_module` binds the shared call to the module interface. Numerical arrays may become buffers. Inspect `named_parameters()`, `named_buffers()` and `state_dict()` on a constructed instance. Check that each learned array reaches the optimizer and each statistic follows the module across devices. See `deepmd/pt_expt/descriptor/dpa4c.py` for trainable arrays outside ordinary layers. Register a specialized child converter only where generic conversion does not implement the required behavior.
+Preserve the descriptor type, version, configuration, element order, child networks and numerical state in the portable record. Check `DescrptSeR.serialize` and `SpeciesSE.deserialize` together. For a supported type-map change, move type-dependent parameters, statistics and exclusions together.
 
-For a shared descriptor, compare the parameter objects held by each branch. Equal initial values can hide two independently trained copies. After restoring a checkpoint, compare the next update on the same batch.
+Inspect `named_parameters()`, `named_buffers()` and `state_dict()` after construction and reload. Check that learned tensors reach the intended optimizer group and statistics follow the module across devices. Compare shared parameter objects by identity. Equal values can hide independently trained copies. Compare the next update after checkpoint restore with an uninterrupted step on the same batch.

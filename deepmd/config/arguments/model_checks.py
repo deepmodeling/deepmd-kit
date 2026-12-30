@@ -6,6 +6,13 @@ from typing import (
     Any,
 )
 
+from deepmd.config.model import (
+    protect_grid_centers,
+    resolve_property_model,
+    validate_descriptors,
+    validate_srtab,
+)
+
 from .experts import (
     validate_moe_configuration,
 )
@@ -50,10 +57,6 @@ def _check_dpa3_chg_spin_migration(data: dict[str, Any]) -> None:
 
 def resolve_property_heads(model: dict[str, Any], multi_task: bool) -> dict[str, Any]:
     """Apply descriptor-specific property defaults before general input defaults."""
-    from deepmd.dpmodel.model.model_factory import (
-        resolve_property_model,
-    )
-
     if not multi_task or not isinstance(model.get("model_dict"), dict):
         return resolve_property_model(model) or model
     return {
@@ -71,11 +74,6 @@ def check_model_config(data: dict[str, Any]) -> None:
     """Validate cross-component settings and resolve conditional defaults."""
     from deepmd.dpmodel.atomic_model.dp_atomic_model import (
         check_property_name,
-    )
-    from deepmd.dpmodel.model.model_factory import (
-        protect_grid_centers,
-        validate_descriptors,
-        validate_srtab,
     )
 
     _check_dpa3_chg_spin_migration(data)

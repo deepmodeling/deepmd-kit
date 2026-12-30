@@ -18,6 +18,10 @@ from deepmd.dpmodel.array_api import (
     xp_softmax,
     xp_take_rows,
 )
+from deepmd.dpmodel.binding import (
+    buffer_list,
+    module_list,
+)
 from deepmd.dpmodel.neighbor.env_mat import (
     compute_smooth_weight,
 )
@@ -134,6 +138,9 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         For example `type_map[1]` gives the name of the type 1.
     """
 
+    _record_version = 3
+    _unversioned_record = 2
+
     def __init__(
         self,
         models: list[BaseAtomicModel],
@@ -230,7 +237,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                 "reciprocal-space sum is global and excludes no pair"
             )
 
-        self.models = models
+        self.models = module_list(self, models)
         self.type_map = type_map
         self._rebuild_mapping_state()
         if isinstance(weights, str):
@@ -243,29 +250,13 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             )
         self.weights = weights
 
-    def adam_route_patterns(self) -> list[str]:
-        """Collect child AdamW patterns under their indexed parameter paths."""
-        return [
-            f"models.{index}.{pattern}"
-            for index, model in enumerate(self.models)
-            for pattern in model.adam_route_patterns()
-        ]
-
-    def adamw_route_patterns(self) -> list[str]:
-        """Collect child explicit AdamW override patterns under their indexed parameter paths."""
-        return [
-            f"models.{index}.{pattern}"
-            for index, model in enumerate(self.models)
-            for pattern in model.adamw_route_patterns()
-        ]
-
     def _rebuild_mapping_state(self) -> None:
         """Identify unchanged type orders before mappings become device buffers."""
         mappings = self._build_mapping_list()
         self._identity_mappings = tuple(
             np.array_equal(m, np.arange(len(m), dtype=m.dtype)) for m in mappings
         )
-        self.mapping_list = mappings
+        self.mapping_list = buffer_list(self, mappings)
 
     def _build_mapping_list(self) -> list[Array]:
         """Map common type IDs to the current type IDs of every submodel."""
@@ -530,23 +521,11 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         return learned[0], potentials[0] if potentials else None
 
     def compute_fitting_input_stats(
-        self, sampled_func: Callable[[], list[dict]]
+        self, sampled_func: Callable[[], list[dict]] | list[dict]
     ) -> None:
-        """Recompute the input statistics of every learned sub-model's fitting net.
-
-        Analytical and tabulated sub-models carry no fitting net and are left
-        alone.
-
-        Parameters
-        ----------
-        sampled_func
-            The lazy sampled function to get data frames from different data systems.
-        """
+        """Calibrate each learned contribution, including nested compositions."""
         for model in self.models:
-            if isinstance(model, DPAtomicModel):
-                model.fitting_net.compute_input_stats(sampled_func)
-                if model.long_range is not None:
-                    model.long_range.compute_input_stats(sampled_func)
+            model.compute_fitting_input_stats(sampled_func)
 
     def supports_native_spin(self) -> bool:
         """Spin-capable when ANY child consumes the spin input.
@@ -728,7 +707,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         terms = []
         for index, (child_graph, types) in enumerate(inputs):
             model = self.models[index]
-            ret = model.forward_common_atomic_graph(
+            ret = model(
                 child_graph,
                 types,
                 fparam=fparam,
@@ -937,7 +916,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         dd.update(
             {
                 "@class": "Model",
-                "@version": 3,
+                "@version": self._record_version,
                 # Portable records use "linear". The training configuration
                 # names the same model "linear_ener".
                 "type": "linear",
@@ -948,21 +927,22 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         )
         return dd
 
-    @classmethod
-    def _deserialize_child(cls, data: dict) -> BaseAtomicModel:
-        """Restore a child through the backend atomic-model registry."""
-        return BaseAtomicModel.get_class_by_type(data["type"]).deserialize(data)
+    @staticmethod
+    def _child_arguments(models: list[BaseAtomicModel]) -> dict[str, Any]:
+        """Bind the ordered contributions to the composition constructor."""
+        return {"models": models}
 
     @classmethod
     def deserialize(cls, data: dict) -> "LinearEnergyAtomicModel":
         data = data.copy()
-        check_version_compatibility(data.pop("@version", 2), 3, 2)
+        version = data.pop("@version", cls._unversioned_record)
+        check_version_compatibility(version, cls._record_version, 2)
         data.pop("@class", None)
         data.pop("type", None)
-        if "weights" not in data:
-            data["weights"] = "mean"
-        models = [cls._deserialize_child(model) for model in data["models"]]
-        data["models"] = models
+        models = [
+            cls._registry_owner.deserialize(record) for record in data.pop("models")
+        ]
+        data.update(cls._child_arguments(models))
         return super().deserialize(data)
 
     def child_stat_sampler(
@@ -1182,6 +1162,9 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         This distance is calculated by softmin.
     """
 
+    _record_version = 2
+    _unversioned_record = 1
+
     def __init__(
         self,
         dp_model: DPAtomicModel,
@@ -1206,7 +1189,6 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         dd.update(
             {
                 "@class": "Model",
-                "@version": 2,
                 "type": "zbl",
                 "sw_rmin": self.sw_rmin,
                 "sw_rmax": self.sw_rmax,
@@ -1215,15 +1197,10 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         )
         return dd
 
-    @classmethod
-    def deserialize(cls, data: Any) -> "DPZBLLinearEnergyAtomicModel":
-        data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 2, 2)
-        models = [cls._deserialize_child(model) for model in data["models"]]
-        data["dp_model"], data["zbl_model"] = models[0], models[1]
-        data.pop("@class", None)
-        data.pop("type", None)
-        return super().deserialize(data)
+    @staticmethod
+    def _child_arguments(models: list[BaseAtomicModel]) -> dict[str, Any]:
+        learned, table = models
+        return {"dp_model": learned, "zbl_model": table}
 
     def set_case_embd(self, case_idx: int) -> None:
         """

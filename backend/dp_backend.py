@@ -13,7 +13,7 @@ from scikit_build_core import build as _orig
 
 from .config import (
     resolve_build_config,
-    scikit_build_settings,
+    wheel_settings,
 )
 
 __all__ = [
@@ -36,23 +36,26 @@ build_sdist = _orig.build_sdist
 get_requires_for_build_sdist = _orig.get_requires_for_build_sdist
 
 
-def _build_requires() -> tuple[str, ...]:
-    resolve_build_config.cache_clear()
-    return resolve_build_config().build_requires
-
-
 def get_requires_for_build_wheel(
     config_settings: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return PEP 517 build requirements for a wheel build."""
-    return [*_orig.get_requires_for_build_wheel(config_settings), *_build_requires()]
+    config = resolve_build_config(config_settings)
+    return [
+        *_orig.get_requires_for_build_wheel(config.settings),
+        *config.build_requires,
+    ]
 
 
 def get_requires_for_build_editable(
     config_settings: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return PEP 517 build requirements for an editable install."""
-    return [*_orig.get_requires_for_build_editable(config_settings), *_build_requires()]
+    config = resolve_build_config(config_settings, state="editable")
+    return [
+        *_orig.get_requires_for_build_editable(config.settings),
+        *config.build_requires,
+    ]
 
 
 def prepare_metadata_for_build_wheel(
@@ -60,10 +63,8 @@ def prepare_metadata_for_build_wheel(
     config_settings: dict[str, Any] | None = None,
 ) -> str:
     """Configure CMake arguments and generate wheel metadata."""
-    return _orig.prepare_metadata_for_build_wheel(
-        metadata_directory,
-        scikit_build_settings(config_settings, state="metadata_wheel"),
-    )
+    with wheel_settings(config_settings, state="metadata_wheel") as settings:
+        return _orig.prepare_metadata_for_build_wheel(metadata_directory, settings)
 
 
 def prepare_metadata_for_build_editable(
@@ -71,10 +72,8 @@ def prepare_metadata_for_build_editable(
     config_settings: dict[str, Any] | None = None,
 ) -> str:
     """Configure CMake arguments and generate editable-install metadata."""
-    return _orig.prepare_metadata_for_build_editable(
-        metadata_directory,
-        scikit_build_settings(config_settings, state="metadata_editable"),
-    )
+    with wheel_settings(config_settings, state="metadata_editable") as settings:
+        return _orig.prepare_metadata_for_build_editable(metadata_directory, settings)
 
 
 def build_wheel(
@@ -83,9 +82,8 @@ def build_wheel(
     metadata_directory: str | None = None,
 ) -> str:
     """Configure CMake arguments and build a wheel."""
-    return _orig.build_wheel(
-        wheel_directory, scikit_build_settings(config_settings), metadata_directory
-    )
+    with wheel_settings(config_settings, state="wheel") as settings:
+        return _orig.build_wheel(wheel_directory, settings, metadata_directory)
 
 
 def build_editable(
@@ -94,8 +92,5 @@ def build_editable(
     metadata_directory: str | None = None,
 ) -> str:
     """Configure CMake arguments and build an editable wheel."""
-    return _orig.build_editable(
-        wheel_directory,
-        scikit_build_settings(config_settings, state="editable"),
-        metadata_directory,
-    )
+    with wheel_settings(config_settings, state="editable") as settings:
+        return _orig.build_editable(wheel_directory, settings, metadata_directory)

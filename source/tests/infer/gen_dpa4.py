@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from deepmd.infer import (
         DeepPot,
     )
-    from deepmd.pt_expt.model.model import (
+    from deepmd.model.model import (
         BaseModel,
     )
 
@@ -95,17 +95,17 @@ def main() -> None:
 
     prepare_runtime()
 
-    from deepmd.infer import (
-        DeepPot,
-    )
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
         serialize_from_file,
     )
-    from deepmd.pt_expt.model.get_model import (
+    from deepmd.infer import (
+        DeepPot,
+    )
+    from deepmd.model.factory import (
         get_model,
     )
-    from deepmd.pt_expt.model.model import (
+    from deepmd.model.model import (
         BaseModel,
     )
 

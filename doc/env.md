@@ -58,13 +58,15 @@ See [model precision](./model/precision.md) for component-level settings.
 
 Select CUDA training acceleration for `dp train`.
 
-- `0` disables CUDA training optimizations.
-- `1` enables individual CUDA operators.
-- `2` selects fused training when supported and otherwise uses individual operators.
+- `0` disables the optional CUDA training operators.
+- `1` enables individual CUDA operators for supported configurations.
+- `2` also allows whole-model execution when an implementation supports
+  the task's outputs and derivatives. The built-in models use the same
+  operators at levels `1` and `2`.
 
-Unsupported model architectures automatically use individual operators or
-standard training. For mixed precision, set {ref}`training.enable_amp <training/enable_amp>`
-to `"bf16"` (compute capability 8.0 or higher) or `"fp16"` (7.0 or higher).
+See [CUDA training](train/training-advanced.md#cuda-training) for a DPA4.5
+example and [mixed precision](train/training-advanced.md#mixed-precision)
+for BF16 and FP16 settings.
 :::
 
 :::{envvar} DP_INFER_BATCH_SIZE
@@ -141,9 +143,9 @@ jobs would overload the storage service. The LMDB dataset must remain immutable
 while any job is reading it because readers intentionally disable LMDB locking.
 :::
 
-## C++ interface only
+## Native interfaces
 
-These environment variables also apply to third-party programs using the C++ interface, such as [LAMMPS](./third-party/lammps-command.md).
+These settings apply to C and C++ clients, including [LAMMPS](./third-party/lammps-command.md).
 
 :::{envvar} DP_PLUGIN_PATH
 
@@ -157,7 +159,7 @@ List of customized OP plugin libraries to load, such as `/path/to/plugin1.so:/pa
 **Type**: List of directories, split by `:` on Unix and `;` on Windows
 
 The native interfaces search these directories for the PyTorch runtime
-library (`libdeepmd_backend_ptexpt.so` on Linux) before checking the
+library (`libdeepmd_runtime.so` on Linux) before checking the
 directory containing `libdeepmd_cc` and the system library path.
 Use {envvar}`DP_PLUGIN_PATH` for additional operator libraries.
 :::

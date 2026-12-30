@@ -25,6 +25,10 @@ from typing import (
 
 import numpy as np
 
+from dpa_adapt._validation import (
+    POOLING_METHODS,
+)
+
 if TYPE_CHECKING:
     from collections.abc import (
         Sequence,
@@ -231,7 +235,7 @@ def _cmd_cv(args: argparse.Namespace) -> int:
 
 
 def _cmd_extract_descriptors(args: argparse.Namespace) -> int:
-    from dpa_adapt.finetuner import (
+    from dpa_adapt import (
         extract_descriptors,
     )
 
@@ -266,9 +270,16 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
 
     predictor = DPAPredictor(args.model)
     metrics = predictor.evaluate(args.data)
-    _LOG.info("MAE  : %.6f", metrics.mae)
-    _LOG.info("RMSE : %.6f", metrics.rmse)
-    _LOG.info("R²   : %.6f", metrics.r2)
+    for name, values in (
+        ("MAE", metrics.mae),
+        ("RMSE", metrics.rmse),
+        ("R²", metrics.r2),
+    ):
+        if isinstance(values, dict):
+            for target, value in values.items():
+                _LOG.info("%s[%s] = %.6f", name, target, value)
+        else:
+            _LOG.info("%-4s : %.6f", name, values)
     _LOG.info("N    : %s", metrics.predictions.shape[0])
     return 0
 
@@ -440,7 +451,7 @@ def get_parser() -> argparse.ArgumentParser:
     parser_extract.add_argument(
         "--pooling",
         default="mean",
-        choices=["mean", "sum", "mean+std", "mean+std+max+min"],
+        choices=POOLING_METHODS,
     )
     parser_extract.add_argument("--output", required=True, help="Output .npy path.")
     parser_extract.add_argument(
@@ -474,7 +485,7 @@ def get_parser() -> argparse.ArgumentParser:
     parser_fit.add_argument(
         "--pooling",
         default="mean",
-        choices=["mean", "sum", "mean+std", "mean+std+max+min"],
+        choices=POOLING_METHODS,
     )
     parser_fit.add_argument(
         "--target-key",
@@ -569,7 +580,7 @@ def get_parser() -> argparse.ArgumentParser:
     parser_cv.add_argument(
         "--pooling",
         default="mean",
-        choices=["mean", "sum", "mean+std", "mean+std+max+min"],
+        choices=POOLING_METHODS,
     )
     parser_cv.add_argument("--cv", default="5")
     parser_cv.add_argument("--group-by", default="formula")

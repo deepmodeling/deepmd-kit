@@ -152,14 +152,15 @@ def _get_cuda_library_paths() -> list[str]:
 def _configure_lammps_environment() -> None:
     """Configure the native libraries used by LAMMPS and i-PI."""
     # An operator-only wheel can include PyTorch without the native SDK.
-    runtime = Path(op_dir) / f"libdeepmd_backend_ptexpt{library_suffix}"
+    runtime = Path(op_dir) / f"libdeepmd_runtime{library_suffix}"
     has_runtime = runtime.is_file()
     cuda_paths: list[str] = []
     if has_runtime or GLOBAL_CONFIG.get("dp_variant") == "cuda":
         cuda_paths = _get_cuda_library_paths()
     torch_paths = _get_pytorch_library_paths() if has_runtime else []
     os.environ[preload_env] = get_env([os.environ.get(preload_env), *cuda_paths])
-    os.environ[lib_env] = get_env([os.environ.get(lib_env), *torch_paths, op_dir])
+    # A system SDK can have the same SONAMEs as the wheel's libraries.
+    os.environ[lib_env] = get_env([op_dir, *torch_paths, os.environ.get(lib_env)])
 
 
 @cache

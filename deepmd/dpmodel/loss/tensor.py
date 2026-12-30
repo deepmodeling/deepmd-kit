@@ -15,15 +15,19 @@ from deepmd.dpmodel.loss.loss import (
     Loss,
 )
 from deepmd.dpmodel.loss.reduction import (
+    tensor_mse,
+)
+from deepmd.evaluation.reduction import (
+    Diagnostic,
     has_labels,
     label_frames,
-    tensor_mse,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
 )
 
 
+@Loss.register("tensor")
 class TensorLoss(Loss):
     r"""Loss on local and global tensors (e.g. dipole, polarizability).
 
@@ -132,27 +136,18 @@ class TensorLoss(Loss):
         return loss, more_loss
 
     @property
-    def training_metric_names(self) -> tuple[str, ...]:
-        """Return configured local and global tensor metrics."""
-        names = tuple(
-            f"rmse_{scope}_{self.tensor_name}"
-            for scope, enabled in (
-                ("local", self.has_local_weight),
-                ("global", self.has_global_weight),
-            )
-            if enabled
-        )
-        return ("rmse", *names)
-
-    @property
-    def metric_labels(self) -> dict[str, tuple[str, ...]]:
-        """Resolve the local and global labels for the configured tensor."""
-        labels = {}
+    def training_metrics(self) -> dict[str, Diagnostic]:
+        """Declare local and global observations for the configured tensor."""
+        metrics = {"rmse": Diagnostic("objective")}
         if self.has_local_weight:
-            labels[f"rmse_local_{self.tensor_name}"] = ("atom_" + self.label_name,)
+            metrics[f"rmse_local_{self.tensor_name}"] = Diagnostic(
+                "atom", ("atom_" + self.label_name,)
+            )
         if self.has_global_weight:
-            labels[f"rmse_global_{self.tensor_name}"] = (self.label_name,)
-        return labels
+            metrics[f"rmse_global_{self.tensor_name}"] = Diagnostic(
+                "populated", (self.label_name,)
+            )
+        return metrics
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:

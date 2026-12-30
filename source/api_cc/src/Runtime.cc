@@ -212,7 +212,7 @@ void close_library(void* handle) {
 }
 
 const deepmd::Runtime* load_runtime() {
-  const auto name = library_file_name("deepmd_backend_ptexpt");
+  const auto name = library_file_name("deepmd_runtime");
   std::vector<std::string> candidates;
   if (const char* paths = std::getenv("DP_BACKEND_PLUGIN_PATH")) {
     for (const auto& dir : split_paths(paths)) {
@@ -233,11 +233,11 @@ const deepmd::Runtime* load_runtime() {
       continue;
     }
 #if defined(_WIN32)
-    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v2)>(
-        GetProcAddress(reinterpret_cast<HMODULE>(handle), "deepmd_runtime_v2"));
+    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v3)>(
+        GetProcAddress(reinterpret_cast<HMODULE>(handle), "deepmd_runtime_v3"));
 #else
-    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v2)>(
-        dlsym(handle, "deepmd_runtime_v2"));
+    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v3)>(
+        dlsym(handle, "deepmd_runtime_v3"));
 #endif
     if (entry) {
       if (const auto* runtime = entry(deepmd::kRuntimeCxxAbi)) {
@@ -247,7 +247,7 @@ const deepmd::Runtime* load_runtime() {
       }
       errors << "\n  " << path << ": incompatible C++ ABI";
     } else {
-      errors << "\n  " << path << ": missing deepmd_runtime_v2";
+      errors << "\n  " << path << ": missing deepmd_runtime_v3";
     }
     close_library(handle);
   }
@@ -257,7 +257,7 @@ const deepmd::Runtime* load_runtime() {
                                  errors.str());
 }
 
-const deepmd::Runtime& runtime() {
+const deepmd::Runtime& loaded_runtime() {
   static const auto* instance = load_runtime();
   return *instance;
 }
@@ -274,10 +274,10 @@ const deepmd::Runtime& deepmd::model_runtime(const std::string& model,
         "In-memory file_content loading is not supported for .pt2 models. "
         "Please provide a file path instead.");
   }
-  return runtime();
+  return loaded_runtime();
 }
 
 void deepmd::load_op_library() {
   static std::once_flag loaded;
-  std::call_once(loaded, [] { load_operators(runtime()); });
+  std::call_once(loaded, [] { load_operators(loaded_runtime()); });
 }

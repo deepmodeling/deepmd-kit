@@ -95,16 +95,16 @@ def merge_env_stat(
     mean, stddev = merged()
     base_obj.stats = merged.stats
 
-    # Parameter sharing observes the same independent constraints on the
-    # offset and scale as the descriptor's own input statistics.
+    # Earlier tasks already reference these buffers. Every merge updates
+    # their contents in place, respecting the independent offset and scale
+    # constraints of the descriptor.
     offset, scale = base_obj.get_stat_mean_and_stddev()
     xp = array_api_compat.array_namespace(scale)
     device = array_api_compat.device(scale)
     if not base_obj.set_davg_zero:
-        offset = xp.asarray(mean, dtype=offset.dtype, device=device)
+        offset[...] = xp.asarray(mean, dtype=offset.dtype, device=device)
     if not base_obj.set_stddev_constant:
-        scale = xp.asarray(stddev, dtype=scale.dtype, device=device)
-    base_obj.set_stat_mean_and_stddev(offset, scale)
+        scale[...] = xp.asarray(stddev, dtype=scale.dtype, device=device)
 
 
 class EnvMatStat(BaseEnvMatStat):

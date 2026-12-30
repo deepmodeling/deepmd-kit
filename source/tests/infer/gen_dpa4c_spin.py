@@ -2,19 +2,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Generate the native-spin DPA4C graph-route .pt2 test model.
 
-``NativeSpinPTExpt`` serves every archive of the native spin scheme. This
-fixture brings the DPA4C family to it, beside the DPA4 fixtures, through
-the standalone entry point of the C++ suite.
-
-The model carries frame and atomic parameters and a charge state on top of
-native spin, so that one archive reaches every input the standalone entry
-point has to divide among frames: coordinates and spins, which the caller
-supplies per frame; a cell per frame; parameters, which the caller may
-either supply per frame or supply once for every frame to reuse; and a
-charge state, which the caller may supply per frame or once.
-
-Everything is fp64 and small enough to compile on CPU, as the C++ suite has
-no GPU.
+The standalone DeepSpin tests use this double-precision CUDA model to
+compare batched and individual predictions. Coordinates, spins and cells
+are specified per frame. The caller can supply the frame parameters,
+atomic parameters and charge state either per frame or once for reuse
+across the batch.
 """
 
 import copy
@@ -131,7 +123,7 @@ def _build_model_dict() -> dict:
 
 
 def _check_metadata(pt2_path: str) -> None:
-    """Assert the archive routes to ``NativeSpinPTExpt`` and carries its inputs."""
+    """Check the spin scheme and the native graph inputs."""
     with zipfile.ZipFile(pt2_path) as zf:
         md = json.loads(zf.read("model/extra/metadata.json").decode("utf-8"))
     print("\n// metadata:")  # noqa: T201
@@ -154,9 +146,7 @@ def _check_metadata(pt2_path: str) -> None:
         )
     )
     assert md["spin_scheme"] == "native"
-    # The dispatch in DeepPotPTExptPlugin.cc reads the scheme, and a
-    # native-spin lower carries any ghost-feature exchange in its main
-    # program, so the archive holds a single artifact.
+    # Native-spin graphs exchange ghost features in the main program.
     assert md.get("has_comm_artifact") is False, (
         "a native-spin archive carries no with-comm artifact"
     )
@@ -252,7 +242,7 @@ def _write_ref(pt2_path: str, ref_path: str) -> None:
 def main():
     prepare_runtime()
 
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 

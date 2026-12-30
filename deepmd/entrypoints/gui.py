@@ -1,9 +1,27 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """DP-GUI entrypoint."""
 
+import argparse
 from typing import (
     Any,
 )
+
+from .arguments import (
+    command,
+)
+
+
+def add_command(commands: argparse._SubParsersAction) -> None:
+    """Bind the optional training configuration editor."""
+    parser = command(commands, "gui", _gui, "Launch the training configuration editor.")
+    parser.add_argument("-p", "--port", type=int, default=6042, help="Server port.")
+    parser.add_argument(
+        "--bind_all", action="store_true", help="Listen on all network interfaces."
+    )
+
+
+def _gui(args: argparse.Namespace) -> None:
+    start_dpgui(port=args.port, bind_all=args.bind_all)
 
 
 def start_dpgui(*, port: int, bind_all: bool, **kwargs: Any) -> None:

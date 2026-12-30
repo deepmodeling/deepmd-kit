@@ -4,7 +4,7 @@
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.train import (
+from deepmd.train import (
     resolve_step_schedule,
 )
 

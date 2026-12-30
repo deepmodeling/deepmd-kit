@@ -14,10 +14,10 @@ from gen_common import (
 def main() -> None:
     prepare_runtime()
 
-    from deepmd.pt_expt.export.archive import (
+    from deepmd.export.archive import (
         decode_model_record,
     )
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 

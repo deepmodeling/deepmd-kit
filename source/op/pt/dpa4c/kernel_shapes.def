@@ -3,8 +3,8 @@
 // Single source of truth for compiled DPA4C CUDA kernel shapes.
 //
 // Parsed by dpa4c/sources.cmake to generate only the active CUDA
-// shards, and included by C++ dispatch and runtime capability query units
-// (graph_compress.cu).
+// shards. Dispatch and runtime capability checks in infer/graph_compress.cu
+// include the same shape list.
 //
 // Build tiers:
 //   - Preset tier (always compiled, default DEEPMD_ENABLE_DPA4_ALL_SHAPES=OFF):

@@ -117,7 +117,7 @@ def _dense_and_graph_call(block: DescrptBlockRepformers, seed: int = 7):
 
     # the "real" edge mask, INCLUDING descriptor-level exclude_types, mirrors
     # the dense nlist-erasure at repformers.call:541-543.
-    excl = block.emask.build_type_exclude_mask(nlist, ext_atype)
+    excl = block.emask(nlist, ext_atype)
     real_mask = (nlist != -1) & np.asarray(excl, dtype=bool)
 
     return dense_out, graph_out, nf, nloc, nnei, real_mask

@@ -21,14 +21,12 @@ import numpy as np
 
 from deepmd.data.fields import (
     DataBatch,
+    SampledFrameTransform,
 )
 
 from .batch import (
     _merge_lmdb_chunks,
     _prepare_model_box,
-)
-from .fields import (
-    SampledFrameTransform,
 )
 from .progress import (
     BatchCursor,

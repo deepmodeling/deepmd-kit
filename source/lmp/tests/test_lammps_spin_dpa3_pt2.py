@@ -247,8 +247,8 @@ def test_pair_deepmd_mpi_dpa3_spin_null_type() -> None:
 
 # ---------------------------------------------------------------------------
 # Four-cell coverage matrix for the spin path — mirrors the non-spin matrix
-# in ``test_lammps_dpa3_pt2.py``.  Verifies the fail-fast in
-# ``DeepSpinPTExpt::compute_inner`` against the silent-corruption bug.
+# in ``test_lammps_dpa3_pt2.py``. The host must reject a missing atom map
+# when a message-passing program reads local owners.
 #
 #   Cell  use_loc_mapping  atom-map  nprocs  Outcome
 #   ----  ---------------  --------  ------  -------------------------------
@@ -271,7 +271,7 @@ def test_pair_deepspin_single_artifact_with_atom_map() -> None:
     # No hardcoded reference here — we only assert the run completes
     # and produces finite numbers.  Numerical correctness of the
     # single-artifact spin GNN is validated by the eager-parity test
-    # in source/tests/pt_expt/model/.
+    # in source/tests/production/model/.
     assert np.isfinite(out["pe"])
     assert np.all(np.isfinite(out["forces"]))
     assert np.all(np.isfinite(out["force_mag"]))

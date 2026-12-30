@@ -576,6 +576,10 @@ bool DeepSpin::canonical_graph_requires_halo() const {
   return dp->canonical_graph_requires_halo();
 }
 
+const std::vector<double>& DeepSpin::virtual_scale() const noexcept {
+  return dp->virtual_scale();
+}
+
 bool DeepSpin::uses_native_spin_scheme() const {
   return dp->uses_native_spin_scheme();
 }

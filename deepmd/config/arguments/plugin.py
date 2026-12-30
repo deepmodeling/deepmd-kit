@@ -15,19 +15,23 @@ from contextvars import (
 from copy import (
     deepcopy,
 )
+from typing import (
+    Any,
+)
 
 from dargs import (
     Argument,
+    Variant,
 )
 
 from deepmd.utils.plugin import (
-    Plugin,
+    load_component,
 )
 
 _Factory = Callable[[], Argument | list[Argument]]
-_Registration = tuple[str, tuple[str, ...] | None, str]
-_arguments: ContextVar[dict[tuple["ArgsPlugin", _Registration], Argument] | None] = (
-    ContextVar("arguments", default=None)
+_Registration = tuple[_Factory, tuple[str, ...], str]
+_arguments: ContextVar[dict[tuple["ArgsPlugin", str], Argument] | None] = ContextVar(
+    "arguments", default=None
 )
 
 
@@ -53,44 +57,96 @@ class ArgsPlugin:
     """Register factories returning a whole argument or its dictionary fields."""
 
     def __init__(self) -> None:
-        self.__plugin = Plugin()
+        self._entries: dict[str, _Registration] = {}
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "ArgsPlugin":
+        """Keep nested schemas linked to the same installed components."""
+        return self
 
     def register(
         self, name: str, alias: Sequence[str] | None = None, doc: str = ""
     ) -> Callable[[_Factory], _Factory]:
         """Register a factory with a canonical tag and optional aliases."""
-        aliases = None if alias is None else tuple(alias)
-        return self.__plugin.register((name, aliases, doc))
 
-    def _argument(self, key: _Registration, factory: _Factory) -> Argument:
+        def register_arguments(factory: _Factory) -> _Factory:
+            self._entries[name] = factory, tuple(alias or ()), doc
+            return factory
+
+        return register_arguments
+
+    @argument_scope()
+    def get_argument(self, name: str) -> Argument:
+        """Get one registered argument by its canonical tag."""
         arguments = _arguments.get()
         assert arguments is not None
-        if (self, key) in arguments:
+        if (self, name) in arguments:
             # dargs inserts mutable defaults by reference. A nested model
             # must own its defaults and any changes to its documentation.
-            return deepcopy(arguments[self, key])
+            return deepcopy(arguments[self, name])
+        if name not in self._entries:
+            raise KeyError(f"Unknown argument plugin: {name}")
+        factory, alias, doc = self._entries[name]
         result = factory()
         if isinstance(result, list):
-            name, alias, doc = key
             result = Argument(name, dict, sub_fields=result, alias=alias, doc=doc)
         elif not isinstance(result, Argument):
             raise ValueError(f"Invalid return type {type(result)}")
-        arguments[self, key] = result
+        arguments[self, name] = result
         return result
 
     @argument_scope()
     def get_all_argument(self, exclude_hybrid: bool = False) -> list[Argument]:
         """Return variants in registration order, excluding nested hybrids."""
         return [
-            self._argument(key, factory)
-            for key, factory in self.__plugin.plugins.items()
-            if not (exclude_hybrid and key[0] == "hybrid")
+            self.get_argument(name)
+            for name in self._entries
+            if not (exclude_hybrid and name == "hybrid")
         ]
 
-    @argument_scope()
-    def get_argument(self, name: str) -> Argument:
-        """Get one registered argument by its canonical tag."""
-        for key, factory in self.__plugin.plugins.items():
-            if key[0] == name:
-                return self._argument(key, factory)
-        raise KeyError(f"Unknown argument plugin: {name}")
+
+class ComponentVariant(Variant):
+    """Discover installed components only at a schema-defined type selection.
+
+    Free-form mappings may also contain a ``type`` field. Only a dargs variant
+    selects an implementation. A known choice or alias takes precedence over
+    an installed entry point with the same name.
+    """
+
+    def __init__(
+        self,
+        *registries: ArgsPlugin,
+        default_tag: str = "",
+        doc: str = "",
+        exclude_hybrid: bool = False,
+        extra_choices: Sequence[Argument] = (),
+    ) -> None:
+        self._registries = registries
+        self._exclude_hybrid = exclude_hybrid
+        choices = [
+            choice
+            for registry in registries
+            for choice in registry.get_all_argument(exclude_hybrid)
+        ]
+        super().__init__(
+            "type",
+            [*choices, *extra_choices],
+            optional=bool(default_tag),
+            default_tag=default_tag,
+            doc=doc,
+        )
+
+    def get_choice(self, argdict: dict, path: list[str] | None = None) -> Argument:
+        """Load the selected extension before dargs traverses its fields."""
+        tag = argdict.get(self.flag_name)
+        if (
+            isinstance(tag, str)
+            and tag not in self.choice_dict
+            and tag not in self.choice_alias
+            and not (self._exclude_hybrid and tag == "hybrid")
+            and load_component(tag)
+        ):
+            for registry in self._registries:
+                if tag in registry._entries:
+                    self.add_choice(registry.get_argument(tag))
+                    break
+        return super().get_choice(argdict, path)

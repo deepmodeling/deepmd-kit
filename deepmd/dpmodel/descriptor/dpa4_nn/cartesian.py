@@ -85,8 +85,10 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_matmul,
 )
-from deepmd.dpmodel.nn.network import (
-    Identity,
+from deepmd.dpmodel.binding import (
+    layers,
+    module_list,
+    set_buffer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -253,6 +255,9 @@ class _CartesianTensorProduct(NativeOP):
         If ``lmax`` is not 1 or 2, or ``n_layers`` is negative.
     """
 
+    _linear_cls = SO3Linear
+    _activation_cls = GatedActivation
+
     def __init__(
         self,
         *,
@@ -291,8 +296,8 @@ class _CartesianTensorProduct(NativeOP):
 
         # === Step 1. Per-degree channel linears (cross-degree mixing comes from
         # the matrix product, not the linear) ===
-        self.linears = [
-            SO3Linear(
+        linears = [
+            self._linear_cls(
                 lmax=self.lmax,
                 in_channels=self.focus_dim,
                 out_channels=self.focus_dim,
@@ -304,6 +309,7 @@ class _CartesianTensorProduct(NativeOP):
             )
             for i in range(self.n_layers)
         ]
+        self.linears = module_list(self, linears)
 
         # === Step 2. Gated nonlinearities; the last layer stays linear to mirror
         # the trailing identity of the SO(2) mixing stack ===
@@ -311,7 +317,7 @@ class _CartesianTensorProduct(NativeOP):
         for i in range(self.n_layers):
             if i < self.n_layers - 1:
                 activations.append(
-                    GatedActivation(
+                    self._activation_cls(
                         lmax=self.lmax,
                         channels=self.focus_dim,
                         n_focus=self.n_focus,
@@ -324,8 +330,8 @@ class _CartesianTensorProduct(NativeOP):
                     )
                 )
             else:
-                activations.append(Identity())
-        self.activations = activations
+                activations.append(layers(self).Identity())
+        self.activations = module_list(self, activations)
 
     def _run_layers(
         self,
@@ -440,9 +446,7 @@ class EdgeCartesianTensorProduct(_CartesianTensorProduct):
         self.parity = bool(parity)
         self.eps = float(eps)
 
-        # Non-persistent: a deterministic constant rebuilt on construction, so it
-        # never enters the serialized state. The orthonormal basis ``B`` is
-        # contracted into the right-multiply projection
+        # Contract the orthonormal basis ``B`` into the right-multiply projection
         # ``W[p, d, k, j] = sum_i B[p, i, j] B[d, i, k]`` that maps an edge
         # component to its channel-shared packed operator (see ``call``).
         basis = build_cartesian_basis(
@@ -453,7 +457,7 @@ class EdgeCartesianTensorProduct(_CartesianTensorProduct):
             # Inversion transposes the Cartesian tensor. The projected
             # anticommutator preserves this law without doubling runtime work.
             projection = 0.5 * (projection + np.einsum("pki,dji->pdkj", basis, basis))
-        self.right_mult_proj = projection
+        set_buffer(self, "right_mult_proj", projection)
 
     def call(
         self,
@@ -652,9 +656,10 @@ class NodeCartesianTensorProduct(_CartesianTensorProduct):
             trainable=trainable,
         )
         self.symmetric = bool(symmetric)
-        self.basis = build_cartesian_basis(
+        basis = build_cartesian_basis(
             self.lmax, dtype=PRECISION_DICT[self.precision.lower()]
         )
+        set_buffer(self, "basis", basis)
 
     def call(self, message: Any, node: Any) -> Any:
         """

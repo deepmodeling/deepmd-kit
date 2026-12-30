@@ -25,7 +25,7 @@ from deepmd.env import (
 )
 
 from ..common import (
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     ArrayAPITest,
 )
 
@@ -82,7 +82,7 @@ class DescriptorTest(ArrayAPITest):
         atype = asarray(self.atype.reshape(1, -1))
         box = asarray(self.box.reshape(1, 3, 3))
         if array_api_compat.is_torch_array(coord):
-            from deepmd.pt_expt.runtime.env import (
+            from deepmd.execution.runtime.env import (
                 PRECISION_DICT,
             )
 
@@ -100,7 +100,7 @@ class DescriptorTest(ArrayAPITest):
             conditions = {}
             if self.charge_spin is not None:
                 conditions["charge_spin"] = asarray(self.charge_spin)
-            features = model.call_graph(graph, atype.flatten(), **conditions)
+            features = model(graph, atype.flatten(), **conditions)
             return tuple(
                 None if value is None else to_numpy_array(value)[None]
                 for value in features
@@ -178,11 +178,11 @@ class DescriptorAPITest:
         ]:
             self._assert_method_equal(ref_obj, obj, method_name, err_msg=err_msg)
 
-    if INSTALLED_PT_EXPT:
+    if INSTALLED_TORCH:
 
         def test_descriptor_api(self) -> None:
             self._assert_descriptor_api_equal(
                 self.init_model(self.dp_class),
-                self.init_model(self.pt_expt_class),
+                self.init_model(self.torch_class),
                 "NumPy and PyTorch",
             )

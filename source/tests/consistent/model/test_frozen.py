@@ -10,11 +10,11 @@ import numpy as np
 import pytest
 
 from ..common import (
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
 )
 
 
-@pytest.mark.skipif(not INSTALLED_PT_EXPT, reason="PyTorch Export is not installed")
+@pytest.mark.skipif(not INSTALLED_TORCH, reason="PyTorch is not installed")
 @pytest.mark.parametrize(
     ("bounded", "kind"), [(False, "ener"), (True, "ener"), (True, "property")]
 )
@@ -31,23 +31,23 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
         model_constants,
         save_dp_model,
     )
-    from deepmd.pt_expt.infer.deep_eval import (
-        DeepEval,
-    )
-    from deepmd.pt_expt.model import (
-        get_model,
-    )
-    from deepmd.pt_expt.model.graph_lower import (
-        model_exports_graph_lower,
-    )
-    from deepmd.pt_expt.model.state import (
-        ModelState,
-    )
-    from deepmd.pt_expt.runtime.env import (
+    from deepmd.execution.runtime.env import (
         DEVICE,
     )
+    from deepmd.infer.session import (
+        InferenceSession,
+    )
+    from deepmd.model import (
+        get_model,
+    )
+    from deepmd.model.graph_lower import (
+        model_exports_graph_lower,
+    )
+    from deepmd.model.state import (
+        ModelState,
+    )
 
-    from ...pt_expt.infer.test_graph_deepeval import (
+    from ...production.infer.test_graph_deepeval import (
         DPA1_CONFIG,
     )
 
@@ -101,7 +101,7 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
     np.testing.assert_allclose(
         numpy_result[field], expected[field].detach().cpu().numpy()
     )
-    reference = DeepEval(str(checkpoint))
+    reference = InferenceSession(str(checkpoint))
     observations = {"type_num": 2, "observed_type": ["H", "O"]}
     assert reference.get_observed_types() == observations
     outputs = reference.eval(coords, None, types, atomic=True)
@@ -123,7 +123,7 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
         actual = frozen(coord, atype, do_atomic_virial=True)
         torch.testing.assert_close(actual, expected)
 
-        evaluator = DeepEval(frozen)
+        evaluator = InferenceSession(frozen)
         assert evaluator.get_model_def_script() == script
         assert evaluator.get_observed_types() == observations
         assert (

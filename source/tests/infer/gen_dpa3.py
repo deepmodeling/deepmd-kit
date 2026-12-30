@@ -47,7 +47,7 @@ def dpa3_config() -> dict:
 def main() -> None:
     prepare_runtime()
 
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 
@@ -58,10 +58,8 @@ def main() -> None:
     print(f"Exporting to {pt2_path} ...")  # noqa: T201
     deserialize_to_file(pt2_path, model_record(config), do_atomic_virial=True)
 
-    # Multi-rank LAMMPS variant (use_loc_mapping=False) — produces a
-    # dual-artifact .pt2 with the with-comm AOTI module nested inside
-    # so the C++ DeepPotPTExpt routes to it under mpirun.  See
-    # source/lmp/tests/test_lammps_dpa3_pt2.py::test_pair_deepmd_mpi_dpa3.
+    # The multi-rank LAMMPS fixture uses a nested AOTI program to exchange
+    # ghost features between ranks instead of mapping them to local atoms.
     config_mpi = copy.deepcopy(config)
     config_mpi["descriptor"]["use_loc_mapping"] = False
     pt2_mpi_path = os.path.join(base_dir, "deeppot_dpa3_mpi.pt2")

@@ -21,9 +21,7 @@ from deepmd.dpmodel.loss.loss import (
 from deepmd.dpmodel.loss.reduction import (
     absolute_error,
     frame_atom_counts,
-    has_labels,
     label_atoms,
-    label_frames,
     mask_pairs,
     mask_rows,
     observed_mean,
@@ -39,6 +37,11 @@ from deepmd.dpmodel.neighbor.graph.segment import (
 )
 from deepmd.evaluation.metrics import (
     symmetrize_virial,
+)
+from deepmd.evaluation.reduction import (
+    Diagnostic,
+    has_labels,
+    label_frames,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -118,6 +121,7 @@ def custom_huber_loss(
     return observed_mean(_huber_error(residual, delta), frame_mask)
 
 
+@Loss.register("ener")
 class EnergyLoss(Loss):
     r"""Construct a layer to compute loss on energy, force and virial.
 
@@ -719,45 +723,33 @@ class EnergyLoss(Loss):
         """Return additional terms supplied by specialized energy objectives."""
         return None
 
-    @property
-    def metric_labels(self) -> dict[str, tuple[str, ...]]:
-        """Return the label dependencies of the enabled diagnostics."""
-        terms = {
-            "e": ("energy",),
-            self.force_metric: ("force",),
-            "v": ("virial",),
-            "ae": ("atom_ener",),
-            "pf": self._pf_labels,
-            "gf": ("force", "drdq"),
-            "h": ("hessian",),
-        }
-        if self.hvp is not None:
-            del terms["h"]
-        labels = {
-            f"{prefix}_{term}": keys
-            for term, keys in terms.items()
-            if getattr(self, f"has_{term}")
-            for prefix in ("rmse", "mae")
-        }
-        if self.has_e:
-            labels["mae_e_all"] = ("energy",)
-        return labels
+    def _force_metrics(self, prefix: str) -> dict[str, Diagnostic]:
+        if self.has_f:
+            return {f"{prefix}_{self.force_metric}": Diagnostic("atom", ("force",))}
+        return {}
 
     @property
-    def training_metric_names(self) -> tuple[str, ...]:
-        """Return configured energy, force, virial and Hessian metrics."""
+    def training_metrics(self) -> dict[str, Diagnostic]:
+        """Declare sampling units after per-frame normalization of extensive terms."""
         prefix = "rmse" if self.loss_func == "mse" else "mae"
-        names = ("rmse",)
-        names += tuple(
-            f"{prefix}_{term}"
-            for term in ("e", "f", "v", "ae", "pf")
-            if getattr(self, f"has_{term}")
-        )
+        metrics = {"rmse": Diagnostic("objective")}
+        if self.has_e:
+            metrics[f"{prefix}_e"] = Diagnostic("populated", ("energy",))
+        metrics.update(self._force_metrics(prefix))
+        if self.has_v:
+            metrics[f"{prefix}_v"] = Diagnostic("populated", ("virial",))
+        if self.has_ae:
+            metrics[f"{prefix}_ae"] = Diagnostic("atom", ("atom_ener",))
+        if self.has_pf:
+            metrics[f"{prefix}_pf"] = Diagnostic("atom", self._pf_labels)
         if self.has_gf:
-            names += ("rmse_gf",)
-        if self.has_h:
-            names += ("rmse_hvp" if self.hvp is not None else "rmse_h",)
-        return names
+            metrics["rmse_gf"] = Diagnostic("frame", ("force", "drdq"))
+        if self.hvp is not None:
+            # Projection requires a Hessian on every real frame.
+            metrics["rmse_hvp"] = Diagnostic("populated")
+        elif self.has_h:
+            metrics["rmse_h"] = Diagnostic("populated", ("hessian",))
+        return metrics
 
     def frame_transform(
         self, type_map: list[str], stream: str = "default"

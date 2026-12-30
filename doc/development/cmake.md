@@ -24,5 +24,5 @@ target_link_libraries(my_app PRIVATE DeePMD::deepmd_cc)
 
 Clients link to the chosen DeePMD-kit library without depending on
 PyTorch headers. At execution time, make the
-[model runtime and operator libraries](../inference/cxx.md#backend-plugins)
+[model runtime and operator libraries](../inference/cxx.md#model-runtime)
 available on the target system.

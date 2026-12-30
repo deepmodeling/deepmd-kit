@@ -53,6 +53,9 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_asarray_nodetach,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+)
 from deepmd.dpmodel.common import (
     NativeOP,
     to_numpy_array,
@@ -203,8 +206,9 @@ class ContactClamp(NativeOP):
         type is not an element.
     """
 
-    # The covalent start is rebuilt from the type map, never stored.
-    CONFIG_DERIVED_ARRAYS = ("start",)
+    start: Array
+    edges: Array
+    contacts: Array
 
     def __init__(
         self, type_map: list[str], inner: float = 0.75, support: int = DEFAULT_SUPPORT
@@ -221,9 +225,11 @@ class ContactClamp(NativeOP):
         self.type_map = list(type_map)
         self.ntypes = len(self.type_map)
         start = self.initial_edges(self.type_map)
-        self.start = start
-        self.edges = start.copy()
-        self.contacts = np.full((*start.shape, support), np.inf, dtype=np.float64)
+        # Only the covalent start can be reconstructed from the type map.
+        set_buffer(self, "start", start, persistent=False)
+        set_buffer(self, "edges", start.copy())
+        contacts = np.full((*start.shape, support), np.inf, dtype=np.float64)
+        set_buffer(self, "contacts", contacts)
 
     def remap_types(self, indices: list[int]) -> None:
         """Select both type axes of every pair table, preserving the padding type.
@@ -243,9 +249,9 @@ class ContactClamp(NativeOP):
         def select(table: Array) -> Array:
             return xp.take(xp.take(table, rows, axis=0), rows, axis=1)
 
-        self.start = select(self.start)
-        self.edges = select(self.edges)
-        self.contacts = select(self.contacts)
+        set_buffer(self, "start", select(self.start), persistent=False)
+        set_buffer(self, "edges", select(self.edges))
+        set_buffer(self, "contacts", select(self.contacts))
         self.type_map = [self.type_map[i] for i in indices]
         self.ntypes = len(indices)
 
@@ -451,8 +457,8 @@ class ContactClamp(NativeOP):
             Training frame of every edge with shape (E,).
         """
         contacts = self.observed(distance, center_type, neighbor_type, mask, frame)
-        self.contacts = to_numpy_array(contacts)
-        self.edges = to_numpy_array(self.edges_of(contacts))
+        set_buffer(self, "contacts", to_numpy_array(contacts))
+        set_buffer(self, "edges", to_numpy_array(self.edges_of(contacts)))
 
     def observe_edges(
         self,
@@ -521,6 +527,6 @@ class ContactClamp(NativeOP):
         data.pop("@class", None)
         variables = data.pop("@variables")
         clamp = cls(**data)
-        clamp.contacts = np.asarray(variables["contacts"], dtype=np.float64)
-        clamp.edges = np.asarray(variables["edges"], dtype=np.float64)
+        for name in ("contacts", "edges"):
+            set_buffer(clamp, name, np.asarray(variables[name], dtype=np.float64))
         return clamp

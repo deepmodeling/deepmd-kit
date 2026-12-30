@@ -20,8 +20,6 @@ from deepmd.data.system import (
 from deepmd.dpmodel.neighbor.neighbor_stat import (
     NeighborStat,
     NeighborStatOP,
-)
-from deepmd.dpmodel.neighbor.statistics import (
     iter_neighbor_stat_batches,
 )
 

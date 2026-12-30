@@ -124,7 +124,7 @@ class ReadoutReplay : public torch::CustomClassHolder {
     if (session_ && session_->passes[backward].graph) {
       session_.reset();
     }
-    if (!ptexpt::GraphMemoryBudget(device.index()).has_headroom(bytes)) {
+    if (!runtime::GraphMemoryBudget(device.index()).has_headroom(bytes)) {
       candidate.visits = -1;
       return evaluate(inputs);
     }
@@ -179,7 +179,7 @@ class ReadoutReplay : public torch::CustomClassHolder {
       for (const auto& t : inputs) {
         pass.input.push_back(t.defined() ? at::empty_like(t) : at::Tensor{});
       }
-      const std::lock_guard<std::mutex> lock(ptexpt::device_wide_mutex());
+      const std::lock_guard<std::mutex> lock(runtime::device_wide_mutex());
       const c10::cuda::CUDAStreamGuard scope(capture.get());
       auto graph = std::make_unique<at::cuda::CUDAGraph>();
       graph->capture_begin(pool, cudaStreamCaptureModeThreadLocal);
@@ -202,7 +202,7 @@ class ReadoutReplay : public torch::CustomClassHolder {
     Tensors submit(bool backward, at::TensorList inputs) {
       RECORD_USER_SCOPE("deepmd_train::readout_replay");
       auto& pass = passes[backward];
-      const ptexpt::DrainOnError drain(caller.stream());
+      const runtime::DrainOnError drain(caller.stream());
       for (size_t i = 0; i < inputs.size(); ++i) {
         if (inputs[i].defined()) {
           pass.input[i].copy_(inputs[i]);

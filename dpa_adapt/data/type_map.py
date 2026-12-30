@@ -1,12 +1,22 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-# data/type_map.py
-#
-# Automatic type_map resolution: read from checkpoint, union from data,
-# validate subsets.  Users should never need to touch ``_extra_state``.
+"""Element identity in data, selected checkpoints and descriptor inputs."""
 
 from __future__ import (
     annotations,
 )
+
+from typing import (
+    TYPE_CHECKING,
+)
+
+import numpy as np
+
+from dpa_adapt.data.errors import (
+    DPADataError,
+)
+
+if TYPE_CHECKING:
+    import dpdata
 
 
 def read_checkpoint_type_map(
@@ -14,12 +24,12 @@ def read_checkpoint_type_map(
     branch: str | None = None,
 ) -> list[str]:
     """Read the selected task's element order, inspecting the first task by default."""
-    from deepmd.pretrained.registry import (
-        resolve_model_source,
-    )
-    from deepmd.pt_expt.checkpoint import (
+    from deepmd.model.records import (
         load_model_state,
         select_checkpoint_head,
+    )
+    from deepmd.pretrained.registry import (
+        resolve_model_source,
     )
 
     state = load_model_state(resolve_model_source(str(pretrained)))
@@ -28,16 +38,41 @@ def read_checkpoint_type_map(
     return list(params["type_map"])
 
 
-def _is_placeholder_type_map(names: list[str] | tuple[str, ...]) -> bool:
-    """Return ``True`` if *names* is dpdata's all-``Type_N`` placeholder map.
+def data_type_map(system: dpdata.System) -> list[str]:
+    """Return actual element names, excluding dpdata's generated Type_N names."""
+    names = list(system.data.get("atom_names", []))
+    return [] if all(str(name).startswith("Type_") for name in names) else names
 
-    dpdata invents ``Type_0``, ``Type_1``, ... when the source data had no
-    ``type_map.raw``.  Such a map carries no real element identity, so callers
-    treat it as "no atom_names" and fall back to raw atom indices.  Shared by
-    ``read_data_type_map_union`` here and ``_read_data_type_map`` in
-    ``finetuner`` so both apply the same rule.
-    """
-    return bool(names) and all(str(n).startswith("Type_") for n in names)
+
+def remap_atom_types(
+    atom_types: np.ndarray,
+    system: dpdata.System,
+    checkpoint: list[str],
+    type_map: list[str] | None = None,
+) -> np.ndarray:
+    """Map the system's species into checkpoint order, preserving atom order."""
+    if not checkpoint:
+        return atom_types
+    names = data_type_map(system)
+    for elements, label in ((type_map, "type_map"), (names, "atom_names")):
+        if elements:
+            unsupported = [name for name in elements if name not in checkpoint]
+            if unsupported:
+                raise DPADataError(
+                    f"Element(s) in {label} not supported by this checkpoint: "
+                    f"{unsupported}. Checkpoint type_map: {checkpoint}."
+                )
+    local = names or type_map
+    size = len(local or checkpoint)
+    if atom_types.size and int(atom_types.max()) >= size:
+        raise DPADataError(
+            f"Atom type index {int(atom_types.max())} is out of range for "
+            f"a type map of size {size}. Check type_map and atom_types."
+        )
+    if not local:
+        return atom_types
+    indices = np.array([checkpoint.index(name) for name in local], dtype=np.int64)
+    return indices[atom_types]
 
 
 def read_data_type_map_union(systems: list) -> list[str]:
@@ -56,17 +91,7 @@ def read_data_type_map_union(systems: list) -> list[str]:
     list[str]
         Sorted union of all element symbols appearing in any system.
     """
-    elems: set[str] = set()
-    for sys in systems:
-        names = sys.data.get("atom_names", [])
-        # Skip dpdata's all-"Type_N" placeholder maps so callers fall back to
-        # raw atom indices instead of rejecting valid data as unsupported
-        # elements (consistent with _read_data_type_map in finetuner.py).
-        if _is_placeholder_type_map(names):
-            continue
-        for name in names:
-            if name:
-                elems.add(str(name))
+    elems = {str(name) for sys in systems for name in data_type_map(sys) if name}
     if not elems:
         raise ValueError(
             "No atom_names found in any system. "

@@ -121,20 +121,22 @@ class DPUniMolAtomicModel(DPAtomicModel):
         """Return one prediction per physical atom, retaining all token columns."""
         with self._descriptor_amp_context(self.descriptor):
             if embedding_output == "descriptor":
-                features = self.descriptor.call_graph(graph, atype, comm_dict=comm_dict)
+                features = self.descriptor(graph, atype, comm_dict=comm_dict)
                 return {"descriptor": features.invariant}
             if embedding_output is not None:
                 raise NotImplementedError(
                     "Uni-Mol pretraining heads have no shared fitting activation"
                 )
-            backbone = self.descriptor.forward_tokens_graph(graph, atype, comm_dict)
+            backbone = self.descriptor(
+                graph, atype, comm_dict=comm_dict, return_tokens=True
+            )
         return self._predict_atoms(backbone)
 
     def _predict_atoms(self, backbone: dict[str, Array]) -> dict[str, Array]:
         """Project the complete sequence before restoring physical atom rows."""
         return {
             name: gather_atom_rows(value, backbone["atom_rows"])
-            for name, value in self.fitting_net.call_tokens(backbone).items()
+            for name, value in self.fitting_net(backbone).items()
         }
 
     def apply_out_stat(self, ret: dict[str, Array], atype: Array) -> dict[str, Array]:

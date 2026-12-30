@@ -37,7 +37,7 @@ except ModuleNotFoundError as exc:
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.infer.deep_eval import (
+from deepmd.infer.single_domain import (
     load_single_model,
 )
 from deepmd.pretrained.registry import (

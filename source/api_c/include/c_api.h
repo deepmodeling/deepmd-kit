@@ -16,7 +16,7 @@ extern "C" {
 /** C API version. Bumped whenever the API is changed.
  * @since API version 22
  */
-#define DP_C_API_VERSION 35
+#define DP_C_API_VERSION 36
 
 /**
  * @brief Neighbor list.
@@ -56,9 +56,9 @@ extern DP_Nlist* DP_NewNlist(int inum_,
  * each swap.
  * @param[in] world Pointer to the MPI communicator or similar communication
  * world used for the operation.
- * @param[in] nprocs Number of MPI ranks (1 = single-rank).  Used by
- * ``DeepPotPTExpt`` / ``DeepSpinPTExpt`` to choose between the regular
- * and with-comm artifacts.  Defaults to 1 if not supplied.
+ * @param[in] nprocs Number of MPI ranks. A value of one selects the
+ * single-rank program. Distributed execution may require a separate
+ * communication program.
  * @returns A pointer to the initialized neighbor list with communication
  * capabilities.
  */
@@ -653,6 +653,13 @@ extern bool DP_DeepPotCanonicalGraphRequiresSourceCSR(DP_DeepPot* dp);
  * @since API version 31
  */
 extern bool DP_DeepPotCanonicalGraphRequiresHalo(DP_DeepPot* dp);
+
+/**
+ * @brief Return the loaded model's canonical subdivision plan.
+ * @returns A plan with zero hops when subdivision is unavailable.
+ * @since API version 36
+ */
+extern DP_CanonicalSlab DP_DeepPotGetCanonicalSlab(const DP_DeepPot* dp);
 
 /**
  * @brief Query whether the model carries a long-range module.
@@ -1516,6 +1523,15 @@ extern bool DP_DeepSpinCanonicalGraphRequiresHalo(DP_DeepSpin* dp);
  * @since API version 30
  */
 extern bool DP_DeepSpinUsesNativeSpinScheme(DP_DeepSpin* dp);
+
+/**
+ * @brief Return the displacement multiplier for each real atom type.
+ * @returns A borrowed array of DP_DeepSpinGetNumbTypes(dp) values in type-map
+ * order, or NULL for native spin. The array remains valid until the model is
+ * destroyed. The caller must not free it.
+ * @since API version 36
+ */
+extern const double* DP_DeepSpinGetVirtualScale(const DP_DeepSpin* dp);
 
 /**
  * @brief Evaluate the energy, force and virial by using a DP with the mixed

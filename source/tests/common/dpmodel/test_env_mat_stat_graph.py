@@ -99,7 +99,7 @@ def test_input_stats_match_dense_environment(
     env, _, _ = EnvMat(6.0, 0.5).call(
         coord_ext, atype_ext, nlist, radial_only=radial_only
     )
-    mask = PairExcludeMask(2, exclude_types).build_type_exclude_mask(nlist, atype_ext)
+    mask = PairExcludeMask(2, exclude_types)(nlist, atype_ext)
     env *= mask[..., None]
     assert mean.shape == stddev.shape == (2, *env.shape[2:])
     for i in range(2):

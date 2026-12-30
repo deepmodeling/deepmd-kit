@@ -10,7 +10,7 @@ from unittest.mock import (
 
 import array_api_strict as xp
 
-from deepmd.infer.batch_size import (
+from deepmd.execution.batch_size import (
     AutoBatchSize,
     RetrySignal,
 )

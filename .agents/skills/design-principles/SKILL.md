@@ -43,8 +43,9 @@ depend on device libraries.
   plugin hierarchy. Introduce an interface when actual consumers vary along
   that dimension. Use the next real component as the design test.
 - Keep the public contract at the edge. Retire redundant internals and update
-  their tests and callers together. In v4, preserve existing `pt_expt`
-  checkpoints. Legacy PT checkpoint conversion is outside that contract.
+  their tests and callers together. Resolve stored names at the checkpoint
+  boundary. Bind shared parameters and optimizer roles by object identity
+  so a module rename cannot redirect an update.
 - Choose the simplest implementation that meets measured performance needs.
   Preserve parallelism, fusion and reuse. Isolate a justified specialization
   behind the same numerical contract and document its preconditions.

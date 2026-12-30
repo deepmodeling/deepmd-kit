@@ -18,8 +18,7 @@ from deepmd.env import (
 )
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .common import (
@@ -27,15 +26,10 @@ from .common import (
     DescriptorTest,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3PTExpt
+if INSTALLED_TORCH:
+    from deepmd.model.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3Torch
 else:
-    DescrptDPA3PTExpt = None
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3Strict
-else:
-    DescrptDPA3Strict = None
-
+    DescrptDPA3Torch = None
 
 DPA3_CASE_FIELDS = (
     "update_residual_init",
@@ -126,8 +120,7 @@ class TestDPA3(DescriptorAPITest, DescriptorTest, unittest.TestCase):
     mixed_types = True
     atol = 1e-6
     dp_class = DescrptDPA3DP
-    pt_expt_class = DescrptDPA3PTExpt
-    array_api_strict_class = DescrptDPA3Strict
+    torch_class = DescrptDPA3Torch
 
     @property
     def data(self) -> dict:

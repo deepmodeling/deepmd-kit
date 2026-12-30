@@ -6,6 +6,9 @@ import sys
 from pathlib import (
     Path,
 )
+from typing import (
+    NoReturn,
+)
 
 
 def skill_root() -> Path:
@@ -25,12 +28,13 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     parser = subparsers.add_parser(
         "skills", help="Read bundled workflow guides offline."
     )
-    parser.set_defaults(handler=run)
     actions = parser.add_subparsers(dest="skills_action", required=True)
-    actions.add_parser("list", help="List available workflow guides.")
+    listing = actions.add_parser("list", help="List available workflow guides.")
+    listing.set_defaults(handler=_list)
     read = actions.add_parser(
         "read", help="Read a skill or one of its reference files."
     )
+    read.set_defaults(handler=_read)
     read.add_argument("name", help="Skill name from 'dp skills list'.")
     read.add_argument(
         "path", nargs="?", default="SKILL.md", help="Relative reference path."
@@ -61,19 +65,34 @@ def read_skill(name: str, path: str = "SKILL.md") -> str:
         raise ValueError("skill reference is not UTF-8 text") from exc
 
 
-def run(args: argparse.Namespace) -> None:
-    """Write the requested guide to stdout; report invalid references as CLI errors."""
+def list_skills() -> list[str]:
+    """List the guides bundled with this installation in name order."""
+    root = skill_root().resolve()
+    return [
+        path.parent.name
+        for path in sorted(root.glob("*/SKILL.md"))
+        if path.parent.resolve().parent == root
+    ]
+
+
+def _error(exc: ValueError | OSError) -> NoReturn:
+    sys.stderr.write(f"dp skills: {exc}\n")
+    raise SystemExit(2) from exc
+
+
+def _list(_: argparse.Namespace) -> None:
     try:
-        if args.skills_action == "list":
-            root = skill_root().resolve()
-            for path in sorted(root.glob("*/SKILL.md")):
-                if path.parent.resolve().parent == root:
-                    sys.stdout.write(path.parent.name + "\n")
-            return
+        names = list_skills()
+    except (ValueError, OSError) as exc:
+        _error(exc)
+    sys.stdout.writelines(f"{name}\n" for name in names)
+
+
+def _read(args: argparse.Namespace) -> None:
+    try:
         content = read_skill(args.name, args.path)
     except (ValueError, OSError) as exc:
-        sys.stderr.write(f"dp skills: {exc}\n")
-        raise SystemExit(2) from exc
+        _error(exc)
     sys.stdout.write(content)
 
 

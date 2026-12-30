@@ -92,15 +92,6 @@ class DeepPopulation(DeepEval):
             The atomic charge population in shape (nframes, natoms, 2), where the
             last dimension stores the (alpha, beta) spin channel populations.
         """
-        (
-            coords,
-            cells,
-            atom_types,
-            fparam,
-            aparam,
-            nframes,
-            natoms,
-        ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
         results = self.deep_eval.eval(
             coords,
             cells,
@@ -111,9 +102,7 @@ class DeepPopulation(DeepEval):
             **kwargs,
         )
 
-        atomic_population = results["population"].reshape(nframes, natoms, 2)
-
-        return (atomic_population,)
+        return (results["population"].squeeze(-1),)
 
 
 __all__ = ["DeepPopulation"]

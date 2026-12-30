@@ -199,6 +199,7 @@ class DeepSpinBackend : public DeepBaseModelBackend {
    * input and carry no virtual atoms.
    */
   virtual bool uses_native_spin_scheme() const;
+  virtual const std::vector<double>& virtual_scale() const noexcept = 0;
 };
 
 /**
@@ -524,6 +525,9 @@ class DeepSpin : public DeepBaseModel {
    * scheme rather than the virtual-atom scheme.
    */
   bool uses_native_spin_scheme() const;
+
+  /** Per-type virtual displacement multipliers, empty for native spin. */
+  const std::vector<double>& virtual_scale() const noexcept;
 
   /**
    * @brief Fully device-resident inference for a compact canonical native-spin

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Test the C API with a pt_expt (.pt2) DPA4C model that carries a
+// Test the C API with a .pt2 DPA4C model that carries a
 // latent-charge long-range module (source/tests/infer/gen_dpa4c_long_range.py).
 #include <gtest/gtest.h>
 
@@ -46,6 +46,7 @@ TYPED_TEST_SUITE(TestInferDeepPotLongRangeHPP, ValueTypes);
 
 TYPED_TEST(TestInferDeepPotLongRangeHPP, has_long_range) {
   EXPECT_TRUE(this->dp.has_long_range());
+  EXPECT_EQ(this->dp.canonical_slab().hops, 0);
 }
 
 TEST(TestInferDeepPotModelDeviLongRangeHPP, has_long_range) {

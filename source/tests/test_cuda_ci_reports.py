@@ -17,7 +17,7 @@ import yaml
 def test_python_report_command_preserves_exit_status(
     tmp_path: Path, status: int
 ) -> None:
-    workflow = Path(__file__).parents[2] / ".github/workflows/test_cuda.yml"
+    workflow = Path(__file__).resolve().parents[2] / ".github/workflows/test_cuda.yml"
     job = yaml.safe_load(workflow.read_text())["jobs"]["test_python"]
     (step,) = (s for s in job["steps"] if "-m pytest" in s.get("run", ""))
     python = tmp_path / "python"

@@ -47,24 +47,22 @@ if(ENABLE_PYTORCH)
     PROPERTY BUILD_RPATH "$<TARGET_FILE_DIR:deepmd_op_pt>")
 
   add_library(
-    deepmd_backend_ptexpt SHARED
-    src/pt_expt/DeepPotPTExpt.cc src/pt_expt/DeepSpinPTExpt.cc
-    src/pt_expt/DeepTensorPTExpt.cc src/pt_expt/NativeSpinPTExpt.cc
-    src/pt_expt/Runtime.cc)
+    deepmd_runtime SHARED
+    src/runtime/NativeSpinModel.cc src/runtime/PotentialModel.cc
+    src/runtime/Runtime.cc src/runtime/TensorModel.cc
+    src/runtime/VirtualSpinModel.cc)
   # ATen parallelizes host graph assembly through OpenMP.
-  deepmd_target_defaults(deepmd_backend_ptexpt OPENMP MPI)
-  target_link_libraries(deepmd_backend_ptexpt PRIVATE ${LIB_DEEPMD_CC}
-                                                      "${TORCH_LIBRARIES}")
-  target_include_directories(deepmd_backend_ptexpt PRIVATE src ../op/pt/runtime)
+  deepmd_target_defaults(deepmd_runtime OPENMP MPI)
+  target_link_libraries(deepmd_runtime PRIVATE ${LIB_DEEPMD_CC}
+                                               "${TORCH_LIBRARIES}")
+  target_include_directories(deepmd_runtime PRIVATE src ../op/pt/runtime)
   set_target_properties(
-    deepmd_backend_ptexpt
-    PROPERTIES BUILD_RPATH "${PyTorch_LIBRARY_PATH}"
-               INSTALL_RPATH "${_origin};${PyTorch_LIBRARY_PATH}")
+    deepmd_runtime PROPERTIES BUILD_RPATH "${PyTorch_LIBRARY_PATH}"
+                              INSTALL_RPATH "${_origin}")
   if(DEEPMD_PT_CUDA)
-    target_compile_definitions(deepmd_backend_ptexpt
-                               PRIVATE DEEPMD_TORCH_HAS_CUDA)
+    target_compile_definitions(deepmd_runtime PRIVATE DEEPMD_TORCH_HAS_CUDA)
   endif()
-  deepmd_install_runtime(deepmd_backend_ptexpt)
+  deepmd_install_runtime(deepmd_runtime)
 endif()
 
 if(DEEPMD_INSTALL_SDK)

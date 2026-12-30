@@ -9,6 +9,6 @@ dp freeze -c model.ckpt.pt -o model.pt2
 dp test -m model.pt2 -s test_system -n 30
 ```
 
-Set `DEVICE=cpu` during export to target a CPU on a host with GPUs. For a multi-task checkpoint, add `--head NAME` when freezing.
+Set `DEVICE=cpu` during export to target a CPU on a host with GPUs. For a multi-task checkpoint, add `--task NAME` when freezing.
 
 Record the checkpoint, head, device, runtime, command and active inference settings. If considering lower precision or other kernel settings, export a separate archive and compare predictions against the same checkpoint on representative inputs. Check stability with the intended dynamics and process count before production.

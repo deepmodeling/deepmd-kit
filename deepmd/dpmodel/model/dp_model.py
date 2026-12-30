@@ -52,12 +52,14 @@ class DPModelBase:
     """Public predictions and fitting statistics shared by the backend models."""
 
     full_graph_head = False
-    output_kind: ClassVar[str | None] = None
+    output_kind: str | None = None
     fitting_type: ClassVar[type[BaseFitting] | None] = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         atomic = self.atomic_model
+        if self.output_kind is None and isinstance(atomic, DPAtomicModel):
+            self.output_kind = atomic.fitting_net.output_kind
         # A full neighbor search uses the shared cutoff. A molecular descriptor
         # reports a nominal radius for its complete frame of coordinates.
         if atomic.requires_complete_frames() and atomic.requires_full_neighbor_list():
@@ -238,11 +240,10 @@ class DPModelBase:
         sampled_func
             The lazy sampled function to get data frames from different data systems.
         """
-        self.get_fitting_net().compute_input_stats(sampled_func)
-        if self.atomic_model.has_long_range():
-            self.atomic_model.long_range.compute_input_stats(sampled_func)
+        self.atomic_model.compute_fitting_input_stats(sampled_func)
 
 
+@BaseModel.register("standard")
 class DPModel(DPModelBase, Model, NativeOP, BaseModel):
     """Bind the shared model interface to the Array API implementation."""
 

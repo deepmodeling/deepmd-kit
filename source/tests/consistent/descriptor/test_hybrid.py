@@ -12,30 +12,22 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
 )
 from .common import (
     DescriptorAPITest,
     DescriptorTest,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.descriptor.hybrid import DescrptHybrid as DescrptHybridPTExpt
+if INSTALLED_TORCH:
+    from deepmd.model.descriptor.hybrid import DescrptHybrid as DescrptHybridTorch
 else:
-    DescrptHybridPTExpt = None
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.descriptor.hybrid import (
-        DescrptHybrid as DescrptHybridStrict,
-    )
-else:
-    DescrptHybridStrict = None
+    DescrptHybridTorch = None
 
 
 class TestHybrid(DescriptorAPITest, DescriptorTest, unittest.TestCase):
     dp_class = DescrptHybridDP
-    pt_expt_class = DescrptHybridPTExpt
-    array_api_strict_class = DescrptHybridStrict
+    torch_class = DescrptHybridTorch
     args = descrpt_hybrid_args()
 
     @property

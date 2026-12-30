@@ -28,11 +28,11 @@ c++ infer_water.cpp -L "$deepmd_root/lib" -I "$deepmd_root/include" -ldeepmd_cc 
 ./infer_water
 ```
 
-## Backend plugins
+## Model runtime
 
 Link your application to `libdeepmd_cc` or `libdeepmd_c`. The SDK loads the
 model runtime when you open the model. Install the runtime
-(`libdeepmd_backend_ptexpt.so` on Linux) and its operator library
+(`libdeepmd_runtime.so` on Linux) and its operator library
 (`libdeepmd_op_pt.so`) from the same build as the SDK. The client itself
 does not need to link against PyTorch.
 
@@ -44,9 +44,11 @@ The SDK searches for the runtime in this order.
 1. The platform's dynamic library search path.
 
 Native installations normally place the libraries together under `lib`.
-Python wheels use `deepmd/lib`. If the runtime is installed separately,
-set {envvar}`DP_BACKEND_PLUGIN_PATH` to its directory before starting your
-application. Use {envvar}`DP_PLUGIN_PATH` for custom operator libraries.
+Python wheels with native clients use `deepmd/lib`. If the runtime is
+installed separately, set {envvar}`DP_BACKEND_PLUGIN_PATH` to its directory
+before starting your application. Use {envvar}`DP_PLUGIN_PATH` for custom
+operator libraries. When using both Python and the SDK in one process,
+load the operators from the same installation.
 
 ## C interface
 
@@ -117,6 +119,21 @@ When comparing with the [native Python search](python.md#bounded-neighborhoods),
 use a model whose `sel` covers all neighbors within the cutoff.
 Python's native search applies `pair_exclude_types` after truncation,
 so an excluded pair can occupy a slot.
+
+## Query the loaded model
+
+For a canonical graph, `DeepPot::canonical_slab()` or
+`DP_DeepPotGetCanonicalSlab` returns the subdivision plan.
+A zero `hops` value means subdivision is unavailable. Otherwise include
+`hops` neighbor shells around each owned node. Estimate the workspace in
+bytes as `fixed_bytes + node_bytes * node_count`, counting replicated
+nodes and budgeting separately for caller-owned graph buffers.
+
+For a virtual-spin model, `DeepSpin::virtual_scale()` returns the displacement
+multipliers in type-map order. The C function `DP_DeepSpinGetVirtualScale`
+returns a borrowed array of `DP_DeepSpinGetNumbTypes` values. It remains
+valid until the model is destroyed. For native spin, the C++ vector is
+empty and the C function returns `NULL`.
 
 ## Dipoles and polarizabilities
 

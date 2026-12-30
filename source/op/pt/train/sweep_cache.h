@@ -5,8 +5,10 @@
 #include <c10/cuda/CUDAException.h>
 
 #include <array>
+#include <cstdint>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "program.cuh"
@@ -23,35 +25,41 @@ class SweepCache {
 
   template <class Emit>
   void run(const Key& key, cudaStream_t stream, Emit emit) {
+    ++clock_;
+    auto* oldest = &slots_.front();
     for (auto& slot : slots_) {
-      if (!slot || slot->key != key) {
-        continue;
+      if (slot.recording && slot.recording->key == key) {
+        slot.last_use = clock_;
+        slot.recording->launch(stream, emit);
+        return;
       }
-      // Exact-layout eager visits complete cuBLASLt tuning and avoid
-      // capturing short runs of a transient batch shape.
-      if (slot->warmups && --slot->warmups == 0) {
-        slot->capture(emit);
+      if (slot.last_use < oldest->last_use) {
+        oldest = &slot;
       }
-      if (slot->graph) {
-        RECORD_USER_SCOPE("deepmd_train::graph_launch");
-        check_cuda(cudaGraphLaunch(slot->graph, stream));
-      } else {
-        emit(stream);
-      }
+    }
+
+    // Eager visits complete cuBLASLt tuning without evicting a recording
+    // for every transient allocator address. Replace only a layout unused
+    // throughout the candidate's warm-up interval.
+    auto& trial = candidate(key, oldest->last_use);
+    if (trial.visits < 3) {
+      emit(stream);
+      ++trial.visits;
       return;
     }
-    emit(stream);
-    slots_[next_].emplace(key);
-    next_ = (next_ + 1) % slots_.size();
+    auto& recording = oldest->recording.emplace(std::move(trial.key));
+    trial = {};
+    oldest->last_use = clock_;
+    recording.capture(emit);
+    recording.launch(stream, emit);
   }
 
  private:
   struct Recording {
     Key key;
-    int warmups = 3;
     cudaGraphExec_t graph = nullptr;
 
-    explicit Recording(const Key& key) : key(key) {}
+    explicit Recording(Key key) : key(std::move(key)) {}
     Recording(const Recording&) = delete;
     Recording& operator=(const Recording&) = delete;
 
@@ -63,12 +71,22 @@ class SweepCache {
     }
 
     template <class Emit>
+    void launch(cudaStream_t stream, Emit emit) {
+      if (graph) {
+        RECORD_USER_SCOPE("deepmd_train::graph_launch");
+        check_cuda(cudaGraphLaunch(graph, stream));
+      } else {
+        emit(stream);
+      }
+    }
+
+    template <class Emit>
     void capture(Emit emit) {
       RECORD_USER_SCOPE("deepmd_train::graph_capture");
       deepmd::ExecutionStream session(key.front());
       const auto stream = session.get().stream();
       const std::lock_guard<std::mutex> lock(
-          deepmd::ptexpt::device_wide_mutex());
+          deepmd::runtime::device_wide_mutex());
       cudaGraph_t commands = nullptr;
       check_cuda(
           cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -104,8 +122,39 @@ class SweepCache {
     }
   };
 
-  std::array<std::optional<Recording>, 4> slots_;
-  size_t next_ = 0;
+  struct Slot {
+    std::optional<Recording> recording;
+    uint64_t last_use = 0;
+  };
+
+  struct Candidate {
+    Key key;
+    uint64_t first_use = 0;
+    int visits = 0;
+  };
+
+  Candidate& candidate(const Key& key, uint64_t oldest_use) {
+    auto* oldest = &pending_.front();
+    for (auto& trial : pending_) {
+      if (trial.key == key) {
+        if (trial.first_use < oldest_use) {
+          trial.first_use = clock_;
+          trial.visits = 0;
+        }
+        return trial;
+      }
+      if (trial.first_use < oldest->first_use) {
+        oldest = &trial;
+      }
+    }
+    *oldest = {key, clock_};
+    return *oldest;
+  }
+
+  static constexpr size_t capacity = 4;
+  std::array<Slot, capacity> slots_;
+  std::array<Candidate, capacity> pending_;
+  uint64_t clock_ = 0;
 };
 
 }  // namespace deepmd::training

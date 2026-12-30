@@ -13,7 +13,6 @@ The unified edge/graph neighbor-list contract and its supporting machinery:
 ``topology`` (building and laying out the topologies a model declares),
 ``segment`` (mask-aware segment-reduction toolkit), and ``derivatives`` (edge
 and pair force/virial assembly).
-See the design discussion wanghan-iapcm/deepmd-kit#4.
 """
 
 from .angles import (

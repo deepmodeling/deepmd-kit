@@ -19,7 +19,9 @@ import numpy as np
 
 from deepmd.data.fields import (
     DataRequirementItem,
+    SampledFrameTransform,
     availability_requirement_keys,
+    type_remap,
 )
 from deepmd.data.lmdb.availability import (
     _availability_groups,
@@ -31,10 +33,8 @@ from deepmd.data.lmdb.batch import (
 )
 from deepmd.data.lmdb.fields import (
     LmdbDecodeConfig,
-    SampledFrameTransform,
     _decode_value,
     _is_periodic,
-    _make_type_remap,
     _remap_keys,
     _resolve_frame_dtype,
     decode_lmdb_frame,
@@ -169,7 +169,7 @@ class LmdbDataReader:
         self._ntypes = len(type_map) if type_map else len(self._natoms_per_type)
 
         self._lmdb_type_map = meta.get("type_map")
-        self._type_remap = _make_type_remap(self._lmdb_type_map, type_map)
+        self._type_remap = type_remap(self._lmdb_type_map, type_map)
 
         # The parent transaction serves synchronous reads. Decoder workers open
         # independent process-local environments and transactions.

@@ -655,6 +655,10 @@ bool DeepPot::canonical_graph_requires_halo() const {
   return dp->canonical_graph_requires_halo();
 }
 
+DP_CanonicalSlab DeepPot::canonical_slab() const noexcept {
+  return dp->canonical_slab();
+}
+
 bool DeepPot::has_long_range() const { return dp->has_long_range(); }
 
 int DeepPot::dim_chg_spin() const { return dp->dim_chg_spin(); }

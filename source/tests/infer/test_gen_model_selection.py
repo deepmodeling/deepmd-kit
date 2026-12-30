@@ -15,10 +15,10 @@ def generator(monkeypatch):
     # Standalone gen scripts import their sibling helpers by their short names.
     monkeypatch.syspath_prepend(str(Path(__file__).parent))
     module = importlib.import_module(".gen_dpa4c_long_range", __package__)
-    from deepmd.pt_expt.execution import (
+    from deepmd.execution import (
         capabilities,
     )
-    from deepmd.pt_expt.export import (
+    from deepmd.export import (
         serialization,
     )
 
@@ -106,7 +106,7 @@ def test_old_torch_keeps_mesh_reference_and_compressed_periodic_model(
     generator, monkeypatch
 ):
     module, calls = generator
-    from deepmd.pt_expt.execution import (
+    from deepmd.execution import (
         capabilities,
     )
 

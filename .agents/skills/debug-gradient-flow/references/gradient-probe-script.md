@@ -6,11 +6,11 @@ Save this example as `probe.py` in a scratch directory. Run it on CPU with doubl
 DEVICE=cpu DP_INTERFACE_PREC=high python probe.py
 ```
 
-The two atoms lie inside the cutoff. A fixed synthetic force target of 0.5 eV/Å on the first atom gives a scalar objective. This checks one trainable descriptor tensor without involving data loading, loss normalization or an optimizer.
+The two atoms lie inside the cutoff. A fixed synthetic force target of 0.5 eV/Å on the first atom gives a scalar objective. This checks the first weight in the radial embedding network without involving data loading, loss normalization or an optimizer.
 
 ```python
 import torch
-from deepmd.pt_expt.model.get_model import get_model
+from deepmd.model import get_model
 
 model = get_model(
     {
@@ -37,18 +37,12 @@ def force_loss() -> torch.Tensor:
 
 
 force_loss().backward()
-for name, parameter in model.named_parameters():
-    if parameter.requires_grad:
-        grad = parameter.grad
-        print(name, None if grad is None else grad.norm().item())
-
-name, weight = next(
-    (name, p) for name, p in model.named_parameters() if "descriptor" in name
-)
+weight = model.get_descriptor().embeddings[(0,)].layers[0].w
 assert weight.grad is not None and torch.isfinite(weight.grad).all()
-direction = weight.grad.sign()
+direction = torch.zeros_like(weight)
+direction[0, 0] = 1.0
 expected = (weight.grad * direction).sum()
-assert expected > 0
+assert expected != 0
 base = weight.detach().clone()
 try:
     for h in (1e-4, 1e-5, 1e-6):
@@ -58,12 +52,13 @@ try:
                 weight.copy_(base + step * direction)
             losses.append(force_loss().detach())
         estimate = (losses[0] - losses[1]) / (2 * h)
-        print(name, h, expected.item(), estimate.item())
+        print(h, expected.item(), estimate.item())
+        torch.testing.assert_close(estimate, expected, rtol=1e-6, atol=1e-10)
 finally:
     with torch.no_grad():
         weight.copy_(base)
 ```
 
-The last three lines show the parameter, perturbation size, gradient projection and central difference. For a fixed direction `d` and loss `L`, compare the inner product of the gradient and `d` with `(L(w + h*d) - L(w - h*d)) / (2*h)`. The two estimates should agree over a range of step sizes before rounding dominates. Keep the force computation differentiable during both perturbed evaluations. Only the parameter copies use `no_grad`.
+Each line shows the perturbation size, gradient projection and central difference. For a fixed direction `d` and loss `L`, compare the inner product of the gradient and `d` with `(L(w + h*d) - L(w - h*d)) / (2*h)`. The two estimates should agree over a range of step sizes before rounding dominates. Keep the force calculation differentiable during both perturbed evaluations. Only the parameter copies use `no_grad`.
 
-The direction here tests the overall response of one tensor. To investigate a missing component, choose the suspect parameter and a direction independent of its computed gradient, such as a unit vector along that component. If the numerical derivative is also zero, check the geometry and physical symmetry before drawing a conclusion. Compare eager and compiled paths on the real training batch separately.
+The unit direction selects a single weight independently of its computed gradient. Choosing a direction from the gradient itself can omit a component that was incorrectly set to zero. To investigate another parameter, choose a component with a known response. If the numerical derivative also vanishes, check the geometry and physical symmetry. Repeat the comparison on the real training batch and execution path.

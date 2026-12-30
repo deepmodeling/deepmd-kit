@@ -24,16 +24,13 @@ from deepmd.data.stat_file import (
     open_stat_file,
 )
 from deepmd.dpmodel.loss.factory import (
-    build_losses,
+    build_loss,
 )
 from deepmd.dpmodel.loss.grid_density import (
     GridDensityLoss,
 )
 from deepmd.dpmodel.serialization import (
     save_dp_model,
-)
-from deepmd.dpmodel.train.data import (
-    get_additional_data_requirement,
 )
 from deepmd.infer.deep_density import (
     DeepDensity,
@@ -44,6 +41,9 @@ from deepmd.infer.deep_eval import (
 from deepmd.infer.model_test import (
     build_tester,
 )
+from deepmd.train.data import (
+    get_additional_data_requirement,
+)
 
 from ..weights import (
     reference_model,
@@ -53,7 +53,7 @@ from ..weights import (
 if TYPE_CHECKING:
     import torch
 
-    from deepmd.pt_expt.model.dp_model import (
+    from deepmd.model.dp_model import (
         DPModel,
     )
 
@@ -101,8 +101,7 @@ def test_density_objective(sample: GridSample) -> None:
     assert set(model.atomic_model.observed_type) == set(model.get_type_map()[:-1])
     for name, rows in REFERENCE["statistics"].items():
         _check(model.get_descriptor()[name][:, 0], rows)
-    config = {**REFERENCE, "learning_rate": {"start_lr": 1.0}}
-    loss = build_losses(config, {"Default": model})["Default"]
+    loss = build_loss(REFERENCE["loss"], model, start_lr=1.0)
     output = model(**inputs)
     density = output["density"]
     _check(density[..., 0], EXPECTED["density"])
@@ -206,7 +205,7 @@ def test_density_inference(
     tmp_path: Path,
 ) -> None:
     """Read portable and frozen weights and vary only the query geometry."""
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
         serialize_model,
     )
@@ -285,7 +284,7 @@ def test_density_inference(
 @pytest.mark.parametrize(("explicit", "expected"), [(0.0, 1e-6), (0.1, 0.1)])
 def test_hybrid_grid_protection(explicit: float, expected: float) -> None:
     """Coincident queries need a common positive protection on every block."""
-    from deepmd.pt_expt.model import (
+    from deepmd.model import (
         get_model,
     )
 

@@ -4,12 +4,27 @@
 # highest-degree kernels first and allow two concurrent device passes when
 # targeting multiple architectures.
 function(deepmd_dpa4_so2_sources direction)
+  set(_specs "${CMAKE_CURRENT_SOURCE_DIR}/dpa4/so2_conv_shapes.def")
+  set_property(
+    DIRECTORY
+    APPEND
+    PROPERTY CMAKE_CONFIGURE_DEPENDS "${_specs}")
+  file(STRINGS "${_specs}" _shapes REGEX "^DPA4_CONV")
+  set(_backward 0)
+  if(direction STREQUAL "bwd")
+    set(_backward 1)
+  endif()
   set(_shards)
-  foreach(_width IN ITEMS 64 32)
-    foreach(_degree IN ITEMS 6 5 4 3 2 1)
-      list(APPEND _shards
-           "dpa4/so2_conv_${direction}_c${_width}_l${_degree}.cu")
-    endforeach()
+  foreach(_shape IN LISTS _shapes)
+    if(NOT _shape MATCHES "^DPA4_CONV\\(([0-9]+),[ \t]*([0-9]+)\\)$")
+      message(FATAL_ERROR "Invalid shape in ${_specs}: ${_shape}")
+    endif()
+    set(_degree "${CMAKE_MATCH_1}")
+    set(_width "${CMAKE_MATCH_2}")
+    set(_name "so2_conv_${direction}_c${_width}_l${_degree}.cu")
+    set(_shard "${CMAKE_CURRENT_BINARY_DIR}/dpa4/${_name}")
+    configure_file(dpa4/so2_conv_shard.cu.in "${_shard}" @ONLY)
+    list(APPEND _shards "${_shard}")
   endforeach()
   target_sources(deepmd_op_pt PRIVATE ${_shards})
   set_property(

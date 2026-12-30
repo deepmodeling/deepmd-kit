@@ -15,23 +15,17 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .common import (
     DescriptorTest,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4PTExpt
+if INSTALLED_TORCH:
+    from deepmd.model.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4Torch
 else:
-    DescrptDPA4PTExpt = None
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4Strict
-else:
-    DescrptDPA4Strict = None
-
+    DescrptDPA4Torch = None
 
 DPA4_CASE_FIELDS = (
     "precision",
@@ -106,8 +100,7 @@ DPA4_CURATED_CASES = (
 class TestDPA4(DescriptorTest, unittest.TestCase):
     mixed_types = True
     dp_class = DescrptDPA4DP
-    pt_expt_class = DescrptDPA4PTExpt
-    array_api_strict_class = DescrptDPA4Strict
+    torch_class = DescrptDPA4Torch
     args: ClassVar[list] = [
         *descrpt_se_zm_args(),
         Argument("ntypes", int, optional=False),

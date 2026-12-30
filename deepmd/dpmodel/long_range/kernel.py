@@ -21,13 +21,16 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_erf,
 )
+from deepmd.dpmodel.binding import (
+    set_parameter,
+)
 from deepmd.dpmodel.common import (
     PRECISION_DICT,
     NativeOP,
     to_numpy_array,
 )
 from deepmd.utils.plugin import (
-    make_plugin_registry,
+    PluginRegistry,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -37,7 +40,7 @@ COULOMB_CONSTANT = 14.3996454784255
 r"""Coulomb constant :math:`e^2 / (4 \pi \varepsilon_0)` in eV Å."""
 
 
-class BaseInteractionKernel(NativeOP, make_plugin_registry("interaction kernel")):
+class BaseInteractionKernel(NativeOP, PluginRegistry, registry="interaction kernel"):
     """Pair interaction kernel :math:`K(r)` in Å⁻¹ with its own parameters.
 
     Parameters
@@ -49,6 +52,7 @@ class BaseInteractionKernel(NativeOP, make_plugin_registry("interaction kernel")
         evaluated in the precision of its input.
     """
 
+    TYPE: str | None = None
     PARAMETER_NAMES: tuple[str, ...] = ()
     """Attributes holding the trainable parameters of the kernel."""
 
@@ -57,20 +61,30 @@ class BaseInteractionKernel(NativeOP, make_plugin_registry("interaction kernel")
         self.precision = precision
         self.prec = PRECISION_DICT[precision.lower()]
 
-    def call(self, r_sq: Array) -> Array:
+    def call(
+        self, r_sq: Array, *, pair_nodes: tuple[Array, int] | None = None
+    ) -> Array:
         """Evaluate the kernel on squared pair distances.
 
         Parameters
         ----------
         r_sq
             Squared distances with shape ``(P,)``, in Å².
+        pair_nodes
+            Source node indices with shape ``(P,)`` and total node count
+            when evaluating the pairs of a graph.
 
         Returns
         -------
         Array
             The kernel values with shape ``(P,)``, in Å⁻¹.
         """
-        return self.evaluate(r_sq, self.coefficients(r_sq))
+        coefficients = (
+            self.coefficients(r_sq)
+            if pair_nodes is None
+            else self.pair_coefficients(r_sq, *pair_nodes)
+        )
+        return self.evaluate(r_sq, coefficients)
 
     def coefficients(self, like: Array) -> dict[str, Array]:
         """The coefficients of the kernel formula, derived from its parameters.
@@ -208,7 +222,7 @@ class BaseInteractionKernel(NativeOP, make_plugin_registry("interaction kernel")
 
     @classmethod
     def deserialize(cls, data: dict) -> "BaseInteractionKernel":
-        if cls is BaseInteractionKernel:
+        if cls.TYPE is None:
             return cls.get_class_by_type(data["type"]).deserialize(data)
         data = data.copy()
         check_version_compatibility(data.pop("@version"), 1, 1)
@@ -217,7 +231,8 @@ class BaseInteractionKernel(NativeOP, make_plugin_registry("interaction kernel")
         variables = data.pop("@variables")
         obj = cls(**data, **cls._shape_kwargs(variables))
         for name in cls.PARAMETER_NAMES:
-            setattr(obj, name, np.asarray(variables[name], dtype=obj.prec))
+            value = np.array(variables[name], dtype=obj.prec, copy=True)
+            set_parameter(obj, name, value, trainable=obj.trainable)
         return obj
 
     @classmethod
@@ -260,7 +275,8 @@ class LESKernel(BaseInteractionKernel):
         super().__init__(trainable, precision)
         if not np.isfinite(alpha) or alpha <= 0.0:
             raise ValueError(f"`alpha` must be finite and positive, got {alpha}")
-        self.log_alpha = np.array(np.log(alpha), dtype=self.prec)
+        log_alpha = np.array(np.log(alpha), dtype=self.prec)
+        set_parameter(self, "log_alpha", log_alpha, trainable=self.trainable)
 
     def coefficients(self, like: Array) -> dict[str, Array]:
         xp = array_api_compat.array_namespace(like)
@@ -419,8 +435,12 @@ class SOGKernel(BaseInteractionKernel):
             raise ValueError(
                 "`amplitude` must be a finite scalar or hold one value per Gaussian"
             )
-        self.amplitude = amplitude.astype(self.prec)
-        self.log_width = np.log(width).astype(self.prec)
+        set_parameter(
+            self, "amplitude", amplitude.astype(self.prec), trainable=self.trainable
+        )
+        set_parameter(
+            self, "log_width", np.log(width).astype(self.prec), trainable=self.trainable
+        )
 
     def coefficients(self, like: Array) -> dict[str, Array]:
         xp = array_api_compat.array_namespace(like)

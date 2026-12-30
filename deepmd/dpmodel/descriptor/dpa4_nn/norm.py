@@ -25,6 +25,10 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+    set_parameter,
+)
 from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
@@ -74,8 +78,12 @@ class RMSNorm(NativeOP):
         self.trainable = bool(trainable)
         prec = PRECISION_DICT[self.precision.lower()]
 
-        # adam_ prefix routes this to Adam (no weight decay) in HybridMuon.
-        self.adam_scale = np.ones((self.channels,), dtype=prec)
+        set_parameter(
+            self,
+            "adam_scale",
+            np.ones((self.channels,), dtype=prec),
+            trainable=self.trainable,
+        )
 
     def call(self, x: Any) -> Any:
         """
@@ -125,9 +133,17 @@ class RMSNorm(NativeOP):
         config = data.pop("config")
         variables = data.pop("@variables")
         obj = cls(**config)
-        prec = PRECISION_DICT[obj.precision.lower()]
-        obj.adam_scale = np.asarray(variables["adam_scale"], dtype=prec)
+        obj._load_variables(variables)
         return obj
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        prec = PRECISION_DICT[self.precision.lower()]
+        set_parameter(
+            self,
+            "adam_scale",
+            np.asarray(variables["adam_scale"], dtype=prec),
+            trainable=self.trainable,
+        )
 
 
 class EquivariantRMSNorm(NativeOP):
@@ -161,8 +177,6 @@ class EquivariantRMSNorm(NativeOP):
         Whether parameters are trainable.
     """
 
-    CONFIG_DERIVED_ARRAYS = ("scalar_mask",)
-
     def __init__(
         self,
         lmax: int,
@@ -183,22 +197,34 @@ class EquivariantRMSNorm(NativeOP):
 
         # === Step 1. Learnable Parameters ===
         # Store affine scales in degree-major layout (L, F, C). This matches the
-        # packed output layout after degree expansion
-        # adam_ prefix routes this to Adam (no weight decay) in HybridMuon.
-        self.adam_scale = np.ones(
-            (self.lmax + 1, self.n_focus, self.channels), dtype=prec
+        # packed output layout after degree expansion.
+        set_parameter(
+            self,
+            "adam_scale",
+            np.ones((self.lmax + 1, self.n_focus, self.channels), dtype=prec),
+            trainable=self.trainable,
         )
         # Bias only for l=0, independent per focus.
-        self.bias = np.zeros((self.n_focus, self.channels), dtype=prec)
+        set_parameter(
+            self,
+            "bias",
+            np.zeros((self.n_focus, self.channels), dtype=prec),
+            trainable=self.trainable,
+        )
 
         # === Step 2. Index and Weight Buffers ===
         expand_index = map_degree_idx(self.lmax)
-        self.expand_index = expand_index
+        set_buffer(self, "expand_index", expand_index)
         # Indicator of the l=0 coefficient on the packed degree axis, with
         # shape (D, 1, 1). Centering and bias act through it on the whole
         # tensor, so the forward never slices or concatenates the degree axis
         # and its result is independent of the memory layout of the input.
-        self.scalar_mask = (expand_index == 0).astype(prec).reshape(-1, 1, 1)
+        set_buffer(
+            self,
+            "scalar_mask",
+            (expand_index == 0).astype(prec).reshape(-1, 1, 1),
+            persistent=False,
+        )
 
         # Pre-fuse degree balancing and channel averaging into a single weight:
         #   w_d = 1 / ((2l+1) * (lmax+1) * C)
@@ -211,7 +237,7 @@ class EquivariantRMSNorm(NativeOP):
         for l in range(self.lmax + 1):
             w = scale / (2 * l + 1)
             weights_list.extend([w] * (2 * l + 1))
-        self.balance_weight = np.asarray(weights_list, dtype=prec)
+        set_buffer(self, "balance_weight", np.asarray(weights_list, dtype=prec))
 
     def call(self, x: Any) -> Any:
         """
@@ -284,12 +310,33 @@ class EquivariantRMSNorm(NativeOP):
         config = data.pop("config")
         variables = data.pop("@variables")
         obj = cls(**config)
-        prec = PRECISION_DICT[obj.precision.lower()]
-        obj.adam_scale = np.asarray(variables["adam_scale"], dtype=prec)
-        obj.bias = np.asarray(variables["bias"], dtype=prec)
-        obj.expand_index = np.asarray(variables["expand_index"], dtype=np.int64)
-        obj.balance_weight = np.asarray(variables["balance_weight"], dtype=prec)
+        obj._load_variables(variables)
         return obj
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        prec = PRECISION_DICT[self.precision.lower()]
+        set_parameter(
+            self,
+            "adam_scale",
+            np.asarray(variables["adam_scale"], dtype=prec),
+            trainable=self.trainable,
+        )
+        set_parameter(
+            self,
+            "bias",
+            np.asarray(variables["bias"], dtype=prec),
+            trainable=self.trainable,
+        )
+        set_buffer(
+            self,
+            "expand_index",
+            np.asarray(variables["expand_index"], dtype=np.int64),
+        )
+        set_buffer(
+            self,
+            "balance_weight",
+            np.asarray(variables["balance_weight"], dtype=prec),
+        )
 
 
 class ReducedEquivariantRMSNorm(NativeOP):
@@ -349,14 +396,10 @@ class ReducedEquivariantRMSNorm(NativeOP):
         self.trainable = bool(trainable)
         prec = PRECISION_DICT[self.precision.lower()]
 
-        # A backend wrapping this module holds array attributes as framework
-        # tensors, possibly on an accelerator, and the caller's index table is
-        # one of them. Normalize it to NumPy once, then drive the setup below
-        # from that local binding rather than from the stored attribute: the
-        # numpy-only surface it relies on (``.size``, boolean-mask assignment)
-        # does not survive the backend's conversion either.
+        # Keep a host view for the per-degree balance calculation. The stored
+        # index can reside on a different device.
         degree_index_m = to_numpy_array(degree_index_m).astype(np.int64, copy=False)
-        self.degree_index_m = degree_index_m
+        set_buffer(self, "degree_index_m", degree_index_m)
 
         # Pre-fuse degree balancing and channel averaging into a single weight:
         #   w_d = 1 / (n_coeff_l * (lmax+1) * C)
@@ -373,13 +416,20 @@ class ReducedEquivariantRMSNorm(NativeOP):
                 "ReducedEquivariantRMSNorm: balance_weight has zeros; "
                 "degree_index_m may be invalid."
             )
-        self.balance_weight = weights
+        set_buffer(self, "balance_weight", weights)
 
-        # adam_ prefix routes this to Adam (no weight decay) in HybridMuon.
-        self.adam_scale = np.ones(
-            (self.n_focus, self.lmax + 1, self.channels), dtype=prec
+        set_parameter(
+            self,
+            "adam_scale",
+            np.ones((self.n_focus, self.lmax + 1, self.channels), dtype=prec),
+            trainable=self.trainable,
         )
-        self.bias0 = np.zeros((self.n_focus, self.channels), dtype=prec)
+        set_parameter(
+            self,
+            "bias0",
+            np.zeros((self.n_focus, self.channels), dtype=prec),
+            trainable=self.trainable,
+        )
 
     def call(self, x: Any) -> Any:
         """
@@ -471,12 +521,33 @@ class ReducedEquivariantRMSNorm(NativeOP):
         config = data.pop("config")
         variables = data.pop("@variables")
         obj = cls(**config)
-        prec = PRECISION_DICT[obj.precision.lower()]
-        obj.degree_index_m = np.asarray(variables["degree_index_m"], dtype=np.int64)
-        obj.balance_weight = np.asarray(variables["balance_weight"], dtype=prec)
-        obj.adam_scale = np.asarray(variables["adam_scale"], dtype=prec)
-        obj.bias0 = np.asarray(variables["bias0"], dtype=prec)
+        obj._load_variables(variables)
         return obj
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        prec = PRECISION_DICT[self.precision.lower()]
+        set_buffer(
+            self,
+            "degree_index_m",
+            np.asarray(variables["degree_index_m"], dtype=np.int64),
+        )
+        set_buffer(
+            self,
+            "balance_weight",
+            np.asarray(variables["balance_weight"], dtype=prec),
+        )
+        set_parameter(
+            self,
+            "adam_scale",
+            np.asarray(variables["adam_scale"], dtype=prec),
+            trainable=self.trainable,
+        )
+        set_parameter(
+            self,
+            "bias0",
+            np.asarray(variables["bias0"], dtype=prec),
+            trainable=self.trainable,
+        )
 
 
 class ScalarRMSNorm(NativeOP):
@@ -519,8 +590,12 @@ class ScalarRMSNorm(NativeOP):
         self.trainable = bool(trainable)
         prec = PRECISION_DICT[self.precision.lower()]
 
-        # adam_ prefix routes this to Adam (no weight decay) in HybridMuon.
-        self.adam_scale = np.ones((self.n_focus, self.channels), dtype=prec)
+        set_parameter(
+            self,
+            "adam_scale",
+            np.ones((self.n_focus, self.channels), dtype=prec),
+            trainable=self.trainable,
+        )
 
     def call(self, x: Any) -> Any:
         """
@@ -575,6 +650,14 @@ class ScalarRMSNorm(NativeOP):
         config = data.pop("config")
         variables = data.pop("@variables")
         obj = cls(**config)
-        prec = PRECISION_DICT[obj.precision.lower()]
-        obj.adam_scale = np.asarray(variables["adam_scale"], dtype=prec)
+        obj._load_variables(variables)
         return obj
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        prec = PRECISION_DICT[self.precision.lower()]
+        set_parameter(
+            self,
+            "adam_scale",
+            np.asarray(variables["adam_scale"], dtype=prec),
+            trainable=self.trainable,
+        )

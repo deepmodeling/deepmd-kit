@@ -125,9 +125,7 @@ class DeepDensity(DeepEval):
         **kwargs: Any,
     ) -> dict[str, np.ndarray]:
         """Assemble density and any requested point mask in query order."""
-        coords, cells, atom_types, fparam, _, nframes, _ = self._standard_input(
-            coords, cells, atom_types, fparam, None, mixed_type
-        )
+        _, nframes = self._get_natoms_and_nframes(np.asarray(coords), atom_types)
         grid = self._standard_grid(grid, nframes)
         assert grid is not None
         if grid_batch_size is None:

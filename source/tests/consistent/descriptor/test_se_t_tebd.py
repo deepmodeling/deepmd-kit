@@ -7,8 +7,7 @@ from typing import (
 from deepmd.dpmodel.descriptor.se_t_tebd import DescrptSeTTebd as DescrptSeTTebdDP
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .common import (
@@ -16,18 +15,10 @@ from .common import (
     DescriptorTest,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.descriptor.se_t_tebd import (
-        DescrptSeTTebd as DescrptSeTTebdPTExpt,
-    )
+if INSTALLED_TORCH:
+    from deepmd.model.descriptor.se_t_tebd import DescrptSeTTebd as DescrptSeTTebdTorch
 else:
-    DescrptSeTTebdPTExpt = None
-if INSTALLED_ARRAY_API_STRICT:
-    from ...array_api_strict.descriptor.se_t_tebd import (
-        DescrptSeTTebd as DescrptSeTTebdStrict,
-    )
-else:
-    DescrptSeTTebdStrict = None
+    DescrptSeTTebdTorch = None
 
 SE_T_TEBD_CASE_FIELDS = (
     "tebd_dim",
@@ -84,8 +75,7 @@ SE_T_TEBD_CURATED_CASES = (
 class TestSeTTebd(DescriptorAPITest, DescriptorTest, unittest.TestCase):
     mixed_types = True
     dp_class = DescrptSeTTebdDP
-    pt_expt_class = DescrptSeTTebdPTExpt
-    array_api_strict_class = DescrptSeTTebdStrict
+    torch_class = DescrptSeTTebdTorch
 
     @property
     def data(self) -> dict:

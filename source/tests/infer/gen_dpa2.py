@@ -42,7 +42,7 @@ def _eval_bounded_reference(
 
 def _export_bounded_reference(path: str, data: dict) -> None:
     """Export the single-rank oracle without unused per-atom virial backward passes."""
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 
@@ -57,11 +57,11 @@ def _export_bounded_reference(path: str, data: dict) -> None:
 def main() -> None:
     prepare_runtime()
 
+    from deepmd.export.serialization import (
+        deserialize_to_file,
+    )
     from deepmd.infer import (
         DeepPot,
-    )
-    from deepmd.pt_expt.export.serialization import (
-        deserialize_to_file,
     )
 
     config = {

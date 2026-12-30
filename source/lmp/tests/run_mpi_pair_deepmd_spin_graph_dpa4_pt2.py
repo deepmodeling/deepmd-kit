@@ -4,7 +4,7 @@
 ``atom_style spin`` runner of ``pair_style deepspin`` or ``dpa4spin`` for
 the multi-rank comparisons of the native-spin DPA4 graph archives.  Their
 graph lower carries the halo exchange of the further message-passing blocks
-in its main program, so ``NativeSpinPTExpt`` drives a real domain-decomposed
+in its main program, so ``NativeSpinModel`` drives a real domain-decomposed
 run for both styles (per-block ghost FEATURE refresh through the border plan;
 ghost SPINS arrive through the LAMMPS ``sp`` forward-comm).
 

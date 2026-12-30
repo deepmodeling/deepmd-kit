@@ -11,7 +11,7 @@ def test_query_vacancies() -> None:
     from deepmd.dpmodel.model.density_model import (
         DensityModel,
     )
-    from deepmd.pt_expt.model import (
+    from deepmd.model import (
         get_model,
     )
 

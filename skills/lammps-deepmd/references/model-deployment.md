@@ -2,7 +2,7 @@
 
 ## Export the selected model
 
-Use a compiled `.pt2` archive built for the target device and compatible PyTorch and DeePMD-kit libraries. Inspect the checkpoint and select one task. For a single-head energy model, start with the following commands.
+Use a compiled `.pt2` archive built for the target device and compatible PyTorch and DeePMD-kit libraries. When upgrading to DeePMD-kit 4, freeze the original checkpoint again with the target installation. Inspect the checkpoint and select one task. For a single-head energy model, start with the following commands.
 
 ```bash
 dp show model.pt descriptor fitting-net type-map
@@ -10,7 +10,7 @@ dp freeze -c model.pt -o model.pt2
 dp test -m model.pt2 -s test_system -n 30
 ```
 
-For a multi-task checkpoint, list branches with `dp show model.pt model-branch` and add `--head NAME` to the freeze command. Keep the default communication settings for distributed simulations. Verify the archive with the intended MPI rank count and a realistic partition of the actual system.
+For a multi-task checkpoint, list branches with `dp show model.pt model-branch` and add `--task NAME` to the freeze command. Keep the default communication settings for distributed simulations. Verify the archive with the intended MPI rank count and a realistic partition of the actual system.
 
 Choose the [DPA4 inference settings](../../deepmd-python-inference/references/dpa4-freeze-policy.md) before export. For a compatible DPA4C model, [compression](../../deepmd-train/models/dpa4c.md) is optional. The `.pt2` suffix alone does not indicate compression.
 

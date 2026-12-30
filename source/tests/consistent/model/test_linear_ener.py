@@ -9,19 +9,17 @@ from deepmd.utils.argcheck import (
 )
 
 from ..common import (
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .common import (
     ModelTest,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.model.dp_linear_model import (
-        LinearEnergyModel as LinearEnergyModelPTExpt,
-    )
+if INSTALLED_TORCH:
+    from deepmd.model.dp_linear_model import LinearEnergyModel as LinearEnergyModelTorch
 else:
-    LinearEnergyModelPTExpt = None
+    LinearEnergyModelTorch = None
 
 LINEAR_ENER_MODEL_EXCLUSION_CURATED_CASES = (
     ([], []),
@@ -99,5 +97,5 @@ class TestLinearEner(ModelTest, unittest.TestCase):
         }
 
     dp_class = LinearEnergyModelDP
-    pt_expt_class = LinearEnergyModelPTExpt
+    torch_class = LinearEnergyModelTorch
     args = model_args()

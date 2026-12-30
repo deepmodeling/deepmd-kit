@@ -16,7 +16,7 @@ export DEEPMD_C_ROOT="$PWD/libdeepmd_c"
 
 ## Install the model runtime
 
-The Linux package includes `libdeepmd_backend_ptexpt.so` and
+The Linux package includes `libdeepmd_runtime.so` and
 `libdeepmd_op_pt.so`. Install LibTorch separately to run a model.
 Use the exact PyTorch version used to build the package and a compatible
 device variant. The package excludes the CUDA runtime and cuDNN.

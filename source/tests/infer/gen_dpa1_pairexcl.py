@@ -27,11 +27,11 @@ from gen_dpa1 import (
 def main(*, reuse_dpa1: bool = False) -> None:
     prepare_runtime()
 
+    from deepmd.export.serialization import (
+        deserialize_to_file,
+    )
     from deepmd.infer import (
         DeepPot,
-    )
-    from deepmd.pt_expt.export.serialization import (
-        deserialize_to_file,
     )
 
     base_dir = os.path.dirname(__file__)

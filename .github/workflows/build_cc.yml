@@ -147,7 +147,7 @@ jobs:
       - name: Check the installed SDK
         run: |
           test -x dp/bin/dp_ipi
-          for library in deepmd deepmd_cc deepmd_c deepmd_backend_ptexpt deepmd_op_pt deepmd_ipi deepmd_lmp; do
+          for library in deepmd deepmd_cc deepmd_c deepmd_runtime deepmd_op_pt deepmd_ipi deepmd_lmp; do
             test -f "dp/lib/lib$library.so"
           done
   pass:

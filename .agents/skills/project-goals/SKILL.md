@@ -27,17 +27,17 @@ Use the applicable rows below. Keep unrelated validation out of the task.
 | Performance              | The intended path improves the target workload without hiding costs on other affected paths. | Compare matched runs. Separate startup, steady state, slow steps and peak memory. Include the unaffected fast path if dispatch changes.        |
 | Extensibility            | A local addition stays local.                                                                | Trace a normal new head or device operator. Identify any unrelated framework changes it would force.                                           |
 
-## Apply the v4 compatibility boundary
+## Check model compatibility
 
-For each supported model, existing `pt_expt` checkpoints must load directly
-in a clean installation. Checkpoints from the former PT backend are outside
-the compatibility target.
-A file suffix alone cannot establish the reference. A portable weight file
-and a complete restart checkpoint support different operations.
+For each affected model, load an original `pt_expt` checkpoint directly in
+a clean installation. Check its producer and saved state. Legacy PT files
+share the `.pt` suffix but fall outside the [compatibility contract](../../../doc/troubleshooting/model-compatability.md).
+Use portable weights for NumPy reference predictions and a complete training
+checkpoint for restart. Freeze the same weights for the target environment.
 
 When changing parameter structure, check names on disk, persistent buffers,
 shared parameter identity, element and expert order, trainability and
-optimizer group membership. Resolve these before sharding. Restore the
+optimizer group membership and order. Resolve these before sharding. Restore the
 state the source actually recorded, including inactive slots, scheduler,
 scaler, moving averages and consumed sample positions when present.
 When changing the type map, compare prior rows by element and preserve

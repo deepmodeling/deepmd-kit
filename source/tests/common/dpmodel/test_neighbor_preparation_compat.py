@@ -42,7 +42,7 @@ def normalized_model(descriptor: dict) -> dict:
 class TestNeighborPreparationCompatibility(unittest.TestCase):
     """Mock data measurement only, retaining model and descriptor dispatch."""
 
-    @patch("deepmd.dpmodel.neighbor.selection.BaseUpdateSel.get_nbor_stat")
+    @patch("deepmd.dpmodel.neighbor.update_sel.UpdateSel.get_nbor_stat")
     def test_omitted_dpa1_sel_keeps_auto_statistics(self, stats) -> None:
         stats.return_value = (0.5, [25])
         model = normalized_model({"type": "dpa1", "rcut": 6.0})
@@ -54,7 +54,7 @@ class TestNeighborPreparationCompatibility(unittest.TestCase):
         self.assertEqual(minimum, 0.5)
         self.assertEqual(model, before)
 
-    @patch("deepmd.dpmodel.neighbor.selection.BaseUpdateSel.get_nbor_stat")
+    @patch("deepmd.dpmodel.neighbor.update_sel.UpdateSel.get_nbor_stat")
     def test_mixed_hybrid_prepares_and_constructs(self, stats) -> None:
         stats.side_effect = [(0.4, [4]), (0.5, [4])]
         model = normalized_model(
@@ -95,7 +95,7 @@ class TestNeighborPreparationCompatibility(unittest.TestCase):
         descriptor = BaseDescriptor(**updated["descriptor"], ntypes=1)
         self.assertEqual(descriptor.get_sel(), [8])
 
-    @patch("deepmd.dpmodel.neighbor.selection.BaseUpdateSel.get_nbor_stat")
+    @patch("deepmd.dpmodel.neighbor.update_sel.UpdateSel.get_nbor_stat")
     def test_dpa4c_only_measures_minimum_distance(self, stats) -> None:
         stats.return_value = (0.5, [0])
         model = normalized_model({"type": "dpa4c", "rcut": 6.0})
@@ -108,7 +108,7 @@ class TestNeighborPreparationCompatibility(unittest.TestCase):
         self.assertEqual(model, before)
         self.assertNotIn("sel", updated["descriptor"])
 
-    @patch("deepmd.dpmodel.neighbor.selection.BaseUpdateSel.get_nbor_stat")
+    @patch("deepmd.dpmodel.neighbor.update_sel.UpdateSel.get_nbor_stat")
     def test_dpa4_preserves_explicit_and_auto_capacity(self, stats) -> None:
         stats.return_value = (0.5, [25])
         for sel, expected in [(32, 32), ("auto", 28), ("auto:1.5", 40)]:

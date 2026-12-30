@@ -20,6 +20,9 @@ from __future__ import (
 )
 
 import math
+from abc import (
+    abstractmethod,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -40,6 +43,10 @@ from deepmd.dpmodel.array_api import (
     xp_matmul,
     xp_sigmoid,
     xp_softmax,
+)
+from deepmd.dpmodel.binding import (
+    set_buffer,
+    set_parameter,
 )
 from deepmd.dpmodel.common import (
     get_xp_precision,
@@ -80,7 +87,6 @@ from .utils import (
 from .variables import (
     collect_module_variables,
     restore_module_variables,
-    variables_with_prefix,
 )
 
 if TYPE_CHECKING:
@@ -128,7 +134,7 @@ def _build_so3_scalar_product_weight(
         mmax=projector.mmax,
         coefficient_layout=projector.coefficient_layout,
     ).reshape(-1, 1)
-    frame_values = projector.frame_values.reshape(1, -1)
+    frame_values = np.asarray(projector.frame_set, dtype=np.int64).reshape(1, -1)
     valid_frame = np.abs(frame_values) <= degree_index
     dtype = PRECISION_DICT[projector.precision.lower()]
     degree_weight = (1.0 / (2 * degree_index + 1)).astype(dtype)
@@ -283,6 +289,8 @@ class GridProduct(ExpertContainer, NativeOP):
 class GridMLP(ExpertContainer, NativeOP):
     """Polynomial point-wise MLP applied independently at every grid point."""
 
+    _channel_linear_cls = ChannelLinear
+
     def __init__(
         self,
         *,
@@ -307,7 +315,7 @@ class GridMLP(ExpertContainer, NativeOP):
         )
         self.hidden_channels = 2 * self.channels
         self.left_proj = linear_with_experts(
-            ChannelLinear,
+            self._channel_linear_cls,
             self.experts,
             in_channels=self.input_channels,
             out_channels=self.hidden_channels,
@@ -317,7 +325,7 @@ class GridMLP(ExpertContainer, NativeOP):
             seed=child_seed(seed, 0),
         )
         self.right_proj = linear_with_experts(
-            ChannelLinear,
+            self._channel_linear_cls,
             self.experts,
             in_channels=self.input_channels,
             out_channels=self.hidden_channels,
@@ -327,7 +335,7 @@ class GridMLP(ExpertContainer, NativeOP):
             seed=child_seed(seed, 1),
         )
         self.out_proj = linear_with_experts(
-            ChannelLinear,
+            self._channel_linear_cls,
             self.experts,
             in_channels=self.hidden_channels,
             out_channels=self.channels,
@@ -471,6 +479,8 @@ class GridBranch(ExpertContainer, NativeOP):
     argument and the operation remains as band-limited as the product path.
     """
 
+    _channel_linear_cls = ChannelLinear
+
     def __init__(
         self,
         *,
@@ -492,7 +502,7 @@ class GridBranch(ExpertContainer, NativeOP):
         self.experts = None if experts is None else [int(n) for n in experts]
         self.trainable = bool(trainable)
         self.left_proj = linear_with_experts(
-            ChannelLinear,
+            self._channel_linear_cls,
             self.experts,
             in_channels=self.channels,
             out_channels=self.n_branches * self.channels,
@@ -502,7 +512,7 @@ class GridBranch(ExpertContainer, NativeOP):
             seed=child_seed(seed, 0),
         )
         self.right_proj = linear_with_experts(
-            ChannelLinear,
+            self._channel_linear_cls,
             self.experts,
             in_channels=self.channels,
             out_channels=self.n_branches * self.channels,
@@ -519,7 +529,7 @@ class GridBranch(ExpertContainer, NativeOP):
         # paid for. The parameter itself stays, so checkpoints round-trip; it
         # takes no MoE weights for the same reason.
         self.router = linear_with_experts(
-            ChannelLinear,
+            self._channel_linear_cls,
             self.experts if self.n_branches > 1 else None,
             in_channels=2 * self.channels,
             out_channels=self.n_branches,
@@ -529,7 +539,7 @@ class GridBranch(ExpertContainer, NativeOP):
             seed=child_seed(seed, 2),
         )
         self.out_proj = linear_with_experts(
-            ChannelLinear,
+            self._channel_linear_cls,
             self.experts,
             in_channels=self.channels,
             out_channels=self.channels,
@@ -761,8 +771,8 @@ class GridBranch(ExpertContainer, NativeOP):
         restore_module_variables(self, variables, self._VARIABLE_MODULES)
 
 
-class FrameContract(NativeOP):
-    """Per-degree frame/channel contraction that preserves the order index."""
+class _FrameMap(NativeOP):
+    """Degree-wise projection between channel and frame layouts."""
 
     def __init__(
         self,
@@ -783,28 +793,75 @@ class FrameContract(NativeOP):
         self.channels = int(channels)
         self.precision = precision
         self.trainable = bool(trainable)
-        self.degree_index = _build_frame_degree_index(
-            lmax=self.lmax,
-            mmax=self.mmax,
-            coefficient_layout=self.coefficient_layout,
+        set_buffer(
+            self,
+            "degree_index",
+            _build_frame_degree_index(
+                lmax=self.lmax,
+                mmax=self.mmax,
+                coefficient_layout=self.coefficient_layout,
+            ),
         )
         prec = PRECISION_DICT[self.precision.lower()]
         rng = np.random.default_rng(seed)
-        bound = 1.0 / math.sqrt(self.n_frames * self.channels)
-        self.weight = rng.uniform(
-            -bound,
-            bound,
-            size=(self.lmax + 1, self.n_frames * self.channels, self.channels),
-        ).astype(prec)
+        width_in, width_out = self._channel_shape()
+        bound = 1.0 / math.sqrt(width_in)
+        shape = (self.lmax + 1, width_in, width_out)
+        weight = rng.uniform(-bound, bound, size=shape).astype(prec)
+        set_parameter(self, "weight", weight, trainable=self.trainable)
+
+    @abstractmethod
+    def _channel_shape(self) -> tuple[int, int]:
+        """Return input and output widths with frames folded into channels."""
 
     def call(self, coeff: Any) -> Any:
-        """Contract ``(N, D, F, K*C)`` frame coefficients to ``(N, D, F, C)``."""
+        """Map ``(N, D, F, C_in)`` coefficients to ``(N, D, F, C_out)``."""
         xp = array_api_compat.array_namespace(coeff)
         device = array_api_compat.device(coeff)
         weight = xp_asarray_nodetach(xp, self.weight[...], device=device)
         degree_index = xp_asarray_nodetach(xp, self.degree_index, device=device)
         weight = xp.take(weight, degree_index, axis=0)
         return xp_einsum("ndfi,dio->ndfo", coeff, weight)
+
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        prec = PRECISION_DICT[self.precision.lower()]
+        weight = np.asarray(variables["weight"], dtype=prec)
+        set_parameter(self, "weight", weight, trainable=self.trainable)
+
+    def serialize(self) -> dict[str, Any]:
+        """Serialize a degree-wise frame projection."""
+        return {
+            "@class": type(self).__name__,
+            "@version": 1,
+            "config": {
+                "lmax": self.lmax,
+                "mmax": self.mmax,
+                "coefficient_layout": self.coefficient_layout,
+                "n_frames": self.n_frames,
+                "channels": self.channels,
+                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+                "trainable": self.trainable,
+                "seed": None,
+            },
+            "@variables": {"weight": to_numpy_array(self.weight)},
+        }
+
+    @classmethod
+    def deserialize(cls, data: dict[str, Any]) -> _FrameMap:
+        """Restore a degree-wise frame projection."""
+        if data["@class"] != cls.__name__:
+            raise ValueError(f"Invalid class for {cls.__name__}: {data['@class']}")
+        check_version_compatibility(int(data["@version"]), 1, 1)
+        obj = cls(**data["config"])
+        obj._load_variables(data["@variables"])
+        return obj
+
+
+class FrameContract(_FrameMap):
+    """Contract ``(N, D, F, K*C)`` frame coefficients to ``(N, D, F, C)``."""
+
+    def _channel_shape(self) -> tuple[int, int]:
+        return self.n_frames * self.channels, self.channels
 
     def call_scalar(self, coeff: Any) -> Any:
         """Contract the single ``l=0`` coefficient with its frame weights.
@@ -825,119 +882,12 @@ class FrameContract(NativeOP):
         )
         return xp_einsum("ndfi,dio->ndfo", coeff, weight)
 
-    def serialize(self) -> dict[str, Any]:
-        """Serialize the FrameContract to a dict."""
-        return {
-            "@class": "FrameContract",
-            "@version": 1,
-            "config": {
-                "lmax": self.lmax,
-                "mmax": self.mmax,
-                "coefficient_layout": self.coefficient_layout,
-                "n_frames": self.n_frames,
-                "channels": self.channels,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
-                "trainable": self.trainable,
-                "seed": None,
-            },
-            "@variables": {"weight": to_numpy_array(self.weight)},
-        }
 
-    @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> FrameContract:
-        """Deserialize a FrameContract from a dict."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "FrameContract":
-            raise ValueError(f"Invalid class for FrameContract: {data_cls}")
-        check_version_compatibility(int(data.pop("@version")), 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
-        obj = cls(**config)
-        obj.weight = np.asarray(
-            variables["weight"], dtype=PRECISION_DICT[obj.precision.lower()]
-        )
-        return obj
+class FrameExpand(_FrameMap):
+    """Expand ``(N, D, F, C)`` coefficients to ``(N, D, F, K*C)``."""
 
-
-class FrameExpand(NativeOP):
-    """Per-degree frame/channel expansion that preserves the order index."""
-
-    def __init__(
-        self,
-        *,
-        lmax: int,
-        mmax: int,
-        coefficient_layout: str,
-        n_frames: int,
-        channels: int,
-        precision: str = DEFAULT_PRECISION,
-        trainable: bool,
-        seed: int | list[int] | None = None,
-    ) -> None:
-        self.lmax = int(lmax)
-        self.mmax = int(mmax)
-        self.coefficient_layout = str(coefficient_layout).lower()
-        self.n_frames = int(n_frames)
-        self.channels = int(channels)
-        self.precision = precision
-        self.trainable = bool(trainable)
-        self.degree_index = _build_frame_degree_index(
-            lmax=self.lmax,
-            mmax=self.mmax,
-            coefficient_layout=self.coefficient_layout,
-        )
-        prec = PRECISION_DICT[self.precision.lower()]
-        rng = np.random.default_rng(seed)
-        bound = 1.0 / math.sqrt(self.channels)
-        self.weight = rng.uniform(
-            -bound,
-            bound,
-            size=(self.lmax + 1, self.channels, self.n_frames * self.channels),
-        ).astype(prec)
-
-    def call(self, coeff: Any) -> Any:
-        """Expand ``(N, D, F, C)`` coefficients to ``(N, D, F, K*C)``."""
-        xp = array_api_compat.array_namespace(coeff)
-        device = array_api_compat.device(coeff)
-        weight = xp_asarray_nodetach(xp, self.weight[...], device=device)
-        degree_index = xp_asarray_nodetach(xp, self.degree_index, device=device)
-        weight = xp.take(weight, degree_index, axis=0)
-        return xp_einsum("ndfi,dio->ndfo", coeff, weight)
-
-    def serialize(self) -> dict[str, Any]:
-        """Serialize the FrameExpand to a dict."""
-        return {
-            "@class": "FrameExpand",
-            "@version": 1,
-            "config": {
-                "lmax": self.lmax,
-                "mmax": self.mmax,
-                "coefficient_layout": self.coefficient_layout,
-                "n_frames": self.n_frames,
-                "channels": self.channels,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
-                "trainable": self.trainable,
-                "seed": None,
-            },
-            "@variables": {"weight": to_numpy_array(self.weight)},
-        }
-
-    @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> FrameExpand:
-        """Deserialize a FrameExpand from a dict."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "FrameExpand":
-            raise ValueError(f"Invalid class for FrameExpand: {data_cls}")
-        check_version_compatibility(int(data.pop("@version")), 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
-        obj = cls(**config)
-        obj.weight = np.asarray(
-            variables["weight"], dtype=PRECISION_DICT[obj.precision.lower()]
-        )
-        return obj
+    def _channel_shape(self) -> tuple[int, int]:
+        return self.channels, self.n_frames * self.channels
 
 
 class BaseGridNet(ExpertContainer, NativeOP):
@@ -955,16 +905,11 @@ class BaseGridNet(ExpertContainer, NativeOP):
     route passed to :meth:`call` selects for every row.
     """
 
-    CONFIG_DERIVED_ARRAYS = (
-        "_from_grid_t",
-        "_grid_even",
-        "_grid_odd",
-        "_grid_order",
-        "_grid_restore",
-        "_scalar_product_weight",
-        "_to_grid_mat",
-        "_from_grid_mat",
-    )
+    _scalar_activation_cls = SwiGLU
+    _focus_linear_cls = FocusLinear
+    _grid_mlp_cls = GridMLP
+    _grid_branch_cls = GridBranch
+    _grid_product_cls = GridProduct
 
     def __init__(
         self,
@@ -1046,14 +991,19 @@ class BaseGridNet(ExpertContainer, NativeOP):
             if isinstance(projector, SO3GridProjector)
             else None
         )
-        self._scalar_product_weight = scalar_product_weight
+        set_buffer(
+            self,
+            "_scalar_product_weight",
+            scalar_product_weight,
+            persistent=False,
+        )
 
         # The fused grid pair product needs the grid-to-coefficient projector
         # transposed so both matrices are read row-major by grid point.
         # The operator is instantiated per coefficient-slot count, which this
         # projector fixes, so the choice is made once here rather than per call.
-        # The array-API reference leaves the backend hooks unbound; ``pt_expt``
-        # binds them at construction when an operator serves the slot count.
+        # Production modules bind an operator at construction when it serves
+        # this slot count. The reference uses the dense projection.
         # The inference hook packs coefficient operands for the CUDA product.
         # The training hook differentiates the same expression inside the
         # force graph with analytic first and second order.
@@ -1061,9 +1011,9 @@ class BaseGridNet(ExpertContainer, NativeOP):
         self._full_grid_scalar = False
         self._grid_pair_train_fn = None
 
-        self.scalar_act = SwiGLU()
+        self.scalar_act = self._scalar_activation_cls()
         self.scalar_gate = linear_with_experts(
-            FocusLinear,
+            self._focus_linear_cls,
             self.experts,
             in_channels=2 * self.channels,
             out_channels=self.channels,
@@ -1075,7 +1025,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
             init_std=0.01,
         )
         if self.op_type == "mlp":
-            self.grid_op: NativeOP = GridMLP(
+            self.grid_op: NativeOP = self._grid_mlp_cls(
                 channels=self.channels,
                 mode=self.mode,
                 n_frames=self.n_frames,
@@ -1085,7 +1035,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
                 seed=child_seed(seed, 1),
             )
         elif self.op_type == "branch":
-            self.grid_op = GridBranch(
+            self.grid_op = self._grid_branch_cls(
                 channels=self.channels,
                 n_branches=grid_branches,
                 n_frames=self.n_frames,
@@ -1095,7 +1045,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
                 seed=child_seed(seed, 1),
             )
         else:
-            self.grid_op = GridProduct()
+            self.grid_op = self._grid_product_cls()
 
         self.residual_scale_init = residual_scale_init
         self.grid_op.project_inversion = self._project_inversion
@@ -1104,9 +1054,16 @@ class BaseGridNet(ExpertContainer, NativeOP):
             self.residual_scale: np.ndarray | None = None
         else:
             prec = PRECISION_DICT[self.precision.lower()]
-            self.residual_scale = np.ones(
-                (self.n_focus, self.output_channels), dtype=prec
-            ) * float(residual_scale_init)
+            set_parameter(
+                self,
+                "residual_scale",
+                np.full(
+                    (self.n_focus, self.output_channels),
+                    float(residual_scale_init),
+                    dtype=prec,
+                ),
+                trainable=self.trainable,
+            )
 
     def _set_grid_projection(
         self, matrices: tuple[np.ndarray, np.ndarray] | None = None
@@ -1143,15 +1100,20 @@ class BaseGridNet(ExpertContainer, NativeOP):
         even = np.flatnonzero(slot_parity == 0)
         odd = np.flatnonzero(slot_parity == 1)
         order = np.concatenate([even, odd])
-        self._grid_even = even
-        self._grid_odd = odd
+        set_buffer(self, "_grid_even", even, persistent=False)
+        set_buffer(self, "_grid_odd", odd, persistent=False)
         self._grid_even_count = int(even.shape[0])
-        self._grid_order = order
-        self._grid_restore = np.argsort(order)
-        self._to_grid_mat = to_grid
-        self._from_grid_mat = from_grid
+        set_buffer(self, "_grid_order", order, persistent=False)
+        set_buffer(self, "_grid_restore", np.argsort(order), persistent=False)
+        set_buffer(self, "_to_grid_mat", to_grid, persistent=False)
+        set_buffer(self, "_from_grid_mat", from_grid, persistent=False)
         self._grid_size = int(to_grid.shape[0])
-        self._from_grid_t = np.ascontiguousarray(from_grid.T)
+        set_buffer(
+            self,
+            "_from_grid_t",
+            np.ascontiguousarray(from_grid.T),
+            persistent=False,
+        )
 
     def _expert_members(self) -> list[str]:
         return ["scalar_gate", "grid_op"]
@@ -1818,18 +1780,14 @@ class BaseGridNet(ExpertContainer, NativeOP):
                 f"`{name}` last dimension must be {expected}, got {value.shape[-1]}"
             )
 
+    def _checkpoint_modules(self) -> tuple[str, ...]:
+        """Return learned projections in portable checkpoint order."""
+        grid = ("grid_op",) if self.op_type in {"mlp", "branch"} else ()
+        return ("scalar_gate", *grid, "frame_expand", "frame_contract")
+
     def _variables(self) -> dict[str, Any]:
         """Collect weights keyed by PyTorch state-dict names."""
-        variables = collect_module_variables(self, ("scalar_gate",))
-        if self.op_type in {"mlp", "branch"}:
-            for key, value in self.grid_op.serialize()["@variables"].items():
-                variables[f"grid_op.{key}"] = value
-        if self.frame_expand is not None:
-            variables["frame_expand.weight"] = to_numpy_array(self.frame_expand.weight)
-        if self.frame_contract is not None:
-            variables["frame_contract.weight"] = to_numpy_array(
-                self.frame_contract.weight
-            )
+        variables = collect_module_variables(self, self._checkpoint_modules())
         if self.residual_scale is not None:
             variables["residual_scale"] = to_numpy_array(self.residual_scale)
         return variables
@@ -1837,23 +1795,20 @@ class BaseGridNet(ExpertContainer, NativeOP):
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Load weights keyed by PyTorch state-dict names."""
         prec = PRECISION_DICT[self.precision.lower()]
-        restore_module_variables(self, variables, ("scalar_gate",))
-        if self.op_type in {"mlp", "branch"}:
-            self.grid_op._load_variables(variables_with_prefix(variables, "grid_op."))
-        if self.frame_expand is not None:
-            self.frame_expand.weight = np.asarray(
-                variables["frame_expand.weight"], dtype=prec
-            )
-        if self.frame_contract is not None:
-            self.frame_contract.weight = np.asarray(
-                variables["frame_contract.weight"], dtype=prec
-            )
+        restore_module_variables(self, variables, self._checkpoint_modules())
         if self.residual_scale is not None:
-            self.residual_scale = np.asarray(variables["residual_scale"], dtype=prec)
+            set_parameter(
+                self,
+                "residual_scale",
+                np.asarray(variables["residual_scale"], dtype=prec),
+                trainable=self.trainable,
+            )
 
 
 class S2GridNet(BaseGridNet):
     """Grid net using an S2 spherical-harmonic projector."""
+
+    _projector_cls = S2GridProjector
 
     def __init__(
         self,
@@ -1877,7 +1832,7 @@ class S2GridNet(BaseGridNet):
         trainable: bool,
         seed: int | list[int] | None = None,
     ) -> None:
-        projector = S2GridProjector(
+        projector = self._projector_cls(
             parity=parity,
             lmax=lmax,
             mmax=mmax,
@@ -1952,6 +1907,10 @@ class S2GridNet(BaseGridNet):
 class SO3GridNet(BaseGridNet):
     """Grid net using a Wigner-D SO(3) projector with frame indices."""
 
+    _projector_cls = SO3GridProjector
+    _frame_expand_cls = FrameExpand
+    _frame_contract_cls = FrameContract
+
     def __init__(
         self,
         *,
@@ -1974,7 +1933,7 @@ class SO3GridNet(BaseGridNet):
         trainable: bool,
         seed: int | list[int] | None = None,
     ) -> None:
-        projector = SO3GridProjector(
+        projector = self._projector_cls(
             lmax=lmax,
             mmax=mmax,
             kmax=kmax,
@@ -1990,7 +1949,7 @@ class SO3GridNet(BaseGridNet):
         frame_expand = None
         frame_contract = None
         if mode == "cross":
-            frame_expand = FrameExpand(
+            frame_expand = self._frame_expand_cls(
                 lmax=lmax,
                 mmax=projector.mmax,
                 coefficient_layout=coefficient_layout,
@@ -2000,7 +1959,7 @@ class SO3GridNet(BaseGridNet):
                 trainable=trainable,
                 seed=child_seed(seed, 4),
             )
-            frame_contract = FrameContract(
+            frame_contract = self._frame_contract_cls(
                 lmax=lmax,
                 mmax=projector.mmax,
                 coefficient_layout=coefficient_layout,

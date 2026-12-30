@@ -51,7 +51,7 @@ def test_standalone_operator_selection(
 @pytest.fixture
 def archive(tmp_path, monkeypatch):
     pytest.importorskip("torch")
-    from deepmd.pt_expt.export import (
+    from deepmd.export import (
         serialization,
     )
 
@@ -145,15 +145,15 @@ def test_dpa1_serialization_keeps_pair_exclusion_metadata(exclude_types):
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-    from deepmd.pt_expt.export.metadata import (
+    from deepmd.export.metadata import (
         archive_metadata,
     )
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_model,
     )
 
     # The CI fixtures reuse compiled lowers. Independently retain the real
-    # dpmodel -> pt_expt -> C++ metadata export contract without another AOT
+    # dpmodel -> PyTorch -> C++ metadata export contract without another AOT
     # compile, including both neighborhoods with and without exclusion.
     config = {
         "type_map": ["O", "H"],

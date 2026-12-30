@@ -29,7 +29,7 @@ from ...common.dpmodel.graph_cases import (
     FixedNeighbors,
 )
 from ..common import (
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
     parameterized_cases,
 )
 from .common import (
@@ -40,13 +40,13 @@ from .common import (
     _water_inputs,
 )
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.common import (
-        to_torch_array,
+if INSTALLED_TORCH:
+    from deepmd.execution.runtime.tensor import (
+        to_torch_tensor,
     )
-    from deepmd.pt_expt.model import EnergyModel as EnergyModelPTExpt
+    from deepmd.model import EnergyModel as EnergyModelTorch
 else:
-    EnergyModelPTExpt = None
+    EnergyModelTorch = None
 
 
 MODEL_EXCLUSION_CURATED_CASES = (
@@ -98,7 +98,7 @@ class EnergyCase(ModelTest):
         }
 
     dp_class = EnergyModelDP
-    pt_expt_class = EnergyModelPTExpt
+    torch_class = EnergyModelTorch
     args = model_args()
 
 
@@ -130,8 +130,8 @@ class TestEnerExternalNeighbors(EnergyCase, unittest.TestCase):
     def eval_dp(self, model: Any) -> dict:
         return model(self.coords, self.atype, self.box, neighbor_list=self.neighbors)
 
-    def eval_pt_expt(self, model: Any) -> dict:
-        from deepmd.pt_expt.execution.graph import (
+    def eval_torch(self, model: Any) -> dict:
+        from deepmd.execution.graph import (
             GraphInputs,
         )
 
@@ -149,7 +149,7 @@ class TestEnerExternalNeighbors(EnergyCase, unittest.TestCase):
             ),
             np.arange(nall)[None],
         )
-        graph, types = images.graph(model.atomic_model, to_torch_array)
+        graph, types = images.graph(model.atomic_model, to_torch_tensor)
         inputs = GraphInputs.from_graph(graph, types, n_local=types.new_tensor([nloc]))
         result = inputs.evaluate(model, {}, do_atomic_virial=True)
         output = {name: to_numpy_array(value) for name, value in result.items()}
@@ -158,14 +158,14 @@ class TestEnerExternalNeighbors(EnergyCase, unittest.TestCase):
 
 
 class _EnerHead:
-    pt_expt_class = EnergyModelPTExpt
+    torch_class = EnergyModelTorch
     output_name = "energy"
     output_size = 1
     output_keys = ("energy", "atom_energy")
     fitting: ClassVar[dict] = {}
 
 
-@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
 class TestEnerModelAPIs(_EnerHead, StandardModelAPITest, unittest.TestCase):
     has_grad = True
     descriptor: ClassVar[dict] = {
@@ -190,25 +190,25 @@ class TestEnerModelAPIs(_EnerHead, StandardModelAPITest, unittest.TestCase):
         # Snapshot out_std before change_type_map for remap verification
         dp_std_before = to_numpy_array(dp_model.atomic_model.out_std).copy()
 
-        pt_expt_model = EnergyModelPTExpt.deserialize(dp_model.serialize())
+        torch_model = EnergyModelTorch.deserialize(dp_model.serialize())
 
         # Extend type map with new types (no model_with_new_type_stat)
         dp_model.change_type_map(large_tm)
-        pt_expt_model.change_type_map(large_tm)
+        torch_model.change_type_map(large_tm)
 
         # All should have the new type_map
         self.assertEqual(dp_model.get_type_map(), large_tm)
-        self.assertEqual(pt_expt_model.get_type_map(), large_tm)
+        self.assertEqual(torch_model.get_type_map(), large_tm)
 
         dp_bias_new = to_numpy_array(dp_model.get_out_bias())
-        pt_expt_bias_new = to_numpy_array(pt_expt_model.get_out_bias())
+        torch_bias_new = to_numpy_array(torch_model.get_out_bias())
 
         np.testing.assert_allclose(
             dp_bias_new,
-            pt_expt_bias_new,
+            torch_bias_new,
             rtol=1e-10,
             atol=1e-10,
-            err_msg="dp vs pt_expt out_bias mismatch after change_type_map with new types",
+            err_msg="dp vs torch out_bias mismatch after change_type_map with new types",
         )
 
         # Verify remap correctness:
@@ -239,14 +239,14 @@ class TestEnerModelAPIs(_EnerHead, StandardModelAPITest, unittest.TestCase):
 
         # Out_std for new types should be 1.0 (default)
         dp_std_new = to_numpy_array(dp_model.atomic_model.out_std)
-        pt_expt_std_new = to_numpy_array(pt_expt_model.atomic_model.out_std)
+        torch_std_new = to_numpy_array(torch_model.atomic_model.out_std)
 
         np.testing.assert_allclose(
             dp_std_new,
-            pt_expt_std_new,
+            torch_std_new,
             rtol=1e-10,
             atol=1e-10,
-            err_msg="dp vs pt_expt out_std mismatch after change_type_map with new types",
+            err_msg="dp vs torch out_std mismatch after change_type_map with new types",
         )
         # Verify old types' std was remapped correctly
         # old "O" (index 0) -> new index 3, old "H" (index 1) -> new index 0
@@ -275,13 +275,13 @@ class TestEnerModelAPIs(_EnerHead, StandardModelAPITest, unittest.TestCase):
 
 
 @parameterized_cases(*MODEL_STAT_CURATED_CASES)
-@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
 class TestEnerComputeOrLoadStat(_EnerHead, StandardModelStatTest, unittest.TestCase):
     """Check DPA3 statistics with the ener fitting network."""
 
 
 @parameterized_cases(*ENER_CHG_SPIN_EBD_FPARAM_CURATED_CASES)
-@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
 class TestEnerChgSpinEbdFparam(unittest.TestCase):
     """Check DPA3 predictions with absent, explicit and default charge and spin."""
 
@@ -331,7 +331,7 @@ class TestEnerChgSpinEbdFparam(unittest.TestCase):
 
         self.dp_model = get_model_dp(data)
         serialized = self.dp_model.serialize()
-        self.pt_expt_model = EnergyModelPTExpt.deserialize(serialized)
+        self.torch_model = EnergyModelTorch.deserialize(serialized)
 
         self.coords, self.atype, self.box = _water_inputs()
         if self.cs_mode == "explicit_chg_spin":
@@ -343,15 +343,15 @@ class TestEnerChgSpinEbdFparam(unittest.TestCase):
         dp_ret = self.dp_model(
             self.coords, self.atype, box=self.box, charge_spin=self.charge_spin_np
         )
-        coord_t = to_torch_array(self.coords)
+        coord_t = to_torch_tensor(self.coords)
         coord_t.requires_grad_(True)
         pe_ret = {
             k: v.detach().cpu().numpy()
-            for k, v in self.pt_expt_model(
+            for k, v in self.torch_model(
                 coord_t,
-                to_torch_array(self.atype),
-                box=to_torch_array(self.box),
-                charge_spin=to_torch_array(self.charge_spin_np),
+                to_torch_tensor(self.atype),
+                box=to_torch_tensor(self.box),
+                charge_spin=to_torch_tensor(self.charge_spin_np),
                 do_atomic_virial=True,
             ).items()
         }
@@ -361,5 +361,5 @@ class TestEnerChgSpinEbdFparam(unittest.TestCase):
                 pe_ret[key],
                 rtol=1e-10,
                 atol=1e-10,
-                err_msg=f"dp vs pt_expt mismatch in {key} (mode={self.cs_mode})",
+                err_msg=f"dp vs torch mismatch in {key} (mode={self.cs_mode})",
             )

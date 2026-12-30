@@ -26,6 +26,9 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.atomic_model.base_atomic_model import (
     BaseAtomicModel,
 )
+from deepmd.dpmodel.binding import (
+    set_module,
+)
 from deepmd.dpmodel.common import (
     GLOBAL_ENER_FLOAT_PRECISION,
     GLOBAL_NP_FLOAT_PRECISION,
@@ -344,22 +347,12 @@ class ModelBase:
     ) -> None:
         self.model_def_script = ""
         self.min_nbor_dist = None
-        self.atomic_model = (
-            atomic_model_
-            if atomic_model_ is not None
-            else self.atomic_model_cls(*args, **kwargs)
-        )
+        if atomic_model_ is None:
+            atomic_model_ = self.atomic_model_cls(*args, **kwargs)
+        set_module(self, "atomic_model", atomic_model_)
         self.precision_dict = PRECISION_DICT
         self.global_np_float_precision = GLOBAL_NP_FLOAT_PRECISION
         self.global_ener_float_precision = GLOBAL_ENER_FLOAT_PRECISION
-
-    def adam_route_patterns(self) -> list[str]:
-        """Prefix the atomic model's AdamW patterns with its parameter path."""
-        return [f"atomic_model.{p}" for p in self.atomic_model.adam_route_patterns()]
-
-    def adamw_route_patterns(self) -> list[str]:
-        """Prefix the atomic model's explicit AdamW override patterns with its parameter path."""
-        return [f"atomic_model.{p}" for p in self.atomic_model.adamw_route_patterns()]
 
     def model_output_def(self) -> ModelOutputDef:
         """Get the output def for the model."""
@@ -894,7 +887,7 @@ class Model(ModelBase):
                 charge_spin=charge_spin,
                 output=embedding_output,
             )
-        predictions = self.atomic_model.forward_common_atomic_graph(
+        predictions = self.atomic_model(
             graph,
             atype,
             fparam=fparam,
@@ -1005,23 +998,3 @@ class Model(ModelBase):
         if embedding_output is not None:
             return result
         return self._output_type_cast(result, input_prec)
-
-
-def make_model(
-    T_AtomicModel: type[BaseAtomicModel],
-    T_Bases: tuple[type, ...] = (),
-) -> type:
-    """Bind a plugin atomic model to the rectangular and graph interfaces.
-
-    Parameters
-    ----------
-    T_AtomicModel
-        Atomic implementation used for construction and deserialization.
-    T_Bases
-        Additional bases such as a backend plugin registry.
-    """
-
-    class PluginModel(Model, *T_Bases):
-        atomic_model_cls = T_AtomicModel
-
-    return PluginModel

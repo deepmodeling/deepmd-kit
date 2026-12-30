@@ -9,7 +9,8 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.train import (
+from deepmd.train import (
+    TrainingTask,
     change_model_out_bias,
     change_model_out_bias_by_task,
 )
@@ -72,13 +73,11 @@ class TestChangeModelOutBias(unittest.TestCase):
             "task_b": lambda: [{"atype": np.array([[1]])}],
         }
 
-        returned = change_model_out_bias_by_task(
-            models,
-            sample_funcs,
-            ["task_a", "task_b"],
-        )
+        tasks = [TrainingTask(key, model, None) for key, model in models.items()]
+        for task in tasks:
+            task.sample = sample_funcs[task.key]
+        change_model_out_bias_by_task(tasks)
 
-        self.assertIs(returned, models)
         np.testing.assert_allclose(models["task_a"].get_out_bias(), np.ones((1, 2, 1)))
         np.testing.assert_allclose(
             models["task_b"].get_out_bias(),

@@ -12,6 +12,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.dpmodel.binding import (
+    set_parameter,
+)
 from deepmd.dpmodel.common import (
     PRECISION_DICT,
     to_numpy_array,
@@ -47,8 +50,9 @@ def restore_parameters(module: NativeOP, values: dict[str, Any]) -> None:
             raise ValueError(
                 f"Invalid shape for {owner}.{name}: expected {shape}, got {np.shape(value)}."
             )
-        setattr(
+        set_parameter(
             module,
             name,
             np.array(value, dtype=PRECISION_DICT[module.precision], copy=True),
+            trainable=module.trainable,
         )

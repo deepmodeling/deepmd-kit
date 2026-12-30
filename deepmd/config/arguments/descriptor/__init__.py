@@ -12,6 +12,7 @@ from deepmd.config.model import (
 
 from ..plugin import (
     ArgsPlugin,
+    ComponentVariant,
 )
 from .dpa import (
     descrpt_dpa2_args,
@@ -55,9 +56,9 @@ descrpt_args_plugin = ArgsPlugin()
 def descrpt_variant_type_args(exclude_hybrid: bool = False) -> Variant:
     doc_descrpt_type = "The type of the descriptor."
 
-    return Variant(
-        "type",
-        descrpt_args_plugin.get_all_argument(exclude_hybrid=exclude_hybrid),
+    return ComponentVariant(
+        descrpt_args_plugin,
+        exclude_hybrid=exclude_hybrid,
         doc=doc_descrpt_type,
     )
 

@@ -5,9 +5,6 @@ import json
 from pathlib import (
     Path,
 )
-from unittest.mock import (
-    patch,
-)
 
 import numpy as np
 import pytest
@@ -131,10 +128,10 @@ def test_frozen_contact_geometry(
     from deepmd.config.bridging import (
         expand_bridging_method,
     )
-    from deepmd.pt_expt.model import (
+    from deepmd.model import (
         get_model,
     )
-    from deepmd.pt_expt.model.state import (
+    from deepmd.model.state import (
         ModelState,
     )
 
@@ -187,57 +184,3 @@ def test_frozen_contact_geometry(
         before = source.eval_descriptor(coords, None, [0, 1, 1])
         after = fitted.eval_descriptor(coords, None, [0, 1, 1])
     np.testing.assert_allclose(after, before, rtol=1e-10, atol=1e-12)
-
-
-def _mock_load_descriptor_model_cache_test(self):
-    self._checkpoint_type_map = ["H", "O"]
-
-
-class TestFitDescriptorCache:
-    """_fit_sklearn() caches extracted descriptors via desc_cache."""
-
-    def test_fit_uses_cache(self, tmp_path, monkeypatch):
-        """Second fit() on same data hits the cache — extraction called once."""
-        import numpy as np
-
-        # Isolate cache to a temp directory.
-        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-
-        # Create pretrained checkpoint file (cache key uses its mtime).
-        ckpt = tmp_path / "fake.pt"
-        ckpt.write_text("mock")
-
-        # Create a minimal deepmd/npy system.
-        root = tmp_path / "sys"
-        root.mkdir()
-        (root / "type.raw").write_text("0\n1\n")
-        (root / "type_map.raw").write_text("H\nO\n")
-        sd = root / "set.000"
-        sd.mkdir()
-        np.save(sd / "coord.npy", np.zeros((3, 6)))
-        np.save(sd / "box.npy", np.tile(np.eye(3).ravel(), (3, 1)))
-        np.save(sd / "energy.npy", np.arange(3, dtype=float))
-
-        call_count = 0
-
-        def _fake_extract(self, systems):
-            nonlocal call_count
-            call_count += 1
-            n_frames = sum(s.data["coords"].shape[0] for s in systems)
-            return np.random.default_rng(42).random((n_frames, 32))
-
-        with (
-            patch.object(
-                DPAFineTuner,
-                "_load_descriptor_model",
-                _mock_load_descriptor_model_cache_test,
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _fake_extract),
-        ):
-            m = DPAFineTuner(pretrained=str(ckpt), predictor="ridge")
-            m.fit(str(root), target_key="energy")
-
-            m2 = DPAFineTuner(pretrained=str(ckpt), predictor="ridge")
-            m2.fit(str(root), target_key="energy")
-
-        assert call_count == 1, f"Expected 1 extraction call, got {call_count}"

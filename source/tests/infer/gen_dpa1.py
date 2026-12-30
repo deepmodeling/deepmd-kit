@@ -110,7 +110,7 @@ def _write_reference(prefix: str, reference: str, comparison: str, width: int) -
 def main() -> None:
     prepare_runtime()
 
-    from deepmd.pt_expt.export.serialization import (
+    from deepmd.export.serialization import (
         deserialize_to_file,
     )
 

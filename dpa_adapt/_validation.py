@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-# dpa_adapt/_validation.py
-#
-# Small shared argument validators for the fine-tuning entry points
-# (DPATrainer, MFTFineTuner, DPAFineTuner) so the same checks are not
-# copy-pasted across constructors.
+"""Input contracts shared by the adaptation APIs and command line."""
 
 from __future__ import (
     annotations,
@@ -12,6 +8,13 @@ from __future__ import (
 from pathlib import (
     Path,
 )
+
+POOLING_METHODS = ("mean", "sum", "mean+std", "mean+std+max+min")
+
+
+def validate_pooling(pooling: str) -> None:
+    if pooling not in POOLING_METHODS:
+        raise ValueError(f"pooling must be one of {POOLING_METHODS}, got {pooling!r}")
 
 
 def validate_fparam_dim(fparam_dim: int) -> None:
@@ -26,7 +29,7 @@ def validate_fparam_dim(fparam_dim: int) -> None:
 
 def validate_predictor_path(path: str) -> None:
     """Keep the trusted estimator loader separate from DeePMD model readers."""
-    if Path(path).suffix.lower() in {".pt", ".pt2", ".pte", ".dp"}:
+    if Path(path).suffix.lower() in {".pt", ".pt2", ".pte", ".dp", ".yaml", ".yml"}:
         raise ValueError(
             f"{path!r} uses a DeePMD model extension. "
             "Use a .pth file for the scikit-learn predictor bundle."

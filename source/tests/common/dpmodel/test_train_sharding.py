@@ -3,7 +3,7 @@
 
 import unittest
 
-from deepmd.dpmodel.train import (
+from deepmd.train import (
     ShardingPolicy,
 )
 

@@ -12,15 +12,13 @@ from deepmd import (
     skills,
 )
 from deepmd.entrypoints import (
+    doc,
     evaluate,
     export,
+    gui,
+    pretrained,
+    show,
     training,
-)
-from deepmd.entrypoints.arguments import (
-    command,
-)
-from deepmd.pretrained.registry import (
-    available_model_names,
 )
 
 
@@ -29,30 +27,6 @@ def get_ll(log_level: str) -> int:
     if log_level.isdigit():
         return (4 - int(log_level)) * 10
     return getattr(logging, log_level)
-
-
-def _doc(args: argparse.Namespace) -> None:
-    from deepmd.entrypoints.doc import (
-        doc_train_input,
-    )
-
-    doc_train_input(out_type=args.out_type, multi_task=args.multi_task)
-
-
-def _gui(args: argparse.Namespace) -> None:
-    from deepmd.entrypoints.gui import (
-        start_dpgui,
-    )
-
-    start_dpgui(port=args.port, bind_all=args.bind_all)
-
-
-def _show(args: argparse.Namespace) -> None:
-    from deepmd.entrypoints.show import (
-        show,
-    )
-
-    show(INPUT=args.INPUT, ATTRIBUTES=args.ATTRIBUTES)
 
 
 def main_parser() -> argparse.ArgumentParser:
@@ -68,55 +42,11 @@ def main_parser() -> argparse.ArgumentParser:
     training.add_commands(commands)
     export.add_commands(commands)
     evaluate.add_commands(commands)
-    show = command(commands, "show", _show, "Inspect a checkpoint or frozen model.")
-    show.add_argument("INPUT", help="Model file.")
-    show.add_argument(
-        "ATTRIBUTES",
-        choices=(
-            "model-branch",
-            "type-map",
-            "descriptor",
-            "fitting-net",
-            "size",
-            "observed-type",
-            "serialization-tree",
-        ),
-        nargs="+",
-    )
-
-    doc = command(
-        commands,
-        "doc-train-input",
-        _doc,
-        "Print training input documentation or schema.",
-    )
-    doc.add_argument(
-        "--out-type",
-        default="rst",
-        choices=("rst", "json", "json_schema"),
-        help="Output format.",
-    )
-    doc.add_argument(
-        "--multi-task", action="store_true", help="Describe multi-task inputs."
-    )
-    gui = command(commands, "gui", _gui, "Launch the training configuration editor.")
-    gui.add_argument("-p", "--port", type=int, default=6042, help="Server port.")
-    gui.add_argument(
-        "--bind_all", action="store_true", help="Listen on all network interfaces."
-    )
+    show.add_command(commands)
+    doc.add_command(commands)
+    gui.add_command(commands)
     skills.add_parser(commands)
-    if names := available_model_names():
-        from deepmd.pretrained.entrypoints import (
-            pretrained_entrypoint,
-        )
-
-        pretrained = command(
-            commands, "pretrained", pretrained_entrypoint, "Manage pretrained models."
-        )
-        actions = pretrained.add_subparsers(dest="pretrained_command", required=True)
-        download = actions.add_parser("download", help="Download a pretrained model.")
-        download.add_argument("MODEL", choices=names)
-        download.add_argument("--cache-dir", help="Directory for downloaded models.")
+    pretrained.add_command(commands)
     return parser
 
 

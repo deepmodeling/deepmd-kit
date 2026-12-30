@@ -370,6 +370,18 @@ def test_bounded_ase_distance_ties(skin: float) -> None:
             edges.images - edges.centers[edges.dst], expected.edge_vec
         )
 
+    # Each row has six equidistant self-images. The four single-axis
+    # translations precede the two diagonals in integer shell order.
+    a, b, c = np.array([[1, 1, 0], [1, 0, 1], [4, -4, -4]], dtype=float)
+    positions = np.array([[0, 0, 0], c / 2])[None]
+    box = np.stack((a, b, c))[None]
+    edges = ase_image_edges(search, positions, types[:, :2], box, np.sqrt(2), limit=5)
+    np.testing.assert_array_equal(edges.dst, np.repeat([0, 1], 5))
+    np.testing.assert_array_equal(edges.src, edges.dst)
+    np.testing.assert_array_equal(
+        edges.images - edges.centers[edges.dst], np.tile([-a, -b, b, a, b - a], (2, 1))
+    )
+
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_periodic_cell_gradient(packed):

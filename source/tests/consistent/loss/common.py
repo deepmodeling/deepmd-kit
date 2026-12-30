@@ -19,14 +19,14 @@ from deepmd.dpmodel.common import (
 
 from ..common import (
     INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
 )
 
 if INSTALLED_ARRAY_API_STRICT:
     import array_api_strict
 
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.runtime.tensor import (
+if INSTALLED_TORCH:
+    from deepmd.execution.runtime.tensor import (
         to_torch_tensor,
     )
 
@@ -78,7 +78,7 @@ class LossTest:
             predict = {k: array_api_strict.asarray(v) for k, v in self.predict.items()}
             self._check_outputs(predict, array_api_strict.asarray)
 
-    if INSTALLED_PT_EXPT:
+    if INSTALLED_TORCH:
 
         def test_torch_gradient(self) -> None:
             """Compare a gradient projection with a NumPy directional difference."""

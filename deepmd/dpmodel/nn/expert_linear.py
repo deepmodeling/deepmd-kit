@@ -20,7 +20,7 @@ The task increment belongs to the model rather than to the map: maps shared
 by the branches of a multi-task model receive the increment of the branch
 with the route of a forward. :class:`ExpertWeights` holds the mechanics, which
 do not depend on the map; a map defines its expert variant next to its plain
-class and registers it in :data:`EXPERT_VARIANTS`. :class:`ExpertContainer`
+class and names it in the ``expert_cls`` attribute. :class:`ExpertContainer`
 is the interface of a module that owns expert maps.
 
 Rows that share their conditions share their weights, so a forward lays the
@@ -51,6 +51,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_matmul,
+)
+from deepmd.dpmodel.binding import (
+    set_parameter,
 )
 from deepmd.dpmodel.common import (
     to_numpy_array,
@@ -260,6 +263,7 @@ class ExpertWeights:
 
     PLAIN: type
     precision: str
+    trainable: bool
 
     def __init__(
         self, *, n_experts: int = 0, n_elements: int = 0, **kwargs: Any
@@ -293,10 +297,13 @@ class ExpertWeights:
                 return None
             return np.zeros((count, *shape), dtype=prec)
 
-        self.element_weight = zeros(self.n_elements, weight_shape)
-        self.element_bias = zeros(self.n_elements, bias_shape)
-        self.expert_weight = zeros(self.n_experts, weight_shape)
-        self.expert_bias = zeros(self.n_experts, bias_shape)
+        self._set_expert_weight("element_weight", zeros(self.n_elements, weight_shape))
+        self._set_expert_weight("element_bias", zeros(self.n_elements, bias_shape))
+        self._set_expert_weight("expert_weight", zeros(self.n_experts, weight_shape))
+        self._set_expert_weight("expert_bias", zeros(self.n_experts, bias_shape))
+
+    def _set_expert_weight(self, name: str, value: np.ndarray | None) -> None:
+        set_parameter(self, name, value, trainable=self.trainable)
 
     # === Plain map ===
 
@@ -503,12 +510,7 @@ class ExpertWeights:
         """The expert arrays that the map holds."""
         return {
             name: to_numpy_array(getattr(self, name))
-            for name in (
-                "element_weight",
-                "element_bias",
-                "expert_weight",
-                "expert_bias",
-            )
+            for name in MAP_EXPERT_ATTRS
             if getattr(self, name) is not None
         }
 
@@ -528,15 +530,15 @@ class ExpertWeights:
         """
         if data["@class"] != cls.__name__:
             raise ValueError(f"Invalid class for {cls.__name__}: {data['@class']}")
-        config = cls._record_config(data)
-        variables = data["@variables"]
-        obj = super().deserialize({**data, "@class": cls.PLAIN.__name__})
-        obj._init_experts(config["n_experts"], config["n_elements"])
-        prec = PRECISION_DICT[obj.precision.lower()]
-        for name in obj._expert_variables():
-            if name in variables:
-                setattr(obj, name, np.asarray(variables[name], dtype=prec))
-        return obj
+        return super().deserialize({**data, "@class": cls.PLAIN.__name__})
+
+    def _load_variables(self, variables: dict[str, Any]) -> None:
+        """Restore the plain map and the increments of its declared slots."""
+        super()._load_variables(variables)
+        prec = PRECISION_DICT[self.precision.lower()]
+        for name in MAP_EXPERT_ATTRS:
+            if getattr(self, name) is not None and name in variables:
+                self._set_expert_weight(name, np.asarray(variables[name], dtype=prec))
 
 
 class ExpertContainer:
@@ -611,11 +613,6 @@ class ExpertContainer:
         self.experts = [0, len(keep)] if len(keep) else None
 
 
-# Expert variant of every plain map, which :func:`linear_with_experts` builds.
-# A map registers its variant in the module that defines it.
-EXPERT_VARIANTS: dict[type, type] = {}
-
-
 def linear_with_experts(
     cls: type, experts: Sequence[int] | None, *args: Any, **kwargs: Any
 ) -> NativeOP:
@@ -625,7 +622,7 @@ def linear_with_experts(
     Parameters
     ----------
     cls
-        The plain map class, which is a key of :data:`EXPERT_VARIANTS`.
+        The plain map class declaring its expert variant as ``expert_cls``.
     experts
         Number of experts and of element increments ``(n_experts,
         n_elements)`` of the maps of the component; None builds the plain map.
@@ -640,9 +637,7 @@ def linear_with_experts(
     if experts is None:
         return cls(*args, **kwargs)
     n_experts, n_elements = experts
-    return EXPERT_VARIANTS[cls](
-        *args, n_experts=n_experts, n_elements=n_elements, **kwargs
-    )
+    return cls.expert_cls(*args, n_experts=n_experts, n_elements=n_elements, **kwargs)
 
 
 def map_args(route: Any, index: int) -> tuple[Any, ...]:

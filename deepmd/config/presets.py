@@ -24,9 +24,9 @@ branch and of the ``shared_dict`` entries the branches reference as
 ``descriptor`` or ``fitting_net``, so a shared descriptor is written as just
 its run-specific keys.
 
-Presets are expanded before any other processing of the model configuration
-(multi-task sharing, fine-tuning rules, argument checking), see
-:func:`expand_model_preset`.
+The model definition is resolved before multi-task sharing, fine-tuning and
+argument checking. On restart, the checkpoint defines the preset defaults
+for each task independently of the installed catalog.
 """
 
 import logging
@@ -99,6 +99,11 @@ def get_model_preset(name: str) -> dict[str, Any]:
     ValueError
         If ``name`` is not a string or names no preset.
     """
+    return deepcopy(_preset(name))
+
+
+def _preset(name: str) -> dict[str, Any]:
+    """Read the catalog entry. Each model owns a copy of its defaults."""
     if not isinstance(name, str):
         raise ValueError(f"model preset must be a string naming a preset, got {name!r}")
     key = name.lower()
@@ -107,7 +112,7 @@ def get_model_preset(name: str) -> dict[str, Any]:
             f"Unknown model preset {name!r}. Available presets: "
             + ", ".join(MODEL_PRESETS)
         )
-    return deepcopy(MODEL_PRESETS[key])
+    return MODEL_PRESETS[key]
 
 
 def _canonicalize_aliases(
@@ -186,58 +191,58 @@ def _log_expansion(name: str, overrides: list[str], scope: str = "") -> None:
     )
 
 
-def _expand_single(model_config: dict[str, Any]) -> dict[str, Any]:
-    """Expand the preset of one single-task model or one multi-task branch."""
-    if "preset" not in model_config:
-        return model_config
-    name = model_config["preset"]
-    preset = get_model_preset(name)
-    expanded: dict[str, Any] = {}
+def _expand_single(
+    model_config: dict[str, Any], base: dict[str, Any]
+) -> dict[str, Any]:
+    """Apply one task's explicit values to its independent model definition."""
+    expanded = deepcopy(base)
+    expanded.pop("preset", None)
     overrides: list[str] = []
-    for region in preset:
-        if region not in model_config:
-            expanded[region] = preset[region]
-        else:
-            expanded[region] = _merge_region(
-                region, preset[region], model_config[region], overrides
-            )
     for key, value in model_config.items():
-        if key != "preset" and key not in expanded:
-            expanded[key] = value
-    _log_expansion(name, overrides)
+        if key == "preset":
+            continue
+        if key in expanded:
+            value = _merge_region(key, expanded[key], value, overrides)
+        expanded[key] = value
+    _log_expansion(model_config["preset"], overrides)
     return expanded
 
 
 def _expand_shared_dict(
-    name: str, shared_dict: dict[str, Any], branches: dict[str, Any]
+    name: str,
+    shared_dict: dict[str, Any],
+    branches: dict[str, Any],
+    default: dict[str, Any],
+    recorded: dict[str, Any],
 ) -> dict[str, Any]:
-    """Merge the shared entries referenced as ``descriptor`` or ``fitting_net``
-    over the corresponding regions of the preset ``name``.
-    """
-    roles: dict[str, str] = {}
-    for branch in branches.values():
+    """Resolve referenced components from the shared preset or the recorded task."""
+    roles = {}
+    for task, branch in branches.items():
         if not isinstance(branch, dict):
             continue
         for region in ("descriptor", "fitting_net"):
             reference = branch.get(region)
             if isinstance(reference, str):
-                roles[reference.split(":")[0]] = region
-    preset = get_model_preset(name)
+                roles.setdefault(reference.partition(":")[0], (task, region))
     expanded: dict[str, Any] = {}
     overrides: list[str] = []
     merged: list[str] = []
     for key, entry in shared_dict.items():
         if key in roles and isinstance(entry, dict):
-            region = roles[key]
-            entry = _merge_region(region, preset[region], entry, overrides)
-            merged.append(key)
+            task, region = roles[key]
+            base = recorded.get(task, default)
+            if region in base:
+                entry = _merge_region(region, deepcopy(base[region]), entry, overrides)
+                merged.append(key)
         expanded[key] = entry
     if merged:
         _log_expansion(name, overrides, f" for shared entries {', '.join(merged)}")
     return expanded
 
 
-def expand_model_preset(model_config: dict[str, Any]) -> dict[str, Any]:
+def expand_model_preset(
+    model_config: dict[str, Any], *, recorded: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """
     Expand the ``preset`` entries of a model configuration.
 
@@ -261,6 +266,9 @@ def expand_model_preset(model_config: dict[str, Any]) -> dict[str, Any]:
     model_config : dict[str, Any]
         The ``model`` section of an input file. It is not modified; the
         explicit values it holds are reused in the result rather than copied.
+    recorded : dict[str, Any], optional
+        Resolved model definition saved by a training checkpoint. Each task
+        referring to a preset inherits its own saved values on restart.
 
     Returns
     -------
@@ -274,7 +282,9 @@ def expand_model_preset(model_config: dict[str, Any]) -> dict[str, Any]:
         If a preset name is not a string or is unknown.
     """
     if "model_dict" not in model_config:
-        return _expand_single(model_config)
+        if "preset" not in model_config:
+            return model_config
+        return _expand_single(model_config, recorded or _preset(model_config["preset"]))
     branches = model_config["model_dict"]
     has_default = "preset" in model_config
     if not isinstance(branches, dict) or (
@@ -285,22 +295,22 @@ def expand_model_preset(model_config: dict[str, Any]) -> dict[str, Any]:
         )
     ):
         return model_config
-    regions = _PRESET_REGIONS
-    if has_default:
-        regions = tuple(
-            dict.fromkeys((*regions, *get_model_preset(model_config["preset"])))
-        )
+    saved_tasks = recorded.get("model_dict", {}) if recorded else {}
+    default = _preset(model_config["preset"]) if has_default and not recorded else {}
+    regions = set(_PRESET_REGIONS).union(default)
+    if recorded:
+        # Recorded tasks already contain the defaults cascaded from the top
+        # level. Apply explicit model-wide overrides before restoring them.
+        regions.update(model_config.keys() - {"preset", "model_dict", "shared_dict"})
     # Branch defaults: the default preset and the region entries written next
     # to ``model_dict``. Branch entries replace them as whole values.
     defaults = {
-        key: model_config[key] for key in ("preset", *regions) if key in model_config
+        key: value
+        for key, value in model_config.items()
+        if key == "preset" or key in regions
     }
-    # Every branch that receives the top-level default, or carries its own
-    # preset, is merged with the defaults before its own preset is expanded;
-    # a branch that reaches neither path is passed through untouched. The
-    # shared-dict role scan below reads these merged branches, so an entry
-    # inherited only through a top-level default (a shared-dict reference
-    # among them) is still recognised as referenced.
+    # A branch can inherit a shared reference from the top level. Resolve
+    # these references before choosing defaults for the shared components.
     merged_branches = {
         branch_name: (
             {**defaults, **branch}
@@ -317,10 +327,23 @@ def expand_model_preset(model_config: dict[str, Any]) -> dict[str, Any]:
     }
     if has_default and isinstance(model_config.get("shared_dict"), dict):
         expanded["shared_dict"] = _expand_shared_dict(
-            model_config["preset"], model_config["shared_dict"], merged_branches
+            model_config["preset"],
+            model_config["shared_dict"],
+            merged_branches,
+            default,
+            saved_tasks,
         )
-    expanded["model_dict"] = {
-        branch_name: (_expand_single(branch) if isinstance(branch, dict) else branch)
-        for branch_name, branch in merged_branches.items()
-    }
+    for task, branch in merged_branches.items():
+        if not isinstance(branch, dict) or "preset" not in branch:
+            continue
+        if recorded:
+            if task not in saved_tasks:
+                raise ValueError(f"No recorded model definition for task {task!r}.")
+            base = saved_tasks[task]
+        elif has_default and branch["preset"] == model_config["preset"]:
+            base = default
+        else:
+            base = _preset(branch["preset"])
+        merged_branches[task] = _expand_single(branch, base)
+    expanded["model_dict"] = merged_branches
     return expanded

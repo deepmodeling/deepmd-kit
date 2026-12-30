@@ -33,7 +33,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.lmdb.fields import (
+from deepmd.data.fields import (
     SampledFrameTransform,
 )
 from deepmd.dpmodel.nn.seed import (

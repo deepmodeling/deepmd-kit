@@ -32,26 +32,26 @@ def test_observed_types(
     from deepmd.dpmodel.serialization import (
         save_dp_model,
     )
+    from deepmd.execution.runtime.env import (
+        DEVICE,
+    )
+    from deepmd.export.serialization import (
+        serialize_from_file,
+    )
     from deepmd.infer import (
         DeepPot,
     )
-    from deepmd.pt_expt.entrypoints.main import (
-        get_trainer,
-    )
-    from deepmd.pt_expt.export.serialization import (
-        serialize_from_file,
-    )
-    from deepmd.pt_expt.model import (
+    from deepmd.model import (
         get_model,
     )
-    from deepmd.pt_expt.runtime.env import (
-        DEVICE,
+    from deepmd.train.commands import (
+        get_trainer,
     )
     from deepmd.utils.path import (
         DPPath,
     )
 
-    from ..pt_expt.test_training import (
+    from ..production.test_training import (
         _make_config,
     )
 
@@ -80,11 +80,12 @@ def test_observed_types(
     observed = data_types if preset is None else preset
     params = trainer.wrapper.state_dict()["_extra_state"]["model_params"]
     assert params["info"]["observed_type"] == observed
-    script = trainer.model.model_def_script
+    trained_model = trainer.tasks["Default"].model
+    script = trained_model.model_def_script
     assert isinstance(script, str)
     assert json.loads(script)["info"]["observed_type"] == observed
 
-    assert trainer.model.atomic_model.observed_type == observed
+    assert trained_model.atomic_model.observed_type == observed
     assert np.load("stats/O H Au/observed_type").astype(str).tolist() == data_types
     cached = get_model(config["model"]).to(DEVICE)
     cached.compute_or_load_stat(

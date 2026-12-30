@@ -11,7 +11,7 @@ from .arguments import (
 
 
 def _test(args: argparse.Namespace) -> None:
-    from deepmd.infer.reader import (
+    from deepmd.export.reader import (
         resolve_model_path,
     )
 
@@ -36,11 +36,11 @@ def _test(args: argparse.Namespace) -> None:
 
 
 def _deviation(args: argparse.Namespace) -> None:
+    from deepmd.export.reader import (
+        resolve_model_path,
+    )
     from deepmd.infer.model_devi import (
         make_model_devi,
-    )
-    from deepmd.infer.reader import (
-        resolve_model_path,
     )
 
     make_model_devi(
@@ -72,7 +72,7 @@ def _embedding(args: argparse.Namespace) -> None:
 
 
 def _feature_inputs(args: argparse.Namespace) -> dict:
-    from deepmd.infer.reader import (
+    from deepmd.export.reader import (
         resolve_model_path,
     )
 

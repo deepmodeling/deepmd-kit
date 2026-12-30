@@ -22,9 +22,6 @@ import copy
 import json
 import logging
 import os
-from dataclasses import (
-    replace,
-)
 from pathlib import (
     Path,
 )
@@ -32,9 +29,6 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from deepmd.config.branches import (
-    resolve_checkpoint_head,
-)
 from deepmd.config.bridging import (
     BRIDGING_OPTIONS,
     resolve_bridging_options,
@@ -62,7 +56,7 @@ from dpa_adapt.evaluation import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.pt_expt.train.checkpoint import (
+    from deepmd.train.checkpoint import (
         TrainingSource,
     )
 
@@ -173,22 +167,14 @@ def _adaptation_model(params: dict) -> dict:
 
 def load_pretrained(path: str, branch: str | None) -> tuple[TrainingSource, dict, str]:
     """Select the source descriptor for both transfer and fresh property heads."""
-    from deepmd.pt_expt.train.checkpoint import (
+    from deepmd.train.checkpoint import (
         TrainingSource,
     )
 
     source = TrainingSource.load(finetune_model=path)
     assert source is not None
-    tasks = source.model_params.get("model_dict")
-    name = resolve_checkpoint_head(tasks, branch)
-    if name is None:
-        return source, _adaptation_model(source.model_params), "Default"
-
-    # RANDOM initializes a new fitting net with the first source descriptor.
-    # Limit the source choices to the selected task, preserving its weight keys.
-    params = tasks[name]
-    script = {**source.model_params, "model_dict": {name: params}}
-    return replace(source, model_params=script), _adaptation_model(params), name
+    selected, params, name = source.select_finetune_head(branch)
+    return selected, _adaptation_model(params), name
 
 
 def adaptation_inputs(params: dict, type_map: list[str]) -> tuple[dict, list[int]]:
@@ -208,42 +194,26 @@ def adaptation_inputs(params: dict, type_map: list[str]) -> tuple[dict, list[int
     return shared, indices
 
 
-def train_model(config: dict, input_path: Path, source: TrainingSource | None) -> None:
+def train_model(
+    config: dict,
+    input_path: Path,
+    source: TrainingSource | None,
+    *,
+    preserve_descriptor_task: bool = False,
+) -> None:
     """Record the input and run property or joint training on the selected source."""
-    from deepmd.config.compat import (
-        update_deepmd_input,
-    )
-    from deepmd.dpmodel.train import (
-        DEFAULT_TASK_KEY,
-    )
-    from deepmd.pt_expt.entrypoints.main import (
+    from deepmd.train.commands import (
         get_trainer,
-    )
-    from deepmd.pt_expt.train.finetune import (
-        get_finetune_rules,
-    )
-    from deepmd.pt_expt.train.multi_task import (
-        preprocess_shared_params,
-    )
-    from deepmd.utils.argcheck import (
-        normalize,
+        resolve_training,
     )
 
     config["training"]["disp_file"] = str(input_path.parent / "lcurve.out")
     input_path.write_text(json.dumps(config, indent=2))
-    multi_task = "model_dict" in config["model"]
-    shared_links = finetune_links = None
-    if multi_task:
-        config["model"], shared_links = preprocess_shared_params(config["model"])
-    if source is not None:
-        config["model"], finetune_links = get_finetune_rules(
-            source, config["model"], change_model_params=False
-        )
-        if not multi_task and not config["model"]["descriptor"]["trainable"]:
-            # A frozen feature extractor includes the selected task's contribution.
-            finetune_links[DEFAULT_TASK_KEY].reset_descriptor_task = False
+    normalized, shared_links, finetune_links = resolve_training(
+        config, source, preserve_descriptor_task=preserve_descriptor_task
+    )
     trainer = get_trainer(
-        normalize(update_deepmd_input(config), multi_task=multi_task),
+        normalized,
         source=source,
         shared_links=shared_links,
         finetune_links=finetune_links,
@@ -559,7 +529,12 @@ class DPATrainer:
             systems = config["training"][group]["systems"]
             (output / f"manifest_{label}.txt").write_text("\n".join(systems) + "\n")
 
-        train_model(config, output / "input.json", source)
+        train_model(
+            config,
+            output / "input.json",
+            source,
+            preserve_descriptor_task=self.freeze_backbone,
+        )
         return training_checkpoint(self.output_dir)
 
     def evaluate(self, test_systems: str | list[str]) -> dict:

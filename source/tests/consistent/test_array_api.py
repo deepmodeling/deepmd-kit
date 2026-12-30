@@ -29,13 +29,13 @@ from deepmd.dpmodel.common import (
 
 from .common import (
     INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
 )
 
-if INSTALLED_PT_EXPT:
+if INSTALLED_TORCH:
     import torch
 
-    from deepmd.pt_expt.runtime.env import (
+    from deepmd.execution.runtime.env import (
         DEVICE,
     )
 
@@ -43,7 +43,7 @@ if INSTALLED_ARRAY_API_STRICT:
     import array_api_strict as xp
 
 
-@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
 class TestArrayConversion(unittest.TestCase):
     def test_torch_parameter_requires_grad(self) -> None:
         param = torch.nn.Parameter(
@@ -110,7 +110,7 @@ class TestArrayConversion(unittest.TestCase):
 
 
 _ARRAYS = [pytest.param(np.asarray, id="numpy")]
-if INSTALLED_PT_EXPT:
+if INSTALLED_TORCH:
     _ARRAYS.append(pytest.param(torch.from_numpy, id="torch"))
 if INSTALLED_ARRAY_API_STRICT:
     _ARRAYS.append(pytest.param(xp.asarray, id="strict"))
@@ -190,7 +190,7 @@ def test_setitem_at(asarray: Callable) -> None:
 class TestXpUniform(unittest.TestCase):
     """Each backend draws with its own generator, on the reference device."""
 
-    @unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+    @unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
     def test_torch_seed_replay(self) -> None:
         like = torch.zeros(7, dtype=torch.float64, device=DEVICE)
         torch.manual_seed(4321)

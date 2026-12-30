@@ -66,8 +66,8 @@ jobs:
         run: |
           dp --version
           python - <<'PY'
-          from deepmd.pt_expt.runtime.cxx_op import has_op
-          from deepmd.pt_expt.runtime.env import DEVICE
+          from deepmd.execution.runtime.cxx_op import has_op
+          from deepmd.execution.runtime.env import DEVICE
 
           assert DEVICE.type == "cpu", DEVICE
           assert has_op("border_op", namespace="deepmd_export"), "Missing CPU border operator"

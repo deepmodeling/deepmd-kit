@@ -93,15 +93,6 @@ class DeepProperty(DeepEval):
         property
             The properties of the system, in shape (nframes, num_tasks).
         """
-        (
-            coords,
-            cells,
-            atom_types,
-            fparam,
-            aparam,
-            nframes,
-            natoms,
-        ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
         results = self.deep_eval.eval(
             coords,
             cells,
@@ -111,19 +102,11 @@ class DeepProperty(DeepEval):
             aparam=aparam,
             **kwargs,
         )
-        property = results[f"{self.get_var_name()}_redu"].reshape(
-            nframes, self.get_task_dim()
-        )
+        name = self.get_var_name()
+        values = results[f"{name}_redu"].squeeze(-1)
         if atomic:
-            atomic_property = results[self.get_var_name()].reshape(
-                nframes, natoms, self.get_task_dim()
-            )
-            return (
-                property,
-                atomic_property,
-            )
-        else:
-            return (property,)
+            return values, results[name].squeeze(-1)
+        return (values,)
 
     def get_task_dim(self) -> int:
         """Get the output dimension."""

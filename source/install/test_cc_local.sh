@@ -42,16 +42,15 @@ if [ "$MODE" != "--models-only=kokkos" ]; then
 	if [ "$MODE" = "--build-only" ]; then
 		BUILD_TESTING=FALSE
 	fi
-	build_native_sdk -ULAMMPS_SOURCE_ROOT \
+	build_native_sdk \
 		-D ENABLE_PYTORCH=$ENABLE_PYTORCH \
 		-D USE_PT_PYTHON_LIBS=$ENABLE_PYTORCH \
-		-D BUILD_TESTING:BOOL=${BUILD_TESTING} \
-		-D LAMMPS_VERSION="${LAMMPS_VERSION:-stable_22Jul2025_update2}"
+		-D BUILD_TESTING:BOOL=${BUILD_TESTING}
 fi
 test -f "${INSTALL_PREFIX}/lib/libdeepmd_c.so"
 if [ "$ENABLE_PYTORCH" == "TRUE" ]; then
 	test -f "${INSTALL_PREFIX}/lib/libdeepmd_op_pt.so"
-	test -f "${INSTALL_PREFIX}/lib/libdeepmd_backend_ptexpt.so"
+	test -f "${INSTALL_PREFIX}/lib/libdeepmd_runtime.so"
 fi
 if [ "$MODE" = "--build-only" ]; then
 	exit 0
@@ -95,7 +94,7 @@ if [ "$ENABLE_PYTORCH" == "TRUE" ]; then
 		fi
 	fi
 	env "${generator_env[@]}" python -c '
-from deepmd.pt_expt.runtime.cxx_op import has_op
+from deepmd.execution.runtime.cxx_op import has_op
 for name in ("border_op", "border_op_backward"):
     if not has_op(name, namespace="deepmd_export"):
         raise RuntimeError(f"C++ fixtures require deepmd_export::{name} in the Python installation")

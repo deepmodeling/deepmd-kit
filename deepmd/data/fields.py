@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Field requirements and source availability shared by data readers."""
 
+from abc import (
+    ABC,
+    abstractmethod,
+)
 from collections.abc import (
     Mapping,
     Sequence,
@@ -13,6 +17,10 @@ from typing import (
 
 import numpy as np
 
+from deepmd.env import (
+    GLOBAL_ENER_FLOAT_PRECISION,
+    GLOBAL_NP_FLOAT_PRECISION,
+)
 from deepmd.utils.path import (
     DPPath,
 )
@@ -117,6 +125,18 @@ def requirement_value(requirement: Any, key: str, default: Any) -> Any:
     return getattr(requirement, key, default)
 
 
+def requirement_dtype(requirement: Any) -> np.dtype:
+    """Resolve a field's explicit dtype or precision policy."""
+    dtype = requirement_value(requirement, "dtype", None)
+    if dtype is not None:
+        return np.dtype(dtype)
+    return np.dtype(
+        GLOBAL_ENER_FLOAT_PRECISION
+        if requirement_value(requirement, "high_prec", False)
+        else GLOBAL_NP_FLOAT_PRECISION
+    )
+
+
 def requirement_source_policy(requirement: Any) -> DataRequirementSourcePolicy:
     """Resolve how a reader treats an absent source field."""
     policy = requirement_value(requirement, "source_policy", "tracked")
@@ -155,6 +175,20 @@ def availability_requirement_keys(requirements: Mapping[str, Any]) -> tuple[str,
     )
 
 
+def type_remap(source: list[str] | None, target: list[str] | None) -> np.ndarray | None:
+    """Map source element indices to model rows, marking unsupported elements.
+
+    A missing or identical map preserves the stored indices. Negative atom
+    types denote vacant slots and never index the source element table.
+    """
+    if source is None or not target or source == target:
+        return None
+    return np.asarray(
+        [target.index(name) if name in target else -1 for name in source],
+        dtype=np.int32,
+    )
+
+
 def frame_type_counts(
     types: np.ndarray,
     ntypes: int,
@@ -176,6 +210,21 @@ def frame_type_counts(
     result[:, :2] = sizes[:, None]
     result[:, 2:] = counts.reshape(frames, ntypes + 1)[:, :ntypes]
     return result
+
+
+class SampledFrameTransform(ABC):
+    """A pure frame transform keyed by the logical draw, safe to prefetch."""
+
+    @abstractmethod
+    def __call__(
+        self,
+        frame: dict[str, Any],
+        frame_index: int,
+        *,
+        dataset: str = "",
+        draw: tuple[int, ...] = (),
+    ) -> dict[str, Any]:
+        """Return transformed fields independently of the decoder process."""
 
 
 class DataBatch(dict[str, Any]):

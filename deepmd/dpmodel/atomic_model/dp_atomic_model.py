@@ -28,6 +28,10 @@ from deepmd.dpmodel.array_api import (
     xp_take_first_n,
     xp_uniform,
 )
+from deepmd.dpmodel.binding import (
+    set_buffer,
+    set_module,
+)
 from deepmd.dpmodel.common import (
     GLOBAL_NP_FLOAT_PRECISION,
     PRECISION_DICT,
@@ -164,12 +168,13 @@ class DPAtomicModel(BaseAtomicModel):
 
     """
 
-    CONFIG_DERIVED_ARRAYS = (
-        "vacuum_charge_spin",
-        "vacuum_spin",
-        "_folded_vacuum_site_energy",
-        "_folded_vacuum_onsite_energy",
-    )
+    descriptor: BaseDescriptor
+    fitting_net: BaseFitting
+    long_range: BaseLongRange | None
+    vacuum_charge_spin: Array | None
+    vacuum_spin: Array | None
+    _folded_vacuum_site_energy: Array | None
+    _folded_vacuum_onsite_energy: Array | None
 
     def __init__(
         self,
@@ -180,8 +185,8 @@ class DPAtomicModel(BaseAtomicModel):
         **kwargs: Any,
     ) -> None:
         super().__init__(type_map, **kwargs)
-        self.descriptor = descriptor
-        self.fitting_net = fitting
+        set_module(self, "descriptor", descriptor)
+        set_module(self, "fitting_net", fitting)
         if isinstance(fitting, PropertyFittingNet):
             check_property_name(fitting.var_name)
         outputs = self.fitting_output_def()
@@ -191,7 +196,7 @@ class DPAtomicModel(BaseAtomicModel):
         )
         self.fitting_net.reinit_exclude(self.atom_exclude_types)
         self._check_experts()
-        self.long_range = long_range
+        set_module(self, "long_range", long_range)
         self.type_map = type_map
         self.add_chg_spin_ebd: bool = self.descriptor.has_chg_spin_ebd()
         # The descriptor declares which conditioning inputs its graph accepts.
@@ -289,10 +294,10 @@ class DPAtomicModel(BaseAtomicModel):
         condition is stored with the preset, so it belongs to the model from
         then on rather than following a later change of the default condition.
         """
-        self._folded_vacuum_site_energy: np.ndarray | None = None
-        self._folded_vacuum_onsite_energy: np.ndarray | None = None
+        set_buffer(self, "_folded_vacuum_site_energy", None, persistent=False)
+        set_buffer(self, "_folded_vacuum_onsite_energy", None, persistent=False)
         vacuum_ref = self.fitting_net.vacuum_ref
-        self.vacuum_charge_spin = (
+        charge_spin = (
             reference_charge_spin(
                 self.type_map,
                 self.preset_out_bias,
@@ -302,6 +307,7 @@ class DPAtomicModel(BaseAtomicModel):
             if vacuum_ref and self.add_chg_spin_ebd
             else None
         )
+        set_buffer(self, "vacuum_charge_spin", charge_spin, persistent=False)
         if self.vacuum_charge_spin is not None:
             store_reference_charge_spin(
                 self.type_map,
@@ -313,11 +319,12 @@ class DPAtomicModel(BaseAtomicModel):
             # state of an element needs the same table the reference atoms
             # take, so that the quantity vanishes at the reference exactly.
             self.descriptor.set_reference_charge_spin(self.vacuum_charge_spin)
-        self.vacuum_spin = (
+        spin = (
             reference_spin(self.type_map, self.preset_out_bias)
             if vacuum_ref and self.add_spin_ebd
             else None
         )
+        set_buffer(self, "vacuum_spin", spin, persistent=False)
 
     def vacuum_conditions(self) -> dict[str, Array]:
         """Conditioning inputs of the isolated reference atom of every type.
@@ -335,20 +342,6 @@ class DPAtomicModel(BaseAtomicModel):
         if self.vacuum_spin is not None:
             conditions["spin"] = self.vacuum_spin
         return conditions
-
-    def adam_route_patterns(self) -> list[str]:
-        """Prefix the descriptor's and fitting's AdamW patterns with their paths."""
-        return [
-            *(f"descriptor.{p}" for p in self.descriptor.adam_route_patterns()),
-            *(f"fitting_net.{p}" for p in self.fitting_net.adam_route_patterns()),
-        ]
-
-    def adamw_route_patterns(self) -> list[str]:
-        """Prefix the descriptor's and fitting's explicit AdamW override patterns."""
-        return [
-            *(f"descriptor.{p}" for p in self.descriptor.adamw_route_patterns()),
-            *(f"fitting_net.{p}" for p in self.fitting_net.adamw_route_patterns()),
-        ]
 
     def has_chg_spin_ebd(self) -> bool:
         """Check if the model has charge spin embedding."""
@@ -732,14 +725,12 @@ class DPAtomicModel(BaseAtomicModel):
             safe_atype = xp.where(valid, atype, xp.zeros_like(atype))
             if self.atom_excl is not None:
                 mask = mask * xp.astype(
-                    self.atom_excl.build_type_exclude_mask(safe_atype)[..., None],
+                    self.atom_excl(safe_atype)[..., None],
                     dtype,
                 )
             if self.fitting_net.exclude_types:
                 mask = mask * xp.astype(
-                    self.fitting_net.emask.build_type_exclude_mask(safe_atype)[
-                        ..., None
-                    ],
+                    self.fitting_net.emask(safe_atype)[..., None],
                     dtype,
                 )
         return mask
@@ -854,7 +845,7 @@ class DPAtomicModel(BaseAtomicModel):
             selection=selection,
         )
         with self._descriptor_amp_context(self.descriptor):
-            features = self.descriptor.call_graph(
+            features = self.descriptor(
                 graph,
                 atype,
                 type_embedding=self.descriptor.graph_type_embedding_table(),
@@ -919,7 +910,7 @@ class DPAtomicModel(BaseAtomicModel):
         atype = xp.reshape(
             xp.arange(ntypes, dtype=xp.int64, device=device), (ntypes, 1)
         )
-        ret = fitting.call(
+        ret = fitting(
             xp.reshape(vac_desc, (ntypes, 1, vac_desc.shape[-1])),
             atype,
         )
@@ -941,7 +932,7 @@ class DPAtomicModel(BaseAtomicModel):
         # Direct fitting evaluation applies fitting exclusions but bypasses
         # the atomic model's final mask.
         if self.atom_excl is not None:
-            total *= to_numpy_array(self.atom_excl.build_type_exclude_mask(atype))
+            total *= to_numpy_array(self.atom_excl(atype))
         expected = orig_bias * active
         residual = float(np.max(np.abs(total - expected)))
         # vac_desc and bias sit in GLOBAL_NP_FLOAT_PRECISION (float64) even when
@@ -1027,20 +1018,18 @@ class DPAtomicModel(BaseAtomicModel):
             assert orig_bias is not None
             self.require_zero_additive_at_reference(orig_bias, vac_desc, vac_site_e)
         else:
-            self._folded_vacuum_site_energy = (
-                None
-                if vac_site_e is None
-                else to_numpy_array(vac_site_e).astype(
-                    GLOBAL_NP_FLOAT_PRECISION, copy=True
+            for name, energy in (
+                ("_folded_vacuum_site_energy", vac_site_e),
+                ("_folded_vacuum_onsite_energy", vac_onsite),
+            ):
+                table = (
+                    None
+                    if energy is None
+                    else to_numpy_array(energy).astype(
+                        GLOBAL_NP_FLOAT_PRECISION, copy=True
+                    )
                 )
-            )
-            self._folded_vacuum_onsite_energy = (
-                None
-                if vac_onsite is None
-                else to_numpy_array(vac_onsite).astype(
-                    GLOBAL_NP_FLOAT_PRECISION, copy=True
-                )
-            )
+                set_buffer(self, name, table, persistent=False)
 
     def append_vacuum_frames(
         self,
@@ -1311,7 +1300,7 @@ class DPAtomicModel(BaseAtomicModel):
         if l1_channels:
             descriptor_kwargs["return_l1"] = True
         with self._descriptor_amp_context(self.descriptor):
-            features = self.descriptor.call_graph(
+            features = self.descriptor(
                 graph,
                 atype,
                 type_embedding=type_embedding,
@@ -1409,7 +1398,7 @@ class DPAtomicModel(BaseAtomicModel):
                     f"{self.required_topologies()} and the node mask, which were "
                     "not given"
                 )
-            ret["energy"] = ret["energy"] + self.long_range.call_graph(
+            ret["energy"] = ret["energy"] + self.long_range(
                 gg,
                 atype,
                 node_mask,
@@ -1708,13 +1697,7 @@ class DPAtomicModel(BaseAtomicModel):
 
         wrapped_sampler = self._make_wrapped_sampler(sampled_func)
         self.descriptor.compute_input_stats(wrapped_sampler, stat_file_path)
-        self.fitting_net.compute_input_stats(
-            wrapped_sampler, stat_file_path=stat_file_path
-        )
-        if self.long_range is not None:
-            self.long_range.compute_input_stats(
-                wrapped_sampler, stat_file_path=stat_file_path
-            )
+        self.compute_fitting_input_stats(wrapped_sampler, stat_file_path)
         data_types = self._collect_and_set_observed_type(
             wrapped_sampler,
             stat_file_path,
@@ -1747,35 +1730,20 @@ class DPAtomicModel(BaseAtomicModel):
             self.long_range.change_type_map(type_map=type_map)
         self.init_vacuum_conditions()
 
-    def compute_fitting_input_stat(
+    def compute_fitting_input_stats(
         self,
-        sample_merged: Callable[[], list[dict]] | list[dict],
+        sampled_func: Callable[[], list[dict]] | list[dict],
         stat_file_path: DPPath | None = None,
     ) -> None:
-        """Compute the input statistics (e.g. mean and stddev) for the fittings from packed data.
-
-        The networks of the long-range module take the inputs of the fitting
-        and receive their statistics as well.
-
-        Parameters
-        ----------
-        sample_merged : Union[Callable[[], list[dict]], list[dict]]
-            - list[dict]: A list of data samples from various data systems.
-                Each element, ``merged[i]``, is a data dictionary containing
-                ``keys``: ``np.ndarray`` originating from the ``i``-th data system.
-            - Callable[[], list[dict]]: A lazy function that returns data samples
-                in the above format only when needed.
-        stat_file_path : Optional[DPPath]
-            The path to the stat file.
-        """
+        """Calibrate fitting and long-range networks from the same samples."""
         self.fitting_net.compute_input_stats(
-            sample_merged,
+            sampled_func,
             protection=self.data_stat_protect,
             stat_file_path=stat_file_path,
         )
         if self.long_range is not None:
             self.long_range.compute_input_stats(
-                sample_merged,
+                sampled_func,
                 protection=self.data_stat_protect,
                 stat_file_path=stat_file_path,
             )

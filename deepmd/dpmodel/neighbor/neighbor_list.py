@@ -5,7 +5,7 @@ A :class:`NeighborList` turns local coordinates (and an optional cell) into the
 *extended* representation consumed by the model's lower interface.  The default
 all-pairs builder lives in :mod:`deepmd.dpmodel.neighbor.default`;
 backend-specific O(N) builders (e.g. the ``vesin``-based one in
-``deepmd.pt_expt.neighbor.vesin_neighbor_list``) subclass :class:`NeighborList`
+``deepmd.execution.neighbor.vesin_neighbor_list``) subclass :class:`NeighborList`
 and are injected into the model, so the rest of the model is agnostic to how the
 neighbor list was built.
 """

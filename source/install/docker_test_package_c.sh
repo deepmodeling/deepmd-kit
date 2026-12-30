@@ -53,7 +53,7 @@ print(":".join(str(path) for path in dict.fromkeys(dirs)))
 PY
 )
 export LD_LIBRARY_PATH="${package}/lib:${torch_dirs}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-ldd "${package}/lib/libdeepmd_backend_ptexpt.so" "${package}/lib/libdeepmd_op_pt.so" | tee runtime.ldd
+ldd "${package}/lib/libdeepmd_runtime.so" "${package}/lib/libdeepmd_op_pt.so" | tee runtime.ldd
 if grep -q "not found" runtime.ldd; then
     exit 1
 fi
@@ -66,7 +66,7 @@ import torch
 torch.ops.load_library(Path("libdeepmd_c/lib/libdeepmd_op_pt.so").resolve())
 
 from deepmd.dpmodel.serialization import load_dp_model
-from deepmd.pt_expt.export.serialization import deserialize_to_file
+from deepmd.export.serialization import deserialize_to_file
 
 deserialize_to_file("model.pt2", load_dp_model(sys.argv[1]), do_atomic_virial=True)
 PY

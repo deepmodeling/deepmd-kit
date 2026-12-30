@@ -119,12 +119,12 @@ def to_numpy_array(x: Optional["Array"]) -> np.ndarray | None:
     """
     if x is None:
         return None
-    # Since pytorch/pytorch@a97dcf9, torch.asarray(..., copy=True) preserves
-    # requires_grad from tensor inputs by default.  The DLPack fallback below
-    # cannot export tensors that require gradients, so explicitly detach only
-    # for NumPy serialization.
-    if array_api_compat.is_torch_array(x) and x.requires_grad:
+    if array_api_compat.is_torch_array(x):
         x = x.detach()
+        # NumPy has no native bfloat16 DLPack dtype. Float32 represents
+        # every finite bfloat16 value exactly during the host transfer.
+        if x.dtype == array_api_compat.array_namespace(x).bfloat16:
+            return x.float().cpu().numpy().astype(ml_dtypes.bfloat16)
     try:
         # asarray is not within Array API standard, so may fail
         return np.asarray(x)

@@ -66,4 +66,4 @@ jobs:
       - name: Verify installation
         run: |
           dp --version
-          python -c 'from deepmd.pt_expt.runtime.cxx_op import has_op; assert has_op("border_op", namespace="deepmd_export")'
+          python -c 'from deepmd.execution.runtime.cxx_op import has_op; assert has_op("border_op", namespace="deepmd_export")'

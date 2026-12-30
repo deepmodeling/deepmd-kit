@@ -212,12 +212,9 @@ class EnvMat(NativeOP):
         safe_atype = xp.where(center_is_real, atype, xp.zeros_like(atype))
         center_mask = xp.reshape(center_is_real, (nf, nloc, 1, 1))
         # ``_make_env_mat`` already zeroes em, diff and sw wherever ``nlist < 0``,
-        # so a virtual center -- whose neighbor row is empty by the neighbor-list
-        # contract -- leaves this function at zero as long as normalization does
-        # not shift it.  Neutralizing the offset and the scale is therefore the
-        # whole fix; masking em/diff/sw again afterwards would make the
-        # descriptor depend on ``atype_ext``, which the compiled pt_expt DPA2
-        # lower miscompiles into wrong forces.
+        # so a virtual center with an empty neighbor row needs only a neutral
+        # offset and scale. A second mask on the outputs introduces a type
+        # dependency that can corrupt forces in compiled DPA2 evaluation.
         if davg is not None:
             center_avg = xp.reshape(
                 xp.take(davg, xp.reshape(safe_atype, (-1,)), axis=0), em.shape

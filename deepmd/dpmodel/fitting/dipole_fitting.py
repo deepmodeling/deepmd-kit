@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
     Any,
+    ClassVar,
 )
 
 from deepmd.dpmodel import (
@@ -104,6 +105,9 @@ class DipoleFitting(GeneralFitting):
             The default frame parameter. If set, when `fparam.npy` files are not included in the data system,
             this value will be used as the default value for the frame parameter in the fitting net.
     """
+
+    output_kind: ClassVar[str] = "dipole"
+    requires_rotation: ClassVar[bool] = True
 
     def __init__(
         self,

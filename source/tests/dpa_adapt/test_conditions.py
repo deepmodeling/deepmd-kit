@@ -4,9 +4,6 @@
 from pathlib import (
     Path,
 )
-from unittest.mock import (
-    patch,
-)
 
 import numpy as np
 import pytest
@@ -34,16 +31,6 @@ def _make_npy_system(root: Path, n_frames: int = 3, n_atoms: int = 2) -> None:
 
 
 FEAT_DIM = 8
-
-
-def _mock_extract_features(self, systems):
-    n_frames = sum(s.data["coords"].shape[0] for s in systems)
-    rng = np.random.default_rng(0)
-    return rng.random((n_frames, FEAT_DIM))
-
-
-def _mock_load_descriptor_model(self):
-    self._checkpoint_type_map = ["Cu", "O"]
 
 
 # ======================================================================
@@ -103,6 +90,7 @@ class TestConditionManager:
 # ======================================================================
 
 
+@pytest.mark.usefixtures("descriptor_session")
 class TestFineTunerWithConditions:
     def test_fit_with_conditions_changes_feature_dim(self, tmp_path):
         system = tmp_path / "sys"
@@ -110,14 +98,8 @@ class TestFineTunerWithConditions:
         _make_npy_system(system, n_frames=4)
         np.save(system / "set.000" / "fparam.npy", np.zeros((4, 1)))
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor="linear", fparam_dim=1)
-            ft.fit(str(system), target_key="energy")
+        ft = DPAFineTuner(pretrained="fake.pt", predictor="linear", fparam_dim=1)
+        ft.fit(str(system), target_key="energy")
 
         # The pipeline's first step (StandardScaler) reveals the input dim
         scaler = ft.predictor.named_steps["standardscaler"]
@@ -134,17 +116,11 @@ class TestFineTunerWithConditions:
         _make_npy_system(system_predict, n_frames=4)
         # No fparam.npy here — should trigger DPAConditionError on predict
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor="linear", fparam_dim=1)
-            ft.fit(str(system_fit), target_key="energy")
+        ft = DPAFineTuner(pretrained="fake.pt", predictor="linear", fparam_dim=1)
+        ft.fit(str(system_fit), target_key="energy")
 
-            with pytest.raises(DPAConditionError, match="fit with fparam"):
-                ft.predict(str(system_predict))
+        with pytest.raises(DPAConditionError, match="fit with fparam"):
+            ft.predict(str(system_predict))
 
     def test_predict_with_unexpected_fparam_does_not_raise(self, tmp_path):
         system = tmp_path / "sys"
@@ -153,17 +129,11 @@ class TestFineTunerWithConditions:
         # fparam.npy present even though model was NOT trained with fparam_dim
         np.save(system / "set.000" / "fparam.npy", np.zeros((4, 1)))
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor="linear")
-            ft.fit(str(system), target_key="energy")
+        ft = DPAFineTuner(pretrained="fake.pt", predictor="linear")
+        ft.fit(str(system), target_key="energy")
 
-            # fparam.npy is silently ignored when model was fitted without fparam_dim
-            result = ft.predict(str(system))
+        # fparam.npy is silently ignored when model was fitted without fparam_dim
+        result = ft.predict(str(system))
 
         assert result.predictions.shape == (4, 1)
 
@@ -173,19 +143,13 @@ class TestFineTunerWithConditions:
         _make_npy_system(system, n_frames=4)
         np.save(system / "set.000" / "fparam.npy", np.zeros((4, 1)))
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor="linear", fparam_dim=1)
-            ft.fit(str(system), target_key="energy")
+        ft = DPAFineTuner(pretrained="fake.pt", predictor="linear", fparam_dim=1)
+        ft.fit(str(system), target_key="energy")
 
-            frozen = ft.freeze(str(tmp_path / "model.pth"))
+        frozen = ft.freeze(str(tmp_path / "model.pth"))
 
-            pred = DPAPredictor(frozen)
-            result = pred.predict(str(system))
+        pred = DPAPredictor(frozen)
+        result = pred.predict(str(system))
 
         assert result.predictions.shape == (4, 1)
 
@@ -195,21 +159,16 @@ class TestFineTunerWithConditions:
 # ======================================================================
 
 
+@pytest.mark.usefixtures("descriptor_session")
 class TestFineTunerNoConditions:
     def test_fit_predict_no_conditions_unchanged(self, tmp_path):
         system = tmp_path / "sys"
         system.mkdir()
         _make_npy_system(system, n_frames=4)
 
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor="linear")
-            ft.fit(str(system), target_key="energy")
+        ft = DPAFineTuner(pretrained="fake.pt", predictor="linear")
+        ft.fit(str(system), target_key="energy")
 
-            result = ft.predict(str(system))
+        result = ft.predict(str(system))
 
         assert result.predictions.shape == (4, 1)

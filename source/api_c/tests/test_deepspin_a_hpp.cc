@@ -85,6 +85,7 @@ TYPED_TEST(TestInferDeepSpinAHPP, cpu_build_nlist) {
   double ener;
   std::vector<VALUETYPE> force, force_mag, virial;
 
+  EXPECT_EQ(dp.virtual_scale(), (std::vector<double>{0.314, 0., 0.}));
   dp.compute(ener, force, force_mag, virial, coord, spin, atype, box);
 
   EXPECT_EQ(force.size(), natoms * 3);

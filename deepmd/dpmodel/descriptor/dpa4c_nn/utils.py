@@ -18,9 +18,6 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_sigmoid,
 )
-from deepmd.dpmodel.common import (
-    to_numpy_array,
-)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import (
@@ -28,6 +25,9 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.descriptor.dpa4_nn.mlp import (
         SwiGLUMLP,
+    )
+    from deepmd.dpmodel.nn.network import (
+        NativeLayer,
     )
 
 
@@ -166,6 +166,18 @@ def orthonormal_columns(
     return np.ascontiguousarray(mat, dtype=dtype)
 
 
+def rescale_weight(layer: NativeLayer, scale: float) -> None:
+    """Scale the initial weight on its device, retaining its storage precision."""
+    weight = layer.w
+    xp = array_api_compat.array_namespace(weight)
+    # NumPy rounds a scalar to the weight dtype before multiplication.
+    # An explicit factor preserves that rounding on half-precision devices.
+    factor = xp.asarray(
+        scale, dtype=weight.dtype, device=array_api_compat.device(weight)
+    )
+    layer["w"] = weight * factor
+
+
 def init_swiglu_unit_var(mlp: SwiGLUMLP, *, out_scale: float = 0.7) -> SwiGLUMLP:
     """Rescale bias-free :class:`SwiGLUMLP` weights to preserve O(1) output variance.
 
@@ -188,8 +200,7 @@ def init_swiglu_unit_var(mlp: SwiGLUMLP, *, out_scale: float = 0.7) -> SwiGLUMLP
     """
     n_layers = len(mlp.layers)
     for idx, layer in enumerate(mlp.layers):
-        arr = to_numpy_array(layer.w)
-        d_in, d_out = arr.shape
+        d_in, d_out = layer.w.shape
         cur_std = 1.0 / math.sqrt(d_in + d_out)
         if idx == 0:
             target_std = math.sqrt(6.0 / d_in)
@@ -197,7 +208,7 @@ def init_swiglu_unit_var(mlp: SwiGLUMLP, *, out_scale: float = 0.7) -> SwiGLUMLP
             target_std = math.sqrt(3.0 / d_in)
         else:
             target_std = out_scale * math.sqrt(1.0 / d_in)
-        layer.w = (arr * (target_std / cur_std)).astype(arr.dtype)
+        rescale_weight(layer, target_std / cur_std)
     return mlp
 
 

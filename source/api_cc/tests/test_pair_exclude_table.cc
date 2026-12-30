@@ -5,7 +5,7 @@
 
 #include "common.h"
 #ifdef BUILD_PYTORCH
-#include "commonPT.h"
+#include "graph_tensors.h"
 #endif
 
 namespace {

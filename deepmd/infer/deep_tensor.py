@@ -78,28 +78,20 @@ class DeepTensor(DeepEval):
             If atomic == False then of size nframes x output_dim
             else of size nframes x natoms x output_dim
         """
-        (
-            coords,
-            cells,
-            atom_types,
-            fparam,
-            aparam,
-            nframes,
-            natoms,
-        ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
-        results = self.deep_eval.eval(
+        name = self.output_tensor_name if atomic else f"{self.output_tensor_name}_redu"
+        values = self.deep_eval.eval(
             coords,
             cells,
             atom_types,
             atomic,
             fparam=fparam,
             aparam=aparam,
+            _output=name,
             **kwargs,
-        )
+        )[name]
         if atomic:
-            return results[self.output_tensor_name].reshape(nframes, natoms, -1)
-        else:
-            return results[f"{self.output_tensor_name}_redu"].reshape(nframes, -1)
+            return values.reshape(*values.shape[:2], -1)
+        return values.reshape(len(values), -1)
 
     def eval_full(
         self,
@@ -157,15 +149,6 @@ class DeepTensor(DeepEval):
             The atomic virial. Only returned when atomic == True
             shape: [nframes x nout x natoms x 9]
         """
-        (
-            coords,
-            cells,
-            atom_types,
-            fparam,
-            aparam,
-            nframes,
-            natoms,
-        ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
         results = self.deep_eval.eval(
             coords,
             cells,
@@ -176,6 +159,8 @@ class DeepTensor(DeepEval):
             **kwargs,
         )
 
+        nframes = len(results[f"{self.output_tensor_name}_redu"])
+        natoms = results[f"{self.output_tensor_name}_derv_r"].shape[-2]
         energy = results[f"{self.output_tensor_name}_redu"].reshape(nframes, -1)
         force = results[f"{self.output_tensor_name}_derv_r"].reshape(
             nframes, -1, natoms, 3

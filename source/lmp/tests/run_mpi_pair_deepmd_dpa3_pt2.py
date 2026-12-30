@@ -186,7 +186,7 @@ parser.add_argument(
     action="store_true",
     help="When set, omit ``atom_modify map yes`` from the LAMMPS input. "
     "Used by the no-atom-map fail-fast / with-comm fallback tests; "
-    "with this flag the C++ DeepPotPTExpt sees inlist.mapping == "
+    "with this flag the C++ PotentialModel sees inlist.mapping == "
     "nullptr and either fails fast (no with-comm artifact) or routes "
     "to with-comm (multi-rank, with-comm artifact present).",
 )
@@ -216,7 +216,7 @@ parser.add_argument(
     help="Run pair_style deepmd/kk on the Kokkos CUDA device of each rank, "
     "with a full neighbor list, newton off and host communication, as the "
     "device path of LAMMPS + Kokkos runs it without a CUDA-aware MPI. Rank r "
-    "takes device r modulo the visible devices, as DeepPotPTExpt does.",
+    "takes device r modulo the visible devices, as PotentialModel does.",
 )
 parser.add_argument(
     "--check-halo-cadence",

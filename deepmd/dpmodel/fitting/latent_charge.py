@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from typing import (
+    ClassVar,
+)
+
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
-    fitting_check_output,
 )
 
 from .invar_fitting import (
@@ -10,7 +13,6 @@ from .invar_fitting import (
 )
 
 
-@fitting_check_output
 class LatentChargeFitting(InvarFitting):
     r"""Per-atom latent charges predicted from the invariant descriptor.
 
@@ -25,6 +27,8 @@ class LatentChargeFitting(InvarFitting):
     The constructor arguments are those of :class:`InvarFitting` with the
     output variable fixed to ``latent_charge``.
     """
+
+    output_kind: ClassVar[str] = "latent_charge"
 
     def output_def(self) -> FittingOutputDef:
         return FittingOutputDef(

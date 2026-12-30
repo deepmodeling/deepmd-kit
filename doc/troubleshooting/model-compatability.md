@@ -2,7 +2,9 @@
 
 DeePMD-kit 4 loads existing `pt_expt` checkpoints directly. Check how the
 file was produced. The `.pt` suffix alone does not identify the checkpoint
-format. Freeze from the checkpoint for the target installation.
+format. Checkpoints from the legacy PT implementation are incompatible.
+For deployment, freeze the original checkpoint with the target installation.
+Compiled `.pt2` packages must record their target device.
 
 | File   | Purpose                                                                                                                          |
 | ------ | -------------------------------------------------------------------------------------------------------------------------------- |

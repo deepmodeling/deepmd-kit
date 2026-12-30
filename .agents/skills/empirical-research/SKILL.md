@@ -43,8 +43,10 @@ within the task's permissions and compute budget.
   the check even when the predicted forces and curvature remain identical.
 - **Training change.** Start from the same original checkpoint and consumed
   sample. Distinguish a mismatch in forward evaluation, gradients, optimizer
-  state or the first update. Check the actual shared parameters. For a
-  transferred energy head, compare an untrained prediction and its forces
+  state or the first update. For shared tasks, run one task, switch to
+  another and repeat the first with fixed weights. Compare each with its
+  isolated execution. An inactive head may legitimately have no gradient.
+  For a transferred energy head, compare an untrained prediction and its forces
   before any fitting step can compensate for a missing contribution.
 - **Native or deployment change.** Confirm the loaded library, device and
   selected implementation. Freeze each revision from the same weights when

@@ -7,13 +7,13 @@ import pytest
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.train.learning_rate import (
+from deepmd.train.learning_rate import (
     BaseLR,
 )
 
 from .common import (
     INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT_EXPT,
+    INSTALLED_TORCH,
 )
 
 
@@ -47,8 +47,8 @@ def test_learning_rate(options: dict, step: int, expected: float) -> None:
     steps = np.array([5000, step])
     reference = [0.5e-3, expected]
     np.testing.assert_allclose(schedule.value(steps), reference, atol=1e-10)
-    if INSTALLED_PT_EXPT:
-        from deepmd.pt_expt.runtime.tensor import (
+    if INSTALLED_TORCH:
+        from deepmd.execution.runtime.tensor import (
             to_torch_tensor,
         )
 

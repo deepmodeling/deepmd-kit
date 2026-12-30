@@ -278,7 +278,7 @@ replacement = '\1="https://github.com/deepmodeling/deepmd-kit/raw/master/\g<2>"'
 [tool.cibuildwheel]
 test-command = [
     "python -m deepmd -h",
-    """python -c "from deepmd.pt_expt.runtime.cxx_op import ENABLE_CUSTOMIZED_OP; assert ENABLE_CUSTOMIZED_OP" """,
+    """python -c "from deepmd.execution.runtime.cxx_op import ENABLE_CUSTOMIZED_OP; assert ENABLE_CUSTOMIZED_OP" """,
     "dp -h",
     # Wheel tests run in an installed environment: validate forced-in guide files.
     "dp skills list",
@@ -328,7 +328,7 @@ UV_TORCH_BACKEND = "cpu"
 test-extras = ["torch"]
 test-command = [
     "python -m deepmd -h",
-    """python -c "from deepmd.pt_expt.runtime.cxx_op import ENABLE_CUSTOMIZED_OP; assert ENABLE_CUSTOMIZED_OP" """,
+    """python -c "from deepmd.execution.runtime.cxx_op import ENABLE_CUSTOMIZED_OP; assert ENABLE_CUSTOMIZED_OP" """,
     "dp -h",
     "dp skills list",
     "dp skills read deepmd-train",
@@ -427,7 +427,7 @@ convention = "numpy"
 
 [tool.ruff.lint.flake8-tidy-imports]
 banned-module-level-imports = [
-    "deepmd.pt_expt",
+    "deepmd.model",
     "torch",
 ]
 
@@ -442,10 +442,15 @@ runtime-evaluated-base-classes = ["torch.nn.Module"]
 "source/3rdparty/**" = ["ALL"]
 "backend/**" = ["ANN"]
 "deepmd/nvalchemi/**" = ["TID253"]
-"deepmd/pt_expt/**" = ["TID253", "B905"]
+"deepmd/model/**" = ["TID253", "B905"]
+"deepmd/kernels/**" = ["TID253", "B905"]
+"deepmd/execution/**" = ["TID253", "B905"]
+"deepmd/train/**" = ["TID253", "B905"]
+"deepmd/export/**" = ["TID253", "B905"]
+"deepmd/infer/{session,charge_state,graph_eval,graph_session,loader,verlet_cache}.py" = ["TID253", "B905"]
 "source/**" = ["ANN"]
-"source/tests/pt_expt/**" = ["TID253", "ANN"]
-"source/tests/universal/pt_expt/**" = ["TID253"]
+"source/tests/production/**" = ["TID253", "ANN"]
+"source/tests/universal/production/**" = ["TID253"]
 "source/tests/**" = ["ANN"]
 "source/ipi/tests/**" = ["TID253", "ANN"]
 "source/lmp/tests/**" = ["TID253", "ANN"]

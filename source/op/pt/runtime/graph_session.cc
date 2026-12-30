@@ -11,7 +11,7 @@
 #include "local_node_extent.h"
 
 namespace deepmd {
-namespace ptexpt {
+namespace runtime {
 namespace {
 
 LocalNodeExtent::Tally check_request(const at::Tensor& local,
@@ -152,5 +152,5 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       .def_static("submit", &GraphSession::submit)
       .def("run", &GraphSession::run);
 }
-}  // namespace ptexpt
+}  // namespace runtime
 }  // namespace deepmd

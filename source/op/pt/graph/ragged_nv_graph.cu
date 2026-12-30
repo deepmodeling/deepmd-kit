@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Model-agnostic native-ragged CUDA neighbor-graph construction kernels for
-// pt_expt:
+// Model-agnostic native-ragged CUDA neighbor-graph construction kernels.
 //   - Zero-spill 1- and 2-level warp-based exclusive prefix scans (with
 //     optional max reduction) avoiding external scan templates.
 //   - Fused per-frame FP64 cell inversion, shift-range computation, unit-cell

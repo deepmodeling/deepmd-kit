@@ -45,7 +45,7 @@ jobs:
         run: |
           tar -tzf libdeepmd_c.tar.gz | tee libdeepmd_c.contents
           grep -Fxq 'libdeepmd_c/lib/libdeepmd_c.so' libdeepmd_c.contents
-          grep -Fxq 'libdeepmd_c/lib/libdeepmd_backend_ptexpt.so' libdeepmd_c.contents
+          grep -Fxq 'libdeepmd_c/lib/libdeepmd_runtime.so' libdeepmd_c.contents
           grep -Fxq 'libdeepmd_c/lib/libdeepmd_op_pt.so' libdeepmd_c.contents
           grep -Fxq 'libdeepmd_c/download_libtorch.sh' libdeepmd_c.contents
           if grep -E 'libdeepmd_c/lib/(libtorch|libc10|libshm|libkineto|libbackend_with_compiler|libcaffe2|libcuda|libcudart|libcublas|libcufft|libcufile|libcupti|libcurand|libcusolver|libcusparse|libnv|libcudnn|libnccl)' libdeepmd_c.contents; then

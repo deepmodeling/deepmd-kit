@@ -15,12 +15,10 @@ import msgpack
 import numpy as np
 
 from deepmd.data.fields import (
+    SampledFrameTransform,
     availability_requirement_keys,
 )
 
-from .fields import (
-    SampledFrameTransform,
-)
 from .sampling import (
     LmdbBatchSampler,
 )
