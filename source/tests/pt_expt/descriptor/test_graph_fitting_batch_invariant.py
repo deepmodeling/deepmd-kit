@@ -14,6 +14,7 @@ an isolated C++ build without replacing an installed Python environment.
 
 import importlib
 import os
+import sys
 import unittest
 from concurrent.futures import (
     ThreadPoolExecutor,
@@ -22,6 +23,7 @@ from threading import (
     Barrier,
 )
 
+import pytest
 import torch
 
 if os.environ.get("DEEPMD_TEST_OP_LIBRARY"):
@@ -50,8 +52,32 @@ def _has_fitting_cuda_kernels():
     )
 
 
+def _reference(x, args, seed=None):
+    """Evaluate the layer equations and seeded pullback independently in FP64."""
+    types, weights, biases, skips, head, offset, atomic, act = args
+    root = y = x.double().requires_grad_()
+    for w, b, skip in zip(weights, biases, skips, strict=True):
+        z = y @ w.double() + b
+        if act == _SWIGLU:
+            value, gate = z.chunk(2, dim=1)
+            z = value * torch.nn.functional.silu(gate)
+        else:
+            z = torch.tanh(z) if act == 0 else torch.nn.functional.silu(z)
+        y = z + y if skip and z.shape == y.shape else z
+    energy = y @ head.double()
+    if offset.numel():
+        energy = energy + offset
+    energy = energy + atomic[types]
+    if seed is None:
+        seed = torch.ones_like(energy)
+    return energy, torch.autograd.grad(energy, root, seed)[0]
+
+
+_CUDA_FITTING = torch.cuda.is_available() and _has_fitting_cuda_kernels()
+
+
 @unittest.skipUnless(
-    torch.cuda.is_available() and _has_fitting_cuda_kernels(),
+    _CUDA_FITTING,
     "requires CUDA and the optional fitting CUDA kernels",
 )
 class TestGraphFittingBatchInvariant(unittest.TestCase):
@@ -327,33 +353,12 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
         for expected_value, value in zip(expected, actual, strict=True):
             torch.testing.assert_close(value, expected_value, atol=0, rtol=0)
 
-    @staticmethod
-    def _reference(x, args, seed=None):
-        """Evaluate the layer equations and seeded pullback independently in FP64."""
-        types, weights, biases, skips, head, offset, atomic, act = args
-        root = y = x.double().requires_grad_()
-        for w, b, skip in zip(weights, biases, skips, strict=True):
-            z = y @ w.double() + b
-            if act == _SWIGLU:
-                value, gate = z.chunk(2, dim=1)
-                z = value * torch.nn.functional.silu(gate)
-            else:
-                z = torch.tanh(z) if act == 0 else torch.nn.functional.silu(z)
-            y = z + y if skip and z.shape == y.shape else z
-        energy = y @ head.double()
-        if offset.numel():
-            energy = energy + offset
-        energy = energy + atomic[types]
-        if seed is None:
-            seed = torch.ones_like(energy)
-        return energy, torch.autograd.grad(energy, root, seed)[0]
-
     def test_independent_double_precision_reference(self):
         x_base = self.x[:19]
         types_base = self.types[:19]
         for activation in (0, 1):
             with self.subTest(activation=activation):
-                energy, gradient = self._reference(
+                energy, gradient = _reference(
                     x_base, self._arguments(types_base, activation)
                 )
                 actual_energy, actual_gradient = self.evaluate(
@@ -364,167 +369,6 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
                 )
                 torch.testing.assert_close(
                     actual_gradient.double(), gradient, atol=1e-6, rtol=1e-6
-                )
-
-    def test_split_energy_and_seeded_gradient(self) -> None:
-        """Two full runs and a one-row tail with an unaligned input width."""
-        op = torch.ops.deepmd
-        supported = torch.cuda.get_device_capability(self.device)[0] >= 7
-        gen = torch.Generator(device=self.device).manual_seed(139)
-
-        def draw(rows, cols):
-            values = self.x.new_empty(rows, cols).normal_(generator=gen)
-            return values / rows**0.5
-
-        x = draw(35, 117)
-        types = self.types[: len(x)]
-        seed = torch.linspace(-1, 1, len(x), device=self.device, dtype=torch.float64)
-        shapes = [(0, 384), (1, 96), (1, 256)]
-        shapes.extend((_SWIGLU, w) for w in (40, 48, 96, 112, 128, 192, 384))
-        for act, width in shapes:
-            gated = act == _SWIGLU
-            cols = width * (2 if gated else 1)
-            weights = [draw(d, cols) for d in (117, width, width)]
-            biases = [draw(1, cols).flatten() / 8 for _ in weights]
-            skips = [0, 0, 0] if gated else [0, 1, 1]
-            layers = weights, biases, skips, draw(width, 1).flatten()
-            args = types, *layers, self.head_bias, self.atomic_bias, act
-            expected, gradient = self._reference(x, args, seed)
-            for p in (0, 3, 6):
-                with self.subTest(activation=act, width=width, products=p):
-                    pack = op.graph_fitting_prepare(weights, p, gated)
-                    self.assertEqual(bool(pack.numel()), bool(p and supported))
-                    params = *args, seed[:, None], 17, p
-                    if p and not supported:
-                        with self.assertRaisesRegex(
-                            RuntimeError, "split products unavailable"
-                        ):
-                            op.graph_fitting_energy_gradient(x.clone(), *params, pack)
-                        continue
-                    dx = x.clone()
-                    energy = op.graph_fitting_energy_gradient(dx, *params, pack)
-                    torch.testing.assert_close(
-                        energy.flatten(), expected, atol=1e-6, rtol=2e-6
-                    )
-                    torch.testing.assert_close(
-                        dx.double(), gradient, atol=1e-6, rtol=2e-5
-                    )
-                    if not p:
-                        strict = energy
-                        continue
-                    self.assertFalse(torch.equal(energy, strict))
-                    # Rebuild a pack tagged with a different layout.
-                    other = torch.zeros_like(pack).reshape(
-                        -1, 1 if pack.size(1) != 1 else 4
-                    )
-                    rebuilt = x.clone()
-                    actual = op.graph_fitting_energy_gradient(rebuilt, *params, other)
-                    self.assertTrue(torch.equal(actual, energy))
-                    self.assertTrue(torch.equal(rebuilt, dx))
-
-    def test_split_descriptor_underflow(self) -> None:
-        """Both panel and slab paths must retry a vanished input in FP32."""
-        if torch.cuda.get_device_capability(self.device)[0] < 7:
-            self.skipTest("split products require CUDA SM70+")
-        op = torch.ops.deepmd
-        for width in (16, 384):
-            x = self.x.new_zeros(3, width)
-            x[0, 0], x[1, 0] = 2.0**-60, -(2.0**-60)
-            weight = torch.eye(width, dtype=x.dtype, device=x.device)
-            head = x.new_zeros(width)
-            head[0] = 2.0**60
-            bias = self.atomic_bias.new_zeros(6)
-            args = (
-                self.types[:3],
-                [weight],
-                [x.new_zeros(width)],
-                [0],
-                head,
-                x.new_empty(0),
-                bias,
-                1,
-            )
-            expected, gradient = self._reference(x, args)
-            for products in (3, 6):
-                packed = op.graph_fitting_prepare([weight], products)
-                dx = x.clone()
-                energy = op.graph_fitting_energy_gradient(
-                    dx, *args, bias.new_ones(3, 1), 0, products, packed
-                )
-                torch.testing.assert_close(energy.flatten(), expected)
-                torch.testing.assert_close(dx.double(), gradient)
-
-    def test_split_exception_replay(self) -> None:
-        """An FP16 overflow in one row must not affect subsequent replays."""
-        if torch.cuda.get_device_capability(self.device)[0] < 7:
-            self.skipTest("split products require CUDA SM70+")
-        op = torch.ops.deepmd
-        x = self.x.new_zeros(35, 397)
-        w = x.new_zeros(397, 384)
-        w[-1, -1] = 2.0**-10
-        head = x.new_zeros(384)
-        head[-1] = 1
-        empty = x.new_empty(0)
-        bias = self.atomic_bias.new_zeros(6)
-        args = self.types[:35], [w], [empty], [0], head, empty, bias, 0
-        seed = bias.new_ones(35, 1)
-        for products in (3, 6):
-            packed = op.graph_fitting_prepare([w], products)
-            dx = x.clone()
-            replay = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(replay):
-                dx.copy_(x)
-                energy = op.graph_fitting_energy_gradient(
-                    dx, *args, seed, 17, products, packed
-                )
-            for value in (512.0, 0.125, -768.0, 0.0):
-                x[::17, -1] = value
-                replay.replay()
-                expected = (x[:, -1:].double() * 2.0**-10).tanh()
-                torch.testing.assert_close(energy, expected, atol=1e-7, rtol=1e-5)
-                gradient = torch.zeros_like(dx)
-                gradient[:, -1:] = (1 - expected.square()) * 2.0**-10
-                torch.testing.assert_close(dx, gradient, atol=1e-8, rtol=1e-5)
-
-    def test_split_swiglu_general_layers(self) -> None:
-        """A partial tile and changing widths must preserve the input pullback."""
-        op = torch.ops.deepmd
-        types = self.types[:35]
-        seed = self.atomic_bias[types] - 2
-        for widths in ([13], [47, 31, 17], [7] * 9, [5] * 65, [1201, 1201]):
-            x = self.x[:35, :19].contiguous()
-            weights, biases = [], []
-            for din, width in zip([x.shape[1], *widths[:-1]], widths, strict=True):
-                layer = x.new_zeros(din, 2 * width)
-                layer[0, 0] = 1
-                bias = x.new_zeros(2 * width)
-                bias[width:] = 1.25
-                weights.append(layer)
-                biases.append(bias)
-            params = weights, biases, [0] * len(widths), x.new_ones(widths[-1])
-            args = types, *params, x.new_empty(0), self.atomic_bias, _SWIGLU
-            expected, gradient = self._reference(x, args, seed)
-            e, state = op.graph_fitting(x, *args)
-            grad = op.graph_fitting_backward(seed, state, *params, _SWIGLU)
-            results = [(e, grad)]
-            supported = torch.cuda.get_device_capability(self.device)[0] >= 7
-            for p in (0, 3, 6):
-                dx = x.clone()
-                if p and (len(set(widths)) > 1 or not supported):
-                    with self.assertRaisesRegex(
-                        RuntimeError, "split products unavailable"
-                    ):
-                        op.graph_fitting_energy_gradient(dx, *args, seed, 17, p)
-                    continue
-                results.append(
-                    (op.graph_fitting_energy_gradient(dx, *args, seed, 17, p), dx)
-                )
-            for energy, pullback in results:
-                torch.testing.assert_close(
-                    energy.flatten(), expected, rtol=2e-5, atol=2e-5
-                )
-                torch.testing.assert_close(
-                    pullback.double(), gradient, rtol=2e-5, atol=2e-5
                 )
 
     def test_swiglu_route_bands(self) -> None:
@@ -597,7 +441,7 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
                 )
                 layers = weights, biases, [0, 0], head
                 args = types, *layers, head.new_empty(0), bias, _SWIGLU
-                expected, grad = self._reference(x, args, seed)
+                expected, grad = _reference(x, args, seed)
                 energy, saved = torch.ops.deepmd.graph_fitting(x, *args)
                 separate = torch.ops.deepmd.graph_fitting_backward(
                     seed, saved, *layers, _SWIGLU
@@ -646,7 +490,7 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
         types_fused = types_base if rep == 1 else types_base.repeat(rep)
         for activation in (0, 1):
             with self.subTest(activation=activation):
-                energy, gradient = self._reference(
+                energy, gradient = _reference(
                     x_base, self._arguments(types_base, activation)
                 )
                 actual_energy, actual_gradient = self.evaluate_fused(
@@ -666,5 +510,188 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
                 )
 
 
+@pytest.mark.skipif(
+    not _CUDA_FITTING, reason="requires CUDA and the optional fitting CUDA kernels"
+)
+class TestSplitFitting:
+    """Compare split fitting, FP32 recovery and the independent FP64 pullback."""
+
+    def setup_method(self) -> None:
+        self.device = torch.device("cuda", torch.cuda.current_device())
+        self.supported = torch.cuda.get_device_capability(self.device)[0] >= 7
+        self.types = torch.arange(35, device=self.device, dtype=torch.int64) % 6
+        self.atomic_bias = torch.arange(6, dtype=torch.float64, device=self.device)
+
+    @pytest.mark.parametrize(
+        ("activation", "width"),
+        [(0, 384), (1, 96), (1, 256)]
+        + [(_SWIGLU, w) for w in (40, 48, 96, 112, 128, 192, 384)],
+    )
+    @pytest.mark.parametrize("products", [0, 3, 6])
+    def test_split_energy_and_seeded_gradient(
+        self, activation: int, width: int, products: int
+    ) -> None:
+        """Two full runs and a one-row tail with an unaligned input width."""
+        op = torch.ops.deepmd
+        gen = torch.Generator(device=self.device).manual_seed(139)
+
+        def draw(rows, cols):
+            values = torch.randn(
+                rows, cols, generator=gen, device=self.device, dtype=torch.float32
+            )
+            return values / rows**0.5
+
+        x = draw(35, 117)
+        seed = torch.linspace(-1, 1, len(x), device=self.device, dtype=torch.float64)
+        gated = activation == _SWIGLU
+        cols = width * (2 if gated else 1)
+        weights = [draw(d, cols) for d in (117, width, width)]
+        biases = [draw(1, cols).flatten() / 8 for _ in weights]
+        skips = [0, 0, 0] if gated else [0, 1, 1]
+        head = draw(width, 1).flatten()
+        args = (
+            self.types,
+            weights,
+            biases,
+            skips,
+            head,
+            x.new_full((1,), 0.125),
+            self.atomic_bias,
+            activation,
+        )
+        pack = op.graph_fitting_prepare(weights, products, gated)
+        assert bool(pack.numel()) == bool(products and self.supported)
+        params = *args, seed[:, None], 17, products
+        if products and not self.supported:
+            with pytest.raises(RuntimeError, match="split products unavailable"):
+                op.graph_fitting_energy_gradient(x.clone(), *params, pack)
+            return
+        expected, gradient = _reference(x, args, seed)
+        dx = x.clone()
+        energy = op.graph_fitting_energy_gradient(dx, *params, pack)
+        torch.testing.assert_close(energy.flatten(), expected, atol=1e-6, rtol=2e-6)
+        torch.testing.assert_close(dx.double(), gradient, atol=1e-6, rtol=2e-5)
+        if products:
+            strict = op.graph_fitting_energy_gradient(
+                x.clone(), *args, seed[:, None], 17, 0
+            )
+            assert not torch.equal(energy, strict)
+            # Rebuild a pack tagged with a different layout.
+            other = torch.zeros_like(pack).reshape(-1, 1 if pack.size(1) != 1 else 4)
+            rebuilt = x.clone()
+            actual = op.graph_fitting_energy_gradient(rebuilt, *params, other)
+            assert torch.equal(actual, energy)
+            assert torch.equal(rebuilt, dx)
+
+    @pytest.mark.parametrize("width", [16, 384])
+    @pytest.mark.parametrize("products", [3, 6])
+    def test_split_descriptor_underflow(self, width: int, products: int) -> None:
+        """Both panel and slab paths must retry a vanished input in FP32."""
+        if not self.supported:
+            pytest.skip("split products require CUDA SM70+")
+        op = torch.ops.deepmd
+        x = torch.zeros(3, width, device=self.device, dtype=torch.float32)
+        x[0, 0], x[1, 0] = 2.0**-60, -(2.0**-60)
+        weight = torch.eye(width, dtype=x.dtype, device=x.device)
+        head = x.new_zeros(width)
+        head[0] = 2.0**60
+        bias = self.atomic_bias.new_zeros(6)
+        args = (
+            self.types[:3],
+            [weight],
+            [x.new_zeros(width)],
+            [0],
+            head,
+            x.new_empty(0),
+            bias,
+            1,
+        )
+        expected, gradient = _reference(x, args)
+        packed = op.graph_fitting_prepare([weight], products)
+        dx = x.clone()
+        energy = op.graph_fitting_energy_gradient(
+            dx, *args, bias.new_ones(3, 1), 0, products, packed
+        )
+        torch.testing.assert_close(energy.flatten(), expected)
+        torch.testing.assert_close(dx.double(), gradient)
+
+    @pytest.mark.parametrize("products", [3, 6])
+    def test_split_exception_replay(self, products: int) -> None:
+        """An FP16 overflow in one row must not affect subsequent replays."""
+        if not self.supported:
+            pytest.skip("split products require CUDA SM70+")
+        op = torch.ops.deepmd
+        x = torch.zeros(35, 397, device=self.device, dtype=torch.float32)
+        w = x.new_zeros(397, 384)
+        w[-1, -1] = 2.0**-10
+        head = x.new_zeros(384)
+        head[-1] = 1
+        empty = x.new_empty(0)
+        bias = self.atomic_bias.new_zeros(6)
+        args = self.types, [w], [empty], [0], head, empty, bias, 0
+        seed = bias.new_ones(35, 1)
+        packed = op.graph_fitting_prepare([w], products)
+        dx = x.clone()
+        replay = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(replay):
+            dx.copy_(x)
+            energy = op.graph_fitting_energy_gradient(
+                dx, *args, seed, 17, products, packed
+            )
+        for value in (512.0, 0.125, -768.0, 0.0):
+            x[::17, -1] = value
+            replay.replay()
+            expected = (x[:, -1:].double() * 2.0**-10).tanh()
+            torch.testing.assert_close(energy, expected, atol=1e-7, rtol=1e-5)
+            gradient = torch.zeros_like(dx)
+            gradient[:, -1:] = (1 - expected.square()) * 2.0**-10
+            torch.testing.assert_close(dx, gradient, atol=1e-8, rtol=1e-5)
+
+    @pytest.mark.parametrize(
+        "widths",
+        [[13], [47, 31, 17], [7] * 9, [5] * 65, [1201, 1201]],
+        ids=["13", "47-31-17", "7x9", "5x65", "1201x2"],
+    )
+    @pytest.mark.parametrize("products", [pytest.param(None, id="per-layer"), 0, 3, 6])
+    def test_split_swiglu_general_layers(
+        self, widths: list[int], products: int | None
+    ) -> None:
+        """A partial tile and changing widths must preserve the input pullback."""
+        op = torch.ops.deepmd
+        seed = self.atomic_bias[self.types] - 2
+        gen = torch.Generator(device=self.device).manual_seed(20260917)
+        x = (
+            torch.randn(35, 19, device=self.device, dtype=torch.float32, generator=gen)
+            * 0.2
+        )
+        weights, biases = [], []
+        for din, width in zip([x.shape[1], *widths[:-1]], widths, strict=True):
+            layer = x.new_zeros(din, 2 * width)
+            layer[0, 0] = 1
+            bias = x.new_zeros(2 * width)
+            bias[width:] = 1.25
+            weights.append(layer)
+            biases.append(bias)
+        params = weights, biases, [0] * len(widths), x.new_ones(widths[-1])
+        args = self.types, *params, x.new_empty(0), self.atomic_bias, _SWIGLU
+        if products is None:
+            energy, state = op.graph_fitting(x, *args)
+            pullback = op.graph_fitting_backward(seed, state, *params, _SWIGLU)
+        else:
+            pullback = x.clone()
+            if products and (len(set(widths)) > 1 or not self.supported):
+                with pytest.raises(RuntimeError, match="split products unavailable"):
+                    op.graph_fitting_energy_gradient(
+                        pullback, *args, seed, 17, products
+                    )
+                return
+            energy = op.graph_fitting_energy_gradient(
+                pullback, *args, seed, 17, products
+            )
+        expected, gradient = _reference(x, args, seed)
+        torch.testing.assert_close(energy.flatten(), expected, rtol=2e-5, atol=2e-5)
+        torch.testing.assert_close(pullback.double(), gradient, rtol=2e-5, atol=2e-5)
+
+
 if __name__ == "__main__":
-    unittest.main()
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
