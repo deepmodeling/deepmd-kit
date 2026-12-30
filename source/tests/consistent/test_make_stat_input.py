@@ -15,6 +15,7 @@ from deepmd.data.system import (
     DeepmdDataSystem,
 )
 from deepmd.dpmodel.stats.samples import (
+    collect_batches,
     make_stat_input,
 )
 
@@ -109,14 +110,15 @@ def test_mixed_type_counts() -> None:
         )
 
 
-def test_spin() -> None:
-    """One pass limits both readers to the available frames in a short system."""
+@pytest.mark.parametrize("one_pass", [False, True])
+def test_spin(one_pass: bool) -> None:
+    """Both readers stop at the available frames in a short system."""
     nio = TESTS_DIR / "pt" / "NiO" / "data"
     universal, pt = _samples(
         [nio / "data_0", nio / "single"],
         ["Ni", "O"],
         DataRequirementItem("spin", 3, atomic=True, must=True),
-        one_pass=True,
+        one_pass=one_pass,
     )
     assert [row["spin"].shape[0] for row in universal] == [2, 1]
     for key in ("atype", "box", "coord", "energy", "force", "spin"):
@@ -124,3 +126,16 @@ def test_spin() -> None:
         np.testing.assert_array_equal(
             to_numpy_array(pt[1][key]).reshape(expected.shape), expected
         )
+
+
+def test_collect_batches_short_system() -> None:
+    """The TF sampling path does not resample a short system either."""
+    nio = TESTS_DIR / "pt" / "NiO" / "data"
+    data = DeepmdDataSystem(
+        [str(nio / "data_0"), str(nio / "single")],
+        batch_size=1,
+        test_size=1,
+        type_map=["Ni", "O"],
+    )
+    stat = collect_batches(data, 2, merge_sys=False)
+    assert [len(batches) for batches in stat["box"]] == [2, 1]

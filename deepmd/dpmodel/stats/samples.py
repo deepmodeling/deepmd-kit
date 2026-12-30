@@ -80,7 +80,7 @@ def collect_batches(
         hooks may expose shape-compatible logical systems and their available
         batches specifically for statistics.
     nbatches : int
-        The number of batches per system
+        The maximum number of batches per system
     merge_sys : bool (True)
         Merge system data
 
@@ -257,8 +257,6 @@ def _supplemental_rows(
 
     sources = {"statistics": data}
     progress = collect_training_data_progress(sources)
-    # A native pass length can depend on the on-disk copy weights. Only
-    # inspect those columns if a fit actually needs more observations.
     draws = (
         ii
         for ii, used in consumed.items()
@@ -327,7 +325,8 @@ def make_stat_input(
         hooks may expose shape-compatible logical systems and their available
         batches specifically for statistics.
     nbatches : int
-        Number of batches to collect per system.
+        Maximum number of batches to collect per system. A system with fewer
+        batches contributes each of them once.
     min_pair_dist : float
         Radius the training-frame filter was registered with. When
         positive, frames holding a pair inside its window are dropped while
@@ -335,9 +334,9 @@ def make_stat_input(
         of its system, and a system without any valid frame is skipped, so the
         statistics see the frames the optimizer sees.
     one_pass : bool, default=False
-        Limit each system to one pass and restrict output fitting to the
-        sampled batches. With this option, ``nbatches=0`` requests a complete
-        pass over each system, including all copies drawn by its reader.
+        Restrict output fitting to the sampled batches. With this option,
+        ``nbatches=0`` requests a complete pass over each system, including
+        all copies drawn by its reader.
 
     Returns
     -------
@@ -350,27 +349,20 @@ def make_stat_input(
     lst: list[dict[str, np.ndarray]] = []
     consumed = {}
     filter_enabled = min_pair_dist > 0.0
-    capped = one_pass or hasattr(data, "get_stat_numb_batches")
     for ii in range(nsystems):
-        pass_length = (
-            _get_stat_pass_length(data, ii) if capped or filter_enabled else nbatches
+        pass_length = _get_stat_pass_length(data, ii)
+        target = (
+            pass_length if one_pass and nbatches == 0 else min(nbatches, pass_length)
         )
-        target = nbatches
-        if one_pass and nbatches == 0:
-            target = pass_length
-        elif capped:
-            target = min(nbatches, pass_length)
-        # Ordinary NPY statistics may wrap a shorter system to meet the
-        # requested sample size. Only unread draws can supply extra labels.
-        scan_limit = max(target, pass_length)
         batches = []
         draws = 0
-        while draws < scan_limit and len(batches) < target:
+        while draws < pass_length and len(batches) < target:
             batch = _read_stat_batch(data, ii, filter_enabled)
             draws += 1
             if batch is not None:
                 batches.append(batch)
-        if not capped or draws < pass_length:
+        # Only unread draws can supply extra labels.
+        if draws < pass_length:
             consumed[ii] = draws
         if not batches:
             reason = (
