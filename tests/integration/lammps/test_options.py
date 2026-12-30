@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Isolate malformed LAMMPS options so a parser crash fails only its own case."""
 
-import os
 import sys
 from pathlib import (
     Path,
@@ -13,6 +12,9 @@ import pytest
 from ...cases.data import (
     water,
 )
+from . import (
+    driver,
+)
 from .launch import (
     kokkos_options,
     run_command,
@@ -22,7 +24,6 @@ from .models import (
     MODEL_DIR,
 )
 from .pair import (
-    Lammps,
     atomic_lammps_commands,
 )
 from .systems import (
@@ -42,7 +43,7 @@ def _run_lammps(
 ) -> None:
     """Run the Python binding with the plugin selected by the test environment."""
     run_command(
-        [sys.executable, "-m", __name__, extract_scalar or "", *commands],
+        [sys.executable, driver.__file__, extract_scalar or "", *commands],
         cwd=Path.cwd(),
         ranks=None,
         timeout=60,
@@ -278,13 +279,3 @@ def test_dedn_rejects_inactive_pair_on_extract(tmp_path: Path, replaced: bool) -
             "pair_style deepmd before evaluation. ("
         ),
     )
-
-
-if __name__ == "__main__":
-    with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as instance:
-        if plugin := os.environ.get("DEEPMD_TEST_PLUGIN"):
-            instance.command(f"plugin load {plugin}")
-        for command in sys.argv[2:]:
-            instance.command(command)
-        if sys.argv[1]:
-            instance.extract_compute(sys.argv[1], 0, 0)

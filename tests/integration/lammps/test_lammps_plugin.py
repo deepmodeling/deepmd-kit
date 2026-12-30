@@ -19,13 +19,11 @@ import pytest
 )
 def test_host_styles_registered() -> None:
     """Host styles are available independently of Kokkos."""
-    from lammps import (
-        lammps,
+    from .driver import (
+        open_lammps,
     )
 
-    with lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
-        if plugin := os.environ.get("DEEPMD_TEST_PLUGIN"):
-            lmp.command(f'plugin load "{plugin}"')
+    with open_lammps() as lmp:
         for name in ("deepmd", "deepspin", "dpa4spin"):
             assert lmp.has_style("pair", name)
         assert lmp.has_style("compute", "deepmd/fparam/dedn")
