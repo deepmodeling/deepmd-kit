@@ -22,9 +22,11 @@ import torch
 from deepmd.dpmodel.fitting.general_fitting import (
     GeneralFitting,
 )
+from deepmd.dpmodel.model.base_model import (
+    model_uses_bounded_neighbors,
+)
 from deepmd.dpmodel.serialization import (
     bounded_neighbors,
-    execution_model,
 )
 from deepmd.pt_expt.export.aoti import (
     CUDAFreezeProfile,
@@ -48,7 +50,6 @@ from deepmd.pt_expt.model.graph_lower import (
     CanonicalRoute,
     CanonicalStatus,
     model_exports_graph_lower,
-    model_uses_bounded_neighbors,
     resolve_canonical_lower,
 )
 from deepmd.pt_expt.neighbor.canonical_graph import (
@@ -100,7 +101,7 @@ def _serialized_components(value: Any) -> Iterator[dict]:
 
 
 def kernel_levels(
-    *, dpa4: bool, aoti: bool, graph: bool, device: torch.device
+    *, dpa4: bool, aoti: bool, bounded: bool, device: torch.device
 ) -> dict[str, str]:
     """Bind operators supported by the export format and target device."""
     from deepmd.pt_expt.kernels.utils import (
@@ -118,8 +119,10 @@ def kernel_levels(
             return levels
     else:
         levels = {}
-    if graph and device.type == "cuda" and cuda_infer_level() < 2:
+    if not bounded and device.type == "cuda" and cuda_infer_level() < 2:
         levels["DP_CUDA_INFER"] = "2"
+    elif aoti and device.type == "cuda" and "DP_CUDA_INFER" not in os.environ:
+        levels["DP_CUDA_INFER"] = "1"
     return levels
 
 
@@ -256,10 +259,6 @@ class ExportSnapshot:
         """Use the kernel levels that bound this model's operators."""
         return _kernel_levels(self.levels, self.target_device)
 
-    @property
-    def graph(self) -> bool:
-        return self.lower_kind != "nlist"
-
 
 def _export_model(record: dict) -> torch.nn.Module:
     """Fold case columns before checking fitting layouts or packing any weights."""
@@ -268,98 +267,32 @@ def _export_model(record: dict) -> torch.nn.Module:
     return model.eval()
 
 
-def deployment_lower(
-    model: torch.nn.Module, requested: str | None, *, prefer_graph: bool
-) -> str:
-    """Choose the model's input layout before selecting a graph implementation.
-
-    A full-neighborhood model cannot use a selection-limited neighbor list.
-    The live graph call can support models that have no graph export interface.
-    """
-    atomic = getattr(model, "atomic_model", None)
-    if atomic is None:
-        raise NotImplementedError(
-            f"{type(model).__name__} does not expose an atomic model for export."
-        )
-    requires_graph = atomic.requires_full_neighbor_list()
-    if requested == "nlist":
-        if requires_graph:
-            raise ValueError(
-                f"{type(model).__name__} requires all neighbors within the cutoff "
-                "and cannot use lower_kind='nlist'. Use the graph lower."
-            )
-        return "nlist"
-    available = model_exports_graph_lower(model)
-    if not available and requires_graph:
-        raise ValueError(
-            f"{type(model).__name__} requires all neighbors within the cutoff "
-            "and has no graph export interface."
-        )
-    traceable = available and atomic.supports_graph_export()
-    if requested in (None, "auto"):
-        if not requires_graph and (
-            not prefer_graph or not traceable or model_uses_bounded_neighbors(model)
-        ):
-            return "nlist"
-        requested = "graph"
-    if not available:
-        if model.has_spin():
-            raise NotImplementedError(
-                "graph-form export supports only the native spin scheme; "
-                "virtual-atom spin models export with the dense lower"
-            )
-        raise ValueError(
-            "lower_kind='graph' requires a graph-eligible model with a graph export interface."
-        )
-    if requested == "graph" and not traceable:
-        raise NotImplementedError(
-            "graph-form export of a compressed descriptor requires its "
-            "float32 fused graph operator on the target device."
-        )
-    return requested
-
-
-def _check_required_route(route: CanonicalRoute, lower_kind: str) -> None:
-    if lower_kind != CANONICAL_LOWER_KIND and route.required:
-        raise ValueError(
-            f"This compressed {route.evaluator} model requires the compact canonical "
-            "lower. Use automatic selection with .pt2 or freeze without compression."
-        )
-
-
 def resolve_export(
     model_file: str,
     data: dict,
     lower_kind: str | None,
     *,
     device: torch.device | None = None,
-    override: dict | None = None,
 ) -> ExportSnapshot:
-    """Resolve a source ABI under the kernel policy used to construct its target."""
+    """Preserve the source neighborhood and select the target graph layout."""
     aoti = model_file.endswith(".pt2")
-    record = data["model"]
-    if lower_kind not in (None, "auto") and lower_kind not in LOWER_INPUT_KINDS:
+    automatic = lower_kind in (None, "auto")
+    if lower_kind == "nlist":
+        # The CLI accepts an explicit request for selection-limited physics.
+        # The restored model owns that choice independently of its layout.
+        data = {**data, "bounded_neighbors": True}
+        lower_kind = "graph"
+    elif not automatic and lower_kind not in LOWER_INPUT_KINDS:
         raise ValueError(
-            f"Unsupported lower_kind {lower_kind!r}; expected one of "
-            f"{sorted(LOWER_INPUT_KINDS)}."
+            f"Unsupported lower_kind {lower_kind!r}; expected 'auto', 'nlist' "
+            f"or one of {sorted(LOWER_INPUT_KINDS)}."
         )
 
     target = backend_device(device)
-    bound = bounded_neighbors(data)
-    automatic = lower_kind in (None, "auto")
-    if automatic and bound is not None:
-        lower_kind = "nlist" if bound else "graph"
-    elif not automatic and bound is not None and (lower_kind == "nlist") != bound:
-        # An explicit change of neighborhood is subject to the weights' own
-        # constraints. Binding the source program first can disable a valid
-        # graph interface. Descriptor restrictions remain part of the weights.
-        data = {"model": execution_model(data)}
-    graph = lower_kind not in (None, "nlist")
-
     descriptors = tuple(
         dict.fromkeys(
             component["type"]
-            for component in _serialized_components(record)
+            for component in _serialized_components(data["model"])
             if component.get("@class") == "Descriptor"
         )
     )
@@ -368,39 +301,43 @@ def resolve_export(
         descriptors
     ) and _LEVEL_TWO_GRAPH_TYPES.isdisjoint(descriptors)
 
-    def build(
-        source: dict, levels: dict[str, str]
-    ) -> tuple[torch.nn.Module, CanonicalRoute]:
-        with _kernel_levels(levels, target):
-            model = _export_model(source)
-            route = resolve_canonical_lower(model, device=target)
+    bounded = bounded_neighbors(data)
+    levels = kernel_levels(dpa4=dpa4, aoti=aoti, bounded=bool(bounded), device=target)
+    with _kernel_levels(levels, target):
+        model = _export_model(data)
+    if bounded is None and model_uses_bounded_neighbors(model):
+        # An unmarked portable record resolves its neighborhood at construction.
+        # Rebind its operators only if the target policy differs.
+        selected = kernel_levels(dpa4=dpa4, aoti=aoti, bounded=True, device=target)
+        if levels != selected:
+            levels = selected
+            with _kernel_levels(levels, target):
+                model = _export_model(data)
+
+    with _kernel_levels(levels, target):
+        route = resolve_canonical_lower(model, device=target)
         if route.status is CanonicalStatus.REJECTED:
             raise ValueError(route.reason)
-        return model, route
-
-    levels = kernel_levels(dpa4=dpa4, aoti=aoti, graph=graph, device=target)
-    model, route = build(data, levels)
-    with _kernel_levels(levels, target):
-        lower_kind = deployment_lower(
-            model, lower_kind, prefer_graph=aoti and lower_kind == "auto"
+        if not model_exports_graph_lower(model):
+            if model.atomic_model.requires_full_neighbor_list():
+                raise ValueError(
+                    f"{type(model).__name__} requires all neighbors within the cutoff "
+                    "and has no full-neighborhood export interface."
+                )
+            raise NotImplementedError(
+                f"{type(model).__name__} cannot export this graph on {target}."
+            )
+    if automatic:
+        lower_kind = (
+            CANONICAL_LOWER_KIND
+            if aoti and route.status is CanonicalStatus.SELECTED
+            else "graph"
         )
-    if graph != (lower_kind != "nlist"):
-        # A descriptor binds its operators at construction. Rebuild only if
-        # the resolved layout calls for different kernel levels.
-        actual = kernel_levels(
-            dpa4=dpa4, aoti=aoti, graph=lower_kind != "nlist", device=target
+    if lower_kind != CANONICAL_LOWER_KIND and route.required:
+        raise ValueError(
+            f"This compressed {route.evaluator} model requires the compact canonical "
+            "lower. Use automatic selection with .pt2 or freeze without compression."
         )
-        if levels != actual:
-            levels = actual
-            model, route = build(data, levels)
-    if (
-        lower_kind == "graph"
-        and automatic
-        and aoti
-        and route.status is CanonicalStatus.SELECTED
-    ):
-        lower_kind = CANONICAL_LOWER_KIND
-    _check_required_route(route, lower_kind)
     if lower_kind == CANONICAL_LOWER_KIND:
         if not hasattr(model, "forward_lower_canonical_graph_exportable"):
             raise NotImplementedError(
@@ -411,16 +348,6 @@ def resolve_export(
                 "compact canonical export requires an eligible CUDA graph model "
                 "without frame or atomic parameters"
             )
-    # A portable record may store tables absent from the trace. Enforce its
-    # neighborhood and evaluator requirements without tracing those tables.
-    if override is not None and any(
-        component.get("@class") == "Descriptor"
-        for component in _serialized_components(override["model"])
-    ):
-        stored, stored_route = build(override, levels)
-        if lower_kind == "nlist":
-            deployment_lower(stored, lower_kind, prefer_graph=False)
-        _check_required_route(stored_route, lower_kind)
     return ExportSnapshot(
         model,
         lower_kind,
@@ -503,8 +430,7 @@ def prepare_model(
         if (use_mesh := getattr(module, "use_mesh_evaluation", None)) is not None:
             use_mesh()
 
-    if snapshot.graph:
-        check_graph_trace_torch_version(model)
+    check_graph_trace_torch_version(model)
     # Folding on the host avoids an accelerator copy of the isolated-atom graph.
     model.to("cpu")
     with torch.no_grad(), _cpu_reference_descriptors(model):
@@ -513,7 +439,7 @@ def prepare_model(
     target = snapshot.target_device
     profile = None
     if target.type == "cuda" and (snapshot.aoti or route is not None):
-        profile = prepare_cuda_freeze(model, graph=snapshot.graph)
+        profile = prepare_cuda_freeze(model)
     set_dpa4_export_device(model, target)
     if route is not None:
         route = route.prepare_weights(snapshot=True)

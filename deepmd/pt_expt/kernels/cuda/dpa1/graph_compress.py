@@ -790,8 +790,8 @@ def dpa1_graph_compress(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Evaluate the fused geo-compressed DPA1 strip descriptor from the edge stream.
 
-    Numerically equivalent to the dense :meth:`DescrptDPA1._call_compressed`
-    body on the attention-free strip configuration (up to fp32 summation order).
+    The operator combines the radial table, strip gate and full-neighborhood
+    moments of the attention-free descriptor in a single reduction.
     ``edge_vec`` may arrive fp64; the operator computes in fp32 and the backward
     returns ``d_edge_vec`` in the leaf dtype.
 

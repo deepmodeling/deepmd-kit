@@ -51,6 +51,7 @@ endif()
 
 set(DEEPMD_LMP_SOURCES
     compute_deepmd_fparam_dedn.cpp
+    compute_deeptensor_atom.cpp
     model_deviation.cpp
     pair_base.cpp
     pair_deepmd.cpp

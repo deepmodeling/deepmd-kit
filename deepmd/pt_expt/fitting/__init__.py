@@ -2,6 +2,9 @@
 from .base_fitting import (
     BaseFitting,
 )
+from .density import (
+    DensityFittingNet,
+)
 from .dipole_fitting import (
     DipoleFitting,
 )
@@ -23,6 +26,9 @@ from .latent_charge import (
 from .polarizability_fitting import (
     PolarFitting,
 )
+from .population import (
+    PopulationFitting,
+)
 from .property_fitting import (
     PropertyFittingNet,
 )
@@ -33,11 +39,13 @@ from .unimol_pretrain import (
 __all__ = [
     "BaseFitting",
     "DOSFittingNet",
+    "DensityFittingNet",
     "DipoleFitting",
     "EnergyFittingNet",
     "InvarFitting",
     "LatentChargeFitting",
     "PolarFitting",
+    "PopulationFitting",
     "PropertyFittingNet",
     "SeZMEnergyFittingNet",
     "UniMolPretrainFitting",

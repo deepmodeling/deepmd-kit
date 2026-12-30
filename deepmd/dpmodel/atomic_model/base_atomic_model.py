@@ -20,6 +20,7 @@ import numpy as np
 from deepmd.config.output_bias import (
     check_preset_out_bias,
     normalize_preset_out_bias,
+    preset_assigns,
     preset_out_bias_rows,
     recover_nonfinite_preset_bias,
     remap_preset_out_bias,
@@ -43,7 +44,7 @@ from deepmd.dpmodel.neighbor.exclusions import (
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
-    OutputVariableDef,
+    do_mask,
 )
 from deepmd.dpmodel.stats.output import (
     get_redu_stat_scanner,
@@ -133,11 +134,12 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             self._observed_type = observed
         return observed
 
-    def init_out_stat(self) -> None:
-        """Initialize the output bias."""
+    def init_out_stat(self, *, uses_output_statistics: bool = True) -> None:
+        """Allocate the output tables and declare whether they calibrate predictions."""
         ntypes = self.get_ntypes()
+        self.uses_output_statistics = uses_output_statistics
         self.bias_keys: list[str] = list(self.fitting_output_def().keys())
-        check_preset_out_bias(self.preset_out_bias, self.bias_keys)
+        self._check_output_bias(self.preset_out_bias)
         self.max_out_size = max(
             [self.atomic_output_def()[kk].size for kk in self.bias_keys]
         )
@@ -150,6 +152,18 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         )
         self.out_bias = out_bias_data
         self.out_std = out_std_data
+
+    def _check_output_bias(
+        self, preset: dict | None, distinguish_types: bool | None = None
+    ) -> None:
+        """Validate both the output names and the calibration policy."""
+        check_preset_out_bias(preset, self.bias_keys, distinguish_types)
+        if not self.uses_output_statistics and any(
+            preset_assigns(preset, key) for key in self.bias_keys
+        ):
+            raise ValueError(
+                f"Outputs {self.bias_keys} do not support preset_out_bias values."
+            )
 
     def get_out_bias(self) -> Array:
         """Get the output bias."""
@@ -200,13 +214,12 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         """Whether evaluation requires every neighbor inside the cutoff."""
         return False
 
-    def check_nlist_lower(self) -> None:
+    def check_bounded_neighbors(self) -> None:
         """Reject bounded neighbor lists before constructing or consuming one."""
         if self.requires_full_neighbor_list():
             raise NotImplementedError(
-                "This model requires a full neighbor list on the NeighborGraph "
-                "lower. The legacy nlist lower and an external neighbor_list "
-                "can truncate neighbors inside the cutoff."
+                "This model requires a full neighbor list on the NeighborGraph. "
+                "An external neighbor_list can truncate neighbors inside the cutoff."
             )
 
     def uses_graph_lower(self) -> bool:
@@ -356,15 +369,6 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         """
         return True
 
-    def dense_lower_supports_comm(self) -> bool:
-        """Whether the DENSE (nlist) lower implements comm_dict exchange.
-
-        Default ``True`` — dense comm is the production multi-rank path for
-        dpa2/dpa3; DPA4's dense adapter raises on comm_dict and overrides
-        via its descriptor.
-        """
-        return True
-
     def uses_compact_edge_pairs(self) -> bool:
         """Whether the graph lower emits compact ``center_edge_pairs``
         (drives the torch>=2.6 unbacked-SymInt export guard).
@@ -390,10 +394,6 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
 
     def supports_ranked_graph(self) -> bool:
         """Whether the atomic model can consume selected edges."""
-        return False
-
-    def supports_ranked_export(self) -> bool:
-        """Whether the graph program can trace the selected neighborhood."""
         return False
 
     def ranked_edge_precision(self) -> str | None:
@@ -479,20 +479,9 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             self.pair_excl = PairExcludeMask(self.get_ntypes(), self.pair_exclude_types)
 
     def atomic_output_def(self) -> FittingOutputDef:
-        old_def = self.fitting_output_def()
-        old_list = list(old_def.get_data().values())
-        return FittingOutputDef(
-            old_list  # noqa:RUF005
-            + [
-                OutputVariableDef(
-                    name="mask",
-                    shape=[1],
-                    reducible=False,
-                    r_differentiable=False,
-                    c_differentiable=False,
-                )
-            ]
-        )
+        """Attach the validity mask on the same axis as the fitted outputs."""
+        outputs = self.fitting_output_def().get_data()
+        return FittingOutputDef([*outputs.values(), do_mask(outputs)["mask"]])
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
@@ -536,11 +525,8 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         aparam: Array | None = None,
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
-        *,
-        embedding_output: str | None = None,
-        node_mask: Array | None = None,
     ) -> dict[str, Array]:
-        """Evaluate site predictions or features on a bounded neighbor list.
+        """Evaluate site predictions on a preselected neighbor list.
 
         Parameters
         ----------
@@ -563,52 +549,36 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             non-parallel inference (default).
         charge_spin
             Frame-level charge and spin conditions.
-        embedding_output
-            Select the descriptor, atomic feature or all embeddings instead
-            of predictions for an atomic model with a learned descriptor.
-        node_mask
-            Sites counted by an enclosing model in the structural feature,
-            with shape (nf, nloc). A site must also pass this model's mask.
 
         Returns
         -------
         ret_dict
-            Atomic predictions and a validity mask with shape (nf, nloc),
-            or the requested features. Padded sites have zero features.
-            Excluded atoms retain their features but do not contribute to
-            the structural sum.
+            Atomic predictions and a validity mask with shape (nf, nloc).
 
         """
         xp = array_api_compat.array_namespace(extended_coord, extended_atype, nlist)
         _, nloc, _ = nlist.shape
-        atype = xp_take_first_n(extended_atype, 1, nloc)
         self._assert_nlist_pair_excluded(nlist, extended_atype)
 
         ext_atom_mask = self.make_atom_mask(extended_atype)
-        atom_mask = xp_take_first_n(ext_atom_mask, 1, nloc)
         safe_atype = xp.where(ext_atom_mask, extended_atype, 0)
-        embedding: dict[str, Any] = {}
-        if embedding_output is not None:
-            embedding["embedding_output"] = embedding_output
-            if embedding_output == "all":
-                counted = atom_mask if node_mask is None else atom_mask & node_mask
-                embedding["node_mask"] = self._exclude_atoms(
-                    counted, xp_take_first_n(safe_atype, 1, nloc)
-                )
+        atype = xp_take_first_n(safe_atype, 1, nloc)
+        atom_mask = xp_take_first_n(ext_atom_mask, 1, nloc)
+        # Complete frames retain negative types until tokenization. A real
+        # atom can have no neighbors after pair exclusions.
         ret_dict = self.forward_atomic(
             extended_coord,
-            safe_atype,
+            extended_atype if self.requires_complete_frames() else safe_atype,
             nlist,
             mapping=mapping,
             fparam=fparam,
             aparam=aparam,
             comm_dict=comm_dict,
             charge_spin=charge_spin,
-            **embedding,
         )
-        if embedding_output is not None:
-            return self._mask_embeddings(ret_dict, atom_mask)
-        return self._finalize_atomic_ret(ret_dict, atom_mask, atype)
+        return self._finalize_atomic_ret(
+            ret_dict, self._exclude_atoms(atom_mask, atype), atype
+        )
 
     def _exclude_atoms(self, mask: Array, safe_atype: Array) -> Array:
         """Count only non-excluded sites among the real, owned atoms."""
@@ -701,16 +671,12 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         topologies: dict[str, Any] | None = None,
         node_mask: Array | None = None,
     ) -> dict:
-        """Graph analogue of :meth:`forward_common_atomic` on the flat node axis.
+        """Predict calibrated atomic outputs on the flat node axis.
 
-        The node axis is flat ``(N,)`` (``N = sum(graph.n_node)``); masking and
-        out-stat operate per node. Reuses :meth:`_finalize_atomic_ret`, so
-        virtual-atom masking, ``atom_excl`` and ``apply_out_stat`` match the dense
-        path. Model-level ``pair_exclude_types`` is applied at graph BUILD time
-        (decision #18) — folded into ``graph.edge_mask`` by the NeighborGraph
-        builder (Python) or ``applyPairExclusion`` (C++), NOT here; this method
-        consumes a pre-excluded graph. Descriptor-level ``exclude_types`` is
-        handled inside the descriptor's ``call_graph`` (graph-native).
+        The graph builder records model-level pair exclusions in
+        ``graph.edge_mask``. Each descriptor applies its own exclusions.
+        Ownership, padding and atom exclusions define which nodes contribute
+        to the physical outputs and any long-range interactions.
 
         Parameters
         ----------
@@ -734,8 +700,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         comm_dict
             MPI communication metadata forwarded to :meth:`forward_atomic_graph`
             (and, from there, the descriptor's ``call_graph``). ``None`` for
-            non-parallel inference (default). Mirrors :meth:`forward_common_atomic`'s
-            ``comm_dict`` on the dense route.
+            non-parallel inference (default).
         topologies
             the topologies of :meth:`required_topologies` by name, built on the
             node axis of ``graph``; ``None`` when none is required.
@@ -764,7 +729,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             topologies=topologies,
             node_mask=output_mask,
         )
-        return self._finalize_atomic_ret(ret_dict, output_mask, atype)
+        return self._finalize_atomic_ret(ret_dict, output_mask, atype_clamped)
 
     def forward_common_embedding_graph(
         self,
@@ -930,10 +895,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             raise AssertionError(
                 f"forward_common_atomic received a nlist that is NOT "
                 f"pair-excluded: {n_leak} excluded-type neighbour(s) still "
-                "present. Model-level pair_exclude_types is a nlist-BUILD "
-                "transform (decision #18/A4) -- apply it at neighbor-list build "
-                "(Python builders / C++ applyPairExclusionNlist); this seam does "
-                "not re-apply it."
+                "present. Apply pair_exclude_types when building the neighbor list."
             )
 
     def _assert_graph_pair_excluded(self, graph: "NeighborGraph", atype: Array) -> None:
@@ -970,28 +932,23 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             raise AssertionError(
                 f"forward_common_atomic_graph received a graph that is NOT "
                 f"pair-excluded: {n_leak} excluded-type edge(s) still active. "
-                "Model-level pair_exclude_types is a graph-BUILD transform "
-                "(decision #18) -- apply it at graph build (Python builders / "
-                "C++ applyPairExclusion); this seam does not re-apply it."
+                "Apply pair_exclude_types when building the graph."
             )
 
     def _finalize_atomic_ret(
         self, ret_dict: dict, atom_mask: Array, atype: Array
     ) -> dict:
-        """Apply out-stat, atom exclusion and virtual-atom zeroing; set ``mask``.
-
-        Shared by the dense (:meth:`forward_common_atomic`, ``(nf, nloc)`` leading
-        dims) and graph (:meth:`forward_common_atomic_graph`, flat ``(N,)`` leading
-        dim) wrappers -- leading-dim-agnostic.
+        """Calibrate outputs and zero every inactive row.
 
         Parameters
         ----------
         ret_dict
             the raw per-atom result dict from ``forward_atomic``/``forward_atomic_graph``
         atom_mask
-            the real-atom mask, True for real and False for virtual atoms. leading dims
+            Mask of real, owned and non-excluded nodes with shape (N,) or
+            (nf, nloc).
         atype
-            the local atom types, used for out-stat and ``atom_excl``. leading dims
+            Valid type indices on the same axes, including padded nodes.
 
         Returns
         -------
@@ -1001,14 +958,8 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
 
         """
         xp = array_api_compat.array_namespace(atype)
-        safe_atype = xp.where(
-            self.make_atom_mask(atype),
-            atype,
-            xp.zeros_like(atype),
-        )
-        ret_dict = self.apply_out_stat(ret_dict, safe_atype)
-        atom_mask = self._exclude_atoms(atom_mask, safe_atype)
-        lead = atom_mask.shape  # (nf, nloc) dense | (N,) graph
+        ret_dict = self.apply_out_stat(ret_dict, atype)
+        lead = atom_mask.shape
         for kk in ret_dict.keys():
             out = ret_dict[kk]
             # explicit trailing product (NOT -1): a zero-atom forward (nloc==0)
@@ -1165,6 +1116,8 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         bias_adjust_mode: str = "change-by-statistic",
         observed_type: list[str] | None = None,
         preset_out_bias: dict | None = None,
+        *,
+        atomic_forward: Callable[..., dict[str, Array]] | None = None,
     ) -> None:
         """Change the output bias according to the input data and the pretrained model.
 
@@ -1201,6 +1154,9 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         observed_type : list[str], optional
             The elements that occur in the data; derived from the sample when
             not given.
+        atomic_forward
+            The enclosing model's predictor on the label axis. A standalone
+            atomic model uses its own neighborhood by default.
         """
         from deepmd.dpmodel.stats.bias import (
             collect_observed_types,
@@ -1216,7 +1172,9 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             else self.preset_out_bias
         )
         distinguish_types = self.get_compute_stats_distinguish_types()
-        check_preset_out_bias(preset, self.bias_keys, distinguish_types)
+        self._check_output_bias(preset, distinguish_types)
+        if not self.uses_output_statistics:
+            return
         sampled = sample_merged
         # A per-call override must not propagate a corrupt checkpoint baseline.
         if change and preset_out_bias is not None and self.preset_out_bias:
@@ -1251,7 +1209,11 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         # === Step 2. Outputs fitted from the data ===
         # The fitted statistics are absolute biases in 'set-by-statistic' mode and
         # shifts of the stored bias in 'change-by-statistic' mode.
-        forward = self._get_forward_wrapper_func() if change else None
+        forward = (
+            self._get_forward_wrapper_func(atomic_forward=atomic_forward)
+            if change
+            else None
+        )
         out_bias, out_std = compute_output_stats(
             sampled,
             self.get_ntypes(),
@@ -1287,27 +1249,68 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         self.out_bias = out_bias_data
         self.out_std = out_std_data
 
-    def _get_forward_wrapper_func(
+    def _predict_for_bias(
         self,
+        coord: Array,
+        atype: Array,
+        box: Array | None,
+        fparam: Array | None,
+        aparam: Array | None,
+        charge_spin: Array | None,
+        spin: Array | None,
         *,
-        graph_batch: Callable[..., tuple["NeighborGraph", Array, Array | None]]
-        | None = None,
-    ) -> Callable[..., dict[str, np.ndarray]]:
-        """Predict atomic outputs in the rectangular layout of the bias sample.
+        bounded_neighbors: bool | None = None,
+    ) -> dict[str, Array]:
+        """Predict on the atomic graph at the precision of the bias sample."""
+        from deepmd.dpmodel.model.make_model import (
+            build_batch_graph,
+            prepare_graph_fields,
+            restore_model_output,
+        )
 
-        Parameters
-        ----------
-        graph_batch
-            Build the model's geometry and return the graph, its flat types,
-            and the node map into the physical bias sample.
-        """
-        from deepmd.dpmodel.neighbor.graph import (
-            build_neighbor_graph,
-            expand_node_values,
+        # The enclosing model owns both the selection limit and the ordering
+        # after exclusions. Direct atomic calls retain holes in the given rows.
+        full_graph = (
+            self.uses_graph_lower()
+            if bounded_neighbors is None
+            else not bounded_neighbors
         )
-        from deepmd.dpmodel.neighbor.nlist import (
-            extend_input_and_build_neighbor_list,
+        if spin is not None and not full_graph:
+            raise NotImplementedError(
+                "Native-spin output-bias calibration requires a "
+                "NeighborGraph with the full neighborhood."
+            )
+        nframes, nloc = atype.shape
+        graph, types, index = build_batch_graph(
+            self,
+            coord,
+            atype,
+            box,
+            method="dense" if full_graph else None,
+            preserve_holes=True if bounded_neighbors is None else None,
         )
+        atom_params, moments, topologies = prepare_graph_fields(
+            self, graph, types, index, coord, box, aparam, spin
+        )
+        result = self.forward_common_atomic_graph(
+            graph,
+            types,
+            fparam=fparam,
+            aparam=atom_params,
+            charge_spin=charge_spin,
+            spin=moments,
+            topologies=topologies,
+        )
+        return restore_model_output(
+            result, self.atomic_output_def().get_data(), index, nframes, nloc
+        )
+
+    def _get_forward_wrapper_func(
+        self, *, atomic_forward: Callable[..., dict[str, Array]] | None = None
+    ) -> Callable[..., dict[str, np.ndarray]]:
+        """Evaluate bias samples on the model device and return NumPy arrays."""
+        if atomic_forward is None:
+            atomic_forward = self._predict_for_bias
 
         def model_forward(
             coord: np.ndarray,
@@ -1318,108 +1321,22 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             charge_spin: np.ndarray | None = None,
             spin: np.ndarray | None = None,
         ) -> dict[str, np.ndarray]:
-            # Get reference array to determine the target array type and device
-            # Use out_bias as reference since it's always present
-            ref_array = self.out_bias
-            xp = array_api_compat.array_namespace(ref_array)
+            xp = array_api_compat.array_namespace(self.out_bias)
+            device = array_api_compat.device(self.out_bias)
 
-            # Convert numpy inputs to the model's array type with correct device
-            device = array_api_compat.device(ref_array)
-            coord = xp.asarray(coord, device=device)
-            atype = xp.asarray(atype, device=device)
-            if box is not None:
-                if np.allclose(box, 0.0):
-                    box = None
-                else:
-                    box = xp.asarray(box, device=device)
-            if fparam is not None:
-                fparam = xp.asarray(fparam, device=device)
-            if aparam is not None:
-                aparam = xp.asarray(aparam, device=device)
-            if charge_spin is not None:
-                charge_spin = xp.asarray(charge_spin, device=device)
-            if spin is not None:
-                spin = xp.asarray(spin, device=device)
+            def as_array(value: np.ndarray | None) -> Array | None:
+                return None if value is None else xp.asarray(value, device=device)
 
-            full_graph = self.uses_graph_lower()
-            if spin is not None and not full_graph:
-                raise NotImplementedError(
-                    "Native-spin output-bias calibration requires a "
-                    "NeighborGraph with the full neighborhood."
-                )
-            if full_graph or graph_batch is not None:
-                nframes, nloc = atype.shape
-                if full_graph:
-                    graph = build_neighbor_graph(
-                        coord, atype, box, self.get_rcut(), pair_excl=self.pair_excl
-                    )
-                    atype_flat, index = xp.reshape(atype, (-1,)), None
-                else:
-                    graph, atype_flat, index = graph_batch(coord, atype, box)
-                compact = atype_flat.shape[0] != nframes * nloc
-
-                def nodes(values: Array, width: int = 3) -> Array:
-                    rows = xp.reshape(values, (nframes * nloc, width))
-                    return xp.take(rows, index, axis=0) if compact else rows
-
-                topologies = self.build_topologies(
-                    nodes(coord),
-                    graph.n_node,
-                    box,
-                    atype=atype_flat,
-                    node_mask=atype_flat >= 0,
-                    pair_excl=self.pair_excl,
-                )
-                atomic_ret = self.forward_common_atomic_graph(
-                    graph,
-                    atype_flat,
-                    fparam=fparam,
-                    aparam=None
-                    if aparam is None
-                    else nodes(aparam, self.get_dim_aparam()),
-                    charge_spin=charge_spin,
-                    spin=None if spin is None else nodes(spin),
-                    topologies=topologies,
-                )
-                # Restore the frame and atom axes before pairing with labels.
-                if compact:
-                    atomic_ret = {
-                        key: expand_node_values(value, index, nframes * nloc)
-                        for key, value in atomic_ret.items()
-                    }
-                atomic_ret = {
-                    kk: xp.reshape(vv, (nframes, nloc, *vv.shape[1:]))
-                    for kk, vv in atomic_ret.items()
-                }
-            else:
-                self.check_nlist_lower()
-                (
-                    extended_coord,
-                    extended_atype,
-                    mapping,
-                    nlist,
-                ) = extend_input_and_build_neighbor_list(
-                    coord,
-                    atype,
-                    self.get_rcut(),
-                    self.get_sel(),
-                    mixed_types=self.mixed_types(),
-                    box=box,
-                    # exclusion is a nlist-BUILD transform (decision #18/A4);
-                    # forward_common_atomic consumes a pre-excluded nlist.
-                    pair_excl=self.pair_excl,
-                )
-                atomic_ret = self.forward_common_atomic(
-                    extended_coord,
-                    extended_atype,
-                    nlist,
-                    mapping=mapping,
-                    fparam=fparam,
-                    aparam=aparam,
-                    charge_spin=charge_spin,
-                )
-            # Convert outputs back to numpy arrays
-            return {kk: to_numpy_array(vv) for kk, vv in atomic_ret.items()}
+            result = atomic_forward(
+                xp.asarray(coord, device=device),
+                xp.asarray(atype, device=device),
+                box=None if box is None or np.allclose(box, 0.0) else as_array(box),
+                fparam=as_array(fparam),
+                aparam=as_array(aparam),
+                charge_spin=as_array(charge_spin),
+                spin=as_array(spin),
+            )
+            return {key: to_numpy_array(value) for key, value in result.items()}
 
         return model_forward
 
@@ -1463,7 +1380,9 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             The atom types. nf x nloc
 
         """
-        out_bias, out_std = self._fetch_out_stat(self.bias_keys)
+        if not self.uses_output_statistics:
+            return ret
+        out_bias, _ = self._fetch_out_stat(self.bias_keys)
         for kk in self.bias_keys:
             # nf x nloc x odims, out_bias: ntypes x odims
             ret[kk] = ret[kk] + out_bias[kk][atype]

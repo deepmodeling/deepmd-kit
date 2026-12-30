@@ -16,9 +16,6 @@ import torch
 from deepmd.pt_expt.neighbor.canonical_graph import (
     BorderPlan,
 )
-from deepmd.pt_expt.neighbor.virtual import (
-    concat_switch_virtual,
-)
 
 _registered: bool = False
 
@@ -79,40 +76,13 @@ def exchange_graph_rows(
     if site_index is None:
         return _exchange_rows(rows, comm_dict)
 
-    # Exchange both channels together so the reverse exchange accumulates
-    # each site's gradients on the corresponding site of its owner. Isolated
-    # vacuum references after the halo remain local in both directions.
-    sites = site_index.flatten()
-    packed = rows.index_select(0, sites).reshape(site_index.shape[0], 2 * rows.shape[1])
-    received = _exchange_rows(packed, comm_dict).reshape(sites.shape[0], rows.shape[1])
-    return rows.index_copy(0, sites, received)
-
-
-def exchange_extended_rows(
-    local: torch.Tensor, comm_dict: dict[str, torch.Tensor], nall: int, nloc: int
-) -> torch.Tensor:
-    """Extend local features to the neighbor-list atom axis.
-
-    The input has shape (1, nloc, W) and the result has shape (1, nall, W).
-    With virtual spin, both counts include the virtual sites. Real and
-    virtual rows share one physical exchange and retain their separate
-    local and ghost blocks in the result.
-    """
-    if local.shape[0] != 1:
-        raise RuntimeError(
-            f"Exchange with comm_dict only supports nf=1 (got nf={local.shape[0]})."
-        )
-    rows = local[0]
-    has_spin = "has_spin" in comm_dict
-    if has_spin:
-        nloc, nall = nloc // 2, nall // 2
-        rows = torch.cat(rows.split([nloc, nloc]), dim=1)
-    padded = torch.nn.functional.pad(rows, (0, 0, 0, nall - nloc))
-    exchanged = _exchange_rows(padded, comm_dict).unsqueeze(0)
-    if has_spin:
-        real, virtual = exchanged.split([local.shape[-1], local.shape[-1]], dim=2)
-        return concat_switch_virtual(real, virtual, nloc)
-    return exchanged
+    # The exchange packs each atom's two sites into one feature row.
+    # Keeping the atom axis intact in both directions prevents Inductor
+    # from specializing its length when repartitioning (2*M, W) as (M, 2*W).
+    # Isolated vacuum references outside site_index remain local.
+    paired = rows[site_index]
+    received = _exchange_rows(paired.flatten(1), comm_dict)
+    return rows.index_put((site_index,), received.reshape_as(paired))
 
 
 def _check_underlying_ops_loaded() -> None:

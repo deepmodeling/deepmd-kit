@@ -36,6 +36,9 @@ from deepmd.data.fields import (
 from deepmd.data.system import (
     DeepmdDataSystem,
 )
+from deepmd.dpmodel.train.data import (
+    get_additional_data_requirement,
+)
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
 )
@@ -383,7 +386,7 @@ class TestTraining(unittest.TestCase):
         cls.data_dir = data_dir
 
     def test_trainer_installs_resolved_graph_method(self) -> None:
-        """The trainer installs the concrete graph backend on graph models."""
+        """Automatic search uses all pairs when the NV backend is unavailable."""
         config = _make_config(self.data_dir)
         config["model"]["descriptor"] = copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN)
         config = update_deepmd_input(config, warning=False)
@@ -394,14 +397,20 @@ class TestTraining(unittest.TestCase):
             return_value=False,
         ):
             trainer = get_trainer(config)
+        self.addCleanup(trainer._close_data_systems)
         self.assertEqual(trainer.model.neighbor_graph_method, "dense")
 
-    def test_explicit_graph_method_rejects_ineligible_model(self) -> None:
+    def test_bounded_neighbor_search(self) -> None:
+        """Bounded models accept all-pairs search and reject the NV backend."""
         config = _make_config(self.data_dir)
-        config["training"]["neighbor_graph_method"] = "nv"
+        config["training"]["neighbor_graph_method"] = "dense"
         config = update_deepmd_input(config, warning=False)
         config = normalize(config)
-        with self.assertRaisesRegex(ValueError, "graph-native training"):
+        trainer = get_trainer(copy.deepcopy(config))
+        self.addCleanup(trainer._close_data_systems)
+        self.assertEqual(trainer.model.neighbor_graph_method, "dense")
+        config["training"]["neighbor_graph_method"] = "nv"
+        with self.assertRaisesRegex(ValueError, "full-neighborhood model"):
             get_trainer(config)
 
     def test_supported_optimizers_construct(self) -> None:
@@ -744,13 +753,7 @@ class TestTraining(unittest.TestCase):
 
     @REQUIRES_SUPPORTED_COMPILE
     def test_training_loop_compiled_zbl(self) -> None:
-        """Run compiled training of a composition on the dense route.
-
-        The tabulated pair potential has no graph lower, so the composition
-        trains through the dense compiled forward; it has no single fitting
-        net, so the buffers that forward reads per call belong to its atomic
-        model alone.
-        """
+        """Compile the learned and tabulated potentials on a shared bounded graph."""
         config = _make_config(self.data_dir, numb_steps=5)
         config["model"] = {
             # The table carries three element columns.
@@ -1159,84 +1162,21 @@ class TestMinPairDistFilter(unittest.TestCase):
         self._run(body)
 
 
-class TestAdditionalDataRequirement(unittest.TestCase):
-    """Cover both branches of fparam handling in get_additional_data_requirement.
-
-    A dataset without ``fparam.npy`` uses the model's ``default_fparam``.
-    Substituting zero for a nonzero default would introduce a constant
-    offset after normalization.
-    """
-
-    def test_has_default_fparam(self) -> None:
-        """has_default_fparam==True: must=False and default broadcasts the model value."""
-        from deepmd.dpmodel.train.data import (
-            get_additional_data_requirement,
-        )
-
-        class _M:
-            def get_dim_fparam(self) -> int:
-                return 2
-
-            def get_dim_aparam(self) -> int:
-                return 0
-
-            def has_default_fparam(self) -> bool:
-                return True
-
-            def get_default_fparam(self) -> list[float]:
-                return [0.0, 1.0]
-
-            def has_spin(self) -> bool:
-                return False
-
-            def has_chg_spin_ebd(self) -> bool:
-                return False
-
-        reqs = get_additional_data_requirement(_M())
-        self.assertEqual(len(reqs), 1)
-        fparam_req = reqs[0]
-        self.assertEqual(fparam_req.key, "fparam")
-        self.assertEqual(fparam_req.ndof, 2)
-        self.assertFalse(fparam_req.must)
-        self.assertEqual(fparam_req.source_policy, "default")
-        # default is the model's default_fparam, not 0.0
-        self.assertNotIsInstance(fparam_req.default, float)
-        import numpy as np
-
-        np.testing.assert_array_equal(np.asarray(fparam_req.default), [0.0, 1.0])
-
-    def test_no_default_fparam(self) -> None:
-        """has_default_fparam==False: must=True (data file must exist) and default=0.0."""
-        from deepmd.dpmodel.train.data import (
-            get_additional_data_requirement,
-        )
-
-        class _M:
-            def get_dim_fparam(self) -> int:
-                return 2
-
-            def get_dim_aparam(self) -> int:
-                return 0
-
-            def has_default_fparam(self) -> bool:
-                return False
-
-            def get_default_fparam(self) -> None:
-                return None
-
-            def has_spin(self) -> bool:
-                return False
-
-            def has_chg_spin_ebd(self) -> bool:
-                return False
-
-        reqs = get_additional_data_requirement(_M())
-        self.assertEqual(len(reqs), 1)
-        fparam_req = reqs[0]
-        self.assertEqual(fparam_req.key, "fparam")
-        self.assertTrue(fparam_req.must)
-        self.assertEqual(fparam_req.default, 0.0)
-        self.assertEqual(fparam_req.source_policy, "tracked")
+@pytest.mark.parametrize("default", [None, [0.0, 1.0]])
+def test_fparam_data_requirement(default: list[float] | None) -> None:
+    """Frame parameters are mandatory unless the fitting supplies a default."""
+    params = energy_model_params()
+    params["fitting_net"].update(numb_fparam=2, numb_aparam=0, default_fparam=default)
+    (field,) = get_additional_data_requirement(get_model(params))
+    assert field.key == "fparam"
+    assert field.ndof == 2
+    assert field.must is (default is None)
+    if default is None:
+        assert field.source_policy == "tracked"
+        assert field.default == 0.0
+    else:
+        assert field.source_policy == "default"
+        np.testing.assert_array_equal(field.default, default)
 
 
 class TestRestart(unittest.TestCase):
@@ -1255,10 +1195,13 @@ class TestRestart(unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(workdir.name)
 
-    def test_disable_graph_lower_persists_across_restart(self) -> None:
-        """A restart preserves the descriptor's explicit graph opt-out."""
+    def test_bounded_neighbors_persist_across_restart(self) -> None:
+        """A restart preserves the descriptor's explicit neighbor limit."""
         config = _make_config(self.data_dir, numb_steps=1)
         config["model"]["descriptor"] = copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN)
+        # The trainer resolves search at construction. All-pairs search supports
+        # both neighborhoods when the descriptor switches to its saved limit.
+        config["training"]["neighbor_graph_method"] = "dense"
         config = normalize(update_deepmd_input(config, warning=False))
         trainer = get_trainer(copy.deepcopy(config))
         descriptor = trainer.model.atomic_model.descriptor
@@ -1268,9 +1211,13 @@ class TestRestart(unittest.TestCase):
         trainer.run()
 
         self.assertTrue(Path("model.ckpt.pt").exists())
-        config["training"].update(numb_steps=2, save_freq=2)
+        config["training"].update(
+            numb_steps=2, save_freq=2, neighbor_graph_method="auto"
+        )
         resumed = get_trainer(config, restart_model="model.ckpt.pt")
         self.assertFalse(resumed.model.atomic_model.descriptor.uses_graph_lower())
+        resumed.run()
+        self.assertTrue(Path("model.ckpt-2.pt").exists())
 
     def _run_to_checkpoint(
         self, steps: int, *, start: int = 0, compile_model: bool = False
@@ -1414,9 +1361,8 @@ def _create_small_system(
 class TestCompiledVaryingNatoms(unittest.TestCase):
     """Test compiled training with systems of different atom counts.
 
-    Uses the 192-atom ``data_0`` alongside a synthetic 6-atom system so that
-    different ``nloc`` / ``nall`` appear across steps, exercising the
-    dynamic-shape compile path.
+    Alternating the 192-atom ``data_0`` and a synthetic 6-atom system
+    varies the node and edge counts in a single compiled graph.
 
     ``dp_random.choice`` is mocked to alternate [0, 1, 0, 1, ...] so that
     both systems are guaranteed to be sampled.
@@ -1472,23 +1418,13 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
         *,
         neighbor_graph_method: str | None = None,
     ) -> None:
-        """Per-step compiled-vs-uncompiled comparison for the given descriptor.
+        """Compare compiled and eager trajectories over changing batch shapes.
 
-        The loss config has ``start_pref_f=1000`` and ``start_pref_v=1.0``,
-        so ``loss.backward()`` propagates through ``F = -dE/dr`` (computed
-        via ``autograd.grad(..., create_graph=True)``); the per-parameter
-        grad comparison therefore exercises the second-order derivative
-        ``d^2 E / (dr d theta)`` on each step at each system size.
-
-        Verifies multi-step training-trajectory equivalence: weights are
-        synced once at the start, then both trainers step their own Adam
-        states forward.  All assertions use the strict
-        ``atol=rtol=1e-10`` tolerance; if a descriptor's compiled path
-        cannot meet that on float64 the descriptor has a real numerical
-        problem (see the DPA1 limitation note where this happened).
-
-        DPA1 without attention exercises the graph lower. SeA exercises
-        the dense neighbor-list lower.
+        Both trainers start from identical weights and update independent
+        Adam states. Backpropagating through ``F = -dE/dr`` exercises the
+        mixed derivative ``d^2 E / (dr d theta)`` at every step, including
+        changes in the number of atoms and edges. DPA1 uses a full
+        neighborhood and SE-A uses a bounded neighborhood.
         """
         nsteps = 4
         # Alternate between system 0 (192 atoms) and system 1 (6 atoms)
@@ -1533,19 +1469,7 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
         self._check_varying_natoms()  # uses default se_e2_a from _make_config
 
     def test_compiled_matches_uncompiled_varying_natoms_dpa1_no_attn(self) -> None:
-        """DPA1 (attn_layer=0): compiled vs uncompiled match (GRAPH lower).
-
-        The pt_expt eager default for dpa1(attn_layer=0) is the carry-all GRAPH
-        forward, and the compiled path now compiles the matching GRAPH lower
-        (``forward_common_lower_graph``) -- so eager==compiled and the
-        multi-step varying-natoms trajectory (predictions + per-parameter grads
-        + loss) agrees to the strict ``atol=rtol=1e-10`` tolerance.
-
-        DPA1 with attention layers is intentionally not covered: the
-        compiled se_atten path is hardware-sensitive on multi-threaded
-        CPUs (parallel reduction order diverges from eager above the
-        1e-10 tolerance). Compiling with attention emits a warning.
-        """
+        """DPA1 without attention retains all cutoff edges across batch sizes."""
         self._check_varying_natoms(
             _DESCRIPTOR_DPA1_NO_ATTN, neighbor_graph_method="dense"
         )

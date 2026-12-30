@@ -88,6 +88,7 @@ class ModelWrapper(ModelState):
         aparam: torch.Tensor | None = None,
         do_atomic_virial: bool = False,
         charge_spin: torch.Tensor | None = None,
+        grid: torch.Tensor | None = None,
         n_node: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor | None]:
         model = self.model[task_key]
@@ -108,6 +109,8 @@ class ModelWrapper(ModelState):
         }
         if model.has_spin():
             input_dict["spin"] = spin
+        if grid is not None:
+            input_dict["grid"] = grid
         method = getattr(objective, "hessian_method", None)
         precision = (
             self.matmul_precision.projected(method)

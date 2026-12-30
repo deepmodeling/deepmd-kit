@@ -196,6 +196,9 @@ class OutputVariableDef:
           If the derivatives of variable have magnetic parts.
     intensive : bool
           It indicates whether the fitting property is intensive or extensive.
+    query : bool
+          Each output row belongs to a query point in the frame. The graph
+          stores query rows as nodes alongside the physical atoms.
     """
 
     def __init__(
@@ -210,20 +213,23 @@ class OutputVariableDef:
         r_hessian: bool = False,
         magnetic: bool = False,
         intensive: bool = False,
+        query: bool = False,
     ) -> None:
         self.name = name
         self.shape = list(shape)
         self.output_size = math.prod(self.shape)
         self.atomic = atomic
+        if query and not atomic:
+            raise ValueError("Query outputs require a node axis.")
+        self.query = query
         self.reducible = reducible
         self.r_differentiable = r_differentiable
         self.c_differentiable = c_differentiable
-        self.intensive = intensive
         if self.c_differentiable and not self.r_differentiable:
             raise ValueError("c differentiable requires r_differentiable")
         if self.reducible and not self.atomic:
             raise ValueError("a reducible variable should be atomic")
-        if self.intensive and not self.reducible:
+        if intensive and not self.reducible:
             raise ValueError("an intensive variable should be reducible")
         self.category = category
         self.r_hessian = r_hessian
@@ -238,6 +244,10 @@ class OutputVariableDef:
     @property
     def size(self) -> int:
         return self.output_size
+
+    def is_query_output(self) -> bool:
+        """Whether the public node axis enumerates query points."""
+        return self.query
 
     def is_node_output(self) -> bool:
         """Whether one node index selects a complete output value.
@@ -261,6 +271,7 @@ class OutputVariableDef:
             r_hessian=self.r_hessian,
             magnetic=self.magnetic,
             intensive=self.intensive,
+            query=self.query,
         )
 
     def squeeze(self, dim: int) -> None:
@@ -611,6 +622,7 @@ def do_mask(
     # for deep eval when has atomic mask
     def_mask["mask"] = OutputVariableDef(
         name="mask",
+        query=any(field.query for field in def_outp_data.values()),
         shape=[1],
         reducible=False,
         r_differentiable=False,

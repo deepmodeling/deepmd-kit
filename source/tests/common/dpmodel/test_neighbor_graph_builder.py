@@ -114,6 +114,42 @@ def test_candidate_ranking_uses_original_width(backend: str) -> None:
     np.testing.assert_array_equal(slots, [0, 1, 2, 0, 1, 2])
 
 
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_bounded_self_images_with_left_handed_cell(backend: str) -> None:
+    """Exchanging two lattice vectors preserves all four in-plane self images."""
+    xp = np if backend == "numpy" else pytest.importorskip("torch")
+    coord = xp.zeros((1, 1, 3), dtype=xp.float64)
+    atype = xp.zeros((1, 1), dtype=xp.int64)
+    cell = np.diag([5.0, 5.0, 12.0])
+    expected = [(-5, 0, 0), (0, -5, 0), (0, 5, 0), (5, 0, 0)]
+    for box in (cell, cell[[1, 0, 2]]):
+        graph = build_bounded_graph(
+            coord, atype, xp.asarray(box[None]), 6.0, 30, edge_dtype=coord.dtype
+        )
+        vectors = np.asarray(graph.edge_vec[graph.edge_mask])
+        assert sorted(map(tuple, vectors)) == expected
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_bounded_image_tie_in_skew_cell(backend: str) -> None:
+    """Wrapping the body center preserves an exact tie at the mixed limit."""
+    xp = np if backend == "numpy" else pytest.importorskip("torch")
+    cell = np.array([[2.0, 0.0, 0.0], [0.5, 3.0, 0.0], [0.5, 0.5, 3.0]])
+    types = xp.zeros((1, 2), dtype=xp.int64)
+    # Two self images precede four equidistant images of atom 1. Among
+    # the latter, shift (0, -1, 0) precedes (0, 0, -1) in the first shell.
+    for dy in (0.0, -(2.0**-20), 2.0**-20):
+        source = cell.sum(axis=0) / 2 + [0.0, dy, 0.0]
+        coord = xp.asarray(np.stack((np.zeros(3), source))[None])
+        graph = build_bounded_graph(
+            coord, types, xp.asarray(cell[None]), 2.25, 3, edge_dtype=None
+        )
+        expected = source - cell[2 if dy < 0 else 1]
+        np.testing.assert_array_equal(graph.edge_index[:, 2], [1, 0])
+        np.testing.assert_array_equal(graph.edge_vec[2], expected)
+        np.testing.assert_array_equal(graph.selection.sources[2], expected)
+
+
 class TestNeighborGraphBuilder(unittest.TestCase):
     def setUp(self) -> None:
         self.rcut = 4.0

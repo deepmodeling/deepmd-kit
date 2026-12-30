@@ -233,11 +233,11 @@ const deepmd::Runtime* load_runtime() {
       continue;
     }
 #if defined(_WIN32)
-    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v1)>(
-        GetProcAddress(reinterpret_cast<HMODULE>(handle), "deepmd_runtime_v1"));
+    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v2)>(
+        GetProcAddress(reinterpret_cast<HMODULE>(handle), "deepmd_runtime_v2"));
 #else
-    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v1)>(
-        dlsym(handle, "deepmd_runtime_v1"));
+    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v2)>(
+        dlsym(handle, "deepmd_runtime_v2"));
 #endif
     if (entry) {
       if (const auto* runtime = entry(deepmd::kRuntimeCxxAbi)) {
@@ -247,7 +247,7 @@ const deepmd::Runtime* load_runtime() {
       }
       errors << "\n  " << path << ": incompatible C++ ABI";
     } else {
-      errors << "\n  " << path << ": missing deepmd_runtime_v1";
+      errors << "\n  " << path << ": missing deepmd_runtime_v2";
     }
     close_library(handle);
   }

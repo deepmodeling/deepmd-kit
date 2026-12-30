@@ -86,29 +86,6 @@ def supports_invariant_head(fitting: Any, *, gated: bool = False) -> bool:
 _PRECISION = {None: 0, torch.bfloat16: 1, torch.float16: 2}
 
 
-@cache
-def available(namespace: str) -> bool:
-    """Check the CUDA training ABI once per statically registered engine.
-
-    The native library registers all three sweep pairs together. Selection
-    precedes the batch's loss request, which determines the pair it executes.
-    """
-    return all(
-        operator_available(name, namespace=namespace, device="cuda")
-        for name in (
-            "value_fwd",
-            "value_bwd",
-            "energy_force_fwd",
-            "energy_force_bwd",
-            "coupled_fwd",
-            "coupled_bwd",
-        )
-    ) and all(
-        operator_available(name, namespace="deepmd_train", device="cuda")
-        for name in ("nodes", "assemble", "output_seed")
-    )
-
-
 def supports_weight(weight: torch.Tensor | None, device: torch.device) -> bool:
     """Check the native weight storage independently of the compute precision."""
     return (
@@ -147,6 +124,34 @@ class Outputs(NamedTuple):
     @property
     def physical(self) -> bool:
         return bool(self.derivatives)
+
+
+@cache
+def available(
+    namespace: str, outputs: Outputs, *, long_range: bool, backward: bool
+) -> bool:
+    """Check only the CUDA operators used by this output and gradient request.
+
+    Long-range values consume node features from the value sweep. Physical
+    derivatives also require the long-range response during the sweep.
+    A descriptor-only head leaves assembly and its pullback to PyTorch.
+    """
+    sweep = "value"
+    if outputs.physical:
+        sweep = "coupled" if long_range else "energy_force"
+    directions = ("fwd", "bwd") if backward else ("fwd",)
+    helpers = ("nodes",)
+    if outputs.head != Head.DESCRIPTOR:
+        helpers += ("assemble",)
+        if backward and (outputs.atomic or outputs.reduced):
+            helpers += ("output_seed",)
+    return all(
+        operator_available(f"{sweep}_{direction}", namespace=namespace, device="cuda")
+        for direction in directions
+    ) and all(
+        operator_available(name, namespace="deepmd_train", device="cuda")
+        for name in helpers
+    )
 
 
 class Layout:

@@ -6,6 +6,9 @@ from pathlib import (
     Path,
 )
 
+from deepmd.dpmodel.model.base_model import (
+    model_uses_bounded_neighbors,
+)
 from deepmd.pt_expt.checkpoint import (
     load_model_state,
 )
@@ -14,9 +17,6 @@ from deepmd.pt_expt.export import (
 )
 from deepmd.pt_expt.export.compress import (
     compress_model,
-)
-from deepmd.pt_expt.export.snapshot import (
-    deployment_lower,
 )
 from deepmd.pt_expt.model.checkpoint import (
     restore_checkpoint,
@@ -33,7 +33,6 @@ def export_checkpoint(
     lower_kind: str,
     with_comm: bool,
     compress: bool,
-    atomic_virial: bool = False,
 ) -> list[str]:
     """Export the selected head and return the artifact's method citation keys."""
     checkpoint = Path(model)
@@ -45,22 +44,16 @@ def export_checkpoint(
         load_model_state(str(checkpoint)), head, require_head=True
     )
     m = selected.model.eval()
-    form = deployment_lower(m, lower_kind, prefer_graph=True)
     if not output.endswith((".pte", ".pt2")):
-        suffix = ".pt2" if form == "graph" else ".pte"
+        bounded = lower_kind == "nlist" or model_uses_bounded_neighbors(m)
+        suffix = ".pte" if bounded else ".pt2"
         output = str(Path(output).with_suffix(suffix))
-    # Preserve the selected neighborhood. Only a graph chosen for AOTI
-    # can specialize its storage layout on the final snapshot.
-    if lower_kind == "auto" and (form == "nlist" or not output.endswith(".pt2")):
-        lower_kind = form
 
-    do_atomic_virial = atomic_virial or form == "graph"
     if compress:
         return compress_model(
             m,
             output,
             model_def_script=selected.params,
-            do_atomic_virial=do_atomic_virial,
             lower_kind=lower_kind,
             with_comm=with_comm,
         )
@@ -68,7 +61,6 @@ def export_checkpoint(
     keys = serialization.deserialize_to_file(
         output,
         serialization.serialize_model(m, selected.params),
-        do_atomic_virial=do_atomic_virial,
         lower_kind=lower_kind,
         with_comm=with_comm,
     )

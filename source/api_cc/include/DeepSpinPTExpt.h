@@ -3,10 +3,14 @@
 
 #include <torch/torch.h>
 
+#include <map>
+#include <memory>
+
 #include "DeepSpin.h"
 
 namespace deepmd::ptexpt {
 class ModelPackage;
+struct ProgramMetadata;
 class TempFile;
 }  // namespace deepmd::ptexpt
 
@@ -16,8 +20,7 @@ class AOTIModelPackageLoader;
 
 namespace deepmd {
 /**
- * @brief PyTorch Exportable (AOTInductor .pt2) implementation for Deep
- *Potential with spin.
+ * @brief Virtual-site spin inference with an AOTInductor graph program.
  **/
 class DeepSpinPTExpt : public DeepSpinBackend {
  public:
@@ -27,9 +30,21 @@ class DeepSpinPTExpt : public DeepSpinBackend {
  private:
   friend class ptexpt::ModelPackage;
 
-  /**
-   * @brief Evaluate with nlist (LAMMPS path — extended forces).
-   **/
+  template <typename Frame, typename T>
+  std::map<std::string, at::Tensor> run_graph(
+      Frame& frame,
+      int count,
+      const std::vector<int>& image_rows,
+      const at::Tensor& index,
+      const at::Tensor& source_ext,
+      const at::Tensor& owners,
+      const std::vector<T>& spin,
+      const std::vector<T>& fparam,
+      const std::vector<T>& aparam,
+      const std::vector<double>& charge_spin,
+      const std::vector<at::Tensor>& comm = {});
+
+  /// Evaluate external physical candidates, retaining ghost derivatives.
   template <typename VALUETYPE, typename ENERGYVTYPE>
   void compute(ENERGYVTYPE& ener,
                std::vector<VALUETYPE>& force,
@@ -48,9 +63,7 @@ class DeepSpinPTExpt : public DeepSpinBackend {
                const std::vector<VALUETYPE>& aparam,
                const std::vector<double>& charge_spin,
                const bool atomic);
-  /**
-   * @brief Evaluate without nlist (standalone — builds nlist, folds back).
-   **/
+  /// Evaluate a complete frame, folding periodic images onto their owners.
   template <typename VALUETYPE, typename ENERGYVTYPE>
   void compute(ENERGYVTYPE& ener,
                std::vector<VALUETYPE>& force,
@@ -86,7 +99,7 @@ class DeepSpinPTExpt : public DeepSpinBackend {
    **/
   void set_charge_spin(const std::vector<double>& charge_spin) override;
   void get_type_map(std::string& type_map) override;
-  bool is_aparam_nall() const override { return aparam_nall; }
+  bool is_aparam_nall() const override { return false; }
   std::vector<bool> get_use_spin() const override { return use_spin_; }
   bool has_default_fparam() const override { return has_default_fparam_; }
 
@@ -159,7 +172,6 @@ class DeepSpinPTExpt : public DeepSpinBackend {
   int dfparam;
   int daparam;
   int dchgspin;
-  bool aparam_nall;
   bool has_default_fparam_;
   std::vector<double> default_fparam_;
   std::vector<double> default_chg_spin_;
@@ -171,15 +183,11 @@ class DeepSpinPTExpt : public DeepSpinBackend {
   bool gpu_enabled;
   std::vector<std::string> type_map;
   std::vector<std::string> output_keys;
-  bool do_atomic_virial;  // whether model was exported with atomic virial corr
-  int nnei;               // expected nlist nnei dimension (= sum(sel))
-  NeighborListData nlist_data;
-  at::Tensor mapping_tensor;     // cached mapping tensor (LAMMPS path)
-  at::Tensor firstneigh_tensor;  // cached nlist tensor (LAMMPS path)
+  std::unique_ptr<const ptexpt::ProgramMetadata> program_;
+  // Only candidate indices and image owners persist between rebuilds.
+  at::Tensor edge_index_tensor, edge_index_ext_tensor, owner_tensor_;
+  at::Tensor pair_exclude_table_;
   std::unique_ptr<torch::inductor::AOTIModelPackageLoader> loader;
-  // Optional with-comm artifact for multi-rank GNN spin inference.
-  bool has_comm_artifact_ = false;
-  bool has_message_passing_ = false;
   // Per-species displacement factors for the two-site neighbor search.
   torch::Tensor virtual_scale_;
   std::unique_ptr<deepmd::ptexpt::TempFile> with_comm_tempfile_;

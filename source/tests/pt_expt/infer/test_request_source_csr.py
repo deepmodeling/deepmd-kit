@@ -240,11 +240,11 @@ def test_multi_frame_and_reciprocity_without_source_csr(reciprocal: bool) -> Non
 # ------------------------------------------------------- Gate and Vesin packing
 
 
-@pytest.mark.parametrize("kind", ["nlist", "graph"])
-def test_noncanonical_wants_source_csr(kind: str) -> None:
-    """Live dense and generic graph models retain the full source ordering."""
+@pytest.mark.parametrize("bounded", [False, True])
+def test_ordinary_graph_source_csr(bounded: bool) -> None:
+    """Only a full neighborhood needs the source ordering in ordinary graphs."""
     config = _dpa4c_config(1, False)
-    if kind == "nlist":
+    if bounded:
         config["descriptor"] = {
             "type": "se_e2_a",
             "sel": [8, 6],
@@ -254,8 +254,20 @@ def test_noncanonical_wants_source_csr(kind: str) -> None:
         }
     model = get_model(config)
     evaluator = PtExptDeepEval(model, model.model_output_def(), device="cpu")
-    assert evaluator.metadata["lower_input_kind"] == kind
-    assert evaluator._wants_source_csr(False) is True
+    assert evaluator.metadata["lower_input_kind"] == "graph"
+    assert evaluator.metadata["bounded_neighbors"] is bounded
+    coords = np.array([_GEOMETRY])
+    types = np.array([0, 1, 0, 1], dtype=np.int64)
+    if bounded:
+        graph = evaluator._bounded_batch(coords, None, types, None).graph
+        assert graph.selection is not None
+        assert graph.source_order is None
+        assert graph.source_row_ptr is None
+    else:
+        assert evaluator._wants_source_csr(False)
+        graph, *_ = evaluator._build_device_graph(coords, None, types, canonical=False)
+        assert graph.source_order is not None
+        assert graph.source_row_ptr.tolist() == [0, 3, 6, 9, 12]
 
 
 @pytest.mark.parametrize(

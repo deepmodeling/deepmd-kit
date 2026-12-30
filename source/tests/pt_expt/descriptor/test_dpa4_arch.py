@@ -34,6 +34,9 @@ from deepmd.dpmodel.elements.prior import (
 from deepmd.pt_expt.descriptor.dpa4 import (
     DescrptDPA4,
 )
+from deepmd.pt_expt.model.get_model import (
+    get_model,
+)
 
 from ...dpa4_fixtures import (
     jitter_zero_arrays,
@@ -205,6 +208,14 @@ def test_environment_embedding_carries_the_prior() -> None:
         restored.env_type_embed.element_prior.adamw_element_prior,
         embedding.env_type_embed.element_prior.adamw_element_prior,
     )
+    data["@variables"] = {
+        key: value
+        for key, value in data["@variables"].items()
+        if not key.startswith("env_type_embed.element_prior.")
+    }
+    with pytest.raises(ValueError, match="prior_features"):
+        EnvironmentInitialEmbedding.deserialize(data)
+
     plain = EnvironmentInitialEmbedding(
         ntypes=len(_PERIODIC_TYPE_MAP),
         n_radial=4,
@@ -244,6 +255,80 @@ def _output_and_gradient(
     output = descriptor(coord, atype, nlist)[0]
     output.square().sum().backward()
     return output.detach().numpy(), coord.grad.numpy()
+
+
+@pytest.mark.parametrize("preset", ["dpa4.5-nano", "dpa4c-mini"])
+def test_pretrained_element_subset(preset: str) -> None:
+    """Reordering a subset preserves learned priors, pair tables and derivatives."""
+    options = {
+        "precision": "float64",
+        "contact_clamp": 0.75,
+        "use_amp": False,
+        "seed": 17,
+    }
+    if preset == "dpa4.5-nano":
+        options.update(sel=12, random_gamma=False, use_element_prior=True)
+    model = (
+        get_model(
+            {
+                "preset": f"{preset}-v20261111",
+                "type_map": ["La", "O", "Ac", "H"],
+                "descriptor": options,
+                "fitting_net": {"precision": "float64", "seed": 17},
+                "preset_out_bias": {"energy": [-1.0, 2.0, 3.0, 0.0]},
+                "pair_exclude_types": [[0, 3], [1, 2]],
+            }
+        )
+        .cpu()
+        .eval()
+    )
+    source = model.get_descriptor()
+    source.reinit_exclude([(0, 3), (1, 2)])
+    rows = [2, 3, 0]
+    padded = [*rows, 4]
+    # A checkpoint can contain different constants from the installed tables.
+    expected = {}
+    for name, value in source.state_dict().items():
+        if name.endswith("prior_features"):
+            value.add_(0.25)
+            expected[name] = value[rows]
+        elif name.endswith(("prior_mean", "prior_scale")):
+            value.add_(0.5)
+            expected[name] = value.clone()
+        elif name.endswith("adamw_element_prior"):
+            value.fill_(0.01)
+    if preset == "dpa4.5-nano":
+        assert "type_embedding.element_prior.prior_features" in expected
+    expected["type_embedding.adam_type_embedding"] = (
+        source.type_embedding.adam_type_embedding[padded]
+    )
+    clamp = source.contact_clamp
+    clamp.edges[:-1, :-1].mul_(0.9)
+    clamp.contacts[:-1, :-1, 0].copy_(clamp.edges[:-1, :-1])
+    expected["contact_clamp.edges"] = clamp.edges[padded][:, padded]
+    expected["contact_clamp.contacts"] = clamp.contacts[padded][:, padded]
+
+    restored = type(model).deserialize(model.serialize()).cpu().eval()
+    restored.change_type_map(["Ac", "H", "La"])
+    assert restored.atomic_model.pair_exclude_types == [(2, 1)]
+    target = restored.get_descriptor()
+    assert target.exclude_types == [(2, 1)]
+    state = target.state_dict()
+    for name, value in expected.items():
+        torch.testing.assert_close(state[name], value, rtol=0, atol=0)
+    assert not target.type_embedding(None)[-1].count_nonzero()
+
+    coord = torch.tensor(descriptor_cluster(41, 5, 8, 6.0)[0].reshape(1, 5, 3))
+    types = torch.tensor([[2, 1, 0, 1, 0]])
+    reference = model(coord, torch.tensor(rows)[types], do_atomic_virial=True)
+    actual = restored(coord, types, do_atomic_virial=True)
+    for key in ("atom_energy", "energy", "force", "virial", "atom_virial"):
+        torch.testing.assert_close(actual[key], reference[key], rtol=1e-12, atol=1e-12)
+    restored.train()
+    restored(coord, types)["force"].square().sum().backward()
+    assert target.type_embedding.adam_type_embedding.grad.abs().max() > 0
+    with pytest.raises(ValueError, match="new elements"):
+        target.change_type_map(["Ac", "H", "La", "Fe"])
 
 
 def _embeddings(descriptor: DescrptDPA4) -> list[SeZMTypeEmbedding]:

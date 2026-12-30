@@ -47,7 +47,9 @@ class MFTFineTuner:
         omitted, it is inferred from the selected pretrained task.
     fitting_net_params : dict, optional
         Overrides for the selected energy fitting network. The resulting
-        architecture must match its pretrained weights.
+        architecture must match its pretrained weights. Supply ``atom_ener``
+        in the shared type order or use ``[]`` to disable subtraction at the
+        zero descriptor. Omitted references follow the checkpoint elements.
     downstream_task_type : str
         A ``"property"`` task learns a fresh fitting net with a property-only
         loss. An ``"ener"`` task starts from the auxiliary energy fitting net
@@ -141,8 +143,8 @@ class MFTFineTuner:
         self.pretrained = resolve_model_source(os.fspath(pretrained))
         self.aux_branch = aux_branch
         self.aux_prob = aux_prob
-        # Lazy: only load from ckpt when fitting_net_params is first accessed.
         self._fitting_net_params = fitting_net_params
+        self._fitting_defaults: dict = {}
         self.downstream_task_type = downstream_task_type
         self.property_name = property_name
         self.task_dim = task_dim
@@ -170,13 +172,33 @@ class MFTFineTuner:
     def fitting_net_params(self) -> dict:
         """Read the auxiliary fitting configuration only when needed."""
         if self._fitting_net_params is None:
-            _, params, _ = load_pretrained(self.pretrained, self.aux_branch)
-            self._fitting_net_params = params["fitting_net"]
+            if not self._fitting_defaults:
+                _, params, _ = load_pretrained(self.pretrained, self.aux_branch)
+                self._fitting_defaults = params["fitting_net"]
+            self._fitting_net_params = self._fitting_defaults.copy()
         return self._fitting_net_params
 
     @fitting_net_params.setter
     def fitting_net_params(self, value: dict | None) -> None:
+        # An in-place merge writes the same dictionary back to the property.
+        if value is None or value is not self._fitting_net_params:
+            self._fitting_defaults = {}
         self._fitting_net_params = value
+
+    def fitting_net_overrides(self, source: dict) -> dict:
+        """Identify user assignments and in-place edits to inherited fields.
+
+        A replacement list uses target element order even when its values
+        equal the source list. A retained list can also be edited in place,
+        so compare it with the checkpoint used for this training run.
+        """
+        return {
+            key: value
+            for key, value in (self._fitting_net_params or {}).items()
+            if key not in self._fitting_defaults
+            or value is not self._fitting_defaults[key]
+            or value != source.get(key)
+        }
 
     def fit(
         self,
@@ -203,7 +225,7 @@ class MFTFineTuner:
             self.pretrained, self.aux_branch
         )
         if self._fitting_net_params is None:
-            self.fitting_net_params = params["fitting_net"]
+            self._fitting_defaults = params["fitting_net"]
         if not self.type_map:
             self.type_map = list(params["type_map"])
         config = MFTConfigManager(self).build(params)

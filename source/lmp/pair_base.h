@@ -31,6 +31,7 @@ namespace deepmd_compat = deepmd::hpp;
 #define FLOAT_PREC double
 
 namespace LAMMPS_NS {
+int deepmd_node_rank(MPI_Comm world);
 void prepare_parameter_computes(LAMMPS* lmp);
 void invoke_parameter_compute(LAMMPS* lmp, Compute* compute, int output);
 void make_fparam_from_compute(LAMMPS* lmp,
@@ -64,7 +65,6 @@ class PairDeepBaseModel : public Pair {
   void read_restart(FILE*) override;
   double init_one(int i, int j) override;
   void print_summary(const std::string pre) const;
-  int get_node_rank();
   int get_dim_fparam() const { return dim_fparam; }
 
   std::vector<std::string> type_names;
@@ -73,7 +73,7 @@ class PairDeepBaseModel : public Pair {
  protected:
   using Keyword = bool (*)(const std::string&);
   const ModelStyle model_style;
-  virtual int model_device() { return get_node_rank(); }
+  virtual int model_device() { return deepmd_node_rank(world); }
   Keyword keywords() const;
   void reset_options();
   virtual void parse_options(int narg, char** arg, int iarg, Keyword is_key);

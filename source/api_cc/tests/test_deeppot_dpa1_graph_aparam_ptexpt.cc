@@ -1,23 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// C++ graph-route regression for numb_aparam == 2 with DISTINCT per-component
-// values (gen_dpa1.py section C).
-//
-// Two historical silent-corruption bugs on this path:
-//  1. select_real_atoms_coord under-sized the selected aparam buffer (missing
-//     the daparam factor): heap OOB write + a (1, nloc, 1)-shaped tensor whose
-//     single column then BROADCAST over all daparam columns in the padding
-//     copy_ -- finite but wrong energy/force.  A numb_aparam=1 fixture can
-//     never expose this; the distinct column values here do.
-//  2. The graph ABI carries aparam FLAT on the node axis (N, daparam);
-//     extend_graph_aparam normalizes the rectangular runtime tensor and
-//     validates the width instead of broadcasting.
-//
-// Reference values (deeppot_dpa1_graph_aparam.expected) come from an
-// INDEPENDENT nlist (dense-quartet) evaluation of the same weights with the
-// same aparam, so a match validates the graph aparam marshalling, not just
-// self-consistency.  gen_dpa1.py asserts the fixture's aparam columns are
-// non-degenerate (column swap shifts the energy), so broadcast corruption
-// cannot pass vacuously.
+// DPA1 graph inference receives two distinct parameter values per atom.
+// The bounded reference uses the same weights and parameters. Swapping
+// the columns changes the energy and exposes accidental broadcasting.
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -43,8 +27,7 @@ class TestInferDpa1GraphAparamPtExpt : public ::testing::Test {
                                   3.51,  2.51, 2.60, 4.27,  3.22, 1.56};
   std::vector<int> atype = {0, 1, 1, 0, 1, 1};
   std::vector<VALUETYPE> box = {13., 0., 0., 0., 13., 0., 0., 0., 13.};
-  // numb_aparam == 2, DISTINCT per-atom AND per-component values; must match
-  // ``aparam_vals`` in gen_dpa1.py section C (row-major per atom).
+  // The two columns follow the atom-major order used in gen_dpa1.py.
   std::vector<VALUETYPE> aparam = {0.1, 0.2, 0.3, 0.4, 0.5, 0.6,
                                    0.7, 0.8, 0.9, 1.0, 1.1, 1.2};
   std::vector<VALUETYPE> fparam = {};

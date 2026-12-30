@@ -52,6 +52,8 @@ class NeighborSelection:
     """Retain excluded positions when the input is an already selected row."""
     sources: Array | None = None
     """Image positions for children evaluating geometry at different precisions."""
+    vacant_type: int | None = None
+    """Type of vacant mixed slots, or None to read the first frame column."""
 
 
 @dataclass
@@ -92,8 +94,8 @@ class NeighborGraph:
     """(N + 1,) int64 CSR offsets into ``source_order``."""
     selection: NeighborSelection | None = field(default=None, kw_only=True)
     """Selection before pair exclusions, or None for a full neighborhood."""
-    token_positions: Array | None = field(default=None, kw_only=True)
-    """Token positions including special sites for a molecular sequence."""
+    token_mask: Array | None = field(default=None, kw_only=True)
+    """Boolean mask with shape (nf, width + 2) in original column order, including BOS and EOS."""
     coord: Array | None = field(default=None, kw_only=True)
     """Complete nonperiodic molecules evaluated directly on the flat coordinate axis."""
     destination_sorted: bool = field(default=False, kw_only=True)

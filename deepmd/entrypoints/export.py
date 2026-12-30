@@ -24,7 +24,6 @@ def _freeze(args: argparse.Namespace) -> None:
         lower_kind=args.lower_kind,
         with_comm=not args.no_comm_artifact,
         compress=args.compress,
-        atomic_virial=args.atomic_virial,
     )
 
 
@@ -89,14 +88,14 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "-o",
         "--output",
         default="frozen_model",
-        help="Output path. Without a suffix, graphs use .pt2 and fixed-size lists use .pte.",
+        help="Output path. Without a suffix, full neighborhoods use .pt2 and bounded neighborhoods use .pte.",
     )
     task_option(freeze)
     freeze.add_argument(
         "--lower-kind",
         default="auto",
         choices=("auto", "nlist", "graph"),
-        help="Select the model input. DPA4 and DPA4C require a full neighbor graph.",
+        help="Choose the graph layout. 'nlist' requests bounded neighbors where supported.",
     )
     freeze.add_argument(
         "--no-comm-artifact",
@@ -107,12 +106,6 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     freeze.add_argument(
         "--compress", action="store_true", help="Compress the model before export."
     )
-    freeze.add_argument(
-        "--atomic-virial",
-        action="store_true",
-        help="Include per-atom virials for fixed-size neighbor lists. Graph models always include them.",
-    )
-
     compress = command(
         commands,
         "compress",

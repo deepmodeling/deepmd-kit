@@ -64,39 +64,28 @@ Use `"strip"` for {ref}`repinit.tebd_input_mode <model[standard]/descriptor[dpa2
 
 ## Neighbor selection
 
-For an uncompressed DPA-2 energy model without spin, DeePMD-kit
-uses a graph by default for training, checkpoint inference and freezing when
-`repinit.use_three_body` is `false`, `repinit.tebd_input_mode` is
-`"concat"` or `"strip"`, and `set_davg_zero` is `true` in both `repinit`
-and `repformer`. The `input_torch_medium.json` example enables three-body
-interactions and uses a fixed-size neighbor list.
+Uncompressed DPA-2 energy models trained without spin
+default to a full neighborhood when `repinit.use_three_body` is `false`,
+`repinit.tebd_input_mode` is `"concat"` or `"strip"`, and `set_davg_zero` is
+`true` in both `repinit` and `repformer`. The `input_torch_medium.json`
+example enables three-body interactions and uses a bounded neighborhood.
 
-The graph includes every neighbor inside each block's cutoff. The
-`repformer` block still uses `nsel` to normalize smooth attention as
-neighbors cross the cutoff. A fixed-size list keeps at most `nsel`
-neighbors per atom in each block. If either block exceeds its limit,
-truncation can change energies, forces and virials.
+With a full neighborhood, each block includes every eligible neighbor inside
+its cutoff. The `repformer` block still uses `nsel` to normalize smooth
+attention as neighbors cross the cutoff. With a bounded neighborhood, each
+block keeps at most `nsel` neighbors per atom. Truncation can change
+energies, forces and virials. The two choices can also assign different
+per-atom virials even when they include the same neighbors.
 
-When comparing the two formats, use the total virial. The per-atom
-contributions can differ even for identical neighborhoods.
-
-On CPU and CUDA, the default `--lower-kind auto` selects the graph when
-available. Without a filename extension, the command writes `model.pt2` for
-a graph and `model.pte` for a fixed-size list.
-
-```bash
-dp freeze -c model.ckpt.pt -o model
-```
-
-Use `--lower-kind graph` to require a graph or `--lower-kind nlist` to
-select a fixed-size list even when a graph is available. For example, to
-use a fixed-size list with LAMMPS, specify the `.pt2` extension.
+[Freezing](../freeze/freeze.md) preserves the checkpoint's neighbor
+selection by default. Use `--lower-kind nlist` to request a bounded
+neighborhood even for a checkpoint trained with a full neighborhood.
 
 ```bash
 dp freeze -c model.ckpt.pt -o model.pt2 --lower-kind nlist
 ```
 
 For multi-rank LAMMPS, freeze to `.pt2` without `--single-rank` so the model
-can exchange atomic features between ranks. With graph input, choose a
+can exchange atomic features between ranks. For a full neighborhood, choose a
 domain decomposition in which each rank has at least one owned or ghost
 atom.

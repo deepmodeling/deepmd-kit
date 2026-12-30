@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -13,6 +14,7 @@
 
 namespace deepmd::ptexpt {
 class ModelPackage;
+struct ProgramMetadata;
 struct CanonicalInputs;
 struct CanonicalRequest;
 class TempFile;
@@ -44,7 +46,7 @@ class DeepPotPTExpt : public DeepPotBackend {
   friend struct ptexpt::CanonicalRequest;
 
   /**
-   * @brief Evaluate with nlist (LAMMPS path — extended forces).
+   * @brief Evaluate a host neighbor list and return extended rows.
    **/
   template <typename VALUETYPE, typename ENERGYVTYPE>
   void compute(ENERGYVTYPE& ener,
@@ -63,7 +65,7 @@ class DeepPotPTExpt : public DeepPotBackend {
                const std::vector<double>& charge_spin,
                const bool atomic);
   /**
-   * @brief Evaluate without nlist (standalone — builds nlist, folds back).
+   * @brief Build a graph from a standalone frame and return local rows.
    **/
   template <typename VALUETYPE, typename ENERGYVTYPE>
   void compute(ENERGYVTYPE& ener,
@@ -117,7 +119,7 @@ class DeepPotPTExpt : public DeepPotBackend {
   bool requires_global_natoms() const override;
   void set_global_natoms(std::int64_t count) override;
   void get_type_map(std::string& type_map) override;
-  bool is_aparam_nall() const override { return aparam_nall; }
+  bool is_aparam_nall() const override { return false; }
   bool has_default_fparam() const override { return has_default_fparam_; }
 
   void computew(std::vector<double>& ener,
@@ -213,7 +215,7 @@ class DeepPotPTExpt : public DeepPotBackend {
                          const int nedge) override;
 
   /**
-   * @brief Fully device-resident inference for graph-input .pt2 models.
+   * @brief Fully device-resident inference for complete neighbor graphs.
    *
    * Runs the exported model directly on a GPU-built neighbor graph,
    * keeping coordinates, the edge graph and the outputs on the device.  All
@@ -332,7 +334,6 @@ class DeepPotPTExpt : public DeepPotBackend {
   int dchgspin = 0;
   // Width of a charge state this model can be given; see ``dim_chg_spin()``.
   int settable_chgspin = 0;
-  bool aparam_nall;
   bool has_default_fparam_;
   std::vector<double> default_fparam_;
   std::vector<double> default_chg_spin_;
@@ -344,9 +345,6 @@ class DeepPotPTExpt : public DeepPotBackend {
   bool gpu_enabled;
   std::vector<std::string> type_map;
   std::vector<std::string> output_keys;  // sorted internal output key names
-  bool do_atomic_virial;  // whether model was exported with atomic virial corr
-  int nnei;               // expected nlist nnei dimension (= sum(sel))
-  bool lower_input_is_graph_ = false;
   bool lower_input_is_canonical_ = false;
   // Whether the canonical force assembly groups edges by source, which makes
   // the source CSR an input of every evaluation rather than of the per-atom
@@ -369,12 +367,11 @@ class DeepPotPTExpt : public DeepPotBackend {
   // The module serves periodic systems, on a mesh of at most this spacing.
   bool long_range_periodic_ = false;
   double mesh_spacing_ = 0.0;
-  NeighborListData nlist_data;
-  at::Tensor mapping_tensor;           // cached mapping tensor (LAMMPS path)
-  std::vector<std::int64_t> mapping_;  // cached mapping vector (LAMMPS path)
-  at::Tensor firstneigh_tensor;        // cached nlist tensor (LAMMPS path)
-  at::Tensor edge_index_tensor;        // cached local edge graph (LAMMPS path)
-  at::Tensor edge_index_ext_tensor;  // cached extended edge graph (LAMMPS path)
+  std::unique_ptr<const ptexpt::ProgramMetadata> program_;
+  // Only candidate indices and image owners persist between rebuilds.
+  at::Tensor owner_tensor_;
+  at::Tensor edge_index_tensor;
+  at::Tensor edge_index_ext_tensor;
   std::unique_ptr<torch::inductor::AOTIModelPackageLoader> loader;
   // The cell input of the device-resident evaluations of a model with a
   // long-range module, in pinned memory that a replay reads again.
@@ -400,31 +397,19 @@ class DeepPotPTExpt : public DeepPotBackend {
   // keeps its graph across calls, and the replacement of the constants. The
   // mutex is recursive because a replayed evaluation enters the runner again.
   mutable std::recursive_mutex evaluation_mutex_;
-  // Optional AOTInductor artifact for multi-rank message-passing inference,
-  // loaded only when the .pt2 metadata declares ``has_comm_artifact``. It is
-  // required when ghost features must be exchanged across ranks inside the
-  // forward pass.  ``with_comm_tempfile_`` owns the extracted nested .pt2 for
-  // the lifetime of ``with_comm_loader``.
-  bool has_comm_artifact_ = false;
-  // Whether the descriptor performs message passing.
-  bool has_message_passing_ = false;
   // All ranks agree on nonempty node sets at each synchronized rebuild.
   // The result remains valid while the host reuses the neighbor list.
   bool graph_comm_preflight_done_ = false;
   // Whether the primary graph program reads the halo send list and swaps.
   bool graph_main_halo_ = false;
-  // A defined table filters pairs once during graph or dense-list
-  // assembly. The model device is fixed for the lifetime of the table.
+  // Pair exclusions are applied on the model device before ranking.
   torch::Tensor pair_exclude_table_;
-  // Host copy of the same table. The graph route folds the exclusion into the
-  // per-edge assembly predicate, so an excluded edge is never allocated; that
-  // predicate runs on the host, before the payload reaches the model device.
+  // The complete graph assembler applies the same exclusions on the host.
   std::vector<int> pair_exclude_host_;
   // Destination-grouped skin topology, rebuilt only when the host rebuilds its
   // neighbor list.
   deepmd::SkinTopology skin_topology_;
-  // Whether the compiled graph lower reads the source-major permutation.
-  bool graph_reads_source_csr_ = false;
+  // The nested communication archive must outlive its AOTInductor loader.
   std::unique_ptr<deepmd::ptexpt::TempFile> with_comm_tempfile_;
   std::unique_ptr<torch::inductor::AOTIModelPackageLoader> with_comm_loader;
   // The charge/spin condition a compressed descriptor folded into the
@@ -471,8 +456,9 @@ class DeepPotPTExpt : public DeepPotBackend {
 
   // Graph programs share the topology and condition prefix. A distributed
   // message-passing program also reads the host communication tensors.
+  template <typename Graph>
   std::vector<torch::Tensor> run_model_graph(
-      const GraphTensorPack& graph,
+      const Graph& graph,
       const torch::Tensor& fparam,
       const torch::Tensor& aparam,
       const torch::Tensor& charge_spin,
@@ -482,6 +468,7 @@ class DeepPotPTExpt : public DeepPotBackend {
 
   // Whole-frame models constrain the cell and the partition of the frame.
   void check_frame_domain(const std::vector<double>& box,
+                          const std::vector<int>& types,
                           int ghosts = 0,
                           int ranks = 1) const;
 

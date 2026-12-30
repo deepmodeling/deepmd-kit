@@ -11,6 +11,9 @@ from deepmd.dpmodel.fitting import (
 from deepmd.dpmodel.model.ener_model import (
     EnergyModel,
 )
+from deepmd.dpmodel.model.make_model import (
+    build_batch_graph,
+)
 
 from ...seed import (
     GLOBAL_SEED,
@@ -19,16 +22,26 @@ from .case_single_frame_with_nlist import (
     TestCaseSingleFrameWithNlist,
     TestCaseSingleFrameWithoutNlist,
 )
+from .graph_cases import (
+    FixedNeighbors,
+)
 
 
-@pytest.mark.parametrize("lower", [False, True])
-def test_model_precision_and_roundtrip(lower: bool) -> None:
+@pytest.mark.parametrize(
+    ("external", "precision"),
+    [(False, "float64"), (True, "float64"), (False, "float32")],
+)
+def test_model_precision_and_roundtrip(external: bool, precision: str) -> None:
     """Reduced energies retain double precision on either input interface."""
     case = (
-        TestCaseSingleFrameWithNlist() if lower else TestCaseSingleFrameWithoutNlist()
+        TestCaseSingleFrameWithNlist()
+        if external
+        else TestCaseSingleFrameWithoutNlist()
     )
     case.setUp()
-    ds = DescrptSeA(case.rcut, case.rcut_smth, case.sel, seed=GLOBAL_SEED)
+    ds = DescrptSeA(
+        case.rcut, case.rcut_smth, case.sel, precision=precision, seed=GLOBAL_SEED
+    )
     ft = InvarFitting(
         "energy",
         case.nt,
@@ -37,6 +50,7 @@ def test_model_precision_and_roundtrip(lower: bool) -> None:
         mixed_types=ds.mixed_types(),
         numb_fparam=2,
         numb_aparam=3,
+        precision="float64",
         seed=GLOBAL_SEED,
     )
     model = EnergyModel(ds, ft, type_map=["foo", "bar"])
@@ -45,11 +59,15 @@ def test_model_precision_and_roundtrip(lower: bool) -> None:
     aparam = rng.normal(size=(case.nf, case.nloc, 3))
 
     def evaluate(model: EnergyModel, dtype: type) -> dict:
-        if lower:
-            return model.call_lower(
-                case.coord_ext.astype(dtype),
-                case.atype_ext,
-                case.nlist,
+        if external:
+            positions = case.coord_ext.reshape(case.nf, case.nall, 3).astype(dtype)
+            provider = FixedNeighbors(
+                positions, case.atype_ext, case.nlist, case.mapping
+            )
+            return model(
+                positions[:, : case.nloc],
+                case.atype_ext[:, : case.nloc],
+                neighbor_list=provider,
                 fparam=fparam,
                 aparam=aparam,
             )
@@ -75,3 +93,35 @@ def test_model_precision_and_roundtrip(lower: bool) -> None:
         assert single[key].dtype == expected_dtype
         np.testing.assert_allclose(single[key], value)
         np.testing.assert_allclose(restored[key], value)
+
+    if not external:
+        # Geometry and output precision follow the positions even when the
+        # descriptor computes each displacement in lower precision.
+        graph, types, _ = build_batch_graph(
+            model.atomic_model, case.coord, case.atype, case.cell
+        )
+        assert graph.edge_vec.dtype == np.dtype(precision)
+        prepared = model.call_lower_graph(
+            types,
+            graph.n_node,
+            graph.edge_index,
+            graph.edge_vec,
+            graph.edge_mask,
+            selection=graph.selection,
+            fparam=fparam,
+            aparam=aparam.reshape(-1, 3),
+        )
+        flat = model.call_common(
+            case.coord,
+            case.atype,
+            case.cell,
+            fparam=fparam,
+            aparam=aparam.reshape(case.nf, -1),
+        )
+        for key, name in (("energy", "atom_energy"), ("energy_redu", "energy")):
+            expected = double[name]
+            assert prepared[key].dtype == flat[key].dtype == expected.dtype
+            np.testing.assert_array_equal(
+                prepared[key].reshape(expected.shape), expected
+            )
+            np.testing.assert_array_equal(flat[key], expected)

@@ -435,62 +435,41 @@ def test_change_bias_rejects_frozen_input(tmp_path, suffix, output_suffix, exist
         assert not output.exists()
 
 
-class TestChangeBiasFittingStats(unittest.TestCase):
-    """Test that model_change_out_bias recomputes fitting stats for set-by-statistic."""
+def test_bias_adjustment_with_frame_parameters() -> None:
+    """Only absolute bias fitting recomputes the frame parameter statistics."""
+    config = _make_config("")["model"]
+    config["descriptor"]["sel"] = [1, 1]
+    config["fitting_net"]["numb_fparam"] = 1
+    model = get_model(config).to(DEVICE).eval()
+    fitting = model.get_fitting_net()
+    # Both H atoms compete for one slot at O in the first frame.
+    # Both O atoms compete for one slot at H in the second.
+    coord = np.array([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [0.0, 1.2, 0.0]]] * 2)
+    atype = np.array([[0, 1, 1], [0, 0, 1]])
+    sample = {
+        "coord": coord,
+        "atype": atype,
+        "natoms": np.array([[3, 3, 1, 2], [3, 3, 2, 1]]),
+        "fparam": np.array([[1.0], [5.0]]),
+        "find_fparam": True,
+        "energy": np.array([[5.0], [4.0]]),
+        "find_energy": True,
+    }
+    model_change_out_bias(model, [sample], "set-by-statistic")
+    np.testing.assert_allclose(to_numpy(fitting.fparam_avg), [3.0])
+    np.testing.assert_allclose(to_numpy(model.get_out_bias()).ravel(), [1.0, 2.0])
 
-    def _make_mock_model(self):
-        from unittest.mock import (
-            MagicMock,
-        )
-
-        from deepmd.dpmodel.model.dp_model import (
-            DPModelCommon,
-        )
-
-        fitting_net = MagicMock()
-
-        class FakeModel(DPModelCommon):
-            atomic_model = MagicMock(**{"has_long_range.return_value": False})
-
-            def get_out_bias(self):
-                return np.array([[0.0, 0.0]])
-
-            def get_type_map(self):
-                return ["O", "H"]
-
-            def get_fitting_net(self):
-                return fitting_net
-
-            def change_out_bias(self, *args, **kwargs):
-                pass
-
-        return FakeModel(), fitting_net
-
-    def test_compute_input_stats_called(self) -> None:
-        from deepmd.pt_expt.train.training import (
-            model_change_out_bias,
-        )
-
-        model, fitting_net = self._make_mock_model()
-        sample_func = [{"energy": np.zeros((1, 1))}]
-
-        model_change_out_bias(model, sample_func, _bias_adjust_mode="set-by-statistic")
-
-        fitting_net.compute_input_stats.assert_called_once_with(sample_func)
-
-    def test_compute_input_stats_not_called_for_change(self) -> None:
-        from deepmd.pt_expt.train.training import (
-            model_change_out_bias,
-        )
-
-        model, fitting_net = self._make_mock_model()
-        sample_func = [{"energy": np.zeros((1, 1))}]
-
-        model_change_out_bias(
-            model, sample_func, _bias_adjust_mode="change-by-statistic"
-        )
-
-        fitting_net.compute_input_stats.assert_not_called()
+    # At different frame parameters, add 2 eV per O and subtract 1 eV per H.
+    sample["fparam"] = np.array([[2.0], [8.0]])
+    prediction = model(
+        torch.as_tensor(coord, device=DEVICE),
+        torch.as_tensor(atype, device=DEVICE),
+        fparam=torch.as_tensor(sample["fparam"], device=DEVICE),
+    )
+    sample["energy"] = to_numpy(prediction["energy"]) + np.array([[0.0], [3.0]])
+    model_change_out_bias(model, [sample], "change-by-statistic")
+    np.testing.assert_allclose(to_numpy(fitting.fparam_avg), [3.0])
+    np.testing.assert_allclose(to_numpy(model.get_out_bias()).ravel(), [3.0, 1.0])
 
 
 class TestChangeBiasMultiTask(unittest.TestCase):

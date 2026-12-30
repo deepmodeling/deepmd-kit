@@ -9,6 +9,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.model.base_model import (
+    model_uses_bounded_neighbors,
+)
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
@@ -23,9 +26,6 @@ from deepmd.pt_expt.model import (
 )
 from deepmd.pt_expt.model.get_model import (
     get_model,
-)
-from deepmd.pt_expt.model.graph_lower import (
-    model_uses_graph_lower,
 )
 from deepmd.pt_expt.runtime import (
     env,
@@ -128,24 +128,15 @@ class TestDpa4GraphLower:
         self.device = env.DEVICE
         self.coord, self.atype, self.box = _small_graph_inputs(self.device)
 
-    def test_requires_graph_lower(self) -> None:
-        """Reject all bounded neighbor-list inputs before evaluating the model."""
+    def test_requires_full_neighborhood(self) -> None:
+        """DPA4 cannot opt into selection-limited neighborhoods."""
         model = _make_model(self.device).eval()
         descriptor = model.atomic_model.descriptor
         with pytest.raises(NotImplementedError, match="full neighbor list"):
             descriptor.disable_graph_lower()
-        assert model_uses_graph_lower(model)
-        with pytest.raises(NotImplementedError, match="legacy"):
-            model.forward_common(
-                self.coord, self.atype, self.box, neighbor_graph_method="legacy"
-            )
+        assert not model_uses_bounded_neighbors(model)
         with pytest.raises(NotImplementedError, match="neighbor_list"):
             model(self.coord, self.atype, self.box, neighbor_list=DefaultNeighborList())
-        bounded = DefaultNeighborList().build(
-            self.coord, self.atype, self.box, model.get_rcut(), [1]
-        )
-        with pytest.raises(NotImplementedError, match="nlist"):
-            model.forward_lower(*bounded)
 
     @pytest.mark.parametrize("disabled", [None, False, True])
     def test_checkpoint_keeps_all_neighbors(
@@ -177,7 +168,7 @@ class TestDpa4GraphLower:
         torch.save({"model": state}, path)
         selected = restore_checkpoint(load_model_state(str(path)))
         restored = selected.model.to(self.device).eval()
-        assert model_uses_graph_lower(restored)
+        assert not model_uses_bounded_neighbors(restored)
         assert restored.get_sel() == [1]
         neighbors = _graph_from(self.coord, self.atype, self.box, model.get_rcut())
         degree = torch.bincount(neighbors.edge_index[1, neighbors.edge_mask])

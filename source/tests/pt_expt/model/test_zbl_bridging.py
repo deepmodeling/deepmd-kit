@@ -197,9 +197,10 @@ def _make_sensitive_model(config: dict | None = None) -> torch.nn.Module:
     """
     model = get_model(copy.deepcopy(ZBL_CONFIG if config is None else config))
     learned = model.atomic_model.models[0]
-    learned.descriptor = DescrptDPA4.deserialize(
-        jitter_zero_arrays(learned.descriptor.serialize(), np.random.default_rng(3))
-    )
+    if isinstance(learned.descriptor, DescrptDPA4):
+        learned.descriptor = DescrptDPA4.deserialize(
+            jitter_zero_arrays(learned.descriptor.serialize(), np.random.default_rng(3))
+        )
     return model.to(torch.device("cpu")).eval()
 
 
@@ -631,14 +632,51 @@ def test_bridging_defaults() -> None:
     assert analytical.potential.truncation == DEFAULT_TRUNCATION
 
 
+@pytest.mark.parametrize("preset", ["dpa4.5-nano-v20261111", "dpa4c-mini-v20261111"])
+def test_property_contact_geometry(preset: str) -> None:
+    """Property and energy heads share contact geometry but only energy adds NLH."""
+    config = {
+        "preset": preset,
+        "type_map": TYPE_MAP,
+        "bridging_method": "nlh",
+        "descriptor": {"seed": 7},
+    }
+    coord, atype = (torch.cat(x) for x in zip(_dimer(0.4), _dimer(0.7), strict=True))
+    head = {"type": "property", "property_name": "gap", "seed": 11}
+    shared = _make_sensitive_model(config)
+    gaps = []
+    for options, potential, clamp in (
+        ({}, True, True),
+        ({"bridging_method": "none"}, False, False),
+        ({"bridging_clamp": None}, True, False),
+    ):
+        params = {**config, **options}
+        energy = get_model(params) if options else shared
+        prop = get_model({**params, "fitting_net": head}).cpu().eval()
+        prop.get_descriptor().share_params(
+            shared.get_descriptor(), shared_level=0, resume=True
+        )
+        assert isinstance(energy, LinearEnergyModel) == potential
+        assert prop.atomic_model.fused_decomposition()[1] is None
+        for model in (energy, prop):
+            assert (model.get_descriptor().contact_clamp is not None) == clamp
+        gaps.append(prop(coord, atype)["gap"])
+    clamped, unbridged, unclamped = gaps
+    torch.testing.assert_close(clamped[0], clamped[1])
+    torch.testing.assert_close(unbridged, unclamped)
+    assert not torch.allclose(unbridged[0], unbridged[1])
+
+
 class TestZBLBridgingExportAndTraining:
     """Graph .pt2 freeze + DeepEval parity and a trainer smoke."""
 
-    def test_graph_freeze_and_deep_eval_parity(self, tmp_path) -> None:
+    @pytest.mark.parametrize("native_spin", [False, True])
+    def test_graph_freeze_and_deep_eval_parity(
+        self, tmp_path: Path, native_spin: bool
+    ) -> None:
+        """Bridged models retain their physical outputs and halo exchange layout."""
         if os.environ.get("CI") == "true":
-            pytest.skip(
-                "AOTInductor compile is slow (minutes); local/fixture-gen only."
-            )
+            pytest.skip("AOTInductor compilation runs in local deployment tests.")
         from deepmd.infer import (
             DeepPot,
         )
@@ -647,50 +685,62 @@ class TestZBLBridgingExportAndTraining:
         )
 
         cpu = torch.device("cpu")
-        model = _make_sensitive_model()
-        clamp = model.atomic_model.models[0].descriptor.contact_clamp
-        _set_edges(clamp, EDGES)
-        coord, atype, box = _close_pair_system(cpu)
-        ref = model.forward(coord, atype, box=box)
-        # anti-vacuity: the recorded edges put contacts of the fixture inside
-        # their clamp, so the frozen artifact has to carry them to agree
-        with _without_clamp(model.atomic_model.models[0].descriptor):
-            unclamped = model.forward(coord, atype, box=box)
-        assert (ref["energy"] - unclamped["energy"]).abs().max().item() > 1e-6
+        if native_spin:
+            model = get_model(_native_spin_zbl_config()).to(cpu).eval()
+            coord, atype, spin, box = _spin_system()
+            ref = model(coord, atype, spin, box=box, do_atomic_virial=True)
+            inputs = {"spin": spin.numpy()}
+        else:
+            model = _make_sensitive_model()
+            descriptor = model.atomic_model.models[0].descriptor
+            _set_edges(descriptor.contact_clamp, EDGES)
+            coord, atype, box = _close_pair_system(cpu)
+            ref = model(coord, atype, box=box, do_atomic_virial=True)
+            inputs = {}
+            # The recorded edges must affect the energy of the frozen system.
+            with _without_clamp(descriptor):
+                unclamped = model(coord, atype, box=box)
+            assert (ref["energy"] - unclamped["energy"]).abs().max().item() > 1e-6
 
-        model_file = tmp_path / "dpa4_zbl_graph.pt2"
-        data = {"model": model.serialize()}
-        deserialize_to_file(str(model_file), data, lower_kind="graph")
-
-        with zipfile.ZipFile(model_file) as z:
-            md = json.loads(z.read("model/extra/metadata.json").decode("utf-8"))
-        # multi-rank contract: the blocks refresh their ghost rows across
-        # ranks, so a bridged composition DOES get a with-comm twin
-        assert md["has_comm_artifact"] is True
-        with zipfile.ZipFile(model_file) as z:
-            assert "model/data/deepmd/forward_lower_with_comm.pt2" in z.namelist()
+        model_file = tmp_path / "bridged.pt2"
+        deserialize_to_file(
+            str(model_file), {"model": model.serialize()}, lower_kind="graph"
+        )
+        with zipfile.ZipFile(model_file) as archive:
+            md = json.loads(archive.read("model/extra/metadata.json"))
+            names = archive.namelist()
+        assert md["lower_input_kind"] == "graph"
+        assert md["bounded_neighbors"] is False
+        assert md["is_spin"] is native_spin
+        assert md["graph_main_halo"] is native_spin
+        has_comm = "model/data/deepmd/forward_lower_with_comm.pt2" in names
+        assert has_comm is not native_spin
+        assert md["has_comm_artifact"] is has_comm
+        if native_spin:
+            assert md["spin_scheme"] == "native"
+            assert md["use_spin"] == [True, False]
+            assert "virtual_scale" not in md
 
         dp = DeepPot(str(model_file))
-        e, f, v = dp.eval(
-            coord.reshape(1, -1).numpy(),
+        assert dp.has_spin == native_spin
+        result = dp.eval(
+            coord.numpy(),
             box.numpy(),
             atype.reshape(-1).numpy(),
-            atomic=False,
+            atomic=True,
+            **inputs,
         )
-        np.testing.assert_allclose(
-            np.asarray(e).reshape(-1),
-            ref["energy"].detach().numpy().reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
-            err_msg="energy",
-        )
-        np.testing.assert_allclose(
-            np.asarray(f).reshape(-1),
-            ref["force"].detach().numpy().reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
-            err_msg="force",
-        )
+        keys = ("energy", "force", "virial", "atom_energy", "atom_virial")
+        if native_spin:
+            keys += ("force_mag", "mask_mag")
+        for key, value in zip(keys, result, strict=True):
+            np.testing.assert_allclose(
+                value,
+                ref[key].detach().numpy(),
+                rtol=1e-10,
+                atol=1e-10,
+                err_msg=key,
+            )
 
     def test_training_smoke(self, tmp_path) -> None:
         from deepmd.config.compat import (
@@ -925,64 +975,6 @@ class TestInnerPotentialChangeTypeMapPtExpt:
         assert restored.potential.truncation == TRUNCATION
         np.testing.assert_allclose(
             self._pair_energy(restored), self._pair_energy(child), rtol=1e-12
-        )
-
-
-def test_native_spin_with_bridging_graph_freeze_and_deep_eval(tmp_path) -> None:
-    """Native spin + ZBL freezes to a graph .pt2 and evaluates in parity.
-
-    Both features are graph-route-only, so their combination must survive the
-    export seam too, not just eager construction.
-    """
-    if os.environ.get("CI") == "true":
-        pytest.skip("AOTInductor compile is slow (minutes); local/fixture-gen only.")
-    from deepmd.infer import (
-        DeepPot,
-    )
-    from deepmd.pt_expt.export.serialization import (
-        deserialize_to_file,
-    )
-
-    cpu = torch.device("cpu")
-    model = get_model(_native_spin_zbl_config()).to(cpu).eval()
-    coord, atype, spin, box = _spin_system()
-    ref = model(coord, atype, spin, box=box)
-
-    model_file = tmp_path / "dpa4_native_spin_zbl_graph.pt2"
-    # native spin has no dense lower at all, so the graph kind is the only
-    # valid one here; its graph lower runs the cross-rank ghost exchange in
-    # the main program, so the archive holds a single artifact.
-    deserialize_to_file(
-        str(model_file), {"model": model.serialize()}, lower_kind="graph"
-    )
-    with zipfile.ZipFile(model_file) as z:
-        md = json.loads(z.read("model/extra/metadata.json").decode("utf-8"))
-        names = z.namelist()
-    assert md["is_spin"] is True
-    assert md["has_comm_artifact"] is False
-    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
-    assert md["use_spin"] == [True, False]
-
-    dp = DeepPot(str(model_file))
-    assert dp.has_spin
-    e, f, v, fm, mm = dp.eval(
-        coord.numpy(),
-        box.numpy(),
-        atype.reshape(-1).numpy(),
-        atomic=False,
-        spin=spin.numpy(),
-    )[:5]
-    for got, want, name in (
-        (e, ref["energy"], "energy"),
-        (f, ref["force"], "force"),
-        (fm, ref["force_mag"], "force_mag"),
-    ):
-        np.testing.assert_allclose(
-            np.asarray(got).reshape(-1),
-            want.detach().numpy().reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
-            err_msg=name,
         )
 
 

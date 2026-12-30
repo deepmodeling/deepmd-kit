@@ -25,6 +25,12 @@ from deepmd.pt_expt.entrypoints.compress import (
     enable_compression,
 )
 from deepmd.pt_expt.export import compress as compress_mod
+from deepmd.pt_expt.export.archive import (
+    restore_neighborhood,
+)
+from deepmd.pt_expt.export.serialization import (
+    serialize_model,
+)
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
@@ -160,7 +166,12 @@ def _run_compression(
     config = copy.deepcopy(DPA1_CONFIG) if needs else _compressed_config()
     model = get_model(config)
     assert model.compression_needs_min_nbor_dist() is needs
-    record: dict[str, Any] = {"model": model.serialize()}
+    # The bounded DPA1 program omits atomic virials. The full DPA4C
+    # program includes them. Compression preserves both output contracts.
+    if needs:
+        restore_neighborhood(model, True)
+    record = serialize_model(model, None)
+    record["do_atomic_virial"] = not record["bounded_neighbors"]
     if saved is not None:
         record["@variables"] = {"min_nbor_dist": saved}
     scans: list[str] = []
@@ -183,7 +194,9 @@ def _run_compression(
         recompute_min_nbor_dist=flag,
     )
     export.assert_called_once()
-    assert export.call_args.kwargs["model_json_override"] is None
+    assert export.call_args.args[1]["lower_input_kind"] == "graph"
+    assert export.call_args.args[1]["bounded_neighbors"] is record["bounded_neighbors"]
+    assert export.call_args.kwargs["do_atomic_virial"] is record["do_atomic_virial"]
     return export.call_args.args[1], scans, model
 
 

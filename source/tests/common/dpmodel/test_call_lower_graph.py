@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Energy-level parity between the graph-native model lower
-(``CM.call_lower_graph``) and the dense ``EnergyModel.call_lower`` on the SAME
-neighbor list (regime-1: ``from_dense_quartet`` reproduces the nlist neighbors).
-
-This suite checks ``energy`` (reduced per-frame) and ``atom_energy`` (per-atom).
-"""
+"""Compare graph reductions with independently evaluated NumPy atomic energies."""
 
 import unittest
 
@@ -53,8 +48,8 @@ class TestCallLowerGraph(unittest.TestCase):
         self.coord = rng.normal(size=(1, self.nloc, 3)) * 1.5
         self.atype = np.array([[0, 1, 0, 1]], dtype=np.int64)
 
-    def test_graph_lower_matches_dense_lower(self) -> None:
-        """Graph model lower energy/atom_energy match the dense lower on the same nlist."""
+    def test_graph_lower_matches_atomic_energies(self) -> None:
+        """The atomic and reduced energies use the same set of neighbors."""
         model = self._make_model()
         (
             ext_coord,
@@ -70,10 +65,9 @@ class TestCallLowerGraph(unittest.TestCase):
             box=None,
         )
 
-        # dense ``call_common_lower`` returns the INTERNAL model_output_def keys
-        # (``energy`` per-atom, ``energy_redu`` reduced), matching the
-        # OUTPUT-AGNOSTIC graph lower.
-        dense = model.call_common_lower(ext_coord, ext_atype, nlist, mapping)
+        atomic = model.atomic_model.forward_common_atomic(
+            ext_coord, ext_atype, nlist, mapping=mapping
+        )["energy"]
 
         ng = from_dense_quartet(ext_coord, nlist, mapping)
         nloc = nlist.shape[1]
@@ -87,12 +81,12 @@ class TestCallLowerGraph(unittest.TestCase):
 
         # reduced per-frame energy
         np.testing.assert_allclose(
-            out["energy_redu"], dense["energy_redu"], rtol=1e-12, atol=1e-12
+            out["energy_redu"], atomic.sum(axis=1), rtol=1e-12, atol=1e-12
         )
         # per-atom energy
         np.testing.assert_allclose(
-            out["energy"].reshape(dense["energy"].shape),
-            dense["energy"],
+            out["energy"].reshape(atomic.shape),
+            atomic,
             rtol=1e-12,
             atol=1e-12,
         )

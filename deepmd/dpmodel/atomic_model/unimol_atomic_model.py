@@ -15,6 +15,9 @@ from deepmd.dpmodel.descriptor.unimol import (
 from deepmd.dpmodel.fitting.unimol_pretrain import (
     UniMolPretrainFitting,
 )
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+)
 
 from .dp_atomic_model import (
     DPAtomicModel,
@@ -83,10 +86,10 @@ class DPUniMolAtomicModel(DPAtomicModel):
             nf x (nall x 3) coordinates; the descriptor rejects any frame that
             carries periodic images.
         extended_atype
-            nf x nall element types, already clamped to be non-negative.
+            Element types with shape (nf, nall). Negative types mark padding.
         nlist
-            nf x nloc x nnei neighbour list, which is how real atoms are told
-            apart from padding.
+            Neighbor list with shape (nf, nloc, nnei). Only the local atom
+            count is needed to reject periodic images.
         mapping, fparam, aparam, comm_dict, charge_spin
             Unused by this model.
 
@@ -100,6 +103,35 @@ class DPUniMolAtomicModel(DPAtomicModel):
             backbone = self.descriptor.forward_tokens(
                 extended_coord, extended_atype, nlist
             )
+        return self._predict_atoms(backbone)
+
+    def forward_atomic_graph(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        fparam: Array | None = None,
+        aparam: Array | None = None,
+        charge_spin: Array | None = None,
+        spin: Array | None = None,
+        comm_dict: dict | None = None,
+        topologies: dict[str, Any] | None = None,
+        node_mask: Array | None = None,
+        embedding_output: str | None = None,
+    ) -> dict[str, Array]:
+        """Return one prediction per physical atom, retaining all token columns."""
+        with self._descriptor_amp_context(self.descriptor):
+            if embedding_output == "descriptor":
+                features = self.descriptor.call_graph(graph, atype, comm_dict=comm_dict)
+                return {"descriptor": features.invariant}
+            if embedding_output is not None:
+                raise NotImplementedError(
+                    "Uni-Mol pretraining heads have no shared fitting activation"
+                )
+            backbone = self.descriptor.forward_tokens_graph(graph, atype, comm_dict)
+        return self._predict_atoms(backbone)
+
+    def _predict_atoms(self, backbone: dict[str, Array]) -> dict[str, Array]:
+        """Project the complete sequence before restoring physical atom rows."""
         return {
             name: gather_atom_rows(value, backbone["atom_rows"])
             for name, value in self.fitting_net.call_tokens(backbone).items()

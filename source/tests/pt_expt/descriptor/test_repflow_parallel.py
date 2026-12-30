@@ -1,28 +1,34 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Compare dense RepFlow halo exchange against local image gathering."""
+"""Owned-node features and halo gradients for RepFlow and Repformer."""
 
-from __future__ import (
-    annotations,
+from dataclasses import (
+    replace,
 )
 
-import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa2 import (
+    RepformerArgs,
+    RepinitArgs,
+)
 from deepmd.dpmodel.descriptor.dpa3 import (
     RepFlowArgs,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    NeighborSelection,
+)
+from deepmd.pt_expt.descriptor.dpa2 import (
+    DescrptDPA2,
 )
 from deepmd.pt_expt.descriptor.dpa3 import (
     DescrptDPA3,
 )
-from deepmd.pt_expt.runtime import (
-    env,
+from deepmd.pt_expt.runtime.env import (
+    DEVICE,
 )
 
-from ...common.test_mixins import (
-    TestCaseSingleFrameWithNlist,
-    get_tols,
-)
 from ...seed import (
     GLOBAL_SEED,
 )
@@ -31,99 +37,137 @@ from ..model.test_export_with_comm import (
 )
 
 
-class TestRepflowParallel(TestCaseSingleFrameWithNlist):
-    def setup_method(self) -> None:
-        TestCaseSingleFrameWithNlist.setUp(self)
-        self.device = env.DEVICE
-
-    def _descriptor(self, use_loc_mapping: bool = False) -> DescrptDPA3:
-        nnei = self.nlist.shape[2]
-        repflow = RepFlowArgs(
+def _descriptor(name: str) -> DescrptDPA2 | DescrptDPA3:
+    if name == "repformer":
+        return DescrptDPA2(
+            2,
+            repinit=RepinitArgs(rcut=2.2, rcut_smth=0.4, nsel=4),
+            repformer=RepformerArgs(
+                rcut=1.8,
+                rcut_smth=0.4,
+                nsel=3,
+                nlayers=2,
+                g1_dim=12,
+                g2_dim=8,
+                attn1_hidden=12,
+                attn1_nhead=2,
+                attn2_hidden=8,
+                attn2_nhead=2,
+                use_sqrt_nnei=False,
+                g1_out_conv=False,
+                g1_out_mlp=False,
+            ),
+            smooth=True,
+            add_tebd_to_repinit_out=False,
+            precision="float64",
+            seed=GLOBAL_SEED,
+        )
+    return DescrptDPA3(
+        2,
+        repflow=RepFlowArgs(
             n_dim=8,
             e_dim=6,
             a_dim=4,
             nlayers=2,
-            e_rcut=self.rcut,
-            e_rcut_smth=self.rcut_smth,
-            e_sel=nnei,
-            a_rcut=self.rcut - 0.1,
-            a_rcut_smth=self.rcut_smth,
-            a_sel=nnei - 1,
-            axis_neuron=4,
+            e_rcut=2.2,
+            e_rcut_smth=0.4,
+            e_sel=4,
+            a_rcut=1.8,
+            a_rcut_smth=0.4,
+            a_sel=3,
             update_angle=False,
-            update_style="res_residual",
-            update_residual_init="const",
             smooth_edge_update=True,
+        ),
+        use_loc_mapping=name == "repflow-local",
+        precision="float64",
+        seed=GLOBAL_SEED,
+    )
+
+
+@pytest.mark.parametrize("name", ["repformer", "repflow", "repflow-local"])
+@pytest.mark.parametrize("exchange", ["owner", "border"])
+def test_halo_exchange(name: str, exchange: str) -> None:
+    """Only features follow the owner, each image keeps its own displacement."""
+    desc = _descriptor(name).to(DEVICE)
+    means, scales = desc.get_stat_mean_and_stddev()
+    for mean, scale in zip(means, scales, strict=True):
+        values = torch.linspace(
+            0.05, 0.2, mean.numel(), dtype=mean.dtype, device=DEVICE
         )
+        mean.copy_(values.reshape_as(mean))
+        scale.add_(mean)
 
-        return DescrptDPA3(
-            self.nt,
-            repflow=repflow,
-            precision="float64",
-            seed=GLOBAL_SEED,
-            use_loc_mapping=use_loc_mapping,
-        ).to(self.device)
+    # Each center sees both the neighboring atom and its periodic image.
+    # The second frame has different bond lengths and type assignments.
+    nf = 2 if exchange == "owner" else 1
+    coord = torch.tensor(
+        [
+            [[0, 0, 0], [1, 0.2, 0], [-1.2, 0.2, 0], [2.2, 0, 0]],
+            [[0, 0, 0], [0.8, 0, 0.1], [-1.4, 0, 0.1], [2.2, 0, 0]],
+        ],
+        dtype=torch.float64,
+        device=DEVICE,
+    )[:nf].flatten(0, 1)
+    atype = torch.tensor([[0, 1, 1, 0], [1, 0, 0, 1]], device=DEVICE)[:nf].flatten()
+    start = 4 * torch.arange(nf, device=DEVICE)[:, None]
+    owners = (start + atype.new_tensor([0, 1, 1, 0])).flatten()
+    local = (start + atype.new_tensor([0, 1])).flatten()
+    src = (start + atype.new_tensor([1, 2, 0, 3])).flatten()
+    dst = local.repeat_interleave(2)
+    graph = NeighborGraph(
+        n_node=atype.new_full((nf,), 4),
+        n_local=atype.new_full((nf,), 2),
+        edge_index=torch.stack((src, dst)),
+        edge_vec=(coord[src] - coord[dst]).requires_grad_(),
+        edge_mask=torch.ones_like(src, dtype=torch.bool),
+        selection=NeighborSelection(limit=4, centers=coord, displacements=None),
+        destination_sorted=True,
+    )
+    if exchange == "border":
+        # The host send list must outlive the reverse exchange.
+        send = owners[2:].to(device="cpu", dtype=torch.int32)
+        comm = _self_comm_dict(send, nlocal=2)
+        if name == "repflow-local":
+            with pytest.raises(RuntimeError, match="use_loc_mapping=True"):
+                desc.call_graph(graph, atype, comm_dict=comm)
+            return
+    else:
+        comm = {"owner_index": owners}
 
-    def _inputs(
-        self,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        coord = torch.tensor(
-            self.coord_ext[:1], dtype=torch.float64, device=self.device
-        )
-        atype = torch.tensor(self.atype_ext[:1], dtype=torch.int64, device=self.device)
-        nlist = torch.tensor(self.nlist[:1], dtype=torch.int64, device=self.device)
-        mapping = torch.tensor(self.mapping[:1], dtype=torch.int64, device=self.device)
-        return coord, atype, nlist, mapping
+    folded = replace(graph, edge_index=torch.stack((owners[src], dst)))
+    expected = desc.call_graph(folded, atype)
+    actual = desc.call_graph(graph, atype, comm_dict=comm)
+    for field in ("invariant", "rot_mat"):
+        ref = getattr(expected, field)[local]
+        value = getattr(actual, field)[local]
+        torch.testing.assert_close(value, ref, rtol=0, atol=1e-12)
+    ref_loss = expected.invariant[local].square().sum()
+    loss = actual.invariant[local].square().sum()
+    torch.testing.assert_close(
+        torch.autograd.grad(loss, graph.edge_vec),
+        torch.autograd.grad(ref_loss, graph.edge_vec),
+        rtol=0,
+        atol=1e-12,
+    )
 
-    @pytest.mark.parametrize("mapping_at_parallel", ["with-mapping", "none-mapping"])
-    def test_parallel_matches_default(self, mapping_at_parallel: str) -> None:
-        """The owner list suffices even when the local mapping is absent."""
-        rng = np.random.default_rng(GLOBAL_SEED)
-        _, nloc, nnei = self.nlist.shape
-        davg = rng.normal(size=(self.nt, nnei, 4))
-        dstd = 0.1 + np.abs(rng.normal(size=(self.nt, nnei, 4)))
-        rtol, atol = get_tols("float64")
-        descriptor = self._descriptor()
-        descriptor.repflows.mean = torch.tensor(davg, device=self.device)
-        descriptor.repflows.stddev = torch.tensor(dstd, device=self.device)
 
-        coord, atype, nlist, mapping = self._inputs()
-        expected = descriptor(coord, atype, nlist, mapping)[0]
-        owners = torch.tensor(self.mapping[0, nloc:], dtype=torch.int32, device="cpu")
-        actual = descriptor(
-            coord,
-            atype,
-            nlist,
-            mapping if mapping_at_parallel == "with-mapping" else None,
-            comm_dict=_self_comm_dict(owners, nloc),
-        )[0]
-        torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
-
-    def test_use_loc_mapping_with_comm_dict_raises(self) -> None:
-        """Local indexing must not silently skip the requested exchange."""
-        descriptor = self._descriptor(use_loc_mapping=True)
-        nloc = self.nlist.shape[1]
-        owners = torch.tensor(self.mapping[0, nloc:], dtype=torch.int32, device="cpu")
-        with pytest.raises(RuntimeError, match="use_loc_mapping=True"):
-            descriptor(*self._inputs(), comm_dict=_self_comm_dict(owners, nloc))
-
-    def test_spin_exchange(self) -> None:
-        """Real and virtual ghosts return gradients to their respective owners."""
-        block = self._descriptor().repflows
-        owners = torch.tensor([1, 0, 1], dtype=torch.int32, device="cpu")
-        comm = _self_comm_dict(owners, nlocal=2)
-        comm["has_spin"] = torch.ones(1, dtype=torch.int32, device=self.device)
-        rows = torch.arange(
-            4 * block.n_dim, dtype=torch.float64, device=self.device
-        ).reshape(1, 4, block.n_dim)
-        rows.requires_grad_()
-        actual = block._exchange_ghosts(
-            rows, feature_mapping=None, comm_dict=comm, nall=10, nloc=4
-        )
-        # Two owned real and two owned virtual rows precede the ghost blocks.
-        expected = rows[:, [0, 1, 2, 3, 1, 0, 1, 3, 2, 3]]
-        torch.testing.assert_close(actual, expected)
-        torch.testing.assert_close(
-            torch.autograd.grad(actual.square().sum(), rows),
-            torch.autograd.grad(expected.square().sum(), rows),
-        )
+def test_spin_exchange() -> None:
+    """Reverse exchange adds each ghost gradient to its own real or virtual site."""
+    block = _descriptor("repflow").repflows
+    owners = torch.tensor([1, 0, 1], dtype=torch.int32, device="cpu")
+    comm = _self_comm_dict(owners, nlocal=2)
+    # Owned and ghost blocks each store real rows before virtual rows.
+    comm["site_index"] = torch.tensor(
+        [[0, 2], [1, 3], [4, 7], [5, 8], [6, 9]], device=DEVICE
+    )
+    rows = torch.arange(10 * block.n_dim, dtype=torch.float64, device=DEVICE).reshape(
+        10, block.n_dim
+    )
+    rows.requires_grad_()
+    actual = block._exchange_ghosts_graph(rows, comm)
+    expected = rows[[0, 1, 2, 3, 1, 0, 1, 3, 2, 3]]
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.square().sum(), rows),
+        torch.autograd.grad(expected.square().sum(), rows),
+    )

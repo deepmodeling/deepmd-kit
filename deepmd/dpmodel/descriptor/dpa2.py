@@ -23,11 +23,15 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     Array,
     xp_take_first_n,
+    xp_take_rows,
 )
 from deepmd.dpmodel.common import (
     cast_precision,
     get_xp_precision,
     to_numpy_array,
+)
+from deepmd.dpmodel.compression.tabulate import (
+    tabulate_points,
 )
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
@@ -37,6 +41,11 @@ from deepmd.dpmodel.neighbor.env_mat import (
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    TypeSlots,
+    mixed_slots,
+    subslots,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     build_multiple_neighbor_list,
@@ -74,6 +83,7 @@ from .descriptor import (
 )
 from .dpa1 import (
     DescrptBlockSeAtten,
+    attention_tables,
 )
 from .make_base_descriptor import (
     GraphFeatures,
@@ -460,6 +470,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
     """
 
     _update_sel_cls = UpdateSel
+    _tabulate_points = staticmethod(tabulate_points)
 
     def __init__(
         self,
@@ -711,12 +722,25 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         return self.repformers.has_message_passing_across_ranks()
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the descriptor needs sorted nlist when using `forward_lower`."""
+        """Whether external neighbor rows require sorting by distance."""
         return True
 
     def get_env_protection(self) -> float:
         """Returns the protection of building environment matrix."""
         return self.env_protection
+
+    @property
+    def uses_neighbor_slots(self) -> bool:
+        """Whether each block consumes a distance-ranked neighborhood."""
+        return not self.uses_graph_lower()
+
+    def supports_ranked_graph(self) -> bool:
+        """Evaluate the same descriptor with explicit neighbor ranks."""
+        return True
+
+    def supports_graph_vacuum(self) -> bool:
+        """Ranked neighborhoods retain the normalized rows of vacant slots."""
+        return self.uses_neighbor_slots
 
     def uses_graph_lower(self) -> bool:
         """Return whether the model uses the full neighborhood by default."""
@@ -725,10 +749,10 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
     def supports_graph_lower(self) -> bool:
         """Check the graph implementation for both descriptor blocks.
 
-        Compression and three-body RepInit require fixed-width neighbor
-        lists. Nonzero means require vacant slots to contribute -davg / dstd.
+        Three-body RepInit uses a finite selection. Nonzero means require
+        vacant slots to contribute -davg / dstd.
         """
-        if self.compress or self.use_three_body:
+        if self.use_three_body:
             return False
         if not (self.repinit_args.set_davg_zero and self.repformer_args.set_davg_zero):
             return False
@@ -901,6 +925,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             g1_ext,
             mapping,
             type_embedding=type_embedding,
+            compression=attention_tables(self),
         )
         return g1
 
@@ -1020,11 +1045,10 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
     ) -> GraphFeatures:
         """Evaluate RepInit and Repformer on their respective neighborhoods.
 
-        Each block masks edges beyond its own cutoff. A compact graph retains
-        every in-range neighbor, with the configured widths used for normalization.
-        In a fixed-width graph each block also takes its own neighbor prefix.
-        Padding contributes no features on this path. With nonzero means the
-        neighbor-list interface retains the normalized vacant rows instead.
+        Each block masks edges beyond its own cutoff. A full neighborhood
+        retains all in-range edges and uses the configured widths for
+        normalization. Ranked neighborhoods also restrict each block to its
+        own prefix and preserve the normalized rows of vacant slots.
 
         Parameters
         ----------
@@ -1055,14 +1079,29 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         prec = get_xp_precision(xp, self.precision)
         if in_dtype != prec:
             graph = dataclasses.replace(graph, edge_vec=xp.astype(graph.edge_vec, prec))
-        dist = safe_for_vector_norm(graph.edge_vec, axis=-1)
+        slots = None
+        if graph.selection is None:
+            dist = safe_for_vector_norm(graph.edge_vec, axis=-1)
+        else:
+            # Sorted lists compact model exclusions before taking the block
+            # prefixes. Explicitly assigned slots retain their original ranks.
+            # The second cutoff uses coordinates in descriptor precision.
+            slots = mixed_slots(graph, atype.shape[0])
+            dist = xp_take_rows(
+                xp.linalg.vector_norm(graph.edge_vec, axis=-1), slots.edges
+            )
 
-        def _block_graph(block: DescriptorBlock) -> tuple[NeighborGraph, int | None]:
-            """Keep each center's prefix contiguous for shape-static edge pairs."""
+        def _block_graph(
+            block: DescriptorBlock,
+        ) -> tuple[NeighborGraph, int | None, TypeSlots | None]:
+            """Restrict each block without renumbering the selected slots."""
             rc, ns = block.get_rcut(), block.get_nsel()
+            if slots is not None:
+                keep = (slots.slot < ns) & (dist <= rc)
+                return graph, None, subslots(graph, slots, keep)
             mask = graph.edge_mask & (dist <= rc)
             if static_nnei is None or ns >= static_nnei:
-                return dataclasses.replace(graph, edge_mask=mask), static_nnei
+                return dataclasses.replace(graph, edge_mask=mask), static_nnei, None
             n_center = graph.edge_mask.shape[0] // static_nnei
             ei = xp.reshape(graph.edge_index, (2, n_center, static_nnei))[:, :, :ns]
             ev = xp.reshape(graph.edge_vec, (n_center, static_nnei, 3))[:, :ns, :]
@@ -1073,32 +1112,48 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
                 edge_vec=xp.reshape(ev, (n_center * ns, 3)),
                 edge_mask=xp.reshape(em, (n_center * ns,)),
             )
-            return sliced, ns
+            return sliced, ns, None
 
         tebd_table = (
             type_embedding if type_embedding is not None else self.type_embedding.call()
         )
         # The table remains on the gradient tape during the type lookup.
         atype_local = xp.asarray(atype, device=dev)
-        g1_inp = xp.take(tebd_table, atype_local, axis=0)
-        repinit_graph, repinit_width = _block_graph(self.repinit)
+        g1_inp = take_type_embedding(tebd_table, atype_local)
+        repinit_graph, repinit_width, repinit_slots = _block_graph(self.repinit)
         g1, _ = self.repinit.call_graph(
             repinit_graph,
             atype,
             type_embedding=tebd_table,
             static_nnei=repinit_width,
+            slots=repinit_slots,
+            compression=attention_tables(self),
         )
+        if self.repinit_three_body is not None:
+            three_body = self.repinit_three_body
+            three_graph, _, three_slots = _block_graph(three_body)
+            if three_slots is None:
+                raise ValueError("Three-body RepInit requires a ranked neighborhood.")
+            g1_three = three_body.call_graph(
+                three_graph, atype, tebd_table, three_slots
+            )
+            g1 = xp.concat([g1, g1_three], axis=-1)
         g1 = self._project_repinit(g1, g1_inp)
-        repformer_graph, repformer_width = _block_graph(self.repformers)
+        repformer_graph, repformer_width, repformer_slots = _block_graph(
+            self.repformers
+        )
         g1, _, _, rot_mat, _ = self.repformers.call_graph(
             repformer_graph,
             atype,
             g1,
             comm_dict=comm_dict,
             static_nnei=repformer_width,
+            slots=repformer_slots,
         )
         if self.concat_output_tebd:
             g1 = xp.concat([g1, g1_inp], axis=-1)
+        if slots is not None:
+            return GraphFeatures.for_fitting(g1, rot_mat)
         if in_dtype != prec:
             g1 = xp.astype(g1, in_dtype)
             rot_mat = xp.astype(rot_mat, in_dtype)

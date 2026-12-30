@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Cross-component checks and conditional defaults for model input."""
 
-import logging
 import warnings
 from typing import (
     Any,
@@ -10,8 +9,6 @@ from typing import (
 from .experts import (
     validate_moe_configuration,
 )
-
-log = logging.getLogger(__name__)
 
 
 def _check_dpa3_chg_spin_migration(data: dict[str, Any]) -> None:
@@ -51,48 +48,6 @@ def _check_dpa3_chg_spin_migration(data: dict[str, Any]) -> None:
             )
 
 
-def _apply_density_env_protection_default(model: dict[str, Any]) -> None:
-    """Default env_protection to 1e-6 for density models.
-
-    Applied at normalization time so that the recorded model_def_script and
-    the built model agree on this field. Grid points may legitimately
-    coincide with atoms, and the default 0.0 would let the 1/r terms in the
-    environment matrix produce NaN densities. 1e-6 is chosen as the minimal
-    perturbation that keeps those terms finite (order 1e6 at exact
-    coincidence) without shifting normal environments measurably; users can
-    still set any positive value (e.g. 0.1) explicitly. An explicit
-    ``env_protection: 0.0`` cannot be distinguished from the schema default
-    (which normalizes to 0.0) and receives the same override with a warning.
-    """
-    if model.get("fitting_net", {}).get("type") != "density":
-        return
-    descriptor = model.get("descriptor", {})
-    fill = 1e-6
-    # a hybrid descriptor has no top-level env_protection; each
-    # sub-descriptor carries its own, and the model build requires all
-    # of them to agree. Filling each omitted sub-descriptor with 1e-6
-    # while a sibling carries an explicit value (e.g. 0.1) would produce
-    # a mixed list that the build then rejects, so omitted entries take
-    # the siblings' common explicit value instead.
-    if descriptor.get("type") == "hybrid":
-        sub_descriptors = descriptor.get("list", [])
-        explicit = {sub.get("env_protection", 0.0) for sub in sub_descriptors}
-        explicit.discard(0.0)
-        if len(explicit) == 1:
-            fill = explicit.pop()
-    else:
-        sub_descriptors = [descriptor]
-    for sub in sub_descriptors:
-        if sub.get("env_protection", 0.0) == 0.0:
-            log.warning(
-                "env_protection is 0.0 for a density model; grid points "
-                "coincident with atoms would produce NaN densities. "
-                "Setting env_protection to %s.",
-                fill,
-            )
-            sub["env_protection"] = fill
-
-
 def resolve_property_heads(model: dict[str, Any], multi_task: bool) -> dict[str, Any]:
     """Apply descriptor-specific property defaults before general input defaults."""
     from deepmd.dpmodel.model.model_factory import (
@@ -118,6 +73,7 @@ def check_model_config(data: dict[str, Any]) -> None:
         check_property_name,
     )
     from deepmd.dpmodel.model.model_factory import (
+        protect_grid_centers,
         validate_descriptors,
         validate_srtab,
     )
@@ -128,7 +84,8 @@ def check_model_config(data: dict[str, Any]) -> None:
     branches = model["model_dict"].values() if "model_dict" in model else (model,)
     for branch in branches:
         validate_descriptors(branch)
-        _apply_density_env_protection_default(branch)
+        if branch.get("fitting_net", {}).get("type") == "density":
+            protect_grid_centers(branch["descriptor"])
         validate_srtab(branch)
         fitting = branch.get("fitting_net", {})
         if fitting.get("type") == "property":

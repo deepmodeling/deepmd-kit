@@ -3,6 +3,7 @@
  * See https://docs.lammps.org/Developer_plugins.html
  */
 #include "compute_deepmd_fparam_dedn.h"
+#include "compute_deeptensor_atom.h"
 #include "deepmd_version.h"
 #include "lammpsplugin.h"
 #ifdef LMP_KOKKOS
@@ -39,6 +40,10 @@ static Pair* pairdpa4spinkokkoshost(LAMMPS* lmp) {
 
 static Compute* computedeepmdfparamdedn(LAMMPS* lmp, int narg, char** arg) {
   return new ComputeDeepmdFparamDedn(lmp, narg, arg);
+}
+
+static Compute* computedeeptensoratom(LAMMPS* lmp, int narg, char** arg) {
+  return new ComputeDeeptensorAtom(lmp, narg, arg);
 }
 
 extern "C" void lammpsplugin_init(void* lmp, void* handle, void* regfunc) {
@@ -104,6 +109,12 @@ extern "C" void lammpsplugin_init(void* lmp, void* handle, void* regfunc) {
   (*register_plugin)(&plugin, lmp);
 
   plugin.style = "compute";
+  plugin.name = "deeptensor/atom";
+  plugin.info = "compute deeptensor/atom " STR_GIT_SUMM;
+  plugin.author = "Han Wang";
+  plugin.creator.v2 = (lammpsplugin_factory2*)&computedeeptensoratom;
+  (*register_plugin)(&plugin, lmp);
+
   plugin.name = "deepmd/fparam/dedn";
   plugin.info = "compute deepmd/fparam/dedn " STR_GIT_SUMM;
   plugin.author = "Li Fu";

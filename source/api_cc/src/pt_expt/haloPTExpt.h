@@ -289,8 +289,8 @@ inline HaloTensors halo_tensors(const InputNlist& lmp_list,
                           sendnum.data(), recvnum.data(), firstrecv.data())};
 }
 
-// The separate communication program receives the physical swap plan after
-// the model inputs, including the two host counts used by border_op.
+// The separate communication program reads the swap plan after the graph
+// and topology inputs. Counts and indices always refer to physical atoms.
 inline std::vector<at::Tensor> build_comm_tensors_positional(
     const InputNlist& lmp_list,
     int** sendlist,
@@ -335,7 +335,7 @@ inline std::vector<at::Tensor> build_comm_tensors_positional(
 
 // The positional tensor stores addresses of send lists. Keep the remapped
 // lists alive through the forward pass, including swaps that relay ghosts
-// received by a partition with only phantom local sites.
+// received by a partition without owned atoms.
 class Communication {
  public:
   Communication() = default;
@@ -345,49 +345,39 @@ class Communication {
   void prepare(const InputNlist& list,
                int owned,
                int ghosts,
-               const std::vector<int>* selected = nullptr,
-               int phantoms = 0) {
-    const bool filtered =
-        selected &&
-        selected->size() != static_cast<std::size_t>(owned + ghosts - phantoms);
-    if (!filtered && !phantoms) {
+               const std::vector<int>* selected = nullptr) {
+    if (!selected ||
+        selected->size() == static_cast<std::size_t>(owned + ghosts)) {
       tensors = build_comm_tensors_positional(list, list.sendlist, list.sendnum,
                                               list.recvnum, owned, ghosts);
       return;
     }
 
     std::vector<int> sent, received;
-    if (filtered) {
-      remap_comm_sendlist(rows_, sent, received, list, *selected);
-    } else {
-      rows_.resize(list.nswap);
-      for (int s = 0; s < list.nswap; ++s) {
-        if (list.sendnum[s]) {
-          rows_[s].assign(list.sendlist[s], list.sendlist[s] + list.sendnum[s]);
-        }
-      }
-    }
+    remap_comm_sendlist(rows_, sent, received, list, *selected);
     std::vector<int*> pointers(list.nswap);
     for (int s = 0; s < list.nswap; ++s) {
-      for (int& index : rows_[s]) {
-        index += phantoms;
-      }
       pointers[s] = rows_[s].data();
     }
-    tensors = build_comm_tensors_positional(
-        list, pointers.data(), filtered ? sent.data() : list.sendnum,
-        filtered ? received.data() : list.recvnum, owned, ghosts);
+    tensors = build_comm_tensors_positional(list, pointers.data(), sent.data(),
+                                            received.data(), owned, ghosts);
   }
 
-  // The graph requires a nonempty node axis on every rank. Agreement must
-  // precede the first per-layer exchange, including on ranks with no nodes.
-  void check_graph_size(std::int64_t nodes) const {
+  // Complete-neighborhood programs require a nonempty node axis. Agreement
+  // must precede the first exchange, including on ranks with no nodes.
+  void check_graph_size(std::int64_t nodes, bool finite = true) const {
     static const auto minimum =
         c10::Dispatcher::singleton()
             .findSchemaOrThrow("deepmd_export::allreduce_min_int", "")
             .typed<at::Tensor(const at::Tensor&, const at::Tensor&)>();
-    const auto local = torch::full({1}, nodes, torch::kInt64);
-    if (minimum.call(local, tensors[5]).item<std::int64_t>() == 0) {
+    // A negative count reports invalid coordinates in the same reduction.
+    const auto local = torch::full({1}, finite ? nodes : -1, torch::kInt64);
+    const auto count = minimum.call(local, tensors[5]).item<std::int64_t>();
+    if (count < 0) {
+      throw deepmd_exception(
+          "Non-finite atom coordinates on at least one rank.");
+    }
+    if (!count) {
       throw deepmd_exception(
           "Multi-rank message-passing graph inference cannot run with "
           "zero owned+ghost atoms on any rank.");

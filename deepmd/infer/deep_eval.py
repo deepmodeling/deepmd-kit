@@ -259,6 +259,38 @@ class _InputLayout:
     """Share the frame and site axes of public and model inputs."""
 
     @staticmethod
+    def _standard_grid(
+        grid: np.ndarray | None,
+        nframes: int,
+        *,
+        required: bool = True,
+    ) -> np.ndarray | None:
+        """Give grid points an explicit frame axis before slicing into batches."""
+        if grid is None:
+            if required:
+                raise ValueError("This model requires grid coordinates for each frame.")
+            return None
+        if not required:
+            raise ValueError("This model does not accept grid coordinates.")
+        grid = np.asarray(grid)
+        if grid.ndim == 2:
+            if nframes != 1:
+                raise ValueError(
+                    f"grid of shape {grid.shape} is ambiguous for {nframes} "
+                    "frames; pass grid with shape (nframes, ngrid, 3)"
+                )
+            grid = grid[None, ...]
+        if grid.ndim != 3 or grid.shape[-1] != 3:
+            raise ValueError(
+                f"grid must have shape (nframes, ngrid, 3), got {grid.shape}"
+            )
+        if grid.shape[0] != nframes:
+            raise ValueError(f"grid has {grid.shape[0]} frames but coord has {nframes}")
+        if grid.shape[1] == 0:
+            raise ValueError("grid must contain at least one point per frame")
+        return grid
+
+    @staticmethod
     def _get_natoms_and_nframes(
         coords: np.ndarray,
         atom_types: np.ndarray | list[int],
@@ -353,8 +385,10 @@ class ModelEvaluator(_InputLayout, ABC):
         return any(d.category == OutputVariableCategory.DERV_C for d in request_defs)
 
     def _get_output_shape(
-        self, odef: OutputVariableDef, nframes: int, natoms: int
+        self, odef: OutputVariableDef, nframes: int, natoms: int, ngrid: int
     ) -> list[int]:
+        if odef.is_query_output():
+            return [nframes, ngrid, *odef.shape]
         if odef.category == OutputVariableCategory.DERV_C_REDU:
             return [nframes, *odef.shape[:-1], 9]
         elif odef.category == OutputVariableCategory.REDU:
@@ -388,17 +422,16 @@ class ModelEvaluator(_InputLayout, ABC):
         self,
         result: dict,
         request_defs: list[OutputVariableDef],
-        keys: tuple[str | None, ...] | None,
+        keys: tuple[str | None, ...],
         nframes: int,
         natoms: int,
+        *,
+        ngrid: int = 0,
     ) -> tuple[np.ndarray, ...]:
         """Return requested model outputs with the public frame and atom axes."""
         outputs = []
-        for i, d in enumerate(request_defs):
-            key = d.name if keys is None else keys[i]
-            if keys is None and key not in result:
-                key = self._RAW_ALIASES.get(d.name)
-            shape = self._get_output_shape(d, nframes, natoms)
+        for d, key in zip(request_defs, keys, strict=True):
+            shape = self._get_output_shape(d, nframes, natoms, ngrid)
             value = result.get(key)
             if value is not None:
                 value = self._output_array(value)

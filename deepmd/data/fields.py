@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Field requirements and source availability shared by data readers."""
 
-import math
 from collections.abc import (
     Mapping,
     Sequence,
@@ -48,9 +47,29 @@ def atomic_source_names(requirements: Mapping[str, Any]) -> dict[str, str]:
     return names
 
 
+def frame_point_count(shape: tuple[int, ...], ndof: int, source: DPPath | str) -> int:
+    """Read one frame's point axis without reinterpreting component order."""
+    if len(shape) not in (1, 2):
+        raise ValueError(
+            f"The frame-major data {source} must have shape (npoints * ndof,) "
+            f"or (npoints, ndof) per frame, got {shape}"
+        )
+    if (len(shape) == 2 and shape[-1] != ndof) or shape[-1] % ndof:
+        raise ValueError(
+            f"The data {source} has trailing dimension {shape[-1]} "
+            f"incompatible with the declared ndof {ndof}"
+        )
+    points = shape[0] if len(shape) == 2 else shape[0] // ndof
+    if not points:
+        raise ValueError(
+            f"The frame-major data {source} must contain at least one point per frame"
+        )
+    return points
+
+
 def frame_major_extent(
     data: dict[str, Any],
-    requirements: dict[str, dict[str, Any]],
+    requirements: Mapping[str, Any],
     source: DPPath | str,
     *,
     batched: bool = False,
@@ -62,19 +81,17 @@ def frame_major_extent(
     """
     extents = {}
     for key, requirement in requirements.items():
-        if requirement.get("special_shape") != "frame_major" or not np.any(
-            data.get(f"find_{key}", False)
-        ):
+        if requirement_value(requirement, "special_shape", None) != "frame_major":
+            continue
+        if not np.any(data.get(f"find_{key}", False)):
             continue
         shape = np.shape(data[key])
-        width = math.prod(shape[1:] if batched else shape)
-        points, remainder = divmod(width, requirement["ndof"])
-        if remainder or not points:
-            raise ValueError(
-                f"Invalid shape {shape} for {key} in {source}: expected a positive "
-                f"multiple of ndof {requirement['ndof']} per frame"
-            )
-        extents[key] = points
+        # A single LMDB record can retain a singleton frame axis.
+        if batched or (len(shape) > 1 and shape[0] == 1):
+            shape = shape[1:]
+        extents[key] = frame_point_count(
+            shape, requirement["ndof"], f"{key} in {source}"
+        )
     if len(set(extents.values())) > 1:
         raise ValueError(
             f"The frame-major data in {source} have inconsistent extents {extents}. "

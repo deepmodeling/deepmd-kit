@@ -16,7 +16,7 @@ extern "C" {
 /** C API version. Bumped whenever the API is changed.
  * @since API version 22
  */
-#define DP_C_API_VERSION 34
+#define DP_C_API_VERSION 35
 
 /**
  * @brief Neighbor list.
@@ -3171,6 +3171,130 @@ int DP_DeepSpinModelDeviGetNumbTypesSpin(DP_DeepSpinModelDevi* dp);
  * @since API version 24
  */
 const char* DP_DeepSpinModelDeviCheckOK(DP_DeepSpinModelDevi* dp);
+
+/**
+ * @brief Dipole or polarizability model for single-frame inference.
+ * @since API version 35
+ */
+typedef struct DP_DeepTensor DP_DeepTensor;
+
+DP_DeepTensor* DP_NewDeepTensor(const char* model);
+/// The reserved argument must be NULL or empty.
+DP_DeepTensor* DP_NewDeepTensorWithParam(const char* model,
+                                         int gpu_rank,
+                                         const char* reserved);
+void DP_DeleteDeepTensor(DP_DeepTensor* dt);
+/// Free the returned error message and type map with DP_DeleteChar.
+const char* DP_DeepTensorCheckOK(DP_DeepTensor* dt);
+const char* DP_DeepTensorGetTypeMap(DP_DeepTensor* dt);
+double DP_DeepTensorGetCutoff(DP_DeepTensor* dt);
+int DP_DeepTensorGetNumbTypes(DP_DeepTensor* dt);
+int DP_DeepTensorGetOutputDim(DP_DeepTensor* dt);
+int DP_DeepTensorGetNumbSelTypes(DP_DeepTensor* dt);
+/// Borrow the type indices represented in the output until model deletion.
+int* DP_DeepTensorGetSelTypes(DP_DeepTensor* dt);
+
+/**
+ * @brief Evaluate a tensor and optional component-wise derivatives.
+ *
+ * Pass natoms Cartesian triples in angstroms and a row-major cell of nine
+ * values, or NULL for a non-periodic frame. With a neighbor list, natoms
+ * includes the final nghost images. The output width D is 3 for a dipole
+ * and 9 for a row-major polarizability matrix.
+ *
+ * The library allocates *atomic with shape (natoms, D) and returns its
+ * element count in *size. Ghost and excluded rows are zero. Release this
+ * array with DP_DeleteDouble or DP_DeleteFloat according to its precision.
+ * The caller supplies the remaining buffers. Their shapes are (D) for
+ * global_tensor, (D, natoms, 3) for force, (D, 9) for virial and
+ * (D, natoms, 9) for atom_virial. Derivatives retain ghost contributions.
+ * Pass NULL for unwanted outputs, including unavailable derivatives.
+ * Check DP_DeepTensorCheckOK before reading the outputs.
+ * @{
+ */
+void DP_DeepTensorComputeTensor(DP_DeepTensor* dt,
+                                int natoms,
+                                const double* coord,
+                                const int* atype,
+                                const double* cell,
+                                double** atomic,
+                                int* size);
+void DP_DeepTensorComputeTensorf(DP_DeepTensor* dt,
+                                 int natoms,
+                                 const float* coord,
+                                 const int* atype,
+                                 const float* cell,
+                                 float** atomic,
+                                 int* size);
+void DP_DeepTensorComputeTensorNList(DP_DeepTensor* dt,
+                                     int natoms,
+                                     const double* coord,
+                                     const int* atype,
+                                     const double* cell,
+                                     int nghost,
+                                     const DP_Nlist* list,
+                                     double** atomic,
+                                     int* size);
+void DP_DeepTensorComputeTensorNListf(DP_DeepTensor* dt,
+                                      int natoms,
+                                      const float* coord,
+                                      const int* atype,
+                                      const float* cell,
+                                      int nghost,
+                                      const DP_Nlist* list,
+                                      float** atomic,
+                                      int* size);
+void DP_DeepTensorCompute(DP_DeepTensor* dt,
+                          int natoms,
+                          const double* coord,
+                          const int* atype,
+                          const double* cell,
+                          double* global_tensor,
+                          double* force,
+                          double* virial,
+                          double** atomic,
+                          double* atom_virial,
+                          int* size);
+void DP_DeepTensorComputef(DP_DeepTensor* dt,
+                           int natoms,
+                           const float* coord,
+                           const int* atype,
+                           const float* cell,
+                           float* global_tensor,
+                           float* force,
+                           float* virial,
+                           float** atomic,
+                           float* atom_virial,
+                           int* size);
+void DP_DeepTensorComputeNList(DP_DeepTensor* dt,
+                               int natoms,
+                               const double* coord,
+                               const int* atype,
+                               const double* cell,
+                               int nghost,
+                               const DP_Nlist* list,
+                               double* global_tensor,
+                               double* force,
+                               double* virial,
+                               double** atomic,
+                               double* atom_virial,
+                               int* size);
+void DP_DeepTensorComputeNListf(DP_DeepTensor* dt,
+                                int natoms,
+                                const float* coord,
+                                const int* atype,
+                                const float* cell,
+                                int nghost,
+                                const DP_Nlist* list,
+                                float* global_tensor,
+                                float* force,
+                                float* virial,
+                                float** atomic,
+                                float* atom_virial,
+                                int* size);
+void DP_DeleteDouble(double* data);
+void DP_DeleteFloat(float* data);
+/** @} */
 
 /**
  * @brief Print the summary of DeePMD-kit, including the version and the build

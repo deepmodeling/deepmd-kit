@@ -15,19 +15,12 @@ from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
 from deepmd.dpmodel.descriptor import DescrptDPA1 as DPDescrptDPA1
 from deepmd.dpmodel.fitting import InvarFitting as DPInvarFitting
 from deepmd.dpmodel.model.dp_zbl_model import DPZBLModel as DPDPZBLModel
-from deepmd.dpmodel.neighbor.default import (
-    DefaultNeighborList,
-)
-from deepmd.dpmodel.neighbor.nlist import (
-    build_neighbor_list,
-    extend_coord_with_ghosts,
-)
-from deepmd.dpmodel.neighbor.region import (
-    normalize_coord,
-)
 from deepmd.pt_expt.model import (
     DPZBLModel,
     EnergyModel,
+)
+from deepmd.pt_expt.model.batch_graph import (
+    build_batch_graph,
 )
 from deepmd.pt_expt.runtime import (
     env,
@@ -40,7 +33,7 @@ from ..data_files import (
     WATER_TABLE,
 )
 from ..export_helpers import (
-    check_nlist_export,
+    check_graph_export,
 )
 
 
@@ -72,7 +65,7 @@ class TestDPZBLModel(unittest.TestCase):
             [[0, 0, 1, 1, 2]], dtype=torch.int64, device=self.device
         )
 
-    def _make_dp_model(self):
+    def _make_dp_model(self) -> DPDPZBLModel:
         ds = DPDescrptDPA1(
             rcut_smth=self.rcut_smth,
             rcut=self.rcut,
@@ -112,33 +105,6 @@ class TestDPZBLModel(unittest.TestCase):
             type_map=self.type_map,
         )
 
-    def _prepare_lower_inputs(self):
-        coord_np = self.coord.detach().cpu().numpy()
-        atype_np = self.atype.detach().cpu().numpy()
-        cell_np = self.cell.reshape(1, 9).detach().cpu().numpy()
-        coord_normalized = normalize_coord(
-            coord_np.reshape(1, self.natoms, 3),
-            cell_np.reshape(1, 3, 3),
-        )
-        extended_coord, extended_atype, mapping = extend_coord_with_ghosts(
-            coord_normalized, atype_np, cell_np, self.rcut
-        )
-        nlist = build_neighbor_list(
-            extended_coord,
-            extended_atype,
-            self.natoms,
-            self.rcut,
-            [self.sel],
-            distinguish_types=False,
-        )
-        extended_coord = extended_coord.reshape(1, -1, 3)
-        return (
-            torch.tensor(extended_coord, dtype=torch.float64, device=self.device),
-            torch.tensor(extended_atype, dtype=torch.int64, device=self.device),
-            torch.tensor(nlist, dtype=torch.int64, device=self.device),
-            torch.tensor(mapping, dtype=torch.int64, device=self.device),
-        )
-
     def test_switch_force_with_one_neighbor(self) -> None:
         """A single neighbor fixes the soft minimum even for a small decay scale."""
         data = self._make_dp_model().serialize()
@@ -148,14 +114,11 @@ class TestDPZBLModel(unittest.TestCase):
         # At equal widths the table determines the switch. The learned term
         # has no neighbors and the third atom is isolated in both terms.
         learned.reinit_pair_exclude([(0, 1)])
-        coord = self.coord.new_zeros((1, 3, 3))
+        coord = self.coord.new_zeros((1, 3, 3), dtype=env.GLOBAL_PT_FLOAT_PRECISION)
         coord[0, :, 0] = coord.new_tensor([0.0, 1.125, 6.0])
-        coord.requires_grad_(True)
         atype = self.atype.new_tensor([[0, 1, 2]])
         dp, tab = (
-            EnergyModel(atomic_model_=child).eval()(
-                coord, atype, neighbor_list=DefaultNeighborList()
-            )
+            EnergyModel(atomic_model_=child).eval()(coord, atype)
             for child in (learned, table)
         )
         # At the midpoint the switch is 1/2 and its slope is -15/(8 Δr).
@@ -170,12 +133,15 @@ class TestDPZBLModel(unittest.TestCase):
         torch.testing.assert_close(actual["atom_energy"], expected)
         torch.testing.assert_close(actual["force"], force)
 
-        # A narrow switch in float32 leaves no ZBL contribution above rmax.
+        # Clamping a float32 radius to a narrow interval must leave no ZBL
+        # contribution above the upper endpoint.
         model.atomic_model.sw_rmin = 1.0
         model.atomic_model.sw_rmax = 1.000001
-        nlist = atype.new_tensor([[[1], [0], [-1]]])
-        atomic = model.atomic_model.forward_common_atomic(coord.float(), atype, nlist)
-        torch.testing.assert_close(atomic["energy"], dp["atom_energy"].to(expected))
+        batch = build_batch_graph(model, "dense", coord.float(), atype, None, None)
+        atomic = model.atomic_model.forward_common_atomic_graph(
+            batch.graph, batch.atype
+        )
+        torch.testing.assert_close(atomic["energy"], dp["atom_energy"][0].to(expected))
 
     def test_frozen_with_and_without_ghosts(self) -> None:
         from deepmd.infer import (
@@ -187,40 +153,51 @@ class TestDPZBLModel(unittest.TestCase):
 
         model = self._make_dp_model()
         eager = DPZBLModel.deserialize(model.serialize()).to(self.device).eval()
-        coord = self.coord.clone().requires_grad_(True)
+        coord = self.coord.cpu().numpy()
+        atype = self.atype.cpu().numpy()
+        keys = ("energy", "force", "virial", "atom_energy", "atom_virial")
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "zbl.pt2")
-            deserialize_to_file(path, {"model": model.serialize()}, lower_kind="nlist")
+            deserialize_to_file(
+                path, {"model": model.serialize()}, do_atomic_virial=True
+            )
             frozen = DeepPot(path, auto_batch_size=False)
-            extended, _, _, _ = self._prepare_lower_inputs()
-            self.assertGreater(extended.shape[1], self.natoms)
+            energies = []
             for cell in (None, self.cell.reshape(1, 9)):
                 with self.subTest(periodic=cell is not None):
-                    expected = eager(coord, self.atype, cell)
-                    result = frozen.eval(
-                        coord.detach().cpu().numpy(),
-                        cell.cpu().numpy() if cell is not None else None,
-                        self.atype[0].cpu().numpy(),
+                    box = cell.cpu().numpy() if cell is not None else None
+                    reference = model(coord, atype, box)
+                    expected = eager(
+                        self.coord, self.atype, cell, do_atomic_virial=True
                     )
-                    for value, key in zip(
-                        result, ("energy", "force", "virial"), strict=True
-                    ):
-                        reference = (
-                            expected[key].detach().cpu().numpy().reshape(value.shape)
-                        )
+                    result = frozen.eval(coord, box, atype[0], atomic=True)
+                    for key, value in zip(keys, result, strict=True):
                         np.testing.assert_allclose(
-                            value, reference, rtol=1e-7, atol=1e-8
+                            value,
+                            expected[key].detach().cpu().numpy(),
+                            rtol=1e-7,
+                            atol=1e-8,
+                            err_msg=key,
                         )
+                        if key in ("atom_energy", "energy"):
+                            np.testing.assert_allclose(
+                                value, reference[key], rtol=1e-7, atol=1e-8, err_msg=key
+                            )
+                    energies.append(result[0])
+            self.assertFalse(np.allclose(*energies))
 
-    def test_nlist_export(self) -> None:
+    def test_graph_export(self) -> None:
         md_dp = self._make_dp_model()
         md_pt = DPZBLModel.deserialize(md_dp.serialize()).to(self.device)
         md_pt.eval()
 
-        check_nlist_export(
+        check_graph_export(
             md_pt,
-            *self._prepare_lower_inputs(),
-            output_keys=("energy", "energy_redu"),
+            self.coord,
+            self.atype,
+            self.cell.reshape(1, 9),
+            do_atomic_virial=True,
+            output_keys=("energy", "atom_energy", "force", "virial", "atom_virial"),
         )
 
 

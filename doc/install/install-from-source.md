@@ -296,8 +296,8 @@ This helps CPU-only PyTorch builds use CUDA-enabled PyTorch wheels without requi
 
 **Type**: `BOOL` (`ON`/`OFF`), Default: `OFF`
 
-If `ON`, also compile the float64 variants of the CUDA kernels that accelerate DPA4 training.
-The float64 variants serve numerical consistency tests of the fused operators and add substantial build time.
+Compile float64 variants of selected DPA4 CUDA training kernels for numerical consistency tests.
+This increases build time.
 When installing with `pip`, pass the option through {envvar}`CMAKE_ARGS`, for example `CMAKE_ARGS="-DDEEPMD_ENABLE_DPA4_FP64=ON"`.
 :::
 

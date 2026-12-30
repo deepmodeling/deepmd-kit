@@ -210,10 +210,14 @@ def descrpt_dpa4c_args() -> list[Argument]:
 
 
 def descrpt_se_zm_args() -> list[Argument]:
-    doc_sel = 'The neighbor-search capacity, with a default of 256. The conservative energy path keeps every neighbor within `rcut` regardless of this value, so `sel` only sets the initial search capacity of the O(N) `nvalchemiops` builder (which grows on demand) and never truncates the energy-path neighbor list. For denoising (`dens`), choose a total capacity that covers the maximum neighbor count. It can be:\n\n\
-    - `int`: the total capacity across all atom types.\n\n\
-    - `list[int]`: `sel[i]` is the type-i capacity; only `sum(sel)` is used.\n\n\
-    - `str`: "auto" or "auto:factor" sizes `sel` from the training data via neighbor statistics (`factor` larger than 1, rounded up to a multiple of 4; "auto" equals "auto:1.1"). This requires the neighbor-statistics pass and is therefore unavailable under `--skip-neighbor-stat`.'
+    doc_sel = (
+        "Initial neighbor-search capacity (default 256). The search grows as needed "
+        "to include every neighbor within `rcut`. Set `sel` to a total capacity "
+        "or a list of capacities by type, of which only the sum is used. "
+        'Use "auto" or "auto:factor" to estimate the capacity from training data '
+        '(factor greater than 1, rounded up to a multiple of 4). "auto" means '
+        '"auto:1.1" and requires the neighbor-statistics pass.'
+    )
     doc_rcut = (
         "A cutoff radius in angstrom, or a list with one radius per interaction block."
     )
@@ -231,12 +235,14 @@ def descrpt_se_zm_args() -> list[Argument]:
     )
     doc_channels = "Total channels per (l,m) coefficient."
     doc_basis_type = (
-        "Radial basis type. Supported values are `bessel`, `gaussian`, `bessel/fix` and `gaussian/fix`. "
-        "The `/fix` forms keep the Bessel frequencies or Gaussian centres at their initial values instead of training them, "
-        "so that separations no training frame constrains cannot move them."
+        "Choose `bessel` or `gaussian` to train the frequencies or centers, "
+        "or `bessel/fix` or `gaussian/fix` to keep them fixed."
     )
     doc_n_radial = "Number of radial basis functions."
-    doc_radial_mlp = "Hidden layer sizes for radial networks. An output layer of size (max(l_schedule)+extra_node_l+1)*channels will be automatically appended. Use 0 as a placeholder to be replaced by channels."
+    doc_radial_mlp = (
+        "Hidden widths of the radial network. Use 0 for the node width "
+        "(`channels`). The radial projection determines the output width."
+    )
     doc_edge_norm = "Channel RMSNorm on the cutoff-vanishing feature branches. A bool switches every site together: `false` removes the RMSNorm from the radial-network hidden layers, the environment-seed FiLM scale/shift logits and the cross-focus competition scalars, and uses unit-floor residual scaling for post-SO(2) messages. A list of three bools `[radial, film, focus]` switches the sites individually; the post-SO(2) treatment follows the first (radial) entry. Recommended: `[false, true, false]` — the radial-site norms amplify noise where the radial features vanish at the cutoff and produce a spurious long-range force step, while the FiLM and focus norms are safe to keep."
     doc_density_floor = (
         "Floor of the neighborhood normalization in units of the mean "

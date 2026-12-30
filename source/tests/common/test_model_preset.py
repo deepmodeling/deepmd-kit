@@ -34,6 +34,7 @@ def _normalize_model(model: dict) -> dict:
 def test_every_preset_expands_to_a_valid_model(name: str) -> None:
     model = expand_model_preset({"preset": name})
     assert "preset" not in model
+    assert "bridging_method" not in model
     assert model["type_map"] == list(PERIODIC_TABLE)
     assert len(model["type_map"]) == 118
     normalized = _normalize_model(model)
@@ -98,6 +99,42 @@ def test_unknown_or_malformed_preset_raises() -> None:
         expand_model_preset({"preset": "dpa4-huge-v20260911"})
     with pytest.raises(ValueError, match="must be a string"):
         expand_model_preset({"preset": 3})
+
+
+@pytest.mark.parametrize(
+    ("preset", "alias"),
+    [("dpa4.5-nano-v20261111", "SeZM"), ("dpa4c-mini-v20261111", "DPA4C")],
+)
+def test_shared_property_and_energy_presets(preset: str, alias: str) -> None:
+    """A shared property head replaces the energy fitting and its defaults."""
+    head = {"type": "property", "property_name": "gap"}
+    config = expand_model_preset(
+        {
+            "preset": preset,
+            "type_map": ["O", "H"],
+            "descriptor": "backbone:0",
+            "bridging_method": "nlh",
+            "bridging_clamp": 0.65,
+            "bridging_support": 2,
+            "shared_dict": {"backbone": {"type": alias, "seed": 23}, "output": head},
+            "model_dict": {"energy": {}, "gap": {"fitting_net": "output"}},
+        }
+    )
+    processed, _ = preprocess_shared_params(config, lambda *_: dict)
+    energy = processed["model_dict"]["energy"]
+    prop = processed["model_dict"]["gap"]
+    assert energy["descriptor"] == prop["descriptor"]
+    assert prop["descriptor"]["type"] == get_model_preset(preset)["descriptor"]["type"]
+    assert energy["bridging_method"] == prop["bridging_method"] == "nlh"
+    assert energy["bridging_support"] == prop["bridging_support"] == 2
+    assert energy["bridging_clamp"] == prop["bridging_clamp"] == 0.65
+    assert energy["fitting_net"]["vacuum_ref"]
+    assert prop["fitting_net"] == head
+    resolved = _normalize_model(prop)
+    assert resolved == _normalize_model(resolved)
+    assert resolved["fitting_net"]["resnet_dt"]
+    prop["fitting_net"]["resnet_dt"] = False
+    assert not _normalize_model(prop)["fitting_net"]["resnet_dt"]
 
 
 def test_multi_task_branches_expand_with_shared_references() -> None:
@@ -252,17 +289,13 @@ def test_presets_carry_no_runtime_options() -> None:
             for key in ("use_amp", "seed", "sel", "trainable"):
                 assert key not in preset[region], (name, region, key)
         assert "so2_layers" not in preset["descriptor"], name
-        # DPA4.5 conditions its descriptor on the state of the frame, and every
-        # family above DPA4C references its atoms to the isolated atoms; the
-        # charge/spin pair stays with DPA4.5 alone, because the other families
-        # take it from the input.
-        if not name.startswith("dpa4.5-"):
-            for key in ("add_chg_spin_ebd", "default_chg_spin"):
-                assert key not in preset["descriptor"], (name, key)
         if name.startswith("dpa4.5-"):
             assert preset["descriptor"]["add_chg_spin_ebd"] is True, name
             assert preset["descriptor"]["default_chg_spin"] == [0.0, 1.0], name
-        if name.startswith("dpa4.5-") or name.endswith("-v20261111"):
+        else:
+            for key in ("add_chg_spin_ebd", "default_chg_spin"):
+                assert key not in preset["descriptor"], (name, key)
+        if name.endswith("-v20261111"):
             assert preset["fitting_net"]["vacuum_ref"] is True, name
         else:
             assert "vacuum_ref" not in preset["fitting_net"], name
@@ -541,3 +574,38 @@ def test_update_deepmd_input_expands_presets() -> None:
     assert "preset" not in out["model"]
     assert out["model"]["descriptor"]["channels"] == 32
     assert out["model"]["fitting_net"]["neuron"] == [192, 192, 192]
+
+
+def test_multi_task_bridging_overrides() -> None:
+    """Each task can override or disable the model-wide bridging method."""
+    shared = {"type_map": "type_map", "descriptor": "descriptor"}
+    model = {
+        "preset": "dpa4c-neo-v20261111",
+        "bridging_method": "nlh",
+        "shared_dict": {"type_map": ["O", "H"], "descriptor": {"seed": 1}},
+        "model_dict": {
+            "default": shared,
+            "none": {**shared, "bridging_method": "none"},
+            "zbl": {**shared, "bridging_method": "zbl"},
+        },
+    }
+    expanded = expand_model_preset(model)
+    assert "bridging_method" not in expanded
+    processed, shared_links = preprocess_shared_params(expanded, lambda *_: dict)
+    assert set(shared_links) == {"descriptor"}
+    config = {
+        "model": processed,
+        "loss_dict": {key: {"type": "ener"} for key in processed["model_dict"]},
+        "training": {
+            "model_prob": dict.fromkeys(processed["model_dict"], 1.0 / 3.0),
+            "data_dict": {
+                key: {"training_data": TRAINING["training_data"]}
+                for key in processed["model_dict"]
+            },
+            "numb_steps": 10,
+        },
+    }
+    normalized = normalize(config, multi_task=True)["model"]["model_dict"]
+    for key, method in (("default", "nlh"), ("none", "none"), ("zbl", "zbl")):
+        assert expanded["model_dict"][key]["bridging_method"] == method
+        assert normalized[key]["bridging_method"] == method

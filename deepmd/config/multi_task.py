@@ -3,6 +3,7 @@
 
 from collections.abc import (
     Callable,
+    Collection,
     Iterator,
     Mapping,
     Sequence,
@@ -14,11 +15,9 @@ from typing import (
     Any,
 )
 
-# Branch entries that a string replaces by an entry of ``shared_dict``. The
-# branches that reference one descriptor or fitting network also share its
-# parameters; the other entries are settings, which every branch receives as
-# a copy.
-SHARED_COMPONENTS = ("descriptor", "fitting_net")
+# References to a component in ``shared_dict`` bind its parameters across
+# branches. References to settings provide a copy for each branch.
+SHARED_COMPONENTS = ("descriptor", "fitting_net", "long_range")
 SHARED_SETTINGS = ("type_map", "spin", "preset_out_bias")
 SHARED_ENTRIES = (*SHARED_SETTINGS, *SHARED_COMPONENTS)
 
@@ -46,21 +45,19 @@ def preprocess_shared_params(
     ----------
     model_config : dict[str, Any]
         Multi-task model configuration containing ``model_dict`` and an optional
-        ``shared_dict``. String references to shared descriptors, fitting
-        networks, type maps, spin settings and preset output biases are
-        replaced in-place by their configurations. Top-level defaults apply to
-        every branch without an explicit value.
+        ``shared_dict``. String references to shared components and settings
+        are replaced in-place by their configurations. Top-level defaults
+        apply to every branch without an explicit value.
     get_class_name : Callable[[str, dict[str, Any]], type]
-        Resolve the class of a shared descriptor or fitting network.
+        Resolve the class of a shared component.
 
     Returns
     -------
     model_config : dict[str, Any]
         The input configuration with shared references expanded.
     shared_links : dict[str, Any]
-        Sharing metadata keyed by the entries of ``shared_dict`` referenced as
-        a descriptor or a fitting network. Each entry records the resolved
-        class and the model components linked to it, sorted by sharing level.
+        Each referenced component of ``shared_dict`` maps to its resolved
+        class and the branches linked to it, sorted by sharing level.
 
     Raises
     ------
@@ -185,22 +182,36 @@ def case_indices(
     return dict(zip(sorted(keys), columns, strict=False))
 
 
-def shared_finetune_fittings(
-    finetune_links: Mapping[str, Any],
-    shared_links: Mapping[str, Any] | None,
+def shared_finetune_groups(
+    rules: Mapping[str, Any],
+    groups: Mapping[str, Any] | None,
+    *,
+    fresh_long_range: Collection[str] = (),
 ) -> Iterator[tuple[str, list[str], list[str]]]:
-    """Yield the group name, inherited tasks and new tasks of each shared fitting."""
-    for name, group in (shared_links or {}).items():
+    """Partition shared readouts by the source of their parameters.
+
+    A task can add a long-range module to an inherited local fitting.
+    Only the weight transfer identifies which long-range modules are new.
+    """
+    for name, group in (groups or {}).items():
         links = group["links"]
-        if len(links) < 2 or any(
-            link["shared_type"] != "fitting_net" or link["shared_level"] != 0
+        if len(links) < 2:
+            continue
+        component = links[0]["shared_type"]
+        if component not in ("fitting_net", "long_range") or any(
+            link["shared_type"] != component or link["shared_level"] != 0
             for link in links
         ):
             continue
         inherited, fresh = [], []
         for link in links:
             key = link["model_key"]
-            if finetune_links[key].get_random_fitting():
+            is_new = (
+                key in fresh_long_range
+                if component == "long_range"
+                else rules[key].get_random_fitting()
+            )
+            if is_new:
                 fresh.append(key)
             else:
                 inherited.append(key)
@@ -236,7 +247,7 @@ def get_case_embd_config(
         indices = case_indices(list(branches), dimension)
     else:
         indices = {}
-        for _, _, keys in shared_finetune_fittings(finetune_links, shared_links):
+        for _, _, keys in shared_finetune_groups(finetune_links, shared_links):
             if len(keys) > 1:
                 indices.update(case_indices(keys, dimension))
     return bool(indices), indices

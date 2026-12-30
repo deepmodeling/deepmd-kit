@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Compare graph PT2 inference with the dense eager model at non-binding sel."""
+"""Compare frozen graph predictions with the same weights in eager models."""
 
 import copy
 import zipfile
@@ -14,8 +14,8 @@ import torch
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.pt_expt.entrypoints.main import (
-    freeze,
+from deepmd.main import (
+    main,
 )
 from deepmd.pt_expt.model import (
     get_model,
@@ -28,6 +28,10 @@ from deepmd.pt_expt.neighbor.vesin_neighbor_list import (
 )
 from deepmd.pt_expt.runtime.env import (
     DEVICE,
+)
+
+from .test_deep_eval import (
+    _assert_energy_outputs,
 )
 
 DPA1_CONFIG = {
@@ -57,20 +61,11 @@ DPA1_CONFIG = {
     },
 }
 
-RCUT = 6.0
-SEL = 30
-
 
 def _build_system(
     natoms: int = 8, seed: int = 20240626
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """A small, sparse cluster: ``natoms`` inside a 5 A blob, centered in an 18 A box.
-
-    The blob keeps every atom within ``rcut`` of at most ``natoms - 1`` others
-    (<< ``sel``), so the carry-all graph neighbor set equals the sel-capped
-    dense one. Varying ``natoms`` yields a different edge count and exercises
-    the dynamic edge axis of the exported ``.pt2``.
-    """
+    """Center a cluster of variable size in an 18 Angstrom box."""
     rng = np.random.default_rng(seed)
     box_size = 18.0
     blob = rng.random((natoms, 3)) * 5.0 + box_size * 0.5 - 2.5
@@ -84,39 +79,18 @@ def _build_system(
 # Two system sizes with different edge counts use the same exported artifact.
 _SYSTEMS = {
     "small_8": {"natoms": 8, "seed": 20240626},
-    "large_20": {"natoms": 20, "seed": 20240701},
+    "large_36": {"natoms": 36, "seed": 20240701},
 }
 
 
-def _max_neighbors(
-    coords: np.ndarray, cells: np.ndarray | None, atype: np.ndarray
-) -> int:
-    """Max carry-all neighbor count per center within ``rcut`` (for the non-binding check)."""
-    from deepmd.dpmodel.neighbor.graph import (
-        build_neighbor_graph,
-    )
-
-    natoms = atype.shape[0]
-    graph = build_neighbor_graph(
-        coords.reshape(1, natoms, 3),
-        atype.reshape(1, natoms),
-        cells.reshape(1, 9) if cells is not None else None,
-        RCUT,
-    )
-    real = np.asarray(graph.edge_mask)
-    dst = np.asarray(graph.edge_index)[1][real]
-    counts = np.bincount(dst, minlength=natoms)
-    return int(counts.max())
-
-
-def _eager_dense_reference(
+def _eager_reference(
     model: torch.nn.Module,
     coords: np.ndarray,
     cells: np.ndarray | None,
     atype: np.ndarray,
     aparam: np.ndarray | None = None,
-) -> dict[str, np.ndarray]:
-    """Reference energy/force/virial from the eager dense (sel-capped) path."""
+) -> dict[str, torch.Tensor]:
+    """Evaluate the public forward with the same weights and physical inputs."""
     natoms = atype.shape[0]
     coord_t = torch.tensor(
         coords.reshape(1, natoms, 3), dtype=torch.float64, device=DEVICE
@@ -127,22 +101,72 @@ def _eager_dense_reference(
         if cells is not None
         else None
     )
-    ret = model.call_common(
+    return model(
         coord_t,
         atype_t,
         box_t,
         aparam=None if aparam is None else torch.as_tensor(aparam, device=DEVICE),
         do_atomic_virial=True,
-        neighbor_graph_method="legacy",
     )
-    out = {
-        "atom_energy": ret["energy"],
-        "energy": ret["energy_redu"],
-        "force": ret["energy_derv_r"].squeeze(-2),
-        "virial": ret["energy_derv_c_redu"].squeeze(-2),
-        "atom_virial": ret["energy_derv_c"].squeeze(-2),
+
+
+def _freeze_graph(config: dict, output: Path) -> torch.nn.Module:
+    model = get_model(copy.deepcopy(config)).double().eval()
+    wrapper = ModelState(model, model_params=config)
+    checkpoint = output.with_suffix(".pt")
+    torch.save({"model": wrapper.state_dict()}, checkpoint)
+    main(
+        [
+            "freeze",
+            "-c",
+            str(checkpoint),
+            "-o",
+            str(output),
+            "--lower-kind",
+            "graph",
+        ]
+    )
+    return model
+
+
+@pytest.mark.parametrize(("sel", "output"), [([1, 1], "model"), ([1, 0], "model.pte")])
+def test_ranked_graph_pte(tmp_path: Path, sel: list[int], output: str) -> None:
+    """Freeze bounded graphs to .pte and preserve selection even with zero quotas."""
+    config = {
+        "type_map": ["O", "H"],
+        "pair_exclude_types": [[0, 0]],
+        "descriptor": {
+            "type": "se_e2_r",
+            "sel": sel,
+            "rcut": 3.0,
+            "rcut_smth": 0.5,
+            "neuron": [6, 12],
+            "seed": 1,
+        },
+        "fitting_net": {"neuron": [8, 8], "seed": 1},
     }
-    return {k: v.detach().cpu().numpy() for k, v in out.items()}
+    path = tmp_path / output
+    model = _freeze_graph(config, path)
+    dp = DeepPot(str(path.with_suffix(".pte")), auto_batch_size=False)
+    assert dp.deep_eval.metadata["lower_input_kind"] == "graph"
+    assert dp.deep_eval.metadata["bounded_neighbors"]
+    assert dp.deep_eval.metadata["graph_selection_limit"] == sum(sel)
+    # Site zero fills the mixed quota with oxygens before their exclusion.
+    # Hydrogen sees only site zero. Placing this sole interacting center
+    # at the origin eliminates cancellation in the Cartesian virial.
+    coord = np.array([[[2.4, -0.3, 0], [3.2, -0.3, 0], [3.15, 0.7, 0], [0, 0, 0]]])
+    atype = np.array([0, 0, 0, 1], dtype=np.int32)
+    site_energy = []
+    for size in (4, 1):
+        x, t = coord[:, :size], atype[:size]
+        observed = dp.eval(x, None, t, atomic=True)
+        assert all(
+            value.dtype == np.float64 and np.isfinite(value).all() for value in observed
+        )
+        reference = _eager_reference(model, x, None, t)
+        _assert_energy_outputs(observed, reference, atomic=True)
+        site_energy.append(observed[3][0, 0])
+    np.testing.assert_allclose(site_energy[0], site_energy[1], rtol=1e-10, atol=1e-10)
 
 
 @pytest.fixture(scope="module", params=[0, 2], ids=["attn0", "attn2"])
@@ -154,19 +178,14 @@ def graph_pt2(
     config["descriptor"].update(attn_layer=request.param, smooth_type_embedding=False)
     if request.param == 0:
         config["fitting_net"]["numb_aparam"] = 1
-    model = get_model(copy.deepcopy(config)).double().eval()
-    wrapper = ModelState(model, model_params=config)
-    folder = tmp_path_factory.mktemp("dpa1")
-    checkpoint = folder / "model.pt"
-    output = folder / "model.pt2"
-    torch.save({"model": wrapper.state_dict()}, checkpoint)
-    freeze(model=str(checkpoint), output=str(output), lower_kind="graph")
+    output = tmp_path_factory.mktemp("dpa1") / "model.pt2"
+    model = _freeze_graph(config, output)
     with zipfile.ZipFile(output) as archive:
         assert "model/data/deepmd/forward_lower_with_comm.pt2" not in archive.namelist()
     return output, model
 
 
-@pytest.mark.parametrize(("system", "pbc"), [("small_8", True), ("large_20", False)])
+@pytest.mark.parametrize(("system", "pbc"), [("small_8", True), ("large_36", False)])
 def test_graph_pt2_deepeval_parity(
     graph_pt2: tuple[Path, torch.nn.Module], system: str, pbc: bool
 ) -> None:
@@ -174,28 +193,21 @@ def test_graph_pt2_deepeval_parity(
     path, model = graph_pt2
     coords, cells, atype = _build_system(**_SYSTEMS[system])
     box = cells if pbc else None
-    assert _max_neighbors(coords, box, atype) < SEL
+    if system == "large_36":
+        # Full neighborhoods retain all neighbors, even beyond the nominal sel.
+        distances = np.linalg.norm(coords[0, :, None] - coords[0, None, :], axis=-1)
+        assert (distances < model.get_rcut()).sum(axis=1).max() - 1 > model.get_nsel()
     dp = DeepPot(str(path), neighbor_skin=1.0)
     assert dp.deep_eval.metadata["lower_input_kind"] == "graph"
+    assert dp.deep_eval.metadata["bounded_neighbors"] is False
     assert dp.deep_eval.metadata["has_comm_artifact"] is False
 
     aparam = None
     if model.get_dim_aparam():
         aparam = np.linspace(0.1, 0.9, len(atype)).reshape(1, -1, 1)
     observed = dp.eval(coords, box, atype, atomic=True, aparam=aparam)
-    reference = _eager_dense_reference(model, coords, box, atype, aparam)
-    for key, value in zip(
-        ("energy", "force", "virial", "atom_energy", "atom_virial"),
-        observed,
-        strict=True,
-    ):
-        np.testing.assert_allclose(
-            value.reshape(-1),
-            reference[key].reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
-            err_msg=key,
-        )
+    reference = _eager_reference(model, coords, box, atype, aparam)
+    _assert_energy_outputs(observed, reference, atomic=True)
     if aparam is not None:
         changed = dp.eval(coords, box, atype, aparam=aparam + 1.0)[0]
         assert not np.allclose(changed, observed[0])
@@ -232,9 +244,9 @@ def test_graph_pt2_single_atom_no_edges(
     atype = np.array([0], dtype=np.int32)
     ap = np.zeros((1, 1, 1)) if model.get_dim_aparam() else None
     e, f, _ = DeepPot(str(path)).eval(coords, None, atype, aparam=ap)
-    ref = _eager_dense_reference(model, coords, None, atype, ap)
+    ref = _eager_reference(model, coords, None, atype, ap)
     np.testing.assert_allclose(
-        e.reshape(-1), ref["energy"].reshape(-1), rtol=1e-10, atol=1e-10
+        e, ref["energy"].detach().cpu().numpy(), rtol=1e-10, atol=1e-10
     )
     np.testing.assert_allclose(f.reshape(-1), 0.0, atol=1e-12)
 
@@ -281,6 +293,7 @@ def test_graph_evaluator_physical_frame_counts() -> None:
         ev.metadata = {
             "lower_input_kind": "graph",
             "bounded_neighbors": False,
+            "graph_edge_dtype": "float64",
             "graph_reads_n_global": reads_global,
             "dim_fparam": 0,
             "dim_aparam": 0,
@@ -288,7 +301,7 @@ def test_graph_evaluator_physical_frame_counts() -> None:
         }
         ev._device = cpu
         ev._model = None
-        ev.model_path = None
+        ev.model_path = "graph.pte"
         ev._type_map = ["O", "H"]
         ev._rcut = 3.0
         ev._neighbor_graph_method = "dense"

@@ -158,8 +158,8 @@ def test_bridged_preset_belongs_to_output_statistics() -> None:
     np.testing.assert_allclose(loaded.atomic_model.out_bias, am.out_bias)
 
 
-def test_third_child_without_common_route_raises():
-    """A dense-only tabulated potential cannot join a graph-only bridged pair."""
+def test_bridged_pair_rejects_a_third_child() -> None:
+    """An analytical inner potential requires exactly one learned sibling."""
     cfg = {
         "type": "linear_ener",
         "weights": "sum",
@@ -263,42 +263,29 @@ def test_inner_potential_supports_graph_lower():
     assert zbl.uses_graph_lower() is True
 
 
-def test_linear_graph_lower_requires_all_children() -> None:
-    """Dense-only and graph-only children have no common evaluation route."""
+def test_linear_graph_requires_compatible_neighborhoods() -> None:
+    """A bounded component cannot truncate an analytical full-cutoff term."""
 
-    class _GraphChild(InnerPotentialAtomicModel):
-        pass  # inherits uses_graph_lower() -> True
-
-    class _DenseOnlyChild(InnerPotentialAtomicModel):
+    class BoundedTerm(InnerPotentialAtomicModel):
         def requires_full_neighbor_list(self) -> bool:
             return False
 
         def uses_graph_lower(self) -> bool:
             return False
 
-    graph_child = _GraphChild(type_map=["Ni", "O"], rcut=4.0, sel=[8])
-    dense_child = _DenseOnlyChild(type_map=["Ni", "O"], rcut=4.0, sel=[8])
-
-    all_graph = LinearEnergyAtomicModel(
-        [graph_child, _GraphChild(type_map=["Ni", "O"], rcut=4.0, sel=[8])],
-        type_map=["Ni", "O"],
-        weights="sum",
+    inputs = {"type_map": ["Ni", "O"], "rcut": 4.0, "sel": [8]}
+    full = InnerPotentialAtomicModel(**inputs)
+    compatible = LinearEnergyAtomicModel(
+        [full, InnerPotentialAtomicModel(**inputs)], type_map=["Ni", "O"], weights="sum"
     )
-    assert all_graph.uses_graph_lower() is True
-
+    assert compatible.uses_graph_lower()
     mixed = LinearEnergyAtomicModel(
-        [graph_child, dense_child],
-        type_map=["Ni", "O"],
-        weights="sum",
+        [full, BoundedTerm(**inputs)], type_map=["Ni", "O"], weights="sum"
     )
-    assert mixed.uses_graph_lower() is False
+    assert not mixed.uses_graph_lower()
     assert mixed.requires_full_neighbor_list()
-    model = LinearEnergyModel(atomic_model_=mixed)
-    coord, atype, box = _close_pair_inputs()
-    with pytest.raises(NotImplementedError, match="graph lower"):
-        model(coord, atype, box)
-    with pytest.raises(NotImplementedError, match="full neighbor list"):
-        model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    with pytest.raises(ValueError, match="full neighbor list"):
+        LinearEnergyModel(atomic_model_=mixed)
 
 
 def test_zbl_atomic_graph_values():

@@ -693,17 +693,30 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         protection: float = 1e-2,
         stat_file_path: DPPath | None = None,
     ) -> None:
-        if self.k_grid_mode == "fixed" and not self._k_grid_sized():
+        if self.needs_grid_stats():
             # Materialize the samples once for the grid sizing and the
             # networks; a lazy sampler is shared by the callers.
             sampled = merged() if callable(merged) else merged
-            self._size_k_grid(sampled)
+            self.size_k_grid(sampled)
             merged = sampled
+        self.compute_network_input_stats(merged, protection, stat_file_path)
+
+    def compute_network_input_stats(
+        self,
+        merged: Callable[[], list[dict]] | list[dict],
+        protection: float = 1e-2,
+        stat_file_path: DPPath | None = None,
+    ) -> None:
+        """Collect input moments independently of the task's reciprocal grid."""
         self.charge_net.compute_input_stats(
             merged, protection=protection, stat_file_path=stat_file_path
         )
 
-    def _size_k_grid(self, sampled: list[dict]) -> None:
+    def needs_grid_stats(self) -> bool:
+        """Whether the task lacks configured or restored fixed-grid bounds."""
+        return self.k_grid_mode == "fixed" and not self._k_grid_sized()
+
+    def size_k_grid(self, sampled: Callable[[], list[dict]] | list[dict]) -> None:
         r"""Size the fixed integer k grid by the largest sampled cell.
 
         Every sampled frame needs :math:`|n_d| \le k_{max} |a_d| / 2\pi` per
@@ -715,6 +728,8 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         """
         k_max = self._k_max()
         bounds = None
+        if callable(sampled):
+            sampled = sampled()
         for frame in sampled:
             box = frame.get("box")
             if box is None:

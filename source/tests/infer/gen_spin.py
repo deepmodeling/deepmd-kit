@@ -48,7 +48,7 @@ def main(*, dpa3_only: bool = False, reuse_model_devi: bool = False) -> None:
                     "gen_spin_model_devi.py to finish successfully in this run "
                     f"first; missing {required}"
                 )
-        reuse_pt2(source, pt2_path, load_dp_model(yaml_path))
+        reuse_pt2(source, pt2_path, load_dp_model(yaml_path), bounded_neighbors=True)
     else:
         if not dpa3_only:
             export_yaml(yaml_path, pt2_path)
@@ -69,7 +69,16 @@ def main(*, dpa3_only: bool = False, reuse_model_devi: bool = False) -> None:
     sections = {}
     for section, cell in (("pbc", box), ("nopbc", None)):
         e, f, v, ae, av, fm, _ = dp.eval(coord, cell, atype, atomic=True, spin=spin)
-        check_reference("spin", section, energy=e, force=f, virial=v, force_mag=fm)
+        check_reference(
+            "spin",
+            section,
+            energy=e,
+            force=f,
+            virial=v,
+            force_mag=fm,
+            atomic_energy=ae,
+            atomic_virial=av,
+        )
         sections[section] = {
             "expected_e": ae[0, :, 0],
             "expected_f": f[0],

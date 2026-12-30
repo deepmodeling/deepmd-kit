@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Reference evaluation workflow for a grid-density predictor."""
+"""Evaluate a grid-density model against labeled query points."""
 
 import argparse
 import glob

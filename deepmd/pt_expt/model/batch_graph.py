@@ -18,25 +18,34 @@ from typing import (
     NamedTuple,
 )
 
+import numpy as np
 import torch
 
 from deepmd.dpmodel.model.base_model import (
     graph_model,
+    model_uses_bounded_neighbors,
+)
+from deepmd.dpmodel.model.make_model import (
+    restore_model_output,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_bounded_graph,
     compact_nodes,
-    expand_node_values,
+    pack_molecules,
+    prepare_grid,
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
     ordered_edge_view,
 )
+from deepmd.dpmodel.neighbor.neighbor_list import (
+    NeighborList,
+)
 from deepmd.dpmodel.output_def import (
     OutputVariableDef,
-)
-from deepmd.pt_expt.model.graph_lower import (
-    model_uses_ranked_graph,
 )
 from deepmd.pt_expt.neighbor import (
     graph_builder,
@@ -85,9 +94,7 @@ class BatchGraph(NamedTuple):
         """
         if self.atype.numel() != atype.numel():
             graph, _ = compact_nodes(graph, atype.reshape(-1) >= 0)
-        graph = replace(
-            graph, coord=self.graph.coord, token_positions=self.graph.token_positions
-        )
+        graph = replace(graph, coord=self.graph.coord, token_mask=self.graph.token_mask)
         return self._replace(graph=graph)
 
     def nodes(self, value: torch.Tensor) -> torch.Tensor:
@@ -101,28 +108,21 @@ class BatchGraph(NamedTuple):
         width: int,
         *,
         extra_nodes: tuple[str, ...] = (),
+        grid: torch.Tensor | np.ndarray | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Return the model fields on their input axes, filling padding with zero.
-
-        Rectangular inputs have a compact-to-padded node map. A flat batch
-        carries its frame counts explicitly. The output definition distinguishes
-        nodes from frames even for a batch of single-atom systems.
-        """
+        """Restore rectangular output columns or retain the packed frame counts."""
         if self.node_index is None:
             result["n_node"] = self.counts
             return result
-        frames = self.graph.n_node.shape[0]
-        size = frames * width
-        for key, value in result.items():
-            field = fields.get(key)
-            if value is None or (
-                key not in extra_nodes and (field is None or not field.is_node_output())
-            ):
-                continue
-            if self.node_index.numel() != size:
-                value = expand_node_values(value, self.node_index, size)
-            result[key] = value.reshape(frames, width, *value.shape[1:])
-        return result
+        return restore_model_output(
+            result,
+            fields,
+            self.node_index,
+            self.graph.n_node.shape[0],
+            width,
+            extra_nodes=extra_nodes,
+            grid=grid,
+        )
 
     def topologies(
         self, atomic: torch.nn.Module, coord: torch.Tensor, box: torch.Tensor | None
@@ -172,6 +172,57 @@ def use_batch_graph(model: torch.nn.Module, batch: BatchGraph | None) -> Iterato
         _prepared.reset(token)
 
 
+def _ranked_batch(
+    graph: NeighborGraph, atype: torch.Tensor, n_node: torch.Tensor | None
+) -> BatchGraph:
+    types = atype.reshape(-1)
+    if n_node is not None:
+        graph, index = compact_nodes(graph, types >= 0)
+        return BatchGraph(graph, _select_nodes(types, index), None)
+    # Vacant mixed slots can read the first type in the original frame.
+    index = torch.arange(types.shape[0], dtype=torch.int64, device=atype.device)
+    return BatchGraph(graph, types, index)
+
+
+def build_bounded_batch(
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None,
+    rcut: float,
+    limit: int,
+    *,
+    pair_excl: PairExcludeMask | None,
+    edge_dtype: torch.dtype | None,
+    grid: torch.Tensor | None = None,
+    query_type: int | None = None,
+    method: str = "auto",
+    with_csr: bool = False,
+    preserve_holes: bool = False,
+    n_node: torch.Tensor | None = None,
+) -> BatchGraph:
+    """Select neighbors of atoms and optional query points from physical atoms."""
+    n_sources = None
+    if grid is not None:
+        if query_type is None:
+            raise ValueError("Grid queries require a reserved center type.")
+        n_sources = atype.shape[1]
+        coord, atype = prepare_grid(coord, atype, grid, query_type)
+    graph = build_bounded_graph(
+        coord,
+        atype,
+        box,
+        rcut,
+        limit,
+        edge_dtype=edge_dtype,
+        method=method,
+        pair_excl=pair_excl,
+        with_csr=with_csr,
+        preserve_holes=preserve_holes,
+        n_sources=n_sources,
+    )
+    return _ranked_batch(graph, atype, n_node)
+
+
 def build_ranked_batch_graph(
     atomic: torch.nn.Module,
     coord: torch.Tensor,
@@ -183,72 +234,47 @@ def build_ranked_batch_graph(
     method: str = "auto",
     with_csr: bool = False,
     preserve_holes: bool = False,
+    neighbor_list: NeighborList | None = None,
+    grid: torch.Tensor | None = None,
 ) -> BatchGraph:
     """Construct the mixed selection once for all consumers of an atomic model."""
     if n_node is not None:
         coord, atype = graph_builder.pad_frames(coord, atype, n_node)
-    graph = build_bounded_graph(
+    if neighbor_list is None:
+        return build_bounded_batch(
+            coord,
+            atype,
+            box,
+            atomic.get_rcut(),
+            atomic.get_nsel(),
+            grid=grid,
+            query_type=atomic.get_ntypes() - 1 if grid is not None else None,
+            n_node=n_node,
+            edge_dtype=edge_dtype,
+            method=method,
+            pair_excl=atomic.pair_excl,
+            with_csr=with_csr,
+            preserve_holes=preserve_holes,
+        )
+
+    from deepmd.pt_expt.neighbor.ranked import (
+        build_ranked_graph,
+    )
+
+    graph = build_ranked_graph(
         coord,
         atype,
         box,
         atomic.get_rcut(),
-        atomic.get_nsel(),
-        edge_dtype=edge_dtype,
-        method=method,
+        atomic.get_sel(),
+        mixed_types=atomic.mixed_types(),
         pair_excl=atomic.pair_excl,
-        with_csr=with_csr,
-        preserve_holes=preserve_holes,
+        edge_dtype=edge_dtype,
+        coord_dtype=coord.dtype,
+        sort_neighbors=atomic.need_sorted_nlist_for_lower(),
+        neighbor_list=neighbor_list,
     )
-    types = atype.reshape(-1)
-    if n_node is not None:
-        graph, index = compact_nodes(graph, types >= 0)
-        return BatchGraph(graph, _select_nodes(types, index), None)
-    # Vacant mixed slots can read the first type in the original frame.
-    index = torch.arange(types.shape[0], dtype=torch.int64, device=atype.device)
-    return BatchGraph(graph, types, index)
-
-
-def pack_molecules(
-    coord: torch.Tensor,
-    atype: torch.Tensor,
-    box: torch.Tensor | None,
-    n_node: torch.Tensor | None = None,
-    *,
-    min_frame_size: int,
-    max_frame_size: int | None = None,
-) -> BatchGraph:
-    """Pack complete molecular frames and their token axis without a neighbor search."""
-    if box is not None and torch.any(box != 0):
-        raise ValueError("A molecular descriptor cannot evaluate periodic frames.")
-    index = None
-    if n_node is None:
-        width = atype.shape[1]
-        mask = atype >= 0
-        n_node = mask.sum(dim=1)
-        index = torch.nonzero(mask.flatten()).flatten()
-    else:
-        width = int(n_node.max()) if n_node.numel() else 0
-    if min_frame_size and torch.any(n_node < min_frame_size):
-        raise ValueError(
-            f"A molecular frame needs at least {min_frame_size} real atoms."
-        )
-    if max_frame_size is not None and width > max_frame_size:
-        raise ValueError(
-            f"Frame width {width} exceeds the molecular limit of {max_frame_size} atoms."
-        )
-    # The first and last special tokens extend the padded sequence axis.
-    tokens = torch.arange(width + 2, dtype=torch.int64, device=atype.device)
-    positions = _select_nodes(coord.reshape(-1, 3), index)
-    types = _select_nodes(atype.flatten(), index)
-    graph = NeighborGraph(
-        n_node=n_node,
-        coord=positions,
-        token_positions=tokens,
-        edge_index=atype.new_empty((2, 0)),
-        edge_vec=positions[:0],
-        edge_mask=atype.new_empty((0,), dtype=torch.bool),
-    )
-    return BatchGraph(graph, types, index)
+    return _ranked_batch(graph, atype, n_node)
 
 
 def molecular_batch(
@@ -260,15 +286,18 @@ def molecular_batch(
     *,
     preserve_holes: bool = False,
     method: str = "auto",
+    neighbor_list: NeighborList | None = None,
 ) -> BatchGraph:
     """Pack each molecule and search only if another component needs local edges."""
-    batch = pack_molecules(
-        coord,
-        atype,
-        box,
-        n_node,
-        min_frame_size=atomic.min_frame_size(),
-        max_frame_size=atomic.max_frame_size(),
+    batch = BatchGraph(
+        *pack_molecules(
+            coord,
+            atype,
+            box,
+            n_node,
+            min_frame_size=atomic.min_frame_size(),
+            max_frame_size=atomic.max_frame_size(),
+        )
     )
     if not atomic.uses_neighbor_slots:
         return batch
@@ -281,6 +310,7 @@ def molecular_batch(
         preserve_holes=preserve_holes,
         edge_dtype=env.PRECISION_DICT.get(atomic.ranked_edge_precision()),
         method=method,
+        neighbor_list=neighbor_list,
     ).graph
     return batch.bind_molecular_edges(edges, atype)
 
@@ -293,42 +323,47 @@ def build_batch_graph(
     box: torch.Tensor | None,
     n_node: torch.Tensor | None,
     *,
-    neighbor_list: Any | None = None,
+    neighbor_list: NeighborList | None = None,
     spin: torch.Tensor | None = None,
+    grid: torch.Tensor | None = None,
     with_csr: bool = False,
 ) -> BatchGraph:
     """Build the discrete neighborhood before the lower creates its geometry leaves."""
     model = graph_model(model)
-    if not model_uses_ranked_graph(model):
-        if neighbor_list is not None:
-            raise ValueError("A full-neighborhood graph cannot accept selected rows.")
+    atomic = model.atomic_model
+    if grid is not None:
+        if not model.has_grid():
+            raise ValueError("The model does not accept grid queries.")
+        if any(value is not None for value in (n_node, spin, neighbor_list)):
+            raise ValueError(
+                "Grid queries require rectangular frames without spin or an external neighbor list."
+            )
+    # An explicit provider supplies selected rows even when the model
+    # ordinarily evaluates every neighbor inside the cutoff.
+    if neighbor_list is not None:
+        atomic.check_bounded_neighbors()
+    elif not model_uses_bounded_neighbors(model):
         return _build_full_batch_graph(
             model, method, coord, atype, box, n_node, with_csr=with_csr
         )
-    atomic = model.atomic_model
+    if model.has_grid() and grid is None:
+        raise ValueError("The model requires grid coordinates for prediction.")
     if atomic.requires_complete_frames():
         if spin is not None:
             raise ValueError("Molecular frames do not support spin.")
-        return molecular_batch(atomic, coord, atype, box, n_node, method=method)
-    if neighbor_list is not None:
-        from deepmd.pt_expt.neighbor.ranked import (
-            build_ranked_graph,
-        )
-
-        graph = build_ranked_graph(
+        return molecular_batch(
+            atomic,
             coord,
             atype,
             box,
-            model.get_rcut(),
-            model.get_sel(),
-            pair_excl=atomic.pair_excl,
-            edge_dtype=env.PRECISION_DICT.get(atomic.ranked_edge_precision()),
-            coord_dtype=coord.dtype,
-            sort_neighbors=model.need_sorted_nlist_for_lower(),
+            n_node,
+            method=method,
             neighbor_list=neighbor_list,
         )
-        index = torch.arange(atype.numel(), dtype=torch.int64, device=atype.device)
-        return BatchGraph(graph, atype.reshape(-1), index)
+    if spin is not None and hasattr(type(model), "build_site_graph"):
+        return model.build_site_graph(
+            coord, atype, spin, box, n_node, method=method, with_csr=with_csr
+        )
     return build_ranked_batch_graph(
         atomic,
         coord,
@@ -338,6 +373,8 @@ def build_batch_graph(
         edge_dtype=env.PRECISION_DICT.get(atomic.ranked_edge_precision()),
         method=method,
         with_csr=with_csr,
+        neighbor_list=neighbor_list,
+        grid=grid,
     )
 
 
@@ -403,8 +440,9 @@ def forward_batch_graph(
     box: torch.Tensor | None,
     n_node: torch.Tensor | None,
     *,
-    neighbor_list: Any | None = None,
+    neighbor_list: NeighborList | None = None,
     spin: torch.Tensor | None = None,
+    grid: torch.Tensor | None = None,
     with_csr: bool = False,
 ) -> BatchGraph:
     """Return the current forward's geometry and observe its contacts once."""
@@ -417,7 +455,11 @@ def forward_batch_graph(
         batch is None
         or neighbor_list is not None
         or (
-            (coord.requires_grad or (box is not None and box.requires_grad))
+            (
+                coord.requires_grad
+                or (box is not None and box.requires_grad)
+                or (grid is not None and grid.requires_grad)
+            )
             and (batch.graph.selection is not None or batch.graph.coord is not None)
         )
     ):
@@ -429,6 +471,7 @@ def forward_batch_graph(
             box,
             n_node,
             spin=spin,
+            grid=grid,
             neighbor_list=neighbor_list,
             with_csr=with_csr,
         )

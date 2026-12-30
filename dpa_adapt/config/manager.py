@@ -22,6 +22,7 @@ from deepmd.config.output_bias import (
 )
 from deepmd.config.type_map import (
     map_atom_exclude_types,
+    resolve_atom_ener,
 )
 from dpa_adapt.trainer import (
     DEFAULT_FITTING_NET,
@@ -41,8 +42,10 @@ def _energy_head(t: MFTFineTuner, params: dict, indices: list[int]) -> dict:
             "MFT with use_srtab requires the checkpoint type_map in its original "
             "order because each table column represents a fixed element pair."
         )
+    source = params.get("fitting_net", {})
+    overrides = t.fitting_net_overrides(source)
     fitting = {}
-    for options in (params.get("fitting_net", {}), t.fitting_net_params):
+    for options in (source, overrides):
         kind = options.get("type", fitting.get("type", "ener"))
         if kind in FITTING_TYPE_ALIASES["dpa4_ener"]:
             kind = "dpa4_ener"
@@ -59,9 +62,13 @@ def _energy_head(t: MFTFineTuner, params: dict, indices: list[int]) -> dict:
     }
     head["finetune_head"] = t.aux_branch
     head["fitting_net"] = fitting
-    if fitting.get("atom_ener"):
-        values = fitting["atom_ener"]
-        fitting["atom_ener"] = [values[i] if i >= 0 else None for i in indices]
+    if "atom_ener" in fitting:
+        fitting["atom_ener"] = resolve_atom_ener(
+            source.get("atom_ener"),
+            overrides,
+            t.type_map,
+            indices if params["type_map"] != t.type_map else None,
+        )
     if params.get("atom_exclude_types"):
         head["atom_exclude_types"] = map_atom_exclude_types(
             params["atom_exclude_types"], indices

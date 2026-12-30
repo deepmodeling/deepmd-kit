@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "DeepSpinPTExpt.h"
 
-#include <iostream>
 #include <map>
 #include <tuple>
+#include <type_traits>
 
 #include "hostPTExpt.h"
 #include "modelPTExpt.h"
+#include "rankedPTExpt.h"
 
 using deepmd::ptexpt::check_call_charge_spin;
 using deepmd::ptexpt::extract_outputs;
@@ -14,19 +15,15 @@ using deepmd::ptexpt::translate_error;
 
 using namespace deepmd;
 
-DeepSpinPTExpt::DeepSpinPTExpt(ptexpt::ModelPackage& package) {
-  if (package.program.kind != "nlist") {
-    throw deepmd_exception(
-        "DeepSpinPTExpt requires a physical neighbor list program.");
-  }
+DeepSpinPTExpt::DeepSpinPTExpt(ptexpt::ModelPackage& package)
+    : program_(std::make_unique<ptexpt::ProgramMetadata>(package.program)) {
   package.load(*this, /*single_threaded=*/false);
   package.load_spin(*this);
-  const auto scale =
-      package.metadata.at("virtual_scale").get<std::vector<double>>();
-  virtual_scale_ = torch::tensor(scale, torch::kFloat64);
-
   package.load_comm(*this);
   package.load_condition(*this, dchgspin);
+  virtual_scale_ = torch::tensor(program_->virtual_scale, torch::kFloat64)
+                       .to(package.device());
+  package.load_pair_exclusions(pair_exclude_table_);
 }
 
 DeepSpinPTExpt::~DeepSpinPTExpt() = default;
@@ -35,6 +32,52 @@ void DeepSpinPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
   ptexpt::ModelPackage::validate_condition(charge_spin, dchgspin,
                                            chg_spin_table_ranges_);
   default_chg_spin_ = charge_spin;
+}
+
+template <typename Frame, typename T>
+std::map<std::string, at::Tensor> DeepSpinPTExpt::run_graph(
+    Frame& frame,
+    int count,
+    const std::vector<int>& image_rows,
+    const at::Tensor& index,
+    const at::Tensor& source_ext,
+    const at::Tensor& owners,
+    const std::vector<T>& spin,
+    const std::vector<T>& fparam,
+    const std::vector<T>& aparam,
+    const std::vector<double>& charge_spin,
+    const std::vector<at::Tensor>& comm) {
+  const auto device = index.device();
+  const auto dtype = program_->coord_dtype();
+  // Selection uses displaced image coordinates in double precision. The
+  // graph carries paired sites, while conditions and exchange use atoms.
+  auto moments = ptexpt::gather_rows(spin, image_rows, image_rows.size(), 3);
+  const auto extended_spin = ptexpt::cartesian_tensor(moments, device);
+  ptexpt::StandaloneFrame* standalone = nullptr;
+  if constexpr (std::is_same_v<Frame, ptexpt::StandaloneFrame>) {
+    standalone = &frame;
+  }
+  const ptexpt::RankedGraph model{*program_, pair_exclude_table_};
+  auto graph = model.assemble(
+      index, source_ext, ptexpt::cartesian_tensor(frame.coord, device),
+      ptexpt::type_tensor(frame.types, frame.types.size(), device), count,
+      frame.owned, standalone, extended_spin, virtual_scale_);
+  graph.owner_index = owners;
+  auto inputs = ptexpt::graph_inputs(
+      graph, extended_spin.narrow(0, 0, count).to(dtype),
+      ptexpt::make_fparam_tensor(fparam, default_fparam_, dfparam, device,
+                                 dtype),
+      extend_graph_aparam(ptexpt::make_aparam_tensor(aparam, frame.owned,
+                                                     daparam, device, dtype),
+                          count, frame.owned, daparam),
+      ptexpt::make_chg_spin_tensor(
+          charge_spin.empty() ? default_chg_spin_ : charge_spin, dchgspin,
+          device, dtype));
+  inputs.insert(inputs.end(), comm.begin(), comm.end());
+  std::map<std::string, at::Tensor> outputs;
+  extract_outputs(outputs, output_keys,
+                  (comm.empty() ? loader : with_comm_loader)->run(inputs));
+  return outputs;
 }
 
 template <typename VALUETYPE, typename ENERGYVTYPE>
@@ -55,58 +98,46 @@ void DeepSpinPTExpt::compute(ENERGYVTYPE& ener,
                              const std::vector<VALUETYPE>& aparam,
                              const std::vector<double>& charge_spin,
                              const bool atomic) {
-  ptexpt::check_atomic_virial(atomic, do_atomic_virial);
+  ptexpt::check_atomic_virial(atomic, program_->do_atomic_virial);
   check_call_charge_spin(charge_spin, 1, dchgspin, dchgspin > 0,
                          default_chg_spin_, chg_spin_table_ranges_);
   const auto device = gpu_enabled ? torch::Device(torch::kCUDA, gpu_id)
                                   : torch::Device(torch::kCPU);
   ptexpt::check_frame_size("spin", spin.size(), atype.size() * 3);
   ptexpt::check_frame_box(box.size());
+  const bool exchange = ptexpt::use_communication(lmp_list, *program_,
+                                                  with_comm_loader != nullptr);
   ptexpt::ExternalFrame<VALUETYPE> frame(coord, atype, aparam, nghost, ntypes,
-                                         daparam);
-  const bool exchange = ptexpt::use_communication(
-      lmp_list, frame.ghosts, has_message_passing_, false, has_comm_artifact_,
-      with_comm_loader != nullptr);
+                                         daparam, exchange);
   if (!frame.total && !exchange) {
     ptexpt::check_fparam_size(fparam, default_fparam_, dfparam);
     return ptexpt::FrameOutputs::zero(atype.size(), ener, force, virial,
                                       atom_energy, atom_virial, atomic,
                                       &force_mag);
   }
-  frame.pad_empty_partition(daparam);
   if (ago == 0) {
-    std::vector<std::int64_t> owners;
-    frame.rebuild(nlist_data, lmp_list, nghost, owners,
-                  has_message_passing_ && !exchange);
-    std::tie(mapping_tensor, firstneigh_tensor) = ptexpt::dense_topology(
-        nlist_data.jlist, owners, nnei, device, frame.phantoms);
+    // A message-passing layer can read an owner's features for an image.
+    // The geometry and all physical derivatives retain the image index.
+    std::tie(edge_index_tensor, edge_index_ext_tensor) =
+        ptexpt::RankedGraph::upload(
+            frame.skin(lmp_list, nghost, ptexpt::SourceRows::Paired), device,
+            frame.owned, frame.total);
+    if (program_->reads_owner && !exchange) {
+      owner_tensor_ = frame.owner_index(lmp_list, device);
+    }
   }
 
   ptexpt::Communication comm;
   if (exchange) {
-    comm.prepare(lmp_list, frame.owned, frame.ghosts, &frame.selected,
-                 frame.phantoms);
+    comm.prepare(lmp_list, frame.owned, frame.ghosts, &frame.selected);
   }
-  auto moments = ptexpt::gather_rows(spin, frame.original,
-                                     frame.original.size(), 3, frame.phantoms);
-  const auto values = ptexpt::run_dense(
-      exchange ? *with_comm_loader : *loader,
-      ptexpt::cartesian_tensor(frame.coord, device),
-      ptexpt::type_tensor(frame.types, frame.total, device),
-      ptexpt::cartesian_tensor(moments, device), firstneigh_tensor,
-      mapping_tensor, {}, ntypes,
-      ptexpt::make_fparam_tensor(fparam, default_fparam_, dfparam, device),
-      ptexpt::make_aparam_tensor(frame.aparam, frame.owned, daparam, device),
-      ptexpt::make_chg_spin_tensor(
-          charge_spin.empty() ? default_chg_spin_ : charge_spin, dchgspin,
-          device),
-      comm.tensors);
-  std::map<std::string, torch::Tensor> output_map;
-  extract_outputs(output_map, output_keys, values);
-  const ptexpt::FrameOutputs outputs{output_map, frame.owned, false};
-  outputs.copy({frame.original, frame.selected.size(), frame.phantoms, false},
-               ener, force, virial, atom_energy, atom_virial, atomic,
-               &force_mag);
+  const auto output_map =
+      run_graph(frame, frame.total, frame.original, edge_index_tensor,
+                edge_index_ext_tensor, exchange ? at::Tensor() : owner_tensor_,
+                spin, fparam, frame.aparam, charge_spin, comm.tensors);
+  const ptexpt::FrameOutputs outputs{output_map, frame.owned};
+  outputs.copy({frame.original, atype.size()}, ener, force, virial, atom_energy,
+               atom_virial, atomic, &force_mag);
 }
 
 template void DeepSpinPTExpt::compute<double, std::vector<ENERGYTYPE>>(
@@ -165,7 +196,7 @@ void DeepSpinPTExpt::compute(ENERGYVTYPE& ener,
                              const std::vector<VALUETYPE>& aparam,
                              const std::vector<double>& charge_spin,
                              const bool atomic) {
-  ptexpt::check_atomic_virial(atomic, do_atomic_virial);
+  ptexpt::check_atomic_virial(atomic, program_->do_atomic_virial);
   const int nframes = ptexpt::frame_count(coord, atype.size());
   check_call_charge_spin(charge_spin, nframes, dchgspin, dchgspin > 0,
                          default_chg_spin_, chg_spin_table_ranges_);
@@ -183,8 +214,9 @@ void DeepSpinPTExpt::compute(ENERGYVTYPE& ener,
   const auto device = gpu_enabled ? torch::Device(torch::kCUDA, gpu_id)
                                   : torch::Device(torch::kCPU);
   ptexpt::check_frame_size("spin", spin.size(), atype.size() * 3);
-  ptexpt::StandaloneFrame frame(coord, atype, box, ntypes, rcut, spin.data(),
-                                virtual_scale_.const_data_ptr<double>());
+  ptexpt::StandaloneFrame frame(coord, atype, box, ntypes, rcut,
+                                program_->bounded, spin.data(),
+                                program_->virtual_scale.data());
   std::vector<VALUETYPE> local_aparam;
   const auto& params =
       frame.local_field("aparam", aparam, daparam, local_aparam);
@@ -194,24 +226,18 @@ void DeepSpinPTExpt::compute(ENERGYVTYPE& ener,
                                       atom_energy, atom_virial, atomic,
                                       &force_mag);
   }
-  auto moments =
-      ptexpt::gather_rows(spin, frame.mapping, frame.mapping.size(), 3);
-  const auto [mapping, neighbors] =
-      ptexpt::dense_topology(frame.neighbors, frame.owners, nnei, device);
-  const auto values = ptexpt::run_dense(
-      *loader, ptexpt::cartesian_tensor(frame.coord, device),
-      ptexpt::type_tensor(frame.types, frame.types.size(), device),
-      ptexpt::cartesian_tensor(moments, device), neighbors, mapping, {}, ntypes,
-      ptexpt::make_fparam_tensor(fparam, default_fparam_, dfparam, device),
-      ptexpt::make_aparam_tensor(params, frame.owned, daparam, device),
-      ptexpt::make_chg_spin_tensor(
-          charge_spin.empty() ? default_chg_spin_ : charge_spin, dchgspin,
-          device));
-  std::map<std::string, torch::Tensor> output_map;
-  extract_outputs(output_map, output_keys, values);
-  const ptexpt::FrameOutputs outputs{output_map, frame.owned, false};
-  outputs.copy({frame.mapping, atype.size(), 0, true}, ener, force, virial,
-               atom_energy, atom_virial, atomic, &force_mag);
+
+  const auto [index, source_ext] = ptexpt::RankedGraph::upload(
+      frame.skin(), device, frame.owned, frame.types.size());
+  const auto owners = program_->reads_owner
+                          ? torch::arange(frame.owned, index.options())
+                          : at::Tensor();
+  const auto output_map =
+      run_graph(frame, frame.owned, frame.mapping, index, source_ext, owners,
+                spin, fparam, params, charge_spin);
+  const ptexpt::FrameOutputs outputs{output_map, frame.owned};
+  outputs.copy({frame.mapping, atype.size()}, ener, force, virial, atom_energy,
+               atom_virial, atomic, &force_mag);
 }
 
 template void DeepSpinPTExpt::compute<double, std::vector<ENERGYTYPE>>(

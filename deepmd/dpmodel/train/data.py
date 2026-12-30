@@ -169,6 +169,12 @@ def get_additional_data_requirement(model: Any) -> list[DataRequirementItem]:
             atomic=True,
             default=0.0 if model.spin.allow_missing_label else None,
         )
+    if model.has_grid():
+        requirements.append(
+            DataRequirementItem(
+                "grid", 3, must=True, high_prec=True, special_shape="frame_major"
+            )
+        )
     if model.has_chg_spin_ebd():
         add("charge_spin", 2, default=to_numpy_array(model.get_default_chg_spin()))
     return requirements

@@ -1,6 +1,6 @@
 # DPA4C training
 
-DPA4C uses compact equivariant features and a full cutoff neighborhood. Start with a preset such as the one in `examples/water/dpa4c/input.json`. Replace the whole `model` section of the [training input](../SKILL.md) for the target system.
+DPA4C uses compact equivariant features and a full cutoff neighborhood. For a complete DPA4C input, see `examples/water/dpa4c/input.json`. Replace the whole `model` section of the [training input](../SKILL.md) for the target system.
 
 ```json
 {
@@ -28,7 +28,7 @@ An explicit `type_map` replaces the preset's map. Within a component, explicit k
 - `channels` controls width, `lmax` sets the angular resolution and `radial_modes` controls type-pair radial flexibility. `n_blocks` controls the message-passing depth. For multiple blocks use one cutoff or a non-increasing list of cutoffs.
 - The model includes all neighbors within the cutoff. Do not specify a neighbor capacity with `sel`. Check dense frames and short contacts when assessing memory and stability.
 - If isolated atoms should have known energies, set `fitting_net.vacuum_ref` with matching isolated-atom energies in `model.preset_out_bias.energy`. Preserve the element order, energy units and reference method.
-- If the descriptor uses charge and spin conditioning, verify the required frame inputs and defaults before training and when validating the exported model.
+- Set `descriptor.add_chg_spin_ebd` to condition the descriptor on frame charge and spin multiplicity. Supply `charge_spin` or set `descriptor.default_chg_spin` for missing values. Use native spin for per-atom magnetic moments.
 
 ## Freeze and optionally compress
 

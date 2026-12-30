@@ -13,7 +13,6 @@ from deepmd.config.loss import (
 )
 from deepmd.pt_expt.execution.graph import (
     forward_graph,
-    forward_hessian,
 )
 
 if TYPE_CHECKING:
@@ -41,13 +40,8 @@ def forward_hessian_objective(
     if config is None:
         if "hessian" not in labels:
             raise ValueError("Full Hessian training requires a hessian label")
-        if inputs["n_node"] is not None:
-            raise ValueError("A full Hessian requires a rectangular atom axis")
-        return forward_hessian(
-            model,
-            executor=executor,
-            request=request,
-            **{key: value for key, value in inputs.items() if key != "n_node"},
+        return forward_graph(
+            model, executor=executor, request=request, compute_hessian=True, **inputs
         )
 
     probes = labels["hvp_probe"]

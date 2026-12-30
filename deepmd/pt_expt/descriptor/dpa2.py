@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import warnings
 
-import torch
-
 from deepmd.dpmodel.descriptor.dpa2 import DescrptDPA2 as DescrptDPA2DP
 from deepmd.dpmodel.stats.env_mat import (
     merge_env_stat,
@@ -15,8 +13,6 @@ from deepmd.pt_expt.descriptor.base_descriptor import (
 )
 from deepmd.pt_expt.descriptor.dpa1 import (
     AttentionCompression,
-    _env_mat,
-    _grrg_from_moment,
 )
 from deepmd.pt_expt.neighbor.selection import (
     UpdateSel,
@@ -27,10 +23,6 @@ from deepmd.pt_expt.neighbor.selection import (
 @torch_module
 class DescrptDPA2(AttentionCompression, DescrptDPA2DP):
     _update_sel_cls = UpdateSel
-
-    def supports_graph_export(self) -> bool:
-        """Compressed DPA2 has no fused graph operator yet."""
-        return not self.geo_compress
 
     def share_params(
         self,
@@ -74,6 +66,10 @@ class DescrptDPA2(AttentionCompression, DescrptDPA2DP):
             self._modules["type_embedding"] = base_class._modules["type_embedding"]
         else:
             raise NotImplementedError
+
+    def supports_fused_compression(self) -> bool:
+        """RepInit has no fused full-neighborhood deployment kernel."""
+        return False
 
     def enable_compression(
         self,
@@ -147,25 +143,3 @@ class DescrptDPA2(AttentionCompression, DescrptDPA2DP):
             table_stride_2,
             check_frequency,
         )
-
-    def _repinit_forward(
-        self,
-        nlist: torch.Tensor,
-        coord_ext: torch.Tensor,
-        atype_ext: torch.Tensor,
-        g1_ext: torch.Tensor,
-        mapping: torch.Tensor | None,
-        type_embedding: torch.Tensor,
-    ) -> torch.Tensor:
-        """Tabulate the two-body RepInit block within the shared DPA2 forward."""
-        if not self.compress:
-            return super()._repinit_forward(
-                nlist, coord_ext, atype_ext, g1_ext, mapping, type_embedding
-            )
-        env = _env_mat(self.repinit, coord_ext, atype_ext, nlist, use_triton=False)
-        # RepInit attention uses only occupied, non-excluded slots.
-        moment = self._compressed_moment(
-            self.repinit, env, atype_ext, type_embedding, env.occupied
-        )
-        result, _ = _grrg_from_moment(self.repinit, moment, nlist.shape[:2])
-        return result

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <c10/core/ScalarType.h>
 #include <c10/util/tempfile.h>
 #include <caffe2/serialize/inline_container.h>
 #include <unistd.h>
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -100,17 +102,12 @@ inline int read_width(const JsonValue& metadata, const char* key) {
 inline std::string read_lower_kind(const JsonValue& metadata) {
   const auto kind = metadata.find("lower_input_kind");
   if (kind == metadata.end() ||
-      (*kind != "nlist" && *kind != "graph" && *kind != kCanonicalLowerKind)) {
+      (*kind != "graph" && *kind != kCanonicalLowerKind)) {
     throw deepmd_exception(
-        "Expected lower_input_kind 'nlist', 'graph' or "
-        "'dpa_canonical' in .pt2 metadata, got " +
+        "Expected lower_input_kind 'graph' or 'dpa_canonical' in .pt2 "
+        "metadata, got " +
         (kind == metadata.end() ? std::string("no value") : kind->dump()) +
         ".");
-  }
-  if (metadata.contains("bounded_neighbors") &&
-      read_flag(metadata, "bounded_neighbors") != (*kind == "nlist")) {
-    throw deepmd_exception(
-        "The neighborhood selection conflicts with lower_input_kind.");
   }
   return kind->get<std::string>();
 }
@@ -139,19 +136,19 @@ enum class SpinScheme { None, Native, Virtual };
 inline SpinScheme read_spin_scheme(const JsonValue& metadata, int ntypes) {
   const auto scheme = metadata.find("spin_scheme");
   const auto scale = metadata.find("virtual_scale");
-  if (!metadata.contains("is_spin") || !read_flag(metadata, "is_spin")) {
+  if (!read_flag(metadata, "is_spin")) {
     if (scheme != metadata.end() || scale != metadata.end()) {
       throw deepmd_exception(
           "Only spin models can declare spin_scheme or virtual_scale.");
     }
     return SpinScheme::None;
   }
-  if (scheme != metadata.end() && *scheme != "native" &&
-      *scheme != "deepspin") {
+  if (scheme == metadata.end() ||
+      (*scheme != "native" && *scheme != "deepspin")) {
     throw deepmd_exception(
         "A spin model must declare spin_scheme 'native' or 'deepspin'.");
   }
-  if (scheme != metadata.end() && *scheme == "native") {
+  if (*scheme == "native") {
     if (scale != metadata.end()) {
       throw deepmd_exception("Native spin has no virtual_scale.");
     }
@@ -179,21 +176,27 @@ struct ProgramMetadata {
         has_comm_artifact(read_flag(metadata, "has_comm_artifact")),
         do_atomic_virial(read_flag(metadata, "do_atomic_virial")),
         dim_chg_spin(read_width(metadata, "dim_chg_spin")),
-        nnei(read_width(metadata, "nnei")) {
-    if (kind == "nlist") {
-      if (read_flag(metadata, "full_neighbor_list")) {
-        throw deepmd_exception(
-            "A complete neighborhood requires a graph program.");
-      }
-      return;
-    }
-    main_halo = read_flag(metadata, "graph_main_halo");
+        main_halo(read_flag(metadata, "graph_main_halo")),
+        edge_fp32(read_fp32(metadata, "graph_edge_dtype")),
+        bounded(read_flag(metadata, "bounded_neighbors")),
+        reads_owner(read_flag(metadata, "graph_reads_owner")) {
     if (main_halo && has_comm_artifact) {
       throw deepmd_exception("Conflicting primary and separate halo programs.");
     }
-    edge_fp32 = read_fp32(metadata, "graph_edge_dtype");
+    if (bounded &&
+        (kind != "graph" || (metadata.contains("full_neighbor_list") &&
+                             read_flag(metadata, "full_neighbor_list")))) {
+      throw deepmd_exception("Incompatible bounded graph declaration.");
+    }
+    if (!bounded && (reads_owner || spin_scheme == SpinScheme::Virtual)) {
+      throw deepmd_exception(
+          "Owner indices and virtual sites require a bounded neighborhood.");
+    }
     if (kind == "graph") {
       source_csr = read_flag(metadata, "graph_source_csr");
+      if (bounded) {
+        read_geometry(metadata);
+      }
       return;
     }
     if (!edge_fp32 || metadata.at("canonical_index_dtype") != "auto" ||
@@ -214,21 +217,67 @@ struct ProgramMetadata {
     }
   }
 
+  c10::ScalarType coord_dtype() const {
+    return coord_fp32 ? c10::ScalarType::Float : c10::ScalarType::Double;
+  }
+
   std::string kind;
   int ntypes;
   double rcut;
   SpinScheme spin_scheme;
+  std::vector<double> virtual_scale;
   bool has_message_passing;
   bool has_comm_artifact;
   bool do_atomic_virial;
   int dim_chg_spin;
-  int nnei;
-  bool main_halo = false;
-  bool edge_fp32 = false;
+  bool main_halo;
+  bool edge_fp32;
+  bool bounded;
+  bool reads_owner;
+  bool coord_fp32 = false;
+  bool molecular = false;
+  int min_frame_size = 0;
+  std::optional<int> max_frame_size;
+  // Purely molecular programs have coordinates but no ranked edge slots.
+  int selection_limit = -1;
+  bool reads_displacements = false;
+  bool reads_sources = false;
   bool source_csr = false;
   bool reciprocal = false;
   bool long_range = false;
   bool replicated_domain = false;
+
+ private:
+  void read_geometry(const JsonValue& metadata) {
+    if (source_csr || main_halo) {
+      throw deepmd_exception(
+          "Bounded graphs accept neither source CSR nor primary halo inputs.");
+    }
+    coord_fp32 = read_fp32(metadata, "graph_coord_dtype");
+    molecular = read_flag(metadata, "graph_reads_coord");
+    if (molecular) {
+      min_frame_size = read_width(metadata, "min_frame_size");
+      const auto maximum = metadata.find("max_frame_size");
+      if (maximum == metadata.end() || !maximum->is_null()) {
+        max_frame_size = read_width(metadata, "max_frame_size");
+        if (*max_frame_size < min_frame_size) {
+          throw deepmd_exception("max_frame_size is below min_frame_size.");
+        }
+      }
+    }
+    if (!molecular || metadata.contains("graph_selection_limit")) {
+      selection_limit = read_width(metadata, "graph_selection_limit");
+      reads_displacements = read_flag(metadata, "graph_reads_displacements");
+      reads_sources = read_flag(metadata, "graph_reads_sources");
+    }
+    if (spin_scheme == SpinScheme::Virtual) {
+      if (!reads_displacements) {
+        throw deepmd_exception(
+            "Virtual sites require physical strain displacements.");
+      }
+      virtual_scale = metadata.at("virtual_scale").get<std::vector<double>>();
+    }
+  }
 };
 
 inline std::vector<double> read_default_chg_spin(const JsonValue& metadata,

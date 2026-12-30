@@ -3,6 +3,7 @@
 
 #include <torch/torch.h>
 
+#include <map>
 #include <mutex>
 
 #include "DeepSpin.h"
@@ -29,37 +30,15 @@ namespace deepmd {
  * @brief PyTorch Exportable (AOTInductor .pt2) backend for the native spin
  * scheme.
  *
- * Native spin treats the magnetic moment as an equivariant descriptor input:
- * there are no virtual atoms and no atom doubling, so a node of the neighbor
- * graph is exactly one atom and the magnetic force is a per-node output next
- * to the conservative force. The scheme, declared by the archive as
- * ``spin_scheme == "native"``, is what selects this class; the lower-forward
- * schema the artifact was frozen with is an internal branch of it.
+ * Each graph node carries the magnetic moment of one physical atom and
+ * returns both Cartesian and magnetic forces. The archive declares the
+ * native spin scheme independently of the graph layout.
  *
- * Two schemas are served, both owned by
- * ``deepmd.pt_expt.model.native_spin_model.NativeSpinEnergyModel``:
- *
- * - ``lower_input_kind == "graph"``, the general NeighborGraph ABI
- *   (``forward_lower_graph_exportable``): the ten topology tensors, the
- *   per-node moment at positional index 10, then the conditional tail of
- *   frame parameter, atomic parameter and charge/spin condition, and the
- *   communicator and border plan of a model with further message-passing
- *   blocks. Any graph-lower descriptor can be frozen this way.
- * - ``lower_input_kind == "dpa_canonical"``, the compact deployment ABI
- *   (``forward_lower_canonical_graph_exportable``): the eight dual-CSR graph
- *   tensors -- source words of four or eight bytes, int64 row pointers and
- *   positions, and float32 edge vectors -- and the moment at positional
- *   index 8, then the charge/spin condition of a model that reads it as an
- *   input and the communicator and border plan of a model with further
- *   message-passing blocks.
- *
- * Three entry points share the selected forward:
- *
- * - the standalone host ``computew`` (builds its own neighbor list),
- * - the LAMMPS host ``computew`` (consumes an ``InputNlist``),
- * - :meth:`compute_canonical_graph_gpu`, which takes an already device-resident
- *   graph and moment and writes its outputs device-to-device. Device residency
- *   is what the compact ABI exists for, so that entry point requires it.
+ * The ordinary graph program reads both CSR views, moments and any frame,
+ * atomic and charge/spin parameters. The compact canonical program uses
+ * variable-width source indices and supports device-resident evaluation
+ * through compute_canonical_graph_gpu. Both programs accept host inputs
+ * with or without an external InputNlist.
  *
  * A single rank folds ghost neighbours onto their local owners, so the graph
  * carries ``nloc`` nodes. Domain decomposition keeps the extended

@@ -100,7 +100,7 @@ def angular_rows(
     dst = xp.astype(dst, xp.int64, copy=False)
     extra = None
     if vacant is not None and vacant.shape[1]:
-        extra = vacant_rows(dst, count, slot, atype, vacant[:, :, 1:])
+        extra = vacant_rows(count, slot, atype, vacant[:, :, 1:])
     vectors = env[:, 1:]
     index = None
     if keep is not None:

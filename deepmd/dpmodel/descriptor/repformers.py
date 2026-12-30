@@ -39,6 +39,16 @@ from deepmd.dpmodel.neighbor.graph import (
     segment_softmax,
     segment_sum,
 )
+from deepmd.dpmodel.neighbor.graph.env import (
+    slot_env_mat,
+)
+from deepmd.dpmodel.neighbor.graph.pairs import (
+    grouped_edge_pairs,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    TypeSlots,
+    subslots,
+)
 from deepmd.dpmodel.nn.network import (
     LayerNorm,
     NativeLayer,
@@ -63,6 +73,7 @@ from deepmd.utils.version import (
 from .descriptor import (
     DescriptorBlock,
     FeatureMapping,
+    neighbor_capacity,
 )
 from .dpa1 import (
     np_softmax,
@@ -274,7 +285,7 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
         self.ntypes = ntypes
         self.nlayers = nlayers
         sel = [sel] if isinstance(sel, int) else sel
-        self.nnei = sum(sel)
+        self.nnei = neighbor_capacity(sel)
         self.ndescrpt = self.nnei * 4  # use full descriptor.
         assert len(sel) == 1
         self.sel = sel
@@ -527,6 +538,8 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
         g1_input: Array,
         comm_dict: dict | None = None,
         static_nnei: int | None = None,
+        *,
+        slots: TypeSlots | None = None,
     ) -> tuple[Array, Array, Array, Array, Array]:
         """Update node and edge features on the graph.
 
@@ -549,6 +562,10 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
             ``E = n_center * nnei``), pass ``nnei`` so the attention edge-pair
             enumeration avoids ``nonzero`` during export. ``None``
             (carry-all / compact graphs) selects the dynamic eager form.
+        slots
+            Occupied slots after the block cutoff and neighbor limit. Block
+            exclusions keep the slot numbers of the remaining neighbors.
+            Edge outputs follow the surviving slots.
 
         Returns
         -------
@@ -567,48 +584,77 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
         xp = array_api_compat.array_namespace(graph.edge_vec, atype)
         n_total = atype.shape[0]
         graph = apply_pair_exclusion(graph, atype, self.emask)
-        src, dst = graph.edge_index[0, :], graph.edge_index[1, :]
-        edge_mask = graph.edge_mask
-        rr, sw_e = edge_env_mat(
-            graph.edge_vec,
-            xp.take(atype, dst, axis=0),
-            self.mean[:, 0, :],
-            self.stddev[:, 0, :],
-            self.rcut,
-            self.rcut_smth,
-            protection=self.env_protection,
-            edge_mask=edge_mask,
-            return_sw=True,
-        )
+        if slots is None:
+            src, dst = graph.edge_index[0, :], graph.edge_index[1, :]
+            edge_mask = graph.edge_mask
+            vec, length = graph.edge_vec, None
+            rr, sw_e = edge_env_mat(
+                vec,
+                xp.take(atype, dst, axis=0),
+                self.mean[:, 0, :],
+                self.stddev[:, 0, :],
+                self.rcut,
+                self.rcut_smth,
+                protection=self.env_protection,
+                edge_mask=edge_mask,
+                return_sw=True,
+            )
+        else:
+            # Every reduction masks vacant slots, even when normalization
+            # gives them nonzero features. Only smooth attention counts
+            # their keys in its fixed-width softmax denominator.
+            if self.emask.get_exclude_types():
+                keep = xp_take_rows(graph.edge_mask, slots.edges)
+                slots = subslots(graph, slots, keep)
+            rows = slot_env_mat(
+                graph,
+                atype,
+                slots.edges,
+                slots.slot,
+                self.mean,
+                self.stddev,
+                self.rcut,
+                self.rcut_smth,
+                self.env_protection,
+                precision=self.precision,
+            )
+            src = xp_take_rows(graph.edge_index[0, :], slots.edges)
+            dst = rows.dst
+            edge_mask = xp.ones_like(dst, dtype=xp.bool)
+            vec, length = rows.vec, rows.length
+            rr, sw_e = rows.env, rows.sw
         sw = sw_e[:, 0]
         g1 = self.act(g1_input)  # (N, g1_dim)
         if self.direct_dist:
-            length = safe_for_vector_norm(graph.edge_vec, axis=-1, keepdims=True)
-            g2, h2 = length / self.rcut, graph.edge_vec / self.rcut
+            if length is None:
+                length = safe_for_vector_norm(vec, axis=-1, keepdims=True)
+            g2, h2 = length / self.rcut, vec / self.rcut
         else:
             g2, h2 = rr[:, :1], rr[:, 1:]
         g2 = self.act(self.g2_embd(g2))  # (E, ng2)
         pairs = None
         # All attention layers share the ordered pairs, including the diagonal.
         if self.uses_edge_pairs():
-            pairs = center_edge_pairs(
-                dst,
-                edge_mask,
-                n_total,
-                static_nnei=static_nnei,
-                presorted=graph.destination_sorted,
-            )
-        # A static width at most sel guarantees a nonnegative vacancy count.
-        # Compact graphs can exceed sel and require signed compensation.
+            if slots is None:
+                pairs = center_edge_pairs(
+                    dst,
+                    edge_mask,
+                    n_total,
+                    static_nnei=static_nnei,
+                    presorted=graph.destination_sorted,
+                )
+            else:
+                query, key = grouped_edge_pairs(dst, slots.count)
+                pairs = query, key, xp.ones_like(query, dtype=xp.bool)
+        # Ranked or fixed-width neighborhoods have a nonnegative vacancy
+        # count. Full neighborhoods can exceed sel and require signed counts.
         vacant_count = None
-        if (
-            static_nnei is not None
-            and static_nnei <= self.nnei
-            and self.smooth
-            and (pairs is not None or self.update_g1_has_attn)
-        ):
-            degree = segment_sum(xp.astype(edge_mask, xp.int64), dst, n_total)
-            vacant_count = self.nnei - degree
+        if self.smooth and (pairs is not None or self.update_g1_has_attn):
+            if slots is not None:
+                vacant_count = self.nnei - slots.count
+            elif static_nnei is not None and static_nnei <= self.nnei:
+                degree = segment_sum(xp.astype(edge_mask, xp.int64), dst, n_total)
+                vacant_count = self.nnei - degree
         for ll in self.layers:
             if comm_dict is not None:
                 g1 = self._exchange_ghosts_graph(g1, comm_dict)
@@ -731,7 +777,7 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
         return True
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the descriptor block needs sorted nlist when using `forward_lower`."""
+        """Whether the block requires neighbors sorted by distance."""
         return False
 
     @classmethod

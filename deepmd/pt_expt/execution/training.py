@@ -23,13 +23,11 @@ from torch.fx.experimental.proxy_tensor import (
 from deepmd.dpmodel.model.base_model import (
     graph_model,
     model_output_kind,
+    model_uses_bounded_neighbors,
 )
 from deepmd.pt_expt.kernels.utils import (
     backend_device,
     cuda_train_level,
-)
-from deepmd.pt_expt.model.graph_lower import (
-    model_uses_bounded_neighbors,
 )
 from deepmd.pt_expt.runtime.precision import (
     amp_device_error,
@@ -50,7 +48,7 @@ if TYPE_CHECKING:
         CompiledRegion,
     )
     from deepmd.pt_expt.kernels.train import (
-        Head,
+        Outputs,
     )
 
 
@@ -68,7 +66,8 @@ class TrainingEngine(NamedTuple):
 
     parts: tuple[Any, Any]
     engine: ModuleType
-    head: Head
+    outputs: Outputs
+    request: frozenset[str] | None
     scope: CompileScope
     readout: type | None = None
 
@@ -83,21 +82,18 @@ class TrainingEngine(NamedTuple):
         aparam: torch.Tensor | None,
         topologies: dict[str, Any] | None,
         spin: torch.Tensor | None,
-        request: frozenset[str] | None,
-        compute_virial: bool = True,
         compiler: CompiledRegion | None = None,
     ) -> dict[str, torch.Tensor]:
         """Apply the selected head to current parameters, statistics and geometry."""
         from deepmd.pt_expt.kernels.train import (
             Derivative,
             Head,
-            Outputs,
             Terms,
             TrainingStep,
             bind_batch,
         )
 
-        engine, head = self.engine, self.head
+        engine, outputs = self.engine, self.outputs
         atomic = model.atomic_model
         learned, pair = self.parts
         d, fitting = learned.descriptor, learned.fitting_net
@@ -106,19 +102,8 @@ class TrainingEngine(NamedTuple):
             error := amp_device_error(dtype, graph.edge_vec.device)
         ):
             raise RuntimeError(error)
-        energy = head == Head.ENERGY
+        energy = outputs.head == Head.ENERGY
         name = fitting.var_name
-        outputs = Outputs(
-            head,
-            request is None or f"atom_{name}" in request,
-            request is None or name in request,
-            Derivative.select(
-                energy and (request is None or "force" in request),
-                energy and compute_virial and (request is None or "virial" in request),
-                spin is not None and (request is None or "force_mag" in request),
-            ),
-            learned.requires_l1(),
-        )
         references = d.ntypes if energy and fitting.needs_vacuum_descriptor() else 0
         inputs = bind_batch(learned, graph, atype, charge_spin, references)
         if spin is None:
@@ -129,7 +114,7 @@ class TrainingEngine(NamedTuple):
                 moments = torch.cat((moments, learned.vacuum_spin.to(moments)))
             layout = engine.Layout(d, fitting, dtype, inputs, outputs, spin=moments)
         terms = None
-        if head != Head.DESCRIPTOR:
+        if outputs.head != Head.DESCRIPTOR:
             terms = Terms(
                 fitting.bias_atom_e.double().contiguous(),
                 learned.out_bias[0].double().contiguous(),
@@ -168,7 +153,7 @@ class TrainingEngine(NamedTuple):
             *layout.weights,
             *(long_range.parameters if long_range is not None else ()),
         )
-        if head == Head.DESCRIPTOR:
+        if outputs.head == Head.DESCRIPTOR:
             from deepmd.pt_expt.execution.property import (
                 evaluate_property,
             )
@@ -181,7 +166,7 @@ class TrainingEngine(NamedTuple):
                 inputs.weight.bool(),
                 fparam,
                 aparam,
-                request=request,
+                request=self.request,
                 compiler=compiler,
             )
         result = {"mask": inputs.weight.int()}
@@ -202,6 +187,8 @@ def resolve_training_engine(
     model: Any,
     *,
     device: torch.device,
+    request: frozenset[str] | None = None,
+    compute_virial: bool = True,
     do_atomic_virial: bool = False,
     spin: torch.Tensor | EllipsisType | None = ...,
     comm_dict: dict | None = None,
@@ -221,7 +208,7 @@ def resolve_training_engine(
     if (
         not model.training
         or device.type != "cuda"
-        or do_atomic_virial
+        or (do_atomic_virial and (request is None or "atom_virial" in request))
         or comm_dict is not None
         or second_derivatives
         or hvp_method() == "exact"
@@ -239,32 +226,38 @@ def resolve_training_engine(
     select = getattr(desc, "training_engine", None)
     if select is None or not desc.training or not desc.uses_graph_lower():
         return None
-    is_property = model_output_kind(model) == "property"
+    kind = model_output_kind(model)
+    if kind not in ("ener", "property"):
+        return None
+    energy = kind == "ener"
+    long_range = learned.has_long_range()
     if spin is not ...:
         if (spin is not None) != learned.add_spin_ebd:
             return None
         if spin is not None and not spin.is_floating_point():
             return None
     if (
-        (learned.add_spin_ebd and is_property)
+        (learned.add_spin_ebd and not energy)
         or learned.has_experts()
         or atomic.atom_exclude_types
         or atomic.pair_exclude_types
-        or (not is_property and fitting.exclude_types)
-        or (
-            not is_property
-            and not learned.has_long_range()
-            and (fparam is not None or aparam is not None)
-        )
+        or (energy and fitting.exclude_types)
+        or (energy and not long_range and (fparam is not None or aparam is not None))
         or (
             topologies is not None
             and topologies.keys() != set(learned.required_topologies())
         )
-        or getattr(model, "_hessian_enabled", False)
+        or (
+            getattr(model, "_hessian_enabled", False)
+            and (request is None or "hessian" in request)
+        )
     ):
         return None
     from deepmd.pt_expt.kernels.train import (
+        Derivative,
         Head,
+        Outputs,
+        available,
         supports_invariant_head,
         supports_weight,
     )
@@ -275,47 +268,85 @@ def resolve_training_engine(
     if pair is not None and not supports_weight(pair.pair_table, target):
         return None
     engine = select()
-    if learned.requires_l1() and not (
+    requires_l1 = learned.requires_l1()
+    if requires_l1 and not (
         getattr(engine, "SUPPORTS_L1", False) and desc.get_l1_channels() > 0
     ):
         return None
     if not engine.supports_descriptor(desc):
         return None
-    if is_property:
-        if pair is not None or learned.has_long_range():
+    scope = CompileScope.NONE
+    if energy:
+        if not engine.supports_energy(fitting):
+            return None
+        head = Head.ENERGY
+    else:
+        if pair is not None or long_range:
             return None
         from deepmd.pt_expt.fitting.property_fitting import (
             PropertyFittingNet,
         )
 
-        if not (
+        if (
             isinstance(fitting, PropertyFittingNet)
             and not fitting.vacuum_ref
             and supports_invariant_head(fitting)
         ):
-            return TrainingEngine(parts, engine, Head.DESCRIPTOR, CompileScope.PROPERTY)
-        head = Head.PROPERTY
-    else:
-        if not engine.supports_energy(fitting):
-            return None
-        head = Head.ENERGY
+            head = Head.PROPERTY
+        else:
+            head = Head.DESCRIPTOR
+            scope = CompileScope.PROPERTY
+    if head != Head.DESCRIPTOR and not supports_weight(
+        next(fitting.parameters(), None), target
+    ):
+        return None
+    name = fitting.var_name
+    outputs = Outputs(
+        head,
+        request is None or f"atom_{name}" in request,
+        request is None or name in request,
+        Derivative.select(
+            energy and (request is None or "force" in request),
+            energy and compute_virial and (request is None or "virial" in request),
+            learned.add_spin_ebd and (request is None or "force_mag" in request),
+        ),
+        requires_l1,
+    )
+    backward = torch.is_grad_enabled() and (
+        outputs.atomic or outputs.reduced or outputs.physical
+    )
+    if not available(
+        engine.NAMESPACE, outputs, long_range=long_range, backward=backward
+    ):
+        return None
     readout = None
-    scope = CompileScope.NONE
-    if learned.has_long_range():
+    if long_range:
         select_readout = getattr(learned.long_range, "training_readout", None)
         if select_readout is not None:
             readout = select_readout()
         if readout is None:
             scope = CompileScope.LONG_RANGE
-    if not supports_weight(next(fitting.parameters(), None), target):
-        return None
-    return TrainingEngine(parts, engine, head, scope, readout)
+    return TrainingEngine(parts, engine, outputs, request, scope, readout)
 
 
-def compile_scope(model: torch.nn.Module, device: torch.device) -> CompileScope:
+def compile_scope(
+    model: torch.nn.Module,
+    device: torch.device,
+    *,
+    request: frozenset[str] | None = None,
+) -> CompileScope:
     """Plan compilation before the trainer has sampled a batch."""
     model = graph_model(model)
     if model_uses_bounded_neighbors(model):
         return CompileScope.MODEL
-    route = resolve_training_engine(model, device=device)
+    if hvp_method() == "finite_difference":
+        # Displacements always require force pullbacks. A mask-only center
+        # without spin is evaluated directly from the graph's physical rows.
+        force = frozenset({"force"})
+        route = resolve_training_engine(model, device=device, request=force)
+        if route is None:
+            return CompileScope.MODEL
+        if request == {"hvp"} and not model.has_spin():
+            return route.scope
+    route = resolve_training_engine(model, device=device, request=request)
     return CompileScope.MODEL if route is None else route.scope

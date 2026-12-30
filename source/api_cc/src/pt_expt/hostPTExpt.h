@@ -4,6 +4,7 @@
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -30,16 +31,13 @@ namespace deepmd::ptexpt {
 struct FrameOutputs {
   const std::map<std::string, at::Tensor>& values;
   std::int64_t owned;
-  bool graph;
-  bool distributed = false;
+  bool reduce_owned = false;
 
-  // Map each model row to its original input slot. Standalone images share
-  // their owner's slot. External partitions may include a phantom prefix.
+  // Rows follow the retained input order. Only external graphs can return
+  // distinct ghost rows for reverse communication.
   struct Rows {
     const std::vector<int>& indices;
     std::size_t size;
-    std::int64_t phantoms;
-    bool fold;
   };
 
   // An empty partition or a frame containing only padding has no model rows.
@@ -73,31 +71,24 @@ struct FrameOutputs {
             std::vector<T>& atom_virial,
             bool atomic,
             std::vector<T>* magnetic = nullptr) const {
-    if (rows.phantoms) {
-      // Isolated phantom sites may carry a constant energy bias.
-      energy.assign(1, 0);
-    } else if (graph && distributed) {
+    if (reduce_owned) {
       copy_field(energy,
                  values.at("atom_energy").narrow(0, 0, owned).sum(at::kDouble));
     } else {
-      copy_field(energy, values.at(graph ? "energy" : "energy_redu"));
+      copy_field(energy, values.at("energy"));
     }
-    copy_field(virial, values.at(graph ? "virial" : "energy_derv_c_redu"));
-    copy_rows<3>(rows, force, values.at(graph ? "force" : "energy_derv_r"));
+    copy_field(virial, values.at("virial"));
+    copy_rows<3>(rows, force, values.at("force"));
     if (magnetic) {
-      copy_rows<3>(rows, *magnetic,
-                   values.at(graph ? "force_mag" : "energy_derv_r_mag"));
+      copy_rows<3>(rows, *magnetic, values.at("force_mag"));
     }
     if (atomic) {
-      const auto& sites = values.at(graph ? "atom_energy" : "energy");
       copy_rows<1>(rows, atom_energy,
-                   graph && distributed ? sites.narrow(0, 0, owned) : sites);
-      copy_rows<9>(rows, atom_virial,
-                   values.at(graph ? "atom_virial" : "energy_derv_c"));
+                   values.at("atom_energy").narrow(0, 0, owned));
+      copy_rows<9>(rows, atom_virial, values.at("atom_virial"));
     }
   }
 
- private:
   template <typename T>
   static void copy_field(std::vector<T>& out, const at::Tensor& field) {
     const auto cpu =
@@ -107,39 +98,28 @@ struct FrameOutputs {
   }
 
   template <int Width, typename T>
-  void copy_rows(const Rows& rows,
-                 std::vector<T>& out,
-                 const at::Tensor& field) const {
-    const auto count = field.numel() / Width - rows.phantoms;
-    if (field.numel() % Width || count < 0 ||
-        static_cast<std::size_t>(count) > rows.indices.size()) {
-      throw deepmd_exception(
-          "Invalid atomic output shape for the neighbor list");
+  static void copy_rows(const Rows& rows,
+                        std::vector<T>& out,
+                        const at::Tensor& field) {
+    const auto count = static_cast<std::size_t>(field.numel() / Width);
+    if (field.numel() % Width || count > rows.indices.size()) {
+      throw deepmd_exception("Invalid atomic output shape for the graph");
     }
     if (!count) {
       out.assign(rows.size * Width, T{});
       return;
     }
-    const auto cpu = field.reshape({-1, Width})
-                         .narrow(0, rows.phantoms, count)
-                         .to(at::kCPU, c10::CppTypeToScalarType<T>::value)
-                         .contiguous();
+    const auto cpu =
+        field.to(at::kCPU, c10::CppTypeToScalarType<T>::value).contiguous();
     const T* src = cpu.template data_ptr<T>();
-    // A standalone graph returns only owners, while a dense model can
-    // return their images too. Fold and undo selection in a single pass.
-    const auto retained =
-        rows.fold ? static_cast<std::size_t>(owned) : rows.indices.size();
-    if (retained == rows.size && static_cast<std::size_t>(count) <= retained) {
+    if (count == rows.size) {
       out.assign(src, src + cpu.numel());
-      out.resize(rows.size * Width, T{});
       return;
     }
     out.assign(rows.size * Width, T{});
-    for (std::int64_t i = 0; i < count; ++i) {
+    for (std::size_t i = 0; i < count; ++i) {
       const auto dest = static_cast<std::size_t>(rows.indices[i]) * Width;
-      for (int d = 0; d < Width; ++d) {
-        out[dest + d] += src[i * Width + d];
-      }
+      std::copy_n(src + i * Width, Width, out.data() + dest);
     }
   }
 };
@@ -301,8 +281,7 @@ inline void check_reciprocal_nlist(const std::vector<std::vector<int>>& nlist,
   }
 }
 
-// Coordinates and types in a dense frame include periodic images. Views on
-// CPU borrow the host buffers for the duration of a single evaluation.
+// Cartesian CPU tensors may borrow the frame storage until evaluation ends.
 template <typename T>
 at::Tensor cartesian_tensor(std::vector<T>& values,
                             const torch::Device& device,
@@ -478,39 +457,42 @@ inline void check_frame_box(std::size_t size) {
   }
 }
 
+// The signed volume determines handedness. Normalizing by the product of
+// the lattice lengths tests independence without imposing a length scale.
+inline double checked_cell_volume(const std::vector<double>& cell) {
+  double normal[3];
+  cprod(cell.data() + 3, cell.data() + 6, normal);
+  const double volume = dot3(cell.data(), normal);
+  double lengths = 1.;
+  for (int axis = 0; axis < 3; ++axis) {
+    const double* vector = cell.data() + 3 * axis;
+    lengths *= std::sqrt(dot3(vector, vector));
+  }
+  if (!std::isfinite(volume) || !(std::abs(volume) > 1e-6 * lengths)) {
+    throw deepmd_exception(
+        "A periodic cell requires three finite, independent lattice vectors. "
+        "Pass no cell for a non-periodic system.");
+  }
+  return volume;
+}
+
+template <typename T>
+bool finite_position(const T* position) {
+  return std::isfinite(position[0]) && std::isfinite(position[1]) &&
+         std::isfinite(position[2]);
+}
+
 template <typename T>
 std::vector<T> gather_rows(const std::vector<T>& input,
                            const std::vector<int>& indices,
                            std::size_t count,
-                           int width,
-                           int phantoms = 0) {
-  std::vector<T> values((count + phantoms) * width);
+                           int width) {
+  std::vector<T> values(count * width);
   for (std::size_t i = 0; i < count; ++i) {
     std::copy_n(input.data() + static_cast<std::size_t>(indices[i]) * width,
-                width, values.data() + (i + phantoms) * width);
+                width, values.data() + i * width);
   }
   return values;
-}
-
-// A cached mapping must own its storage even on CPU. Neighbor rows are
-// padded once to the larger of the actual width and the exported minimum.
-inline std::pair<at::Tensor, at::Tensor> dense_topology(
-    const std::vector<std::vector<int>>& rows,
-    std::vector<std::int64_t>& owners,
-    int nnei,
-    const torch::Device& device,
-    int phantoms = 0) {
-  auto mapping = torch::from_blob(owners.data(),
-                                  {1, static_cast<std::int64_t>(owners.size())},
-                                  torch::kInt64)
-                     .to(device, torch::kInt64, false, /*copy=*/true);
-  auto neighbors = createNlistTensor(rows, nnei).to(device, torch::kInt64);
-  if (phantoms) {
-    const auto empty =
-        torch::full({1, phantoms, neighbors.size(2)}, -1, neighbors.options());
-    neighbors = torch::cat({empty, neighbors}, 1);
-  }
-  return {mapping, neighbors};
 }
 
 // Both host entry points retain the neighbor list's destination grouping.
@@ -546,6 +528,7 @@ struct StandaloneFrame {
   std::vector<double> coord;
   std::vector<int> types, mapping;
   std::vector<std::int64_t> owners;
+  std::vector<std::int64_t> shift_rank;
   std::vector<std::vector<int>> neighbors;
   const std::size_t size;
   int owned = 0;
@@ -556,9 +539,9 @@ struct StandaloneFrame {
                   const std::vector<T>& box,
                   int ntypes,
                   double rcut,
+                  bool ranked,
                   const T* spin = nullptr,
-                  const double* virtual_scale = nullptr,
-                  bool preserve_position = false)
+                  const double* virtual_scale = nullptr)
       : size(atype.size()) {
     if (!size || positions.size() != size * 3) {
       throw deepmd_exception(
@@ -580,6 +563,10 @@ struct StandaloneFrame {
       if (type == -1) {
         continue;
       }
+      if (!finite_position(positions.data() + 3 * i)) {
+        throw deepmd_exception("Non-finite coordinates for atom " +
+                               std::to_string(i) + ".");
+      }
       ++owned;
       if (spin) {
         const double scale = virtual_scale[type];
@@ -591,8 +578,6 @@ struct StandaloneFrame {
     if (!owned) {
       return;
     }
-    // Both sites of a pair can move toward each other before selection.
-    rcut += 2 * std::sqrt(max_offset_squared);
     std::vector<double> xyz;
     std::vector<int> original, real_types;
     if (static_cast<std::size_t>(owned) == size) {
@@ -610,7 +595,8 @@ struct StandaloneFrame {
         }
       }
     }
-    // A zero cutoff retains the input coordinates without an image search.
+    // The two sites of a spin pair can move toward each other.
+    rcut += 2 * std::sqrt(max_offset_squared);
     if (rcut == 0) {
       coord = std::move(xyz);
       types = original.empty() ? atype : std::move(real_types);
@@ -623,6 +609,9 @@ struct StandaloneFrame {
       }
       return;
     }
+    // The cell list tests a strict upper bound. Graph assembly applies
+    // the inclusive model cutoff to the current physical displacements.
+    rcut = std::nextafter(rcut, std::numeric_limits<double>::infinity());
     std::vector<double> cell(box.begin(), box.end());
     if (cell.empty()) {
       // A cutoff on each side isolates the cluster from its periodic images.
@@ -638,26 +627,32 @@ struct StandaloneFrame {
         }
         cell[4 * axis] = hi - lo + 2.0 * rcut;
       }
-    } else {
-      // SimulationRegion divides cofactors by the unsigned cell volume.
-      // Reorder a left-handed basis without changing its lattice.
-      double normal[3];
-      cprod(cell.data() + 3, cell.data() + 6, normal);
-      if (dot3(cell.data(), normal) < 0) {
-        std::swap_ranges(cell.begin(), cell.begin() + 3, cell.begin() + 3);
-      }
     }
 
+    // Ranked neighborhoods use the input lattice axes to break ties
+    // between images, including for left-handed cells.
+    const bool left_handed = checked_cell_volume(cell) < 0;
+    if (left_handed && !ranked) {
+      std::swap_ranges(cell.begin(), cell.begin() + 3, cell.begin() + 3);
+    }
     SimulationRegion<double> region;
     region.reinitBox(cell.data());
+    if (left_handed && ranked) {
+      // SimulationRegion divides cofactors by the unsigned volume.
+      auto* inverse = region.getRecBoxTensor();
+      std::transform(inverse, inverse + 9, inverse, std::negate<double>{});
+    }
     if (!box.empty()) {
       // Image generation assumes every owner lies in the primary cell.
       // Subtract whole lattice vectors so in-cell positions stay unchanged.
       for (std::size_t i = 0; i < xyz.size(); i += 3) {
         double image[3];
         region.phys2Inter(image, xyz.data() + i);
-        for (double& component : image) {
-          component = std::floor(component);
+        for (int axis = 0; axis < 3; ++axis) {
+          image[axis] =
+              ranked ? site_cell_index(image[axis], xyz.data() + i,
+                                       region.getRecBoxTensor() + 3 * axis)
+                     : std::floor(image[axis]);
         }
         if (image[0] == 0 && image[1] == 0 && image[2] == 0) {
           continue;
@@ -672,6 +667,10 @@ struct StandaloneFrame {
     std::vector<int> cells, ghosts;
     copy_coord(coord, types, mapping, cells, ghosts, xyz,
                original.empty() ? atype : real_types, rcut, region);
+    if (ranked && !box.empty() &&
+        mapping.size() > static_cast<std::size_t>(owned)) {
+      rank_translations(region);
+    }
     // The model indexes the compact node axis. Host fields and outputs
     // index the original slots, including for periodic images.
     owners.assign(mapping.begin(), mapping.end());
@@ -689,12 +688,61 @@ struct StandaloneFrame {
     std::vector<std::vector<int>> outer;
     build_nlist(neighbors, outer, coord, owned, rcut, rcut, start, cells, begin,
                 end, region, cells);
-    if (preserve_position && box.empty()) {
-      // The open-frame search has no contributing periodic images.
+    if (box.empty()) {
+      // Only the search uses the auxiliary origin. Rounding translated
+      // endpoints to descriptor precision can change their difference.
       for (int i = 0; i < owned; ++i) {
         std::copy_n(positions.data() + 3 * mapping[i], 3, coord.data() + 3 * i);
       }
     }
+  }
+
+  // Rank only translations present in the search halo. Equal integer
+  // shells follow lexicographic order along the input lattice axes.
+  void rank_translations(const SimulationRegion<double>& region) {
+    using Key = std::array<std::int64_t, 4>;
+    std::map<Key, std::int64_t> shifts;
+    std::vector<decltype(shifts)::iterator> images;
+    images.reserve(mapping.size() - owned);
+    for (std::size_t i = owned; i < mapping.size(); ++i) {
+      const auto owner = static_cast<std::size_t>(mapping[i]);
+      double delta[3], shift[3];
+      for (int d = 0; d < 3; ++d) {
+        delta[d] = coord[3 * i + d] - coord[3 * owner + d];
+      }
+      region.phys2Inter(shift, delta);
+      Key key{};
+      for (int d = 0; d < 3; ++d) {
+        key[d + 1] = std::llround(shift[d]);
+        key[0] += key[d + 1] * key[d + 1];
+      }
+      images.push_back(shifts.try_emplace(key, 0).first);
+    }
+    // The primary cell precedes every nonzero translation.
+    std::int64_t rank = 0;
+    for (auto& item : shifts) {
+      item.second = ++rank;
+    }
+    shift_rank.resize(mapping.size());
+    for (std::size_t i = 0; i < images.size(); ++i) {
+      shift_rank[owned + i] = images[i]->second;
+    }
+  }
+
+  // Image priority is discrete. At a cell face the fractional dot
+  // product can round below an integer, especially in a skew lattice.
+  static double site_cell_index(double value,
+                                const double* point,
+                                const double* reciprocal) {
+    const double norm =
+        std::abs(point[0]) + std::abs(point[1]) + std::abs(point[2]);
+    const double scale =
+        std::max({std::abs(reciprocal[0]), std::abs(reciprocal[1]),
+                  std::abs(reciprocal[2])});
+    const double error =
+        8 * std::numeric_limits<double>::epsilon() * norm * scale;
+    const double nearest = std::round(value);
+    return std::abs(value - nearest) <= error ? nearest : std::floor(value);
   }
 
   // Local rows precede their images in the owner map. Unpadded frames
@@ -726,6 +774,10 @@ struct StandaloneFrame {
   }
 };
 
+// Folded graphs read local owners, extended graphs retain image forces,
+// and paired graphs expand physical candidates into real and virtual sites.
+enum class SourceRows { Folded, Extended, Paired };
+
 // The selected atom order is shared by coordinates, types, atomic
 // parameters, the neighbor list, and the output scatter.
 template <typename T>
@@ -733,14 +785,15 @@ struct ExternalFrame {
   std::vector<T> coord, aparam;
   std::vector<int> types, selected, original;
   int ghosts, total, owned;
-  int phantoms = 0;
+  bool finite = true;
 
   ExternalFrame(const std::vector<T>& positions,
                 const std::vector<int>& atype,
                 const std::vector<T>& atomic,
                 int nghost,
                 int ntypes,
-                int width) {
+                int width,
+                bool collective = false) {
     if (nghost < 0 || static_cast<std::size_t>(nghost) > atype.size()) {
       throw deepmd_exception("nghost must be between 0 and " +
                              std::to_string(atype.size()) + ", got " +
@@ -751,55 +804,49 @@ struct ExternalFrame {
     // Check both strides before selection changes the row counts.
     check_frame_size("coord", positions.size(), atype.size() * 3);
     check_frame_size("aparam", atomic.size(), (atype.size() - nghost) * width);
-    select_real_atoms_coord(coord, types, aparam, ghosts, selected, original,
-                            total, owned, positions, atype, atomic, nghost,
-                            ntypes, 1, width, static_cast<int>(atype.size()),
-                            /*aparam_nall=*/false);
-  }
-
-  // The dense program requires a nonempty local axis. Even ranks
-  // without ghosts participate in the forward and reverse halo exchanges.
-  void pad_empty_partition(std::size_t width) {
-    if (owned == 0) {
-      phantoms = 2;
-      coord.insert(coord.begin(), phantoms * 3, T{});
-      types.insert(types.begin(), phantoms, 0);
-      aparam.insert(aparam.begin(), phantoms * width, T{});
-      owned = phantoms;
-      total += phantoms;
+    select_real_atoms(selected, original, ghosts, positions, atype, nghost,
+                      ntypes);
+    total = static_cast<int>(original.size());
+    owned = total - ghosts;
+    types.resize(total);
+    coord.resize(3 * original.size());
+    // The producer of a distributed list guarantees finite coordinates on
+    // all ranks. A rank cannot reject a frame alone before an exchange.
+    // Synchronized graph rebuilds include this check in their size vote.
+    for (std::size_t i = 0; i < original.size(); ++i) {
+      const auto atom = static_cast<std::size_t>(original[i]);
+      const auto* point = positions.data() + 3 * atom;
+      if (!finite_position(point)) {
+        if (!collective) {
+          throw deepmd_exception("Non-finite coordinates for atom " +
+                                 std::to_string(atom) + ".");
+        }
+        finite = false;
+      }
+      types[i] = atype[atom];
+      std::copy_n(point, 3, coord.data() + 3 * i);
+    }
+    if (width) {
+      aparam = gather_rows(atomic, original, owned, width);
     }
   }
 
-  // A neighbor-list rebuild invalidates all row and owner indices together.
-  void rebuild(NeighborListData& rows,
-               const InputNlist& list,
-               int nghost,
-               std::vector<std::int64_t>& owners,
-               bool local_features) const {
-    rebuild_rows(rows, list, nghost);
-    map_owners(owners, list.mapping, local_features ? owned : total);
-  }
-
-  // A single-domain program can exchange features through local owners
-  // while evaluating image coordinates and returning separate image forces.
+  // Single-domain messages read local features by owner index. Geometry
+  // may still address explicit ghost coordinates and return ghost forces.
   at::Tensor owner_index(const InputNlist& list,
                          const torch::Device& device) const {
-    std::vector<std::int64_t> owners;
-    map_owners(owners, list.mapping, owned);
+    const auto owners = map_owners(list.mapping);
     return torch::tensor(owners, torch::kInt64).to(device);
   }
 
   SkinTopology skin(const InputNlist& list,
                     int nghost,
-                    bool reciprocal,
-                    bool fold = true) const {
-    const bool local = fold && list.nprocs <= 1;
-    NeighborListData rows;
-    rebuild_rows(rows, list, nghost);
-    std::vector<std::int64_t> owners;
-    if (local) {
-      map_owners(owners, list.mapping, owned);
-    }
+                    SourceRows layout,
+                    bool reciprocal = false) const {
+    const bool local = layout == SourceRows::Folded;
+    const auto rows = rebuild(list, nghost, layout);
+    const auto owners =
+        local ? map_owners(list.mapping) : std::vector<std::int64_t>{};
     auto topology = buildSkinTopology(rows.jlist, owners, owned, total,
                                       local ? owned : total, nullptr, local);
     if (reciprocal && local) {
@@ -810,50 +857,41 @@ struct ExternalFrame {
   }
 
  private:
-  // The owner must survive atom selection and belong to the requested node
-  // axis. An explicit image axis permits identity mapping for dense lists.
-  void map_owners(std::vector<std::int64_t>& owners,
-                  const int* mapping,
-                  int nodes) const {
-    owners.resize(total);
-    if (!mapping) {
-      if (total > nodes) {
-        throw deepmd_exception(
-            "Single-rank inference with ghosts requires 'atom_modify map yes' "
-            "or an explicit InputNlist.mapping to resolve their local owners.");
-      }
-      std::iota(owners.begin(), owners.end(), 0);
-      return;
+  std::vector<std::int64_t> map_owners(const int* mapping) const {
+    if (ghosts > 0 && !mapping) {
+      throw deepmd_exception(
+          "Single-rank inference with ghosts requires 'atom_modify map yes' "
+          "or an explicit InputNlist.mapping to resolve their local owners.");
     }
-    std::iota(owners.begin(), owners.begin() + phantoms, 0);
-    for (std::size_t i = 0; i < original.size(); ++i) {
+    std::vector<std::int64_t> owners(total);
+    if (!mapping) {
+      std::iota(owners.begin(), owners.end(), 0);
+      return owners;
+    }
+    for (int i = 0; i < total; ++i) {
       const int owner = mapping[original[i]];
       if (owner < 0 || static_cast<std::size_t>(owner) >= selected.size() ||
-          selected[owner] < 0 || selected[owner] + phantoms >= nodes) {
-        throw deepmd_exception(
-            "Invalid owner index " + std::to_string(owner) +
-            " for extended atom " + std::to_string(original[i]) +
-            ". Expected a retained atom in the feature table of size " +
-            std::to_string(nodes) + ".");
+          selected[owner] < 0 || selected[owner] >= owned) {
+        throw deepmd_exception("Extended atom " + std::to_string(original[i]) +
+                               " requires a retained local owner, got " +
+                               std::to_string(owner) +
+                               ". Under LAMMPS enable 'atom_modify map yes'.");
       }
-      owners[i + phantoms] = selected[owner] + phantoms;
+      owners[i] = selected[owner];
     }
+    return owners;
   }
 
-  void rebuild_rows(NeighborListData& rows,
-                    const InputNlist& list,
-                    int nghost) const {
-    // InputNlist rows may be permuted or omit local atoms. Dense programs
-    // index rows by selected center, and graph programs use the same order
-    // for their destination offsets. An omitted center has an empty row.
+  // InputNlist rows may be permuted or omit centers. Restore center order
+  // without changing the relative order of candidates in the same row.
+  NeighborListData rebuild(const InputNlist& list,
+                           int nghost,
+                           SourceRows layout) const {
     const int nlocal = static_cast<int>(selected.size()) - nghost;
-    const int centers = owned - phantoms;
-    rows.ilist.resize(centers);
+    NeighborListData rows;
+    rows.ilist.resize(owned);
     std::iota(rows.ilist.begin(), rows.ilist.end(), 0);
-    rows.jlist.resize(centers);
-    for (auto& neighbors : rows.jlist) {
-      neighbors.clear();
-    }
+    rows.jlist.resize(owned);
     for (int row = 0; row < list.inum; ++row) {
       const int i = list.ilist[row];
       if (i < 0 || i >= nlocal || selected[i] < 0) {
@@ -864,11 +902,17 @@ struct ExternalFrame {
       neighbors.reserve(count);
       for (int k = 0; k < count; ++k) {
         const int j = list.firstneigh[row][k] & list.mask;
+        // Paired centers supply their own partner exactly once. Periodic
+        // images have distinct indices and remain candidates.
+        if (layout == SourceRows::Paired && i == j) {
+          continue;
+        }
         if (static_cast<std::size_t>(j) < selected.size() && selected[j] >= 0) {
           neighbors.push_back(selected[j]);
         }
       }
     }
+    return rows;
   }
 };
 

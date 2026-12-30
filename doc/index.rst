@@ -88,11 +88,11 @@ Choose a model family
    * - :doc:`DPA-3 <model/dpa3>`
      - Message passing over line-graph representations and broad chemical
        coverage.
-   * - :doc:`DPA-4 <model/dpa4>`
-     - SO(3)-equivariant message passing, optional ZBL bridging and spin
-       support.
+   * - :doc:`DPA4 and DPA4.5 <model/dpa4>`
+     - Equivariant message passing with full cutoff neighborhoods and
+       optional short-range repulsion.
    * - :doc:`DPA4C <model/dpa4c>`
-     - A compact, one-hop descriptor with compressed CUDA inference.
+     - Compact one- and two-block presets with compressed CUDA inference.
 
 .. figure:: _static/dpa4-performance.webp
    :alt: DPA4 energy and force accuracy versus saturated throughput
@@ -125,8 +125,9 @@ More than conventional force fields
       :link: inference/embedding
       :link-type: doc
 
-      Predict electronic or structural properties and export learned
-      representations for analysis or downstream models.
+      Predict :doc:`atomic populations <model/train-fitting-population>` or
+      :doc:`electron density on a grid <model/train-fitting-density>` and
+      export learned representations for downstream models.
 
 Documentation map
 =================

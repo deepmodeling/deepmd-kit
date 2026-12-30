@@ -100,11 +100,11 @@ def _config(kind: str) -> dict:
                 "dpa1": DPA1_CONFIG,
                 "dpa2": DPA2_CONFIG,
                 "dpa3": _DPA3_CONFIG,
-                "dense": model_se_e2_a,
+                "se_e2_a": model_se_e2_a,
             }[kind]
         )
     config["type_map"] = ["O", "H"]
-    if kind == "dense":
+    if kind == "se_e2_a":
         config["descriptor"]["sel"] = config["descriptor"]["sel"][:2]
     if env.DEVICE.type == "cuda":
         config["descriptor"]["precision"] = "float32"
@@ -291,8 +291,8 @@ def test_invalid_neighbor_skin_rejected(skin: float) -> None:
         ("dpa4c", "cuda"),
         ("dpa1", "cpu"),
         ("dpa2", "cuda"),
-        ("dense", "cpu"),
-        ("dense", "cuda"),
+        ("se_e2_a", "cpu"),
+        ("se_e2_a", "cuda"),
     ],
     indirect=["inference_device"],
 )
@@ -302,7 +302,7 @@ def test_cached_neighbors_and_types_match_fresh_evaluation(
     checkpoint = _write_checkpoint(tmp_path / "model.pt", kind)
     options = (
         {"nlist_backend": "vesin"}
-        if kind == "dense"
+        if kind == "se_e2_a"
         else {"neighbor_graph_method": "vesin"}
     )
     cached = DP(checkpoint, **options)
@@ -429,7 +429,8 @@ def test_automatic_freeze_reuses_kernel_policy(
     def capture(
         selected: snapshot.ExportSnapshot, *, do_atomic_virial: bool, with_comm: bool
     ) -> None:
-        assert selected.graph and do_atomic_virial and not with_comm
+        assert selected.lower_kind in ("graph", "dpa_canonical")
+        assert do_atomic_virial and not with_comm
         assert tuple(kernel_setting(name) for name in _LEVELS[:2]) == expected
         assert tuple(os.environ.get(name) for name in _LEVELS[:2]) == (
             override or (None, None)
@@ -470,6 +471,7 @@ def _assert_freeze_handoff(
             result = DeepPot(model_file, **kwargs)
             evaluator = result.deep_eval
             assert evaluator.metadata["lower_input_kind"] == "graph"
+            assert evaluator.metadata["bounded_neighbors"] is False
             assert evaluator._selected_head == expected
             script = result.get_model_def_script()
             selected["params"] = (
@@ -535,7 +537,7 @@ def test_freeze_reuses_resolved_head(
     head: str | None,
     expected: str,
 ) -> None:
-    """Named aliases and Default target different graph-eligible branches."""
+    """Named aliases and Default target different full-neighborhood branches."""
     first = _config("dpa1")
     first["model_branch_alias"] = ["MaterialAlias"]
     second = copy.deepcopy(first)
@@ -562,15 +564,17 @@ def test_single_task_freeze_keeps_none(
     _assert_freeze_handoff(checkpoint, head, None, monkeypatch)
 
 
-@pytest.mark.parametrize("kind", ["dense", "dpa3"])
+@pytest.mark.parametrize("kind", ["se_e2_a", "dpa3"])
 @pytest.mark.parametrize("freeze", [False, True])
-def test_ineligible_checkpoint_keeps_eager_inference(
+def test_bounded_checkpoint_keeps_eager_inference(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, kind: str, freeze: bool
 ) -> None:
     checkpoint = _write_checkpoint(tmp_path / "model.pt", kind)
     with caplog.at_level(logging.WARNING, logger="deepmd.calculator"):
         calculator = DP(checkpoint, freeze=freeze)
     assert calculator.dp.deep_eval.model_path == str(checkpoint)
+    assert calculator.dp.deep_eval.metadata["lower_input_kind"] == "graph"
+    assert calculator.dp.deep_eval.metadata["bounded_neighbors"]
     assert not any(record.name == "deepmd.calculator" for record in caplog.records)
     assert not checkpoint.with_name("model-ase_single.pt2").exists()
 

@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # Fully fused canonical programs never execute the Triton graph kernels.
-TRITON_LOWER_KINDS = ("nlist", "graph")
+TRITON_LOWER_KINDS = ("graph",)
 
 # Family name -> (tuner(model, level, device), lowest level, lower kinds or
 # None for all). Keying by name makes repeated registration (e.g. module

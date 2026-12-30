@@ -38,8 +38,9 @@ dp train input.json --finetune multitask_pretrained.pt --task PRE_DATA1
 
 ## Initializing native spin from a spin-free checkpoint
 
-DPA4 and DPA4C models support spin-free
-pretraining with a native-spin target. The source and target must use the same
+For a native-spin target, start from a spin-free [DPA4 or DPA4.5
+model](../model/dpa4.md#spin) or [DPA4C model](../model/dpa4c.md#native-spin).
+The source and target must use the same
 descriptor family and identical ordered `type_map` values. Set the target's
 `spin.scheme` to `native` and configure `use_spin`; these settings are retained
 even with `--use-pretrain-script`. The same rule applies to each selected branch

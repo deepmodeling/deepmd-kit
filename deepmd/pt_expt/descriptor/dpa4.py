@@ -29,6 +29,9 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.descriptor.base_descriptor import (
     BaseDescriptor,
 )
+from deepmd.pt_expt.descriptor.dpa4_nn.embedding import (
+    TypeSelection,
+)
 from deepmd.pt_expt.export.aoti import (
     CUDAFreezeProfile,
 )
@@ -156,6 +159,7 @@ _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
 class DescrptDPA4(DescrptDPA4DP):
     manages_amp: ClassVar[bool] = True
     _kernel_policy = staticmethod(supports_block_kernels)
+    _type_selection_cls = TypeSelection
     _update_sel_cls = UpdateSel
 
     def _use_fused_edge_geometry(self, edge_vec: torch.Tensor) -> bool:
@@ -475,9 +479,6 @@ class DescrptDPA4(DescrptDPA4DP):
                 if isinstance(module, EquivariantFFN):
                     module._clear_folded_weights()
         return super().train(mode)
-
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        return self.call(*args, **kwargs)
 
     def _forward_blocks(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         """Autocast interaction blocks while retaining geometry, seed and readout precision."""

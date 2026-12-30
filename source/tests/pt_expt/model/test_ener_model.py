@@ -3,18 +3,12 @@ import unittest
 
 import torch
 
-from deepmd.dpmodel.neighbor.nlist import (
-    build_neighbor_list,
-    extend_coord_with_ghosts,
-)
-from deepmd.dpmodel.neighbor.region import (
-    normalize_coord,
-)
+from deepmd.dpmodel.model import EnergyModel as DPEnergyModel
 from deepmd.pt_expt.descriptor.se_e2_a import (
     DescrptSeA,
 )
 from deepmd.pt_expt.fitting import (
-    InvarFitting,
+    EnergyFittingNet,
 )
 from deepmd.pt_expt.model import (
     EnergyModel,
@@ -27,7 +21,7 @@ from ...seed import (
     GLOBAL_SEED,
 )
 from ..export_helpers import (
-    check_nlist_export,
+    check_graph_export,
 )
 
 
@@ -68,12 +62,11 @@ class TestEnergyModel(unittest.TestCase):
             self.rcut,
             self.rcut_smth,
             self.sel,
+            seed=GLOBAL_SEED,
         ).to(self.device)
-        ft = InvarFitting(
-            "energy",
+        ft = EnergyFittingNet(
             self.nt,
             ds.get_dim_out(),
-            1,
             numb_fparam=numb_fparam,
             numb_aparam=numb_aparam,
             mixed_types=ds.mixed_types(),
@@ -81,94 +74,67 @@ class TestEnergyModel(unittest.TestCase):
         ).to(self.device)
         return EnergyModel(ds, ft, type_map=self.type_map).to(self.device)
 
-    def test_output_shapes(self) -> None:
-        """Test that output shapes are correct."""
+    def test_coordinate_and_strain_gradients(self) -> None:
+        """Keep energy connected to the caller's coordinates and cell."""
         md = self._make_model()
         md.eval()
         coord = self.coord.clone().requires_grad_(True)
-        ret = md(coord, self.atype, self.cell.reshape(1, 9))
+        cell = self.cell.clone().requires_grad_(True)
+        ret = md(coord, self.atype, cell.reshape(1, 9), do_atomic_virial=True)
         self.assertEqual(ret["energy"].shape, (1, 1))
         self.assertEqual(ret["atom_energy"].shape, (1, self.natoms, 1))
         self.assertEqual(ret["force"].shape, (1, self.natoms, 3))
         self.assertEqual(ret["virial"].shape, (1, 9))
+        dx, dh = torch.autograd.grad(
+            ret["energy"].sum(), (coord, cell), retain_graph=True
+        )
+        torch.testing.assert_close(-dx, ret["force"])
+        strain = -dx.mT @ coord - dh.mT @ cell
+        torch.testing.assert_close(strain.reshape(1, 9), ret["virial"])
+        weights = torch.arange(self.natoms, device=self.device, dtype=coord.dtype)[
+            None, :, None
+        ]
+        moment = (ret["atom_virial"] * weights).sum()
+        (gradient,) = torch.autograd.grad(moment, coord)
+        expected = (ret["force"].sum(-1, keepdim=True) * weights).expand_as(coord)
+        torch.testing.assert_close(gradient, expected)
 
-    def _prepare_lower_inputs(self):
-        """Build extended coords, atype, nlist, mapping as torch tensors."""
-        coord_np = self.coord.detach().cpu().numpy()
-        atype_np = self.atype.detach().cpu().numpy()
-        cell_np = self.cell.reshape(1, 9).detach().cpu().numpy()
-        coord_normalized = normalize_coord(
-            coord_np.reshape(1, self.natoms, 3),
-            cell_np.reshape(1, 3, 3),
-        )
-        extended_coord, extended_atype, mapping = extend_coord_with_ghosts(
-            coord_normalized,
-            atype_np,
-            cell_np,
-            self.rcut,
-        )
-        nlist = build_neighbor_list(
-            extended_coord,
-            extended_atype,
-            self.natoms,
-            self.rcut,
-            self.sel,
-            distinguish_types=True,
-        )
-        extended_coord = extended_coord.reshape(1, -1, 3)
-        ext_coord = torch.tensor(
-            extended_coord,
-            dtype=torch.float64,
-            device=self.device,
-        )
-        ext_atype = torch.tensor(
-            extended_atype,
-            dtype=torch.int64,
-            device=self.device,
-        )
-        nlist_t = torch.tensor(nlist, dtype=torch.int64, device=self.device)
-        mapping_t = torch.tensor(mapping, dtype=torch.int64, device=self.device)
-        return ext_coord, ext_atype, nlist_t, mapping_t
-
-    def test_nlist_export(self) -> None:
-        """Frame and atom parameters remain independent inputs to the dense lower."""
+    def test_graph_export(self) -> None:
+        """Frame and atom parameters vary independently on identical geometries."""
         model = self._make_model(numb_fparam=2, numb_aparam=3).eval()
-        inputs = self._prepare_lower_inputs()
-        coord = inputs[0].requires_grad_()
-        fparam = coord.new_zeros((1, 2))
-        aparam = coord.new_zeros((1, self.natoms, 3))
-        charge_spin = coord.new_zeros((1, 2))
-        modules = check_nlist_export(
+        coord = self.coord.repeat(4, 1, 1)
+        atype = self.atype.repeat(4, 1)
+        box = self.cell.reshape(1, 9).repeat(4, 1)
+        fparam = coord.new_zeros((4, 2))
+        aparam = coord.new_zeros((4, self.natoms, 3))
+        fparam[1::2] = 1.0
+        aparam[2:] = 1.0
+        program, inputs = check_graph_export(
             model,
-            *inputs,
+            coord,
+            atype,
+            box,
             fparam=fparam,
             aparam=aparam,
-            charge_spin=charge_spin,
             do_atomic_virial=True,
-            output_keys=(
-                "energy_redu",
-                "energy_derv_r",
-                "energy_derv_c_redu",
-                "energy_derv_c",
-            ),
+            output_keys=("energy", "atom_energy", "force", "virial", "atom_virial"),
         )
-        baseline = modules[0](*inputs, fparam, aparam, charge_spin)["energy_redu"]
-        for frame, atom in (
-            (torch.ones_like(fparam), aparam),
-            (fparam, torch.ones_like(aparam)),
-            (torch.ones_like(fparam), torch.ones_like(aparam)),
-        ):
-            eager = model.forward_common_lower(
-                *inputs,
-                fparam=frame,
-                aparam=atom,
-                charge_spin=charge_spin,
-                do_atomic_virial=True,
+        reference = DPEnergyModel.deserialize(model.serialize())
+        expected = reference(
+            coord.cpu().numpy(),
+            atype.cpu().numpy(),
+            box.cpu().numpy(),
+            fparam=fparam.cpu().numpy(),
+            aparam=aparam.cpu().numpy(),
+        )
+        result = program(*inputs.args)
+        for key in ("energy", "atom_energy"):
+            value = torch.as_tensor(expected[key], device=self.device)
+            torch.testing.assert_close(
+                result[key].reshape_as(value), value, rtol=1e-10, atol=1e-10
             )
-            self.assertFalse(torch.allclose(baseline, eager["energy_redu"]))
-            for module in modules:
-                actual = module(*inputs, frame, atom, charge_spin)
-                torch.testing.assert_close(actual, eager, rtol=1e-10, atol=1e-10)
+        for energy in result["energy"][1:]:
+            self.assertFalse(torch.allclose(result["energy"][0], energy))
 
 
 if __name__ == "__main__":

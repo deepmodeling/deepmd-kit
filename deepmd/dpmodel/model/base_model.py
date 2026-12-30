@@ -34,6 +34,24 @@ def graph_model(model: Any) -> Any:
     return model.graph_model if hasattr(type(model), "graph_model") else model
 
 
+def model_uses_bounded_neighbors(model: Any) -> bool:
+    """Return whether the model uses a selection limit inside its cutoff.
+
+    A term requiring the full cutoff always takes precedence. Otherwise
+    the head and every component must select full neighborhoods. Embedding
+    tables and device kernels consume this selection without changing it.
+    """
+    model = graph_model(model)
+    atomic = model.atomic_model
+    if atomic.requires_full_neighbor_list():
+        return False
+    return not (
+        getattr(model, "full_graph_head", False)
+        and model.mixed_types()
+        and atomic.uses_graph_lower()
+    )
+
+
 def get_property_var_name(model: Any) -> str | None:
     """Read optional property metadata from a live model or a frozen program."""
     getter = getattr(graph_model(model), "get_var_name", None)
@@ -62,6 +80,8 @@ def model_output_kind(model: Any) -> str:
     for name, kind in (
         ("energy", "ener"),
         ("dos", "dos"),
+        ("density", "density"),
+        ("population", "population"),
         ("dipole", "dipole"),
         ("polar", "polar"),
         ("polarizability", "polar"),
@@ -170,6 +190,10 @@ def make_base_model() -> type[object]:
             """
             return []
 
+        def has_grid(self) -> bool:
+            """Return whether the model evaluates queries at input grid points."""
+            return False
+
         def has_spin(self) -> bool:
             """Returns whether the model has spin input and output.
 
@@ -247,9 +271,9 @@ def make_base_model() -> type[object]:
                 model_type = data.get("type", "standard")
                 if model_type == "standard":
                     model_type = data.get("fitting", {}).get("type", "ener")
-                if model_type == "spin_ener":
-                    # SpinModel is not a BaseModel subclass and cannot be
-                    # registered via the plugin registry.  Dispatch directly.
+                if model_type == "spin_ener" and model_type not in cls.get_plugins():
+                    # Backends without their own virtual-site wrapper use
+                    # the portable implementation for spin records.
                     from deepmd.dpmodel.model.spin_model import (
                         SpinModel,
                     )

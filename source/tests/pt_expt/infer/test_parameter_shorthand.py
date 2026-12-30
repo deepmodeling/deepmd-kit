@@ -56,32 +56,26 @@ def test_eval_parameter_shorthand() -> None:
     """Shared parameters produce the same energy and derivatives as explicit rows."""
     backend = _backend("se_e2_a")
     args = _COORDS, None, _TYPES
-    shared = {"fparam": _FPARAM, "aparam": _APARAM}
-    per_frame = {
-        "fparam": np.tile(_FPARAM, (len(_COORDS), 1)),
-        "aparam": np.tile(_APARAM, (len(_COORDS), 1, 1)),
-    }
-    shorthand = backend.eval(*args, **shared)
-    expanded = backend.eval(*args, **per_frame)
+    shorthand = backend.eval(*args, fparam=_FPARAM, aparam=_APARAM)
+    expanded = backend.eval(
+        *args,
+        fparam=np.tile(_FPARAM, (len(_COORDS), 1)),
+        aparam=np.tile(_APARAM, (len(_COORDS), 1, 1)),
+    )
     assert shorthand.keys() == {"energy_redu", "energy_derv_r", "energy_derv_c_redu"}
     for key, value in shorthand.items():
         np.testing.assert_allclose(value, expanded[key], err_msg=key)
-    for evaluate in (backend.eval_descriptor, backend.eval_fitting_last_layer):
-        np.testing.assert_allclose(
-            evaluate(*args, **shared), evaluate(*args, **per_frame)
-        )
-    with pytest.raises(ValueError, match="aparam is required"):
-        backend.eval_descriptor(*args, fparam=_FPARAM)
 
 
+@pytest.mark.parametrize("descriptor", ["se_e2_a", "dpa1"])
 def test_eval_embedding_standardizes_parameter_shorthand(
-    monkeypatch: pytest.MonkeyPatch,
+    descriptor: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The full batch and single-frame batches preserve shared and distinct inputs."""
     nframes, natoms, _ = _COORDS.shape
     monkeypatch.setenv("DP_INFER_BATCH_SIZE", str(natoms))
-    full = _backend("dpa1")
-    split = _backend("dpa1", auto_batch_size=True)
+    full = _backend(descriptor)
+    split = _backend(descriptor, auto_batch_size=True)
     args = _COORDS, None, _TYPES
 
     def check_parameters(fparam: np.ndarray, aparam: np.ndarray) -> np.ndarray:
@@ -115,11 +109,15 @@ def test_eval_embedding_standardizes_parameter_shorthand(
     for frame in range(nframes):
         assert not np.allclose(shared[frame], varied[frame])
 
-    # A full-graph descriptor does not consume fitting parameters.
-    np.testing.assert_allclose(
-        split.eval_descriptor(*args),
-        full.eval_descriptor(*args, fparam=_FPARAM, aparam=_APARAM),
-    )
+    if descriptor == "dpa1":
+        # A full-graph descriptor does not consume fitting parameters.
+        np.testing.assert_allclose(
+            split.eval_descriptor(*args),
+            full.eval_descriptor(*args, fparam=_FPARAM, aparam=_APARAM),
+        )
+    else:
+        with pytest.raises(ValueError, match="aparam is required"):
+            split.eval_descriptor(*args, fparam=_FPARAM)
     with pytest.raises(ValueError, match="fparam is required"):
         split.eval_embedding(*args, aparam=_APARAM)
     with pytest.raises(ValueError, match="aparam is required"):

@@ -89,8 +89,8 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
   if (!this->primary->supports_device_edge_inference()) {
     this->error->all(
         FLERR,
-        "pair style deepmd/kk requires a graph or compact canonical .pt2 "
-        "artifact. Use pair style deepmd for an nlist artifact.");
+        "Pair style deepmd/kk requires a full-neighborhood .pt2 model. "
+        "Use pair style deepmd for a bounded neighborhood.");
   }
   // A local edge graph folds ghost neighbours onto their local owner through
   // the atom map; without it the fold returns -1 and corrupts the graph.

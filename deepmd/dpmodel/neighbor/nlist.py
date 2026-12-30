@@ -14,6 +14,7 @@ from deepmd.dpmodel.array_api import (
 )
 
 from .region import (
+    image_order,
     normalize_coord,
     to_face_distance,
 )
@@ -100,14 +101,8 @@ def apply_pair_exclusion_nlist(
 
     Notes
     -----
-    Exclusion is a nlist-BUILD transform (decision #18/A4), same as the graph
-    route: it is applied ONCE where the nlist is built — the Python builders
-    (``build_neighbor_list(pair_excl=...)`` / the NeighborList strategies) or
-    the C++ ingestion seam (``applyPairExclusionNlist`` in
-    ``source/api_cc/include/commonPT.h``, same table lookup and variable
-    names). The lower interfaces (``call_lower`` / ``forward_common_atomic``
-    and the exported artifacts) consume a pre-excluded nlist and never
-    re-apply it.
+    The provider applies model-level exclusions once before conversion to
+    graph edges. Descriptor-level exclusions act on the selected slots.
     """
     if pair_excl is None or len(pair_excl.get_exclude_types()) == 0:
         return nlist
@@ -116,7 +111,6 @@ def apply_pair_exclusion_nlist(
     return xp.where(pair_mask == 1, nlist, xp.full_like(nlist, -1))
 
 
-## translated from torch implementation by chatgpt
 def build_neighbor_list(
     coord: Array,
     atype: Array,
@@ -284,114 +278,63 @@ def format_nlist(
     rcut: float,
     extra_nlist_sort: bool = False,
 ) -> Array:
-    """Format a neighbor list to a fixed neighbor count.
+    """Filter image candidates by distance and fit them to the mixed quota.
 
-    If the input neighbor axis is shorter than ``nnei``, pad it with ``-1``.
-    If the input neighbor axis is longer than ``nnei``, sort neighbors by
-    distance, mask neighbors outside ``rcut`` with ``-1``, and truncate to
-    ``nnei`` entries. Otherwise, preserve the input order and mask neighbors
-    outside ``rcut`` with ``-1``. When ``extra_nlist_sort`` is true, use the
-    sort-and-truncate path even when the input neighbor axis is not longer than
-    ``nnei``.
+    A candidate can be outside the cutoff even when the row fits, for
+    example when a simulator includes a skin. Sorting is stable and applies
+    if the row is oversized or ``extra_nlist_sort`` is true. Otherwise each
+    surviving image keeps its original column, including interior holes.
 
     Parameters
     ----------
-    extended_coord : Array
-        Extended coordinates of shape ``[nf, nall, 3]`` or
-        ``[nf, nall * 3]``.
-    nlist : Array
-        Neighbor list of shape ``[nf, nloc, n_nnei]``. Invalid neighbor
-        entries are marked with ``-1``.
-    nnei : int
-        Target number of selected neighbors.
-    rcut : float
-        Cutoff radius. Neighbors farther than ``rcut`` are marked with ``-1``.
-    extra_nlist_sort : bool, optional
-        Whether to force distance sorting and truncation even when the input
-        neighbor axis is not larger than ``nnei``. This is needed by models
-        whose lower-level forward path requires a sorted neighbor list.
+    extended_coord
+        Local and image coordinates with shape (nf, nall, 3) or (nf, nall * 3).
+    nlist
+        Candidate image indices with shape (nf, nloc, width) and -1 for padding.
+    nnei
+        Number of slots per center.
+    rcut
+        Inclusive cutoff radius.
+    extra_nlist_sort
+        Whether to enforce distance order for every input width.
 
     Returns
     -------
     Array
-        Formatted neighbor list of shape ``[nf, nloc, nnei]``. Missing or
-        out-of-cutoff neighbors are marked with ``-1``.
+        Selected indices with shape (nf, nloc, nnei) and -1 for missing slots.
     """
     xp = array_api_compat.array_namespace(extended_coord, nlist)
-    n_nf, n_nloc, n_nnei = nlist.shape
-    if extended_coord.ndim == 2:
-        extended_coord = extended_coord.reshape([n_nf, -1, 3])
-    ret = nlist
-
-    if n_nnei < nnei:
-        ret = xp.concat(
-            [
-                nlist,
-                -1
-                * xp.ones(
-                    [n_nf, n_nloc, nnei - n_nnei],
-                    dtype=nlist.dtype,
-                    device=array_api_compat.device(nlist),
-                ),
-            ],
-            axis=-1,
+    nf, nloc, width = nlist.shape
+    positions = xp.reshape(extended_coord, (nf, -1, 3))
+    centers = positions[:, :nloc, :]
+    valid = (nlist >= 0) & (nlist < positions.shape[1])
+    index = xp.reshape(xp.where(valid, nlist, 0), (nf, nloc * width, 1))
+    images = xp_take_along_axis(
+        positions, xp.broadcast_to(index, (nf, nloc * width, 3)), axis=1
+    )
+    vectors = xp.reshape(images, (nf, nloc, width, 3)) - centers[:, :, None, :]
+    distance = xp.linalg.vector_norm(vectors, axis=-1)
+    valid = valid & (distance <= rcut)
+    selected = xp.where(valid, nlist, -1)
+    if extra_nlist_sort or width > nnei:
+        keys = xp.where(valid, distance, xp.inf)
+        order = xp.argsort(keys, axis=-1, stable=True)[..., :nnei]
+        selected = xp_take_along_axis(selected, order, axis=-1)
+    if width < nnei:
+        padding = xp.full(
+            (nf, nloc, nnei - width),
+            -1,
+            dtype=nlist.dtype,
+            device=array_api_compat.device(nlist),
         )
-
-    # Order matters for torch.export: Python evaluates `or` left-to-right
-    # with short-circuit.  When `extra_nlist_sort=True` (Python bool) is
-    # on the left, the right-hand `n_nnei > nnei` is not evaluated, so no
-    # symbolic guard is registered on the dynamic `n_nnei` dimension.
-    # Swapping the operands would force the SymInt comparison to run and
-    # emit an `_assert_scalar` node in the exported graph.
-    if extra_nlist_sort or n_nnei > nnei:
-        # Sort the padded list so forced sorting preserves the requested width
-        # when the input has fewer than ``nnei`` entries (issue #5629).
-        n_nf, n_nloc, n_nnei = ret.shape
-        m_real_nei = ret >= 0
-        ret = xp.where(m_real_nei, ret, 0)
-        coord0 = xp_take_first_n(extended_coord, 1, n_nloc)
-        index = xp.tile(ret.reshape(n_nf, n_nloc * n_nnei, 1), (1, 1, 3))
-        coord1 = xp_take_along_axis(extended_coord, index, axis=1)
-        coord1 = coord1.reshape(n_nf, n_nloc, n_nnei, 3)
-        rr = xp.linalg.norm(coord0[:, :, None, :] - coord1, axis=-1)
-        rr = xp.where(m_real_nei, rr, float("inf"))
-        rr, ret_mapping = xp.sort(rr, axis=-1), xp.argsort(rr, axis=-1)
-        ret = xp_take_along_axis(ret, ret_mapping, axis=2)
-        ret = xp.where(rr > rcut, -1, ret)
-        ret = ret[..., :nnei]
-    else:
-        # not extra_nlist_sort and n_nnei <= nnei: no reordering is
-        # needed (these descriptors reduce over neighbors order-
-        # independently), but we must still drop neighbors beyond rcut.
-        # The C++/LAMMPS neighbor list is built with rcut+skin and is
-        # NOT rcut-filtered before forward_lower; without this, out-of-
-        # rcut neighbors leak into the descriptor whenever the per-atom
-        # neighbor count <= nnei (this branch), making the result
-        # order-dependent (see discussion #5438).
-        if n_nnei == nnei:
-            ret = nlist
-        # else (n_nnei < nnei): `ret` is already padded to nnei above.
-        n_nf, n_nloc, n_pad = ret.shape
-        m_real_nei = ret >= 0
-        coord0 = xp_take_first_n(extended_coord, 1, n_nloc)
-        index = xp.tile(
-            xp.where(m_real_nei, ret, 0).reshape(n_nf, n_nloc * n_pad, 1),
-            (1, 1, 3),
-        )
-        coord1 = xp_take_along_axis(extended_coord, index, axis=1)
-        coord1 = coord1.reshape(n_nf, n_nloc, n_pad, 3)
-        rr = xp.linalg.norm(coord0[:, :, None, :] - coord1, axis=-1)
-        ret = xp.where(m_real_nei & (rr > rcut), -1, ret)
-    if isinstance(ret.shape[-1], int):
-        assert ret.shape[-1] == nnei
-    return ret
+        selected = xp.concat((selected, padding), axis=-1)
+    return selected
 
 
 def get_multiple_nlist_key(rcut: float, nsel: int) -> str:
     return str(rcut) + "_" + str(nsel)
 
 
-## translated from torch implementation by chatgpt
 def build_multiple_neighbor_list(
     coord: Array,
     nlist: Array,
@@ -453,15 +396,14 @@ def build_multiple_neighbor_list(
     return ret
 
 
-## translated from torch implementation by chatgpt
 def extend_coord_with_ghosts(
     coord: Array,
     atype: Array,
     cell: Array | None,
     rcut: float,
     nbuff: Array | None = None,
-) -> tuple[Array, Array]:
-    """Extend the coordinates of the atoms by appending peridoc images.
+) -> tuple[Array, Array, Array]:
+    """Extend the coordinates of the atoms by appending periodic images.
     The number of images is large enough to ensure all the neighbors
     within rcut are appended.
 
@@ -531,7 +473,7 @@ def extend_coord_with_ghosts(
         )
         xyz = xp.reshape(xyz, (-1, 3))
         xyz = xp.astype(xyz, coord.dtype)
-        shift_idx = xp.take(xyz, xp.argsort(xp.linalg.vector_norm(xyz, axis=1)), axis=0)
+        shift_idx = xp.take(xyz, image_order(xyz), axis=0)
         ns, _ = shift_idx.shape
         nall = ns * nloc
         # Contract lattice indices with the cell vectors of each frame.

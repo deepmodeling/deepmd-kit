@@ -4,11 +4,13 @@ Use `deepmd/dpmodel/descriptor/make_base_descriptor.py` for the current interfac
 
 ## Geometry and fitting features
 
-For a ranked neighbor list, `call` receives extended coordinates, extended types and a neighbor index array with shape `(nframes, nloc, nnei)`. Local centers occupy the first `nloc` rows. A valid entry indexes an extended atom. A vacant slot uses `-1`. Keep the vacancy mask through the gather, normalization and exclusion steps. In a nonlinear embedding network, evaluating an input of zero and dropping that slot can give different results.
+Both model implementations use `call_graph`. Return `GraphFeatures` with one invariant row per node. Fitting rotations, site energy and Cartesian vectors have distinct meanings. Declare whether the model needs complete cutoff neighborhoods, accepts a ranked selection or requires an intact molecular frame. Declare export capability separately. Test the real model factory as well as the descriptor.
 
-Return `(descriptor, rot_mat, g2, h2, sw)`. The first array has shape `(nframes, nloc, get_dim_out())`. Use `None` for unavailable optional fields. Check the fitting network's rotation dimension independently of the scalar width. For message passing, map images to the owner supplying their features and account for communication across partitions.
+Use `deepmd/dpmodel/neighbor/graph/` for candidate geometry, stable image order, slot selection and ownership. An external list supplies candidates. Preserve the model's selection limit, per-element quotas and exclusion order. For a full neighborhood, capacity is a storage concern and must never truncate the physical neighbors. Do not add a second model forward for fixed-width lists.
 
-A graph implementation provides `call_graph` returning `GraphFeatures`. Its `invariant` field uses a single node axis. The optional fitting rotation, site energy and Cartesian vector channels have distinct meanings. Declare whether full neighborhoods are required, whether graph evaluation is selected and whether the implementation supports export. A descriptor that needs all neighbors must never silently truncate to a finite list.
+An independent descriptor may also accept selected slots through `call`. The neighbor index array has shape `(nframes, nloc, nnei)`. Local centers occupy the first `nloc` rows. Each index selects an extended site or uses `-1` for a vacancy. Keep the vacancy mask through gathering and normalization. In a nonlinear embedding network, evaluating an input of zero and dropping that slot can give different results.
+
+Distinguish centers from sources. A grid point supplies a query row and cannot be a source. An empty neighborhood can still give a valid prediction. Check that changing query coordinates without changing source atoms invalidates the right cached geometry. For message passing, map images to owners and account for cross-partition communication.
 
 ## Shared array operations
 

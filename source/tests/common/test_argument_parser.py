@@ -30,7 +30,6 @@ def test_training_initialization() -> None:
 
 def test_freeze_lower_kind() -> None:
     assert parse_args(["freeze"]).lower_kind == "auto"
-    assert parse_args(["freeze", "--atomic-virial"]).atomic_virial
     for kind in ("auto", "graph", "nlist"):
         args = ["freeze", "--lower-kind", kind]
         assert parse_args(args).lower_kind == kind

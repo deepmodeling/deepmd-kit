@@ -6,9 +6,8 @@ import copy
 import pytest
 import torch
 
-from deepmd.pt_expt.export.metadata import (
-    Communication,
-    communication,
+from deepmd.pt_expt.execution.graph import (
+    GraphInputs,
 )
 from deepmd.pt_expt.model.get_model import get_model as _get_pt_expt_model
 from deepmd.pt_expt.runtime.env import (
@@ -26,7 +25,7 @@ from .test_export_with_comm import (
     _self_exchange,
 )
 
-# DPA2 exchanges repformer features on both dense and graph lowers.
+# DPA2 exchanges Repformer features across ranks.
 DPA2_CONFIG = {
     "type_map": ["O", "H"],
     "descriptor": {
@@ -95,10 +94,16 @@ def test_graph_with_comm_n_local_is_separate_device_input() -> None:
     assert args[2].device.type == DEVICE.type
     assert all(t.device.type == "cpu" for t in args[-8:])
     loaded = lower.program.module()
-    placeholders = loaded.graph.find_nodes(op="placeholder")
-    assert len(placeholders) == 21, (
-        f"graph with-comm program must accept 21 positional inputs "
-        f"(13 graph-base incl. n_local + 8 comm); got {len(placeholders)}"
+    assert lower.input_names == (
+        *GraphInputs.program_fields(magnetic=False),
+        "send_list",
+        "send_proc",
+        "recv_proc",
+        "send_num",
+        "recv_num",
+        "communicator",
+        "nlocal",
+        "nghost",
     )
 
     # Site three is part of the connected cluster. Removing it from the
@@ -133,14 +138,6 @@ _NATIVE_SPIN_CONFIG = {
     **copy.deepcopy(_DPA4_CONFIG),
     "spin": {"use_spin": [True, False], "scheme": "native"},
 }
-
-
-def test_native_spin_graph_communicates_in_main_program() -> None:
-    """Native spin exchanges graph features in the main program."""
-    model = _get_pt_expt_model(copy.deepcopy(_NATIVE_SPIN_CONFIG)).to("cpu").eval()
-    assert model.atomic_model.has_message_passing_across_ranks()
-    assert communication(model, "graph") is Communication.MAIN
-    assert communication(model, "nlist") is Communication.LOCAL
 
 
 def _dpa4c_native_spin_config(n_blocks: int) -> dict:
@@ -190,12 +187,12 @@ def test_native_spin_graph_lower_takes_border_plan(
     assert lower.metadata["graph_main_halo"] is reads_border
     assert lower.metadata["has_comm_artifact"] is False
     assert lower.metadata["has_message_passing"] is reads_border
-    placeholders = lower.program.module().graph.find_nodes(op="placeholder")
-    expected = 17 if reads_border else 14
-    assert len(placeholders) == expected, (
-        f"graph-spin program must accept {expected} positional inputs; got "
-        f"{len(placeholders)}"
-    )
+    assert lower.metadata["spin_scheme"] == "native"
+    assert "virtual_scale" not in lower.metadata
+    expected = GraphInputs.program_fields(magnetic=True)
+    if reads_border:
+        expected += ("communicator", "halo_send", "halo_swaps")
+    assert lower.input_names == expected
     for key in ("energy", "force", "force_mag", "mask_mag"):
         assert key in lower.metadata["output_keys"], (
             f"{key} missing from the graph-spin outputs"

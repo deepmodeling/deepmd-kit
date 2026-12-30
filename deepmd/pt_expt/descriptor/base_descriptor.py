@@ -6,9 +6,6 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.common import (
-    cast_precision,
-)
 from deepmd.dpmodel.descriptor import (
     make_base_descriptor,
 )
@@ -16,7 +13,6 @@ from deepmd.dpmodel.stats.env_mat import (
     merge_env_stat,
 )
 from deepmd.pt_expt.kernels.tabulate_ops import (
-    host_table_info,
     tabulate_points,
 )
 from deepmd.pt_expt.neighbor.selection import (
@@ -27,7 +23,7 @@ BaseDescriptor = make_base_descriptor(torch.Tensor, "forward")
 
 
 class TabulatedSE:
-    """Dispatch SE descriptors to native embedding tables when compressed."""
+    """Evaluate SE embeddings using frozen tables on graph edges or edge pairs."""
 
     _update_sel_cls = UpdateSel
     _tabulate_points = staticmethod(tabulate_points)
@@ -37,20 +33,6 @@ class TabulatedSE:
         super()._load_compress_data(compress)
         self.compress_data.requires_grad_(False)
         self.compress_info.requires_grad_(False)
-
-    def call(
-        self,
-        coord_ext: torch.Tensor,
-        atype_ext: torch.Tensor,
-        nlist: torch.Tensor,
-        mapping: torch.Tensor | None = None,
-        fparam: torch.Tensor | None = None,
-        comm_dict: dict | None = None,
-        charge_spin: torch.Tensor | None = None,
-    ) -> Any:
-        if self.compress:
-            return self._call_compressed(coord_ext, atype_ext, nlist)
-        return super().call(coord_ext, atype_ext, nlist, mapping)
 
 
 class SECommon(TabulatedSE):
@@ -108,30 +90,6 @@ class SECommon(TabulatedSE):
         )
         self.compress = True
 
-    @cast_precision
-    def _call_compressed(
-        self,
-        coord_ext: torch.Tensor,
-        atype_ext: torch.Tensor,
-        nlist: torch.Tensor,
-    ) -> Any:
-        """Apply exclusions after normalization, including on padded rows."""
-        rr, _, sw = self.env_mat.call(
-            coord_ext,
-            atype_ext,
-            nlist,
-            self.davg[...],
-            self.dstd[...],
-            radial_only=self.davg.shape[-1] == 1,
-        )
-        nf, nloc, nnei, width = rr.shape
-        mask = self.emask.build_type_exclude_mask(nlist, atype_ext)
-        rr = (rr * mask[..., None]).reshape(nf * nloc, nnei, width)
-        result, rotation = self._compressed_features(
-            rr, atype_ext[:, :nloc], host_table_info(self.compress_info)
-        )
-        return result, rotation, None, None, sw
-
 
 class GraphLowerState:
     """Keep the task's selection of full or bounded neighbors in checkpoints.
@@ -149,17 +107,6 @@ class GraphLowerState:
     def disable_graph_lower(self) -> None:
         super().disable_graph_lower()
         self.graph_lower_disabled.fill_(True)
-
-    def restore_neighborhood(self, bounded: bool) -> None:
-        """Bind a portable program's neighborhood to its embedding weights.
-
-        Full neighborhoods use the original network when the archived tables
-        support only bounded neighborhoods.
-        """
-        if not bounded and self.compress and not self.uses_graph_lower():
-            self._restore_uncompressed_embedding()
-        if bounded and self.uses_graph_lower():
-            self.disable_graph_lower()
 
     def _load_from_state_dict(
         self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any

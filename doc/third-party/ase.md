@@ -31,7 +31,7 @@ The calculator matches chemical symbols to the model's type map. For custom type
 
 ### Freeze a PyTorch checkpoint
 
-For repeated calculations, use `DP(model="model.pt", freeze=True)` with an eligible graph model. For a multi-task checkpoint, select the branch with `head`.
+For repeated calculations, use `DP(model="model.pt", freeze=True)` with a checkpoint that uses a full neighborhood. For a multi-task checkpoint, select the branch with `head`.
 
 ```python
 from deepmd.calculator import DP
@@ -41,7 +41,7 @@ calc = DP(model="multitask.pt", head="water", freeze=True)
 
 Each call with `freeze=True` recompiles an eligible checkpoint. ASE writes `<checkpoint-stem>-ase_single.pt2` next to the checkpoint after resolving symbolic links. The log shows the output path. To reuse the export, load `DP(model="multitask-ase_single.pt2")` directly. Each calculator keeps its selected branch. The last export to the same path determines which branch the file contains.
 
-Supported DPA4C models are compressed automatically. If compression is unavailable, ASE logs the reason and freezes the ordinary model. The default `freeze=False` loads checkpoints directly, which avoids compilation but can make repeated calculations substantially slower. Frozen files and checkpoints that require fixed-size neighbor lists ignore `freeze`.
+Supported DPA4C models are compressed automatically. If compression is unavailable, ASE logs the reason and freezes the ordinary model. The default `freeze=False` loads checkpoints directly, which avoids compilation but can make repeated calculations substantially slower. Frozen files and checkpoints with bounded neighborhoods ignore `freeze`.
 
 ## Evaluate structures from a file
 
@@ -281,11 +281,13 @@ print(atoms.get_initial_magnetic_moments())
 
 Start with the default `auto` search. For repeated steps on the same structure, keep the default `neighbor_skin=1.0` Å. Supported searches can reuse candidates while evaluating interactions at the model's exact cutoff.
 
-| Model input              | Calculator option       | Choices                                       |
-| ------------------------ | ----------------------- | --------------------------------------------- |
-| All neighbors in cutoff  | `neighbor_graph_method` | `auto`, `vesin`, `nv`, `cell`, `ase`, `dense` |
-| Fixed-size neighbor list | `nlist_backend`         | `auto`, `native`, `vesin`, `nv`               |
+| Neighborhood | Calculator option       | Choices                                       |
+| ------------ | ----------------------- | --------------------------------------------- |
+| Full         | `neighbor_graph_method` | `auto`, `vesin`, `nv`, `cell`, `ase`, `dense` |
+| Bounded      | `nlist_backend`         | `auto`, `native`, `vesin`, `nv`               |
 
-Choose one option for your model. For example, `DP(model="model.pt2", neighbor_graph_method="vesin")` selects Vesin for a graph model. For full neighbor graphs, including DPA4/SeZM `.pt2` files, `auto` prefers Vesin for a single frame on CUDA and the native cell search on CPU when available. The `dense` search also includes all neighbors within the cutoff but uses quadratic memory.
+For [SE-R](../model/train-se-e2-r.md), `sel` limits the neighbor count. Use `nlist_backend` to select a search, for example `DP(model="model.pte", nlist_backend="native")`.
+
+For models with full neighborhoods, including DPA4/SeZM `.pt2` files, `auto` prefers Vesin for a single frame on CUDA and the native cell search on CPU when available. The `dense` search includes all neighbors within the cutoff and uses quadratic memory.
 
 See [neighbor search options](../inference/python.md#choosing-a-neighbor-search) for optional dependencies and [environment variables](../env.md) for runtime settings.

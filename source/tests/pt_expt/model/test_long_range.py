@@ -48,6 +48,9 @@ from deepmd.pt_expt.export.snapshot import (
 )
 from deepmd.pt_expt.kernels import long_range as long_range_kernels
 from deepmd.pt_expt.kernels.dpa4c import canonical as dpa4c_canonical
+from deepmd.pt_expt.model.batch_graph import (
+    build_batch_graph,
+)
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
@@ -200,6 +203,40 @@ def _reference_energy(coord: np.ndarray, charge: np.ndarray, kernel: str) -> flo
                 k = np.sum(amplitude * np.exp(-(r**2) / (2 * width**2)))
             energy += COULOMB_CONSTANT * float(charge[i] @ charge[j]) * k
     return energy
+
+
+def _reference_les_hvp(
+    model: torch.nn.Module,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    probes: torch.Tensor,
+) -> torch.Tensor:
+    """Project the Cartesian Hessian of a single neutral frame."""
+    from deepmd.pt_expt.neighbor.graph_builder import (
+        build_neighbor_graph_for_method,
+    )
+
+    def energy(positions: torch.Tensor) -> torch.Tensor:
+        # Differentiate the neutral LES pair sum in Cartesian coordinates,
+        # independently of the long-range topology and edge-force assembly.
+        graph = build_neighbor_graph_for_method(
+            "dense", positions, atype, None, model.get_rcut(), None
+        )
+        types = atype.flatten()
+        features = model.get_descriptor().call_graph(graph, types).invariant
+        local = model.get_fitting_net().call_graph(features, types)["energy"].sum()
+        module = model.atomic_model.long_range
+        q = module.charge_net.call_graph(features, types)["latent_charge"].flatten()
+        q = q - q.mean()
+        i, j = torch.triu_indices(q.numel(), q.numel(), offset=1)
+        r = torch.linalg.vector_norm(positions[0, i] - positions[0, j], dim=-1)
+        kernel = torch.erf(module.kernel.log_alpha.exp() * r) / r
+        return local + COULOMB_CONSTANT * (q[i] * q[j] * kernel).sum()
+
+    hessian = torch.autograd.functional.hessian(energy, coord, create_graph=True)
+    size = coord.numel()
+    projected = hessian.reshape(size, size) @ probes.reshape(size, -1)
+    return projected.reshape_as(probes)
 
 
 def _assert_energy_derivatives(
@@ -859,6 +896,124 @@ def test_parameter_gradients_and_freezing(kernel: str) -> None:
     frozen(coord, atype)["energy"].sum().backward()
 
 
+def test_shared_les_curvature() -> None:
+    """Switching objectives preserves the complete potential and its pullbacks."""
+    from deepmd.dpmodel.loss import (
+        EnergyLoss,
+        PropertyLoss,
+    )
+    from deepmd.pt_expt.train.multi_task import (
+        preprocess_shared_params,
+    )
+    from deepmd.pt_expt.train.wrapper import (
+        ModelWrapper,
+    )
+
+    config = _config("les")
+    fitting = config["fitting_net"]
+    params, links = preprocess_shared_params(
+        {
+            "type_map": config["type_map"],
+            "shared_dict": {
+                "body": config["descriptor"],
+                "local": fitting,
+                "interaction": config["long_range"],
+            },
+            "descriptor": "body",
+            "fitting_net": "local",
+            "model_dict": {
+                "short": {},
+                "full": {"long_range": "interaction"},
+                "exact": {"long_range": "interaction"},
+                "fd": {"long_range": "interaction"},
+                "prop": {"fitting_net": {**fitting, "type": "property", "task_dim": 1}},
+            },
+        }
+    )
+    models = {k: get_model(v).cpu() for k, v in params["model_dict"].items()}
+    ef = EnergyLoss(starter_learning_rate=1.0, start_pref_e=1.0, start_pref_f=1.0)
+    curvature = {
+        "starter_learning_rate": 1.0,
+        "start_pref_e": 0.0,
+        "limit_pref_e": 0.0,
+        "start_pref_f": 0.0,
+        "limit_pref_f": 0.0,
+        "start_pref_h": 1.0,
+        "limit_pref_h": 1.0,
+    }
+    fd = {"method": "finite_difference", "num_probes": 2, "displacement": 1e-5}
+    objectives = {
+        "short": ef,
+        "full": ef,
+        "prop": PropertyLoss(1, "property", loss_func="mse"),
+        "exact": EnergyLoss(**curvature, hvp={"num_probes": 2}),
+        "fd": EnergyLoss(**curvature, hvp=fd),
+    }
+    wrapper = ModelWrapper(models, objectives).train()
+    wrapper.share_params(links, dict.fromkeys(models, 1.0 / len(models)))
+    body = set(models["short"].get_descriptor().parameters())
+    local = set(models["short"].get_fitting_net().parameters())
+    assert body and body == set(models["prop"].get_descriptor().parameters())
+    assert body == set(models["full"].get_descriptor().parameters())
+    assert local and local == set(models["full"].get_fitting_net().parameters())
+    assert local.isdisjoint(models["prop"].get_fitting_net().parameters())
+    for key in ("exact", "fd"):
+        for name, param in models["full"].named_parameters():
+            assert models[key].get_parameter(name) is param, name
+
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [0.82, 0.06, -0.11], [0.2, 1.0, 0.35]]], dtype=torch.float64
+    )
+    atype = torch.tensor([[0, 1, 1]])
+    probes = torch.randint(2, (1, 3, 3, 2), generator=torch.Generator().manual_seed(17))
+    probes = probes.double() * 2 - 1
+    ef_labels = {
+        "energy": coord.new_zeros(1, 1),
+        "force": torch.zeros_like(coord),
+        "find_energy": 1.0,
+        "find_force": 1.0,
+    }
+    hvp_labels = {"hvp_probe": probes, "hvp": 0.25 * probes}
+    labels = {
+        "short": ef_labels,
+        "full": ef_labels,
+        "prop": {"property": coord.new_ones(1, 1)},
+        "exact": hvp_labels,
+        "fd": hvp_labels,
+    }
+    # The same single-task Cartesian derivative judges both projection methods.
+    single = {
+        key: copy.deepcopy(models[key]) for key in ("short", "full", "prop", "exact")
+    }
+    expected = {}
+    for key, model in single.items():
+        if key == "exact":
+            prediction = {"hvp": _reference_les_hvp(model, coord, atype, probes)}
+        else:
+            prediction = model(coord, atype)
+        expected[key], _ = objectives[key](1.0, atype.shape[1], prediction, labels[key])
+        expected[key].backward()
+    assert single["exact"].atomic_model.long_range.kernel.log_alpha.grad.abs() > 0
+
+    for key in ("short", "full", "exact", "prop", "fd", "full", "short"):
+        wrapper.zero_grad(set_to_none=True)
+        loss, _, _ = wrapper(coord, atype, label=labels[key], cur_lr=1.0, task_key=key)
+        loss.backward()
+        ref = "exact" if key == "fd" else key
+        tol = 1e-6 if key == "fd" else 1e-10
+        torch.testing.assert_close(loss, expected[ref], rtol=tol, atol=0.0)
+        active = models[key]
+        for param in set(wrapper.parameters()) - set(active.parameters()):
+            assert param.grad is None
+        for name, param in active.named_parameters():
+            target = single[ref].get_parameter(name).grad
+            if target is None:
+                assert param.grad is None, name
+            else:
+                assert param.grad is not None, name
+                assert (param.grad - target).norm() <= tol * target.norm() + 1e-10, name
+
+
 def test_constraint_removes_the_common_charge_bias() -> None:
     """A uniform shift of the raw charges of the constrained channel changes nothing.
 
@@ -1279,65 +1434,61 @@ def test_compressed_frozen_model_matches_uncompressed(
 @pytest.mark.skipif(
     env.DEVICE.type != "cuda", reason="the compact canonical path is CUDA only"
 )
-def test_compressed_further_blocks_need_the_fused_long_range_operator(
-    tmp_path,
-) -> None:
-    """A compressed model of two blocks with a charge network of three channels is refused.
-
-    The fused long-range operator evaluates the further blocks with a charge
-    network of one channel; the composition of operators that serves a
-    network of three channels evaluates one block, so the deployment of such
-    a model on the CUDA backend stops with a diagnostic instead of falling
-    back to the uncompressed equations of a generic lower. The model differs
-    from one that the fused operator serves in its channel count alone.
-    """
+def test_compressed_model_requires_fused_long_range(tmp_path: pathlib.Path) -> None:
+    """A three-channel SOG projection cannot use the fused two-block readout."""
     config = _fused_config("sog", periodic=False, blocks=2)
     config["long_range"]["channels"] = 3
+    reason = "fused long-range operator"
     model = get_model(config).to(env.DEVICE).eval()
+    assert resolve_canonical_lower(model).status is not CanonicalStatus.REJECTED
+    route = resolve_canonical_lower(model, as_compressed=True)
+    assert route.status is CanonicalStatus.REJECTED
+    assert route.reason is not None and reason in route.reason
     model.atomic_model.enable_compression(0.5)
-    with pytest.raises(ValueError, match="fused long-range operator"):
+    with pytest.raises(ValueError, match=reason):
         deserialize_to_file(
-            str(tmp_path / "two_block_three_channels.pt2"),
+            str(tmp_path / "three_channels.pt2"),
             {"model": model.serialize(), "model_def_script": config},
             lower_kind="auto",
         )
 
 
 @pytest.mark.parametrize(
-    ("case", "refused"),
-    [("one_channel", False), ("three_channels", True), ("charge_state", False)],
+    ("kernel", "channels", "charge_state"),
+    [("les", 1, False), ("sog", 3, False), ("les", 1, True)],
 )
 def test_a_freeze_judges_a_long_range_model_as_compressed(
-    monkeypatch, case: str, refused: bool
+    monkeypatch: pytest.MonkeyPatch,
+    kernel: str,
+    channels: int,
+    charge_state: bool,
 ) -> None:
-    """A freeze judges a model of two blocks with a long-range module as its compression leaves it.
+    """The CUDA deployment check anticipates the folded charge state and readout.
 
-    The judgment before compression, from which the automatic freeze of the
-    ASE calculator decides whether to compress, is that of the compressed
-    model: a charge network of three channels is refused in both, and a
-    constraint that reads the charge state of each frame is served, since the
-    compression of the model folds that state. The judgment reads the
-    configuration and the operators of the library, so the test targets CUDA
-    with the operators present on any device.
+    A second block requires fused force assembly. The scalar projection is
+    supported, including a charge constraint folded by compression. Three
+    channels require the composed readout, which only serves a single block.
     """
     monkeypatch.setattr(dpa4c_canonical, "operator_available", lambda name: True)
     monkeypatch.setattr(long_range_kernels, "op_available", lambda: True)
-    config = _fused_config(
-        "sog" if case == "three_channels" else "les", periodic=False, blocks=2
-    )
-    if case == "three_channels":
-        config["long_range"]["channels"] = 3
-    elif case == "charge_state":
+    config = _fused_config(kernel, periodic=False, blocks=2)
+    config["long_range"]["channels"] = channels
+    if charge_state:
         config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[1, 2])
         config["long_range"]["charge_constraint"] = {"source": "charge_spin"}
     model = get_model(config).to("cpu").eval()
     target = torch.device("cuda")
+    initial = resolve_canonical_lower(model, device=target)
+    assert initial.status is not CanonicalStatus.REJECTED
     before = compressed_export_unsupported_reason(model, device=target)
     model.atomic_model.enable_compression(0.5)
     after = resolve_canonical_lower(model, device=target)
-    assert (
-        (before is not None) == (after.status is CanonicalStatus.REJECTED) == refused
-    ), (before, after)
+    if channels == 1:
+        assert before is None
+        assert after.readout is ReadoutMode.FUSED
+    else:
+        assert before is not None and "fused long-range operator" in before
+        assert after.status is CanonicalStatus.REJECTED and after.reason == before
 
 
 # The layouts of the fused parity test: the width of the energy fitting and the
@@ -1573,9 +1724,6 @@ def test_compiled_long_range_partial_derivatives() -> None:
     from deepmd.pt_expt.execution.long_range import (
         prepare_long_range,
     )
-    from deepmd.pt_expt.model.batch_graph import (
-        build_batch_graph,
-    )
     from deepmd.pt_expt.model.edge_transform_output import (
         releaf_topologies,
     )
@@ -1642,9 +1790,9 @@ def test_unsupported_combinations_fail() -> None:
     box = 10.0 * torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 9)
     with pytest.raises(NotImplementedError, match="non-periodic"):
         model(coord[:1], atype[:1], box=box)
-    nlist = torch.full((1, 6, 4), -1, dtype=torch.int64, device=env.DEVICE)
-    with pytest.raises(NotImplementedError, match="NeighborGraph"):
-        model.atomic_model.forward_atomic(coord[:1], atype[:1], nlist)
+    batch = build_batch_graph(model, "dense", coord, atype, None, None)
+    with pytest.raises(ValueError, match=ALL_PAIRS):
+        model.atomic_model.forward_common_atomic_graph(batch.graph, batch.atype)
     config = _config("les")
     config["spin"] = {"use_spin": [True, False], "scheme": "native"}
     with pytest.raises(NotImplementedError):
@@ -2819,7 +2967,7 @@ def test_periodic_pme_compiled_matches_eager() -> None:
 def test_compiled_pme_hessian() -> None:
     """Full Cartesian directions retain the reciprocal charge response and its gradients."""
     from deepmd.pt_expt.execution.graph import (
-        forward_hessian,
+        forward_graph,
     )
     from deepmd.pt_expt.runtime.precision import (
         MatmulPrecisionPolicy,
@@ -2837,8 +2985,8 @@ def test_compiled_pme_hessian() -> None:
     )
     parameters = tuple(model.atomic_model.long_range.parameters())
     with MatmulPrecisionPolicy(False).projected("exact"):
-        reference = forward_hessian(model, *inputs)["hessian"]
-        actual = forward_hessian(model, *inputs, executor=runner)["hessian"]
+        reference = forward_graph(model, *inputs, compute_hessian=True)["hessian"]
+        actual = runner(*inputs, compute_hessian=True)["hessian"]
     torch.testing.assert_close(actual, reference)
     torch.testing.assert_close(
         torch.autograd.grad(actual.square().sum(), parameters),

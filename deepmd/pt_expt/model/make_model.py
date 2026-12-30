@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import math
-import types
 from contextlib import (
     nullcontext,
 )
@@ -13,59 +11,36 @@ from typing import (
 )
 
 import torch
-from torch.fx.experimental.proxy_tensor import (
-    make_fx,
-)
 
 from deepmd.dpmodel import (
     FittingOutputDef,
-    get_deriv_name,
-    get_hessian_name,
 )
 from deepmd.dpmodel.atomic_model.dp_atomic_model import (
     DPAtomicModel,
 )
 from deepmd.dpmodel.model.make_model import (
-    Model,
+    ModelBase,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     NeighborSelection,
-)
-from deepmd.dpmodel.output_def import (
-    get_deriv_name_mag,
 )
 from deepmd.pt_expt.common import (
     torch_module,
 )
 from deepmd.pt_expt.kernels.utils import (
     fused_energy_force_enabled,
-    fused_operators_enabled,
-)
-from deepmd.pt_expt.neighbor.graph_builder import (
-    resolve_neighbor_graph_method,
 )
 from deepmd.pt_expt.runtime.precision import (
     MatmulPrecisionPolicy,
-    hvp_method,
 )
 
-from .batch_graph import (
-    forward_batch_graph,
-)
 from .coordinate_virial import (
     CoordinateVirial,
 )
 from .edge_transform_output import (
-    cartesian_hessian,
     fit_output_to_model_output_graph,
     releaf_topologies,
-)
-from .graph_lower import (
-    model_uses_graph_lower,
-)
-from .transform_output import (
-    fit_output_to_model_output,
 )
 from .vacuum import (
     cached_vacuum_bias,
@@ -299,30 +274,8 @@ def _reciprocal_masks(topologies: dict[str, Any]) -> torch.Tensor | None:
     return masks[0] if masks else None
 
 
-def _pad_nlist_for_export(nlist: torch.Tensor) -> torch.Tensor:
-    """Append a single ``-1`` column to ``nlist`` for export-time tracing.
-
-    Used inside ``forward_common_lower_exportable``
-    so that ``_format_nlist``'s terminal slice ``ret[..., :nnei]`` truncates
-    to a statically sized output.  Without the extra column, torch.export
-    cannot prove the ``ret.shape[-1] == nnei`` assertion at trace time and
-    would specialise the dynamic ``nnei`` dim to the sample value.
-
-    Combined with the short-circuit order in ``_format_nlist``
-    (``extra_nlist_sort`` on the left) and the ``need_sorted_nlist_for_lower``
-    override during tracing, this keeps the compiled graph's ``nnei`` axis
-    fully dynamic and free of symbolic shape guards.
-    """
-    pad = -torch.ones(
-        (*nlist.shape[:2], 1),
-        dtype=nlist.dtype,
-        device=nlist.device,
-    )
-    return torch.cat([nlist, pad], dim=-1)
-
-
 @torch_module
-class TorchModel(Model):
+class TorchModel(ModelBase):
     """Evaluate atomic models with PyTorch autograd and deployment lowers."""
 
     def fold_vacuum_reference(self) -> None:
@@ -409,15 +362,43 @@ class TorchModel(Model):
         if self.training:
             self.atomic_model.observe_contacts(graph, atype)
 
-    def forward_common(self, *args: Any, **kwargs: Any) -> dict[str, torch.Tensor]:
-        """Forward common delegates to call_common()."""
-        return self.call_common(*args, **kwargs)
-
-    def forward_common_lower(
-        self, *args: Any, **kwargs: Any
+    def call_common(
+        self,
+        coord: torch.Tensor,
+        atype: torch.Tensor,
+        box: torch.Tensor | None = None,
+        fparam: torch.Tensor | None = None,
+        aparam: torch.Tensor | None = None,
+        do_atomic_virial: bool = False,
+        charge_spin: torch.Tensor | None = None,
+        neighbor_list: Any | None = None,
+        neighbor_graph_method: str | None = None,
+        spin: torch.Tensor | None = None,
+        request: frozenset[str] | None = None,
+        grid: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Forward common lower delegates to call_common_lower()."""
-        return self.call_common_lower(*args, **kwargs)
+        """Evaluate a rectangular batch on the caller's physical atom axis."""
+        from deepmd.pt_expt.execution.graph import (
+            internal_graph_output,
+        )
+
+        return internal_graph_output(
+            self,
+            coord,
+            atype,
+            box,
+            fparam=fparam,
+            aparam=aparam,
+            do_atomic_virial=do_atomic_virial,
+            charge_spin=charge_spin,
+            neighbor_list=neighbor_list,
+            neighbor_graph_method=neighbor_graph_method,
+            spin=spin,
+            grid=grid,
+            request=request,
+        )
+
+    forward_common = call_common
 
     def forward_common_lower_graph(
         self,
@@ -447,26 +428,15 @@ class TorchModel(Model):
         *,
         selection: NeighborSelection | None = None,
         coord: torch.Tensor | None = None,
-        token_positions: torch.Tensor | None = None,
+        token_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Graph-native lower with autograd force/virial (dpa1/se_atten concat-tebd, attention included).
+        """Evaluate the requested atomic fields and geometric responses.
 
-        OUTPUT-AGNOSTIC: runs the graph descriptor + fitting forward with
-        ``edge_vec`` as the autograd leaf (via the inherited
-        :meth:`forward_common_atomic_graph`), then routes the raw flat
-        ``atomic_ret`` through :func:`fit_output_to_model_output_graph`, which
-        reduces EVERY reducible output via ``segment_sum`` and assembles
-        force / per-frame virial / (optional) atom-virial for every
-        ``r_differentiable`` output from a backward pass w.r.t. ``edge_vec``
-        (the shared full-to-``src`` scatter).  This makes any fitting
-        (energy/dos/dipole/polar/property/...) flow through the graph path
-        with no change on the fitting side.
-
-        All per-atom outputs stay FLAT with leading dimension
-        ``N = sum(n_node)``; per-frame reductions have leading dimension
-        ``nf``.  Callers that need rectangular ``(nf, nloc, *)`` output
-        (e.g. :meth:`_call_common_graph` where ``atype`` is rectangular)
-        unravel at the public I/O boundary.
+        Atomic outputs use a flat node axis. Frame reductions and their
+        derivatives include only owned centers. Full neighborhoods attribute
+        each edge virial to its source. Selected neighborhoods retain the
+        site-centered decomposition when atomic virials are requested.
+        BatchGraph restores the frame layout at the model boundary.
 
         Parameters
         ----------
@@ -478,15 +448,9 @@ class TorchModel(Model):
             Optional global owned counts with shape ``(nf,)`` for intensive
             quantities. These counts never select owned rows.
         n_local
-            (nf,) per-frame owned node counts for multi-rank inference.
-            When given, ghost rows (index ``>= n_local[frame]``) are
-            excluded from the DIFFERENTIATED ``<var>_redu`` (and thus
-            from force/virial/atom-virial, which are ``grad`` of that
-            reduction) -- each ghost atom is owned, and counted, on
-            another rank. The per-node output (``<var>``) itself stays
-            FULL/unmasked. ``None`` (default) is the single-rank/
-            all-owned behavior. See
-            :func:`~deepmd.pt_expt.model.edge_transform_output.fit_output_to_model_output_graph`.
+            Owned node counts per frame with shape (nf,). The owned prefix
+            seeds the energy derivatives. Atomic predictions retain halo
+            rows. All nodes are owned when this argument is omitted.
         edge_index
             (2, E) ``[src, dst]`` edge endpoints (flat local indices).
         edge_vec
@@ -565,8 +529,9 @@ class TorchModel(Model):
             Geometry of the ranked neighborhood, when the model limits neighbors.
         coord
             Coordinates of complete isolated molecules with shape (N, 3).
-        token_positions
-            Ordered positions in a molecular sequence including special tokens.
+        token_mask
+            Valid input columns with shape (nf, width + 2), including the
+            two special tokens, before packing real atoms in each molecule.
 
         Returns
         -------
@@ -593,7 +558,7 @@ class TorchModel(Model):
             n_node=n_node,
             selection=selection,
             coord=coord,
-            token_positions=token_positions,
+            token_mask=token_mask,
             edge_index=edge_index,
             edge_vec=edge_vec,
             edge_mask=edge_mask,
@@ -613,6 +578,8 @@ class TorchModel(Model):
             route = resolve_training_engine(
                 self,
                 device=edge_vec.device,
+                request=request,
+                compute_virial=compute_virial,
                 do_atomic_virial=do_atomic_virial,
                 spin=spin,
                 comm_dict=comm_dict,
@@ -631,8 +598,6 @@ class TorchModel(Model):
                     aparam=aparam,
                     topologies=topologies,
                     spin=spin,
-                    request=request,
-                    compute_virial=compute_virial,
                 )
         definition = self.atomic_output_def()
         if (
@@ -665,7 +630,11 @@ class TorchModel(Model):
         # the owner of the geometric pullback creates fresh leaves.
         if compute_force or compute_virial:
             if coord is not None:
-                graph.coord = coord.detach().requires_grad_(True)
+                graph.coord = (
+                    coord
+                    if coord.requires_grad
+                    else coord.detach().requires_grad_(True)
+                )
                 if selection is not None:
                     # Isolated molecules share one coordinate leaf across
                     # global attention and local descriptor components.
@@ -679,7 +648,11 @@ class TorchModel(Model):
                     endpoints = centers.to(graph.edge_vec.dtype)
                     graph.edge_vec = endpoints[src] - endpoints[dst]
             else:
-                bind_edge_geometry(graph, edge_vec.detach().requires_grad_(True))
+                # A caller can differentiate a local potential through its
+                # selected image displacements. Full graphs own independent leaves.
+                if selection is None or not edge_vec.requires_grad:
+                    edge_vec = edge_vec.detach().requires_grad_(True)
+                bind_edge_geometry(graph, edge_vec)
         with (
             MatmulPrecisionPolicy(enable_tf32=False).projected("exact")
             if second_derivatives
@@ -727,426 +700,3 @@ class TorchModel(Model):
                 n_local=n_local,
                 topologies=topologies,
             )
-
-    def _default_graph_method(self) -> str | None:
-        """Use the configured graph builder for graph-capable models."""
-        if model_uses_graph_lower(self):
-            return getattr(self, "neighbor_graph_method", "dense")
-        return None
-
-    def call_common_ragged(
-        self,
-        coord: torch.Tensor,
-        atype: torch.Tensor,
-        n_node: torch.Tensor,
-        box: torch.Tensor | None = None,
-        fparam: torch.Tensor | None = None,
-        aparam: torch.Tensor | None = None,
-        do_atomic_virial: bool = False,
-        charge_spin: torch.Tensor | None = None,
-        spin: torch.Tensor | None = None,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, torch.Tensor]:
-        """Model forward over a batch whose node axis is already flat.
-
-        The rectangular :meth:`call_common` pads frames of unequal atom
-        count to a common width and unpads its output again. A caller that
-        holds the frames concatenated skips both: the node axis it passes
-        in is the one the graph lower works on, and the per-atom outputs
-        come back on it.
-
-        Parameters
-        ----------
-        coord : torch.Tensor
-            Local coordinates with shape ``(N, 3)``, frame-major over
-            ``n_node``.
-        atype : torch.Tensor
-            Local atom types with shape ``(N,)``.
-        n_node : torch.Tensor
-            Atoms per frame with shape ``(nf,)``.
-        box : torch.Tensor or None, optional
-            Simulation cell with shape ``(nf, 3, 3)``, or ``None`` for
-            non-periodic.
-        fparam : torch.Tensor or None, optional
-            Frame parameter with shape ``(nf, ndf)``.
-        aparam : torch.Tensor or None, optional
-            Atomic parameter with shape ``(N, nda)``.
-        do_atomic_virial : bool, default: False
-            Whether to compute the atomic virial.
-        charge_spin : torch.Tensor or None, optional
-            Frame-level charge/spin conditioning with shape ``(nf, 2)``.
-        spin : torch.Tensor or None, optional
-            Native spin with shape ``(N, 3)``. Virtual-atom spin models do
-            not expose this ragged entry.
-        request
-            Public fields needed by the caller. The default requests all fields.
-
-        Returns
-        -------
-        dict[str, torch.Tensor]
-            The standard model dict. Per-atom keys keep the flat ``(N, *)``
-            axis; per-frame keys have leading dimension ``nf``.
-
-        Raises
-        ------
-        NotImplementedError
-            If the model has no graph lower to read a flat node axis with,
-            or if its outputs require a rectangular pair axis.
-        """
-        if not (self.mixed_types() and self.atomic_model.uses_graph_lower()):
-            raise NotImplementedError(
-                "a flat node axis requires a mixed_types descriptor with a "
-                "graph lower; this model reads a rectangular one, so its "
-                "batches must be padded to a common atom count"
-            )
-        # The trainer resolves ``auto`` once and installs the concrete
-        # builder on the model. A model reached outside it has none, and
-        # resolving against its own device is what keeps that case from
-        # silently taking the CPU builder on a GPU.
-        method = getattr(self, "neighbor_graph_method", None)
-        if method is None:
-            method = resolve_neighbor_graph_method("auto", coord.device)
-        return self._call_common_graph(
-            coord,
-            atype,
-            box,
-            fparam,
-            aparam,
-            method,
-            do_atomic_virial,
-            spin=spin,
-            charge_spin=charge_spin,
-            n_node=n_node,
-            request=request,
-        )
-
-    def _call_common_graph(
-        self,
-        cc: torch.Tensor,
-        atype: torch.Tensor,
-        bb: torch.Tensor | None,
-        fp: torch.Tensor | None,
-        ap: torch.Tensor | None,
-        method: str,
-        do_atomic_virial: bool = False,
-        spin: torch.Tensor | None = None,
-        charge_spin: torch.Tensor | None = None,
-        n_node: torch.Tensor | None = None,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, torch.Tensor]:
-        """Return internal model fields on the original rectangular or flat axes."""
-        from deepmd.pt_expt.execution.graph import (
-            GraphInputs,
-        )
-
-        definition = self.atomic_output_def()
-        hessian = (request is None or "hessian" in request) and any(
-            field.r_hessian for field in definition.get_data().values()
-        )
-        if hessian and n_node is not None:
-            raise NotImplementedError(
-                "Hessian outputs require a rectangular atom axis; a flat "
-                "node axis cannot represent their per-frame pair dimensions"
-            )
-        with_csr = (
-            not self.training
-            and not hessian
-            and fused_operators_enabled()
-            and self.atomic_model.uses_fused_csr()
-        )
-        batch = forward_batch_graph(
-            self, method, cc, atype, bb, n_node, with_csr=with_csr
-        )
-        inputs = GraphInputs.from_batch(
-            self,
-            batch,
-            cc,
-            fparam=fp,
-            aparam=ap,
-            charge_spin=charge_spin,
-            spin=spin,
-        )
-        width = atype.shape[1] if n_node is None else 0
-        result = self.forward_common_lower_graph(
-            **inputs._asdict(),
-            request=request,
-            destination_sorted=batch.graph.destination_sorted,
-            do_atomic_virial=do_atomic_virial,
-            topologies=batch.topologies(self.atomic_model, cc, bb),
-            hessian_layout=(batch.node_index, width) if hessian else None,
-        )
-        # Direct backbone calls can supply moments even without a public
-        # spin wrapper. Their derivatives follow the same local node axis.
-        extra = ()
-        if spin is not None and not self.has_spin():
-            extra = tuple(
-                get_deriv_name_mag(key)[0]
-                for key, field in definition.get_data().items()
-                if field.r_differentiable
-            )
-        fields = self.model_output_def().get_data() if n_node is None else {}
-        return batch.restore(result, fields, width, extra_nodes=extra)
-
-    def forward_common_atomic(
-        self,
-        extended_coord: torch.Tensor,
-        extended_atype: torch.Tensor,
-        nlist: torch.Tensor,
-        mapping: torch.Tensor | None = None,
-        fparam: torch.Tensor | None = None,
-        aparam: torch.Tensor | None = None,
-        do_atomic_virial: bool = False,
-        extended_coord_corr: torch.Tensor | None = None,
-        comm_dict: dict | None = None,
-        charge_spin: torch.Tensor | None = None,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, torch.Tensor]:
-        definition = self.atomic_output_def()
-        hessian = (request is None or "hessian" in request) and any(
-            v.r_hessian for v in definition.get_data().values()
-        )
-        compute_force, compute_virial, do_atomic_virial = _coordinate_derivatives(
-            definition,
-            request,
-            second_derivatives=hessian,
-            do_atomic_virial=do_atomic_virial,
-        )
-        if (compute_force or compute_virial) and not extended_coord.requires_grad:
-            # Keep a caller's coordinate graph intact and never mutate its tensors.
-            extended_coord = extended_coord.detach().requires_grad_(True)
-        with (
-            MatmulPrecisionPolicy(enable_tf32=False).projected("exact")
-            if hessian
-            else nullcontext()
-        ):
-            atomic_ret = self.atomic_model.forward_common_atomic(
-                extended_coord,
-                extended_atype,
-                nlist,
-                mapping=mapping,
-                fparam=fparam,
-                aparam=aparam,
-                comm_dict=comm_dict,
-                charge_spin=charge_spin,
-            )
-            model_ret = fit_output_to_model_output(
-                atomic_ret,
-                definition,
-                extended_coord,
-                do_atomic_virial=do_atomic_virial,
-                create_graph=self.training or hessian or hvp_method() == "exact",
-                mask=atomic_ret.get("mask"),
-                extended_coord_corr=extended_coord_corr,
-                molecule_mask=extended_atype >= 0
-                if compute_virial and self.atomic_model.requires_complete_frames()
-                else None,
-                compute_force=compute_force,
-                compute_virial=compute_virial,
-            )
-            if not hessian:
-                return model_ret
-            # The public dense lower returns both extended axes. The
-            # caller folds periodic images onto their local owners.
-            for key, field in definition.get_data().items():
-                if not field.reducible or not field.r_hessian:
-                    continue
-                nf, nall = extended_coord.shape[:2]
-                forces = model_ret[get_deriv_name(key)[0]].reshape(
-                    nf, nall, math.prod(field.shape), 3
-                )
-                components = [
-                    cartesian_hessian(force, extended_coord, create_graph=self.training)
-                    for force in forces.unbind(2)
-                ]
-                model_ret[get_hessian_name(key)] = torch.stack(
-                    components, dim=1
-                ).reshape(nf, *field.shape, nall, 3, nall, 3)
-        return model_ret
-
-    def forward_common_lower_exportable(
-        self,
-        extended_coord: torch.Tensor,
-        extended_atype: torch.Tensor,
-        nlist: torch.Tensor,
-        mapping: torch.Tensor | None = None,
-        fparam: torch.Tensor | None = None,
-        aparam: torch.Tensor | None = None,
-        do_atomic_virial: bool = False,
-        charge_spin: torch.Tensor | None = None,
-        **make_fx_kwargs: Any,
-    ) -> torch.nn.Module:
-        """Trace ``forward_common_lower`` into an exportable module.
-
-        Uses ``make_fx`` to trace through ``torch.autograd.grad``,
-        decomposing the backward pass into primitive ops.  The returned
-        module can be passed directly to ``torch.export.export``.
-
-        The output uses internal key names (e.g. ``energy``,
-        ``energy_redu``, ``energy_derv_r``) so that
-        ``communicate_extended_output`` can be applied at inference
-        time.
-
-        Parameters
-        ----------
-        extended_coord, extended_atype, nlist, mapping, fparam, aparam, do_atomic_virial, charge_spin
-            Sample inputs with representative shapes (used for tracing).
-        **make_fx_kwargs
-            Extra keyword arguments forwarded to ``make_fx``
-            (e.g. ``tracing_mode="symbolic"``).
-
-        Returns
-        -------
-        torch.nn.Module
-            A traced module whose ``forward`` accepts
-            ``(extended_coord, extended_atype, nlist, mapping,
-            fparam, aparam, charge_spin)`` and returns a dict with the same keys
-            as ``call_common_lower``.
-        """
-        model = self
-
-        def fn(
-            extended_coord: torch.Tensor,
-            extended_atype: torch.Tensor,
-            nlist: torch.Tensor,
-            mapping: torch.Tensor | None,
-            fparam: torch.Tensor | None,
-            aparam: torch.Tensor | None,
-            charge_spin: torch.Tensor | None,
-        ) -> dict[str, torch.Tensor]:
-            extended_coord = extended_coord.detach().requires_grad_(True)
-            nlist = _pad_nlist_for_export(nlist)
-            return model.forward_common_lower(
-                extended_coord,
-                extended_atype,
-                nlist,
-                mapping,
-                fparam=fparam,
-                aparam=aparam,
-                charge_spin=charge_spin,
-                do_atomic_virial=do_atomic_virial,
-            )
-
-        # Force `_format_nlist`'s sort branch into the compiled graph so the
-        # exported model tolerates oversized nlists at runtime (LAMMPS builds
-        # nlists with rcut+skin).  Combined with the short-circuit order in
-        # `_format_nlist`, no symbolic guard on the dynamic `nnei` axis is
-        # emitted.
-        _orig_need_sort = model.need_sorted_nlist_for_lower
-        model.need_sorted_nlist_for_lower = types.MethodType(lambda self: True, model)
-        try:
-            traced = make_fx(fn, **make_fx_kwargs)(
-                extended_coord,
-                extended_atype,
-                nlist,
-                mapping,
-                fparam,
-                aparam,
-                charge_spin,
-            )
-        finally:
-            model.need_sorted_nlist_for_lower = _orig_need_sort
-        return traced
-
-    def forward_common_lower_exportable_with_comm(
-        self,
-        extended_coord: torch.Tensor,
-        extended_atype: torch.Tensor,
-        nlist: torch.Tensor,
-        mapping: torch.Tensor | None,
-        fparam: torch.Tensor | None,
-        aparam: torch.Tensor | None,
-        charge_spin: torch.Tensor | None,
-        send_list: torch.Tensor,
-        send_proc: torch.Tensor,
-        recv_proc: torch.Tensor,
-        send_num: torch.Tensor,
-        recv_num: torch.Tensor,
-        communicator: torch.Tensor,
-        nlocal: torch.Tensor,
-        nghost: torch.Tensor,
-        do_atomic_virial: bool = False,
-        **make_fx_kwargs: Any,
-    ) -> torch.nn.Module:
-        """Trace forward_common_lower with comm_dict tensors as positional inputs.
-
-        Used to compile a parallel-inference variant of the model
-        (.pt2 with-comm artifact) that drives MPI ghost-atom exchange
-        for GNN descriptors via the opaque
-        ``deepmd_export::border_op`` wrapper. The comm tensors enter
-        the exported program as 8 additional positional inputs after
-        the usual (coord, atype, nlist, mapping, fparam, aparam).
-
-        Tracing requires ``nswap >= 1``; zero specializes the dimension.
-        The C++ caller must always provide ``nswap >= 1``.
-        """
-        model = self
-
-        def fn(
-            extended_coord: torch.Tensor,
-            extended_atype: torch.Tensor,
-            nlist: torch.Tensor,
-            mapping: torch.Tensor | None,
-            fparam: torch.Tensor | None,
-            aparam: torch.Tensor | None,
-            charge_spin: torch.Tensor | None,
-            send_list: torch.Tensor,
-            send_proc: torch.Tensor,
-            recv_proc: torch.Tensor,
-            send_num: torch.Tensor,
-            recv_num: torch.Tensor,
-            communicator: torch.Tensor,
-            nlocal: torch.Tensor,
-            nghost: torch.Tensor,
-        ) -> dict[str, torch.Tensor]:
-            extended_coord = extended_coord.detach().requires_grad_(True)
-            # Same nnei-dynamic-axis workaround as the regular variant
-            # (see ``_pad_nlist_for_export``).  Without it the with-comm
-            # trace specialises ``nnei`` to the sample width.
-            nlist = _pad_nlist_for_export(nlist)
-            comm_dict = {
-                "send_list": send_list,
-                "send_proc": send_proc,
-                "recv_proc": recv_proc,
-                "send_num": send_num,
-                "recv_num": recv_num,
-                "communicator": communicator,
-                "nlocal": nlocal,
-                "nghost": nghost,
-            }
-            return model.forward_common_lower(
-                extended_coord,
-                extended_atype,
-                nlist,
-                mapping,
-                fparam=fparam,
-                aparam=aparam,
-                do_atomic_virial=do_atomic_virial,
-                comm_dict=comm_dict,
-                charge_spin=charge_spin,
-            )
-
-        # Force the sort branch in ``_format_nlist`` (mirrors the regular
-        # variant) so the compiled graph's ``nnei`` axis stays dynamic.
-        _orig_need_sort = model.need_sorted_nlist_for_lower
-        model.need_sorted_nlist_for_lower = types.MethodType(lambda self: True, model)
-        try:
-            traced = make_fx(fn, **make_fx_kwargs)(
-                extended_coord,
-                extended_atype,
-                nlist,
-                mapping,
-                fparam,
-                aparam,
-                charge_spin,
-                send_list,
-                send_proc,
-                recv_proc,
-                send_num,
-                recv_num,
-                communicator,
-                nlocal,
-                nghost,
-            )
-        finally:
-            model.need_sorted_nlist_for_lower = _orig_need_sort
-        return traced

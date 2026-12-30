@@ -195,76 +195,61 @@ supported with a module that serves periodic systems, nor
 
 ## Training and inference
 
-Training uses the usual energy loss; see
-[training energy models](train-energy.md). With `enable_compile`, the
-long-range interaction is part of the compiled model: the pairs, the wave
-numbers or the mesh of each batch are built outside the compiled region and
-enter it as inputs of dynamic size. Compiled training of a periodic model in
-the `pme` mode on the CPU requires PyTorch 2.13 or later.
+Use the usual [energy loss](train-energy.md). Set
+{ref}`training.enable_compile <training/enable_compile>` to `true` to compile
+the long-range interaction. Compiled training
+with `k_grid_mode: pme` on CPU requires PyTorch 2.13 or later.
 
-`dp freeze` exports the model, long-range module included, to
-`.pt2` or `.pte`, and `dp compress` compresses its descriptor into a
-`.pt2` archive while the networks of the long-range module stay as they are.
-Freezing a model with `periodic: true` to `.pt2` requires PyTorch 2.12 or
-later, except for a model that the dedicated operator described below
-evaluates, whose mesh the operator transforms.
-A trained checkpoint (`.pt`) and the frozen model are evaluated by `dp test`
-and the Python inference interface; the C++ interface and LAMMPS, with
-`pair_style deepmd` and `pair_style deepmd/kk`, read the `.pt2` archive.
-A DPA4 model keeps the long-range module on its graph lower. The archive
-records the required topology names and parameters. The Python and C++
-inference interfaces use this metadata to build the topology inputs for each
-frame before calling the graph lower. A DPA4 descriptor is not compressed,
-so the compressed deployment and its dedicated operator do not apply.
-Since the sum covers the complete system, LAMMPS runs a model whose module
-serves no periodic system with non-periodic boundaries (`f`, `s` or `m`) in
-every dimension, and a model with `periodic: true` with boundaries periodic in
-every dimension or in none. Several models given to `pair_style deepmd` for
-the model deviation evaluate a non-periodic system together only when every
-one of them carries a long-range module. A model that the dedicated operator described
-below evaluates, a compressed DPA4C model frozen for a CUDA device, also runs
-on several MPI ranks: every rank gathers the positions and charges of the
-atoms of all ranks over MPI and evaluates its own atoms against all of them,
-so that the ranks share the cost of the direct sum, while each evaluates the
-mesh of a periodic system whole. This requires DeePMD-kit built with MPI. Any
-other model, like an uncompressed one, runs on a single rank;
-`pair_style deepmd/kk` evaluates an uncompressed model on non-periodic systems
-only.
-For `deepmd/kk` and for
+Use `dp freeze` to export the complete model to `.pt2` or `.pte`.
+For DPA4C, `--compress` compresses the descriptor and leaves the charge
+network unchanged. DPA4 does not support compression.
+Use `dp test` or the Python interface to evaluate a checkpoint
+or a frozen model. The C++ interface and LAMMPS read `.pt2` archives.
+
+### CUDA deployment
+
+The CUDA long-range operator supports [compressed DPA4C](dpa4c.md#model-compression)
+energy models. For FP32 inference, freeze to `.pt2` on CUDA with `DP_AMP_INFER=0`,
+`DP_TF32_INFER=0` and the default `--lower-kind auto`. Use one charge channel
+for models with zone bridging or several blocks. Other single-block models
+can use up to eight channels.
+
+The operator supports LES and SOG with up to 32 Gaussians, B-spline orders
+up to 12, no `pair_exclude_types` and no frame or atomic parameters in the
+charge network. For the fused single-channel calculation, use a `float32`
+charge network with `tanh` or `silu` hidden layers of widths divisible by four
+and `resnet_dt: false`. Avoid residual connections that double the input width,
+including in the first hidden layer. The operator uses linear memory for
+the non-periodic sum, whose runtime grows quadratically with atom count.
+
+Other models run on one MPI rank. Their non-periodic sum uses quadratic
+memory, and freezing with `periodic: true` to `.pt2` requires PyTorch 2.12
+or later. Freeze without compression if a multi-block DPA4C model
+cannot use the operator.
+
+### LAMMPS
+
+For a non-periodic system use boundaries `f`, `s` or `m` in every dimension.
+For a periodic system set `periodic: true` in the model and use `p` in all
+three dimensions. A model with `periodic: true` can also run without
+periodicity. For model deviation on a non-periodic system, if one model
+includes a long-range module, every model must include one.
+
+Use `pair_style deepmd` or `pair_style deepmd/kk`. For `deepmd/kk` and for
 periodic DPA4 with `deepmd`, enable the atom map with `atom_modify map yes`
 so the model can map ghost images to their owners. The C++ neighbor-list
 interface takes the same mapping in `InputNlist.mapping`.
 
-Compressing a descriptor conditioned on `charge_spin` specializes the model
-to one charge state at a time, and a constraint that reads its total charge
-from `charge_spin` follows the same state. The compressed archive serves any
-charge state: the Python interface applies the state of each call, and LAMMPS
-the one given by the `charge_spin` keyword of `pair_style deepmd`.
+For multiple MPI ranks or periodic `pair_style deepmd/kk` runs, export a
+model that uses the [CUDA long-range operator](#cuda-deployment).
+Multi-rank inference requires DeePMD-kit built with MPI. Each rank gathers
+the positions and charges of the full system and evaluates its share of
+the direct sum or the full periodic mesh.
 
-A compressed DPA4C model frozen for a CUDA device evaluates the long-range
-term on the GPU: a non-periodic system with memory that grows linearly with
-the number of atoms and time that grows with their square, and a periodic
-system on the mesh of its cell. This covers the `les` kernel and the `sog`
-kernel of up to 32 Gaussians, with up to 8 charge channels, B-splines of order
-up to 12, a charge network without frame or atomic parameters, and no
-`pair_exclude_types`. Any other model, like an uncompressed one, evaluates a
-non-periodic system with memory that grows with the square of the number of
-atoms. For the fused single-channel calculation, use a `float32` charge
-network with `tanh` or `silu` hidden layers of widths divisible by four and
-`resnet_dt: false`. Avoid residual connections that double the input width,
-including in the first hidden layer.
-For a bridged DPA4C model, this single-channel operator also evaluates the
-analytical pair potential in the descriptor's edge scan. A single-block
-bridged model with an incompatible charge network uses the graph lower on
-one rank. A DPA4C model with several message-passing blocks requires the fused
-operator for compressed CUDA deployment; otherwise freeze it uncompressed.
+For a compressed model conditioned on `charge_spin`, pass the state with
+the `charge_spin` keyword of `pair_style deepmd` or with each Python call.
+A charge constraint with `source: "charge_spin"` uses the same state.
 
-The following are not supported for a model with a long-range module:
-multi-rank (domain-decomposed) inference of a model that the dedicated
-operator does not evaluate, such as an uncompressed one, spin models, and the
-tabulated ZBL potential.
-
-Short-range bridging (`bridging_method`) combines with the module. The
-composition uses the neighbor graph for the local energy and the analytical
-pair term, while the long-range module still includes interactions beyond the
-descriptor cutoff.
+Long-range modules support short-range bridging (`bridging_method`) but
+exclude spin models and tabulated ZBL potentials. The long-range module
+still includes pairs beyond the descriptor cutoff.

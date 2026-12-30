@@ -628,7 +628,7 @@ class DeepPot : public DeepBaseModel {
   /** @} */
 
   /**
-   * @brief Fully device-resident inference for graph-input .pt2 models.
+   * @brief Fully device-resident inference for complete neighbor graphs.
    *
    * All pointers reference GPU memory on the model's device.
    *

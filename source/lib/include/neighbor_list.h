@@ -15,6 +15,11 @@ namespace deepmd {
 /**
  * @brief             Construct InputNlist with the input LAMMPS nbor list info.
  *
+ * In a distributed evaluation the list producer must supply finite
+ * coordinates for every retained local and ghost site on every rank,
+ * including steps that reuse the neighbor list. An individual rank cannot
+ * reject a frame while its peers enter a collective exchange.
+ *
  * @struct            InputNlist
  */
 struct InputNlist {

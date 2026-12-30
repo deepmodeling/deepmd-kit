@@ -142,6 +142,15 @@ def make_base_long_range(t_tensor: Any) -> type:
             protection: float = 1e-2,
             stat_file_path: DPPath | None = None,
         ) -> None:
+            """Compute all network and topology statistics of the module."""
+            self.compute_network_input_stats(merged, protection, stat_file_path)
+
+        def compute_network_input_stats(
+            self,
+            merged: Callable[[], list[dict]] | list[dict],
+            protection: float = 1e-2,
+            stat_file_path: DPPath | None = None,
+        ) -> None:
             """Compute the input statistics of the networks of the module."""
 
         def change_type_map(self, type_map: list[str]) -> None:

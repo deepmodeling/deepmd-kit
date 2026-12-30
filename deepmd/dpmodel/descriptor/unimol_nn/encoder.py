@@ -525,6 +525,21 @@ class TransformerEncoderWithPair(NativeOP):
             for index in range(encoder_layers)
         ]
 
+    @property
+    def active_dropout_options(self) -> set[str]:
+        """Return the input options that enable dropout in the training forward."""
+        options = set()
+        if self.emb_dropout > 0:
+            options.add("emb_dropout")
+        for layer in self.layers:
+            if layer.dropout > 0:
+                options.add("dropout")
+            if layer.self_attn.dropout > 0:
+                options.add("attention_dropout")
+            if layer.activation_dropout > 0:
+                options.add("activation_dropout")
+        return options
+
     def call(self, emb, attn_mask, padding_mask, training: bool = False):  # noqa: ANN001, ANN201
         """Run the stack.
 

@@ -22,6 +22,42 @@ from deepmd.pt_expt.runtime.cxx_op import (
 )
 
 
+def test_shared_reference_survives_type_remapping() -> None:
+    """One reference enables subtraction on the entire mixed-type network."""
+    fitting = (
+        EnergyFittingNet(
+            ntypes=3,
+            type_map=["O", "H", "B"],
+            atom_ener=[None, 0.0, None],
+            dim_descrpt=12,
+            neuron=[16, 16],
+            resnet_dt=False,
+            precision="float32",
+            mixed_types=True,
+            seed=3,
+        )
+        .to(env.DEVICE)
+        .eval()
+    )
+    descriptor = torch.zeros(2, 12, dtype=torch.float32, device=env.DEVICE)
+    atype = torch.tensor([0, 1], device=env.DEVICE)
+    plain = EnergyFittingNet.deserialize(
+        {**fitting.serialize(), "atom_ener": [None] * 3}
+    ).to(env.DEVICE)
+    assert torch.all(plain.call_graph(descriptor, atype)["energy"] != 0)
+    for types, values in (
+        (["H", "B", "O"], [0.0, None, None]),
+        (["B", "O"], [None, None]),
+    ):
+        fitting.change_type_map(types)
+        data = fitting.serialize()
+        assert data["atom_ener"] == values
+        restored = EnergyFittingNet.deserialize(data).to(env.DEVICE).eval()
+        for model in (fitting, restored):
+            energy = model.call_graph(descriptor, atype)["energy"]
+            torch.testing.assert_close(energy, torch.zeros_like(energy))
+
+
 @pytest.mark.skipif(
     not ENABLE_CUSTOMIZED_OP or not op_available(),
     reason="the fused fitting operator is unavailable",

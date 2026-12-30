@@ -36,6 +36,14 @@ _INPUT_KEYS = {
 }
 
 
+def _is_model_input(key: str, batch: dict[str, Any]) -> bool:
+    # Readers retain the point axis only for a frame-major query grid.
+    # A frame property named "grid" has shape (nframes, task_dim).
+    if key == "grid":
+        return batch[key].ndim == 3
+    return key in _INPUT_KEYS
+
+
 def _frame_flags(
     batch: dict[str, Any], key: str, values: np.ndarray
 ) -> np.ndarray | np.bool_:
@@ -46,7 +54,7 @@ def _frame_flags(
             f"{key} must be scalar or have shape ({nframes},), got {values.shape}"
         )
     field = key.removeprefix("find_")
-    if field in _INPUT_KEYS and field in batch:
+    if field in batch and _is_model_input(field, batch):
         flag = batch_find_flag(values)
         if flag.ndim:
             raise ValueError(
@@ -155,7 +163,7 @@ def split_batch(
     Returns
     -------
     input_dict : dict[str, Any]
-        Model inputs (coord, atype, box, fparam, aparam, spin).
+        Model inputs, including atomic coordinates and any grid query points.
     label_dict : dict[str, Any]
         Labels and find flags (energy, force, virial, find_*, natoms, …).
     """
@@ -163,7 +171,7 @@ def split_batch(
     label_dict: dict[str, Any] = {}
 
     for key, val in batch.items():
-        if key in _INPUT_KEYS:
+        if _is_model_input(key, batch):
             # Unavailable conditions are placeholders. A resolved default
             # carries a true flag and remains part of the model input.
             if key in ("fparam", "charge_spin") and not batch.get(f"find_{key}", True):

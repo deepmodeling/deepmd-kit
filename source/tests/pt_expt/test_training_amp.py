@@ -13,6 +13,7 @@ from types import (
 )
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 from unittest.mock import (
     patch,
@@ -163,6 +164,7 @@ def test_fp16_scale_saturation(fused: bool) -> None:
 
 
 @_CUDA
+@pytest.mark.usefixtures("deterministic_reductions")
 def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An overflow consumes a batch while preserving weights, EMA and learning rate."""
     if torch.cuda.get_device_capability()[0] < 7:
@@ -188,11 +190,20 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     trainer.on_train_begin(trainer.training_tasks)
     task = next(iter(trainer.training_tasks))
     model = trainer.models[task.key]
-    events = []
-    for part in (model.atomic_model.descriptor, model.atomic_model.fitting_net):
-        part.register_forward_pre_hook(
-            lambda module, args: events.append(torch.is_autocast_enabled())
-        )
+
+    def observe(part: torch.nn.Module) -> list[bool]:
+        events = []
+        forward = part.call_graph
+
+        def measured(*args: Any, **kwargs: Any) -> Any:
+            events.append(torch.is_autocast_enabled("cuda"))
+            return forward(*args, **kwargs)
+
+        monkeypatch.setattr(part, "call_graph", measured)
+        return events
+
+    descriptor_modes = observe(model.atomic_model.descriptor)
+    fitting_modes = observe(model.atomic_model.fitting_net)
     p = next(p for p in model.parameters() if p.requires_grad)
     saved = p.detach().clone()
     shadow = {k: t.clone() for k, t in trainer.model_ema.shadow_params.items()}
@@ -206,7 +217,8 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         assert not skipped.step_applied and skipped.train_results is None
         write.assert_not_called()
     hook.remove()
-    assert events[0] and not events[-1]
+    assert descriptor_modes and all(descriptor_modes)
+    assert fitting_modes and not any(fitting_modes)
     assert trainer.scheduler.last_epoch == 0
     assert trainer.training_amp.scaler.get_scale() < scale
     torch.testing.assert_close(p, saved, atol=0, rtol=0)

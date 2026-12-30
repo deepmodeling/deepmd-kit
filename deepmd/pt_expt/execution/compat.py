@@ -619,10 +619,8 @@ def trace_pad_dim(t: torch.Tensor, dim: int, target: int) -> torch.Tensor:
     prime-numbered shapes chosen by :func:`next_safe_prime`.
 
     Duplicating the last slice preserves valid index values inside
-    index-bearing tensors (``nlist`` neighbor indices, ``mapping``
-    extended-to-local indices) because the duplicated row reuses the
-    previously-valid row's values.  Trimming likewise never invalidates
-    indices.
+    index-bearing tensors such as edge endpoints because the duplicate
+    references the same nodes as the original.
 
     The result is always contiguous, which matters as much as its shape.
     Trimming a non-leading dimension by slicing returns a view whose stride

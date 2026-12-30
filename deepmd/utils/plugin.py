@@ -17,6 +17,7 @@ from importlib import (
 )
 from typing import (
     Any,
+    ClassVar,
 )
 
 
@@ -150,6 +151,34 @@ class PluginVariant(metaclass=VariantABCMeta):
     pass
 
 
+def check_graph_implementation(
+    cls: type,
+    method: str,
+    counterparts: tuple[str, ...],
+    *,
+    delegate: Callable | None = None,
+) -> None:
+    """Reject plugins whose graph implementation bypasses an override.
+
+    A subclass can inherit the graph equations and the matching public
+    methods together. A replacement equation must also supply a graph
+    implementation at least as close in the method resolution order.
+    A runtime may delegate its public entry points directly to the graph.
+    """
+    graph = getattr(cls, method, None)
+    if not callable(graph) or getattr(graph, "__isabstractmethod__", False):
+        raise TypeError(f"Component {cls.__name__} must implement {method}.")
+    for base in cls.__mro__:
+        if method in vars(base):
+            break
+        for name in counterparts:
+            if vars(base).get(name) not in (None, delegate, graph):
+                raise TypeError(
+                    f"Component {cls.__name__} overrides {name} "
+                    f"without implementing {method}."
+                )
+
+
 def make_plugin_registry(name: str | None = None) -> type[object]:
     """Make a plugin registry.
 
@@ -168,10 +197,11 @@ def make_plugin_registry(name: str | None = None) -> type[object]:
 
     class PR:
         __plugins = Plugin()
+        _validate_plugin: ClassVar[Callable[[Any], None] | None] = None
 
-        @staticmethod
-        def register(key: str) -> Callable[[object], object]:
-            """Register a descriptor plugin.
+        @classmethod
+        def register(cls, key: str) -> Callable[[object], object]:
+            """Register a plugin after checking the registry's interface requirements.
 
             Parameters
             ----------
@@ -189,7 +219,16 @@ def make_plugin_registry(name: str | None = None) -> type[object]:
                 class SomeClass(BaseClass):
                     pass
             """
-            return PR.__plugins.register(key)
+            register = PR.__plugins.register(key)
+            validate = cls._validate_plugin
+            if validate is None:
+                return register
+
+            def checked(plugin: object) -> object:
+                validate(plugin)
+                return register(plugin)
+
+            return checked
 
         @classmethod
         def find_class_by_type(cls, class_type: str | None) -> type[object] | None:

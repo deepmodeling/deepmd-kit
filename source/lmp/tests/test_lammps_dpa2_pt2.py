@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Check MPI ghost exchange for the DPA2 dense neighbor-list archive."""
+"""Check MPI ghost exchange for the DPA2 bounded graph archive."""
 
 from __future__ import (
     annotations,
@@ -58,23 +58,7 @@ def teardown_module() -> None:
     importlib.util.find_spec("mpi4py") is None, reason="mpi4py is not installed"
 )
 def test_pair_deepmd_mpi_dpa2() -> None:
-    """Multi-rank DPA2 .pt2 dispatch must match the same-archive
-    single-rank reference for energy, forces, and virial.
-
-    Verifies that:
-    - ``DeepPotPTExpt::compute`` correctly routes to the with-comm
-      artifact for DPA2 (descriptor-agnostic dispatch).
-    - The pt_expt ``DescrptBlockRepformers._exchange_ghosts`` override
-      drives ``deepmd_export::border_op`` for repformer's per-layer
-      ghost exchange (the path equivalent to DPA3's repflows).
-    - Different ``model_nnei`` from DPA3 (DPA2 repformer has nsel=15
-      vs DPA3's e_sel=30) — exercises the dynamic-nnei with-comm
-      trace at a different baked-in value.
-
-    No hardcoded reference; compares against a same-archive single-rank
-    run (``mpirun -n 1`` + ``processors 1 1 1`` falls back to the
-    regular artifact).
-    """
+    """RepFormer halo exchanges reproduce the single-rank graph calculation."""
     out_mpi, out_ref = [
         run_mpi_pair_runner(RUNNER_PATH, data_file, pb_file, nprocs=ranks, timeout=600)
         for ranks in (2, 1)

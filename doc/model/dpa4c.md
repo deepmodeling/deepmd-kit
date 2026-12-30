@@ -13,8 +13,8 @@ than by the last increment of accuracy: large-scale molecular dynamics, long
 trajectories, and distillation from a DPA4 teacher. Choose DPA4 when accuracy
 is the binding constraint.
 
-DPA4C is selected as a descriptor, `descriptor.type: "dpa4c"`, and pairs with
-the standard energy fitting network. There is no separate `model.type` scaffold.
+For an energy model, use the standard model with `descriptor.type` set to
+`dpa4c` (alias `DPA4C`) and the standard energy fitting network.
 
 ## Quick start
 
@@ -666,10 +666,10 @@ is provided in `examples/spin/dpa4c/lmp/`.
 
 ## Embedding extraction
 
-A trained DPA4C model exports learned representations for downstream analysis
+A DPA4C model without native spin exports learned representations
 with `dp embed`. A single forward pass (no force or virial) produces the per-atom
-`descriptor`, the per-atom `atomic_feature` (the activation after the last
-fitting hidden layer), and the per-frame `structural_feature` (the sum of
+`descriptor`, the per-atom `atomic_feature` (the input to the output
+projection), and the per-frame `structural_feature` (the sum of
 `atomic_feature` over real atoms not excluded by `atom_exclude_types`):
 
 ```bash

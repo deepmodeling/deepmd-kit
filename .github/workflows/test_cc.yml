@@ -94,6 +94,7 @@ jobs:
             source/tests/dpa4_fixtures.py \
             'source/tests/infer/gen_*.py' \
             'source/tests/infer/*.yaml' \
+            'source/tests/reference/tensor/*.json' \
             deepmd \
             source/op/pt \
             source/lib/CMakeLists.txt source/lib/include source/lib/src \

@@ -121,6 +121,8 @@ def test_multiblock_communication_is_specific_to_the_lower(
         metadata = archive_metadata(
             snapshot.model, lower_kind=kind, canonical_route=snapshot.route
         )
+        assert metadata["bounded_neighbors"] is False
+        assert "graph_selection_limit" not in metadata
         assert metadata["has_message_passing"] is True
         assert metadata["has_comm_artifact"] is needs_sibling
         assert metadata["graph_main_halo"] is (kind == "dpa_canonical")
@@ -602,9 +604,7 @@ def test_shared_weights_preserve_task_local_compiled_outputs(task_state: str) ->
     assert not torch.allclose(*reference_energies)
 
 
-def test_vacuum_descriptor_never_materializes_the_neighbor_capacity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_vacuum_descriptor_matches_reference_graph() -> None:
     """The isolated atoms are evaluated on the graph route, without padding.
 
     DPA4C reports an unbounded neighbor capacity, so a dense neighbor list of
@@ -625,10 +625,6 @@ def test_vacuum_descriptor_never_materializes_the_neighbor_capacity(
     am = model.atomic_model
     assert am.fitting_net.needs_vacuum_descriptor()
 
-    def dense_call(*args: object, **kwargs: object) -> None:
-        raise AssertionError("the dense adapter must not serve the vacuum descriptor")
-
-    monkeypatch.setattr(am.descriptor, "call", dense_call)
     vacuum = am.vacuum_descriptor()
     assert vacuum.shape == (2, am.descriptor.get_dim_out())
 
@@ -939,16 +935,28 @@ def test_a_multi_block_model_the_canonical_operators_cannot_serve_is_refused(
         )
 
 
-@pytest.mark.parametrize("dense", [False, True])
-def test_compression_checks_each_term_of_a_linear_model(dense: bool) -> None:
-    """A multi-block term needs a canonical evaluator for the entire composition."""
+def test_linear_model_rejects_incompatible_neighborhoods() -> None:
+    """A DPA3 quota cannot truncate a DPA4C term's full neighborhood."""
+    from .test_export_with_comm import (
+        _DPA3_CONFIG,
+    )
+
     first = _compressed_config(32)
-    if dense:
-        from .test_export_with_comm import (
-            _DPA3_CONFIG,
+    first["descriptor"] = _DPA3_CONFIG["descriptor"].copy()
+    with pytest.raises(ValueError, match=r"full neighbor list.*bounded"):
+        get_model(
+            {
+                "type": "linear_ener",
+                "type_map": first["type_map"],
+                "models": [first, _compressed_config(32)],
+                "weights": "mean",
+            }
         )
 
-        first["descriptor"] = _DPA3_CONFIG["descriptor"].copy()
+
+def test_compression_checks_each_term_of_a_linear_model() -> None:
+    """A multi-block term needs a canonical evaluator for the entire composition."""
+    first = _compressed_config(32)
     second = _compressed_config(32)
     second["descriptor"]["n_blocks"] = 2
     config = {
@@ -961,20 +969,15 @@ def test_compression_checks_each_term_of_a_linear_model(dense: bool) -> None:
     cuda = torch.device("cuda")
     reason = compressed_export_unsupported_reason(model, device=cuda)
     assert reason is not None and "composition cannot be fused" in reason
-    if dense:
-        model.atomic_model.models[1].descriptor.enable_compression(0.5)
-    else:
-        model.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
+    model.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
     data = {"model": model.serialize()}
-    for kind in ("auto", "graph", "nlist", "dpa_canonical"):
+    for kind in ("auto", "graph", "dpa_canonical"):
         with pytest.raises(ValueError, match=re.escape(reason)):
             resolve_export("model.pt2", data, kind, device=cuda)
-    if dense:
-        with pytest.raises(ValueError, match="requires all neighbors"):
-            resolve_export("model.pt2", data, "auto", device=torch.device("cpu"))
-    else:
-        cpu = resolve_export("model.pt2", data, "auto", device=torch.device("cpu"))
-        assert cpu.lower_kind == "graph"
+    with pytest.raises(ValueError, match="requires all neighbors"):
+        resolve_export("model.pt2", data, "nlist", device=cuda)
+    cpu = resolve_export("model.pt2", data, "auto", device=torch.device("cpu"))
+    assert cpu.lower_kind == "graph"
 
 
 def test_compression_preflight_checks_canonical_operator_availability(
@@ -1010,8 +1013,9 @@ def test_compression_preflight_checks_canonical_operator_availability(
     assert (
         resolve_export(path, data, "auto", device=target).lower_kind == "dpa_canonical"
     )
+    assert resolve_export(path, plain, "graph", device=target).lower_kind == "graph"
     with pytest.raises(ValueError, match="requires the compact canonical"):
-        resolve_export(path, plain, "graph", device=target, override=data)
+        resolve_export(path, data, "graph", device=target)
     with pytest.raises(ValueError, match="requires the compact canonical"):
         trace_model(data, lower_kind="graph", device=target)
     with pytest.raises(ValueError, match="requires all neighbors"):

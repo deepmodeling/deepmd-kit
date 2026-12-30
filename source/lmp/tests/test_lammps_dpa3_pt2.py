@@ -30,16 +30,11 @@ from write_lmp_data import (
 )
 
 pb_file = Path(__file__).parent.parent.parent / "tests" / "infer" / "deeppot_dpa3.pt2"
-# Multi-rank-capable variant (use_loc_mapping=False; carries the
-# nested forward_lower_with_comm.pt2 artifact). Produced alongside
-# deeppot_dpa3.pt2 by source/tests/infer/gen_dpa3.py.
+# The MPI archive includes a separate program for feature exchange.
 pb_file_mpi = (
     Path(__file__).parent.parent.parent / "tests" / "infer" / "deeppot_dpa3_mpi.pt2"
 )
-# Same as deeppot_dpa3_mpi.pt2 but with model-level pair_exclude_types=[[0,1]]
-# (identical weights). Used to check that model-level exclusion survives the
-# dense multi-rank (run_model_with_comm) path; deeppot_dpa3_mpi.pt2 is its
-# no-exclusion baseline. Produced by source/tests/infer/gen_dpa3.py.
+# The same weights with model-level O-H exclusion isolate the pair mask.
 pb_file_pairexcl_mpi = (
     Path(__file__).parent.parent.parent
     / "tests"
@@ -184,22 +179,7 @@ def _run_mpi_subprocess(
     pb_path: Path | None = None,
     capture: bool = False,
 ) -> dict:
-    """Helper: invoke run_mpi_pair_deepmd_dpa3_pt2.py under
-    ``mpirun -n <nprocs>`` and return
-    ``{"pe": float, "forces": (n, 3) array, "virials": (n, 9) array}``.
-
-    With ``nprocs == 1`` the runner is invoked with ``--processors 1 1 1``
-    so the C++ side sees ``nswap == 0`` and routes to the regular
-    (single-rank) artifact of the dual-artifact .pt2 — useful as a
-    same-archive reference for multi-rank comparisons.
-
-    ``data_path`` (default ``data_file``) selects the LAMMPS data file —
-    the empty-subdomain test points at a non-default elongated-box file.
-
-    ``processors`` overrides the runner's default decomposition string
-    (``"2 1 1"``); used by the ``test_*_decomposition`` variants to
-    exercise 2D / 3D processor grids (Px*Py*Pz must equal nprocs).
-    """
+    """Run a LAMMPS decomposition and gather outputs in global atom order."""
     return run_mpi_pair_runner(
         Path(__file__).parent / "run_mpi_pair_deepmd_dpa3_pt2.py",
         data_path or data_file,
@@ -256,22 +236,7 @@ def test_pair_deepmd_mpi_dpa3(two_rank_result: dict) -> None:
 def test_pair_deepmd_mpi_dpa3_pairexcl_matches_single_rank(
     two_rank_result: dict,
 ) -> None:
-    """Model-level ``pair_exclude_types`` must survive the dense multi-rank
-    (with-comm) path (cell 3).
-
-    DPA3 is message-passing, so ``use_loc_mapping=False`` routes multi-rank
-    through ``run_model_with_comm`` (the dense with-comm lower).  Decision
-    #18/A4 removed exclusion from the exported lower, so it must be applied at
-    the C++ ingestion seam (``applyPairExclusionNlist``) on THIS path too --
-    otherwise a message-passing model with ``pair_exclude_types`` silently
-    includes excluded pairs multi-rank (multi-rank != single-rank).
-
-    Two checks:
-      1. MP (``-n 2``) ≡ SP (``-n 1``) on the excluded archive.
-      2. The excluded run differs from the SAME-weights no-exclusion baseline
-         (``deeppot_dpa3_mpi.pt2``), so a silently-dropped exclusion on BOTH
-         ranks cannot pass check 1 trivially.
-    """
+    """Excluding O-H pairs gives the same result on one and two ranks."""
     out_mpi = _run_mpi_subprocess(nprocs=2, pb_path=pb_file_pairexcl_mpi)
     out_ref = _run_mpi_subprocess(nprocs=1, pb_path=pb_file_pairexcl_mpi)
     np.testing.assert_allclose(out_mpi["forces"], out_ref["forces"], atol=1e-8, rtol=0)
@@ -280,11 +245,9 @@ def test_pair_deepmd_mpi_dpa3_pairexcl_matches_single_rank(
     )
     assert out_mpi["pe"] == pytest.approx(out_ref["pe"], rel=1e-8, abs=1e-10)
 
-    # Exclusion must be ACTIVE on the with-comm path: energy must differ from
-    # the same-weights no-exclusion baseline (O-H pairs dropped).
     out_none = two_rank_result
     assert abs(out_mpi["pe"] - out_none["pe"]) > 1e-6, (
-        "pair_exclude_types had no effect on the dense multi-rank path "
+        "pair_exclude_types had no effect on the distributed graph "
         f"(|E_excl - E_none| = {abs(out_mpi['pe'] - out_none['pe']):.2e})"
     )
 

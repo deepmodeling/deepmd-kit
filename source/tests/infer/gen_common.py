@@ -12,6 +12,9 @@ from functools import (
 from pathlib import (
     Path,
 )
+from typing import (
+    Any,
+)
 
 import numpy as np
 import yaml
@@ -74,7 +77,7 @@ def check_reference(model: str, section: str, **outputs: np.ndarray) -> None:
 
 
 def write_dpa_reference(archive: str, model: str) -> None:
-    """Check the dense DPA export and save its per-atom decomposition for C++."""
+    """Check the DPA export and save its per-atom decomposition for C++."""
     from deepmd.infer import (
         DeepPot,
     )
@@ -110,15 +113,16 @@ def export_yaml(source: str, target: str) -> None:
     deserialize_to_file(target, load_dp_model(source), do_atomic_virial=True)
 
 
-def derive_pair_exclude_pt2(src_pt2, dst_pt2, exclude_types):
+def derive_pair_exclude_pt2(
+    src_pt2: str, dst_pt2: str, exclude_types: list[list[int]]
+) -> None:
     """Derive a model-level ``pair_exclude_types`` variant of a ``.pt2`` archive.
 
     Parameters
     ----------
     src_pt2 : str
         Path to the no-exclusion baseline ``.pt2``. Must have the same weights
-        and ``lower_kind`` as the desired variant (only the exclusion list may
-        differ); a graph-lower baseline cannot derive an nlist-lower variant.
+        and neighborhood selection as the desired variant.
     dst_pt2 : str
         Path to write the derived ``.pt2``.
     exclude_types : list[list[int]]
@@ -126,14 +130,10 @@ def derive_pair_exclude_pt2(src_pt2, dst_pt2, exclude_types):
 
     Notes
     -----
-    Model-level ``pair_exclude_types`` is a build-time transform (decision
-    #18/A4) applied at the C++ ingestion seam (from ``metadata.json``) and the
-    Python DeepEval build seam (from the serialized ``model.json``); it is not
-    baked into the exported graph, so the compiled AOTI artifact (including any
-    nested with-comm ``.pt2``) is byte-identical to the baseline. Patch metadata,
-    the serialized model, and the optional training config so C++, Python,
-    and subsequent exports all see the same exclusion. This avoids
-    a second inductor compile and is bit-identical to a full recompile.
+    Both C++ and Python apply model-level pair exclusions while building
+    the graph. Only the metadata, the serialized model and the training
+    configuration depend on the exclusion list. The compiled program and
+    any nested communication program consume the resulting masked edges.
     """
     with zipfile.ZipFile(src_pt2) as zin:
         entries = [(info, zin.read(info.filename)) for info in zin.infolist()]
@@ -154,14 +154,14 @@ def derive_pair_exclude_pt2(src_pt2, dst_pt2, exclude_types):
             zout.writestr(info, blob)
 
 
-def reuse_pt2(src_pt2, dst_pt2, model_data, *, lower_kind="nlist"):
+def reuse_pt2(
+    src_pt2: str, dst_pt2: str, model_data: dict, *, bounded_neighbors: bool
+) -> None:
     """Reuse an explicitly selected fixture after checking its complete model.
 
-    The caller must name an archive generated earlier in this run. This is not
-    an existence-based cache: standalone generators still compile afresh.
-    Check weights, architecture, precision, lower ABI, and atomic-virial
-    support before copying, so later fixture changes cannot silently reuse an
-    incompatible model. Ignore provenance such as creation timestamps.
+    Check the graph layout, neighbor selection, atomic virials and every
+    serialized weight before copying an archive from the same run.
+    Creation timestamps may differ between equivalent source records.
     """
     from deepmd.pt_expt.export.serialization import (
         serialize_from_file,
@@ -169,7 +169,7 @@ def reuse_pt2(src_pt2, dst_pt2, model_data, *, lower_kind="nlist"):
 
     source = serialize_from_file(src_pt2)
 
-    def equal(left, right):
+    def equal(left: Any, right: Any) -> bool:
         if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
             return (
                 isinstance(left, np.ndarray)
@@ -187,7 +187,11 @@ def reuse_pt2(src_pt2, dst_pt2, model_data, *, lower_kind="nlist"):
             )
         return left == right
 
-    if source["lower_input_kind"] != lower_kind or not source["do_atomic_virial"]:
+    if (
+        source["lower_input_kind"] != "graph"
+        or source["bounded_neighbors"] is not bounded_neighbors
+        or not source["do_atomic_virial"]
+    ):
         raise ValueError(f"Incompatible lower/atomic-virial contract in {src_pt2}")
     if not equal(source["model"], model_data["model"]):
         raise ValueError(f"Model architecture or weights differ from {src_pt2}")

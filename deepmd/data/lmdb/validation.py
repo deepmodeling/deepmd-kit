@@ -22,7 +22,6 @@ from deepmd.data.fields import (
     DataRequirementSourcePolicy,
     availability_requirement_keys,
     batch_find_flag,
-    frame_major_extent,
 )
 from deepmd.data.sampling import (
     frames_per_test_chunk,
@@ -336,11 +335,7 @@ class LmdbTestData:
             (key, f"find_{key}")
             for key in availability_requirement_keys(self._requirements)
         )
-        grids = {
-            key: requirement.dict
-            for key, requirement in self._requirements.items()
-            if requirement.special_shape == "frame_major"
-        }
+        grid = next(iter(self._decode_config.frame_major), None)
         frames = self._iter_frames(
             frame_indices, include_hessian="hessian" in self._requirements
         )
@@ -348,7 +343,7 @@ class LmdbTestData:
         def signature(frame: dict[str, Any]) -> tuple[tuple[str, ...], int]:
             # The decoder resolves every registered field's find flag.
             present = tuple(key for key, flag in tracked if frame[flag])
-            extent = frame_major_extent(frame, grids, self.lmdb_path) if grids else 0
+            extent = frame[grid].shape[0] if grid is not None else 0
             return present, extent
 
         hessian = self._requirements.get("hessian")

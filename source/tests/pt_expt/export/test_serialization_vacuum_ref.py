@@ -10,6 +10,9 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.pt_expt.export.archive import (
+    restore_neighborhood,
+)
 from deepmd.pt_expt.export.snapshot import (
     _cpu_reference_descriptors,
     prepare_model,
@@ -272,8 +275,10 @@ def test_unneeded_reference_does_not_rebuild_descriptor(
         assert env.DEVICE.type == "meta"
 
 
-def test_reference_descriptor_preserves_disabled_graph_route(monkeypatch) -> None:
-    """CPU reference descriptors retain the selected neighbor-list layout."""
+def test_reference_descriptor_preserves_selected_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The isolated atom retains the normalized contribution of vacant slots."""
     monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
     for name in LEVELS:
         monkeypatch.setenv(name, "0")
@@ -301,11 +306,14 @@ def test_reference_descriptor_preserves_disabled_graph_route(monkeypatch) -> Non
     ).eval()
     am = model.atomic_model
     descriptor = am.descriptor
-    descriptor.disable_graph_lower()
     with torch.no_grad():
+        restore_neighborhood(model, True)
+        zero_mean = am.vacuum_descriptor()
         descriptor.se_atten.mean.fill_(0.3)
         expected = am.vacuum_descriptor()
+        assert not torch.allclose(expected, zero_mean)
         with _cpu_reference_descriptors(model):
-            assert not am.descriptor.uses_graph_lower()
+            assert am.descriptor is not descriptor
+            assert am.descriptor.uses_neighbor_slots
             torch.testing.assert_close(am.vacuum_descriptor(), expected)
     assert am.descriptor is descriptor

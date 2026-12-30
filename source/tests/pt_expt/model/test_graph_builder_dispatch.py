@@ -57,7 +57,7 @@ def _make_model():
         neuron=[3, 6],
         axis_neuron=2,
         attn=4,
-        attn_layer=0,  # graph lower only supports attn_layer == 0
+        attn_layer=0,
         attn_dotr=True,
         attn_mask=False,
         activation_function="tanh",
@@ -98,14 +98,8 @@ def _eval(model, method, nf: int = 1):
     return ret["energy_redu"], ret["energy_derv_r"]
 
 
-def test_runtime_default_graph_method_is_configurable():
-    model = _make_model()
-    model.neighbor_graph_method = "nv"
-    assert model._resolve_graph_method(None) == "nv"
-    assert model._resolve_graph_method("dense") == "dense"
-
-
-def test_compiled_model_uses_runtime_graph_method():
+def test_runtime_graph_method() -> None:
+    """Eager and compiled calls honor the configured search and an eager override."""
     from deepmd.pt_expt.execution.model import (
         ModelExecutor,
     )
@@ -121,17 +115,21 @@ def test_compiled_model_uses_runtime_graph_method():
     box = torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 3, 3) * 8.0
     with (
         patch(
-            "deepmd.pt_expt.execution.graph.forward_batch_graph",
+            "deepmd.pt_expt.model.batch_graph.build_batch_graph",
             side_effect=BuilderCalled,
         ) as builder,
         patch(
             "deepmd.pt_expt.execution.model.compile_graph",
             side_effect=AssertionError("compiled lower reached before graph builder"),
         ),
-        pytest.raises(BuilderCalled),
     ):
-        compiled(coord, atype, box)
-    assert builder.call_args.args[1] == "nv"
+        with pytest.raises(BuilderCalled):
+            model.forward_common(coord, atype, box)
+        with pytest.raises(BuilderCalled):
+            model.forward_common(coord, atype, box, neighbor_graph_method="dense")
+        with pytest.raises(BuilderCalled):
+            compiled(coord, atype, box)
+    assert [call.args[1] for call in builder.call_args_list] == ["nv", "dense", "nv"]
 
 
 def test_auto_graph_method_uses_nv_only_on_cuda():
@@ -352,63 +350,29 @@ def test_nv_single_frame_preserves_periodic_cutoff() -> None:
     torch.testing.assert_close(batch.graph.edge_vec, expected.edge_vec, atol=0, rtol=0)
 
 
-def test_dpmodel_backend_rejects_vesin():
+def test_dpmodel_rejects_device_builders() -> None:
     """NumPy rejects graph builders that require Torch."""
-    from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DPDescrptDPA1
-    from deepmd.dpmodel.fitting.invar_fitting import InvarFitting as DPInvarFitting
     from deepmd.dpmodel.model.ener_model import EnergyModel as DPEnergyModel
 
-    rcut, rcut_smth, sel, nt = 6.0, 2.0, 20, 2
-    ds = DPDescrptDPA1(
-        rcut,
-        rcut_smth,
-        sel,
-        nt,
-        neuron=[3, 6],
-        axis_neuron=2,
-        attn=4,
-        attn_layer=0,
-        attn_dotr=True,
-        attn_mask=False,
-        activation_function="tanh",
-        set_davg_zero=False,
-        type_one_side=True,
-        precision="float64",
-        seed=GLOBAL_SEED,
-    )
-    ft = DPInvarFitting(
-        "energy",
-        nt,
-        ds.get_dim_out(),
-        1,
-        mixed_types=ds.mixed_types(),
-        precision="float64",
-        seed=GLOBAL_SEED,
-    )
-    model = DPEnergyModel(ds, ft, type_map=["O", "H"])
+    model = DPEnergyModel.deserialize(_make_model().serialize())
     coord = np.random.default_rng(0).random((1, 6, 3)) * 4.0
     atype = np.array([[0, 1, 1, 0, 1, 1]], dtype=np.int64)
     box = (np.eye(3) * 6.0).reshape(1, 3, 3)
-    with pytest.raises(ValueError, match="pt_expt backend"):
-        model.call_common(coord, atype, box, neighbor_graph_method="vesin")
-    with pytest.raises(ValueError, match="pt_expt backend"):
-        model.call_common(coord, atype, box, neighbor_graph_method="nv")
+    for method in ("vesin", "nv"):
+        with pytest.raises(ValueError, match=method):
+            model.call_common(coord, atype, box, neighbor_graph_method=method)
 
 
-def test_explicit_method_fails_fast_for_ineligible_descriptor():
-    """An EXPLICIT neighbor_graph_method must fail fast when the descriptor
-    has no graph lower (mirrors the dpmodel guard; the default-path check in
-    _resolve_graph_method does not protect explicit methods).
-    """
+def test_bounded_search_methods() -> None:
+    """An explicit dense search preserves the mixed prefix before species quotas."""
     from deepmd.pt_expt.descriptor.se_e2_a import (
         DescrptSeA,
     )
 
-    # se_e2_a: mixed_types() is False and there is no graph lower
     ds = DescrptSeA(
         6.0,
         2.0,
-        [10, 10],
+        [1, 1],
         neuron=[3, 6],
         axis_neuron=2,
         precision="float64",
@@ -424,9 +388,15 @@ def test_explicit_method_fails_fast_for_ineligible_descriptor():
         seed=GLOBAL_SEED,
     ).to(env.DEVICE)
     model = EnergyModel(ds, ft, type_map=["O", "H"]).to(env.DEVICE)
-    coord = torch.rand(1, 4, 3, dtype=torch.float64, device=env.DEVICE) * 3
-    atype = torch.zeros(1, 4, dtype=torch.int64, device=env.DEVICE)
-    box = (torch.eye(3, dtype=torch.float64, device=env.DEVICE) * 6).reshape(1, 9)
-    for method in ("dense", "ase", "vesin", "nv"):
-        with pytest.raises(NotImplementedError, match="graph lower"):
-            model.call_common(coord, atype, box, neighbor_graph_method=method)
+    coord = torch.zeros((1, 4, 3), dtype=torch.float64, device=env.DEVICE)
+    coord[0, :, 0] = coord.new_tensor([0.0, 0.75, 1.75, 2.0])
+    atype = torch.tensor([[0, 0, 0, 1]], device=env.DEVICE)
+    # The two closest neighbors of atom zero are oxygen. Only the first
+    # occupies a species slot, leaving the hydrogen slot vacant.
+    pair = model(coord[:, :2], atype[:, :2])["atom_energy"][:, 0]
+    for method in (None, "auto", "dense"):
+        result = model.call_common(coord, atype, neighbor_graph_method=method)
+        torch.testing.assert_close(result["energy"][:, 0], pair)
+    for method in ("ase", "vesin", "nv"):
+        with pytest.raises(ValueError, match=method):
+            model.call_common(coord, atype, neighbor_graph_method=method)

@@ -3,6 +3,9 @@ from deepmd.dpmodel.model.make_hessian_model import (
     make_hessian_model,
 )
 
+from .density_model import (
+    DensityModel,
+)
 from .dipole_model import (
     DipoleModel,
 )
@@ -36,6 +39,9 @@ from .native_spin_model import (
 from .polar_model import (
     PolarModel,
 )
+from .population_model import (
+    PopulationModel,
+)
 from .property_model import (
     PropertyModel,
 )
@@ -51,12 +57,14 @@ __all__ = [
     "DOSModel",
     "DPA4EnergyModel",
     "DPZBLModel",
+    "DensityModel",
     "DipoleModel",
     "EnergyModel",
     "FrozenModel",
     "LinearEnergyModel",
     "NativeSpinEnergyModel",
     "PolarModel",
+    "PopulationModel",
     "PropertyModel",
     "SpinEnergyModel",
     "UniMolPretrainModel",

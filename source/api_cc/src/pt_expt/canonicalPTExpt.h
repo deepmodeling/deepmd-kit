@@ -291,7 +291,7 @@ struct CanonicalRequest {
               "(nall_nodes == nloc) or a partition communicator.");
         }
       }
-      if (atom_virial && !model.do_atomic_virial) {
+      if (atom_virial && !model.program_->do_atomic_virial) {
         throw deepmd_exception(
             "compute_canonical_graph_gpu: the per-atom virial was requested, "
             "but this .pt2 model was exported without it "

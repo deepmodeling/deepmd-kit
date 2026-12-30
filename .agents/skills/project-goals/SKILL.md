@@ -32,7 +32,7 @@ Use the applicable rows below. Keep unrelated validation out of the task.
 For each supported model, existing `pt_expt` checkpoints must load directly
 in a clean installation. Checkpoints from the former PT backend are outside
 the compatibility target.
-File suffix alone cannot establish the reference. A portable weight file
+A file suffix alone cannot establish the reference. A portable weight file
 and a complete restart checkpoint support different operations.
 
 When changing parameter structure, check names on disk, persistent buffers,
@@ -40,7 +40,10 @@ shared parameter identity, element and expert order, trainability and
 optimizer group membership. Resolve these before sharding. Restore the
 state the source actually recorded, including inactive slots, scheduler,
 scaler, moving averages and consumed sample positions when present.
-Equal predictions alone cannot establish successful restart.
+When changing the type map, compare prior rows by element and preserve
+the table actually stored in the checkpoint. Use a probe that distinguishes
+the archived prior from a regenerated one. Equal predictions alone cannot
+establish successful restart.
 
 ## Decide readiness
 

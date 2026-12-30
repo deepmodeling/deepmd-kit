@@ -392,7 +392,7 @@ def _bridging_method_args() -> list[Argument]:
 )
 def sezm_model_args() -> Argument:
     doc_descrpt = "Descriptor configuration for DPA4/SeZM."
-    doc_fitting = "DPA4/SeZM energy fitting network."
+    doc_fitting = "DPA4/SeZM energy or invariant property fitting network."
     return Argument(
         "dpa4",
         dict,
@@ -419,7 +419,10 @@ def sezm_model_args() -> Argument:
                 [
                     Variant(
                         "type",
-                        [fitting_args_plugin.get_argument("dpa4_ener")],
+                        [
+                            fitting_args_plugin.get_argument("dpa4_ener"),
+                            fitting_args_plugin.get_argument("property"),
+                        ],
                         optional=True,
                         default_tag="dpa4_ener",
                         doc="The type of the fitting.",
@@ -432,7 +435,7 @@ def sezm_model_args() -> Argument:
             *_bridging_method_args(),
         ],
         alias=DESCRIPTOR_TYPE_ALIASES["dpa4"],
-        doc="DPA4/SeZM model with a DPA4 descriptor and an energy fitting network.",
+        doc="DPA4/SeZM model with an energy or invariant property head.",
     )
 
 

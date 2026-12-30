@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""DPA2 graph execution, derivative parity, compilation and export.
-
-The descriptor selects the graph lower through ``uses_graph_lower()``.
-Repformer layers refresh ghost features through ``deepmd_export::border_op``.
-"""
+"""DPA2 neighborhoods, image derivatives and graph programs."""
 
 import pytest
 import torch
@@ -11,6 +7,9 @@ import torch
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
+)
+from deepmd.dpmodel.model.base_model import (
+    model_uses_bounded_neighbors,
 )
 from deepmd.pt_expt.descriptor.dpa2 import (
     DescrptDPA2,
@@ -32,15 +31,29 @@ from deepmd.pt_expt.fitting import (
 from deepmd.pt_expt.model import (
     EnergyModel,
 )
+from deepmd.pt_expt.model.batch_graph import (
+    build_batch_graph,
+)
 from deepmd.pt_expt.runtime import (
     env,
+)
+from deepmd.pt_expt.runtime.cxx_op import (
+    ENABLE_CUSTOMIZED_OP,
 )
 
 from ...seed import (
     GLOBAL_SEED,
 )
+from ..compile_utils import (
+    REQUIRES_SUPPORTED_COMPILE,
+)
 from ..export_helpers import (
     graph_example,
+)
+from .test_bounded_graph_lower import (
+    _assert_bounded_physics,
+    _energy_model,
+    _slot_prediction,
 )
 from .test_export_with_comm import (
     _self_comm_dict,
@@ -124,6 +137,7 @@ class TestDpa2GraphLower:
         repinit_nsel: int = 200,
         repformer_attn: bool = False,
         numb_fparam: int = 0,
+        numb_aparam: int = 0,
         repinit_zero_mean: bool = True,
     ) -> EnergyModel:
         ds = _make_dpa2_descriptor(
@@ -140,136 +154,69 @@ class TestDpa2GraphLower:
             1,
             mixed_types=ds.mixed_types(),
             numb_fparam=numb_fparam,
+            numb_aparam=numb_aparam,
             precision="float64",
             seed=GLOBAL_SEED,
         ).to(self.device)
         return EnergyModel(ds, ft, type_map=self.type_map).to(self.device)
 
-    def test_force_virial_parity_vs_legacy(self) -> None:
-        """The compact graph path matches dense and unpadded evaluation.
+    @pytest.mark.parametrize("hessian", [False, True])
+    def test_padded_derivatives(self, hessian: bool) -> None:
+        """Padded and unpadded graphs share a Cartesian response on real atoms."""
+        model = self._make_model().eval()
+        if hessian:
+            model.enable_hessian()
+        assert not model_uses_bounded_neighbors(model)
+        real = self.natoms - 2
+        padded = self.atype.clone()
+        padded[:, real:] = -1
 
-        A padded input exercises the graph path's compact-gather-scatter
-        round trip. At non-binding ``sel`` with repformer attention disabled,
-        it must match both the legacy dense route on the padded input and the
-        graph route on the equivalent input with the phantom suffix removed.
-        """
-        model = self._make_model()  # non-binding sel, attention off
-        model.eval()
-        box = self.cell.reshape(1, 9)
-        padded_atype = self.atype.clone()
-        padded_atype[:, -2:] = -1
-        nreal = self.natoms - 2
-
-        graph = model.forward_common(
-            self.coord.clone().requires_grad_(True), padded_atype, box
-        )
-        legacy = model.forward_common(
-            self.coord.clone().requires_grad_(True),
-            padded_atype,
-            box,
-            neighbor_graph_method="legacy",
-        )
-        unpadded = model.forward_common(
-            self.coord[:, :nreal].clone().requires_grad_(True),
-            self.atype[:, :nreal],
-            box,
-        )
+        graph = model(self.coord, padded, box=self.cell, do_atomic_virial=True)
+        # Each prefix contains every real image in this system.
+        coord = self.coord.clone().requires_grad_(hessian)
+        expected = _slot_prediction(model, coord, padded, self.cell)
+        unpadded = model(self.coord[:, :real], self.atype[:, :real], box=self.cell)
         tol = {"rtol": 1e-10, "atol": 1e-10}
-        torch.testing.assert_close(graph["energy_redu"], legacy["energy_redu"], **tol)
+        for key in ("atom_energy", "energy", "force", "virial"):
+            torch.testing.assert_close(graph[key], expected[key], **tol)
+        # Full graphs assign each edge to its source. Only their sum is
+        # independent of the site convention for multiple message layers.
         torch.testing.assert_close(
-            graph["energy_derv_r"], legacy["energy_derv_r"], **tol
+            graph["atom_virial"].sum(1), expected["virial"], **tol
         )
-        torch.testing.assert_close(
-            graph["energy_derv_c_redu"], legacy["energy_derv_c_redu"], **tol
-        )
-        torch.testing.assert_close(graph["energy_redu"], unpadded["energy_redu"], **tol)
-        torch.testing.assert_close(
-            graph["energy_derv_r"][:, :nreal],
-            unpadded["energy_derv_r"],
-            **tol,
-        )
-        torch.testing.assert_close(
-            graph["energy_derv_r"][:, nreal:],
-            torch.zeros_like(graph["energy_derv_r"][:, nreal:]),
-            rtol=0,
-            atol=0,
-        )
-        torch.testing.assert_close(
-            graph["energy_derv_c_redu"], unpadded["energy_derv_c_redu"], **tol
-        )
+        for key in ("energy", "virial"):
+            torch.testing.assert_close(graph[key], unpadded[key], **tol)
+        for key in ("atom_energy", "force"):
+            torch.testing.assert_close(graph[key][:, :real], unpadded[key], **tol)
+            assert torch.count_nonzero(graph[key][:, real:]) == 0
 
-    def test_graph_native_hessian_matches_dense(self) -> None:
-        """Check that graph and dense Hessians agree in FP64.
+        if hessian:
+            matrix = graph["hessian"]
+            assert matrix.shape == (1, self.natoms * 3, self.natoms * 3)
+            tol = {"rtol": 1e-9, "atol": 1e-9}
+            torch.testing.assert_close(matrix, matrix.transpose(-1, -2), **tol)
+            torch.testing.assert_close(
+                matrix[:, : 3 * real, : 3 * real], unpadded["hessian"], **tol
+            )
+            assert torch.count_nonzero(matrix[:, 3 * real :]) == 0
+            assert torch.count_nonzero(matrix[:, :, 3 * real :]) == 0
 
-        Both routes differentiate the same energy at non-binding repformer
-        selection and fixed cell. The graph uses compact local coordinates,
-        while the dense result folds the Hessian of the extended system.
-        """
-        from deepmd.pt_expt.model.graph_lower import (
-            model_uses_graph_lower as _model_uses_graph_lower,
-        )
-
-        model = self._make_model()  # non-binding sel, attention off
-        model.eval()
-        assert model.atomic_model.descriptor.uses_graph_lower() is True
-        model.enable_hessian()
-        # a Hessian model stays graph-routed: the graph now produces the Hessian.
-        assert _model_uses_graph_lower(model) is True
-
-        box = self.cell.reshape(1, 9)
-        padded_atype = self.atype.clone()
-        padded_atype[:, -2:] = -1
-        nreal = self.natoms - 2
-        nreal_coord = nreal * 3
-        # ``EnergyModel.forward`` exposes the Hessian under the ``"hessian"``
-        # key (translated from ``energy_derv_r_derv_r``); it would KeyError if
-        # the graph route failed to produce it.
-        graph_out = model.forward(
-            self.coord.clone().requires_grad_(True), padded_atype, box=box
-        )
-        assert "hessian" in graph_out
-        assert graph_out["hessian"].shape == (1, self.natoms * 3, self.natoms * 3)
-
-        unpadded_out = model.forward(
-            self.coord[:, :nreal].clone().requires_grad_(True),
-            self.atype[:, :nreal],
-            box=box,
-        )
-        torch.testing.assert_close(
-            graph_out["hessian"][:, :nreal_coord, :nreal_coord],
-            unpadded_out["hessian"],
-            rtol=1e-9,
-            atol=1e-9,
-        )
-        torch.testing.assert_close(
-            graph_out["hessian"][:, nreal_coord:],
-            torch.zeros_like(graph_out["hessian"][:, nreal_coord:]),
-            rtol=0,
-            atol=0,
-        )
-        torch.testing.assert_close(
-            graph_out["hessian"][:, :, nreal_coord:],
-            torch.zeros_like(graph_out["hessian"][:, :, nreal_coord:]),
-            rtol=0,
-            atol=0,
-        )
-
-        # dense reference on the SAME weights via the escape hatch.
-        ref_model = self._make_model()
-        ref_model.eval()
-        ref_model.load_state_dict(model.state_dict(), strict=False)
-        ref_model.atomic_model.descriptor.disable_graph_lower()
-        ref_model.enable_hessian()
-        assert _model_uses_graph_lower(ref_model) is False
-        dense_out = ref_model.forward(
-            self.coord.clone().requires_grad_(True), padded_atype, box=box
-        )
-        torch.testing.assert_close(
-            graph_out["hessian"], dense_out["hessian"], rtol=1e-9, atol=1e-9
-        )
-        # Hessian symmetry (a genuine second derivative, not a shape artifact).
-        h = graph_out["hessian"][0]
-        torch.testing.assert_close(h, h.transpose(-1, -2), rtol=1e-9, atol=1e-9)
+            # Differentiate the explicit image forces through their owners
+            # independently of the model's edge-space Hessian.
+            direct = torch.stack(
+                [
+                    torch.autograd.grad(-f, coord, retain_graph=True)[0]
+                    for f in expected["force"].flatten()
+                ]
+            )
+            torch.testing.assert_close(direct.reshape_as(matrix), matrix, **tol)
+            model.get_descriptor().disable_graph_lower()
+            assert model_uses_bounded_neighbors(model)
+            ranked = model(self.coord, padded, box=self.cell, do_atomic_virial=True)
+            torch.testing.assert_close(ranked["hessian"], matrix, **tol)
+            torch.testing.assert_close(
+                ranked["atom_virial"], expected["atom_virial"], rtol=1e-10, atol=1e-10
+            )
 
     def test_hessian_model_rejects_a_ragged_axis(self) -> None:
         """A flat node axis cannot encode per-frame Hessian pair dimensions."""
@@ -288,7 +235,7 @@ class TestDpa2GraphLower:
 
     @pytest.mark.parametrize("attention", [False, True])
     def test_binding_sel_diverges(self, attention: bool) -> None:
-        """Disabling graph execution restores the Repformer neighbor limit."""
+        """Only the full graph retains neighbors beyond the Repformer prefix."""
         generator = torch.Generator(device=self.device).manual_seed(GLOBAL_SEED)
         nloc = 12
         box_size = 3.0
@@ -310,35 +257,23 @@ class TestDpa2GraphLower:
         model = self._make_model(repformer_nsel=3, repformer_attn=attention)
         model.eval()
 
-        assert model.atomic_model.descriptor.uses_graph_lower()
-        graph = model.forward_common(coord.clone().requires_grad_(True), atype, box)
-        legacy = model.forward_common(
-            coord.clone().requires_grad_(True),
-            atype,
-            box,
-            neighbor_graph_method="legacy",
-        )
-        for key in ("energy_redu", "energy_derv_r"):
-            diff = (graph[key] - legacy[key]).abs().max().item()
-            scale = legacy[key].abs().max().item()
-            bound = scale if key == "energy_redu" else max(scale, 1.0)
+        assert not model_uses_bounded_neighbors(model)
+        full = model(coord, atype, box=box)
+        model.get_descriptor().disable_graph_lower()
+        bounded = model(coord, atype, box=box)
+        for key in ("energy", "force"):
+            diff = (full[key] - bounded[key]).abs().max().item()
+            scale = bounded[key].abs().max().item()
+            bound = scale if key == "energy" else max(scale, 1.0)
             assert 1e-8 < diff < bound, (key, diff, bound)
+        _assert_bounded_physics(model.train(), coord, atype, box)
 
-        model.atomic_model.descriptor.disable_graph_lower()
-        assert not model.atomic_model.descriptor.uses_graph_lower()
-        bounded = model.forward_common(coord.clone().requires_grad_(True), atype, box)
-        torch.testing.assert_close(
-            bounded["energy_redu"], legacy["energy_redu"], rtol=0, atol=0
+    @pytest.mark.parametrize("attention", [False, True])
+    def test_graph_lower_symbolic_trace(self, attention: bool) -> None:
+        """Trace compact attention pairs and frame-conditioned energies."""
+        model = (
+            self._make_model(repformer_attn=attention, numb_fparam=2).to("cpu").eval()
         )
-        # CUDA scatter reductions in the backward pass may reorder additions.
-        torch.testing.assert_close(
-            bounded["energy_derv_r"], legacy["energy_derv_r"], rtol=1e-10, atol=1e-12
-        )
-
-    def test_graph_lower_symbolic_trace(self) -> None:
-        """Repformer attention computes the segment sizes from runtime data."""
-        model = self._make_model(repformer_attn=True).to("cpu")
-        model.eval()
         sample = graph_example(
             model,
             capacity=175,
@@ -347,29 +282,28 @@ class TestDpa2GraphLower:
             dtype=torch.float64,
             device=torch.device("cpu"),
         )
+        inputs = GraphInputs(**sample.named())
         traced = trace_graph(model, sample, do_atomic_virial=True)
+        baseline = traced(*sample.args)
+        inputs.fparam.fill_(1.0)
         out = traced(*sample.args)
-        ref = model.forward_common_lower_graph(
-            **sample.named(), destination_sorted=True, do_atomic_virial=True
-        )
-        tol = {"rtol": 1e-12, "atol": 1e-12}
-        torch.testing.assert_close(out["energy"], ref["energy_redu"], **tol)
-        torch.testing.assert_close(
-            out["force"], ref["energy_derv_r"].reshape(out["force"].shape), **tol
-        )
-        torch.testing.assert_close(
-            out["virial"], ref["energy_derv_c_redu"].reshape(out["virial"].shape), **tol
-        )
+        ref = inputs.evaluate(model, {}, destination_sorted=True, do_atomic_virial=True)
+        torch.testing.assert_close(out, ref, rtol=1e-12, atol=1e-12)
+        assert not torch.allclose(out["energy"], baseline["energy"])
 
-    def test_compiled_training_graph_smoke(self) -> None:
-        """Compiled training preserves energy, forces and virials at small selection."""
+    @REQUIRES_SUPPORTED_COMPILE
+    @pytest.mark.parametrize("numb_fparam", [0, 2])
+    def test_compiled_graph(self, numb_fparam: int) -> None:
+        """Compiling with the actual inputs preserves ownership and frame parameters."""
         from deepmd.pt_expt.execution.tracing import (
             compile_graph,
         )
 
-        model = self._make_model(repinit_nsel=10, repformer_nsel=6).to("cpu")
-        model.eval()
-
+        model = (
+            self._make_model(repinit_nsel=10, repformer_nsel=6, numb_fparam=numb_fparam)
+            .to("cpu")
+            .eval()
+        )
         sample = graph_example(
             model,
             capacity=97,
@@ -379,23 +313,12 @@ class TestDpa2GraphLower:
             device=torch.device("cpu"),
         )
         inputs = GraphInputs(**sample.named())
-        compiled_lower = compile_graph(model, inputs, destination_sorted=True)
-        compiled_out = compiled_lower(*inputs.tensor_args())
-        eager = model.forward_common_lower_graph(
-            **sample.named(), destination_sorted=True, do_atomic_virial=False
-        )
-        tol = {"rtol": 1e-10, "atol": 1e-10}
-        torch.testing.assert_close(compiled_out["energy"], eager["energy_redu"], **tol)
-        torch.testing.assert_close(
-            compiled_out["force"],
-            eager["energy_derv_r"].reshape(compiled_out["force"].shape),
-            **tol,
-        )
-        torch.testing.assert_close(
-            compiled_out["virial"],
-            eager["energy_derv_c_redu"].reshape(compiled_out["virial"].shape),
-            **tol,
-        )
+        compiled = compile_graph(model, inputs, destination_sorted=True)
+        if numb_fparam:
+            inputs.fparam.fill_(1.0)
+        out = compiled(*inputs.tensor_args())
+        ref = inputs.evaluate(model, {}, destination_sorted=True)
+        torch.testing.assert_close(out, ref, rtol=1e-10, atol=1e-10)
 
     def test_checkpoint_and_portable_selection(self) -> None:
         """Recover the same neighborhood with a binding Repformer quota."""
@@ -426,11 +349,14 @@ class TestDpa2GraphLower:
         state = model.state_dict()
         target = build()
         target.load_state_dict(state, strict=True)
-        restored = (
-            deserialize_model(serialize_model(model, None)).to(self.device).eval()
-        )
+        # A graph program can consume ranked neighbors without changing
+        # the physical cutoff or the Repformer quota.
+        record = serialize_model(model, None)
+        assert record["lower_input_kind"] == "graph"
+        assert record["bounded_neighbors"]
+        restored = deserialize_model(record).to(self.device).eval()
         for recovered in (target, restored):
-            assert not recovered.atomic_model.descriptor.uses_graph_lower()
+            assert model_uses_bounded_neighbors(recovered)
             torch.testing.assert_close(
                 recovered(coord, self.atype), bounded, rtol=1e-12, atol=1e-12
             )
@@ -443,7 +369,7 @@ class TestDpa2GraphLower:
             target(coord, self.atype), full, rtol=1e-12, atol=1e-12
         )
 
-    def test_nonzero_mean_stays_on_legacy_route(self) -> None:
+    def test_nonzero_mean_vacancies(self) -> None:
         """Bounded neighborhoods preserve the nonzero mean of vacant slots."""
         model = self._make_model(
             repinit_nsel=12, repformer_nsel=8, repinit_zero_mean=False
@@ -456,43 +382,103 @@ class TestDpa2GraphLower:
         model.atomic_model.descriptor.compute_input_stats([sample])
         assert torch.any(model.atomic_model.descriptor.repinit.mean != 0)
 
-        assert model.atomic_model.descriptor.uses_graph_lower() is False
-        model.eval()
-        box = self.cell.reshape(1, 9)
-        out_default = model.forward_common(
-            self.coord.clone().requires_grad_(True), self.atype, box
-        )
-        out_legacy = model.forward_common(
-            self.coord.clone().requires_grad_(True),
-            self.atype,
-            box,
-            neighbor_graph_method="legacy",
-        )
-        torch.testing.assert_close(
-            out_default["energy_redu"], out_legacy["energy_redu"], rtol=0.0, atol=0.0
-        )
+        _assert_bounded_physics(model, self.coord, self.atype, self.cell)
 
-        # With identical nonzero statistics the graph omits normalized vacant
-        # slots, even when every real neighbor fits inside the selection.
+        # The same statistics have no vacant rows on a full neighborhood.
         twin = self._make_model(repinit_nsel=12, repformer_nsel=8)
-        twin.load_state_dict(model.state_dict(), strict=True)
-        assert twin.atomic_model.descriptor.uses_graph_lower() is True
-        twin.eval()
-        out_graph = twin.forward_common(
-            self.coord.clone().requires_grad_(True),
-            self.atype,
-            box,
-            neighbor_graph_method="dense",
-        )
-        out_dense = twin.forward_common(
-            self.coord.clone().requires_grad_(True),
-            self.atype,
-            box,
-            neighbor_graph_method="legacy",
-        )
-        diff = (out_graph["energy_redu"] - out_dense["energy_redu"]).abs().max()
-        assert diff > 1e-8
+        twin.load_state_dict(model.state_dict())
+        assert not model_uses_bounded_neighbors(twin)
+        full = twin.eval()(self.coord, self.atype, box=self.cell)
+        bounded = model.eval()(self.coord, self.atype, box=self.cell)
+        assert (full["energy"] - bounded["energy"]).abs().max() > 1e-8
 
+    @pytest.mark.parametrize(
+        ("mode", "g1_dim", "compress"),
+        [
+            pytest.param("concat", 12, False, id="projected"),
+            pytest.param(
+                "strip",
+                16,
+                True,
+                id="identity-compressed",
+                marks=pytest.mark.skipif(
+                    not ENABLE_CUSTOMIZED_OP, reason="Custom OP library not built"
+                ),
+            ),
+        ],
+    )
+    def test_three_body_bounded_graph(
+        self, mode: str, g1_dim: int, compress: bool
+    ) -> None:
+        """Restore the three-body channels and apply each block's own prefix."""
+        # RepInit contributes 12 radial and 4 three-body channels. Only
+        # the combined width determines whether Repformer needs a projection.
+        descriptor = DescrptDPA2(
+            self.nt,
+            repinit=RepinitArgs(
+                rcut=3.0,
+                rcut_smth=0.5,
+                nsel=5,
+                neuron=[3, 6],
+                axis_neuron=2,
+                tebd_dim=4,
+                tebd_input_mode=mode,
+                set_davg_zero=False,
+                use_three_body=True,
+                three_body_neuron=[2, 4],
+                three_body_rcut=2.5,
+                three_body_sel=3,
+            ),
+            repformer=RepformerArgs(
+                rcut=2.0,
+                rcut_smth=0.5,
+                nsel=2,
+                nlayers=2,
+                g1_dim=g1_dim,
+                g2_dim=4,
+                axis_neuron=2,
+                attn1_hidden=4,
+                attn1_nhead=2,
+                attn2_hidden=4,
+                attn2_nhead=2,
+                update_h2=True,
+                set_davg_zero=False,
+            ),
+            exclude_types=[(1, 1)],
+            precision="float64",
+            seed=GLOBAL_SEED,
+        ).to(self.device)
+        # Model exclusions compact the candidates before taking the block
+        # prefixes. Descriptor exclusions leave holes within those prefixes.
+        coord = self.coord.new_tensor(
+            [
+                [0, 0, 0],
+                [0.6, 0.1, 0],
+                [0.2, 0.9, 0.3],
+                [1.1, 0.4, 0.2],
+                [0.7, 1.4, 0.6],
+                [2.2, 0, 0],
+            ]
+        ).unsqueeze(0)
+        atype = self.atype.new_tensor([[0, 0, 1, 0, 1, 1]])
+        means, scales = descriptor.get_stat_mean_and_stddev()
+        for mean, scale in zip(means, scales, strict=True):
+            values = torch.linspace(
+                0.05, 0.2, mean.numel(), dtype=mean.dtype, device=self.device
+            )
+            mean.copy_(values.reshape_as(mean))
+            scale.add_(mean)
+        if compress:
+            descriptor.enable_compression(0.5)
+        model = _energy_model(descriptor, self.type_map, [[0, 0]])
+        restored = EnergyModel.deserialize(model.serialize()).to(self.device)
+        assert restored.atomic_model.descriptor.compress == compress
+        torch.testing.assert_close(
+            restored(coord, atype), model(coord, atype), rtol=1e-12, atol=1e-12
+        )
+        _assert_bounded_physics(restored, coord, atype)
+
+    @REQUIRES_SUPPORTED_COMPILE
     def test_compiled_graph_property(self) -> None:
         """The compiled property loss updates both the descriptor and the head."""
         from copy import (
@@ -513,7 +499,6 @@ class TestDpa2GraphLower:
         )
         from deepmd.pt_expt.model.graph_lower import (
             model_exports_graph_lower,
-            model_uses_graph_lower,
         )
 
         ds = _make_dpa2_descriptor(ntypes=self.nt, repinit_nsel=4, repformer_nsel=2).to(
@@ -527,8 +512,8 @@ class TestDpa2GraphLower:
             seed=GLOBAL_SEED,
         ).to(self.device)
         model = PropertyModel(ds, ft, type_map=self.type_map).to(self.device)
-        assert model_uses_graph_lower(model)
-        assert not model_exports_graph_lower(model)
+        assert not model_uses_bounded_neighbors(model)
+        assert model_exports_graph_lower(model)
 
         compiled_model = deepcopy(model)
         compiled = ModelExecutor(compiled_model)
@@ -558,7 +543,12 @@ class TestDpa2GraphLower:
         torch.testing.assert_close(actual_loss, expected_loss, **tol)
         for name, p in compiled_model.named_parameters():
             ref = parameters[name]
-            torch.testing.assert_close(p.grad, ref.grad, **tol)
+            torch.testing.assert_close(
+                p.grad,
+                ref.grad,
+                msg=lambda message, name=name: f"{name} {message}",
+                **tol,
+            )
             torch.testing.assert_close(p - initial[ref], ref - initial[ref], **tol)
         for layer in (ds, ft):
             assert any(not torch.equal(p, initial[p]) for p in layer.parameters())
@@ -567,48 +557,6 @@ class TestDpa2GraphLower:
         actual = compiled(*inputs)
         for key in ("property", "atom_property", "mask"):
             torch.testing.assert_close(actual[key], expected[key])
-
-    def test_graph_lower_fparam_symbolic_trace_and_compile(self) -> None:
-        """Frame parameters reach both the symbolic trace and compiled training."""
-        from deepmd.pt_expt.execution.tracing import (
-            compile_graph,
-        )
-
-        model = self._make_model(numb_fparam=2).to("cpu")
-        model.eval()
-        assert model.atomic_model.descriptor.uses_graph_lower() is True
-
-        sample = graph_example(
-            model,
-            capacity=175,
-            nframes=2,
-            nloc=7,
-            dtype=torch.float64,
-            device=torch.device("cpu"),
-        )
-        fp = sample.named()["fparam"]
-        fp.fill_(1.0)
-
-        traced = trace_graph(model, sample, do_atomic_virial=True)
-        out = traced(*sample.args)
-        ref = model.forward_common_lower_graph(
-            **sample.named(), destination_sorted=True, do_atomic_virial=True
-        )
-        tol = {"rtol": 1e-12, "atol": 1e-12}
-        torch.testing.assert_close(out["energy"], ref["energy_redu"], **tol)
-        torch.testing.assert_close(
-            out["force"], ref["energy_derv_r"].reshape(out["force"].shape), **tol
-        )
-
-        torch.testing.assert_close(
-            out["virial"], ref["energy_derv_c_redu"].reshape(out["virial"].shape), **tol
-        )
-
-        inputs = GraphInputs(**sample.named())
-        compiled_lower = compile_graph(model, inputs, destination_sorted=True)
-        compiled_out = compiled_lower(*inputs.tensor_args())
-        ctol = {"rtol": 1e-10, "atol": 1e-10}
-        torch.testing.assert_close(compiled_out["energy"], ref["energy_redu"], **ctol)
 
     @pytest.mark.parametrize("paired", [False, True])
     @pytest.mark.parametrize("local", [False, True])
@@ -662,272 +610,64 @@ class TestDpa2GraphLower:
         with pytest.raises(NotImplementedError):
             exchange_graph_rows(g1, comm_dict)
 
-
-class TestOwnedNodeMaskEnergyReduction:
-    """``n_local`` (owned-node mask) must exclude ghost rows from the
-    DIFFERENTIATED per-frame energy (each ghost atom is owned -- and counted
-    -- on another rank), while ``atom_energy`` itself stays FULL and the
-    mask is applied BEFORE ``edge_energy_deriv`` differentiates the summed
-    energy (so ``grad(energy, edge_vec)`` only carries owned-energy terms).
-    """
-
-    def setup_method(self) -> None:
-        self.device = env.DEVICE
-        self.natoms = 6
-        self.nt = 2
-        self.type_map = ["foo", "bar"]
-
-        generator = torch.Generator(device=self.device).manual_seed(GLOBAL_SEED)
-        cell = torch.rand(
-            [3, 3], dtype=torch.float64, device=self.device, generator=generator
+    def _domain_inputs(self, model: EnergyModel) -> GraphInputs:
+        """The first four atoms are owned and the last two are ghosts."""
+        batch = build_batch_graph(
+            model, "dense", self.coord, self.atype, self.cell, None
         )
-        cell = (cell + cell.T) + 5.0 * torch.eye(3, device=self.device)
-        self.cell = cell.unsqueeze(0)  # [1, 3, 3]
-        coord = torch.rand(
-            [self.natoms, 3],
-            dtype=torch.float64,
-            device=self.device,
-            generator=generator,
+        return GraphInputs.from_graph(
+            batch.graph, batch.atype, n_local=batch.graph.n_node.new_tensor([4])
         )
-        coord = torch.matmul(coord, cell)
-        self.coord = coord.unsqueeze(0).to(self.device)  # [1, natoms, 3]
-        self.atype = torch.tensor(
-            [[0, 0, 0, 1, 1, 1]], dtype=torch.int64, device=self.device
-        )
-
-    def _make_model(self) -> EnergyModel:
-        ds = _make_dpa2_descriptor(ntypes=self.nt).to(self.device)
-        ft = InvarFitting(
-            "energy",
-            self.nt,
-            ds.get_dim_out(),
-            1,
-            mixed_types=ds.mixed_types(),
-            precision="float64",
-            seed=GLOBAL_SEED,
-        ).to(self.device)
-        return EnergyModel(ds, ft, type_map=self.type_map).to(self.device)
-
-    def _build_graph(self, model: EnergyModel):
-        from deepmd.dpmodel.neighbor.graph import (
-            build_neighbor_graph,
-        )
-
-        box = self.cell.reshape(1, 9)
-        return build_neighbor_graph(self.coord, self.atype, box, model.get_rcut())
 
     def test_owned_mask_energy_reduction(self) -> None:
-        """``energy_redu`` with ``n_local`` == sum(atom_energy[:n_local]);
-        ghost rows of the per-node output are masked to zero (#5758
-        convention -- each ghost atom's fitting output is owned by another
-        rank); ghost rows [n_local:) of the assembled force are NOT all zero
-        (they still receive src-scatter contributions from OWNED centers'
-        edges).
-        """
-        model = self._make_model()
-        model.eval()
-        ng = self._build_graph(model)
-        atype_flat = self.atype.reshape(-1)
-        n_local_val = 4
+        """Differentiate only owned energies, retaining forces on ghost sources."""
+        model = self._make_model().eval()
+        inputs = self._domain_inputs(model)
+        full = inputs._replace(n_local=inputs.n_node).evaluate(model, {})
+        local = inputs.evaluate(model, {})
+        owned = 4
+        atomic = full["atom_energy"]
+        torch.testing.assert_close(full["energy"].squeeze(), atomic.sum())
+        torch.testing.assert_close(local["atom_energy"][:owned], atomic[:owned])
+        assert torch.count_nonzero(local["atom_energy"][owned:]) == 0
+        torch.testing.assert_close(local["energy"].squeeze(), atomic[:owned].sum())
 
-        out_full = model.forward_common_lower_graph(
-            atype_flat,
-            ng.n_node,
-            ng.n_node.clone(),
-            ng.edge_index,
-            ng.edge_vec,
-            ng.edge_mask,
+        # Differentiate the owned subset of an all-owned system independently.
+        delta = self.coord.new_zeros((self.natoms, 3), requires_grad=True)
+        src, dst = inputs.edge_index
+        perturbed = inputs._replace(
+            n_local=inputs.n_node, edge_vec=inputs.edge_vec + delta[src] - delta[dst]
         )
-        n_local = torch.tensor([n_local_val], dtype=torch.int64, device=self.device)
-        out_masked = model.forward_common_lower_graph(
-            atype_flat,
-            ng.n_node,
-            n_local,
-            ng.edge_index,
-            ng.edge_vec,
-            ng.edge_mask,
-        )
+        prediction = perturbed.evaluate(model, {}, request=frozenset({"atom_energy"}))
+        owned_energy = prediction["atom_energy"][:owned].sum()
+        expected = -torch.autograd.grad(owned_energy, delta)[0]
+        torch.testing.assert_close(local["force"], expected, rtol=1e-12, atol=1e-12)
+        assert not torch.allclose(expected[owned:], torch.zeros_like(expected[owned:]))
+        assert not torch.allclose(expected, full["force"])
 
-        # per-node output: owned rows unchanged, ghost rows masked to zero.
-        torch.testing.assert_close(
-            out_masked["energy"].reshape(-1)[:n_local_val],
-            out_full["energy"].reshape(-1)[:n_local_val],
-        )
-        halo_energy = out_masked["energy"].reshape(-1)[n_local_val:]
-        torch.testing.assert_close(halo_energy, torch.zeros_like(halo_energy))
-
-        atom_energy = out_full["energy"].reshape(-1)
-        owned_sum = atom_energy[:n_local_val].sum()
-        torch.testing.assert_close(
-            out_masked["energy_redu"].reshape(-1), owned_sum.reshape(1)
-        )
-
-        # ghost-row partial forces survive (src-side scatter from owned edges).
-        force = out_masked["energy_derv_r"].reshape(self.natoms, 3)
-        halo_force = force[n_local_val:]
-        assert not torch.allclose(halo_force, torch.zeros_like(halo_force)), (
-            "expected nonzero ghost-row partial force from owned-center edges"
-        )
-
-        # ordering check: the masked force must differ from the unmasked
-        # (full-graph) force -- if the mask were applied AFTER
-        # edge_energy_deriv (or not at all), both runs would produce the
-        # identical force since the autograd leaf (edge_vec) is unchanged.
-        force_full = out_full["energy_derv_r"].reshape(self.natoms, 3)
-        assert not torch.allclose(force, force_full), (
-            "masked force must differ from the unmasked force -- the "
-            "owned-node mask must be applied BEFORE edge_energy_deriv"
-        )
-
-    def test_n_local_full_ownership_is_unmasked(self) -> None:
-        """``n_local == n_node`` (every node owned, the single-rank case)
-        reproduces the unmasked reduction exactly: ``energy_redu`` equals the
-        sum of the (unmasked) per-node energies.
-        """
-        model = self._make_model()
-        model.eval()
-        ng = self._build_graph(model)
-        atype_flat = self.atype.reshape(-1)
-
-        out = model.forward_common_lower_graph(
-            atype_flat,
-            ng.n_node,
-            ng.n_node.clone(),
-            ng.edge_index,
-            ng.edge_vec,
-            ng.edge_mask,
-        )
-        torch.testing.assert_close(
-            out["energy_redu"].reshape(-1),
-            out["energy"].reshape(-1).sum().reshape(1),
-        )
-
-
-class TestGraphAparamExtendedAxis:
-    """aparam contract on the (extended-region) graph route.
-
-    The graph ABI carries atomic parameters FLAT on the node axis --
-    ``(N, nda)`` with ``N = sum(n_node)``, the same axis as ``atype``. On
-    extended-region graphs (the multi-rank C++ routes: ``N == nall_real``,
-    owned prefix first, then ghost) the caller must therefore supply an
-    extended-axis aparam with the ghost rows padded -- their fitting outputs
-    are discarded by the owned-node mask, so the padded values are inert.
-    This pins the contract the C++ runtime's ``extend_graph_aparam``
-    (DeepPotPTExpt.cc) implements: an owned-only (nloc-row) aparam and a
-    rectangular ``(nf, nloc, nda)`` aparam must both fail loudly rather
-    than silently misalign parameter rows with nodes.
-    """
-
-    def setup_method(self) -> None:
-        self.device = env.DEVICE
-        self.natoms = 6
-        self.n_local_val = 4
-        self.nt = 2
-        generator = torch.Generator(device=self.device).manual_seed(GLOBAL_SEED)
-        cell = torch.rand(
-            [3, 3], dtype=torch.float64, device=self.device, generator=generator
-        )
-        cell = (cell + cell.T) + 5.0 * torch.eye(3, device=self.device)
-        self.cell = cell.unsqueeze(0)
-        coord = torch.rand(
-            [self.natoms, 3],
-            dtype=torch.float64,
-            device=self.device,
-            generator=generator,
-        )
-        self.coord = torch.matmul(coord, cell).unsqueeze(0).to(self.device)
-        self.atype = torch.tensor(
-            [[0, 0, 0, 1, 1, 1]], dtype=torch.int64, device=self.device
-        )
-
-    def _make_model(self) -> EnergyModel:
-        ds = _make_dpa2_descriptor(ntypes=self.nt).to(self.device)
-        ft = InvarFitting(
-            "energy",
-            self.nt,
-            ds.get_dim_out(),
-            1,
-            mixed_types=ds.mixed_types(),
-            numb_aparam=1,
-            precision="float64",
-            seed=GLOBAL_SEED,
-        ).to(self.device)
-        return EnergyModel(ds, ft, type_map=["foo", "bar"]).to(self.device)
-
-    def _forward(self, model, aparam):
-        from deepmd.dpmodel.neighbor.graph import (
-            build_neighbor_graph,
-        )
-
-        ng = build_neighbor_graph(
-            self.coord, self.atype, self.cell.reshape(1, 9), model.get_rcut()
-        )
-        n_local = torch.tensor(
-            [self.n_local_val], dtype=torch.int64, device=self.device
-        )
-        return model.forward_common_lower_graph(
-            self.atype.reshape(-1),
-            ng.n_node,
-            n_local,
-            ng.edge_index,
-            ng.edge_vec,
-            ng.edge_mask,
-            aparam=aparam,
-        )
-
-    def test_extended_axis_accepted_halo_rows_inert(self) -> None:
-        """Flat extended-axis aparam (``(N, nda)``) runs; ghost-row values are
-        inert for the owned (masked) energy, owned-row values are not.
-        """
-        model = self._make_model()
-        model.eval()
+    def test_extended_aparam(self) -> None:
+        """Only the owned prefix of the atomic parameters enters the energy."""
+        model = self._make_model(numb_aparam=1).eval()
+        inputs = self._domain_inputs(model)
         base = torch.linspace(
             0.1, 0.6, self.natoms, dtype=torch.float64, device=self.device
         ).reshape(self.natoms, 1)
-        out = self._forward(model, base)
 
-        # ghost rows [n_local:) changed -> owned energy identical
+        def energy(parameters: torch.Tensor) -> torch.Tensor:
+            return inputs._replace(aparam=parameters).evaluate(model, {})["energy"]
+
+        expected = energy(base)
+        owned = 4
         halo_bump = base.clone()
-        halo_bump[self.n_local_val :, :] += 7.5
-        out_ghost = self._forward(model, halo_bump)
-        torch.testing.assert_close(out_ghost["energy_redu"], out["energy_redu"])
-
-        # an OWNED row changed -> owned energy must change
+        halo_bump[owned:] += 7.5
+        torch.testing.assert_close(energy(halo_bump), expected)
         owned_bump = base.clone()
-        owned_bump[0, :] += 7.5
-        out_owned = self._forward(model, owned_bump)
-        assert not torch.allclose(out_owned["energy_redu"], out["energy_redu"]), (
-            "owned-row aparam change must reach the owned energy"
-        )
+        owned_bump[0] += 7.5
+        assert not torch.allclose(energy(owned_bump), expected)
 
-    def test_owned_only_axis_fails_loudly(self) -> None:
-        """A flat aparam with only the OWNED rows (``(nloc, nda)`` instead of
-        ``(N, nda)``) must raise -- silently misaligning parameter rows with
-        the N-node axis is the bug the extended-axis contract prevents.
-        """
-        model = self._make_model()
-        model.eval()
-        owned_only = torch.linspace(
-            0.1, 0.4, self.n_local_val, dtype=torch.float64, device=self.device
-        ).reshape(self.n_local_val, 1)
+        # Rectangular per-frame parameters are expanded to the node axis.
+        # Flat parameters already address all nodes, including ghosts.
+        torch.testing.assert_close(energy(base[None]), expected)
+        torch.testing.assert_close(energy(base[None, :owned]), expected)
         with pytest.raises((RuntimeError, ValueError)):
-            self._forward(model, owned_only)
-
-    def test_rectangular_aparam_extends_consistently(self) -> None:
-        """A rectangular ``(nf, nloc, nda)`` aparam on the EXTENDED-region
-        route (``n_local`` present) is expanded by the ragged
-        ``_extend_graph_aparam`` gather (#5758) and must give the same owned
-        energy as the equivalent flat ``(N, nda)`` input; the flat layout
-        stays the canonical trace/export ABI (a rectangular sample would
-        hand ``torch.export`` an unprovable ``N == nf * nloc`` relation --
-        the root cause of the aparam graph-freeze failures).
-        """
-        model = self._make_model()
-        model.eval()
-        flat = torch.linspace(
-            0.1, 0.6, self.natoms, dtype=torch.float64, device=self.device
-        ).reshape(self.natoms, 1)
-        rectangular = flat.reshape(1, self.natoms, 1)
-        out_rect = self._forward(model, rectangular)
-        out_flat = self._forward(model, flat)
-        torch.testing.assert_close(out_rect["energy_redu"], out_flat["energy_redu"])
+            energy(base[:owned])

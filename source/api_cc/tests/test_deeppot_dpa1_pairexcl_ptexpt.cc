@@ -1,22 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Test the C++ model-level pair-exclusion ingestion seam of the pt_expt
-// backend (Task A3/A4).  Two DPA1(attn_layer=0) models with identical weights
-// and model-level pair_exclude_types=[[0,1]] are exported, one through each C++
-// ingestion route:
-//   - deeppot_dpa1_pairexcl_graph.pt2 -> applyPairExclusion (graph route)
-//   - deeppot_dpa1_pairexcl_nlist.pt2 -> applyPairExclusionNlist (dense route)
-// A no-exclusion baseline (deeppot_dpa1_pairexcl_none.pt2, empty exclude table)
-// exercises the identity/pre-change branch of both helpers.
-//
-// Exclusion is a BUILD-time transform (decision #18/A4): the exported .pt2
-// lowers consume pre-excluded inputs (graph edge_mask / dense nlist) and never
-// re-apply it, so the C++ helpers here are the SINGLE application site — these
-// tests are what proves they are load-bearing.  The reference values
-// (.expected sidecars) come from the Python DeepEval of the SAME .pt2, so a
-// 1e-10 match validates the whole chain (pair_exclude_types metadata
-// round-trip + init table build + build-time apply + compiled math).  A
-// separate assertion (excluded energy != baseline energy) proves the exclusion
-// is genuinely active and not silently dropped.
+// Model-level exclusions apply to both full and bounded DPA1 neighborhoods.
+// The two models share weights with a third model that includes O-H pairs.
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -30,14 +14,14 @@
 namespace {
 constexpr const char* kGraphModel =
     "../../tests/infer/deeppot_dpa1_pairexcl_graph.pt2";
-constexpr const char* kNlistModel =
-    "../../tests/infer/deeppot_dpa1_pairexcl_nlist.pt2";
+constexpr const char* kBoundedModel =
+    "../../tests/infer/deeppot_dpa1_pairexcl_bounded.pt2";
 constexpr const char* kNoneModel =
     "../../tests/infer/deeppot_dpa1_pairexcl_none.pt2";
 constexpr const char* kGraphRef =
     "../../tests/infer/deeppot_dpa1_pairexcl_graph.expected";
-constexpr const char* kNlistRef =
-    "../../tests/infer/deeppot_dpa1_pairexcl_nlist.expected";
+constexpr const char* kBoundedRef =
+    "../../tests/infer/deeppot_dpa1_pairexcl_bounded.expected";
 }  // namespace
 
 template <class VALUETYPE>
@@ -49,20 +33,19 @@ class TestInferDpa1PairExclPtExpt : public ::testing::Test {
   std::vector<int> atype = {0, 1, 1, 0, 1, 1};
   std::vector<VALUETYPE> box = {13., 0., 0., 0., 13., 0., 0., 0., 13.};
 
-  // Excluded models (one per ingestion route) + no-exclusion baseline.
   static deepmd::DeepPot dp_graph;
-  static deepmd::DeepPot dp_nlist;
+  static deepmd::DeepPot dp_bounded;
   static deepmd::DeepPot dp_none;
 
   static void SetUpTestSuite() {
     dp_graph.init(kGraphModel);
-    dp_nlist.init(kNlistModel);
+    dp_bounded.init(kBoundedModel);
     dp_none.init(kNoneModel);
   }
 
   static void TearDownTestSuite() {
     dp_graph = deepmd::DeepPot();
-    dp_nlist = deepmd::DeepPot();
+    dp_bounded = deepmd::DeepPot();
     dp_none = deepmd::DeepPot();
   }
 
@@ -117,13 +100,12 @@ class TestInferDpa1PairExclPtExpt : public ::testing::Test {
 template <class VALUETYPE>
 deepmd::DeepPot TestInferDpa1PairExclPtExpt<VALUETYPE>::dp_graph;
 template <class VALUETYPE>
-deepmd::DeepPot TestInferDpa1PairExclPtExpt<VALUETYPE>::dp_nlist;
+deepmd::DeepPot TestInferDpa1PairExclPtExpt<VALUETYPE>::dp_bounded;
 template <class VALUETYPE>
 deepmd::DeepPot TestInferDpa1PairExclPtExpt<VALUETYPE>::dp_none;
 
 TYPED_TEST_SUITE(TestInferDpa1PairExclPtExpt, ValueTypes);
 
-// Graph route: applyPairExclusion at the ingestion seam + compiled exclusion.
 TYPED_TEST(TestInferDpa1PairExclPtExpt, graph_route_matches_python_ref) {
   this->check_against_ref(this->dp_graph, kGraphRef);
   auto types = this->atype;
@@ -135,27 +117,54 @@ TYPED_TEST(TestInferDpa1PairExclPtExpt, graph_route_matches_python_ref) {
                deepmd::deepmd_exception);
 }
 
-// Dense route: applyPairExclusionNlist at the ingestion seam + compiled
-// exclusion.
-TYPED_TEST(TestInferDpa1PairExclPtExpt, nlist_route_matches_python_ref) {
-  this->check_against_ref(this->dp_nlist, kNlistRef);
+TYPED_TEST(TestInferDpa1PairExclPtExpt, bounded_graph_matches_python_ref) {
+  this->check_against_ref(this->dp_bounded, kBoundedRef);
 }
 
-// The two ingestion routes carry the SAME weights and exclusion, so at
-// non-binding sel they must agree bit-for-bit (fp64 ~1e-10).
-TYPED_TEST(TestInferDpa1PairExclPtExpt, graph_equals_nlist_route) {
+// Neither neighborhood truncates the small periodic system.
+TYPED_TEST(TestInferDpa1PairExclPtExpt, full_and_bounded_agree_below_limit) {
   using VALUETYPE = TypeParam;
-  double e_g, e_n;
-  std::vector<VALUETYPE> f_g, v_g, f_n, v_n;
+  double e_g, e_b;
+  std::vector<VALUETYPE> f_g, v_g, f_b, v_b;
   this->dp_graph.compute(e_g, f_g, v_g, this->coord, this->atype, this->box);
-  this->dp_nlist.compute(e_n, f_n, v_n, this->coord, this->atype, this->box);
-  EXPECT_LT(fabs(e_g - e_n), EPSILON);
-  ASSERT_EQ(f_g.size(), f_n.size());
+  this->dp_bounded.compute(e_b, f_b, v_b, this->coord, this->atype, this->box);
+  EXPECT_LT(fabs(e_g - e_b), EPSILON);
+  ASSERT_EQ(f_g.size(), f_b.size());
   for (size_t ii = 0; ii < f_g.size(); ++ii) {
-    EXPECT_LT(fabs(f_g[ii] - f_n[ii]), EPSILON);
+    EXPECT_LT(fabs(f_g[ii] - f_b[ii]), EPSILON);
   }
   for (int ii = 0; ii < 9; ++ii) {
-    EXPECT_LT(fabs(v_g[ii] - v_n[ii]), EPSILON);
+    EXPECT_LT(fabs(v_g[ii] - v_b[ii]), EPSILON);
+  }
+}
+
+TYPED_TEST(TestInferDpa1PairExclPtExpt, standalone_exclusion_before_selection) {
+  using VALUETYPE = TypeParam;
+  // Center 0 has 29 nearby O neighbors. The last O fills slot 30 even
+  // when the excluded H is closer or precedes it in a distance tie.
+  std::vector<TypeParam> coord(31 * 3, 0);
+  std::vector<int> types(31, 0);
+  for (int i = 1; i <= 29; ++i) {
+    coord[3 * i + 1] = TypeParam(i) / 16;
+    coord[3 * i + 2] = TypeParam(i) / 64;
+  }
+  types[30] = 1;
+  coord[3 * 30] = 2;
+  const auto center_energy = [&](deepmd::DeepPot& model) {
+    double energy;
+    std::vector<TypeParam> force, virial, atom_energy, atom_virial;
+    model.compute(energy, force, virial, atom_energy, atom_virial, coord, types,
+                  {});
+    return atom_energy.at(0);
+  };
+  const auto without_last = center_energy(this->dp_graph);
+  coord.insert(coord.end(), {-2, 0, 0});
+  types.push_back(0);
+  const auto with_last = center_energy(this->dp_graph);
+  ASSERT_GT(std::abs(with_last - without_last), EPSILON);
+  for (TypeParam offset : {-0.125, 0., 0.125}) {
+    coord[3 * 30] = 2 + offset;
+    EXPECT_NEAR(center_energy(this->dp_bounded), with_last, EPSILON);
   }
 }
 
@@ -185,8 +194,8 @@ TYPED_TEST(TestInferDpa1PairExclPtExpt, selection_on_cached_candidates) {
     if (ago) {
       coord[31 * 3 + 1] = -2.75;
     }
-    this->dp_nlist.compute(energy, force, virial, coord, types, {}, 32, list,
-                           ago);
+    this->dp_bounded.compute(energy, force, virial, coord, types, {}, 32, list,
+                             ago);
     ASSERT_EQ(force.size(), coord.size());
     EXPECT_EQ(force[3], 0);
     EXPECT_EQ(force[(31 + ago) * 3 + 1], 0);
@@ -194,20 +203,16 @@ TYPED_TEST(TestInferDpa1PairExclPtExpt, selection_on_cached_candidates) {
   }
 }
 
-// The no-exclusion baseline exercises the EMPTY-table (identity) branch of the
-// C++ helpers; it must run cleanly and produce an energy that DIFFERS from the
-// excluded models (proving pair_exclude_types is genuinely active, not
-// dropped).
 TYPED_TEST(TestInferDpa1PairExclPtExpt, exclusion_is_active_vs_baseline) {
   using VALUETYPE = TypeParam;
-  double e_none, e_g, e_n;
+  double e_none, e_g, e_b;
   std::vector<VALUETYPE> f, v;
   this->dp_none.compute(e_none, f, v, this->coord, this->atype, this->box);
   this->dp_graph.compute(e_g, f, v, this->coord, this->atype, this->box);
-  this->dp_nlist.compute(e_n, f, v, this->coord, this->atype, this->box);
+  this->dp_bounded.compute(e_b, f, v, this->coord, this->atype, this->box);
 
   EXPECT_TRUE(std::isfinite(e_none));
   // Excluding all O-H pairs changes the energy well above the fp64 tolerance.
   EXPECT_GT(fabs(e_g - e_none), 1e-6);
-  EXPECT_GT(fabs(e_n - e_none), 1e-6);
+  EXPECT_GT(fabs(e_b - e_none), 1e-6);
 }

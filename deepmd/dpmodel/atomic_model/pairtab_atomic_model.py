@@ -12,9 +12,14 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
     xp_take_first_n,
+    xp_take_rows,
 )
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_sqrt,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    segment_sum,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
@@ -165,12 +170,20 @@ class PairTabAtomicModel(BaseAtomicModel):
         # to match DPA1 and DPA2.
         return True
 
+    def supports_ranked_graph(self) -> bool:
+        """Evaluate the selected mixed neighborhood of each center."""
+        return True
+
+    def ranked_edge_precision(self) -> None:
+        """Compute separations at the precision of the input coordinates."""
+        return None
+
     def has_message_passing(self) -> bool:
         """Returns whether the atomic model has message passing."""
         return False
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the atomic model needs sorted nlist when using `forward_lower`."""
+        """Pair energies are independent of the selected neighbors' order."""
         return False
 
     def change_type_map(
@@ -280,6 +293,29 @@ class PairTabAtomicModel(BaseAtomicModel):
             valid,
         )
         return {"energy": 0.5 * xp.sum(energy, axis=-1, keepdims=True)}
+
+    def forward_atomic_graph(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        fparam: Array | None = None,
+        aparam: Array | None = None,
+        charge_spin: Array | None = None,
+        spin: Array | None = None,
+        comm_dict: dict | None = None,
+        topologies: dict[str, Any] | None = None,
+        node_mask: Array | None = None,
+    ) -> dict[str, Array]:
+        """Sum directed pair half-energies at their centers on the flat node axis."""
+        self.check_graph_selection(graph)
+        src, dst = graph.edge_index[0], graph.edge_index[1]
+        energy = self._pair_energies(
+            xp_take_rows(atype, dst),
+            xp_take_rows(atype, src),
+            pair_distances(graph.edge_vec),
+            graph.edge_mask,
+        )
+        return {"energy": 0.5 * segment_sum(energy[:, None], dst, atype.shape[0])}
 
     def _pair_energies(
         self, i_type: Array, j_type: Array, rr: Array, valid: Array

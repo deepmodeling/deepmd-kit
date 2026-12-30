@@ -21,11 +21,11 @@ in the DeePMD-kit repository under `skills/`.
   The skill uses progressive disclosure: the top-level workflow handles common
   training steps and model selection, while model-specific configuration lives
   under `skills/deepmd-train/models/` and is read only after a model is chosen.
-  Current references include DPA3, DPA4/SeZM, DPA4C, and se_e2_a.
+  References cover DPA3, DPA4/SeZM, DPA4.5, DPA4C and `se_e2_a`.
 - `deepmd-finetune-dpa3`: Adapt a compatible single-task or multi-task DPA3
   checkpoint to your dataset.
-- `deepmd-finetune-dpa4`: Fine-tune DPA4/SeZM checkpoints, validate the results
-  and export to `.pt2`.
+- `deepmd-finetune-dpa4`: Fine-tune DPA4 or DPA4.5 checkpoints, validate the
+  results and export to `.pt2`.
 - `deepmd-python-inference`: Run Python and CLI inference with trained or
   frozen DeePMD-kit models, including DPA4/SeZM `.pt2` archives and energy,
   force, virial, descriptor, embedding, and model-deviation workflows.

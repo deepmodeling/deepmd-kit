@@ -58,14 +58,11 @@ void reject_unsupported_parametric_inputs(const std::vector<VALUETYPE>& fparam,
 }  // namespace
 
 NativeSpinPTExpt::NativeSpinPTExpt(ptexpt::ModelPackage& package) {
-  canonical_abi_ = package.program.kind == ptexpt::kCanonicalLowerKind;
-  if (!canonical_abi_ && package.program.kind != "graph") {
+  if (package.program.bounded) {
     throw deepmd_exception(
-        std::string("a native-spin artifact must declare lower_input_kind "
-                    "'graph' or '") +
-        ptexpt::kCanonicalLowerKind + "', but this archive declares '" +
-        package.program.kind + "'.");
+        "NativeSpinPTExpt requires a graph with complete neighborhoods.");
   }
+  canonical_abi_ = package.program.kind == ptexpt::kCanonicalLowerKind;
   if (!package.program.do_atomic_virial) {
     throw deepmd_exception(
         "native-spin graph artifacts must be exported with the per-atom "
@@ -199,8 +196,11 @@ void NativeSpinPTExpt::compute(ENERGYVTYPE& ener,
   const torch::Device device = gpu_enabled ? torch::Device(torch::kCUDA, gpu_id)
                                            : torch::Device(torch::kCPU);
   ptexpt::check_frame_size("spin", spin.size(), atype.size() * 3);
+  const bool multi_rank = (lmp_list.nprocs > 1);
+  const bool exchange = multi_rank && graph_main_halo_;
+  const auto* world = exchange ? lmp_list.world : nullptr;
   ptexpt::ExternalFrame<VALUETYPE> frame(coord, atype, aparam, nghost, ntypes,
-                                         daparam);
+                                         daparam, exchange);
   const int nloc = frame.owned;
   const int nall_real = frame.total;
 
@@ -208,13 +208,12 @@ void NativeSpinPTExpt::compute(ENERGYVTYPE& ener,
   // ghost force and magnetic force rows survive for the reverse
   // communication; a single rank folds ghosts onto their local owners, which
   // needs the LAMMPS atom map to resolve an owner.
-  const bool multi_rank = (lmp_list.nprocs > 1);
   if (!multi_rank && frame.ghosts > 0 && !lmp_list.mapping) {
     throw deepmd_exception(
         "Single-rank inference with ghosts requires 'atom_modify map yes' "
         "or an explicit InputNlist.mapping to resolve their local owners.");
   }
-  if (multi_rank && graph_main_halo_ && lmp_list.world == nullptr) {
+  if (exchange && !world) {
     throw deepmd::deepmd_exception(
         "a model with further message-passing blocks exchanges the features "
         "of ghost atoms between the ranks of a decomposed system through "
@@ -238,8 +237,10 @@ void NativeSpinPTExpt::compute(ENERGYVTYPE& ener,
   const auto spin_tensor = ptexpt::cartesian_tensor(
       moments, device, canonical_abi_ ? torch::kFloat32 : torch::kFloat64);
   if (ago == 0) {
+    const auto layout =
+        multi_rank ? ptexpt::SourceRows::Extended : ptexpt::SourceRows::Folded;
     auto topology =
-        frame.skin(lmp_list, nghost, canonical_requires_reciprocal_);
+        frame.skin(lmp_list, nghost, layout, canonical_requires_reciprocal_);
     if (device_compact) {
       std::tie(edge_index_tensor, edge_index_ext_tensor) =
           uploadSkinTopology(topology, device);
@@ -251,8 +252,6 @@ void NativeSpinPTExpt::compute(ENERGYVTYPE& ener,
     owned_count_tensor_ =
         multi_rank ? torch::full({1}, nloc, options) : node_count_tensor_;
   }
-  const bool exchange = multi_rank && graph_main_halo_;
-  const auto* world = exchange ? lmp_list.world : nullptr;
   std::optional<ptexpt::HaloTensors> halo;
   if (exchange) {
     halo = ptexpt::halo_tensors(lmp_list, frame.selected, nloc, device);
@@ -283,9 +282,9 @@ void NativeSpinPTExpt::compute(ENERGYVTYPE& ener,
                                    halo ? &*halo : nullptr);
   }
 
-  const ptexpt::FrameOutputs outputs{output_map, nloc, true, multi_rank};
-  outputs.copy({frame.original, atype.size(), 0, /*fold=*/false}, ener, force,
-               virial, atom_energy, atom_virial, atomic, &force_mag);
+  const ptexpt::FrameOutputs outputs{output_map, nloc, multi_rank};
+  outputs.copy({frame.original, atype.size()}, ener, force, virial, atom_energy,
+               atom_virial, atomic, &force_mag);
 }
 
 template void NativeSpinPTExpt::compute<double, std::vector<ENERGYTYPE>>(
@@ -376,7 +375,8 @@ void NativeSpinPTExpt::compute_frame(ENERGYVTYPE& ener,
                                      const bool atomic) {
   const torch::Device device = gpu_enabled ? torch::Device(torch::kCUDA, gpu_id)
                                            : torch::Device(torch::kCPU);
-  ptexpt::StandaloneFrame frame(coord, atype, box, ntypes, rcut);
+  ptexpt::StandaloneFrame frame(coord, atype, box, ntypes, rcut,
+                                /*ranked=*/false);
   const int nloc = frame.owned;
   std::vector<VALUETYPE> local_spin, local_aparam;
   const auto& moments = frame.local_field("spin", spin, 3, local_spin);
@@ -399,9 +399,9 @@ void NativeSpinPTExpt::compute_frame(ENERGYVTYPE& ener,
   const auto output_map = run_graph_payload(
       graph, nloc, nloc, spin_tensor, fparam, params, charge_spin, atomic);
 
-  const ptexpt::FrameOutputs outputs{output_map, nloc, true};
-  outputs.copy({frame.mapping, atype.size(), 0, /*fold=*/true}, ener, force,
-               virial, atom_energy, atom_virial, atomic, &force_mag);
+  const ptexpt::FrameOutputs outputs{output_map, nloc};
+  outputs.copy({frame.mapping, atype.size()}, ener, force, virial, atom_energy,
+               atom_virial, atomic, &force_mag);
 }
 
 template void NativeSpinPTExpt::compute<double, std::vector<ENERGYTYPE>>(

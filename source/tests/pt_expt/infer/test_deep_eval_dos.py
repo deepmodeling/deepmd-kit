@@ -76,6 +76,12 @@ class TestDeepEvalDOS(unittest.TestCase):
         coords = np.arange(12, dtype=np.float64).reshape(1, 4, 3) * 0.3
         cells = (np.eye(3) * 10.0).reshape(1, 9)
         atypes = np.array([[0, 1, 0, 1]], dtype=np.int32)
+        device = next(self.model.parameters()).device
+        reference = self.model(
+            torch.as_tensor(coords, device=device),
+            torch.as_tensor(atypes, dtype=torch.long, device=device),
+            torch.as_tensor(cells, device=device),
+        )
         for suffix, dp in self.dps.items():
             with self.subTest(suffix=suffix):
                 self.assertEqual(
@@ -86,6 +92,13 @@ class TestDeepEvalDOS(unittest.TestCase):
                 dos, atom_dos = dp.eval(coords, cells, atypes, atomic=True)
                 self.assertEqual(dos.shape, (1, self.numb_dos))
                 self.assertEqual(atom_dos.shape, (1, 4, self.numb_dos))
+                for key, value in (("dos", dos), ("atom_dos", atom_dos)):
+                    np.testing.assert_allclose(
+                        value,
+                        reference[key].detach().cpu().numpy(),
+                        rtol=1e-10,
+                        atol=1e-10,
+                    )
 
 
 if __name__ == "__main__":

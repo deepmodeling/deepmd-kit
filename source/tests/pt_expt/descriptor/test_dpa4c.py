@@ -373,7 +373,6 @@ class TestDPA4C:
     def test_dense_adapter_rejects_cross_rank_communication(self) -> None:
         descriptor = self.build(n_blocks=2).eval()
         coord, atype, mapping, nlist = self._inputs(self.coord)
-        assert not descriptor.dense_lower_supports_comm()
         with pytest.raises(NotImplementedError, match="graph lower"):
             descriptor(coord, atype, nlist, mapping=mapping, comm_dict={})
 

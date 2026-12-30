@@ -136,6 +136,8 @@ def map_stat_sampler(
 
         return StatSample(rows, supplement)
 
+    # The descriptor needs to check query coverage before drawing a sample.
+    sample.query_type = getattr(sampler, "query_type", None)
     return sample
 
 

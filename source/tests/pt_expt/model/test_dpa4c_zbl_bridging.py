@@ -28,6 +28,9 @@ from deepmd.dpmodel.atomic_model.inner_potential import (
 from deepmd.dpmodel.elements.radii import (
     covalent_radii_from_type_map,
 )
+from deepmd.dpmodel.model.base_model import (
+    model_uses_bounded_neighbors,
+)
 from deepmd.pt_expt.export.metadata import (
     Communication,
     communication,
@@ -44,9 +47,6 @@ from deepmd.pt_expt.model.dp_linear_model import (
 )
 from deepmd.pt_expt.model.get_model import (
     get_model,
-)
-from deepmd.pt_expt.model.graph_lower import (
-    model_uses_graph_lower,
 )
 from deepmd.pt_expt.model.state import (
     ModelState,
@@ -336,7 +336,7 @@ class TestDPA4CZBLBridging:
         # covalent bond length of every pair.
         assert learned.descriptor.contact_clamp.inner == CLAMP
         assert potential.truncation == DEFAULT_TRUNCATION
-        assert model_uses_graph_lower(self.model)
+        assert not model_uses_bounded_neighbors(self.model)
         # DPA4C exchanges no node features, so bridging needs no with-comm
         # artifact.
         assert communication(self.model, "graph") is Communication.LOCAL

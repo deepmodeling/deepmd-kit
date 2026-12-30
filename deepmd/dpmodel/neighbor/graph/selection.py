@@ -37,6 +37,7 @@ from .pairs import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Iterable,
         Iterator,
         Sequence,
     )
@@ -58,6 +59,16 @@ class TypeSlots(NamedTuple):
     count: Array
 
 
+def neighbor_order(dst: Array, distance: Array, n_nodes: int) -> tuple[Array, Array]:
+    """Return stable center-distance order and the rank within each sorted row."""
+    xp = array_api_compat.array_namespace(distance)
+    by_distance = xp.argsort(distance, stable=True)
+    centers = xp_take_rows(dst, by_distance)
+    order, rows = masked_endpoint_csr(centers, None, n_nodes)
+    rank = xp_index_iota(order) - xp_take_rows(rows, xp_take_rows(centers, order))
+    return xp_take_rows(by_distance, order), rank
+
+
 def nearest_neighbors(dst: Array, distance: Array, n_nodes: int, limit: int) -> Array:
     """Return center-grouped edge IDs in order of increasing distance.
 
@@ -65,12 +76,8 @@ def nearest_neighbors(dst: Array, distance: Array, n_nodes: int, limit: int) -> 
     Pair exclusions apply to this selection without replacing excluded edges.
     """
     xp = array_api_compat.array_namespace(distance)
-    by_distance = xp.argsort(distance, stable=True)
-    centers = xp_take_rows(dst, by_distance)
-    order, rows = masked_endpoint_csr(centers, None, n_nodes)
-    rank = xp_index_iota(order) - xp_take_rows(rows, xp_take_rows(centers, order))
-    selected = xp.nonzero(rank < limit)[0]
-    return xp_take_rows(by_distance, xp_take_rows(order, selected))
+    order, rank = neighbor_order(dst, distance, n_nodes)
+    return xp_take_rows(order, xp.nonzero(rank < limit)[0])
 
 
 def rank_candidate_rows(
@@ -243,6 +250,29 @@ def ordered_edge_view(graph: NeighborGraph, ids: Array) -> NeighborGraph:
     )
 
 
+def full_graph_views(
+    graph: NeighborGraph, rcut: float, child_cutoffs: Iterable[float]
+) -> dict[float, NeighborGraph]:
+    """Share full-cutoff views across components on the same node axis.
+
+    Shorter cutoffs mask edges before normalization and attention. Molecular
+    components consume the entire frame independently of the local cutoff.
+    """
+    views = {rcut: graph}
+    distance = None
+    for radius in child_cutoffs:
+        if radius in views:
+            continue
+        if graph.coord is not None:
+            views[radius] = graph
+            continue
+        if distance is None:
+            xp = array_api_compat.array_namespace(graph.edge_vec)
+            distance = xp.linalg.vector_norm(graph.edge_vec, axis=-1)
+        views[radius] = graph.mask_edges(distance <= radius)
+    return views
+
+
 def ranked_graph_view(
     graph: NeighborGraph,
     limit: int,
@@ -310,6 +340,36 @@ def ranked_graph_view(
     )
 
 
+def _species_rows(
+    dst: Array,
+    valid: Array,
+    src_type: Array,
+    n_nodes: int,
+    sel: Sequence[int],
+) -> Iterator[tuple[Array, Array, Array]]:
+    """Yield selected masks, slot numbers and counts in center order."""
+    xp = array_api_compat.array_namespace(dst)
+    rows = _row_ptr(dst, n_nodes)
+    for species, width in enumerate(sel):
+        active = valid & (src_type == species)
+        position, starts = _masked_positions(active, rows)
+        slot = position - xp_take_rows(starts, dst)
+        count = xp.clip(starts[1:] - starts[:-1], max=width)
+        yield active & (slot < width), slot, count
+
+
+def ordered_type_mask(graph: NeighborGraph, atype: Array, sel: Sequence[int]) -> Array:
+    """Apply species quotas to center-ordered images without compacting each type."""
+    xp = array_api_compat.array_namespace(atype)
+    src_type = xp_take_rows(atype, graph.edge_index[0, :])
+    selected = xp.zeros_like(graph.edge_mask)
+    for active, _, _ in _species_rows(
+        graph.edge_index[1, :], graph.edge_mask, src_type, atype.shape[0], sel
+    ):
+        selected = selected | active
+    return selected
+
+
 def type_slots(
     graph: NeighborGraph, atype: Array, sel: Sequence[int]
 ) -> Iterator[TypeSlots]:
@@ -317,13 +377,8 @@ def type_slots(
     xp = array_api_compat.array_namespace(atype)
     src_type = xp_take_rows(atype, graph.edge_index[0, :])
     dst, valid, src_type, order = _center_order(graph, src_type)
-    rows = _row_ptr(dst, atype.shape[0])
-    for species, width in enumerate(sel):
-        active = valid & (src_type == species)
-        position, starts = _masked_positions(active, rows)
-        slot = position - xp_take_rows(starts, dst)
-        edges = xp.nonzero(active & (slot < width))[0]
-        count = xp.clip(starts[1:] - starts[:-1], max=width)
+    for active, slot, count in _species_rows(dst, valid, src_type, atype.shape[0], sel):
+        edges = xp.nonzero(active)[0]
         ids = xp_take_rows(order, edges) if order is not None else edges
         yield TypeSlots(ids, xp_take_rows(slot, edges), count)
 
@@ -338,79 +393,108 @@ def subslots(graph: NeighborGraph, slots: TypeSlots, keep: Array) -> TypeSlots:
     return TypeSlots(edges, xp_take_rows(slots.slot, ids), rows[1:] - rows[:-1])
 
 
-def frame_first_index(n_node: Array, n_total: int) -> Array:
-    """Identify the first node of each node's frame on a flat axis."""
-    xp = array_api_compat.array_namespace(n_node)
-    frame = frame_id_from_n_node(n_node, n_total=n_total)
-    return xp_take_rows(xp.cumulative_sum(n_node) - n_node, frame)
+def vacant_neighbor_types(graph: NeighborGraph, atype: Array, dst: Array) -> Array:
+    """Return the embedding type of each vacant mixed slot.
+
+    Query neighborhoods use the reserved query type for every center,
+    including atoms whose features propagate to queries. Atomic neighborhoods
+    read column zero of the center's own frame. Molecular packing removes
+    padding, but a padded first column still supplies type zero.
+    """
+    xp = array_api_compat.array_namespace(atype)
+    if graph.selection is not None and graph.selection.vacant_type is not None:
+        return xp.full_like(dst, graph.selection.vacant_type, dtype=atype.dtype)
+    nodes = graph.n_node
+    frame = frame_id_from_n_node(nodes, n_total=atype.shape[0])
+    frame = xp_take_rows(frame, dst)
+    first = xp_take_rows(atype, xp_take_rows(xp.cumulative_sum(nodes) - nodes, frame))
+    if graph.token_mask is not None:
+        valid = xp_take_rows(graph.token_mask[:, 1], frame)
+        first = xp.where(valid, first, xp.zeros_like(first))
+    return first
 
 
 def _vacant_intervals(
-    dst: Array,
     count: Array,
     slot: Array | None,
     atype: Array,
     width: int,
 ) -> tuple[Array, Array, Array]:
     """Return each vacancy interval in the flattened type-by-slot table."""
-    xp = array_api_compat.array_namespace(dst)
+    xp = array_api_compat.array_namespace(count)
     centers = xp_index_iota(count)
     base = xp.astype(atype, xp.int64, copy=False) * width
     if slot is None:
         return centers, base + count, base + width
 
-    # Model exclusions can leave holes in a mixed neighborhood. A boundary
-    # after the final slot of each center separates adjacent centers' gaps.
-    stride = width + 1
-    end = xp.sort(xp.concat((dst * stride + slot, centers * stride + width)))
-    # A fixed origin keeps the exclusive boundary axis the same length as
-    # the sorted stream, including when the entire partition is empty.
-    origin = xp.zeros((1,), dtype=end.dtype, device=array_api_compat.device(end))
-    start = xp.concat((origin, end + 1))[:-1]
-    centers = end // stride
-    offset = xp_take_rows(base, centers) - centers * stride
-    return centers, start + offset, end + offset
+    # Each occupied slot closes a gap. One additional boundary per center
+    # closes the final gap, including the entire row of an isolated center.
+    # Inserting these boundaries shifts the occupied indices by the number
+    # of preceding centers, while preserving their original rank order.
+    tails = xp.cumulative_sum(count) + centers
+    padded = xp.concat((slot, xp.full_like(count, width)))
+    position = xp_index_iota(padded)
+    owner = xp.searchsorted(tails, position)
+    final = position == xp_take_rows(tails, owner)
+    rank = xp_take_rows(padded, position - owner)
+    end = xp.where(final, width, rank)
+    following = xp.where(final, 0, rank + 1)
+    origin = xp.zeros((1,), dtype=rank.dtype, device=array_api_compat.device(rank))
+    start = xp.concat((origin, following))[:-1]
+    offset = xp_take_rows(base, owner)
+    return owner, start + offset, end + offset
 
 
 def vacant_rows(
-    dst: Array,
     count: Array,
     slot: Array | None,
     atype: Array,
     empty: Array,
-    *,
-    include_zero: bool = False,
 ) -> tuple[Array, Array, Array, Array] | None:
     """Return owners, values, counts and first slots of equal vacant runs.
 
-    A missing slot reads the corresponding row of the table with shape
-    (ntypes, width, channels). Omit zero rows only when the output contracts
-    with the row itself and its embedding cannot affect another message.
+    Occupied slots are ordered by center and rank, with ``count`` entries
+    per center. A missing slot reads the corresponding row of the table with shape
+    (ntypes, width, channels). Only nonzero rows contribute to the moment
+    contraction.
     """
+    # Each occupied position is unique. At capacity every slot is present.
+    capacity = count.shape[0] * empty.shape[1]
+    if (
+        slot is not None
+        and isinstance(slot.shape[0], int)
+        and isinstance(capacity, int)
+        and slot.shape[0] == capacity
+    ):
+        return None
     xp = array_api_compat.array_namespace(empty)
-    active = (
-        xp.ones_like(empty[:, :, 0], dtype=xp.bool)
-        if include_zero
-        else xp.any(empty != 0, axis=-1)
-    )
+    active = xp.any(empty != 0, axis=-1)
     change = xp.any(empty[:, 1:, :] != empty[:, :-1, :], axis=-1)
     boundary = xp.ones_like(active[:, :1])
     starts = active & xp.concat((boundary, change), axis=1)
-    (begin,) = xp.nonzero(xp.reshape(starts, (-1,)))
-    if isinstance(begin.shape[0], int) and begin.shape[0] == 0:
-        return None
     ends = active & xp.concat((change, boundary), axis=1)
-    (last,) = xp.nonzero(xp.reshape(ends, (-1,)))
-    stop = last + 1
 
-    # Intersect intervals of vacant slots with runs of equal rows.
-    center, lo, hi = _vacant_intervals(dst, count, slot, atype, empty.shape[1])
-    first = xp.searchsorted(stop, lo, side="right")
-    limit = xp.searchsorted(begin, hi, side="left")
+    def prefix(mask: Array) -> Array:
+        flags = xp.astype(xp.reshape(mask, (-1,)), xp.int64)
+        return xp.cumulative_sum(flags, include_initial=True)
+
+    # A gap [lo, hi) intersects the runs starting before hi, except those
+    # ending before lo. Prefix counts give both bounds on the run index.
+    begin, stop = prefix(starts), prefix(ends)
+    center, lo, hi = _vacant_intervals(count, slot, atype, empty.shape[1])
+    first = xp_take_rows(stop, lo)
+    limit = xp_take_rows(begin, hi)
     size = xp.where(hi > lo, limit - first, xp.zeros_like(first))
     gap, run = expand_ranges(limit, size)
-    left = xp.maximum(xp_take_rows(begin, run), xp_take_rows(lo, gap))
-    right = xp.minimum(xp_take_rows(stop, run), xp_take_rows(hi, gap))
+    if isinstance(gap.shape[0], int) and gap.shape[0] == 0:
+        return None
+
+    # Only the interior boundaries separate slots. Inverting the two
+    # prefix counts returns the first and last slot of each intersecting run.
+    start = xp.searchsorted(begin[1:-1], run, side="right")
+    end = xp.searchsorted(stop[1:-1], run, side="right") + 1
+    left = xp.maximum(start, xp_take_rows(lo, gap))
+    right = xp.minimum(end, xp_take_rows(hi, gap))
     extra = xp_take_rows(xp.reshape(empty, (-1, empty.shape[-1])), left)
     owner = xp_take_rows(center, gap)
     return owner, extra, right - left, left % empty.shape[1]

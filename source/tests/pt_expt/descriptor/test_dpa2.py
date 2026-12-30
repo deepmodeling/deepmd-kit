@@ -1,13 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
-import numpy as np
 import pytest
-import torch
-from torch.fx.experimental.proxy_tensor import (
-    make_fx,
-)
 
-from deepmd.dpmodel.descriptor.dpa2 import DescrptDPA2 as DPDescrptDPA2
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -18,426 +12,140 @@ from deepmd.pt_expt.descriptor.dpa2 import (
 from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.runtime.env import (
-    PRECISION_DICT,
-)
 from deepmd.utils.citation import (
     model_citation_keys,
 )
 
-from ...common.test_mixins import (
-    TestCaseSingleFrameWithNlist,
-    get_tols,
-)
 from ...seed import (
     GLOBAL_SEED,
 )
-from ..export_helpers import (
-    export_save_load_and_compare,
-    make_descriptor_dynamic_shapes,
+from .descriptor_cases import (
+    NSEL,
+    NTYPES,
+    RCUT,
+    RCUT_SMTH,
+    check_compression,
+    check_consistency,
+    check_export,
+    check_gradients,
+    set_statistics,
 )
 
 
-class TestDescrptDPA2(TestCaseSingleFrameWithNlist):
-    def setup_method(self) -> None:
-        TestCaseSingleFrameWithNlist.setUp(self)
-        self.device = env.DEVICE
-
-    @pytest.mark.parametrize(
-        ("mode", "conv", "drrd", "grrg", "attention", "style", "econf", "split_g1"),
-        [
-            ("concat", True, True, True, True, "res_avg", False, True),
-            ("concat", False, False, False, False, "res_residual", True, False),
-            ("concat", True, True, False, False, "res_avg", True, True),
-            ("concat", False, False, True, True, "res_residual", False, False),
-            ("strip", True, False, False, True, "res_avg", True, False),
-            ("strip", False, True, True, False, "res_residual", False, True),
-            ("strip", True, False, True, False, "res_residual", True, True),
-            ("strip", False, True, False, True, "res_avg", False, False),
-        ],
+def _descriptor(
+    precision: str,
+    *,
+    mode: str = "concat",
+    conv: bool = True,
+    drrd: bool = True,
+    grrg: bool = True,
+    attention: bool = True,
+    style: str = "res_avg",
+    econf: bool = False,
+    split_g1: bool = True,
+) -> DescrptDPA2:
+    repinit = RepinitArgs(
+        rcut=RCUT,
+        rcut_smth=RCUT_SMTH,
+        nsel=[NSEL],
+        tebd_input_mode=mode,
+        set_davg_zero=True,
     )
-    def test_consistency(
-        self,
-        mode: str,
-        conv: bool,
-        drrd: bool,
-        grrg: bool,
-        attention: bool,
-        style: str,
-        econf: bool,
-        split_g1: bool,
-    ) -> None:
-        prec = "float64"
-        rng = np.random.default_rng(GLOBAL_SEED)
-        _, _, nnei = self.nlist.shape
-        davg = rng.normal(size=(self.nt, nnei, 4))
-        dstd = rng.normal(size=(self.nt, nnei, 4))
-        davg_2 = rng.normal(size=(self.nt, nnei // 2, 4))
-        dstd_2 = rng.normal(size=(self.nt, nnei // 2, 4))
-        dstd = 0.1 + np.abs(dstd)
-        dstd_2 = 0.1 + np.abs(dstd_2)
+    repformer = RepformerArgs(
+        rcut=RCUT / 2,
+        rcut_smth=RCUT_SMTH,
+        nsel=NSEL // 2,
+        nlayers=3,
+        g1_dim=20,
+        g2_dim=10,
+        axis_neuron=4,
+        update_g1_has_conv=conv,
+        update_g1_has_drrd=drrd,
+        update_g1_has_grrg=grrg,
+        update_g1_has_attn=False,
+        update_g2_has_g1g1=False,
+        update_g2_has_attn=attention,
+        update_h2=False,
+        attn1_hidden=20,
+        attn1_nhead=2,
+        attn2_hidden=10,
+        attn2_nhead=2,
+        attn2_has_gate=True,
+        update_style=style,
+        set_davg_zero=True,
+        use_sqrt_nnei=split_g1,
+        g1_out_conv=split_g1,
+        g1_out_mlp=split_g1,
+    )
+    return DescrptDPA2(
+        NTYPES,
+        repinit=repinit,
+        repformer=repformer,
+        smooth=True,
+        add_tebd_to_repinit_out=False,
+        precision=precision,
+        use_econf_tebd=econf,
+        type_map=["O", "H"] if econf else None,
+        seed=GLOBAL_SEED,
+    ).to(env.DEVICE)
 
-        dtype = PRECISION_DICT[prec]
-        rtol, _ = get_tols(prec)
-        atol = 1e-8
 
-        repinit = RepinitArgs(
-            rcut=self.rcut,
-            rcut_smth=self.rcut_smth,
-            nsel=self.sel_mix,
-            tebd_input_mode=mode,
-            set_davg_zero=True,
-        )
-        repformer = RepformerArgs(
-            rcut=self.rcut / 2,
-            rcut_smth=self.rcut_smth,
-            nsel=nnei // 2,
-            nlayers=3,
-            g1_dim=20,
-            g2_dim=10,
-            axis_neuron=4,
-            update_g1_has_conv=conv,
-            update_g1_has_drrd=drrd,
-            update_g1_has_grrg=grrg,
-            update_g1_has_attn=False,
-            update_g2_has_g1g1=False,
-            update_g2_has_attn=attention,
-            update_h2=False,
-            attn1_hidden=20,
-            attn1_nhead=2,
-            attn2_hidden=10,
-            attn2_nhead=2,
-            attn2_has_gate=True,
-            update_style=style,
-            set_davg_zero=True,
-            use_sqrt_nnei=split_g1,
-            g1_out_conv=split_g1,
-            g1_out_mlp=split_g1,
-        )
+@pytest.mark.parametrize(
+    ("mode", "conv", "drrd", "grrg", "attention", "style", "econf", "split_g1"),
+    [
+        ("concat", True, True, True, True, "res_avg", False, True),
+        ("concat", False, False, False, False, "res_residual", True, False),
+        ("concat", True, True, False, False, "res_avg", True, True),
+        ("concat", False, False, True, True, "res_residual", False, False),
+        ("strip", True, False, False, True, "res_avg", True, False),
+        ("strip", False, True, True, False, "res_residual", False, True),
+        ("strip", True, False, True, False, "res_residual", True, True),
+        ("strip", False, True, False, True, "res_avg", False, False),
+    ],
+)
+def test_consistency(
+    mode: str,
+    conv: bool,
+    drrd: bool,
+    grrg: bool,
+    attention: bool,
+    style: str,
+    econf: bool,
+    split_g1: bool,
+) -> None:
+    descriptor = _descriptor(
+        "float64",
+        mode=mode,
+        conv=conv,
+        drrd=drrd,
+        grrg=grrg,
+        attention=attention,
+        style=style,
+        econf=econf,
+        split_g1=split_g1,
+    )
+    check_consistency(descriptor, atol=1e-8)
 
-        dd0 = DescrptDPA2(
-            self.nt,
-            repinit=repinit,
-            repformer=repformer,
-            smooth=True,
-            exclude_types=[],
-            add_tebd_to_repinit_out=False,
-            precision=prec,
-            use_econf_tebd=econf,
-            type_map=["O", "H"] if econf else None,
-            seed=GLOBAL_SEED,
-        ).to(self.device)
 
-        dd0.repinit.mean = torch.tensor(davg, dtype=dtype, device=self.device)
-        dd0.repinit.stddev = torch.tensor(dstd, dtype=dtype, device=self.device)
-        dd0.repformers.mean = torch.tensor(davg_2, dtype=dtype, device=self.device)
-        dd0.repformers.stddev = torch.tensor(dstd_2, dtype=dtype, device=self.device)
-        rd0, _, _, _, _ = dd0(
-            torch.tensor(self.coord_ext, dtype=dtype, device=self.device),
-            torch.tensor(self.atype_ext, dtype=int, device=self.device),
-            torch.tensor(self.nlist, dtype=int, device=self.device),
-            torch.tensor(self.mapping, dtype=int, device=self.device),
-        )
-        # serialization round-trip
-        dd1 = DescrptDPA2.deserialize(dd0.serialize())
-        rd1, _, _, _, _ = dd1(
-            torch.tensor(self.coord_ext, dtype=dtype, device=self.device),
-            torch.tensor(self.atype_ext, dtype=int, device=self.device),
-            torch.tensor(self.nlist, dtype=int, device=self.device),
-            torch.tensor(self.mapping, dtype=int, device=self.device),
-        )
-        np.testing.assert_allclose(
-            rd0.detach().cpu().numpy(),
-            rd1.detach().cpu().numpy(),
-            rtol=rtol,
-            atol=atol,
-        )
-        # dp impl
-        dd2 = DPDescrptDPA2.deserialize(dd0.serialize())
-        rd2, _, _, _, _ = dd2.call(
-            self.coord_ext, self.atype_ext, self.nlist, self.mapping
-        )
-        np.testing.assert_allclose(
-            rd0.detach().cpu().numpy(),
-            rd2,
-            rtol=rtol,
-            atol=atol,
-        )
+@pytest.mark.parametrize("prec", ["float64", "float32"])
+def test_exportable(prec: str) -> None:
+    check_export(_descriptor(prec), prec)
 
-    @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
-    def test_exportable(self, prec) -> None:
-        rng = np.random.default_rng(GLOBAL_SEED)
-        nf, nloc, nnei = self.nlist.shape
-        davg = rng.normal(size=(self.nt, nnei, 4))
-        dstd = rng.normal(size=(self.nt, nnei, 4))
-        davg_2 = rng.normal(size=(self.nt, nnei // 2, 4))
-        dstd_2 = rng.normal(size=(self.nt, nnei // 2, 4))
-        dstd = 0.1 + np.abs(dstd)
-        dstd_2 = 0.1 + np.abs(dstd_2)
 
-        dtype = PRECISION_DICT[prec]
+@pytest.mark.parametrize("prec", ["float64", "float32"])
+def test_compressed_forward(prec: str) -> None:
+    descriptor = _descriptor(prec, mode="strip")
+    set_statistics(descriptor)
+    references = model_citation_keys({"descriptor": descriptor.serialize()})
+    assert references == ["Zhang_npjComputMater_2024_v10_p293"]
+    check_compression(descriptor, prec, atol=1e-5 if prec == "float32" else 1e-10)
+    assert model_citation_keys({"descriptor": descriptor.serialize()}) == references
 
-        repinit = RepinitArgs(
-            rcut=self.rcut,
-            rcut_smth=self.rcut_smth,
-            nsel=self.sel_mix,
-            tebd_input_mode="concat",
-            set_davg_zero=True,
-        )
-        repformer = RepformerArgs(
-            rcut=self.rcut / 2,
-            rcut_smth=self.rcut_smth,
-            nsel=nnei // 2,
-            nlayers=3,
-            g1_dim=20,
-            g2_dim=10,
-            axis_neuron=4,
-            update_g1_has_conv=True,
-            update_g1_has_drrd=True,
-            update_g1_has_grrg=True,
-            update_g1_has_attn=False,
-            update_g2_has_g1g1=False,
-            update_g2_has_attn=True,
-            update_h2=False,
-            attn1_hidden=20,
-            attn1_nhead=2,
-            attn2_hidden=10,
-            attn2_nhead=2,
-            attn2_has_gate=True,
-            update_style="res_avg",
-            set_davg_zero=True,
-            use_sqrt_nnei=True,
-            g1_out_conv=True,
-            g1_out_mlp=True,
-        )
 
-        dd0 = DescrptDPA2(
-            self.nt,
-            repinit=repinit,
-            repformer=repformer,
-            smooth=True,
-            exclude_types=[],
-            add_tebd_to_repinit_out=False,
-            precision=prec,
-            seed=GLOBAL_SEED,
-        ).to(self.device)
-
-        dd0.repinit.mean = torch.tensor(davg, dtype=dtype, device=self.device)
-        dd0.repinit.stddev = torch.tensor(dstd, dtype=dtype, device=self.device)
-        dd0.repformers.mean = torch.tensor(davg_2, dtype=dtype, device=self.device)
-        dd0.repformers.stddev = torch.tensor(dstd_2, dtype=dtype, device=self.device)
-        dd0 = dd0.eval()
-        inputs = (
-            torch.tensor(self.coord_ext, dtype=dtype, device=self.device),
-            torch.tensor(self.atype_ext, dtype=int, device=self.device),
-            torch.tensor(self.nlist, dtype=int, device=self.device),
-            torch.tensor(self.mapping, dtype=int, device=self.device),
-        )
-        torch.export.export(dd0, inputs)
-
-    @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
-    def test_compressed_forward(self, prec) -> None:
-        from deepmd.pt_expt.runtime.cxx_op import (
-            ENABLE_CUSTOMIZED_OP,
-        )
-
-        if not ENABLE_CUSTOMIZED_OP:
-            pytest.skip("Custom OP library not built")
-        rng = np.random.default_rng(GLOBAL_SEED)
-        _, _, nnei = self.nlist.shape
-        davg = rng.normal(size=(self.nt, nnei, 4))
-        dstd = rng.normal(size=(self.nt, nnei, 4))
-        davg_2 = rng.normal(size=(self.nt, nnei // 2, 4))
-        dstd_2 = rng.normal(size=(self.nt, nnei // 2, 4))
-        dstd = 0.1 + np.abs(dstd)
-        dstd_2 = 0.1 + np.abs(dstd_2)
-
-        dtype = PRECISION_DICT[prec]
-        atol = 1e-5 if prec == "float32" else 1e-10
-
-        repinit = RepinitArgs(
-            rcut=self.rcut,
-            rcut_smth=self.rcut_smth,
-            nsel=self.sel_mix,
-            tebd_input_mode="strip",
-            set_davg_zero=True,
-        )
-        repformer = RepformerArgs(
-            rcut=self.rcut / 2,
-            rcut_smth=self.rcut_smth,
-            nsel=nnei // 2,
-            nlayers=3,
-            g1_dim=20,
-            g2_dim=10,
-            axis_neuron=4,
-            update_g1_has_conv=True,
-            update_g1_has_drrd=True,
-            update_g1_has_grrg=True,
-            update_g1_has_attn=False,
-            update_g2_has_g1g1=False,
-            update_g2_has_attn=True,
-            update_h2=False,
-            attn1_hidden=20,
-            attn1_nhead=2,
-            attn2_hidden=10,
-            attn2_nhead=2,
-            attn2_has_gate=True,
-            update_style="res_avg",
-            set_davg_zero=True,
-            use_sqrt_nnei=True,
-            g1_out_conv=True,
-            g1_out_mlp=True,
-        )
-
-        dd0 = DescrptDPA2(
-            self.nt,
-            repinit=repinit,
-            repformer=repformer,
-            smooth=True,
-            exclude_types=[],
-            add_tebd_to_repinit_out=False,
-            precision=prec,
-            seed=GLOBAL_SEED,
-        ).to(self.device)
-
-        dd0.repinit.mean = torch.tensor(davg, dtype=dtype, device=self.device)
-        dd0.repinit.stddev = torch.tensor(dstd, dtype=dtype, device=self.device)
-        dd0.repformers.mean = torch.tensor(davg_2, dtype=dtype, device=self.device)
-        dd0.repformers.stddev = torch.tensor(dstd_2, dtype=dtype, device=self.device)
-        # This test checks compression accuracy against the legacy DENSE
-        # body specifically (compression itself is graph-ineligible, see
-        # DescrptDPA2.uses_graph_lower). Force the dense route for the
-        # "uncompressed" reference forward too: this config is otherwise
-        # graph-eligible (strip tebd) and `mapping` is supplied, so it would
-        # silently take the graph-native adapter route instead, which is
-        # NOT what this test intends to exercise -- disable it explicitly
-        # rather than relying on incidental non-eligibility.
-        dd0.disable_graph_lower()
-
-        coord_ext = torch.tensor(self.coord_ext, dtype=dtype, device=self.device)
-        atype_ext = torch.tensor(self.atype_ext, dtype=int, device=self.device)
-        nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
-        mapping = torch.tensor(self.mapping, dtype=int, device=self.device)
-
-        rd0_out, _, _, _, _ = dd0(coord_ext, atype_ext, nlist, mapping)
-        references = model_citation_keys({"descriptor": dd0.serialize()})
-        assert references == ["Zhang_npjComputMater_2024_v10_p293"]
-
-        dd0.enable_compression(0.5)
-        rd1_out, _, _, _, _ = dd0(coord_ext, atype_ext, nlist, mapping)
-        assert model_citation_keys({"descriptor": dd0.serialize()}) == references
-
-        assert rd0_out.shape == rd1_out.shape
-        np.testing.assert_allclose(
-            rd0_out.detach().cpu().numpy(),
-            rd1_out.detach().cpu().numpy(),
-            atol=atol,
-        )
-
-    @pytest.mark.parametrize("prec", ["float64"])  # precision
-    def test_make_fx(self, prec) -> None:
-        rng = np.random.default_rng(GLOBAL_SEED)
-        nf, nloc, nnei = self.nlist.shape
-        davg = rng.normal(size=(self.nt, nnei, 4))
-        dstd = rng.normal(size=(self.nt, nnei, 4))
-        davg_2 = rng.normal(size=(self.nt, nnei // 2, 4))
-        dstd_2 = rng.normal(size=(self.nt, nnei // 2, 4))
-        dstd = 0.1 + np.abs(dstd)
-        dstd_2 = 0.1 + np.abs(dstd_2)
-
-        dtype = PRECISION_DICT[prec]
-        rtol, atol = get_tols(prec)
-        if prec == "float64":
-            atol = 1e-8
-
-        repinit = RepinitArgs(
-            rcut=self.rcut,
-            rcut_smth=self.rcut_smth,
-            nsel=self.sel_mix,
-            tebd_input_mode="concat",
-            set_davg_zero=True,
-        )
-        repformer = RepformerArgs(
-            rcut=self.rcut / 2,
-            rcut_smth=self.rcut_smth,
-            nsel=nnei // 2,
-            nlayers=3,
-            g1_dim=20,
-            g2_dim=10,
-            axis_neuron=4,
-            update_g1_has_conv=True,
-            update_g1_has_drrd=True,
-            update_g1_has_grrg=True,
-            update_g1_has_attn=False,
-            update_g2_has_g1g1=False,
-            update_g2_has_attn=True,
-            update_h2=False,
-            attn1_hidden=20,
-            attn1_nhead=2,
-            attn2_hidden=10,
-            attn2_nhead=2,
-            attn2_has_gate=True,
-            update_style="res_avg",
-            set_davg_zero=True,
-            use_sqrt_nnei=True,
-            g1_out_conv=True,
-            g1_out_mlp=True,
-        )
-
-        dd0 = DescrptDPA2(
-            self.nt,
-            repinit=repinit,
-            repformer=repformer,
-            smooth=True,
-            exclude_types=[],
-            add_tebd_to_repinit_out=False,
-            precision=prec,
-            seed=GLOBAL_SEED,
-        ).to(self.device)
-
-        dd0.repinit.mean = torch.tensor(davg, dtype=dtype, device=self.device)
-        dd0.repinit.stddev = torch.tensor(dstd, dtype=dtype, device=self.device)
-        dd0.repformers.mean = torch.tensor(davg_2, dtype=dtype, device=self.device)
-        dd0.repformers.stddev = torch.tensor(dstd_2, dtype=dtype, device=self.device)
-        dd0 = dd0.eval()
-        coord_ext = torch.tensor(self.coord_ext, dtype=dtype, device=self.device)
-        atype_ext = torch.tensor(self.atype_ext, dtype=int, device=self.device)
-        nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
-        mapping = torch.tensor(self.mapping, dtype=int, device=self.device)
-
-        def fn(coord_ext, atype_ext, nlist, mapping):
-            coord_ext = coord_ext.detach().requires_grad_(True)
-            rd = dd0(coord_ext, atype_ext, nlist, mapping)[0]
-            grad = torch.autograd.grad(rd.sum(), coord_ext, create_graph=False)[0]
-            return rd, grad
-
-        rd_eager, grad_eager = fn(coord_ext, atype_ext, nlist, mapping)
-        traced = make_fx(fn)(coord_ext, atype_ext, nlist, mapping)
-        rd_traced, grad_traced = traced(coord_ext, atype_ext, nlist, mapping)
-        np.testing.assert_allclose(
-            rd_eager.detach().cpu().numpy(),
-            rd_traced.detach().cpu().numpy(),
-            rtol=rtol,
-            atol=atol,
-        )
-        np.testing.assert_allclose(
-            grad_eager.detach().cpu().numpy(),
-            grad_traced.detach().cpu().numpy(),
-            rtol=rtol,
-            atol=atol,
-        )
-
-        # --- symbolic trace + export + .pte round-trip ---
-        dynamic_shapes = make_descriptor_dynamic_shapes(has_mapping=True)
-        inputs = (coord_ext, atype_ext, nlist, mapping)
-        export_save_load_and_compare(
-            fn,
-            inputs,
-            (rd_eager, grad_eager),
-            dynamic_shapes,
-            rtol=rtol,
-            atol=atol,
-        )
+def test_make_fx() -> None:
+    descriptor = _descriptor("float64")
+    set_statistics(descriptor)
+    check_gradients(descriptor, atol=1e-8)
 
 
 def test_has_message_passing_across_ranks() -> None:

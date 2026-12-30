@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Inference and feature extraction with exportable PyTorch models."""
 
-from functools import (
-    cached_property,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -13,8 +10,8 @@ from typing import (
 import numpy as np
 import torch
 
-from deepmd.dpmodel.model.transform_output import (
-    communicate_extended_output,
+from deepmd.dpmodel.model.make_model import (
+    grid_input_coordinates,
 )
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
@@ -43,24 +40,18 @@ from deepmd.pt_expt.infer.graph_eval import (
 from deepmd.pt_expt.kernels.utils import (
     kernel_target,
 )
-from deepmd.pt_expt.neighbor.canonical_graph import (
-    CANONICAL_LOWER_KIND,
-)
 
 if TYPE_CHECKING:
     import ase.neighborlist
 
     from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
-    from deepmd.pt_expt.execution.model import (
-        ModelExecutor,
-    )
     from deepmd.pt_expt.infer.graph_session import (
         GraphSession,
     )
 
 
 class DeepEval(GraphEvaluator):
-    """Evaluate live PyTorch models and exported programs on graphs or neighbor lists.
+    """Evaluate live PyTorch models and exported programs on neighbor graphs.
 
     Parameters
     ----------
@@ -75,27 +66,20 @@ class DeepEval(GraphEvaluator):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class for nlist-routed artifacts. If None, the
+        The ASE neighbor list for a bounded neighborhood. If None, the
         neighbor list will be built natively. Explicit neighbor lists are
-        rejected for graph-routed artifacts because switching those models to
-        the nlist lower can change their predictions. Use
+        rejected for models that need the complete cutoff neighborhood. Use
         ``neighbor_graph_method="ase"`` for ASE-based graph construction.
     nlist_backend : str, default: "auto"
-        Neighbor-list builder for the NLIST/extended lower path (``.pte``,
-        nlist-form ``.pt2``, and dense-routed ``.pt`` checkpoints):
-        ``"auto"`` / ``"vesin"`` / ``"nv"`` / ``"native"``. Explicit
-        non-default values are rejected for graph-routed artifacts.
+        Bounded models accept ``"auto"``, ``"vesin"``, ``"nv"`` and ``"native"``.
+        Grid and bounded spin models use the native search by default.
+        For full neighborhoods leave ``nlist_backend="auto"`` and set
+        ``neighbor_graph_method``.
     neighbor_graph_method : str, default: "auto"
-        Carry-all graph builder for graph-form ``.pt2`` artifacts and
-        graph-routed ``.pt`` checkpoints
-        (``metadata["lower_input_kind"] == "graph"``): ``"auto"`` selects via
-        :func:`~deepmd.pt_expt.neighbor.graph_builder.resolve_auto_graph_builder`
-        at each eval call (CUDA: ``vesin`` for one frame if importable, then
-        ``nv`` if importable, otherwise ``dense``). Explicit
-        ``"dense"`` / ``"ase"`` / ``"cell"`` / ``"vesin"`` / ``"nv"``
-        choices are preserved. The CPU-only ``cell`` search runs on the host;
-        its graph tensors are transferred to the model device before inference.
-        Use ``nlist_backend`` for models with an extended neighbor list.
+        Search for all neighbors within the cutoff. The default selects an
+        available search for the device and frame count. Explicit choices are
+        ``"dense"``, ``"ase"``, ``"cell"``, ``"vesin"`` and ``"nv"``. The CPU-only
+        ``"cell"`` search transfers the graph to the model device before inference.
     neighbor_skin : float, default: 0.0
         Neighbor-search skin in angstrom. Zero disables Verlet caching.
     **kwargs : dict
@@ -323,19 +307,6 @@ class DeepEval(GraphEvaluator):
             and self._model.do_grad_r("energy")
         )
 
-    @cached_property
-    def _hessian_executor(self) -> "ModelExecutor":
-        """Share the selected live weights and cache traces across Hessian requests."""
-        from deepmd.pt_expt.execution.compat import (
-            check_compile_torch_version,
-        )
-        from deepmd.pt_expt.execution.model import (
-            ModelExecutor,
-        )
-
-        check_compile_torch_version()
-        return ModelExecutor(self._model, compile_eval=True)
-
     def get_use_spin(self) -> list[bool]:
         """Get the per-type spin usage of this model."""
         if not self._is_spin:
@@ -406,7 +377,6 @@ class DeepEval(GraphEvaluator):
             self._batch_inputs(coords, cells, atom_types, fparam, aparam)
         )
         request_defs = self._get_request_defs(atomic)
-        graph = self.metadata.get("lower_input_kind") in ("graph", CANONICAL_LOWER_KIND)
         if hessian:
             if not self.get_supports_hessian():
                 raise NotImplementedError(
@@ -414,12 +384,16 @@ class DeepEval(GraphEvaluator):
                 )
             definition = DeepPot._energy_output_def(hessian=True)
             request_defs = [*request_defs, definition["energy_derv_r_derv_r"]]
-        elif graph and not atomic and not kwargs.get("_request_virial", True):
+        elif not atomic and not kwargs.get("_request_virial", True):
             request_defs = [
                 d
                 for d in request_defs
                 if d.category != OutputVariableCategory.DERV_C_REDU
             ]
+        grid = self._standard_grid(
+            kwargs.get("grid"), numb_test, required=self.metadata["has_grid"]
+        )
+        coords, cells, grid = grid_input_coordinates(coords, cells, grid, aparam)
         spins = kwargs.get("spin")
         if self._is_spin and spins is None:
             raise ValueError(
@@ -443,16 +417,16 @@ class DeepEval(GraphEvaluator):
             self._prepare_charge_spin(numb_test, charge_spin),
             spins,
         )
-        function = self._eval_model
         if hessian:
             function = self._eval_model_hessian
-        elif graph:
+        else:
             function = self._eval_model_graph
-            args = (*args, kwargs.get("_input_versions", (None, None)))
+            args = (*args, kwargs.get("_input_versions", (None, None)), grid)
         # Live derivatives need ordinary tensors from input construction
         # onward. GraphRequest disables gradients for energy-only calls.
         with torch.inference_mode(not self.eager):
-            out = self._eval_func(function, numb_test, natoms)(*args)
+            width = natoms if grid is None else natoms + grid.shape[1]
+            out = self._eval_func(function, numb_test, width)(*args)
         return self._named_outputs(request_defs, out)
 
     def _eval_model_hessian(
@@ -467,101 +441,33 @@ class DeepEval(GraphEvaluator):
         spins: np.ndarray | None,
     ) -> tuple[np.ndarray, ...]:
         """Keep the rectangular local atom axes through the derivative calculation."""
-        from deepmd.dpmodel.train.inference import (
-            infer_compile_enabled,
-        )
         from deepmd.pt_expt.runtime.precision import (
             MatmulPrecisionPolicy,
         )
 
         atomic = self._needs_atomic_virial(request_defs)
         nframes, natoms = coords.shape[:2]
-        compiled = self._hessian_executor if infer_compile_enabled() else None
         with (
             kernel_target(self._device),
             torch.inference_mode(False),
             torch.enable_grad(),
             MatmulPrecisionPolicy(False).projected("exact"),
         ):
-            if self.metadata["lower_input_kind"] == "graph":
-                result = self._graph_hessian(
-                    compiled,
-                    coords,
-                    cells,
-                    atom_types,
-                    fparam,
-                    aparam,
-                    charge_spin,
-                    spins,
-                    atomic,
-                )
-            else:
-                from deepmd.pt_expt.execution.graph import (
-                    evaluate_nlist,
-                    fold_extended_outputs,
-                )
-
-                inputs, mapping, _, _ = self._prepare_nlist_inputs(
-                    coords, cells, atom_types, fparam, aparam, charge_spin, spin=spins
-                )
-                ext_spin = None
-                if spins is not None:
-                    ext_spin = inputs[2]
-                    inputs = (*inputs[:2], *inputs[3:])
-                if compiled is not None:
-                    result = compiled.compiled_nlist_lower(
-                        *inputs,
-                        ext_spin=ext_spin,
-                        compute_hessian=True,
-                        do_atomic_virial=atomic,
-                    )
-                else:
-                    raw = evaluate_nlist(
-                        self._model,
-                        inputs[0].detach().requires_grad_(True),
-                        *inputs[1:],
-                        ext_spin=ext_spin,
-                        hessian_width=natoms,
-                        do_atomic_virial=atomic,
-                    )
-                    result = fold_extended_outputs(raw, mapping, natoms)
+            result = self._graph_hessian(
+                self.exported_module.executor,
+                coords,
+                cells,
+                atom_types,
+                fparam,
+                aparam,
+                charge_spin,
+                spins,
+                atomic,
+            )
         if result.get("hessian") is None:
             raise RuntimeError("The energy model did not return the requested Hessian.")
-        keys = tuple(type(self)._OUTPUT_KEYS[d.name] for d in request_defs)
+        keys = tuple(self._OUTPUT_KEYS[d.name] for d in request_defs)
         return self._collect_outputs(result, request_defs, keys, nframes, natoms)
-
-    def _eval_model(
-        self,
-        coords: np.ndarray,
-        cells: np.ndarray | None,
-        atom_types: np.ndarray,
-        fparam: np.ndarray | None,
-        aparam: np.ndarray | None,
-        request_defs: list[OutputVariableDef],
-        charge_spin: np.ndarray | None = None,
-        spins: np.ndarray | None = None,
-    ) -> tuple[np.ndarray, ...]:
-        """Evaluate an extended-coordinate lower and fold ghosts back to their owners."""
-        inputs, mapping, nframes, natoms = self._prepare_nlist_inputs(
-            coords, cells, atom_types, fparam, aparam, charge_spin, spin=spins
-        )
-        atomic = self._needs_atomic_virial(request_defs)
-        raw = (
-            self.runner(*inputs, do_atomic_virial=atomic)
-            if self.eager
-            else self.runner(*inputs)
-        )
-        # The program reduces the fixed-spin virial before folding site rows.
-        virial = raw.get("energy_derv_c_redu") if spins is not None else None
-        result = communicate_extended_output(
-            raw,
-            self._model_output_def,
-            mapping,
-            do_atomic_virial=atomic,
-        )
-        if virial is not None:
-            result["energy_derv_c_redu"] = virial
-        return self._collect_outputs(result, request_defs, None, nframes, natoms)
 
     def get_model_def_script(self) -> dict:
         """Get model definition script (training config)."""
@@ -690,14 +596,6 @@ class DeepEval(GraphEvaluator):
             coords, cells, atom_types, fparam, aparam
         )
         charge_spin = self._prepare_charge_spin(nf, charge_spin, introspection=True)
-        if (
-            self.metadata["lower_input_kind"] == "nlist"
-            and self._dpmodel.get_dp_atomic_model() is None
-        ):
-            raise NotImplementedError(
-                f"eval_{feature} is not supported for this model type "
-                f"({type(self._dpmodel).__name__})."
-            )
         return self._eval_func(self._eval_embedding, nf, na)(
             coords,
             cells,
@@ -718,8 +616,8 @@ class DeepEval(GraphEvaluator):
         self._require_dpmodel("eval_embedding")
         if not self._supports_embedding:
             raise NotImplementedError(
-                f"eval_embedding requires a model with neighbor-graph support, "
-                f"which {type(self._dpmodel).__name__} does not provide."
+                "eval_embedding requires neighbor-graph access to both a learned "
+                "descriptor and the input of a shared fitting output layer."
             )
         return self._prepare_charge_spin(nframes, charge_spin, introspection=True)
 
@@ -739,36 +637,30 @@ class DeepEval(GraphEvaluator):
         """Evaluate the requested features using the deployed neighbor selection."""
         nframes, natoms = coords.shape[:2]
         with kernel_target(self._device):
-            if self.metadata["lower_input_kind"] == "nlist":
-                inputs, _, _, _ = self._prepare_nlist_inputs(
-                    coords, cells, atom_types, fparam, aparam, charge_spin
+            batch, inputs = self._prepare_graph_batch(
+                coords,
+                cells,
+                atom_types,
+                fparam,
+                aparam,
+                charge_spin,
+                descriptor_only=output == "descriptor",
+            )
+            features = self._dpmodel.atomic_model.forward_common_embedding_graph(
+                batch.graph,
+                inputs.atype,
+                fparam=inputs.fparam,
+                aparam=inputs.aparam,
+                charge_spin=inputs.charge_spin,
+                output=output,
+            )
+            if batch.node_index is not None:
+                features = batch.restore(
+                    features,
+                    {},
+                    natoms,
+                    extra_nodes=("descriptor", "atomic_feature"),
                 )
-                features = self._nlist_features(*inputs, output=output)
-            else:
-                batch, inputs = self._prepare_graph_batch(
-                    coords,
-                    cells,
-                    atom_types,
-                    fparam,
-                    aparam,
-                    charge_spin,
-                    descriptor_only=output == "descriptor",
-                )
-                features = self._dpmodel.atomic_model.forward_common_embedding_graph(
-                    batch.graph,
-                    inputs.atype,
-                    fparam=inputs.fparam,
-                    aparam=inputs.aparam,
-                    charge_spin=inputs.charge_spin,
-                    output=output,
-                )
-                if batch.node_index is not None:
-                    features = batch.restore(
-                        features,
-                        {},
-                        natoms,
-                        extra_nodes=("descriptor", "atomic_feature"),
-                    )
 
         def emit(name: str, *axes: int) -> np.ndarray:
             value = features[name]
@@ -782,34 +674,4 @@ class DeepEval(GraphEvaluator):
             emit("descriptor", nframes, natoms),
             emit("atomic_feature", nframes, natoms),
             emit("structural_feature", nframes),
-        )
-
-    def _nlist_features(
-        self,
-        coord: torch.Tensor,
-        atype: torch.Tensor,
-        nlist: torch.Tensor,
-        mapping: torch.Tensor,
-        fparam: torch.Tensor | None,
-        aparam: torch.Tensor | None,
-        charge_spin: torch.Tensor | None,
-        *,
-        output: str,
-    ) -> dict[str, torch.Tensor]:
-        """Use the deployed slot layout, including the exporter's padding."""
-        if not self.eager:
-            from deepmd.pt_expt.model.make_model import (
-                _pad_nlist_for_export,
-            )
-
-            nlist = _pad_nlist_for_export(nlist)
-        return self._dpmodel.call_common_lower(
-            coord,
-            atype,
-            nlist,
-            mapping=mapping,
-            fparam=fparam,
-            aparam=aparam,
-            charge_spin=charge_spin,
-            embedding_output=output,
         )

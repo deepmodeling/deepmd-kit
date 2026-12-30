@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Lower selection, deployment metadata and conversion of graph and dense archives."""
+"""Graph layouts, neighborhood semantics and conversion of deployed models."""
 
 import copy
 import json
@@ -15,6 +15,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.model.base_model import (
+    model_uses_bounded_neighbors,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     ModelOutputDef,
@@ -25,6 +28,10 @@ from deepmd.dpmodel.serialization import (
 )
 from deepmd.pt_expt.execution.capabilities import (
     check_graph_trace_torch_version,
+)
+from deepmd.pt_expt.export.archive import (
+    read_archive,
+    restore_neighborhood,
 )
 from deepmd.pt_expt.export.metadata import (
     Communication,
@@ -56,6 +63,9 @@ from ...dpa4_fixtures import (
     dpa4_model_config,
     four_atom_spin_inputs,
 )
+from ..export_helpers import (
+    trace_model,
+)
 from ..infer.test_graph_deepeval import (
     DPA1_CONFIG,
 )
@@ -82,104 +92,90 @@ def _build_dpa1_data(config: dict | None = None) -> dict:
     return {
         "model": model.serialize(),
         "model_def_script": copy.deepcopy(config),
-        "software": "deepmd-kit",
-        "version": "3.0.0",
     }
 
 
-def _read_metadata(pt2_path: str) -> dict:
-    """Read ``model/extra/metadata.json`` from a ``.pt2`` ZIP archive."""
-    with zipfile.ZipFile(pt2_path, "r") as zf:
-        raw = zf.read("model/extra/metadata.json").decode("utf-8")
-    return json.loads(raw)
+def _write_archive(path: Path, model: dict, metadata: dict | None) -> None:
+    """Write the same portable record into either deployment format."""
+    extra = {"model.json": json.dumps(model)}
+    if metadata is not None:
+        extra["metadata.json"] = json.dumps(metadata)
+    if path.suffix == ".pte":
+        program = torch.export.export(
+            torch.nn.Identity(), (torch.ones(1),), strict=False
+        )
+        torch.export.save(program, path, extra_files=extra)
+    else:
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, data in extra.items():
+                archive.writestr(f"model/extra/{name}", data)
 
 
 @pytest.mark.parametrize(
-    "lower_input_kind",
-    ["nlist", "graph", "dpa_canonical"],
+    ("suffix", "lower_input_kind", "bounded"),
+    [
+        ("pte", "graph", True),
+        ("pte", "graph", False),
+        ("pt2", "graph", True),
+        ("pt2", "graph", False),
+        ("pt2", "dpa_canonical", False),
+    ],
 )
-def test_pt2_serialization_preserves_lower_input_kind(
-    tmp_path: Path, lower_input_kind: str
+def test_serialization_preserves_lower_input_kind(
+    tmp_path: Path, suffix: str, lower_input_kind: str, bounded: bool
 ) -> None:
-    """The interchange dictionary exposes the artifact's lower semantics."""
-    model_file = tmp_path / "model.pt2"
-    with zipfile.ZipFile(model_file, "w") as zf:
-        zf.writestr(
-            "model/extra/model.json",
-            json.dumps({"model": {}, "lower_input_kind": "nlist"}),
+    """Read the deployed layout and selection without deserializing the program."""
+    metadata = {
+        "lower_input_kind": lower_input_kind,
+        "bounded_neighbors": bounded,
+        "do_atomic_virial": True,
+    }
+    if bounded:
+        metadata.update(
+            graph_selection_limit=2,
+            graph_reads_displacements=False,
+            graph_reads_sources=False,
         )
-        zf.writestr(
-            "model/extra/metadata.json",
-            json.dumps(
-                {
-                    "lower_input_kind": lower_input_kind,
-                    "do_atomic_virial": True,
-                    "full_neighbor_list": False,
-                }
-            ),
-        )
-
-    data = serialize_from_file(str(model_file))
-
+    path = tmp_path / f"model.{suffix}"
+    source = {
+        "model": {},
+        "lower_input_kind": "graph",
+        "bounded_neighbors": not bounded,
+    }
+    _write_archive(path, source, metadata)
+    with mock.patch("torch.export.load", wraps=torch.export.load) as load:
+        data = serialize_from_file(str(path))
+    load.assert_not_called()
     assert data["lower_input_kind"] == lower_input_kind
+    assert data["bounded_neighbors"] is bounded
     assert data["do_atomic_virial"] is True
 
 
-@pytest.mark.parametrize(
-    ("artifact_kind", "source_kind", "expected"),
-    [
-        ("nlist", "graph", "nlist"),
-        ("graph", "nlist", "graph"),
-        ("dpa_canonical", "graph", "dpa_canonical"),
-        (None, "graph", "graph"),
-        (None, None, "nlist"),
-    ],
-)
-def test_pte_serialization_preserves_lower_input_kind(
-    tmp_path: Path, artifact_kind: str | None, source_kind: str | None, expected: str
-) -> None:
-    """PTE conversion prefers deployment metadata, then the portable record."""
-    model_data: dict[str, object] = {"model": {}}
-    if source_kind is not None:
-        model_data["lower_input_kind"] = source_kind
-    extra = {"model.json": json.dumps(model_data)}
-    if artifact_kind is not None:
-        extra["metadata.json"] = json.dumps({"lower_input_kind": artifact_kind})
-
-    path = tmp_path / "identity.pte"
-    program = torch.export.export(torch.nn.Identity(), (torch.ones(1),), strict=False)
-    torch.export.save(program, path, extra_files=extra)
-
-    with mock.patch("torch.export.load", wraps=torch.export.load) as load:
-        assert serialize_from_file(str(path))["lower_input_kind"] == expected
-    load.assert_not_called()
-
-
+@pytest.mark.parametrize("suffix", ["pte", "pt2"])
 @pytest.mark.parametrize(
     ("metadata", "error"),
     [
-        (None, r"missing 'model/extra/metadata\.json'"),
+        (None, r"missing .*metadata\.json"),
         ({"do_atomic_virial": True}, "lower_input_kind"),
-        ({"lower_input_kind": "invalid", "do_atomic_virial": True}, "lower_input_kind"),
+        ({"lower_input_kind": "nlist", "do_atomic_virial": True}, "lower_input_kind"),
         ({"lower_input_kind": "graph"}, "do_atomic_virial"),
+        ({"lower_input_kind": "graph", "do_atomic_virial": True}, "bounded_neighbors"),
         (
-            {"lower_input_kind": "nlist", "do_atomic_virial": True},
-            "complete neighborhood requires a graph program",
+            {
+                "lower_input_kind": "graph",
+                "do_atomic_virial": True,
+                "bounded_neighbors": True,
+            },
+            "graph_selection_limit",
         ),
     ],
 )
-def test_pt2_requires_artifact_metadata(
-    tmp_path: Path, metadata: dict | None, error: str
+def test_requires_artifact_metadata(
+    tmp_path: Path, suffix: str, metadata: dict | None, error: str
 ) -> None:
-    """A portable model's source schema cannot identify the compiled lower."""
-    model_file = tmp_path / "model.pt2"
-    with zipfile.ZipFile(model_file, "w") as zf:
-        zf.writestr(
-            "model/extra/model.json",
-            json.dumps({"model": {}, "lower_input_kind": "graph"}),
-        )
-        if metadata is not None:
-            zf.writestr("model/extra/metadata.json", json.dumps(metadata))
+    """The portable model cannot supply missing deployment metadata."""
+    model_file = tmp_path / f"model.{suffix}"
+    _write_archive(model_file, {"model": {}, "lower_input_kind": "graph"}, metadata)
     with pytest.raises(ValueError, match=error):
         serialize_from_file(str(model_file))
     with pytest.raises(ValueError, match=error):
@@ -250,7 +246,7 @@ def test_checkpoint_export_through_portable_record(tmp_path: Path) -> None:
         np.testing.assert_allclose(result, reference, rtol=1e-10, atol=1e-10)
 
 
-def test_dpa1_preserves_dense_semantics(tmp_path: Path) -> None:
+def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     """A nonzero descriptor mean makes vacant neighbor slots observable."""
     from deepmd.infer import (
         DeepPot,
@@ -264,11 +260,13 @@ def test_dpa1_preserves_dense_semantics(tmp_path: Path) -> None:
     converted_model = tmp_path / "model.pt2"
     save_dp_model(str(source_model), data)
     deserialize_to_file(str(converted_model), load_dp_model(str(source_model)))
-    meta = _read_metadata(str(converted_model))
-    assert meta["lower_input_kind"] == "nlist"
+    meta = read_archive(str(converted_model)).metadata
+    assert meta["lower_input_kind"] == "graph"
+    assert meta["bounded_neighbors"] is True
+    assert meta["graph_selection_limit"] == DPA1_CONFIG["descriptor"]["sel"]
     assert meta["graph_edge_dtype"] == "float64"
     assert "edge_capacity" not in meta
-    with pytest.raises(ValueError, match="use nlist_backend"):
+    with pytest.raises(ValueError, match="nlist_backend"):
         DeepPot(str(converted_model), neighbor_graph_method="vesin")
 
     coord = np.array(
@@ -321,14 +319,10 @@ def test_dpa4_through_dp_preserves_graph(tmp_path: Path) -> None:
     save_dp_model(str(intermediate_model), source_data)
     assert load_dp_model(str(intermediate_model))["lower_input_kind"] == "graph"
 
-    # Portable records using the edge-vector label carry the same graph.
-    legacy_model = tmp_path / "legacy.dp"
-    save_dp_model(str(legacy_model), {**source_data, "lower_input_kind": "edge_vec"})
-    assert load_dp_model(str(legacy_model))["lower_input_kind"] == "graph"
-
     deserialize_to_file(str(converted_model), load_dp_model(str(intermediate_model)))
     converted_data = serialize_from_file(str(converted_model))
     assert converted_data["lower_input_kind"] == "graph"
+    assert converted_data["bounded_neighbors"] is False
     assert converted_data["do_atomic_virial"] is True
 
     # Each atom has three neighbors. The same weights with non-binding sel
@@ -349,7 +343,11 @@ def test_dpa4_through_dp_preserves_graph(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("descriptor", ["dpa1", "dpa4"])
 def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
-    """A property model may fall back to dense export only if sel can cap neighbors."""
+    """Property programs preserve the selected or full neighborhood of the source."""
+    from deepmd.infer.deep_property import (
+        DeepProperty,
+    )
+
     config = dpa4_model_config() if descriptor == "dpa4" else copy.deepcopy(DPA1_CONFIG)
     config.pop("type", None)
     config["fitting_net"] = {
@@ -359,36 +357,44 @@ def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
         "precision": "float64",
         "seed": 1,
     }
-    model = get_model(config)
+    config["descriptor"]["sel"] = 1
+    model = get_model(config).eval()
+    bounded = descriptor == "dpa1"
+    restore_neighborhood(model, bounded)
     source_model = tmp_path / "property.dp"
     converted_model = tmp_path / "property.pte"
     save_dp_model(str(source_model), {"model": model.serialize()})
 
-    if descriptor == "dpa4":
-        with pytest.raises(
-            ValueError, match="requires all neighbors within the cutoff"
-        ):
-            deserialize_to_file(str(converted_model), load_dp_model(str(source_model)))
-        assert not converted_model.exists()
-        return
-
     deserialize_to_file(str(converted_model), load_dp_model(str(source_model)))
+    record = serialize_from_file(str(converted_model))
+    assert record["lower_input_kind"] == "graph"
+    assert record["bounded_neighbors"] is bounded
 
-    assert serialize_from_file(str(converted_model))["lower_input_kind"] == "nlist"
+    coord, atype, _, _ = four_atom_spin_inputs()
+    expected = model.cpu()(torch.from_numpy(coord), torch.from_numpy(atype))
+    actual = DeepProperty(str(converted_model)).eval(coord, None, atype[0], atomic=True)
+    for result, key in zip(actual, ("property", "atom_property"), strict=True):
+        np.testing.assert_allclose(
+            result, expected[key].detach().numpy(), rtol=1e-10, atol=1e-10
+        )
 
 
 def test_virtual_spin_metadata() -> None:
     """The virtual-site displacement scale belongs to the physical spin model."""
-    from ..model.test_dpa4_export import (
-        _VIRTUAL_SPIN_CONFIG,
+    from ..model.test_spin_ener_model import (
+        SPIN_DATA,
     )
 
-    config = copy.deepcopy(_VIRTUAL_SPIN_CONFIG)
-    config["spin"]["virtual_scale"] = [0.25, 0.125]
-    meta = archive_metadata(get_model(config), lower_kind="nlist")
+    config = copy.deepcopy(SPIN_DATA)
+    config["spin"]["virtual_scale"] = [0.25, 0.125, 0.375]
+    model = get_model(config)
+    meta = archive_metadata(model, lower_kind="graph")
+    assert meta["bounded_neighbors"] is True
+    assert meta["graph_selection_limit"] == 2 * sum(config["descriptor"]["sel"])
+    assert meta["graph_reads_displacements"] is True
     assert meta["spin_scheme"] == "deepspin"
-    assert meta["use_spin"] == [True, False]
-    assert meta["virtual_scale"] == [0.25, 0.0]
+    assert meta["use_spin"] == [True, False, False]
+    assert meta["virtual_scale"] == [0.25, 0.0, 0.0]
 
 
 def test_native_spin_auto_pte_preserves_full_graph(tmp_path: Path) -> None:
@@ -414,6 +420,7 @@ def test_native_spin_auto_pte_preserves_full_graph(tmp_path: Path) -> None:
     deserialize_to_file(str(converted_model), load_dp_model(str(source_model)))
     converted_data = serialize_from_file(str(converted_model))
     assert converted_data["lower_input_kind"] == "graph"
+    assert converted_data["bounded_neighbors"] is False
     assert converted_data["do_atomic_virial"] is True
 
     coord, atype, spin, _ = four_atom_spin_inputs()
@@ -442,30 +449,32 @@ def test_deserialize_rejects_unknown_lower_kind(tmp_path: Path) -> None:
 
 def test_graph_trace_with_small_sel() -> None:
     """Trace storage follows the real edge count even when it exceeds sel."""
-    from ..export_helpers import (
-        trace_model,
-    )
-
     cfg = copy.deepcopy(DPA1_CONFIG)
     cfg["descriptor"]["sel"] = 2
     data = _build_dpa1_data(cfg)
-    assert resolve_export("model.pt2", data, None).lower_kind == "nlist"
-    # The same weights can evaluate all neighbors or only the nearest two.
+    # Both portable records describe the same weights. Only the source
+    # neighborhood determines whether the nearest two neighbors suffice.
     bounded = {**data, "lower_input_kind": "nlist"}
-    full = {**data, "lower_input_kind": "graph"}
     selected = resolve_export("model.pt2", bounded, "auto")
-    assert selected.lower_kind == "nlist"
-    assert resolve_export("model.pte", bounded, "graph").lower_kind == "graph"
-    disabled = {"model": selected.model.serialize(), "lower_input_kind": "nlist"}
-    with pytest.raises(ValueError, match="graph-eligible"):
-        resolve_export("model.pte", disabled, "graph")
-    assert resolve_export("model.pte", full, None).lower_kind == "graph"
-    lower = trace_model(data, lower_kind="graph", aoti=True, do_atomic_virial=True)
+    assert selected.lower_kind == "graph"
+    assert model_uses_bounded_neighbors(selected.model)
+    restored = resolve_export(
+        "model.pte", {"model": selected.model.serialize()}, "graph"
+    )
+    assert model_uses_bounded_neighbors(restored.model)
+
+    full = {**data, "lower_input_kind": "graph"}
+    lower = trace_model(full, lower_kind="graph", aoti=True, do_atomic_virial=True)
+    assert lower.metadata["bounded_neighbors"] is False
+    assert "graph_selection_limit" not in lower.metadata
+    args, _ = lower.program.example_inputs
+    inputs = dict(zip(lower.input_names, args, strict=True))
+    counts = torch.bincount(inputs["edge_index"][1, inputs["edge_mask"]])
+    assert counts.max() > cfg["descriptor"]["sel"]
     assert lower.metadata["lower_input_kind"] == "graph"
     assert lower.metadata["graph_edge_dtype"] == "float64"
     assert lower.metadata["graph_source_csr"] is True
     assert lower.metadata["full_neighbor_list"] is False
-    assert lower.metadata["bounded_neighbors"] is False
     assert "edge_capacity" not in lower.metadata
 
 
@@ -474,7 +483,7 @@ def test_graph_trace_with_small_sel() -> None:
 def test_compressed_graph_uses_compute_precision_edge_geometry(
     monkeypatch: pytest.MonkeyPatch, descriptor: str, precision: str
 ) -> None:
-    """Only a compressed float32 descriptor on CUDA can trace the graph operator."""
+    """The full graph retains the descriptor precision on both CPU and CUDA."""
     from deepmd.pt_expt.descriptor import (
         dpa1,
     )
@@ -491,12 +500,19 @@ def test_compressed_graph_uses_compute_precision_edge_geometry(
     monkeypatch.setattr(dpa1, "cuda_compress_available", lambda: True)
 
     assert graph_edge_dtype(model, "graph") == precision
-    assert graph_edge_dtype(model, "nlist") == "float64"
-    data = {"model": model.serialize()}
     with kernel_target(torch.device("cuda")):
-        assert model.atomic_model.supports_graph_export() is (precision == "float32")
-        with pytest.raises(NotImplementedError, match="fused graph operator"):
-            resolve_export("model.pt2", data, "graph", device=torch.device("cpu"))
+        assert model.atomic_model.descriptor.supports_fused_compression() is (
+            precision == "float32"
+        )
+        target = resolve_export(
+            "model.pte",
+            {"model": model.serialize()},
+            "graph",
+            device=torch.device("cpu"),
+        )
+    with target.kernel_policy():
+        assert not target.model.atomic_model.descriptor.supports_fused_compression()
+        assert graph_edge_dtype(target.model, target.lower_kind) == precision
 
 
 @pytest.mark.parametrize(
@@ -561,7 +577,7 @@ def test_graph_trace_version_guard_dpa2_compact_pairs(
     cfg = copy.deepcopy(DPA2_CONFIG)
     cfg["descriptor"]["repformer"].update(repformer_overrides)
     model = get_model(cfg)
-    assert model.atomic_model.descriptor.uses_graph_lower() is True
+    assert not model_uses_bounded_neighbors(model)
 
     monkeypatch.setattr(torch, "__version__", "2.5.1")
     if should_raise:
@@ -576,11 +592,9 @@ def test_graph_trace_version_guard_dpa2_compact_pairs(
     [
         ("dpa4", "graph", Communication.SEPARATE),
         ("dpa4", "dpa_canonical", Communication.MAIN),
-        ("dpa1", "nlist", Communication.LOCAL),
-        ("dpa2", "nlist", Communication.SEPARATE),
+        ("dpa1", "graph", Communication.LOCAL),
         ("dpa2", "graph", Communication.SEPARATE),
         ("linear-two-dpa2", "graph", Communication.SEPARATE),
-        ("linear-two-dpa2", "nlist", Communication.SEPARATE),
     ],
 )
 def test_communication_by_lower(

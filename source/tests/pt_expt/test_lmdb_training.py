@@ -1389,8 +1389,8 @@ class TestRaggedTrainingBatches(unittest.TestCase):
         torch.testing.assert_close(geometry.graph.edge_index, direct.graph.edge_index)
         torch.testing.assert_close(geometry.graph.edge_vec, direct.graph.edge_vec)
 
-    def test_graph_model_trains_on_a_flat_node_axis(self) -> None:
-        """DPA1 reads a graph lower, so its batches carry no padded row."""
+    def test_full_neighborhood_trains_on_a_flat_node_axis(self) -> None:
+        """DPA1 with full neighborhoods trains without padded rows."""
         trainer, batch = self._run(self._dpa1())
         self.assertTrue(trainer.training_data._reader.ragged_batches)
         self.assertEqual(batch["coord"].ndim, 2)
@@ -1401,7 +1401,7 @@ class TestRaggedTrainingBatches(unittest.TestCase):
         self.assertEqual(batch["energy"].shape[0], batch["n_node"].shape[0])
 
     def test_bridged_graph_model_trains_on_a_flat_node_axis(self) -> None:
-        """A composition of graph-capable children takes the flat axis as well.
+        """A bridged model retains the full neighborhood's flat node axis.
 
         On the padded axis the sampler sorts the frames of a group by atom
         count, so a bridged model would train on batches of one system size
@@ -1506,8 +1506,8 @@ class TestRaggedTrainingBatches(unittest.TestCase):
         self.assertNotIn("n_node", batch)
         self.assertTrue((batch["atype"] < 0).any())
 
-    def test_dense_model_keeps_padded_batches(self) -> None:
-        """se_e2_a reads a rectangular node axis and must still be padded."""
+    def test_bounded_model_keeps_padded_batches(self) -> None:
+        """SE-A keeps rectangular mixed-size batches for bounded neighborhoods."""
         trainer, batch = self._run(self._se_e2_a())
         self.assertFalse(trainer.training_data._reader.ragged_batches)
         self.assertEqual(batch["coord"].ndim, 3)
@@ -1526,17 +1526,17 @@ class TestRaggedTrainingBatches(unittest.TestCase):
         training["training_data"].update(systems="pair.lmdb", batch_size="mix:15")
         training["validation_data"] = dict(training["training_data"], numb_btch=1)
 
-        graph = get_trainer(copy.deepcopy(config))
-        self.addCleanup(graph._close_data_systems)
-        self.assertEqual(graph.num_steps, 1)
-        self.assertEqual(graph.training_data.get_batch()["coord"].shape, (15, 3))
-        graph.model.atomic_model.descriptor.disable_graph_lower()
-        torch.save(graph.wrapper.state_dict(), "dense.pt")
+        full = get_trainer(copy.deepcopy(config))
+        self.addCleanup(full._close_data_systems)
+        self.assertEqual(full.num_steps, 1)
+        self.assertEqual(full.training_data.get_batch()["coord"].shape, (15, 3))
+        full.model.atomic_model.descriptor.disable_graph_lower()
+        torch.save(full.wrapper.state_dict(), "bounded.pt")
 
-        dense = get_trainer(copy.deepcopy(config), init_model="dense.pt")
-        self.addCleanup(dense._close_data_systems)
-        self.assertEqual(dense.num_steps, 2)
-        dense.run()
+        bounded = get_trainer(copy.deepcopy(config), init_model="bounded.pt")
+        self.addCleanup(bounded._close_data_systems)
+        self.assertEqual(bounded.num_steps, 2)
+        bounded.run()
 
         resumed = get_trainer(config, restart_model="model.ckpt-1.pt")
         self.addCleanup(resumed._close_data_systems)

@@ -24,12 +24,18 @@ from deepmd.dpmodel.descriptor import (
 from deepmd.dpmodel.fitting.invar_fitting import (
     InvarFitting,
 )
+from deepmd.dpmodel.neighbor.graph import (
+    build_neighbor_graph,
+)
 from deepmd.utils.path import (
     DPPath,
 )
 
 from .case_single_frame_with_nlist import (
     TestCaseSingleFrameWithNlist,
+)
+from .graph_cases import (
+    FixedNeighbors,
 )
 
 
@@ -38,16 +44,18 @@ def _energy_model(
     pairs: tuple[tuple[int, int], ...] = (),
     *,
     descriptor_pairs: tuple[tuple[int, int], ...] = (),
+    rcut: float = 3.0,
+    seed: int = 1,
 ) -> DPAtomicModel:
     descriptor = DescrptDPA1(
-        3.0,
+        rcut,
         0.5,
         4,
         len(type_map),
         type_map=type_map,
         attn_layer=0,
         exclude_types=list(descriptor_pairs),
-        seed=1,
+        seed=seed,
     )
     fitting = InvarFitting(
         "energy",
@@ -56,7 +64,7 @@ def _energy_model(
         1,
         type_map=type_map,
         mixed_types=True,
-        seed=2,
+        seed=seed + 1,
     )
     return DPAtomicModel(
         descriptor, fitting, type_map=type_map, pair_exclude_types=list(pairs)
@@ -220,9 +228,34 @@ class TestIntegration(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 atomic.forward_atomic(*inputs)["energy"], expected
             )
             if weights == "sum":
-                lower = LinearEnergyModel(atomic_model_=atomic).call_lower(*inputs)
+                provider = FixedNeighbors(*inputs, self.mapping)
+                lower = LinearEnergyModel(atomic_model_=atomic)(
+                    self.coord_ext.reshape(self.nf, self.nall, 3)[:, : self.nloc],
+                    self.atype_ext[:, : self.nloc],
+                    neighbor_list=provider,
+                )
                 np.testing.assert_allclose(lower["atom_energy"], expected)
                 np.testing.assert_allclose(lower["energy"], expected.sum(axis=1))
+
+    def test_full_graph_child_cutoffs(self) -> None:
+        """Each term must see the same edges as a search at its own cutoff."""
+        type_map = ["O", "H"]
+        short = _energy_model(type_map, rcut=1.2)
+        long = _energy_model(type_map, rcut=3.5, seed=2)
+        for model in (short, long):
+            # A zero switching function alone cannot remove a normalized edge.
+            model.descriptor.se_atten.mean[..., 0] = 0.3
+        total = LinearEnergyAtomicModel([short, long], type_map=type_map, weights="sum")
+        coord = np.array([[[0.0, 0, 0], [1.0, 0, 0], [2.5, 0, 0]]])
+        atype = np.array([[0, 1, 0]])
+
+        def energy(model: DPAtomicModel | LinearEnergyAtomicModel) -> np.ndarray:
+            graph = build_neighbor_graph(coord, atype, None, model.get_rcut())
+            return model.forward_common_atomic_graph(graph, atype.ravel())["energy"]
+
+        np.testing.assert_allclose(
+            energy(total), energy(short) + energy(long), rtol=1e-12, atol=1e-12
+        )
 
     def test_child_statistics(self) -> None:
         """A shared cache distinguishes pair masks and type orders."""

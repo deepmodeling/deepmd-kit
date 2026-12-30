@@ -2,6 +2,9 @@
 from collections.abc import (
     Callable,
 )
+from functools import (
+    partial,
+)
 from typing import (
     NoReturn,
     Optional,
@@ -39,6 +42,17 @@ from deepmd.dpmodel.neighbor.env_mat import (
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.graph.env import (
+    slot_env_mat,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    TypeSlots,
+    mixed_slots,
+    vacant_neighbor_types,
+)
 from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
@@ -74,7 +88,42 @@ from .base_descriptor import (
 from .descriptor import (
     DescriptorBlock,
     extend_descrpt_stat,
+    neighbor_capacity,
 )
+from .make_base_descriptor import (
+    GraphFeatures,
+)
+from .se_angular import (
+    AngularRows,
+    angular_pairs,
+    angular_rows,
+    has_angular_mean,
+)
+
+
+def _row_neighbors(
+    rows: AngularRows,
+    src: Array,
+    sw: Array,
+    graph: NeighborGraph,
+    atype: Array,
+) -> tuple[Array, Array]:
+    """Align neighbor types and switches with the retained angular rows."""
+    neigh = xp_take_rows(atype, src)
+    if rows.index is None:
+        return neigh, sw
+    xp = array_api_compat.array_namespace(src)
+    if rows.multiplicity is None:
+        return xp_take_rows(neigh, rows.index), xp_take_rows(sw, rows.index)
+
+    # A vacant slot has a zero switch even when its angular mean is nonzero.
+    vacant = vacant_neighbor_types(graph, atype, rows.dst)
+    device = array_api_compat.device(src)
+    neigh = xp.concat([neigh, xp.zeros((1,), dtype=neigh.dtype, device=device)])
+    neigh = xp_take_rows(neigh, rows.index)
+    sw = xp.concat([sw, xp.zeros((1, 1), dtype=sw.dtype, device=device)])
+    neigh = xp.where(rows.index == src.shape[0], vacant, neigh)
+    return neigh, xp_take_rows(sw, rows.index)
 
 
 @BaseDescriptor.register("se_e3_tebd")
@@ -147,6 +196,8 @@ class DescrptSeTTebd(NativeOP, BaseDescriptor):
 
     _update_sel_cls = UpdateSel
     _tabulate_points = staticmethod(tabulate_points)
+
+    uses_neighbor_slots = True
 
     def __init__(
         self,
@@ -231,6 +282,10 @@ class DescrptSeTTebd(NativeOP, BaseDescriptor):
         """Returns the number of selected atoms for each type."""
         return self.se_ttebd.get_sel()
 
+    def supports_graph_vacuum(self) -> bool:
+        """Isolated centers retain all normalized vacant slots."""
+        return True
+
     def get_ntypes(self) -> int:
         """Returns the number of element types."""
         return self.se_ttebd.get_ntypes()
@@ -274,7 +329,7 @@ class DescrptSeTTebd(NativeOP, BaseDescriptor):
         return False
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the descriptor needs sorted nlist when using `forward_lower`."""
+        """Whether external neighbor rows require sorting by distance."""
         return self.se_ttebd.need_sorted_nlist_for_lower()
 
     def get_env_protection(self) -> float:
@@ -424,6 +479,8 @@ class DescrptSeTTebd(NativeOP, BaseDescriptor):
             atype_embd_ext,
             mapping=None,
             type_embedding=type_embedding,
+            angular_lookup=self._angular_lookup(),
+            type_table=self.type_embd_data,
         )
         # nf x nloc x (ng + tebd_dim)
         if self.concat_output_tebd:
@@ -431,6 +488,46 @@ class DescrptSeTTebd(NativeOP, BaseDescriptor):
                 [grrg, xp.reshape(atype_embd, (nf, nloc, self.tebd_dim))], axis=-1
             )
         return grrg, rot_mat, None, None, sw
+
+    def _angular_lookup(self) -> Callable[[Array], Array] | None:
+        """Bind the tabulated angular network for each ordered pair."""
+        if not self.compress:
+            return None
+        return partial(
+            self._tabulate_points, self.compress_data, self.compress_info, angular=True
+        )
+
+    def call_graph(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        type_embedding: Array | None = None,
+        comm_dict: dict | None = None,
+    ) -> GraphFeatures:
+        """Return invariant node features over the selected mixed neighborhood.
+
+        The graph preserves the distance order of the capped neighborhood,
+        including the positions of pairs masked by the model. Each frame's
+        first node supplies its vacant-slot type. The returned invariants
+        have shape (N, dim_out) and carry no separate rotation matrix.
+        """
+        xp = array_api_compat.array_namespace(atype)
+        if type_embedding is None:
+            type_embedding = self.type_embedding.call()
+        slots = mixed_slots(graph, atype.shape[0], preserve_holes=True)
+        result = self.se_ttebd.call_graph(
+            graph,
+            atype,
+            type_embedding,
+            slots,
+            angular_lookup=self._angular_lookup(),
+            type_table=self.type_embd_data,
+        )
+        if self.concat_output_tebd:
+            result = xp.concat(
+                [result, take_type_embedding(type_embedding, atype)], axis=-1
+            )
+        return GraphFeatures.for_fitting(result)
 
     def serialize(self) -> dict:
         """Serialize the descriptor to dict."""
@@ -639,7 +736,7 @@ class DescrptBlockSeTTebd(NativeOP, DescriptorBlock):
         self.sel = sel
         self.sec = self.sel
         self.split_sel = self.sel
-        self.nnei = sum(sel)
+        self.nnei = neighbor_capacity(sel)
         self.ndescrpt = self.nnei * 4
         # order matters, placed after the assignment of self.ntypes
         self.reinit_exclude(exclude_types)
@@ -872,6 +969,86 @@ class DescrptBlockSeTTebd(NativeOP, DescriptorBlock):
             pair = pair * sw_i * sw_j
         return angular * pair + angular
 
+    def call_graph(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        type_embedding: Array,
+        slots: TypeSlots,
+        *,
+        angular_lookup: Callable[[Array], Array] | None = None,
+        type_table: Array | None = None,
+    ) -> Array:
+        """Contract ordered pairs, including the diagonal, at each center.
+
+        The caller selects the neighborhood in ``slots`` and supplies the
+        type table with shape (ntypes + 1, tebd_dim). Slot indices refer
+        to the statistics before descriptor exclusions. A missing slot has
+        zero raw geometry, whereas an excluded edge has zero normalized
+        geometry. In strip mode, the angular coefficients and grid bounds
+        replace the scalar network, and the type table supplies its gates.
+        The pair sum has shape (N, dim_out).
+        """
+        xp = array_api_compat.array_namespace(atype)
+        geometry = slot_env_mat(
+            graph,
+            atype,
+            slots.edges,
+            slots.slot,
+            self.mean,
+            self.stddev,
+            self.rcut,
+            self.rcut_smth,
+            self.env_protection,
+            precision=self.precision,
+        )
+        src = xp_take_rows(graph.edge_index[0, :], slots.edges)
+        keep = None
+        if self.emask.get_exclude_types():
+            edges = xp.stack([src, geometry.dst], axis=0)
+            keep = xp.astype(self.emask.build_edge_exclude_mask(edges, atype), xp.bool)
+        rows = angular_rows(
+            geometry.dst,
+            slots.count,
+            geometry.env,
+            geometry.vacant() if has_angular_mean(self.mean) else None,
+            atype,
+            slot=slots.slot,
+            keep=keep,
+        )
+        neigh, sw = _row_neighbors(rows, src, geometry.sw, graph, atype)
+        pairs = angular_pairs(rows, rows)
+        if self.tebd_input_mode == "concat":
+            embeddings = take_type_embedding(type_embedding, neigh)
+            inputs = xp.concat(
+                [
+                    pairs.dot,
+                    xp_take_rows(embeddings, pairs.q),
+                    xp_take_rows(embeddings, pairs.k),
+                ],
+                axis=-1,
+            )
+            values = self.cal_g(inputs, 0)
+        elif self.tebd_input_mode == "strip":
+            angular = (
+                self.cal_g(pairs.dot, 0)
+                if angular_lookup is None
+                else angular_lookup(pairs.dot)
+            )
+            values = self._strip_embedding(
+                angular,
+                xp_take_rows(neigh, pairs.q),
+                xp_take_rows(neigh, pairs.k),
+                xp_take_rows(sw, pairs.q),
+                xp_take_rows(sw, pairs.k),
+                type_embedding,
+                type_table,
+            )
+        else:
+            raise NotImplementedError
+        total = pairs.reduce(values, atype.shape[0])
+        return total * (1.0 / float(self.nnei) / float(self.nnei))
+
     def call(
         self,
         nlist: Array,
@@ -880,6 +1057,9 @@ class DescrptBlockSeTTebd(NativeOP, DescriptorBlock):
         atype_embd_ext: Array | None = None,
         mapping: Array | None = None,
         type_embedding: Array | None = None,
+        *,
+        angular_lookup: Callable[[Array], Array] | None = None,
+        type_table: Array | None = None,
     ) -> tuple[Array, Array]:
         xp = array_api_compat.array_namespace(nlist, coord_ext, atype_ext)
         # nf x nloc x nnei x 4
@@ -951,13 +1131,19 @@ class DescrptBlockSeTTebd(NativeOP, DescriptorBlock):
             nei_type = xp_take_along_axis(atype_ext, nlist_index, axis=1)
             nei_type = xp.reshape(nei_type, (nf * nloc, nnei))
             nei_type = remap_atype_to_padding(nei_type, type_embedding.shape[0])
+            if angular_lookup is None:
+                angular = self.cal_g(ss, 0)
+            else:
+                flat = angular_lookup(xp.reshape(ss, (-1, 1)))
+                angular = xp.reshape(flat, (*env_ij.shape, self.filter_neuron[-1]))
             gg = self._strip_embedding(
-                self.cal_g(ss, 0),
+                angular,
                 nei_type[:, :, None],
                 nei_type[:, None, :],
                 sw[:, :, None, :],
                 sw[:, None, :, :],
                 type_embedding,
+                type_table,
             )
         else:
             raise NotImplementedError
@@ -981,7 +1167,7 @@ class DescrptBlockSeTTebd(NativeOP, DescriptorBlock):
         return False
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the descriptor block needs sorted nlist when using `forward_lower`."""
+        """Whether the block requires neighbors sorted by distance."""
         return False
 
     def serialize(self) -> dict:

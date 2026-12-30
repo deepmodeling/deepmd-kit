@@ -19,7 +19,7 @@ def generator(monkeypatch):
     return importlib.import_module(".gen_dpa2", __package__)
 
 
-def test_dense_oracle_exports_only_the_required_capabilities(generator, monkeypatch):
+def test_bounded_reference_omits_exchange_and_atomic_virials(generator, monkeypatch):
     pytest.importorskip("torch")
     from deepmd.pt_expt.export import (
         serialization,
@@ -32,22 +32,22 @@ def test_dense_oracle_exports_only_the_required_capabilities(generator, monkeypa
         data["model"]["weights"].append(2)
 
     monkeypatch.setattr(serialization, "deserialize_to_file", export)
-    data = {"model": {"weights": [1]}}
-    generator._export_nlist_reference("reference.pt2", data)
+    data = {"model": {"weights": [1]}, "bounded_neighbors": False}
+    generator._export_bounded_reference("reference.pt2", data)
     assert len(calls) == 1
     assert calls[0][0] == "reference.pt2"
+    assert calls[0][1]["bounded_neighbors"] is True
     assert calls[0][2] == {
         "do_atomic_virial": False,
-        "lower_kind": "nlist",
         "with_comm": False,
     }
-    assert data == {"model": {"weights": [1]}}
+    assert data == {"model": {"weights": [1]}, "bounded_neighbors": False}
 
 
 @pytest.mark.parametrize(
     ("periodic", "flat"), [(False, False), (True, False), (True, True)]
 )
-def test_dense_oracle_retains_atomic_energy_and_total_virial(generator, periodic, flat):
+def test_bounded_reference_atomic_energy_and_total_virial(generator, periodic, flat):
     output = {
         "energy_redu": np.arange(2),
         "energy_derv_r": np.arange(2 * 6 * 3),
@@ -69,7 +69,7 @@ def test_dense_oracle_retains_atomic_energy_and_total_virial(generator, periodic
         return output
 
     dp = SimpleNamespace(deep_eval=SimpleNamespace(eval=evaluate))
-    energy, force, virial, atomic_energy = generator._eval_nlist_reference(
+    energy, force, virial, atomic_energy = generator._eval_bounded_reference(
         dp,
         coords.ravel() if flat else coords,
         box.ravel() if flat and box is not None else box,

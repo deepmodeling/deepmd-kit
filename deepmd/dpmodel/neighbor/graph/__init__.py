@@ -5,6 +5,7 @@ The unified edge/graph neighbor-list contract and its supporting machinery:
 ``graph`` (the ``NeighborGraph``/``GraphLayout`` contract + derived node-validity
 + edge padding), ``csr`` (backend-agnostic CSR construction and canonicalization),
 ``builder`` (complete and bounded searches and conversion of dense lists),
+``frames`` (molecular sequences and query points),
 ``selection`` (distance ranks, type-specific slots and vacancies),
 ``env`` (edge and slot environment matrices), ``pairs`` (centered edge products),
 ``pair_graph`` (complete intra-frame pairs for interactions without a cutoff),
@@ -28,6 +29,7 @@ from .ase_builder import (
 )
 from .builder import (
     build_bounded_graph,
+    build_external_graph,
     build_neighbor_graph,
     from_dense_quartet,
     graph_from_dense_quartet,
@@ -43,6 +45,10 @@ from .derivatives import (
 )
 from .env import (
     edge_env_mat,
+)
+from .frames import (
+    pack_molecules,
+    prepare_grid,
 )
 from .from_ijs import (
     neighbor_graph_from_ijs,
@@ -122,6 +128,7 @@ __all__ = [
     "build_angle_index",
     "build_bounded_graph",
     "build_edge_csr",
+    "build_external_graph",
     "build_fixed_k_grid",
     "build_k_grid",
     "build_mesh_grid",
@@ -149,9 +156,11 @@ __all__ = [
     "neighbor_graph_from_ijs",
     "node_ownership_mask",
     "node_validity_mask",
+    "pack_molecules",
     "pad_and_guard_angles",
     "pad_and_guard_edges",
     "pair_force_virial",
+    "prepare_grid",
     "segment_max",
     "segment_mean",
     "segment_softmax",

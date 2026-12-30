@@ -71,7 +71,8 @@ class TestDeepPot(unittest.TestCase):
         self.data = {
             "model": model.serialize(),
             "model_def_script": model_def_script,
-            "lower_input_kind": "nlist",
+            "lower_input_kind": "graph",
+            "bounded_neighbors": True,
         }
 
     def test_deep_eval(self) -> None:

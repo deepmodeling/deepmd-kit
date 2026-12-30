@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Dense export parity for dynamic batches, atom counts and frame parameters."""
+"""Bounded graph export with dynamic frames, nodes, edges and frame parameters."""
 
 import copy
 from pathlib import (
@@ -9,12 +9,12 @@ from pathlib import (
 import pytest
 import torch
 
+from deepmd.pt_expt.execution.samples import (
+    sample_geometry,
+)
 from deepmd.pt_expt.export.archive import (
     load_pte,
-)
-from deepmd.pt_expt.export.inputs import (
-    TraceInputs,
-    nlist_sample,
+    restore_neighborhood,
 )
 from deepmd.pt_expt.export.serialization import (
     deserialize_to_file,
@@ -24,6 +24,10 @@ from deepmd.pt_expt.model.get_model import (
 )
 from deepmd.pt_expt.runtime.env import (
     DEVICE,
+)
+
+from ..export_helpers import (
+    check_graph_program,
 )
 
 CONFIGS = {
@@ -44,7 +48,7 @@ CONFIGS = {
         "type_map": ["O", "H"],
         "descriptor": {
             "type": "dpa1",
-            "sel": 12,
+            "sel": 3,
             "rcut": 4.0,
             "rcut_smth": 0.5,
             "neuron": [8, 16],
@@ -70,7 +74,7 @@ CONFIGS = {
             "repformer": {
                 "rcut": 3.0,
                 "rcut_smth": 0.5,
-                "nsel": 6,
+                "nsel": 3,
                 "nlayers": 2,
                 "g1_dim": 8,
                 "g2_dim": 4,
@@ -88,11 +92,8 @@ class TestExportPipeline:
             ("se_e2_a", 0, None),
             ("dpa1", 0, None),
             ("dpa2", 2, None),
-            # A parameter width can match the local or halo-inclusive count.
-            ("se_e2_a", 7, 6),
-            ("se_e2_a", 27 * 7, 6),
-            # A single neighbor is a valid runtime width for a dynamic axis.
-            ("se_e2_a", 0, 1),
+            # A fixed frame width may equal the node count of a runtime frame.
+            ("se_e2_a", 7, 1),
         ],
     )
     def test_export_pipeline(
@@ -109,11 +110,22 @@ class TestExportPipeline:
         config["fitting_net"]["numb_fparam"] = dim_fparam
         model = get_model(config).to(DEVICE).eval()
         path = str(tmp_path / "model.pte")
-        deserialize_to_file(path, {"model": model.serialize()}, do_atomic_virial=True)
+        # A selection request retains the descriptor's finite slot semantics.
+        deserialize_to_file(
+            path,
+            {"model": model.serialize()},
+            lower_kind="nlist",
+            do_atomic_virial=True,
+        )
+        restore_neighborhood(model, True)
         program, records = load_pte(path)
         loaded = program.module()
 
         metadata = records.metadata
+        assert metadata["lower_input_kind"] == "graph"
+        assert metadata["bounded_neighbors"] is True
+        assert metadata["graph_selection_limit"] == model.get_nsel()
+        assert metadata["graph_source_csr"] is False
         assert metadata["type_map"] == config["type_map"]
         assert metadata["dim_fparam"] == dim_fparam
         assert metadata["rcut"] == model.get_rcut()
@@ -121,33 +133,17 @@ class TestExportPipeline:
         assert metadata["mixed_types"] == model.mixed_types()
         assert metadata["do_atomic_virial"] is True
 
-        def check_output(
-            inputs: TraceInputs, traced: torch.nn.Module | None = None
-        ) -> torch.Tensor:
-            values = inputs.named()
-            values["extended_coord"] = (
-                values["extended_coord"].detach().requires_grad_()
+        for nframes, nloc in ((3, 11), (1, 7), (1, 1)):
+            coord, atype, box = sample_geometry(
+                model, nframes=nframes, nloc=nloc, dtype=torch.float64, device=DEVICE
             )
-            eager = model.forward_common_lower(**values, do_atomic_virial=True)
-            if traced is not None:
-                torch.testing.assert_close(
-                    traced(*inputs.args), eager, rtol=1e-10, atol=1e-10
-                )
-            actual = loaded(*inputs.args)
-            torch.testing.assert_close(actual, eager, rtol=1e-10, atol=1e-10)
-            return actual["energy"]
-
-        # Compare the symbolic derivative trace before export and the archived
-        # program on the same frame and neighbor dimensions.
-        sample = nlist_sample(model, nframes=5, nloc=11, device=DEVICE)
-        traced = model.forward_common_lower_exportable(
-            **sample.named(),
-            do_atomic_virial=True,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
-        )
-        energy = check_output(sample, traced)
-        check_output(nlist_sample(model, nframes=3, nloc=13, device=DEVICE))
-        if dim_fparam:
-            sample.named()["fparam"].fill_(1.0)
-            assert not torch.allclose(energy, check_output(sample))
+            frame = coord.new_zeros((nframes, dim_fparam)) if dim_fparam else None
+            inputs = check_graph_program(
+                model, loaded, metadata, coord, atype, box, fparam=frame
+            )
+            if nloc == 1:
+                assert inputs.named()["edge_vec"].shape == (0, 3)
+            if frame is not None:
+                energy = loaded(*inputs.args)["energy"]
+                frame.fill_(1.0)
+                assert not torch.allclose(energy, loaded(*inputs.args)["energy"])

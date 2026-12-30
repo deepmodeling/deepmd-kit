@@ -5,6 +5,7 @@ Tests the full pipeline: build → freeze (.pte) → compress → eval,
 verifying consistency between frozen and compressed models.
 """
 
+import copy
 import os
 import tempfile
 import unittest
@@ -13,6 +14,15 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.neighbor.default import (
+    DefaultNeighborList,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
+)
+from deepmd.dpmodel.serialization import (
+    deserialize_model,
+)
 from deepmd.infer import (
     DeepPot,
 )
@@ -26,6 +36,7 @@ from deepmd.pt_expt.export.compress import (
 from deepmd.pt_expt.export.serialization import (
     deserialize_to_file,
     serialize_from_file,
+    serialize_model,
 )
 from deepmd.pt_expt.fitting import (
     EnergyFittingNet,
@@ -33,6 +44,9 @@ from deepmd.pt_expt.fitting import (
 from deepmd.pt_expt.model import (
     EnergyModel,
     get_model,
+)
+from deepmd.pt_expt.model.batch_graph import (
+    build_batch_graph,
 )
 from deepmd.pt_expt.runtime import (
     env,
@@ -43,6 +57,9 @@ from deepmd.pt_expt.runtime.cxx_op import (
 
 from ...seed import (
     GLOBAL_SEED,
+)
+from .test_graph_export_with_comm import (
+    DPA2_CONFIG,
 )
 
 
@@ -209,19 +226,15 @@ class TestModelCompression(unittest.TestCase):
         desc.enable_compression(0.5)
         self.assertTrue(desc.compress)
 
-        from deepmd.pt_expt.export.inputs import (
-            nlist_sample,
+        restored = DescrptSeA.deserialize(desc.serialize()).to(self.device)
+        self.assertTrue(restored.compress)
+        batch = build_batch_graph(
+            md, "dense", self.coord, self.atype, self.cell.reshape(1, 9), None
         )
-
-        desc2 = DescrptSeA.deserialize(desc.serialize()).to(self.device)
-        assert desc2.compress
-        sample = nlist_sample(md, device=self.device)
-        ext_coord_t, ext_atype_t, nlist_t = sample.args[:3]
-        rd1, _, _, _, _ = desc(ext_coord_t, ext_atype_t, nlist_t)
-        rd2, _, _, _, _ = desc2(ext_coord_t, ext_atype_t, nlist_t)
-        np.testing.assert_allclose(
-            rd1.detach().cpu().numpy(),
-            rd2.detach().cpu().numpy(),
+        torch.testing.assert_close(
+            restored.call_graph(batch.graph, batch.atype),
+            desc.call_graph(batch.graph, batch.atype),
+            rtol=1e-10,
             atol=1e-10,
         )
 
@@ -319,16 +332,74 @@ def test_unsorted_skin_neighbors(kind: str, options: dict) -> None:
         requires_grad=True,
     )
     atype = torch.tensor([[0, 1, 1]], device=env.DEVICE)
-    mapping = atype.new_tensor([[0, 1, 2]])
-    clean = atype.new_tensor([[[1, -1, -1, -1], [0, 2, -1, -1], [1, -1, -1, -1]]])
-    skin = atype.new_tensor([[[-1, 2, 1, -1], [-1, 2, 0, -1], [-1, 0, 1, -1]]])
-    reference = model.forward_lower(coord, atype, clean, mapping)
+
+    class SkinList(DefaultNeighborList):
+        def build(
+            self,
+            coord: torch.Tensor,
+            atype: torch.Tensor,
+            box: torch.Tensor | None,
+            rcut: float,
+            sel: list[int],
+            return_mode: str = "extended",
+            pair_excl: PairExcludeMask | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            rows = atype.new_tensor([[[-1, 2, 1, -1], [-1, 2, 0, -1], [-1, 0, 1, -1]]])
+            return coord, atype, rows, atype.new_tensor([[0, 1, 2]])
+
+    reference = model(coord, atype)
     model.min_nbor_dist = 0.9
     model.enable_compression()
     assert model.get_descriptor().compress
-    actual = model.forward_lower(coord, atype, skin, mapping)
-    for key in ("energy", "extended_force"):
+    actual = model(coord, atype, neighbor_list=SkinList())
+    for key in ("energy", "force"):
         torch.testing.assert_close(actual[key], reference[key], rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.skipif(not ENABLE_CUSTOMIZED_OP, reason="Custom OP library not built")
+@pytest.mark.parametrize("descriptor_exclusion", [False, True])
+def test_compressed_dpa1_excluded_slots(descriptor_exclusion: bool) -> None:
+    """A model exclusion retains the same slot statistics after tabulation."""
+    descriptor = DescrptDPA1(
+        4.0,
+        0.5,
+        sel=2,
+        ntypes=2,
+        neuron=[4, 8],
+        axis_neuron=2,
+        tebd_input_mode="strip",
+        attn_layer=0,
+        exclude_types=[(1, 1)] if descriptor_exclusion else [],
+        seed=GLOBAL_SEED,
+    )
+    descriptor.disable_graph_lower()
+    fitting = EnergyFittingNet(
+        2, descriptor.get_dim_out(), mixed_types=True, seed=GLOBAL_SEED
+    )
+    model = EnergyModel(
+        descriptor, fitting, type_map=["O", "H"], pair_exclude_types=[[0, 1]]
+    ).to(env.DEVICE)
+    model.eval()
+    _, stddev = descriptor.get_stat_mean_and_stddev()
+    stddev[:, 1] = 2.0
+    descriptor.enable_compression(0.5)
+
+    # Each O loses its nearest neighbor H. The other O keeps slot one.
+    coord = torch.tensor(
+        [[[0, 0, 0], [1, 0, 0], [2, 0, 0]]],
+        dtype=torch.float64,
+        device=env.DEVICE,
+        requires_grad=True,
+    )
+    atype = torch.tensor([[0, 1, 0]], device=env.DEVICE)
+    rows = atype.new_tensor([[[-1, 2], [-1, -1], [-1, 0]]])
+    invariant, rotation, *_ = descriptor(coord, atype, rows)
+    energy = fitting(invariant, atype, gr=rotation)["energy"].sum(dim=1)
+    force = -torch.autograd.grad(energy.sum(), coord)[0]
+    for neighbors in (None, DefaultNeighborList()):
+        result = model(coord, atype, neighbor_list=neighbors)
+        torch.testing.assert_close(result["energy"], energy, rtol=1e-10, atol=1e-10)
+        torch.testing.assert_close(result["force"], force, rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.parametrize("bounded", [False, True])
@@ -363,16 +434,19 @@ def test_compressed_dpa1_features_match_atomic_energy(
     atype = np.array([0, 0, 0, 1, 1])
     # The molecule has vacancies. Periodic images exceed the same quota.
     box = np.eye(3) * 3.5
-    reference = model(
+    inputs = (
         torch.tensor(coords[None], device=env.DEVICE, requires_grad=True),
         torch.tensor(atype[None], device=env.DEVICE),
         torch.tensor(box[None], device=env.DEVICE),
     )
+    reference = model(*inputs)
     path = os.path.join(tmp_path, "compressed.pte")
-    compress_model(model, path, min_nbor_dist=0.5)
+    compress_model(model, path)
+    torch.testing.assert_close(model(*inputs), reference, rtol=1e-10, atol=1e-10)
     record = serialize_from_file(path)
+    assert "min_nbor_dist" not in record
     assert record["bounded_neighbors"] is bounded
-    assert record["lower_input_kind"] == ("nlist" if bounded else "graph")
+    assert record["lower_input_kind"] == "graph"
     assert record["auxiliary_tables"]
     tables = record["model"]["descriptor"]["compress"]
     np.testing.assert_array_equal(
@@ -386,15 +460,46 @@ def test_compressed_dpa1_features_match_atomic_energy(
             value, reference[name].detach().cpu().numpy(), rtol=1e-10, atol=1e-10
         )
     args = (coords, None, atype)
-    # The stored attention tables restrict the combined embedding interface.
-    with pytest.raises(NotImplementedError, match="neighbor-graph"):
-        dp.eval_embedding(*args)
-    atomic = dp.eval_fitting_last_layer(*args)
+    _, atomic, _ = dp.eval_embedding(*args, dtype="native")
+    np.testing.assert_allclose(atomic, dp.eval_fitting_last_layer(*args))
     energy = dp.eval(*args, atomic=True)[3]
     layer = fitting.nets[()].layers[-1]
     weight = layer.w.detach().cpu().numpy()
     bias = layer.b.detach().cpu().numpy()
     np.testing.assert_allclose(atomic @ weight + bias, energy, rtol=1e-10, atol=1e-10)
+
+
+def test_compressed_dpa2_full_neighborhood() -> None:
+    """RepInit tables retain all neighbors beyond both block limits."""
+    config = copy.deepcopy(DPA2_CONFIG)
+    config["descriptor"]["repinit"].update(nsel=2, tebd_input_mode="strip")
+    config["descriptor"]["repformer"]["nsel"] = 1
+    config["descriptor"]["seed"] = GLOBAL_SEED
+    model = get_model(config).to(env.DEVICE).eval()
+    coord = torch.tensor(
+        [[[0, 0, 0], [1.2, 0.1, 0], [0.1, 1.4, 0], [1.5, 1.5, 0.1]]],
+        dtype=torch.float64,
+        device=env.DEVICE,
+    )
+    atype = torch.tensor([[0, 0, 1, 1]], device=env.DEVICE)
+    reference = model(coord, atype)
+    with pytest.raises(ValueError, match="min_nbor_dist"):
+        model.enable_compression()
+    model.min_nbor_dist = 0.5
+    model.enable_compression()
+    record = serialize_model(model, config)
+    assert not record["bounded_neighbors"]
+    actual = model(coord, atype)
+    torch.testing.assert_close(actual, reference, rtol=1e-10, atol=1e-10)
+    restored = deserialize_model(record)(coord.cpu().numpy(), atype.cpu().numpy())
+    np.testing.assert_allclose(
+        restored["energy"],
+        reference["energy"].detach().cpu().numpy(),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+    model.get_descriptor().compress_data[0].zero_()
+    assert not torch.allclose(model(coord, atype)["energy"], actual["energy"])
 
 
 if __name__ == "__main__":

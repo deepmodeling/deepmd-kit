@@ -29,6 +29,13 @@ For example, compare the `se_e2_a` registrations in
 reuse the descriptor definition and supplies the optimized evaluation of
 compressed features.
 
+Implement `call_graph` on the shared descriptor. It reads a `NeighborGraph`
+and returns `GraphFeatures` for the fitting network. Define which neighbors
+the model needs independently of how they are found. For example, SE-A
+uses per-species slots, DPA4 uses every neighbor within the cutoff and
+Uni-Mol needs a complete molecule. For a bounded neighborhood, test both
+a missing neighbor and a count above the selection limit.
+
 Keep device-specific operators in the PyTorch implementation. If a model
 uses a custom operator, test its derivatives as well as its forward
 evaluation. Force training can require a second derivative. For native

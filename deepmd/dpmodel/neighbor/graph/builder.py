@@ -13,6 +13,7 @@ from __future__ import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    NamedTuple,
 )
 
 import array_api_compat
@@ -25,6 +26,12 @@ from deepmd.dpmodel.neighbor.default import (
     _cell_candidates,
     _extend_coordinates,
     _supports_cell_list,
+)
+from deepmd.dpmodel.neighbor.neighbor_list import (
+    NeighborList,
+)
+from deepmd.dpmodel.neighbor.nlist import (
+    format_nlist,
 )
 
 from .csr import (
@@ -40,9 +47,15 @@ from .graph import (
 )
 from .selection import (
     nearest_neighbors,
+    ordered_edge_view,
+    ordered_type_mask,
 )
 
 if TYPE_CHECKING:
+    from ase.neighborlist import (
+        NewPrimitiveNeighborList,
+    )
+
     from deepmd.dpmodel.array_api import (
         Array,
     )
@@ -107,6 +120,30 @@ def finalize_neighbor_graph(
     return graph
 
 
+def _mapped_images(
+    mapping: Array,
+    nloc: int,
+    dst: Array,
+    neighbor: Array,
+    valid: Array | None,
+) -> tuple[Array, Array, Array | None]:
+    """Return flat image and owner indices and the validity of supplied slots.
+
+    Internal searches supply valid images. For external slots the local
+    owner must be checked before adding the frame offset, since an unmapped
+    image would otherwise refer to an atom of an adjacent frame.
+    """
+    xp = array_api_compat.array_namespace(mapping)
+    frame = dst // nloc
+    image = frame * mapping.shape[1] + neighbor
+    owner = xp_take_rows(xp.reshape(mapping, (-1,)), image)
+    if valid is not None:
+        local = (owner >= 0) & (owner < nloc)
+        owner = xp.where(local, owner, 0)
+        valid = valid & local
+    return image, frame * nloc + owner, valid
+
+
 def _graph_from_extended_pairs(
     extended_coord: Array,
     mapping: Array,
@@ -117,23 +154,24 @@ def _graph_from_extended_pairs(
     *,
     edge_vec: Array | None = None,
     edge_mask: Array | None = None,
+    compact: bool = False,
 ) -> NeighborGraph:
     """Map flat centers and frame-local image indices to local nodes and geometry.
 
     Dense searches supply the displacements used for filtering. Other inputs
-    gather geometry from the original images. A supplied mask preserves every
-    slot of a shape-static input; compact pairs receive the layout's guards.
+    gather geometry from the original images. A supplied mask identifies
+    candidate slots to validate before compaction or shape-static conversion.
     """
     xp = array_api_compat.array_namespace(extended_coord, mapping)
     dev = array_api_compat.device(extended_coord)
     nf, nall = extended_coord.shape[:2]
-    # Images occupy the suffix of each extended frame. Only the source
-    # endpoint needs an owner lookup, while geometry uses the image itself.
-    frame = dst // nloc
-    g_nei = frame * nall + neighbor
-    src = frame * nloc + xp_take_rows(xp.reshape(mapping, (-1,)), g_nei)
+    g_nei, src, edge_mask = _mapped_images(mapping, nloc, dst, neighbor, edge_mask)
+    if compact and edge_mask is not None:
+        keep = xp.nonzero(edge_mask)[0]
+        src, dst, g_nei = (xp_take_rows(v, keep) for v in (src, dst, g_nei))
+        edge_mask = None
     if edge_vec is None:
-        g_cen = dst + frame * (nall - nloc)
+        g_cen = dst + (dst // nloc) * (nall - nloc)
         coord = xp.reshape(extended_coord, (nf * nall, 3))
         edge_vec = xp_take_rows(coord, g_nei) - xp_take_rows(coord, g_cen)
     if edge_mask is not None:
@@ -186,8 +224,8 @@ def from_dense_quartet(
         If True (default), select real edges with ``nonzero`` and apply
         :func:`pad_and_guard_edges`. For a static shape during export, set
         this to False to keep one edge per slot (``E = nf * nloc * nsel``).
-        Each invalid slot has a false mask, a zero displacement and the
-        center as its source, so its contribution to reductions vanishes.
+        A missing slot or an image without a local owner has a false mask,
+        a zero displacement and the center as its source.
     with_csr
         Whether to construct destination/source CSR views for a consumer that
         requires edge-grouped reductions.
@@ -221,13 +259,8 @@ def from_dense_quartet(
         (-1,),
     )
     neighbor = xp.reshape(nlist, (-1,))
-    valid = neighbor >= 0
-    if compact:
-        keep = xp.nonzero(valid)[0]
-        dst = xp_take_rows(dst, keep)
-        neighbor = xp_take_rows(neighbor, keep)
-    else:
-        neighbor = xp.where(valid, neighbor, xp.zeros_like(neighbor))
+    valid = (neighbor >= 0) & (neighbor < extended_coord.shape[1])
+    neighbor = xp.where(valid, neighbor, xp.zeros_like(neighbor))
 
     graph = _graph_from_extended_pairs(
         extended_coord,
@@ -236,7 +269,8 @@ def from_dense_quartet(
         dst,
         neighbor,
         layout,
-        edge_mask=None if compact else valid,
+        edge_mask=valid,
+        compact=compact,
     )
     if with_csr or canonicalize:
         graph = attach_edge_csr(
@@ -305,24 +339,12 @@ def build_neighbor_graph(
     canonicalize: bool = False,
     pair_excl: PairExcludeMask | None = None,
     compact: bool = False,
+    n_sources: int | None = None,
 ) -> NeighborGraph:
-    """Build a CARRY-ALL NeighborGraph DIRECTLY from coordinates (``dense`` search).
+    """Build every directed image pair inside the cutoff by an all-pairs search.
 
-    The ``dense`` graph builder searches all pairs and retains every neighbor
-    within ``rcut`` independently of the descriptor's selection counts.
-
-    Implementation: reuse the tested periodic ghosting
-    (:func:`~deepmd.dpmodel.neighbor.nlist.extend_coord_with_ghosts`) to materialise all
-    periodic images within ``rcut``, then enumerate all center-neighbor pairs within
-    ``rcut`` UNCAPPED, vectorized over frames. This is an O(N^2) reference search
-    (correctness oracle); the O(N) ``vesin``/``ase`` backends arrive later behind a
-    ``method`` key. Edges map every neighbor to its LOCAL owner
-    (``src = mapping[neighbor]``), so the graph is ghost-free.
-
-    When ``pair_excl`` is given, :func:`apply_pair_exclusion` is called as a
-    post-process after the geometric search (the default path). A builder MAY
-    natively fuse the exclusion into its search in a future PR; the contract is
-    set-equality of valid-edge sets with the default post-process path.
+    Each edge retains its image displacement and points to the local owner.
+    The geometric selection is independent of descriptor quotas.
 
     Parameters
     ----------
@@ -353,14 +375,16 @@ def build_neighbor_graph(
     compact
         Passed to :func:`apply_pair_exclusion`; see that function for details.
         Ignored when ``pair_excl`` is ``None``.
+    n_sources
+        Number of leading atom columns in each frame. Trailing query points
+        act only as centers. By default every column is an atom.
     """
     if layout is None:
         layout = GraphLayout()
     nf, nloc = atype.shape
-    extended_coord, extended_atype, mapping, _ = _extend_coordinates(
-        coord, atype, box, rcut
+    extended_coord, mapping, _, dst, neighbor, edge_vec = _search_images(
+        coord, atype, box, rcut, n_sources
     )
-    dst, neighbor, edge_vec = _dense_pairs(extended_coord, extended_atype, nloc, rcut)
     graph = _graph_from_extended_pairs(
         extended_coord, mapping, nloc, dst, neighbor, layout, edge_vec=edge_vec
     )
@@ -379,25 +403,75 @@ def build_neighbor_graph(
     return graph
 
 
+def _search_images(
+    coord: Array,
+    atype: Array,
+    box: Array | None,
+    rcut: float,
+    n_sources: int | None,
+    *,
+    limit: int | None = None,
+    method: str = "dense",
+) -> tuple[Array, Array, Array, Array, Array, Array | None]:
+    """Return the image table, owners, centers and selected image pairs.
+
+    A frame with query points has more centers than physical sources. Only
+    atoms generate images, so the search space grows linearly with the
+    number of queries and no query can consume another center's quota.
+    """
+    xp = array_api_compat.array_namespace(coord)
+    nf, nloc = atype.shape
+    if method not in ("auto", "dense"):
+        raise ValueError(f"Unsupported graph search {method!r}.")
+    extended, types, mapping, centers = _extend_coordinates(
+        coord, atype, box, rcut, n_sources=n_sources
+    )
+    if n_sources is None and limit is not None:
+        dst, source, distance, vectors = image_candidates(
+            extended, types, nloc, rcut, periodic=box is not None, method=method
+        )
+    else:
+        dst, source, vectors = _dense_pairs(
+            extended, types, centers, atype, rcut, n_sources
+        )
+        if limit is not None:
+            distance = xp.linalg.vector_norm(vectors, axis=-1)
+    if limit is not None:
+        ids = nearest_neighbors(dst, distance, nf * nloc, limit)
+        dst, source = xp_take_rows(dst, ids), xp_take_rows(source, ids)
+        if vectors is not None:
+            vectors = xp_take_rows(vectors, ids)
+    return extended, mapping, centers, dst, source, vectors
+
+
 def _dense_pairs(
-    extended_coord: Array, extended_atype: Array, nloc: int, rcut: float
+    extended_coord: Array,
+    extended_atype: Array,
+    centers: Array,
+    center_types: Array,
+    rcut: float,
+    n_sources: int | None = None,
 ) -> tuple[Array, Array, Array]:
     """Identify physical pairs and retain the displacements used for screening."""
     xp = array_api_compat.array_namespace(extended_coord)
-    nf = extended_atype.shape[0]
+    nf, nloc = center_types.shape
     nall = extended_atype.shape[1]
-    # all center-neighbor displacements: (nf, nloc, nall, 3) = ext[j] - center[i]
-    centers = extended_coord[:, :nloc, :]
     diff = extended_coord[:, None, :, :] - centers[:, :, None, :]
-    dist = xp.linalg.vector_norm(diff, axis=-1)  # (nf, nloc, nall)
-    # Only the first image contains each center's own extended index.
+    dist = xp.linalg.vector_norm(diff, axis=-1)
+    # A query can share an index with a periodic image in the shorter source
+    # table. Only an atom and its own unshifted copy form a self pair.
     dev = array_api_compat.device(extended_coord)
-    index = xp.arange(nall, dtype=xp.int64, device=dev)
+    image = xp.arange(nall, dtype=xp.int64, device=dev)
+    if n_sources is None:
+        distinct = image[:nloc, None] != image[None, :]
+    else:
+        center = xp.arange(nloc, dtype=xp.int64, device=dev)
+        distinct = (center[:, None] >= n_sources) | (center[:, None] != image[None, :])
     keep = (
         (dist <= rcut)
-        & (index[:nloc, None] != index[None, :])
+        & distinct
         & (extended_atype[:, None, :] >= 0)
-        & (extended_atype[:, :nloc, None] >= 0)
+        & (center_types[:, :, None] >= 0)
     )
     dst, neighbor = xp.nonzero(xp.reshape(keep, (nf * nloc, nall)))
     return dst, neighbor, xp_take_rows(xp.reshape(diff, (-1, 3)), dst * nall + neighbor)
@@ -425,23 +499,21 @@ def edge_displacements(
     return vector, src_coord - dst_coord
 
 
-def ranked_image_pairs(
+def image_candidates(
     extended: Array,
     types: Array,
     nloc: int,
     rcut: float,
-    limit: int,
     *,
     periodic: bool,
     method: str = "auto",
-) -> tuple[Array, Array, Array | None]:
-    """Select nearest images before mapping them to their local owners.
+) -> tuple[Array, Array, Array, Array | None]:
+    """Return centers, image IDs, distances and any computed displacements.
 
-    Returns flat center IDs, frame-local image IDs and the selected vectors
-    when the search has already computed them. Ties retain image order.
+    Each center's candidates follow extended image order. A stable distance
+    ranking can therefore resolve ties without sorting the endpoints again.
     """
     xp = array_api_compat.array_namespace(extended)
-    nf = types.shape[0]
     vectors = None
     if method not in ("auto", "dense"):
         raise ValueError(f"Unsupported bounded graph search {method!r}.")
@@ -454,14 +526,11 @@ def ranked_image_pairs(
             xp_take_rows(v, order) for v in (dst, source, distance)
         )
     else:
-        dst, source, vectors = _dense_pairs(extended, types, nloc, rcut)
+        dst, source, vectors = _dense_pairs(
+            extended, types, extended[:, :nloc, :], types[:, :nloc], rcut
+        )
         distance = xp.linalg.vector_norm(vectors, axis=-1)
-    ids = nearest_neighbors(dst, distance, nf * nloc, limit)
-    return (
-        xp_take_rows(dst, ids),
-        xp_take_rows(source, ids),
-        xp_take_rows(vectors, ids) if vectors is not None else None,
-    )
+    return dst, source, distance, vectors
 
 
 def build_bounded_graph(
@@ -477,6 +546,7 @@ def build_bounded_graph(
     preserve_holes: bool = False,
     pair_excl: PairExcludeMask | None = None,
     with_csr: bool = False,
+    n_sources: int | None = None,
 ) -> NeighborGraph:
     """Select a mixed neighborhood in input precision before evaluating geometry.
 
@@ -510,18 +580,22 @@ def build_bounded_graph(
         Pair exclusions applied after selection without backfilling.
     with_csr
         Whether to attach destination and source CSR views of the valid edges.
+    n_sources
+        Number of leading atom columns in each frame. Trailing query points
+        act only as centers. By default every column is an atom.
     """
     xp = array_api_compat.array_namespace(coord)
     nf, nloc = atype.shape
-    extended, types, mapping, centers = _extend_coordinates(coord, atype, box, rcut)
-    dst, source, vectors = ranked_image_pairs(
-        extended, types, nloc, rcut, limit, periodic=box is not None, method=method
+    extended, mapping, centers, dst, source, vectors = _search_images(
+        coord, atype, box, rcut, n_sources, limit=limit, method=method
     )
     physical = sources = None
-    if edge_dtype != coord.dtype or (
-        coord_dtype is not None and coord.dtype != coord_dtype
+    if (
+        edge_dtype is None
+        or edge_dtype != coord.dtype
+        or (coord_dtype is not None and coord.dtype != coord_dtype)
     ):
-        nall = types.shape[1]
+        nall = extended.shape[1]
         src_coord = xp_take_rows(
             xp.reshape(extended, (-1, 3)), (dst // nloc) * nall + source
         )
@@ -554,3 +628,178 @@ def build_bounded_graph(
         limit, xp.reshape(centers, (nf * nloc, 3)), physical, preserve_holes, sources
     )
     return graph
+
+
+class ImageEdges(NamedTuple):
+    """Physical image pairs with flat center and owner indices.
+
+    Centers index the node axis with shape (N, 3). Each source retains its
+    image coordinate even when several images have the same owner.
+    """
+
+    centers: Array
+    dst: Array
+    src: Array
+    images: Array
+    image_rank: Array | None = None
+    """Rank of each physical image for site expansion, with zero for local atoms."""
+
+
+def ranked_image_graph(
+    edges: ImageEdges,
+    atype: Array,
+    rcut: float,
+    sel: list[int],
+    *,
+    pair_excl: PairExcludeMask | None,
+    edge_dtype: Any,
+    coord_dtype: Any,
+    sort_neighbors: bool,
+    mixed_types: bool,
+    occupied: Array | None = None,
+    distance: Array | None = None,
+) -> NeighborGraph:
+    """Bind selected images at the precisions of the descriptor and its input.
+
+    Providers with separate species budgets assign them before the final
+    distance check. A hole has a safe lookup index but does not consume a
+    species quota. Pair exclusions do not admit replacement neighbors.
+    """
+    xp = array_api_compat.array_namespace(atype)
+    nf, nloc = atype.shape
+    centers, dst, src, source, _ = edges
+    sources = xp.astype(source, coord_dtype, copy=False) if edge_dtype is None else None
+    vectors, physical = edge_displacements(
+        source, xp_take_rows(centers, dst), edge_dtype or coord_dtype, coord_dtype
+    )
+    if distance is not None and not mixed_types:
+        occupied = xp.isfinite(distance)
+    graph = NeighborGraph(
+        n_node=xp.full(
+            (nf,), nloc, dtype=xp.int64, device=array_api_compat.device(atype)
+        ),
+        edge_index=xp.stack((src, dst)),
+        edge_vec=vectors,
+        edge_mask=xp.ones_like(src, dtype=xp.bool) if occupied is None else occupied,
+        destination_sorted=True,
+        selection=NeighborSelection(
+            sum(sel),
+            xp.astype(centers, coord_dtype, copy=False),
+            physical,
+            preserve_holes=not sort_neighbors,
+            sources=sources,
+        ),
+    )
+    types = xp.reshape(atype, (-1,))
+    if occupied is not None and not mixed_types:
+        graph.edge_mask = ordered_type_mask(graph, types, sel)
+    if distance is not None:
+        graph.edge_mask &= distance <= rcut
+    filtered = apply_pair_exclusion(graph, types, pair_excl)
+    if sort_neighbors and (distance is not None or filtered is not graph):
+        keep = xp.nonzero(filtered.edge_mask)[0]
+        if distance is not None:
+            order = nearest_neighbors(
+                xp_take_rows(dst, keep),
+                xp_take_rows(distance, keep),
+                nf * nloc,
+                sum(sel),
+            )
+            keep = xp_take_rows(keep, order)
+        filtered = ordered_edge_view(filtered, keep)
+    return filtered
+
+
+def build_external_graph(
+    strategy: NeighborList | NewPrimitiveNeighborList | ImageEdges,
+    coord: Array,
+    atype: Array,
+    box: Array | None,
+    rcut: float,
+    sel: list[int],
+    *,
+    pair_excl: PairExcludeMask | None,
+    edge_dtype: Any,
+    coord_dtype: Any,
+    sort_neighbors: bool,
+    mixed_types: bool = True,
+) -> NeighborGraph:
+    """Build a bounded graph from image pairs or an external candidate list.
+
+    ASE supplies selected image pairs. Extended-coordinate providers supply
+    candidate rows and apply model exclusions during their search.
+    """
+    xp = array_api_compat.array_namespace(coord, atype)
+    distance = occupied = None
+    if not isinstance(strategy, (NeighborList, ImageEdges)):
+        from .ase_builder import (
+            ase_image_edges,
+        )
+
+        strategy = ase_image_edges(strategy, coord, atype, box, rcut, limit=sum(sel))
+    if isinstance(strategy, ImageEdges):
+        edges = strategy
+        # Rounding in the model's distance calculation can change ties and
+        # cutoff membership after the original search selected the images.
+        distance = xp.linalg.vector_norm(
+            edges.images - xp_take_rows(edges.centers, edges.dst), axis=-1
+        )
+    else:
+        nf, nloc = atype.shape
+        positions, _, rows, owners = strategy.build(
+            xp.reshape(coord, (nf, nloc, 3)), atype, box, rcut, sel, pair_excl=pair_excl
+        )
+        pair_excl = None
+        sort_neighbors = sort_neighbors or rows.shape[-1] > sum(sel)
+        edges, occupied = _candidate_images(
+            positions, rows, owners, rcut, sum(sel), sort_neighbors
+        )
+    return ranked_image_graph(
+        edges,
+        atype,
+        rcut,
+        sel,
+        pair_excl=pair_excl,
+        edge_dtype=edge_dtype,
+        coord_dtype=coord_dtype,
+        sort_neighbors=sort_neighbors,
+        occupied=occupied,
+        distance=distance,
+        mixed_types=mixed_types,
+    )
+
+
+def _candidate_images(
+    positions: Array,
+    rows: Array,
+    owners: Array,
+    rcut: float,
+    limit: int,
+    sort_neighbors: bool,
+) -> tuple[ImageEdges, Array]:
+    """Apply the cutoff and mixed cap before species quotas.
+
+    A short, ordered row retains its interior holes. Oversized rows require
+    a distance sort. The image index supplies the physical position and
+    its mapped owner identifies the source node.
+    """
+    xp = array_api_compat.array_namespace(positions)
+    nf, nloc, width = rows.shape
+    nall = owners.shape[1]
+    positions = xp.reshape(positions, (nf, nall, 3))
+    centers = xp.reshape(positions[:, :nloc, :], (-1, 3))
+    width = min(width, limit)
+    rows = format_nlist(positions, rows, width, rcut, extra_nlist_sort=sort_neighbors)
+    rows = xp.reshape(rows, (nf * nloc, width))
+    valid = rows >= 0
+    if not sort_neighbors and width:
+        columns = xp.arange(width, dtype=xp.int64, device=array_api_compat.device(rows))
+        stop = xp.max(xp.where(valid, columns + 1, 0), axis=1)
+        valid = columns < stop[:, None]
+    dst, slot = xp.nonzero(valid)
+    image = xp_take_rows(xp.reshape(rows, (-1,)), dst * width + slot)
+    lookup, src, occupied = _mapped_images(
+        owners, nloc, dst, xp.clip(image, min=0), image >= 0
+    )
+    source = xp_take_rows(xp.reshape(positions, (-1, 3)), lookup)
+    return ImageEdges(centers, dst, src, source), occupied

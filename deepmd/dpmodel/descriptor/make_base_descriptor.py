@@ -27,6 +27,7 @@ from deepmd.dpmodel.array_api import (
     Array,
 )
 from deepmd.dpmodel.common import (
+    NativeOP,
     get_xp_precision,
 )
 from deepmd.utils.path import (
@@ -34,6 +35,7 @@ from deepmd.utils.path import (
 )
 from deepmd.utils.plugin import (
     PluginVariant,
+    check_graph_implementation,
     make_plugin_registry,
 )
 
@@ -102,6 +104,12 @@ def make_base_descriptor(
         requires_global_count: bool = False
         set_davg_zero: bool = False
         set_stddev_constant: bool = False
+
+        @staticmethod
+        def _validate_plugin(cls: type) -> None:
+            check_graph_implementation(
+                cls, "call_graph", ("call", "forward"), delegate=NativeOP.__call__
+            )
 
         def __new__(cls, *args: Any, **kwargs: Any) -> Any:
             if cls is BD:
@@ -219,10 +227,6 @@ def make_base_descriptor(
             """Number of vector rows available for a tensor fitting."""
             return self.get_dim_emb()
 
-        def supports_ranked_export(self) -> bool:
-            """Whether the selected-edge implementation supports dynamic tracing."""
-            return False
-
         def ranked_edge_precision(self) -> str | None:
             """Precision of both endpoints before subtraction, or None for mixed consumers."""
             return self.precision
@@ -300,32 +304,6 @@ def make_base_descriptor(
             """Return whether the descriptor emits additive per-atom site energy."""
             return False
 
-        def call_with_energy(
-            self,
-            coord_ext: Any,
-            atype_ext: Any,
-            nlist: Any,
-            mapping: Any = None,
-            comm_dict: dict | None = None,
-            **kwargs: Any,
-        ) -> tuple[Any, Any, Any, Any, Any, Any]:
-            """Evaluate ``call`` and return ``(descriptor, rot_mat, g2, h2, sw, site_energy)``."""
-            if self.has_additive_energy():
-                raise NotImplementedError(
-                    "A descriptor with additive energy on the dense path must implement call_with_energy"
-                )
-            return (
-                *self(
-                    coord_ext,
-                    atype_ext,
-                    nlist,
-                    mapping=mapping,
-                    comm_dict=comm_dict,
-                    **kwargs,
-                ),
-                None,
-            )
-
         def get_l1_channels(self) -> int:
             """Return the number of Cartesian vector channels in the final state."""
             return 0
@@ -334,6 +312,7 @@ def make_base_descriptor(
             """Whether compression preserves all vectors requested by ``return_l1``."""
             return False
 
+        @abstractmethod
         def call_graph(
             self,
             graph: Any,
@@ -342,12 +321,12 @@ def make_base_descriptor(
             comm_dict: dict | None = None,
             **kwargs: Any,
         ) -> GraphFeatures:
-            """Return node features for a descriptor with a graph lower.
+            """Return node features for the requested neighborhood.
 
             Descriptors with nonzero ``get_l1_channels()`` accept the
             keyword ``return_l1=True`` to include Cartesian vectors.
             """
-            raise NotImplementedError("This descriptor has no graph lower")
+            pass
 
         def supports_charge_spin(self) -> bool:
             """Returns whether the descriptor conditions on a frame-level ``charge_spin`` input.
@@ -437,11 +416,10 @@ def make_base_descriptor(
             yield self
 
         def uses_graph_lower(self) -> bool:
-            """Whether the descriptor selects graph evaluation by default.
+            """Whether the descriptor selects the full cutoff neighborhood.
 
-            Graph export additionally requires :meth:`supports_graph_export`.
-            A bounded list is an alternative only when the descriptor does
-            not require every neighbor in the cutoff.
+            A bounded descriptor evaluates the selected graph with its
+            configured neighbor counts and slot statistics.
             """
             return False
 
@@ -454,39 +432,16 @@ def make_base_descriptor(
             return self.uses_graph_lower()
 
         def disable_graph_lower(self) -> None:
-            """Select the bounded neighbor-list lower when available.
-
-            Descriptors with both lowers override this method to disable
-            graph evaluation. A full neighborhood cannot be represented by
-            a list truncated to the configured selection counts.
-            """
+            """Select bounded neighbor ranks when the descriptor supports them."""
             if self.requires_full_neighbor_list():
                 raise NotImplementedError(
-                    "A descriptor requiring a full neighbor list has no dense "
-                    "lower. The graph lower cannot be disabled."
+                    "A descriptor requiring a full neighbor list cannot use "
+                    "a bounded neighborhood."
                 )
 
         def uses_compact_edge_pairs(self) -> bool:
-            """Returns whether the descriptor's graph lower traces compact edge pairs.
-
-            The compact ``center_edge_pairs`` realization uses
-            unbacked-SymInt ``nonzero``/``repeat`` sizes when traced for
-            export; ``check_graph_trace_torch_version`` keys its
-            torch >= 2.6 requirement on this capability. Concrete default
-            ``False``; only meaningful for descriptors whose
-            :meth:`uses_graph_lower` can return ``True``.
-            """
+            """Whether tracing enumerates edge pairs with data-dependent sizes."""
             return False
-
-        def dense_lower_supports_comm(self) -> bool:
-            """Whether the DENSE (nlist) lower implements comm_dict exchange.
-
-            Default ``True`` — dense comm is the production multi-rank path
-            for dpa2/dpa3 (previously this was probed by method absence in
-            the freeze machinery); a descriptor whose dense adapter raises
-            on ``comm_dict`` (DPA4) overrides to ``False``.
-            """
-            return True
 
         def graph_output_dtype(self, xp: Any, edge_dtype: Any) -> Any:
             """Return the invariant feature dtype for the given edge-vector dtype."""
@@ -503,8 +458,8 @@ def make_base_descriptor(
         def supports_graph_export(self) -> bool:
             """Whether an exportable graph-lower implementation exists.
 
-            A compressed descriptor without its fused opaque operator cannot
-            be traced through the reference tabulation kernel.
+            Deployment requires a traceable implementation of every
+            active component on the selected device.
             """
             return True
 
@@ -549,18 +504,14 @@ def make_base_descriptor(
         def supports_graph_vacuum(self) -> bool:
             """Whether isolated references can be appended to the physical graph.
 
-            Opting in requires ``call_graph`` to produce the same isolated
-            reference as the dense compatibility path, when one exists;
-            graph-only descriptors may also opt in. This is distinct from
-            ``uses_graph_lower``: some legacy descriptors retain different
-            padding semantics on their dense and graph paths, so switching
-            their reference would change the model's energy zero.
+            A reference that includes contributions from vacant slots needs
+            a ranked graph even when the physical graph uses all neighbors.
             """
             return False
 
         @abstractmethod
         def need_sorted_nlist_for_lower(self) -> bool:
-            """Returns whether the descriptor needs sorted nlist when using `forward_lower`."""
+            """Whether external neighbor rows require sorting by distance."""
 
         @abstractmethod
         def get_env_protection(self) -> float:

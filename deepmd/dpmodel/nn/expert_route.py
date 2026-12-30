@@ -1057,6 +1057,20 @@ class ExpertComponent:
             else n_element_increments(self.moe["element"], self.ntypes)
         )
 
+    def remap_element_slots(self, type_map: list[str]) -> None:
+        """Reindex the types that address each expert slot before changing the map.
+
+        The slots retain their original element order, including unused rows
+        when the target keeps only a subset of the source elements.
+        """
+        if self.moe is None:
+            return
+        if self.moe["element"] is True:
+            if self.type_map is None:
+                raise ValueError("Remapping element slots requires a source type map.")
+            self.moe = {**self.moe, "element": list(self.type_map)}
+        self.element_slot = element_slots(self.moe["element"], len(type_map), type_map)
+
     def _expert_counts(self) -> list[int] | None:
         """Number of experts and of element increments of every map; None without MoE."""
         return None if self.moe is None else [self.moe["n_experts"], self.n_elements]
@@ -1237,7 +1251,6 @@ class ExpertComponent:
         self,
         node_type: Array,
         condition: ExpertCondition | None,
-        n_rows: int | None = None,
     ) -> ExpertRoute | None:
         """
         MoE weights of every row.
@@ -1258,8 +1271,6 @@ class ExpertComponent:
             Conditions of the frames of the rows; required by a router that
             reads the charge/spin state. Without it every row keeps the slot
             of its type.
-        n_rows
-            Number of leading rows that the route covers; all by default.
 
         Returns
         -------
@@ -1284,23 +1295,17 @@ class ExpertComponent:
             )
         xp = array_api_compat.array_namespace(node_type)
         device = array_api_compat.device(node_type)
-        if n_rows is None:
-            n_rows = node_type.shape[0]
 
         # === Step 1. Rows that share their weights ===
         keep = (
             None if condition is None else condition.element_keep(self.moe["mat_prob"])
         )
-        slot = node_slots(
-            node_type[:n_rows],
-            self.element_slot,
-            None if keep is None else keep[:n_rows],
-        )
+        slot = node_slots(node_type, self.element_slot, keep)
         state = state_frame = None
         n_states = 1
         if reads_state:
             frame_state, state_frame = frame_states(condition.charge_spin)
-            state = xp.take(frame_state, condition.node_frame[:n_rows], axis=0)
+            state = xp.take(frame_state, condition.node_frame, axis=0)
             n_states = condition.charge_spin.shape[0]
         layout, chunk_slot, chunk_state = layout_rows(
             slot, 1 + self.n_elements, state, n_states

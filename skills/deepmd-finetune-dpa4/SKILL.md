@@ -11,7 +11,7 @@ metadata:
 
 # Fine-tune DPA4
 
-Start from a compatible local training checkpoint and its original input. Record their provenance and inspect the stored model. DPA4, DPA4.5 and DPA3 can all use the `.pt` suffix.
+Start from a compatible local training checkpoint and its original input. Record their provenance and inspect the stored model. The `.pt` suffix alone does not identify the model family.
 
 ```bash
 dp show pretrained.pt descriptor fitting-net type-map

@@ -212,15 +212,8 @@ def test_kernel_defaults_to_les() -> None:
     np.testing.assert_allclose(np.exp(kernel.log_alpha), 1.0)
 
 
-def test_composition_without_the_graph_lower_is_rejected(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A long-range sub-model takes no sibling without the NeighborGraph lower.
-
-    A ``pairtab`` sub-model has no NeighborGraph lower, so the composition
-    would evaluate on the dense route, which a long-range module does not
-    serve; the composition is rejected when it is built.
-    """
+def test_full_cutoff_rejects_bounded_pair_table(tmp_path: pathlib.Path) -> None:
+    """A bounded pair table cannot limit a long-range model's full neighborhood."""
     table = tmp_path / "table.txt"
     np.savetxt(table, np.column_stack([np.linspace(0.0, 6.0, 61), *[np.zeros(61)] * 3]))
     child = {

@@ -29,7 +29,7 @@ pair_coeff * * O H
 
 For virtual-spin models use `deepspin`. For native-spin DPA4 or DPA4C, use `units metal`, `atom_style spin` and `pair_style dpa4spin` with the required magnetic moments. Check the spin integration method separately.
 
-The `deepmd/kk` pair style requires CUDA Kokkos and a CUDA graph archive. Use the ordinary `deepmd` pair style for fixed-size neighbor lists. For `dpa4spin/kk`, check the LAMMPS version, canonical graph layout and model restrictions in the matching pair-style documentation.
+The `deepmd/kk` pair style requires CUDA Kokkos and a CUDA archive with a full neighborhood. Use the ordinary `deepmd` pair style for bounded neighborhoods. For `dpa4spin/kk`, check the LAMMPS version, canonical graph layout and model restrictions in the matching pair-style documentation.
 
 ## Atom-type mapping
 

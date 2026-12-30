@@ -20,3 +20,4 @@ def test_host_styles_registered() -> None:
         for name in ("deepmd", "deepspin", "dpa4spin"):
             assert lmp.has_style("pair", name)
         assert lmp.has_style("compute", "deepmd/fparam/dedn")
+        assert lmp.has_style("compute", "deeptensor/atom")

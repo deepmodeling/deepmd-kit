@@ -56,9 +56,5 @@ class TorchModuleTest(ModuleTest):
         return _numpy_call(module, env.DEVICE)
 
     @staticmethod
-    def lower_wrapper(module: torch.nn.Module) -> Callable[..., Any]:
-        return _numpy_call(module.forward_lower, env.DEVICE)
-
-    @staticmethod
     def forward_wrapper_cpu_ref(module: torch.nn.Module) -> Callable[..., Any]:
         return _numpy_call(module.cpu(), torch.device("cpu"))

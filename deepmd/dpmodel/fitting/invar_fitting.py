@@ -92,7 +92,10 @@ class InvarFitting(GeneralFitting):
             Suppose that we have :math:`N_l` hidden layers in the fitting net,
             this list is of length :math:`N_l + 1`, specifying if the hidden layers and the output layer are trainable.
     atom_ener
-            Specifying atomic energy contribution in vacuum. The `set_davg_zero` key in the descriptor should be set.
+            Prescribed vacuum energies in type order. A non-null value enables
+            subtraction at the zero descriptor for the corresponding network.
+            In a mixed-type fitting all elements share this reference.
+            The descriptor should set ``set_davg_zero``.
     vacuum_ref
             Reference the network output of every atom to the output of the same
             network for an isolated atom of the same type under the same
@@ -138,7 +141,7 @@ class InvarFitting(GeneralFitting):
         rcond: float | None = None,
         tot_ener_zero: bool = False,
         trainable: list[bool] | None = None,
-        atom_ener: list[float] | None = None,
+        atom_ener: list[float | None] | None = None,
         vacuum_ref: bool = False,
         activation_function: str = "tanh",
         precision: str = DEFAULT_PRECISION,
@@ -161,15 +164,15 @@ class InvarFitting(GeneralFitting):
 
         self.dim_out = dim_out
         self.atom_ener = atom_ener
-        if (
-            vacuum_ref
-            and atom_ener is not None
-            and any(x is not None for x in atom_ener)
-        ):
-            raise ValueError(
-                "atom_ener and vacuum_ref are exclusive; vacuum_ref references every "
-                "atom to the isolated atom of its type by itself"
-            )
+        prescribed = [value is not None for value in atom_ener or ()]
+        references = None
+        if any(prescribed):
+            if vacuum_ref:
+                raise ValueError(
+                    "atom_ener and vacuum_ref are exclusive; vacuum_ref references "
+                    "every atom to the isolated atom of its type by itself"
+                )
+            references = [True] if mixed_types else prescribed
         super().__init__(
             var_name=var_name,
             ntypes=ntypes,
@@ -190,9 +193,7 @@ class InvarFitting(GeneralFitting):
             spin=spin,
             mixed_types=mixed_types,
             exclude_types=exclude_types,
-            remove_vaccum_contribution=None
-            if atom_ener is None or len([x for x in atom_ener if x is not None]) == 0
-            else [x is not None for x in atom_ener],
+            remove_vaccum_contribution=references,
             vacuum_ref=vacuum_ref,
             type_map=type_map,
             seed=seed,
@@ -205,13 +206,30 @@ class InvarFitting(GeneralFitting):
         data["type"] = "invar"
         data["dim_out"] = self.dim_out
         data["atom_ener"] = self.atom_ener
+        # A subset can omit every prescribed element while the shared
+        # network still subtracts its output at the zero descriptor.
+        if self.remove_vaccum_contribution is not None and not any(
+            value is not None for value in self.atom_ener or ()
+        ):
+            data["@version"] = 6
+            data["remove_vaccum_contribution"] = self.remove_vaccum_contribution
         return data
 
     @classmethod
     def deserialize(cls, data: dict) -> "GeneralFitting":
         data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 5, 1)
-        return super().deserialize(data)
+        version = data.pop("@version", 1)
+        check_version_compatibility(version, 6, 1)
+        references = data.pop("remove_vaccum_contribution") if version == 6 else None
+        obj = super().deserialize(data)
+        if version == 6:
+            if not obj.mixed_types or obj.vacuum_ref or references != [True]:
+                raise ValueError(
+                    "A shared zero descriptor reference requires a mixed-type "
+                    "fitting with vacuum_ref disabled and reference mask [True]."
+                )
+            obj.remove_vaccum_contribution = references
+        return obj
 
     def _net_out_dim(self) -> int:
         """Set the FittingNet output dim."""

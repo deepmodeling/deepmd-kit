@@ -1390,8 +1390,14 @@ class TestLmdbDataReader(unittest.TestCase):
                 frame = _make_frame(natoms=2, seed=index)
                 frame["grid"] = {
                     "type": "<f8",
-                    "shape": (points, 3),
+                    "shape": (points, 3) if index else (points * 3,),
                     "data": np.full((points, 3), float(index)).tobytes(),
+                }
+                count = points if index != 4 else 1
+                frame["density"] = {
+                    "type": "<f8",
+                    "shape": (count,),
+                    "data": np.full(count, float(index)).tobytes(),
                 }
                 txn.put(format(index, "012d").encode(), msgpack.packb(frame))
         data = LmdbTestData(path, self._type_map, shuffle_test=False)
@@ -1401,6 +1407,21 @@ class TestLmdbDataReader(unittest.TestCase):
         np.testing.assert_array_equal(
             np.concatenate([g[:, 0] for g in grids]), range(5)
         )
+
+        reader = LmdbDataReader(path, self._type_map, batch_size=2)
+        self.addCleanup(reader.close)
+        reader.add_data_requirement(
+            [
+                DataRequirementItem(key, width, must=True, special_shape="frame_major")
+                for key, width in (("grid", 3), ("density", 1))
+            ]
+        )
+        batch = reader.decode_batch([1, 0])
+        self.assertEqual(batch["grid"].shape, (2, 5, 3))
+        self.assertEqual(batch["density"].shape, (2, 5, 1))
+        np.testing.assert_array_equal(batch["density"][:, 0, 0], [1, 0])
+        with self.assertRaisesRegex(ValueError, "inconsistent extents"):
+            reader.decode_batch([4])
 
     def test_is_lmdb(self):
         self.assertTrue(is_lmdb(self._lmdb_path))

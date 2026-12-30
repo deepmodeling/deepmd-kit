@@ -48,9 +48,6 @@ from deepmd.pt_expt.kernels.utils import (
 from deepmd.pt_expt.model.model import (
     BaseModel,
 )
-from deepmd.pt_expt.neighbor.canonical_graph import (
-    CANONICAL_LOWER_KIND,
-)
 from deepmd.pt_expt.neighbor.nv_nlist import (
     require_nv_available,
 )
@@ -86,15 +83,10 @@ def _load(
         head=head,
         device=device,
     )
-    kind = model.metadata["lower_input_kind"]
-    if (
-        kind not in ("graph", CANONICAL_LOWER_KIND)
-        or model.metadata["bounded_neighbors"]
-    ):
+    if model.metadata["bounded_neighbors"]:
         raise NotImplementedError(
-            "nvalchemi requires graph or dpa_canonical inputs with a full "
-            f"neighborhood, got {kind!r}. Use a graph-native checkpoint, ASE "
-            "or LAMMPS."
+            "nvalchemi requires a full neighborhood. "
+            "Use ASE or LAMMPS for models with bounded neighborhoods."
         )
     if model.model_type is not DeepPot:
         raise NotImplementedError("nvalchemi requires an energy model.")

@@ -67,8 +67,8 @@ class DeepEval(ModelEvaluator):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        Models requiring every neighbor within the cutoff construct their own
-        graph and reject an external neighbor list.
+        Optional ASE candidate search for bounded neighborhoods. Models
+        requiring every neighbor inside the cutoff build their own graphs.
     **kwargs : dict
         Keyword arguments.
     """
@@ -94,6 +94,7 @@ class DeepEval(ModelEvaluator):
                 raise ValueError("A live NumPy model builds its own neighbor list.")
             self.model_path = None
             self.dp = model_file
+        self.neighbor_list = neighbor_list
         self.output_def = (
             self.dp.model_output_def() if output_def is None else output_def
         )
@@ -217,7 +218,8 @@ class DeepEval(ModelEvaluator):
             - dim_aparam. Then all frames and atoms are provided with the same aparam.
         **kwargs
             ``charge_spin`` supplies one charge and multiplicity pair per frame
-            or a single pair shared by all frames.
+            or a single pair shared by all frames. A grid model requires
+            ``grid`` with shape (nframes, ngrid, 3).
 
         Returns
         -------
@@ -231,6 +233,11 @@ class DeepEval(ModelEvaluator):
             )
         )
         model_kwargs = {}
+        grid = self._standard_grid(
+            kwargs.get("grid"), numb_test, required=self.dp.has_grid()
+        )
+        if grid is not None:
+            model_kwargs["grid"] = grid
         charge_spin = kwargs.get("charge_spin")
         if charge_spin is not None:
             width = self.dp.get_dim_chg_spin()
@@ -265,7 +272,8 @@ class DeepEval(ModelEvaluator):
             # receives the spins belonging to its coordinate frames.
             model_kwargs["spin"] = spin.reshape(numb_test, natoms, 3)
         request_defs = self._get_request_defs(atomic)
-        out = self._eval_func(self._eval_model, numb_test, natoms)(
+        width = natoms if grid is None else natoms + grid.shape[1]
+        out = self._eval_func(self._eval_model, numb_test, width)(
             coords,
             cells,
             atom_types,
@@ -295,7 +303,7 @@ class DeepEval(ModelEvaluator):
         else:
             natoms = len(atom_types[0])
 
-        coord_input = coords.reshape([-1, natoms, 3])
+        coord_input = coords.reshape(nframes, natoms, 3)
         type_input = atom_types
         if cells is not None:
             box_input = cells.reshape([-1, 3, 3])
@@ -319,12 +327,22 @@ class DeepEval(ModelEvaluator):
             aparam=aparam_input,
             do_atomic_virial=do_atomic_virial,
         )
+        if self.neighbor_list is not None:
+            model_kwargs["neighbor_list"] = self.neighbor_list
         batch_output = model(coord_input, type_input, **model_kwargs)
         if isinstance(batch_output, tuple):
             batch_output = batch_output[0]
 
         keys = tuple(self._output_keys[d.name] for d in request_defs)
-        return self._collect_outputs(batch_output, request_defs, keys, nframes, natoms)
+        grid = model_kwargs.get("grid")
+        return self._collect_outputs(
+            batch_output,
+            request_defs,
+            keys,
+            nframes,
+            natoms,
+            ngrid=0 if grid is None else grid.shape[1],
+        )
 
     def get_model_def_script(self) -> dict:
         """Return the recorded definition, or an empty mapping for a live model."""

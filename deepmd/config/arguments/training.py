@@ -185,13 +185,12 @@ def training_args(multi_task: bool = False) -> Argument:
         "`enable_compile`, whose traced graph cannot carry sharded parameters."
     )
     doc_neighbor_graph_method = (
-        "Select the carry-all neighbor-graph builder for graph-eligible "
-        "energy models. `auto` uses the NV builder on CUDA when "
-        "nvalchemiops is available and otherwise uses the in-tree dense builder. "
-        "`nv` requires CUDA and nvalchemiops; `dense` always uses the in-tree "
-        "all-pairs implementation. The selection is resolved once at training "
-        "startup and applies consistently to eager, compiled, and full-validation "
-        "forwards."
+        "Select the neighbor search for training and validation. "
+        "For full neighborhoods, `auto` uses `nv` on CUDA when nvalchemiops is "
+        "available and `dense` otherwise. For bounded neighborhoods, `auto` "
+        "chooses between cell lists and all-pairs search. `dense` selects "
+        "all-pairs search for every task. `nv` requires CUDA, nvalchemiops "
+        "and at least one full-neighborhood task. Bounded tasks then use `auto`."
     )
 
     arg_training_data = training_data_args()

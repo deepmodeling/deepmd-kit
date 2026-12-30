@@ -24,6 +24,7 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
 
     from deepmd.dpmodel.model.base_model import (
         model_output_kind,
+        model_uses_bounded_neighbors,
     )
     from deepmd.dpmodel.model.frozen import FrozenModel as FrozenModelDP
     from deepmd.dpmodel.serialization import (
@@ -38,8 +39,6 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
     )
     from deepmd.pt_expt.model.graph_lower import (
         model_exports_graph_lower,
-        model_uses_bounded_neighbors,
-        model_uses_graph_lower,
     )
     from deepmd.pt_expt.model.state import (
         ModelState,
@@ -76,7 +75,8 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
         {
             "model": model.serialize(),
             "model_def_script": config,
-            "lower_input_kind": "nlist" if bounded else "graph",
+            "lower_input_kind": "graph",
+            "bounded_neighbors": bounded,
             "min_nbor_dist": model.get_min_nbor_dist(),
         },
     )
@@ -110,8 +110,7 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
         assert frozen.get_min_nbor_dist() == model.get_min_nbor_dist()
         script = json.loads(frozen.get_model_def_script())
         assert script["descriptor"] == config["descriptor"]
-        assert not model_uses_graph_lower(frozen)
-        assert not model_exports_graph_lower(frozen)
+        assert model_exports_graph_lower(frozen)
         assert model_uses_bounded_neighbors(frozen) == bounded
         assert frozen.get_var_name() == model.get_var_name()
         assert model_output_kind(frozen) == kind
@@ -131,6 +130,7 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
             evaluator.metadata["lower_input_kind"]
             == reference.metadata["lower_input_kind"]
         )
+        assert evaluator.metadata["bounded_neighbors"] == bounded
         result = evaluator.eval(coords, None, types, atomic=True)
         assert result.keys() == outputs.keys()
         for name, value in outputs.items():

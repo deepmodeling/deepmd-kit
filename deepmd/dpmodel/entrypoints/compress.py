@@ -6,11 +6,13 @@ import logging
 from deepmd.dpmodel.compression.domain import (
     resolve_min_nbor_dist,
 )
+from deepmd.dpmodel.model.base_model import (
+    model_uses_bounded_neighbors,
+)
 from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
 from deepmd.dpmodel.serialization import (
-    bounded_neighbors,
     deserialize_model,
     load_dp_model,
     save_dp_model,
@@ -33,10 +35,10 @@ def enable_compression(
     minimum = resolve_min_nbor_dist(model, UpdateSel(), training_script)
     model.min_nbor_dist = minimum
     model.enable_compression(extrapolate, stride, stride * 10, check_frequency)
-    # Slot-based tables cannot replace a full-neighborhood calculation.
-    if bounded_neighbors(record) is False and not model.atomic_model.uses_graph_lower():
-        record["auxiliary_tables"] = True
-        log.info("Retaining the full-neighborhood network for prediction.")
+    # Portable predictions consume the generated tables on either neighborhood.
+    record.pop("auxiliary_tables", None)
+    record["lower_input_kind"] = "graph"
+    record["bounded_neighbors"] = model_uses_bounded_neighbors(model)
     record["model"] = model.serialize()
     if minimum is not None:
         record["min_nbor_dist"] = minimum

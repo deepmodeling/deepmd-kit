@@ -55,7 +55,7 @@ class CUDAFreezeProfile:
         return options
 
 
-def prepare_cuda_freeze(model: torch.nn.Module, *, graph: bool) -> CUDAFreezeProfile:
+def prepare_cuda_freeze(model: torch.nn.Module) -> CUDAFreezeProfile:
     """Prepare distinct descriptor leaves, independent of the enclosing model type.
 
     A leaf can implement ``prepare_cuda_freeze()`` to transform its private
@@ -76,7 +76,7 @@ def prepare_cuda_freeze(model: torch.nn.Module, *, graph: bool) -> CUDAFreezePro
     return CUDAFreezeProfile(
         sample_atoms=max(p.sample_atoms for p in profiles),
         realize_opcount_threshold=min(p.realize_opcount_threshold for p in profiles),
-        autotune_gemm=graph and all(p.autotune_gemm for p in profiles),
+        autotune_gemm=all(p.autotune_gemm for p in profiles),
     )
 
 
@@ -138,9 +138,8 @@ def compile_lower_package(
 def symbolic_shapes(*, aoti: bool = False) -> Iterator[None]:
     """Keep the deployment axes independent of the trace sample's layout.
 
-    A local atom slice can become contiguous when no periodic images are
-    needed. Layout checks must allow equal local and extended sizes as
-    well as singleton frames and empty border plans.
+    Layout checks must allow singleton frames, empty neighborhoods and
+    empty border plans independently of the tracing examples.
     """
     from torch.fx.experimental import _config as symbolic_config
 

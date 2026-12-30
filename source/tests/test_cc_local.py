@@ -30,6 +30,7 @@ MODELS = {
     "gen_dpa1_pairexcl.py",
     "gen_spin.py",
     "gen_spin_model_devi.py",
+    "gen_tensor.py",
     "gen_corrupt_with_comm.py",
     "gen_dpa4_spin.py",
     "gen_dpa4_zbl.py",
@@ -462,6 +463,7 @@ def test_missing_python_operator_stops_before_generation(build_tree):
         "gen_dpa3.py",
         "gen_dpa4.py",
         "gen_dpa1_pairexcl.py",
+        "gen_tensor.py",
         "gen_dpa4c_long_range.py",
     ],
 )

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Pointwise embedding lookup for eager and traced tabulation."""
+"""Pointwise tabulated embeddings for edges and edge pairs."""
 
 import torch
 from torch._subclasses.fake_tensor import (
@@ -18,18 +18,11 @@ from deepmd.pt_expt.runtime.precision import (
 )
 
 
-def host_table_info(table_info: torch.nn.ParameterList) -> tuple[torch.Tensor, ...]:
+def _host_table_info(table_info: torch.nn.ParameterList, index: int) -> torch.Tensor:
     """Read interpolation bounds on the host, as required by native launchers."""
-    info = table_info[0]
-    # Traced and batched tensors do not represent persistent model storage.
-    if (
-        info.is_cpu
-        or table_info.training
-        or torch.compiler.is_compiling()
-        or get_proxy_mode() is not None
-        or torch._C._are_functorch_transforms_active()
-    ):
-        return tuple(item.cpu().contiguous() for item in table_info)
+    info = table_info[index]
+    if info.is_cpu or table_info.training:
+        return info.cpu().contiguous()
 
     def prepare() -> tuple[torch.Tensor, ...]:
         # A later force evaluation can save these constants for backward,
@@ -43,7 +36,7 @@ def host_table_info(table_info: torch.nn.ParameterList) -> tuple[torch.Tensor, .
     layout = tuple(item.untyped_storage() for item in table_info)
     return cached_inference_weights(
         table_info, prepare, device=info.device, layout=layout
-    )
+    )[index]
 
 
 def tabulate_points(
@@ -80,7 +73,7 @@ def tabulate_points(
     # padding centers or reducing adjacent entries.
     table = tables[index].contiguous()
     width = table.shape[1] // 6
-    info = host_table_info(table_info)[index]
+    info = _host_table_info(table_info, index)
     points = x.reshape(x.shape[0], 1).contiguous()
     if angular:
         values = torch.ops.deepmd.tabulate_fusion_se_t_tebd(

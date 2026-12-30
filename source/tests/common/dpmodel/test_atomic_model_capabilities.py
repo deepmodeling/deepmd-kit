@@ -80,7 +80,6 @@ def test_base_defaults() -> None:
     model = _inner_potential()
     assert not model.has_message_passing_across_ranks()
     assert model.supports_edge_parallel()
-    assert model.dense_lower_supports_comm()
     assert not model.uses_compact_edge_pairs()
     assert model.supports_graph_export()
 
@@ -116,9 +115,6 @@ def test_dp_atomic_model_delegates_to_descriptor() -> None:
     assert plain.supports_edge_parallel() is True
     assert local_only.has_message_passing_across_ranks() is False
     assert local_only.supports_edge_parallel() is True
-    # dense-lower comm and graph-export ride the same delegation
-    assert plain.dense_lower_supports_comm() is False  # DPA4 dense adapter raises
-    assert local_only.dense_lower_supports_comm() is True
     assert plain.graph_edge_dtype() == "float64"
     assert plain.supports_graph_export() is True
     assert plain.uses_compact_edge_pairs() is bool(
@@ -126,44 +122,23 @@ def test_dp_atomic_model_delegates_to_descriptor() -> None:
     )
 
 
-def test_hybrid_descriptor_aggregates_dense_comm() -> None:
-    """A hybrid is only as comm-capable as its least capable child.
-
-    Without the ALL-aggregation a ``hybrid([dpa4, se_e2_a])`` inherits the
-    ``True`` default while its DPA4 child says ``False``, so the freeze
-    machinery emits a dense with-comm artifact whose trace then dies in
-    DPA4's ``NotImplementedError``.
-    """
+def test_hybrid_descriptor_aggregates_communication() -> None:
+    """A hybrid exchanges features when any child needs remote nodes."""
     from deepmd.dpmodel.descriptor.hybrid import (
         DescrptHybrid,
     )
 
     dpa4 = _dpa4_descriptor(bridging=False)
     sea = DescrptSeA(rcut=4.0, rcut_smth=3.5, sel=[8, 8])
-    assert dpa4.dense_lower_supports_comm() is False
-    assert sea.dense_lower_supports_comm() is True
 
     with pytest.raises(ValueError, match="cannot update the contact clamp"):
         DescrptHybrid(list=[_dpa4_descriptor(bridging=True), sea])
     mixed = DescrptHybrid(list=[dpa4, sea])
-    # the hybrid itself stays on the DENSE lower ...
-    assert mixed.uses_graph_lower() is False
-    # ... and needs a ghost exchange because of the DPA4 child ...
-    assert mixed.has_message_passing_across_ranks() is True
-    # ... which the dense lower cannot provide: ALL-aggregation vetoes it
-    assert mixed.dense_lower_supports_comm() is False
-    assert mixed.supports_edge_parallel() is True
-
-    # the True branch of the same ALL rule
-    all_dense = DescrptHybrid(
-        list=[sea, DescrptSeA(rcut=4.0, rcut_smth=3.5, sel=[8, 8])]
-    )
-    assert all_dense.dense_lower_supports_comm() is True
-    assert all_dense.has_message_passing_across_ranks() is False
-
-    # and the atomic model delegates the aggregate, not the default
-    assert _dp_atomic_model(mixed).dense_lower_supports_comm() is False
-    assert _dp_atomic_model(all_dense).dense_lower_supports_comm() is True
+    assert not mixed.uses_graph_lower()
+    assert mixed.has_message_passing_across_ranks()
+    assert mixed.supports_edge_parallel()
+    local = DescrptHybrid(list=[sea, DescrptSeA(rcut=4.0, rcut_smth=3.5, sel=[8, 8])])
+    assert not local.has_message_passing_across_ranks()
 
 
 class _EdgeParallelChild(InnerPotentialAtomicModel):
@@ -250,28 +225,17 @@ def test_linear_aggregation_mixed_children() -> None:
     )
 
 
-def test_linear_aggregation_dense_comm_and_graph_export() -> None:
-    """dense_lower_supports_comm and supports_graph_export are ALL rules."""
-
-    class _NoDenseComm(InnerPotentialAtomicModel):
-        def dense_lower_supports_comm(self) -> bool:
-            return False
+def test_linear_aggregation_graph_export() -> None:
+    """All terms of a linear combination must support graph export."""
 
     class _NoGraphExport(InnerPotentialAtomicModel):
         def supports_graph_export(self) -> bool:
             return False
 
     plain = _inner_potential()
-    mixed_comm = LinearEnergyAtomicModel(
-        [_NoDenseComm(type_map=TYPE_MAP, rcut=4.0, sel=[8]), _inner_potential()],
-        type_map=TYPE_MAP,
-        weights="sum",
-    )
-    assert mixed_comm.dense_lower_supports_comm() is False
     all_comm = LinearEnergyAtomicModel(
         [plain, _inner_potential()], type_map=TYPE_MAP, weights="sum"
     )
-    assert all_comm.dense_lower_supports_comm() is True
     mixed_export = LinearEnergyAtomicModel(
         [_NoGraphExport(type_map=TYPE_MAP, rcut=4.0, sel=[8]), _inner_potential()],
         type_map=TYPE_MAP,

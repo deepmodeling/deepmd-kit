@@ -6,8 +6,14 @@ endif()
 
 # The SDK loads the model runtime on demand and has no Torch dependency.
 add_library(
-  ${LIB_DEEPMD_CC} SHARED src/AtomMap.cc src/common.cc src/DeepBaseModel.cc
-                          src/DeepPot.cc src/DeepSpin.cc src/Runtime.cc)
+  ${LIB_DEEPMD_CC} SHARED
+  src/AtomMap.cc
+  src/common.cc
+  src/DeepBaseModel.cc
+  src/DeepPot.cc
+  src/DeepSpin.cc
+  src/DeepTensor.cc
+  src/Runtime.cc)
 deepmd_target_defaults(${LIB_DEEPMD_CC})
 # A runtime from a separate prefix must resolve against this SDK's core.
 target_link_libraries(
@@ -43,7 +49,8 @@ if(ENABLE_PYTORCH)
   add_library(
     deepmd_backend_ptexpt SHARED
     src/pt_expt/DeepPotPTExpt.cc src/pt_expt/DeepSpinPTExpt.cc
-    src/pt_expt/NativeSpinPTExpt.cc src/pt_expt/Runtime.cc)
+    src/pt_expt/DeepTensorPTExpt.cc src/pt_expt/NativeSpinPTExpt.cc
+    src/pt_expt/Runtime.cc)
   # ATen parallelizes host graph assembly through OpenMP.
   deepmd_target_defaults(deepmd_backend_ptexpt OPENMP MPI)
   target_link_libraries(deepmd_backend_ptexpt PRIVATE ${LIB_DEEPMD_CC}
@@ -61,10 +68,10 @@ if(ENABLE_PYTORCH)
 endif()
 
 if(DEEPMD_INSTALL_SDK)
-  # The C interface owns canonical_graph.h in both SDK and C-only packages.
+  # The shared tensor and canonical graph headers ship with the C interface.
   install(
     FILES include/AtomMap.h include/common.h include/DeepBaseModel.h
-          include/DeepPot.h include/DeepSpin.h
+          include/DeepPot.h include/DeepSpin.h include/DeepTensor.h
     DESTINATION include/deepmd
     ${DEEPMD_SDK_COMPONENT})
 endif()

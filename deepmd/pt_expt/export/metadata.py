@@ -23,12 +23,13 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.model.base_model import (
     graph_model,
     model_output_kind,
+    model_uses_bounded_neighbors,
 )
 from deepmd.dpmodel.model.native_spin_model import (
     NativeSpinModelKind,
 )
 from deepmd.dpmodel.model.spin_model import (
-    SpinModel,
+    SpinModelBase,
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
     needs_ranked_view,
@@ -40,7 +41,7 @@ from deepmd.pt_expt.model.graph_lower import (
     CanonicalRoute,
     graph_edge_dtype,
     graph_neutral_requires_n_global,
-    model_uses_bounded_neighbors,
+    model_supports_embedding,
 )
 from deepmd.pt_expt.neighbor.canonical_graph import (
     CANONICAL_LOWER_KIND,
@@ -56,6 +57,7 @@ def collect_common_graph_metadata(
     model = graph_model(model)
     meta = model_constants(model)
     meta["output_kind"] = model_output_kind(model)
+    meta["supports_embedding"] = model_supports_embedding(model)
     meta["ntypes"] = len(meta["type_map"])
     meta["full_neighbor_list"] = model.atomic_model.requires_full_neighbor_list()
     meta["has_chg_spin_ebd"] = model.has_chg_spin_ebd()
@@ -67,22 +69,20 @@ def collect_common_graph_metadata(
             list(bounds) for bounds in CHARGE_STATE_TABLE_RANGES
         ]
     meta["lower_input_kind"] = lower_kind
-    meta["bounded_neighbors"] = lower_kind == "nlist" or model_uses_bounded_neighbors(
-        model
-    )
+    meta["bounded_neighbors"] = model_uses_bounded_neighbors(model)
     meta["graph_edge_dtype"] = graph_edge_dtype(model, lower_kind)
     if meta["is_spin"]:
         meta["ntypes_spin"] = model.spin.get_ntypes_spin()
         meta["use_spin"] = [bool(v) for v in model.spin.use_spin]
         if isinstance(model, NativeSpinModelKind):
             meta["spin_scheme"] = "native"
-        elif isinstance(model, SpinModel):
+        elif isinstance(model, SpinModelBase):
             meta["spin_scheme"] = "deepspin"
             meta["virtual_scale"] = model.spin.get_virtual_scale_mask().tolist()
         else:
             raise TypeError(f"Unknown spin scheme for {type(model).__name__}.")
     atomic = model.atomic_model
-    if lower_kind == "graph" and meta["bounded_neighbors"]:
+    if meta["bounded_neighbors"]:
         # A descriptor rounds each endpoint before subtraction. A mixed
         # consumer needs the source images to perform each rounding itself.
         # A virtual pair always has separate physical strain displacements.
@@ -101,7 +101,7 @@ def collect_common_graph_metadata(
             meta["graph_reads_sources"] = atomic.ranked_edge_precision() is None or (
                 paired and rounded
             )
-    if lower_kind != "nlist" and atomic.requires_global_count:
+    if atomic.requires_global_count:
         meta["graph_reads_n_global"] = True
         meta["graph_neutral_requires_n_global"] = graph_neutral_requires_n_global(model)
     # Feeders apply model-level pair exclusions before invoking the lower.
@@ -132,13 +132,9 @@ def communication(model: torch.nn.Module, lower_kind: str) -> Communication:
     atomic = model.atomic_model
     if not atomic.has_message_passing_across_ranks():
         return Communication.LOCAL
-    if lower_kind == CANONICAL_LOWER_KIND:
+    if lower_kind == CANONICAL_LOWER_KIND or isinstance(model, NativeSpinModelKind):
         return Communication.MAIN
-    if isinstance(model, NativeSpinModelKind):
-        return Communication.MAIN if lower_kind == "graph" else Communication.LOCAL
-    if atomic.supports_edge_parallel() and (
-        lower_kind == "graph" or atomic.dense_lower_supports_comm()
-    ):
+    if atomic.supports_edge_parallel():
         return Communication.SEPARATE
     return Communication.LOCAL
 
@@ -146,7 +142,7 @@ def communication(model: torch.nn.Module, lower_kind: str) -> Communication:
 def archive_metadata(
     model: torch.nn.Module,
     *,
-    lower_kind: str = "nlist",
+    lower_kind: str = "graph",
     canonical_route: CanonicalRoute | None = None,
     with_comm: bool = True,
 ) -> dict[str, Any]:
@@ -167,6 +163,7 @@ def archive_metadata(
                 "r_differentiable": vdef.r_differentiable,
                 "c_differentiable": vdef.c_differentiable,
                 "atomic": vdef.atomic,
+                "query": vdef.query,
                 # OutputVariableCategory is an IntEnum; force plain int for
                 # deterministic JSON serialisation across Python versions.
                 "category": int(vdef.category),
@@ -175,20 +172,18 @@ def archive_metadata(
                 "intensive": vdef.intensive,
             }
         )
-    meta["nnei"] = sum(meta["sel"])
     meta["fitting_output_defs"] = fitting_output_defs
     exchange = communication(model, lower_kind)
     meta["has_comm_artifact"] = with_comm and exchange is Communication.SEPARATE
+    meta["graph_main_halo"] = exchange is Communication.MAIN
     meta["has_message_passing"] = bool(model.atomic_model.has_message_passing())
-    if lower_kind != "nlist":
-        meta["graph_main_halo"] = exchange is Communication.MAIN
-        # Single-rank external graphs can keep periodic images as independent
-        # force rows. Message passing gathers their features from physical owners.
-        meta["graph_reads_owner"] = (
-            meta["bounded_neighbors"]
-            and meta["has_message_passing"]
-            and not meta["graph_reads_coord"]
-        )
+    # Single-rank external graphs can keep periodic images as independent
+    # force rows. Message passing gathers their features from physical owners.
+    meta["graph_reads_owner"] = (
+        meta["bounded_neighbors"]
+        and meta["has_message_passing"]
+        and not meta["graph_reads_coord"]
+    )
 
     if lower_kind == CANONICAL_LOWER_KIND:
         assert canonical_route is not None

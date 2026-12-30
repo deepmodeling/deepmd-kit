@@ -104,7 +104,7 @@ An example of the DPA-1 descriptor is provided as follows
 
 - The {ref}`type <model[standard]/descriptor/type>` of the descriptor is set to `"se_atten"`, which will use DPA-1 structures.
 - {ref}`rcut <model[standard]/descriptor[se_atten]/rcut>` is the cut-off radius for neighbor searching, and the {ref}`rcut_smth <model[standard]/descriptor[se_atten]/rcut_smth>` gives where the smoothing starts.
-- {ref}`sel <model[standard]/descriptor[se_atten]/sel>` limits the number of neighbors when using a fixed-size list. A graph includes all eligible neighbors inside the cutoff. See [neighbor selection](#neighbor-selection).
+- {ref}`sel <model[standard]/descriptor[se_atten]/sel>` limits the number of neighbors in a bounded neighborhood. A full neighborhood includes all eligible neighbors inside the cutoff. See [neighbor selection](#neighbor-selection).
 - The {ref}`neuron <model[standard]/descriptor[se_atten]/neuron>` specifies the size of the embedding net. From left to right the members denote the sizes of each hidden layer from the input end to the output end, respectively. If the outer layer is twice the size of the inner layer, then the inner layer is copied and concatenated, then a [ResNet architecture](https://arxiv.org/abs/1512.03385) is built between them.
 - The {ref}`axis_neuron <model[standard]/descriptor[se_atten]/axis_neuron>` specifies the size of the submatrix of the embedding matrix, the axis matrix as explained in the [DeepPot-SE paper](https://arxiv.org/abs/1805.09003)
 - {ref}`lmax <model[standard]/descriptor[se_atten]/lmax>` selects the maximum angular degree of the moment basis from `1` through `4`. Higher values add quadrupole, octupole, and hexadecapole components with trainable degree weights.
@@ -141,17 +141,18 @@ DPA-1 uses [type embeddings](train-se-e2-a-tebd.md). Configure their dimension w
 
 ## Neighbor selection
 
-The default is a graph for uncompressed DPA-1 energy
-models without spin when `tebd_input_mode` is `"concat"` or `"strip"`.
-The graph includes all neighbors inside the cutoff except pairs excluded by
-`exclude_types`. A fixed-size list limits the neighbor count to
-{ref}`sel <model[standard]/descriptor[se_atten]/sel>`.
+Uncompressed DPA-1 energy models trained without spin
+default to a full neighborhood when `tebd_input_mode` is `"concat"` or
+`"strip"`. This includes all neighbors inside the cutoff except pairs
+excluded by `exclude_types`. [Freezing](../freeze/freeze.md) preserves the
+checkpoint's neighbor selection by default.
 
-With `smooth_type_embedding: true` and `attn_layer` greater than zero,
-padding in a fixed-size list contributes to the attention normalization.
-The graph omits these terms, so the predictions can differ even when
-`sel` covers all neighbors. To keep fixed-size lists in the frozen model,
-use [`dp freeze --lower-kind nlist`](../freeze/freeze.md).
+Use `--lower-kind nlist` to limit the neighbor count to
+{ref}`sel <model[standard]/descriptor[se_atten]/sel>`. With
+`smooth_type_embedding: true` and `attn_layer` greater than zero, vacant
+slots in a bounded neighborhood contribute to the attention normalization.
+Predictions can therefore differ from those with a full neighborhood even
+when `sel` covers all neighbors.
 
 ## Type map
 
@@ -173,15 +174,17 @@ DPA-1 supports both the [standard data format](../data/system.md) and the [mixed
 
 ## Model compression
 
-Executable compression is limited to graph-lowered DPA-1 models with
+To use tabulated inference in a [compressed CUDA export](../freeze/compress.md),
+choose a full neighborhood with `lmax: 1`, no excluded type pairs,
 {ref}`attn_layer <model[standard]/descriptor[se_atten]/attn_layer>` set to `0`
 and {ref}`tebd_input_mode <model[standard]/descriptor[se_atten]/tebd_input_mode>`
-set to `"strip"`. The fused CUDA table operator also requires no excluded type
-pairs, float32 descriptor statistics and tables, `neuron[-1] <= 256`, and
-`axis_neuron <= min(16, neuron[-1])`. A matching `.pt2` export embeds the
-tabulated operator.
+set to `"strip"`. Use float32 descriptor statistics and tables,
+`neuron[-1] <= 256` and `axis_neuron <= min(16, neuron[-1])`.
 
-For other supported DPA-1 configurations, `dp compress` stores compressed tables in the model file but leaves the executable inference graph unchanged. These exports do not accelerate the tabulated operations.
+Other compressible configurations store the tables in the archive and
+evaluate the original network in the exported program. This includes
+bounded neighborhoods. Automatic CUDA fusion uses `lmax: 1` even in builds
+with `DEEPMD_ENABLE_DPA1_HIGH_LMAX=ON`.
 
 ## Training example
 

@@ -4,9 +4,6 @@ from .common import (
     PRECISION_DICT,
     NativeOP,
 )
-from .model import (
-    DPModelCommon,
-)
 from .output_def import (
     FittingOutputDef,
     ModelOutputDef,
@@ -21,7 +18,6 @@ from .output_def import (
 __all__ = [
     "DEFAULT_PRECISION",
     "PRECISION_DICT",
-    "DPModelCommon",
     "FittingOutputDef",
     "ModelOutputDef",
     "NativeOP",

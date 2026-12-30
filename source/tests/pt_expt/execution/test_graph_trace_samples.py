@@ -11,6 +11,7 @@ import torch
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
     build_neighbor_graph,
+    pack_molecules,
 )
 from deepmd.pt_expt.execution.graph import (
     GraphInputs,
@@ -23,7 +24,7 @@ from deepmd.pt_expt.model import (
     get_model,
 )
 from deepmd.pt_expt.model.batch_graph import (
-    pack_molecules,
+    BatchGraph,
 )
 
 
@@ -144,11 +145,79 @@ def test_graph_sample_uses_the_exchanged_frame_and_edge_precision() -> None:
     assert 1.25 * real <= inputs.edge_mask.numel() < 2 * real
 
 
+@pytest.mark.parametrize(
+    ("deploy", "exchange"), [(False, False), (True, False), (True, True)]
+)
+def test_ranked_site_sample(deploy: bool, exchange: bool) -> None:
+    """A site graph ranks both sites but exchanges and conditions physical atoms."""
+    from deepmd.pt_expt.runtime import (
+        env,
+    )
+
+    model = get_model(
+        {
+            "type_map": ["Fe"],
+            "descriptor": {
+                "type": "se_e2_a",
+                "sel": [1],
+                "rcut": 4.0,
+                "rcut_smth": 0.5,
+                "neuron": [3, 6],
+                "axis_neuron": 2,
+                "precision": "float32",
+            },
+            "fitting_net": {"neuron": [8, 8], "numb_aparam": 2},
+            "spin": {"use_spin": [True], "virtual_scale": [0.01]},
+        }
+    ).cpu()
+    kwargs = {
+        "dtype": env.GLOBAL_PT_FLOAT_PRECISION,
+        "device": torch.device("cpu"),
+        "want_spin": True,
+        "canonicalize": deploy,
+        "single_frame": exchange,
+    }
+    sample = build_graph_sample(model, **kwargs)
+    if not deploy:
+        # A fixed task width matching the initial edge count must not
+        # constrain the number of selected edges at run time.
+        task = torch.empty(sample.inputs.edge_vec.shape[0])
+        sample = build_graph_sample(model, task_buffers=(task,), **kwargs)
+        assert sample.inputs.edge_vec.shape[0] != task.shape[0]
+    inputs = sample.inputs
+    frames = inputs.n_node.numel()
+    width = sample.nloc
+    owned = width - 2 if exchange else width
+    assert inputs.spin.shape == (frames * width, 3)
+    assert inputs.aparam.shape == (frames * width, 2)
+    assert inputs.n_node.tolist() == [2 * width] * frames
+    if deploy:
+        assert inputs.n_local.tolist() == [2 * owned] * frames
+    else:
+        assert inputs.n_local is None
+    selection = inputs.selection
+    assert selection.limit == 2
+    assert inputs.edge_vec.dtype == torch.float32
+    assert selection.centers.dtype == sample.coord.dtype
+    assert (selection.sources is None) == (inputs.edge_vec.dtype == sample.coord.dtype)
+    sites = selection.centers.reshape(frames, 2 * width, 3)
+    neighbors = (torch.cdist(sites[:, : 2 * owned], sites) <= model.get_rcut()).sum(-1)
+    expected = (neighbors - 1).clamp_max(selection.limit).sum()
+    assert inputs.edge_vec.shape[0] == expected
+    src, dst = inputs.edge_index
+    assert (dst % (2 * width) < 2 * owned).all()
+    # Each physical owner and its partner have identical strain origins.
+    index = torch.arange(width)
+    owner = torch.cat((index[:owned].repeat(2), index[owned:].repeat(2)))
+    origins = sample.coord.reshape(frames, width, 3)[:, owner].reshape(-1, 3)
+    torch.testing.assert_close(selection.displacements, origins[src] - origins[dst])
+
+
 def test_ranked_molecular_inputs() -> None:
     """Trace arguments carry local image geometry and whole molecular frames."""
     coord = torch.arange(18, dtype=torch.float64).reshape(2, 3, 3) / 10
     atype = torch.tensor([[0, -1, 0], [0, 0, 0]])
-    batch = pack_molecules(coord, atype, None, min_frame_size=2)
+    batch = BatchGraph(*pack_molecules(coord, atype, None, min_frame_size=2))
     selected = build_bounded_graph(
         coord, atype, None, 4.0, 2, edge_dtype=torch.float32, preserve_holes=True
     )
@@ -162,7 +231,10 @@ def test_ranked_molecular_inputs() -> None:
         preserve_holes=selected.selection.preserve_holes,
     )
     assert restored.n_node.tolist() == [2, 3]
-    assert restored.token_positions.tolist() == [0, 1, 2, 3, 4]
+    torch.testing.assert_close(
+        restored.token_mask,
+        torch.tensor([[True, True, False, True, True], [True] * 5]),
+    )
     assert restored.selection.limit == 2 and restored.selection.preserve_holes
     assert restored.edge_vec.dtype == torch.float32
     positions = coord[atype >= 0]
@@ -212,9 +284,9 @@ def test_graph_export_high_type_sparse_runtime(monkeypatch: pytest.MonkeyPatch) 
         prepared = prepare_model(snapshot, do_atomic_virial=True, with_comm=False)
         lower = trace_lower(prepared)
     assert lower.metadata["graph_source_csr"] is False
-    # Dense compatibility metadata remains available to existing C++ readers.
+    # The physical selection widths remain available to C++ readers.
     assert lower.metadata["sel"] == model.get_sel()
-    assert lower.metadata["nnei"] == sum(model.get_sel())
+    assert "graph_selection_limit" not in lower.metadata
     loaded = lower.program.module()
     for nframes, nloc in ((1, 1), (1, 4), (3, 8)):
         coord, atype, box = sample_geometry(

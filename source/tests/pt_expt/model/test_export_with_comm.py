@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""AOTInductor round trip for a model with inter-rank communication.
+"""Graph program round trips with inter-rank communication.
 
 The regular and MPI programs must agree when the single-rank exchange
 reproduces the mapping from ghost atoms to their local owners.
@@ -16,8 +16,15 @@ from pathlib import (
 import pytest
 import torch
 
+from deepmd.dpmodel.neighbor.graph.selection import (
+    ordered_edge_view,
+)
+from deepmd.pt_expt.execution.graph import (
+    GraphInputs,
+)
 from deepmd.pt_expt.export.inputs import (
     TraceInputs,
+    graph_inputs,
 )
 from deepmd.pt_expt.export.metadata import (
     Communication,
@@ -25,6 +32,9 @@ from deepmd.pt_expt.export.metadata import (
 )
 from deepmd.pt_expt.export.serialization import (
     deserialize_to_file,
+)
+from deepmd.pt_expt.model.batch_graph import (
+    build_batch_graph,
 )
 from deepmd.pt_expt.model.get_model import (
     get_model,
@@ -93,58 +103,84 @@ def _self_exchange(
     return tuple(_self_comm_dict(owners, nlocal, nswap).values())
 
 
-@pytest.mark.skipif(
-    os.environ.get("CI") == "true",
-    reason="AOTInductor compile is slow (~30s); run locally only by default.",
+@pytest.mark.parametrize(
+    "aoti",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                os.environ.get("CI") == "true",
+                reason="AOTInductor compilation runs locally.",
+            ),
+        ),
+    ],
+    ids=["pte", "pt2"],
 )
-def test_pt2_dual_artifact_for_gnn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_border_program_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, aoti: bool
 ) -> None:
-    """A single-rank border exchange reproduces the dense ghost mapping."""
-    from torch._inductor import (
-        aoti_load_package,
-    )
-
-    model = get_model(_DPA3_CONFIG).to("cpu").eval()
-    pt2_path = str(tmp_path / "test_dpa3.pt2")
-    deserialize_to_file(pt2_path, {"model": model.serialize()})
-
-    border_path = tmp_path / "border.pt2"
-    with zipfile.ZipFile(pt2_path) as archive:
-        assert {name.partition("/")[0] for name in archive.namelist()} == {"model"}
-        meta = json.loads(archive.read("model/extra/metadata.json"))
-        border_path.write_bytes(
-            archive.read("model/data/deepmd/forward_lower_with_comm.pt2")
-        )
-    assert meta["has_comm_artifact"] is True
-    regular = aoti_load_package(pt2_path)
+    """Self exchange must reproduce the periodic image owners on all outputs."""
+    model = get_model(copy.deepcopy(_DPA3_CONFIG)).to(DEVICE).eval()
+    data = {"model": model.serialize()}
 
     # In a ten-angstrom cell each atom sees only the other atom's image.
-    # The two ghost rows carry different species and therefore distinct features.
+    # Distinct species make a reversed exchange visible in the energy.
     nloc = 2
     coord = torch.zeros((1, 4, 3), dtype=torch.float64, device=DEVICE)
     coord[0, :, 0] = coord.new_tensor([1.0, 9.0, 11.0, -1.0])
     atype = torch.tensor([[0, 1, 0, 1]], dtype=torch.int64, device=DEVICE)
-    mapping = torch.tensor([[0, 1, 0, 1]], dtype=torch.int64, device=DEVICE)
-    nlist = torch.full(
-        (1, nloc, sum(model.get_sel())), -1, dtype=torch.int64, device=DEVICE
+    batch = build_batch_graph(model, "dense", coord, atype, None, None)
+    (owned,) = torch.where(batch.graph.edge_index[1] < nloc)
+    graph = GraphInputs.from_graph(
+        ordered_edge_view(batch.graph, owned),
+        batch.atype,
+        n_local=atype.new_tensor([nloc]),
     )
-    nlist[0, :, 0] = nlist.new_tensor([3, 2])
-    sample = (coord, atype, nlist, mapping, None, None, None)
+    mapping = atype.new_tensor([0, 1, 0, 1])
+    owners = mapping[nloc:].to(device="cpu", dtype=torch.int32)
+    expected = graph.evaluate(
+        model, {}, comm_dict={"owner_index": mapping}, do_atomic_virial=True
+    )
 
-    expected = regular(*sample)
-    monkeypatch.setenv("AOTI_RUNTIME_CHECK_INPUTS", "1")
-    with_comm = aoti_load_package(str(border_path))
-    owners = mapping[0, nloc:].to(device="cpu", dtype=torch.int32).contiguous()
-    for nswap in (1, 2, 6):
-        comm = _self_exchange(owners, nloc, nswap)
-        torch.testing.assert_close(
-            with_comm(*sample, *comm), expected, rtol=0, atol=1e-10
+    if aoti:
+        from torch._inductor import (
+            aoti_load_package,
         )
 
-    # Swapping the two owners must change the energy on the same geometry.
+        path = str(tmp_path / "test_dpa3.pt2")
+        deserialize_to_file(path, data, do_atomic_virial=True)
+        border_path = tmp_path / "border.pt2"
+        with zipfile.ZipFile(path) as archive:
+            assert {name.partition("/")[0] for name in archive.namelist()} == {"model"}
+            meta = json.loads(archive.read("model/extra/metadata.json"))
+            border_path.write_bytes(
+                archive.read("model/data/deepmd/forward_lower_with_comm.pt2")
+            )
+        regular = aoti_load_package(path)
+        sample = graph_inputs(graph, owner_index=mapping)
+        torch.testing.assert_close(regular(*sample.args), expected, rtol=0, atol=1e-10)
+        monkeypatch.setenv("AOTI_RUNTIME_CHECK_INPUTS", "1")
+        with_comm = aoti_load_package(str(border_path))
+    else:
+        lower = trace_model(data, with_comm=True, do_atomic_virial=True)
+        meta = lower.metadata
+        sample = graph_inputs(graph, comm=_self_comm_dict(owners, nloc))
+        assert tuple(sample.fields) == lower.input_names
+        border_path = tmp_path / "border.pte"
+        torch.export.save(lower.program, border_path)
+        with_comm = torch.export.load(border_path).module()
+
+    assert meta["lower_input_kind"] == "graph"
+    assert meta["bounded_neighbors"] and meta["graph_reads_owner"]
+    assert meta["has_comm_artifact"] is True
+    args = graph.tensor_args(magnetic=False)
+    for nswap in (1, 2, 6):
+        result = with_comm(*args, *_self_exchange(owners, nloc, nswap))
+        torch.testing.assert_close(result, expected, rtol=0, atol=1e-10)
+
     owners.copy_(owners.flip(0))
-    swapped = with_comm(*sample, *_self_exchange(owners, nloc, 2))
+    swapped = with_comm(*args, *_self_exchange(owners, nloc, 2))
     assert not torch.allclose(swapped["energy"], expected["energy"], rtol=0, atol=1e-10)
 
 
@@ -178,7 +214,6 @@ def test_hybrid_gnn_uses_separate_border_program() -> None:
         "descriptor": {
             "type": "hybrid",
             "list": [
-                # Non-GNN child.
                 {
                     "type": "se_e2_a",
                     "sel": [12, 12],
@@ -188,95 +223,20 @@ def test_hybrid_gnn_uses_separate_border_program() -> None:
                     "axis_neuron": 4,
                     "seed": 1,
                 },
-                # GNN child (DPA3).
-                {
-                    "type": "dpa3",
-                    "repflow": {
-                        "n_dim": 4,
-                        "e_dim": 4,
-                        "a_dim": 4,
-                        "nlayers": 1,
-                        "e_rcut": 4.0,
-                        "e_rcut_smth": 0.5,
-                        "e_sel": 8,
-                        "a_rcut": 3.5,
-                        "a_rcut_smth": 0.5,
-                        "a_sel": 4,
-                        "axis_neuron": 4,
-                        "update_angle": False,
-                    },
-                    "use_loc_mapping": False,
-                },
+                copy.deepcopy(_DPA3_CONFIG["descriptor"]),
             ],
         },
         "fitting_net": {"neuron": [8, 8], "seed": 1},
     }
     model = get_model(config).to("cpu").eval()
-    assert communication(model, "nlist") is Communication.SEPARATE
-
-
-def test_dense_border_program_round_trip(tmp_path: Path) -> None:
-    """The serialized graph retains the dense ABI and eight border inputs."""
-    model = get_model(_DPA3_CONFIG).to("cpu").eval()
-    lower = trace_model({"model": model.serialize()}, with_comm=True)
-    assert lower.metadata["has_comm_artifact"] is True
-    assert "energy" in lower.metadata["output_keys"]
-    path = tmp_path / "border.pte"
-    torch.export.save(lower.program, path)
-    loaded = torch.export.load(path)
-    assert len(loaded.graph_signature.user_inputs) == 15
-
-
-_DPA2_CHILD_CONFIG = {
-    "descriptor": {
-        "type": "dpa2",
-        "repinit": {
-            "rcut": 4.0,
-            "rcut_smth": 0.5,
-            "nsel": 10,
-            "neuron": [4, 8],
-            "axis_neuron": 2,
-        },
-        "repformer": {
-            "rcut": 3.0,
-            "rcut_smth": 0.5,
-            "nsel": 6,
-            "nlayers": 1,
-            "g1_dim": 8,
-            "g2_dim": 4,
-        },
-    },
-    "fitting_net": {"neuron": [8, 8], "seed": 1},
-}
-
-
-def _build_two_dpa2_linear_model() -> torch.nn.Module:
-    """Linear composition of two DPA2 children."""
-    config = {
-        "type": "linear_ener",
-        "type_map": ["O", "H"],
-        "models": [
-            copy.deepcopy(_DPA2_CHILD_CONFIG),
-            copy.deepcopy(_DPA2_CHILD_CONFIG),
-        ],
-        "weights": "mean",
-    }
-    return get_model(config).to("cpu").eval()
-
-
-def test_linear_dpa2_border_programs() -> None:
-    """Both graph and dense DPA2 compositions exchange ghost features."""
-    model = _build_two_dpa2_linear_model()
     assert communication(model, "graph") is Communication.SEPARATE
-    assert communication(model, "nlist") is Communication.SEPARATE
 
 
 def test_bridged_dpa4_border_program() -> None:
-    """DPA4 supports cross-rank exchanges only on the graph lower."""
+    """An analytical bridge preserves DPA4's cross-rank feature exchange."""
     from .test_zbl_bridging import (
         ZBL_CONFIG,
     )
 
     model = get_model(copy.deepcopy(ZBL_CONFIG)).to("cpu").eval()
     assert communication(model, "graph") is Communication.SEPARATE
-    assert communication(model, "nlist") is Communication.LOCAL

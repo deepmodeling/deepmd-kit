@@ -6,10 +6,10 @@ or if you use only the ordinary pair style, compare the first suspect
 configuration with reference data. Model deviation can help you choose
 configurations to check.
 
-For the comparison, use a graph model frozen to `.pt2` on CUDA and run on one MPI rank.
-Models with dense neighbor-list input require the ordinary pair style.
+For the comparison, use a full-neighborhood model frozen to `.pt2` on CUDA and run on one MPI rank.
+Models with a bounded neighborhood require the ordinary `deepmd` pair style.
 For periodic systems with a [long-range module](../model/long-range.md),
-the Kokkos style requires a compressed DPA4C model frozen for a CUDA device.
+the Kokkos style requires the [CUDA long-range operator](../model/long-range.md#cuda-deployment).
 
 Set `atom_modify map yes` before `read_restart` or `read_data`. Start both runs from the same restart,
 or use the same initial data, cell and velocities if no restart was written.

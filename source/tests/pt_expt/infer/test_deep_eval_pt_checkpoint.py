@@ -8,6 +8,9 @@ import unittest
 from pathlib import (
     Path,
 )
+from types import (
+    SimpleNamespace,
+)
 from unittest import (
     mock,
 )
@@ -21,6 +24,9 @@ from deepmd.config.presets import (
 )
 from deepmd.data.reader import (
     DeepmdData,
+)
+from deepmd.dpmodel.model.base_model import (
+    model_uses_bounded_neighbors,
 )
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
@@ -48,9 +54,6 @@ from deepmd.pt_expt.infer.deep_eval import DeepEval as PtExptDeepEval
 from deepmd.pt_expt.model import (
     EnergyModel,
     get_model,
-)
-from deepmd.pt_expt.model.graph_lower import (
-    model_uses_graph_lower,
 )
 from deepmd.pt_expt.model.state import (
     ModelState,
@@ -122,7 +125,7 @@ def _build_model_and_params(
 
 
 def _build_graph_dpa1_model_and_params() -> tuple[EnergyModel, dict]:
-    """Build a graph-routed DPA1 model with nonzero descriptor statistics."""
+    """Build a full-neighborhood DPA1 model with nonzero descriptor statistics."""
     model_params = {
         "type_map": ["H", "O"],
         "descriptor": {
@@ -236,6 +239,8 @@ class TestPtExptLoadPt(unittest.TestCase):
         self.assertEqual(de.get_ntypes(), len(self.model.get_type_map()))
         self.assertEqual(de.get_dim_fparam(), 0)
         self.assertEqual(de.get_dim_aparam(), 0)
+        self.assertEqual(de.metadata["lower_input_kind"], "graph")
+        self.assertTrue(de.metadata["bounded_neighbors"])
         self.assertFalse(de._is_spin)
 
     def test_single_task_rejects_unknown_head(self) -> None:
@@ -254,7 +259,7 @@ class TestPtExptLoadPt(unittest.TestCase):
             output_def,
             nlist_backend="native",
         )
-        with self.assertRaisesRegex(ValueError, "only applies to graph artifacts"):
+        with self.assertRaisesRegex(ValueError, "only applies to full neighborhoods"):
             PtExptDeepEval(
                 self.pt_path,
                 output_def,
@@ -312,92 +317,56 @@ class TestPtExptLoadPt(unittest.TestCase):
 class TestNeighborGraphMethodResolution(unittest.TestCase):
     """Auto graph-builder selection must cover each host policy explicitly."""
 
-    def test_auto_nlist_strategy_uses_frame_count(self) -> None:
+    def test_neighbor_strategy_uses_frame_count(self) -> None:
+        """The search policy depends on device, frame count and available backends."""
         from deepmd.pt_expt.neighbor import (
             auto_neighbor_list,
         )
 
+        vesin = auto_neighbor_list.VesinNeighborList
+        nv = auto_neighbor_list.NvNeighborList
         cases = (
-            ("cuda", 1, True, True, "vesin"),
-            ("cuda", 4, True, True, "nv"),
-            ("cuda", 1, True, False, "nv"),
-            ("cuda", 4, False, True, "vesin"),
-            ("cpu", 1, True, True, "vesin"),
-            ("cpu", 4, True, True, "nv"),
-            ("cuda", 1, False, False, None),
-            ("cpu", 1, False, True, "vesin"),
-            ("cpu", 1, True, False, "nv"),
-            ("cpu", 1, False, False, None),
+            ("auto", "cuda", 1, True, True, vesin),
+            ("auto", "cuda", 4, True, True, nv),
+            ("auto", "cuda", 1, True, False, nv),
+            ("auto", "cuda", 4, False, True, vesin),
+            ("auto", "cpu", 1, True, True, vesin),
+            ("auto", "cpu", 4, True, True, nv),
+            ("auto", "cuda", 1, False, False, None),
+            ("auto", "cpu", 1, False, True, vesin),
+            ("auto", "cpu", 1, True, False, nv),
+            ("auto", "cpu", 1, False, False, None),
+            ("native", "cpu", 1, True, True, vesin),
+            ("native", "cpu", 4, True, True, nv),
+            ("native", "cuda", 1, True, True, nv),
+            ("native", "cuda", 4, True, True, nv),
         )
-        for device, nf, nv_available, vesin_available, expected in cases:
-            with self.subTest(device=device, nf=nf, expected=expected):
-                coord = mock.Mock(device=torch.device(device))
-                atype = np.zeros((nf, 2), dtype=np.int64)
-                with (
-                    mock.patch.object(
-                        auto_neighbor_list, "is_nv_available", return_value=nv_available
-                    ),
-                    mock.patch.object(
-                        auto_neighbor_list,
-                        "is_vesin_torch_available",
-                        return_value=vesin_available,
-                    ),
-                ):
-                    builder = auto_neighbor_list.make_neighbor_list(
-                        "auto", coord.device, skin=1.0
-                    )
-                    if expected is None:
-                        self.assertIsNone(builder)
-                        continue
-                    with (
-                        mock.patch.object(
-                            builder._vesin, "build", return_value="vesin"
-                        ),
-                        mock.patch.object(builder._nv, "build", return_value="nv"),
-                    ):
-                        actual = builder.build(coord, atype, None, 3.0, [4])
-                self.assertEqual(actual, expected)
-
-    def test_native_edge_strategy_uses_frame_count(self) -> None:
-        """Native edge inputs use the shared carry-all strategy on every host."""
-        from deepmd.pt_expt.neighbor import (
-            auto_neighbor_list,
-        )
-
-        for device, nf, expected in (
-            ("cpu", 1, "vesin"),
-            ("cpu", 4, "nv"),
-            ("cuda", 1, "nv"),
-            ("cuda", 4, "nv"),
-        ):
+        for method, device, nf, nv_available, vesin_available, expected in cases:
             with (
-                self.subTest(device=device, nf=nf),
+                self.subTest(method=method, device=device, nf=nf, expected=expected),
                 mock.patch.object(
-                    auto_neighbor_list, "is_nv_available", return_value=True
+                    auto_neighbor_list, "is_nv_available", return_value=nv_available
                 ),
                 mock.patch.object(
-                    auto_neighbor_list, "is_vesin_torch_available", return_value=True
+                    auto_neighbor_list,
+                    "is_vesin_torch_available",
+                    return_value=vesin_available,
                 ),
-                mock.patch.object(
-                    auto_neighbor_list.VesinNeighborList, "build", return_value="vesin"
-                ) as vesin_build,
-                mock.patch.object(
-                    auto_neighbor_list.NvNeighborList, "build", return_value="nv"
-                ) as nv_build,
             ):
-                coord = mock.Mock(device=torch.device(device))
+                coord = SimpleNamespace(device=torch.device(device))
                 atype = np.zeros((nf, 2), dtype=np.int64)
-                builder = auto_neighbor_list.make_neighbor_list(
-                    "native", coord.device, return_mode="edges"
-                )
-                actual = builder.build(
-                    coord, atype, None, 3.0, [1], return_mode="edges"
-                )
-                selected = vesin_build if expected == "vesin" else nv_build
-                selected.assert_called_once_with(
-                    coord, atype, None, 3.0, [1], return_mode="edges", pair_excl=None
-                )
-                self.assertEqual(actual, expected)
+                if method == "auto":
+                    builder = auto_neighbor_list.make_neighbor_list(
+                        method, coord.device, skin=1.0
+                    )
+                else:
+                    builder = auto_neighbor_list.make_neighbor_list(
+                        method, coord.device, return_mode="edges"
+                    )
+                if expected is None:
+                    self.assertIsNone(builder)
+                else:
+                    self.assertIsInstance(builder.resolve(coord, atype), expected)
 
     def test_explicit_resolution(self) -> None:
         """Every implemented graph builder is accepted without rewriting."""
@@ -533,6 +502,57 @@ class TestCellGraphDeviceRouting(unittest.TestCase):
         self.assertIs(actual, expected)
         for value in builder.call_args.args[:3]:
             self.assertEqual(value.device.type, "cpu")
+
+
+@pytest.mark.parametrize("kind", ["dipole", "polar"])
+def test_tensor_checkpoint_outputs(kind: str, tmp_path: Path) -> None:
+    """The public tensor API preserves component and atom axes across frames."""
+    params = {
+        "type_map": ["H", "O"],
+        "descriptor": {
+            "type": "se_e2_a",
+            "sel": [2, 1],
+            "rcut": 3.0,
+            "rcut_smth": 0.5,
+            "neuron": [4, 8],
+            "axis_neuron": 2,
+            "seed": GLOBAL_SEED,
+        },
+        "fitting_net": {"type": kind, "neuron": [8, 8], "seed": GLOBAL_SEED},
+    }
+    model = get_model(copy.deepcopy(params)).to(DEVICE).eval()
+    path = str(tmp_path / f"{kind}.pt")
+    _save_pt_checkpoint(model, params, path)
+    coords = np.random.default_rng(GLOBAL_SEED).uniform(0, 2, (2, 4, 3))
+    types = np.array([[0, 0, 1, 0], [1, -1, 0, 0]], dtype=np.int64)
+    reference = model(
+        torch.as_tensor(coords, device=DEVICE),
+        torch.as_tensor(types, device=DEVICE),
+        do_atomic_virial=True,
+    )
+    dp = DeepEval(path, auto_batch_size=False, nlist_backend="native")
+    for atomic, key in ((True, kind), (False, f"global_{kind}")):
+        prediction = dp.eval(coords, None, types, atomic=atomic, mixed_type=True)
+        expected = reference[key].detach().cpu().numpy()
+        if kind == "polar":
+            expected = expected.reshape(*expected.shape[:-2], 9)
+        np.testing.assert_allclose(prediction, expected, rtol=1e-10, atol=1e-10)
+
+    if kind == "dipole":
+        _, force, virial, _, atom_virial = dp.eval_full(
+            coords, None, types, atomic=True, mixed_type=True
+        )
+        for value, key in ((force, "force"), (atom_virial, "atom_virial")):
+            expected = reference[key].detach().cpu().numpy().swapaxes(1, 2)
+            np.testing.assert_allclose(value, expected, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(atom_virial.sum(2), virial, rtol=1e-10, atol=1e-10)
+        shift = np.zeros_like(coords)
+        shift[:, 0, 0] = 1e-5
+        minus = dp.eval(coords - shift, None, types, atomic=False, mixed_type=True)
+        plus = dp.eval(coords + shift, None, types, atomic=False, mixed_type=True)
+        np.testing.assert_allclose(
+            force[:, :, 0, 0], (minus - plus) / 2e-5, rtol=1e-7, atol=1e-8
+        )
 
 
 @pytest.mark.parametrize("preset", ["dpa4.5-nano", "dpa4c-mini"])
@@ -708,7 +728,7 @@ class TestPtExptLoadPtGraphDPA1(unittest.TestCase):
                 )
 
     def test_eval_matches_public_forward(self) -> None:
-        self.assertTrue(model_uses_graph_lower(self.model))
+        self.assertFalse(model_uses_bounded_neighbors(self.model))
 
         coords = np.array([[[1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [1.0, 2.0, 1.0]]])
         cells = np.eye(3).reshape(1, 9) * 10.0
@@ -739,6 +759,7 @@ class TestPtExptLoadPtGraphDPA1(unittest.TestCase):
             with self.subTest(layout=layout):
                 dp = DeepPot(path, auto_batch_size=False)
                 self.assertEqual(dp.deep_eval.metadata["lower_input_kind"], "graph")
+                self.assertFalse(dp.deep_eval.metadata["bounded_neighbors"])
                 actual = dict(
                     zip(
                         output_names,
@@ -761,8 +782,8 @@ class TestPtExptLoadPtGraphDPA1(unittest.TestCase):
         atom_types = np.array([0, 1], dtype=np.int32)
         coord_t = torch.tensor(coords, dtype=torch.float64, device=DEVICE)
         atype_t = torch.tensor(atom_types[None], dtype=torch.int64, device=DEVICE)
-        # Nonzero statistics make padded dense slots contribute to the
-        # descriptor. Capture the graph features used to predict the energy.
+        # Nonzero statistics distinguish a full neighborhood from a fixed
+        # number of slots. Capture the features used to predict the energy.
         fitting = self.model.get_dp_atomic_model().fitting_net
         with mock.patch.object(fitting, "call_graph", wraps=fitting.call_graph) as fit:
             self.model.forward(coord_t, atype_t)
@@ -792,7 +813,7 @@ class TestPtExptLoadPtGraphDPA1(unittest.TestCase):
         path = self.pt_paths["plain"]
         with self.assertRaisesRegex(
             ValueError,
-            "switching to the nlist lower would change",
+            "neighbor_list cannot be used with a full neighborhood",
         ):
             PtExptDeepEval(
                 path,
@@ -801,7 +822,7 @@ class TestPtExptLoadPtGraphDPA1(unittest.TestCase):
             )
         with self.assertRaisesRegex(
             ValueError,
-            "only applies to nlist-routed artifacts",
+            "only applies to bounded neighborhoods",
         ):
             PtExptDeepEval(
                 path,

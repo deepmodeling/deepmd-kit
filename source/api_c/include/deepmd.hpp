@@ -14,11 +14,14 @@ This header-only library provides a C++ 11 interface to the DeePMD-kit C API.
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "c_api.h"
+#include "tensor.h"
 
 namespace deepmd {
 namespace hpp {
@@ -3513,6 +3516,118 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
  private:
   DP_DeepSpinModelDevi* dp;
   int dchgspin;
+};
+
+namespace detail {
+template <typename T>
+struct TensorAPI;
+
+template <>
+struct TensorAPI<double> {
+  static constexpr auto frame = DP_DeepTensorCompute;
+  static constexpr auto external = DP_DeepTensorComputeNList;
+  void operator()(double* values) const { DP_DeleteDouble(values); }
+};
+
+template <>
+struct TensorAPI<float> {
+  static constexpr auto frame = DP_DeepTensorComputef;
+  static constexpr auto external = DP_DeepTensorComputeNListf;
+  void operator()(float* values) const { DP_DeleteFloat(values); }
+};
+}  // namespace detail
+
+/// Single-frame dipole and polarizability inference through the C API.
+class DeepTensor
+    : public deepmd::detail::TensorCompute<DeepTensor, InputNlist> {
+ public:
+  DeepTensor() = default;
+  explicit DeepTensor(const std::string& model, int gpu_rank = 0) {
+    init(model, gpu_rank);
+  }
+
+  void init(const std::string& model, int gpu_rank = 0) {
+    if (handle_) {
+      throw deepmd_exception("DeepTensor is already initialized.");
+    }
+    Handle next(DP_NewDeepTensorWithParam(model.c_str(), gpu_rank, nullptr),
+                DP_DeleteDeepTensor);
+    DP_CHECK_OK(DP_DeepTensorCheckOK, next.get());
+    handle_ = std::move(next);
+  }
+
+  double cutoff() const { return DP_DeepTensorGetCutoff(handle()); }
+  int numb_types() const { return DP_DeepTensorGetNumbTypes(handle()); }
+  int output_dim() const { return DP_DeepTensorGetOutputDim(handle()); }
+
+  std::vector<int> sel_types() const {
+    const auto* types = DP_DeepTensorGetSelTypes(handle());
+    const auto count = DP_DeepTensorGetNumbSelTypes(handle());
+    return std::vector<int>(types, types + count);
+  }
+
+  void get_type_map(std::string& type_map) const {
+    std::unique_ptr<const char, decltype(&DP_DeleteChar)> names(
+        DP_DeepTensorGetTypeMap(handle()), DP_DeleteChar);
+    type_map.assign(names.get());
+  }
+
+  void print_summary(const std::string& prefix) const {
+    DP_PrintSummary(prefix.c_str());
+  }
+
+ private:
+  friend class deepmd::detail::TensorCompute<DeepTensor, InputNlist>;
+  using Handle = std::unique_ptr<DP_DeepTensor, decltype(&DP_DeleteDeepTensor)>;
+  Handle handle_{nullptr, DP_DeleteDeepTensor};
+
+  DP_DeepTensor* handle() const {
+    if (!handle_) {
+      throw deepmd_exception("Initialize DeepTensor with a .pt2 model first.");
+    }
+    return handle_.get();
+  }
+
+  template <typename T>
+  void evaluate_frame(deepmd::detail::TensorOutputs<T> out,
+                      const std::vector<T>& coord,
+                      const std::vector<int>& atype,
+                      const std::vector<T>& box,
+                      int nghost,
+                      const InputNlist* list) {
+    using API = detail::TensorAPI<T>;
+    const auto count = detail::single_frame_atoms(coord.size(), atype.size(),
+                                                  box.size(), nghost);
+    const auto reserve = [](std::vector<T>* output, size_t size) -> T* {
+      if (!output) {
+        return nullptr;
+      }
+      output->resize(size);
+      return output->data();
+    };
+    const auto width = static_cast<size_t>(output_dim());
+    T* global = reserve(out.global, width);
+    T* force = reserve(out.force, count * width * 3);
+    T* virial = reserve(out.virial, width * 9);
+    T* atom_virial = reserve(out.atom_virial, count * width * 9);
+    T* atomic = nullptr;
+    int size = 0;
+    const auto* cell = box.empty() ? nullptr : box.data();
+    if (list) {
+      API::external(handle(), count, coord.data(), atype.data(), cell, nghost,
+                    list->nl, global, force, virial,
+                    out.atomic ? &atomic : nullptr, atom_virial, &size);
+    } else {
+      API::frame(handle(), count, coord.data(), atype.data(), cell, global,
+                 force, virial, out.atomic ? &atomic : nullptr, atom_virial,
+                 &size);
+    }
+    std::unique_ptr<T[], API> storage(atomic);
+    DP_CHECK_OK(DP_DeepTensorCheckOK, handle());
+    if (out.atomic) {
+      out.atomic->assign(atomic, atomic + size);
+    }
+  }
 };
 
 /**

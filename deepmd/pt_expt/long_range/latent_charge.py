@@ -75,6 +75,43 @@ class LatentChargeLongRange(ChargeOperator, LatentChargeLongRangeDP):
     charge_net: LatentChargeFitting
     kernel: LESKernel | SOGKernel
 
+    def copy_case_embd(self, case_embd: torch.Tensor | None) -> None:
+        """Use the local fitting's resolved case code for a new charge network."""
+        if case_embd is not None:
+            self.charge_net.case_embd.copy_(case_embd)
+
+    def share_params(
+        self,
+        base_class: "LatentChargeLongRange",
+        shared_level: int,
+        model_prob: float = 1.0,
+        protection: float = 1e-2,
+        resume: bool = False,
+    ) -> None:
+        """Share the charge readout and kernel while keeping task conditions and grids."""
+        kernel = base_class.kernel
+        if (
+            type(self.kernel) is not type(kernel)
+            or self.kernel.trainable != kernel.trainable
+            or self.kernel.prec != kernel.prec
+            or any(
+                getattr(self.kernel, name).shape != getattr(kernel, name).shape
+                for name in kernel.PARAMETER_NAMES
+            )
+        ):
+            raise ValueError(
+                "Shared long-range kernels require matching types, shapes, "
+                "precisions and trainability."
+            )
+        self.charge_net.share_params(
+            base_class.charge_net,
+            shared_level,
+            model_prob=model_prob,
+            protection=protection,
+            resume=resume,
+        )
+        self.kernel = kernel
+
     def canonical_readout(
         self, *, fused: bool, composed: bool
     ) -> tuple["ReadoutMode", tuple[torch.nn.Module, ...]] | str:

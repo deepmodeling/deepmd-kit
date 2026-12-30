@@ -2,8 +2,7 @@
 """
 Embedding layers for the DPA4/SeZM descriptor.
 
-This module defines the type embedding, geometric initial embedding, and
-environment-seed embedding used to initialize SeZM node features.
+Type, geometric and environment embeddings initialize the node features.
 """
 
 from __future__ import (
@@ -23,6 +22,10 @@ from deepmd.config.charge_state import (
     CHARGE_OFFSET,
     CHARGE_TABLE_ROWS,
     MULTIPLICITY_TABLE_ROWS,
+)
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_pair_exclude_types,
 )
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
@@ -50,6 +53,7 @@ from deepmd.dpmodel.nn.seed import (
 )
 from deepmd.dpmodel.nn.type_embed import (
     remap_atype_to_padding,
+    remap_type_rows,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -59,11 +63,65 @@ from .indexing import (
     build_gie_zonal_index,
     get_so3_dim_of_lmax,
 )
+from .variables import (
+    variables_with_prefix,
+)
 
 if TYPE_CHECKING:
+    from deepmd.dpmodel.array_api import (
+        Array,
+    )
+
+    from ..dpa4 import (
+        DescrptDPA4,
+    )
+    from ..dpa4c import (
+        DescrptDPA4C,
+    )
     from .edge_cache import (
         EdgeCache,
     )
+
+
+class TypeSelection:
+    """Select a subset or permutation of known elements for fine-tuning.
+
+    Parameters
+    ----------
+    source
+        Type symbols of the pretrained descriptor in checkpoint order.
+    target
+        Type symbols of the target descriptor in input order.
+    """
+
+    def __init__(self, source: list[str] | None, target: list[str]) -> None:
+        if not source or len(set(source)) != len(source):
+            raise ValueError("A unique source type map is required for fine-tuning.")
+        if not target or len(set(target)) != len(target):
+            raise ValueError("The target type map must be nonempty and unique.")
+        missing = sorted(set(target) - set(source))
+        if missing:
+            raise ValueError(f"No pretrained weights for new elements {missing}.")
+        self.indices, _ = get_index_between_two_maps(source, target)
+        self.padded = [*self.indices, len(source)]
+        self.type_map = list(target)
+
+    def rows(self, value: Array, *, padding: bool = True) -> Array:
+        """Gather a table with or without a final padding row."""
+        return remap_type_rows(value, self.padded if padding else self.indices)
+
+    def apply(self, descriptor: DescrptDPA4 | DescrptDPA4C) -> None:
+        """Remap the type-dependent state common to the two descriptors."""
+        descriptor.type_map = self.type_map
+        descriptor.ntypes = len(self.indices)
+        descriptor.type_embedding.remap_types(self)
+        descriptor.reinit_exclude(
+            map_pair_exclude_types(descriptor.exclude_types, self.indices)
+        )
+        if descriptor.contact_clamp is not None:
+            descriptor.contact_clamp.remap_types(self.indices)
+        if descriptor.use_spin is not None:
+            descriptor.use_spin = [descriptor.use_spin[i] for i in self.indices]
 
 
 class ElementPrior(NativeOP):
@@ -178,38 +236,41 @@ class ElementPrior(NativeOP):
         zeros = xp.zeros((1, self.embed_dim), dtype=prior.dtype, device=device)
         return xp.concat((prior, zeros), axis=0)
 
+    _VARIABLES = ("prior_features", "prior_mean", "prior_scale", "adamw_element_prior")
+
     def variables(self) -> dict[str, np.ndarray]:
         """Return the stored arrays keyed by their state-dict names."""
-        return {
-            "prior_features": to_numpy_array(self.prior_features),
-            "prior_mean": to_numpy_array(self.prior_mean),
-            "prior_scale": to_numpy_array(self.prior_scale),
-            "adamw_element_prior": to_numpy_array(self.adamw_element_prior),
-        }
+        return {name: to_numpy_array(getattr(self, name)) for name in self._VARIABLES}
 
     def load_variables(self, variables: dict[str, Any]) -> None:
-        """Load the stored arrays keyed by their state-dict names."""
+        """Restore every prior array with its configured shape."""
         prec = PRECISION_DICT[self.precision.lower()]
-        self.prior_features = np.asarray(variables["prior_features"], dtype=prec)
-        self.prior_mean = np.asarray(variables["prior_mean"], dtype=prec)
-        self.prior_scale = np.asarray(variables["prior_scale"], dtype=prec)
-        self.adamw_element_prior = np.asarray(
-            variables["adamw_element_prior"], dtype=prec
-        )
+        for name in self._VARIABLES:
+            value = variables.get(name)
+            shape = getattr(self, name).shape
+            if value is None or np.shape(value) != shape:
+                raise ValueError(
+                    f"Element prior requires {name} with shape {shape}, "
+                    f"got {None if value is None else np.shape(value)}."
+                )
+            setattr(self, name, np.asarray(value, dtype=prec))
+
+    def _config(self) -> dict[str, Any]:
+        return {
+            "type_map": self.type_map,
+            "ntypes": self.ntypes,
+            "embed_dim": self.embed_dim,
+            "precision": np.dtype(PRECISION_DICT[self.precision.lower()]).name,
+            "trainable": self.trainable,
+            "padding": self.padding,
+        }
 
     def serialize(self) -> dict[str, Any]:
-        """Serialize the ElementPrior to a dict."""
+        """Serialize the element prior and its training-time standardization."""
         return {
             "@class": "ElementPrior",
             "@version": 1,
-            "config": {
-                "type_map": self.type_map,
-                "ntypes": self.ntypes,
-                "embed_dim": self.embed_dim,
-                "precision": np.dtype(PRECISION_DICT[self.precision.lower()]).name,
-                "trainable": self.trainable,
-                "padding": self.padding,
-            },
+            "config": self._config(),
             "@variables": self.variables(),
         }
 
@@ -304,6 +365,19 @@ class SeZMTypeEmbedding(NativeOP):
         # === Step 2. Register the embedding table parameter ===
         self.adam_type_embedding = table
 
+    def remap_types(self, selection: TypeSelection) -> None:
+        """Keep the learned rows and the exact prior stored in the checkpoint."""
+        self._folded_table = None
+        self.ntypes = len(selection.indices)
+        self.adam_type_embedding = selection.rows(
+            self.adam_type_embedding, padding=self.padding
+        )
+        prior = self.element_prior
+        if prior is not None:
+            prior.ntypes = self.ntypes
+            prior.type_map = selection.type_map
+            prior.prior_features = selection.rows(prior.prior_features, padding=False)
+
     def call(self, atype: Any | None = None) -> Any:
         """
         Gather type embeddings.
@@ -392,8 +466,30 @@ class SeZMTypeEmbedding(NativeOP):
         # as a non-persistent buffer on the module's current device in pt_expt.
         self._folded_table = to_numpy_array(table + prior)
 
+    def _variables(self) -> dict[str, np.ndarray]:
+        variables = {"adam_type_embedding": to_numpy_array(self.adam_type_embedding)}
+        if self.element_prior is not None:
+            variables.update(
+                {
+                    f"element_prior.{key}": value
+                    for key, value in self.element_prior.variables().items()
+                }
+            )
+        return variables
+
+    def _load_variables(self, variables: dict[str, Any]) -> None:
+        prec = PRECISION_DICT[self.precision.lower()]
+        self.adam_type_embedding = np.asarray(
+            variables["adam_type_embedding"], dtype=prec
+        )
+        prior = variables_with_prefix(variables, "element_prior.")
+        if self.element_prior is not None:
+            self.element_prior.load_variables(prior)
+        elif prior:
+            raise ValueError("Unexpected element_prior variables in a plain embedding.")
+
     def serialize(self) -> dict[str, Any]:
-        """Serialize the SeZMTypeEmbedding to a dict."""
+        """Serialize the learned type table and its optional element prior."""
         config = {
             "ntypes": self.ntypes,
             "embed_dim": self.embed_dim,
@@ -402,24 +498,13 @@ class SeZMTypeEmbedding(NativeOP):
             "padding": self.padding,
             "seed": None,
         }
-        variables = {
-            "adam_type_embedding": to_numpy_array(self.adam_type_embedding),
-        }
         if self.element_prior is not None:
-            # The prior variables stay one flat level below the descriptor so
-            # that the variable maps of the descriptor remain arrays.
-            config["element_prior"] = self.element_prior.serialize()["config"]
-            variables.update(
-                {
-                    f"element_prior.{key}": value
-                    for key, value in self.element_prior.variables().items()
-                }
-            )
+            config["element_prior"] = self.element_prior._config()
         return {
             "@class": "SeZMTypeEmbedding",
             "@version": 1,
             "config": config,
-            "@variables": variables,
+            "@variables": self._variables(),
         }
 
     @classmethod
@@ -432,22 +517,10 @@ class SeZMTypeEmbedding(NativeOP):
         version = int(data.pop("@version"))
         check_version_compatibility(version, 1, 1)
         config = dict(data.pop("config"))
-        variables = dict(data.pop("@variables"))
-        prior_config = config.pop("element_prior", None)
-        prior_variables = {
-            key.split(".", 1)[1]: value
-            for key, value in variables.items()
-            if key.startswith("element_prior.")
-        }
+        if config.get("element_prior") is not None:
+            config["element_prior"] = ElementPrior(**config["element_prior"])
         obj = cls(**config)
-        prec = PRECISION_DICT[obj.precision.lower()]
-        obj.adam_type_embedding = np.asarray(
-            variables["adam_type_embedding"], dtype=prec
-        )
-        if prior_config is not None:
-            prior = ElementPrior(**prior_config)
-            prior.load_variables(prior_variables)
-            obj.element_prior = prior
+        obj._load_variables(data.pop("@variables"))
         return obj
 
 
@@ -1100,9 +1173,10 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         variables = {
             "rbf_proj_layer1.matrix": to_numpy_array(self.rbf_proj_layer1.w),
             "rbf_proj_layer2.matrix": to_numpy_array(self.rbf_proj_layer2.w),
-            "env_type_embed.adam_type_embedding": to_numpy_array(
-                self.env_type_embed.adam_type_embedding
-            ),
+            **{
+                f"env_type_embed.{key}": value
+                for key, value in self.env_type_embed._variables().items()
+            },
             "g_layer1.matrix": to_numpy_array(self.g_layer1.w),
             "g_layer2.matrix": to_numpy_array(self.g_layer2.w),
             "output_proj.matrix": to_numpy_array(self.output_proj.w),
@@ -1116,14 +1190,6 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
             variables["spin_output_proj.matrix"] = to_numpy_array(
                 self.spin_output_proj.w
             )
-        prior = self.env_type_embed.element_prior
-        if prior is not None:
-            variables.update(
-                {
-                    f"env_type_embed.element_prior.{key}": value
-                    for key, value in prior.variables().items()
-                }
-            )
         return variables
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
@@ -1135,16 +1201,9 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         self.rbf_proj_layer2.w = np.asarray(
             variables["rbf_proj_layer2.matrix"], dtype=prec
         )
-        self.env_type_embed.adam_type_embedding = np.asarray(
-            variables["env_type_embed.adam_type_embedding"], dtype=prec
+        self.env_type_embed._load_variables(
+            variables_with_prefix(variables, "env_type_embed.")
         )
-        prior_variables = {
-            key.split("env_type_embed.element_prior.", 1)[1]: value
-            for key, value in variables.items()
-            if key.startswith("env_type_embed.element_prior.")
-        }
-        if prior_variables:
-            self.env_type_embed.element_prior.load_variables(prior_variables)
         self.g_layer1.w = np.asarray(variables["g_layer1.matrix"], dtype=prec)
         self.g_layer2.w = np.asarray(variables["g_layer2.matrix"], dtype=prec)
         self.output_proj.w = np.asarray(variables["output_proj.matrix"], dtype=prec)
@@ -1184,7 +1243,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
                 "element_prior": (
                     None
                     if self.env_type_embed.element_prior is None
-                    else self.env_type_embed.element_prior.serialize()["config"]
+                    else self.env_type_embed.element_prior._config()
                 ),
             },
             "@variables": self._variables(),

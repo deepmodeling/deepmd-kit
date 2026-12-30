@@ -1,6 +1,6 @@
 # How to choose the neighbor count
 
-For a descriptor with a fixed-size neighbor list, measure neighbor counts
+For a descriptor with a bounded neighborhood, measure neighbor counts
 at the model cutoff on representative configurations. Include dense
 configurations expected during simulation. Too few slots truncate the
 environment, while unused slots cost memory and computation.

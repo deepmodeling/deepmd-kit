@@ -19,14 +19,14 @@ For a multi-task checkpoint, use `dp show model.pt model-branch` and select a sp
 
 ## Freeze a checkpoint
 
-For a single-head model, choose the output format explicitly. Without a suffix, automatic selection uses `.pt2` for a graph and `.pte` for a fixed-size neighbor list.
+For a single-head model, choose the output format explicitly. Without a suffix, automatic selection uses `.pt2` for a full neighborhood and `.pte` for a bounded neighborhood. Keep `--lower-kind auto` to preserve neighbor selection. The `nlist` option requests a bounded graph and can change DPA-1 and DPA-2 predictions.
 
 ```bash
 dp freeze -c model.pt -o model.pt2
 dp test -m model.pt2 -s system -n 30
 ```
 
-Add `--head NAME` when freezing a multi-task checkpoint. Test the same head of the source checkpoint and compare the resulting single-head archive without a branch argument. If atomic virials are required, check that the export includes them. For a fixed-size neighbor list request `--atomic-virial` at freeze time.
+Add `--head NAME` when freezing a multi-task checkpoint. Test the same head of the source checkpoint and compare the resulting single-head archive without a branch argument. Frozen energy models include per-atom virials for both neighborhoods.
 
 Choose [DPA4 inference settings](dpa4-freeze-policy.md) before freezing that family. Check the target device, runtime libraries, PyTorch version and intended process count. Use the original checkpoint for feature extraction if a deployed program lacks the corresponding weights or methods.
 

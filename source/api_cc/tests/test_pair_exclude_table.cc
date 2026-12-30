@@ -34,18 +34,20 @@ TEST(PairExcludeTable, symmetric_and_correct_for_one_pair) {
 }
 
 #ifdef BUILD_PYTORCH
-TEST(PairExcludeTable, filters_dense_neighbors_and_preserves_empty_slots) {
-  const auto types = torch::tensor({{0, 1, 1, 0}}, torch::kInt64);
-  const auto neighbors =
-      torch::tensor({{{1, 2, 3, -1}, {0, 2, 3, -1}}}, torch::kInt64);
-  const auto expected =
-      torch::tensor({{{-1, -1, 3, -1}, {-1, 2, -1, -1}}}, torch::kInt64);
+TEST(PairExcludeTable, filters_edges_and_preserves_masked_slots) {
+  const auto types = torch::tensor({0, 1, 1, 0}, torch::kInt64);
+  const auto edges = torch::tensor(
+      {{1, 2, 3, 0, 0, 2, 3, 1}, {0, 0, 0, 0, 1, 1, 1, 1}}, torch::kInt64);
+  const auto valid = torch::tensor(
+      {true, true, true, false, true, true, true, false}, torch::kBool);
+  const auto expected = torch::tensor(
+      {false, false, true, false, false, true, false, false}, torch::kBool);
   const auto keep =
       torch::tensor(deepmd::buildPairExcludeTable(2, {{0, 1}}), torch::kInt32);
   EXPECT_TRUE(torch::equal(
-      deepmd::applyPairExclusionNlist(neighbors, types, keep, 2), expected));
+      deepmd::applyPairExclusion(edges, valid, types, keep, 2), expected));
   EXPECT_TRUE(torch::equal(
-      deepmd::applyPairExclusionNlist(neighbors, types, {}, 2), neighbors));
+      deepmd::applyPairExclusion(edges, valid, types, {}, 2), valid));
 }
 #endif
 

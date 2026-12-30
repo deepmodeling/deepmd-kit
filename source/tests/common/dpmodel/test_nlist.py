@@ -3,19 +3,11 @@ import unittest
 
 import numpy as np
 
-from deepmd.dpmodel.descriptor import (
-    DescrptSeA,
-)
-from deepmd.dpmodel.fitting import (
-    InvarFitting,
-)
-from deepmd.dpmodel.model.ener_model import (
-    EnergyModel,
-)
 from deepmd.dpmodel.neighbor.nlist import (
     build_multiple_neighbor_list,
     build_neighbor_list,
     extend_coord_with_ghosts,
+    format_nlist,
     get_multiple_nlist_key,
     nlist_distinguish_types,
 )
@@ -92,21 +84,11 @@ class TestDPModelFormatNlist(unittest.TestCase):
         self.rcut_smth = 0.4
         self.rcut = 2.1
 
-        nf, nloc, nnei = self.expected_nlist.shape
-        ds = DescrptSeA(
-            self.rcut,
-            self.rcut_smth,
-            self.sel,
+    def _typed_slots(self, nlist: np.ndarray, *, sort: bool = False) -> np.ndarray:
+        rows = format_nlist(
+            self.coord_ext, nlist, sum(self.sel), self.rcut, extra_nlist_sort=sort
         )
-        ft = InvarFitting(
-            "energy",
-            self.nt,
-            ds.get_dim_out(),
-            1,
-            mixed_types=ds.mixed_types(),
-        )
-        type_map = ["foo", "bar"]
-        self.md = EnergyModel(ds, ft, type_map=type_map)
+        return nlist_distinguish_types(rows, self.atype_ext, self.sel)
 
     def test_nlist_eq(self) -> None:
         # n_nnei == nnei
@@ -118,11 +100,7 @@ class TestDPModelFormatNlist(unittest.TestCase):
             ],
             dtype=np.int64,
         ).reshape([1, self.nloc, -1])
-        nlist1 = self.md.format_nlist(
-            self.coord_ext,
-            self.atype_ext,
-            nlist,
-        )
+        nlist1 = self._typed_slots(nlist)
         np.testing.assert_allclose(self.expected_nlist, nlist1)
 
     def test_nlist_st(self) -> None:
@@ -135,11 +113,7 @@ class TestDPModelFormatNlist(unittest.TestCase):
             ],
             dtype=np.int64,
         ).reshape([1, self.nloc, -1])
-        nlist1 = self.md.format_nlist(
-            self.coord_ext,
-            self.atype_ext,
-            nlist,
-        )
+        nlist1 = self._typed_slots(nlist)
         np.testing.assert_allclose(self.expected_nlist, nlist1)
 
     def test_nlist_st_sort(self) -> None:
@@ -152,23 +126,13 @@ class TestDPModelFormatNlist(unittest.TestCase):
             ],
             dtype=np.int64,
         ).reshape([1, self.nloc, -1])
-        nlist1 = self.md.format_nlist(
-            self.coord_ext,
-            self.atype_ext,
-            nlist,
-            extra_nlist_sort=True,
-        )
+        nlist1 = self._typed_slots(nlist, sort=True)
         np.testing.assert_array_equal(self.expected_nlist, nlist1)
 
     def test_nlist_st_sort_all_padding(self) -> None:
         """Forced sorting must also widen an entirely padded short list."""
         nlist = np.full((self.nf, self.nloc, 1), -1, dtype=np.int64)
-        nlist1 = self.md.format_nlist(
-            self.coord_ext,
-            self.atype_ext,
-            nlist,
-            extra_nlist_sort=True,
-        )
+        nlist1 = self._typed_slots(nlist, sort=True)
         np.testing.assert_array_equal(
             np.full_like(self.expected_nlist, -1),
             nlist1,
@@ -184,11 +148,7 @@ class TestDPModelFormatNlist(unittest.TestCase):
             ],
             dtype=np.int64,
         ).reshape([1, self.nloc, -1])
-        nlist1 = self.md.format_nlist(
-            self.coord_ext,
-            self.atype_ext,
-            nlist,
-        )
+        nlist1 = self._typed_slots(nlist)
         np.testing.assert_allclose(self.expected_nlist, nlist1)
 
     def test_lower_type_split_matches_early_type_split(self) -> None:

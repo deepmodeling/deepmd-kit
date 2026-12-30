@@ -28,6 +28,7 @@ from deepmd.data.fields import (
     DataRequirementItem,
     atomic_source_names,
     canonical_data_key,
+    frame_major_extent,
     frame_type_counts,
     requirement_source_policy,
     requirement_value,
@@ -270,6 +271,7 @@ class LmdbDecodeConfig:
         self.atom_strides = dict.fromkeys(_PER_ATOM_KEYS | atomic_labels, 1)
         shapes = _SOURCE_SHAPES.copy()
         self.frame_fields = []
+        self.frame_major = {}
         self.derived = {}
         for key, requirement in self.data_requirements.items():
             policy = requirement_source_policy(requirement)
@@ -284,9 +286,12 @@ class LmdbDecodeConfig:
                 )
             else:
                 self.atom_strides.pop(key, None)
+            special_shape = requirement_value(requirement, "special_shape", None)
+            if special_shape == "frame_major":
+                self.frame_major[key] = requirement
             if (
                 key in {"atype", "box", "hessian"}
-                or requirement_value(requirement, "special_shape", None)
+                or special_shape
                 or policy == "derived"
             ):
                 shapes.pop(key, None)
@@ -636,6 +641,20 @@ def decode_lmdb_frame(
             frame[key] = np.repeat(frame[key], repeat).astype(
                 _requirement_dtype(requirement), copy=False
             )
+
+    if config.frame_major:
+        # A query and its labels share one point axis. Normalize flat fields
+        # before allocating the batch so equivalent source layouts can mix.
+        extent = frame_major_extent(
+            frame, config.frame_major, f"frame {original_key} of {config.dataset}"
+        )
+        for key, requirement in config.frame_major.items():
+            shape = (extent, requirement["ndof"])
+            dtype = _requirement_dtype(requirement)
+            if frame[f"find_{key}"]:
+                frame[key] = np.asarray(frame[key], dtype=dtype).reshape(shape)
+            else:
+                frame[key] = np.full(shape, requirement["default"], dtype=dtype)
 
     for key in _MODEL_CONDITIONS:
         frame.setdefault(

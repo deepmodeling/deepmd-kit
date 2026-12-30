@@ -888,6 +888,25 @@ class TestDDPTraining(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(set(first), {"model_1", "model_2"})
 
+    def test_ddp_population(self) -> None:
+        """Both ranks agree on gradients and weights for consecutive population updates."""
+        data = Path(__file__).resolve().parents[1] / "reference" / "population" / "data"
+        config = _make_config(str(data))
+        config["model"] = {
+            "preset": "dpa4c-mini-v20261111",
+            "type_map": ["Ti", "O"],
+            "bridging_method": "none",
+            "descriptor": {
+                "add_chg_spin_ebd": True,
+                "default_chg_spin": [1.0, 2.0],
+                "seed": 1,
+            },
+            "fitting_net": {"type": "population", "neuron": [8], "seed": 1},
+            "data_stat_nbatch": 1,
+        }
+        config["loss"] = {"type": "population"}
+        self._train(config)
+
     @REQUIRES_SUPPORTED_COMPILE
     def test_ddp_compile_single_task(self) -> None:
         config = _make_config(os.path.join(EXAMPLE_DIR, "data", "data_0"))

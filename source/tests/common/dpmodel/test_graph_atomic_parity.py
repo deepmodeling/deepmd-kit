@@ -26,6 +26,11 @@ from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 
+from .graph_cases import (
+    FixedNeighbors,
+    atomic_energy_reference,
+)
+
 
 def _atomic_model(sel=(30,), **kw):
     ds = DescrptDPA1(
@@ -104,7 +109,7 @@ def test_graph_matches_dense_over_flags(virtual, type_one_side, nf):
     box = np.tile(np.eye(3).reshape(1, 9) * 20.0, (nf, 1))
     model = _ener_model([200], type_one_side=type_one_side)  # non-binding sel
     g = model.call_common(coord, atype, box, neighbor_graph_method="dense")
-    d = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    d = atomic_energy_reference(model, coord, atype, box)
     for k in ("energy", "energy_redu", "mask"):
         np.testing.assert_allclose(
             np.asarray(g[k]), np.asarray(d[k]), rtol=1e-12, atol=1e-12
@@ -114,9 +119,7 @@ def test_graph_matches_dense_over_flags(virtual, type_one_side, nf):
 
 
 def test_model_pair_exclude_types_graph_matches_dense():
-    """Model-level pair_exclude_types is now graph-native (edge mask): graph ==
-    dense at 1e-12 (was: gated to dense / raises NotImplementedError).
-    """
+    """The graph and explicit slots exclude the same model-level pairs."""
     rng = np.random.default_rng(4)
     nloc = 6
     coord = rng.normal(size=(1, nloc, 3)) * 1.5
@@ -127,7 +130,7 @@ def test_model_pair_exclude_types_graph_matches_dense():
     model = EnergyModel(ds, ft, type_map=["a", "b"], pair_exclude_types=[(0, 1)])
     assert model.atomic_model.pair_excl is not None
     g = model.call_common(coord, atype, box, neighbor_graph_method="dense")
-    d = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    d = atomic_energy_reference(model, coord, atype, box)
     for k in ("energy", "energy_redu", "mask"):
         np.testing.assert_allclose(
             np.asarray(g[k]), np.asarray(d[k]), rtol=1e-12, atol=1e-12
@@ -149,14 +152,7 @@ def test_model_pair_exclude_types_graph_matches_dense():
 
 
 def test_model_pair_exclude_applied_at_build_not_in_lower():
-    """Seam contract + fail-safe (decision #18): model-level pair_exclude is a
-    graph-BUILD transform; the graph lower does NOT re-apply it. Because the
-    consume-time backstop was removed, the lower would otherwise be fail-OPEN
-    (a non-excluded input silently INCLUDES excluded pairs). To keep that from
-    being silent, the lower guards its input (eager): feeding a NON-excluded
-    graph to a model that HAS ``pair_exclude_types`` RAISES. Applying exclusion
-    at BUILD is the correct path and changes the lower's output.
-    """
+    """An unfiltered graph must fail when model-level exclusions are active."""
     rng = np.random.default_rng(4)
     nloc = 6
     coord = rng.normal(size=(1, nloc, 3)) * 1.5
@@ -206,59 +202,31 @@ def test_model_pair_exclude_applied_at_build_not_in_lower():
     ), "build-time pair exclusion must change the graph energy"
 
 
-def test_model_pair_exclude_applied_at_build_not_in_dense_lower():
-    """Dense-route seam contract + fail-safe (decision #18/A4, mirror of the
-    graph test): model-level pair_exclude is a nlist-BUILD transform; the dense
-    lower (``call_lower``) does NOT re-apply it. With the consume-time backstop
-    removed, a non-excluded nlist would silently INCLUDE excluded pairs, so the
-    lower guards its input (eager): feeding a RAW nlist to a model that HAS
-    ``pair_exclude_types`` RAISES. Folding exclusion in at BUILD is correct and
-    changes the output.
-    """
+def test_external_pair_exclusion() -> None:
+    """The external provider supplies the selected slots with exclusions applied."""
     from deepmd.dpmodel.neighbor.nlist import (
         apply_pair_exclusion_nlist,
-        extend_input_and_build_neighbor_list,
     )
 
     rng = np.random.default_rng(4)
-    nloc = 6
-    coord = rng.normal(size=(1, nloc, 3)) * 1.5
+    coord = rng.normal(size=(1, 6, 3)) * 1.5
     atype = np.array([[0, 1, 0, 1, 0, 1]], dtype=np.int64)
     box = np.eye(3).reshape(1, 9) * 20.0
-    ds = DescrptDPA1(rcut=4.0, rcut_smth=0.5, sel=[200], ntypes=2, attn_layer=0)
-    ft = InvarFitting("energy", 2, ds.get_dim_out(), 1, mixed_types=True)
-    model = EnergyModel(ds, ft, type_map=["a", "b"], pair_exclude_types=[(0, 1)])
-    assert model.atomic_model.pair_excl is not None
-
-    # RAW quartet: built WITHOUT pair_excl (no exclusion folded into the nlist).
-    coord_ext, atype_ext, mapping, nlist = extend_input_and_build_neighbor_list(
-        coord.reshape(1, -1),
-        atype,
-        model.get_rcut(),
-        model.get_sel(),
-        mixed_types=True,
-        box=box,
+    model = _ener_model([200])
+    model.atomic_model.reinit_pair_exclude([(0, 1)])
+    positions, types, owners, slots = extend_input_and_build_neighbor_list(
+        coord, atype, model.get_rcut(), model.get_sel(), mixed_types=True, box=box
     )
-    # Fail-safe: the lower refuses a non-excluded nlist (contract boundary).
+    raw = FixedNeighbors(positions, types, slots, owners)
     with pytest.raises(AssertionError, match="NOT pair-excluded"):
-        model.call_lower(coord_ext, atype_ext, nlist, mapping)
+        model(coord, atype, box, neighbor_list=raw)
 
-    # Positive control: folding the exclusion in at BUILD passes the guard AND
-    # changes the output vs the same lower with no exclusion.
-    nlist_excl = apply_pair_exclusion_nlist(
-        nlist, atype_ext, PairExcludeMask(2, [(0, 1)])
-    )
-    out_built_excl = model.call_lower(coord_ext, atype_ext, nlist_excl, mapping)
-    # No-exclusion reference: clearing pair_excl makes the raw nlist valid again.
+    selected = apply_pair_exclusion_nlist(slots, types, model.atomic_model.pair_excl)
+    filtered = FixedNeighbors(positions, types, selected, owners)
+    result = model(coord, atype, box, neighbor_list=filtered)
     model.atomic_model.reinit_pair_exclude([])
-    assert model.atomic_model.pair_excl is None
-    out_no_excl_model = model.call_lower(coord_ext, atype_ext, nlist, mapping)
-    assert not np.allclose(
-        np.asarray(out_built_excl["energy"]),
-        np.asarray(out_no_excl_model["energy"]),
-        rtol=1e-9,
-        atol=1e-9,
-    ), "build-time pair exclusion must change the dense energy"
+    reference = model(coord, atype, box, neighbor_list=raw)
+    assert not np.allclose(result["energy"], reference["energy"], rtol=1e-9, atol=1e-9)
 
 
 def test_graph_matches_dense_with_fparam():
@@ -280,9 +248,7 @@ def test_graph_matches_dense_with_fparam():
     g = model.call_common(
         coord, atype, box, fparam=fparam, neighbor_graph_method="dense"
     )
-    d = model.call_common(
-        coord, atype, box, fparam=fparam, neighbor_graph_method="legacy"
-    )
+    d = atomic_energy_reference(model, coord, atype, box, fparam=fparam)
     for k in ("energy", "energy_redu"):
         np.testing.assert_allclose(
             np.asarray(g[k]), np.asarray(d[k]), rtol=1e-12, atol=1e-12
@@ -295,10 +261,7 @@ def test_graph_matches_dense_with_fparam():
 
 
 def test_graph_matches_dense_with_atom_exclude():
-    """Model-level atom_exclude_types IS supported on the graph path (applied
-    via _finalize_atomic_ret's atom_excl).  Graph == dense at rtol/atol 1e-12.
-    Also proves atom-level exclusion is correctly inherited and non-vacuous.
-    """
+    """An excluded atom contributes neither energy nor a valid mask."""
     rng = np.random.default_rng(11)
     nloc = 6
     coord = rng.normal(size=(1, nloc, 3)) * 1.5
@@ -309,7 +272,7 @@ def test_graph_matches_dense_with_atom_exclude():
     am = DPAtomicModel(ds, ft, type_map=["a", "b"], atom_exclude_types=[0])
     model = EnergyModel(atomic_model_=am)
     g = model.call_common(coord, atype, box, neighbor_graph_method="dense")
-    d = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    d = atomic_energy_reference(model, coord, atype, box)
     for k in ("energy", "energy_redu", "mask"):
         g_arr = np.asarray(g[k])
         d_arr = np.asarray(d[k])
@@ -338,10 +301,7 @@ def test_graph_matches_dense_with_atom_exclude():
 
 
 def test_graph_nloc1_unravel_shapes():
-    """Regression: when nloc==1, N==nf so per-frame _redu keys must NOT be
-    reshaped to (nf,1,*).  Before the fix, energy_redu came out (nf,1,1) instead
-    of (nf,1).  Checks both shapes and value parity against the dense (legacy) path.
-    """
+    """Singleton frames retain separate atom and frame axes."""
     nf = 2
     rng = np.random.default_rng(42)
     coord = rng.normal(size=(nf, 1, 3)) * 1.5
@@ -349,7 +309,7 @@ def test_graph_nloc1_unravel_shapes():
     box = np.tile(np.eye(3).reshape(1, 9) * 20.0, (nf, 1))
     model = _ener_model([200])  # non-binding sel
     g = model.call_common(coord, atype, box, neighbor_graph_method="dense")
-    d = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    d = atomic_energy_reference(model, coord, atype, box)
     # shape assertions — the critical regression check
     assert g["energy"].shape == (nf, 1, 1), f"energy shape {g['energy'].shape}"
     assert g["energy_redu"].shape == (nf, 1), (
@@ -363,15 +323,12 @@ def test_graph_nloc1_unravel_shapes():
             np.asarray(d[k]),
             rtol=1e-12,
             atol=1e-12,
-            err_msg=f"graph vs legacy mismatch for key '{k}'",
+            err_msg=f"graph vs atomic reference mismatch for key '{k}'",
         )
 
 
 def test_graph_matches_dense_with_out_bias():
-    """The graph path applies apply_out_stat (per-type out-bias) identically
-    to the dense path. With a non-zero bias, graph == dense at 1e-12, and the
-    bias actually shifts the graph energy (non-vacuous).
-    """
+    """Type-specific output statistics shift each atomic energy once."""
     rng = np.random.default_rng(3)
     nloc = 5
     coord = rng.normal(size=(1, nloc, 3)) * 1.5
@@ -383,7 +340,7 @@ def test_graph_matches_dense_with_out_bias():
     # set a non-zero per-type energy out-bias
     model.atomic_model.out_bias[0, :, 0] = np.array([0.3, -0.7])
     g = model.call_common(coord, atype, box, neighbor_graph_method="dense")
-    d = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    d = atomic_energy_reference(model, coord, atype, box)
     # graph applies out-stat exactly like dense
     for k in ("energy", "energy_redu"):
         np.testing.assert_allclose(

@@ -14,13 +14,6 @@ from deepmd.dpmodel.common import (
 )
 from deepmd.dpmodel.model.dp_zbl_model import DPZBLModel as DPZBLModelDP
 from deepmd.dpmodel.model.model import get_model as get_model_dp
-from deepmd.dpmodel.neighbor.nlist import (
-    build_neighbor_list,
-    extend_coord_with_ghosts,
-)
-from deepmd.dpmodel.neighbor.region import (
-    normalize_coord,
-)
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
@@ -156,30 +149,6 @@ class TestZBLEnerModelAPIs(OutputStatTest, unittest.TestCase):
 
         self.coords, self.atype, self.box = _water_inputs()
 
-        # Build extended coords + nlist for lower-level calls
-        rcut = self.dp_model.get_rcut()
-        sel = self.dp_model.get_sel()
-        nframes, nloc = self.atype.shape[:2]
-        coord_normalized = normalize_coord(
-            self.coords.reshape(nframes, nloc, 3),
-            self.box.reshape(nframes, 3, 3),
-        )
-        extended_coord, extended_atype, mapping = extend_coord_with_ghosts(
-            coord_normalized, self.atype, self.box, rcut
-        )
-        nlist = build_neighbor_list(
-            extended_coord,
-            extended_atype,
-            nloc,
-            rcut,
-            sel,
-            distinguish_types=False,
-        )
-        self.extended_coord = extended_coord.reshape(nframes, -1, 3)
-        self.extended_atype = extended_atype
-        self.mapping = mapping
-        self.nlist = nlist
-
     def test_model_metadata(self) -> None:
         self.assertEqual(self.dp_model.get_rcut(), self.pt_expt_model.get_rcut())
         self.assertEqual(
@@ -242,57 +211,6 @@ class TestZBLEnerModelAPIs(OutputStatTest, unittest.TestCase):
             rtol=1e-10,
             atol=1e-10,
         )
-
-    def test_atomic_output_def(self) -> None:
-        """Atomic output definitions agree on names and shapes."""
-        dp_def = self.dp_model.atomic_output_def()
-        pt_def = self.pt_expt_model.atomic_output_def()
-        self.assertEqual(set(dp_def.keys()), set(pt_def.keys()))
-        for key in dp_def.keys():
-            self.assertEqual(dp_def[key].shape, pt_def[key].shape)
-
-    def test_format_nlist(self) -> None:
-        """format_nlist should produce the same result in NumPy and PyTorch."""
-        dp_nlist = self.dp_model.format_nlist(
-            self.extended_coord,
-            self.extended_atype,
-            self.nlist,
-        )
-        pt_nlist = to_numpy_array(
-            self.pt_expt_model.format_nlist(
-                to_torch_array(self.extended_coord),
-                to_torch_array(self.extended_atype),
-                to_torch_array(self.nlist),
-            )
-        )
-        np.testing.assert_equal(dp_nlist, pt_nlist)
-
-    def test_forward_common_atomic(self) -> None:
-        """Compare atomic outputs on the same extended coordinates and neighbors."""
-        dp_ret = self.dp_model.atomic_model.forward_common_atomic(
-            self.extended_coord,
-            self.extended_atype,
-            self.nlist,
-            mapping=self.mapping,
-        )
-        pt_ret = self.pt_expt_model.atomic_model.forward_common_atomic(
-            to_torch_array(self.extended_coord),
-            to_torch_array(self.extended_atype),
-            to_torch_array(self.nlist),
-            mapping=to_torch_array(self.mapping),
-        )
-        # Compare the common keys
-        common_keys = set(dp_ret.keys()) & set(pt_ret.keys())
-        self.assertTrue(len(common_keys) > 0)
-        for key in common_keys:
-            if dp_ret[key] is not None and pt_ret[key] is not None:
-                np.testing.assert_allclose(
-                    dp_ret[key],
-                    to_numpy_array(pt_ret[key]),
-                    rtol=1e-10,
-                    atol=1e-10,
-                    err_msg=f"Mismatch in forward_common_atomic key '{key}'",
-                )
 
     def test_update_sel(self) -> None:
         """Automatic selection must use the same measured neighbor counts."""

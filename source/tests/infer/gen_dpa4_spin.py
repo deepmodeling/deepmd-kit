@@ -1,29 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Generate the native-spin DPA4 graph-route .pt2 test models.
+"""Export two native-spin DPA4 graphs that differ only in Ni-O exclusion.
 
-Two archives, IDENTICAL weights, differing only in model-level exclusion:
+The model-level exclusion belongs to graph construction. Both archives
+contain the same compiled program, and the descriptor has no exclusions
+of its own. This isolates the mask supplied by the native caller.
 
-- ``deeppot_dpa4_spin_graph.pt2``    -- no exclusion (baseline)
-- ``deeppot_dpa4_spin_pairexcl.pt2`` -- ``pair_exclude_types=[[0, 1]]``, with
-  the descriptor's own ``exclude_types`` left EMPTY.
-
-The second one is deliberately anti-vacuous for the C++ ingestion seam. Model-
-level exclusion is a BUILD-time transform (decision #18/A4) owned by the
-neighbor-graph construction, so the .pt2 lower consumes a pre-excluded
-``edge_mask`` and never re-applies it; ``NativeSpinPTExpt`` must fold it in at
-its build seam (``applyPairExclusion``). Keeping the descriptor exclusion
-empty is what makes the fixture load-bearing: the ``type="dpa4"`` model alias
-copies ``pair_exclude_types`` into ``descriptor.exclude_types``, which bakes an
-equivalent mask INTO the compiled artifact and would mask a dead C++ seam.
-
-The generator uses fixed seeds for the model weights and for perturbing
-the zero-initialized residual projections. This makes both mechanical and
-magnetic forces sensitive to their inputs. Both archives use the native
-spin graph program.
-
-The reference files include periodic and nonperiodic outputs for C++.
-The baseline also carries the four-atom LAMMPS system and its outputs.
+Fixed seeds perturb zero-initialized residual projections to make mechanical
+and magnetic forces sensitive to their inputs. Both models supply periodic
+and nonperiodic C++ references. The baseline also supplies the four-atom
+LAMMPS reference.
 """
 
 import copy
@@ -52,15 +38,8 @@ from gen_common import (
     write_expected_ref,
 )
 
-# Small fp64 DPA4/SeZM native-spin config. Mirrors ``NATIVE_SPIN_CONFIG`` in
-# source/tests/common/dpmodel/test_dpa4_native_spin_model.py and
-# source/tests/pt_expt/model/test_dpa4_native_spin.py (the config exercised
-# by Tasks 1-7's dpmodel/pt_expt/export tests): channels 16, n_radial 8,
-# lmax 2, mmax 1, n_blocks 2 -- large enough to exercise the SO(2)/SO(3) +
-# attention + spin-embedding paths, small enough to keep the AOTInductor
-# compile bounded. ``use_spin=[True, False]``: type 0 ("Ni") carries a
-# magnetic moment, type 1 ("O") does not. ``scheme="native"`` selects the
-# NeighborGraph spin route.
+# The second attention block reads features from neighboring atoms. Only
+# Ni carries a magnetic moment, so the O rows test the type mask.
 NATIVE_SPIN_CONFIG = {
     "type_map": ["Ni", "O"],
     "descriptor": {
@@ -85,16 +64,7 @@ NATIVE_SPIN_CONFIG = {
     "spin": {"use_spin": [True, False], "scheme": "native"},
 }
 
-# Fixed seed for jittering the zero-initialized residual projections away
-# from exact zero (see ``jitter_zero_arrays``'s docstring and module
-# docstring above). Kept as the value the fixture was originally generated
-# with, for continuity of the fixed 6-atom reference numbers below.
 _JITTER_SEED = 20260720
-
-# Model-level exclusion for the second archive: drop every Ni-O pair. Applied
-# ONLY at the model level -- ``NATIVE_SPIN_CONFIG["descriptor"]`` carries no
-# ``exclude_types``, so nothing inside the compiled artifact reproduces it (see
-# the module docstring).
 _PAIR_EXCLUDE_TYPES = [[0, 1]]
 
 
@@ -110,14 +80,8 @@ def _build_model_dict() -> dict:
     return model_dict
 
 
-# Fixed 6-atom system (3 Ni, spin-active; 3 O, non-magnetic). Coordinates
-# and spins reused verbatim from
-# source/tests/pt_expt/model/test_dpa4_export.py's
-# ``_SPIN_EVAL_{COORDS,CELL,SPINS}`` / ``_SPIN_EVAL_ATYPES`` -- a system
-# already validated (Task 7) to yield a non-degenerate ``force_mag`` with
-# this same architecture (rcut=4.0, sel=8). Spin is deliberately NOT
-# pre-masked by type: the model's own descriptor gating must zero the
-# non-spin (type 1 / O) rows internally.
+# The input includes moments on O so the descriptor must suppress their
+# magnetic response in both the periodic cell and the isolated cluster.
 _NATOMS = 6
 _ATYPES = np.array([0, 0, 0, 1, 1, 1], dtype=np.int32)  # Ni, Ni, Ni, O, O, O
 _COORDS = np.array(
@@ -145,53 +109,25 @@ _SPINS = np.array(
 ).reshape(1, _NATOMS, 3)
 
 
-def _check_metadata(pt2_path: str, expected_exclude: list) -> None:
-    """Assert the frozen archive's metadata, including the exclusion field."""
+def check_native_spin_metadata(pt2_path: str, expected_exclude: list) -> dict:
+    """Verify the native spin program, its main halo plan and pair exclusions."""
     with zipfile.ZipFile(pt2_path) as zf:
-        md = json.loads(zf.read("model/extra/metadata.json").decode("utf-8"))
-        names = zf.namelist()
-    print("\n// metadata:")  # noqa: T201
-    print(  # noqa: T201
-        json.dumps(
-            {
-                k: md[k]
-                for k in (
-                    "type_map",
-                    "lower_input_kind",
-                    "is_spin",
-                    "has_comm_artifact",
-                    "has_message_passing",
-                    "ntypes_spin",
-                    "use_spin",
-                    "pair_exclude_types",
-                    "output_keys",
-                )
-                if k in md
-            },
-            indent=2,
-        )
-    )
+        md = json.loads(zf.read("model/extra/metadata.json"))
+        assert "model/data/deepmd/forward_lower_with_comm.pt2" not in zf.namelist()
     assert md["type_map"] == NATIVE_SPIN_CONFIG["type_map"]
-    assert md["lower_input_kind"] == "graph", (
-        f"expected native-spin DPA4 to freeze to the graph lower, got "
-        f"{md.get('lower_input_kind')!r}"
-    )
+    assert md["lower_input_kind"] == "graph"
+    assert md["bounded_neighbors"] is False
     assert md["is_spin"] is True
-    # The graph lower of native spin carries the halo exchange of its
-    # further blocks in its main program, so the archive holds no with-comm
-    # artifact for multi-rank runs.
-    assert md["has_comm_artifact"] is False
-    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
-    assert md["has_message_passing"] is True
+    assert md["spin_scheme"] == "native"
+    assert "virtual_scale" not in md
     assert md["use_spin"] == [True, False]
-    # The exclusion travels as METADATA -- work still owed by the feeder, NOT
-    # compiled into the artifact.
-    assert md.get("pair_exclude_types", []) == expected_exclude, (
-        f"{pt2_path}: metadata pair_exclude_types = "
-        f"{md.get('pair_exclude_types')!r}, expected {expected_exclude!r}"
-    )
+    assert md["has_message_passing"] is True
+    assert md["graph_main_halo"] is True
+    assert md["has_comm_artifact"] is False
+    assert md["pair_exclude_types"] == expected_exclude
     for key in ("atom_energy", "energy", "force", "force_mag", "virial"):
         assert key in md["output_keys"]
+    return md
 
 
 def lammps_reference(dp: Any) -> dict[str, np.ndarray]:
@@ -310,7 +246,7 @@ def _eval_and_write_ref(
     return float(e1[0, 0])
 
 
-def main():
+def main() -> None:
     prepare_runtime()
 
     from deepmd.pt_expt.export.serialization import (
@@ -321,50 +257,32 @@ def main():
     base_pt2 = os.path.join(base_dir, "deeppot_dpa4_spin_graph.pt2")
     excl_pt2 = os.path.join(base_dir, "deeppot_dpa4_spin_pairexcl.pt2")
 
-    # ---- 1. Build the jittered dpmodel dict from config+seed ----
+    # A descriptor mask could hide a missing exclusion during graph assembly.
     model_dict = _build_model_dict()
-    # Negative contract: nothing inside the artifact may reproduce a
-    # model-level exclusion, or a dead external seam would go unnoticed.  The
-    # generic (no ``type: dpa4``) config above is what keeps this empty.
     descrpt_excl = model_dict["descriptor"].get("exclude_types") or []
-    assert not descrpt_excl, (
-        f"descriptor exclude_types must stay EMPTY for the derived "
-        f"pair-exclusion fixture to be load-bearing; got {descrpt_excl!r}"
-    )
+    assert not descrpt_excl, f"Unexpected descriptor exclusions: {descrpt_excl!r}"
     data = {
         "model": model_dict,
         "model_def_script": NATIVE_SPIN_CONFIG,
     }
 
-    # === Step 2. Export the native-spin graph ===
     print(f"Exporting to {base_pt2} (lower_kind='graph') ...")  # noqa: T201
     deserialize_to_file(base_pt2, data, do_atomic_virial=True, lower_kind="graph")
     print("Export done.")  # noqa: T201
-    _check_metadata(base_pt2, [])
+    check_native_spin_metadata(base_pt2, [])
     e_base = _eval_and_write_ref(
         base_pt2,
         os.path.join(base_dir, "deeppot_dpa4_spin_graph.expected"),
         include_lammps=True,
     )
 
-    # ---- 3. Derive the pair-excluded variant -- NO second compile ----
-    # Model-level exclusion is not baked into the exported graph, so patching
-    # the two JSON blobs that carry the list yields an archive whose compiled
-    # AOTI artifact is byte-identical to the baseline (see
-    # gen_common.derive_pair_exclude_pt2).  That identity is exactly what makes
-    # the C++ regression sharp: the two archives can only differ through the
-    # ingestion seam.
     print(f"\nDeriving {excl_pt2} from {base_pt2} ...")  # noqa: T201
     derive_pair_exclude_pt2(base_pt2, excl_pt2, _PAIR_EXCLUDE_TYPES)
-    _check_metadata(excl_pt2, _PAIR_EXCLUDE_TYPES)
+    check_native_spin_metadata(excl_pt2, _PAIR_EXCLUDE_TYPES)
     e_excl = _eval_and_write_ref(
         excl_pt2, os.path.join(base_dir, "deeppot_dpa4_spin_pairexcl.expected")
     )
 
-    # ---- 4. Anti-vacuity for the exclusion itself ----
-    # Dropping every Ni-O pair must move the energy.  Equal energies would mean
-    # the exclusion never reached the graph build, making the C++ regression
-    # that consumes these references pass for the wrong reason.
     print(  # noqa: T201
         f"\n// baseline PBC energy: {e_base:.18e}\n"
         f"// excluded PBC energy: {e_excl:.18e}\n"

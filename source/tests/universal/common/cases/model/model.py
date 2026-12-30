@@ -7,10 +7,18 @@ from typing import (
     ClassVar,
 )
 
+import numpy as np
+
+from deepmd.dpmodel.model.spin_graph import (
+    build_spin_graph,
+)
 from deepmd.dpmodel.spin import (
     Spin,
 )
 
+from .....common.dpmodel.graph_cases import (
+    FixedNeighbors,
+)
 from ..descriptor.descriptor import (
     DescriptorParamDPA1,
     DescriptorParamDPA2,
@@ -30,7 +38,7 @@ from .utils import (
 
 
 def energy_cases(descriptor: ModuleType) -> tuple:
-    """Cover each descriptor family and distinct lower-interface paths."""
+    """Cover typed and mixed neighborhoods and conditioned fittings."""
     return (
         *((cls, params, {}, {}) for params, cls in descriptor_cases(descriptor)),
         (
@@ -201,3 +209,54 @@ class SpinEnerModelTest(ModelTest):
             pair_exclude_types=pair_exclude_types,
         )
         return cls.spin_class(backbone_model=backbone, spin=spin)
+
+    def _external_prediction(
+        self, model: Any, inputs: dict[str, Any], neighbors: FixedNeighbors
+    ) -> dict[str, np.ndarray]:
+        """Expand image pairs before folding both spin sites onto their owners."""
+        nf, nloc = inputs["atype"].shape
+        nall = neighbors.types.shape[1]
+        frame, center, slot = np.nonzero(neighbors.slots >= 0)
+        image = neighbors.slots[frame, center, slot]
+        edge_index = np.stack((image + frame * nall, center + frame * nall))
+        owners = (neighbors.owners + np.arange(nf)[:, None] * nloc).ravel()
+        spin = inputs["spin"].reshape(-1, 3)
+        array = self.convert_from_numpy
+        graph, types = build_spin_graph(
+            model,
+            array(neighbors.positions.reshape(-1, 3)),
+            array(neighbors.types.ravel()),
+            array(spin[owners]),
+            array(np.full(nf, nall)),
+            array(np.full(nf, nloc)),
+            array(edge_index),
+            array(np.ones(len(image), dtype=bool)),
+            mapping=array(owners),
+        )
+        conditions = {"spin": array(spin)}
+        if "aparam" in inputs:
+            conditions["aparam"] = array(
+                inputs["aparam"].reshape(nf * nloc, self.expected_dim_aparam)
+            )
+        if "fparam" in inputs:
+            conditions["fparam"] = array(inputs["fparam"])
+        if isinstance(types, np.ndarray):
+            raw = model.forward_common_atomic_graph(graph, types, **conditions)
+            output = model._translate_eager_call(raw, inputs["atype"].ravel())
+        else:
+            from deepmd.pt_expt.execution.graph import (
+                GraphInputs,
+            )
+
+            prepared = GraphInputs.from_graph(
+                graph, types, n_local=graph.n_local, **conditions
+            )
+            output = prepared.evaluate(model, {})
+
+        result = {}
+        for name, value in output.items():
+            value = self.convert_to_numpy(value)
+            if value is not None and self.output_def[name].atomic:
+                value = value.reshape(nf, nloc, *value.shape[1:])
+            result[name] = value
+        return result

@@ -179,6 +179,7 @@ class TestGraphForceMag:
             self.box,
             spin=self.spin,
             do_atomic_virial=False,
+            neighbor_graph_method="dense",
         )
         fm = out["energy_derv_r_mag"]
 
@@ -230,19 +231,6 @@ class TestGraphForceMag:
         torch.testing.assert_close(
             out0["energy_derv_r"], out1["energy_derv_r"], rtol=det_rtol, atol=det_atol
         )
-
-    def test_dense_route_spin_raises(self) -> None:
-        """Model-level spin rides ONLY the NeighborGraph lower (mirrors
-        ``test_dpa4_native_spin_model.py::test_dense_route_spin_raises``).
-        """
-        with pytest.raises(NotImplementedError, match="NeighborGraph"):
-            self.model.call_common(
-                self.coord,
-                self.atype,
-                self.box,
-                spin=self.spin,
-                neighbor_graph_method="legacy",
-            )
 
 
 # =============================================================================
@@ -1552,6 +1540,7 @@ def test_o3_accelerated_model_matches_dense(
 def test_native_scheme_builds_and_serializes_mode(
     backend: str, descriptor: str, scheme: str, expected: str
 ) -> None:
+    """Spin mode and magnetic species survive a reordered subset and reload."""
     if backend == "pt_expt":
         from deepmd.pt_expt.model.get_model import (
             get_model,
@@ -1563,7 +1552,7 @@ def test_native_scheme_builds_and_serializes_mode(
 
     config = {
         "type": "standard",
-        "type_map": ["Fe", "C"],
+        "type_map": ["Fe", "C", "O"],
         "descriptor": {
             "type": descriptor,
             "rcut": 3.0,
@@ -1577,11 +1566,21 @@ def test_native_scheme_builds_and_serializes_mode(
             "type": "dpa4_ener" if descriptor == "dpa4" else "ener",
             "neuron": [4],
         },
-        "spin": {"scheme": scheme, "use_spin": [True, False]},
+        "spin": {"scheme": scheme, "use_spin": [True, False, False]},
     }
     if descriptor == "dpa4":
         config["descriptor"].update(sel=8, n_blocks=1, mmax=1, random_gamma=False)
     model = get_model(config)
     assert model.atomic_model.descriptor.spin_mode == expected
+    model.change_type_map(["C", "Fe"])
     restored = type(model).deserialize(model.serialize())
     assert restored.atomic_model.descriptor.spin_mode == expected
+    coord, atype, spin, _ = four_atom_spin_inputs()
+    if backend == "pt_expt":
+        coord, atype, spin = (
+            torch.as_tensor(value, device=_env.DEVICE) for value in (coord, atype, spin)
+        )
+    for current in (model, restored):
+        assert current.ntypes_real == 2
+        output = current(coord, 1 - atype, spin)
+        assert output["mask_mag"].tolist() == (atype == 0)[..., None].tolist()

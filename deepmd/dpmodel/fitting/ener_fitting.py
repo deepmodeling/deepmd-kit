@@ -15,9 +15,6 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.fitting.general_fitting import (
         GeneralFitting,
     )
-from deepmd.utils.version import (
-    check_version_compatibility,
-)
 
 
 @InvarFitting.register("ener")
@@ -40,7 +37,7 @@ class EnergyFittingNet(InvarFitting):
         rcond: float | None = None,
         tot_ener_zero: bool = False,
         trainable: list[bool] | None = None,
-        atom_ener: list[float] | None = None,
+        atom_ener: list[float | None] | None = None,
         vacuum_ref: bool = False,
         activation_function: str = "tanh",
         precision: str = DEFAULT_PRECISION,
@@ -85,7 +82,6 @@ class EnergyFittingNet(InvarFitting):
     @classmethod
     def deserialize(cls, data: dict) -> "GeneralFitting":
         data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 5, 1)
         data.pop("var_name")
         data.pop("dim_out")
         return super().deserialize(data)

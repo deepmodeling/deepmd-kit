@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Graph-lower CUDA mega-kernel path of the pt_expt DPA1 model.
 
-At ``DP_CUDA_INFER >= 1`` the concat, attention-free graph lower routes
+At ``DP_CUDA_INFER >= 1`` the attention-free graph descriptor routes
 through three fused CUDA operator suites (see ``source/op/pt``):
 
 * ``deepmd::dpa1_graph_descriptor`` -- the descriptor mega kernels
@@ -13,15 +13,10 @@ through three fused CUDA operator suites (see ``source/op/pt``):
 
 Covered properties:
 
-1. Descriptor parity (concat): the fused route reproduces the dpmodel
-   reference ``call_graph`` (grrg, rot_mat and the ``edge_vec`` gradient)
-   across the supported widths, activations, one/two-side and ``resnet_dt``,
-   with an fp64 ``edge_vec`` leaf against an fp32 model (the graph ``.pt2``
-   ABI).
-2. Descriptor parity (strip): the dpmodel graph reference does not implement
-   strip, so values are checked against the dense reference ``call`` on the
-   same neighbor list and the ``edge_vec`` gradient against the operator's
-   CPU implementation (an independent autograd formulation).
+1. The full graph produces matching invariants, rotations and edge gradients
+   on the fused and unfused routes across embedding modes and layer widths.
+2. Strip embeddings, including compressed embeddings, also match the CPU
+   implementation of the CUDA operator used for tracing.
 3. Eligibility gating: unsupported configurations fall back, and the traced
    graph contains the operator only at ``DP_CUDA_INFER >= 1``.
 4. Fitting parity: values and the descriptor gradient of the fused fitting
@@ -48,8 +43,12 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.dpmodel.neighbor.nlist import (
-    extend_input_and_build_neighbor_list,
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    build_neighbor_graph,
+)
+from deepmd.pt_expt.descriptor.dpa1 import (
+    DescrptDPA1,
 )
 
 from ..export_helpers import (
@@ -102,22 +101,18 @@ class _CudaLevel:
 
 
 def _build_dpa1_expt(
-    device,
-    neuron,
-    one_side=False,
-    act="tanh",
-    resnet_dt=False,
-    tebd_input_mode="concat",
-    smooth=True,
-    ntypes=2,
-    axis_neuron=4,
-    tebd_dim=8,
-    lmax=1,
-):
-    from deepmd.pt_expt.descriptor.dpa1 import (
-        DescrptDPA1,
-    )
-
+    device: torch.device,
+    neuron: list[int],
+    one_side: bool = False,
+    act: str = "tanh",
+    resnet_dt: bool = False,
+    tebd_input_mode: str = "concat",
+    smooth: bool = True,
+    ntypes: int = 2,
+    axis_neuron: int = 4,
+    tebd_dim: int = 8,
+    lmax: int = 1,
+) -> DescrptDPA1:
     des = DescrptDPA1(
         rcut=6.0,
         rcut_smth=2.0,
@@ -140,9 +135,10 @@ def _build_dpa1_expt(
     return des
 
 
-@_GPU
-class TestDpa1GraphCudaDescriptor(unittest.TestCase):
-    """Parity and routing of the fused descriptor mega kernels."""
+class _Dpa1GraphCase(unittest.TestCase):
+    """Periodic geometry for the ordinary and destination-major CUDA paths."""
+
+    canonical = False
 
     def setUp(self) -> None:
         torch.backends.cuda.matmul.allow_tf32 = False
@@ -157,29 +153,22 @@ class TestDpa1GraphCudaDescriptor(unittest.TestCase):
             (torch.eye(3, device=self.device) * 9.0).reshape(1, 9).to(torch.float64)
         )
 
-    def _graph(self, des):
-        graph, atype, _dense = self._graph_and_dense(des)
-        return graph, atype
-
-    def _graph_and_dense(self, des):
-        from deepmd.dpmodel.neighbor.graph import (
-            from_dense_quartet,
-        )
-
-        ec, ea, mp, nl = extend_input_and_build_neighbor_list(
+    def _graph(self, des: DescrptDPA1) -> tuple[NeighborGraph, torch.Tensor]:
+        graph = build_neighbor_graph(
             self.coord,
             self.atype,
+            self.box,
             des.get_rcut(),
-            des.get_sel(),
-            mixed_types=des.mixed_types(),
-            box=self.box,
+            with_csr=des.geo_compress,
+            canonicalize=self.canonical,
         )
-        graph = from_dense_quartet(ec, nl, mp, compact=True)
-        return graph, self.atype.reshape(-1).to(self.device), (ec, ea, nl)
+        return graph, self.atype.reshape(-1)
 
-    def _run(self, des, graph, atype, level):
-        """(grrg, rot_mat, d_edge_vec) through the public call_graph route."""
-        with _CudaLevel(level):
+    def _run(
+        self, des: DescrptDPA1, graph: NeighborGraph, atype: torch.Tensor, level: str
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Evaluate invariants, rotations and the edge gradient on a graph."""
+        with _CudaLevel(level), mock.patch.dict(os.environ, DP_TRITON_INFER="0"):
             ev = graph.edge_vec.detach().clone().requires_grad_(True)
             g = dataclasses.replace(graph, edge_vec=ev)
             tebd = des.type_embedding.call()
@@ -192,7 +181,7 @@ class TestDpa1GraphCudaDescriptor(unittest.TestCase):
             (gvec,) = torch.autograd.grad((grrg * cot).sum(), ev)
         return grrg.detach(), rot.detach(), gvec.detach()
 
-    def _assert_parity(self, des) -> None:
+    def _assert_parity(self, des: DescrptDPA1) -> None:
         self.assertTrue(des._fused_eligible("cuda"))
         graph, atype = self._graph(des)
         d0, r0, g0 = self._run(des, graph, atype, "0")
@@ -203,6 +192,26 @@ class TestDpa1GraphCudaDescriptor(unittest.TestCase):
         torch.testing.assert_close(d1, d0, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(r1, r0, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(g1, g0.to(g1.dtype), atol=1e-5, rtol=1e-4)
+
+        if des.se_atten.tebd_input_mode == "strip":
+            # The CPU implementation of each fused operator also serves
+            # CPU sample evaluation while tracing a CUDA program.
+            cpu_graph = dataclasses.replace(
+                graph,
+                **{
+                    key: value.cpu()
+                    for key, value in vars(graph).items()
+                    if isinstance(value, torch.Tensor)
+                },
+            )
+            des_cpu = copy.deepcopy(des).cpu()
+            _, _, g_cpu = self._run(des_cpu, cpu_graph, atype.cpu(), "1")
+            torch.testing.assert_close(g1.cpu(), g_cpu, atol=1e-6, rtol=1e-4)
+
+
+@_GPU
+class TestDpa1GraphCudaDescriptor(_Dpa1GraphCase):
+    """Parity and routing of the fused descriptor kernels."""
 
     def test_parity_two_side_tanh(self) -> None:
         self._assert_parity(_build_dpa1_expt(self.device, [32, 64, 128]))
@@ -274,75 +283,14 @@ class TestDpa1GraphCudaDescriptor(unittest.TestCase):
         self.assertEqual(rotation.shape, (0, des.se_atten.neuron[-1], 3))
         torch.testing.assert_close(descriptor, reference)
 
-    def _assert_strip_parity(self, des) -> None:
-        """Strip mode: values vs the dense reference ``call`` on the same
-        neighbor list; the ``edge_vec`` gradient vs the operator's CPU
-        implementation (the dpmodel graph reference does not implement
-        strip).
-        """
-        from deepmd.pt_expt.kernels.cuda.dpa1.graph_descriptor import (
-            dpa1_graph_descriptor,
-        )
-
-        self.assertTrue(des._fused_eligible("cuda"))
-        graph, atype, (ec, ea, nl) = self._graph_and_dense(des)
-        nloc = self.atype.shape[1]
-
-        # === Step 1. Values against the dense reference ===
-        d_ref = des.call(ec, ea, nl)[0]  # (1, nloc, out), fp64 output
-        tebd = des.type_embedding.call()
-        grrg = des._call_graph_cuda(graph, atype, tebd).invariant
-        torch.testing.assert_close(
-            grrg[:nloc].to(torch.float64), d_ref[0], atol=1e-5, rtol=1e-5
-        )
-
-        # === Step 2. edge_vec gradient against the CPU implementation ===
-        def run(d, g, at, te):
-            ev = g.edge_vec.detach().clone().requires_grad_(True)
-            gg = dataclasses.replace(g, edge_vec=ev)
-            out, _ = dpa1_graph_descriptor(d, gg, at, te)
-            cot = torch.linspace(0.5, 1.5, out.numel(), device=out.device).reshape(
-                out.shape
-            )
-            (gvec,) = torch.autograd.grad((out * cot).sum(), ev)
-            return gvec.detach()
-
-        g_cuda = run(des, graph, atype, tebd)
-        des_cpu = copy.deepcopy(des).to("cpu")
-        graph_cpu = dataclasses.replace(
-            graph,
-            edge_vec=graph.edge_vec.cpu(),
-            edge_index=graph.edge_index.cpu(),
-            edge_mask=graph.edge_mask.cpu(),
-            destination_order=(
-                graph.destination_order.cpu()
-                if graph.destination_order is not None
-                else None
-            ),
-            destination_row_ptr=(
-                graph.destination_row_ptr.cpu()
-                if graph.destination_row_ptr is not None
-                else None
-            ),
-            source_order=(
-                graph.source_order.cpu() if graph.source_order is not None else None
-            ),
-            source_row_ptr=(
-                graph.source_row_ptr.cpu() if graph.source_row_ptr is not None else None
-            ),
-            n_node=graph.n_node.cpu(),
-        )
-        g_cpu = run(des_cpu, graph_cpu, atype.cpu(), tebd.cpu())
-        torch.testing.assert_close(g_cuda.cpu(), g_cpu, atol=1e-6, rtol=1e-4)
-
     def test_parity_strip_smooth_two_side(self) -> None:
-        self._assert_strip_parity(
+        self._assert_parity(
             _build_dpa1_expt(self.device, [32, 64, 128], tebd_input_mode="strip")
         )
 
     @_HIGH_LMAX
     def test_parity_strip_lmax_two(self) -> None:
-        self._assert_strip_parity(
+        self._assert_parity(
             _build_dpa1_expt(
                 self.device,
                 [16, 32, 64],
@@ -352,7 +300,7 @@ class TestDpa1GraphCudaDescriptor(unittest.TestCase):
         )
 
     def test_parity_strip_smooth_one_side_silu(self) -> None:
-        self._assert_strip_parity(
+        self._assert_parity(
             _build_dpa1_expt(
                 self.device,
                 [16, 32, 64],
@@ -363,7 +311,7 @@ class TestDpa1GraphCudaDescriptor(unittest.TestCase):
         )
 
     def test_parity_strip_nosmooth(self) -> None:
-        self._assert_strip_parity(
+        self._assert_parity(
             _build_dpa1_expt(
                 self.device, [16, 32, 64], tebd_input_mode="strip", smooth=False
             )
@@ -452,87 +400,8 @@ def _build_compressed_dpa1(
 
 
 @_GPU
-class TestDpa1GraphCudaCompress(unittest.TestCase):
+class TestDpa1GraphCudaCompress(_Dpa1GraphCase):
     """Parity and routing of the fused compressed (tabulated) descriptor kernel."""
-
-    def setUp(self) -> None:
-        torch.backends.cuda.matmul.allow_tf32 = False
-        self.device = torch.device("cuda")
-        gen = torch.Generator(device=self.device).manual_seed(3)
-        n = 48
-        self.coord = (torch.rand(1, n, 3, generator=gen, device=self.device) * 9.0).to(
-            torch.float64
-        )
-        self.atype = torch.randint(0, 2, (1, n), generator=gen, device=self.device)
-        self.box = (
-            (torch.eye(3, device=self.device) * 9.0).reshape(1, 9).to(torch.float64)
-        )
-
-    def _graph_and_dense(self, des):
-        from deepmd.dpmodel.neighbor.graph import (
-            from_dense_quartet,
-        )
-
-        ec, ea, mp, nl = extend_input_and_build_neighbor_list(
-            self.coord,
-            self.atype,
-            des.get_rcut(),
-            des.get_sel(),
-            mixed_types=des.mixed_types(),
-            box=self.box,
-        )
-        graph = from_dense_quartet(ec, nl, mp, compact=True, with_csr=True)
-        return graph, self.atype.reshape(-1).to(self.device), (ec, ea, nl)
-
-    def _assert_parity(self, des) -> None:
-        """Values against the dense compressed reference ``call`` (which runs
-        ``tabulate_fusion_se_atten`` on the same table); the ``edge_vec``
-        gradient against the operator's CPU implementation (an independent
-        autograd formulation through the same quintic table).
-        """
-        from deepmd.pt_expt.kernels.cuda.dpa1.graph_compress import (
-            dpa1_graph_compress,
-        )
-
-        self.assertTrue(des._fused_eligible("cuda"))
-        graph, atype, (ec, ea, nl) = self._graph_and_dense(des)
-        nloc = self.atype.shape[1]
-
-        # === Step 1. Values against the dense tabulated reference ===
-        d_ref = des.call(ec, ea, nl)[0]  # (1, nloc, out), fp64 output
-        tebd = des.type_embedding.call()
-        with _CudaLevel("1"):
-            grrg = des._call_graph_cuda_compress(graph, atype, tebd).invariant
-        torch.testing.assert_close(
-            grrg[:nloc].to(torch.float64), d_ref[0], atol=1e-5, rtol=1e-5
-        )
-
-        # === Step 2. edge_vec gradient against the CPU implementation ===
-        def run(d, g, at, te):
-            ev = g.edge_vec.detach().clone().requires_grad_(True)
-            gg = dataclasses.replace(g, edge_vec=ev)
-            out, _ = dpa1_graph_compress(d, gg, at, te)
-            cot = torch.linspace(0.5, 1.5, out.numel(), device=out.device).reshape(
-                out.shape
-            )
-            (gvec,) = torch.autograd.grad((out * cot).sum(), ev)
-            return gvec.detach()
-
-        g_cuda = run(des, graph, atype, tebd)
-        des_cpu = copy.deepcopy(des).to("cpu")
-        graph_cpu = dataclasses.replace(
-            graph,
-            edge_vec=graph.edge_vec.cpu(),
-            edge_index=graph.edge_index.cpu(),
-            edge_mask=graph.edge_mask.cpu(),
-            destination_order=graph.destination_order.cpu(),
-            destination_row_ptr=graph.destination_row_ptr.cpu(),
-            source_order=graph.source_order.cpu(),
-            source_row_ptr=graph.source_row_ptr.cpu(),
-            n_node=graph.n_node.cpu(),
-        )
-        g_cpu = run(des_cpu, graph_cpu, atype.cpu(), tebd.cpu())
-        torch.testing.assert_close(g_cuda.cpu(), g_cpu, atol=1e-6, rtol=1e-4)
 
     def test_parity_two_side_smooth(self) -> None:
         # NG = 64: eight warps active in the moment backward.
@@ -615,7 +484,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         )
 
         des = _build_compressed_dpa1(self.device, [16, 32, 64])
-        graph64, atype, _ = self._graph_and_dense(des)
+        graph64, atype = self._graph(des)
         graph32 = dataclasses.replace(
             graph64,
             edge_index=graph64.edge_index.to(torch.int32),
@@ -661,7 +530,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
             [16, 32, 64],
             lmax=lmax,
         )
-        graph, atype, _ = self._graph_and_dense(des)
+        graph, atype = self._graph(des)
         graph = canonicalize_neighbor_graph(
             dataclasses.replace(graph, n_local=graph.n_node),
             atype.shape[0],
@@ -811,7 +680,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
     def test_cached_topology_cutoff_mask_parity(self) -> None:
         """Masked skin edges inside cached CSR rows contribute exactly zero."""
         des = _build_compressed_dpa1(self.device, [16, 32, 64])
-        graph, atype, _ = self._graph_and_dense(des)
+        graph, atype = self._graph(des)
         edge_mask = graph.edge_mask.clone()
         self.assertTrue(bool(edge_mask[0]))
         edge_mask[0] = False
@@ -848,7 +717,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         )
 
         des = _build_compressed_dpa1(self.device, [16, 32, 64])
-        graph, atype, _ = self._graph_and_dense(des)
+        graph, atype = self._graph(des)
         generator = torch.Generator(device=self.device).manual_seed(19)
         permutation = torch.randperm(
             graph.edge_index.shape[1], generator=generator, device=self.device
@@ -902,25 +771,22 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         )
         torch.testing.assert_close(gradient_fused, gradient_ref, atol=1e-5, rtol=1e-4)
 
-    def test_level0_reference_parity(self) -> None:
-        """Level-0 graph path (original fused table op on the edge stream)
-        matches the dense compressed reference ``call``.
-        """
+    def test_compressed_graph_reads_geometric_table(self) -> None:
+        """Both CUDA levels respond to a change in the stored coefficients."""
         des = _build_compressed_dpa1(self.device, [16, 32, 64])
-        graph, atype, (ec, ea, nl) = self._graph_and_dense(des)
-        nloc = self.atype.shape[1]
-        d_ref = des.call(ec, ea, nl)[0]
-        tebd = des.type_embedding.call()
-        with _CudaLevel("0"):
-            grrg = des.call_graph(graph, atype, type_embedding=tebd).invariant
-        torch.testing.assert_close(
-            grrg[:nloc].to(torch.float64), d_ref[0], atol=1e-5, rtol=1e-5
-        )
+        graph, atype = self._graph(des)
+        before = self._run(des, graph, atype, "0")[0]
+        with torch.no_grad():
+            des.compress_data[0][:, ::6].add_(0.25)
+        after = self._run(des, graph, atype, "0")[0]
+        self.assertFalse(torch.allclose(before, after))
+        fused = self._run(des, graph, atype, "1")[0]
+        torch.testing.assert_close(fused, after, atol=1e-5, rtol=1e-5)
 
     def test_call_graph_routes_compress(self) -> None:
         des = _build_compressed_dpa1(self.device, [16, 32, 64])
         tebd = des.type_embedding.call()
-        graph, atype, _ = self._graph_and_dense(des)
+        graph, atype = self._graph(des)
         counts = {}
         for level in ("0", "1"):
             with _CudaLevel(level):
@@ -940,7 +806,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         """A graph without optional CSR views remains a valid input."""
         des = _build_compressed_dpa1(self.device, [16, 32, 64])
         type_embedding = des.type_embedding.call()
-        graph, atype, _ = self._graph_and_dense(des)
+        graph, atype = self._graph(des)
         graph = dataclasses.replace(
             graph,
             destination_order=None,
@@ -959,10 +825,6 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
 
     def test_empty_node_graph_has_zero_edge_gradient(self) -> None:
         """An empty graph does not launch a zero-sized CUDA grid."""
-        from deepmd.dpmodel.neighbor.graph import (
-            NeighborGraph,
-        )
-
         des = _build_compressed_dpa1(self.device, [16, 32, 64])
         edge_vec = torch.zeros(
             2,
@@ -999,10 +861,6 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
 
     def test_empty_node_cpu_operator_has_zero_edge_gradient(self) -> None:
         """The registered CPU implementation preserves the empty-graph contract."""
-        from deepmd.dpmodel.neighbor.graph import (
-            NeighborGraph,
-        )
-
         device = torch.device("cpu")
         des = _build_compressed_dpa1(device, [16, 32, 64])
         edge_vec = torch.zeros(2, 3, dtype=torch.float64, requires_grad=True)
@@ -1036,7 +894,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         """Inductor preserves the custom forward and its registered backward."""
         des = _build_compressed_dpa1(self.device, [16, 32, 64])
         type_embedding = des.type_embedding.call()
-        graph, atype, _ = self._graph_and_dense(des)
+        graph, atype = self._graph(des)
 
         def objective(edge_vec: torch.Tensor) -> torch.Tensor:
             current_graph = dataclasses.replace(graph, edge_vec=edge_vec)
@@ -1349,7 +1207,7 @@ class TestDpa1GraphCudaFitting(unittest.TestCase):
 
 
 @_GPU
-class TestDpa1GraphEnergyForce(unittest.TestCase):
+class TestDpa1GraphEnergyForce(_Dpa1GraphCase):
     """Parity of the fused end-to-end energy-force operator (DP_CUDA_INFER=2).
 
     The inference-only descriptor, fitting, descriptor-backward, and CSR scatter
@@ -1357,18 +1215,7 @@ class TestDpa1GraphEnergyForce(unittest.TestCase):
     through ``autograd.grad``.
     """
 
-    def setUp(self) -> None:
-        torch.backends.cuda.matmul.allow_tf32 = False
-        self.device = torch.device("cuda")
-        gen = torch.Generator(device=self.device).manual_seed(3)
-        n = 48
-        self.coord = (torch.rand(1, n, 3, generator=gen, device=self.device) * 9.0).to(
-            torch.float64
-        )
-        self.atype = torch.randint(0, 2, (1, n), generator=gen, device=self.device)
-        self.box = (
-            (torch.eye(3, device=self.device) * 9.0).reshape(1, 9).to(torch.float64)
-        )
+    canonical = True
 
     def _build_fitting(self, dim_descrpt):
         from deepmd.pt_expt.fitting.ener_fitting import (
@@ -1390,22 +1237,6 @@ class TestDpa1GraphEnergyForce(unittest.TestCase):
             [[1.5], [-2.5]], dtype=torch.float64, device=self.device
         )
         return fit
-
-    def _graph(self, des):
-        from deepmd.dpmodel.neighbor.graph import (
-            from_dense_quartet,
-        )
-
-        ec, _ea, mp, nl = extend_input_and_build_neighbor_list(
-            self.coord,
-            self.atype,
-            des.get_rcut(),
-            des.get_sel(),
-            mixed_types=des.mixed_types(),
-            box=self.box,
-        )
-        graph = from_dense_quartet(ec, nl, mp, compact=True, canonicalize=True)
-        return graph, self.atype.reshape(-1).to(self.device)
 
     def _assert_parity_vs_separate_ops(self, lmax: int) -> None:
         from deepmd.pt_expt.kernels.cuda.dpa1.graph_energy_force import (
@@ -1654,7 +1485,7 @@ class TestDpa1GraphEnergyForce(unittest.TestCase):
 
 
 @_GPU
-class TestDpa1GraphCompressEnergyForce(unittest.TestCase):
+class TestDpa1GraphCompressEnergyForce(_Dpa1GraphCase):
     """Parity of the fused compressed end-to-end energy-force operator.
 
     The tabulated descriptor, fitting, descriptor-backward, and CSR scatter
@@ -1662,18 +1493,7 @@ class TestDpa1GraphCompressEnergyForce(unittest.TestCase):
     through ``autograd.grad``.
     """
 
-    def setUp(self) -> None:
-        torch.backends.cuda.matmul.allow_tf32 = False
-        self.device = torch.device("cuda")
-        gen = torch.Generator(device=self.device).manual_seed(3)
-        n = 48
-        self.coord = (torch.rand(1, n, 3, generator=gen, device=self.device) * 9.0).to(
-            torch.float64
-        )
-        self.atype = torch.randint(0, 2, (1, n), generator=gen, device=self.device)
-        self.box = (
-            (torch.eye(3, device=self.device) * 9.0).reshape(1, 9).to(torch.float64)
-        )
+    canonical = True
 
     def _build_fitting(self, dim_descrpt, ntypes=2):
         from deepmd.pt_expt.fitting.ener_fitting import (
@@ -1695,22 +1515,6 @@ class TestDpa1GraphCompressEnergyForce(unittest.TestCase):
             -2.5, 1.5, ntypes, dtype=torch.float64, device=self.device
         ).reshape(ntypes, 1)
         return fit
-
-    def _graph(self, des):
-        from deepmd.dpmodel.neighbor.graph import (
-            from_dense_quartet,
-        )
-
-        ec, _ea, mp, nl = extend_input_and_build_neighbor_list(
-            self.coord,
-            self.atype,
-            des.get_rcut(),
-            des.get_sel(),
-            mixed_types=des.mixed_types(),
-            box=self.box,
-        )
-        graph = from_dense_quartet(ec, nl, mp, compact=True, canonicalize=True)
-        return graph, self.atype.reshape(-1).to(self.device)
 
     def _assert_parity_vs_separate_ops(self, lmax: int) -> None:
         from deepmd.pt_expt.kernels.cuda.dpa1.graph_compress import (
@@ -2206,7 +2010,6 @@ class TestEdgeForceVirialCuda(unittest.TestCase):
     def test_compact_canonical_parity(self) -> None:
         """Source-only force and virial match the generic dual-CSR operator."""
         from deepmd.dpmodel.neighbor.graph import (
-            NeighborGraph,
             build_edge_csr,
         )
         from deepmd.pt_expt.kernels.edge_force_virial import (

@@ -88,7 +88,7 @@ class TestEdgeEnvMat(unittest.TestCase):
             precision="float64",
         )
         owner, extra, repeats, first = vacant_rows(
-            rows.dst, count, slot, self.atype[0], rows.vacant()
+            count, slot, self.atype[0], rows.vacant()
         )
         np.testing.assert_allclose(rows.env, dense[0, rows.dst, slot])
         np.testing.assert_allclose(extra, dense[0, owner, first])

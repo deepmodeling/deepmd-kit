@@ -24,6 +24,9 @@ from deepmd.infer.deep_dos import (
 from deepmd.infer.deep_polar import (
     DeepPolar,
 )
+from deepmd.infer.deep_population import (
+    DeepPopulation,
+)
 from deepmd.infer.deep_pot import (
     DeepPot,
 )
@@ -46,6 +49,9 @@ from deepmd.infer.model_test.ener import (
     EnerTester,
     SpinEnerTester,
 )
+from deepmd.infer.model_test.population import (
+    PopulationTester,
+)
 from deepmd.infer.model_test.property import (
     PropertyTester,
 )
@@ -63,6 +69,7 @@ __all__ = [
     "EnerTester",
     "ModelTester",
     "PolarTester",
+    "PopulationTester",
     "PropertyTester",
     "SpinEnerTester",
     "TensorTester",
@@ -103,6 +110,8 @@ def build_tester(dp: Any, *, atomic: bool, symm_virial: bool = False) -> ModelTe
         return DosTester(dp, atomic=atomic)
     if isinstance(dp, DeepDensity):
         return DensityTester(dp, atomic=atomic)
+    if isinstance(dp, DeepPopulation):
+        return PopulationTester(dp, atomic=atomic)
     if isinstance(dp, DeepProperty):
         return PropertyTester(dp, atomic=atomic)
     if isinstance(dp, DeepPolar):

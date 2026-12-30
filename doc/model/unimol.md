@@ -11,23 +11,22 @@ Uni-Mol's data and objectives available to multi-task training alongside
 DFT-labelled data, and to give molecular property work a pretrained backbone.
 
 > [!IMPORTANT]
-> Uni-Mol is **not** a potential energy surface model. It attends over every
-> atom pair with no cut-off and no smooth envelope, so it is not extensive, it
-> does not support periodic boundaries, and its forces are neither smooth nor
-> conserved. The descriptor refuses any frame whose atoms are not all local,
-> which rules out periodic images and the ghost-atom layout that freezing and
-> parallel evaluation assume, so it is not available for molecular dynamics or
-> frozen deployment. Nothing prevents a configuration from pairing it with an
-> energy fitting; such a model would run, but it would not be a usable
-> potential energy surface.
+> Uni-Mol requires complete, nonperiodic molecules with at least two real atoms
+> and at most `max_atoms` atoms per frame. Keep each molecule on a single rank.
+> A model cannot combine Uni-Mol with a descriptor that requires every
+> neighbor within a cutoff, such as DPA4 or DPA4C.
 
-Two further limits are worth knowing before configuring a run. The two virtual
-tokens sit at the centroid of the real atoms by default, which keeps the
-sequence translation invariant; set `virtual_token_position` to `origin` to
-reproduce upstream exactly on data its own pipeline has centred. And the
-descriptor decides on the data it is given -- rejecting periodic frames and
-frames of fewer than two atoms -- so it cannot be traced or compiled, and
-`enable_compile` is not available for it.
+Uni-Mol attends to all atom pairs. An energy fitting can predict molecular
+energies and forces, but the model has no finite interaction cutoff and does
+not support periodic molecular dynamics.
+
+By default, the two special tokens sit at the centroid of the real atoms.
+Set `virtual_token_position` to `origin` for the original Uni-Mol pretraining
+objective on centered molecules.
+
+Use `training.enable_compile` for compiled training. Models with an energy
+fitting support export to `.pte` and `.pt2`.
+Use a complete molecule for inference and omit the simulation cell.
 
 ## Architecture
 

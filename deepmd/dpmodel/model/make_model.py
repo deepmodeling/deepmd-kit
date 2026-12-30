@@ -2,6 +2,9 @@
 from collections.abc import (
     Callable,
 )
+from functools import (
+    partial,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -11,12 +14,8 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.atomic_model.dp_atomic_model import (
         DPAtomicModel,
     )
-    from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
-    )
 
 import array_api_compat
-import numpy as np
 from typing_extensions import (
     Self,
 )
@@ -34,28 +33,30 @@ from deepmd.dpmodel.common import (
     RESERVED_PRECISION_DICT,
     get_xp_precision,
 )
-from deepmd.dpmodel.neighbor.default import (
-    DefaultNeighborList,
+from deepmd.dpmodel.model.base_model import (
+    model_uses_bounded_neighbors,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
+    NeighborSelection,
+    build_bounded_graph,
+    build_external_graph,
     build_neighbor_graph,
     build_neighbor_graph_ase,
     cast_topology_geometry,
     compact_nodes,
     expand_node_values,
+    pack_molecules,
+    prepare_grid,
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
-)
-from deepmd.dpmodel.neighbor.nlist import (
-    format_nlist,
-    nlist_distinguish_types,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     ModelOutputDef,
     OutputVariableCategory,
+    OutputVariableDef,
     OutputVariableOperation,
     check_operation_applied,
 )
@@ -66,130 +67,263 @@ from deepmd.utils.path import (
 from .edge_transform_output import (
     fit_output_to_model_output_graph,
 )
-from .transform_output import (
-    communicate_extended_output,
-    fit_output_to_model_output,
-)
 
 
-def model_call_from_call_lower(
-    *,  # enforce keyword-only arguments
-    call_lower: Callable[
-        [
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray | None,
-            np.ndarray | None,
-            bool,
-        ],
-        dict[str, Array],
-    ],
-    rcut: float,
-    sel: list[int],
-    mixed_types: bool,
-    model_output_def: ModelOutputDef,
+def grid_input_coordinates(
+    coord: Array,
+    box: Array | None,
+    grid: Array | None,
+    aparam: Array | None = None,
+) -> tuple[Array, Array | None, Array | None]:
+    """Align grid geometry before promotion to model precision.
+
+    Query points and periodic images must share the precision of the atom
+    positions before neighbor ranking. Integral positions use float64 to
+    preserve fractional cell vectors and query coordinates.
+    """
+    if grid is None:
+        return coord, box, None
+    if aparam is not None:
+        raise ValueError("Grid queries do not accept atomic parameters.")
+    xp = array_api_compat.array_namespace(coord, grid)
+    if xp.isdtype(coord.dtype, "integral"):
+        coord = xp.astype(coord, xp.float64)
+    if box is not None:
+        box = xp.astype(box, coord.dtype, copy=False)
+    return coord, box, xp.astype(grid, coord.dtype, copy=False)
+
+
+def _build_ranked_graph(
+    atomic: BaseAtomicModel,
     coord: Array,
     atype: Array,
-    box: Array | None = None,
-    fparam: Array | None = None,
-    aparam: Array | None = None,
-    do_atomic_virial: bool = False,
-    coord_corr_for_virial: Array | None = None,
-    charge_spin: Array | None = None,
+    box: Array | None,
+    *,
+    neighbor_list: NeighborList | None,
+    preserve_holes: bool | None,
+    n_sources: int | None,
+) -> NeighborGraph:
+    """Select mixed rows before exclusions, type quotas and child cutoffs."""
+    xp = array_api_compat.array_namespace(coord)
+    precision = atomic.ranked_edge_precision()
+    edge_dtype = get_xp_precision(xp, precision) if precision is not None else None
+    sort_neighbors = atomic.need_sorted_nlist_for_lower()
+    if neighbor_list is not None:
+        if n_sources is not None:
+            raise ValueError("External neighbor lists cannot supply query points.")
+        return build_external_graph(
+            neighbor_list,
+            coord,
+            atype,
+            box,
+            atomic.get_rcut(),
+            atomic.get_sel(),
+            pair_excl=atomic.pair_excl,
+            edge_dtype=edge_dtype,
+            coord_dtype=coord.dtype,
+            sort_neighbors=sort_neighbors,
+            mixed_types=atomic.mixed_types(),
+        )
+    return build_bounded_graph(
+        coord,
+        atype,
+        box,
+        atomic.get_rcut(),
+        atomic.get_nsel(),
+        edge_dtype=edge_dtype,
+        pair_excl=atomic.pair_excl,
+        preserve_holes=not sort_neighbors if preserve_holes is None else preserve_holes,
+        n_sources=n_sources,
+    )
+
+
+def build_batch_graph(
+    atomic: BaseAtomicModel,
+    coord: Array,
+    atype: Array,
+    box: Array | None,
+    *,
+    method: str | None = None,
     neighbor_list: NeighborList | None = None,
-    pair_excl: "PairExcludeMask | None" = None,
-    request: frozenset[str] | None = None,
-) -> dict[str, Array]:
-    """Return model prediction from lower interface.
+    preserve_holes: bool | None = None,
+    n_sources: int | None = None,
+) -> tuple[NeighborGraph, Array, Array]:
+    """Build a graph, flat types and their indices in the rectangular input.
+
+    Full neighborhoods use the requested search or an all-pairs search by
+    default. Bounded neighborhoods retain the original columns because vacant
+    slots can depend on the type at the first column. A molecular component
+    instead reads that information from the token mask of its packed graph.
 
     Parameters
     ----------
-    coord
-        The coordinates of the atoms.
-        shape: nf x (nloc x 3)
-    atype
-        The type of atoms. shape: nf x nloc
+    atomic
+        Atomic model defining the cutoff, selection and pair exclusions.
+    coord, atype
+        Coordinates with shape (nf, nloc, 3) or (nf, 3 * nloc) and types
+        with shape (nf, nloc). Negative types mark padding.
     box
-        The simulation box. shape: nf x 9
-    fparam
-        frame parameter. nf x ndf
-    aparam
-        atomic parameter. nf x nloc x nda
-    do_atomic_virial
-        If calculate the atomic virial.
+        Periodic cells or None for nonperiodic frames.
+    method
+        Explicit full-cutoff search, either "dense" or "ase".
     neighbor_list
-        The neighbor-list construction strategy.  ``None`` uses the default
-        all-pairs builder (:class:`DefaultNeighborList`), reproducing the
-        historical behavior.  An alternative strategy (e.g. an O(N) cell list)
-        may be injected to speed up neighbor-list construction; it returns the
-        same extended representation, so model outputs are unchanged.
-    pair_excl
-        Model-level pair-type exclusion mask. Exclusion is a nlist-BUILD
-        transform (decision #18/A4): it is folded into the nlist here, at the
-        build seam, and ``call_lower`` consumes a pre-excluded nlist without
-        re-applying it.
-    request
-        Public fields needed by the caller, or all fields when omitted.
-
-    Returns
-    -------
-    ret_dict
-        The result dict of type dict[str,np.ndarray].
-        The keys are defined by the `ModelOutputDef`.
-
+        External source of bounded neighbor rows.
+    preserve_holes
+        Whether excluded neighbors keep their rank. By default a model that
+        sorts the surviving neighbors removes holes.
+    n_sources
+        Number of atom columns preceding any query points.
     """
-    nframes, nloc = atype.shape[:2]
-    cc, bb, fp, ap = coord, box, fparam, aparam
-    del coord, box, fparam, aparam
-    builder = neighbor_list if neighbor_list is not None else DefaultNeighborList()
-    # Model-level pair exclusion is a nlist-BUILD transform (decision #18/A4):
-    # the BUILDER owns it (mirroring build_neighbor_graph on the graph path), so
-    # the lower always consumes a pre-excluded nlist. ``pair_excl`` is part of
-    # the NeighborList.build() contract; a custom strategy predating it fails
-    # loudly (TypeError) instead of silently including excluded pairs.
-    extended_coord, extended_atype, nlist, mapping = builder.build(
-        cc, atype, bb, rcut, sel, pair_excl=pair_excl
-    )
-    extended_coord = extended_coord.reshape(nframes, -1, 3)
-    if coord_corr_for_virial is not None:
-        xp = array_api_compat.array_namespace(coord_corr_for_virial)
-        # mapping: nf x nall -> nf x nall x 1, then tile to nf x nall x 3
-        mapping_idx = xp.tile(
-            xp.reshape(mapping, (nframes, -1, 1)),
-            (1, 1, 3),
+    xp = array_api_compat.array_namespace(atype)
+    flat = xp.reshape(atype, (-1,))
+    if method is not None or atomic.requires_full_neighbor_list():
+        if neighbor_list is not None:
+            atomic.check_bounded_neighbors()
+            raise ValueError(
+                "neighbor_list cannot be combined with a full neighbor graph."
+            )
+        if not (atomic.mixed_types() and atomic.uses_graph_lower()):
+            raise NotImplementedError(
+                "A full neighbor graph requires every component to support "
+                "a mixed-type neighborhood without selection limits."
+            )
+        if method in (None, "dense"):
+            graph = build_neighbor_graph(
+                coord,
+                atype,
+                box,
+                atomic.get_rcut(),
+                pair_excl=atomic.pair_excl,
+                n_sources=n_sources,
+            )
+        elif method == "ase":
+            if n_sources is not None:
+                raise ValueError("ASE neighbor searches cannot supply query points.")
+            graph = build_neighbor_graph_ase(
+                coord, atype, box, atomic.get_rcut(), pair_excl=atomic.pair_excl
+            )
+        else:
+            raise ValueError(
+                f"Unknown neighbor_graph_method {method!r}. Expected 'dense' or 'ase'."
+            )
+        graph, index = compact_nodes(graph, flat >= 0)
+        return graph, xp.take(flat, index, axis=0), index
+
+    molecule = None
+    if atomic.requires_complete_frames():
+        molecule, types, index = pack_molecules(
+            coord,
+            atype,
+            box,
+            min_frame_size=atomic.min_frame_size(),
+            max_frame_size=atomic.max_frame_size(),
         )
-        extended_coord_corr = xp.take_along_axis(
-            coord_corr_for_virial,
-            mapping_idx,
-            axis=1,
+        assert index is not None
+        if not atomic.uses_neighbor_slots:
+            return molecule, types, index
+        box = None
+    graph = _build_ranked_graph(
+        atomic,
+        coord,
+        atype,
+        box,
+        neighbor_list=neighbor_list,
+        preserve_holes=preserve_holes,
+        n_sources=n_sources,
+    )
+    if molecule is not None:
+        if index.shape[0] != flat.shape[0]:
+            graph, _ = compact_nodes(graph, flat >= 0)
+        graph.coord = molecule.coord
+        graph.token_mask = molecule.token_mask
+        return graph, types, index
+    index = xp.arange(
+        flat.shape[0], dtype=xp.int64, device=array_api_compat.device(flat)
+    )
+    return graph, flat, index
+
+
+def prepare_graph_fields(
+    atomic: BaseAtomicModel,
+    graph: NeighborGraph,
+    types: Array,
+    index: Array,
+    coord: Array,
+    box: Array | None,
+    aparam: Array | None,
+    spin: Array | None,
+    *,
+    embedding_output: str | None = None,
+) -> tuple[Array | None, Array | None, dict[str, Any] | None]:
+    """Align atom parameters, spins and additional interactions with the graph.
+
+    The input arrays use the original rectangular layout. The graph types and
+    node indices retain the real atoms in frame order after any compaction.
+    Embeddings depend only on the local features.
+    """
+    xp = array_api_compat.array_namespace(coord)
+    nsites = array_api_compat.size(coord) // 3
+
+    def nodes(value: Array, width: int) -> Array:
+        flat = xp.reshape(value, (nsites, width))
+        if index.shape[0] == nsites:
+            return flat
+        return xp.take(flat, index, axis=0)
+
+    topologies = None
+    if embedding_output is None and atomic.required_topologies():
+        topologies = atomic.build_topologies(
+            nodes(coord, 3),
+            graph.n_node,
+            box,
+            atype=types,
+            node_mask=types >= 0,
+            pair_excl=atomic.pair_excl,
         )
-    else:
-        extended_coord_corr = None
-    call_lower_kwargs: dict[str, Any] = {
-        "fparam": fp,
-        "aparam": ap,
-        "do_atomic_virial": do_atomic_virial,
-        "charge_spin": charge_spin,
-    }
-    if request is not None:
-        call_lower_kwargs["request"] = request
-    if extended_coord_corr is not None:
-        call_lower_kwargs["extended_coord_corr"] = extended_coord_corr
-    model_predict_lower = call_lower(
-        extended_coord,
-        extended_atype,
-        nlist,
-        mapping,
-        **call_lower_kwargs,
+    return (
+        nodes(aparam, atomic.get_dim_aparam()) if aparam is not None else None,
+        nodes(spin, 3) if spin is not None else None,
+        topologies,
     )
-    model_predict = communicate_extended_output(
-        model_predict_lower,
-        model_output_def,
-        mapping,
-        do_atomic_virial=do_atomic_virial,
-    )
-    return model_predict
+
+
+def restore_model_output(
+    result: dict[str, Array],
+    fields: dict[str, OutputVariableDef],
+    node_index: Array,
+    nf: int,
+    nloc: int,
+    *,
+    extra_nodes: tuple[str, ...] = (),
+    grid: Array | None = None,
+) -> dict[str, Array]:
+    """Restore node fields to their input columns, filling padding with zeros.
+
+    A single-atom batch can have the same number of nodes and frames.
+    The output definition distinguishes their axes independently of sizes.
+    With a grid, the first nloc columns contain the atoms and the remaining
+    columns contain the queries. Each field selects its own output columns.
+    """
+    xp = array_api_compat.array_namespace(node_index)
+    width = nloc
+    if grid is not None:
+        width += grid.shape[1] if grid.ndim == 3 else grid.shape[1] // 3
+    size = nf * width
+    compact = node_index.shape[0] != size
+    for key, value in result.items():
+        field = fields.get(key)
+        if value is None or (
+            key not in extra_nodes and (field is None or not field.is_node_output())
+        ):
+            continue
+        if compact:
+            value = expand_node_values(value, node_index, size)
+        value = xp.reshape(value, (nf, width, *value.shape[1:]))
+        if grid is not None:
+            query = field is not None and field.is_query_output()
+            value = value[:, nloc:, ...] if query else value[:, :nloc, ...]
+        result[key] = value
+    return result
 
 
 class ModelBase:
@@ -200,7 +334,6 @@ class ModelBase:
     """
 
     atomic_model_cls: type[BaseAtomicModel]
-    neighbor_graph_method: str | None
 
     def __init__(
         self,
@@ -250,7 +383,7 @@ class ModelBase:
         table_stride_2: float = 0.1,
         check_frequency: int = -1,
     ) -> None:
-        """Call atomic_model enable_compression().
+        """Tabulate embeddings after resolving the domain for all components.
 
         Parameters
         ----------
@@ -263,8 +396,17 @@ class ModelBase:
         check_frequency
             The overflow check frequency
         """
+        minimum = self.get_min_nbor_dist()
+        if minimum is None:
+            if self.compression_needs_min_nbor_dist():
+                raise ValueError(
+                    "Set model.min_nbor_dist to the minimum neighbor distance "
+                    "in the training data before enabling compression."
+                )
+            # Fixed-domain tables ignore the distance argument.
+            minimum = 0.0
         self.atomic_model.enable_compression(
-            self.get_min_nbor_dist(),
+            minimum,
             table_extrapolate,
             table_stride_1,
             table_stride_2,
@@ -309,6 +451,8 @@ class ModelBase:
         merged: Any,
         bias_adjust_mode: str = "change-by-statistic",
         preset_out_bias: dict | None = None,
+        *,
+        atomic_forward: Callable[..., dict[str, Array]] | None = None,
     ) -> None:
         """Change the output bias according to the input data and the pretrained model.
 
@@ -324,11 +468,20 @@ class ModelBase:
             pass an empty dict to fit without fixing preset outputs.
             Non-finite stored cells covered by the checkpoint preset are
             recovered before residual fitting; finite values are retained.
+        atomic_forward
+            Prediction on the label axis when an enclosing model transforms
+            the physical inputs before calling this backbone.
         """
+        if atomic_forward is None:
+            atomic_forward = partial(
+                self.atomic_model._predict_for_bias,
+                bounded_neighbors=model_uses_bounded_neighbors(self),
+            )
         self.atomic_model.change_out_bias(
             merged,
             bias_adjust_mode=bias_adjust_mode,
             preset_out_bias=preset_out_bias,
+            atomic_forward=atomic_forward,
         )
 
     def _input_type_cast(
@@ -354,9 +507,8 @@ class ModelBase:
         global_dtype = get_xp_precision(
             xp, RESERVED_PRECISION_DICT[self.global_np_float_precision]
         )
-        ###
-        ### type checking would not pass jit, convert to coord prec anyway
-        ###
+        # Conditions share the precision of the input geometry before
+        # promotion to the model precision.
         _lst: list[Array | None] = [
             xp.astype(vv, input_dtype) if vv is not None else None
             for vv in [box, fparam, aparam, charge_spin, spin]
@@ -609,7 +761,7 @@ class ModelBase:
 
 
 class Model(ModelBase):
-    """Evaluate local and extended inputs with the Array API implementation."""
+    """Evaluate the Array API model on rectangular inputs or a prepared graph."""
 
     def call_common(
         self,
@@ -619,518 +771,144 @@ class Model(ModelBase):
         fparam: Array | None = None,
         aparam: Array | None = None,
         do_atomic_virial: bool = False,
-        coord_corr_for_virial: Array | None = None,
         charge_spin: Array | None = None,
         neighbor_list: NeighborList | None = None,
         neighbor_graph_method: str | None = None,
         spin: Array | None = None,
         request: frozenset[str] | None = None,
+        *,
+        embedding_output: str | None = None,
+        grid: Array | None = None,
     ) -> dict[str, Array]:
-        """Return model prediction.
+        """Evaluate all frames and return predictions in their original layout.
 
         Parameters
         ----------
-        coord
-            The coordinates of the atoms.
-            shape: nf x (nloc x 3)
-
-        atype
-            The type of atoms. shape: nf x nloc
-
+        coord, atype
+            Coordinates with shape (nf, nloc, 3) or (nf, 3 * nloc) and atom
+            types with shape (nf, nloc). Negative types mark padding.
         box
-            The simulation box. shape: nf x 9
-
-        fparam
-            frame parameter. nf x ndf
-
-        aparam
-            atomic parameter. nf x nloc x nda
-
-        do_atomic_virial
-            If calculate the atomic virial.
-
-        coord_corr_for_virial
-            The coordinates correction for virial.
-            shape: nf x (nloc x 3)
-
-        charge_spin
-            Frame-level charge and spin conditioning with shape (nf, 2).
-
-        spin
-            Per-atom spin with shape (nf, nloc, 3). Native magnetic
-            conditioning requires the NeighborGraph lower.
-
+            Periodic cells with shape (nf, 3, 3) or (nf, 9).
+        fparam, aparam
+            Frame and atom parameters, respectively.
+        do_atomic_virial, request
+            Output selection applied by the public model interface. NumPy
+            returns predictions without computing derivatives.
+        charge_spin, spin
+            Frame conditions with shape (nf, 2) and atomic spin vectors.
         neighbor_list
-            Explicit builder for the bounded neighbor-list lower. Models
-            requiring every neighbor inside the cutoff reject this option.
-
+            An optional provider of bounded neighbor rows.
         neighbor_graph_method
-            ``"dense"`` uses an all-pairs search and ``"ase"`` uses a cell
-            list. Both build a graph containing every neighbor inside the
-            cutoff. ``"legacy"`` selects the bounded neighbor-list lower
-            where supported. Models loaded for inference retain their saved
-            neighborhood selection. Without a saved selection, models requiring
-            full neighborhoods use the graph. The PyTorch exportable backend
-            also defaults to the graph for other graph-capable models.
-
-            For models supporting both lowers, truncation at ``sel`` and
-            attention over padded slots can change the result.
-
-        request
-            Public fields needed by the caller. A graph backend may elide
-            derivatives outside this set. The default requests all fields.
-
-        Returns
-        -------
-        ret_dict
-            The result dict of type dict[str,np.ndarray].
-            The keys are defined by the `ModelOutputDef`.
-
+            "dense" and "ase" request all neighbors inside the cutoff.
+            When omitted, the model uses its recorded neighborhood or
+            bounded selection unless a component needs the full cutoff.
+        embedding_output
+            Select "descriptor", "atomic_feature" or "all" to return
+            embeddings at their native precision instead of predictions.
+        grid
+            Query positions with shape (nf, ngrid, 3) or (nf, 3 * ngrid).
         """
-        cc, bb, fp, ap, cs, sp, input_prec = self._input_type_cast(
+        nf, nloc = atype.shape
+        if grid is not None:
+            if not self.has_grid():
+                raise ValueError("The model does not accept grid queries.")
+            if spin is not None:
+                raise ValueError("Grid queries cannot use spin.")
+            coord, box, grid = grid_input_coordinates(coord, box, grid, aparam)
+            coord, atype = prepare_grid(coord, atype, grid, self.get_ntypes() - 1)
+        coord, box, fparam, aparam, charge_spin, spin, input_prec = (
+            self._input_type_cast(coord, box, fparam, aparam, charge_spin, spin)
+        )
+        atomic = self.atomic_model
+        if spin is not None and atomic.requires_complete_frames():
+            raise ValueError("Molecular frames do not support spin.")
+        if neighbor_graph_method is None and not model_uses_bounded_neighbors(self):
+            neighbor_graph_method = "dense"
+        graph, types, index = build_batch_graph(
+            atomic,
             coord,
-            box=box,
+            atype,
+            box,
+            method=neighbor_graph_method,
+            neighbor_list=neighbor_list,
+            n_sources=nloc if grid is not None else None,
+        )
+        aparam, spin, topologies = prepare_graph_fields(
+            atomic,
+            graph,
+            types,
+            index,
+            coord,
+            box,
+            aparam,
+            spin,
+            embedding_output=embedding_output,
+        )
+        result = self.forward_common_atomic_graph(
+            graph,
+            types,
             fparam=fparam,
             aparam=aparam,
             charge_spin=charge_spin,
             spin=spin,
-        )
-        del coord, box, fparam, aparam, charge_spin, spin
-        graph_method = self._resolve_graph_method(neighbor_graph_method, neighbor_list)
-        if sp is not None and graph_method is None:
-            raise NotImplementedError(
-                "model-level spin rides only the NeighborGraph lower; the "
-                "dense (nlist) route has no spin support -- use a graph "
-                "neighbor_graph_method"
-            )
-        if graph_method is not None:
-            model_predict = self._call_common_graph(
-                cc,
-                atype,
-                bb,
-                fp,
-                ap,
-                graph_method,
-                do_atomic_virial,
-                spin=sp,
-                charge_spin=cs,
-                request=request,
-            )
-        else:
-            # legacy dense-nlist path (builds the extended quartet)
-            model_predict = model_call_from_call_lower(
-                call_lower=self.call_common_lower,
-                rcut=self.get_rcut(),
-                sel=self.get_sel(),
-                mixed_types=self.mixed_types(),
-                model_output_def=self.model_output_def(),
-                coord=cc,
-                atype=atype,
-                box=bb,
-                fparam=fp,
-                aparam=ap,
-                do_atomic_virial=do_atomic_virial,
-                coord_corr_for_virial=coord_corr_for_virial,
-                charge_spin=cs,
-                neighbor_list=neighbor_list,
-                # exclusion is a nlist-BUILD transform (decision #18/A4)
-                pair_excl=self.atomic_model.pair_excl,
-                request=request,
-            )
-        model_predict = self._output_type_cast(model_predict, input_prec)
-        return model_predict
-
-    def _default_graph_method(self) -> str | None:
-        """Honor the source neighborhood when a model supports both lowers."""
-        default = "dense" if self.atomic_model.requires_full_neighbor_list() else None
-        return getattr(self, "neighbor_graph_method", default)
-
-    def _resolve_graph_method(
-        self,
-        neighbor_graph_method: str | None,
-        neighbor_list: NeighborList | None = None,
-    ) -> str | None:
-        """Resolve a graph builder or validate the bounded neighbor-list lower."""
-        if neighbor_list is not None:
-            if neighbor_graph_method not in (None, "legacy"):
-                raise ValueError(
-                    "neighbor_list is a dense-nlist strategy and cannot be "
-                    f"combined with neighbor_graph_method={neighbor_graph_method!r}; "
-                    "pass one or the other"
-                )
-            neighbor_graph_method = "legacy"
-        elif neighbor_graph_method is None:
-            neighbor_graph_method = self._default_graph_method()
-        if neighbor_graph_method in (None, "legacy"):
-            self.atomic_model.check_nlist_lower()
-            return None
-        if not (self.mixed_types() and self.atomic_model.uses_graph_lower()):
-            raise NotImplementedError(
-                "neighbor_graph_method requires a mixed_types descriptor with a "
-                "graph lower for every component of the model."
-            )
-        return neighbor_graph_method
-
-    def _call_common_graph(
-        self,
-        cc: Array,
-        atype: Array,
-        bb: Array | None,
-        fp: Array | None,
-        ap: Array | None,
-        method: str,
-        do_atomic_virial: bool = False,
-        spin: Array | None = None,
-        charge_spin: Array | None = None,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, Array]:
-        """Evaluate the model on a graph of every cutoff neighbor.
-
-        Builds a carry-all :class:`NeighborGraph` from ``cc``/``atype``/``bb``
-        and routes the forward through the OUTPUT-AGNOSTIC
-        :meth:`call_lower_graph`. Input/output type-casting is done by the
-        caller.
-
-        Parameters
-        ----------
-        cc
-            coordinates. nf x nloc x 3 (or nf x (nloc x 3))
-        atype
-            the atom types. nf x nloc
-        bb
-            the simulation cell. nf x 3 x 3, or ``None`` for non-periodic.
-        fp
-            the frame parameter. nf x ndf
-        ap
-            the atomic parameter. nf x nloc x nda
-        method
-            the carry-all builder, ``"dense"`` or ``"ase"``.
-        do_atomic_virial
-            whether to calculate the atomic virial.
-        spin
-            Per-local-atom spin, ``(nf, nloc, 3)``, or ``None``. Flattened
-            to the flat node axis ``(N, 3)`` and forwarded unchanged to
-            :meth:`call_lower_graph`.
-        charge_spin
-            Frame-level charge/spin conditioning, ``(nf, 2)`` or ``None``.
-            Unflattened (per-frame, not per-node) and forwarded unchanged
-            to :meth:`call_lower_graph`, whose ``n_node`` here is always
-            the rectangular ``full(nf, nloc)`` this method builds -- the
-            one shape the descriptor's per-frame FiLM division requires.
-
-        Returns
-        -------
-        model_predict
-            the standard model dict mirroring the dense ``call_common`` keys
-            (``<var>`` per-atom, ``<var>_redu`` reduced, derivative
-            name-holders ``None``, plus the int ``mask``).
-        """
-        # Model-level ``pair_exclude_types`` is a graph-BUILD transform
-        # (decision #18): apply it here, at the seam where the NeighborGraph
-        # is constructed, so the graph lower / exported ``.pt2`` consumes an
-        # already-excluded ``edge_mask`` and never re-applies it. Mirrors the
-        # pt_expt eager path and the C++ ``applyPairExclusion`` at build.
-        pair_excl = self.atomic_model.pair_excl
-        if method == "dense":
-            ng = build_neighbor_graph(
-                cc, atype, bb, self.get_rcut(), pair_excl=pair_excl
-            )
-        elif method == "ase":
-            ng = build_neighbor_graph_ase(
-                cc, atype, bb, self.get_rcut(), pair_excl=pair_excl
-            )
-        else:
-            raise ValueError(
-                f"unknown neighbor_graph_method {method!r}; the NumPy reference "
-                "supports 'dense'/'ase' only ('vesin'/'nv' require the pt_expt backend)."
-            )
-        xp = array_api_compat.array_namespace(atype)
-        nf, nloc = atype.shape[:2]
-        n_padded = nf * nloc
-        atype_flat = xp.reshape(atype, (n_padded,))
-        # A batch of unequal atom counts arrives padded to a common width
-        # with phantom atoms (atype < 0). The builders leave them out of
-        # every edge, so dropping them from the node axis costs nothing and
-        # spares the network from evaluating them. On a batch of uniform
-        # atom count the mask is all true and this is a renumbering by the
-        # identity.
-        ng, node_index = compact_nodes(ng, atype_flat >= 0)
-        atype_real = xp.take(atype_flat, node_index, axis=0)
-        topologies = self.atomic_model.build_topologies(
-            xp.take(xp.reshape(cc, (n_padded, 3)), node_index, axis=0),
-            ng.n_node,
-            bb,
-            atype=atype_real,
-            pair_excl=pair_excl,
-        )
-        # OUTPUT-AGNOSTIC standard model dict (``<var>``, ``<var>_redu``,
-        # derivative name-holders ``None``, plus int ``mask``), like the
-        # dense ``call_common``.  ``call_lower_graph`` masks virtual atoms
-        # (atype<0) and sets the real int mask.
-        model_predict = self.call_lower_graph(
-            atype=atype_real,
-            n_node=ng.n_node,
-            edge_index=ng.edge_index,
-            edge_vec=ng.edge_vec,
-            edge_mask=ng.edge_mask,
-            fparam=fp,
-            # graph-lower ABI: aparam is FLAT on the node axis, (N, nda).
-            aparam=(
-                xp.take(xp.reshape(ap, (n_padded, ap.shape[-1])), node_index, axis=0)
-                if ap is not None
-                else None
-            ),
-            spin=(
-                xp.take(xp.reshape(spin, (n_padded, 3)), node_index, axis=0)
-                if spin is not None
-                else None
-            ),
-            charge_spin=charge_spin,
             topologies=topologies,
+            embedding_output=embedding_output,
         )
-        # Public ABI is rectangular (nf, nloc, *); the lower is flat over
-        # the real atoms. Scatter per-atom keys back onto the padded width
-        # here at the boundary, where a phantom slot reads zero, which is
-        # what a masked-out atom contributed there before.
-        # Only the rectangular entry reaches this scatter; the ragged
-        # one keeps the flat axis its caller handed over.
-        n_real = node_index.shape[0]
-        for k in list(model_predict.keys()):
-            v = model_predict[k]
-            # per-frame reduced keys (..._redu) keep their (nf, *) shape; only node-level (N,*) keys unravel — guards the nloc==1 case where N == nf.
-            if v is not None and not k.endswith("_redu") and v.shape[:1] == (n_real,):
-                model_predict[k] = xp.reshape(
-                    expand_node_values(v, node_index, n_padded),
-                    (nf, nloc, *v.shape[1:]),
-                )
-        return model_predict
-
-    def call_common_lower(
-        self,
-        extended_coord: Array,
-        extended_atype: Array,
-        nlist: Array,
-        mapping: Array | None = None,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        do_atomic_virial: bool = False,
-        extended_coord_corr: Array | None = None,
-        comm_dict: dict | None = None,
-        charge_spin: Array | None = None,
-        request: frozenset[str] | None = None,
-        *,
-        embedding_output: str | None = None,
-    ) -> dict[str, Array]:
-        """Return model prediction. Lower interface that takes
-        extended atomic coordinates and types, nlist, and mapping
-        as input, and returns the predictions on the extended region.
-        The predictions are not reduced.
-
-        Parameters
-        ----------
-        extended_coord
-            coordinates in extended region. nf x (nall x 3).
-        extended_atype
-            atomic type in extended region. nf x nall.
-        nlist
-            neighbor list. nf x nloc x nsel.
-        mapping
-            mapps the extended indices to local indices. nf x nall.
-        fparam
-            frame parameter. nf x ndf
-        aparam
-            atomic parameter. nf x nloc x nda
-        do_atomic_virial
-            whether calculate atomic virial
-        extended_coord_corr
-            coordinates correction for virial in extended region.
-            nf x (nall x 3)
-        comm_dict
-            MPI communication metadata for parallel inference (e.g.
-            LAMMPS multi-rank). Carries send/recv lists, processor IDs,
-            the MPI communicator handle, and per-rank nlocal/nghost.
-            ``None`` for non-parallel inference (default).
-        request
-            Public fields needed by the caller, or all fields when omitted.
-        embedding_output
-            Select the descriptor, atomic feature or all embeddings without
-            derivatives. Features retain their native precision.
-
-        Returns
-        -------
-        result_dict
-            the result dict, defined by the `FittingOutputDef`.
-
-        """
-        nframes, nall = extended_atype.shape[:2]
-        extended_coord = extended_coord.reshape(nframes, -1, 3)
-        nlist = self.format_nlist(
-            extended_coord,
-            extended_atype,
-            nlist,
-            extra_nlist_sort=self.need_sorted_nlist_for_lower(),
-        )
-        cc_ext, _, fp, ap, cs, _, input_prec = self._input_type_cast(
-            extended_coord, fparam=fparam, aparam=aparam, charge_spin=charge_spin
-        )
-        del extended_coord, fparam, aparam, charge_spin
         if embedding_output is not None:
-            return self.atomic_model.forward_common_atomic(
-                cc_ext,
-                extended_atype,
-                nlist,
-                mapping=mapping,
-                fparam=fp,
-                aparam=ap,
-                comm_dict=comm_dict,
-                charge_spin=cs,
-                embedding_output=embedding_output,
+            return restore_model_output(
+                result,
+                {},
+                index,
+                nf,
+                nloc,
+                extra_nodes=("descriptor", "atomic_feature"),
+                grid=grid,
             )
-        model_predict = self.forward_common_atomic(
-            cc_ext,
-            extended_atype,
-            nlist,
-            mapping=mapping,
-            fparam=fp,
-            aparam=ap,
-            do_atomic_virial=do_atomic_virial,
-            extended_coord_corr=extended_coord_corr,
-            comm_dict=comm_dict,
-            charge_spin=cs,
-            request=request,
+        result = restore_model_output(
+            result, self.model_output_def().get_data(), index, nf, nloc, grid=grid
         )
-        model_predict = self._output_type_cast(model_predict, input_prec)
-        return model_predict
+        return self._output_type_cast(result, input_prec)
 
-    def forward_common_atomic(
-        self,
-        extended_coord: Array,
-        extended_atype: Array,
-        nlist: Array,
-        mapping: Array | None = None,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        do_atomic_virial: bool = False,
-        extended_coord_corr: Array | None = None,
-        comm_dict: dict | None = None,
-        charge_spin: Array | None = None,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, Array]:
-        atomic_ret = self.atomic_model.forward_common_atomic(
-            extended_coord,
-            extended_atype,
-            nlist,
-            mapping=mapping,
-            fparam=fparam,
-            aparam=aparam,
-            comm_dict=comm_dict,
-            charge_spin=charge_spin,
-        )
-        return fit_output_to_model_output(
-            atomic_ret,
-            self.atomic_output_def(),
-            extended_coord,
-            do_atomic_virial=do_atomic_virial,
-            mask=atomic_ret["mask"] if "mask" in atomic_ret else None,
-        )
+    call = call_common
 
     def forward_common_atomic_graph(
         self,
+        graph: NeighborGraph,
         atype: Array,
-        n_node: Array,
-        edge_index: Array,
-        edge_vec: Array,
-        edge_mask: Array,
-        n_local: Array | None = None,
         fparam: Array | None = None,
         aparam: Array | None = None,
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
         spin: Array | None = None,
         topologies: dict[str, Any] | None = None,
-        n_global: Array | None = None,
+        *,
+        embedding_output: str | None = None,
     ) -> dict[str, Array]:
-        """Model-level graph forward (no type cast). Analogue of the dense
-        :meth:`forward_common_atomic`.
-
-        Builds a :class:`NeighborGraph` from the flat edge fields, runs the
-        atomic model's :meth:`forward_common_atomic_graph` (flat ``(N, *)``
-        per-node output), then the flat-N output transform (per-frame
-        ``segment_sum`` reduction; derivative name-holders ``None`` --
-        force/virial come from the pt_expt autograd lower). The
-        ``(nf, nloc)`` unravel for the public ABI happens in the caller
-        (:meth:`_call_common_graph`).
-
-        Parameters
-        ----------
-        atype
-            (N,) flat local-plus-halo atom types, ``N == sum(n_node)``.
-        n_node
-            (nf,) per-frame total node counts.
-        edge_index
-            (2, E) ``[src, dst]`` edge endpoints (flat local indices).
-        edge_vec
-            (E, 3) neighbor-minus-center edge vectors.
-        edge_mask
-            (E,) boolean/0-1 valid-edge mask.
-        n_local
-            Per-rank local (owned) atom counts for multi-rank inference,
-            ``(nf,)``. When given, ghost rows (index ``>= n_local[frame]``)
-            are excluded from ``<var>_redu`` (see
-            :func:`fit_output_to_model_output_graph`); ``None`` (default)
-            is the single-rank/all-owned behavior.
-        n_global
-            Global model atom counts with shape ``(nf,)`` for intensive
-            quantities. Ownership is determined by ``n_local`` alone.
-        fparam
-            Frame parameter, ``(nf, ndf)``.
-        aparam
-            Atomic parameter, ``(N, nda)``.
-        comm_dict
-            Optional MPI communication metadata.
-        charge_spin
-            Charge/spin conditioning.
-        spin
-            Per-node spin vectors, flat (N, 3), or ``None``. Forwarded
-            unchanged to the atomic model's ``forward_common_atomic_graph``
-            (and, from there, the descriptor's ``call_graph``).
-        topologies
-            The topologies the atomic model declares by
-            ``required_topologies()``, on the node axis of the graph.
-
-        Returns
-        -------
-        dict
-            The standard model dict (``<var>`` per-node, ``<var>_redu``
-            reduced, derivative name-holders ``None``), matching
-            :func:`fit_output_to_model_output_graph`.
-        """
-        graph = NeighborGraph(
-            n_node=n_node,
-            edge_index=edge_index,
-            edge_vec=edge_vec,
-            edge_mask=edge_mask,
-            n_local=n_local,
-            n_global=n_global,
-        )
-        atomic_ret = self.atomic_model.forward_common_atomic_graph(
+        """Evaluate a prepared graph at model precision and reduce owned sites."""
+        if embedding_output is not None:
+            return self.atomic_model.forward_common_embedding_graph(
+                graph,
+                atype,
+                fparam=fparam,
+                aparam=aparam,
+                charge_spin=charge_spin,
+                output=embedding_output,
+            )
+        predictions = self.atomic_model.forward_common_atomic_graph(
             graph,
             atype,
             fparam=fparam,
             aparam=aparam,
             charge_spin=charge_spin,
             spin=spin,
+            comm_dict=comm_dict,
             topologies=topologies,
         )
         return fit_output_to_model_output_graph(
-            atomic_ret,
-            self.atomic_output_def(),
-            graph,
-            mask=atomic_ret["mask"] if "mask" in atomic_ret else None,
-            n_local=n_local,
+            predictions, self.atomic_output_def(), graph, mask=predictions.get("mask")
         )
 
-    def call_common_lower_graph(
+    def call_lower_graph(
         self,
         atype: Array,
         n_node: Array,
@@ -1145,159 +923,95 @@ class Model(ModelBase):
         spin: Array | None = None,
         topologies: dict[str, Any] | None = None,
         n_global: Array | None = None,
+        *,
+        selection: NeighborSelection | None = None,
+        coord: Array | None = None,
+        token_mask: Array | None = None,
+        embedding_output: str | None = None,
     ) -> dict[str, Array]:
-        """Graph-native PUBLIC lower (dpa1/se_atten concat-tebd, attention included).
-
-        The PRIMARY directly-callable graph interface (spec decision #14).
-        Casts inputs/outputs to/from the model precision exactly like the
-        dense :meth:`call_common_lower` (``edge_vec`` is the geometry, in
-        place of ``coord``), then runs :meth:`forward_common_atomic_graph`.
-        OUTPUT-AGNOSTIC: every fitting (energy/dos/dipole/polar/property/...)
-        flows through with no change on the fitting side; force/virial are
-        produced by the pt_expt autograd lower. Must match the dense
-        :meth:`call_common_lower` reduction on the SAME neighbor set.
+        """Evaluate a flat graph with per-frame reductions and flat atomic outputs.
 
         Parameters
         ----------
-        atype
-            (N,) flat local-plus-halo atom types, ``N == sum(n_node)``.
-        n_node
-            (nf,) per-frame total node counts.
-        edge_index
-            (2, E) ``[src, dst]`` edge endpoints (flat local indices).
-        edge_vec
-            (E, 3) neighbor-minus-center edge vectors.
-        edge_mask
-            (E,) boolean/0-1 valid-edge mask.
+        atype, n_node
+            Flat types and per-frame node counts including halos.
+        edge_index, edge_vec, edge_mask
+            Source and destination indices with shape (2, E), displacements
+            with shape (E, 3) and validity with shape (E,). The source is
+            the neighbor and the destination is the center. Model-level
+            exclusions must be reflected in the mask.
         n_local
-            Per-rank local (owned) atom counts for multi-rank inference,
-            ``(nf,)``. When given, ghost rows (index ``>= n_local[frame]``)
-            are excluded from ``<var>_redu``; ``None`` (default) is the
-            single-rank/all-owned behavior.
+            Number of owned nodes at the start of each frame, or all by default.
         n_global
-            Global model atom counts with shape ``(nf,)`` for intensive
-            quantities. Ownership is determined by ``n_local`` alone.
-        fparam
-            Frame parameter, ``(nf, ndf)``.
-        aparam
-            Atomic parameter, ``(N, nda)``.
-        comm_dict
-            Optional MPI communication metadata.
-        charge_spin
-            Charge/spin conditioning.
-        spin
-            Per-node spin vectors, flat (N, 3), or ``None``. Cast to the
-            model precision alongside the other node inputs and forwarded
-            unchanged to :meth:`forward_common_atomic_graph`.
+            Atom counts for intensive conditioning across all ranks.
+        fparam, aparam
+            Frame parameters and flat node parameters.
+        charge_spin, spin
+            Frame conditions and flat atomic spin vectors.
         topologies
-            The topologies the atomic model declares by
-            ``required_topologies()``, on the node axis of the graph.
-
-        Returns
-        -------
-        dict
-            The standard model dict in the INPUT precision.
+            Additional interactions built on the same node axis.
+        selection
+            Ranked image geometry and limits for a bounded neighborhood.
+        coord, token_mask
+            Packed positions and token columns for complete molecular frames.
+        embedding_output
+            Select embeddings instead of predictions.
         """
-        edge_vec, _, fparam, aparam, cs, sp, input_prec = self._input_type_cast(
-            edge_vec,
-            fparam=fparam,
-            aparam=aparam,
-            charge_spin=charge_spin,
-            spin=spin,
+        # Ranked edges may already be in the descriptor's working precision.
+        # The center coordinates retain the physical input precision, which
+        # also determines the precision of the conditions and atomic outputs.
+        geometry = edge_vec if selection is None else selection.centers
+        geometry, _, fparam, aparam, charge_spin, spin, input_prec = (
+            self._input_type_cast(
+                geometry,
+                fparam=fparam,
+                aparam=aparam,
+                charge_spin=charge_spin,
+                spin=spin,
+            )
         )
+        if coord is not None:
+            xp = array_api_compat.array_namespace(coord)
+            coord = xp.astype(coord, geometry.dtype, copy=False)
+            if n_local is not None and xp.any(n_local != n_node):
+                raise ValueError("Every node of a complete molecule must be owned.")
         if topologies:
-            # The topologies carry geometry like the edge vectors.
             topologies = {
-                name: cast_topology_geometry(topology, edge_vec.dtype)
+                name: cast_topology_geometry(topology, geometry.dtype)
                 for name, topology in topologies.items()
             }
-        model_predict = self.forward_common_atomic_graph(
-            atype,
-            n_node,
-            edge_index,
-            edge_vec,
-            edge_mask,
+        graph = NeighborGraph(
+            n_node=n_node,
+            edge_index=edge_index,
+            edge_vec=geometry if selection is None else edge_vec,
+            edge_mask=edge_mask,
             n_local=n_local,
             n_global=n_global,
+            selection=selection,
+            coord=coord,
+            token_mask=token_mask,
+        )
+        result = self.forward_common_atomic_graph(
+            graph,
+            atype,
             fparam=fparam,
             aparam=aparam,
             comm_dict=comm_dict,
-            charge_spin=cs,
-            spin=sp,
+            charge_spin=charge_spin,
+            spin=spin,
             topologies=topologies,
+            embedding_output=embedding_output,
         )
-        model_predict = self._output_type_cast(model_predict, input_prec)
-        return model_predict
-
-    # backward-compat alias (mirrors ``call_lower = call_common_lower``)
-    call_lower_graph = call_common_lower_graph
-
-    call = call_common
-    call_lower = call_common_lower
-
-    def format_nlist(
-        self,
-        extended_coord: Array,
-        extended_atype: Array,
-        nlist: Array,
-        extra_nlist_sort: bool = False,
-    ) -> Array:
-        """Format a bounded neighbor list for the model's selection widths.
-
-        Short rows are padded with -1. Oversized rows retain the nearest
-        neighbors. Models requiring a full neighborhood reject this lower
-        before padding or truncation.
-
-        Parameters
-        ----------
-        extended_coord
-            coordinates in extended region. nf x nall x 3
-        extended_atype
-            atomic type in extended region. nf x nall
-        nlist
-            neighbor list. nf x nloc x nsel
-        extra_nlist_sort
-            whether to forcibly sort the nlist.
-
-        Returns
-        -------
-        formatted_nlist
-            the formatted nlist.
-
-        """
-        self.atomic_model.check_nlist_lower()
-        mixed_types = self.mixed_types()
-        ret = self._format_nlist(
-            extended_coord,
-            nlist,
-            sum(self.get_sel()),
-            extra_nlist_sort=extra_nlist_sort,
-        )
-        if not mixed_types:
-            ret = nlist_distinguish_types(ret, extended_atype, self.get_sel())
-        return ret
-
-    def _format_nlist(
-        self,
-        extended_coord: Array,
-        nlist: Array,
-        nnei: int,
-        extra_nlist_sort: bool = False,
-    ) -> Array:
-        return format_nlist(
-            extended_coord,
-            nlist,
-            nnei,
-            self.get_rcut(),
-            extra_nlist_sort=extra_nlist_sort,
-        )
+        if embedding_output is not None:
+            return result
+        return self._output_type_cast(result, input_prec)
 
 
 def make_model(
     T_AtomicModel: type[BaseAtomicModel],
     T_Bases: tuple[type, ...] = (),
 ) -> type:
-    """Bind a plugin atomic model to the common local and extended interfaces.
+    """Bind a plugin atomic model to the rectangular and graph interfaces.
 
     Parameters
     ----------

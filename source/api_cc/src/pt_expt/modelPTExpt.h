@@ -80,106 +80,50 @@ at::Tensor make_aparam_tensor(const std::vector<T>& values,
       .to(device, dtype);
 }
 
-inline void append_conditions(std::vector<at::Tensor>& inputs,
-                              const at::Tensor& frame,
-                              const at::Tensor& atomic,
-                              const at::Tensor& condition) {
-  if (frame.defined()) {
-    inputs.push_back(frame);
-  }
-  if (atomic.defined()) {
-    inputs.push_back(atomic);
-  }
-  if (condition.defined()) {
-    inputs.push_back(condition);
-  }
-}
-
-// A spin simulation can use swaps on a single rank. Only nprocs selects
-// the communication program. A folded graph or a single-rank message-passing
-// model needs an owner for each image.
+// A rank without ghosts can still supply features to a neighboring rank.
+// All ranks choose the same program, independently of their local swaps.
 inline bool use_communication(const InputNlist& list,
-                              int ghosts,
-                              bool message_passing,
-                              bool graph,
-                              bool has_program,
+                              const ProgramMetadata& program,
                               bool loaded) {
-  if (list.nprocs <= 1) {
-    if ((graph || message_passing) && ghosts > 0 && !list.mapping) {
-      throw deepmd_exception(
-          "Single-rank inference with ghosts requires 'atom_modify map yes' "
-          "or an explicit InputNlist.mapping to resolve their local owners.");
-    }
+  if (list.nprocs <= 1 || program.kind == kCanonicalLowerKind) {
     return false;
   }
-  if (has_program && !loaded) {
+  if (program.has_comm_artifact && !loaded) {
     throw deepmd_exception(
         "Multi-rank inference requires the with-comm artifact, but it failed "
         "to load at init time.");
   }
-  // A rank without ghosts can still own atoms needed by another rank.
-  if (message_passing && !has_program) {
+  if (program.has_message_passing && !program.has_comm_artifact) {
     throw deepmd_exception(
         "Multi-rank message-passing inference requires a with-comm artifact. "
         "Export the model with use_loc_mapping=False and communication "
         "enabled.");
   }
-  if (has_program && !list.world) {
+  if (program.has_comm_artifact && !list.world) {
     throw deepmd_exception(
         "Multi-rank feature exchange requires InputNlist::world.");
   }
-  return has_program;
+  return program.has_comm_artifact;
 }
 
 inline void check_atomic_virial(bool requested, bool available) {
   if (requested && !available) {
     throw deepmd_exception(
         "Atomic virial was requested but the .pt2 model was exported without "
-        "it (do_atomic_virial=False). Regenerate with "
-        "dp freeze -c model.pt -o model.pt2 --atomic-virial");
+        "it (do_atomic_virial=False). Regenerate the archive with "
+        "dp freeze -c model.pt -o model.pt2.");
   }
 }
 
-// A dense program reads extended rows, including the spin of each image in
-// the virtual-spin scheme. Virtual sites apply exclusions after selection.
-inline std::vector<at::Tensor> run_dense(
-    torch::inductor::AOTIModelPackageLoader& program,
-    const at::Tensor& coord,
-    const at::Tensor& types,
-    const at::Tensor& spin,
-    const at::Tensor& neighbors,
-    const at::Tensor& mapping,
-    const at::Tensor& keep_table,
-    int ntypes,
-    const at::Tensor& fparam,
-    const at::Tensor& aparam,
-    const at::Tensor& condition,
-    const std::vector<at::Tensor>& comm = {}) {
-  const auto atype = types.unsqueeze(0);
-  std::vector<at::Tensor> inputs;
-  inputs.reserve(8 + comm.size());
-  inputs.push_back(coord.unsqueeze(0));
-  inputs.push_back(atype);
-  if (spin.defined()) {
-    inputs.push_back(spin.unsqueeze(0));
-  }
-  inputs.push_back(
-      applyPairExclusionNlist(neighbors, atype, keep_table, ntypes));
-  inputs.push_back(mapping);
-  // The dense program carries an explicit frame axis on atomic fields.
-  const auto atomic = aparam.defined() ? aparam.unsqueeze(0) : aparam;
-  append_conditions(inputs, fparam, atomic, condition);
-  inputs.insert(inputs.end(), comm.begin(), comm.end());
-  return program.run(inputs);
-}
-
-// The owned count used by the node mask resides on the model device. The
-// communication program also receives a host count for its MPI control flow.
-inline std::vector<at::Tensor> graph_inputs(const GraphTensorPack& graph,
-                                            const at::Tensor& spin,
-                                            const at::Tensor& fparam,
-                                            const at::Tensor& aparam,
-                                            const at::Tensor& condition) {
+// AOTInductor accepts only the tensor-valued slots of GraphInputs, in
+// signature order. Complete neighborhoods carry the two CSR views. Ranked
+// neighborhoods instead carry the geometry needed after edge selection.
+template <class Graph>
+std::vector<at::Tensor> graph_inputs(const Graph& graph,
+                                     const at::Tensor& spin,
+                                     const at::Tensor& fparam,
+                                     const at::Tensor& aparam,
+                                     const at::Tensor& condition) {
   std::vector<at::Tensor> inputs;
   inputs.reserve(16);
   inputs.push_back(graph.atype);
@@ -188,14 +132,29 @@ inline std::vector<at::Tensor> graph_inputs(const GraphTensorPack& graph,
   inputs.push_back(graph.edge_index);
   inputs.push_back(graph.edge_vec);
   inputs.push_back(graph.edge_mask);
-  inputs.push_back(graph.destination_order);
-  inputs.push_back(graph.destination_row_ptr);
-  inputs.push_back(graph.source_order);
-  inputs.push_back(graph.source_row_ptr);
-  if (spin.defined()) {
-    inputs.push_back(spin);
+  if constexpr (std::is_same_v<Graph, GraphTensorPack>) {
+    inputs.push_back(graph.destination_order);
+    inputs.push_back(graph.destination_row_ptr);
+    inputs.push_back(graph.source_order);
+    inputs.push_back(graph.source_row_ptr);
   }
-  append_conditions(inputs, fparam, aparam, condition);
+  const auto append = [&inputs](const at::Tensor& field) {
+    if (field.defined()) {
+      inputs.push_back(field);
+    }
+  };
+  append(spin);
+  append(fparam);
+  append(aparam);
+  append(condition);
+  if constexpr (!std::is_same_v<Graph, GraphTensorPack>) {
+    append(graph.centers);
+    append(graph.displacements);
+    append(graph.sources);
+    append(graph.coord);
+    append(graph.token_mask);
+    append(graph.owner_index);
+  }
   return inputs;
 }
 
@@ -213,8 +172,8 @@ inline void extract_outputs(std::map<std::string, at::Tensor>& output,
   }
 }
 
-// Archive properties shared by dense and graph programs. Temporary
-// files and device constants belong to the backend that serves the archive.
+// Temporary files and device constants belong to the backend that serves
+// the archive.
 class ModelPackage {
  private:
   using Loader = torch::inductor::AOTIModelPackageLoader;
@@ -247,8 +206,24 @@ class ModelPackage {
     }
   }
 
+  const torch::Device& device() const { return device_; }
+
+  // CUDA graph capture requires an event-free runner. Its owner serializes
+  // all evaluations of the program, including replays.
+  std::unique_ptr<Loader> load_program(bool single_threaded) const {
+    auto loader = std::make_unique<Loader>(path_, "model", single_threaded, 1,
+                                           device_.index());
+    configure_threads();
+    return loader;
+  }
+
   template <class Backend>
   void load(Backend& model, bool single_threaded) const {
+    const auto kind = metadata.at("output_kind").get<std::string>();
+    if (kind != "ener") {
+      throw deepmd_exception("Expected an energy model, got output_kind '" +
+                             kind + "'.");
+    }
     model.gpu_enabled = device_.is_cuda();
     model.gpu_id = device_.is_cuda() ? device_.index() : 0;
     model.rcut = program.rcut;
@@ -273,11 +248,7 @@ class ModelPackage {
       }
     }
 
-    // Only backends that serialize evaluations can use the event-free
-    // single-threaded runner required by CUDA graph capture.
-    model.loader = std::make_unique<Loader>(path_, "model", single_threaded, 1,
-                                            device_.index());
-    configure_threads();
+    model.loader = load_program(single_threaded);
   }
 
   template <class Backend>
@@ -290,12 +261,7 @@ class ModelPackage {
   // A failed extraction leaves the independent single-rank program available.
   template <class Backend>
   void load_comm(Backend& model) {
-    model.aparam_nall = false;
-    model.do_atomic_virial = program.do_atomic_virial;
-    model.nnei = program.nnei;
-    model.has_message_passing_ = program.has_message_passing;
-    model.has_comm_artifact_ = program.has_comm_artifact;
-    if (model.has_comm_artifact_) {
+    if (program.has_comm_artifact) {
       try {
         auto file =
             std::make_unique<TempFile>(archive_, "forward_lower_with_comm.pt2");

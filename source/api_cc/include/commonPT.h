@@ -11,7 +11,6 @@
 #include <mpi.h>
 #endif
 #include <limits>
-#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -38,37 +37,6 @@ inline at::Tensor border_communicator(const void* world) {
   return torch::full(
       {1}, slot,
       torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64));
-}
-
-/**
- * @brief Flatten a jagged neighbor list into a [1, nloc, nnei] tensor.
- *
- * Each row in @p data may have a different number of neighbors.  Short rows
- * are padded with -1.  The output width is max(min_nnei, max_row_length).
- * No truncation or distance sorting is done — the model's format_nlist
- * handles that on-device.
- *
- * @param data      Jagged neighbor list: data[i] holds neighbor indices
- *                  for local atom i.
- * @param min_nnei  Minimum width of the nnei dimension.  For .pt2 models
- *                  this should be sum(sel) from the model metadata, because
- *                  torch.export marks nnei >= sum(sel) as a dynamic constraint.
- */
-inline torch::Tensor createNlistTensor(
-    const std::vector<std::vector<int>>& data, int min_nnei) {
-  int nloc = static_cast<int>(data.size());
-  int nnei = min_nnei;
-  for (int ii = 0; ii < nloc; ++ii) {
-    nnei = std::max(nnei, static_cast<int>(data[ii].size()));
-  }
-  std::vector<int> flat_data(static_cast<size_t>(nloc) * nnei, -1);
-  for (int ii = 0; ii < nloc; ++ii) {
-    for (size_t jj = 0; jj < data[ii].size(); ++jj) {
-      flat_data[static_cast<size_t>(ii) * nnei + jj] = data[ii][jj];
-    }
-  }
-  torch::Tensor flat_tensor = torch::tensor(flat_data, torch::kInt32);
-  return flat_tensor.view({1, nloc, nnei});
 }
 
 struct EdgeTensorPack {
@@ -659,30 +627,12 @@ inline GraphTensorPack buildGraphTensors(
 }
 
 /**
- * @brief Normalize a graph-route aparam tensor to the flat node axis.
+ * @brief Extend owned parameters to the physical graph node axis.
  *
- * The NeighborGraph ABI carries atomic parameters FLAT on the node axis --
- * shape (N, daparam) with N == n_node_count, the same axis as ``atype``
- * (mirrors ``build_synthetic_graph_inputs`` / ``_build_graph_dynamic_shapes``
- * on the Python export side).  The runtime aparam carries the owned (local)
- * rows only (``aparam_nall`` is false). On extended-region graphs
- * (multi-rank routes, N == nall_real)
- * the ghost rows are zero-padded here.  Ghost fitting outputs are never
- * retained -- the with-comm artifact masks non-owned energies before
- * reduction, and the plain multi-rank remap sums energy over the owned
- * prefix only -- so the padded values are inert.
- *
- * A ghost-only rank (``nlocal == 0``, ``N > 0``) synthesizes a full zero
- * tensor: the graph still carries N nodes and the artifact requires the
- * (N, daparam) input, while the owned-node mask keeps its contribution
- * exactly zero.  A missing aparam on a rank that OWNS atoms, or a width
- * mismatch, is an explicit error -- the former silently returned the empty
- * tensor (artifact reshape failure mid-collective), and a width mismatch
- * used to be absorbed by broadcasting ``copy_`` (silent result corruption
- * for daparam > 1).
- *
- * Shared by ``DeepPotPTExpt`` and ``NativeSpinPTExpt``: both graph routes
- * carry aparam on the same flat node axis.
+ * External inputs contain only local parameters. The program receives
+ * shape (N, daparam), including zero rows for ghosts, even on partitions
+ * with no local atoms. The owned-node mask excludes ghost energies.
+ * In a virtual-spin graph each physical atom supplies one parameter row.
  */
 inline at::Tensor extend_graph_aparam(const at::Tensor& aparam_tensor,
                                       std::int64_t n_node_count,
@@ -718,17 +668,7 @@ inline at::Tensor extend_graph_aparam(const at::Tensor& aparam_tensor,
   return padded;
 }
 
-/**
- * @brief Assert the flat graph-route aparam contract at the C++ boundary.
- *
- * The graph artifacts consume aparam FLAT on the node axis, shape
- * (N, daparam) -- the layout ``extend_graph_aparam`` produces.  A caller
- * hand-rolling a rectangular (1, N, daparam) tensor (the pre-flat
- * convention) would otherwise fail DEEP inside the artifact -- or, on a
- * GPU-only route, only at deployment where no CPU test can catch it (the
- * device-edge branch shipped exactly that bug).  Failing loudly here turns
- * any future such site into an immediate, self-explanatory error.
- */
+/// Graph programs consume one row of atomic parameters per physical node.
 inline void check_graph_aparam_flat(const at::Tensor& aparam,
                                     std::int64_t daparam,
                                     const char* where) {
@@ -747,32 +687,10 @@ inline void check_graph_aparam_flat(const at::Tensor& aparam,
 }
 
 /**
- * @brief Graph pair-type exclusion: AND the per-edge keep-mask into
- *        ``edge_mask``.
+ * @brief Clear edges excluded by the model's pair-type table.
  *
- * Inference-path twin of Python ``apply_pair_exclusion`` (mask-only mode) in
- * ``deepmd/dpmodel/neighbor/graph/graph.py`` +
- * ``PairExcludeMask.build_edge_exclude_mask``.  Kept side-by-side reviewable:
- * same argument order (edge_index, edge_mask, atype, ...) and same variable
- * names (``type_ij``, ``keep``).
- *
- * OWNERSHIP: exclusion is a BUILD-time transform (decision #18/A4).  The
- * exported ``.pt2`` graph lower consumes a pre-excluded ``edge_mask`` and
- * never re-applies it, so the C++ ingestion seam is the sole owner: this helper
- * is called once on each dispatched graph run path (single-rank and the
- * non-message-passing multi-rank extended-region path), never twice on the same
- * tensors.
- *
- * @param edge_index (2, E) int64 ``[src, dst]``; src = neighbor, dst = center.
- * @param edge_mask (E,) bool real-vs-padding mask to be ANDed in place.
- * @param atype (N,) int64 flat node types (clamped >= 0).
- * @param type_mask_table Device-resident flat ``(ntypes+1)^2`` int32 keep table
- *   uploaded at model load (``buildPairExcludeTable`` + one H2D copy).  An
- *   UNDEFINED tensor => identity (returns ``edge_mask``), mirroring the old
- *   empty-vector early-exit.  Already on the model device (== ``edge_mask``
- *   device), so ``index_select`` needs no per-call transfer.
- * @param ntypes Number of real atom types.
- * @return New ``edge_mask`` with excluded edges cleared.
+ * An undefined table keeps the input mask unchanged. Otherwise the flattened
+ * table uses center_type * (ntypes + 1) + neighbor_type as its index.
  */
 inline torch::Tensor applyPairExclusion(const torch::Tensor& edge_index,
                                         const torch::Tensor& edge_mask,
@@ -790,288 +708,6 @@ inline torch::Tensor applyPairExclusion(const torch::Tensor& edge_index,
   const auto type_ij = dst_t * (ntypes + 1) + src_t;
   const auto keep = type_mask_table.index_select(0, type_ij).to(torch::kBool);
   return torch::logical_and(edge_mask, keep);
-}
-
-/**
- * @brief Dense-nlist pair-type exclusion: erase excluded neighbours to ``-1``.
- *
- * Inference-path twin of Python ``apply_pair_exclusion_nlist`` in
- * ``deepmd/dpmodel/neighbor/nlist.py`` +
- * ``PairExcludeMask.build_type_exclude_mask``. Same argument order (nlist,
- * atype_ext, ...) and same variable names (``type_ij``, ``keep``).
- *
- * The dense program consumes a pre-excluded list. Both single-rank and
- * distributed evaluations apply this transform once before dispatch.
- *
- * @param nlist (nf, nloc, nnei) int64 neighbour list; ``-1`` == empty slot.
- * @param atype_ext (nf, nall) int64 extended atom types.
- * @param type_mask_table Device-resident flat ``(ntypes+1)^2`` int32 keep table
- *   uploaded at model load.  An UNDEFINED tensor => identity (returns
- *   ``nlist``).  Already on the model device (== ``nlist`` device), so
- *   ``index_select`` needs no per-call transfer.
- * @param ntypes Number of real atom types.
- * @return New neighbour list with excluded entries set to ``-1``.
- */
-inline torch::Tensor applyPairExclusionNlist(
-    const torch::Tensor& nlist,
-    const torch::Tensor& atype_ext,
-    const torch::Tensor& type_mask_table,
-    const int ntypes) {
-  if (!type_mask_table.defined()) {
-    return nlist;
-  }
-  const std::int64_t nf = nlist.size(0);
-  const std::int64_t nloc = nlist.size(1);
-  const std::int64_t nnei = nlist.size(2);
-  const std::int64_t nall = atype_ext.size(1);
-  // center types: first nloc extended atoms.  type_i = atype * (ntypes + 1).
-  const auto type_i = atype_ext.slice(1, 0, nloc) * (ntypes + 1);  // (nf, nloc)
-  // append virtual atom of type ntypes; map -1 neighbours to it.
-  const auto ae = torch::cat(
-      {atype_ext, torch::full({nf, 1}, ntypes, atype_ext.options())}, 1);
-  const auto nlist_for_type =
-      torch::where(nlist == -1, torch::full_like(nlist, nall), nlist);
-  const auto type_j = torch::gather(
-      ae.unsqueeze(1).expand({nf, nloc, nall + 1}), 2, nlist_for_type);
-  // type_ij = type_i * (ntypes + 1) + type_j  (matches Python: type_i already
-  // scaled above; here just add the neighbour type).
-  const auto type_ij = type_i.unsqueeze(2) + type_j;  // (nf, nloc, nnei)
-  const auto keep = type_mask_table.index_select(0, type_ij.reshape({-1}))
-                        .reshape({nf, nloc, nnei});
-  return torch::where(keep == 1, nlist, torch::full_like(nlist, -1));
-}
-
-/**
- * @brief Remap NeighborGraph (graph-schema) public outputs onto the dense
- *        internal-key layout the rest of ``compute`` consumes.
- *
- * The graph forward (``forward_lower_graph_exportable``) is LOCAL-only and
- * emits flat-N PUBLIC keys:
- *   - ``atom_energy`` (N, 1)      per-atom energy        (N == nloc)
- *   - ``energy``      (nf, 1)     reduced total energy
- *   - ``force``       (N, 3)      per-atom force (ghosts already folded onto
- *                                 their local owners via ``edge_index``)
- *   - ``virial``      (nf, 9)     reduced total virial
- *   - ``atom_virial`` (N, 9)      per-atom (full-to-src) virial
- *
- * The downstream extraction in ``DeepPotPTExpt::compute`` was written for the
- * dense forward's internal keys with their extra dims:
- *   ``energy_redu`` (nf,1), ``energy_derv_c_redu`` (nf,1,9),
- *   ``energy_derv_r`` (nf,nall,1,3), ``energy`` (nf,nloc,1),
- *   ``energy_derv_c`` (nf,nall,1,9).
- *
- * This helper rewrites the public keys into those internal keys (single frame,
- * nf == 1).  The per-atom force / atom-virial are LOCAL (nloc rows); they are
- * zero-padded up to the extended length ``nall`` so the existing fold-back
- * (``fold_back`` / ``select_map``) is a no-op on the ghost rows — the local
- * rows already carry the folded ghost contributions, so zero ghosts avoid
- * double counting (and keep LAMMPS reverse-comm correct).
- *
- * **Single-rank only.** Multi-rank inference must not call this
- * function: ghost/halo forces are real cross-rank contributions that must be
- * returned as-is and folded back via reverse-comm rather than being zeroed.
- * Calling this function on a multi-rank result would silently zero those forces
- * and produce wrong energetics. Pass ``single_rank = false`` to get an
- * explicit exception instead of silent corruption.
- *
- * @param[in,out] output_map Output tensor map (public keys in, internal keys
- *   added).
- * @param[in] nloc Number of local atoms (== N, the graph node count).
- * @param[in] nall Extended atom count to pad the per-atom outputs up to.
- * @param[in] atomic Whether atomic energy / virial were requested.
- * @param[in] single_rank Must be true; throws deepmd_exception if false.
- */
-inline void remap_graph_outputs_to_dense_keys(
-    std::map<std::string, torch::Tensor>& output_map,
-    const std::int64_t nloc,
-    const std::int64_t nall,
-    const bool atomic,
-    const bool single_rank = true) {
-  if (!single_rank) {
-    throw deepmd::deepmd_exception(
-        "remap_graph_outputs_to_dense_keys requires single-rank graph input");
-  }
-  using torch::indexing::Slice;
-  const std::int64_t nf = 1;
-  const auto& energy_pub = output_map.at("energy");  // (nf, 1)
-  const auto& force_pub = output_map.at("force");    // (N, 3), N == nloc
-  const auto& virial_pub = output_map.at("virial");  // (nf, 9)
-
-  output_map["energy_redu"] = energy_pub.reshape({nf, 1});
-  output_map["energy_derv_c_redu"] = virial_pub.reshape({nf, 1, 9});
-
-  // Local force -> (nf, nall, 1, 3) with zero ghost rows.
-  auto force_full = torch::zeros({nf, nall, 1, 3}, force_pub.options());
-  force_full.index_put_({0, Slice(0, nloc), 0}, force_pub);
-  output_map["energy_derv_r"] = force_full;
-
-  if (atomic) {
-    const auto& atom_energy_pub = output_map.at("atom_energy");  // (N, 1)
-    const auto& atom_virial_pub = output_map.at("atom_virial");  // (N, 9)
-    output_map["energy"] = atom_energy_pub.reshape({nf, nloc, 1});
-    auto atom_virial_full =
-        torch::zeros({nf, nall, 1, 9}, atom_virial_pub.options());
-    atom_virial_full.index_put_({0, Slice(0, nloc), 0}, atom_virial_pub);
-    output_map["energy_derv_c"] = atom_virial_full;
-  }
-}
-
-/**
- * @brief Flatten the per-atom virial emitted by a compact canonical lower.
- *
- * The compact lower emits the per-atom virial as a three-by-three tensor,
- * whereas the graph lower flattens it to nine components -- the layout the
- * dense-key remap consumes. The key is absent when the artifact was traced
- * without the per-atom virial, in which case the remap never reads it either.
- *
- * @param[in,out] output_map Output tensor map of a canonical forward.
- */
-inline void flatten_canonical_atom_virial(
-    std::map<std::string, torch::Tensor>& output_map) {
-  const auto entry = output_map.find("atom_virial");
-  if (entry == output_map.end()) {
-    return;
-  }
-  entry->second = entry->second.reshape({entry->second.size(0), 9});
-}
-
-/**
- * @brief Remap NeighborGraph (graph-schema) native-spin public outputs onto
- *        the dense internal-key layout ``NativeSpinPTExpt`` consumes.
- *
- * The single-rank native-spin graph forward is LOCAL-only and additionally
- * emits ``force_mag`` (N, 3): per-node
- * magnetic force, N == nloc, already exactly zero on non-spin-carrying atoms
- * (the model's own type gate, not re-masked here per the project's
- * one-owner design principle).
- *
- * Delegates the energy/force/virial/atom_virial remap to
- * ``remap_graph_outputs_to_dense_keys`` and additionally zero-pads
- * ``force_mag`` up to ``nall`` exactly like ``force`` (ghost rows already
- * folded onto their local owners via ``edge_index``), writing it to
- * ``energy_derv_r_mag`` -- the key from which ``NativeSpinPTExpt`` reads
- * the magnetic force.
- *
- * **Single-rank only** (``fold_to_local=true``, so ``N == nloc``).  The
- * multi-rank sibling is
- * ``remap_graph_spin_outputs_to_dense_keys_extended``; calling THIS one on an
- * extended-region result throws on the ``index_put_`` below as soon as
- * ``nloc < nall``, because ``force_mag_pub`` then carries ``nall`` rows.
- *
- * @param[in,out] output_map Output tensor map (public keys in, internal keys
- *   added).
- * @param[in] nloc Number of local atoms (== N, the graph node count).
- * @param[in] nall Extended atom count to pad the per-atom outputs up to.
- * @param[in] atomic Whether atomic energy / virial were requested.
- */
-inline void remap_graph_spin_outputs_to_dense_keys(
-    std::map<std::string, torch::Tensor>& output_map,
-    const std::int64_t nloc,
-    const std::int64_t nall,
-    const bool atomic) {
-  using torch::indexing::Slice;
-  const std::int64_t nf = 1;
-  remap_graph_outputs_to_dense_keys(output_map, nloc, nall, atomic,
-                                    /*single_rank=*/true);
-  const auto& force_mag_pub = output_map.at("force_mag");  // (N, 3)
-  auto force_mag_full = torch::zeros({nf, nall, 1, 3}, force_mag_pub.options());
-  force_mag_full.index_put_({0, Slice(0, nloc), 0}, force_mag_pub);
-  output_map["energy_derv_r_mag"] = force_mag_full;
-}
-
-/**
- * @brief Remap NeighborGraph public outputs onto the dense internal-key layout
- *        for the MULTI-RANK (extended-region) path.
- *
- * Built with ``fold_to_local=false``, the graph has ``N == nall`` nodes: ghost
- * (halo) atoms are distinct nodes, so the per-node ``force`` is already the
- * EXTENDED force (one row per extended atom).  Ghost reaction forces stay on
- * their ghost rows and are folded back to their owning rank by LAMMPS
- * reverse-comm — exactly as the dense path returns its extended force.  No
- * zero-padding (unlike the single-rank helper).
- *
- * Shared by every multi-rank graph route: non-message-passing models (dpa1)
- * run this on the plain extended-region artifact (no comm), while
- * message-passing models run it on the output of a program that fills the
- * ghost-node embeddings before the model reduces energy/force/virial: the
- * with-comm artifact of an energy model (``border_op``) or the main program
- * of a native-spin model (its border plan). By the time outputs reach this
- * function the cases are indistinguishable: it is the
- * ``atom_energy[0:nloc]``-only reduction below that matters either way.
- *
- * Key differences from the single-rank helper:
- *   - ``energy_redu`` = sum of the LOCAL atom energies
- * (``atom_energy[0:nloc]``) ONLY.  The public ``energy`` key reduces over all
- * ``N == nall`` nodes, which would double-count the bias energy of ghost nodes
- * that belong to other ranks (ghost nodes have no center edges, so they carry a
- * bias-only energy and zero force/virial gradient — harmless for force/virial
- * but wrong for the owned energy).
- *   - ``energy_derv_r`` / ``energy_derv_c`` keep all ``nall`` rows (no
- * padding).
- *
- * @param[in,out] output_map Output tensor map (public keys in, internal keys
- *   added).
- * @param[in] nloc Number of local atoms (owned by this rank).
- * @param[in] nall Extended atom count (== N, the graph node count).
- * @param[in] atomic Whether atomic energy / virial were requested.
- */
-inline void remap_graph_outputs_to_dense_keys_extended(
-    std::map<std::string, torch::Tensor>& output_map,
-    const std::int64_t nloc,
-    const std::int64_t nall,
-    const bool atomic) {
-  using torch::indexing::Slice;
-  const std::int64_t nf = 1;
-  const auto& atom_energy_pub = output_map.at("atom_energy");  // (N==nall, 1)
-  const auto& force_pub = output_map.at("force");    // (N==nall, 3) extended
-  const auto& virial_pub = output_map.at("virial");  // (nf, 9)
-
-  // Owned energy = sum over LOCAL atoms only; ghost nodes carry bias-only
-  // energy belonging to other ranks.
-  output_map["energy_redu"] =
-      atom_energy_pub.index({Slice(0, nloc)}).sum().reshape({nf, 1});
-  output_map["energy_derv_c_redu"] = virial_pub.reshape({nf, 1, 9});
-  // Extended force: ghost rows stay distinct for LAMMPS reverse-comm fold-back.
-  output_map["energy_derv_r"] = force_pub.reshape({nf, nall, 1, 3});
-
-  if (atomic) {
-    const auto& atom_virial_pub = output_map.at("atom_virial");  // (N==nall, 9)
-    output_map["energy"] =
-        atom_energy_pub.index({Slice(0, nloc)}).reshape({nf, nloc, 1});
-    output_map["energy_derv_c"] = atom_virial_pub.reshape({nf, nall, 1, 9});
-  }
-}
-
-/**
- * @brief Native-spin twin of ``remap_graph_outputs_to_dense_keys_extended``:
- *        the MULTI-RANK (extended-region) graph-spin output remap.
- *
- * Built with ``fold_to_local=false``, the graph has ``N == nall`` nodes, so
- * ``force_mag`` is already the EXTENDED magnetic force -- one row per
- * extended atom.  Unlike the single-rank helper it must NOT zero-pad from
- * ``nloc`` to ``nall``: the rows are already there, and padding would both
- * truncate real ghost rows and mis-shape the tensor (the single-rank helper's
- * ``index_put_({0, Slice(0, nloc), 0}, force_mag_pub)`` fails outright when
- * ``force_mag_pub`` carries ``nall`` rows and ``nloc < nall``).
- *
- * Ghost magnetic-force rows stay distinct and are folded onto their owners by
- * the LAMMPS spin reverse-comm, exactly as ghost conservative-force rows are.
- *
- * @param[in,out] output_map Output tensor map (public keys in, internal keys
- *   added).
- * @param[in] nloc Number of local atoms (owned by this rank).
- * @param[in] nall Extended atom count (== N, the graph node count).
- * @param[in] atomic Whether atomic energy / virial were requested.
- */
-inline void remap_graph_spin_outputs_to_dense_keys_extended(
-    std::map<std::string, torch::Tensor>& output_map,
-    const std::int64_t nloc,
-    const std::int64_t nall,
-    const bool atomic) {
-  const std::int64_t nf = 1;
-  remap_graph_outputs_to_dense_keys_extended(output_map, nloc, nall, atomic);
-  const auto& force_mag_pub = output_map.at("force_mag");  // (N==nall, 3)
-  output_map["energy_derv_r_mag"] = force_mag_pub.reshape({nf, nall, 1, 3});
 }
 
 }  // namespace deepmd

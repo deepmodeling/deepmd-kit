@@ -46,11 +46,18 @@ def _register_descriptor() -> None:
     )
 
     # Plugin initialization can itself query a built-in class.
-    BaseDescriptor.register("external")(BaseDescriptor.get_class_by_type("se_e2_a"))
+    @BaseDescriptor.register("external")
+    class ExternalDescriptor(BaseDescriptor.get_class_by_type("se_e2_a")):
+        def serialize(self) -> dict:
+            return {**super().serialize(), "type": "external"}
+
     descrpt_args_plugin.register("external")(descrpt_se_a_args)
 
 
 def _check_descriptor(plugin: Mock) -> None:
+    import pytest
+    import torch
+
     from deepmd.pt_expt.descriptor import (
         BaseDescriptor,
         DescrptSeA,
@@ -67,7 +74,43 @@ def _check_descriptor(plugin: Mock) -> None:
     assert second.emask is first.emask
     plugin.load.assert_not_called()
 
-    assert isinstance(BaseDescriptor(type="external", **params), DescrptSeA)
+    external = BaseDescriptor(type="external", **params)
+    assert isinstance(external, DescrptSeA)
+
+    from deepmd.pt_expt.model import (
+        BaseModel,
+        get_model,
+    )
+
+    # A backend-specific plugin can inherit the graph implementation and
+    # preserve its own type in a model record.
+    model = get_model(
+        {
+            "type_map": ["H"],
+            "descriptor": {
+                "type": "external",
+                "sel": [1],
+                "rcut": 6.0,
+                "rcut_smth": 0.5,
+                "seed": 5,
+            },
+            "fitting_net": {"type": "ener", "neuron": [4], "seed": 6},
+        }
+    )
+    restored = BaseModel.deserialize(model.serialize())
+    assert type(restored.get_descriptor()) is type(external)
+    device = next(model.parameters()).device
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64, device=device
+    )
+    atype = torch.zeros((1, 2), dtype=torch.int64, device=device)
+    torch.testing.assert_close(restored(coord, atype), model(coord, atype))
+
+    class MissingGraph(DescrptSeA):
+        call_graph = BaseDescriptor.call_graph
+
+    with pytest.raises(TypeError, match="call_graph"):
+        BaseDescriptor.register("missing_graph")(MissingGraph)
 
 
 if __name__ == "__main__":

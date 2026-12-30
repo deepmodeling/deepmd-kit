@@ -18,15 +18,11 @@ from deepmd.pt_expt.common import (
     torch_module,
 )
 from deepmd.pt_expt.execution.communication import (
-    exchange_extended_rows,
+    exchange_graph_rows,
 )
 
 if TYPE_CHECKING:
     import torch
-
-    from deepmd.dpmodel.descriptor.descriptor import (
-        FeatureMapping,
-    )
 
 
 @torch_module
@@ -53,32 +49,9 @@ class RepFlowLayer(RepFlowLayerDP):
 
 @torch_module
 class DescrptBlockRepflows(DescrptBlockRepflowsDP):
-    """pt_expt wrapper for the RepFlow descriptor block."""
+    """Exchange RepFlow node features between owners and their halo sites."""
 
-    def _exchange_ghosts(
-        self,
-        node_ebd: torch.Tensor,
-        feature_mapping: FeatureMapping | None,
-        comm_dict: dict | None,
-        nall: int,
-        nloc: int,
-    ) -> torch.Tensor:
-        if comm_dict is None:
-            return super()._exchange_ghosts(
-                node_ebd,
-                feature_mapping,
-                comm_dict,
-                nall,
-                nloc,
-            )
-        if self.use_loc_mapping:
-            raise RuntimeError(
-                "DescrptBlockRepflows._exchange_ghosts: comm_dict is "
-                "set but use_loc_mapping=True. Multi-rank parallel "
-                "inference requires use_loc_mapping=False so per-layer "
-                "ghost exchange is meaningful."
-            )
-        return exchange_extended_rows(node_ebd, comm_dict, nall, nloc)
+    _exchange_ghosts_graph = staticmethod(exchange_graph_rows)
 
 
 # Explicit converters take precedence over a generic wrapper cached before

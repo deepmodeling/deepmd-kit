@@ -148,6 +148,7 @@ def test_presets_preserve_field_validation(
     "model_type,fitting",
     [
         ("SeZM", {"type": "dpa4_ener", "seed": 4}),
+        ("dpa4", {"type": "property", "property_name": "gap", "task_dim": 1}),
         ("standard", {"type": "property", "property_name": "charge", "task_dim": 4}),
     ],
 )

@@ -60,6 +60,7 @@ class Batch(NamedTuple):
             box.reshape(self.frames, 9) if box is not None else None,
             data.get("n_node"),
             spin=data.get("spin") if model.has_spin() else None,
+            grid=data.get("grid"),
         )
 
 

@@ -30,26 +30,15 @@ class DensityTester(ModelTester):
     def add_data_requirements(self, data: DeepmdData) -> None:
         """Declare the labels a density test consumes."""
         super().add_data_requirements(data)
-        # The grid and the density are defined on grid points rather than on
-        # atoms, and their extent (ngrid) is not known until the data is
-        # loaded. They are declared frame-major so the loader keeps the
-        # (nframes, ngrid, ndof) layout without reshaping to natoms.
-        data.add(
-            "grid",
-            3,
-            atomic=False,
-            must=True,
-            high_prec=True,
-            special_shape="frame_major",
-        )
-        data.add(
-            "density",
-            1,
-            atomic=False,
-            must=True,
-            high_prec=True,
-            special_shape="frame_major",
-        )
+        for key, width in (("grid", 3), ("density", 1)):
+            data.add(
+                key,
+                width,
+                atomic=False,
+                must=True,
+                high_prec=True,
+                special_shape="frame_major",
+            )
 
     def evaluate_chunk(
         self,
@@ -59,12 +48,21 @@ class DensityTester(ModelTester):
     ) -> dict[str, tuple[float, float]]:
         """Evaluate one chunk of a density test."""
         nframes = test_data["box"].shape[0]
-        # DeepDensity.eval requires the grid-point axis even for flat labels.
         grid = test_data["grid"].reshape(nframes, -1, 3)
-        prediction = evaluate_batch(self.dp, data, test_data, grid=grid).reshape(
-            nframes, -1
+        outputs = evaluate_batch(
+            self.dp,
+            data,
+            test_data,
+            evaluate=self.dp._eval_grid,
+            grid=grid,
+            atomic=True,
         )
-        label = test_data["density"].reshape(nframes, -1)
+        prediction = outputs["density"]
+        label = test_data["density"].reshape(prediction.shape)
+        # A query with no neighbors is valid unless the model excludes its center.
+        mask = outputs["mask"].astype(bool, copy=False)
+        if not mask.any():
+            return {}
 
         if context.detail_path is not None:
             _write_per_frame_details(
@@ -72,8 +70,11 @@ class DensityTester(ModelTester):
                 suffix="density",
                 reference=label,
                 prediction=prediction,
+                mask=mask,
             )
 
+        if not mask.all():
+            prediction, label = prediction[mask], label[mask]
         return compute_error_stat(prediction, label).as_weighted_average_errors(
             "mae_density", "rmse_density"
         )

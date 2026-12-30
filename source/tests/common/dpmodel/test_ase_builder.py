@@ -278,48 +278,97 @@ class TestAseCarryAll(unittest.TestCase):
         flat_atype = atype.reshape(-1)
         assert np.all(flat_atype[ei[0]] >= 0) and np.all(flat_atype[ei[1]] >= 0)
 
-    def test_dense_ase_reuses_complete_neighborhoods(self) -> None:
-        """Only real neighbors inside the cutoff can occupy the single slot."""
+    def test_ase_reuses_complete_neighborhoods(self) -> None:
+        """Cached images retain ASE row order and screen current distances."""
         from ase.neighborlist import (
             NewPrimitiveNeighborList,
         )
 
-        from deepmd.infer.nlist_builder import (
-            DenseNeighborList,
+        from deepmd.dpmodel.neighbor.graph.ase_builder import (
+            ase_candidates,
         )
 
-        builder = DenseNeighborList(2.0, [1], mixed_types=True)
+        def neighbors(
+            search: NewPrimitiveNeighborList,
+            positions: np.ndarray,
+            types: np.ndarray,
+            cell: np.ndarray | None = None,
+        ) -> np.ndarray:
+            dst, src, _, _, distance = ase_candidates(
+                search, positions, types, cell, 2.0
+            )
+            return np.stack((dst, src))[:, np.isfinite(distance)]
+
         nl = NewPrimitiveNeighborList(2.0, skin=0.3)
-        coords = np.array([[[0.0, 0, 0], [0.5, 0, 0], [1.0, 0, 0]]])
-        types = np.array([[0, -1, 0]])
-        nl.update(np.zeros(3, dtype=bool), np.zeros((3, 3)), coords[0])
-        neighbors = builder.build_ase(nl, coords, None, types)[2]
-        np.testing.assert_array_equal(neighbors, [[[2], [-1], [0]]])
+        coords = np.array([[0.0, 0, 0], [0.5, 0, 0], [1.0, 0, 0]])
+        types = np.array([0, -1, 0])
+        nl.update(np.zeros(3, dtype=bool), np.zeros((3, 3)), coords)
+        np.testing.assert_array_equal(neighbors(nl, coords, types), [[0, 2], [2, 0]])
 
         # Both atoms can move within the skin and close a gap larger than it.
-        pair = np.array([[[0.0, 0, 0], [2.4, 0, 0]]])
-        types = np.array([[0, 0]])
-        neighbors = builder.build_ase(nl, pair, None, types)[2]
-        np.testing.assert_array_equal(neighbors, [[[-1], [-1]]])
+        pair = np.array([[0.0, 0, 0], [2.4, 0, 0]])
+        types = np.array([0, 0])
+        self.assertEqual(neighbors(nl, pair, types).shape, (2, 0))
         builds = nl.nupdates
-        pair[0, :, 0] += [0.25, -0.25]
-        neighbors = builder.build_ase(nl, pair, None, types)[2]
-        np.testing.assert_array_equal(neighbors, [[[1], [0]]])
+        pair[:, 0] += [0.25, -0.25]
+        np.testing.assert_array_equal(neighbors(nl, pair, types), [[0, 1], [1, 0]])
         self.assertEqual(nl.nupdates, builds)
 
         # Evaluators supply Cartesian positions even when the caller configured
         # ASE for fractional coordinates.
         scaled = NewPrimitiveNeighborList(2.0, skin=0.1, use_scaled_positions=True)
-        pair = np.array([[[1.0, 0.0, 0.0], [1.8, 0.0, 0.0]]])
-        neighbors = builder.build_ase(scaled, pair, np.eye(3)[None] * 5, types)[2]
-        np.testing.assert_array_equal(neighbors, [[[1], [0]]])
+        pair = np.array([[1.0, 0.0, 0.0], [1.8, 0.0, 0.0]])
+        np.testing.assert_array_equal(
+            neighbors(scaled, pair, types, np.eye(3) * 5), [[0, 1], [1, 0]]
+        )
 
         # With fewer pairs than atoms, ASE sorting may interleave centers.
-        sparse = np.zeros((1, 8, 3))
-        sparse[0, :, 0] = [0, 5, 5.25, 15, 20, 25, 30, 0.25]
+        sparse = np.zeros((8, 3))
+        sparse[:, 0] = [0, 5, 5.25, 15, 20, 25, 30, 0.25]
         nl = NewPrimitiveNeighborList(2.0, sorted=True)
-        neighbors = builder.build_ase(nl, sparse, None, np.zeros((1, 8), dtype=int))[2]
-        np.testing.assert_array_equal(neighbors[0, :, 0], [7, 2, 1, -1, -1, -1, -1, 0])
+        np.testing.assert_array_equal(
+            neighbors(nl, sparse, np.zeros(8, dtype=int)), [[0, 1, 2, 7], [7, 2, 1, 0]]
+        )
+
+
+@pytest.mark.parametrize("skin", [0.1, 0.6])
+def test_bounded_ase_distance_ties(skin: float) -> None:
+    """The last slot follows image and owner order across ASE list rebuilds."""
+    from ase.neighborlist import (
+        NewPrimitiveNeighborList,
+    )
+
+    from deepmd.dpmodel.neighbor.graph import (
+        build_bounded_graph,
+    )
+    from deepmd.dpmodel.neighbor.graph.ase_builder import (
+        ase_image_edges,
+    )
+
+    search = NewPrimitiveNeighborList(1.0, skin=skin)
+    types = np.array([[0, 1, 0, 1, 0]])
+    box = np.diag([9.0, 8.0, 7.0])[None]
+    coords = np.array([[0, 0, 0], [0, 0.45, 0], [0, 0, 0.75], [1, 0, 0], [-1, 0, 0]])
+    # At x=2 and x=3 both tied atoms are local. At x=8 atom 3 is an
+    # image, so local atom 4 precedes it despite its larger owner index.
+    for shift, dx, last in (
+        (2, 0, 3),
+        (3, 0, 3),
+        (3, -(2**-20), 3),
+        (3, 2**-20, 4),
+        (8, 0, 4),
+    ):
+        positions = coords[None] + shift
+        positions[0, 3, 0] += dx
+        edges = ase_image_edges(search, positions, types, box, 3.0, limit=3)
+        expected = build_bounded_graph(
+            positions, types, box, 3.0, 3, edge_dtype=positions.dtype
+        )
+        np.testing.assert_array_equal(edges.src[edges.dst == 0], [1, 2, last])
+        np.testing.assert_array_equal([edges.src, edges.dst], expected.edge_index)
+        np.testing.assert_array_equal(
+            edges.images - edges.centers[edges.dst], expected.edge_vec
+        )
 
 
 @pytest.mark.parametrize("packed", [False, True])

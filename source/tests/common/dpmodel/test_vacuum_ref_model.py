@@ -4,9 +4,8 @@
 With ``vacuum_ref`` in the fitting, an isolated atom contributes exactly the
 bias of its type, and the energy of a cluster equals the energy of the same
 model without the reference minus, for every atom, the network output of an
-isolated atom of its type. The dense neighbor-list route evaluates the vacuum
-descriptor on single-atom frames; the graph route carries one reference node
-per type through the same descriptor call.
+isolated atom of its type. The graph contains one reference node per type
+for both bounded and full neighborhoods.
 """
 
 import numpy as np
@@ -61,7 +60,7 @@ def make_model(kind: str, vacuum_ref: bool, preset: bool = True) -> EnergyModel:
 
 
 def atom_energies(
-    model: EnergyModel, coord: np.ndarray, atype: np.ndarray, method: str
+    model: EnergyModel, coord: np.ndarray, atype: np.ndarray, method: str | None
 ) -> np.ndarray:
     ret = model.call_common(coord, atype, None, neighbor_graph_method=method)
     return ret["energy"][..., 0]
@@ -82,9 +81,11 @@ def test_non_spin_model_ignores_unused_spin(vacuum_ref: bool) -> None:
 
 @pytest.mark.parametrize(
     "kind, method",
-    [("se_e2_a", "legacy"), ("dpa1", "dense")],  # dense nlist route / graph route
+    [("se_e2_a", None), ("dpa1", "dense")],
 )
-def test_isolated_atoms_and_reference_subtraction(kind: str, method: str) -> None:
+def test_isolated_atoms_and_reference_subtraction(
+    kind: str, method: str | None
+) -> None:
     rng = np.random.default_rng(0)
     coord = rng.normal(size=(2, 6, 3)) * 1.2
     atype = np.array([[0, 1, 1, 0, 1, 0], [1, 1, 0, 0, 1, 0]])
@@ -110,9 +111,9 @@ def test_isolated_atoms_and_reference_subtraction(kind: str, method: str) -> Non
 
 @pytest.mark.parametrize(
     "kind, method",
-    [("se_e2_a", "legacy"), ("dpa1", "dense")],  # dense nlist route / graph route
+    [("se_e2_a", None), ("dpa1", "dense")],
 )
-def test_fold_reproduces_the_referenced_model(kind: str, method: str) -> None:
+def test_fold_reproduces_the_referenced_model(kind: str, method: str | None) -> None:
     """Folding the reference into the bias keeps every energy and drops the rows."""
     rng = np.random.default_rng(1)
     coord = rng.normal(size=(2, 6, 3)) * 1.2
@@ -140,9 +141,11 @@ def test_fold_reproduces_the_referenced_model(kind: str, method: str) -> None:
 
 @pytest.mark.parametrize(
     "kind, method",
-    [("se_e2_a", "legacy"), ("dpa1", "dense")],  # dense nlist route / graph route
+    [("se_e2_a", None), ("dpa1", "dense")],
 )
-def test_without_preset_the_output_is_not_referenced(kind: str, method: str) -> None:
+def test_without_preset_the_output_is_not_referenced(
+    kind: str, method: str | None
+) -> None:
     """A bias fitted from the data is no isolated-atom energy, so the output stays plain."""
     rng = np.random.default_rng(1)
     coord = rng.normal(size=(2, 6, 3)) * 1.2

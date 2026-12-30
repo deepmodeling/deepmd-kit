@@ -37,7 +37,9 @@ from deepmd.main import (
     main,
 )
 from deepmd.pt_expt.export.serialization import (
+    deserialize_model,
     deserialize_to_file,
+    serialize_from_file,
     serialize_model,
 )
 from deepmd.pt_expt.infer.auto_batch_size import (
@@ -413,6 +415,16 @@ def test_dpa4_command_reads_the_conditions_of_the_system(
     assert np.abs(conditioned - defaults).max() > 1e-2 * np.abs(defaults).max()
 
 
+_SE_A_DESCRIPTOR = {
+    "type": "se_e2_a",
+    "sel": [1, 1],
+    "rcut": 4.0,
+    "rcut_smth": 0.5,
+    "neuron": [4, 8],
+    "axis_neuron": 4,
+    "precision": "float64",
+    "seed": 1,
+}
 _DPA1_DESCRIPTOR = {
     "type": "dpa1",
     "sel": 30,
@@ -452,6 +464,75 @@ _DPA2_DESCRIPTOR = {
 }
 
 
+def test_linear_embedding_provider(tmp_path: Path) -> None:
+    """Only a learned term supplies features, even when a table comes first."""
+    table = tmp_path / "pair.txt"
+    np.savetxt(table, [[0, 1], [1, 0.5], [2, 0.25], [3, 0]])
+    pair = {"type": "pairtab", "tab_file": str(table), "rcut": 3.0, "sel": 8}
+    params = {"type": "linear_ener", "type_map": ["O"], "models": [pair]}
+    model = get_model(params).eval()
+    record = serialize_model(model, None)
+    assert record["supports_embedding"] is False
+    # A portable declaration cannot supply features missing from the model.
+    record["supports_embedding"] = True
+    path = str(tmp_path / "pair.pte")
+    deserialize_to_file(path, record, with_comm=False)
+    assert serialize_from_file(path)["supports_embedding"] is False
+    args = (_COORDS[:1], None, np.zeros_like(_ATYPES[0]))
+    with pytest.raises(NotImplementedError, match="eval_embedding"):
+        PtExptDeepEval(record, model.model_output_def()).eval_embedding(*args)
+
+    learned = {
+        "descriptor": _DPA1_DESCRIPTOR,
+        "fitting_net": {"neuron": [8], "seed": 1},
+    }
+    model = get_model({**params, "models": [pair, learned]}).eval()
+    evaluator = PtExptDeepEval(model, model.model_output_def())
+    assert evaluator.eager_record()["supports_embedding"] is True
+    descriptor, hidden, total = evaluator.eval_embedding(*args, dtype="native")
+    np.testing.assert_allclose(evaluator.eval_descriptor(*args), descriptor)
+    np.testing.assert_allclose(evaluator.eval_fitting_last_layer(*args), hidden)
+    np.testing.assert_allclose(total, hidden.sum(axis=1))
+
+
+def test_unimol_embedding_depends_on_fitting() -> None:
+    """Only the energy fitting provides a shared output layer input."""
+    params = {
+        "type_map": ["O", "H"],
+        "descriptor": {
+            "type": "unimol",
+            "encoder_layers": 1,
+            "encoder_embed_dim": 8,
+            "encoder_ffn_embed_dim": 16,
+            "encoder_attention_heads": 2,
+            "virtual_token_position": "origin",
+            "seed": 1,
+        },
+        "fitting_net": {"type": "unimol_pretrain", "attention_heads": 2, "seed": 1},
+    }
+    model = get_model(params).eval()
+    record = serialize_model(model, None)
+    assert record["supports_embedding"] is False
+    evaluator = PtExptDeepEval(record, model.model_output_def())
+    args = (_COORDS[:1], None, _ATYPES[0])
+    assert evaluator.eval_descriptor(*args).shape == (1, 6, 8)
+    with pytest.raises(NotImplementedError, match="eval_embedding"):
+        evaluator.eval_embedding(*args)
+
+    params["fitting_net"] = {"neuron": [], "seed": 1}
+    model = get_model(params).eval()
+    evaluator = PtExptDeepEval(model, model.model_output_def())
+    descriptor, hidden, _ = evaluator.eval_embedding(*args, dtype="native")
+    np.testing.assert_allclose(hidden, descriptor)
+
+
+def test_spin_embedding_record() -> None:
+    """A spin-conditioned model cannot extract embeddings from geometry alone."""
+    spin = {"scheme": "native", "use_spin": [True, False, False]}
+    model = get_model({**_DPA4C_CONFIG, "spin": spin}).eval()
+    assert serialize_model(model, None)["supports_embedding"] is False
+
+
 @pytest.mark.parametrize(
     "descriptor", [_DPA1_DESCRIPTOR, _DPA2_DESCRIPTOR], ids=["dpa1", "dpa2"]
 )
@@ -467,7 +548,7 @@ def test_bounded_embedding_round_trip(descriptor: dict, tmp_path: Path) -> None:
     model = get_model(copy.deepcopy(params)).eval()
     output_def = model.model_output_def()
     record = serialize_model(model, params)
-    record.update(lower_input_kind="nlist", bounded_neighbors=True)
+    record["bounded_neighbors"] = True
     # Periodic images in the smaller cell exceed the selection limits.
     args = (_COORDS[:1] / 2, _CELLS[:1] / 2, _ATYPES[0])
     original = PtExptDeepEval(record, output_def)
@@ -475,11 +556,15 @@ def test_bounded_embedding_round_trip(descriptor: dict, tmp_path: Path) -> None:
     full = PtExptDeepEval(model, output_def).eval_descriptor(*args)
     assert not np.allclose(expected[0], full)
     snapshot = original.eager_record()
+    assert snapshot["supports_embedding"] is True
+    assert snapshot["lower_input_kind"] == "graph"
+    assert snapshot["bounded_neighbors"]
     path = str(tmp_path / "bounded.pte")
     deserialize_to_file(path, snapshot, with_comm=False)
+    assert serialize_from_file(path)["supports_embedding"] is True
     for source in (snapshot, path):
         restored = PtExptDeepEval(source, output_def)
-        assert restored.metadata["lower_input_kind"] == "nlist"
+        assert restored.metadata["lower_input_kind"] == "graph"
         assert restored.metadata["bounded_neighbors"]
         _assert_embeddings_close(
             restored.eval_embedding(*args, dtype="native"), expected
@@ -487,32 +572,47 @@ def test_bounded_embedding_round_trip(descriptor: dict, tmp_path: Path) -> None:
 
     model.get_descriptor().disable_graph_lower()
     disabled = PtExptDeepEval(serialize_model(model, params), output_def)
+    _assert_embeddings_close(disabled.eval_embedding(*args, dtype="native"), expected)
     np.testing.assert_allclose(disabled.eval_descriptor(*args), expected[0])
-    with pytest.raises(NotImplementedError, match="neighbor-graph"):
-        disabled.eval_embedding(*args)
+
+    snapshot["supports_embedding"] = False
+    for source in (snapshot, deserialize_model(snapshot).eval()):
+        restricted = PtExptDeepEval(source, output_def)
+        assert restricted.eager_record()["supports_embedding"] is False
+        np.testing.assert_allclose(restricted.eval_descriptor(*args), expected[0])
+        with pytest.raises(NotImplementedError, match="neighbor-graph"):
+            restricted.eval_embedding(*args)
 
 
 @pytest.mark.parametrize(
-    ("descriptor", "fitting_type"),
+    ("descriptor", "fitting_type", "atom_exclude_types"),
     [
-        pytest.param(_DPA2_DESCRIPTOR, "ener", id="dpa2-energy"),
-        pytest.param(_DPA1_DESCRIPTOR, "dipole", id="dpa1-dipole"),
-        pytest.param(_DPA1_DESCRIPTOR, "polar", id="dpa1-polar"),
+        pytest.param(_SE_A_DESCRIPTOR, "ener", [1], id="se-a-energy"),
+        pytest.param(_DPA2_DESCRIPTOR, "ener", [], id="dpa2-energy"),
+        pytest.param(_DPA1_DESCRIPTOR, "dipole", [], id="dpa1-dipole"),
+        pytest.param(_DPA1_DESCRIPTOR, "polar", [], id="dpa1-polar"),
     ],
 )
 def test_graph_descriptors_and_tensor_fittings(
-    descriptor: dict, fitting_type: str, tmp_path: Path
+    descriptor: dict,
+    fitting_type: str,
+    atom_exclude_types: list[int],
+    tmp_path: Path,
 ) -> None:
     """Compare real atoms and structural sums with independent CPU predictions.
 
     The reference evaluator at ff78ea256 reads these perturbed weights via
     the portable model record and evaluates the two frames in double precision.
     Dipole and polarizability share the same hidden layers and input features.
+    In the first frame both nearest neighbors of each oxygen are hydrogens.
+    SE-A selects candidates before assigning type slots, leaving the oxygen
+    slot vacant despite the other oxygen being in range.
     """
     model_params = _normalize_model(
         {
             "type_map": ["O", "H"],
             "descriptor": descriptor,
+            "atom_exclude_types": atom_exclude_types,
             "fitting_net": {
                 "type": fitting_type,
                 "neuron": [8, 8],
@@ -539,7 +639,11 @@ def test_graph_descriptors_and_tensor_fittings(
     _assert_embeddings_close(
         (actual[0][real], actual[1][real], actual[2]), expected, rtol=1e-10, atol=1e-12
     )
-    np.testing.assert_allclose(actual[2], actual[1].sum(axis=1), rtol=1e-12, atol=1e-12)
+    excluded = np.isin(_ATYPES, atom_exclude_types)
+    if atom_exclude_types:
+        assert np.abs(actual[1][excluded]).max() > 1e-3
+    counted = np.where((real & ~excluded)[..., None], actual[1], 0.0)
+    np.testing.assert_allclose(actual[2], counted.sum(axis=1), rtol=1e-12, atol=1e-12)
 
 
 class TestDPA4CEmbedding:
@@ -817,26 +921,3 @@ def test_multiblock_canonical_metadata_keeps_the_embedding_graph_generic(
     actual = dp.eval_embedding(_COORDS[:1], _CELLS[:1], _ATYPES[0])
     # The fp32 graph reductions need not be bitwise repeatable on CUDA.
     _assert_embeddings_close(actual, expected, rtol=1e-6, atol=1e-6)
-
-
-def test_rejects_a_model_without_graph_forward(tmp_path: "os.PathLike[str]") -> None:
-    """A model that is not evaluated on the neighbor graph has no embedding."""
-    model_params = _normalize_model(
-        {
-            "type_map": ["O", "H"],
-            "descriptor": {
-                "type": "se_e2_a",
-                "sel": [8, 8],
-                "rcut": 4.0,
-                "rcut_smth": 0.5,
-                "neuron": [4, 8],
-                "axis_neuron": 4,
-                "seed": 1,
-            },
-            "fitting_net": {"neuron": [8], "seed": 1},
-        }
-    )
-    model = get_model(copy.deepcopy(model_params)).eval()
-    dp = DeepPot(_save_checkpoint(model, model_params, os.path.join(tmp_path, "se.pt")))
-    with pytest.raises(NotImplementedError, match="neighbor-graph"):
-        dp.eval_embedding(_COORDS[:1], _CELLS[:1], _ATYPES[0])

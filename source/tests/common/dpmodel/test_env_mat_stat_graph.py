@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Input statistics use bounded neighborhoods and count vacant slots as zeros."""
 
+from pathlib import (
+    Path,
+)
+
 import array_api_strict
 import numpy as np
 import pytest
@@ -24,6 +28,9 @@ from deepmd.dpmodel.stats.env_mat import (
 )
 from deepmd.dpmodel.stats.environment import (
     StatItem,
+)
+from deepmd.utils.path import (
+    DPPath,
 )
 
 
@@ -75,15 +82,10 @@ def test_input_stats_match_dense_environment(
     else:
         sel = [10, 10] if radial_only else [1, 1]
         descriptor = descriptor_type(6.0, 0.5, sel, exclude_types=exclude_types)
-    systems = [{**sample, "pair_exclude_types": pair_exclude_types}]
-    descriptor.compute_input_stats(systems)
+    descriptor.compute_input_stats(
+        [{**sample, "pair_exclude_types": pair_exclude_types}]
+    )
     mean, stddev = descriptor.get_stat_mean_and_stddev()
-
-    # DPA1 samples compact edges. The SE descriptors use padded rows.
-    if not radial_only:
-        other = EnvMatStatSe(descriptor, use_graph=descriptor_type is not DescrptDPA1)
-        other.compute_stats(systems)
-        np.testing.assert_allclose(other(), (mean, stddev), rtol=1e-15, atol=1e-15)
 
     coord_ext, atype_ext, _, nlist = extend_input_and_build_neighbor_list(
         sample["coord"],
@@ -109,18 +111,40 @@ def test_input_stats_match_dense_environment(
             stddev[i, :, 0], radial.std(), rtol=1e-15, atol=1e-15
         )
         if not radial_only:
-            _assert_moments(other.stats[f"r_{i}"], radial)
             angular = rows[..., 1:]
             _assert_moments(descriptor.stats[f"a_{i}"], angular)
-            _assert_moments(other.stats[f"a_{i}"], angular)
             np.testing.assert_array_equal(mean[i, :, 1:], 0.0)
             np.testing.assert_allclose(
                 stddev[i, :, 1:], angular.std(), rtol=1e-15, atol=1e-15
             )
 
 
-@pytest.mark.parametrize("use_graph", [False, True])
-def test_dpa1_block_accepts_missing_box_for_nonperiodic_sample(use_graph: bool) -> None:
+def test_cached_statistics_distinguish_radial_parameters(tmp_path: Path) -> None:
+    """Each block sharing a cache must use its own cutoff and denominator."""
+    sample = {
+        "coord": np.array([[[0.0, 0.0, 0.0], [3.5, 0.0, 0.0]]]),
+        "atype": np.array([[0, 0]]),
+    }
+    path = DPPath(str(tmp_path), "a")
+    for rcut, smooth, protection in (
+        (4.0, 3.0, 0.0),
+        (4.0, 3.0, 0.125),
+        (4.001, 3.0, 0.0),
+        (4.0, 3.001, 0.0),
+    ):
+        descriptor = DescrptDPA1(
+            rcut, smooth, 2, ntypes=1, attn_layer=0, env_protection=protection
+        )
+        descriptor.compute_input_stats([sample], path)
+        mean, _ = descriptor.get_stat_mean_and_stddev()
+        # Each center has one neighbor in the switching region and one vacancy.
+        u = (3.5 - smooth) / (rcut - smooth)
+        switch = 1 - 10 * u**3 + 15 * u**4 - 6 * u**5
+        expected = switch / (2 * (3.5 + protection))
+        np.testing.assert_allclose(mean[..., 0], expected, rtol=1e-14)
+
+
+def test_dpa1_block_accepts_missing_box_for_nonperiodic_sample() -> None:
     """A missing box key and an explicit None both denote a nonperiodic system."""
     descriptor = DescrptDPA1(6.0, 0.5, 20, ntypes=2, attn_layer=0).se_atten
     sample = {
@@ -128,9 +152,9 @@ def test_dpa1_block_accepts_missing_box_for_nonperiodic_sample(use_graph: bool) 
         for key, value in _sample().items()
         if key != "box"
     }
-    missing = EnvMatStatSe(descriptor, use_graph=use_graph)
+    missing = EnvMatStatSe(descriptor)
     missing.load_or_compute_stats([sample])
-    explicit = EnvMatStatSe(descriptor, use_graph=use_graph)
+    explicit = EnvMatStatSe(descriptor)
     explicit.load_or_compute_stats([{**sample, "box": None}])
     np.testing.assert_array_equal(missing(), explicit())
 

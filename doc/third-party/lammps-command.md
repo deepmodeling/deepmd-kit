@@ -32,6 +32,12 @@ The most commonly used units are `metal`, since the internal units of distance, 
 
 For the `deepmd` pair style, LAMMPS converts quantities automatically when using `real` or `si`.
 
+[`compute deeptensor/atom`](#compute-deeptensoratom) multiplies every
+dipole and polarizability component by the length of one ångström in
+LAMMPS units. This factor is 1 for `metal` and `real` and `1e-10` for `si`.
+For quantities such as a polarizability in Å³, divide the output by this
+factor to recover the training units before converting to the desired units.
+
 ## Enable DeePMD-kit plugin (plugin mode)
 
 For the [SDK plugin](../install/install-lammps.md#install-lammps-plugin-mode),
@@ -122,7 +128,7 @@ Every element selected by `pair_coeff` must have the same index in every
 model's type map. Elements not selected by the simulation may differ.
 On CUDA, `deepmd/kk` and `dpa4spin/kk` load their models on the device selected by Kokkos. These Kokkos pair styles require a CUDA execution space.
 
-For `deepmd/kk`, freeze a graph model to `.pt2` on CUDA and set `atom_modify map yes` before reading the system. Use `deepmd` for models with fixed-size neighbor lists.
+For `deepmd/kk`, freeze a model with a full neighborhood to `.pt2` on CUDA and set `atom_modify map yes` before reading the system. Use `deepmd` for models that limit the neighbor count.
 
 For model deviation with `deepmd/kk`, freeze every model on CUDA with the same cutoff, graph format and edge-vector precision. Use either models that all include a long-range module or models that all omit it.
 
@@ -315,6 +321,54 @@ compute ID group-ID deepmd/fparam/dedn source [delta]
 - This path currently requires `pair_style deepmd` with one model and one frame-parameter
   dimension. The model only needs to accept that scalar frame parameter.
 
+## compute `deeptensor/atom`
+
+Use a frozen [dipole or polarizability model](../model/train-fitting-tensor.md)
+to compute per-atom tensors without changing the forces. Choose a model
+without spin, frame parameters or atomic parameters.
+
+```lammps
+compute ID group-ID deeptensor/atom model.pt2
+```
+
+Number LAMMPS atom types in the order of the tensor model's `type_map`.
+For example, `["O", "H"]` requires type 1 for oxygen and type 2 for hydrogen.
+The compute ignores element names in `pair_coeff`.
+
+To evaluate a single frame after reading the system, use `pair_style zero`
+with the tensor model's cutoff. The
+[water dipole example](../../examples/water_tensor/dipole/dipole_input.json)
+uses a cutoff of 4 Å. With `units metal`, run
+
+```lammps
+pair_style zero 4.0
+pair_coeff * *
+compute dipole all deeptensor/atom dipole.pt2
+dump moments all custom 100 water.dump id type c_dipole[1] c_dipole[2] c_dipole[3]
+run 0
+```
+
+The per-atom array has three columns (`x y z`) for a dipole or nine
+(`xx xy xz yx yy yz zx zy zz`) for a polarizability. Atoms outside the
+group still contribute as neighbors. Their rows and the rows of atom types
+excluded by the model are zero. See [units](#units) for output scaling.
+
+During MD, keep the pair style that supplies the forces. Use
+`comm_style brick` and a `bin` or `nsq` neighbor list. If the pair cutoff
+is shorter than the tensor model's cutoff or there is no pair style,
+set `comm_modify cutoff` to at least the model cutoff plus the neighbor
+skin in LAMMPS units. For type-dependent pair cutoffs, use LAMMPS
+4 Feb 2025 or newer, or the 29 Aug 2024 stable series from Update 2.
+
+Keep all neighbors required by the model. Restrictions from
+`neigh_modify include`, `neigh_modify exclude`, `comm_modify group` or
+zero `special_bonds` weights can remove required neighbors.
+
+For message-passing tensor models, use one MPI rank and set
+`atom_modify map yes` before reading the system. With a
+[full neighborhood](../freeze/freeze.md#choose-the-neighborhood), these
+models require a system without ghost atoms.
+
 ## Combine with other commands
 
 ### Long-range interaction
@@ -343,15 +397,7 @@ $$dvatom=-\sum_{m}( \mathbf{r}_n- \mathbf{r}_m) \frac{de_m}{d\mathbf{r}_n}$$
 
 Where $\mathbf{r}_n$ is the atomic position of nth atom, $\mathbf{v}_n$ velocity of the atom and $\frac{de_m}{d\mathbf{r}_n}$ the derivative of the atomic energy.
 
-Graph models frozen to `.pt2` include per-atom virials automatically.
-For a fixed-size neighbor list, include `--atomic-virial` at freeze time
-before using `compute pe/atom` or `compute centroid/stress/atom`. Forces
-and the total virial do not require this option.
-
-```bash
-dp freeze -c model.pt -o model.pt2 --atomic-virial
-```
-
+Frozen `.pt2` energy models include per-atom virials.
 In LAMMPS, request the per-atom stress with `centroid/stress/atom`.
 
 ```lammps

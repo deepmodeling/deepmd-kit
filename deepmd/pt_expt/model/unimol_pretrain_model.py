@@ -2,9 +2,6 @@
 from deepmd.dpmodel.atomic_model import (
     DPUniMolAtomicModel,
 )
-from deepmd.dpmodel.model.unimol_pretrain_model import (
-    UniMolPretrainModel as UniMolPretrainModelDP,
-)
 from deepmd.pt_expt.common import (
     auto_wrapped_class,
 )
@@ -23,4 +20,3 @@ class UniMolPretrainModel(DPModel):
 
     output_kind = "unimol_pretrain"
     atomic_model_cls = auto_wrapped_class(DPUniMolAtomicModel)
-    forward = UniMolPretrainModelDP.call

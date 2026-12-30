@@ -62,16 +62,16 @@ def compute_exp_sw(
        w(r)=\exp\!\left[-\exp\!\left(\frac{20}{r_s}
        (\bar r-r_s)\right)\right].
     """
-    if rmin >= rmax:
-        raise ValueError("rmin should be less than rmax.")
+    if not 0 < rmin < rmax:
+        raise ValueError("The exponential switch requires 0 < rmin < rmax.")
     xp = array_api_compat.array_namespace(distance)
+    slope = 20.0 / rmin
+    # exp(-exp(7)) and its derivatives underflow even in float64. Bounding
+    # the inner argument there avoids multiplying zero by infinity in backward.
+    upper = min(rmax, rmin + 7.0 / slope)
     distance = xp.where(distance < 0.0, xp.zeros_like(distance), distance)
-    distance = xp.where(distance > rmax, xp.full_like(distance, rmax), distance)
-    C = 20
-    a = C / rmin
-    b = rmin
-    exp_sw = xp.exp(-xp.exp(a * (distance - b)))
-    return exp_sw
+    distance = xp.where(distance > upper, xp.full_like(distance, upper), distance)
+    return xp.exp(-xp.exp(slope * (distance - rmin)))
 
 
 def _make_env_mat(

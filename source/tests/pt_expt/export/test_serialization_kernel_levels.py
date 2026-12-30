@@ -53,7 +53,7 @@ _INFER_LEVELS = (
         ("pte", "dpa4", "0", (None, "2", "0", "0")),
         ("pt2", "dpa1", "1", (None, "2", None, None)),
         ("pt2", "dpa4c", "1", (None, "2", None, None)),
-        ("pte", "dense", None, (None, None, None, None)),
+        ("pte", "se_e2_a", None, (None, None, None, None)),
     ],
 )
 def test_export_kernel_levels(
@@ -72,9 +72,10 @@ def test_export_kernel_levels(
         monkeypatch.delenv(name, raising=False)
     if explicit is not None:
         monkeypatch.setenv("DP_CUDA_INFER", explicit)
-    record = get_model(_config("dpa4" if kind == "SeZM" else kind)).serialize()
+    model = get_model(_config("dpa4" if kind == "SeZM" else kind))
+    record = serialization.serialize_model(model, None)
     if kind == "SeZM":
-        record["descriptor"]["type"] = "SeZM"
+        record["model"]["descriptor"]["type"] = "SeZM"
     deserialize = snapshot.deserialize_export_model
 
     def restore(data: dict) -> torch.nn.Module:
@@ -86,8 +87,8 @@ def test_export_kernel_levels(
     monkeypatch.setattr(snapshot, "deserialize_export_model", restore)
     export = snapshot.resolve_export(
         f"model.{suffix}",
-        {"model": record},
-        "nlist" if kind == "dense" else "graph",
+        record,
+        "graph",
         device=torch.device("cuda"),
     )
     with export.kernel_policy():
@@ -107,7 +108,7 @@ def test_dpa4_explicit_triton_cuda_levels_win(monkeypatch: pytest.MonkeyPatch) -
     for name, value in zip(_INFER_LEVELS, explicit, strict=True):
         monkeypatch.setenv(name, value)
     levels = snapshot.kernel_levels(
-        dpa4=True, aoti=True, graph=True, device=torch.device("cuda")
+        dpa4=True, aoti=True, bounded=False, device=torch.device("cuda")
     )
     assert levels == {"DP_CUTILE_INFER": "0", "DP_CUTE_INFER": "0"}
 
@@ -156,7 +157,7 @@ def test_target_policy_only_suppresses_incompatible_dpa4_accelerators(
         monkeypatch.setenv(name, "1")
 
     levels = snapshot.kernel_levels(
-        dpa4=dpa4, aoti=False, graph=False, device=torch.device(target)
+        dpa4=dpa4, aoti=True, bounded=not dpa4, device=torch.device(target)
     )
     effective = tuple(levels.get(name, os.environ[name]) for name in _INFER_LEVELS)
     assert effective == expected
@@ -220,16 +221,15 @@ def test_communication_artifact_is_optional(
         else contextlib.nullcontext()
     )
     training = {"optimizer": object(), "ema": object()}
-    compressed = {"model": {"compressed": True}, "training": training}
+    data["training"] = training
     with outcome:
         serialization.deserialize_to_file(
             str(output),
             data,
-            model_json_override=compressed,
             lower_kind="graph",
             **kwargs,
         )
-    assert compressed["training"] is training
+    assert data["training"] is training
     descriptor = data["model"]["descriptor"]["type"]
     assert any(
         str(output) in message
@@ -250,9 +250,9 @@ def test_communication_artifact_is_optional(
         assert list(tmp_path.iterdir()) == [output]
         return
     with zipfile.ZipFile(output) as archive:
-        assert json.loads(archive.read("model/extra/model.json")) == {
-            "model": {"compressed": True}
-        }
+        record = json.loads(archive.read("model/extra/model.json"))
+        assert record.keys() == {"model"}
+        assert record["model"]["descriptor"]["type"] == descriptor
         metadata = json.loads(archive.read("model/extra/metadata.json"))
         assert metadata["freeze_profile"] == [19, 0]
         assert not metadata["autotune_gemm"]
@@ -285,21 +285,18 @@ def test_hybrid_freeze_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     prepare = mock.Mock(return_value=tuned)
     monkeypatch.setattr(children[0], "prepare_cuda_freeze", prepare, raising=False)
-    assert aoti.prepare_cuda_freeze(model, graph=True) == aoti.CUDAFreezeProfile(
-        sample_atoms=127
-    )
+    assert aoti.prepare_cuda_freeze(model) == aoti.CUDAFreezeProfile(sample_atoms=127)
     prepare.assert_called_once_with()
 
     children[1] = children[0]
     prepare.reset_mock()
     shared = torch.nn.ModuleList([model.atomic_model.descriptor, children[0]])
-    assert aoti.prepare_cuda_freeze(shared, graph=True) == tuned
+    assert aoti.prepare_cuda_freeze(shared) == tuned
     prepare.assert_called_once_with()
-    assert not aoti.prepare_cuda_freeze(model, graph=False).autotune_gemm
 
     # A different trace size alone does not opt the model into GEMM tuning.
     prepare.return_value = aoti.CUDAFreezeProfile(sample_atoms=19)
-    assert not aoti.prepare_cuda_freeze(model, graph=True).autotune_gemm
+    assert not aoti.prepare_cuda_freeze(model).autotune_gemm
 
 
 @pytest.mark.parametrize("wrapped", [False, True])

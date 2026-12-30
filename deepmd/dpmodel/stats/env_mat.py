@@ -21,13 +21,11 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
 )
-from deepmd.dpmodel.neighbor.env_mat import (
-    EnvMat,
-)
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
 from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
     build_bounded_graph,
 )
 from deepmd.dpmodel.neighbor.graph.env import (
@@ -35,9 +33,6 @@ from deepmd.dpmodel.neighbor.graph.env import (
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
     type_slots,
-)
-from deepmd.dpmodel.neighbor.nlist import (
-    extend_input_and_build_neighbor_list,
 )
 from deepmd.dpmodel.stats.environment import EnvMatStat as BaseEnvMatStat
 from deepmd.dpmodel.stats.environment import (
@@ -154,63 +149,47 @@ class EnvMatStatSe(EnvMatStat):
     ----------
     descriptor
         Descriptor or block that defines the sampling neighborhood.
-    use_graph
-        Use compact graph edges for a four-component environment. Both
-        representations count all slots of every real center.
     """
 
-    def __init__(
-        self,
-        descriptor: Union["Descriptor", "DescriptorBlock"],
-        use_graph: bool = False,
-    ) -> None:
+    def __init__(self, descriptor: Union["Descriptor", "DescriptorBlock"]) -> None:
         super().__init__()
         self.descriptor = descriptor
         self.last_dim = descriptor.ndescrpt // descriptor.nnei
-        if use_graph and self.last_dim != 4:
-            raise ValueError(
-                "Graph statistics require a four-component environment matrix."
-            )
-        self.use_graph = use_graph
 
-    def _dense_env_mat(
+    def _sample_graph(
         self,
         coord: Array,
         atype: Array,
         box: Array | None,
         pair_excl: PairExcludeMask,
-    ) -> tuple[Array, Array]:
-        """Return one type and a full set of padded rows per center."""
-        xp = array_api_compat.array_namespace(coord)
-        coord_ext, atype_ext, _, nlist = extend_input_and_build_neighbor_list(
-            coord,
-            atype,
-            self.descriptor.get_rcut(),
-            self.descriptor.get_sel(),
-            mixed_types=self.descriptor.mixed_types(),
-            box=box,
-            pair_excl=pair_excl,
-        )
-        env, _, _ = EnvMat(
-            self.descriptor.get_rcut(),
-            self.descriptor.get_rcut_smth(),
-            protection=self.descriptor.get_env_protection(),
-        ).call(coord_ext, atype_ext, nlist, radial_only=self.last_dim == 1)
-        return xp.reshape(atype, (-1,)), xp.reshape(
-            env, (-1, self.descriptor.get_nsel(), self.last_dim)
-        )
-
-    def _graph_env_mat(
-        self,
-        coord: Array,
-        atype: Array,
-        box: Array | None,
-        pair_excl: PairExcludeMask,
-    ) -> tuple[Array, Array]:
-        """Return one center type and one environment row per occupied slot."""
+        n_sources: int | None,
+        site_offsets: Array | None,
+    ) -> tuple[NeighborGraph, Array]:
+        """Build the descriptor's bounded neighborhood and flat center types."""
         xp = array_api_compat.array_namespace(coord)
         # Sample using all-pairs distances. Rounding cell coordinates can
         # otherwise change the candidate set as the system size grows.
+        if site_offsets is not None:
+            from deepmd.dpmodel.model.spin_graph import (
+                build_site_graph,
+            )
+
+            # An image of a virtual site has its owner's lattice rank.
+            # Wrapping the two sites independently changes cutoff ties.
+            dtype = xp.result_type(coord, site_offsets)
+            return build_site_graph(
+                coord,
+                atype,
+                site_offsets,
+                self.descriptor.get_ntypes() // 2,
+                box=box,
+                rcut=self.descriptor.get_rcut(),
+                limit=self.descriptor.get_nsel(),
+                pair_excl=pair_excl,
+                coord_dtype=dtype,
+                edge_dtype=dtype,
+                method="dense",
+            )
         graph = build_bounded_graph(
             coord,
             atype,
@@ -220,8 +199,15 @@ class EnvMatStatSe(EnvMatStat):
             edge_dtype=coord.dtype,
             method="dense",
             pair_excl=pair_excl,
+            n_sources=n_sources,
         )
-        types = xp.reshape(atype, (-1,))
+        return graph, xp.reshape(atype, (-1,))
+
+    def _sample_env_mat(
+        self, graph: NeighborGraph, types: Array
+    ) -> tuple[Array, Array]:
+        """Return one center type and one environment row per occupied slot."""
+        xp = array_api_compat.array_namespace(types)
         if self.descriptor.mixed_types():
             edges = xp.nonzero(graph.edge_mask)[0]
         else:
@@ -240,20 +226,24 @@ class EnvMatStatSe(EnvMatStat):
             self.descriptor.get_rcut(),
             self.descriptor.get_rcut_smth(),
             self.descriptor.get_env_protection(),
+            radial_only=self.last_dim == 1,
         )
         return xp_take_rows(types, dst), env
 
     def iter(
-        self, data: list[dict[str, Array | list[tuple[int, int]]]]
+        self,
+        data: list[dict[str, Array | list[tuple[int, int]] | int]],
+        *,
+        center_type: int | None = None,
     ) -> Iterator[dict[str, StatItem]]:
         """Yield moments for each center type in each sampled system."""
         if self.last_dim not in (1, 4):
             raise ValueError(
                 f"Expected 1 radial or 4 full components, got {self.last_dim}."
             )
-        sample = self._graph_env_mat if self.use_graph else self._dense_env_mat
         nsel = self.descriptor.get_nsel()
         ntypes = self.descriptor.get_ntypes()
+        centers = range(ntypes) if center_type is None else (center_type,)
         for system in data:
             atype = system["atype"]
             xp = array_api_compat.array_namespace(atype)
@@ -266,48 +256,49 @@ class EnvMatStatSe(EnvMatStat):
                 pair_excl = PairExcludeMask(
                     ntypes, [*pair_excl.get_exclude_types(), *excluded]
                 )
-            types, env = sample(system["coord"], atype, system.get("box"), pair_excl)
-            for type_i in range(ntypes):
+            graph, atype = self._sample_graph(
+                system["coord"],
+                atype,
+                system.get("box"),
+                pair_excl,
+                system.get("n_sources"),
+                system.get("site_offsets"),
+            )
+            types, env = self._sample_env_mat(graph, atype)
+            # Each center, including an isolated site, contributes its full
+            # quota. Negative padding types contribute neither rows nor counts.
+            for type_i in centers:
+                ncenters = int(xp.sum(xp.astype(atype == type_i, xp.int64)))
                 rows = xp_take_rows(env, xp.nonzero(types == type_i)[0])
-                rows = xp.reshape(rows, (-1, self.last_dim))
                 samples = {f"r_{type_i}": rows[:, :1]}
                 if self.last_dim == 4:
                     samples[f"a_{type_i}"] = rows[:, 1:]
-                # The dense rows include all vacancies. Compact rows omit
-                # them, even for real centers with no neighbors at all.
-                nslots = None
-                if self.use_graph:
-                    ncenters = int(xp.sum(xp.astype(atype == type_i, xp.int64)))
-                    nslots = ncenters * nsel
-                yield self.compute_stat(samples, nslots=nslots)
+                yield self.compute_stat(samples, nslots=ncenters * nsel)
 
-    def get_stat_keys(self) -> list[str]:
-        """Get the dataset names required for a complete statistics cache."""
+    def get_stat_keys(self, center_type: int | None = None) -> list[str]:
+        """Get the dataset names for one center type or all types."""
+        ntypes = self.descriptor.get_ntypes()
+        centers = range(ntypes) if center_type is None else (center_type,)
         components = ("r", "a") if self.last_dim == 4 else ("r",)
         return [
-            f"{component}_{type_i}"
-            for type_i in range(self.descriptor.get_ntypes())
-            for component in components
+            f"{component}_{type_i}" for type_i in centers for component in components
         ]
 
     def get_hash(self) -> str:
-        """Get the hash of the environment matrix.
-
-        Returns
-        -------
-        str
-            The hash of the environment matrix.
-        """
+        """Identify the sampled neighborhood and the radial transformation."""
         dscpt_type = "se_a" if self.last_dim == 4 else "se_r"
         settings = {
             "type": dscpt_type,
             "ntypes": self.descriptor.get_ntypes(),
-            "rcut": round(self.descriptor.get_rcut(), 2),
-            "rcut_smth": round(self.descriptor.rcut_smth, 2),
+            "rcut": self.descriptor.get_rcut(),
+            "rcut_smth": self.descriptor.get_rcut_smth(),
             "nsel": self.descriptor.get_nsel(),
             "sel": self.descriptor.get_sel(),
             "mixed_types": self.descriptor.mixed_types(),
         }
+        protection = self.descriptor.get_env_protection()
+        if protection:
+            settings["env_protection"] = protection
         excluded = self.descriptor.emask.get_exclude_types()
         if excluded:
             settings["exclude_types"] = sorted(excluded)

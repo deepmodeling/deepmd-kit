@@ -14,11 +14,9 @@ bridging transition region.
 """
 
 import copy
-import json
 import math
 import os
 import sys
-import zipfile
 
 import numpy as np
 
@@ -42,6 +40,7 @@ from gen_common import (
 # between the two fixtures visible in the lines below.
 from gen_dpa4_spin import (
     NATIVE_SPIN_CONFIG,
+    check_native_spin_metadata,
     lammps_reference,
 )
 
@@ -292,61 +291,6 @@ def _assert_zbl_term_is_active(model_dict: dict) -> float:
     return e_bridged
 
 
-def _check_metadata(pt2_path: str) -> None:
-    """Assert the frozen archive's metadata and the absence of a with-comm artifact.
-
-    Parameters
-    ----------
-    pt2_path : str
-        Path to the frozen ``.pt2`` archive.
-    """
-    with zipfile.ZipFile(pt2_path) as zf:
-        md = json.loads(zf.read("model/extra/metadata.json").decode("utf-8"))
-        names = zf.namelist()
-    print("\n// metadata:")  # noqa: T201
-    print(  # noqa: T201
-        json.dumps(
-            {
-                k: md[k]
-                for k in (
-                    "type_map",
-                    "lower_input_kind",
-                    "is_spin",
-                    "has_comm_artifact",
-                    "has_message_passing",
-                    "use_spin",
-                    "output_keys",
-                )
-                if k in md
-            },
-            indent=2,
-        )
-    )
-    assert md["type_map"] == SPIN_ZBL_CONFIG["type_map"]
-    assert md["lower_input_kind"] == "graph", (
-        f"expected native-spin DPA4 to freeze to the graph lower, got "
-        f"{md.get('lower_input_kind')!r}"
-    )
-    # Without is_spin the C++ side would route through DeepPot and the whole
-    # DeepSpin regression that consumes this archive would test nothing.
-    assert md["is_spin"] is True, (
-        f"{pt2_path}: metadata is_spin = {md.get('is_spin')!r}, expected True; "
-        f"the composition dropped the spin flag on the way to the freeze."
-    )
-    assert md["use_spin"] == [True, False]
-    # Multi-rank capable through the halo exchange of the main program, so
-    # the archive holds a single artifact.
-    assert md["has_comm_artifact"] is False, (
-        f"{pt2_path}: metadata has_comm_artifact = "
-        f"{md.get('has_comm_artifact')!r}, expected False; the graph lower of "
-        f"native spin carries its halo exchange."
-    )
-    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
-    assert md["has_message_passing"] is True
-    for key in ("atom_energy", "energy", "force", "force_mag", "virial"):
-        assert key in md["output_keys"]
-
-
 def _eval_and_check(dp, cell, label: str) -> dict:
     """Evaluate one (PBC or NoPbc) case and run its anti-vacuity checks.
 
@@ -414,7 +358,7 @@ def _eval_and_check(dp, cell, label: str) -> dict:
     }
 
 
-def main():
+def main() -> None:
     prepare_runtime()
 
     from deepmd.pt_expt.export.serialization import (
@@ -439,14 +383,10 @@ def main():
     }
 
     # ---- 3. Freeze directly to graph-kind .pt2 ----
-    # Native-spin DPA4 has NO dense/nlist lower at all (spin rides the
-    # NeighborGraph lower exclusively), and the analytical child is likewise
-    # graph-route only, so ``lower_kind="auto"`` would resolve to "graph"
-    # anyway; pinned explicitly here for clarity.
     print(f"\nExporting to {pt2_path} (lower_kind='graph') ...")  # noqa: T201
     deserialize_to_file(pt2_path, data, do_atomic_virial=True, lower_kind="graph")
     print("Export done.")  # noqa: T201
-    _check_metadata(pt2_path)
+    check_native_spin_metadata(pt2_path, [])
 
     # ---- 4. Evaluate the two reference cases ----
     from deepmd.infer import (

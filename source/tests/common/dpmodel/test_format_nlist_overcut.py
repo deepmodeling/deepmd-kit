@@ -2,7 +2,7 @@
 """Padded neighbor lists exclude neighbors beyond the model cutoff.
 
 A simulator may supply an unfiltered neighbor list built at ``rcut + 2``.
-In either order, the total and atomic energies from ``call_lower`` must
+In either order, the total and atomic energies from external lists must
 match the evaluation with the list built at ``rcut``.
 """
 
@@ -15,6 +15,10 @@ from deepmd.dpmodel.model.model import (
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
+)
+
+from .graph_cases import (
+    FixedNeighbors,
 )
 
 model_se_r = {
@@ -42,7 +46,9 @@ class TestFormatNlistOvercutDP(unittest.TestCase):
         self.coord = 5.5 * rng.random([self.natoms, 3])
         self.atype = np.array([0, 0, 1, 1, 2, 2], dtype=np.int64)
 
-    def _lower(self, rcut_build, reverse):
+    def _evaluate(
+        self, rcut_build: float, reverse: bool
+    ) -> tuple[np.ndarray, np.ndarray]:
         ec, ea, mp, nlist = extend_input_and_build_neighbor_list(
             self.coord[None],
             self.atype[None],
@@ -53,15 +59,20 @@ class TestFormatNlistOvercutDP(unittest.TestCase):
         )
         if reverse:
             nlist = nlist[..., ::-1]
-        out = self.model.call_lower(ec, ea, nlist, mp, do_atomic_virial=False)
+        out = self.model(
+            self.coord[None],
+            self.atype[None],
+            self.cell[None],
+            neighbor_list=FixedNeighbors(ec, ea, nlist, mp),
+        )
         return out["energy"], out["atom_energy"]
 
     def test_overcut_matches_canonical(self) -> None:
         rcut = self.model.get_rcut()
-        er_ref, ea_ref = self._lower(rcut, reverse=False)
+        er_ref, ea_ref = self._evaluate(rcut, reverse=False)
         for reverse in (False, True):  # over-cut nlist, kept order vs reversed
             with self.subTest(reverse=reverse):
-                er, ea = self._lower(rcut + 2.0, reverse=reverse)
+                er, ea = self._evaluate(rcut + 2.0, reverse=reverse)
                 np.testing.assert_allclose(er, er_ref, rtol=1e-10, atol=1e-10)
                 np.testing.assert_allclose(ea, ea_ref, rtol=1e-10, atol=1e-10)
 

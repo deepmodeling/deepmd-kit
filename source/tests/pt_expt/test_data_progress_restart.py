@@ -113,7 +113,7 @@ def _write_directory(path: Path) -> None:
         np.save(target / "force.npy", rng.normal(size=(2, 9)) * 0.01)
 
 
-def _write_lmdb(path: Path, *, mixed: bool) -> None:
+def _write_lmdb(path: Path, *, mixed: bool, periodic: bool = True) -> None:
     def encode(array: np.ndarray) -> dict:
         return {
             "nd": None,
@@ -146,11 +146,12 @@ def _write_lmdb(path: Path, *, mixed: bool) -> None:
                     "atom_names": ["O", "H"],
                     "atom_types": encode(np.array([0] + [1] * (nloc - 1))),
                     "orig": encode(np.zeros(3)),
-                    "cells": encode(np.eye(3) * 8),
                     "coords": encode(rng.uniform(0.5, 2.5, (nloc, 3))),
                     "energies": encode(np.array(index * 0.01)),
                     "forces": encode(rng.normal(size=(nloc, 3)) * 0.01),
                 }
+                if periodic:
+                    frame["cells"] = encode(np.eye(3) * 8)
                 if mixed:
                     frame["virials"] = encode(np.eye(3) * 0.05)
                     frame["hessian"] = encode(
@@ -591,17 +592,11 @@ def test_hessian_precision_on_restart(
         resumed._close_data_systems()
 
 
-@REQUIRES_SUPPORTED_COMPILE
-def test_compiled_mixed_hessian_step(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Compilation preserves full and projected Hessians and their parameter gradients."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
-    path = tmp_path / "data.lmdb"
+def _mixed_hessian_config(path: Path, *, mode: str) -> dict:
+    """Supervise only second derivatives on a batch of three- and four-atom frames."""
     _write_lmdb(path, mixed=True)
-    config = _config(path, mode="ragged", multitask=False)
-    config["training"].update(numb_steps=1, enable_compile=True)
+    config = _config(path, mode=mode, multitask=False)
+    config["training"]["numb_steps"] = 1
     config["training"]["training_data"]["batch_size"] = "mix:24"
     config["loss"].update(
         start_pref_e=0.0,
@@ -611,6 +606,118 @@ def test_compiled_mixed_hessian_step(
         start_pref_h=1.0,
         limit_pref_h=1.0,
     )
+    return config
+
+
+@pytest.mark.parametrize("method", ["exact", "finite_difference"])
+def test_molecular_hvp_dropout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """A uniform translation has zero curvature for every fixed dropout mask."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
+    path = tmp_path / "data.lmdb"
+    _write_lmdb(path, mixed=True, periodic=False)
+    config = _config(path, mode="ragged", multitask=False)
+    config["loss"].update(start_pref_h=1.0, limit_pref_h=1.0, hvp={"method": method})
+    molecule = {
+        "type": "unimol",
+        "encoder_layers": 1,
+        "encoder_embed_dim": 8,
+        "encoder_ffn_embed_dim": 8,
+        "encoder_attention_heads": 2,
+        "single_precision_basis": False,
+        "seed": 17,
+    }
+    model = config["model"]
+    local = model["descriptor"]
+    model["descriptor"] = molecule
+    if method == "finite_difference":
+        config["loss"]["hvp"]["displacement"] = 1e-3
+        with pytest.raises(ValueError, match="attention_dropout, dropout, emb_dropout"):
+            get_trainer(normalize(config))
+        molecule.update(
+            dropout=0.0, emb_dropout=0.0, attention_dropout=0.0, activation_dropout=0.1
+        )
+        model["descriptor"] = {"type": "hybrid", "list": [local, molecule]}
+        with pytest.raises(ValueError, match="activation_dropout"):
+            get_trainer(normalize(config))
+        molecule["activation_dropout"] = 0.0
+
+    trainer = get_trainer(normalize(config))
+    try:
+        batch = trainer.get_data()
+        batch.labels["hvp_probe"].fill_(1.0)
+        batch.labels["hvp"].zero_()
+        _, metrics, _ = trainer.wrapper(**batch.inputs, label=batch.labels, cur_lr=1e-3)
+        assert metrics["rmse_hvp"] < 1e-8
+    finally:
+        trainer._close_data_systems()
+
+
+def test_bounded_hvp_reselects_displaced_neighbors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each force evaluation must select its own nearest neighbor."""
+    from deepmd.pt_expt.model.batch_graph import (
+        use_batch_graph,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
+    config = _mixed_hessian_config(tmp_path / "data.lmdb", mode="lmdb")
+    config["model"]["descriptor"]["sel"] = [0, 1]
+    h = 0.01
+    config["loss"]["hvp"] = {"method": "finite_difference", "displacement": h}
+    trainer = get_trainer(config)
+    try:
+        model = trainer.model
+        batch = trainer.get_data()
+        coord, atype = batch.inputs["coord"], batch.inputs["atype"]
+        assert (atype < 0).any()
+        # The central O switches between the H atoms at -1 and +1 angstrom.
+        coord.zero_()
+        coord[..., 0] = coord.new_tensor([0.001, -1.0, 1.0, 3.5])
+        probe = batch.labels["hvp_probe"][..., 0]
+        probe[:] = (atype >= 0)[..., None]
+        probe[:, 0, 0] = -1
+        batch.labels["hvp"].zero_()
+        minus = model(coord - h * probe, atype, box=batch.inputs["box"])["force"]
+        plus = model(coord + h * probe, atype, box=batch.inputs["box"])["force"]
+        assert (minus[:, 0, 0] * plus[:, 0, 0] < 0).all()
+        dof = 3 * (atype >= 0).sum(dim=1)
+        product = (minus - plus) / (2 * h)
+        expected = (product.square().sum(dim=(1, 2)) / dof.square()).mean()
+        with use_batch_graph(model, batch.geometry(model)):
+            actual, _, _ = trainer.wrapper(
+                **batch.inputs, label=batch.labels, cur_lr=1e-3
+            )
+        torch.testing.assert_close(actual, expected)
+        parameters = tuple(p for p in model.parameters() if p.requires_grad)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, parameters, allow_unused=True),
+            torch.autograd.grad(expected, parameters, allow_unused=True),
+        )
+    finally:
+        trainer._close_data_systems()
+
+
+@REQUIRES_SUPPORTED_COMPILE
+@pytest.mark.parametrize("mode", ["ragged", "lmdb"])
+def test_compiled_mixed_hessian_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Compilation preserves Hessians, their projections and parameter gradients."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
+    config = _mixed_hessian_config(tmp_path / "data.lmdb", mode=mode)
+    if mode == "lmdb":
+        # Each species network receives one vacancy and a dynamic number
+        # of occupied rows, including zero when no edge of that type wins.
+        config["model"]["descriptor"].update(
+            sel=[1, 1], neuron=[2], type_one_side=False
+        )
+    config["training"]["enable_compile"] = True
     trainer = get_trainer(config)
     try:
         inputs, labels = trainer.get_data()

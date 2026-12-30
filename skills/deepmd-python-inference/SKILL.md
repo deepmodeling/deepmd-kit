@@ -54,13 +54,13 @@ Use `model.eval_descriptor(coord, cell, atype)` inside the model context to obta
 dp eval-desc -m model.ckpt.pt -s system -o descriptors
 ```
 
-Full embedding extraction additionally requires a compatible neighbor-graph model and stored network weights. For example, use a non-spin DPA4 energy checkpoint to save descriptors, atomic features, structural features and atom types to HDF5.
+Full embedding extraction requires a non-spin model with a compatible fitting network and stored weights. For example, use a non-spin DPA4 energy checkpoint to save descriptors, atomic features, structural features and atom types to HDF5.
 
 ```bash
 dp embed -m dpa4.pt -s system -o embedding.hdf5
 ```
 
-Use `--head NAME` for multi-task checkpoints. The DeepPot-SE example in the training guide supports `eval-desc` only.
+Use `--head NAME` for multi-task checkpoints. The DeepPot-SE model in the training guide supports both `eval-desc` and `embed`.
 
 ## Calculate model deviation
 

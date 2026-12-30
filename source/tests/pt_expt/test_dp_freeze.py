@@ -56,14 +56,14 @@ model_se_e2_a = {
 
 
 @pytest.fixture(scope="module")
-def dense_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def bounded_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Train on two six-atom frames and validate on three H-O-H frames."""
     from .test_training import (
         _create_small_system,
         _make_config,
     )
 
-    root = tmp_path_factory.mktemp("dense")
+    root = tmp_path_factory.mktemp("bounded")
     config = _make_config(str(root), numb_steps=1)
     config["model"] = {**model_se_e2_a, "data_stat_nbatch": 1}
     _create_small_system(str(root / "data_0"), nframes=2)
@@ -79,53 +79,58 @@ def dense_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture(scope="module")
-def dense_pte(dense_checkpoint: Path) -> Path:
-    output = dense_checkpoint.parent / "model.pte"
-    main(["freeze", "-c", str(dense_checkpoint), "-o", str(output)])
+def bounded_pte(bounded_checkpoint: Path) -> Path:
+    output = bounded_checkpoint.parent / "model.pte"
+    main(["freeze", "-c", str(bounded_checkpoint), "-o", str(output)])
     return output
 
 
-def test_freeze_graph_rejects_ineligible(
-    dense_checkpoint: Path, tmp_path: Path
+def test_freeze_bounded(
+    bounded_checkpoint: Path, bounded_pte: Path, tmp_path: Path
 ) -> None:
-    """Dense-only models cannot be exported with graph inputs."""
-    flags = [
-        "freeze",
-        "-c",
-        str(dense_checkpoint),
-        "-o",
-        str(tmp_path / "model"),
-        "--lower-kind",
-        "graph",
-    ]
-    with pytest.raises(ValueError, match="graph-eligible"):
-        main(flags)
-
-
-def test_freeze_dense(dense_checkpoint: Path, dense_pte: Path, tmp_path: Path) -> None:
-    """Both dense exports match the checkpoint with and without PBC."""
+    """Default and explicit graph exports preserve the checkpoint's selection."""
     compiled = str(tmp_path / "model.pt2")
-    freeze(model=str(dense_checkpoint), output=compiled)
-    eager = DeepPot(str(dense_checkpoint))
-    pte = DeepPot(str(dense_pte))
+    main(
+        [
+            "freeze",
+            "-c",
+            str(bounded_checkpoint),
+            "-o",
+            compiled,
+            "--lower-kind",
+            "graph",
+        ]
+    )
+    eager = DeepPot(str(bounded_checkpoint))
+    pte = DeepPot(str(bounded_pte))
     pt2 = DeepPot(compiled)
-    params = json.loads((dense_checkpoint.parent / "out.json").read_text())["model"]
+    params = json.loads((bounded_checkpoint.parent / "out.json").read_text())["model"]
     assert pt2.get_type_map() == ["O", "H", "B"]
     assert pt2.get_rcut() == model_se_e2_a["descriptor"]["rcut"]
     # Boron is declared in the type map but absent from the training data.
     params["info"]["observed_type"] = ["H", "O"]
     for model in (eager, pte, pt2):
         assert model.get_model_def_script() == params
+        metadata = model.deep_eval.metadata
+        assert metadata["lower_input_kind"] == "graph"
+        assert metadata["bounded_neighbors"] is True
+        assert metadata["graph_selection_limit"] == sum(params["descriptor"]["sel"])
 
     types = [0, 1, 2]
     for coords, cell in (
         ([0.0, 0.0, 0.1, 1.0, 0.3, 0.2, 0.1, 1.9, 3.4], np.eye(3) * 5),
         ([-1.0, -2.0, 0.5, 1.0, 0.3, -0.2, 0.1, -1.9, 3.4], None),
     ):
-        expected = eager.eval(np.array(coords), cell, types)
+        expected = eager.eval(np.array(coords), cell, types, atomic=True)
         for frozen in (pte, pt2):
-            actual = frozen.eval(np.array(coords), cell, types)
-            assert [value.shape for value in actual] == [(1, 1), (1, 3, 3), (1, 9)]
+            actual = frozen.eval(np.array(coords), cell, types, atomic=True)
+            assert [value.shape for value in actual] == [
+                (1, 1),
+                (1, 3, 3),
+                (1, 9),
+                (1, 3, 1),
+                (1, 3, 9),
+            ]
             for observed, reference in zip(actual, expected, strict=True):
                 np.testing.assert_allclose(observed, reference, rtol=1e-10, atol=1e-10)
 
@@ -136,16 +141,20 @@ def test_freeze_dense(dense_checkpoint: Path, dense_pte: Path, tmp_path: Path) -
 @pytest.mark.parametrize(
     ("option", "system"), [("-s", "data_0"), ("--valid-data", "data_3")]
 )
-def test_dense_test_details(
-    dense_checkpoint: Path, dense_pte: Path, tmp_path: Path, option: str, system: str
+def test_bounded_test_details(
+    bounded_checkpoint: Path,
+    bounded_pte: Path,
+    tmp_path: Path,
+    option: str,
+    system: str,
 ) -> None:
     """Check reference and predicted E/F/V columns in frame and atom order."""
-    root = dense_checkpoint.parent
+    root = bounded_checkpoint.parent
     source = root / system if option == "-s" else root / "input.json"
     detail = tmp_path / "detail"
-    main(["test", "-m", str(dense_pte), option, str(source), "-d", str(detail)])
+    main(["test", "-m", str(bounded_pte), option, str(source), "-d", str(detail)])
 
-    eager = DeepPot(str(dense_checkpoint))
+    eager = DeepPot(str(bounded_checkpoint))
     types = np.loadtxt(root / system / "type.raw", dtype=np.int32)
     data = root / system / "set.000"
     coords = np.load(data / "coord.npy")
@@ -166,11 +175,11 @@ def test_dense_test_details(
 
 
 def test_multitask_data_selection(
-    dense_checkpoint: Path, dense_pte: Path, tmp_path: Path
+    bounded_checkpoint: Path, bounded_pte: Path, tmp_path: Path
 ) -> None:
     """The checkpoint and the data must agree on the selected task."""
-    root = dense_checkpoint.parent
-    trained = restore_checkpoint(load_model_state(str(dense_checkpoint)))
+    root = bounded_checkpoint.parent
+    trained = restore_checkpoint(load_model_state(str(bounded_checkpoint)))
     branches = {
         "other": {**model_se_e2_a, "model_branch_alias": []},
         "water": {**trained.params, "model_branch_alias": ["Default", "H2O"]},
@@ -200,10 +209,10 @@ def test_multitask_data_selection(
 
     for option, system in (("--train-data", "data_0"), ("--valid-data", "data_3")):
         reference = tmp_path / f"{system}_reference"
-        args = ["test", "-m", str(dense_checkpoint), "-s", str(root / system)]
+        args = ["test", "-m", str(bounded_checkpoint), "-s", str(root / system)]
         main([*args, "-d", str(reference)])
         expected = np.loadtxt(reference.with_suffix(".e.out"))
-        for index, model in enumerate((checkpoint, dense_checkpoint, dense_pte)):
+        for index, model in enumerate((checkpoint, bounded_checkpoint, bounded_pte)):
             detail = tmp_path / f"{system}_{index}"
             args = ["test", "-m", str(model), option, str(source), "--task", "h2o"]
             main([*args, "-d", str(detail)])

@@ -109,28 +109,41 @@ def test_descriptor_config_warning_skips_default_only_difference(caplog):
     assert caplog.text == ""
 
 
-def test_finetune_warns_about_overwriting_but_not_reusing_runtime_options(caplog):
+def test_finetune_warnings_distinguish_runtime_options_and_exclusions(caplog):
     pretrained = _model_config(["O", "H"])
-    target = _model_config(["O", "H"])
-    pretrained["descriptor"] = {"type": "dpa4", "use_amp": True, "seed": 42}
+    target = _model_config(["H", "O"])
+    pretrained["descriptor"] = {
+        "type": "dpa4",
+        "use_amp": True,
+        "seed": 42,
+        "exclude_types": [[0, 0]],
+    }
     target["descriptor"] = {"type": "dpa4", "use_amp": False, "seed": None}
 
     with caplog.at_level(logging.WARNING):
-        normal, _ = finetune.FinetuneRuleBuilder(
+        normal, rules = finetune.FinetuneRuleBuilder(
             pretrained, target, change_model_params=False
         ).build()
-        finetune.warn_configuration_mismatch_during_finetune(
-            normal["descriptor"], pretrained["descriptor"]
-        )
+        rules["Default"].warn_config_mismatch(normal, pretrained)
+        assert "exclude_types: input=[], pretrained=[[1, 1]]" in caplog.text
+        assert "seed:" not in caplog.text
+        assert "use_amp:" not in caplog.text
+        caplog.clear()
+        normal["descriptor"]["exclude_types"] = [[1, 1]]
+        rules["Default"].warn_config_mismatch(normal, pretrained)
         assert not caplog.text
-        copied, _ = finetune.FinetuneRuleBuilder(
+
+        copied, rules = finetune.FinetuneRuleBuilder(
             pretrained, target, change_model_params=True
         ).build()
+        rules["Default"].warn_config_mismatch(copied, pretrained)
 
     assert normal["descriptor"]["use_amp"] is False
     assert normal["descriptor"]["seed"] is None
     assert copied["descriptor"]["use_amp"] is True
     assert copied["descriptor"]["seed"] == 42
+    assert copied["descriptor"]["exclude_types"] == [[1, 1]]
+    assert "exclude_types" not in caplog.text
     assert "use_amp: False -> True" in caplog.text
     assert "seed: None -> 42" in caplog.text
 
@@ -142,14 +155,23 @@ def test_finetune_hybrid_warning_distinguishes_runtime_and_cutoff(caplog):
     }
     pretrained = deepcopy(target)
     pretrained["list"][0]["seed"] = 42
+    pretrained["list"][0]["exclude_types"] = [[0, 1]]
+    target["list"][0]["exclude_types"] = [[1, 0]]
 
+    first = _model_config(["O", "H"])
+    source = {"type": "linear_ener", "models": [first, {"descriptor": pretrained}]}
+    dest = {"type": "linear_ener", "models": [first, {"descriptor": target}]}
+    rule = finetune.FinetuneRuleItem(["O", "H"], ["O", "H"])
     with caplog.at_level(logging.WARNING):
-        finetune.warn_configuration_mismatch_during_finetune(target, pretrained)
+        rule.warn_config_mismatch(dest, source)
         assert not caplog.text
         pretrained["list"][0]["rcut"] = 7.0
-        finetune.warn_configuration_mismatch_during_finetune(target, pretrained)
+        target["list"][0]["exclude_types"] = []
+        rule.warn_config_mismatch(dest, source)
 
-    assert "list[0].rcut: input=6.0, pretrained=7.0" in caplog.text
+    path = "models[1].descriptor.list[0]"
+    assert f"{path}.exclude_types: input=[], pretrained=[[0, 1]]" in caplog.text
+    assert f"{path}.rcut: input=6.0, pretrained=7.0" in caplog.text
     assert "seed:" not in caplog.text
 
 
@@ -197,7 +219,7 @@ def test_descriptor_config_warning_distinguishes_none_from_missing(monkeypatch, 
     assert "pretrained_none: input=(missing), pretrained=None" in caplog.text
 
 
-def test_finetune_rule_builder_updates_single_task_config_preserving_trainable():
+def test_finetune_rule_builder_updates_single_task_config_preserving_trainable(caplog):
     pretrained = _model_config(["O", "H"], descriptor_sel=[8, 16], fitting_neuron=[32])
     target = _model_config(
         ["O", "H", "B"],
@@ -205,6 +227,9 @@ def test_finetune_rule_builder_updates_single_task_config_preserving_trainable()
         fitting_neuron=[2],
         trainable=False,
     )
+    pretrained["descriptor"]["exclude_types"] = [[0, 0]]
+    pretrained["fitting_net"]["atom_ener"] = [1.5, None]
+    target["descriptor"]["exclude_types"] = []
 
     updated, links = finetune.FinetuneRuleBuilder(
         pretrained,
@@ -213,13 +238,44 @@ def test_finetune_rule_builder_updates_single_task_config_preserving_trainable()
     ).build()
 
     rule = links["Default"]
+    rule.warn_config_mismatch(updated, pretrained)
+    assert "exclude_types" not in caplog.text
     assert updated["descriptor"]["sel"] == [8, 16]
     assert updated["descriptor"]["trainable"] is False
+    assert updated["descriptor"]["exclude_types"] == []
     assert updated["fitting_net"]["neuron"] == [32]
+    assert updated["fitting_net"]["atom_ener"] == [1.5, None, None]
     assert updated["fitting_net"]["trainable"] is False
     assert rule.get_finetune_tmap() == ["O", "H", "B"]
     assert rule.get_pretrained_tmap() == ["O", "H"]
     assert rule.get_has_new_type()
+
+
+def test_finetune_keeps_the_shared_zero_descriptor_reference() -> None:
+    source = _model_config(["O", "H", "B"])
+    source["fitting_net"]["atom_ener"] = [None, 0.0, None]
+    target = _model_config(["H", "O"])
+    for model in (source, target):
+        model["descriptor"] = {"type": "dpa1", "sel": 8}
+
+    def inherited() -> list[float | None]:
+        config, _ = finetune.FinetuneRuleBuilder(source, target).build()
+        return config["fitting_net"]["atom_ener"]
+
+    assert inherited() == [0.0, None]
+    target["type_map"] = ["B", "O"]
+    with pytest.raises(ValueError, match=r"atom_ener.*zero descriptor"):
+        inherited()
+    # A copied source list still has the source length and order.
+    target["fitting_net"]["atom_ener"] = source["fitting_net"]["atom_ener"]
+    with pytest.raises(ValueError, match=r"atom_ener.*zero descriptor"):
+        inherited()
+    for override in ([], None, [None, None], [None, -2.0]):
+        target["fitting_net"]["atom_ener"] = override
+        assert inherited() == (override or [])
+    target["fitting_net"]["atom_ener"] = [-1.0]
+    with pytest.raises(ValueError, match="one entry per target type"):
+        inherited()
 
 
 def test_finetune_rule_builder_carries_long_range_preserving_trainable():
@@ -565,6 +621,16 @@ def test_finetune_rule_keeps_the_pretrained_moe():
     ).build()
 
     assert updated["descriptor"]["moe"] == {"n_experts": 4}
+
+    # A new head shares element banks even though it has its own task index.
+    target["type_map"] = ["H", "O"]
+    for config in (pretrained, target):
+        config["fitting_net"]["moe"] = {"n_experts": 2}
+    remapped, _ = finetune.FinetuneRuleBuilder(
+        pretrained, target, model_branch="RANDOM", change_model_params=True
+    ).build()
+    for region in ("descriptor", "fitting_net"):
+        assert remapped[region]["moe"]["element"] == ["O", "H"]
 
 
 def test_finetune_rule_leaves_moe_out_of_the_configuration_warnings(caplog):

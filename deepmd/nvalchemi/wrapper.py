@@ -126,7 +126,7 @@ def _type_table(
 
 
 class DeePMDModelWrapper(nn.Module, BaseModelMixin):
-    """Evaluate a graph-native potential on packed nvalchemi batches.
+    """Evaluate a potential with full neighborhoods on packed nvalchemi batches.
 
     Parameters
     ----------

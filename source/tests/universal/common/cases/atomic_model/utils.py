@@ -12,6 +12,9 @@ from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 
+from .....common.dpmodel.graph_cases import (
+    FixedNeighbors,
+)
 from .....seed import (
     GLOBAL_SEED,
 )
@@ -76,23 +79,30 @@ class AtomicModelTestCase:
             mixed_types=self.module.mixed_types(),
             box=cell,
         )
-        aparam = None
-        fparam = None
+        conditions = {}
         if self.module.get_dim_aparam() > 0:
-            aparam = rng.random([nf, 3, self.module.get_dim_aparam()])
+            conditions["aparam"] = self.convert_from_numpy(
+                rng.random([atype.size, self.module.get_dim_aparam()])
+            )
         if self.module.get_dim_fparam() > 0:
-            fparam = rng.random([nf, self.module.get_dim_fparam()])
-        result = self.assert_round_trip(
-            coord_ext,
-            atype_ext,
-            nlist,
-            mapping=mapping,
-            fparam=fparam,
-            aparam=aparam,
+            conditions["fparam"] = self.convert_from_numpy(
+                rng.random([nf, self.module.get_dim_fparam()])
+            )
+        neighbors = FixedNeighbors(coord_ext, atype_ext, nlist, mapping)
+        graph, types = neighbors.graph(self.module, self.convert_from_numpy)
+        result, restored = (
+            {
+                key: self.convert_to_numpy(value)
+                for key, value in module.forward_common_atomic_graph(
+                    graph, types, **conditions
+                ).items()
+            }
+            for module in self.modules_to_test
         )
+        self._assert_predictions(result, restored)
         selected = self.expected_sel_type or range(len(self.expected_type_map))
-        mask = np.isin(atype, selected)
+        mask = np.isin(atype.ravel(), selected)
         np.testing.assert_array_equal(result["mask"], mask)
         for value in result.values():
-            self.assertEqual(value.shape[:2], atype.shape)
+            self.assertEqual(value.shape[0], atype.size)
             np.testing.assert_array_equal(value[~mask], 0)

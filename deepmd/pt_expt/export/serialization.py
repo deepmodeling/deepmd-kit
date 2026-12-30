@@ -9,16 +9,20 @@ from pathlib import (
 
 import torch
 
+from deepmd.dpmodel.model.base_model import (
+    model_uses_bounded_neighbors,
+)
 from deepmd.dpmodel.serialization import (
+    bounded_neighbors,
     model_to_array_records,
     read_saved_min_nbor_dist,
 )
 from deepmd.pt_expt.export.archive import (
-    bind_export_neighborhood,
     decode_model_record,
     deserialize_export_weights,
     pt2_package_path,
     read_archive,
+    restore_neighborhood,
     write_pt2_entries,
 )
 from deepmd.utils.citation import (
@@ -31,15 +35,15 @@ log = logging.getLogger(__name__)
 def serialize_model(model: torch.nn.Module, model_def_script: dict | None) -> dict:
     """Snapshot the selected model, its construction parameters and neighbor statistic."""
     from deepmd.pt_expt.model.graph_lower import (
-        model_uses_bounded_neighbors,
+        model_supports_embedding,
     )
 
-    bounded = model_uses_bounded_neighbors(model)
     record = {
         "model": model.serialize(),
         "model_def_script": model_def_script,
-        "lower_input_kind": "nlist" if bounded else "graph",
-        "bounded_neighbors": bounded,
+        "lower_input_kind": "graph",
+        "bounded_neighbors": model_uses_bounded_neighbors(model),
+        "supports_embedding": model_supports_embedding(model),
     }
     minimum = model.get_min_nbor_dist()
     if minimum is not None:
@@ -47,18 +51,12 @@ def serialize_model(model: torch.nn.Module, model_def_script: dict | None) -> di
     return record
 
 
-def bind_eager_state(model: torch.nn.Module, record: dict) -> str:
-    """Restore the selected neighborhood and distance, returning the eager layout."""
-    from deepmd.pt_expt.model.graph_lower import (
-        resolve_eager_lower,
-    )
-
-    bounded = bind_export_neighborhood(model, record)
-    lower = resolve_eager_lower(model, bounded)
+def bind_eager_state(model: torch.nn.Module, record: dict) -> None:
+    """Restore the selected neighborhood and distance statistic on a live model."""
+    restore_neighborhood(model, bounded_neighbors(record))
     minimum, _ = read_saved_min_nbor_dist(model, record)
     if minimum is not None:
         model.min_nbor_dist = minimum
-    return lower
 
 
 def deserialize_model(record: dict) -> torch.nn.Module:
@@ -89,32 +87,28 @@ def serialize_from_file(model_file: str) -> dict:
     records = read_archive(model_file)
     model = decode_model_record(records.model_json, records.metadata)
     model.pop("training", None)
-    model["do_atomic_virial"] = bool(records.metadata.get("do_atomic_virial", False))
+    model["do_atomic_virial"] = records.metadata["do_atomic_virial"]
     if records.model_def_script is not None:
         model["model_def_script"] = records.model_def_script
     return model
 
 
 def _archive_extra_files(
-    data: dict, override: dict | None, metadata: dict
+    data: dict, metadata: dict
 ) -> tuple[dict[str, str], list[str]]:
     """Encode the portable snapshot and return the method keys stored alongside it."""
     # Runtime programs, construction parameters and weights have independent
     # entries. Only model variables and the measured distance belong in model.json.
-    source = data if override is None else {**data, **override}
-    snapshot = {"model": source["model"]}
-    if (minimum := source.get("min_nbor_dist")) is not None:
-        snapshot["min_nbor_dist"] = float(minimum)
-    elif (minimum := (source.get("@variables") or {}).get("min_nbor_dist")) is not None:
-        snapshot["@variables"] = {"min_nbor_dist": float(minimum)}
-    if (biases := (source.get("@variables") or {}).get("unfolded_bias")) is not None:
-        snapshot.setdefault("@variables", {})["unfolded_bias"] = biases
-    # Supplementary tables can change the embedding of vacant slots. Feature
-    # evaluation must use the same network as the traced predictions.
-    if override is not None or data.get("auxiliary_tables"):
+    snapshot = {"model": data["model"]}
+    minimum, _ = read_saved_min_nbor_dist(None, data)
+    if minimum is not None:
+        snapshot["min_nbor_dist"] = minimum
+    if (biases := (data.get("@variables") or {}).get("unfolded_bias")) is not None:
+        snapshot["@variables"] = {"unfolded_bias": biases}
+    # Feature evaluation must use the same embedding as the traced program
+    # when the archive stores tables solely for conversion.
+    if data.get("auxiliary_tables"):
         metadata = {**metadata, "auxiliary_tables": True}
-    if "supports_embedding" in source:
-        metadata = {**metadata, "supports_embedding": source["supports_embedding"]}
     keys = model_citation_keys(snapshot["model"])
     files = {
         "metadata.json": json.dumps({**metadata, "citation_keys": keys}),
@@ -129,8 +123,7 @@ def _archive_extra_files(
 def deserialize_to_file(
     model_file: str,
     data: dict,
-    model_json_override: dict | None = None,
-    do_atomic_virial: bool = False,
+    do_atomic_virial: bool = True,
     lower_kind: str | None = None,
     *,
     with_comm: bool = True,
@@ -150,33 +143,14 @@ def deserialize_to_file(
         If ``data["model_def_script"]`` is present, it is embedded in the
         output so that ``--use-pretrain-script`` can extract descriptor/fitting
         params at finetune time.
-    model_json_override : dict or None
-        If provided, these weights replace the trace weights in model.json.
-        Used by ``dp compress`` to store the compressed model dict while
-        tracing the uncompressed model (make_fx cannot trace custom ops).
     do_atomic_virial : bool
-        If True, export with per-atom virial correction (3 extra backward
-        passes, ~2.5x slower).  Default False for best performance. Forced True
-        for a graph lower, whose LAMMPS Kokkos consumer always reads it.
+        Include per-atom virial corrections by default. Only bounded
+        neighborhoods support export without these corrections.
     lower_kind : str or None
-        Which lower-forward schema the compiled AOTI graph consumes:
-        Automatic selection preserves the neighborhood declared in the source
-        record. Without a declaration, the default uses a graph for models
-        that require all neighbors and a dense list otherwise.
-        ``"nlist"`` traces the dense quartet
-        (``extended_coord``/``extended_atype``/``nlist``/``mapping``);
-        ``"graph"`` traces the NeighborGraph schema
-        (``atype``/``n_node``/``edge_index``/``edge_vec``/``edge_mask`` and
-        the destination/source CSR views) with a dynamic edge axis ``E`` that
-        holds at least two storage slots, including guards.
-        For an undeclared neighborhood, ``"auto"`` prefers a graph when
-        exporting a graph-capable model to ``.pt2``. An automatically selected
-        graph can use the compact canonical schema on an eligible target.
-        A source artifact can specify its concrete lower kind, which binds
-        the equivalent input schema on the target. A graph lower preserves the
-        selected inference operators and always includes the per-atom virial.
-        The selected schema is recorded as ``lower_input_kind`` in
-        ``metadata.json``.
+        ``"auto"`` preserves the recorded neighborhood and selects the compact
+        graph layout for eligible ``.pt2`` models. ``"graph"`` selects the
+        ordinary graph layout. ``"nlist"`` requests a graph with bounded
+        neighbors on models that support selection.
     with_comm : bool, optional
         Include a communication artifact in ``.pt2`` exports for models with
         cross-rank message passing, by default True. Disable for
@@ -205,9 +179,7 @@ def deserialize_to_file(
         trace_lower,
     )
 
-    snapshot = resolve_export(
-        model_file, data, lower_kind, override=model_json_override
-    )
+    snapshot = resolve_export(model_file, data, lower_kind)
     log.info(
         "Preparing model export to %s (descriptor=%s, lower=%s)...",
         model_file,
@@ -218,7 +190,8 @@ def deserialize_to_file(
     with snapshot.kernel_policy():
         prepared = prepare_model(
             snapshot,
-            do_atomic_virial=do_atomic_virial or snapshot.graph,
+            do_atomic_virial=do_atomic_virial
+            or not model_uses_bounded_neighbors(snapshot.model),
             with_comm=with_comm,
         )
         lower = trace_lower(prepared)
@@ -226,9 +199,7 @@ def deserialize_to_file(
             programs = (
                 compile_programs(Path(path), prepared, lower) if snapshot.aoti else {}
             )
-            records, keys = _archive_extra_files(
-                data, model_json_override, lower.metadata
-            )
+            records, keys = _archive_extra_files(data, lower.metadata)
             if snapshot.aoti:
                 write_pt2_entries(path, records, programs)
             else:

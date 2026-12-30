@@ -28,10 +28,6 @@ class ModuleTest:
     def forward_wrapper(module: NativeOP) -> Callable[..., Any]:
         return module
 
-    @staticmethod
-    def lower_wrapper(module: NativeOP) -> Callable[..., Any]:
-        return module.call_lower
-
     @property
     def modules_to_test(self) -> tuple[NativeOP, NativeOP]:
         # Class fixtures share both instances. Per-test fixtures may replace

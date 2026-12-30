@@ -18,10 +18,19 @@ from deepmd.dpmodel.loss.unimol import (
     UniMolLoss,
 )
 
+from .grid_density import (
+    GridDensityLoss,
+)
+from .population import (
+    PopulationLoss,
+)
+
 __all__ = [
     "DOSLoss",
     "EnergyLoss",
     "EnergySpinLoss",
+    "GridDensityLoss",
+    "PopulationLoss",
     "PropertyLoss",
     "TensorLoss",
     "UniMolLoss",

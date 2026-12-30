@@ -18,7 +18,6 @@ from deepmd.dpmodel.model.expert_merge import (
 from deepmd.dpmodel.train.finetune import (
     FinetuneRuleItem,
     get_finetune_rules_from_model_params,
-    warn_configuration_mismatch_during_finetune,
 )
 from deepmd.pt_expt.descriptor.base_descriptor import (
     GraphLowerState,
@@ -165,10 +164,7 @@ def _pretrained_model(
     head = rule.get_model_branch()
     pretrained, script = source.finetune_head(head)
     pretrained = pretrained.to(env.DEVICE)
-    if "descriptor" in params and "descriptor" in script:
-        warn_configuration_mismatch_during_finetune(
-            params["descriptor"], script["descriptor"], head
-        )
+    rule.warn_config_mismatch(params, script)
     # A type change mutates the descriptor, statistics and fitting in place.
     # Each target starts with the original source order, including when it
     # restores a type that a different target drops.
@@ -201,7 +197,7 @@ def transfer_finetune_weights(
     params: dict[str, Any],
     rule: FinetuneRuleItem,
 ) -> list[torch.nn.Module]:
-    """Copy compatible weights and return owners of new long-range modules.
+    """Copy compatible weights and return owners of new long-range networks.
 
     A new task initializes its branch-local parameters unless the rule
     retains the selected descriptor's task increments and router embedding.
@@ -219,7 +215,9 @@ def transfer_finetune_weights(
             if id(parameter) in owned
             and (rule.reset_descriptor_task or ".descriptor." not in name)
         }
-    state = target.state_dict()
+    # Keep parameter identities to distinguish missing learned weights from
+    # task-local buffers, such as a fixed grid added to a periodic readout.
+    state = target.state_dict(keep_vars=True)
     if rule.convert_to_native_spin:
         converted = get_native_spin_finetune_state(
             target, pretrained, random_fitting=fresh_fitting
@@ -234,13 +232,13 @@ def transfer_finetune_weights(
     # paths. The target retains any analytical part absent from the source.
     weights = _transfer_state(pretrained, target)
     fresh_long_range: dict[str, torch.nn.Module] = {}
-    for key, value in state.items():
+    for key, value in iter_finetune_weights(state):
         if (
             key in local
             or (fresh_fitting and ".descriptor." not in key)
             or key not in weights
         ):
-            if ".long_range." in key:
+            if ".long_range." in key and isinstance(value, torch.nn.Parameter):
                 owner = key.partition(".long_range.")[0]
                 fresh_long_range[owner] = target.get_submodule(owner)
             continue

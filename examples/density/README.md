@@ -1,9 +1,12 @@
-# Charge density reference data
+# Grid electron density
 
-`dpa2/input.json` and `dpa3/input.json` describe the `density` fitting network
-and the `grid_density` loss. These files and `dptest_density_script.py` record
-the input and evaluation conventions. Density training and inference are
-unavailable in this runtime.
+Run the following commands in `dpa2` or `dpa3` to fit a `density` head
+with the `grid_density` objective and evaluate the validation frames.
+
+```bash
+dp train input.json
+dp test -m model.ckpt.pt -s ../dataset/qm9/C7H15NO_val
+```
 
 The bundled QM9 systems in `dataset/qm9` contain 20 training frames and
 5 validation frames. Each frame has 24 atoms and 125 grid points. In addition

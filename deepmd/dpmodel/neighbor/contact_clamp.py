@@ -225,6 +225,30 @@ class ContactClamp(NativeOP):
         self.edges = start.copy()
         self.contacts = np.full((*start.shape, support), np.inf, dtype=np.float64)
 
+    def remap_types(self, indices: list[int]) -> None:
+        """Select both type axes of every pair table, preserving the padding type.
+
+        Parameters
+        ----------
+        indices
+            Source type indices in target order, excluding the padding type.
+        """
+        xp = array_api_compat.array_namespace(self.start)
+        rows = xp.asarray(
+            [*indices, self.ntypes],
+            dtype=xp.int64,
+            device=array_api_compat.device(self.start),
+        )
+
+        def select(table: Array) -> Array:
+            return xp.take(xp.take(table, rows, axis=0), rows, axis=1)
+
+        self.start = select(self.start)
+        self.edges = select(self.edges)
+        self.contacts = select(self.contacts)
+        self.type_map = [self.type_map[i] for i in indices]
+        self.ntypes = len(indices)
+
     def check_cutoff(self, rcut: float) -> None:
         """Require every initial contact edge to lie inside the cutoff in Å."""
         largest = 2.0 * float(np.max(covalent_radii_from_type_map(self.type_map)))

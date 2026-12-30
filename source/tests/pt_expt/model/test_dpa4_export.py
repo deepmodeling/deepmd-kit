@@ -480,39 +480,9 @@ def test_dpa4_freeze_to_pt2(tmp_path: Path) -> None:
         )
 
 
-# Minimal virtual-atom (deepspin) spin config: a non-GNN se_e2_a backbone is
-# enough to prove the graph-form rejection still fires for "spin_ener" --
-# the rejection happens before any tracing/AOTI compile, so this stays fast.
-_VIRTUAL_SPIN_CONFIG = {
-    "type_map": ["O", "H"],
-    "descriptor": {
-        "type": "se_e2_a",
-        "sel": [4, 4],
-        "rcut_smth": 0.5,
-        "rcut": 4.0,
-        "neuron": [4, 4],
-        "resnet_dt": False,
-        "axis_neuron": 2,
-        "precision": "float64",
-        "type_one_side": True,
-        "seed": 1,
-    },
-    "fitting_net": {
-        "neuron": [4, 4],
-        "resnet_dt": True,
-        "precision": "float64",
-        "seed": 1,
-    },
-    "spin": {
-        "use_spin": [True, False],
-        "virtual_scale": [0.3140],
-    },
-}
-
-
 @pytest.mark.parametrize("native", [False, True])
 def test_dpa4_nlist_deserialize_rejected(tmp_path: Path, native: bool) -> None:
-    """A dense lower would truncate the neighborhood of either model."""
+    """Selection by neighbor count would truncate both DPA4 neighborhoods."""
     model = _build_native_spin_model_cpu() if native else get_model(_DPA4_CONFIG)
     output = tmp_path / "nlist.pte"
     with pytest.raises(ValueError, match="requires all neighbors within the cutoff"):
@@ -551,26 +521,6 @@ def test_dpa4_freeze_lower_selection(tmp_path: Path, bridging: str) -> None:
 
     with pytest.raises(ValueError, match="requires all neighbors within the cutoff"):
         freeze(model=str(ckpt), output=str(output), lower_kind="nlist")
-
-
-def test_virtual_spin_graph_freeze_still_rejected(tmp_path) -> None:
-    """spin_ener (virtual) graph freeze keeps raising ``NotImplementedError``.
-
-    The virtual-atom scheme doubles the atom count (real + virtual) and has
-    no graph-lower implementation; only the native scheme
-    (``native_spin``) is graph-eligible (see the module docstring
-    above).
-    """
-    model = get_model(_VIRTUAL_SPIN_CONFIG)
-    model.to("cpu")
-    model.eval()
-    data = {"model": model.serialize()}
-    assert data["model"]["type"] == "spin_ener"
-
-    with pytest.raises(NotImplementedError, match="graph-form"):
-        deserialize_to_file(
-            str(tmp_path / "virtual_spin_graph.pt2"), data, lower_kind="graph"
-        )
 
 
 _SPIN_EVAL_NATOMS = 6
@@ -643,6 +593,9 @@ def test_deep_eval_graph_spin_parity(tmp_path: Path) -> None:
     assert md["type_map"] == NATIVE_SPIN_CONFIG["type_map"]
     assert md["lower_input_kind"] == "graph"
     assert md["is_spin"] is True
+    assert md["spin_scheme"] == "native"
+    assert md["bounded_neighbors"] is False
+    assert "virtual_scale" not in md
     assert md["has_comm_artifact"] is False
     assert md["has_message_passing"] is True
     assert md["ntypes_spin"] == 1

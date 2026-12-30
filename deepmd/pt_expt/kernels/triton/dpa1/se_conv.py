@@ -78,8 +78,6 @@ from __future__ import (
     annotations,
 )
 
-import logging
-
 import torch
 import torch.nn.functional as F
 from torch import (
@@ -90,10 +88,6 @@ from torch.library import (
     wrap_triton,
 )
 
-from deepmd.pt_expt.kernels.autotune import (
-    TRITON_LOWER_KINDS,
-    register_autotuner,
-)
 from deepmd.pt_expt.kernels.triton.dpa1.activation import (
     ACT_CODES,
     TRITON_AVAILABLE,
@@ -102,15 +96,11 @@ from deepmd.pt_expt.kernels.triton.dpa1.gemm_fp16x3 import (
     embed_last_gemm,
 )
 from deepmd.pt_expt.kernels.triton.dpa1.tile_configs import (
-    has_conv_config,
-    register_conv_config,
     resolve_conv_config,
 )
 from deepmd.pt_expt.kernels.utils import (
     triton_infer_level,
 )
-
-log = logging.getLogger(__name__)
 
 __all__ = [
     "concat_gate_placeholders",
@@ -879,50 +869,3 @@ def se_atten_conv(
         act,
         gated,
     )
-
-
-# ======================================================================
-# Freeze-time launch-configuration autotuning (DP_TRITON_INFER >= 2)
-# ======================================================================
-def _autotune_conv(model: torch.nn.Module, level: int, device: torch.device) -> None:
-    """Sweep the fused-convolution launch table for a model about to be frozen.
-
-    Collects the ``(ng, H1, basis_dim)`` shape key of every eligible ``se_atten``
-    descriptor in ``model`` and sweeps the keys the built-in / freeze-time
-    tables do not yet cover on the target GPU, registering the winners so the
-    ``resolve_conv_config`` lookups made while tracing bake tuned launches into
-    the exported ``.pt2``. Keys already covered cost nothing.
-    """
-    from deepmd.pt_expt.kernels.triton.dpa1.sweep_tile_configs import (
-        sweep,
-    )
-
-    device_name = torch.cuda.get_device_name(device)
-    keys: set[tuple[int, int, int]] = set()
-    for module in model.modules():
-        eligible = getattr(module, "_fused_eligible", None)
-        if not (callable(eligible) and eligible("triton")):
-            continue
-        weight = module.se_atten.embeddings[0].layers[-1].w
-        keys.add(
-            (
-                int(weight.shape[1]),
-                int(weight.shape[0]),
-                (int(getattr(module.se_atten, "lmax", 1)) + 1) ** 2,
-            )
-        )
-    tuned: dict[tuple[int, int, int], tuple[int, int]] = {}
-    for ng, h1, basis_dim in sorted(keys):
-        # The sweep needs a residual last layer (ng in {H1, 2*H1}); other shapes
-        # keep the default. Skip keys the tables already cover.
-        if has_conv_config(ng, h1, basis_dim) or ng not in (h1, 2 * h1):
-            continue
-        config = sweep(ng, h1, basis_dim=basis_dim, device=device)
-        register_conv_config(device_name, ng, h1, basis_dim, config)
-        tuned[(ng, h1, basis_dim)] = config
-    if tuned:
-        log.info("DPA1 se_conv: tuned launch configs %s on %s.", tuned, device_name)
-
-
-if TRITON_AVAILABLE:
-    register_autotuner("dpa1_se_conv", _autotune_conv, lower_kinds=TRITON_LOWER_KINDS)

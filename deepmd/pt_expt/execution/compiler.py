@@ -109,9 +109,30 @@ def _batched_empty_strided(
     return NotImplemented
 
 
-def graph_decompositions(*, compute_hessian: bool) -> dict[Any, Any]:
+def _scalar_embedding_mm(
+    left: torch.Tensor, right: torch.Tensor
+) -> torch.Tensor | NotImplementedType:
+    """Trace a scalar embedding and its transpose pullback as vector operations.
+
+    The pullback of a scalar embedding can feed a column with strides
+    (1, N) to several operations. Inductor orders these strides for mm,
+    but N can depend on which edges survived selection, including N <= 1.
+    The forward map is an outer product and its adjoint contracts the
+    feature axis. Both use the operands after autocasting.
+    """
+    rows, width = left.shape
+    if isinstance(width, int) and width == 1:
+        return left * right
+    if isinstance(rows, int) and rows == 1:
+        return (left.mT * right).sum(dim=0, keepdim=True)
+    return NotImplemented
+
+
+def graph_decompositions(*, compute_hessian: bool, bounded: bool) -> dict[Any, Any]:
     """Return the operator decompositions of the traced derivative contract."""
     table = build_make_fx_decompositions()
+    if bounded:
+        table[torch.ops.aten.mm.default] = _scalar_embedding_mm
     if compute_hessian:
         table[torch.ops.aten.index_add.default] = _batched_index_add
         table[torch.ops.aten.new_empty_strided.default] = _batched_empty_strided

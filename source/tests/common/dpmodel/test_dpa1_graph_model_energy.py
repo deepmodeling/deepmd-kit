@@ -28,6 +28,10 @@ from deepmd.infer import (
     DeepPot,
 )
 
+from .graph_cases import (
+    atomic_energy_reference,
+)
+
 
 def _make_model(sel: list[int]) -> EnergyModel:
     ds = DescrptDPA1(
@@ -49,12 +53,10 @@ def _make_model(sel: list[int]) -> EnergyModel:
     return EnergyModel(ds, ft, type_map=["foo", "bar"])
 
 
-@pytest.mark.parametrize("method", ["dense", "ase"])  # in-tree carry-all AND ase
-@pytest.mark.parametrize("periodic", [True, False])  # PBC and non-PBC
-def test_energy_parity_non_binding_sel(method, periodic) -> None:
-    """At non-binding sel the carry-all graph and the dense path see the SAME
-    neighbors, so model energy is exactly equal.
-    """
+@pytest.mark.parametrize("method", ["dense", "ase"])
+@pytest.mark.parametrize("periodic", [True, False])
+def test_energy_parity_non_binding_sel(method: str, periodic: bool) -> None:
+    """A full graph matches explicit slots when all neighbors fit."""
     if method == "ase":
         pytest.importorskip("ase")
     rng = np.random.default_rng(0)
@@ -68,7 +70,7 @@ def test_energy_parity_non_binding_sel(method, periodic) -> None:
     # LARGE sel -> non-binding (no truncation)
     model = _make_model([200])
 
-    dense = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    dense = atomic_energy_reference(model, coord, atype, box)
     graph = model.call_common(coord, atype, box, neighbor_graph_method=method)
 
     # dense energy keys: ``energy_redu`` (reduced, nf x 1) and ``energy``
@@ -81,16 +83,9 @@ def test_energy_parity_non_binding_sel(method, periodic) -> None:
     np.testing.assert_array_equal(graph["mask"], dense["mask"])
 
 
-@pytest.mark.parametrize("method", ["dense", "ase"])  # in-tree carry-all AND ase
-def test_energy_parity_multiframe_periodic(method) -> None:
-    """Multi-frame (nf=2) PERIODIC energy parity at non-binding sel.
-
-    Exercises the nf>1 graph reductions (``frame_id = repeat(arange(nf),
-    n_node)`` energy segment-sum and the ``frame * nloc`` node offsetting in
-    ``from_dense_quartet``) with DIFFERENT per-frame coordinates and a box.
-    At non-binding sel the carry-all graph and the dense path see the SAME
-    neighbors, so ``energy_redu``/``energy`` are EXACTLY equal per frame.
-    """
+@pytest.mark.parametrize("method", ["dense", "ase"])
+def test_energy_parity_multiframe_periodic(method: str) -> None:
+    """Periodic images and reductions stay within their own frame."""
     if method == "ase":
         pytest.importorskip("ase")
     rng = np.random.default_rng(3)
@@ -103,7 +98,7 @@ def test_energy_parity_multiframe_periodic(method) -> None:
     # LARGE sel -> non-binding (no truncation)
     model = _make_model([200])
 
-    dense = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    dense = atomic_energy_reference(model, coord, atype, box)
     graph = model.call_common(coord, atype, box, neighbor_graph_method=method)
 
     np.testing.assert_allclose(
@@ -117,18 +112,7 @@ def test_energy_parity_multiframe_periodic(method) -> None:
 
 
 def test_virtual_atom_masked() -> None:
-    """A virtual atom (``atype == -1``) must contribute ZERO energy and have a
-    ZERO mask in the carry-all graph path, matching the dense path exactly.
-
-    Regression for the leak where the graph path fed the raw (negative) atype
-    to the descriptor/fitting and stamped an all-ones mask, so virtual atoms
-    picked up a type-embedding + bias energy that the dense path masks out.
-
-    Uses the in-tree ``"dense"`` builder, which shares the EXACT same quartet
-    neighbor list as the ``"legacy"`` dense path, so the parity is bit-tight
-    (the ``"ase"`` builder has its own near-cutoff boundary quirks, covered by
-    the other tests).
-    """
+    """Padding with type -1 contributes neither energy nor a valid mask."""
     method = "dense"
     rng = np.random.default_rng(7)
     nloc = 6
@@ -139,7 +123,7 @@ def test_virtual_atom_masked() -> None:
     # LARGE sel -> non-binding (no truncation) so dense == graph on real atoms
     model = _make_model([200])
 
-    dense = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    dense = atomic_energy_reference(model, coord, atype, box)
     graph = model.call_common(coord, atype, box, neighbor_graph_method=method)
 
     # graph energy (reduced + per-atom) must match the dense path exactly
@@ -164,18 +148,26 @@ def test_binding_sel_preserves_neighbor_selection(tmp_path: Path) -> None:
     coord = rng.normal(size=(1, nloc, 3)) * 0.8
     atype = np.array([[0, 1] * 7], dtype=np.int64)
     box = None
-    # binding sel -> dense path truncates to 4 neighbors per atom
+    # Only four neighbors per atom fit into the selected slots.
     model = _make_model([4])
 
-    bounded = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    bounded = atomic_energy_reference(model, coord, atype, box)
     full = model.call_common(coord, atype, box, neighbor_graph_method="dense")
     assert not np.allclose(full["energy_redu"], bounded["energy_redu"])
 
-    for kind, expected in ((None, bounded), ("nlist", bounded), ("graph", full)):
-        path = str(tmp_path / f"{kind}.dp")
+    for kind, selected, expected in (
+        (None, None, bounded),
+        ("nlist", None, bounded),
+        ("graph", None, full),
+        ("graph", True, bounded),
+        ("graph", False, full),
+    ):
+        path = str(tmp_path / f"{kind}-{selected}.dp")
         record: dict = {"model": model.serialize()}
         if kind is not None:
             record["lower_input_kind"] = kind
+        if selected is not None:
+            record["bounded_neighbors"] = selected
         save_dp_model(path, record)
         energy, _, _, atomic_energy, _ = DeepPot(path).eval(
             coord, box, atype[0], atomic=True
@@ -185,9 +177,7 @@ def test_binding_sel_preserves_neighbor_selection(tmp_path: Path) -> None:
 
 
 def test_neighbor_list_conflicts_with_graph_method() -> None:
-    """An explicit ``neighbor_list`` (a dense-nlist strategy) cannot be combined
-    with an explicit graph ``neighbor_graph_method``; passing both raises.
-    """
+    """An external provider and an explicit full search are mutually exclusive."""
     from deepmd.dpmodel.neighbor.default import (
         DefaultNeighborList,
     )
@@ -208,11 +198,8 @@ def test_neighbor_list_conflicts_with_graph_method() -> None:
         )
 
 
-def test_neighbor_list_takes_dense_route() -> None:
-    """Supplying ``neighbor_list`` (without an explicit graph method) takes the
-    dense route -- it is NOT silently ignored by the graph path. With the
-    default builder the result matches the legacy dense path exactly.
-    """
+def test_external_neighbor_list_matches_atomic_reference() -> None:
+    """The default provider reproduces the explicit atomic neighbor slots."""
     from deepmd.dpmodel.neighbor.default import (
         DefaultNeighborList,
     )
@@ -224,25 +211,17 @@ def test_neighbor_list_takes_dense_route() -> None:
     box = np.eye(3).reshape(1, 9) * 20.0
     model = _make_model([200])
 
-    legacy = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    reference = atomic_energy_reference(model, coord, atype, box)
     with_nlist = model.call_common(
         coord, atype, box, neighbor_list=DefaultNeighborList()
     )
     np.testing.assert_allclose(
-        with_nlist["energy_redu"], legacy["energy_redu"], rtol=1e-12, atol=1e-12
+        with_nlist["energy_redu"], reference["energy_redu"], rtol=1e-12, atol=1e-12
     )
 
 
 def test_graph_lower_invariant_to_charge_spin() -> None:
-    """dpa1 does NOT consume charge_spin (``get_dim_chg_spin() == 0``); the dense
-    atomic model passes ``None`` to the dpa1 descriptor regardless. The graph
-    lower accepts ``charge_spin`` for descriptors with charge/spin
-    conditioning, so dpa1 output must be invariant to it.
-
-    Combined with the graph==dense parity at non-binding sel
-    (:func:`test_energy_parity_non_binding_sel`), this gives the full claim:
-    ``graph(charge_spin) == graph(None) == dense``.
-    """
+    """DPA1 has no charge or spin embedding and ignores both conditions."""
     from deepmd.dpmodel.neighbor.graph import (
         build_neighbor_graph,
     )
@@ -257,12 +236,12 @@ def test_graph_lower_invariant_to_charge_spin() -> None:
 
     ng = build_neighbor_graph(coord, atype, box, model.get_rcut())
     atype_flat = atype.reshape(-1)
-    base = model.call_common_lower_graph(
+    base = model.call_lower_graph(
         atype_flat, ng.n_node, ng.edge_index, ng.edge_vec, ng.edge_mask
     )
     # arbitrary non-None charge/spin -> must NOT change the dpa1 graph output
     cs = np.array([[1.0, 2.0]], dtype=coord.dtype)
-    with_cs = model.call_common_lower_graph(
+    with_cs = model.call_lower_graph(
         atype_flat,
         ng.n_node,
         ng.edge_index,

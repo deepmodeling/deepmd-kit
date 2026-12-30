@@ -53,9 +53,9 @@ class TracedLower:
 
 
 def _relax_shape_guards(graph_module: torch.nn.Module) -> None:
-    """Keep valid empty neighborhoods and image-free spin frames in the domain.
+    """Keep valid empty neighborhoods in the full graph's input domain.
 
-    Builders supply guarded edge slots and valid spin pairs. Deferred
+    Full-neighborhood builders supply guarded edge slots. Deferred
     _assert_scalar guards can specialize these dynamic axes to the trace
     sample. A constant condition preserves the FX structure needed by
     the traced derivatives, including those in nested mesh branches.
@@ -102,25 +102,18 @@ class _MeshLower(torch.nn.Module):
 
 
 def _trace_model(
-    prepared: PreparedModel, inputs: TraceInputs, *, with_comm: bool
+    prepared: PreparedModel, inputs: TraceInputs
 ) -> tuple[torch.nn.Module, list[str]]:
     """Lower coordinate derivatives once per required reciprocal-space regime."""
     snapshot = prepared.snapshot
     model = snapshot.model
     atomic = prepared.metadata["do_atomic_virial"]
-    if snapshot.graph and snapshot.route is None:
+    if snapshot.route is None:
         traced = trace_graph(model, inputs, do_atomic_virial=atomic)
     else:
-        kwargs = inputs.named()
-        if snapshot.route is not None:
-            trace = model.forward_lower_canonical_graph_exportable
-            kwargs["_route"] = snapshot.route
-        elif with_comm:
-            trace = model.forward_common_lower_exportable_with_comm
-        else:
-            trace = model.forward_common_lower_exportable
-        traced = trace(
-            **kwargs,
+        traced = model.forward_lower_canonical_graph_exportable(
+            **inputs.named(),
+            _route=snapshot.route,
             do_atomic_virial=atomic,
             tracing_mode="symbolic",
             _allow_non_fake_inputs=True,
@@ -163,9 +156,7 @@ def trace_lower(
     with symbolic_shapes():
         log.info("Tracing the %s...", label)
         log.debug("Tracing the lower graph on CPU (make_fx).")
-        traced, metadata["output_keys"] = _trace_model(
-            prepared, inputs, with_comm=with_comm
-        )
+        traced, metadata["output_keys"] = _trace_model(prepared, inputs)
         log.info("Exporting the %s...", label)
         log.debug("Exporting the traced graph (torch.export).")
         shapes = inputs.dynamic_shapes
@@ -181,7 +172,7 @@ def trace_lower(
             prefer_deferred_runtime_asserts_over_guards=True,
         )
 
-    if not metadata["bounded_neighbors"] or metadata["is_spin"]:
+    if not metadata["bounded_neighbors"]:
         for module in program.graph_module.modules():
             if isinstance(module, torch.fx.GraphModule):
                 _relax_shape_guards(module)
@@ -192,19 +183,18 @@ def trace_lower(
         zip(inputs.fields, program.graph_signature.user_inputs, strict=True)
     )
     host = {signature[name] for name, field in inputs.fields.items() if field.host}
-    if snapshot.graph:
-        source = {signature["source_order"], signature["source_row_ptr"]}
-        metadata["graph_source_csr"] = any(
-            node.users
-            for node in program.graph.nodes
-            if node.op == "placeholder" and node.name in source
-        )
-        if metadata["graph_main_halo"] != ("halo_send" in signature):
-            raise ValueError("Graph program and metadata disagree on halo inputs")
-        if snapshot.route is not None and metadata["canonical_has_long_range"] != (
-            "coord" in signature
-        ):
-            raise ValueError("Canonical program and metadata disagree on field inputs")
+    source = {signature["source_order"], signature["source_row_ptr"]}
+    metadata["graph_source_csr"] = any(
+        node.users
+        for node in program.graph.nodes
+        if node.op == "placeholder" and node.name in source
+    )
+    if metadata["graph_main_halo"] != ("halo_send" in signature):
+        raise ValueError("Graph program and metadata disagree on halo inputs")
+    if snapshot.route is not None and metadata["canonical_has_long_range"] != (
+        "coord" in signature
+    ):
+        raise ValueError("Canonical program and metadata disagree on field inputs")
 
     if prepared.charge_state is not None:
         metadata["charge_state_constants"] = prepared.charge_state.constants(program)

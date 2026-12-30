@@ -15,15 +15,9 @@ from deepmd.dpmodel.atomic_model.linear_atomic_model import (
 )
 from deepmd.dpmodel.descriptor import DescrptDPA1 as DPDescrptDPA1
 from deepmd.dpmodel.fitting import InvarFitting as DPInvarFitting
+from deepmd.dpmodel.model import LinearEnergyModel as DPLinearEnergyModel
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
-)
-from deepmd.dpmodel.neighbor.nlist import (
-    build_neighbor_list,
-    extend_coord_with_ghosts,
-)
-from deepmd.dpmodel.neighbor.region import (
-    normalize_coord,
 )
 from deepmd.pt_expt.model import (
     LinearEnergyModel,
@@ -39,11 +33,14 @@ from deepmd.pt_expt.runtime import (
     env,
 )
 
+from ...dpa4_fixtures import (
+    dpa4_model_config,
+)
 from ...seed import (
     GLOBAL_SEED,
 )
 from ..export_helpers import (
-    check_nlist_export,
+    check_graph_export,
 )
 
 
@@ -114,34 +111,6 @@ class TestLinearModel(unittest.TestCase):
             type_map=self.type_map,
         )
 
-    def _prepare_lower_inputs(self):
-        """Build extended coords, atype, nlist, mapping as torch tensors."""
-        coord_np = self.coord.detach().cpu().numpy()
-        atype_np = self.atype.detach().cpu().numpy()
-        cell_np = self.cell.reshape(1, 9).detach().cpu().numpy()
-        coord_normalized = normalize_coord(
-            coord_np.reshape(1, self.natoms, 3),
-            cell_np.reshape(1, 3, 3),
-        )
-        extended_coord, extended_atype, mapping = extend_coord_with_ghosts(
-            coord_normalized, atype_np, cell_np, self.rcut
-        )
-        nlist = build_neighbor_list(
-            extended_coord,
-            extended_atype,
-            self.natoms,
-            self.rcut,
-            [self.sel],
-            distinguish_types=False,
-        )
-        extended_coord = extended_coord.reshape(1, -1, 3)
-        return (
-            torch.tensor(extended_coord, dtype=torch.float64, device=self.device),
-            torch.tensor(extended_atype, dtype=torch.int64, device=self.device),
-            torch.tensor(nlist, dtype=torch.int64, device=self.device),
-            torch.tensor(mapping, dtype=torch.int64, device=self.device),
-        )
-
     def test_integer_mappings_are_buffers(self) -> None:
         """The type mappings of the children are buffers, not parameters.
 
@@ -175,22 +144,35 @@ class TestLinearModel(unittest.TestCase):
                 actual[key], expected[key], rtol=1e-10, atol=1e-10
             )
 
-    def test_nlist_export(self) -> None:
-        md_dp = self._make_dp_linear_model()
-        md_pt = LinearEnergyModel.deserialize(md_dp.serialize()).to(self.device)
-        md_pt.eval()
-
-        check_nlist_export(
-            md_pt,
-            *self._prepare_lower_inputs(),
-            output_keys=("energy", "energy_redu"),
+    def test_graph_export(self) -> None:
+        atomic = self._make_dp_linear_model()
+        atomic.models[0].descriptor.disable_graph_lower()
+        model = LinearEnergyModel.deserialize(atomic.serialize()).to(self.device).eval()
+        box = self.cell.reshape(1, 9)
+        program, inputs = check_graph_export(
+            model,
+            self.coord,
+            self.atype,
+            box,
+            do_atomic_virial=True,
+            output_keys=("energy", "atom_energy", "force", "virial", "atom_virial"),
+        )
+        reference = DPLinearEnergyModel(atomic_model_=atomic)
+        expected = reference(
+            self.coord.cpu().numpy(), self.atype.cpu().numpy(), box.cpu().numpy()
+        )
+        torch.testing.assert_close(
+            program(*inputs.args)["atom_energy"].cpu(),
+            torch.from_numpy(expected["atom_energy"][0]),
+            rtol=1e-10,
+            atol=1e-10,
         )
 
 
 _sub_model_1 = {
     "descriptor": {
         "type": "se_atten",
-        "sel": 40,
+        "sel": 2,
         "rcut_smth": 0.5,
         "rcut": 4.0,
         "neuron": [3, 6],
@@ -269,6 +251,7 @@ class TestLinearEnerWeights(unittest.TestCase):
                 self.atype,
                 box=self.box,
                 neighbor_list=builder,
+                do_atomic_virial=True,
             )
 
         config = {"type": "linear_ener", "type_map": _type_map, "models": children}
@@ -291,13 +274,51 @@ class TestLinearEnerWeights(unittest.TestCase):
             left, right = [evaluate(ref, builder) for ref in references]
             for model, a, b in cases:
                 result = evaluate(model, builder)
-                for key in ("energy", "atom_energy", "force", "virial"):
+                for key in ("energy", "atom_energy", "force", "virial", "atom_virial"):
                     torch.testing.assert_close(
                         result[key],
                         a * left[key] + b * right[key],
                         atol=1e-10,
                         rtol=1e-10,
                     )
+
+    def test_ranked_child_neighborhoods(self) -> None:
+        """Parent and child exclusions act on opposite sides of prefix selection."""
+        types = ["O", "H", "B"]
+        short = get_model(
+            {
+                **_sub_model_1,
+                "descriptor": {**_sub_model_1["descriptor"], "sel": 2},
+                "type_map": ["B", "O", "H"],
+                "pair_exclude_types": [[0, 1]],
+            }
+        ).to(self.device)
+        short.atomic_model.descriptor.disable_graph_lower()
+        wide = get_model(
+            {
+                **_sub_model_2,
+                "descriptor": {**_sub_model_2["descriptor"], "sel": 4},
+                "type_map": types,
+            }
+        ).to(self.device)
+        model = LinearEnergyModel(
+            models=[short.atomic_model, wide.atomic_model],
+            type_map=types,
+            pair_exclude_types=[(0, 1)],
+            weights="sum",
+        )
+        model.to(self.device).eval()
+        coord = self.coord.new_zeros((1, 6, 3), dtype=env.GLOBAL_PT_FLOAT_PRECISION)
+        coord[0, :, 0] = coord.new_tensor([0.0, 0.625, 0.875, 1.0, 1.125, 1.25])
+        atype = self.atype.new_tensor([[0, 1, 2, 0, 0, 2]])
+        # The central O selects H, B, O, O. Removing H leaves B, O, O.
+        # The short child sees B, O and excludes the B in its own numbering.
+        actual = model(coord, atype)["atom_energy"][0, 0]
+        short_types = atype.new_tensor([[1, 1]])
+        left = short(coord[:, [0, 3]], short_types)["atom_energy"][0, 0]
+        keep = [0, 2, 3, 4]
+        right = wide(coord[:, keep], atype[:, keep])["atom_energy"][0, 0]
+        torch.testing.assert_close(actual, left + right, atol=1e-10, rtol=1e-10)
 
     def test_molecular_and_local_terms(self) -> None:
         """Only the local term separates a four-atom molecule into nearest pairs."""
@@ -317,6 +338,13 @@ class TestLinearEnerWeights(unittest.TestCase):
                 },
             }
         ).eval()
+        full = get_model(dpa4_model_config())
+        with self.assertRaisesRegex(
+            ValueError, r"complete molecular frames.*full neighbor"
+        ):
+            LinearEnergyModel(
+                models=[full.atomic_model, molecule.atomic_model], type_map=_type_map
+            )
         local = get_model(
             {
                 **_sub_model_2,
@@ -336,16 +364,11 @@ class TestLinearEnerWeights(unittest.TestCase):
             local.atomic_model.ranked_edge_precision(),
         )
 
-        coord = self.coord.new_zeros((1, 4, 3))
+        coord = self.coord.new_zeros((1, 4, 3), dtype=env.GLOBAL_PT_FLOAT_PRECISION)
         coord[0, :, 0] = coord.new_tensor([0.0, 0.75, 2.25, 3.25])
-        coord.requires_grad_(True)
         types = self.atype.new_tensor([[0, 1, 0, 1]])
         whole = molecule(coord, types)
-        pairs = local(
-            coord.reshape(2, 2, 3),
-            1 - types.reshape(2, 2),
-            neighbor_list=DefaultNeighborList(),
-        )
+        pairs = local(coord.reshape(2, 2, 3), 1 - types.reshape(2, 2))
         actual = model(coord, types)
         for key in ("atom_energy", "force"):
             expected = 0.5 * (whole[key] + pairs[key].reshape_as(whole[key]))

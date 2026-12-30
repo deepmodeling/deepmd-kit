@@ -53,7 +53,7 @@ if TYPE_CHECKING:
         Atoms,
     )
     from ase.neighborlist import (
-        NeighborList,
+        NewPrimitiveNeighborList,
     )
 
 __all__ = ["DP", "SpinFilter"]
@@ -76,12 +76,12 @@ class DP(Calculator):
     type_dict : dict[str, int], optional
         mapping of element types and their numbers, best left None and the calculator
         will infer this information from model, by default None
-    neighbor_list : ase.neighborlist.NeighborList, optional
-        The neighbor list object. If None, then build the native neighbor list.
+    neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
+        Optional ASE neighbor list for bounded neighborhoods.
     head : Union[str, None], optional
         a specific model branch choosing from pretrained model, by default None
     nlist_backend : str, optional
-        Neighbor search for models using the extended-coordinate input schema.
+        Neighbor search for bounded neighborhoods.
         The default ``"auto"`` selects an available accelerated search.
         Explicit choices are ``"native"``, ``"vesin"`` and ``"nv"``.
     neighbor_graph_method : str, optional
@@ -91,8 +91,8 @@ class DP(Calculator):
     neighbor_skin : float, optional
         Vesin candidate-search skin in angstrom, by default 1.0. Set to zero
         to rebuild candidates every step. All searches still use the model's
-        exact cutoff for the returned neighbors. Applies to both graph and
-        extended-coordinate inference, independently of checkpoint freezing.
+        exact cutoff for the returned neighbors. Applies to full and bounded
+        neighborhoods independently of checkpoint freezing.
     freeze : bool, optional
         Export an eligible full-neighborhood ``.pt`` checkpoint to ``.pt2``
         for single-process inference, by default False. Other models ignore
@@ -142,7 +142,7 @@ class DP(Calculator):
         model: Union[str, "Path"],
         label: str = "DP",
         type_dict: dict[str, int] | None = None,
-        neighbor_list: Optional["NeighborList"] = None,
+        neighbor_list: Optional["NewPrimitiveNeighborList"] = None,
         head: str | None = None,
         nlist_backend: str = "auto",
         freeze: bool = False,

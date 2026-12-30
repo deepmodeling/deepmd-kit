@@ -2336,24 +2336,19 @@ def test_the_calibration_samples_the_corpus_charge_states() -> None:
     assert not np.allclose(descriptor.stddev, default_state.stddev)
 
 
-def test_dense_lower_escape_hatch_is_refused() -> None:
+def test_requires_full_neighborhood() -> None:
     """Full neighborhoods require the graph lower regardless of selection metadata."""
     descriptor = DescrptDPA4C(
         rcut=4.0, ntypes=2, channels=8, lmax=2, n_radial=4, seed=1
     )
-    assert descriptor.uses_graph_lower()
-    with pytest.raises(NotImplementedError, match="no dense lower"):
+    assert descriptor.requires_full_neighbor_list()
+    with pytest.raises(NotImplementedError, match="full neighbor list"):
         descriptor.disable_graph_lower()
     assert descriptor.uses_graph_lower()
 
 
 def test_virtual_atom_spin_scheme_is_refused() -> None:
-    """DPA4C is a DPA4-family descriptor, so deepspin must be rejected.
-
-    ``SpinModel`` pulls the dense escape hatch its descriptors do not have,
-    and the family's constraint lives in the model factory, so a new member
-    has to be registered there rather than rely on a downstream failure.
-    """
+    """DPA4C accepts native magnetic moments but not virtual spin sites."""
     from deepmd.dpmodel.model.model import (
         get_model,
     )

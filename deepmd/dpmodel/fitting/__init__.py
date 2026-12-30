@@ -26,6 +26,9 @@ from .make_base_fitting import (
 from .polarizability_fitting import (
     PolarFitting,
 )
+from .population import (
+    PopulationFitting,
+)
 from .property_fitting import (
     PropertyFittingNet,
 )
@@ -38,6 +41,7 @@ __all__ = [
     "InvarFitting",
     "LatentChargeFitting",
     "PolarFitting",
+    "PopulationFitting",
     "PropertyFittingNet",
     "SeZMEnergyFittingNet",
     "make_base_fitting",

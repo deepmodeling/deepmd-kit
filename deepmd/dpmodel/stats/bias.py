@@ -48,8 +48,8 @@ def collect_observed_types(sampled: list[dict], type_map: list[str]) -> list[str
     Parameters
     ----------
     sampled : list[dict]
-        Sampled data from different data systems. Each dict must contain
-        ``"atype"`` with shape ``[nframes, natoms]``.
+        Systems with ``atype`` of shape (nframes, nsites). When query points
+        follow the physical atoms, ``n_sources`` gives the atom column count.
     type_map : list[str]
         Mapping from type index to element symbol.
 
@@ -65,8 +65,10 @@ def collect_observed_types(sampled: list[dict], type_map: list[str]) -> list[str
 
     observed_indices: set[int] = set()
     for system in sampled:
-        atype = to_numpy_array(system["atype"])  # shape: [nframes, natoms]
-        observed_indices.update(np.unique(atype).tolist())
+        atype = system["atype"]
+        if (n_sources := system.get("n_sources")) is not None:
+            atype = atype[..., :n_sources]
+        observed_indices.update(np.unique(to_numpy_array(atype)).tolist())
     observed_types = [
         type_map[i] for i in sorted(observed_indices) if 0 <= i < len(type_map)
     ]
@@ -187,10 +189,8 @@ def _compute_model_predict(
         fparam = to_numpy_array(system.get("fparam", None))
         aparam = to_numpy_array(system.get("aparam", None))
         charge_spin = to_numpy_array(system.get("charge_spin", None))
-        # A native-spin model conditions on the per-atom moment, so the bias it
-        # predicts here is only the bias it will predict during training if the
-        # moment travels with the sample. The virtual-atom scheme never reaches
-        # this key: it expands the moment into virtual atoms before sampling.
+        # A moment conditions the descriptor or displaces a virtual site.
+        # In both cases it belongs to the physical atom carrying the label.
         spin = to_numpy_array(system.get("spin", None))
 
         sample_predict = model_forward(
@@ -417,6 +417,7 @@ def compute_output_stats(
             atomic_sampled_idx,
             model_pred_a,
             assigned_bias,
+            retained,
         )
 
         # merge global/atomic bias
@@ -531,6 +532,7 @@ def _compute_output_stats_atomic(
     atomic_sampled_idx: dict | None = None,
     model_pred: dict[str, np.ndarray] | None = None,
     assigned_bias: dict[str, np.ndarray | None] | None = None,
+    retained: np.ndarray | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Compute output statistics from atomic labels."""
     # return directly if no atomic samples
@@ -612,6 +614,15 @@ def _compute_output_stats_atomic(
                 nan_padding.fill(np.nan)
                 bias_atom_e[kk] = np.concatenate([bias_atom_e[kk], nan_padding], axis=0)
                 std_atom_e[kk] = np.concatenate([std_atom_e[kk], nan_padding], axis=0)
+            if retained is not None and not retained.all():
+                # Explicit atomic labels take precedence over exclusions.
+                # An excluded type absent from the label axis, such as a
+                # virtual site, can receive no bias from frame labels either.
+                inactive = ~retained
+                types = merged_natoms[kk]
+                inactive[types[types >= 0]] = False
+                bias_atom_e[kk][inactive] = 0.0
+                std_atom_e[kk][inactive] = 0.0
             # the per-type means are independent, so an assigned type is
             # overridden exactly
             bias_atom_e[kk] = override_assigned_bias(bias_atom_e[kk], assigned_bias[kk])

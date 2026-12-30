@@ -18,7 +18,7 @@ The descriptor's `neuron` list controls embedding widths. Keep `axis_neuron` wit
 
 ## Optional compression
 
-Check the frozen and compressed models on identical inputs. Tabulation needs the minimum neighbor distance. When that statistic is missing, provide the original training input and access to its data.
+For this bounded descriptor, the exported program evaluates the original network and stores the tables for conversion. Check the frozen and compressed models on identical inputs. Tabulation needs the minimum neighbor distance. When that statistic is missing, provide the original training input and access to its data.
 
 ```bash
 dp freeze -c model.ckpt.pt -o model.pte

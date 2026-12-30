@@ -395,17 +395,14 @@ class EnergyLoss(Loss):
 
         # Extensive terms count included atoms before applying independent
         # label selections. Missing force labels cannot change an energy count.
-        counts = (
-            frame_atom_counts(model_dict, reference.dtype, frame_id)
-            if self.has_e or self.has_v or self.has_h
-            else None
-        )
-        if counts is None:
-            inverse = 1.0 / natoms
-            nonempty = None
-        else:
-            nonempty = counts > 0
-            inverse = 1.0 / xp.clip(counts, 1.0, None)
+        if self.has_e or self.has_v or self.has_h:
+            counts = frame_atom_counts(model_dict, reference.dtype, frame_id)
+            if counts is None:
+                inverse = 1.0 / natoms
+                nonempty = None
+            else:
+                nonempty = counts > 0
+                inverse = 1.0 / xp.clip(counts, 1.0, None)
 
         ratio = learning_rate / self.starter_learning_rate
         loss = 0

@@ -31,8 +31,8 @@ def center_gradient(
 ) -> torch.Tensor:
     """Differentiate the three first moments of atomic energies at fixed centers.
 
-    The scalar atomic values and their centers share all site axes, either
-    (nf, nloc) or (N,). Each Cartesian component seeds a separate backward
+    The scalar atomic values and their centers share the site axis.
+    Each Cartesian component seeds a separate backward
     pass on the same energy graph. The result appends the moment axis to
     the shape of the geometry leaf, including extended or ghost rows.
     """
@@ -52,37 +52,6 @@ def center_gradient(
     )
     # The moment contributes its value but has no parameter pullback.
     return stop_gradient(gradient)
-
-
-def relative_virial_correction(
-    correction: torch.Tensor,
-    n_node: torch.Tensor,
-    frame: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Remove the translation mode of each complete molecule's first moment.
-
-    A fixed origin can make the sum of coordinate gradients nonzero. Only
-    the relative part of the center gradient redistributes atomic virials
-    without changing the strain derivative. For rectangular inputs the
-    caller excludes padding from both the sum and the returned correction.
-    """
-    total = (
-        correction.sum(dim=1)
-        if frame is None
-        else segment_sum(correction, frame, n_node.shape[0])
-    )
-    mean = total / n_node.clamp_min(1)[:, None, None]
-    return correction - (mean[:, None] if frame is None else mean[frame])
-
-
-def cartesian_force(
-    energy: torch.Tensor, coord: torch.Tensor, *, create_graph: bool
-) -> torch.Tensor:
-    """Differentiate the sum of frame energies on the Cartesian input axis."""
-    (gradient,) = torch.autograd.grad(
-        energy.sum(), coord, create_graph=create_graph, retain_graph=True
-    )
-    return -gradient
 
 
 def coordinate_force_virial(
@@ -126,7 +95,10 @@ def coordinate_force_virial(
     virial
         Frame virials with shape (nf, 3, 3), or None.
     """
-    force = cartesian_force(energy, coord, create_graph=create_graph)
+    (gradient,) = torch.autograd.grad(
+        energy.sum(), coord, create_graph=create_graph, retain_graph=True
+    )
+    force = -gradient
     if not compute_virial:
         return force, None, None
     frame = frame_id_from_n_node(n_node, coord.shape[0])
@@ -137,7 +109,9 @@ def coordinate_force_virial(
     if atomic is None:
         return force, None, virial
     correction = center_gradient(atomic, coord, coord.detach())
-    return force, outer + relative_virial_correction(correction, n_node, frame), virial
+    count = n_node.clamp_min(1)[:, None, None]
+    mean = segment_sum(correction, frame, n_node.shape[0]) / count
+    return force, outer + (correction - mean[frame]), virial
 
 
 @dataclass(frozen=True)
@@ -165,7 +139,7 @@ class CoordinateVirial:
     ) -> Callable[[torch.Tensor], torch.Tensor] | None:
         """Bind the energy component whose sites define the projection."""
         weighted = self.multihop or intensive or self.edge_centers is not None
-        if not weighted and not create_graph:
+        if not weighted and not create_graph and not self.centers.requires_grad:
             return None
         atoms = values.flatten(start_dim=1)[:, column] if weighted else None
         owners = graph.n_local if n_local is None else n_local
@@ -188,11 +162,11 @@ class CoordinateVirial:
         centers x_i. Add H_e - outer(g_e, x_dst) to the source and subtract
         it from the destination. The source term includes the periodic image.
         """
-        coord = self.centers.detach()
+        coord = self.centers
         n = coord.shape[0]
         weighted = None
         if atomic is not None:
-            weights = coord
+            weights = coord.detach()
             if n_local is not None:
                 owned = node_ownership_mask(graph.n_node, n_local, n)
                 weights = torch.where(owned[:, None], weights, 0.0)
@@ -208,7 +182,7 @@ class CoordinateVirial:
         target = (
             coord.index_select(0, dst)
             if self.edge_centers is None
-            else self.edge_centers.detach()
+            else self.edge_centers
         )
         local = gradient[:, :, None] * target[:, None, :]
         if weighted is None:

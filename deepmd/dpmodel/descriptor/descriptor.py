@@ -31,6 +31,16 @@ from deepmd.utils.plugin import (
 log = logging.getLogger(__name__)
 
 
+def neighbor_capacity(sel: list[int], name: str = "sel") -> int:
+    """Return the normalization width of a slot-based descriptor."""
+    count = sum(sel)
+    if count <= 0 or any(n < 0 for n in sel):
+        raise ValueError(
+            f"{name} must have nonnegative entries and a positive total, got {sel}."
+        )
+    return count
+
+
 class DescriptorBlock(ABC, make_plugin_registry("DescriptorBlock")):
     """The building block of descriptor.
     Given the input descriptor, provide with the atomic coordinates,
@@ -178,7 +188,7 @@ class DescriptorBlock(ABC, make_plugin_registry("DescriptorBlock")):
 
     @abstractmethod
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the descriptor block needs sorted nlist when using `forward_lower`."""
+        """Whether the block requires neighbors sorted by distance."""
 
 
 class FeatureMapping(NamedTuple):

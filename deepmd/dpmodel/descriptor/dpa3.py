@@ -32,6 +32,10 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    frame_id_from_n_node,
+)
 from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
@@ -59,6 +63,9 @@ from .base_descriptor import (
 )
 from .descriptor import (
     extend_descrpt_stat,
+)
+from .make_base_descriptor import (
+    GraphFeatures,
 )
 from .repflows import (
     DescrptBlockRepflows,
@@ -138,7 +145,7 @@ class RepFlowArgs:
     e_rcut_smth : float, optional
         Where to start smoothing for edge. For example the 1/r term is smoothed from rcut to rcut_smth.
     e_sel : int, optional
-        Maximally possible number of selected edge neighbors.
+        Maximum number of selected edge neighbors. Must be positive for normalization.
     a_rcut : float, optional
         The angle cut-off radius.
     a_rcut_smth : float, optional
@@ -400,6 +407,8 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
 
     _update_sel_cls = UpdateSel
 
+    uses_neighbor_slots = True
+
     def __init__(
         self,
         ntypes: int,
@@ -552,6 +561,10 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         """Return whether a frame charge/spin condition is configured."""
         return self.add_chg_spin_ebd
 
+    def supports_charge_spin(self) -> bool:
+        """Return whether graph nodes receive a frame charge and spin embedding."""
+        return self.add_chg_spin_ebd
+
     def get_default_chg_spin(self) -> list[float] | None:
         """Returns the default charge_spin values."""
         return self.default_chg_spin
@@ -567,6 +580,10 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
     def get_sel(self) -> list[int]:
         """Returns the number of selected atoms for each type."""
         return self.sel
+
+    def supports_graph_vacuum(self) -> bool:
+        """Isolated atoms have zero edge and angle contributions."""
+        return True
 
     def get_ntypes(self) -> int:
         """Returns the number of element types."""
@@ -603,6 +620,14 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         """Returns whether the descriptor has message passing."""
         return self.repflows.has_message_passing()
 
+    def uses_compact_edge_pairs(self) -> bool:
+        """Return whether graph tracing enumerates ordered edge pairs."""
+        return self.repflows.update_angle and self.repflows.nlayers > 0
+
+    def uses_multihop_geometry(self) -> bool:
+        """Neighbor messages contain geometry only after the first layer."""
+        return self.repflows.nlayers > 1
+
     def has_message_passing_across_ranks(self) -> bool:
         """Returns whether per-layer node embeddings need MPI ghost exchange.
 
@@ -615,7 +640,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         return self.repflows.has_message_passing_across_ranks()
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the descriptor needs sorted nlist when using `forward_lower`."""
+        """Whether external neighbor rows require sorting by distance."""
         return True
 
     def get_env_protection(self) -> float:
@@ -776,6 +801,68 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         if self.concat_output_tebd:
             node_ebd = xp.concat([node_ebd, node_ebd_inp], axis=-1)
         return node_ebd, rot_mat, edge_ebd, h2, sw
+
+    def call_graph(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        type_embedding: Array | None = None,
+        comm_dict: dict | None = None,
+        charge_spin: Array | None = None,
+    ) -> GraphFeatures:
+        """Evaluate RepFlow on a distance-ordered, bounded neighbor graph.
+
+        Parameters
+        ----------
+        graph
+            Graph after mixed neighbor selection and model pair exclusions.
+            Periodic images share their owner's node index and retain their
+            individual displacements.
+        atype
+            Node types with shape (N,), including halo nodes.
+        type_embedding
+            Optional type table with shape (ntypes + 1, tebd_dim).
+        comm_dict
+            Communication metadata for exchanging node states between ranks.
+        charge_spin
+            Charge and spin multiplicity with shape (nf, 2). A single pair
+            broadcasts to all frames. Omission uses the configured default.
+
+        Returns
+        -------
+        GraphFeatures
+            Node invariants with shape (N, dim_out) and rotation matrices
+            with shape (N, dim_emb, 3).
+        """
+        xp = array_api_compat.array_namespace(graph.edge_vec, atype)
+        if type_embedding is None:
+            type_embedding = self.type_embedding.call()
+        node_input = take_type_embedding(type_embedding, atype)
+        if self.add_chg_spin_ebd:
+            if charge_spin is None:
+                if self.default_chg_spin is None:
+                    raise ValueError("`charge_spin` is required for this descriptor.")
+                charge_spin = xp.asarray(
+                    self.default_chg_spin,
+                    dtype=node_input.dtype,
+                    device=array_api_compat.device(node_input),
+                )
+            if charge_spin.ndim not in (1, 2) or charge_spin.shape[-1] != 2:
+                raise ValueError(
+                    "`charge_spin` must contain one pair or one per frame."
+                )
+            states = xp.broadcast_to(charge_spin, (graph.n_node.shape[0], 2))
+            frame = frame_id_from_n_node(graph.n_node, n_total=atype.shape[0])
+            node_input = node_input + xp.take(
+                self._charge_spin_embedding(states), frame, axis=0
+            )
+
+        node_ebd, rot_mat = self.repflows.call_graph(
+            graph, atype, node_input, comm_dict=comm_dict
+        )
+        if self.concat_output_tebd:
+            node_ebd = xp.concat([node_ebd, node_input], axis=-1)
+        return GraphFeatures.for_fitting(node_ebd, rot_mat)
 
     def _charge_spin_embedding(self, charge_spin: Array) -> Array:
         """Project the per-frame charge and spin condition."""

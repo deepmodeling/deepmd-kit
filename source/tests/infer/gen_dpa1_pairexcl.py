@@ -1,46 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Generate DPA1 test models carrying model-level ``pair_exclude_types``.
+"""Generate DPA1 full and bounded graphs with model-level pair exclusions.
 
-Produces two graph-eligible DPA1(attn_layer=0) models with identical weights,
-one per C++ ingestion route, plus a no-exclusion baseline:
-
-  - deeppot_dpa1_pairexcl_graph.pt2  (lower_kind="graph", pair_exclude=[[0,1]])
-  - deeppot_dpa1_pairexcl_nlist.pt2  (lower_kind="nlist", pair_exclude=[[0,1]])
-  - deeppot_dpa1_pairexcl_none.pt2   (lower_kind="graph", NO exclusion)
-
-With ``--reuse-dpa1`` no new compile is needed: both baselines come from
-``gen_dpa1.py`` Section B, after validating their complete serialized models.
-Standalone execution still performs two inductor compiles: the graph baseline (``_none``) and the
-nlist route (``_nlist``). ``_graph`` has the same weights and lower_kind as
-``_none`` and differs only in the exclusion list, so it is DERIVED from
-``_none`` by patching the archive (``gen_common.derive_pair_exclude_pt2``) --
-no third compile.
-
-The pair models exercise the C++ pair-exclusion ownership (decision #18/A4:
-exclusion is a BUILD-time transform on BOTH routes) plus the
-``pair_exclude_types`` metadata round-trip in ``DeepPotPTExpt::init``:
-
-- graph route: folded into ``edge_mask`` at build by ``applyPairExclusion``
-  (C++) / the NeighborGraph builder (Python DeepEval).
-- dense route: folded into the nlist at build by ``applyPairExclusionNlist``
-  (C++) / ``build_neighbor_list(pair_excl=...)`` (Python DeepEval).
-
-The exported lowers consume pre-excluded inputs and never re-apply the
-exclusion. The gtest validates C++ energy/force vs the Python ``DeepEval``
-reference at 1e-10 and, by comparing against the ``_none`` baseline, confirms
-the exclusion is actually active.
-
-Reference sidecar files (.expected) consumed by the C++ gtest are written from
-the Python ``DeepEval`` evaluation of each pair model (PBC + NoPBC sections).
-
-exclude_types = [[0, 1]] drops every O-H (cross-type) interaction while keeping
-O-O and H-H, so both energy and forces change measurably but stay non-degenerate
-(H-H pairs survive).
-
-This is a SEPARATE script from ``gen_dpa1.py`` so it can be run independently on
-boxes where the unrelated attn_layer=2 model in ``gen_dpa1.py`` trips a torch
-inductor codegen bug.
+The O-H exclusion leaves O-O and H-H interactions active. Both neighborhoods
+use the same weights and the same unexcluded energy as a control. With
+``--reuse-dpa1`` each program comes from its matching archive in gen_dpa1.py.
 """
 
 import argparse
@@ -48,22 +12,20 @@ import os
 
 import numpy as np
 from gen_common import (
+    check_reference,
     derive_pair_exclude_pt2,
-    model_record,
     prepare_runtime,
     reuse_pt2,
     six_atom_inputs,
     write_expected_ref,
 )
 from gen_dpa1 import (
-    dpa1_config,
+    dpa1_data,
 )
 
 
 def main(*, reuse_dpa1: bool = False) -> None:
     prepare_runtime()
-
-    base_dir = os.path.dirname(__file__)
 
     from deepmd.infer import (
         DeepPot,
@@ -72,109 +34,54 @@ def main(*, reuse_dpa1: bool = False) -> None:
         deserialize_to_file,
     )
 
+    base_dir = os.path.dirname(__file__)
     coord, box, atype = six_atom_inputs()
 
-    def build_data(exclude_types: list[list[int]] | None) -> dict:
-        cfg = dpa1_config(attn_layer=0)
-        if exclude_types:
-            cfg["pair_exclude_types"] = exclude_types
-        return model_record(cfg)
-
-    # ---- No-exclusion baseline (graph route) ----
+    data = dpa1_data(attn_layer=0)
     none_pt2 = os.path.join(base_dir, "deeppot_dpa1_pairexcl_none.pt2")
-    print(f"Exporting no-exclusion baseline to {none_pt2} ...")  # noqa: T201
-    if reuse_dpa1:
-        # gen_dpa1.py Section B has exactly these weights and both lowers.
-        reuse_pt2(
-            os.path.join(base_dir, "deeppot_dpa1_graph.pt2"),
-            none_pt2,
-            build_data(None),
-            lower_kind="graph",
-        )
-    else:
-        deserialize_to_file(
-            none_pt2, build_data(None), do_atomic_virial=True, lower_kind="graph"
-        )
-    dp_none = DeepPot(none_pt2)
-    e_none = dp_none.eval(coord, box, atype, atomic=False)[0][0, 0]
-    print(f"  baseline PBC energy: {e_none:.18e}")  # noqa: T201
-
-    # ---- Pair-exclusion models (graph + dense routes) ----
-    exclude_types = [[0, 1]]
-    # graph route: SAME weights + graph lower as the no-exclusion baseline
-    # above, only the exclusion list differs -> derive by patching the archive,
-    # NO second inductor compile. See gen_common.derive_pair_exclude_pt2.
+    bounded_pt2 = os.path.join(base_dir, "deeppot_dpa1_pairexcl_bounded.pt2")
+    for path, name, bounded in (
+        (none_pt2, "deeppot_dpa1_graph.pt2", False),
+        (bounded_pt2, "deeppot_dpa1_graph_bounded_ref.pt2", True),
+    ):
+        if reuse_dpa1:
+            reuse_pt2(
+                os.path.join(base_dir, name), path, data, bounded_neighbors=bounded
+            )
+        else:
+            deserialize_to_file(
+                path, {**data, "bounded_neighbors": bounded}, do_atomic_virial=True
+            )
+    with DeepPot(none_pt2) as baseline:
+        e_none = baseline.eval(coord, box, atype, atomic=False)[0][0, 0]
     graph_pt2 = os.path.join(base_dir, "deeppot_dpa1_pairexcl_graph.pt2")
-    print(  # noqa: T201
-        f"Deriving {graph_pt2} from {none_pt2} "
-        "(pair_exclude_types patch, no recompile) ..."
-    )
-    derive_pair_exclude_pt2(none_pt2, graph_pt2, exclude_types)
-    # nlist route needs a separate lower, supplied by gen_dpa1.py's dense
-    # oracle when explicitly requested, or compiled for standalone use.
-    nlist_pt2 = os.path.join(base_dir, "deeppot_dpa1_pairexcl_nlist.pt2")
-    print(  # noqa: T201
-        f"Exporting to {nlist_pt2} (lower_kind='nlist', "
-        f"pair_exclude_types={exclude_types}) ..."
-    )
-    if reuse_dpa1:
-        reuse_pt2(
-            os.path.join(base_dir, "deeppot_dpa1_graph_nlist_ref.pt2"),
-            nlist_pt2,
-            build_data(None),
-        )
-        # Exclusion is an ingestion transform on this lower as well.
-        derive_pair_exclude_pt2(nlist_pt2, nlist_pt2, exclude_types)
-    else:
-        deserialize_to_file(
-            nlist_pt2,
-            build_data(exclude_types),
-            do_atomic_virial=True,
-            lower_kind="nlist",
-        )
-    # Eval + activeness check + reference sidecar for both routes.
-    for tag in ("graph", "nlist"):
-        pt2_path = os.path.join(base_dir, f"deeppot_dpa1_pairexcl_{tag}.pt2")
-        dp_e = DeepPot(pt2_path)
-        e_e1, f_e1, v_e1, ae_e1, av_e1 = dp_e.eval(coord, box, atype, atomic=True)
-        e_enp, f_enp, v_enp, ae_enp, av_enp = dp_e.eval(coord, None, atype, atomic=True)
-
-        # Confirm the exclusion is ACTIVE: energy must differ from the
-        # no-exclusion baseline (identical weights minus pair_exclude_types).
-        e_diff = float(abs(e_e1[0, 0] - e_none))
-        print(f"  {tag}: |E(excl) - E(no-excl)| = {e_diff:.3e}")  # noqa: T201
-        if e_diff < 1e-6:
-            raise RuntimeError(
-                f"BLOCKED: pair_exclude_types had no effect on the {tag} model "
-                f"(energy delta {e_diff:.2e} < 1e-6); exclusion may be dropped."
-            )
-        f_max = float(np.max(np.abs(f_e1)))
-        if f_max < 1e-10:
-            raise RuntimeError(
-                f"Pair-exclude {tag} forces are degenerate (max={f_max:.2e})."
-            )
-
-        ref_path = os.path.join(base_dir, f"deeppot_dpa1_pairexcl_{tag}.expected")
+    derive_pair_exclude_pt2(none_pt2, graph_pt2, [[0, 1]])
+    derive_pair_exclude_pt2(bounded_pt2, bounded_pt2, [[0, 1]])
+    for tag, pt2_path in (("graph", graph_pt2), ("bounded", bounded_pt2)):
+        sections = {}
+        with DeepPot(pt2_path) as potential:
+            for label, cell in (("pbc", box), ("nopbc", None)):
+                e, f, v, ae, av = potential.eval(coord, cell, atype, atomic=True)
+                check_reference("dpa1_pairexcl", label, energy=e, force=f, virial=v)
+                if cell is not None:
+                    delta = abs(e[0, 0] - e_none)
+                    if not np.isfinite(delta) or delta < 1e-6:
+                        raise RuntimeError(
+                            f"Invalid pair exclusion response on the {tag} model "
+                            f"(energy delta {delta:.2e})."
+                        )
+                if not np.isfinite(f).all() or np.max(np.abs(f)) < 1e-10:
+                    raise RuntimeError(f"Degenerate forces for {tag} ({label}).")
+                sections[label] = {
+                    "expected_e": ae[0, :, 0],
+                    "expected_f": f[0],
+                    "expected_v": av[0],
+                }
         write_expected_ref(
-            ref_path,
-            sections={
-                "pbc": {
-                    "expected_e": ae_e1[0, :, 0],
-                    "expected_f": f_e1[0],
-                    "expected_v": av_e1[0],
-                },
-                "nopbc": {
-                    "expected_e": ae_enp[0, :, 0],
-                    "expected_f": f_enp[0],
-                    "expected_v": av_enp[0],
-                },
-            },
+            os.path.join(base_dir, f"deeppot_dpa1_pairexcl_{tag}.expected"),
+            sections,
             source_script="source/tests/infer/gen_dpa1_pairexcl.py",
         )
-        print(f"  Wrote {ref_path}")  # noqa: T201
-
-    print("\nAll pair-exclude models generated.")  # noqa: T201
-    print("Done!")  # noqa: T201
 
 
 if __name__ == "__main__":

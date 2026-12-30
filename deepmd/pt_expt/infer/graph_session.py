@@ -147,7 +147,7 @@ class GraphRequest:
     def evaluate(
         self,
         program: Callable[..., dict[str, torch.Tensor]],
-        inputs: tuple[torch.Tensor | None, ...],
+        inputs: tuple,
         *,
         eager: bool,
         bind_tally: bool = False,
@@ -206,6 +206,19 @@ def _session_type() -> Any:
 
 
 def graph_inputs(
+    graph: NeighborGraph,
+    inputs: GraphInputs,
+    tail: tuple[torch.Tensor | None, ...],
+    *,
+    eager: bool,
+) -> tuple:
+    """Keep the named graph live until the boundary of an exported program."""
+    if eager:
+        return (graph, inputs, *tail)
+    return (*inputs.tensor_args(magnetic=inputs.spin is not None), *tail)
+
+
+def full_graph_inputs(
     graph: CanonicalGraph | NeighborGraph,
     *,
     types: torch.Tensor,
@@ -214,7 +227,8 @@ def graph_inputs(
     aparam: torch.Tensor | None,
     charge_spin: torch.Tensor | None,
     tail: tuple[torch.Tensor | None, ...],
-) -> tuple[torch.Tensor | None, ...]:
+    eager: bool,
+) -> tuple:
     """Bind a complete neighborhood to its staged frame and node conditions."""
     if isinstance(graph, NeighborGraph):
         inputs = GraphInputs.from_graph(
@@ -226,7 +240,7 @@ def graph_inputs(
             aparam=aparam,
             charge_spin=charge_spin,
         )
-        return (*inputs.tensor_args(magnetic=spin is not None), *tail)
+        return graph_inputs(graph, inputs, tail, eager=eager)
     return (
         types,
         graph.n_node,

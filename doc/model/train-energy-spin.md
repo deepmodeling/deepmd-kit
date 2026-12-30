@@ -6,7 +6,9 @@ To train an [energy model](train-energy.md) on magnetic configurations, supply a
 
 The `deepspin` scheme introduces virtual types for all real atom types, including nonmagnetic ones. For `se_e2_a`, the model duplicates the per-type {ref}`sel <model[standard]/descriptor[se_e2_a]/sel>` list. Descriptors with mixed types keep the supplied neighbor count. Check that it covers the additional virtual sites.
 
-Native spin in DPA4 and DPA4C uses only real atoms. Its graph retains every neighbor inside the cutoff.
+Native spin uses only real atoms and retains every eligible neighbor
+inside the cutoff. See [DPA4 and DPA4.5](dpa4.md#spin) or
+[DPA4C](dpa4c.md#native-spin) for model-specific settings.
 
 The [`se_e2_a` example](../../examples/spin/se_e2_a/input_torch.json) enables spin for the first atom type.
 
@@ -45,7 +47,7 @@ examples and equivalent spellings.
 
 ## Frame charge and spin multiplicity
 
-Set `model.descriptor.add_chg_spin_ebd` to condition DPA3 and DPA4 on frame charge and spin multiplicity. For NPY, store `[charge, multiplicity]` per frame in each `set.*/charge_spin.npy` array of shape `(nframes, 2)`. For [LMDB training](../data/system.md#lmdb-datasets), encode each frame’s `charge_spin` as a NumPy vector of shape `(2,)` with `type` (dtype), `shape`, and `data` (raw bytes). The values `[-1, 3]` represent charge −1 and multiplicity 3.
+Set `model.descriptor.add_chg_spin_ebd` to condition DPA3, DPA4 and DPA4C on frame charge and spin multiplicity. For NPY, store `[charge, multiplicity]` per frame in each `set.*/charge_spin.npy` array of shape `(nframes, 2)`. For [LMDB training](../data/system.md#lmdb-datasets), encode each frame’s `charge_spin` as a NumPy vector of shape `(2,)` with `type` (dtype), `shape`, and `data` (raw bytes). The values `[-1, 3]` represent charge −1 and multiplicity 3.
 
 Per-atom spin vectors are a separate input. Set `model.descriptor.default_chg_spin` for missing values, for example `[0, 1]` for a neutral singlet. LMDB sets `find_charge_spin` to 1 for a default-filled value. An explicit zero flag can mark a stored value unavailable. See the [LAMMPS keyword](../third-party/lammps-command.md).
 

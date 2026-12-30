@@ -35,6 +35,9 @@ from deepmd.dpmodel.descriptor.se_t_tebd import (
 from deepmd.dpmodel.entrypoints.compress import (
     enable_compression,
 )
+from deepmd.dpmodel.model.base_model import (
+    BaseModel,
+)
 from deepmd.dpmodel.model.model import (
     get_model,
 )
@@ -378,25 +381,32 @@ class TestDPModelCompression(unittest.TestCase):
                 np.testing.assert_allclose(value, reference, rtol=0.0, atol=1e-10)
 
     def test_se_r_compression_with_excluded_species(self) -> None:
-        """Vacant and masked slots both contribute through a biased network."""
-        descriptor = DescrptSeR(
-            4.0, 3.5, [1, 0], neuron=[4, 8], exclude_types=[(0, 0), (0, 1)], seed=1234
-        )
-        descriptor.davg[...] = 0.25
+        """Tables cover normalized vacant slots and zero-valued excluded pairs."""
         nlist = self.nlist[..., :1].copy()
         nlist[:, 0, :] = -1
-        expected = descriptor.call(self.coord, self.atype, nlist)[0]
-        descriptor.enable_compression(1.0)
-        actual = descriptor.call(self.coord, self.atype, nlist)[0]
-        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-10)
         graph, types = graph_from_dense_quartet(self.coord, self.atype, nlist, None)
-        rows = se_graph_sum(descriptor, graph, types, radial_only=True)
-        np.testing.assert_allclose(
-            rows.reshape(expected.shape) * descriptor._rescale,
-            expected,
-            rtol=0.0,
-            atol=1e-10,
-        )
+        for mean in (0.25, -2.0, 3.0):
+            with self.subTest(mean=mean):
+                descriptor = DescrptSeR(
+                    4.0,
+                    3.5,
+                    [1, 0],
+                    neuron=[4, 8],
+                    exclude_types=[(0, 0), (0, 1)],
+                    seed=1234,
+                )
+                descriptor.davg[...] = mean
+                expected = descriptor.call(self.coord, self.atype, nlist)[0]
+                descriptor.enable_compression(1.0)
+                actual = descriptor.call(self.coord, self.atype, nlist)[0]
+                np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-10)
+                rows = se_graph_sum(descriptor, graph, types, radial_only=True)
+                np.testing.assert_allclose(
+                    rows.reshape(expected.shape) * descriptor._rescale,
+                    expected,
+                    rtol=0.0,
+                    atol=1e-10,
+                )
 
     def test_se_e2_r_enable_compression(self) -> None:
         descriptor = DescrptSeR(
@@ -544,9 +554,8 @@ class TestDPModelCompression(unittest.TestCase):
                     actual_output[key], expected_value, rtol=0.0, atol=1e-10
                 )
 
-    def test_compression_preserves_full_neighborhood(self) -> None:
-        """A table operating on two slots cannot replace attention over three keys."""
-        model = get_model(
+    def _attention_model(self, attn_layer: int) -> BaseModel:
+        return get_model(
             {
                 "type_map": ["O", "H"],
                 "descriptor": {
@@ -558,31 +567,52 @@ class TestDPModelCompression(unittest.TestCase):
                     "axis_neuron": 2,
                     "tebd_input_mode": "strip",
                     "attn": 4,
-                    "attn_layer": 2,
+                    "attn_layer": attn_layer,
                     "seed": 3,
                 },
                 "fitting_net": {"type": "ener", "neuron": [8, 8], "seed": 3},
             }
         )
+
+    def test_missing_radial_distance_is_retryable(self) -> None:
+        """A missing table domain leaves the embedding networks intact."""
+        model = self._attention_model(0)
+        reference = model.call(self.coord, self.atype)
+        with self.assertRaisesRegex(ValueError, "min_nbor_dist"):
+            model.enable_compression()
+        self.assertNotIn("compress", model.serialize()["descriptor"])
+        model.min_nbor_dist = 0.5
+        model.enable_compression()
+        observed = model.call(self.coord, self.atype)
+        np.testing.assert_allclose(
+            observed["energy"], reference["energy"], rtol=0.0, atol=1e-10
+        )
+
+    def test_compression_preserves_full_neighborhood(self) -> None:
+        """Precomputed gates retain all three keys without a radial statistic."""
+        model = self._attention_model(2)
         full = model.call_common(self.coord, self.atype, neighbor_graph_method="dense")
         bounded = model.call(self.coord, self.atype)
         self.assertFalse(np.allclose(full["energy_redu"], bounded["energy"]))
+        record = {"model": model.serialize(), "lower_input_kind": "graph"}
+        live = deserialize_model({**record, "bounded_neighbors": False})
+        live.enable_compression()
+        direct = live.call(self.coord, self.atype)
+        np.testing.assert_array_equal(direct["energy"], full["energy_redu"])
         with tempfile.TemporaryDirectory() as folder:
             source = str(Path(folder) / "model.dp")
             target = str(Path(folder) / "compressed.dp")
-            save_dp_model(
-                source,
-                {
-                    "model": model.serialize(),
-                    "lower_input_kind": "graph",
-                    "min_nbor_dist": 0.5,
-                },
-            )
+            save_dp_model(source, record)
             enable_compression(source, target)
             record = load_dp_model(target)
             self.assertIn("compress", record["model"]["descriptor"])
-            observed = deserialize_model(record).call(self.coord, self.atype)
+            restored = deserialize_model(record)
+        observed = restored.call(self.coord, self.atype)
         np.testing.assert_array_equal(observed["energy"], full["energy_redu"])
+        # Changing the stored gates must affect full-neighborhood predictions.
+        restored.get_descriptor().type_embd_data.fill(0.0)
+        perturbed = restored.call(self.coord, self.atype)
+        self.assertFalse(np.allclose(perturbed["energy"], observed["energy"]))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,9 @@ from collections.abc import (
 
 import numpy as np
 
+from deepmd.data.stat_file import (
+    load_required_items,
+)
 from deepmd.utils.path import (
     DPPath,
 )
@@ -109,77 +112,59 @@ class EnvMatStat(ABC):
         super().__init__()
         self.stats = defaultdict(StatItem)
 
-    def compute_stats(self, data: list[dict[str, np.ndarray]]) -> None:
-        """Compute the statistics of the environment matrix.
-
-        Parameters
-        ----------
-        data : list[dict[str, np.ndarray]]
-            The environment matrix.
-        """
-        if len(self.stats) > 0:
-            raise ValueError("The statistics has already been computed.")
-        for iter_stats in self.iter(data):
-            for kk in iter_stats:
-                self.stats[kk] += iter_stats[kk]
+    def compute_stats(
+        self, data: list[dict[str, np.ndarray]], *, center_type: int | None = None
+    ) -> None:
+        """Estimate all moments or replace just one center type's moments."""
+        if self.stats and center_type is None:
+            raise ValueError("The statistics have already been computed.")
+        moments = defaultdict(StatItem)
+        for sample in self.iter(data, center_type=center_type):
+            for key, item in sample.items():
+                moments[key] += item
+        if not moments:
+            raise ValueError("Environment statistics require at least one sample.")
+        self.stats.update(moments)
 
     @abstractmethod
-    def iter(self, data: list[dict[str, np.ndarray]]) -> Iterator[dict[str, StatItem]]:
-        """Get the iterator of the environment matrix.
+    def iter(
+        self, data: list[dict[str, np.ndarray]], *, center_type: int | None = None
+    ) -> Iterator[dict[str, StatItem]]:
+        """Yield moments for the requested centers in each sample."""
 
-        Parameters
-        ----------
-        data : list[dict[str, np.ndarray]]
-            The environment matrix.
+    @abstractmethod
+    def get_stat_keys(self, center_type: int | None = None) -> list[str]:
+        """Get the dataset names for one center type or all types."""
 
-        Yields
-        ------
-        dict[str, StatItem]
-            The statistics of the environment matrix.
-        """
+    def save_stats(self, path: DPPath, *, center_type: int | None = None) -> None:
+        """Save the raw moments of the requested centers."""
+        if not self.stats:
+            raise ValueError("The statistics have not been computed.")
+        path.mkdir(parents=True, exist_ok=True)
+        for key in self.get_stat_keys(center_type):
+            item = self.stats[key]
+            (path / key).save_numpy(np.array([item.number, item.sum, item.squared_sum]))
 
-    def get_stat_keys(self) -> list[str]:
-        """Get the dataset names required for a complete statistics cache."""
-        return []
-
-    def save_stats(self, path: DPPath) -> None:
-        """Save the statistics of the environment matrix.
-
-        Parameters
-        ----------
-        path : DPPath
-            The path to save the statistics of the environment matrix.
-        """
-        if len(self.stats) == 0:
-            raise ValueError("The statistics hasn't been computed.")
-        for kk, vv in self.stats.items():
-            path.mkdir(parents=True, exist_ok=True)
-            (path / kk).save_numpy(np.array([vv.number, vv.sum, vv.squared_sum]))
-
-    def load_stats(self, path: DPPath) -> None:
-        """Load the statistics of the environment matrix.
-
-        Parameters
-        ----------
-        path : DPPath
-            The path to load the statistics of the environment matrix.
-        """
-        if len(self.stats) > 0:
-            raise ValueError("The statistics has already been computed.")
-        for kk in path.glob("*"):
-            arr = kk.load_numpy()
-            self.stats[kk.name] = StatItem(
-                number=arr[0],
-                sum=arr[1],
-                squared_sum=arr[2],
-            )
+    def load_stats(self, path: DPPath) -> bool:
+        """Restore a complete group of environment statistics if available."""
+        if self.stats:
+            raise ValueError("The statistics have already been computed.")
+        items = load_required_items(path, self.get_stat_keys())
+        if items is None:
+            return False
+        self.stats.update({key: StatItem(*values) for key, values in items.items()})
+        return True
 
     def load_or_compute_stats(
         self,
         data: (Callable[[], list[dict[str, np.ndarray]]] | list[dict[str, np.ndarray]]),
         path: DPPath | None = None,
     ) -> None:
-        """Load the statistics of the environment matrix if it exists, otherwise compute and save it.
+        """Restore environment moments or estimate them from the supplied sample.
+
+        A complete group may contain empty rows for a query type. Recompute
+        those rows together and retain the cached moments of the atom types.
+        In read mode the computed rows remain in memory.
 
         Parameters
         ----------
@@ -194,33 +179,32 @@ class EnvMatStat(ABC):
             If a read-only cache is missing its statistics group or any
             required dataset.
         """
-        cache_exists = path is not None and path.is_dir()
-        missing = (
-            [key for key in self.get_stat_keys() if not (path / key).is_file()]
-            if cache_exists
-            else []
-        )
-        if cache_exists and not missing:
-            self.load_stats(path)
+        center_type = None
+        if path is not None and self.load_stats(path):
             log.info(f"Load stats from {path}.")
-            return
-        if path is not None and getattr(path, "mode", None) == "r":
-            if not cache_exists:
-                raise FileNotFoundError(
-                    f"Read-only statistics cache {path} is missing the required "
-                    "environment statistics group."
-                )
-            missing_items = ", ".join(repr(item) for item in missing)
-            raise FileNotFoundError(
-                f"Read-only statistics cache {path} is missing required "
-                f"environment statistics item(s): {missing_items}."
-            )
+            # Absent elements legitimately have zero samples. Query centers
+            # need observations for every component of their normalization.
+            center_type = getattr(data, "query_type", None)
+            if not isinstance(center_type, int) or all(
+                0 < self.stats[key].number < np.inf
+                for key in self.get_stat_keys(center_type)
+            ):
+                return
 
         sampled = data() if callable(data) else data
-        self.compute_stats(sampled)
-        if path is not None:
-            self.save_stats(path)
-            log.info(f"Save stats to {path}.")
+        self.compute_stats(sampled, center_type=center_type)
+        if path is None:
+            return
+        if getattr(path, "mode", None) == "r":
+            log.warning(
+                "Query statistics for type %d were recomputed in memory because "
+                "the statistics cache %s is read-only.",
+                center_type,
+                path,
+            )
+            return
+        self.save_stats(path, center_type=center_type)
+        log.info(f"Save stats to {path}.")
 
     def get_avg(self, default: float = 0) -> dict[str, float]:
         """Get the average of the environment matrix.

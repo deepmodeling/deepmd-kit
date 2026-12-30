@@ -16,11 +16,7 @@ from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
 from deepmd.dpmodel.neighbor.nlist import (
-    build_neighbor_list,
-    extend_coord_with_ghosts,
-)
-from deepmd.dpmodel.neighbor.region import (
-    normalize_coord,
+    extend_input_and_build_neighbor_list,
 )
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
@@ -29,6 +25,9 @@ from deepmd.utils.argcheck import (
     model_args,
 )
 
+from ...common.dpmodel.graph_cases import (
+    FixedNeighbors,
+)
 from ..common import (
     INSTALLED_PT_EXPT,
     parameterized_cases,
@@ -109,63 +108,53 @@ class TestEner(EnergyCase, unittest.TestCase):
 
 
 @parameterized_cases(*MODEL_EXCLUSION_CURATED_CASES)
-class TestEnerLower(EnergyCase, unittest.TestCase):
+class TestEnerExternalNeighbors(EnergyCase, unittest.TestCase):
     """Check exclusions on an explicitly extended neighborhood."""
 
     def setUp(self) -> None:
-        self.ntypes = 2
-        coords, atype, box = _water_inputs()
-        rcut = 6.0
-        nframes, nloc = atype.shape[:2]
-        coord_normalized = normalize_coord(
-            coords.reshape(nframes, nloc, 3),
-            box.reshape(nframes, 3, 3),
-        )
-        extended_coord, extended_atype, mapping = extend_coord_with_ghosts(
-            coord_normalized, atype, box, rcut
-        )
-        nlist = build_neighbor_list(
-            extended_coord,
-            extended_atype,
-            nloc,
-            6.0,
-            [20, 20],
-            distinguish_types=True,
-            # The lower interface consumes a neighbor list with excluded pairs removed.
-            pair_excl=PairExcludeMask(
-                self.ntypes, [tuple(p) for p in self.data["pair_exclude_types"]]
-            )
-            if self.data["pair_exclude_types"]
+        super().setUp()
+        descriptor = self.data["descriptor"]
+        pairs = [tuple(pair) for pair in self.data["pair_exclude_types"]]
+        coord, atype, mapping, nlist = extend_input_and_build_neighbor_list(
+            self.coords,
+            self.atype,
+            descriptor["rcut"],
+            descriptor["sel"],
+            box=self.box,
+            pair_excl=PairExcludeMask(len(self.data["type_map"]), pairs)
+            if pairs
             else None,
         )
-        extended_coord = extended_coord.reshape(nframes, -1, 3)
-        self.nlist = nlist
-        self.extended_coord = extended_coord
-        self.extended_atype = extended_atype
-        self.mapping = mapping
+        self.neighbors = FixedNeighbors(coord, atype, nlist, mapping)
 
-    def eval_dp(self, dp_obj: Any) -> Any:
-        return dp_obj.call_lower(
-            self.extended_coord,
-            self.extended_atype,
-            self.nlist,
-            self.mapping,
-            do_atomic_virial=True,
+    def eval_dp(self, model: Any) -> dict:
+        return model(self.coords, self.atype, self.box, neighbor_list=self.neighbors)
+
+    def eval_pt_expt(self, model: Any) -> dict:
+        from deepmd.pt_expt.execution.graph import (
+            GraphInputs,
         )
 
-    def eval_pt_expt(self, pt_expt_obj: Any) -> Any:
-        coord_tensor = to_torch_array(self.extended_coord)
-        coord_tensor.requires_grad_(True)
-        return {
-            kk: vv.detach().cpu().numpy() if vv is not None else None
-            for kk, vv in pt_expt_obj.call_lower(
-                coord_tensor,
-                to_torch_array(self.extended_atype),
-                to_torch_array(self.nlist),
-                to_torch_array(self.mapping),
-                do_atomic_virial=True,
-            ).items()
-        }
+        # Keep each periodic image on its own row until derivatives are taken.
+        # Only local centers contribute to the differentiated frame energy.
+        nloc = self.atype.shape[1]
+        nall = self.neighbors.types.shape[1]
+        images = FixedNeighbors(
+            self.neighbors.positions,
+            self.neighbors.types,
+            np.pad(
+                self.neighbors.slots,
+                ((0, 0), (0, nall - nloc), (0, 0)),
+                constant_values=-1,
+            ),
+            np.arange(nall)[None],
+        )
+        graph, types = images.graph(model.atomic_model, to_torch_array)
+        inputs = GraphInputs.from_graph(graph, types, n_local=types.new_tensor([nloc]))
+        result = inputs.evaluate(model, {}, do_atomic_virial=True)
+        output = {name: to_numpy_array(value) for name, value in result.items()}
+        output["atom_energy"] = output["atom_energy"][None, :nloc]
+        return output
 
 
 class _EnerHead:

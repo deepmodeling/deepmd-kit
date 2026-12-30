@@ -99,12 +99,11 @@ class TestDPA4Interop:
                 "type": "hybrid",
                 "list": [
                     {
-                        "type": "se_e2_a",
+                        "type": "dpa4c",
                         "rcut": 4.0,
-                        "rcut_smth": 3.5,
-                        "sel": [4, 4],
-                        "neuron": [4, 8],
-                        "axis_neuron": 2,
+                        "channels": 8,
+                        "n_radial": 4,
+                        "precision": "float64",
                         "seed": 1,
                     },
                     copy.deepcopy(config["descriptor"]),
@@ -126,7 +125,15 @@ class TestDPA4Interop:
             config["spin"] = {"use_spin": [True, False], "scheme": "native"}
         elif layout == "default":
             config = hybrid
-            config["descriptor"] = config["descriptor"]["list"][0]
+            config["descriptor"] = {
+                "type": "se_e2_a",
+                "rcut": 4.0,
+                "rcut_smth": 3.5,
+                "sel": [4, 4],
+                "neuron": [4, 8],
+                "axis_neuron": 2,
+                "seed": 1,
+            }
         model = get_model(config).to("cpu")
         patterns = model.adam_route_patterns()
         parameters = dict(model.named_parameters())
@@ -134,6 +141,8 @@ class TestDPA4Interop:
             "radial_embedding.net.0.",
             "env_seed_embedding.rbf_proj_layer1.",
         )
+        if layout in ("hybrid", "linear"):
+            routed_inputs += ("radial_embedding.layers.0.",)
         if layout == "spin":
             routed_inputs += (
                 "env_seed_embedding.spin_output_proj.",
@@ -150,7 +159,7 @@ class TestDPA4Interop:
         expected = {
             name for name in matrices if any(path in name for path in routed_inputs)
         }
-        assert len(expected) == {"default": 0, "linear": 4}.get(
+        assert len(expected) == {"default": 0, "linear": 5}.get(
             layout, len(routed_inputs)
         )
         assert {

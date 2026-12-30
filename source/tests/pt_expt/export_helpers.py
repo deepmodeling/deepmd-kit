@@ -13,15 +13,19 @@ from __future__ import (
 import tempfile
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
-import numpy as np
 import torch
 from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
+
     from deepmd.pt_expt.export.inputs import (
         TraceInputs,
     )
@@ -33,7 +37,7 @@ if TYPE_CHECKING:
 def trace_model(
     data: dict,
     *,
-    lower_kind: str = "nlist",
+    lower_kind: str = "auto",
     do_atomic_virial: bool = False,
     with_comm: bool = False,
     aoti: bool = False,
@@ -111,14 +115,16 @@ def graph_example(
 
 
 def export_save_load_and_compare(
-    fn,
+    fn: Callable[..., Any],
     inputs: tuple,
-    eager_outputs: tuple,
+    eager_outputs: torch.Tensor | tuple,
     dynamic_shapes: tuple,
     rtol: float = 0.0,
     atol: float = 1e-12,
-):
-    """Symbolic trace -> export with dynamic shapes -> .pte save/load -> compare.
+    *,
+    extra_inputs: tuple | None = None,
+) -> torch.nn.Module:
+    """Compare eager execution with the symbolic trace and the reloaded program.
 
     Parameters
     ----------
@@ -126,183 +132,151 @@ def export_save_load_and_compare(
         The function to trace (same one used for eager and concrete make_fx).
     inputs : tuple of torch.Tensor
         Input tensors for the function.
-    eager_outputs : tuple of torch.Tensor
+    eager_outputs : torch.Tensor or tuple of torch.Tensor
         Reference outputs from eager execution.
     dynamic_shapes : tuple
         Dynamic shape specs for torch.export.export.
     rtol, atol : float
-        Tolerances for np.testing.assert_allclose.
+        Tolerances for torch.testing.assert_close.
+    extra_inputs : tuple, optional
+        Additional dynamic inputs. Rectangular fitting batches default to
+        their first frame. Graphs require a separately constructed batch.
 
     Returns
     -------
     loaded_module : torch.nn.Module
         The module loaded from the .pte round-trip, for further testing.
     """
-    # 1. Symbolic make_fx trace
-    traced_sym = make_fx(fn, tracing_mode="symbolic", _allow_non_fake_inputs=True)(
-        *inputs
-    )
-
-    # 2. Compare symbolic-traced output vs eager
-    sym_outputs = traced_sym(*inputs)
-    if not isinstance(sym_outputs, tuple):
-        sym_outputs = (sym_outputs,)
-    if not isinstance(eager_outputs, tuple):
-        eager_outputs = (eager_outputs,)
-    for sym_out, eager_out in zip(sym_outputs, eager_outputs, strict=True):
-        np.testing.assert_allclose(
-            sym_out.detach().cpu().numpy(),
-            eager_out.detach().cpu().numpy(),
-            rtol=rtol,
-            atol=atol,
-        )
-
-    # 3. torch.export.export with dynamic shapes
+    traced = make_fx(fn, tracing_mode="symbolic", _allow_non_fake_inputs=True)(*inputs)
+    torch.testing.assert_close(traced(*inputs), eager_outputs, rtol=rtol, atol=atol)
     exported = torch.export.export(
-        traced_sym,
+        traced,
         inputs,
         dynamic_shapes=dynamic_shapes,
         strict=False,
         prefer_deferred_runtime_asserts_over_guards=True,
     )
-
-    # 4. .pte save -> load round-trip
     with tempfile.NamedTemporaryFile(suffix=".pte") as f:
         torch.export.save(exported, f.name)
-        loaded = torch.export.load(f.name)
+        loaded = torch.export.load(f.name).module()
 
-    loaded_module = loaded.module()
-
-    # 5. Compare loaded output vs eager (same shapes)
-    loaded_outputs = loaded_module(*inputs)
-    if not isinstance(loaded_outputs, tuple):
-        loaded_outputs = (loaded_outputs,)
-    for loaded_out, eager_out in zip(loaded_outputs, eager_outputs, strict=True):
-        np.testing.assert_allclose(
-            loaded_out.detach().cpu().numpy(),
-            eager_out.detach().cpu().numpy(),
-            rtol=rtol,
-            atol=atol,
-        )
-
-    # 6. Compare loaded output vs eager (different nframes via nf=1 slice)
-    inputs_1f = tuple(t[0:1] if t is not None else None for t in inputs)
-    eager_1f = fn(*inputs_1f)
-    loaded_1f = loaded_module(*inputs_1f)
-    if not isinstance(eager_1f, tuple):
-        eager_1f = (eager_1f,)
-    if not isinstance(loaded_1f, tuple):
-        loaded_1f = (loaded_1f,)
-    for eager_out, loaded_out in zip(eager_1f, loaded_1f, strict=True):
-        np.testing.assert_allclose(
-            eager_out.detach().cpu().numpy(),
-            loaded_out.detach().cpu().numpy(),
-            rtol=rtol,
-            atol=atol,
-        )
-
-    return loaded_module
+    torch.testing.assert_close(loaded(*inputs), eager_outputs, rtol=rtol, atol=atol)
+    if extra_inputs is None:
+        extra_inputs = tuple(t[:1] if t is not None else None for t in inputs)
+    torch.testing.assert_close(
+        loaded(*extra_inputs), fn(*extra_inputs), rtol=rtol, atol=atol
+    )
+    return loaded
 
 
-def check_nlist_export(
+def check_graph_program(
     model: torch.nn.Module,
-    extended_coord: torch.Tensor,
-    extended_atype: torch.Tensor,
-    nlist: torch.Tensor,
-    mapping: torch.Tensor,
+    program: torch.nn.Module,
+    metadata: dict,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None = None,
+    *,
+    spin: torch.Tensor | None = None,
+    fparam: torch.Tensor | None = None,
+    aparam: torch.Tensor | None = None,
+    charge_spin: torch.Tensor | None = None,
+) -> TraceInputs:
+    """Replay a complete physical batch and compare every public model output."""
+    from deepmd.pt_expt.execution.graph import (
+        GraphInputs,
+    )
+    from deepmd.pt_expt.export.inputs import (
+        graph_inputs,
+    )
+    from deepmd.pt_expt.model.batch_graph import (
+        build_batch_graph,
+    )
+
+    batch = build_batch_graph(
+        model,
+        "dense",
+        coord,
+        atype,
+        box,
+        None,
+        spin=spin,
+        with_csr=not metadata["bounded_neighbors"],
+    )
+    graph = GraphInputs.from_batch(
+        model,
+        batch,
+        coord,
+        fparam=fparam,
+        aparam=aparam,
+        charge_spin=charge_spin,
+        spin=spin,
+    )
+    # Complete frames own every site. The owner map uses physical atom rows,
+    # even when the exported site graph contains a virtual partner per atom.
+    owners = None
+    if metadata["graph_reads_owner"]:
+        owners = torch.arange(atype.numel(), device=atype.device)
+    inputs = graph_inputs(graph._replace(n_local=graph.n_node), owner_index=owners)
+    actual = batch.restore(
+        dict(program(*inputs.args)), model.translated_output_def(), atype.shape[1]
+    )
+    moments = () if spin is None else (spin,)
+    expected = model(
+        coord,
+        atype,
+        *moments,
+        box=box,
+        fparam=fparam,
+        aparam=aparam,
+        charge_spin=charge_spin,
+        do_atomic_virial=metadata["do_atomic_virial"],
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+    return inputs
+
+
+def check_graph_export(
+    model: torch.nn.Module,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None = None,
     *,
     output_keys: tuple[str, ...],
-    extended_spin: torch.Tensor | None = None,
+    spin: torch.Tensor | None = None,
     fparam: torch.Tensor | None = None,
     aparam: torch.Tensor | None = None,
     charge_spin: torch.Tensor | None = None,
     do_atomic_virial: bool = False,
-) -> tuple[torch.nn.Module, ...]:
-    """Compare the traced, static and dynamic dense programs with the eager lower.
-
-    The deployment ABI exposes the unreduced derivatives on extended atoms.
-    Return all three modules for checks with additional runtime inputs.
-    """
-    from deepmd.pt_expt.execution.compat import (
-        next_safe_prime,
-        trace_pad_dim,
-    )
-    from deepmd.pt_expt.export.inputs import (
-        nlist_inputs,
+) -> tuple[torch.nn.Module, TraceInputs]:
+    """Reload a dynamic graph program and return its verified runtime arguments."""
+    from deepmd.pt_expt.export.serialization import (
+        serialize_model,
     )
 
-    inputs = nlist_inputs(
-        extended_coord.detach().requires_grad_(),
-        extended_atype,
-        nlist,
-        mapping,
-        fparam,
-        aparam,
-        charge_spin,
-        model_nnei=model.get_nnei(),
-        extended_spin=extended_spin,
-    )
-    eager = model.forward_common_lower(
-        **inputs.named(), do_atomic_virial=do_atomic_virial
-    )
-    for key in output_keys:
-        assert isinstance(eager[key], torch.Tensor), key
-
-    traced = model.forward_common_lower_exportable(
-        **inputs.named(), do_atomic_virial=do_atomic_virial
-    )
-    static = torch.export.export(traced, inputs.args, strict=False).module()
-
-    # Trace multiple frames without tying the frame axis to any input width.
-    widths = {d for t in inputs.args if t is not None for d in t.shape[1:]}
-    nframes = next_safe_prime(5, widths)
-    sample = tuple(
-        None if t is None else trace_pad_dim(t, 0, nframes) for t in inputs.args
-    )
-    symbolic = model.forward_common_lower_exportable(
-        **inputs.named(sample),
+    lower = trace_model(
+        serialize_model(model, None),
         do_atomic_virial=do_atomic_virial,
-        tracing_mode="symbolic",
-        _allow_non_fake_inputs=True,
+        device=coord.device,
     )
-    program = torch.export.export(
-        symbolic,
-        sample,
-        dynamic_shapes=inputs.dynamic_shapes,
-        strict=False,
-        prefer_deferred_runtime_asserts_over_guards=True,
-    )
+    assert set(output_keys) <= set(lower.metadata["output_keys"])
     with tempfile.NamedTemporaryFile(suffix=".pte") as f:
-        torch.export.save(program, f.name)
+        torch.export.save(lower.program, f.name)
         loaded = torch.export.load(f.name).module()
 
-    for module in (traced, static, loaded):
-        torch.testing.assert_close(module(*inputs.args), eager, rtol=1e-10, atol=1e-10)
-    return traced, static, loaded
-
-
-def make_descriptor_dynamic_shapes(has_mapping: bool = False) -> tuple:
-    """Build dynamic shapes for descriptor inputs (coord_ext, atype_ext, nlist[, mapping]).
-
-    Note: coord_ext is in flattened form (nframes, nall*3), not (nframes, nall, 3).
-
-    Parameters
-    ----------
-    has_mapping : bool
-        Whether the descriptor takes a mapping argument.
-    """
-    nframes_dim = torch.export.Dim("nframes", min=1)
-    nall_dim = torch.export.Dim("nall", min=1)
-    nloc_dim = torch.export.Dim("nloc", min=1)
-
-    shapes = (
-        {0: nframes_dim, 1: 3 * nall_dim},  # coord_ext: (nframes, nall*3)
-        {0: nframes_dim, 1: nall_dim},  # atype_ext: (nframes, nall)
-        {0: nframes_dim, 1: nloc_dim},  # nlist: (nframes, nloc, nnei)
+    inputs = check_graph_program(
+        model,
+        loaded,
+        lower.metadata,
+        coord,
+        atype,
+        box,
+        spin=spin,
+        fparam=fparam,
+        aparam=aparam,
+        charge_spin=charge_spin,
     )
-    if has_mapping:
-        shapes = (*shapes, {0: nframes_dim, 1: nall_dim})  # + mapping: (nframes, nall)
-    return shapes
+    return loaded, inputs
 
 
 def make_fitting_dynamic_shapes(

@@ -40,7 +40,7 @@ from ..export_helpers import (
 _RCUT, _NT = 4.0, 2
 
 
-def _model(numb_aparam=0):
+def _model(numb_aparam: int = 0) -> EnergyModel:
     ds = DescrptDPA1(
         _RCUT,
         0.5,
@@ -90,7 +90,7 @@ def _graph_inputs(model: torch.nn.Module) -> GraphInputs:
 
 
 @pytest.mark.parametrize("training", [False, True])
-def test_graph_forward_aparam_flattened_frames(training):
+def test_graph_forward_aparam_flattened_frames(training: bool) -> None:
     """Flattened training aparam must match the canonical per-atom layout."""
     model = _model(numb_aparam=2).train(training)
     model.neighbor_graph_method = "dense"
@@ -111,7 +111,6 @@ def test_graph_forward_aparam_flattened_frames(training):
     ).reshape(nframes, nloc, nda)
     kwargs = {"box": box, "do_atomic_virial": True}
     ref = model(coord, atype, aparam=aparam, **kwargs)
-    # The old reshape mistook nloc * nda for the per-atom parameter width.
     out = model(coord, atype, aparam=aparam.reshape(nframes, nloc * nda), **kwargs)
     for key in ("atom_energy", "energy", "force", "virial", "atom_virial"):
         assert torch.isfinite(out[key]).all()
@@ -120,7 +119,7 @@ def test_graph_forward_aparam_flattened_frames(training):
     assert not torch.allclose(out["energy"], bumped["energy"])
 
 
-def test_graph_export_aparam_flat_node_axis():
+def test_graph_export_aparam_flat_node_axis() -> None:
     """The flat aparam axis shares the node count, independent of frame count.
 
     The static width of two must remain distinct from the symbolic frame
@@ -209,14 +208,11 @@ def test_graph_export_public_keys(do_atomic_virial: bool) -> None:
     assert isinstance(gm, torch.nn.Module)
     out = gm(*sample.args)
 
-    # public key set (graph path is local-only: force/atom_virial, NOT extended_*)
     assert "atom_energy" in out and "energy" in out and "force" in out
     assert "virial" in out
     assert "extended_force" not in out and "extended_virial" not in out
-    # atom_virial appears ONLY when do_atomic_virial=True
     assert ("atom_virial" in out) == do_atomic_virial
 
-    # values match the eager graph lower
     eager = model.forward_common_lower_graph(
         **sample.named(), destination_sorted=True, do_atomic_virial=do_atomic_virial
     )

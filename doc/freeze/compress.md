@@ -70,12 +70,11 @@ To compress a frozen `.pt2` or `.pte` model, pass the input file with
 dp compress -i model.pt2 -o compressed.pt2
 ```
 
-Compression preserves the model's choice of a graph or a fixed-size
-neighbor list. Only supported graph models run the tabulated operators
-in the exported program. For other models the archive can contain
-compression tables while the program still evaluates the original
-networks. Check the descriptor requirements, for example
-[DPA-1 model compression](../model/train-se-atten.md#model-compression).
+Compression preserves the model's neighbor selection. For bounded
+neighborhoods, `.pt2` and `.pte` archives store the tables for conversion
+and evaluate the original network. For full neighborhoods, check the
+requirements for [DPA-1](../model/train-se-atten.md#model-compression)
+or [DPA4C](../model/dpa4c.md#model-compression) to use tabulated inference.
 Compare [test results](../test/test.md) on the same frames before and
 after compression.
 

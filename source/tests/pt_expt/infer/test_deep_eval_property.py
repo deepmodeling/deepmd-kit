@@ -69,14 +69,29 @@ class TestDeepEvalProperty(unittest.TestCase):
         self.assertEqual(self.dp.deep_eval.get_task_dim(), self.task_dim)
         self.assertEqual(self.dp.deep_eval.get_intensive(), self.model.get_intensive())
 
-    def test_eval_shape(self) -> None:
+    def test_eval_outputs(self) -> None:
         rng = np.random.default_rng(0)
         coords = rng.random([1, 4, 3]) * 3.0
         cells = (np.eye(3) * 10.0).reshape(1, 9)
         atypes = np.array([[0, 1, 0, 1]], dtype=np.int32)
-        prop = self.dp.eval(coords, cells, atypes)[0]
-        self.assertEqual(prop.shape[0], 1)
-        self.assertEqual(prop.reshape(1, -1).shape[1], self.task_dim)
+        device = next(self.model.parameters()).device
+        reference = self.model(
+            torch.as_tensor(coords, device=device),
+            torch.as_tensor(atypes, dtype=torch.long, device=device),
+            torch.as_tensor(cells, device=device),
+        )
+        prop, atom_prop = self.dp.eval(coords, cells, atypes, atomic=True)
+        self.assertEqual(prop.shape, (1, self.task_dim))
+        self.assertEqual(atom_prop.shape, (1, 4, self.task_dim))
+        np.testing.assert_allclose(self.dp.eval(coords, cells, atypes)[0], prop)
+        name = self.dp.get_var_name()
+        for key, value in ((name, prop), (f"atom_{name}", atom_prop)):
+            np.testing.assert_allclose(
+                value,
+                reference[key].detach().cpu().numpy(),
+                rtol=1e-10,
+                atol=1e-10,
+            )
 
 
 if __name__ == "__main__":

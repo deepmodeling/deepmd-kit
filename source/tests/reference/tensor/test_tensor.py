@@ -16,6 +16,13 @@ def test_tensor_prediction(task: str) -> None:
     """Preserve site order and image contributions for both neighbor sources."""
     import torch
 
+    from deepmd.dpmodel.neighbor.graph import (
+        NeighborGraph,
+        NeighborSelection,
+    )
+    from deepmd.pt_expt.execution.graph import (
+        GraphInputs,
+    )
     from deepmd.pt_expt.export.archive import (
         decode_model_record,
     )
@@ -37,26 +44,47 @@ def test_tensor_prediction(task: str) -> None:
     nlist = torch.tensor(case["nlist"], device=DEVICE)
 
     local = model(coord[None], atype[None], box[None], do_atomic_virial=True)
-    extended = model.forward_lower(
-        (coord[mapping] + shifts @ box)[None],
-        atype[mapping][None],
-        nlist[None],
-        mapping[None],
-        do_atomic_virial=True,
+    # Keep an independent node for each periodic image. Only local centers
+    # contribute to the global tensor and all nodes receive derivatives.
+    positions = coord[mapping] + shifts @ box
+    dst, slot = torch.where(nlist >= 0)
+    src = nlist[dst, slot]
+    graph = NeighborGraph(
+        n_node=atype.new_tensor([mapping.numel()]),
+        edge_index=torch.stack((src, dst)),
+        edge_vec=positions[src] - positions[dst],
+        edge_mask=torch.ones_like(src, dtype=torch.bool),
+        selection=NeighborSelection(sum(model.get_sel()), positions, None),
     )
-    for result, derivatives in (
-        (local, ("force", "atom_virial")),
-        (extended, ("extended_force", "extended_virial")),
+    owned = atype.numel()
+    inputs = GraphInputs.from_graph(
+        graph, atype[mapping], n_local=atype.new_tensor([owned])
+    )
+    extended = inputs.evaluate(model, {}, do_atomic_virial=True)
+
+    def check(key: str, actual: torch.Tensor) -> None:
+        expected = torch.tensor(case[key], dtype=torch.float64, device=DEVICE)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=1e-11)
+
+    for values, mask in (
+        (local[task][0], local["mask"][0]),
+        (extended[task][:owned], extended["mask"][:owned]),
     ):
-        assert result["mask"][0].tolist() == case["mask"]
-        keys = [task, f"global_{task}"]
+        assert mask.tolist() == case["mask"]
+        check(task, values.reshape(owned, -1))
+    for result in (local, extended):
+        check(f"global_{task}", result[f"global_{task}"][0].flatten())
         if task == "dipole":
-            keys.extend(("virial", *derivatives))
-        for key in keys:
-            actual = result[key][0]
-            if key in derivatives:
-                actual = actual.transpose(0, 1)
-            elif key in ("polar", "global_polar"):
-                actual = actual.flatten(-2)
-            expected = torch.tensor(case[key], dtype=torch.float64, device=DEVICE)
-            torch.testing.assert_close(actual, expected, rtol=0, atol=1e-11)
+            check("virial", result["virial"][0])
+
+    if task == "dipole":
+        for key, image_key in (
+            ("force", "extended_force"),
+            ("atom_virial", "extended_virial"),
+        ):
+            physical = local[key][0]
+            images = extended[key]
+            check(key, physical.transpose(0, 1))
+            check(image_key, images.transpose(0, 1))
+            folded = torch.zeros_like(physical).index_add_(0, mapping, images)
+            torch.testing.assert_close(folded, physical, rtol=0, atol=1e-11)

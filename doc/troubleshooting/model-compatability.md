@@ -1,8 +1,8 @@
 # Model compatibility
 
 DeePMD-kit 4 loads existing `pt_expt` checkpoints directly. Check how the
-file was produced. The older TorchScript training implementation also used
-`.pt` filenames, but those checkpoints are incompatible.
+file was produced. The `.pt` suffix alone does not identify the checkpoint
+format. Freeze from the checkpoint for the target installation.
 
 | File   | Purpose                                                                                                                          |
 | ------ | -------------------------------------------------------------------------------------------------------------------------------- |

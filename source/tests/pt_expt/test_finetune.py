@@ -359,6 +359,7 @@ class TestEnergyModelDPA1(FinetuneTest, unittest.TestCase):
         os.chdir(workdir.name)
         config = deepcopy(self.config)
         config["model"]["type_map"] = ["O", "H", "B"]
+        config["model"]["descriptor"]["exclude_types"] = [[0, 0], [2, 2]]
         trainer = get_trainer(normalize(update_deepmd_input(config, warning=False)))
         trainer.run()
         reference = predict(trainer.model)
@@ -840,15 +841,9 @@ class TestFinetuneComposition(unittest.TestCase):
         """A RANDOM fitting of a bridged target takes the plain descriptor."""
         self._finetune_across_bridging(source_bridged=False, model_branch="RANDOM")
 
-    def test_finetune_short_range_into_long_range(self) -> None:
-        """A checkpoint without a long-range module fine-tunes into one with it.
-
-        The descriptor and the fitting net come from the checkpoint, while the
-        new periodic module starts from its initialization and takes the
-        input statistics of the fine-tuning data, here the bounds of its fixed
-        k grid, before the bias adjustment evaluates the complete model.
-        """
-        plain = {
+    @staticmethod
+    def _long_range_model() -> dict:
+        return {
             "type_map": ["O", "H"],
             "descriptor": {
                 "type": "dpa4c",
@@ -860,16 +855,130 @@ class TestFinetuneComposition(unittest.TestCase):
             },
             "fitting_net": {"neuron": [16, 16], "seed": 1},
             "data_stat_nbatch": 1,
+            "long_range": {
+                "type": "latent_charge",
+                "charge_net": {"neuron": [8], "seed": 1},
+                "kernel": {"type": "les", "alpha": 1.0},
+                "charge_constraint": {"source": "neutral"},
+                "periodic": True,
+                "k_grid_mode": "fixed",
+            },
         }
-        target = deepcopy(plain)
-        target["long_range"] = {
-            "type": "latent_charge",
-            "charge_net": {"neuron": [8], "seed": 1},
-            "kernel": {"type": "les", "alpha": 1.0},
-            "charge_constraint": {"source": "neutral"},
-            "periodic": True,
-            "k_grid_mode": "fixed",
-        }
+
+    def test_shared_long_range_statistics(self) -> None:
+        """Share learned readouts and keep each task's case and reciprocal grid."""
+        from deepmd.dpmodel.neighbor.graph import (
+            k_grid_bounds_of_cells,
+        )
+        from deepmd.pt_expt.train.multi_task import (
+            preprocess_shared_params,
+        )
+
+        from .test_multitask import (
+            _make_multitask_config,
+        )
+
+        workdir = tempfile.TemporaryDirectory()
+        self.addCleanup(workdir.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir.name)
+        target = self._long_range_model()
+        target["long_range"]["kernel"]["alpha"] = 0.25
+        data_dir = os.path.join(self.data_dir, "data_0")
+        boxes = np.load(os.path.join(data_dir, "set.000", "box.npy"))
+        config = _make_multitask_config(target["descriptor"], data_dir=data_dir)
+        config["training"]["model_prob"] = {"model_1": 0.25, "model_2": 0.75}
+        model = config["model"]
+        model["shared_dict"]["readout"] = target["long_range"]
+        for key, value in (("model_1", 2.0), ("model_2", 6.0)):
+            task = model["model_dict"][key]
+            task["long_range"] = "readout"
+            task["fitting_net"].update(
+                numb_fparam=1, default_fparam=[value], dim_case_embd=2
+            )
+        config["model"], links = preprocess_shared_params(model)
+        config = normalize(update_deepmd_input(config, warning=False), multi_task=True)
+
+        # The first task adds a long-range module to an inherited local head.
+        # A trained module from the second task must take priority over it.
+        for mode in ("fixed", "ragged", None):
+            with self.subTest(pretrained_grid=mode):
+                params = deepcopy(config["model"]["model_dict"])
+                del params["model_1"]["long_range"]
+                if mode is None:
+                    del params["model_2"]["long_range"]
+                else:
+                    params["model_2"]["long_range"]["k_grid_mode"] = mode
+                models = {key: get_model(deepcopy(p)) for key, p in params.items()}
+                models["model_1"].set_case_embd(1)
+                models["model_2"].set_case_embd(0)
+                readout = models["model_2"].atomic_model.long_range
+                if readout is not None:
+                    readout.charge_net.fparam_avg.fill_(17.0)
+                    if mode == "fixed":
+                        readout.k_grid_bounds.fill_(23)
+                    with torch.no_grad():
+                        readout.kernel.log_alpha.zero_()
+                        next(readout.charge_net.nets.parameters()).fill_(1.2)
+                state = ModelState(models, {"model_dict": params})
+                source = TrainingSource(
+                    path="",
+                    mode="finetune",
+                    model_params=state.model_params,
+                    model_state=state.state_dict(),
+                )
+                cfg = deepcopy(config)
+                cfg["model"], rules = get_finetune_rules(
+                    source, cfg["model"], change_model_params=False
+                )
+                trainer = get_trainer(
+                    cfg, source=source, finetune_links=rules, shared_links=links
+                )
+                self.addCleanup(trainer._close_data_systems)
+                left, right = (
+                    m.atomic_model.long_range for m in trainer.models.values()
+                )
+                self.assertIs(left.charge_net.nets, right.charge_net.nets)
+                self.assertIs(left.charge_net.fparam_avg, right.charge_net.fparam_avg)
+                self.assertIs(left.kernel, right.kernel)
+                self.assertIsNot(left.k_grid_bounds, right.k_grid_bounds)
+                avg = left.charge_net.fparam_avg
+                expected = 17.0 if readout is not None else 5.0
+                torch.testing.assert_close(avg, avg.new_tensor([expected]))
+                cutoff = left.kernel.kspace_cutoff(left.kspace_tolerance)
+                bounds = k_grid_bounds_of_cells(boxes, cutoff).max(axis=0)
+                torch.testing.assert_close(
+                    left.k_grid_bounds, left.k_grid_bounds.new_tensor(bounds)
+                )
+                torch.testing.assert_close(
+                    right.k_grid_bounds,
+                    readout.k_grid_bounds if mode == "fixed" else left.k_grid_bounds,
+                )
+                for key, branch in trainer.models.items():
+                    torch.testing.assert_close(
+                        branch.atomic_model.long_range.charge_net.case_embd,
+                        models[key].get_fitting_net().case_embd,
+                    )
+                if readout is not None:
+                    torch.testing.assert_close(
+                        left.kernel.log_alpha, readout.kernel.log_alpha
+                    )
+                    torch.testing.assert_close(
+                        left.charge_net.nets.state_dict(),
+                        readout.charge_net.nets.state_dict(),
+                    )
+
+    def test_finetune_short_range_into_long_range(self) -> None:
+        """A checkpoint without a long-range module fine-tunes into one with it.
+
+        The descriptor and the fitting net come from the checkpoint, while the
+        new periodic module starts from its initialization and takes the
+        input statistics of the fine-tuning data, here the bounds of its fixed
+        k grid, before the bias adjustment evaluates the complete model.
+        """
+        target = self._long_range_model()
+        plain = deepcopy(target)
+        del plain["long_range"]
         tmpdir = tempfile.mkdtemp(prefix="pt_expt_ft_long_range_")
         old_cwd = os.getcwd()
         os.chdir(tmpdir)

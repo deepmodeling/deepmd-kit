@@ -9,6 +9,10 @@ import numpy as np
 from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
     PairTabAtomicModel,
 )
+from deepmd.dpmodel.neighbor.graph import (
+    build_bounded_graph,
+    build_neighbor_graph,
+)
 
 
 class TestPairTab(unittest.TestCase):
@@ -68,6 +72,36 @@ class TestPairTab(unittest.TestCase):
         expected_result = np.array([[[0.8000], [1.3614]], [[1.2000], [0.4000]]])
 
         np.testing.assert_allclose(result["energy"], expected_result, 0.0001, 0.0001)
+
+    def test_periodic_graph(self) -> None:
+        """An excluded closer pair displaces one image from the selection."""
+        self.model.reinit_pair_exclude([(0, 0)])
+        atype = np.array([[0, 1, -1], [0, 1, 0]])
+        coord = np.zeros((2, 3, 3))
+        coord[:, :, 0] = [0.0, 0.01, 0.005]
+        box = np.tile(np.diag([0.025, 0.1, 0.1]), (2, 1, 1))
+        frames = coord, atype, box, self.model.get_rcut()
+        graph = build_bounded_graph(
+            *frames,
+            limit=self.model.get_nsel(),
+            edge_dtype=coord.dtype,
+            pair_excl=self.model.pair_excl,
+        )
+        result = self.model.forward_common_atomic_graph(graph, atype.ravel())
+        # Both H-O images at 0.01 and 0.015 contribute in the first frame.
+        # The second frame selects the 0.005 H-H pair before excluding it.
+        np.testing.assert_allclose(
+            result["energy"][:, 0], [1.3, 1.3, 0.0, 0.8, 1.8, 1.0]
+        )
+
+        for incompatible in (
+            build_neighbor_graph(*frames, pair_excl=self.model.pair_excl),
+            build_bounded_graph(
+                *frames, limit=1, edge_dtype=coord.dtype, pair_excl=self.model.pair_excl
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "mixed neighbor limit"):
+                self.model.forward_common_atomic_graph(incompatible, atype.ravel())
 
     def test_deserialize(self) -> None:
         model1 = PairTabAtomicModel.deserialize(self.model.serialize())

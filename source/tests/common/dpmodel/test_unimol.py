@@ -130,7 +130,7 @@ class UniMolGoldenMixin:
         src_coord = self.golden["input/src_coord"].astype(np.float64)
         nf, nloc = len(self.n_real), int(self.n_real.max())
         coord = np.zeros((nf, nloc, 3))
-        atype = np.zeros((nf, nloc), dtype=np.int64)
+        atype = np.full((nf, nloc), -1, dtype=np.int64)
         nlist = np.full((nf, nloc, nloc - 1), -1, dtype=np.int64)
         for f in range(nf):
             n = int(self.n_real[f])
@@ -408,8 +408,7 @@ class TestUniMolDescriptor(UniMolGoldenMixin, unittest.TestCase):
         desc = self.build_descriptor()
         coord, atype, nlist = self.deepmd_inputs()
         out = desc.forward_tokens(coord, atype, nlist)
-        types = np.where(np.any(nlist >= 0, axis=-1), atype, -1)
-        molecular = desc.forward_tokens(coord, types)
+        molecular = desc.forward_tokens(coord, atype)
         np.testing.assert_array_equal(molecular["tokens"], out["tokens"])
         np.testing.assert_allclose(molecular["node_ebd"], out["node_ebd"])
         ref = self.golden["small_fp64/enc_out/x"].astype(np.float64)

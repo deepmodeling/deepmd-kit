@@ -27,11 +27,6 @@ from deepmd.dpmodel.neighbor.graph.selection import (
     type_slots,
 )
 
-from .tabulated import (
-    sorted_multiplicity,
-    sorted_sentinel,
-)
-
 if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
@@ -58,16 +53,15 @@ if TYPE_CHECKING:
 class SeGraphEnv(NamedTuple):
     """Environment rows of one species block with capacity W.
 
-    The E selected edges have center indices ``dst``, in-block positions
-    ``slot`` and normalized rows ``env`` with shape (E, D). Each of the
-    N centers uses the suffix of ``vacant`` starting at ``count``, its
+    The E selected edges have center indices ``dst`` and normalized
+    rows ``env`` with shape (E, D). Each of the N centers uses the
+    suffix of ``vacant`` starting at ``count``, its
     number of occupied slots. The table has shape (ntypes, W, D) and
     is indexed by center type and slot.
     The optional boolean ``keep`` identifies edges eligible for angles.
     """
 
     dst: Array
-    slot: Array
     count: Array
     env: Array
     vacant: Array
@@ -124,7 +118,6 @@ def se_graph_env(
         end = start + group.edges.shape[0]
         yield SeGraphEnv(
             rows.dst[start:end],
-            group.slot,
             group.count,
             env[start:end, :],
             vacant[:, left:right, :],
@@ -199,9 +192,7 @@ def _embed(
     return xp.stack(vacant, axis=0), real
 
 
-def _vacant_sum(
-    vacant: Array, atype: Array, count: Array, *, sentinel: Array | None = None
-) -> Array:
+def _vacant_sum(vacant: Array, atype: Array, count: Array) -> Array:
     """Sum the suffix of unoccupied slots for each center."""
     xp = array_api_compat.array_namespace(vacant)
     ntypes, width = vacant.shape[:2]
@@ -211,28 +202,6 @@ def _vacant_sum(
     sums = xp.cumulative_sum(rows, axis=1, include_initial=True)
     shape = (ntypes * (width + 1), *vacant.shape[2:])
     sums = xp.reshape(sums, shape)
-    if sentinel is not None:
-        # The first sentinel in a suffix replaces all rows from that slot
-        # to the end. In reverse slot order it starts a run of suffixes
-        # with the same correction. The empty suffix starts a run with
-        # no correction. All runs are shared by centers of that type.
-        starts = xp.concat(
-            (xp.ones_like(sentinel[:, :1]), xp.flip(sentinel, axis=1)), axis=1
-        )
-        run = xp.cumulative_sum(xp.astype(xp.reshape(starts, (-1,)), xp.int64))
-        first = xp.searchsorted(run, run)
-        length = xp.arange(
-            1, width + 1, dtype=vacant.dtype, device=array_api_compat.device(vacant)
-        )
-        repeated = xp.concat(
-            (xp.zeros_like(rows[:, :1, ...]), rows * length[None, :, None, None]),
-            axis=1,
-        )
-        sums = (
-            sums
-            - xp_take_rows(sums, first)
-            + xp_take_rows(xp.reshape(repeated, shape), first)
-        )
     return xp_take_rows(sums, atype * (width + 1) + (width - count))
 
 
@@ -243,13 +212,33 @@ def project_edges(
     embedding: Array,
     missing: Array | None = None,
 ) -> Array:
-    """Contract center-grouped rows in blocks of eight.
+    """Sum outer products over the neighbors of each center.
 
     For E edges in ``dst`` order, ``count`` gives the number of rows at each
     of N centers. The product of ``env`` with shape (E, D) and ``embedding``
     with shape (E, ng) reduces the edge axis within each block. An optional
     vacancy contribution initializes the result with shape (N, D, ng).
     """
+    xp = array_api_compat.array_namespace(embedding)
+    edges, ng = embedding.shape
+    # Direct accumulation avoids padding and intermediate reductions for
+    # small neighborhoods. Block contraction bounds the number of outer
+    # products held at once when the edge axis is large or symbolic.
+    terms = edges * env.shape[1] * ng
+    if isinstance(terms, int) and terms <= 1 << 20:
+        centers = dst
+        product = env[:, :, None] * embedding[:, None, :]
+    else:
+        centers, product = _project_blocks(dst, count, env, embedding)
+    if missing is None:
+        return segment_sum(product, centers, count.shape[0])
+    return xp_add_at(missing, centers, xp.astype(product, missing.dtype, copy=False))
+
+
+def _project_blocks(
+    dst: Array, count: Array, env: Array, embedding: Array
+) -> tuple[Array, Array]:
+    """Return center IDs and partial moments for blocks of adjacent edges."""
     xp = array_api_compat.array_namespace(embedding)
     edges, ng = embedding.shape
     block = 8
@@ -270,17 +259,7 @@ def project_edges(
     centers = segment_sum(dst, slot, size)[::block]
     g = xp.reshape(segment_sum(embedding, slot, size), (blocks, block, ng))
     r = xp.reshape(segment_sum(env, slot, size), (blocks, block, env.shape[1]))
-    # A direct reduction avoids the launch overhead of short batched matrix
-    # products. Limit its temporary to 4 MiB in single precision. Matrix
-    # multiplication keeps the working set bounded for wider or symbolic axes.
-    terms = size * env.shape[1] * ng
-    if isinstance(terms, int) and terms <= 1 << 20:
-        product = xp.sum(r[:, :, :, None] * g[:, :, None, :], axis=1)
-    else:
-        product = xp.matmul(xp.matrix_transpose(r), g)
-    if missing is None:
-        return segment_sum(product, centers, count.shape[0])
-    return xp_add_at(missing, centers, xp.astype(product, missing.dtype, copy=False))
+    return centers, xp.matmul(xp.matrix_transpose(r), g)
 
 
 def _species_sum(
@@ -301,26 +280,8 @@ def _species_sum(
         mean = total / width if width else total
         return mean * (width / descriptor.nnei)
 
-    xp = array_api_compat.array_namespace(vacant)
     vacant = group.vacant[..., :, None] * vacant[..., None, :]
-    count = group.count
-    sentinel = None
-    if descriptor.compress and descriptor._fold_sorted_tail and width:
-        last = group.vacant[:, -1, 0]
-        weight, tail = sorted_multiplicity(
-            group.dst,
-            group.slot,
-            group.env,
-            xp.ones_like(group.slot),
-            count,
-            width,
-            vacant_last=xp_take_rows(last, atype),
-        )
-        real = real * xp.astype(weight[:, None], real.dtype)
-        # A folded occupied row already includes every vacant slot.
-        count = xp.where(tail > 0, xp.full_like(count, width), count)
-        sentinel = sorted_sentinel(group.vacant, last[:, None])
-    missing = _vacant_sum(vacant, atype, count, sentinel=sentinel)
+    missing = _vacant_sum(vacant, atype, group.count)
     return project_edges(group.dst, group.count, group.env, real, missing)
 
 

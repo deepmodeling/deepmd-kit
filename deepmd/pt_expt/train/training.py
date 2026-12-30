@@ -45,7 +45,7 @@ except ImportError:
 
 from deepmd.config.multi_task import (
     get_case_embd_config,
-    shared_finetune_fittings,
+    shared_finetune_groups,
 )
 from deepmd.data.group import (
     epoch_batch_counts,
@@ -80,7 +80,6 @@ from deepmd.dpmodel.descriptor.base_descriptor import (
 from deepmd.dpmodel.loss import (
     EnergyLoss,
     EnergySpinLoss,
-    PropertyLoss,
     UniMolLoss,
 )
 from deepmd.dpmodel.loss.factory import (
@@ -88,6 +87,7 @@ from deepmd.dpmodel.loss.factory import (
 )
 from deepmd.dpmodel.model.base_model import (
     graph_model,
+    model_uses_bounded_neighbors,
 )
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
@@ -172,7 +172,7 @@ from deepmd.pt_expt.model.batch_graph import (
     use_batch_graph,
 )
 from deepmd.pt_expt.model.graph_lower import (
-    model_uses_graph_lower,
+    model_supports_ragged_batches,
 )
 from deepmd.pt_expt.neighbor.contact_clamp import (
     active_contact_clamps,
@@ -256,6 +256,17 @@ def _validate_hessian_model(model: torch.nn.Module, loss: EnergyLoss) -> None:
         raise ValueError("loss.hvp requires all atoms to participate in the energy")
     if loss.hvp.method != "finite_difference":
         return
+    # Both displaced forces must come from the same energy function.
+    dropout = {
+        name
+        for module in model.modules()
+        for name in getattr(module, "active_dropout_options", ())
+    }
+    if dropout:
+        raise ValueError(
+            "Finite differences require deterministic forces. "
+            f"Set {', '.join(sorted(dropout))} to 0."
+        )
     for learned in expert_atomic_models(model):
         for component in (learned.descriptor, learned.fitting_net):
             moe = component.expert_options().get("moe")
@@ -450,9 +461,6 @@ class Trainer(AbstractTrainer):
 
         # Loss ----------------------------------------------------------------
         self.losses = build_losses(config, self.models)
-        for key, loss in self.losses.items():
-            if isinstance(loss, EnergyLoss) and loss.has_h:
-                _validate_hessian_model(self.models[key], loss)
         self.loss = self.losses if self.multi_task else self.losses[DEFAULT_TASK_KEY]
 
         # Model wrapper -------------------------------------------------------
@@ -614,7 +622,6 @@ class Trainer(AbstractTrainer):
         self.nonfinite_grad_guard = NonFiniteGradGuard()
 
         # Shared params (multi-task) ------------------------------------------
-        self._shared_links = shared_links
         share_kwargs: dict[str, Any] = {}
         if shared_links is not None:
             _data_stat_protect = np.array(
@@ -642,7 +649,7 @@ class Trainer(AbstractTrainer):
                     stat_links = {
                         name: group
                         for name, group in shared_links.items()
-                        if group["links"][0]["shared_type"] != "fitting_net"
+                        if group["links"][0]["shared_type"].startswith("descriptor")
                         and any(
                             finetune_links[link["model_key"]].get_has_new_type()
                             for link in group["links"]
@@ -664,9 +671,9 @@ class Trainer(AbstractTrainer):
         # Pretrained rows replace the corresponding statistics. New species
         # retain their statistics from the target training data.
         spin_calibration: set[str] = set()
-        fresh_long_range: list[tuple[str, torch.nn.Module]] = []
         if source is not None and source.mode == "finetune":
             assert finetune_links is not None
+            fresh_long_range: dict[str, list[torch.nn.Module]] = {}
             for key, model in self.models.items():
                 owners = transfer_finetune_weights(
                     source,
@@ -674,37 +681,43 @@ class Trainer(AbstractTrainer):
                     self.model_params_by_task[key],
                     finetune_links[key],
                 )
-                fresh_long_range.extend((key, owner) for owner in owners)
-            shared_links = finetune_sharing(self.models, finetune_links, shared_links)
+                if owners:
+                    fresh_long_range[key] = owners
+            shared_links = finetune_sharing(
+                self.models,
+                finetune_links,
+                shared_links,
+                fresh_long_range=fresh_long_range,
+            )
             spin_calibration = resolve_spin_calibration(
                 self.models, finetune_links, shared_links
             )
             self._run_on_chief(
                 functools.partial(
-                    self._initialize_finetune_fittings,
+                    self._initialize_finetune_readouts,
                     finetune_links,
                     shared_links or {},
                     share_kwargs,
+                    fresh_long_range,
                 ),
-                operation="fine-tuning fitting statistics",
+                operation="fine-tuning readout statistics",
             )
+            if self.is_distributed:
+                for owners in fresh_long_range.values():
+                    for owner in owners:
+                        self._broadcast_model_stat(owner.long_range)
 
         if shared_links is not None:
             self.wrapper.share_params(shared_links, resume=True, **share_kwargs)
 
-        # A new long-range module requires input statistics before the bias
-        # adjustment evaluates the complete model.
-        for key, owner in fresh_long_range:
-            self._run_on_chief(
-                functools.partial(
-                    owner.compute_long_range_input_stat, self._sample_funcs[key]
-                ),
-                operation=f"long-range statistics for task {key!r}",
-            )
-            if self.is_distributed:
-                self._broadcast_model_stat(owner.long_range)
+        # A shared descriptor can replace the task's encoder. Derivative
+        # checks apply to the modules that actually evaluate each task.
+        for key, loss in self.losses.items():
+            if isinstance(loss, EnergyLoss) and loss.has_h:
+                _validate_hessian_model(self.models[key], loss)
 
         if finetune_links is not None:
+            self._initialize_finetune_grids()
             # Descriptor sharing fixes the ownership of the magnetic input
             # statistics. Every bias fit must see the same final calibration.
             spin_tasks = [
@@ -864,7 +877,7 @@ class Trainer(AbstractTrainer):
                 self._compilation_plan(),
                 compile_opts=compile_opts,
                 compile_eval=self.compile_infer,
-                shared_links=self._shared_links,
+                shared_links=shared_links,
             )
 
         self._planner: BatchPlanner | None = None
@@ -994,29 +1007,35 @@ class Trainer(AbstractTrainer):
         for parameter in parameters:
             parameter.requires_grad_(False)
 
-    def _initialize_finetune_fittings(
+    def _initialize_finetune_readouts(
         self,
         rules: dict[str, FinetuneRuleItem],
         groups: dict[str, Any],
         share_kwargs: dict[str, Any],
+        fresh_long_range: dict[str, list[torch.nn.Module]],
     ) -> None:
-        """Calibrate input statistics for newly initialized fitting networks.
+        """Calibrate new readouts before binding shared parameters and statistics.
 
-        A RANDOM task retains the network's normalization when it joins an
-        inherited fitting or uses a pretrained mixture of experts. Only groups
-        with a new network pool their samples using the task probabilities.
+        Shared networks retain inherited input statistics or pool the training
+        samples of all tasks in a new group according to their probabilities.
         """
         fresh = {
             key
             for key, rule in rules.items()
             if rule.get_random_fitting() and not fitting_has_experts(self.models[key])
         }
+        fresh_charge = set(fresh_long_range)
         merge = {}
-        for name, inherited, tasks in shared_finetune_fittings(rules, groups):
+        for name, inherited, tasks in shared_finetune_groups(
+            rules, groups, fresh_long_range=fresh_long_range
+        ):
+            group = groups[name]
+            component = group["links"][0]["shared_type"]
+            pending = fresh_charge if component == "long_range" else fresh
             if inherited:
-                fresh.difference_update(tasks)
-            elif tasks[0] in fresh:
-                merge[name] = groups[name]
+                pending.difference_update(tasks)
+            elif tasks[0] in pending:
+                merge[name] = group
 
         # Initialization for new elements already collects the fitting moments.
         for key in self.model_keys:
@@ -1026,8 +1045,27 @@ class Trainer(AbstractTrainer):
                 part.fitting_net.compute_input_stats(
                     self._sample_funcs[key], protection=part.data_stat_protect
                 )
+        for key, owners in fresh_long_range.items():
+            for owner in owners:
+                owner.long_range.copy_case_embd(owner.fitting_net.case_embd)
+                if key in fresh_charge and not rules[key].get_has_new_type():
+                    owner.compute_long_range_network_stat(self._sample_funcs[key])
         if merge:
             self.wrapper.share_params(merge, resume=False, **share_kwargs)
+
+    def _initialize_finetune_grids(self) -> None:
+        """Size each task's missing grid with its cells and the bound kernel."""
+        for key, model in self.models.items():
+            for part in learned_atomic_models(model.atomic_model):
+                readout = part.long_range
+                if readout is None or not readout.needs_grid_stats():
+                    continue
+                self._run_on_chief(
+                    functools.partial(readout.size_k_grid, self._sample_funcs[key]),
+                    operation=f"reciprocal grid initialization for task {key!r}",
+                )
+                if self.is_distributed:
+                    dist.broadcast(readout.k_grid_bounds, src=0)
 
     def _raise_if_full_validation_unsupported(
         self,
@@ -1073,7 +1111,7 @@ class Trainer(AbstractTrainer):
         """
         for key, model in self.models.items():
             ragged = (
-                model_uses_graph_lower(model)
+                model_supports_ragged_batches(model)
                 and self.losses[key].supports_ragged_batches
             )
             for data in (
@@ -1084,41 +1122,39 @@ class Trainer(AbstractTrainer):
                     data.use_ragged_batches(ragged)
 
     def _configure_neighbor_graph_method(self, requested: str) -> None:
-        """Resolve and install the training graph builder on eligible models."""
-        # A checkpoint may disable a model's graph lower, so this capability
-        # is resolved after loading the weights and before compiling any task.
-        self._graph_tasks = {
-            key: graph_model(model)
-            for key, model in self.models.items()
-            if model_uses_graph_lower(model)
-        }
-        for key, loss in self.losses.items():
-            if getattr(loss, "hvp", None) is not None and key not in self._graph_tasks:
-                raise ValueError(
-                    f"loss.hvp requires a graph energy model for task {key!r}"
-                )
-        if not self._graph_tasks:
-            if requested != "auto":
-                raise ValueError(
-                    "training.neighbor_graph_method applies only to "
-                    "models with graph-native training"
-                )
-            return
-
+        """Select the search backend independently of how frames are packed."""
         from deepmd.pt_expt.neighbor.graph_builder import (
             resolve_neighbor_graph_method,
         )
 
-        resolved = resolve_neighbor_graph_method(requested, env.DEVICE)
-        for model in self._graph_tasks.values():
-            model.neighbor_graph_method = resolved
+        # NV supplies full neighborhoods. The bounded search can choose a
+        # cell list from the geometry unless all-pairs search is explicit.
+        bounded_method = "dense" if requested == "dense" else "auto"
+        full = []
+        for model in self.models.values():
+            target = graph_model(model)
+            if model_uses_bounded_neighbors(target):
+                target.neighbor_graph_method = bounded_method
+            else:
+                full.append(target)
+        if full:
+            resolved = resolve_neighbor_graph_method(requested, env.DEVICE)
+            for target in full:
+                target.neighbor_graph_method = resolved
+        elif requested not in ("auto", "dense"):
+            raise ValueError(
+                f"training.neighbor_graph_method={requested!r} requires a "
+                "full-neighborhood model. Use 'auto' or 'dense' for bounded neighbors."
+            )
 
     def _training_scope(self, task_key: str) -> CompileScope:
         """Resolve the region that requires compilation for the task's objective."""
-        if task_key not in self._graph_tasks:
-            return CompileScope.MODEL
         with self._training_context(task_key):
-            return compile_scope(self.models[task_key], env.DEVICE)
+            return compile_scope(
+                self.models[task_key],
+                env.DEVICE,
+                request=self._unwrapped.requests[task_key],
+            )
 
     def _compilation_plan(self) -> dict[str, set[CompileScope]]:
         """Select the training and evaluation regions requiring compilation."""
@@ -1243,6 +1279,24 @@ class Trainer(AbstractTrainer):
                 "shards as DTensors."
             )
 
+    def _may_have_unused_parameters(self) -> bool:
+        """Whether the objective can omit trainable parameters from a DDP step."""
+        if self.multi_task:
+            return True
+        if isinstance(self.loss, UniMolLoss):
+            return not self.loss.uses_all_heads
+        # Energy derivatives can omit coordinate-independent offsets.
+        if isinstance(self.loss, EnergyLoss) and not (
+            self.loss.has_e or self.loss.has_ae
+        ):
+            return True
+        # Only a physical energy head consumes the descriptor's site energy.
+        return any(
+            part.descriptor.has_additive_energy()
+            and not part.fitting_output_def().is_energy()
+            for part in learned_atomic_models(self.model.atomic_model)
+        )
+
     def _distribute_wrapper(self) -> None:
         """Place the wrapper under the parallel strategy of this run.
 
@@ -1261,18 +1315,8 @@ class Trainer(AbstractTrainer):
             torch.cuda.set_device(local_rank)
 
         if not self.sharding.shards_parameters:
-            # A partial objective can leave whole heads or energy offsets unused.
             kwargs: dict[str, Any] = {
-                "find_unused_parameters": self.multi_task
-                or (isinstance(self.loss, UniMolLoss) and not self.loss.uses_all_heads)
-                or (
-                    isinstance(self.loss, EnergyLoss)
-                    and not (self.loss.has_e or self.loss.has_ae)
-                )
-                or (
-                    isinstance(self.loss, PropertyLoss)
-                    and self.model.get_descriptor().has_additive_energy()
-                ),
+                "find_unused_parameters": self._may_have_unused_parameters(),
                 "gradient_as_bucket_view": True,
             }
             if local_rank is not None:
@@ -2023,16 +2067,12 @@ class Trainer(AbstractTrainer):
             isinstance(data, LmdbDataSystem)
             and not self.pair_filter_enabled_by_task[DEFAULT_TASK_KEY]
         ):
-            model = self._graph_tasks.get(DEFAULT_TASK_KEY)
+            model = graph_model(self.model)
             # A DDP forward can broadcast buffers read by neighbor search.
             # Keep those reads on the consumer stream.
-            if (
-                self.is_distributed
-                and model is not None
-                and (
-                    model.atomic_model.pair_excl is not None
-                    or hasattr(model, "virtual_scale_mask")
-                )
+            if self.is_distributed and (
+                model.atomic_model.pair_excl is not None
+                or hasattr(model, "virtual_scale_mask")
             ):
                 model = None
             self._prefetch = BatchPrefetch(data, model)
@@ -2126,11 +2166,7 @@ class Trainer(AbstractTrainer):
         geometry = (
             self._prefetch.take_geometry() if self._prefetch is not None else None
         )
-        if (
-            self._prefetch is not None
-            and geometry is None
-            and task_key in self._graph_tasks
-        ):
+        if self._prefetch is not None and geometry is None:
             geometry = batch.geometry(model)
         if self._element_rows is not None:
             self._element_rows.observe(batch.inputs["atype"])

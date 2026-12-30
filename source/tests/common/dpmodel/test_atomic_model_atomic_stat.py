@@ -92,29 +92,30 @@ class FooFitting(NativeOP, BaseFitting):
 
     def call(
         self,
-        descriptor,
-        atype,
-        gr=None,
-        g2=None,
-        h2=None,
-        fparam=None,
-        aparam=None,
-    ):
-        nf, nloc, _ = descriptor.shape
+        descriptor: np.ndarray,
+        atype: np.ndarray,
+        gr: np.ndarray | None = None,
+        g2: np.ndarray | None = None,
+        h2: np.ndarray | None = None,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
+    ) -> dict[str, np.ndarray]:
         ret = {}
         ret["foo"] = np.array(
             [
                 [1.0, 2.0, 3.0],
                 [4.0, 5.0, 6.0],
             ]
-        ).reshape([nf, nloc, *self.output_def()["foo"].shape])
+        ).reshape([*atype.shape, *self.output_def()["foo"].shape])
         ret["bar"] = np.array(
             [
                 [1.0, 2.0, 3.0, 7.0, 8.0, 9.0],
                 [4.0, 5.0, 6.0, 10.0, 11.0, 12.0],
             ]
-        ).reshape([nf, nloc, *self.output_def()["bar"].shape])
+        ).reshape([*atype.shape, *self.output_def()["bar"].shape])
         return ret
+
+    call_graph = call
 
 
 class TestAtomicModelStat(unittest.TestCase, TestCaseSingleFrameWithNlist):

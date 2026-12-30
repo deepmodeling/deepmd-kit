@@ -62,9 +62,8 @@ language: c
 ```
 
 For per-atom energies and virials, supply arrays of length `natoms` and
-`natoms * 9` as the last two arguments. For a fixed-size neighbor list,
-[freeze with `--atomic-virial`](../freeze/freeze.md#choose-the-neighborhood)
-before requesting either output.
+`natoms * 9` as the last two arguments. Frozen energy models include
+both outputs for bounded and full neighborhoods.
 
 ```sh
 cc infer_water.c -L "$deepmd_root/lib" -I "$deepmd_root/include" -ldeepmd_c -Wl,-rpath="$deepmd_root/lib" -o infer_water
@@ -107,3 +106,60 @@ dedent: 2
 Keep the neighbor vectors alive while using the list. If atoms interact
 across a periodic boundary, include the required periodic images as
 ghost atoms and provide their mapping to real atoms.
+
+For a bounded DPA-1 model without spin, supply all candidates within the
+cutoff, even when their count exceeds `sel`. The SDK applies
+`pair_exclude_types` before selecting the nearest `sel` neighbors, whether
+it builds the list or uses yours. In an external list, row order breaks
+distance ties.
+
+When comparing with the [native Python search](python.md#bounded-neighborhoods),
+use a model whose `sel` covers all neighbors within the cutoff.
+Python's native search applies `pair_exclude_types` after truncation,
+so an excluded pair can occupy a slot.
+
+## Dipoles and polarizabilities
+
+Use `deepmd::DeepTensor` to evaluate one frame of a [dipole or
+polarizability model](../model/train-fitting-tensor.md) frozen to `.pt2`.
+Choose a model without spin, frame parameters or atomic parameters.
+For example, evaluate a water molecule with type map `["O", "H"]`
+and an empty cell for nonperiodic boundaries.
+
+```cpp
+#include <deepmd/DeepTensor.h>
+#include <vector>
+
+int main() {
+  deepmd::DeepTensor model("dipole.pt2");
+  std::vector<double> coord{0, 0, 0, 0.96, 0, 0, -0.24, 0.93, 0};
+  std::vector<int> atype{0, 1, 1};
+  std::vector<double> box, global, atomic;
+  model.compute(global, atomic, coord, atype, box);
+}
+```
+
+The [header-only interface](#header-only-c-library-interface-recommended)
+provides the same calls through `deepmd::hpp::DeepTensor`.
+
+For `N` sites, `atomic` has shape `(N, D)` and `global` has shape `(D,)`.
+The width `D` is 3 for a dipole and 9 for a row-major polarizability matrix.
+For a differentiable model, use `compute(global, force, virial, atomic, atom_virial, coord, atype, box)` to include component-wise derivatives.
+The negative coordinate derivatives (`force`) have shape `(D, N, 3)`.
+The negative deformation derivatives (`virial`) have shape `(D, 9)`, with
+per-site contributions (`atom_virial`) of shape `(D, N, 9)`. All arrays
+are flat in row-major order.
+
+For an external neighbor list, append `nghost` and the `InputNlist` to the
+call. The last `nghost` sites are images. Their atomic tensors and those of
+excluded atoms are zero. Derivatives retain ghost contributions for reverse
+communication to the owners.
+
+In C, open the model with `DP_NewDeepTensor` and use
+`DP_DeepTensorComputeTensor` for atomic tensors or `DP_DeepTensorCompute`
+for global values and optional derivatives. Pass `NULL` for unwanted
+outputs. The library allocates the atomic tensor array. Supply the other
+output buffers yourself. Check `DP_DeepTensorCheckOK` before reading the
+results and free its message with `DP_DeleteChar`. Release the atomic
+array with `DP_DeleteDouble` or, for the single-precision functions ending
+in `f`, `DP_DeleteFloat`. Close the model with `DP_DeleteDeepTensor`.

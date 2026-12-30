@@ -27,7 +27,7 @@ def check_graph_trace_torch_version(model: torch.nn.Module) -> None:
         raise RuntimeError(
             "Graph tracing with compact edge pairs requires torch >= 2.6 "
             f"for unbacked symbolic sizes. Found torch {torch.__version__}. "
-            "Upgrade torch or use the dense neighbor-list path."
+            "Upgrade torch to trace this model."
         )
 
 

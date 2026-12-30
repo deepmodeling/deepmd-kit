@@ -1,6 +1,6 @@
 # Determine `sel`
 
-For a fixed-size neighbor list, `sel` sets the number of slots available per atom. A list such as `[46, 92]` reserves slots by neighbor type in `type_map` order. A descriptor that mixes types may instead use a single count. Too few slots truncate neighborhoods and can cause discontinuities as atoms move. Unused slots increase memory and computation.
+For a bounded neighborhood, `sel` sets the number of slots available per atom. A list such as `[46, 92]` reserves slots by neighbor type in `type_map` order. A descriptor that mixes types may instead use a single count. Too few slots truncate neighborhoods and can cause discontinuities as atoms move. Unused slots increase memory and computation.
 
 Measure the largest neighbor counts in your data with the same cutoff and type map as the model. The following command uses a cutoff of 6 Å for a water dataset.
 

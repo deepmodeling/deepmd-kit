@@ -4,6 +4,9 @@ import warnings
 from collections.abc import (
     Callable,
 )
+from functools import (
+    partial,
+)
 from typing import (
     Any,
     NamedTuple,
@@ -43,6 +46,7 @@ from deepmd.dpmodel.compression.tables import (
 )
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_fusion,
+    tabulate_points,
 )
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
@@ -60,6 +64,18 @@ from deepmd.dpmodel.neighbor.graph import (
     edge_env_mat,
     segment_softmax,
     segment_sum,
+)
+from deepmd.dpmodel.neighbor.graph.attention import (
+    attention_tiles,
+)
+from deepmd.dpmodel.neighbor.graph.env import (
+    slot_env_mat,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    TypeSlots,
+    mixed_slots,
+    vacant_neighbor_types,
+    vacant_rows,
 )
 from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
@@ -98,20 +114,113 @@ from .base_descriptor import (
 from .descriptor import (
     DescriptorBlock,
     extend_descrpt_stat,
+    neighbor_capacity,
 )
 from .make_base_descriptor import (
     GraphFeatures,
+)
+from .se import (
+    project_edges,
 )
 
 _ATTENTION_SHIFT = 20.0
 _DEGREE_GAIN_INIT_STD = 0.1
 
 
-class _GraphCompression(NamedTuple):
-    """Tabulated type gate and radial embedding for stripped edge features."""
+class AttentionTables(NamedTuple):
+    """Frozen type gates and optional radial lookup for a stripped embedding."""
 
     type_table: Array
-    radial: Callable[[Array], Array]
+    radial: Callable[[Array], Array] | None
+
+
+def attention_tables(descriptor: Any) -> AttentionTables | None:
+    """Bind the embedding tables shared by DPA1 and the DPA2 RepInit block."""
+    if not descriptor.compress:
+        return None
+    radial = None
+    if descriptor.geo_compress:
+        radial = partial(
+            descriptor._tabulate_points,
+            descriptor.compress_data,
+            descriptor.compress_info,
+        )
+    return AttentionTables(descriptor.type_embd_data, radial)
+
+
+class _AttentionRows(NamedTuple):
+    """Moment contributions and the subset that participates in attention."""
+
+    nei_type: Array
+    dst: Array
+    env: Array
+    sw: Array
+    basis: Array
+    active: Array
+    multiplicity: Array | None
+
+    def moments(self, embedding: Array, n_nodes: int, *, bounded: bool) -> Array:
+        """Sum the embedding and basis outer products at each center."""
+        xp = array_api_compat.array_namespace(embedding)
+        dst, basis = self.dst, self.basis
+        if self.multiplicity is not None:
+            weight = xp.astype(self.multiplicity[:, None], embedding.dtype, copy=False)
+            embedding = embedding * weight
+        if not bounded:
+            outer = embedding[:, :, None] * basis[:, None, :]
+            return segment_sum(outer, dst, n_nodes)
+
+        # Merge the vacant and occupied runs in center order. Each local
+        # block contracts before the center reduction, avoiding an edge
+        # tensor with both the embedding and moment axes.
+        if self.multiplicity is not None:
+            order = xp.argsort(dst, stable=True)
+            dst = xp_take_rows(dst, order)
+            basis = xp_take_rows(basis, order)
+            embedding = xp_take_rows(embedding, order)
+        count = segment_sum(xp.ones_like(dst, dtype=xp.int64), dst, n_nodes)
+        return xp.matrix_transpose(project_edges(dst, count, basis, embedding))
+
+
+class _AttentionPairs(NamedTuple):
+    """Scalar pair operations over explicit query and key edge indices."""
+
+    q: Array
+    k: Array
+    valid: Array
+    n_edges: int
+
+    def query(self, values: Array) -> Array:
+        return xp_take_rows(values, self.q)
+
+    def key(self, values: Array) -> Array:
+        return xp_take_rows(values, self.k)
+
+    def dot(self, query: Array, key: Array) -> Array:
+        xp = array_api_compat.array_namespace(query)
+        return xp.sum(self.query(query) * self.key(key), axis=-1)
+
+    def softmax(
+        self,
+        logits: Array,
+        *,
+        vacant_count: Array | None = None,
+        phantom_logit: float | None = None,
+    ) -> Array:
+        # In a static layout the padding pairs carry the vacant logit
+        # explicitly. Smooth attention includes them in the denominator.
+        mask = self.valid if phantom_logit is None else None
+        return segment_softmax(
+            logits,
+            self.q,
+            self.n_edges,
+            mask=mask,
+            vacant_count=vacant_count,
+            phantom_logit=0.0 if phantom_logit is None else phantom_logit,
+        )
+
+    def combine(self, weight: Array, value: Array) -> Array:
+        return segment_sum(weight[:, None] * self.key(value), self.q, self.n_edges)
 
 
 def np_softmax(x: Array, axis: int = -1) -> Array:
@@ -416,6 +525,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
     """
 
     _update_sel_cls = UpdateSel
+    _tabulate_points = staticmethod(tabulate_points)
 
     def __init__(
         self,
@@ -601,7 +711,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         return "float64"
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the descriptor needs sorted nlist when using `forward_lower`."""
+        """Whether external neighbor rows require sorting by distance."""
         return self.se_atten.need_sorted_nlist_for_lower()
 
     def get_env_protection(self) -> float:
@@ -617,21 +727,21 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         return not self._graph_lower_disabled and self.supports_graph_lower()
 
     def supports_graph_lower(self) -> bool:
-        """Check the graph implementation for the active embedding weights.
-
-        Type-only compression and compressed descriptors with exclusions
-        require explicit neighbor slots. Smooth attention on a full graph
-        normalizes over physical keys, omitting the padding terms of an
-        explicit neighbor list.
-        """
-        if self.compress:
-            return (
-                self.geo_compress
-                and self.se_atten.tebd_input_mode == "strip"
-                and self.se_atten.attn_layer == 0
-                and not self.se_atten.exclude_types
-            )
+        """Type and radial embeddings act on each edge independently of selection."""
         return self.se_atten.tebd_input_mode in ("concat", "strip")
+
+    @property
+    def uses_neighbor_slots(self) -> bool:
+        """Whether the model uses a finite set of ranked neighbor slots."""
+        return not self.uses_graph_lower()
+
+    def supports_ranked_graph(self) -> bool:
+        """Evaluate the same descriptor with explicit neighbor ranks."""
+        return True
+
+    def supports_graph_vacuum(self) -> bool:
+        """Only a selected graph includes the normalized vacant rows."""
+        return self.uses_neighbor_slots
 
     def graph_type_embedding_table(self) -> Array:
         """Full type-embedding table consumed by the graph-route forward.
@@ -804,6 +914,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
             atype_embd_ext,
             mapping=None,
             type_embedding=type_embedding,
+            compression=attention_tables(self),
         )
         # nf x nloc x (ng x ng1 + tebd_dim)
         if self.concat_output_tebd:
@@ -811,10 +922,6 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
                 [grrg, xp.reshape(atype_embd, (nf, nloc, self.tebd_dim))], axis=-1
             )
         return grrg, rot_mat, None, None, sw
-
-    def _graph_compression(self) -> _GraphCompression | None:
-        """The Array API full-neighborhood path evaluates the original network."""
-        return None
 
     def call_graph(
         self,
@@ -831,9 +938,12 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
 
         Notes
         -----
-        A full graph attends over physical neighbors. A shape-static
-        layout includes padding keys explicitly. In smooth attention each
-        padding key contributes ``exp(-attnw_shift)`` to the denominator.
+        A selected graph retains the ranks of model-excluded neighbors as
+        vacant slots. Ordinary attention masks missing keys. In smooth
+        attention each missing key contributes
+        ``exp(-attnw_shift)`` to the softmax denominator. A full graph attends
+        over the physical keys alone. A shape-static layout already contains
+        its padding keys explicitly.
 
         Parameters
         ----------
@@ -866,12 +976,20 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
             graph = dataclasses.replace(graph, edge_vec=xp.astype(graph.edge_vec, prec))
         if type_embedding is None:
             type_embedding = self.graph_type_embedding_table()
+        slots = None
+        if graph.selection is not None:
+            slots = mixed_slots(
+                graph,
+                atype.shape[0],
+                preserve_holes=not self.need_sorted_nlist_for_lower(),
+            )
         grrg, rot_mat = self.se_atten.call_graph(
             graph,
             atype,
             type_embedding=type_embedding,
             static_nnei=static_nnei,
-            compression=self._graph_compression(),
+            slots=slots,
+            compression=attention_tables(self),
         )
         if self.concat_output_tebd:
             # The embedding table already resides on the model device.
@@ -879,10 +997,16 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
             atype_local = xp.asarray(atype, device=dev)
             atype_embd = take_type_embedding(type_embedding, atype_local)
             grrg = xp.concat([grrg, atype_embd], axis=-1)
+        if graph.selection is not None:
+            return GraphFeatures.for_fitting(grrg, rot_mat)
         if in_dtype != prec:
             grrg = xp.astype(grrg, in_dtype)
             rot_mat = xp.astype(rot_mat, in_dtype)
         return GraphFeatures(grrg, rot_mat)
+
+    def compression_needs_min_nbor_dist(self) -> bool:
+        """Only the radial table depends on the minimum neighbor distance."""
+        return self.se_atten.attn_layer == 0
 
     def enable_compression(
         self,
@@ -926,12 +1050,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
                 "Empty embedding-nets are not supported in model compression!"
             )
 
-        self.se_atten.type_embedding_compression(self.type_embedding)
-        self.type_embd_data = self.se_atten.type_embd_data
-        self.tebd_compress = True
-        self.compress = True
-
-        if self.se_atten.attn_layer == 0:
+        if self.compression_needs_min_nbor_dist():
             table = DPTabulate(
                 self,
                 self.se_atten.neuron,
@@ -957,13 +1076,17 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
             self.compress_info = self.se_atten.compress_info
             self.geo_compress = True
         else:
-            self.geo_compress = False
             warnings.warn(
                 "Attention layer is not 0, only type embedding is compressed. "
                 "Geometric part is not compressed.",
                 UserWarning,
                 stacklevel=2,
             )
+
+        self.se_atten.type_embedding_compression(self.type_embedding)
+        self.type_embd_data = self.se_atten.type_embd_data
+        self.tebd_compress = True
+        self.compress = True
 
     def get_geo_compress(self) -> bool:
         """Return whether geometric tabulated compression is active."""
@@ -1270,7 +1393,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         if isinstance(sel, int):
             sel = [sel]
         self.sel = sel
-        self.nnei = sum(sel)
+        self.nnei = neighbor_capacity(sel)
         self.ndescrpt = self.nnei * 4
         self.ntypes = ntypes
         self.neuron = neuron
@@ -1376,7 +1499,6 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         # type_embedding_compression()/enable_compression().
         self.tebd_compress = False
         self.geo_compress = False
-        self.is_sorted = len(self.exclude_types) == 0
         self.compress_data = None
         self.compress_info = None
         self.type_embd_data = None
@@ -1478,7 +1600,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
 
         """
         # Statistics count vacant and excluded slots in each center's neighborhood.
-        env_mat_stat = EnvMatStatSe(self, use_graph=True)
+        env_mat_stat = EnvMatStatSe(self)
         if path is not None:
             path = path / env_mat_stat.get_hash()
         env_mat_stat.load_or_compute_stats(merged, path)
@@ -1507,7 +1629,6 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         exclude_types: list[tuple[int, int]] = [],
     ) -> None:
         self.exclude_types = exclude_types
-        self.is_sorted = len(self.exclude_types) == 0
         self.emask = PairExcludeMask(self.ntypes, exclude_types=exclude_types)
 
     def cal_g(
@@ -1644,6 +1765,8 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         atype_embd_ext: Array | None = None,
         mapping: Array | None = None,
         type_embedding: Array | None = None,
+        *,
+        compression: AttentionTables | None = None,
     ) -> tuple[Array, Array, Array, Array, Array]:
         xp = array_api_compat.array_namespace(nlist, coord_ext, atype_ext)
         # nf x nloc x nnei x 4
@@ -1717,13 +1840,9 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         elif self.tebd_input_mode == "strip":
             assert type_embedding is not None
             nei_type = xp_take_along_axis(atype_ext, nlist_2d, axis=1)
-            table = None
-            if self.tebd_compress:
-                table = xp.asarray(
-                    self.type_embd_data[...],
-                    dtype=rr.dtype,
-                    device=array_api_compat.device(rr),
-                )
+            table = (
+                self.type_embd_data if compression is None else compression.type_table
+            )
             gate = self.strip_type_gate(
                 xp.reshape(atype, (nf * nloc, 1)),
                 xp.reshape(nei_type, (nf * nloc, nnei)),
@@ -1741,7 +1860,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
                     self.filter_neuron[-1],
                 )
             else:
-                radial = self.cal_g(ss, 0)
+                radial = self._radial_embedding(ss, compression)
                 gg = radial * gate + radial
         else:
             raise NotImplementedError
@@ -1765,6 +1884,16 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             xp.reshape(sw, (nf, nloc, nnei, 1)),
         )
 
+    def _radial_embedding(
+        self, ss: Array, compression: AttentionTables | None
+    ) -> Array:
+        """Evaluate the radial network on edges or explicit neighbor slots."""
+        if compression is None or compression.radial is None:
+            return self.embeddings[0].call(ss)
+        xp = array_api_compat.array_namespace(ss)
+        values = compression.radial(xp.reshape(ss, (-1, 1)))
+        return xp.reshape(values, (*ss.shape[:-1], self.filter_neuron[-1]))
+
     def _contract_moments(self, moments: Array, dtype: Any) -> tuple[Array, Array]:
         """Normalize and contract the moments, retaining the degree-one rotation."""
         xp = array_api_compat.array_namespace(moments)
@@ -1781,52 +1910,12 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         shape = (gr.shape[0], self.neuron[-1] * self.axis_neuron)
         return xp.astype(xp.reshape(invariant, shape), dtype), gr[:, :, 1:4]
 
-    def call_graph(
-        self,
-        graph: NeighborGraph,
-        atype: Array,
-        type_embedding: Array | None = None,
-        static_nnei: int | None = None,
-        *,
-        compression: _GraphCompression | None = None,
-    ) -> tuple[Array, Array]:
-        """Evaluate the neighbor attention block on a flat node axis.
-
-        Parameters
-        ----------
-        graph
-            Edge geometry with shape (E, 3) and local neighbor and center IDs.
-        atype
-            Node types with shape (N,).
-        type_embedding
-            Type table including the padding row.
-        static_nnei
-            Width of an explicitly padded, center-major graph when present.
-        compression
-            Precomputed type table and radial point evaluator.
-
-        Returns
-        -------
-        grrg : Array
-            Invariants with shape (N, ng * axis_neuron).
-        rot_mat : Array
-            Equivariant moments with shape (N, ng, 3).
-        """
-        if self.tebd_input_mode not in ("concat", "strip"):
-            raise NotImplementedError(
-                f"graph path does not support tebd_input_mode={self.tebd_input_mode!r}"
-            )
-        if type_embedding is None:
-            raise ValueError("type_embedding is required for the graph path")
-        xp = array_api_compat.array_namespace(graph.edge_vec)
-        n_total = atype.shape[0]
-        atype = xp.asarray(atype, device=array_api_compat.device(graph.edge_vec))
-
-        # Statistics and exclusions only contain real types. The embedding
-        # table reserves a distinct final row for virtual atoms.
-        safe_atype = xp.where(atype >= 0, atype, xp.zeros_like(atype))
+    def _full_rows(
+        self, graph: NeighborGraph, atype: Array, safe_atype: Array
+    ) -> _AttentionRows:
+        """Normalize full neighborhoods with the center's first statistics row."""
         graph = apply_pair_exclusion(graph, safe_atype, self.emask)
-        src = graph.edge_index[0, :]
+        nei_type = xp_take_rows(atype, graph.edge_index[0, :])
         dst = graph.edge_index[1, :]
         center = xp_take_rows(safe_atype, dst)
         env, sw = edge_env_mat(
@@ -1851,10 +1940,145 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
                 self.lmax,
                 self.env_protection,
             )
+        return _AttentionRows(
+            nei_type, dst, env, sw, basis, graph.edge_mask, graph.edge_mask
+        )
 
-        center_type = xp_take_rows(atype, dst)
+    def _selected_rows(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        safe_atype: Array,
+        slots: TypeSlots,
+    ) -> _AttentionRows:
+        """Gather occupied rows and group equal vacancies within each center.
+
+        Missing neighbors have zero geometry before normalization. A descriptor
+        exclusion instead erases the normalized row, so its slot stays occupied
+        when finding vacancies but contributes neither a key nor a moment.
+        """
+        xp = array_api_compat.array_namespace(atype)
+        edges, slot, count = slots
+        if self.exclude_types:
+            keep = self.emask.build_edge_exclude_mask(graph.edge_index, safe_atype)
+            (retained,) = xp.nonzero(xp_take_rows(keep, edges))
+            edges = xp_take_rows(edges, retained)
+            slot = xp_take_rows(slot, retained)
+        geometry = slot_env_mat(
+            graph,
+            safe_atype,
+            edges,
+            slot,
+            self.mean,
+            self.stddev,
+            self.rcut,
+            self.rcut_smth,
+            self.env_protection,
+            precision=self.precision,
+        )
+        src = xp_take_rows(graph.edge_index[0, :], edges)
         nei_type = xp_take_rows(atype, src)
-        ss = env[:, :1]
+        dst, env, sw = geometry.dst, geometry.env, geometry.sw
+        active = xp.ones_like(dst, dtype=xp.bool)
+        basis = env
+        if self.lmax > 1:
+            index = xp_take_rows(safe_atype, dst) * self.nnei + slot
+            radial_std = xp_take_rows(xp.reshape(self.stddev, (-1, 4)), index)[:, :1]
+            basis = build_dpa1_moment_basis(
+                env,
+                geometry.vec,
+                sw,
+                radial_std,
+                active,
+                self.lmax,
+                self.env_protection,
+            )
+
+        extra = vacant_rows(
+            count,
+            slots.slot,
+            safe_atype,
+            geometry.vacant(),
+        )
+        if extra is None:
+            return _AttentionRows(nei_type, dst, env, sw, basis, active, None)
+
+        # Vacant slots have zero switch and higher moments, but their four
+        # normalized channels can contribute through the type embedding.
+        owner, empty, multiplicity, _ = extra
+        nei_type = xp.concat((vacant_neighbor_types(graph, atype, owner), nei_type))
+        weight = xp.concat((multiplicity, xp.ones_like(dst)))
+        dst = xp.concat((owner, dst))
+        env = xp.concat((empty, env), axis=0)
+        sw = xp.concat((xp.zeros_like(empty[:, :1]), sw), axis=0)
+        active = xp.concat((xp.zeros_like(owner, dtype=xp.bool), active))
+        if self.lmax > 1:
+            higher = xp.zeros(
+                (owner.shape[0], basis.shape[1] - 4),
+                dtype=basis.dtype,
+                device=array_api_compat.device(basis),
+            )
+            basis = xp.concat((xp.concat((empty, higher), axis=1), basis), axis=0)
+        else:
+            basis = env
+        return _AttentionRows(nei_type, dst, env, sw, basis, active, weight)
+
+    def call_graph(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        type_embedding: Array | None = None,
+        static_nnei: int | None = None,
+        *,
+        slots: TypeSlots | None = None,
+        compression: AttentionTables | None = None,
+    ) -> tuple[Array, Array]:
+        """Evaluate the neighbor attention block on a flat node axis.
+
+        Parameters
+        ----------
+        graph
+            Edge geometry with shape (E, 3) and local neighbor and center IDs.
+        atype
+            Node types with shape (N,).
+        type_embedding
+            Type table including the padding row.
+        static_nnei
+            Width of an explicitly padded, center-major graph when present.
+        slots
+            Ranked neighbors before descriptor exclusions, required for a
+            selected graph. RepInit supplies its own cutoff and prefix selection.
+        compression
+            Precomputed type table and optional radial point evaluator.
+
+        Returns
+        -------
+        grrg : Array
+            Invariants with shape (N, ng * axis_neuron).
+        rot_mat : Array
+            Equivariant moments with shape (N, ng, 3).
+        """
+        if self.tebd_input_mode not in ("concat", "strip"):
+            raise NotImplementedError(
+                f"graph path does not support tebd_input_mode={self.tebd_input_mode!r}"
+            )
+        if type_embedding is None:
+            raise ValueError("type_embedding is required for the graph path")
+        xp = array_api_compat.array_namespace(graph.edge_vec)
+        n_total = atype.shape[0]
+        atype = xp.asarray(atype, device=array_api_compat.device(graph.edge_vec))
+        # Statistics and exclusions only contain real types. The embedding
+        # table reserves a distinct final row for virtual atoms.
+        safe_atype = xp.where(atype >= 0, atype, xp.zeros_like(atype))
+        if graph.selection is None:
+            rows = self._full_rows(graph, atype, safe_atype)
+        else:
+            assert slots is not None
+            rows = self._selected_rows(graph, atype, safe_atype, slots)
+
+        center_type = xp_take_rows(atype, rows.dst)
+        nei_type = rows.nei_type
+        ss = rows.env[:, :1]
         if self.tebd_input_mode == "concat":
             # A periodic image and its local owner have the same embedding.
             features = [ss, take_type_embedding(type_embedding, nei_type)]
@@ -1864,70 +2088,80 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         else:
             table = compression.type_table if compression is not None else None
             gate = self.strip_type_gate(
-                center_type, nei_type, type_embedding, sw, table
+                center_type, nei_type, type_embedding, rows.sw, table
             )
-            radial = (
-                compression.radial(ss)
-                if compression is not None
-                else self.embeddings[0].call(ss)
-            )
+            radial = self._radial_embedding(ss, compression)
             gg = radial * gate + radial
         if self.attn_layer > 0:
             gg = self._graph_attention(
-                gg, env, dst, n_total, graph.edge_mask, sw, static_nnei
+                gg,
+                rows,
+                n_total,
+                static_nnei,
+                bounded=graph.selection is not None,
             )
-        gg = gg * xp.astype(graph.edge_mask[:, None], gg.dtype)
-        moments = segment_sum(gg[:, :, None] * basis[:, None, :], dst, n_total)
+        moments = rows.moments(gg, n_total, bounded=graph.selection is not None)
         return self._contract_moments(moments, graph.edge_vec.dtype)
 
     def _graph_attention(
         self,
         gg: Array,
-        env: Array,
-        dst: Array,
+        rows: _AttentionRows,
         n_total: int,
-        edge_mask: Array,
-        sw: Array,
         static_nnei: int | None,
+        *,
+        bounded: bool,
     ) -> Array:
-        """Apply all layers to the same ordered pairs, including the diagonal."""
+        """Apply all layers to a shared set of ordered query-key pairs.
+
+        A masked query has no pairs, hence zero input to the output projection.
+        Its bias, residual and layer normalization still act on the row.
+        """
         xp = array_api_compat.array_namespace(gg)
-        query, key, valid = center_edge_pairs(
-            dst,
-            edge_mask,
-            n_total,
-            include_self=True,
-            ordered=True,
-            static_nnei=static_nnei,
-        )
+        if bounded:
+            pairs = attention_tiles(rows.dst, rows.active, n_total, presorted=True)
+        else:
+            query, key, valid = center_edge_pairs(
+                rows.dst,
+                rows.active,
+                n_total,
+                include_self=True,
+                ordered=True,
+                static_nnei=static_nnei,
+            )
+            pairs = _AttentionPairs(query, key, valid, gg.shape[0])
+
+        # Angular factors and switches are shared across attention layers.
         layers = self.dpa1_attention.attention_layers
         angular = None
         if any(layer.attention_layer.dotr for layer in layers):
-            direction = _attention_direction(env)
-            angular = xp.sum(
-                xp_take_rows(direction, query) * xp_take_rows(direction, key), axis=-1
-            )
+            direction = _attention_direction(rows.env)
+            angular = pairs.dot(direction, direction)
+
+        vacant_count = None
         if any(layer.attention_layer.smooth for layer in layers):
-            sw_q = xp_take_rows(sw[:, 0], query)
-            sw_k = xp_take_rows(sw[:, 0], key)
+            sw_q = pairs.query(rows.sw[:, 0])
+            sw_k = pairs.key(rows.sw[:, 0])
+            if bounded:
+                vacant_count = self.nnei - xp_take_rows(pairs.degree, rows.dst)
 
         for layer in layers:
             attention = layer.attention_layer
             if attention.num_heads != 1:
                 raise NotImplementedError("DPA1 graph attention requires a single head")
             q, k, v = attention._split_qkv(attention.in_proj.call(gg))
-            logits = xp.sum(xp_take_rows(q, query) * xp_take_rows(k, key), axis=-1)
+            logits = pairs.dot(q, k)
             if attention.smooth:
-                # Static padding keys have zero switch but still participate
-                # in the softmax denominator at the fixed negative shift.
                 logits = (logits + _ATTENTION_SHIFT) * sw_q * sw_k - _ATTENTION_SHIFT
-                weights = segment_softmax(logits, query, gg.shape[0]) * sw_q * sw_k
+                weights = pairs.softmax(
+                    logits, vacant_count=vacant_count, phantom_logit=-_ATTENTION_SHIFT
+                )
+                weights = weights * sw_q * sw_k
             else:
-                weights = segment_softmax(logits, query, gg.shape[0], mask=valid)
+                weights = pairs.softmax(logits)
             if attention.dotr:
                 weights = weights * angular
-            values = weights[:, None] * xp_take_rows(v, key)
-            output = attention.out_proj.call(segment_sum(values, query, gg.shape[0]))
+            output = attention.out_proj.call(pairs.combine(weights, v))
             gg = layer.attn_layer_norm.call(gg + output)
         return gg
 
@@ -1936,7 +2170,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         return False
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the descriptor block needs sorted nlist when using `forward_lower`."""
+        """Whether the block requires neighbors sorted by distance."""
         return False
 
     def serialize(self) -> dict:

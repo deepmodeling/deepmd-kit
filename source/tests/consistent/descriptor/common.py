@@ -6,10 +6,15 @@ from typing import (
     Any,
 )
 
+import array_api_compat
 import numpy as np
 
 from deepmd.dpmodel.common import (
     to_numpy_array,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    build_bounded_graph,
+    build_neighbor_graph,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
@@ -73,11 +78,36 @@ class DescriptorTest(ArrayAPITest):
         return (ret[0],)
 
     def evaluate(self, model: Any, asarray: Callable) -> tuple:
+        coord = asarray(self.coords.reshape(1, -1, 3))
+        atype = asarray(self.atype.reshape(1, -1))
+        box = asarray(self.box.reshape(1, 3, 3))
+        if array_api_compat.is_torch_array(coord):
+            from deepmd.pt_expt.runtime.env import (
+                PRECISION_DICT,
+            )
+
+            if model.requires_full_neighbor_list():
+                graph = build_neighbor_graph(coord, atype, box, model.get_rcut())
+            else:
+                graph = build_bounded_graph(
+                    coord,
+                    atype,
+                    box,
+                    model.get_rcut(),
+                    model.get_nsel(),
+                    edge_dtype=PRECISION_DICT.get(model.ranked_edge_precision()),
+                )
+            conditions = {}
+            if self.charge_spin is not None:
+                conditions["charge_spin"] = asarray(self.charge_spin)
+            features = model.call_graph(graph, atype.flatten(), **conditions)
+            return tuple(
+                None if value is None else to_numpy_array(value)[None]
+                for value in features
+            )
+
         ext_coords, ext_atype, mapping = extend_coord_with_ghosts(
-            asarray(self.coords.reshape(1, -1, 3)),
-            asarray(self.atype.reshape(1, -1)),
-            asarray(self.box.reshape(1, 3, 3)),
-            model.get_rcut(),
+            coord, atype, box, model.get_rcut()
         )
         nlist = build_neighbor_list(
             ext_coords,

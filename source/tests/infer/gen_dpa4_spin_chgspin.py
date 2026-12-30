@@ -9,10 +9,8 @@ both states for the C++ periodic and isolated systems and the LAMMPS cell.
 """
 
 import copy
-import json
 import os
 import sys
-import zipfile
 
 import numpy as np
 
@@ -36,6 +34,7 @@ from gen_common import (
 # between the two fixtures visible in one place below.
 from gen_dpa4_spin import (
     NATIVE_SPIN_CONFIG,
+    check_native_spin_metadata,
 )
 
 # Stored fallback used whenever the caller passes no charge_spin. Written to
@@ -111,72 +110,6 @@ _SPINS = np.array(
 ).reshape(1, _NATOMS, 3)
 
 
-def _check_metadata(pt2_path: str) -> None:
-    """Assert the frozen archive's metadata, including the charge-spin slot."""
-    with zipfile.ZipFile(pt2_path) as zf:
-        md = json.loads(zf.read("model/extra/metadata.json").decode("utf-8"))
-        names = zf.namelist()
-    print("\n// metadata:")  # noqa: T201
-    print(  # noqa: T201
-        json.dumps(
-            {
-                k: md[k]
-                for k in (
-                    "type_map",
-                    "lower_input_kind",
-                    "is_spin",
-                    "has_comm_artifact",
-                    "has_message_passing",
-                    "use_spin",
-                    "dim_chg_spin",
-                    "has_default_chg_spin",
-                    "default_chg_spin",
-                    "output_keys",
-                )
-                if k in md
-            },
-            indent=2,
-        )
-    )
-    assert md["type_map"] == CHG_SPIN_CONFIG["type_map"]
-    assert md["lower_input_kind"] == "graph", (
-        f"expected native-spin DPA4 to freeze to the graph lower, got "
-        f"{md.get('lower_input_kind')!r}"
-    )
-    # Without BOTH of these the artifact does not exercise the feature at all:
-    # is_spin=False would route the C++ side through DeepPot, and
-    # dim_chg_spin=0 would make every runtime charge_spin argument inert (which
-    # is precisely the state every pre-existing spin fixture is in).
-    assert md["is_spin"] is True, (
-        f"{pt2_path}: metadata is_spin = {md.get('is_spin')!r}, expected True; "
-        f"the DeepSpin charge_spin seam would never be reached."
-    )
-    assert md.get("dim_chg_spin") == 2, (
-        f"{pt2_path}: metadata dim_chg_spin = {md.get('dim_chg_spin')!r}, "
-        f"expected 2; a runtime charge_spin would be silently ignored, making "
-        f"the C++ regression that consumes this archive vacuous."
-    )
-    assert md.get("has_default_chg_spin") is True, (
-        f"{pt2_path}: metadata has_default_chg_spin = "
-        f"{md.get('has_default_chg_spin')!r}, expected True; the empty-"
-        f"charge_spin (backward-compatibility) C++ case would throw instead."
-    )
-    stored_default = [float(x) for x in md.get("default_chg_spin", [])]
-    assert stored_default == _DEFAULT_CHG_SPIN, (
-        f"{pt2_path}: metadata default_chg_spin = {stored_default!r}, expected "
-        f"{_DEFAULT_CHG_SPIN!r}"
-    )
-    # The graph lower of native spin carries the halo exchange of its
-    # further blocks in its main program, so the archive holds no with-comm
-    # artifact for multi-rank runs.
-    assert md["has_comm_artifact"] is False
-    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
-    assert md["has_message_passing"] is True
-    assert md["use_spin"] == [True, False]
-    for key in ("atom_energy", "energy", "force", "force_mag", "virial"):
-        assert key in md["output_keys"]
-
-
 def _eval_one(dp, cell, charge_spin, label: str) -> tuple[dict, float]:
     """Evaluate one (cell, charge_spin) case; return its ref arrays + energy.
 
@@ -227,7 +160,7 @@ def _eval_one(dp, cell, charge_spin, label: str) -> tuple[dict, float]:
     }, float(e[0, 0])
 
 
-def main():
+def main() -> None:
     prepare_runtime()
 
     from deepmd.pt_expt.export.serialization import (
@@ -246,13 +179,14 @@ def main():
     }
 
     # ---- 2. Freeze directly to graph-kind .pt2 ----
-    # Native-spin DPA4 has NO dense/nlist lower at all (spin rides the
-    # NeighborGraph lower exclusively), so ``lower_kind="auto"`` would resolve
-    # to "graph" anyway; pinned explicitly here for clarity.
     print(f"Exporting to {pt2_path} (lower_kind='graph') ...")  # noqa: T201
     deserialize_to_file(pt2_path, data, do_atomic_virial=True, lower_kind="graph")
     print("Export done.")  # noqa: T201
-    _check_metadata(pt2_path)
+    # A runtime condition and its default exercise distinct C++ calls.
+    md = check_native_spin_metadata(pt2_path, [])
+    assert md["dim_chg_spin"] == 2
+    assert md["has_default_chg_spin"] is True
+    assert md["default_chg_spin"] == _DEFAULT_CHG_SPIN
 
     # ---- 3. Evaluate the four reference cases ----
     from deepmd.infer import (

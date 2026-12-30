@@ -11,6 +11,9 @@ import torch
 from deepmd.dpmodel.atomic_model import (
     PairTabAtomicModel,
 )
+from deepmd.dpmodel.neighbor.graph import (
+    build_bounded_graph,
+)
 from deepmd.pt_expt.common import (
     auto_wrapped_class,
 )
@@ -29,20 +32,28 @@ def test_pairtab_lennard_jones(tmp_path: Path) -> None:
         tab_file=str(table), rcut=2.0, sel=4, type_map=["A", "B"]
     ).to(DEVICE)
 
-    # Each pair appears twice in the neighbor list. The last slot is vacant.
+    # Each pair contributes once at each endpoint. The last slot is vacant.
     positions = torch.tensor(
         [[0, 0, 0], [1.23456, 0, 0], [0, 1.37453, 0], [1.30302, 1.30781, 0]],
         dtype=torch.float64,
         device=DEVICE,
     )
     types = torch.tensor([[0, 1, 0, 1]], device=DEVICE)
-    nlist = types.new_tensor(
-        [[[1, 2, 3, -1], [2, 3, 0, -1], [3, 0, 1, -1], [0, 1, 2, -1]]]
-    )
+
+    def pair_energy() -> torch.Tensor:
+        graph = build_bounded_graph(
+            positions[None],
+            types,
+            None,
+            model.get_rcut(),
+            model.get_nnei(),
+            edge_dtype=positions.dtype,
+        )
+        return model.forward_atomic(graph, types.flatten())["energy"].sum()
+
     before = positions.clone()
-    coords = positions.view(1, 4, 3)
-    energy = model.forward_atomic(coords, types, nlist)["energy"]
-    assert not coords.requires_grad
+    energy = pair_energy()
+    assert not positions.requires_grad
     torch.testing.assert_close(positions, before)
 
     # Sum each unordered pair once in the analytic reference.
@@ -51,8 +62,8 @@ def test_pairtab_lennard_jones(tmp_path: Path) -> None:
     epsilon = 1 + types[0, i] + types[0, j]
     distance = torch.linalg.vector_norm(positions[i] - positions[j], dim=1)
     expected = (4 * epsilon * (distance**-12 - distance**-6)).sum()
-    actual = model.forward_atomic(positions[None], types, nlist)["energy"].sum()
-    for value in (energy.sum(), actual):
+    actual = pair_energy()
+    for value in (energy, actual):
         torch.testing.assert_close(value, expected, atol=1e-10, rtol=0)
     (grad,) = torch.autograd.grad(actual, positions)
     (reference,) = torch.autograd.grad(expected, positions)

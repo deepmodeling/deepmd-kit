@@ -26,7 +26,7 @@ from write_lmp_data import (
 infer = Path(__file__).parents[2] / "tests" / "infer"
 pb_file = infer / "deeppot_dpa2_graph.pt2"
 pb_aparam_file = infer / "deeppot_dpa2_graph_aparam.pt2"
-nlist_ref_file = infer / "deeppot_dpa2_graph_nlist_ref.pt2"
+bounded_ref_file = infer / "deeppot_dpa2_graph_bounded_ref.pt2"
 data_file = Path(__file__).with_name("data_dpa2_graph_pt2.lmp")
 data_file_empty_subdomain = Path(__file__).with_name(
     "data_dpa2_graph_pt2_empty_subdomain.lmp"
@@ -64,13 +64,13 @@ def teardown_module() -> None:
 
 
 def test_pair_deepmd() -> None:
-    """Check all outputs and the convention-independent dense-list quantities."""
+    """Check the full graph and compare its energy and forces with the bounded graph."""
     reference = read_expected_ref(pb_file.with_suffix(".expected"))["pbc"]
     energy, ids, forces = check_water(data_file, pb_file, reference)
-    # The graph and dense programs partition the total virial differently.
+    # Full and bounded graphs assign the total virial to different atoms.
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
         lmp.commands_list(atomic_lammps_commands(data_file, atom_map="yes"))
-        lmp.command(f"pair_style deepmd {nlist_ref_file.resolve()}")
+        lmp.command(f"pair_style deepmd {bounded_ref_file.resolve()}")
         lmp.command("pair_coeff * *")
         lmp.command("run 0")
         np.testing.assert_array_equal(ids, lmp.numpy.extract_atom("id")[: len(ids)])

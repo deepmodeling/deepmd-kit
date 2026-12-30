@@ -291,7 +291,8 @@ fused inference operators take a per-type reference
 through the bias; a fitting whose reference varies between atoms is served by
 the autograd route instead.
 
-`vacuum_ref` is available for graph-based DPA-1, DPA-2, DPA4 and DPA4C models. Fine-tuning keeps the reference
+`vacuum_ref` is available for SE-A, SE-R, SE-T, SE-T-Tebd, DPA-1, DPA-2,
+DPA3, DPA4 and DPA4C energy models. Fine-tuning keeps the reference
 and applies its configured `preset_out_bias` without fitting assigned outputs.
 Standalone `dp change-bias` also keeps the reference, but fits residuals from
 the stored bias without reapplying checkpoint presets. Non-finite stored bias

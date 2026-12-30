@@ -91,6 +91,21 @@ TYPED_TEST(TestPtExptReciprocalNlist, AmbiguousImagesRequireOneToOneMatching) {
       deepmd::ptexpt::reciprocal_images_match(forward, reverse, 2, coord));
 }
 
+namespace {
+deepmd::ptexpt::JsonValue bounded_program_metadata() {
+  return deepmd::ptexpt::JsonValue::parse(R"({
+    "lower_input_kind": "graph", "bounded_neighbors": true, "is_spin": false,
+    "ntypes": 2, "rcut": 6.0, "dim_chg_spin": 0, "do_atomic_virial": false,
+    "has_message_passing": true, "has_comm_artifact": false,
+    "graph_main_halo": false, "graph_source_csr": false,
+    "graph_reads_owner": true, "graph_selection_limit": 4,
+    "graph_edge_dtype": "float32", "graph_coord_dtype": "float64",
+    "graph_reads_displacements": true, "graph_reads_sources": false,
+    "graph_reads_coord": false
+  })");
+}
+}  // namespace
+
 TEST(TestPtExptNeighborList, RankedPeriodicImages) {
   // The cutoff reaches a second image layer but rounds below the period
   // in float32. Each center sees two self images and three of its neighbor.
@@ -98,15 +113,20 @@ TEST(TestPtExptNeighborList, RankedPeriodicImages) {
   const double cutoff = 1. + 3.e-8;
   const std::vector<double> coord{0., 0., 0., 1., 0., 0.};
   const std::vector<double> box{period, 0., 0., 0., 2., 0., 0., 0., 2.};
-  deepmd::ptexpt::StandaloneFrame frame(coord, {0, 0}, box, 1, cutoff);
-  const deepmd::ptexpt::RankedGraph model{{},          1,          cutoff, 3,
-                                          at::kDouble, at::kFloat, true};
+  deepmd::ptexpt::StandaloneFrame frame(coord, {0, 0}, box, 1, cutoff,
+                                        /*ranked=*/true);
+  auto metadata = bounded_program_metadata();
+  metadata["ntypes"] = 1;
+  metadata["rcut"] = cutoff;
+  metadata["graph_selection_limit"] = 3;
+  const deepmd::ptexpt::ProgramMetadata program(metadata);
+  const deepmd::ptexpt::RankedGraph model{program, {}};
   const auto [index, images] = model.upload(frame.skin(), torch::kCPU);
   ASSERT_EQ(images.numel(), 10);
   const auto graph = model.assemble(
       index, images, deepmd::ptexpt::cartesian_tensor(frame.coord, torch::kCPU),
       deepmd::ptexpt::type_tensor(frame.types, frame.owned, torch::kCPU),
-      frame.owned, frame.owned);
+      frame.owned, frame.owned, &frame);
 
   // The two closest sources share their owner but have distinct images.
   const auto expected =
@@ -116,6 +136,39 @@ TEST(TestPtExptNeighborList, RankedPeriodicImages) {
       {period - 1., 1., period, period - 1., 1., period}, torch::kFloat64);
   EXPECT_TRUE(
       graph.displacements.select(1, 0).abs().allclose(distance, 0., 1.e-15));
+}
+
+TEST(TestPtExptNeighborList, RankedCoordinates) {
+  auto metadata = bounded_program_metadata();
+  metadata["rcut"] = 1.;
+  const deepmd::ptexpt::ProgramMetadata program(metadata);
+  const deepmd::ptexpt::RankedGraph model{program, {}};
+  const auto build = [&](deepmd::ptexpt::StandaloneFrame& frame) {
+    return model.standalone(
+        frame, deepmd::ptexpt::cartesian_tensor(frame.coord, torch::kCPU),
+        torch::kCPU);
+  };
+
+  // Both self images lie exactly at the inclusive cutoff.
+  const std::vector<double> origin{0, 0, 0};
+  const std::vector<double> box{1, 0, 0, 0, 3, 0, 0, 0, 3};
+  deepmd::ptexpt::StandaloneFrame periodic(origin, {0}, box, 2, program.rcut,
+                                           program.bounded);
+  const auto images = build(periodic).edge_vec.select(1, 0);
+  ASSERT_EQ(images.numel(), 2);
+  EXPECT_EQ(images.sum().item<float>(), 0.f);
+  EXPECT_EQ(images.abs().sum().item<float>(), 2.f);
+
+  // A nonperiodic search may translate the origin for binning. At model
+  // precision this translation changes the rounded endpoint difference.
+  const std::vector<double> coord{0.123456, 0, 0, 0.500001, 0, 0};
+  deepmd::ptexpt::StandaloneFrame cluster(coord, {0, 1}, {}, 2, program.rcut,
+                                          program.bounded);
+  const auto graph = build(cluster);
+  EXPECT_TRUE(
+      graph.centers.equal(torch::tensor(coord, torch::kFloat64).view({2, 3})));
+  const auto dx = static_cast<float>(coord[3]) - static_cast<float>(coord[0]);
+  EXPECT_TRUE(graph.edge_vec.select(1, 0).equal(torch::tensor({dx, -dx})));
 }
 
 TEST(TestPtExptMetadata, global_count_preserves_the_replay_slot) {
@@ -145,15 +198,17 @@ TEST(TestPtExptMetadata, global_count_preserves_the_replay_slot) {
 
 TEST(TestPtExptMetadata, program_inputs_require_explicit_fields) {
   using deepmd::ptexpt::ProgramMetadata;
-  auto metadata = deepmd::ptexpt::JsonValue::parse(R"({
-    "lower_input_kind": "nlist", "full_neighbor_list": false,
-    "ntypes": 2, "rcut": 6.0,
-    "has_message_passing": true, "has_comm_artifact": false,
-    "do_atomic_virial": false, "dim_chg_spin": 0, "nnei": 4
-  })");
+  auto metadata = bounded_program_metadata();
   const ProgramMetadata program(metadata);
-  EXPECT_EQ(program.kind, "nlist");
+  EXPECT_EQ(program.kind, "graph");
   EXPECT_EQ(program.spin_scheme, deepmd::ptexpt::SpinScheme::None);
+  EXPECT_TRUE(program.bounded);
+  EXPECT_TRUE(program.reads_owner);
+  EXPECT_TRUE(program.edge_fp32);
+  EXPECT_FALSE(program.coord_fp32);
+  EXPECT_EQ(program.selection_limit, 4);
+  EXPECT_TRUE(program.reads_displacements);
+  EXPECT_FALSE(program.reads_sources);
   for (const auto& field : metadata.items()) {
     SCOPED_TRACE(field.key());
     auto missing = metadata;
@@ -163,38 +218,42 @@ TEST(TestPtExptMetadata, program_inputs_require_explicit_fields) {
   metadata["bounded_neighbors"] = false;
   EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
   metadata["bounded_neighbors"] = true;
-  metadata["is_spin"] = false;
-  EXPECT_EQ(ProgramMetadata(metadata).spin_scheme,
-            deepmd::ptexpt::SpinScheme::None);
-  metadata["do_atomic_virial"] = 0;
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata["do_atomic_virial"] = false;
   metadata["rcut"] = -0.5;
   EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
   metadata["rcut"] = 6.0;
+  metadata["do_atomic_virial"] = 0;
+  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
+  metadata["do_atomic_virial"] = false;
+  metadata["graph_source_csr"] = true;
+  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
+  metadata["graph_source_csr"] = false;
+  metadata["full_neighbor_list"] = true;
+  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
+  metadata["full_neighbor_list"] = false;
   metadata["lower_input_kind"] = "unknown";
+  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
+  metadata["lower_input_kind"] = "nlist";
   EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
 }
 
 TEST(TestPtExptMetadata, spin_sites_are_independent_of_input_layout) {
   using deepmd::ptexpt::ProgramMetadata;
   using deepmd::ptexpt::SpinScheme;
-  auto metadata = deepmd::ptexpt::JsonValue::parse(R"({
-    "lower_input_kind": "graph", "graph_edge_dtype": "float64",
-    "has_message_passing": false, "has_comm_artifact": false,
-    "do_atomic_virial": true, "dim_chg_spin": 0, "nnei": 4,
-    "graph_main_halo": false, "graph_source_csr": false,
-    "is_spin": true, "ntypes": 2, "rcut": 6.0
-  })");
+  auto metadata = bounded_program_metadata();
+  metadata["is_spin"] = true;
+  metadata["graph_reads_sources"] = true;
   EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
   metadata["spin_scheme"] = "native";
   EXPECT_EQ(ProgramMetadata(metadata).spin_scheme, SpinScheme::Native);
   metadata["virtual_scale"] = {0.314, 0.0};
   EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
   metadata.erase("spin_scheme");
-  EXPECT_EQ(ProgramMetadata(metadata).spin_scheme, SpinScheme::Virtual);
+  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
   metadata["spin_scheme"] = "deepspin";
   EXPECT_EQ(ProgramMetadata(metadata).spin_scheme, SpinScheme::Virtual);
+  metadata["graph_reads_displacements"] = false;
+  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
+  metadata["graph_reads_displacements"] = true;
   metadata["virtual_scale"] = {0.314};
   EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
   metadata.erase("virtual_scale");
@@ -205,9 +264,9 @@ TEST(TestPtExptMetadata, canonical_metadata_gating_and_slab_budget) {
   using deepmd::ptexpt::ProgramMetadata;
   auto metadata = deepmd::ptexpt::JsonValue::parse(R"({
     "lower_input_kind": "graph", "graph_edge_dtype": "float32",
-    "is_spin": false, "ntypes": 2, "rcut": 6.0,
+    "is_spin": false, "ntypes": 2, "rcut": 6.0, "bounded_neighbors": false,
     "has_message_passing": true, "has_comm_artifact": false,
-    "do_atomic_virial": true, "dim_chg_spin": 0, "nnei": 4,
+    "do_atomic_virial": true, "dim_chg_spin": 0, "graph_reads_owner": false,
     "graph_main_halo": false, "graph_source_csr": false,
     "canonical_index_dtype": "auto", "canonical_index_storage": "byte_words",
     "canonical_requires_source_csr": true,
@@ -216,6 +275,7 @@ TEST(TestPtExptMetadata, canonical_metadata_gating_and_slab_budget) {
     "canonical_slab": {"hops": 3, "node_bytes": 14400, "fixed_bytes": 1179648}
   })");
   const ProgramMetadata graph(metadata);
+  EXPECT_FALSE(graph.bounded);
   EXPECT_FALSE(graph.source_csr);
   EXPECT_FALSE(graph.reciprocal);
   EXPECT_FALSE(graph.replicated_domain);
@@ -484,8 +544,7 @@ TYPED_TEST(TestInferDeepPotAPtExpt, cpu_lmp_nlist_empty_subdomain) {
   EXPECT_EQ(force.size(), natoms * 3);
   EXPECT_EQ(virial.size(), 9);
   EXPECT_TRUE(std::isfinite(ener));
-  // With no neighbors, interaction forces and virial must be exactly zero
-  // (the descriptor sees only -1 entries, so pair contributions vanish).
+  // Isolated atoms have no interaction forces or virial.
   for (int ii = 0; ii < natoms * 3; ++ii) {
     EXPECT_TRUE(std::isfinite(force[ii]));
     EXPECT_LT(fabs(force[ii]), EPSILON);
@@ -517,10 +576,7 @@ TYPED_TEST(TestInferDeepPotAPtExpt, cpu_lmp_nlist_empty_subdomain) {
   }
 }
 
-// `deeppot_sea_no_atomic_virial.pt2` is a copy of deeppot_sea.pt2 with
-// the do_atomic_virial=false flag patched into its metadata.json.
-// Calling compute() with atomic=true on this model must throw before
-// any tensors are allocated.
+// A program exported without atomic virial must reject atomic requests.
 TYPED_TEST(TestInferDeepPotAPtExpt, cpu_atomic_throws_when_disabled) {
   using VALUETYPE = TypeParam;
   deepmd::DeepPot dp_no_av;

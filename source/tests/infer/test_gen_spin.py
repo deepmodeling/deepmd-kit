@@ -59,7 +59,8 @@ def generator(monkeypatch, tmp_path):
         calls["events"].append("export")
         Path(path).write_bytes(b"separately exported model")
 
-    def reuse(src, dst, model_data):
+    def reuse(src: str, dst: str, model_data: dict, *, bounded_neighbors: bool) -> None:
+        assert bounded_neighbors is True
         calls["reuse"].append((src, dst, model_data))
         calls["events"].append("reuse")
         Path(dst).write_bytes(Path(src).read_bytes())
@@ -225,7 +226,7 @@ def test_reuse_rejection_does_not_export_or_evaluate(generator, monkeypatch):
     module, calls, directory, _ = generator
     _complete_dpa3(directory)
 
-    def reject(*args):
+    def reject(*args: object, **kwargs: object) -> None:
         raise ValueError("Model architecture or weights differ")
 
     monkeypatch.setattr(module, "reuse_pt2", reject)
@@ -258,6 +259,12 @@ def test_committed_model0_reuses_for_baseline_but_seed2_is_rejected(tmp_path):
         load_dp_model,
         model_to_array_records,
     )
+    from deepmd.pt_expt.export.metadata import (
+        archive_metadata,
+    )
+    from deepmd.pt_expt.export.serialization import (
+        deserialize_model,
+    )
 
     directory = Path(__file__).parent
     base = load_dp_model(str(directory / "deeppot_dpa_spin.yaml"))
@@ -266,22 +273,20 @@ def test_committed_model0_reuses_for_baseline_but_seed2_is_rejected(tmp_path):
     assert base["time"] != md0["time"]
     assert base["model_def_script"] == md0["model_def_script"]
 
-    def write_archive(path, data):
+    def write_archive(path: Path, data: dict) -> None:
         # Use the real JSON encoding and archive reader. The placeholder
         # executable is never loaded or compiled.
+        metadata = archive_metadata(deserialize_model(data))
+        assert metadata["spin_scheme"] == "deepspin"
+        assert metadata["bounded_neighbors"] is True
+        metadata["do_atomic_virial"] = True
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr(
                 "model/extra/model.json", json.dumps(model_to_array_records(data))
             )
             archive.writestr(
                 "model/extra/metadata.json",
-                json.dumps(
-                    {
-                        "lower_input_kind": "nlist",
-                        "full_neighbor_list": False,
-                        "do_atomic_virial": True,
-                    }
-                ),
+                json.dumps(metadata),
             )
             archive.writestr(
                 "model/extra/model_def_script.json",
@@ -294,11 +299,11 @@ def test_committed_model0_reuses_for_baseline_but_seed2_is_rejected(tmp_path):
     write_archive(src, md0)
     # This checks every serialized weight's dtype, shape and value, not only
     # seed or architecture, in the same direction used by gen_spin.py.
-    reuse_pt2(str(src), str(dst), base)
+    reuse_pt2(str(src), str(dst), base, bounded_neighbors=True)
     assert dst.read_bytes() == src.read_bytes()
     wrong = tmp_path / "md1.pt2"
     rejected = tmp_path / "rejected.pt2"
     write_archive(wrong, md1)
     with pytest.raises(ValueError, match="architecture or weights"):
-        reuse_pt2(str(wrong), str(rejected), base)
+        reuse_pt2(str(wrong), str(rejected), base, bounded_neighbors=True)
     assert not rejected.exists()

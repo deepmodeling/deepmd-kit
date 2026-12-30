@@ -17,9 +17,11 @@
 #ifdef LMPPLUGIN
 #include "DeepPot.h"
 #include "DeepSpin.h"
+#include "DeepTensor.h"
 #else
 #include "deepmd/DeepPot.h"
 #include "deepmd/DeepSpin.h"
+#include "deepmd/DeepTensor.h"
 #endif
 #endif
 
@@ -146,6 +148,11 @@ class HostModelFrame : protected Pointers {
               atomic_energy.capacity() + atomic_virial.capacity());
     }
   };
+
+  void evaluate(deepmd_compat::DeepTensor& model, std::vector<double>& atomic) {
+    model.compute(atomic, inputs.coord, inputs.types, inputs.cell, atom->nghost,
+                  neighbors);
+  }
 
   void evaluate(deepmd_compat::DeepPot& model,
                 Output& out,

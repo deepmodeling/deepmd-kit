@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#ifdef COMPUTE_CLASS
+// clang-format off
+ComputeStyle(deeptensor/atom, ComputeDeeptensorAtom)
+// clang-format on
+#else
+
+#ifndef LMP_COMPUTE_DEEPTENSOR_ATOM_H
+#define LMP_COMPUTE_DEEPTENSOR_ATOM_H
+
+#include <utility>
+
+#include "compute.h"
+#include "model_frame.h"
+
+namespace LAMMPS_NS {
+
+class ComputeDeeptensorAtom : public Compute {
+ public:
+  ComputeDeeptensorAtom(class LAMMPS*, int, char**);
+  ~ComputeDeeptensorAtom() override;
+  void init() override;
+  void init_list(int, class NeighList*) override;
+  void compute_peratom() override;
+  double memory_usage() override;
+
+ private:
+  deepmd_compat::DeepTensor model;
+  std::vector<int> type_map;
+  NeighList* list = nullptr;
+  std::pair<double, bool> list_coverage{};
+  int request_id = 0;
+  int nmax = 0;
+};
+
+}  // namespace LAMMPS_NS
+
+#endif
+#endif

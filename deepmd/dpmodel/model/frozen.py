@@ -112,6 +112,9 @@ class FrozenModel(NativeOP, BaseModel):
     def get_default_fparam(self) -> list[float] | None:
         return self.graph_model.get_default_fparam()
 
+    def has_grid(self) -> bool:
+        return self.graph_model.has_grid()
+
     def has_spin(self) -> bool:
         return self.graph_model.has_spin()
 
@@ -160,7 +163,7 @@ class FrozenModel(NativeOP, BaseModel):
         return self.model.has_message_passing()
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the model needs sorted nlist when using `forward_lower`."""
+        """Return whether external neighbor rows need distance sorting."""
         return self.model.need_sorted_nlist_for_lower()
 
     def get_model_def_script(self) -> str:

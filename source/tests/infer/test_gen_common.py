@@ -65,7 +65,8 @@ def archive(tmp_path, monkeypatch):
             "weights": np.array([0.25, 1.0], dtype=np.float64),
         },
         "time": "source provenance",
-        "lower_input_kind": "nlist",
+        "lower_input_kind": "graph",
+        "bounded_neighbors": True,
         "do_atomic_virial": True,
     }
     monkeypatch.setattr(serialization, "serialize_from_file", lambda path: data)
@@ -76,7 +77,7 @@ def test_reuse_checks_model_not_provenance(archive):
     src, dst, source = archive
     expected = copy.deepcopy(source)
     expected["time"] = "different provenance"
-    reuse_pt2(str(src), str(dst), expected)
+    reuse_pt2(str(src), str(dst), expected, bounded_neighbors=True)
     assert dst.read_bytes() == src.read_bytes()
 
 
@@ -94,19 +95,24 @@ def test_reuse_rejects_changed_model(archive, change):
     else:
         model["pair_exclude_types"] = [[0, 1]]
     with pytest.raises(ValueError, match="architecture or weights"):
-        reuse_pt2(str(src), str(dst), expected)
+        reuse_pt2(str(src), str(dst), expected, bounded_neighbors=True)
     assert not dst.exists()
 
 
 @pytest.mark.parametrize(
-    "field,value", [("lower_input_kind", "graph"), ("do_atomic_virial", False)]
+    "field,value",
+    [
+        ("lower_input_kind", "dpa_canonical"),
+        ("bounded_neighbors", False),
+        ("do_atomic_virial", False),
+    ],
 )
 def test_reuse_rejects_changed_abi(archive, field, value):
     src, dst, source = archive
     expected = copy.deepcopy(source)
     source[field] = value
     with pytest.raises(ValueError, match="lower/atomic-virial contract"):
-        reuse_pt2(str(src), str(dst), expected)
+        reuse_pt2(str(src), str(dst), expected, bounded_neighbors=True)
     assert not dst.exists()
 
 
@@ -142,13 +148,13 @@ def test_dpa1_serialization_keeps_pair_exclusion_metadata(exclude_types):
     from deepmd.pt_expt.export.metadata import (
         archive_metadata,
     )
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
+    from deepmd.pt_expt.export.serialization import (
+        deserialize_model,
     )
 
     # The CI fixtures reuse compiled lowers. Independently retain the real
     # dpmodel -> pt_expt -> C++ metadata export contract without another AOT
-    # compile, including the no-exclusion control and both ingestion routes.
+    # compile, including both neighborhoods with and without exclusion.
     config = {
         "type_map": ["O", "H"],
         "descriptor": {
@@ -167,11 +173,12 @@ def test_dpa1_serialization_keeps_pair_exclusion_metadata(exclude_types):
     }
     serialized = get_model(copy.deepcopy(config)).serialize()
     assert serialized["pair_exclude_types"] == exclude_types
-    restored = BaseModel.deserialize(copy.deepcopy(serialized))
-    assert restored.serialize()["pair_exclude_types"] == exclude_types
-    for lower_kind in ("nlist", "graph"):
-        metadata = json.loads(
-            json.dumps(archive_metadata(restored, lower_kind=lower_kind))
+    for bounded in (False, True):
+        restored = deserialize_model(
+            {"model": copy.deepcopy(serialized), "bounded_neighbors": bounded}
         )
+        assert restored.serialize()["pair_exclude_types"] == exclude_types
+        metadata = json.loads(json.dumps(archive_metadata(restored)))
         assert metadata["pair_exclude_types"] == exclude_types
-        assert metadata["lower_input_kind"] == lower_kind
+        assert metadata["lower_input_kind"] == "graph"
+        assert metadata["bounded_neighbors"] is bounded

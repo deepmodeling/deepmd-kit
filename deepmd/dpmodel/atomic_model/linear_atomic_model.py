@@ -3,6 +3,9 @@ from collections.abc import (
     Callable,
     Sequence,
 )
+from dataclasses import (
+    replace,
+)
 from typing import (
     Any,
 )
@@ -22,9 +25,13 @@ from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
     NeighborGraph,
     apply_pair_exclusion,
+    segment_softmax,
+    segment_sum,
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
+    full_graph_views,
     needs_ranked_view,
+    ranked_graph_view,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     apply_pair_exclusion_nlist,
@@ -53,6 +60,7 @@ from .dp_atomic_model import (
 )
 from .pairtab_atomic_model import (
     PairTabAtomicModel,
+    pair_distances,
 )
 
 
@@ -175,14 +183,10 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                     + ", ".join(f"{type(m).__name__}={dim_of(m)}" for m in models)
                 )
 
-        # A long-range module is evaluated on the NeighborGraph lower and
-        # attributes each pair energy to both atoms of the pair. It is not
-        # combined with a sub-model without that lower, which sends the whole
-        # composition to the dense route, nor with atom exclusion, which
-        # removes atomic outputs. An analytical bridging term runs on the same
-        # graph and reads the raw geometry itself -- the contact clamp of the
-        # learned descriptor bounds the separation that descriptor reads, not
-        # the pair sums of the composition -- so it combines with the module.
+        # A long-range module attributes pair energies to both atoms. Every
+        # term must accept the full neighborhood and retain these atoms.
+        # An analytical term reads raw distances from the shared graph even
+        # if a learned descriptor clamps the distances in its own features.
         long_range_models = [m for m in models if m.has_long_range()]
         if long_range_models:
             if not all(m.uses_graph_lower() for m in models):
@@ -320,10 +324,6 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         """EVERY child must tolerate decomposition; one veto vetoes all."""
         return all(m.supports_edge_parallel() for m in self.models)
 
-    def dense_lower_supports_comm(self) -> bool:
-        """The shared dense lower is only comm-capable if every child's is."""
-        return all(m.dense_lower_supports_comm() for m in self.models)
-
     def uses_compact_edge_pairs(self) -> bool:
         """The export guard fires if ANY child emits compact pairs."""
         return any(m.uses_compact_edge_pairs() for m in self.models)
@@ -338,13 +338,14 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         return all(m.supports_graph_export() for m in self.models)
 
     def supports_canonical_graph(self) -> bool:
-        """All children read one graph without pair exclusion; each must serve it."""
+        """Every child must consume the same unmasked edges and CSR rows."""
+        radius = self.get_rcut()
         return self.pair_excl is None and all(
-            m.supports_canonical_graph() for m in self.models
+            m.get_rcut() == radius and m.supports_canonical_graph() for m in self.models
         )
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the atomic model needs sorted nlist when using `forward_lower`."""
+        """Each child takes its own prefix of the distance-ordered neighbors."""
         return True
 
     def get_rcut(self) -> float:
@@ -464,11 +465,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         return all(m.uses_graph_lower() for m in self.models)
 
     def supports_graph_lower(self) -> bool:
-        """Every child must be able to evaluate the shared graph.
-
-        A dense-only child prevents graph evaluation and cannot be combined
-        at inference with a child requiring the complete neighborhood.
-        """
+        """Every child must be able to evaluate the full neighborhood."""
         return all(m.supports_graph_lower() for m in self.models)
 
     def min_frame_size(self) -> int:
@@ -485,6 +482,11 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         if self.requires_complete_frames():
             return any(needs_ranked_view(model) for model in self.models)
         return any(model.uses_neighbor_slots for model in self.models)
+
+    def supports_ranked_graph(self) -> bool:
+        """Every local term must accept a prefix of the parent's ranked edges."""
+        local = [model for model in self.models if needs_ranked_view(model)]
+        return bool(local) and all(model.supports_ranked_graph() for model in local)
 
     def ranked_edge_precision(self) -> str | None:
         """Share one working precision or retain endpoints for distinct precisions."""
@@ -512,9 +514,12 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         """
         if self.weights != "sum" or not all(self._identity_mappings):
             return None
+        radius = self.get_rcut()
         parts = [model.fused_decomposition() for model in self.models]
         if any(part is None for part in parts) or any(
-            model.atom_excl is not None or model.pair_excl is not None
+            model.get_rcut() != radius
+            or model.atom_excl is not None
+            or model.pair_excl is not None
             for model in self.models
         ):
             return None
@@ -600,6 +605,72 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             return atype
         return _remap_types(atype, self.mapping_list[index])
 
+    def _child_inputs(
+        self, graph: NeighborGraph, atype: Array, indices: Sequence[int]
+    ) -> list[tuple[NeighborGraph, Array]]:
+        """Derive each child's neighborhood before applying its own exclusions.
+
+        A bounded parent supplies a single distance ranking. Its surviving
+        prefix is shared by terms of equal width, radius and precision. Child
+        exclusions leave holes in that prefix, including for nested models.
+        A full graph retains the shared edge order. Terms with a shorter
+        cutoff mask distant edges before normalization and attention.
+        """
+        self.check_graph_selection(graph)
+        full = None
+        if graph.selection is None:
+            full = full_graph_views(
+                graph, self.get_rcut(), (self.models[i].get_rcut() for i in indices)
+            )
+        ranked = {}
+        inputs = []
+        for index in indices:
+            model = self.models[index]
+            radius = model.get_rcut()
+            if full is not None:
+                child_graph = full[radius]
+            elif not needs_ranked_view(model):
+                child_graph = replace(graph, selection=None)
+            else:
+                limit = model.get_nsel()
+                precision = model.ranked_edge_precision()
+                key = (limit, radius, precision)
+                if key not in ranked:
+                    ranked[key] = ranked_graph_view(
+                        graph, limit, precision=precision, rcut=radius
+                    )
+                child_graph = ranked[key]
+            types = self._child_types(index, atype)
+            child_graph = apply_pair_exclusion(child_graph, types, model.pair_excl)
+            inputs.append((child_graph, types))
+        return inputs
+
+    def _constant_weight_arrays(self, coordinates: Array) -> list[Array]:
+        """Broadcast coefficients in coordinate precision over the atomic axes."""
+        weights = self.constant_weights()
+        if weights is None:
+            raise ValueError("Expected 'sum', 'mean' or a weight for each energy term.")
+        xp = array_api_compat.array_namespace(coordinates)
+        device = array_api_compat.device(coordinates)
+        shape = (1,) * coordinates.ndim
+        return [
+            xp.full(shape, weight, dtype=coordinates.dtype, device=device)
+            for weight in weights
+        ]
+
+    def _graph_weights(self, inputs: list[tuple[NeighborGraph, Array]]) -> list[Array]:
+        graph, _ = inputs[0]
+        coordinates = (
+            graph.coord if graph.coord is not None else graph.selection.centers
+        )
+        return self._constant_weight_arrays(coordinates)
+
+    @staticmethod
+    def _weighted_sum(energies: list[Array], weights: list[Array]) -> Array:
+        """Promote all terms to their common precision before weighting them."""
+        xp = array_api_compat.array_namespace(energies[0])
+        return xp.sum(xp.stack(energies) * xp.stack(weights), axis=0)
+
     def forward_atomic_graph(
         self,
         graph: NeighborGraph,
@@ -614,15 +685,8 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
     ) -> dict[str, Array]:
         """Graph-route linear combination on the flat node axis.
 
-        Each child masks its own excluded pairs on the shared geometry.
-        A single backward pass through the edge vectors differentiates the
-        weighted sum of complete child energies, including output biases
-        and long-range contributions.
-
-        Only constant weights are supported here (``"sum"``/``"mean"`` or a
-        per-child float list); the distance-switched ZBL-interpolation
-        weights are a dense-route feature. Children with distinct type maps
-        are not supported on the graph route.
+        A single backward pass through the shared geometry differentiates
+        the child energies and any distance-dependent mixing weights.
 
         Parameters
         ----------
@@ -653,26 +717,20 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         dict
             ``{"energy": (N, 1)}`` -- the weighted sum of the children's
             per-atom energies.
-
-        Raises
-        ------
-        NotImplementedError
-            For non-constant weights or children with remapped type maps.
         """
-        self._check_graph_mapping()
-        weights = self.constant_weights()
-        if weights is None:
-            raise NotImplementedError(
-                "the graph route supports constant weights only "
-                "('sum'/'mean'/list); distance-switched weights are a "
-                "dense-route feature"
-            )
-        self.check_graph_selection(graph)
+        inputs = self._child_inputs(graph, atype, range(len(self.models)))
+        # Full-neighborhood models accumulate each term in its native
+        # precision. Ranked models combine promoted terms with weights
+        # defined at the precision of the input coordinates.
+        full = graph.selection is None and graph.coord is None
+        constants = self.constant_weights() if full else None
         energy = None
-        for model, ww in zip(self.models, weights, strict=True):
+        terms = []
+        for index, (child_graph, types) in enumerate(inputs):
+            model = self.models[index]
             ret = model.forward_common_atomic_graph(
-                apply_pair_exclusion(graph, atype, model.pair_excl),
-                atype,
+                child_graph,
+                types,
                 fparam=fparam,
                 aparam=aparam,
                 charge_spin=charge_spin,
@@ -681,16 +739,20 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                 topologies=topologies,
                 node_mask=node_mask,
             )
-            contrib = ret["energy"] * ww
-            energy = contrib if energy is None else energy + contrib
+            if constants is None:
+                terms.append(ret["energy"])
+            else:
+                contrib = ret["energy"] * constants[index]
+                energy = contrib if energy is None else energy + contrib
+        if constants is None:
+            energy = self._weighted_sum(terms, self._graph_weights(inputs))
         return {"energy": energy}
 
-    def _embedding_child(self) -> DPAtomicModel:
+    def _embedding_child(self) -> tuple[int, DPAtomicModel]:
         """Select the descriptor that supplies this composition's embeddings."""
-        self._check_graph_mapping()
-        for model in self.models:
+        for index, model in enumerate(self.models):
             if isinstance(model, DPAtomicModel):
-                return model
+                return index, model
         raise NotImplementedError(
             "this linear model has no descriptor-fitting child, so it provides "
             "no embedding."
@@ -698,11 +760,12 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
 
     def get_embedding_spec(self, xp: Any, edge_dtype: Any) -> tuple[int, Any]:
         """Use the same learned child for the buffer and its contents."""
-        return self._embedding_child().get_embedding_spec(xp, edge_dtype)
+        _, child = self._embedding_child()
+        return child.get_embedding_spec(xp, edge_dtype, ranked=self.uses_neighbor_slots)
 
     def forward_embedding_graph(
         self,
-        graph: Any,
+        graph: NeighborGraph,
         atype: Array,
         node_mask: Array,
         fparam: Array | None = None,
@@ -713,10 +776,8 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
     ) -> dict[str, Array]:
         """Embeddings of the first descriptor-fitting child of the composition.
 
-        A composition such as a bridged DPA4 or DPA4C model holds one learned
-        descriptor-fitting child beside analytical terms. Its embeddings are
-        those of that child, which evaluates them on the same graph and counts
-        the nodes under the masks of both the composition and the child.
+        The learned term receives its own type order and neighborhood and
+        counts nodes under both the composition's mask and its own mask.
 
         Parameters
         ----------
@@ -745,34 +806,19 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         Raises
         ------
         NotImplementedError
-            For children with remapped type maps, or when no child is a
-            descriptor-fitting model.
+            When no child is a descriptor-fitting model.
         """
-        child = self._embedding_child()
+        index, child = self._embedding_child()
+        child_graph, types = self._child_inputs(graph, atype, [index])[0]
         return child.forward_common_embedding_graph(
-            apply_pair_exclusion(graph, atype, child.pair_excl),
-            atype,
+            child_graph,
+            types,
             fparam=fparam,
             aparam=aparam,
             charge_spin=charge_spin,
             output=output,
             node_mask=node_mask,
         )
-
-    def _check_graph_mapping(self) -> None:
-        """Require the children to share the type map of the composition.
-
-        Raises
-        ------
-        NotImplementedError
-            If a child remaps the atom types, which the graph route does not
-            support.
-        """
-        if not all(self._identity_mappings):
-            raise NotImplementedError(
-                "the graph route supports children sharing the parent "
-                "type_map only (no atype remapping)"
-            )
 
     def forward_atomic(
         self,
@@ -784,9 +830,6 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         aparam: Array | None = None,
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
-        *,
-        embedding_output: str | None = None,
-        node_mask: Array | None = None,
     ) -> dict[str, Array]:
         """Return atomic prediction.
 
@@ -799,7 +842,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         nlist
             neighbor list, (nframes, nloc, nsel).
         mapping
-            mapps the extended indices to local indices.
+            Mapping of extended indices to local indices.
         fparam
             frame parameter. (nframes, ndf)
         aparam
@@ -810,29 +853,17 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             non-parallel inference (default).
         charge_spin
             Frame-level charge and spin conditions.
-        embedding_output
-            Select the embeddings of the first descriptor-fitting child.
-            This child uses its own selection width, cutoff and exclusions.
-        node_mask
-            Sites counted in the structural feature, with shape (nf, nloc).
 
         Returns
         -------
         result_dict
             the result dict, defined by the fitting net output def.
         """
-        self.check_nlist_lower()
+        self.check_bounded_neighbors()
         xp = array_api_compat.array_namespace(extended_coord, extended_atype, nlist)
         nframes, _nloc, _nnei = nlist.shape
         extended_coord = xp.reshape(extended_coord, (nframes, -1, 3))
-        child = None
-        embedding: dict[str, Any] = {}
-        if embedding_output is None:
-            sorted_rcuts, sorted_sels = self._sort_rcuts_sels()
-        else:
-            child = self._embedding_child()
-            sorted_rcuts, sorted_sels = [child.get_rcut()], [child.get_nsel()]
-            embedding = {"embedding_output": embedding_output, "node_mask": node_mask}
+        sorted_rcuts, sorted_sels = self._sort_rcuts_sels()
         nlists = build_multiple_neighbor_list(
             extended_coord,
             nlist,
@@ -844,8 +875,6 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         child_nlists = []
         ener_list = []
         for index, model in enumerate(self.models):
-            if child is not None and model is not child:
-                continue
             child_types = self._child_types(index, extended_atype)
             key = get_multiple_nlist_key(model.get_rcut(), model.get_nsel())
             child_nlist = apply_pair_exclusion_nlist(
@@ -860,15 +889,12 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                 aparam,
                 comm_dict,
                 charge_spin=charge_spin,
-                **embedding,
             )
-            if child is not None:
-                return result
             child_nlists.append(child_nlist)
             ener_list.append(result["energy"])
         weights = self._compute_weight(extended_coord, extended_atype, child_nlists)
 
-        return {"energy": xp.sum(xp.stack(ener_list) * xp.stack(weights), axis=0)}
+        return {"energy": self._weighted_sum(ener_list, weights)}
 
     @staticmethod
     def remap_atype(ori_map: list[str], new_map: list[str]) -> Array:
@@ -1003,16 +1029,8 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         extended_atype: Array,
         nlists_: list[Array],
     ) -> list[Array]:
-        """Broadcast constant coefficients over frames, atoms and energy channels."""
-        weights = self.constant_weights()
-        if weights is None:
-            raise ValueError("Expected 'sum', 'mean' or a weight for each energy term.")
-        xp = array_api_compat.array_namespace(extended_coord)
-        device = array_api_compat.device(extended_coord)
-        return [
-            xp.full((1, 1, 1), weight, dtype=extended_coord.dtype, device=device)
-            for weight in weights
-        ]
+        """Return constant coefficients for the frame and atom axes."""
+        return self._constant_weight_arrays(extended_coord)
 
     def get_dim_fparam(self) -> int:
         """Get the number (dimension) of frame parameters of this atomic model.
@@ -1232,6 +1250,22 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         weight = xp.where(sigma <= self.sw_rmin, xp.ones_like(weight), weight)
         active = (sigma != 0) & (sigma < self.sw_rmax)
         return xp.where(active, weight, xp.zeros_like(weight))
+
+    def _graph_weights(self, inputs: list[tuple[NeighborGraph, Array]]) -> list[Array]:
+        """Differentiate the switch through distances in coordinate precision."""
+        graph, types = inputs[self._switch_index()]
+        dst = graph.edge_index[1, :]
+        vectors = graph.edge_vec
+        if graph.selection is not None and graph.selection.displacements is not None:
+            vectors = graph.selection.displacements
+        distance = pair_distances(vectors)
+        n_nodes = types.shape[0]
+        probability = segment_softmax(
+            -distance / self.smin_alpha, dst, n_nodes, mask=graph.edge_mask
+        )
+        sigma = segment_sum(distance * probability, dst, n_nodes)
+        weight = self._switch_coefficient(sigma)[:, None]
+        return [1 - weight, weight]
 
     def _compute_weight(
         self,

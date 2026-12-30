@@ -88,6 +88,9 @@ from .dpa4_nn import (
     SwiGLUMLP,
     resolve_swiglu_hidden_width,
 )
+from .dpa4_nn.embedding import (
+    TypeSelection,
+)
 from .dpa4c_nn import (
     BlockAttention,
     ChargeStateEmbedding,
@@ -271,6 +274,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         If ``spin`` is given.
     """
 
+    _type_selection_cls = TypeSelection
     _update_sel_cls = UpdateSel
     _ENVELOPE_EXPONENT = 5
     # Absolute floor of the neighborhood normalizers, read by the default and
@@ -772,11 +776,9 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, None, None, None, Array]:
-        """Adapt a bounded dense neighbor list to the graph-native equations.
+        """Evaluate a complete neighborhood padded to a common width.
 
-        This method exists for the common descriptor ABI and numerical
-        reference tests. Production DPA4C execution uses :meth:`call_graph`
-        with a carry-all graph.
+        Model evaluation passes a graph directly to :meth:`call_graph`.
 
         Parameters
         ----------
@@ -786,7 +788,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         atype_ext
             Extended atom types with shape ``(F, N_all)``.
         nlist
-            Bounded neighbor list with shape ``(F, N_local, N_slot)``. Negative
+            Neighbor list with shape ``(F, N_local, N_slot)``. Negative
             indices denote padding.
         mapping
             Extended-to-local owner mapping with shape ``(F, N_all)``. ``None``
@@ -1823,18 +1825,31 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         type_map: list[str],
         model_with_new_type_stat: Any | None = None,
     ) -> None:
-        """Reject unsupported atom-type remapping.
+        """Select a permutation or subset of the pretrained elements.
 
         Parameters
         ----------
         type_map
-            Requested atom-type map.
+            Target element symbols.
         model_with_new_type_stat
-            Optional descriptor carrying statistics for newly introduced
-            types. DPA4C does not use descriptor input statistics.
+            Unused. Every requested element must have pretrained weights.
         """
-        del type_map, model_with_new_type_stat
-        raise NotImplementedError("DPA4C does not support changing `type_map`.")
+        if self.type_map == type_map:
+            return
+        if self.compress:
+            raise ValueError("Change the DPA4C type map before compression.")
+        selection = self._type_selection_cls(self.type_map, type_map)
+        selection.apply(self)
+        spin = self.spin
+        if spin is not None:
+            spin.ntypes = self.ntypes
+            spin.use_spin = self.use_spin
+            spin.spin_mask = selection.rows(spin.spin_mask)
+            spin.spin_reference = selection.rows(spin.spin_reference)
+            spin.adam_spin_vector_weight = selection.rows(spin.adam_spin_vector_weight)
+            spin.adam_spin_quadrupole_weight = selection.rows(
+                spin.adam_spin_quadrupole_weight
+            )
 
     def set_stat_mean_and_stddev(self, mean: Array, stddev: Array) -> None:
         """Store fixed output calibration arrays.
@@ -2667,10 +2682,6 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
     def has_message_passing_across_ranks(self) -> bool:
         """Return whether intermediate halo communication is required."""
         return bool(self.attentions)
-
-    def dense_lower_supports_comm(self) -> bool:
-        """Cross-rank feature exchange is implemented only by the graph lower."""
-        return False
 
     def need_sorted_nlist_for_lower(self) -> bool:
         """Return whether graph-lower edges must be destination sorted."""

@@ -43,7 +43,7 @@ It is expected to see that data with large forces has larger errors and it is be
 
 ### Enough `sel`
 
-For fixed-size neighbor lists, check that [`sel`](../model/sel.md) covers the neighbor counts in both the training and test data. Truncation can introduce discontinuities in predicted forces.
+For bounded neighborhoods, check that [`sel`](../model/sel.md) covers the neighbor counts in both the training and test data. Truncation can introduce discontinuities in predicted forces.
 
 ### Cutoff radius
 

@@ -18,6 +18,7 @@ from deepmd.dpmodel.common import (
 )
 from deepmd.dpmodel.output_def import (
     get_deriv_name,
+    get_hessian_name,
     get_reduce_name,
 )
 
@@ -71,6 +72,11 @@ def fit_output_to_model_output_graph(
         segment_sum,
     )
 
+    model_ret = dict(fit_ret)
+    fields = fit_output_def.get_data()
+    if not any(field.reducible for field in fields.values()):
+        return model_ret
+
     n_node = graph.n_node
     if n_local is None:
         n_local = graph.n_local
@@ -94,8 +100,7 @@ def fit_output_to_model_output_graph(
     # once to node indices, independent of the number and shape of outputs.
     segment_id = xp.where(valid, frame_id, nf)
     count = None
-    model_ret = dict(fit_ret.items())
-    for kk, vdef in fit_output_def.get_data().items():
+    for kk, vdef in fields.items():
         if not vdef.reducible:
             continue
         kk_redu = get_reduce_name(kk)
@@ -112,9 +117,11 @@ def fit_output_to_model_output_graph(
             redu = redu / xp.reshape(count, (nf,) + (1,) * (redu.ndim - 1))
         model_ret[kk_redu] = redu
         if vdef.r_differentiable:
-            kk_derv_r, _ = get_deriv_name(kk)
-            model_ret[kk_derv_r] = None
-        if vdef.c_differentiable:
-            _, kk_derv_c = get_deriv_name(kk)
-            model_ret[kk_derv_c] = None
+            force, virial = get_deriv_name(kk)
+            model_ret[force] = None
+            if vdef.c_differentiable:
+                model_ret[virial] = None
+                model_ret[get_reduce_name(virial)] = None
+            if vdef.r_hessian:
+                model_ret[get_hessian_name(kk)] = None
     return model_ret

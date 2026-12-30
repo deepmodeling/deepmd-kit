@@ -699,7 +699,7 @@ class MultiTaskTrainTest:
 
 
 class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
-    """Independent fitting networks with a shared dense descriptor."""
+    """Independent fitting networks with a shared SE-A descriptor."""
 
     descriptor = _descriptor_se_e2_a
     share_fitting = False
@@ -1316,6 +1316,69 @@ def test_gradient_accumulation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
             rtol=1e-10,
             msg=f"Shared descriptor gradient sum mismatch: {name}",
         )
+
+
+@pytest.mark.usefixtures("deterministic_reductions")
+def test_shared_potential_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resume a curvature update on the potential trained by the energy task."""
+    from .test_data_progress_restart import (
+        _assert_records_equal,
+        _record_training,
+        _write_lmdb,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
+    path = tmp_path / "data.lmdb"
+    _write_lmdb(path, mixed=True, periodic=False)
+    config = _make_multitask_config(
+        {"type": "dpa4c", "channels": 8, "precision": "float64", "seed": 17},
+        numb_steps=2,
+        share_fitting=True,
+    )
+    shared = config["model"]["shared_dict"]
+    shared["my_fitting"].pop("dim_case_embd")
+    shared["interaction"] = {
+        "type": "latent_charge",
+        "charge_net": {"neuron": [8, 8], "seed": 23},
+        "charge_constraint": {"source": "neutral"},
+    }
+    config["model"]["long_range"] = "interaction"
+    config["loss_dict"]["model_2"].update(
+        start_pref_e=0.0,
+        limit_pref_e=0.0,
+        start_pref_f=0.0,
+        limit_pref_f=0.0,
+        start_pref_h=1.0,
+        limit_pref_h=1.0,
+        hvp={"num_probes": 2},
+    )
+    training = config["training"]
+    training.update(seed=19, save_freq=1)
+    for task in training["data_dict"].values():
+        task.pop("validation_data")
+        task["training_data"] = {"systems": str(path), "batch_size": "mix:7"}
+
+    config["model"], links = preprocess_shared_params(config["model"])
+    config = normalize(update_deepmd_input(config, warning=False), multi_task=True)
+    trainer = get_trainer(deepcopy(config), shared_links=links)
+    records = _record_training(trainer)
+    assert [key for key, *_ in records] == ["model_1", "model_2"]
+    resumed = get_trainer(config, restart_model="model.ckpt-1.pt")
+    _assert_records_equal(records[1:], _record_training(resumed))
+    for run in (trainer, resumed):
+        energy, curvature = run.models.values()
+        assert set(energy.parameters()) == set(curvature.parameters())
+        gradient = energy.atomic_model.long_range.kernel.log_alpha.grad
+        assert gradient is not None and gradient.abs() > 0
+    torch.testing.assert_close(
+        trainer.models["model_1"].state_dict(), resumed.models["model_1"].state_dict()
+    )
+    torch.testing.assert_close(
+        trainer.optimizer.state_dict()["state"], resumed.optimizer.state_dict()["state"]
+    )
 
 
 if __name__ == "__main__":

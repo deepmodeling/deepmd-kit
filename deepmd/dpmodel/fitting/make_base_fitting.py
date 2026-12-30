@@ -45,6 +45,9 @@ def make_base_fitting(
     class BF(ABC, PluginVariant, make_plugin_registry("fitting")):
         """Base fitting provides the interfaces of fitting net."""
 
+        uses_output_statistics: bool = True
+        """Whether the atomic model fits and applies per-output calibration."""
+
         vacuum_ref: bool = False
         """Whether every atom is referenced to the isolated atom of its type.
 

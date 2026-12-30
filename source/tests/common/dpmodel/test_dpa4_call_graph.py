@@ -11,7 +11,6 @@ from deepmd.dpmodel.atomic_model import (
 )
 from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
-    _graph_from_padded_nlist,
 )
 from deepmd.dpmodel.fitting.dpa4_ener import (
     SeZMEnergyFittingNet,
@@ -111,7 +110,8 @@ def test_call_graph_spin_matches_dense_adapter() -> None:
     ref, *_ = dd.call(
         coord.reshape(nf, -1), atype, nlist, spin=spin.reshape(nf, nloc, 3)
     )
-    graph, atype_flat = _graph_from_padded_nlist(coord, atype, nlist, None)
+    graph = make_graph_from_nlist(coord, nlist)
+    atype_flat = atype.reshape(-1)
     out = dd.call_graph(graph, atype_flat, spin=spin).invariant
     np.testing.assert_allclose(
         np.asarray(out).reshape(nf, nloc, -1),
@@ -148,7 +148,8 @@ def test_call_graph_charge_spin_matches_dense_adapter() -> None:
     nf, nloc = atype.shape
     cs = np.array([[0.3, -0.7], [1.0, 0.2]])
     ref, *_ = dd.call(coord.reshape(nf, -1), atype, nlist, charge_spin=cs)
-    graph, atype_flat = _graph_from_padded_nlist(coord, atype, nlist, None)
+    graph = make_graph_from_nlist(coord, nlist)
+    atype_flat = atype.reshape(-1)
     out = dd.call_graph(graph, atype_flat, charge_spin=cs).invariant
     np.testing.assert_allclose(
         np.asarray(out).reshape(nf, nloc, -1),
@@ -405,11 +406,6 @@ def test_charge_spin_model_routes_through_graph_lower() -> None:
     model = type(model).deserialize(data)
     assert model.get_sel() == [1]
 
-    # Spy on the INSTANCE's bound method (wrapping the bound method), not the
-    # class with autospec: ``autospec=True`` + ``wraps=<unbound>`` mis-binds
-    # ``self`` across Python/mock versions (green on 3.13, "not enough values
-    # to unpack" on 3.10 CI). Patching the instance and wrapping its bound
-    # method is version-stable.
     descriptor = model.atomic_model.descriptor
     with patch.object(
         descriptor,
@@ -417,28 +413,18 @@ def test_charge_spin_model_routes_through_graph_lower() -> None:
         wraps=descriptor.call_graph,
     ) as spy:
         out0 = model.call_common(coord, atype, box, charge_spin=cs0)
-        assert spy.call_count == 1, (
-            "charge_spin must not force the model back onto the dense lower"
-        )
+        spy.assert_called_once()
     np.testing.assert_allclose(
         out0["energy"], reference["energy"], rtol=1e-12, atol=1e-12
     )
     out1 = model.call_common(coord, atype, box, charge_spin=cs1)
     assert not np.allclose(out0["energy_redu"], out1["energy_redu"])
-    with pytest.raises(NotImplementedError, match="legacy"):
-        model.call_common(coord, atype, box, neighbor_graph_method="legacy")
     with pytest.raises(NotImplementedError, match="neighbor_list"):
         model(coord, atype, box, neighbor_list=DefaultNeighborList())
-    with pytest.raises(NotImplementedError, match="nlist"):
-        model.call_lower(coord, atype, build_neighbor_list_np(coord, 4.0, 1))
 
 
-# Golden values pinned at the pre-reroute dense ``call`` (Task 7 controller
-# Step 1.5). Generated at commit 12fe36ce (before the dense body became a
-# NeighborGraph adapter) on an edge-sensitive descriptor. These MUST stay green
-# after the reroute: a failure is a real adapter bug (edge-enumeration order,
-# masking semantics, or precision-cast placement) -- never regenerate them and
-# never loosen the tolerance.
+# Independent reference values for local edges and periodic images. The
+# residuals are nonzero so that missing edges and invalid owners affect them.
 _GOLDEN_CALL_DENSE_A = np.array(
     [
         -0.08188957220398312,
@@ -752,12 +738,11 @@ def test_call_dense_golden() -> None:
 
 
 def test_dense_call_comm_dict_raises() -> None:
-    # The dense lower has no comm implementation; the dense adapter is the
-    # one owner of that rejection.
+    """Only a graph with explicit halo ownership can exchange features."""
     dd = make_descriptor()
     coord, atype, nlist = make_inputs(seed=7)
-    nf, nloc = atype.shape
-    with pytest.raises(NotImplementedError, match="dense"):
+    nf = atype.shape[0]
+    with pytest.raises(NotImplementedError, match="halo features"):
         dd.call(coord.reshape(nf, -1), atype, nlist, comm_dict={"dummy": None})
 
 

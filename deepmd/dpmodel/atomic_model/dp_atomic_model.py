@@ -184,31 +184,25 @@ class DPAtomicModel(BaseAtomicModel):
         self.fitting_net = fitting
         if isinstance(fitting, PropertyFittingNet):
             check_property_name(fitting.var_name)
-        self._has_energy_output = self.fitting_output_def().is_energy()
+        outputs = self.fitting_output_def()
+        self._has_energy_output = outputs.is_energy()
+        self._has_query_output = any(
+            field.is_query_output() for field in outputs.get_data().values()
+        )
         self.fitting_net.reinit_exclude(self.atom_exclude_types)
         self._check_experts()
         self.long_range = long_range
         self.type_map = type_map
         self.add_chg_spin_ebd: bool = self.descriptor.has_chg_spin_ebd()
-        # Structural capability: only descriptors with a native spin
-        # conditioning mechanism (currently DPA4) accept a ``spin`` kwarg on
-        # ``call_graph`` at all -- unlike ``charge_spin``, which every
-        # descriptor's dense ``call()`` accepts (and ignores) for interface
-        # stability, the graph-native ``call_graph`` signature is
-        # per-descriptor, so ``forward_atomic_graph`` must not pass the
-        # keyword to a descriptor whose ``call_graph`` does not declare it
-        # (that would be a ``TypeError``, not a no-op). Queried via the
-        # ``supports_native_spin`` capability method declared on
-        # ``BaseDescriptor`` (concrete default ``False``; DPA4 overrides).
+        # The descriptor declares which conditioning inputs its graph accepts.
         self._supports_native_spin: bool = self.descriptor.supports_native_spin()
-        # Only descriptors with electronic conditioning accept charge_spin.
         self.supports_charge_spin: bool = self.descriptor.supports_charge_spin()
         self.add_spin_ebd: bool = (
             self._supports_native_spin and self.descriptor.use_spin is not None
         )
         if self.long_range is not None:
             self._check_long_range()
-        super().init_out_stat()
+        super().init_out_stat(uses_output_statistics=fitting.uses_output_statistics)
         if isinstance(fitting, DipoleFitting) and any(
             preset_assigns(self.preset_out_bias, key) for key in self.bias_keys
         ):
@@ -399,10 +393,6 @@ class DPAtomicModel(BaseAtomicModel):
             getattr(type(self.fitting_net), "call_graph", None)
         )
 
-    def supports_ranked_export(self) -> bool:
-        """Whether the descriptor and fitting support a ranked graph program."""
-        return self.supports_ranked_graph() and self.descriptor.supports_ranked_export()
-
     def ranked_edge_precision(self) -> str | None:
         """Return the endpoint precision of the descriptor."""
         return self.descriptor.ranked_edge_precision()
@@ -498,12 +488,6 @@ class DPAtomicModel(BaseAtomicModel):
         """
         return self.long_range is None and bool(
             self.descriptor.supports_edge_parallel()
-        )
-
-    def dense_lower_supports_comm(self) -> bool:
-        """Delegates to this model's own descriptor; a long-range module has no dense lower."""
-        return self.long_range is None and bool(
-            self.descriptor.dense_lower_supports_comm()
         )
 
     def uses_compact_edge_pairs(self) -> bool:
@@ -612,7 +596,7 @@ class DPAtomicModel(BaseAtomicModel):
         return self.descriptor.has_message_passing()
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the atomic model needs sorted nlist when using `forward_lower`."""
+        """Whether the descriptor requires distance-ordered neighbor rows."""
         return self.descriptor.need_sorted_nlist_for_lower()
 
     def enable_compression(
@@ -670,11 +654,8 @@ class DPAtomicModel(BaseAtomicModel):
         aparam: Array | None = None,
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
-        *,
-        embedding_output: str | None = None,
-        node_mask: Array | None = None,
     ) -> dict[str, Array]:
-        """Models' atomic predictions.
+        """Predict local properties on a preselected neighbor list.
 
         Parameters
         ----------
@@ -685,7 +666,7 @@ class DPAtomicModel(BaseAtomicModel):
         nlist
             neighbor list. nf x nloc x nsel
         mapping
-            mapps the extended indices to local indices. nf x nall
+            mapping of extended indices to local indices. nf x nall
         fparam
             frame parameter. nf x ndf
         aparam
@@ -695,11 +676,6 @@ class DPAtomicModel(BaseAtomicModel):
             non-parallel inference (default). Forwarded to the descriptor.
         charge_spin
             charge and spin parameter for descriptor. nf x 2
-        embedding_output
-            Stop at the descriptor or last hidden fitting activation, or
-            return both features and the masked sum of activations for "all".
-        node_mask
-            Sites counted in the structural feature, with shape (nf, nloc).
 
         Returns
         -------
@@ -707,61 +683,35 @@ class DPAtomicModel(BaseAtomicModel):
             the result dict, defined by the `FittingOutputDef`.
 
         """
-        self.check_nlist_lower()
-        if self.long_range is not None:
+        self.check_bounded_neighbors()
+        if self.long_range is not None or self.descriptor.has_additive_energy():
             raise NotImplementedError(
-                "a long-range module is evaluated on the NeighborGraph lower "
-                "only; the dense (nlist) lower cannot evaluate this model"
+                "Long-range and additive site energies require a NeighborGraph."
             )
-        nframes, nloc, nnei = nlist.shape
-        atype = xp_take_first_n(extended_atype, 1, nloc)
-
-        # Handle default charge_spin if descriptor supports it
-        if self.add_chg_spin_ebd and charge_spin is None:
-            default_cs = self.descriptor.get_default_chg_spin()
-            if default_cs is not None:
-                xp = array_api_compat.array_namespace(extended_coord)
-                cs_array = xp.asarray(
-                    default_cs,
-                    dtype=extended_coord.dtype,
-                    device=array_api_compat.device(extended_coord),
-                )
-                charge_spin = xp.tile(xp.reshape(cs_array, (1, -1)), (nframes, 1))
-
         with self._descriptor_amp_context(self.descriptor):
-            site_energy = None
-            if self.descriptor.has_additive_energy():
-                descriptor, rot_mat, g2, h2, _, site_energy = (
-                    self.descriptor.call_with_energy(
-                        extended_coord,
-                        extended_atype,
-                        nlist,
-                        mapping=mapping,
-                        comm_dict=comm_dict,
-                        charge_spin=charge_spin if self.add_chg_spin_ebd else None,
-                    )
-                )
-            else:
-                descriptor, rot_mat, g2, h2, _ = self.descriptor(
-                    extended_coord,
-                    extended_atype,
-                    nlist,
-                    mapping=mapping,
-                    comm_dict=comm_dict,
-                    charge_spin=charge_spin if self.add_chg_spin_ebd else None,
-                )
-        if embedding_output == "descriptor":
-            return {"descriptor": descriptor}
+            descriptor, rot_mat, g2, h2, _ = self.descriptor(
+                extended_coord,
+                extended_atype,
+                nlist,
+                mapping=mapping,
+                comm_dict=comm_dict,
+                charge_spin=self._frame_charge_spin(
+                    charge_spin, nlist.shape[0], extended_coord
+                ),
+            )
+
+        # Fitting tables require valid indices even at padded molecular sites.
+        atype = xp_take_first_n(extended_atype, 1, nlist.shape[1])
+        if self.requires_complete_frames():
+            xp = array_api_compat.array_namespace(atype)
+            atype = xp.where(self.make_atom_mask(atype), atype, 0)
+
         # The vacuum descriptor of every type is handed to a fitting that
         # references its atoms; other fittings do not take the keyword.
         fitting_kwargs: dict[str, Any] = {}
-        vac_site_energy = None
         if self.fitting_net.needs_vacuum_descriptor():
-            vac_desc, vac_site_energy = self._vacuum_descriptor_and_energy()
-            fitting_kwargs["vacuum_descriptor"] = vac_desc
-        if embedding_output is not None:
-            fitting_kwargs["return_middle_output"] = True
-        ret = self.fitting_net(
+            fitting_kwargs["vacuum_descriptor"] = self.vacuum_descriptor()
+        return self.fitting_net(
             descriptor,
             atype,
             gr=rot_mat,
@@ -771,28 +721,6 @@ class DPAtomicModel(BaseAtomicModel):
             aparam=aparam,
             **fitting_kwargs,
         )
-        if embedding_output is not None:
-            feature = ret["middle_output"]
-            if embedding_output == "atomic_feature":
-                return {"atomic_feature": feature}
-            xp = array_api_compat.array_namespace(feature)
-            assert node_mask is not None
-            return {
-                "descriptor": descriptor,
-                "atomic_feature": feature,
-                "structural_feature": xp.sum(
-                    xp.where(node_mask[..., None], feature, xp.zeros_like(feature)),
-                    axis=1,
-                ),
-            }
-        if site_energy is not None and self._has_energy_output:
-            vac_e = (
-                vac_site_energy
-                if vac_site_energy is not None
-                else self._folded_vacuum_site_energy
-            )
-            self._apply_additive_energy(ret, site_energy, atype, vac_e)
-        return ret
 
     def _live_atom_mask(self, atype: Array, dtype: Any) -> Array:
         """Return the real, non-excluded atom mask with a trailing singleton axis."""
@@ -874,6 +802,11 @@ class DPAtomicModel(BaseAtomicModel):
 
     def _vacuum_descriptor_and_energy(self) -> tuple[Array, Array | None]:
         """Evaluate vacuum descriptor and optional additive site energy for every type."""
+        from deepmd.dpmodel.neighbor.graph import (
+            NeighborGraph,
+            NeighborSelection,
+        )
+
         if self.requires_complete_frames():
             raise ValueError(
                 "A molecular descriptor cannot evaluate isolated reference atoms."
@@ -887,82 +820,47 @@ class DPAtomicModel(BaseAtomicModel):
             name: xp.asarray(table, dtype=bias.dtype, device=device)
             for name, table in self.vacuum_conditions().items()
         }
-        # Tabulation and dynamic empty-row enumeration must follow the
-        # descriptor implementation serving the physical input. Portable
-        # uncompressed models also serve as CPU references for bias folding.
-        ranked = self.descriptor.supports_ranked_graph() and (
-            array_api_compat.is_torch_array(bias)
-            or (
-                array_api_compat.is_numpy_array(bias)
-                and not getattr(self.descriptor, "compress", False)
-            )
-        )
-        if ranked or (
+        ranked = self.descriptor.supports_ranked_graph()
+        if not ranked and not (
             self.uses_graph_lower() and self.descriptor.supports_graph_vacuum()
         ):
-            from deepmd.dpmodel.neighbor.graph import (
-                NeighborGraph,
-                NeighborSelection,
+            raise NotImplementedError(
+                "Isolated references require either ranked slots or a "
+                "descriptor that can evaluate a full neighbor list on the graph."
             )
-
-            # Each reference is a separate frame. The physical neighborhood
-            # may be unbounded even when the reference uses vacant slots.
-            selection = None
-            dtype = bias.dtype
-            if ranked:
-                precision = self.ranked_edge_precision()
-                if precision is not None:
-                    dtype = get_xp_precision(xp, precision)
-                selection = NeighborSelection(
-                    self.descriptor.get_nsel(),
-                    xp.zeros((ntypes, 3), dtype=bias.dtype, device=device),
-                    None,
-                    sources=xp.zeros((0, 3), dtype=dtype, device=device)
-                    if precision is None
-                    else None,
-                )
-            guards = 0 if ranked else 2
-            graph = NeighborGraph(
-                n_node=xp.ones((ntypes,), dtype=xp.int64, device=device),
-                edge_index=xp.zeros((2, guards), dtype=xp.int64, device=device),
-                edge_vec=xp.zeros((guards, 3), dtype=dtype, device=device),
-                edge_mask=xp.zeros((guards,), dtype=xp.bool, device=device),
-                destination_sorted=True,
-                selection=selection,
+        # Each reference is a separate frame. The physical neighborhood
+        # may be unbounded even when the reference uses vacant slots.
+        selection = None
+        dtype = bias.dtype
+        if ranked:
+            precision = self.ranked_edge_precision()
+            if precision is not None:
+                dtype = get_xp_precision(xp, precision)
+            selection = NeighborSelection(
+                self.descriptor.get_nsel(),
+                xp.zeros((ntypes, 3), dtype=bias.dtype, device=device),
+                None,
+                sources=xp.zeros((0, 3), dtype=dtype, device=device)
+                if precision is None
+                else None,
             )
-            with self._descriptor_amp_context(self.descriptor):
-                features = self.descriptor.call_graph(
-                    graph,
-                    atype,
-                    type_embedding=self.descriptor.graph_type_embedding_table(),
-                    **conditions,
-                )
-                return features.invariant, features.site_energy
-
-        self.check_nlist_lower()
-        coord = xp.zeros((ntypes, 1, 3), dtype=bias.dtype, device=device)
-        atype = xp.reshape(atype, (ntypes, 1))
-        nlist = xp.full(
-            (ntypes, 1, self.descriptor.get_nnei()),
-            -1,
-            dtype=xp.int64,
-            device=device,
+        guards = 0 if ranked else 2
+        graph = NeighborGraph(
+            n_node=xp.ones((ntypes,), dtype=xp.int64, device=device),
+            edge_index=xp.zeros((2, guards), dtype=xp.int64, device=device),
+            edge_vec=xp.zeros((guards, 3), dtype=dtype, device=device),
+            edge_mask=xp.zeros((guards,), dtype=xp.bool, device=device),
+            destination_sorted=True,
+            selection=selection,
         )
-        mapping = xp.zeros((ntypes, 1), dtype=xp.int64, device=device)
-        if "spin" in conditions:
-            conditions["spin"] = conditions["spin"][:, None, :]
         with self._descriptor_amp_context(self.descriptor):
-            if self.descriptor.has_additive_energy():
-                descriptor, _, _, _, _, site_e = self.descriptor.call_with_energy(
-                    coord, atype, nlist, mapping=mapping, **conditions
-                )
-                return xp.reshape(descriptor, (ntypes, -1)), (
-                    None if site_e is None else xp.reshape(site_e, (ntypes, -1))
-                )
-            descriptor = self.descriptor(
-                coord, atype, nlist, mapping=mapping, **conditions
-            )[0]
-            return xp.reshape(descriptor, (ntypes, -1)), None
+            features = self.descriptor.call_graph(
+                graph,
+                atype,
+                type_embedding=self.descriptor.graph_type_embedding_table(),
+                **conditions,
+            )
+            return features.invariant, features.site_energy
 
     def vacuum_descriptor(self) -> Array:
         """Descriptor of an isolated atom of every type.
@@ -973,9 +871,8 @@ class DPAtomicModel(BaseAtomicModel):
         vector of its reference atom when it takes the native spin (see
         :func:`~deepmd.dpmodel.elements.vacuum_reference.reference_spin`).
 
-        Descriptors that opt into graph vacuum evaluation use isolated nodes,
-        independently of their advertised neighbor capacity; other descriptors
-        retain their configured all-masked dense neighbor list.
+        A descriptor with a reference defined by vacant slots keeps those
+        slots even when it uses the full cutoff for the physical environment.
 
         Returns
         -------
@@ -1283,8 +1180,7 @@ class DPAtomicModel(BaseAtomicModel):
         comm_dict
             MPI communication metadata forwarded to the descriptor's
             ``call_graph`` (the message-passing part). ``None`` for
-            non-parallel inference (default). Mirrors :meth:`forward_atomic`'s
-            ``comm_dict`` on the dense route.
+            non-parallel inference (default).
         topologies
             the topologies of :meth:`required_topologies` by name.
         node_mask
@@ -1311,6 +1207,11 @@ class DPAtomicModel(BaseAtomicModel):
         xp = array_api_compat.array_namespace(graph.edge_vec)
         self.check_graph_selection(graph)
         if graph.selection is not None:
+            if self._has_query_output:
+                selection = dataclasses.replace(
+                    graph.selection, vacant_type=self.get_ntypes() - 1
+                )
+                graph = dataclasses.replace(graph, selection=selection)
             precision = self.ranked_edge_precision()
             dtype = get_xp_precision(xp, precision) if precision is not None else None
             if dtype is not None and graph.edge_vec.dtype != dtype:
@@ -1364,8 +1265,8 @@ class DPAtomicModel(BaseAtomicModel):
                 fparam, charge_spin, n_node.shape[0], graph.edge_vec
             )
         # === Step 2. Vacuum reference nodes and expert conditions ===
-        # Opted-in descriptors evaluate the reference in the same graph call.
-        # Legacy descriptors must retain the dense reference used by folding.
+        # Append isolated atoms only when their reference uses the same
+        # neighborhood semantics as the physical graph.
         # The weights of an MoE descriptor follow the frame under a router and
         # under the merge-aware training (MAT) of a training forward; every
         # atom is then referenced to an isolated atom of its type in its own
@@ -1626,11 +1527,23 @@ class DPAtomicModel(BaseAtomicModel):
         )
         return graph, atype, charge_spin, spin, condition, reference_index
 
-    def get_embedding_spec(self, xp: Any, edge_dtype: Any) -> tuple[int, Any]:
-        """Return the width and output dtype of the graph's node descriptors."""
-        return self.descriptor.get_dim_out(), self.descriptor.graph_output_dtype(
-            xp, edge_dtype
+    def get_embedding_spec(
+        self, xp: Any, edge_dtype: Any, *, ranked: bool | None = None
+    ) -> tuple[int, Any]:
+        """Return the width and output dtype of the graph's node descriptors.
+
+        A composition can supply ranked edges to a child that uses a full
+        neighborhood on its own. Ranked features use the fitting interface
+        precision regardless of the descriptor's working precision.
+        """
+        if ranked is None:
+            ranked = self.uses_neighbor_slots
+        dtype = (
+            get_xp_precision(xp, "global")
+            if ranked
+            else self.descriptor.graph_output_dtype(xp, edge_dtype)
         )
+        return self.descriptor.get_dim_out(), dtype
 
     def forward_embedding_graph(
         self,
@@ -1867,29 +1780,13 @@ class DPAtomicModel(BaseAtomicModel):
                 stat_file_path=stat_file_path,
             )
 
-    def compute_long_range_input_stat(
-        self,
-        sampled_func: Callable[[], list[dict]],
-        stat_file_path: DPPath | None = None,
+    def compute_long_range_network_stat(
+        self, sampled_func: Callable[[], list[dict]]
     ) -> None:
-        """Compute the input statistics of the long-range module alone.
-
-        A fine-tuning run that adds a long-range module to a pretrained model
-        calls it for the new module, whose statistics, unlike those of the
-        inherited descriptor and fitting, the pretrained model cannot provide.
-
-        Parameters
-        ----------
-        sampled_func
-            The lazy sampled function to get data frames from different data
-            systems.
-        stat_file_path
-            The path to the stat file.
-        """
-        self.long_range.compute_input_stats(
+        """Collect long-range network moments before sharing the task's kernel."""
+        self.long_range.compute_network_input_stats(
             self._make_wrapped_sampler(sampled_func),
             protection=self.data_stat_protect,
-            stat_file_path=stat_file_path,
         )
 
     def serialize(self) -> dict:

@@ -4,19 +4,22 @@ A trained model can export learned representations ("embeddings") for downstream
 analysis, such as clustering, visualization, or training auxiliary models. A
 single forward pass produces the embeddings without computing forces or virials.
 
-Use a non-spin model with a descriptor that supports graph evaluation.
-Examples include DPA1, DPA2, DPA4 and DPA4C, including ZBL-bridged DPA4
-and DPA4C. A combination reports the embeddings of its first
-descriptor-fitting sub-model. Energy, dipole, polarizability, DOS and
-property models can expose embeddings. The structural sum has a physical
-interpretation only for energy models.
+Use a non-spin model with a learned descriptor and fitting network.
+Examples include SE-A, SE-R, SE-T, SE-T-Tebd, DPA-1, DPA-2, DPA3, DPA4,
+DPA4C and Uni-Mol with an energy fitting. Dipole, polarizability, DOS and
+property models can also expose embeddings. The structural sum has a
+physical interpretation only for energy models. A combination such as a
+ZBL-bridged model reports the embeddings of its first learned term.
+A table-only model has no embeddings. A Uni-Mol pretraining head exposes
+only the descriptor through `eval_descriptor`.
 
 Three embeddings are produced for each frame:
 
 - `descriptor`: the per-atom local-environment representation, with shape
   (nframes, natoms, dim_descriptor).
-- `atomic_feature`: the per-atom activation after the last fitting hidden layer
-  (before the final output projection), with shape (nframes, natoms, dim_hidden).
+- `atomic_feature`: the per-atom input to the final fitting projection, with
+  shape (nframes, natoms, dim_hidden). Without hidden layers, this is the
+  fitting network input.
 - `structural_feature`: a per-structure summary obtained by summing
   `atomic_feature` over the real atoms of each frame not excluded by
   `atom_exclude_types`, with shape (nframes, dim_hidden).

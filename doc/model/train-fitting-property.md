@@ -4,7 +4,10 @@ Use `property` to fit one or more invariant quantities per frame, such as the ba
 
 ## Fitting network
 
-Use a standard model with `fitting_net.type` set to `"property"`. For DPA4, set `descriptor.type` to `"dpa4"` and keep `model.type` set to `"standard"`.
+Set `fitting_net.type` and `loss.type` to `"property"`. For a standard model,
+choose the descriptor with `descriptor.type`. With a [DPA4 or DPA4.5](dpa4.md#presets)
+or [DPA4C](dpa4c.md#presets) preset, specify `fitting_net` alongside `model.preset`.
+Selecting `property` replaces the preset's energy fitting settings.
 
 ```json
 {

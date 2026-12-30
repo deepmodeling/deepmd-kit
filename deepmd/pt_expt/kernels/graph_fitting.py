@@ -148,8 +148,9 @@ def fitting_eligible(fit: Any, *, gated: bool | None = None) -> bool:
     Requires a single mixed-types energy net with tanh, SiLU or SwiGLU on every hidden
     layer, fp32 weights and biases, no layer timestep, a linear scalar head
     without residual, float4-aligned hidden widths, and no frame / atomic
-    parameters, case embedding, expert weights or type exclusion. Hidden identity residuals
-    are supported; width-doubling residuals use the reference path.
+    parameters, case embedding, expert weights, type exclusion or subtraction
+    at the zero descriptor. Hidden identity residuals are supported.
+    Width-doubling residuals use the reference path.
 
     A per-layer timestep is a supported configuration of the reference
     network but not of this operator. Nothing prevents it technically -- the
@@ -174,6 +175,8 @@ def fitting_eligible(fit: Any, *, gated: bool | None = None) -> bool:
     if fit.numb_fparam or fit.numb_aparam or fit.dim_case_embd:
         return False
     if getattr(fit, "exclude_types", None):
+        return False
+    if getattr(fit, "remove_vaccum_contribution", None) is not None:
         return False
     if fit.has_experts() or not fit.mixed_types or len(fit.nets._networks) != 1:
         return False

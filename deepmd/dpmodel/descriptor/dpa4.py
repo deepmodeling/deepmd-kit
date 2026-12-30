@@ -120,6 +120,7 @@ from .dpa4_nn.embedding import (
     GeometricInitialEmbedding,
     SeZMTypeEmbedding,
     SpinEmbedding,
+    TypeSelection,
 )
 from .dpa4_nn.ffn import (
     EquivariantFFN,
@@ -180,78 +181,6 @@ if TYPE_CHECKING:
     from deepmd.utils.path import (
         DPPath,
     )
-
-
-def _graph_from_padded_nlist(
-    coord_ext: Array,
-    atype_ext: Array,
-    nlist: Array,
-    mapping: Array | None,
-) -> tuple[NeighborGraph, Array]:
-    """Build a sanitized neighbor graph from a padded dense neighbor list.
-
-    Beyond native ``nlist == -1`` padding, a neighbor slot is treated as
-    invalid whenever its local source index falls outside ``[0, nloc)``:
-
-    - when ``mapping`` is provided, the mapped owner ``mapping[nlist]`` is
-      out of range (including broken ghost entries with ``mapping == -1``);
-    - when ``mapping`` is ``None``, the neighbor index itself falls outside
-      ``[0, nloc)``.
-
-    Invalid slots are rewritten to ``-1`` before graph conversion so that
-    :func:`graph_from_dense_quartet` treats them identically to native
-    neighbor padding (masked edge, in-range placeholder indices, and zero
-    geometry). The lookup into ``mapping`` clamps negative entries with
-    ``where(nlist >= 0, nlist, 0)`` so no negative index is ever gathered,
-    and :func:`graph_from_dense_quartet` applies the identity mapping when
-    ``mapping`` is ``None``.
-
-    Parameters
-    ----------
-    coord_ext
-        Extended coordinates with shape (nf, nall, 3), already in the
-        caller's compute precision (edge vectors are subtracted inside the
-        converter in this dtype).
-    atype_ext
-        Extended atom types with shape (nf, nall).
-    nlist
-        Padded neighbor list with shape (nf, nloc, nnei); ``-1`` is padding.
-    mapping
-        Extended -> local-owner index with shape (nf, nall), or ``None``
-        when neighbor indices are already local.
-
-    Returns
-    -------
-    tuple[NeighborGraph, Array]
-        The shape-static row-major graph over the local atoms and the flat
-        local atom types with shape (nf * nloc,).
-    """
-    xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
-    device = array_api_compat.device(nlist)
-    nf, nloc, _ = nlist.shape
-    nlist = xp.astype(nlist, xp.int64)
-    valid = nlist >= 0
-    nl_safe = xp.where(valid, nlist, xp.zeros_like(nlist))
-    if mapping is None:
-        # Neighbor indices are already local owners.
-        src_local = nl_safe
-    else:
-        nall = atype_ext.shape[1]
-        mapping_flat = xp.astype(xp.reshape(mapping, (-1,)), xp.int64)
-        frame_idx = xp.reshape(xp.arange(nf, dtype=xp.int64, device=device), (nf, 1, 1))
-        src_local = xp.reshape(
-            xp.take(
-                mapping_flat,
-                xp.reshape(frame_idx * nall + nl_safe, (-1,)),
-                axis=0,
-            ),
-            nlist.shape,
-        )
-    valid = valid & (src_local >= 0) & (src_local < nloc)
-    nlist_sane = xp.where(
-        valid, nl_safe, xp.full(nlist.shape, -1, dtype=xp.int64, device=device)
-    )
-    return graph_from_dense_quartet(coord_ext, atype_ext, nlist_sane, mapping)
 
 
 @BaseDescriptor.register("SeZM")
@@ -708,6 +637,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
     actively used in the forward pass.
     """
 
+    _type_selection_cls = TypeSelection
     _update_sel_cls = UpdateSel
     _ENV_DIM: int = 1  # Use se_r style (radial only) for EnvMatStatSe compatibility
     LATEST_VERSION: float = 1.5
@@ -715,7 +645,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
     def __init__(
         self,
         ntypes: int,
-        sel: list[int] | int,
+        sel: list[int] | int = 256,
         rcut: float | list[float] = 6.0,
         env_exp: int | list[int] | None = None,
         channels: int = 64,
@@ -1484,7 +1414,6 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         mapping: Array | None = None,
         comm_dict: dict[str, Array] | None = None,
         fparam: Array | None = None,
-        force_embedding: Array | None = None,
         charge_spin: Array | None = None,
         spin: Array | None = None,
     ) -> tuple[
@@ -1512,25 +1441,19 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         mapping
             Extended-to-local mapping with shape (nf, nall), or None.
         comm_dict
-            Communication dictionary for parallel inference. The dense
-            (nlist) lower does not implement multi-rank exchange; a non-None
-            value raises ``NotImplementedError`` here, before the graph
-            build.
+            Cross-rank communication requires :meth:`call_graph`.
         fparam
             Frame parameters with shape (nf, nfp). Not used by SeZM, kept for
             interface compatibility.
-        force_embedding
-            Optional precomputed equivariant force embedding with shape
-            ``(nf * nloc, D, 1, channels)``, where
-            ``D = (node_init_lmax + 1) ** 2``. This tensor is added to the
-            initial SO(3) backbone state before the interaction blocks.
         charge_spin
             Frame-level charge and spin conditions with shape (nf, 2).
+        spin
+            Spin vectors of the local atoms with shape (nf * nloc, 3).
 
         Returns
         -------
         descriptor
-            Descriptor with shape (nf, nloc, channels). Only l=0 is returned.
+            Invariant features with shape (nf, nloc, dim_out).
         rot_mat
             None (not used).
         g2
@@ -1545,67 +1468,28 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         NotImplementedError
             When ``comm_dict`` is provided.
         """
-        return self.call_with_energy(
-            coord_ext,
-            atype_ext,
-            nlist,
-            mapping=mapping,
-            force_embedding=force_embedding,
-            comm_dict=comm_dict,
-            charge_spin=charge_spin,
-            spin=spin,
-        )[:5]
-
-    def call_with_energy(
-        self,
-        coord_ext: Array,
-        atype_ext: Array,
-        nlist: Array,
-        mapping: Array | None = None,
-        force_embedding: Array | None = None,
-        comm_dict: dict[str, Array] | None = None,
-        charge_spin: Array | None = None,
-        spin: Array | None = None,
-    ) -> tuple[Array, None, None, None, None, Array | None]:
-        """Evaluate :meth:`call` and return the additive per-atom site energy."""
-        xp = array_api_compat.array_namespace(coord_ext, atype_ext)
-        if coord_ext.ndim == 2:
-            coord_ext = xp.reshape(coord_ext, (coord_ext.shape[0], -1, 3))
-        elif coord_ext.ndim != 3:
-            raise ValueError("coord_ext must have shape (nf, nall*3) or (nf, nall, 3)")
-
-        # === Dense-nlist adapter over the graph-native core ===
-        # ``graph_from_dense_quartet`` enumerates edges row-major over
-        # (frame, center, slot) -- the exact accumulation order of the
-        # padded builder -- so the destination scatters reassociate identically.
-        nf, nloc, _ = nlist.shape
-        coord_ext = xp.astype(coord_ext, get_xp_precision(xp, self.compute_precision))
-        charge_spin = self._canonicalize_charge_spin(
-            charge_spin,
-            nf=nf,
-            ref=coord_ext,
-        )
         if comm_dict is not None:
             raise NotImplementedError(
-                "the DPA4 dense (nlist) lower does not implement comm_dict "
-                "multi-rank exchange; freeze with the graph lower for "
-                "multi-rank inference"
+                "The dense input to DPA4.call cannot exchange halo features. "
+                "Use call_graph with comm_dict for multi-rank inference."
             )
-        graph, atype_flat = _graph_from_padded_nlist(
-            coord_ext, atype_ext, nlist, mapping
+        xp = array_api_compat.array_namespace(coord_ext, atype_ext)
+        if coord_ext.ndim not in (2, 3):
+            raise ValueError("coord_ext must have shape (nf, nall*3) or (nf, nall, 3)")
+        # Subtract image coordinates in the geometry precision. The graph
+        # preserves the row-major (frame, center, slot) accumulation order.
+        graph, atype_flat = graph_from_dense_quartet(
+            xp.astype(coord_ext, get_xp_precision(xp, self.compute_precision)),
+            atype_ext,
+            nlist,
+            mapping,
         )
-        x_scalar, _, site_energy = self._run_graph(
-            graph,
-            atype_flat,
-            n_out_nodes=nf * nloc,
-            force_embedding=force_embedding,
-            charge_spin=charge_spin,
-            spin=spin,
+        features = self.call_graph(
+            graph, atype_flat, charge_spin=charge_spin, spin=spin
         )
-        descriptor = xp.reshape(x_scalar, (nf, nloc, self.get_dim_out()))
-        if site_energy is not None:
-            site_energy = xp.reshape(site_energy, (nf, nloc, 1))
-        return descriptor, None, None, None, None, site_energy
+        nf, nloc, _ = nlist.shape
+        descriptor = xp.reshape(features.invariant, (nf, nloc, self.get_dim_out()))
+        return descriptor, None, None, None, None
 
     def graph_output_dtype(self, xp: Any, edge_dtype: Any) -> Any:
         """The invariant readout uses the global floating-point precision."""
@@ -1631,8 +1515,8 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         Parameters
         ----------
         graph
-            Neighbor graph for the local atoms (ghost-free). ``edge_vec`` is
-            the geometry/autograd leaf; ``edge_mask`` flags valid edges.
+            Edge displacements and validity mask over the flat node axis,
+            including any halo or isolated reference nodes.
         atype
             Flat node types with shape (N,).
         type_embedding
@@ -1664,10 +1548,9 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         Returns
         -------
         GraphFeatures
-            Invariant features with shape (N, dim_out) and optional site
-            energies with shape (N, 1) in global precision. Requested Cartesian
-            vectors have shape (N, 3, channels) and retain the precision of
-            the final node state. The fitting rotation matrix is absent.
+            Invariant features with shape (N, dim_out) in global precision.
+            Requested Cartesian vectors have shape (N, 3, channels) and retain
+            the precision of the final node state.
 
         Raises
         ------
@@ -1682,7 +1565,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             nf=nf,
             ref=graph.edge_vec,
         )
-        x_scalar, latent, site_energy = self._run_graph(
+        x_scalar, latent = self._run_graph(
             graph,
             atype,
             charge_spin=charge_spin,
@@ -1701,41 +1584,24 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             vectors = math.sqrt(4 * math.pi / 3) * xp.stack(
                 [block[:, 2], -block[:, 0], -block[:, 1]], axis=1
             )
-        return GraphFeatures(x_scalar, site_energy=site_energy, l1=vectors)
+        return GraphFeatures(x_scalar, l1=vectors)
 
     def _run_graph(
         self,
         graph: NeighborGraph,
         atype_flat: Array,
         *,
-        n_out_nodes: int | None = None,
-        force_embedding: Array | None = None,
         charge_spin: Array | None = None,
         spin: Array | None = None,
         comm_dict: dict[str, Array] | None = None,
         condition: ExpertCondition | None = None,
-    ) -> tuple[Array, Array, Array | None]:
-        """Graph-native descriptor forward shared by both descriptor entries.
+    ) -> tuple[Array, Array]:
+        """Run the interaction blocks and the readout on the same edge geometry.
 
-        Both public entries -- the dense-nlist ``call`` adapter and the
-        graph-native ``call_graph`` -- funnel through here, so the descriptor's
-        graph-level pre-math work (its own ``exclude_types`` masking and
-        ``comm_dict`` threading) lives in exactly one place instead of being
-        duplicated per entry, then runs the edge-native core.
-
-        The exclusion applied here is the DESCRIPTOR's own ``exclude_types``
-        (via ``self.emask``), masked once onto the graph's ``edge_mask``; the
-        edge-cache core below has no exclusion parameter and never re-applies
-        it. This is a DIFFERENT knob from the MODEL-level ``pair_exclude_types``,
-        which is a graph-BUILD transform already folded into the incoming
-        graph/nlist (``make_model._call_common_graph`` / the NeighborList
-        builders / C++ ``applyPairExclusion``) and is never re-applied here.
-
-        ``comm_dict`` is threaded unchanged to the interaction blocks; the
-        dpmodel backend implements no cross-rank exchange, so a block that
-        actually needs it raises from its per-block ``exchange_ghost_features``
-        leaf (pt_expt overrides that leaf with a real ``border_op``). The dense
-        ``call`` adapter rejects ``comm_dict`` before it ever reaches here.
+        The incoming graph already reflects model-level pair exclusions.
+        The descriptor applies its own exclusion mask before building edge
+        caches, so every block sees the same set of eligible pairs.
+        Communication metadata passes to the blocks that exchange halo rows.
 
         Parameters
         ----------
@@ -1744,11 +1610,6 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             geometry/autograd leaf, ``edge_mask`` flags valid edges.
         atype_flat
             Flat node types with shape (N,).
-        n_out_nodes
-            Leading node count kept for the read-out (owned atoms). ``None``
-            keeps all nodes (``atype_flat.shape[0]``).
-        force_embedding
-            Optional per-node force conditioning, shape (N, D, 1, C).
         charge_spin
             Optional charge/spin conditioning.
         spin
@@ -1762,10 +1623,9 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
 
         Returns
         -------
-        tuple[Array, Array, Array | None]
-            Scalar readout with shape (n_out_nodes, 1, 1, dim_out), the final
-            multipole state and an optional site energy with shape
-            (n_out_nodes, 1). The readout and site energy use global precision.
+        tuple[Array, Array]
+            Scalar readout with shape (N, 1, 1, dim_out) in global precision
+            and the final multipole state in the descriptor precision.
 
         Raises
         ------
@@ -1773,15 +1633,9 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             When ``comm_dict`` is provided and a block actually needs the
             cross-rank exchange (raised by the per-block leaf, not here).
         """
-        # Descriptor-owned exclusion: the descriptor's ``exclude_types`` masks
-        # the graph's ``edge_mask`` exactly once here; the edge-cache core has
-        # no exclusion parameter. (Model-level ``pair_exclude_types`` is a
-        # graph-BUILD transform already folded into the incoming graph.)
+        # === Step 1. Select descriptor edges ===
         if self.exclude_types:
             graph = apply_pair_exclusion(graph, atype_flat, self.emask)
-        owned_rows_only = n_out_nodes is not None
-        if n_out_nodes is None:
-            n_out_nodes = atype_flat.shape[0]
         edge_index = graph.edge_index
         edge_vec = graph.edge_vec
         edge_mask = graph.edge_mask
@@ -1930,7 +1784,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
                 )[:, :, None, :]
             )
 
-        # === Step 9. Fuse edge type features into radial features (fp32+) ===
+        # === Step 8. Fuse edge type features into radial features (fp32+) ===
         if self._variable_cutoffs:
             rad_feat_per_block = self._block_radial_features(radial_feat, edge_caches)
         else:
@@ -1945,12 +1799,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
                 radial_feat[:, :rad_len, :] for rad_len in self.rad_sizes_per_block
             ]
 
-        # === Step 10. Convert to self.dtype and run blocks ===
+        # === Step 9. Convert to self.dtype and run blocks ===
         # The block stage is skipped entirely for the zero-block descriptor,
         # sparing the working edge-cache dtype cast that only the blocks consume.
         x = xp.astype(x, get_xp_precision(xp, self.precision))  # (N, D, 1, C)
-        if force_embedding is not None:
-            x = x + xp.astype(force_embedding, get_xp_precision(xp, self.precision))
         route = self._expert_route(atype_flat, condition)
         if self.blocks:
             cast_caches = {
@@ -1972,26 +1824,17 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
                 ),
             )
 
-        # === Step 11. Keep the owned-atom rows for the read-out ===
-        # ``n_out_nodes`` is the owned-node count in the flattened layout
-        # (``nf * nloc``). Single-domain: ``out_nloc == n_per_frame``, so this
-        # equals the whole node set and the slice is a no-op. Parallel
-        # (single-frame): it drops the trailing ghost rows that only fed message
-        # passing -- LAMMPS orders owned atoms before ghosts, so they lead.
-        x = x[:n_out_nodes, ...]
-
-        # === Step 12. Final l=0 output mixing ===
-        readout_routes = None
-        if route is not None:
-            if owned_rows_only:
-                route = self._expert_route(atype_flat, condition, n_out_nodes)
-            readout_routes = self._unit_routes(route, first=self._n_block_units())
-        x_scalar = self._apply_readout(x, n_out_nodes, readout_routes)
-        return (
-            xp.astype(x_scalar, self.graph_output_dtype(xp, graph.edge_vec.dtype)),
-            x,
-            None,
+        # === Step 10. Final l=0 output mixing ===
+        # Every feature follows the graph's node order. The atomic model
+        # separates isolated references and masks unowned sites per frame.
+        readout_routes = (
+            None
+            if route is None
+            else self._unit_routes(route, first=self._n_block_units())
         )
+        x_scalar = self._apply_readout(x, n_nodes, readout_routes)
+        output_dtype = self.graph_output_dtype(xp, graph.edge_vec.dtype)
+        return xp.astype(x_scalar, output_dtype), x
 
     def _use_fused_edge_geometry(self, edge_vec: Array) -> bool:
         """Whether the execution target supports fused radial and Wigner operators."""
@@ -2859,10 +2702,6 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         """Multi-rank inference is supported for every SeZM configuration."""
         return True
 
-    def dense_lower_supports_comm(self) -> bool:
-        """Only the graph lower exchanges ghost features."""
-        return False
-
     def requires_full_neighbor_list(self) -> bool:
         """Every neighbor inside the cutoff contributes independently of ``sel``."""
         return True
@@ -3091,7 +2930,29 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
     ) -> None:
-        raise NotImplementedError("change_type_map is not supported for SeZM")
+        """Select a permutation or subset of the pretrained elements.
+
+        Parameters
+        ----------
+        type_map
+            Target element symbols.
+        model_with_new_type_stat
+            Unused. Every requested element must have pretrained weights.
+        """
+        if self.type_map == type_map:
+            return
+        selection = self._type_selection_cls(self.type_map, type_map)
+        self.remap_element_slots(type_map)
+        selection.apply(self)
+        env = self.env_seed_embedding
+        if env is not None:
+            env.ntypes = self.ntypes
+            env.env_type_embed.remap_types(selection)
+        if self.spin_embedding is not None:
+            self.spin_embedding.ntypes = self.ntypes
+            for embedding in (self.spin_embedding, env):
+                embedding.spin_flags = self.use_spin
+                embedding.spin_mask = selection.rows(embedding.spin_mask)
 
     def reinit_exclude(
         self, exclude_types: list[tuple[int, int]] | None = None

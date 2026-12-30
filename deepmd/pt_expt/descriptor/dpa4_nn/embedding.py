@@ -20,6 +20,7 @@ from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
 from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
     SeZMTypeEmbedding as SeZMTypeEmbeddingDP,
 )
+from deepmd.dpmodel.descriptor.dpa4_nn.embedding import TypeSelection as TypeSelectionDP
 from deepmd.pt_expt.common import (
     torch_module,
 )
@@ -35,9 +36,26 @@ from .edge_cache import (
 )
 
 
+class TypeSelection(TypeSelectionDP):
+    """Keep the selected rows registered as leaf parameters or buffers."""
+
+    def rows(self, value: torch.Tensor, *, padding: bool = True) -> torch.Tensor:
+        selected = super().rows(value, padding=padding)
+        if isinstance(value, torch.nn.Parameter):
+            return torch.nn.Parameter(selected, requires_grad=value.requires_grad)
+        return selected
+
+
 @torch_module
 class SeZMTypeEmbedding(SeZMTypeEmbeddingDP):
     """Type embedding whose folded element-prior buffer clears on return to training."""
+
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        """Invalidate the folded table whenever the learned weights are loaded."""
+        self._folded_table = None
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def train(self, mode: bool = True) -> SeZMTypeEmbedding:
         if mode:

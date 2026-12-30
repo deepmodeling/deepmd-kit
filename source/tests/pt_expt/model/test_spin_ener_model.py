@@ -9,14 +9,17 @@ import numpy as np
 import torch
 
 from deepmd.dpmodel.model.model import get_model as get_model_dp
-from deepmd.dpmodel.model.transform_output import (
-    communicate_extended_output,
+from deepmd.dpmodel.model.spin_graph import (
+    site_indices,
+)
+from deepmd.pt_expt.execution.graph import (
+    GraphInputs,
 )
 from deepmd.pt_expt.model.spin_ener_model import (
     SpinEnergyModel,
 )
-from deepmd.pt_expt.neighbor.virtual import (
-    site_indices,
+from deepmd.pt_expt.model.spin_graph import (
+    build_spin_graph,
 )
 from deepmd.pt_expt.runtime import (
     env,
@@ -26,7 +29,7 @@ from ...seed import (
     GLOBAL_SEED,
 )
 from ..export_helpers import (
-    check_nlist_export,
+    check_graph_export,
 )
 
 dtype = torch.float64
@@ -55,6 +58,31 @@ SPIN_DATA = {
         "use_spin": [True, False, False],
         "virtual_scale": [0.3140],
     },
+}
+
+SPIN_DPA3_DATA = {
+    "type_map": ["O", "H"],
+    "descriptor": {
+        "type": "dpa3",
+        "repflow": {
+            "n_dim": 8,
+            "e_dim": 6,
+            "a_dim": 4,
+            "nlayers": 2,
+            "e_rcut": 4.0,
+            "e_rcut_smth": 0.5,
+            "e_sel": 8,
+            "a_rcut": 3.5,
+            "a_rcut_smth": 0.5,
+            "a_sel": 4,
+            "axis_neuron": 4,
+            "update_angle": False,
+        },
+        "use_loc_mapping": False,
+        "seed": 7,
+    },
+    "fitting_net": {"neuron": [16, 16], "seed": 1},
+    "spin": {"use_spin": [True, False], "virtual_scale": [0.314]},
 }
 
 
@@ -181,33 +209,34 @@ class TestSpinEnerModelOutputKeys(unittest.TestCase):
         torch.testing.assert_close(reference["mask_mag"], (atype == 0)[..., None])
 
         # Only the nearest periodic image of the other atom is in range.
-        mapping = torch.tensor([[0, 1, 1, 0]])
-        images = coord[:, mapping[0]]
-        images[0, 2:, 0] += coord.new_tensor([-8.0, 8.0])
+        owners = torch.tensor([0, 1, 1, 0])
+        images = coord[0, owners]
+        images[2:, 0] += coord.new_tensor([-8.0, 8.0])
+        moments = spin.detach()[0, owners]
+        batch = build_spin_graph(
+            model,
+            images,
+            atype[0, owners],
+            moments,
+            torch.tensor([4]),
+            torch.tensor([2]),
+            torch.tensor([[2, 3], [0, 1]]),
+            torch.ones(2, dtype=torch.bool),
+        )
+        inputs = GraphInputs.from_graph(
+            batch.graph, batch.atype, n_local=batch.graph.n_local, spin=moments
+        )
         for atomic in (False, True):
-            raw = model.call_common_lower(
-                images,
-                atype[:, mapping[0]],
-                spin.detach()[:, mapping[0]],
-                torch.tensor([[[2], [3]]]),
-                mapping,
-                do_atomic_virial=atomic,
-            )
-            self.assertEqual(raw["energy_derv_c"].shape, (1, 4, 1, 9))
-            local = communicate_extended_output(
-                raw, model.model_output_def(), mapping, do_atomic_virial=atomic
-            )
-            torch.testing.assert_close(
-                local["energy_derv_c_redu"][:, 0], reference["virial"]
-            )
-            torch.testing.assert_close(local["mask_mag"], reference["mask_mag"])
-            torch.testing.assert_close(
-                local["energy_derv_r_mag"][:, :, 0], reference["force_mag"]
-            )
+            result = inputs.evaluate(model, {}, do_atomic_virial=atomic)
+            torch.testing.assert_close(result["virial"], reference["virial"])
+            torch.testing.assert_close(result["mask_mag"][:2], reference["mask_mag"][0])
+            fields = ("force", "force_mag")
             if atomic:
-                torch.testing.assert_close(
-                    local["energy_derv_c"][:, :, 0], reference["atom_virial"]
-                )
+                fields += ("atom_virial",)
+            for key in fields:
+                expected = reference[key][0]
+                folded = torch.zeros_like(expected).index_add(0, owners, result[key])
+                torch.testing.assert_close(folded, expected)
 
     def test_compiled_virtual_neighbors(self) -> None:
         """Real-center distances cannot bound the displaced sites' selection."""
@@ -234,14 +263,167 @@ class TestSpinEnerModelOutputKeys(unittest.TestCase):
         atype = torch.zeros(coord.shape[:2], dtype=torch.int64, device=env.DEVICE)
         with patch.object(torch, "compile", side_effect=lambda module, **_: module):
             actual = ModelExecutor(model)(coord, atype, spin=spin)
-        expected = model(coord.clone().requires_grad_(), atype, spin)
+        expected = model(coord, atype, spin)
+        reference = get_model_dp(config)(
+            coord.cpu().numpy(), atype.cpu().numpy(), spin.cpu().numpy()
+        )
+        np.testing.assert_allclose(
+            expected["atom_energy"].detach().cpu().numpy(),
+            reference["atom_energy"],
+            rtol=1e-10,
+            atol=1e-10,
+        )
         for key in ("energy", "force", "force_mag", "virial"):
             torch.testing.assert_close(
                 actual[key], expected[key], rtol=1e-10, atol=1e-10
             )
 
+    def test_mapped_site_ties(self) -> None:
+        """A local neighbor wins a tie against an image of an earlier owner."""
+        config = copy.deepcopy(SPIN_DPA3_DATA)
+        config["descriptor"]["repflow"].update(e_sel=2, a_sel=2)
+        config["spin"]["virtual_scale"] = [-0.25]
+        model = (
+            SpinEnergyModel.deserialize(get_model_dp(config).serialize()).cpu().eval()
+        )
+        coord = torch.zeros((4, 3), dtype=dtype)
+        coord[:, 0] = torch.arange(4, dtype=coord.dtype)
+        atype = torch.zeros(4, dtype=torch.long)
+        spin = torch.zeros_like(coord)
+        spin[:, 1] = -1.0
+        cell = torch.diag(coord.new_tensor([4.0, 12.0, 12.0]))
+        expected = model(coord[None], atype[None], spin[None], cell[None])
+
+        # The last center sees both x=2 and x=4 at distance one. Its own
+        # virtual site already occupies the first of the two mixed slots.
+        images = torch.cat((coord, coord - cell[0], coord + cell[0]))
+        mapping = torch.arange(4, dtype=torch.long).repeat(3)
+        dst, src = torch.where(
+            torch.cdist(coord, images).fill_diagonal_(torch.inf) <= 4.5
+        )
+        # Present images before local rows. Taking a prefix of the candidates
+        # would discard the closer sites before the mixed selection.
+        order = torch.argsort(src, descending=True)
+        edges = torch.stack((src[order], dst[order]))
+
+        def evaluate(mask: torch.Tensor) -> dict[str, torch.Tensor]:
+            batch = build_spin_graph(
+                model,
+                images,
+                atype[mapping],
+                spin[mapping],
+                torch.tensor([len(images)]),
+                torch.tensor([len(coord)]),
+                edges,
+                mask,
+                mapping=mapping,
+            )
+            return GraphInputs.from_graph(
+                batch.graph, batch.atype, n_local=None, spin=spin
+            ).evaluate(model, {})
+
+        result = evaluate(torch.ones_like(src, dtype=torch.bool))
+        self.assertTrue(result["mask_mag"].all())
+        torch.testing.assert_close(result["energy"], expected["energy"])
+        torch.testing.assert_close(result["force"], expected["force"][0])
+        torch.testing.assert_close(result["force_mag"], expected["force_mag"][0])
+        prefix = torch.zeros_like(src, dtype=torch.bool)
+        for center in range(len(coord)):
+            positions = torch.where(edges[1] == center)[0]
+            prefix[positions[: model.get_nsel()]] = True
+        truncated = evaluate(prefix)
+        self.assertFalse(torch.allclose(result["energy"], truncated["energy"]))
+
+    def test_periodic_site_derivatives(self) -> None:
+        """A virtual center wraps independently of its physical energy center."""
+        config = copy.deepcopy(SPIN_DPA3_DATA)
+        config["spin"]["virtual_scale"] = [-0.314]
+        model = SpinEnergyModel.deserialize(get_model_dp(config).serialize())
+        model.cpu().train()
+        coord = torch.tensor(
+            [
+                [
+                    [0.06, 0.98, 0.02],
+                    [4.2, 0.78, 0.1],
+                    [1.3, 1.01, 2.12],
+                    [1.4, 3.32, 2.11],
+                ]
+            ],
+            dtype=dtype,
+        )
+        atype = torch.tensor([[0, 0, 1, 0]])
+        spin = coord.new_tensor(
+            [[[-2.0, 0.4, 0.3], [1.0, 0.2, 0.1], [0.15, -0.2, 0.2], [0.6, 0.6, 0.7]]]
+        )
+        box = coord.new_tensor(
+            [[[4.8, 0.1, 0.3], [0.21, 3.12, 0.1], [0.12, 0.3, 3.27]]]
+        )
+        result = model(coord, atype, spin, box, do_atomic_virial=True)
+
+        # Differentiate the backbone with respect to the two sites separately.
+        # At fixed spin their physical virial omits the virtual-site offset.
+        scale = (-0.314 * (atype == 0).to(dtype))[..., None]
+        shift = spin * scale
+        sites = model.backbone_model(
+            torch.cat((coord, coord + shift), dim=1),
+            torch.cat((atype, atype + 2), dim=1),
+            box,
+            do_atomic_virial=True,
+        )
+        real, virtual = sites["force"].chunk(2, dim=1)
+        first, second = sites["atom_virial"].chunk(2, dim=1)
+        correction = (virtual[..., :, None] * shift[..., None, :]).flatten(-2)
+        reference = {
+            "atom_energy": sites["atom_energy"][:, : atype.shape[1]],
+            "energy": sites["energy"],
+            "force": real + virtual,
+            "force_mag": virtual * scale,
+            "atom_virial": first + second - correction,
+            "virial": sites["virial"] - correction.sum(dim=1),
+            "mask": sites["mask"][:, : atype.shape[1]],
+            "mask_mag": scale != 0,
+        }
+        torch.testing.assert_close(result, reference, atol=1e-12, rtol=1e-12)
+
+        def gradients(
+            out: dict[str, torch.Tensor],
+        ) -> tuple[torch.Tensor | None, ...]:
+            loss = (
+                out["force_mag"].square().mean()
+                + out["force"].square().mean()
+                + out["atom_virial"][:, 0].square().mean()
+            )
+            params = [p for p in model.parameters() if p.requires_grad]
+            return torch.autograd.grad(loss, params, allow_unused=True)
+
+        torch.testing.assert_close(
+            gradients(result), gradients(reference), atol=1e-12, rtol=1e-12
+        )
+
+        # The force of a coincident site pair cancels on its physical atom.
+        # The two individual terms can dwarf all interatomic forces.
+        zero = model(
+            coord,
+            atype,
+            spin=torch.zeros_like(spin),
+            box=box,
+            do_atomic_virial=True,
+        )
+        torch.testing.assert_close(
+            zero["force"].sum(1), torch.zeros_like(coord[:, 0]), atol=1e-9, rtol=0
+        )
+        torch.testing.assert_close(
+            zero["atom_virial"].sum(1), zero["virial"], atol=1e-9, rtol=1e-12
+        )
+
+        # A finite offset on an isolated atom changes its magnetic energy
+        # but contributes no physical strain, even away from the origin.
+        isolated = model(coord[:, 1:2], atype[:, 1:2], 0.01 * spin[:, 1:2])
+        self.assertTrue(isolated["force_mag"].abs().max() > 0)
+        self.assertTrue(torch.all(isolated["virial"] == 0))
+
     def test_compiled_mixed_size_rectangular_matches_eager(self) -> None:
-        """Dense compilation preserves the virtual-spin rectangular contract."""
+        """Graph compilation preserves rectangular padding on the physical axis."""
         from deepmd.pt_expt.execution.model import (
             ModelExecutor,
         )
@@ -287,9 +469,14 @@ class TestSpinEnerModelOutputKeys(unittest.TestCase):
 class TestSpinEnerModelSerialize(unittest.TestCase):
     def test_serialize_deserialize(self) -> None:
         """Test serialize/deserialize round-trip."""
+        from deepmd.pt_expt.model.model import (
+            BaseModel,
+        )
+
         model = _make_model()
         serialized = model.serialize()
-        model2 = SpinEnergyModel.deserialize(serialized).to(env.DEVICE)
+        model2 = BaseModel.deserialize(serialized).to(env.DEVICE)
+        self.assertIsInstance(model2, SpinEnergyModel)
         model2.eval()
 
         generator = torch.Generator(device="cpu").manual_seed(GLOBAL_SEED)
@@ -413,125 +600,22 @@ class TestSpinEnerModelVirial(unittest.TestCase, VirialTest):
 
 
 class TestSpinEnerModelExportable(unittest.TestCase):
-    @staticmethod
-    def _build_extended_inputs(model, natoms=6):
-        """Build extended inputs for spin model export tests."""
-        from deepmd.dpmodel.neighbor.nlist import (
-            build_neighbor_list,
-            extend_coord_with_ghosts,
-        )
-        from deepmd.dpmodel.neighbor.region import (
-            normalize_coord,
-        )
-
+    def test_graph_export(self) -> None:
+        """A periodic site graph preserves Cartesian and magnetic derivatives."""
+        model = _make_model()
         generator = torch.Generator(device="cpu").manual_seed(GLOBAL_SEED)
-        cell = torch.rand([3, 3], dtype=dtype, device="cpu", generator=generator)
-        cell = (cell + cell.T) + 5.0 * torch.eye(3, device="cpu")
-        coord = torch.rand([natoms, 3], dtype=dtype, device="cpu", generator=generator)
-        coord = torch.matmul(coord, cell)
-        atype = torch.tensor([0, 0, 1, 0, 1, 1], dtype=torch.int64)
-        spin = (
-            torch.rand([natoms, 3], dtype=dtype, device="cpu", generator=generator)
-            * 0.5
-        )
-
-        rcut = model.get_rcut()
-        sel = SPIN_DATA["descriptor"]["sel"]
-        coord_np = coord.unsqueeze(0).numpy()
-        atype_np = atype.unsqueeze(0).numpy()
-        box_np = cell.reshape(1, 9).numpy()
-        coord_normalized = normalize_coord(
-            coord_np.reshape(1, natoms, 3),
-            box_np.reshape(1, 3, 3),
-        )
-        ext_coord, ext_atype, mapping = extend_coord_with_ghosts(
-            coord_normalized, atype_np, box_np, rcut
-        )
-        nlist = build_neighbor_list(
-            ext_coord, ext_atype, natoms, rcut, sel, distinguish_types=True
-        )
-        ext_coord = ext_coord.reshape(1, -1, 3)
-        spin_np = spin.unsqueeze(0).numpy()
-        ext_spin = np.take_along_axis(
-            spin_np,
-            np.repeat(mapping[:, :, np.newaxis], 3, axis=2),
-            axis=1,
-        )
-
-        ext_coord_t = torch.tensor(ext_coord, dtype=dtype, device=env.DEVICE)
-        ext_atype_t = torch.tensor(ext_atype, dtype=torch.int64, device=env.DEVICE)
-        nlist_t = torch.tensor(nlist, dtype=torch.int64, device=env.DEVICE)
-        mapping_t = torch.tensor(mapping, dtype=torch.int64, device=env.DEVICE)
-        ext_spin_t = torch.tensor(ext_spin, dtype=dtype, device=env.DEVICE)
-        return ext_coord_t, ext_atype_t, ext_spin_t, nlist_t, mapping_t, sel
-
-    def test_nlist_export(self) -> None:
-        """Virtual-spin exports preserve forces on atoms and magnetic moments."""
-        model = _make_model()
-        coord, atype, spin, nlist, mapping, _ = self._build_extended_inputs(model)
-        check_nlist_export(
+        box = torch.rand((3, 3), dtype=dtype, generator=generator)
+        box = box + box.T + 5.0 * torch.eye(3)
+        coord = torch.rand((1, 6, 3), dtype=dtype, generator=generator) @ box
+        atype = torch.tensor([[0, 0, 1, 0, 1, 1]], device=env.DEVICE)
+        spin = 0.5 * torch.rand(coord.shape, dtype=dtype, generator=generator)
+        check_graph_export(
             model,
-            coord,
+            coord.to(env.DEVICE),
             atype,
-            nlist,
-            mapping,
-            extended_spin=spin,
-            output_keys=(
-                "energy_redu",
-                "energy_derv_r",
-                "energy_derv_r_mag",
-                "energy_derv_c_redu",
-            ),
-        )
-
-    def test_oversized_nlist(self) -> None:
-        """Test that the exported spin model handles nlist with more neighbors than nnei.
-
-        Verifies two things:
-        1. The exported model with an oversized, shuffled nlist produces the
-           same results as the eager model.
-        2. Naive truncation of the shuffled nlist gives different energy,
-           proving distance sort is necessary.
-        """
-        model = _make_model()
-        ext_coord_t, ext_atype_t, ext_spin_t, nlist_t, mapping_t, sel = (
-            self._build_extended_inputs(model)
-        )
-        nnei = sum(sel)
-
-        # Pad and shuffle nlist
-        n_extra = nnei
-        nlist_padded = torch.cat(
-            [
-                nlist_t,
-                -torch.ones(
-                    (*nlist_t.shape[:2], n_extra),
-                    dtype=nlist_t.dtype,
-                    device=nlist_t.device,
-                ),
-            ],
-            dim=-1,
-        )
-        rng = np.random.default_rng(42)
-        perm = rng.permutation(nlist_padded.shape[-1])
-        nlist_shuffled = nlist_padded[:, :, perm]
-        assert nlist_shuffled.shape[-1] > nnei
-
-        inputs = (ext_coord_t.requires_grad_(), ext_atype_t, ext_spin_t)
-        traced = model.forward_common_lower_exportable(
-            *inputs, nlist_shuffled, mapping_t
-        )
-        actual = traced(*inputs, nlist_shuffled, mapping_t, None, None, None)
-        eager = model.forward_common_lower(*inputs, nlist_shuffled, mapping_t)
-        torch.testing.assert_close(actual, eager, rtol=1e-10, atol=1e-10)
-
-        truncated = model.forward_common_lower(
-            *inputs, nlist_shuffled[:, :, :nnei], mapping_t
-        )
-        e_ref = eager["energy_redu"].detach().cpu().numpy()
-        e_trunc = truncated["energy_redu"].detach().cpu().numpy()
-        assert not np.allclose(e_ref, e_trunc, rtol=1e-10, atol=1e-10), (
-            "Naive truncation of shuffled nlist should give different energy."
+            box[None].to(env.DEVICE),
+            spin=spin.to(env.DEVICE),
+            output_keys=("energy", "force", "force_mag", "virial", "mask_mag"),
         )
 
 

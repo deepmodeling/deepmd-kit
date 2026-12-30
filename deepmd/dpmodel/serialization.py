@@ -66,6 +66,7 @@ def model_constants(model: Any) -> dict[str, Any]:
         "has_default_fparam": model.has_default_fparam(),
         "default_fparam": values(model.get_default_fparam()),
         "is_spin": model.has_spin(),
+        "has_grid": model.has_grid(),
         "dim_chg_spin": model.get_dim_chg_spin(),
         "default_chg_spin": values(model.get_default_chg_spin()),
         "var_name": variable,
@@ -145,13 +146,15 @@ def bounded_neighbors(record: dict) -> bool | None:
     A graph can carry either selected or full neighborhoods. Only records
     without that distinction derive the selection from a concrete input ABI.
     """
+    kind = record.get("lower_input_kind")
+    if kind not in (None, "auto", "nlist", "graph", "dpa_canonical"):
+        raise ValueError(f"Unsupported lower_input_kind {kind!r}.")
     if "bounded_neighbors" in record:
         if not isinstance(record["bounded_neighbors"], bool):
             raise ValueError(
                 "Expected a boolean 'bounded_neighbors' in the model record."
             )
         return record["bounded_neighbors"]
-    kind = record.get("lower_input_kind")
     return None if kind in (None, "auto") else kind == "nlist"
 
 
@@ -161,11 +164,14 @@ def execution_model(record: dict) -> dict:
     return network_record(model) if record.get("auxiliary_tables") else model
 
 
-def read_saved_min_nbor_dist(model: Any, model_dict: dict) -> tuple[float | None, str]:
+def read_saved_min_nbor_dist(
+    model: Any | None, model_dict: dict
+) -> tuple[float | None, str]:
     """Read a measured neighbor distance from the model or portable record.
 
-    The model buffer takes precedence over the top-level scalar and
-    any distance stored among the portable variables.
+    A live model's buffer takes precedence over the top-level scalar and
+    any distance stored among the portable variables. Pass None for a
+    portable record without a corresponding live model.
 
     Returns
     -------
@@ -174,7 +180,7 @@ def read_saved_min_nbor_dist(model: Any, model_dict: dict) -> tuple[float | None
     str
         Human-readable description of where the value was read from.
     """
-    min_nbor_dist = model.get_min_nbor_dist()
+    min_nbor_dist = model.get_min_nbor_dist() if model is not None else None
     if min_nbor_dist is not None:
         return float(min_nbor_dist), "the model"
     min_nbor_dist = model_dict.get("min_nbor_dist")
@@ -200,24 +206,27 @@ def deserialize_model(record: dict, *, external_neighbors: bool = False) -> "Bas
         Model,
     )
 
-    kind = record.get("lower_input_kind")
-    if kind not in (None, "auto", "nlist", "graph", "dpa_canonical"):
-        raise ValueError(f"Unsupported lower_input_kind {kind!r}.")
-    model = BaseModel.deserialize(execution_model(record))
     bounded = bounded_neighbors(record)
+    model = BaseModel.deserialize(execution_model(record))
     if bounded is False:
         if external_neighbors:
             raise ValueError(
                 "A model saved with a full cutoff graph cannot be combined "
                 "with an external neighbor_list."
             )
-        # A wrapper can delegate attributes to a graph-capable backbone
-        # while its own call still requires a bounded neighbor list.
-        if not isinstance(model, Model):
-            raise ValueError(f"{type(model).__name__} has no graph interface.")
-        model.neighbor_graph_method = model._resolve_graph_method("dense")
+        # A virtual-site wrapper can delegate to a full-graph backbone
+        # while its own physical neighborhood still has a selection limit.
+        if not (
+            isinstance(model, Model)
+            and model.mixed_types()
+            and model.atomic_model.uses_graph_lower()
+        ):
+            raise ValueError(
+                f"{type(model).__name__} cannot evaluate the recorded full neighborhood."
+            )
+        model.full_graph_head = True
     elif bounded or external_neighbors:
-        model.atomic_model.check_nlist_lower()
+        model.atomic_model.check_bounded_neighbors()
     model.model_def_script = json.dumps(record.get("model_def_script") or {})
     minimum, _ = read_saved_min_nbor_dist(model, record)
     if minimum is not None:

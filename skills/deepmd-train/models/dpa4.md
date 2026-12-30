@@ -27,7 +27,7 @@ The source examples `examples/water/dpa4/input_preset.json` and `examples/water/
 - An explicit `type_map` replaces the preset's map. Keys within the same descriptor or fitting type override individual preset options. Inspect the expanded `out.json`. A copied architecture block can override the grade.
 - Use `rcut` in Å for the local environment. Full neighborhoods include every neighbor within the cutoff. Select channels, angular resolution and the number of message-passing blocks through the preset unless a specific architecture is required.
 - For `fitting_net.vacuum_ref`, supply consistent isolated-atom energies via `model.preset_out_bias.energy` in type-map order. See `examples/water/dpa4/input_e0.json`. Check that the reference method matches the training labels.
-- For charge and spin conditioning, check `descriptor.add_chg_spin_ebd`, the supplied frame values and `descriptor.default_chg_spin`. A frame-level condition has different semantics from a magnetic moment on each atom.
+- For charge and spin conditioning, check `descriptor.add_chg_spin_ebd`, the supplied frame values and `descriptor.default_chg_spin`. DPA4.5 presets default to a neutral singlet (`[0, 1]`) for missing frame values. For per-atom magnetic moments use native spin.
 
 Use `training.enable_compile` and `training.enable_tf32` to select execution settings. Verify the actual precision and allow for compilation time on the first step. For an existing checkpoint, preserve its stored architecture and follow the [fine-tuning guide](../../deepmd-finetune-dpa4/SKILL.md).
 

@@ -76,7 +76,7 @@ from deepmd.pt_expt.export.serialization import (
 from deepmd.pt_expt.infer.graph_session import (
     GraphRequest,
     GraphSession,
-    graph_inputs,
+    full_graph_inputs,
 )
 from deepmd.pt_expt.infer.loader import (
     BoxedGraph,
@@ -388,13 +388,14 @@ def test_matrix_replay() -> None:
             data = replace(batch, pbc=pbc, matrix=batch.matrix[:])
             source = MatrixGraph(data, 5.0, None, session)
             bind = partial(
-                graph_inputs,
+                full_graph_inputs,
                 types=source.types,
                 spin=None,
                 fparam=None,
                 aparam=None,
                 charge_spin=None,
                 tail=(),
+                eager=False,
             )
             result = session.run(source, bind, x.dtype, False, request)
             results.append(result["force"])
@@ -636,7 +637,7 @@ def test_stress_and_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         patch.setattr(nv, "version", lambda name: "0.3.0")
         with pytest.raises(ImportError, match="nvalchemi-toolkit-ops"):
             nv._check_dependencies()
-    for kind in ("dense", "dpa3"):
+    for kind in ("se_e2_a", "dpa3"):
         with pytest.raises(NotImplementedError, match="ASE"):
             DeePMDModelWrapper(_write_checkpoint(tmp_path / f"{kind}.pt", kind))
     with pytest.raises(ValueError, match=r"model\.unknown"):
@@ -646,9 +647,14 @@ def test_stress_and_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     live = get_model(copy.deepcopy(DPA1_CONFIG))
     portable = tmp_path / "bounded.dp"
     save_dp_model(
-        str(portable), {"model": live.serialize(), "lower_input_kind": "nlist"}
+        str(portable),
+        {
+            "model": live.serialize(),
+            "lower_input_kind": "graph",
+            "bounded_neighbors": True,
+        },
     )
-    with pytest.raises(NotImplementedError, match="nlist"):
+    with pytest.raises(NotImplementedError, match="full neighborhood"):
         DeePMDModelWrapper(portable, freeze=True)
     with DeePMDModelWrapper(live, device=_TEST_DEVICE, compute_stress=True) as model:
         b = _batch(model, 3, 4, cluster=1)

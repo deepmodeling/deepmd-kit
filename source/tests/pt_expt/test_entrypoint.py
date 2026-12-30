@@ -154,8 +154,8 @@ def test_dpa4c_statistics_use_selected_device(
 
 
 def test_multitask_neighbor_statistics_keep_each_result(tmp_path: Path) -> None:
-    """Graph and dense tasks measure their own systems without changing the input."""
-    distances = {"graph": 0.125, "dense": 0.75}
+    """Full and bounded neighborhoods use statistics from their own systems."""
+    distances = {"full": 0.125, "bounded": 0.75}
     data = {}
     for key, distance in distances.items():
         system = tmp_path / key
@@ -170,11 +170,11 @@ def test_multitask_neighbor_statistics_keep_each_result(tmp_path: Path) -> None:
     config = {
         "model": {
             "model_dict": {
-                "graph": {
+                "full": {
                     "type_map": ["H"],
                     "descriptor": {"type": "dpa4c", "rcut": 2.0},
                 },
-                "dense": {
+                "bounded": {
                     "type_map": ["H"],
                     "descriptor": {"type": "se_e2_a", "rcut": 2.0, "sel": "auto"},
                 },
@@ -191,5 +191,5 @@ def test_multitask_neighbor_statistics_keep_each_result(tmp_path: Path) -> None:
     assert config == original
     assert measured == pytest.approx(distances)
     models = result["model"]["model_dict"]
-    assert "sel" not in models["graph"]["descriptor"]
-    assert models["dense"]["descriptor"]["sel"] == [4]
+    assert "sel" not in models["full"]["descriptor"]
+    assert models["bounded"]["descriptor"]["sel"] == [4]

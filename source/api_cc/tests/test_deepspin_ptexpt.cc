@@ -238,7 +238,11 @@ void check_spin(deepmd::DeepSpin& dp,
     return;
   }
 
-  // Shuffling padding ahead of real neighbors must preserve the full result.
+  // An unshifted self candidate must not duplicate the real-virtual
+  // partner pair, even when padding precedes the physical neighbors.
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    rows[i].push_back(static_cast<int>(i));
+  }
   std::vector<std::vector<int>> padded;
   _pad_shuffle_nlist(padded, rows, 50);
   convert_nlist(list, padded);

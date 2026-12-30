@@ -29,6 +29,9 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.descriptor.base_descriptor import (
     BaseDescriptor,
 )
+from deepmd.pt_expt.descriptor.dpa4_nn.embedding import (
+    TypeSelection,
+)
 from deepmd.pt_expt.execution.communication import (
     exchange_graph_rows,
 )
@@ -82,6 +85,7 @@ class DescrptDPA4C(DescrptDPA4CDP):
     """
 
     manages_amp: ClassVar[bool] = True
+    _type_selection_cls = TypeSelection
     _update_sel_cls = UpdateSel
 
     def adam_route_patterns(self) -> list[str]:

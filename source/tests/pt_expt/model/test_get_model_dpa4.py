@@ -218,7 +218,7 @@ class TestGetModelDPA4(unittest.TestCase):
     def test_explicit_mismatching_fitting_type_raises(self) -> None:
         raw = _make_raw_model_config()
         raw["fitting_net"]["type"] = "ener"
-        with self.assertRaisesRegex(ValueError, "energy fitting net"):
+        with self.assertRaisesRegex(ValueError, "'dpa4_ener' or 'property'"):
             get_model(raw)
 
     def test_pair_exclude_types_from_descriptor(self) -> None:

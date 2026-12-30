@@ -41,15 +41,12 @@ from deepmd.pt_expt.execution.compiler import (
 )
 from deepmd.pt_expt.execution.graph import (
     GraphInputs,
-    fold_extended_outputs,
     forward_graph,
-    frame_parameters,
 )
 from deepmd.pt_expt.execution.tracing import (
     TaskBuffer,
     branch_buffer_paths,
     compile_graph,
-    compile_nlist,
     model_structure_key,
     task_buffer_values,
     task_buffers,
@@ -57,9 +54,6 @@ from deepmd.pt_expt.execution.tracing import (
 from deepmd.pt_expt.execution.training import (
     CompileScope,
     resolve_training_engine,
-)
-from deepmd.pt_expt.model.graph_lower import (
-    model_uses_graph_lower,
 )
 from deepmd.pt_expt.runtime.precision import (
     hvp_method,
@@ -79,12 +73,11 @@ class _TraceKey(NamedTuple):
     method: str | None
     atomic_virial: bool
     input_dtypes: tuple[torch.dtype | None, ...]
-    selection: tuple[int, bool] | None = None
-    destination_sorted: bool = False
+    selection: tuple[int, bool] | None
+    destination_sorted: bool
     input_precision: torch.dtype | None = None
     topologies: tuple[str, ...] = ()
     mesh_regime: str | None = None
-    hessian_width: int | None = None
     num_probes: int = 0
 
 
@@ -98,11 +91,10 @@ def forward_eager(
     **kwargs: Any,
 ) -> dict[str, torch.Tensor]:
     """Preserve the public input layout when calling the original model."""
+    model = graph_model(model)
     if n_node is None:
         return model(coord, atype, request=request, **kwargs)
-    return graph_model(model).forward_ragged(
-        coord, atype, n_node, request=request, **kwargs
-    )
+    return forward_graph(model, coord, atype, n_node=n_node, request=request, **kwargs)
 
 
 class ModelExecutor:
@@ -130,7 +122,6 @@ class ModelExecutor:
         self._compile_opts = compile_opts
         self._task_buffers = task_buffers(model) if buffers is None else buffers
         self._graphs = {} if graphs is None else graphs
-        self._graph_eligible = model_uses_graph_lower(model)
         self._subgraph: CompiledRegion | None = None
         self._pending_compile: tuple[str, float] | None = None
 
@@ -192,167 +183,27 @@ class ModelExecutor:
         spin: torch.Tensor | None = None,
         *,
         n_node: torch.Tensor | None = None,
+        grid: torch.Tensor | None = None,
         compute_hessian: bool = False,
         request: frozenset[str] | None = None,
     ) -> dict[str, torch.Tensor]:
         """Run a rectangular or flat batch with the original model's current mode."""
-        model = self.model
-        if not compute_hessian and (
-            do_atomic_virial or (not model.training and not self.compile_eval)
-        ):
-            moments = {} if spin is None else {"spin": spin}
-            return forward_eager(
-                model,
-                coord,
-                atype,
-                n_node=n_node,
-                request=request,
-                box=box,
-                fparam=fparam,
-                aparam=aparam,
-                do_atomic_virial=do_atomic_virial,
-                charge_spin=charge_spin,
-                **moments,
-            )
-
-        if self._graph_eligible:
-            return forward_graph(
-                model,
-                coord,
-                atype,
-                box,
-                fparam,
-                aparam,
-                charge_spin,
-                spin,
-                n_node=n_node,
-                request=request,
-                compute_hessian=compute_hessian,
-                do_atomic_virial=do_atomic_virial,
-                executor=self,
-            )
-        if n_node is not None:
-            raise NotImplementedError(
-                "A flat node axis requires a graph model. The dense neighbor-list "
-                "lower requires frames padded to a common atom count."
-            )
-
-        nframes, nloc = atype.shape[:2]
-        coord_3d = coord.detach().reshape(nframes, nloc, 3)
-        box_flat = box.detach().reshape(nframes, 9) if box is not None else None
-        ext_spin = None
-        if spin is None:
-            from deepmd.dpmodel.neighbor.nlist import (
-                extend_input_and_build_neighbor_list,
-            )
-
-            # The lower partitions the merged list by type after truncation.
-            ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
-                coord_3d,
-                atype,
-                model.get_rcut(),
-                [model.get_nsel()],
-                mixed_types=True,
-                box=box_flat,
-                pair_excl=model.atomic_model.pair_excl,
-            )
-        else:
-            from deepmd.pt_expt.model.spin_model import (
-                build_spin_neighbors,
-            )
-
-            spin = spin.reshape(nframes, nloc, 3)
-            ext_coord, ext_atype, nlist, mapping = build_spin_neighbors(
-                coord_3d,
-                atype,
-                spin,
-                box_flat,
-                model.get_rcut(),
-                sum(model.get_sel()),
-                model.virtual_scale_mask,
-            )
-            ext_spin = torch.gather(spin, 1, mapping[..., None].expand(-1, -1, 3))
-
-        fparam, charge_spin = frame_parameters(
-            model, ext_coord, nframes, fparam, charge_spin
-        )
-        return self.compiled_nlist_lower(
-            ext_coord,
-            ext_atype,
-            nlist,
-            mapping,
+        return forward_graph(
+            self.model,
+            coord,
+            atype,
+            box,
             fparam,
             aparam,
             charge_spin,
-            ext_spin=ext_spin,
+            spin,
+            n_node=n_node,
+            grid=grid,
             request=request,
             compute_hessian=compute_hessian,
             do_atomic_virial=do_atomic_virial,
+            executor=self,
         )
-
-    def compiled_nlist_lower(
-        self,
-        ext_coord: torch.Tensor,
-        ext_atype: torch.Tensor,
-        nlist: torch.Tensor,
-        mapping: torch.Tensor,
-        fparam: torch.Tensor | None,
-        aparam: torch.Tensor | None,
-        charge_spin: torch.Tensor | None,
-        *,
-        ext_spin: torch.Tensor | None = None,
-        compute_hessian: bool = False,
-        request: frozenset[str] | None = None,
-        do_atomic_virial: bool = False,
-    ) -> dict[str, torch.Tensor]:
-        """Evaluate the caller's neighbor list and fold derivatives to local atoms."""
-        nloc = nlist.shape[1]
-        arguments = (ext_atype, ext_spin, nlist, mapping, fparam, aparam, charge_spin)
-        key = _TraceKey(
-            training=self.model.training,
-            path="neighbor-list",
-            request=request,
-            precision=trace_precision(ext_coord.device),
-            device=ext_coord.device,
-            method=hvp_method(),
-            atomic_virial=do_atomic_virial,
-            input_dtypes=input_dtypes(ext_coord, *arguments),
-            hessian_width=nloc if compute_hessian else None,
-        )
-        compiled_lower = self._graphs.get(key)
-        if compiled_lower is None:
-            compiled_lower = self._compile(
-                key,
-                lambda: compile_nlist(
-                    self.model,
-                    ext_coord,
-                    ext_atype,
-                    ext_spin,
-                    nlist,
-                    mapping,
-                    fparam,
-                    aparam,
-                    charge_spin=charge_spin,
-                    task_buffers=self._task_buffers,
-                    compile_opts=self._compile_opts,
-                    hessian_width=key.hessian_width,
-                    request=request,
-                    do_atomic_virial=do_atomic_virial,
-                ),
-            )
-
-        ext_coord = ext_coord.detach().requires_grad_(True)
-
-        # The evaluation graph carries no double-backward, so nothing outside
-        # it needs an autograd tape; forces come from the decomposed backward
-        # ops baked into the graph itself.
-        with nullcontext() if self.model.training else torch.no_grad():
-            result = compiled_lower(
-                ext_coord, *arguments, *task_buffer_values(self._task_buffers)
-            )
-        self._report_pending_compile(ext_coord.device)
-
-        return fold_extended_outputs(result, mapping, nloc)
 
     def compiled_graph_lower(
         self,
@@ -375,6 +226,7 @@ class ModelExecutor:
             route = resolve_training_engine(
                 model,
                 device=inputs.edge_vec.device,
+                request=request,
                 spin=inputs.spin,
                 fparam=inputs.fparam,
                 aparam=inputs.aparam,
@@ -394,7 +246,6 @@ class ModelExecutor:
                 aparam=inputs.aparam,
                 spin=inputs.spin,
                 topologies=topologies,
-                request=request,
                 compiler=self._subgraph,
             )
             return model._translate_eager_call(result, inputs.atype, request=request)

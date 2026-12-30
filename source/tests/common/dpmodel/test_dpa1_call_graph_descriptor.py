@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""DPA1 descriptor outputs on explicit, padded and full neighborhoods."""
+"""DPA1 descriptor outputs on explicit, ranked and full neighborhoods."""
 
 import numpy as np
 import pytest
@@ -11,21 +11,21 @@ from deepmd.dpmodel.neighbor.env_mat import (
     compute_smooth_weight,
 )
 from deepmd.dpmodel.neighbor.graph import (
+    build_bounded_graph,
     build_neighbor_graph,
-    graph_from_dense_quartet,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 
 
-def _assert_static_features(
+def _assert_ranked_features(
     dd: DescrptDPA1,
     coord: np.ndarray,
     atype: np.ndarray,
     box: np.ndarray | None = None,
 ) -> None:
-    """Compare a padded graph against the same explicit neighbor list."""
+    """Compare selected edges and vacant slots against the explicit neighbor list."""
     ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
         coord, atype, dd.get_rcut(), dd.get_sel(), mixed_types=True, box=box
     )
@@ -47,8 +47,10 @@ def _assert_static_features(
     expected = compute_smooth_weight(distance, dd.get_rcut_smth(), dd.get_rcut())
     np.testing.assert_allclose(sw[..., 0], expected * valid, rtol=1e-12, atol=1e-12)
 
-    graph, local = graph_from_dense_quartet(ext_coord, ext_atype, nlist, mapping)
-    features = dd.call_graph(graph, local, static_nnei=nlist.shape[2])
+    graph = build_bounded_graph(
+        coord, atype, box, dd.get_rcut(), dd.get_nsel(), edge_dtype=coord.dtype
+    )
+    features = dd.call_graph(graph, atype.reshape(-1))
     np.testing.assert_allclose(
         features.invariant,
         invariant.reshape(atype.size, -1),
@@ -93,33 +95,22 @@ class TestDpa1DescriptorCallGraph:
         """Check truncated, padded and pair-excluded rows."""
         dd = self._make(sel, exclude_types)
         assert dd.uses_graph_lower()
-        _assert_static_features(dd, self.coord, self.atype)
+        _assert_ranked_features(dd, self.coord, self.atype)
 
     def test_periodic_mapping_and_slot_statistics(self) -> None:
-        """Periodic owners preserve types and explicit lists ignore the mapping."""
-        box = np.eye(3, dtype=np.float64)[None] * 6.0
-        dd = self._make([30])
-        _assert_static_features(dd, self.coord, self.atype, box)
+        """Periodic owners preserve types and explicit lists ignore the mapping.
 
-        # Slot-dependent statistics distinguish the explicit list from
-        # a graph normalized using only the first statistics row.
+        Slot-dependent means expose both a misplaced ghost neighbor and a
+        missing normalized contribution from a vacant slot.
+        """
         rng = np.random.default_rng(7)
+        dd = self._make([30])
         shape = (2, dd.get_nsel(), 4)
         dd.set_stat_mean_and_stddev(
             rng.normal(size=shape), 0.1 + np.abs(rng.normal(size=shape))
         )
-        coord, atype, mapping, nlist = extend_input_and_build_neighbor_list(
-            self.coord,
-            self.atype,
-            dd.get_rcut(),
-            dd.get_sel(),
-            mixed_types=True,
-            box=box,
-        )
-        with_mapping = dd.call(coord, atype, nlist, mapping)
-        without_mapping = dd.call(coord, atype, nlist)
-        for index in (0, 1, 4):
-            np.testing.assert_array_equal(with_mapping[index], without_mapping[index])
+        box = np.eye(3, dtype=np.float64)[None] * 6.0
+        _assert_ranked_features(dd, self.coord, self.atype, box)
 
     def test_call_graph_returns_flat_node_axis(self) -> None:
         """Full neighborhoods return one feature and rotation per local atom."""
@@ -131,7 +122,7 @@ class TestDpa1DescriptorCallGraph:
 
 
 class TestDpa1StripRouting:
-    """Strip embeddings on full and explicitly padded neighborhoods."""
+    """Strip embeddings support both full and ranked neighborhoods."""
 
     def setup_method(self) -> None:
         rng = np.random.default_rng(7)
@@ -154,13 +145,14 @@ class TestDpa1StripRouting:
             seed=7,
         )
 
-    def test_uses_graph_lower_strip_gate(self) -> None:
-        """Type-only compression uses explicit lists even without exclusions."""
+    def test_compressed_strip_neighborhoods(self) -> None:
+        """Precomputed gates apply to both full and ranked neighborhoods."""
         dd = self._make(type_one_side=False, smooth=True, attn_layer=2)
         assert dd.uses_graph_lower()
         with pytest.warns(UserWarning, match="only type embedding is compressed"):
             dd.enable_compression(0.5)
-        assert not dd.uses_graph_lower()
+        assert dd.uses_graph_lower()
+        _assert_ranked_features(dd, self.coord, self.atype)
         dd_excl = DescrptDPA1(
             rcut=4.0,
             rcut_smth=0.5,
@@ -186,7 +178,7 @@ class TestDpa1StripRouting:
     def test_call_strip_graph_equals_dense(
         self, type_one_side: bool, smooth: bool, attn_layer: int
     ) -> None:
-        """Smooth attention includes padded keys in the softmax denominator."""
+        """Ranked strip attention includes vacant keys in smooth normalization."""
         dd = self._make(type_one_side, smooth, attn_layer)
         assert dd.uses_graph_lower()
-        _assert_static_features(dd, self.coord, self.atype)
+        _assert_ranked_features(dd, self.coord, self.atype)

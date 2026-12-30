@@ -334,12 +334,16 @@ class BaseTabulate(ABC):
         """Change the embedding net range to sw / min_nbor_dist."""
         sw = self._spline5_switch(min_nbor_dist, self.rcut_smth, self.rcut)
         if self.descrpt_type in ("Atten", "A", "R"):
-            lower = -self.davg[:, 0] / self.dstd[:, 0]
-            upper = ((1 / min_nbor_dist) * sw - self.davg[:, 0]) / self.dstd[:, 0]
-            # A single interval per center type covers all components.
-            if lower.ndim > 1:
-                lower = np.min(lower, axis=tuple(range(1, lower.ndim)))
-                upper = np.max(upper, axis=tuple(range(1, upper.ndim)))
+            # Each slot has its own radial normalization. Serialized statistics
+            # can flatten the slot and component axes into one dimension.
+            components = 1 if self.descrpt_type == "R" else 4
+            mean = self.davg.reshape(self.ntypes, -1, components)[..., 0]
+            std = self.dstd.reshape(self.ntypes, -1, components)[..., 0]
+            # Excluded pairs enter the embedding at zero after normalization.
+            # The upper knot must be positive because extrapolation multiplies
+            # it by a scale factor. One is the smallest positive integer knot.
+            lower = np.min(-mean / std, axis=1, initial=0)
+            upper = np.max((sw / min_nbor_dist - mean) / std, axis=1, initial=1)
         elif self.descrpt_type in ("T", "T_TEBD"):
             # Only the directional components of each slot enter the dot product.
             mean = self.davg.reshape(self.ntypes, -1, 4)[..., 1:]

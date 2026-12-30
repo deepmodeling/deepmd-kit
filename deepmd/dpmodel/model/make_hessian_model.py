@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import copy
 from typing import (
     Any,
 )
@@ -13,8 +12,8 @@ def make_hessian_model(T_Model: type) -> type:
     """Make a model that can request Cartesian Hessians.
 
     The wrapper sets ``r_hessian`` on a private copy of the atomic output
-    definition. The model computes derivatives on extended coordinates and
-    maps them back to the local atoms.
+    definition. A differentiable backend assembles both Cartesian axes
+    in the input atom order.
 
     Parameters
     ----------
@@ -37,7 +36,7 @@ def make_hessian_model(T_Model: type) -> type:
                 *args,
                 **kwargs,
             )
-            self.hess_fitting_def = copy.deepcopy(super().atomic_output_def())
+            self.hess_fitting_def = super().atomic_output_def().copy()
 
         def requires_hessian(
             self,

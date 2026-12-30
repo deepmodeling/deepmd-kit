@@ -24,11 +24,15 @@ from deepmd.dpmodel.descriptor.dpa4 import (
 from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
+from deepmd.dpmodel.descriptor.make_base_descriptor import (
+    GraphFeatures,
+)
 from deepmd.dpmodel.fitting import (
     InvarFitting,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
+    build_bounded_graph,
     graph_from_dense_quartet,
 )
 
@@ -271,66 +275,41 @@ def test_empty_and_masked_edges_preserve_conditions(kind) -> None:
         assert np.max(np.abs(actual - expected)) > 1e-7, name
 
 
-def test_graph_descriptor_receives_its_type_embedding() -> None:
-    """An opted-in descriptor receives its external type-embedding table."""
-    model = make_model("dpa1")
-    assert not model.descriptor.supports_graph_vacuum()
-    expected, _, _, _ = bounded_reference(model)
-    with (
-        mock.patch.object(model.descriptor, "supports_graph_vacuum", return_value=True),
-        mock.patch.object(
-            model.descriptor, "call", side_effect=AssertionError("dense adapter called")
-        ),
-    ):
-        actual = model.vacuum_descriptor()
-    np.testing.assert_allclose(actual, expected, atol=1e-12)
-
-
 def test_dense_forward_keeps_its_own_reference_semantics() -> None:
-    """DPA1's legacy padding residual must cancel on its dense path too."""
+    """A nonzero vacant-slot contribution cancels on isolated atoms."""
     model = make_model("dpa1")
-    model.descriptor.se_atten.mean[...] = 0.3
+    descriptor = model.descriptor
+    descriptor.se_atten.mean[...] = 0.3
     coord = np.zeros((2, 1, 3))
     atype = np.arange(2, dtype=np.int64).reshape(2, 1)
     nlist = np.full((2, 1, 2), -1, dtype=np.int64)
     mapping = np.zeros((2, 1), dtype=np.int64)
-    assert model.descriptor.uses_graph_lower()
-    assert not model.descriptor.supports_graph_vacuum()
-    graph, flat_atype = graph_from_dense_quartet(coord, atype, nlist, mapping)
-    graph_reference = model.descriptor.call_graph(
-        graph,
-        flat_atype,
-        type_embedding=model.descriptor.graph_type_embedding_table(),
-    ).invariant
-    dense_reference = model.vacuum_descriptor()
-    assert np.max(np.abs(graph_reference - dense_reference)) > 1e-7
+    expected = descriptor(coord, atype, nlist, mapping=mapping)[0][:, 0]
+    with mock.patch.object(
+        descriptor, "call_graph", wraps=descriptor.call_graph
+    ) as evaluate:
+        np.testing.assert_allclose(
+            model.vacuum_descriptor(), expected, rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_array_equal(
+            evaluate.call_args.kwargs["type_embedding"],
+            descriptor.graph_type_embedding_table(),
+        )
+        descriptor.disable_graph_lower()
+        np.testing.assert_allclose(
+            model.vacuum_descriptor(), expected, rtol=1e-12, atol=1e-12
+        )
+        assert evaluate.call_args.args[0].selection is not None
     before = model.forward_atomic(coord, atype, nlist, mapping=mapping)["energy"]
     np.testing.assert_allclose(
         before[:, 0], model.fitting_net.bias_atom_e, rtol=1e-12, atol=1e-12
     )
-    # Graph support alone must not silently change the legacy reference.
     model.fold_vacuum_reference()
     after = model.forward_atomic(coord, atype, nlist, mapping=mapping)["energy"]
     np.testing.assert_allclose(after, before, rtol=1e-12, atol=1e-12)
 
 
-def test_disabled_graph_lower_keeps_dense_reference() -> None:
-    """An explicit lower opt-out still selects the dense compatibility path."""
-    model = make_model("dpa1")
-    expected = model.vacuum_descriptor()
-    model.descriptor.disable_graph_lower()
-    with (
-        mock.patch.object(model.descriptor, "supports_graph_vacuum", return_value=True),
-        mock.patch.object(
-            model.descriptor, "call", wraps=model.descriptor.call
-        ) as call,
-    ):
-        actual = model.vacuum_descriptor()
-    call.assert_called_once()
-    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
-
-
-def test_full_neighbor_hybrid_rejects_bounded_reference() -> None:
+def test_full_neighbor_hybrid_preserves_isolated_reference() -> None:
     """A hybrid cannot slice or pad a graph-only child's unbounded selection."""
     from deepmd.dpmodel.descriptor.hybrid import (
         DescrptHybrid,
@@ -338,12 +317,14 @@ def test_full_neighbor_hybrid_rejects_bounded_reference() -> None:
 
     model = make_model("dpa4c")
     child = model.descriptor
+    expected = model.vacuum_descriptor()
     with mock.patch.object(
         child, "get_nsel", side_effect=AssertionError("dense capacity queried")
     ):
         model.descriptor = DescrptHybrid(list=[child])
-        with pytest.raises(NotImplementedError, match="full neighbor list"):
-            model.vacuum_descriptor()
+        np.testing.assert_allclose(
+            model.vacuum_descriptor(), expected, rtol=1e-12, atol=1e-12
+        )
 
 
 @pytest.mark.parametrize("spin,numb_fparam", [(False, 0), (True, 0), (True, 1)])
@@ -405,43 +386,48 @@ def test_additive_reference(
 
 
 def test_bounded_additive_reference(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A dense descriptor's site energies retain their reference and atom mask."""
+    """A bounded descriptor's site energies retain their reference and atom mask."""
     model = make_model("dpa1")
     model.fitting_net["bias_atom_e"] = np.asarray(BIAS)
     descriptor = model.descriptor
 
     def site_features(
-        coord: np.ndarray, atype: np.ndarray, nlist: np.ndarray, **kwargs: object
-    ) -> tuple[np.ndarray, None, None, None, None, np.ndarray]:
-        degree = (nlist >= 0).sum(axis=-1)
+        graph: NeighborGraph, atype: np.ndarray, **kwargs: object
+    ) -> GraphFeatures:
+        assert graph.selection is not None
+        degree = np.bincount(graph.edge_index[1, graph.edge_mask], minlength=len(atype))
         site = (atype + 2.0) * (degree + 1)
-        features = np.zeros((*atype.shape, descriptor.get_dim_out()))
-        return features, None, None, None, None, site[..., None]
+        features = np.zeros((len(atype), descriptor.get_dim_out()))
+        return GraphFeatures(features, site_energy=site[:, None])
 
     monkeypatch.setattr(descriptor, "has_additive_energy", lambda: True)
-    monkeypatch.setattr(descriptor, "call_with_energy", site_features)
+    monkeypatch.setattr(descriptor, "call_graph", site_features)
     coord = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]])
     atype = np.array([[1, 0, -1]])
-    nlist = np.array([[[1], [0], [-1]]])
+    graph = build_bounded_graph(
+        coord, atype, None, model.get_rcut(), model.get_nsel(), edge_dtype=coord.dtype
+    )
     expected = np.array([BIAS[1][0] + 3, BIAS[0][0] + 2, 0.0])
-    before = model.forward_common_atomic(coord, atype, nlist)
+    before = model.forward_common_atomic_graph(graph, atype.ravel())
     model.fold_vacuum_reference()
-    after = model.forward_common_atomic(coord, atype, nlist)
+    after = model.forward_common_atomic_graph(graph, atype.ravel())
     for result in (before, after):
         np.testing.assert_allclose(
-            result["energy"][0, :, 0], expected, rtol=1e-12, atol=1e-12
+            result["energy"][:, 0], expected, rtol=1e-12, atol=1e-12
         )
 
 
 def test_advertised_energy_requires_its_evaluator() -> None:
-    """Optional hooks may be absent until a descriptor advertises their energy."""
+    """An advertised site term requires graph features carrying its energy."""
     model = make_model("dpa1")
     descriptor = model.descriptor
     with (
         mock.patch.object(descriptor, "has_additive_energy", return_value=True),
-        pytest.raises(NotImplementedError, match="call_with_energy"),
+        pytest.raises(NotImplementedError, match="additive site energies"),
     ):
-        model.vacuum_descriptor()
+        model.forward_atomic(
+            np.zeros((1, 1, 3)), np.zeros((1, 1), dtype=int), np.full((1, 1, 2), -1)
+        )
     with mock.patch.object(descriptor, "has_onsite_spin_energy", return_value=True):
         with pytest.raises(NotImplementedError, match="onsite_spin_energy"):
             model.fold_vacuum_reference()
@@ -478,14 +464,14 @@ def test_folding_matches_appended_reference_frames(kind, charge, spin) -> None:
     np.testing.assert_allclose(after, before, rtol=1e-12, atol=1e-12)
 
 
-@pytest.mark.parametrize("kind", ["dpa1", "dpa2"])  # legacy descriptor
+@pytest.mark.parametrize("kind", ["dpa1", "dpa2"])
 @pytest.mark.parametrize(
     "numb_fparam,numb_aparam", [(0, 0), (1, 0), (0, 1)]
 )  # bias folding or conditioned reference table
-def test_legacy_graph_uses_dense_vacuum_reference(
-    kind, numb_fparam, numb_aparam
+def test_full_graph_uses_ranked_vacuum_reference(
+    kind: str, numb_fparam: int, numb_aparam: int
 ) -> None:
-    """Graph inference and folding must subtract the same legacy reference."""
+    """A full graph retains the fitted reference from the bounded neighborhood."""
     model = make_model(kind, numb_fparam=numb_fparam, numb_aparam=numb_aparam)
     descriptor = model.descriptor
     blocks = (
@@ -506,8 +492,16 @@ def test_legacy_graph_uses_dense_vacuum_reference(
     graph_reference = descriptor.call_graph(
         iso_graph, iso_atype, type_embedding=descriptor.graph_type_embedding_table()
     ).invariant
-    dense_reference = model.vacuum_descriptor()
+    dense_reference = descriptor(
+        iso_coord,
+        iso_atype[:, None],
+        iso_nlist,
+        mapping=np.zeros_like(iso_nlist[..., 0]),
+    )[0][:, 0]
     assert np.max(np.abs(graph_reference - dense_reference)) > 1e-7
+    np.testing.assert_allclose(
+        model.vacuum_descriptor(), dense_reference, rtol=1e-12, atol=1e-12
+    )
 
     coord = np.array([[[0.0, 0.0, 0.0], [1.0, 0.2, 0.0]]])
     atype = np.array([[0, 1]], dtype=np.int64)
@@ -525,18 +519,13 @@ def test_legacy_graph_uses_dense_vacuum_reference(
         aparam=aparam,
         vacuum_descriptor=dense_reference,
     )["energy"]
-    with (
-        mock.patch.object(
-            model, "append_vacuum_frames", wraps=model.append_vacuum_frames
-        ) as append,
-        mock.patch.object(descriptor, "call", wraps=descriptor.call) as reference,
+    with mock.patch.object(
+        descriptor, "call", side_effect=AssertionError("dense adapter called")
     ):
         before = model.forward_atomic_graph(graph, atype, fparam=fparam, aparam=aparam)[
             "energy"
         ]
     np.testing.assert_allclose(before, expected, rtol=1e-12, atol=1e-12)
-    append.assert_not_called()
-    reference.assert_called_once()
     model.fold_vacuum_reference()
     assert not model.fitting_net.needs_vacuum_descriptor()
     after = model.forward_atomic_graph(graph, atype, fparam=fparam, aparam=aparam)[

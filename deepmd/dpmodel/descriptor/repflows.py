@@ -24,12 +24,23 @@ from deepmd.dpmodel.math.safe_gradient import (
 )
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
+    compute_exp_sw,
+    compute_smooth_weight,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
 from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    center_edge_pairs,
+    graph_angle_cos,
     segment_sum,
+)
+from deepmd.dpmodel.neighbor.graph.env import (
+    slot_env_mat,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    mixed_slots,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
@@ -55,6 +66,7 @@ from deepmd.utils.version import (
 from .descriptor import (
     DescriptorBlock,
     FeatureMapping,
+    neighbor_capacity,
 )
 from .repformers import (
     _cal_grrg,
@@ -111,7 +123,7 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
     e_rcut_smth : float, optional
         Where to start smoothing for edge. For example the 1/r term is smoothed from rcut to rcut_smth.
     e_sel : int, optional
-        Maximally possible number of selected edge neighbors.
+        Maximum number of selected edge neighbors. Must be positive for normalization.
     a_rcut : float, optional
         The angle cut-off radius.
     a_rcut_smth : float, optional
@@ -251,9 +263,8 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
         self.a_sel = a_sel
         self.ntypes = ntypes
         self.nlayers = nlayers
-        # for other common desciptor method
         sel = [e_sel] if isinstance(e_sel, int) else e_sel
-        self.nnei = sum(sel)
+        self.nnei = neighbor_capacity(sel, "e_sel")
         self.ndescrpt = self.nnei * 4  # use full descriptor.
         assert len(sel) == 1
         self.sel = sel
@@ -523,6 +534,128 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
             )
         return feature_mapping.gather(node_ebd)
 
+    @staticmethod
+    def _exchange_ghosts_graph(rows: Array, comm_dict: dict) -> Array:
+        """Refresh halo features in graph order before a message-passing layer."""
+        raise NotImplementedError(
+            "Graph communication requires a backend with halo exchange."
+        )
+
+    def call_graph(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        node_ebd: Array,
+        comm_dict: dict | None = None,
+    ) -> tuple[Array, Array]:
+        """Update node embeddings using the bounded, distance-ordered graph.
+
+        Parameters
+        ----------
+        graph
+            Mixed neighborhood after the model selection and pair exclusions.
+            Source indices address owner rows or explicit halo rows.
+        atype
+            Atom types with shape (N,).
+        node_ebd
+            Input embeddings, including any frame conditioning, with shape
+            (N, n_dim).
+        comm_dict
+            Local owner indices for all frames or a single-frame inter-rank plan.
+            Omit when edges address local owners directly.
+
+        Returns
+        -------
+        Array
+            Invariant node features with shape (N, n_dim).
+        Array
+            Rotation matrices with shape (N, e_dim, 3).
+        """
+        if (
+            self.use_loc_mapping
+            and comm_dict is not None
+            and "owner_index" not in comm_dict
+        ):
+            raise RuntimeError(
+                "RepFlow inter-rank exchange is incompatible with use_loc_mapping=True."
+            )
+
+        xp = array_api_compat.array_namespace(graph.edge_vec)
+        n_nodes = atype.shape[0]
+        # Descriptor exclusions leave holes in the angular prefix and in
+        # slot-dependent statistics. Their switch vanishes in every reduction.
+        keep = None
+        if self.emask.get_exclude_types():
+            keep = self.emask.build_edge_exclude_mask(graph.edge_index, atype) != 0
+        group = mixed_slots(graph, n_nodes, keep=keep)
+        rows = slot_env_mat(
+            graph,
+            atype,
+            group.edges,
+            group.slot,
+            self.mean,
+            self.stddev,
+            self.e_rcut,
+            self.e_rcut_smth,
+            self.env_protection,
+            precision=self.precision,
+            use_exp_switch=self.use_exp_switch,
+        )
+        src = xp_take_rows(graph.edge_index[0, :], group.edges)
+        edge_index = (rows.dst, src)
+        sw, h2 = rows.sw[:, 0], rows.env[:, 1:]
+        if self.edge_init_use_dist:
+            edge_ebd = self.edge_embd(rows.length)
+        else:
+            edge_ebd = self.act(self.edge_embd(rows.env[:, :1]))
+
+        angle_index = angle_ebd = a_sw = angular = None
+        if self.update_angle and self.nlayers:
+            distance = rows.length[:, 0]
+            angular = (group.slot < self.a_sel) & (distance < self.a_rcut)
+            ij, ik, _ = center_edge_pairs(rows.dst, angular, n_nodes, presorted=True)
+            angle_index = (xp_take_rows(rows.dst, ij), ij, ik)
+            switch = compute_exp_sw if self.use_exp_switch else compute_smooth_weight
+            weight = switch(distance, self.a_rcut_smth, self.a_rcut)
+            a_sw = xp_take_rows(weight, ij) * xp_take_rows(weight, ik)
+
+            cosine = graph_angle_cos((ij, ik), rows.vec, length=rows.length)
+            angle_ebd = self.angle_embd(cosine[:, None] / (xp.pi**0.5))
+
+        # Flat indices already include the frame offsets. The node axis is
+        # shared by all frames, while each layer retains its batch axis.
+        node_ebd = self.act(node_ebd)
+        for layer in self.layers:
+            if comm_dict is not None:
+                node_ebd = self._exchange_ghosts_graph(node_ebd, comm_dict)
+            nodes = node_ebd[None, ...]
+            updated, edge_ebd, angle_ebd = layer._update(
+                nodes,
+                nodes,
+                edge_ebd,
+                h2,
+                angle_ebd,
+                sw,
+                a_sw,
+                angular,
+                edge_index=edge_index,
+                angle_index=angle_index,
+            )
+            node_ebd = updated[0, ...]
+
+        factor = self.sel_reduce_factor if self.use_dynamic_sel else 1.0
+        hg = _cal_hg_dynamic(
+            edge_ebd,
+            h2,
+            sw,
+            rows.dst,
+            num_owner=n_nodes,
+            nb=1,
+            nloc=n_nodes,
+            scale_factor=(self.nnei / factor) ** (-0.5),
+        )
+        return node_ebd, xp.matrix_transpose(hg[0, ...])
+
     def call(
         self,
         nlist: Array,
@@ -725,7 +858,7 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
         return not self.use_loc_mapping
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the descriptor block needs sorted nlist when using `forward_lower`."""
+        """Whether the block requires neighbors sorted by distance."""
         return True
 
     @classmethod

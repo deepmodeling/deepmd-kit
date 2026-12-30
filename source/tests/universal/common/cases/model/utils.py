@@ -23,6 +23,9 @@ from deepmd.dpmodel.output_def import (
     check_deriv,
 )
 
+from .....common.dpmodel.graph_cases import (
+    FixedNeighbors,
+)
 from .....seed import (
     GLOBAL_SEED,
 )
@@ -57,8 +60,6 @@ class ModelTestCase:
     """Expected whether having message passing."""
     forward_wrapper: Callable[[Any], Any]
     """Class wrapper for forward method."""
-    lower_wrapper: Callable[[Any], Any]
-    """Evaluate the model with an explicit neighbor list."""
     aprec_dict: dict[str, float | None]
     """Dictionary of absolute precision in each test."""
     rprec_dict: dict[str, float | None]
@@ -134,6 +135,11 @@ class ModelTestCase:
         """Preserve the frame axis when there are no local or extended atoms."""
         self._check_forward(nframes=1, empty=True)
 
+    def _external_prediction(
+        self, model: Any, inputs: dict[str, Any], neighbors: FixedNeighbors
+    ) -> dict[str, np.ndarray]:
+        return self.forward_wrapper(model)(**inputs, neighbor_list=neighbors)
+
     def _check_forward(self, *, nframes: int, empty: bool) -> None:
         rng = np.random.default_rng(GLOBAL_SEED)
         inputs: dict[str, Any] = self._batch(rng, nframes, empty=empty)
@@ -146,32 +152,20 @@ class ModelTestCase:
             mixed_types=self.module.mixed_types(),
             box=inputs["box"],
         )
-        extended = {
-            "extended_coord": coord,
-            "extended_atype": atype,
-            "mapping": mapping,
-            "aparam": inputs.get("aparam"),
-            "fparam": inputs.get("fparam"),
-        }
-        if spin is not None:
-            extended["extended_spin"] = np.take_along_axis(
-                spin.reshape(nframes, -1, 3), mapping[..., None], axis=1
-            )
-        else:
-            # Both interfaces must use the same bounded neighborhood. Attention
-            # over padded slots can differ from attention on a compact graph.
-            inputs["neighbor_list"] = DefaultNeighborList()
+        # Both procedures must retain the same selection and vacant slots.
+        options = {"neighbor_list": DefaultNeighborList()} if spin is None else {}
+        candidates = [nlist]
+        if not empty:
+            candidates.append(rng.permutation(nlist, axis=-1))
 
         atol = self.aprec_dict.get("test_forward", 0.0)
         predictions = []
-        lower_predictions = []
+        external = []
         for model in self.modules_to_test:
-            predictions.append(self.forward_wrapper(model)(**inputs))
-            lower = self.lower_wrapper(model)
-            lower_predictions.append(lower(**extended, nlist=nlist))
-            if not empty:
-                shuffled = rng.permutation(nlist, axis=-1)
-                lower_predictions.append(lower(**extended, nlist=shuffled))
+            predictions.append(self.forward_wrapper(model)(**inputs, **options))
+            for slots in candidates:
+                neighbors = FixedNeighbors(coord, atype, slots, mapping)
+                external.append(self._external_prediction(model, inputs, neighbors))
 
         for key, value in predictions[0].items():
             if value is None:
@@ -185,16 +179,8 @@ class ModelTestCase:
                     value[0], value[1], atol=atol, err_msg=f"repeated frames: {key}"
                 )
         self._assert_predictions(predictions[0], predictions[1], atol)
-        for result in lower_predictions[1:]:
-            self._assert_predictions(lower_predictions[0], result, atol)
-        # Derivatives on extended coordinates have distinct names and shapes.
-        shared = predictions[0].keys() & lower_predictions[0].keys()
-        self.assertTrue(shared)
-        self._assert_predictions(
-            {key: predictions[0][key] for key in shared},
-            {key: lower_predictions[0][key] for key in shared},
-            atol,
-        )
+        for result in external:
+            self._assert_predictions(predictions[0], result, atol)
 
     def _frame(
         self, rng: np.random.Generator, *, isolated: bool = False
@@ -464,9 +450,17 @@ class AutodiffTest:
         force = -_finite_difference(lambda x: energy(coord=x), inputs["coord"], 1e-5)
         np.testing.assert_almost_equal(force, result["force"], decimal=5)
         if "spin" in inputs:
-            magnetic = -_finite_difference(
-                lambda s: energy(spin=s), inputs["spin"], 1e-5
-            )
+
+            def magnetic_force(step: float) -> np.ndarray:
+                return -_finite_difference(
+                    lambda s: energy(spin=s), inputs["spin"], step
+                )
+
+            # The energy can vary sharply with spin for closely spaced real
+            # and virtual sites. Richardson extrapolation cancels the leading
+            # quadratic truncation error in the central difference.
+            step = 1e-5
+            magnetic = (4 * magnetic_force(step / 2) - magnetic_force(step)) / 3
             np.testing.assert_almost_equal(magnetic, result["force_mag"], decimal=5)
 
         # V = -(dE/dh)^T h for row cell vectors. Perturb every entry of h

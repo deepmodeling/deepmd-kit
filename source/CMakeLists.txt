@@ -31,6 +31,7 @@ set(LIB_DEEPMD_IPI deepmd_ipi)
 set(DEEPMD_C_HEADERS
     "${PROJECT_SOURCE_DIR}/api_c/include/c_api.h"
     "${PROJECT_SOURCE_DIR}/api_c/include/deepmd.hpp"
+    "${PROJECT_SOURCE_DIR}/api_c/include/tensor.h"
     "${PROJECT_SOURCE_DIR}/api_c/include/canonical_graph.h")
 
 if(BUILD_TESTING)

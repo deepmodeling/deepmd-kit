@@ -31,6 +31,9 @@ from deepmd.utils.path import (
     DPPath,
 )
 
+from ...common.dpmodel.graph_cases import (
+    FixedNeighbors,
+)
 from ..common import (
     INSTALLED_PT_EXPT,
     CommonTest,
@@ -164,10 +167,69 @@ def _torch_sample(sample: dict) -> dict:
 
 
 class OutputStatTest(ModelAPITest):
-    """Check absolute and residual fitting and the bias-based observed type list."""
+    """Compare atomic outputs, fitted statistics and the observed element list."""
 
     output_size = 1
     output_keys = ("energy", "atom_energy")
+
+    def test_forward_common_atomic(self) -> None:
+        """Compare selected image edges and the independent slot and graph equations."""
+        dp_def = self.dp_model.atomic_output_def()
+        pt_def = self.pt_expt_model.atomic_output_def()
+        self.assertEqual(dp_def.keys(), pt_def.keys())
+        for key in dp_def.keys():
+            self.assertEqual(dp_def[key].shape, pt_def[key].shape)
+
+        dp_atomic = self.dp_model.atomic_model
+        pt_atomic = self.pt_expt_model.atomic_model
+        coord, atype, mapping, nlist = extend_input_and_build_neighbor_list(
+            self.coords,
+            self.atype,
+            dp_atomic.get_rcut(),
+            dp_atomic.get_sel(),
+            mixed_types=dp_atomic.mixed_types(),
+            box=self.box,
+        )
+        neighbors = FixedNeighbors(coord, atype, nlist, mapping)
+        aparam = None
+        if width := dp_atomic.get_dim_aparam():
+            rng = np.random.default_rng(42)
+            aparam = rng.normal(size=(*self.atype.shape, width)).astype(
+                GLOBAL_NP_FLOAT_PRECISION
+            )
+        reference, types = neighbors.graph(dp_atomic, np.asarray)
+        graph, flat_types = neighbors.graph(pt_atomic, to_torch_array)
+        np.testing.assert_array_equal(types, to_numpy_array(flat_types))
+        for key in ("n_node", "edge_index", "edge_mask", "edge_vec"):
+            np.testing.assert_array_equal(
+                getattr(reference, key), to_numpy_array(getattr(graph, key))
+            )
+        expected = dp_atomic.forward_common_atomic(
+            neighbors.positions,
+            neighbors.types,
+            neighbors.slots,
+            mapping=neighbors.owners,
+            aparam=aparam,
+        )
+        actual = pt_atomic(
+            graph,
+            flat_types,
+            aparam=to_torch_array(aparam.reshape(-1, aparam.shape[-1]))
+            if aparam is not None
+            else None,
+        )
+        assert expected.keys() == actual.keys()
+        for key, value in expected.items():
+            if value is None:
+                assert actual[key] is None
+                continue
+            np.testing.assert_allclose(
+                value.reshape(len(types), *value.shape[2:]),
+                to_numpy_array(actual[key]),
+                rtol=1e-10,
+                atol=1e-10,
+                err_msg=key,
+            )
 
     def test_set_case_embd(self) -> None:
         """Both runtimes must respond to changes of the fitting case index."""
@@ -499,50 +561,6 @@ class StandardModelAPITest(OutputStatTest):
             for value, target in zip(actual, expected, strict=True):
                 np.testing.assert_allclose(
                     to_numpy_array(value), target, rtol=1e-10, atol=1e-10
-                )
-
-    def test_forward_common_atomic(self) -> None:
-        dp_def = self.dp_model.atomic_output_def()
-        pt_def = self.pt_expt_model.atomic_output_def()
-        self.assertEqual(dp_def.keys(), pt_def.keys())
-        for key in dp_def.keys():
-            self.assertEqual(dp_def[key].shape, pt_def[key].shape)
-
-        coord, atype, mapping, nlist = extend_input_and_build_neighbor_list(
-            self.coords, self.atype, 6.0, [20, 20], box=self.box
-        )
-        dp_nlist = self.dp_model.format_nlist(coord, atype, nlist)
-        pt_coord = to_torch_array(coord)
-        pt_atype = to_torch_array(atype)
-        pt_list = to_torch_array(nlist)
-        pt_nlist = self.pt_expt_model.format_nlist(pt_coord, pt_atype, pt_list)
-        np.testing.assert_equal(dp_nlist, to_numpy_array(pt_nlist))
-
-        rng = np.random.default_rng(42)
-        aparam = rng.normal(size=(1, self.atype.shape[1], 3)).astype(
-            GLOBAL_NP_FLOAT_PRECISION
-        )
-        dp_ret = self.dp_model.atomic_model.forward_common_atomic(
-            coord, atype, nlist, mapping=mapping, aparam=aparam
-        )
-        pt_ret = self.pt_expt_model.atomic_model.forward_common_atomic(
-            pt_coord,
-            pt_atype,
-            pt_list,
-            mapping=to_torch_array(mapping),
-            aparam=to_torch_array(aparam),
-        )
-        # Compare the common keys
-        common_keys = set(dp_ret.keys()) & set(pt_ret.keys())
-        self.assertTrue(len(common_keys) > 0)
-        for key in common_keys:
-            if dp_ret[key] is not None and pt_ret[key] is not None:
-                np.testing.assert_allclose(
-                    dp_ret[key],
-                    to_numpy_array(pt_ret[key]),
-                    rtol=1e-10,
-                    atol=1e-10,
-                    err_msg=f"Mismatch in forward_common_atomic key '{key}'",
                 )
 
 

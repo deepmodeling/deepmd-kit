@@ -15,6 +15,8 @@ from deepmd.dpmodel.loss import (
     DOSLoss,
     EnergyLoss,
     EnergySpinLoss,
+    GridDensityLoss,
+    PopulationLoss,
     PropertyLoss,
     TensorLoss,
     UniMolLoss,
@@ -45,7 +47,7 @@ def build_losses(
             config["loss_dict"][key] if multi_task else config.get("loss", {})
         )
         kind = params.pop("type", "ener")
-        if kind in ("ener", "ener_spin", "dos"):
+        if kind in ("ener", "ener_spin", "dos", "population", "grid_density"):
             params["starter_learning_rate"] = start_lr
         if kind == "ener":
             losses[key] = EnergyLoss(**params)
@@ -54,6 +56,10 @@ def build_losses(
         elif kind == "dos":
             params["numb_dos"] = model.model_output_def()["dos"].output_size
             losses[key] = DOSLoss(**params)
+        elif kind == "population":
+            losses[key] = PopulationLoss(**params)
+        elif kind == "grid_density":
+            losses[key] = GridDensityLoss(**params)
         elif kind == "tensor":
             # The public prediction key and the dataset label can differ,
             # e.g. polar and polarizability.

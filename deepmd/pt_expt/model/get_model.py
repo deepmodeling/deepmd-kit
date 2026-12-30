@@ -9,7 +9,6 @@ from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
 )
 from deepmd.dpmodel.model.model_factory import (
     ModelFactory,
-    resolve_property_model,
 )
 from deepmd.pt_expt.common import (
     auto_wrapped_class,
@@ -39,13 +38,7 @@ from deepmd.pt_expt.model.spin_ener_model import (
     SpinEnergyModel,
 )
 
-
-class _TorchModelFactory(ModelFactory):
-    def _property_config(self, data: dict) -> dict:
-        return resolve_property_model(data) or data
-
-
-get_model = _TorchModelFactory(
+get_model = ModelFactory(
     descriptor_base=BaseDescriptor,
     fitting_base=BaseFitting,
     model_base=BaseModel,

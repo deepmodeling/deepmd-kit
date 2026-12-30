@@ -7,12 +7,14 @@
 namespace deepmd {
 class DeepPotBackend;
 class DeepSpinBackend;
+class DeepTensorBackend;
 
 // The SDK and runtime exchange C++ objects. The entry point version covers
 // both this table and the virtual interfaces of the returned models.
 struct Runtime {
   std::shared_ptr<DeepPotBackend> (*load_potential)(const std::string&, int);
   std::shared_ptr<DeepSpinBackend> (*load_spin)(const std::string&, int);
+  std::shared_ptr<DeepTensorBackend> (*load_tensor)(const std::string&, int);
 };
 
 #ifdef _GLIBCXX_USE_CXX11_ABI
@@ -25,4 +27,4 @@ const Runtime& model_runtime(const std::string& model,
                              const std::string& file_content);
 }  // namespace deepmd
 
-extern "C" const deepmd::Runtime* deepmd_runtime_v1(int cxx_abi) noexcept;
+extern "C" const deepmd::Runtime* deepmd_runtime_v2(int cxx_abi) noexcept;

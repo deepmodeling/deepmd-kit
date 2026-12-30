@@ -20,6 +20,7 @@ import torch
 
 from deepmd.dpmodel.model.base_model import (
     graph_model,
+    model_uses_bounded_neighbors,
 )
 from deepmd.pt_expt.kernels.utils import (
     backend_device,
@@ -31,102 +32,69 @@ from deepmd.pt_expt.neighbor.canonical_graph import (
 
 
 def graph_edge_dtype(model: Any, lower_kind: str) -> str:
-    """Return the graph edge-vector dtype encoded by a deployment artifact.
+    """Precision in which the deployed descriptor takes endpoint differences."""
+    from deepmd.dpmodel.common import (
+        RESERVED_PRECISION_DICT,
+    )
 
-    The dtype itself is the atomic model's capability, so compositions
-    answer by aggregation instead of by a reach-in through a single
-    ``.descriptor`` (a ``LinearEnergyAtomicModel`` has none). Only the
-    lower-kind applicability -- which artifact kinds carry edge geometry at
-    all -- is decided here.
-
-    Parameters
-    ----------
-    model : Any
-        Model exposing the atomic-model capability interface.
-    lower_kind : str
-        Concrete lower-forward schema.
-
-    Returns
-    -------
-    str
-        ``"float32"`` for the compact canonical lower, whose schema fixes it,
-        and for a graph lower of a model that accepts it, otherwise
-        ``"float64"``.
-    """
     if lower_kind == CANONICAL_LOWER_KIND:
         return "float32"
-    if lower_kind != "graph":
-        return "float64"
     model = graph_model(model)
-    if model_uses_ranked_graph(model):
-        return model.atomic_model.ranked_edge_precision() or "float64"
+    if model_uses_bounded_neighbors(model):
+        return (
+            model.atomic_model.ranked_edge_precision()
+            or RESERVED_PRECISION_DICT[model.global_np_float_precision]
+        )
     return str(model.atomic_model.graph_edge_dtype())
 
 
-def model_supports_embedding(model: Any, *, declared: bool | None = None) -> bool:
-    """Validate feature access against the selected head's embedding weights.
+def model_supports_embedding(model: Any) -> bool:
+    """Check that the selected learned term supplies all three embeddings."""
+    from deepmd.dpmodel.model.expert_merge import (
+        learned_atomic_models,
+    )
 
-    An unmarked model exposes features when it selects the full graph. A
-    snapshot retains that decision even if deployment limits the neighbors.
-    """
     source = graph_model(model)
-    if not source.mixed_types():
+    if source.has_spin() or not getattr(source, "embedding_enabled", True):
         return False
-    if declared is None:
-        return source.atomic_model.uses_graph_lower()
-    if not isinstance(declared, bool):
-        raise ValueError("Expected a boolean 'supports_embedding' in the model record.")
-    return declared and source.atomic_model.supports_graph_lower()
-
-
-def model_uses_ranked_graph(model: Any) -> bool:
-    """Whether a selected neighborhood can be evaluated on graph edges."""
-    atomic = graph_model(model).atomic_model
-    return atomic.supports_ranked_graph() and model_uses_bounded_neighbors(model)
-
-
-def model_uses_graph_lower(model: Any) -> bool:
-    """Whether the public head and atomic model use a graph by default."""
+    atomic = source.atomic_model
+    # A composition delegates to its first learned child. Its graph fitting
+    # returns the input of the output layer, even with no hidden layers.
+    # Token-level pretraining heads expose the descriptor alone.
+    learned = learned_atomic_models(atomic)
+    if not learned or not callable(
+        getattr(type(learned[0].fitting_net), "call_graph", None)
+    ):
+        return False
     return (
-        callable(getattr(type(model), "forward_ragged", None))
+        atomic.supports_ranked_graph()
+        or atomic.requires_complete_frames()
+        or (source.mixed_types() and atomic.uses_graph_lower())
+    )
+
+
+def model_supports_ragged_batches(model: Any) -> bool:
+    """Keep training batches on their established sampling and loss axes."""
+    model = graph_model(model)
+    return (
+        getattr(type(model), "ragged_batches", False)
         and model.mixed_types()
         and model.atomic_model.uses_graph_lower()
     )
 
 
-def model_uses_bounded_neighbors(model: Any) -> bool:
-    """Resolve the physical neighborhood at the model boundary."""
-    source = graph_model(model)
-    return not (
-        source.atomic_model.requires_full_neighbor_list()
-        or model_uses_graph_lower(source)
-    )
-
-
-def resolve_eager_lower(model: Any, bounded: bool | None = None) -> str:
-    """Check the recorded neighborhood against the eager model's interface.
-
-    Both graph storage layouts use the ordinary graph for eager evaluation.
-    Whether a model exposes that interface also depends on the output head
-    and any wrapper around the atomic model.
-    """
-    if not bounded and model_uses_graph_lower(model):
-        return "graph"
-    if bounded is False:
-        raise ValueError(f"{type(model).__name__} has no eager graph interface.")
-    if graph_model(model).atomic_model.requires_full_neighbor_list():
-        raise ValueError(
-            f"{type(model).__name__} requires all neighbors within the cutoff "
-            "and cannot be evaluated through the dense lower."
-        )
-    return "nlist"
-
-
 def model_exports_graph_lower(model: Any) -> bool:
-    """Return whether the model exposes the graph deployment ABI."""
-    return bool(getattr(type(model), "graph_exportable", False)) and (
-        model_uses_graph_lower(model) or model.atomic_model.supports_ranked_export()
-    )
+    """Whether the selected head and its atomic implementation can be traced."""
+    model = graph_model(model)
+    atomic = model.atomic_model
+    if (
+        not getattr(type(model), "graph_exportable", False)
+        or not atomic.supports_graph_export()
+    ):
+        return False
+    if model_uses_bounded_neighbors(model):
+        return atomic.supports_ranked_graph() or atomic.requires_complete_frames()
+    return atomic.uses_graph_lower()
 
 
 def graph_neutral_requires_n_global(model: Any) -> bool:
@@ -261,17 +229,18 @@ def resolve_canonical_lower(
         reason, and deployment flags.
     """
     target = backend_device(device)
-    exportable = model_exports_graph_lower(model)
+    model = graph_model(model)
     atomic = getattr(model, "atomic_model", None)
-    if atomic is None:
+    if atomic is None or model_uses_bounded_neighbors(model):
         return CanonicalRoute(status=CanonicalStatus.FALLBACK)
 
+    exportable = model_exports_graph_lower(model)
     parts = atomic.fused_decomposition() if exportable else None
     if parts is not None and parts[0] is not None:
         descriptors = (parts[0].descriptor,)
     else:
-        # A dense-only sibling can prevent graph export without removing
-        # another term's requirement for a canonical evaluator.
+        # A term can require canonical execution even when the entire
+        # composition cannot use the fused evaluator.
         descriptors = (
             term
             for term in atomic.modules()

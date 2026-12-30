@@ -36,7 +36,7 @@ If one does not want to train with virial, set the virial prefactors {ref}`start
 ## Hessian-vector products
 
 Use `dp train input.json` with a differentiable graph energy model such as `dpa4.5-nano-v20261111` or `dpa4c-mini-v20261111`.
-HVP training requires a nonmagnetic model without atom exclusions. For finite differences with element-specific experts, set `moe.mat_prob` to 0.
+HVP training requires a nonmagnetic model without atom exclusions.
 Each training and validation frame for this task needs a full `hessian` label in LMDB, flattened in row-major Cartesian order with the same atom order as `coord`.
 For a frame with `N` atoms, store `(3N)²` entries in eV/Å².
 
@@ -59,6 +59,9 @@ Set `num_probes` to a positive integer. This example uses two random sign vector
 `"hvp": {}` uses exact derivatives and one probe.
 For centered force differences, use `"hvp": {"method": "finite_difference", "displacement": 0.001}`.
 The displacement is a positive length in Å per Cartesian component. Both methods retain energy, force and virial supervision at the original coordinates.
+
+Finite differences require both displaced forces to come from the same energy function.
+Set `moe.mat_prob` to 0 for element-specific experts. In every Uni-Mol descriptor, set `dropout`, `emb_dropout`, `attention_dropout` and `activation_dropout` to 0.
 
 Training resamples the probes on each draw. Validation uses fixed probes per frame.
 The projected term always uses squared errors, even with MAE or Huber loss on other labels.

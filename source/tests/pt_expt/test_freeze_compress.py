@@ -33,6 +33,9 @@ from deepmd.pt_expt.export import (
     serialization,
     snapshot,
 )
+from deepmd.pt_expt.export.archive import (
+    restore_neighborhood,
+)
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
@@ -85,7 +88,7 @@ def test_freeze_missing_neighbor_statistics_explains_compression_command(
     tmp_path: Path,
 ) -> None:
     """Models needing data statistics point to the CLI that accepts them."""
-    checkpoint = _write_checkpoint(tmp_path / "model.pt", "dense")
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", "se_e2_a")
     output = tmp_path / "model.pte"
     with pytest.raises(ValueError, match="dp compress") as error:
         entrypoints.freeze(str(checkpoint), str(output), compress=True)
@@ -94,19 +97,19 @@ def test_freeze_missing_neighbor_statistics_explains_compression_command(
 
 
 @pytest.mark.parametrize(
-    ("disabled", "compress", "lower_kind"),
+    ("checkpoint_bounded", "compress", "lower_kind"),
     [(True, False, "auto"), (False, True, "auto"), (False, True, "nlist")],
 )
 @pytest.mark.cpu_ci
 def test_freeze_preserves_dpa1_neighborhood(
-    tmp_path: Path, disabled: bool, compress: bool, lower_kind: str
+    tmp_path: Path, checkpoint_bounded: bool, compress: bool, lower_kind: str
 ) -> None:
     """Compression preserves the neighborhood selected by the checkpoint or caller."""
     config = _config("dpa1")
     config["descriptor"].update(tebd_input_mode="strip", sel=1, precision="float64")
     model = get_model(config)
-    if disabled:
-        model.atomic_model.descriptor.disable_graph_lower()
+    if checkpoint_bounded:
+        restore_neighborhood(model, True)
     model.min_nbor_dist = 0.5
     checkpoint = tmp_path / "model.pt"
     wrapper = ModelState(model, model_params=config)
@@ -116,15 +119,14 @@ def test_freeze_preserves_dpa1_neighborhood(
     args = ["freeze", "-c", str(checkpoint), "-o", output, "--lower-kind", lower_kind]
     if compress:
         args.append("--compress")
-    if lower_kind == "nlist":
-        args.append("--atomic-virial")
     with mock.patch("deepmd.pt_expt.export.package.compile_programs", return_value={}):
         main(args)
     record = serialization.serialize_from_file(output)
-    bounded = disabled or lower_kind == "nlist"
-    assert record["lower_input_kind"] == ("nlist" if bounded else "graph")
+    bounded = checkpoint_bounded or lower_kind == "nlist"
+    assert record["lower_input_kind"] == "graph"
     assert record["bounded_neighbors"] is bounded
-    assert record["do_atomic_virial"] is (lower_kind == "nlist" or not bounded)
+    assert record["do_atomic_virial"] is True
+    assert record["supports_embedding"] is True
     assert ("compress" in record["model"]["descriptor"]) is compress
     assert record.get("auxiliary_tables", False) is compress
 

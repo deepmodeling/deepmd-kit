@@ -225,16 +225,24 @@ def _extend_coordinates(
     atype: Array,
     box: Array | None,
     rcut: float,
+    *,
+    n_sources: int | None = None,
 ) -> tuple[Array, Array, Array, Array]:
-    """Wrap local coordinates and append periodic images in extended-index order."""
+    """Wrap all centers, then append periodic images of the atom columns.
+
+    If ``n_sources`` is given, trailing columns hold queries. They share the
+    atoms' wrapping convention but never appear in the image table.
+    """
     xp = array_api_compat.array_namespace(coord, atype)
     nframes, nloc = atype.shape
     coord = xp.reshape(coord, (nframes, nloc, 3))
     if box is not None:
         box = xp.reshape(box, (nframes, 3, 3))
         coord = normalize_coord(coord, box)
+    if n_sources is not None and not 0 <= n_sources <= nloc:
+        raise ValueError(f"Expected 0 to {nloc} source columns, got {n_sources}.")
     extended_coord, extended_atype, mapping = extend_coord_with_ghosts(
-        coord, atype, box, rcut
+        coord[:, :n_sources, :], atype[:, :n_sources], box, rcut
     )
     extended_coord = xp.reshape(extended_coord, (nframes, extended_atype.shape[1], 3))
     return extended_coord, extended_atype, mapping, coord
@@ -612,9 +620,8 @@ class DefaultNeighborList(NeighborList):
         extended_coord, extended_atype, mapping, _ = _extend_coordinates(
             coord, atype, box, rcut
         )
-        # Types are distinguished in the lower interface, so keep them merged
-        # here.  The dense path remains faster for small systems; the spatial
-        # path avoids the nloc*nall distance matrix for larger supported arrays.
+        # Type quotas apply to the selected mixed row. The spatial path avoids
+        # the nloc*nall distance matrix for larger supported arrays.
         if _supports_cell_list(coord, nloc, periodic=box is not None):
             nlist = _build_neighbor_list_cell(
                 extended_coord,

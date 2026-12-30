@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Test legacy ZBL routing in the pt_expt model factory."""
+"""Test tabulated ZBL routing in the pt_expt model factory."""
 
 import unittest
 
+import torch
+
+from deepmd.dpmodel.model import DPZBLModel as NumPyDPZBLModel
 from deepmd.pt_expt.model import (
     DPZBLModel,
     get_model,
@@ -31,7 +34,7 @@ class TestGetModelZBL(unittest.TestCase):
                     "type": "dpa1",
                     "rcut_smth": 0.5,
                     "rcut": 4.0,
-                    "sel": 20,
+                    "sel": 1,
                     "neuron": [3, 6],
                     "axis_neuron": 2,
                     "attn": 4,
@@ -52,6 +55,23 @@ class TestGetModelZBL(unittest.TestCase):
         )
         self.assertIsInstance(model, DPZBLModel)
         self.assertEqual(model.atomic_model.smin_alpha, 0.37)
+
+        # Both the learned descriptor and the switch see one of two neighbors.
+        model = model.cpu().eval()
+        coord = torch.tensor(
+            [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.25, 0.0]]],
+            dtype=torch.float64,
+        )
+        atype = torch.tensor([[0, 1, 2]])
+        reference = NumPyDPZBLModel.deserialize(model.serialize())
+        expected = reference(coord.numpy(), atype.numpy())
+        actual = model(coord, atype)
+        torch.testing.assert_close(
+            actual["atom_energy"],
+            torch.from_numpy(expected["atom_energy"]),
+            rtol=1e-10,
+            atol=1e-10,
+        )
 
 
 if __name__ == "__main__":

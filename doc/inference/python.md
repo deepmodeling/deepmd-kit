@@ -27,8 +27,12 @@ For a standard energy model, `e` is the total energy in eV with shape
 and `v` is the virial in eV with shape `(nframes, 9)`. Forces follow the
 input atom order. Reuse the model instance across frames.
 
-For batched molecular dynamics and relaxation with graph models, see
+For batched molecular dynamics and relaxation with full neighborhoods, see
 [nvalchemi](../third-party/nvalchemi.md).
+
+For [atomic electron populations](../model/train-fitting-population.md#predict-populations),
+use `DeepPopulation`. For [electron density at query points](../model/train-fitting-density.md#predict-on-a-grid),
+use `DeepDensity` and supply the grid with the coordinates.
 
 ## Portable weights
 
@@ -59,7 +63,7 @@ the per-atom descriptor matrix. The command-line equivalent is
 descriptors = dp.eval_descriptor(coord, cell, atype)
 ```
 
-For models with graph support, [`eval_embedding`](embedding.md) returns
+For a compatible fitting network, [`eval_embedding`](embedding.md) returns
 the descriptor, per-atom feature and per-structure feature in one pass.
 Both methods accept `dtype="fp32"`, `"fp64"` or `"native"`.
 The default is `"native"` for descriptors and `"fp32"` for embeddings.
@@ -78,24 +82,25 @@ model_devi = calc_model_devi(coord, cell, atype, models)
 
 ## Choosing a neighbor search
 
-### Fixed-size neighbor lists
+### Bounded neighborhoods
 
-For a `.pt`, `.pt2` or `.pte` model with a fixed-size neighbor list, both
-`DeepPot` and the ASE calculator accept `nlist_backend`. The default,
-`"auto"`, selects an available search for the input batch. For a single
-frame it tries Vesin, then NV, then the native search. For multiple frames it
-tries NV, then Vesin, then the native search. Virtual-atom spin models
-accept `"auto"` and `"native"` and use the native
-search for both.
+For models that limit the neighbor count, such as [SE-R](../model/train-se-e2-r.md),
+use `nlist_backend` with `DeepPot` or the ASE calculator. Leave
+`neighbor_graph_method` at its default. The same options apply to `.pt`,
+`.pte` and `.pt2` files.
 
-Without an optional search library,
-the native extended-coordinate search has quadratic cost in the number of
-atoms (including periodic images).
+The default `nlist_backend="auto"` tries Vesin, then NV, then the native
+search for a single frame. For multiple frames it tries NV, then Vesin,
+then the native search. Virtual-atom spin models accept `"auto"` and
+`"native"` and use the native search for both.
+
+The native search has quadratic cost in the number of atoms, including
+periodic images.
 
 | `nlist_backend` | Neighbor search                                                                                                                                                                             |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `"auto"`        | Select by availability and frame count.                                                                                                                                                     |
-| `"native"`      | Use the native extended-coordinate builder for neighbor-list inputs.                                                                                                                        |
+| `"native"`      | Use the native all-pairs search.                                                                                                                                                            |
 | `"vesin"`       | Use Vesin's cell-list search, which scales as $O(N)$ at fixed density and cutoff. Install `vesin[torch]>=0.6`. Explicitly requesting Vesin without the Torch bindings raises `ImportError`. |
 | `"nv"`          | Use the CPU or CUDA search provided by `nvalchemi-toolkit-ops`.                                                                                                                             |
 
@@ -109,7 +114,7 @@ atoms.calc = DP(model="model.pt2", nlist_backend="vesin")
 
 Here `atoms` is an ASE `Atoms` object.
 
-To supply an external neighbor list for a fixed-size model, use
+To supply an external neighbor list for a bounded neighborhood, use
 {class}`ase.neighborlist.NewPrimitiveNeighborList` with the model cutoff.
 Leave `nlist_backend` at its default.
 
@@ -122,9 +127,10 @@ neighbor_list = NewPrimitiveNeighborList(
 dp = DeepPot("model.pt2", neighbor_list=neighbor_list)
 ```
 
-### Full neighbor graphs
+### Full neighborhoods
 
-For graph models, including DPA4/SeZM, DPA4.5 and DPA4C, use
+For models that include all eligible neighbors within the cutoff, such as
+[DPA4](../model/dpa4.md) and [DPA4C](../model/dpa4c.md), use
 `neighbor_graph_method` with `DeepPot` or the [ASE calculator](../third-party/ase.md#choose-a-neighbor-search).
 Leave `nlist_backend` at its default and omit `neighbor_list`.
 
@@ -133,7 +139,5 @@ dp = DeepPot("model.pt2", neighbor_graph_method="auto")
 ```
 
 The choices are `"auto"`, `"vesin"`, `"nv"`, `"cell"`, `"ase"` and `"dense"`.
-Every method includes all neighbors within the cutoff. The `"dense"` search
-checks all pairs and can require substantial memory for large systems.
-It keeps the full graph even when a fixed-size neighbor list would omit
-neighbors.
+All methods preserve the full neighborhood. The `"dense"` search checks all
+pairs and can require substantial memory for large systems.

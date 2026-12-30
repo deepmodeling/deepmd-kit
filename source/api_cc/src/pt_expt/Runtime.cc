@@ -4,6 +4,7 @@
 #include "DeepPotPTExpt.h"
 #include "DeepSpinPTExpt.h"
 #include "NativeSpinPTExpt.h"
+#include "TensorBackend.h"
 #include "modelPTExpt.h"
 
 namespace deepmd {
@@ -31,11 +32,19 @@ std::shared_ptr<DeepSpinBackend> load_spin(const std::string& model, int rank) {
   });
 }
 
+std::shared_ptr<DeepTensorBackend> load_tensor(const std::string& model,
+                                               int rank) {
+  return ptexpt::translate_error([&] {
+    ptexpt::ModelPackage package(model, rank);
+    return ptexpt::load_tensor(package);
+  });
+}
+
 }  // namespace
 }  // namespace deepmd
 
-extern "C" const deepmd::Runtime* deepmd_runtime_v1(int cxx_abi) noexcept {
+extern "C" const deepmd::Runtime* deepmd_runtime_v2(int cxx_abi) noexcept {
   static const deepmd::Runtime runtime{deepmd::load_potential,
-                                       deepmd::load_spin};
+                                       deepmd::load_spin, deepmd::load_tensor};
   return cxx_abi == deepmd::kRuntimeCxxAbi ? &runtime : nullptr;
 }

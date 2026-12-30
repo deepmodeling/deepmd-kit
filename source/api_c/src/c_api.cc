@@ -3,12 +3,14 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <type_traits>
 #include <vector>
 
 #include "DeepPot.h"
+#include "DeepTensor.h"
 #include "c_api_internal.h"
 #include "common.h"
 
@@ -1102,6 +1104,73 @@ static void DP_DeepPotComputeEdgesGPU_variant(DP_DeepPot* dp,
     dp->exception = std::string(ex.what());
   }
 }
+
+struct DP_DeepTensor {
+  std::unique_ptr<deepmd::DeepTensor> model;
+  std::string exception;
+};
+
+namespace {
+template <typename T>
+void compute_tensor(DP_DeepTensor* dt,
+                    int natoms,
+                    const T* coord,
+                    const int* atype,
+                    const T* cell,
+                    int nghost,
+                    const DP_Nlist* list,
+                    T* global_tensor,
+                    T* force,
+                    T* virial,
+                    T** atomic,
+                    T* atom_virial,
+                    int* size) {
+  if (atomic) {
+    *atomic = nullptr;
+  }
+  if (size) {
+    *size = 0;
+  }
+  if (!dt->model) {
+    return;
+  }
+  try {
+    if (natoms < 0 || nghost < 0 || nghost > natoms || (nghost && !list) ||
+        (natoms && (!coord || !atype))) {
+      throw deepmd::deepmd_exception(
+          "Expected 0 <= nghost <= natoms, coordinates and types for each "
+          "atom, and a neighbor list for ghost atoms.");
+    }
+    if (natoms > std::numeric_limits<int>::max() / dt->model->output_dim()) {
+      throw deepmd::deepmd_exception("Atomic tensor size exceeds int range.");
+    }
+    const auto xyz = input_values(coord, static_cast<std::size_t>(natoms) * 3);
+    const auto types = input_values(atype, natoms);
+    const auto box = input_values(cell, 9);
+    std::vector<T> g, f, v, a, av;
+    const deepmd::detail::TensorOutputs<T> out{
+        global_tensor ? &g : nullptr, force ? &f : nullptr,
+        virial ? &v : nullptr, atomic ? &a : nullptr,
+        atom_virial ? &av : nullptr};
+    dt->model->evaluate(out, xyz, types, box, nghost,
+                        list ? &list->nl : nullptr);
+    if (atomic) {
+      *atomic = new T[a.size()];
+      copy_result(*atomic, a);
+    }
+    if (size) {
+      *size = natoms * dt->model->output_dim();
+    }
+    copy_result(global_tensor, g);
+    copy_result(force, f);
+    copy_result(virial, v);
+    copy_result(atom_virial, av);
+    dt->exception.clear();
+  } catch (const std::exception& error) {
+    dt->exception = error.what();
+  }
+}
+}  // namespace
 
 extern "C" {
 
@@ -2580,6 +2649,180 @@ bool DP_DeepSpinModelDeviHasDefaultFParam(DP_DeepSpinModelDevi* dp) {
 
 const char* DP_DeepSpinModelDeviCheckOK(DP_DeepSpinModelDevi* dp) {
   return DP_DeepBaseModelDeviCheckOK(static_cast<DP_DeepBaseModelDevi*>(dp));
+}
+
+DP_DeepTensor* DP_NewDeepTensor(const char* model) {
+  return DP_NewDeepTensorWithParam(model, 0, nullptr);
+}
+
+DP_DeepTensor* DP_NewDeepTensorWithParam(const char* model,
+                                         int gpu_rank,
+                                         const char* reserved) {
+  auto* dt = new DP_DeepTensor;
+  if (!model || (reserved && *reserved)) {
+    dt->exception =
+        "Expected a .pt2 model path and an empty reserved argument.";
+    return dt;
+  }
+  try {
+    dt->model.reset(new deepmd::DeepTensor(model, gpu_rank));
+  } catch (const deepmd::deepmd_exception& error) {
+    dt->exception = error.what();
+  }
+  return dt;
+}
+
+void DP_DeleteDeepTensor(DP_DeepTensor* dt) { delete dt; }
+
+const char* DP_DeepTensorCheckOK(DP_DeepTensor* dt) {
+  return string_to_char(dt->exception);
+}
+
+const char* DP_DeepTensorGetTypeMap(DP_DeepTensor* dt) {
+  std::string names;
+  if (dt->model) {
+    dt->model->get_type_map(names);
+  }
+  return string_to_char(names);
+}
+
+double DP_DeepTensorGetCutoff(DP_DeepTensor* dt) {
+  return dt->model ? dt->model->cutoff() : 0;
+}
+
+int DP_DeepTensorGetNumbTypes(DP_DeepTensor* dt) {
+  return dt->model ? dt->model->numb_types() : 0;
+}
+
+int DP_DeepTensorGetOutputDim(DP_DeepTensor* dt) {
+  return dt->model ? dt->model->output_dim() : 0;
+}
+
+int DP_DeepTensorGetNumbSelTypes(DP_DeepTensor* dt) {
+  return dt->model ? dt->model->sel_types().size() : 0;
+}
+
+int* DP_DeepTensorGetSelTypes(DP_DeepTensor* dt) {
+  return dt->model ? const_cast<int*>(dt->model->sel_types().data()) : nullptr;
+}
+
+void DP_DeleteDouble(double* data) { delete[] data; }
+void DP_DeleteFloat(float* data) { delete[] data; }
+
+void DP_DeepTensorComputeTensor(DP_DeepTensor* dt,
+                                int natoms,
+                                const double* coord,
+                                const int* atype,
+                                const double* cell,
+                                double** atomic,
+                                int* size) {
+  compute_tensor<double>(dt, natoms, coord, atype, cell, 0, nullptr, nullptr,
+                         nullptr, nullptr, atomic, nullptr, size);
+}
+
+void DP_DeepTensorComputeTensorf(DP_DeepTensor* dt,
+                                 int natoms,
+                                 const float* coord,
+                                 const int* atype,
+                                 const float* cell,
+                                 float** atomic,
+                                 int* size) {
+  compute_tensor<float>(dt, natoms, coord, atype, cell, 0, nullptr, nullptr,
+                        nullptr, nullptr, atomic, nullptr, size);
+}
+
+void DP_DeepTensorComputeTensorNList(DP_DeepTensor* dt,
+                                     int natoms,
+                                     const double* coord,
+                                     const int* atype,
+                                     const double* cell,
+                                     int nghost,
+                                     const DP_Nlist* list,
+                                     double** atomic,
+                                     int* size) {
+  compute_tensor<double>(dt, natoms, coord, atype, cell, nghost, list, nullptr,
+                         nullptr, nullptr, atomic, nullptr, size);
+}
+
+void DP_DeepTensorComputeTensorNListf(DP_DeepTensor* dt,
+                                      int natoms,
+                                      const float* coord,
+                                      const int* atype,
+                                      const float* cell,
+                                      int nghost,
+                                      const DP_Nlist* list,
+                                      float** atomic,
+                                      int* size) {
+  compute_tensor<float>(dt, natoms, coord, atype, cell, nghost, list, nullptr,
+                        nullptr, nullptr, atomic, nullptr, size);
+}
+
+void DP_DeepTensorCompute(DP_DeepTensor* dt,
+                          int natoms,
+                          const double* coord,
+                          const int* atype,
+                          const double* cell,
+                          double* global_tensor,
+                          double* force,
+                          double* virial,
+                          double** atomic,
+                          double* atom_virial,
+                          int* size) {
+  compute_tensor<double>(dt, natoms, coord, atype, cell, 0, nullptr,
+                         global_tensor, force, virial, atomic, atom_virial,
+                         size);
+}
+
+void DP_DeepTensorComputef(DP_DeepTensor* dt,
+                           int natoms,
+                           const float* coord,
+                           const int* atype,
+                           const float* cell,
+                           float* global_tensor,
+                           float* force,
+                           float* virial,
+                           float** atomic,
+                           float* atom_virial,
+                           int* size) {
+  compute_tensor<float>(dt, natoms, coord, atype, cell, 0, nullptr,
+                        global_tensor, force, virial, atomic, atom_virial,
+                        size);
+}
+
+void DP_DeepTensorComputeNList(DP_DeepTensor* dt,
+                               int natoms,
+                               const double* coord,
+                               const int* atype,
+                               const double* cell,
+                               int nghost,
+                               const DP_Nlist* list,
+                               double* global_tensor,
+                               double* force,
+                               double* virial,
+                               double** atomic,
+                               double* atom_virial,
+                               int* size) {
+  compute_tensor<double>(dt, natoms, coord, atype, cell, nghost, list,
+                         global_tensor, force, virial, atomic, atom_virial,
+                         size);
+}
+
+void DP_DeepTensorComputeNListf(DP_DeepTensor* dt,
+                                int natoms,
+                                const float* coord,
+                                const int* atype,
+                                const float* cell,
+                                int nghost,
+                                const DP_Nlist* list,
+                                float* global_tensor,
+                                float* force,
+                                float* virial,
+                                float** atomic,
+                                float* atom_virial,
+                                int* size) {
+  compute_tensor<float>(dt, natoms, coord, atype, cell, nghost, list,
+                        global_tensor, force, virial, atomic, atom_virial,
+                        size);
 }
 
 void DP_PrintSummary(const char* c_pre) {

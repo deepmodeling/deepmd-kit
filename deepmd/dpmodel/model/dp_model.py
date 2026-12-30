@@ -51,14 +51,30 @@ from deepmd.dpmodel.sharing import (
 class DPModelBase:
     """Public predictions and fitting statistics shared by the backend models."""
 
+    full_graph_head = False
     output_kind: ClassVar[str | None] = None
     fitting_type: ClassVar[type[BaseFitting] | None] = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        atomic = self.atomic_model
+        # A full neighbor search uses the shared cutoff. A molecular descriptor
+        # reports a nominal radius for its complete frame of coordinates.
+        if atomic.requires_complete_frames() and atomic.requires_full_neighbor_list():
+            raise ValueError(
+                "A model cannot combine complete molecular frames with a full "
+                "neighbor list. Choose local terms that support a bounded "
+                "neighbor selection."
+            )
+        if atomic.requires_full_neighbor_list() and not (
+            atomic.mixed_types() and atomic.uses_graph_lower()
+        ):
+            raise ValueError(
+                "A model requiring a full neighbor list cannot include a "
+                "component that requires bounded neighbor selection."
+            )
         # A native-spin energy may own a linear composition with no single
         # fitting. Its learned components are validated when assembled.
-        atomic = self.atomic_model
         if (
             self.fitting_type is not None
             and isinstance(atomic, DPAtomicModel)
@@ -227,47 +243,7 @@ class DPModelBase:
             self.atomic_model.long_range.compute_input_stats(sampled_func)
 
 
-class DPModelCommon(DPModelBase):
-    """Expose predictions on extended atoms for neighbor-list backends."""
-
-    def call_lower(
-        self,
-        extended_coord: Array,
-        extended_atype: Array,
-        nlist: Array,
-        mapping: Array | None = None,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        do_atomic_virial: bool = False,
-        charge_spin: Array | None = None,
-        *,
-        comm_dict: dict | None = None,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, Array]:
-        """Evaluate a supplied neighbor list, retaining the extended derivative axes."""
-        result = self.call_common_lower(
-            extended_coord,
-            extended_atype,
-            nlist,
-            mapping,
-            fparam=fparam,
-            aparam=aparam,
-            do_atomic_virial=do_atomic_virial,
-            charge_spin=charge_spin,
-            comm_dict=comm_dict,
-            request=request,
-        )
-        return translate_output(
-            self.model_output_def(),
-            result,
-            model_output_kind(self),
-            local=False,
-            do_atomic_virial=do_atomic_virial,
-            request=request,
-        )
-
-
-class DPModel(DPModelCommon, Model, NativeOP, BaseModel):
+class DPModel(DPModelBase, Model, NativeOP, BaseModel):
     """Bind the shared model interface to the Array API implementation."""
 
     atomic_model_cls = DPAtomicModel

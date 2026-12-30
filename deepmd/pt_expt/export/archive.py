@@ -38,7 +38,7 @@ from deepmd.pt_expt.neighbor.canonical_graph import (
     CANONICAL_LOWER_KIND,
 )
 
-LOWER_INPUT_KINDS = frozenset({"nlist", "graph", CANONICAL_LOWER_KIND})
+LOWER_INPUT_KINDS = frozenset({"graph", CANONICAL_LOWER_KIND})
 
 # PyTorch decodes extra files as UTF-8. Nested programs contain binary ZIP data.
 PT2_EXTRA_PREFIX = "model/extra/"
@@ -55,7 +55,7 @@ def pt2_package_path(destination: str) -> Iterator[str]:
     with tempfile.TemporaryDirectory(
         dir=os.path.dirname(os.path.abspath(destination))
     ) as directory:
-        package = os.path.join(directory, "model" + Path(destination).suffix)
+        package = os.path.join(directory, "model.pt2")
         yield package
         os.replace(package, destination)
 
@@ -136,167 +136,49 @@ def decode_model_record(
     """Decode portable weights with the deployment program's neighborhood."""
     record = traverse_model_dict(json.loads(model_json), record_to_array)
     if metadata is not None:
-        # The portable record may describe a different source ABI. A .pte
-        # without either declaration uses a selected neighbor list.
-        record["lower_input_kind"] = metadata.get(
-            "lower_input_kind", record.get("lower_input_kind", "nlist")
-        )
-        record["bounded_neighbors"] = metadata.get(
-            "bounded_neighbors", bounded_neighbors(record)
-        )
+        # The executable defines the neighborhood and feature interface.
+        # Portable weights can have different defaults when used on their own.
+        record["lower_input_kind"] = metadata["lower_input_kind"]
+        record["bounded_neighbors"] = metadata["bounded_neighbors"]
         for key in ("auxiliary_tables", "supports_embedding"):
             if key in metadata:
                 record[key] = metadata[key]
     return record
 
 
-def _bind_pte_tables(
-    metadata: dict[str, Any],
-    model_json: str | bytes,
-    model_file: str,
-    program: torch.export.ExportedProgram | None = None,
-) -> None:
-    """Resolve unmarked tables from the constants of the actual program.
-
-    A type lookup traces as ordinary indexing, so neither the input layout
-    nor a search for tabulation operators identifies the executed network.
-    Both the table and its complete values survive in a lookup program.
-    """
-    if "bounded_neighbors" in metadata or "auxiliary_tables" in metadata:
-        return
-    if (
-        b'"compress"' if isinstance(model_json, bytes) else '"compress"'
-    ) not in model_json:
-        return
-
-    tables: list[torch.Tensor] = []
-
-    def collect(fields: dict) -> dict:
-        variables = fields.get("compress")
-        if isinstance(variables, dict):
-            values = variables.get("@variables", {})
-            for table in (
-                values.get("type_embd_data"),
-                *values.get("compress_data", ()),
-            ):
-                if isinstance(table, dict) and table.get("@is_variable"):
-                    array = record_to_array(table)
-                    if array.size:
-                        tables.append(torch.from_numpy(array))
-        return fields
-
-    json.loads(model_json, object_hook=collect)
-    if not tables:
-        return
-    if program is None:
-        from deepmd.pt_expt.kernels.utils import (
-            ensure_exported_kernels,
-        )
-
-        ensure_exported_kernels()
-        with torch.device("cpu"):
-            program = torch.export.load(model_file)
-    constants = (*program.state_dict.values(), *program.constants.values())
-    metadata["auxiliary_tables"] = not any(
-        isinstance(value, torch.Tensor)
-        and value.shape == table.shape
-        and torch.equal(value, table)
-        for table in tables
-        for value in constants
-    )
-
-
-def _bind_spin_metadata(
-    metadata: dict[str, Any], model_json: str | bytes, script: dict | None
-) -> None:
-    """Resolve the spin representation from physical model data."""
-    from deepmd.dpmodel.spin import (
-        Spin,
-        is_native_spin_scheme,
-    )
-
-    if metadata.get("spin_scheme") == "native":
-        return
-    if metadata.get("virtual_scale") is not None:
-        metadata["spin_scheme"] = "deepspin"
-        return
-    # A virtual-site program may store its offsets only in the construction
-    # parameters or the portable model. Its lower alone cannot identify spin.
-    spin = (script or {}).get("spin") or {}
-    scale = spin.get("virtual_scale")
-    native = is_native_spin_scheme(spin.get("scheme"))
-    if scale is None and not native and model_json:
-        model = json.loads(model_json)["model"]
-        native = model.get("type") == "native_spin"
-        scale = (model.get("spin") or {}).get("virtual_scale")
-    if native:
-        metadata["spin_scheme"] = "native"
-        return
-    if scale is None:
-        raise ValueError(
-            "Virtual-spin neighbor selection requires virtual_scale in "
-            "the archive metadata, model definition or portable weights."
-        )
-    metadata["spin_scheme"] = "deepspin"
-    sites = Spin(use_spin=metadata["use_spin"], virtual_scale=scale)
-    metadata["virtual_scale"] = sites.get_virtual_scale_mask().tolist()
-
-
-def _deployment_metadata(
-    raw: str | bytes,
-    model_file: str,
-    model_json: str | bytes,
-    script: dict | None,
-    *,
-    for_inference: bool,
-    program: torch.export.ExportedProgram | None = None,
-) -> dict[str, Any]:
-    """Resolve portable table usage and validate required program metadata."""
+def _deployment_metadata(raw: str | bytes, model_file: str) -> dict[str, Any]:
+    """Check the executable graph interface independently of portable weights."""
     suffix = Path(model_file).suffix
     label = f"Invalid {suffix} file '{model_file}'"
-    metadata = json.loads(raw) if raw else {}
+    metadata = json.loads(raw)
     if not isinstance(metadata, dict):
         raise ValueError(f"{label}: metadata.json must be an object")
-    if suffix == ".pte":
-        _bind_pte_tables(metadata, model_json, model_file, program)
-        if not for_inference:
-            return metadata
     kind = metadata.get("lower_input_kind")
     if not isinstance(kind, str) or kind not in LOWER_INPUT_KINDS:
         raise ValueError(
             f"{label}: expected lower_input_kind in {sorted(LOWER_INPUT_KINDS)}, got {kind!r}"
         )
-    if not isinstance(metadata.get("do_atomic_virial"), bool):
-        raise ValueError(
-            f"{label}: expected a boolean do_atomic_virial, got {metadata.get('do_atomic_virial')!r}"
-        )
-    if suffix == ".pte" and (
-        "output_kind" not in metadata or "full_neighbor_list" not in metadata
-    ):
-        from deepmd.pt_expt.export.metadata import (
-            collect_common_graph_metadata,
-        )
-        from deepmd.pt_expt.kernels.utils import (
-            kernel_target,
-        )
-
-        # A portable model can supply physical properties omitted from the
-        # program metadata. The lower alone cannot establish whether a finite
-        # neighbor limit preserves the model's predictions.
-        if not model_json:
-            raise ValueError(f"{label}: incomplete model interface requires model.json")
-        cpu = torch.device("cpu")
-        with cpu, kernel_target(cpu):
-            record = decode_model_record(model_json, metadata)
-            model = deserialize_export_model(record)
-            metadata = collect_common_graph_metadata(model, lower_kind=kind) | metadata
-    metadata["bounded_neighbors"] = bounded_neighbors(metadata)
-    if for_inference and metadata["bounded_neighbors"] != (kind == "nlist"):
-        raise ValueError(f"{label}: unsupported neighborhood for {kind!r} program")
-    if for_inference and metadata.get("is_spin"):
-        _bind_spin_metadata(metadata, model_json, script)
-    if kind == "nlist" and metadata.get("full_neighbor_list") is not False:
-        raise ValueError(f"{label}: a complete neighborhood requires a graph program")
+    flags = ["do_atomic_virial", "bounded_neighbors"]
+    if metadata.get("bounded_neighbors"):
+        if kind != "graph" or metadata.get("full_neighbor_list"):
+            raise ValueError(f"{label}: incompatible bounded graph declaration")
+        # A molecule with no local descriptor consumes coordinates alone.
+        if "graph_selection_limit" in metadata or not metadata.get("graph_reads_coord"):
+            limit = metadata.get("graph_selection_limit")
+            if type(limit) is not int or limit < 0:
+                raise ValueError(f"{label}: invalid graph_selection_limit {limit!r}")
+            flags.extend(("graph_reads_displacements", "graph_reads_sources"))
+    for key in flags:
+        if not isinstance(metadata.get(key), bool):
+            raise ValueError(
+                f"{label}: expected a boolean {key}, got {metadata.get(key)!r}"
+            )
+    if metadata.get("is_spin"):
+        scheme = metadata.get("spin_scheme")
+        if scheme not in ("native", "deepspin"):
+            raise ValueError(f"{label}: invalid spin_scheme {scheme!r}")
+        if (scheme == "deepspin") != ("virtual_scale" in metadata):
+            raise ValueError(f"{label}: virtual_scale is required only for deepspin")
     if metadata.get("graph_main_halo") and metadata.get("has_comm_artifact"):
         raise ValueError(f"{label}: conflicting primary and separate halo programs")
     return metadata
@@ -315,11 +197,10 @@ def _pte_extra_prefix(names: set[str], model_file: str) -> str:
 
 
 def read_archive(model_file: str, *, for_inference: bool = False) -> ArchiveRecords:
-    """Read deployment records, consulting a program only for unmarked tables.
+    """Read the graph interface and portable weights without loading a program.
 
-    Conversion requires portable weights. A .pte can omit deployment metadata,
-    whereas the .pt2 metadata identifies its compiled lower. Inference accepts
-    packages without weights and reads declared nested programs in the same pass.
+    Conversion requires the weights. Inference accepts packages without
+    weights and reads declared nested programs in the same pass.
     """
     suffix = Path(model_file).suffix
     with zipfile.ZipFile(model_file) as archive:
@@ -338,14 +219,10 @@ def read_archive(model_file: str, *, for_inference: bool = False) -> ArchiveReco
                 )
             return data
 
-        require_metadata = for_inference or suffix == ".pt2"
-        raw = read(prefix + "metadata.json", required=require_metadata)
+        metadata = _deployment_metadata(read(prefix + "metadata.json"), model_file)
         model = read(prefix + "model.json", required=not for_inference)
         raw_script = read(prefix + "model_def_script.json", required=False)
         script = json.loads(raw_script) if raw_script else None
-        metadata = _deployment_metadata(
-            raw, model_file, model, script, for_inference=for_inference
-        )
 
         checkpoint = None
         charge_state = None
@@ -372,21 +249,15 @@ def read_archive(model_file: str, *, for_inference: bool = False) -> ArchiveReco
 def load_pte(model_file: str) -> tuple[torch.export.ExportedProgram, ArchiveRecords]:
     """Load an inference program and its deployment records with CPU storage staging."""
     extra = {"model.json": "", "model_def_script.json": "", "metadata.json": ""}
-    # The caller's default device must not affect raw storage reconstruction.
-    with torch.device("cpu"):
-        program = torch.export.load(model_file, extra_files=extra)
+    # PyTorch accepts a .pt2 path or a seekable stream. Stage the raw
+    # storage on CPU independently of the caller's default device.
+    with open(model_file, "rb") as stream, torch.device("cpu"):
+        program = torch.export.load(stream, extra_files=extra)
     if not extra["metadata.json"]:
         raise ValueError(f"Invalid .pte file '{model_file}': missing 'metadata.json'")
     raw_script = extra["model_def_script.json"]
     script = json.loads(raw_script) if raw_script else None
-    metadata = _deployment_metadata(
-        extra["metadata.json"],
-        model_file,
-        extra["model.json"],
-        script,
-        for_inference=True,
-        program=program,
-    )
+    metadata = _deployment_metadata(extra["metadata.json"], model_file)
     return program, ArchiveRecords(metadata, extra["model.json"], script)
 
 
@@ -394,44 +265,54 @@ def deserialize_export_weights(
     record: dict, *, restore_network: bool = False
 ) -> torch.nn.Module:
     """Load the embedding weights before applying a program's neighbor selection."""
-    data = (
-        network_record(record["model"]) if restore_network else execution_model(record)
-    )
-    if data.get("type") == "spin_ener":
-        from deepmd.pt_expt.model.spin_model import (
-            SpinModel,
-        )
-
-        return SpinModel.deserialize(data)
-
     from deepmd.pt_expt.model.model import (
         BaseModel,
     )
 
-    return BaseModel.deserialize(data)
+    data = (
+        network_record(record["model"]) if restore_network else execution_model(record)
+    )
+    model = BaseModel.deserialize(data)
+    # A portable record can restrict feature access. The restriction belongs
+    # to the restored model even when a caller later requests another layout.
+    declared = record.get("supports_embedding")
+    if declared is not None and not isinstance(declared, bool):
+        raise ValueError("Expected a boolean 'supports_embedding' in the model record.")
+    if declared is False:
+        model.embedding_enabled = False
+    return model
 
 
-def bind_export_neighborhood(model: torch.nn.Module, record: dict) -> bool | None:
-    """Apply and return the source program's selection, if declared."""
+def restore_neighborhood(model: torch.nn.Module, bounded: bool | None) -> None:
+    """Apply a program's selection to the head before folding or tabulation."""
+    from deepmd.dpmodel.model.base_model import (
+        model_uses_bounded_neighbors,
+    )
     from deepmd.pt_expt.descriptor.base_descriptor import (
         GraphLowerState,
     )
-    from deepmd.pt_expt.model.graph_lower import (
-        model_uses_bounded_neighbors,
-    )
 
-    kind = record.get("lower_input_kind")
-    if kind not in (None, "auto") and kind not in LOWER_INPUT_KINDS:
-        raise ValueError(f"Unsupported lower_input_kind {kind!r}.")
-    bounded = bounded_neighbors(record)
-    if bounded is not None and bounded != model_uses_bounded_neighbors(model):
-        # An explicit program may override the source model's default.
-        # Preserve independent child choices when the composition already
-        # evaluates the declared neighborhood.
+    # A composition can already have the declared neighborhood with
+    # independent child choices. Only an explicit override needs rebinding.
+    if bounded is None or bounded == model_uses_bounded_neighbors(model):
+        return
+    if bounded and model.atomic_model.requires_full_neighbor_list():
+        raise ValueError(
+            f"{type(model).__name__} requires all neighbors within the cutoff "
+            "and cannot use lower_kind='nlist'."
+        )
+    if bounded:
         for descriptor in model.modules():
-            if isinstance(descriptor, GraphLowerState):
-                descriptor.restore_neighborhood(bounded)
-    return bounded
+            if (
+                isinstance(descriptor, GraphLowerState)
+                and descriptor.uses_graph_lower()
+            ):
+                descriptor.disable_graph_lower()
+    if bounded != model_uses_bounded_neighbors(model):
+        neighborhood = "bounded" if bounded else "full"
+        raise ValueError(
+            f"{type(model).__name__} cannot evaluate the recorded {neighborhood} neighborhood."
+        )
 
 
 def deserialize_export_model(
@@ -442,8 +323,9 @@ def deserialize_export_model(
     The executable uses its declared embedding and neighborhood. Training
     and tabulation restore the underlying network and unfused fitting offsets instead.
     """
+    bounded = bounded_neighbors(record)
     model = deserialize_export_weights(record, restore_network=restore_network)
-    bind_export_neighborhood(model, record)
+    restore_neighborhood(model, bounded)
     if restore_network:
         _restore_training_bias(model, record)
     return model

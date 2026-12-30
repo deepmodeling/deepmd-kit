@@ -28,11 +28,27 @@ from deepmd.dpmodel.fitting.unimol_pretrain import (
 from deepmd.dpmodel.loss.unimol import (
     UniMolLoss,
 )
+from deepmd.pt_expt.execution.graph import (
+    forward_graph,
+)
+from deepmd.pt_expt.export.archive import (
+    load_pte,
+)
+from deepmd.pt_expt.export.serialization import (
+    deserialize_to_file,
+)
 from deepmd.pt_expt.model import (
     get_model,
 )
+from deepmd.pt_expt.runtime.env import (
+    DEVICE,
+)
 from deepmd.utils.argcheck import (
     normalize,
+)
+
+from ..export_helpers import (
+    check_graph_program,
 )
 
 GOLDEN = os.path.join(
@@ -62,23 +78,19 @@ class TestUniMolPtExpt(unittest.TestCase):
         cls.n_real = (cls.golden["input/src_tokens"] != 0).sum(axis=1) - 2
         cls.type_map = [*UNIMOL_ELEMENTS, "[MASK]"]
 
-    def inputs(self):
+    def inputs(self) -> tuple[torch.Tensor, torch.Tensor]:
         vocab = unimol_vocabulary()
         type_of = {sym: i for i, sym in enumerate(self.type_map)}
         src_tokens = self.golden["input/src_tokens"]
         src_coord = self.golden["input/src_coord"].astype(np.float64)
         nf, nloc = len(self.n_real), int(self.n_real.max())
         coord = np.zeros((nf, nloc, 3))
-        atype = np.zeros((nf, nloc), dtype=np.int64)
-        nlist = np.full((nf, nloc, nloc - 1), -1, dtype=np.int64)
+        atype = np.full((nf, nloc), -1, dtype=np.int64)
         for f in range(nf):
             n = int(self.n_real[f])
             coord[f, :n] = src_coord[f, 1 : n + 1]
             atype[f, :n] = [type_of[vocab[t]] for t in src_tokens[f, 1 : n + 1]]
-            for i in range(n):
-                others = [j for j in range(n) if j != i]
-                nlist[f, i, : len(others)] = others
-        return coord, atype, nlist
+        return torch.as_tensor(coord), torch.as_tensor(atype)
 
     def config(self, nloc, single_precision_basis: bool = True):
         return {
@@ -193,7 +205,7 @@ class TestUniMolPtExpt(unittest.TestCase):
         return model
 
     def test_registered_path_builds(self) -> None:
-        coord, _, _ = self.inputs()
+        coord, _ = self.inputs()
         model = self.build_torch_model(coord.shape[1])
         self.assertIsInstance(model, torch.nn.Module)
         self.assertEqual(type(model).__name__, "UniMolPretrainModel")
@@ -219,7 +231,7 @@ class TestUniMolPtExpt(unittest.TestCase):
         """
         import copy
 
-        coord, atype, nlist = self.inputs()
+        coord, atype = self.inputs()
         config = copy.deepcopy(self.config(coord.shape[1]))
         for part in ("descriptor", "fitting_net"):
             config["model"][part]["precision"] = "float32"
@@ -229,11 +241,7 @@ class TestUniMolPtExpt(unittest.TestCase):
         # loading weights, which quietly moves the model; this one keeps the
         # model where it was built, so the inputs go to it.
         device = next(model.parameters()).device
-        out = model.forward_lower(
-            torch.as_tensor(coord, device=device),
-            torch.as_tensor(atype, device=device),
-            torch.as_tensor(nlist, device=device),
-        )
+        out = forward_graph(model, coord.to(device), atype.to(device))
         for name in ("token_logits", "coord_update", "pair_dist"):
             with self.subTest(output=name):
                 self.assertTrue(torch.isfinite(out[name]).all())
@@ -295,23 +303,12 @@ class TestUniMolPtExpt(unittest.TestCase):
         sits at exactly zero and would compare equal either way, proving
         nothing.
         """
-        coord, atype, nlist = self.inputs()
-        # A padded row is marked by a negative type, which is how a mixed-size
-        # batch reaches the model (deepmd/data/lmdb/reader.py). Padding
-        # it with type 0 instead would make the short frames look full of
-        # carbon, and this test would prove nothing.
-        atype = atype.copy()
-        for frame in range(atype.shape[0]):
-            atype[frame, int(self.n_real[frame]) :] = -1
+        coord, atype = self.inputs()
         nloc = coord.shape[1]
         model = self.build_torch_model(nloc)
-        out = model.forward_lower(
-            torch.as_tensor(coord),
-            torch.as_tensor(atype),
-            torch.as_tensor(nlist),
-        )
-        self.assertIn("mask", out)
+        out = forward_graph(model, coord, atype)
         mask = out["mask"]
+        torch.testing.assert_close(mask.bool(), atype >= 0)
         value = out["delta_pair_norm"].detach()
 
         short = [f for f in range(mask.shape[0]) if int(mask[f].sum()) < nloc]
@@ -344,15 +341,14 @@ class TestUniMolPtExpt(unittest.TestCase):
         node representation. Turning that off isolates the two implementations
         from each other, and then they agree to fp64 rounding.
         """
-        coord, atype, nlist = self.inputs()
+        coord, atype = self.inputs()
+        # The distance head predicts the padding columns within a sequence.
+        # Only columns beyond the input width plus BOS and EOS are zero-filled.
+        coord = torch.nn.functional.pad(coord, (0, 0, 0, 1), value=torch.nan)
+        atype = torch.nn.functional.pad(atype, (0, 1), value=-1)
         nloc = coord.shape[1]
         model = self.build_torch_model(nloc, single_precision_basis=False)
-        ret = model.forward_lower(
-            torch.as_tensor(coord.reshape(len(self.n_real), -1)),
-            torch.as_tensor(atype),
-            torch.as_tensor(nlist),
-            None,
-        )
+        ret = model(coord, atype)
 
         cfg = normalize(self.config(nloc, single_precision_basis=False))["model"]
         descriptor = DescrptUniMolDP(
@@ -365,13 +361,16 @@ class TestUniMolPtExpt(unittest.TestCase):
             **{k: v for k, v in cfg["fitting_net"].items() if k != "type"},
         )
         self.load_weights(descriptor, fitting, torch_backend=False)
-        reference = fitting.call_tokens(descriptor.forward_tokens(coord, atype, nlist))
+        reference = fitting.call_tokens(
+            descriptor.forward_tokens(coord.numpy(), atype.numpy())
+        )
+        real = (atype >= 0).numpy()
 
         for key in ("token_logits", "coord_update", "pair_dist"):
             with self.subTest(output=key):
                 np.testing.assert_allclose(
                     ret[key].detach().cpu().numpy(),
-                    np.asarray(reference[key]),
+                    np.where(real[..., None], reference[key], 0.0),
                     rtol=1e-12,
                     atol=1e-12,
                 )
@@ -382,7 +381,7 @@ class TestUniMolPtExpt(unittest.TestCase):
             with self.subTest(output=key):
                 np.testing.assert_allclose(
                     ret[key].detach().cpu().numpy(),
-                    np.asarray(reference[key]),
+                    np.where(real[..., None], reference[key], 0.0),
                     rtol=1e-6,
                     atol=1e-8,
                 )
@@ -394,24 +393,18 @@ class TestUniMolPtExpt(unittest.TestCase):
         the stack. It is recorded here so that the looser tolerance elsewhere
         has a stated cause rather than being tuned until tests pass.
         """
-        coord, atype, nlist = self.inputs()
+        coord, atype = self.inputs()
         nloc = coord.shape[1]
         exact = self.build_torch_model(nloc, single_precision_basis=False)
         upstream_like = self.build_torch_model(nloc, single_precision_basis=True)
-        args = (
-            torch.as_tensor(coord.reshape(len(self.n_real), -1)),
-            torch.as_tensor(atype),
-            torch.as_tensor(nlist),
-            None,
-        )
-        a = exact.forward_lower(*args)["token_logits"].detach().cpu().numpy()
-        b = upstream_like.forward_lower(*args)["token_logits"].detach().cpu().numpy()
-        gap = np.abs(a - b).max() / np.abs(a).max()
+        a = forward_graph(exact, coord, atype)["token_logits"].detach()
+        b = forward_graph(upstream_like, coord, atype)["token_logits"].detach()
+        gap = (a - b).abs().max() / a.abs().max()
         self.assertLess(gap, 1e-5)
         self.assertGreater(gap, 1e-12)
 
     def test_objective_matches_upstream(self) -> None:
-        coord, atype, _ = self.inputs()
+        coord, atype = self.inputs()
         nloc = coord.shape[1]
         model = self.build_torch_model(nloc)
         atoms = slice(1, nloc + 1)
@@ -423,10 +416,7 @@ class TestUniMolPtExpt(unittest.TestCase):
                 self.golden["target/coord_target"][:, atoms], dtype=torch.float64
             ),
         }
-        coord, atype = torch.as_tensor(coord), torch.as_tensor(atype)
-        padding = torch.arange(nloc) >= torch.as_tensor(self.n_real)[:, None]
-        coord[padding] = torch.nan
-        atype[padding] = -1
+        coord[atype < 0] = torch.nan
         # Atom rows follow the input order. Distance columns index the compact
         # sequence even when padding separates two atoms in the same molecule.
         frame = int(self.n_real.argmin())
@@ -462,24 +452,18 @@ class TestUniMolPtExpt(unittest.TestCase):
 
     def test_dropout_is_active_only_in_training(self) -> None:
         """Uni-Mol regularises with dropout at three sites; deepmd had none."""
-        coord, atype, nlist = self.inputs()
+        coord, atype = self.inputs()
         model = self.build_torch_model(coord.shape[1])
-        args = (
-            torch.as_tensor(coord.reshape(len(self.n_real), -1)),
-            torch.as_tensor(atype),
-            torch.as_tensor(nlist),
-            None,
-        )
         model.eval()
-        first = model.forward_lower(*args)["token_logits"].detach().clone()
-        second = model.forward_lower(*args)["token_logits"].detach()
+        first = forward_graph(model, coord, atype)["token_logits"].detach().clone()
+        second = forward_graph(model, coord, atype)["token_logits"].detach()
         torch.testing.assert_close(first, second, rtol=0, atol=0)
 
         model.train()
         torch.manual_seed(0)
-        a = model.forward_lower(*args)["token_logits"].detach()
+        a = forward_graph(model, coord, atype)["token_logits"].detach()
         torch.manual_seed(1)
-        b = model.forward_lower(*args)["token_logits"].detach()
+        b = forward_graph(model, coord, atype)["token_logits"].detach()
         self.assertFalse(bool(torch.allclose(a, b)))
         model.eval()
 
@@ -506,43 +490,61 @@ class TestUniMolPtExpt(unittest.TestCase):
             layer.self_attn.dropout = 0.0
         quiet.train()
         torch.manual_seed(0)
-        c = quiet.forward_lower(*args)["token_logits"].detach()
+        c = forward_graph(quiet, coord, atype)["token_logits"].detach()
         torch.manual_seed(1)
-        d = quiet.forward_lower(*args)["token_logits"].detach()
+        d = forward_graph(quiet, coord, atype)["token_logits"].detach()
         torch.testing.assert_close(c, d, rtol=0, atol=0)
         quiet.eval()
 
-    def test_upper_path_builds_its_own_neighbour_list(self) -> None:
-        """What a user actually calls: coordinates and types, no neighbour list."""
-        coord, atype, _ = self.inputs()
+    def test_molecular_batches(self) -> None:
+        """Physical rows keep their order and their own molecule's token columns."""
+        coord, atype = self.inputs()
         model = self.build_torch_model(coord.shape[1])
-        small = 12
-        ret = model.forward(
-            torch.as_tensor(coord[:1, :small].reshape(1, -1)),
-            torch.as_tensor(atype[:1, :small]),
-            None,
-        )
-        self.assertEqual(tuple(ret["token_logits"].shape), (1, small, SMALL["vocab"]))
-        self.assertEqual(tuple(ret["coord_update"].shape), (1, small, 3))
-        self.assertEqual(tuple(ret["mask"].shape), (1, small))
+        valid = atype >= 0
+        counts = valid.sum(dim=1)
+        padded = model(coord.flatten(1), atype)
+        flat = forward_graph(model, coord[valid], atype[valid], n_node=counts)
+        torch.testing.assert_close(flat["n_node"], counts)
+        for name, value in padded.items():
+            with self.subTest(output=name):
+                torch.testing.assert_close(flat[name], value[valid])
 
-    def test_periodic_cell_is_refused(self) -> None:
-        """A cell has to be caught here, before the neighbour list is built.
+    def test_molecular_export(self) -> None:
+        """One program accepts padded batches and both sequence length limits."""
+        model = self.build_torch_model(5).to(DEVICE)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "model.pte")
+            deserialize_to_file(path, {"model": model.serialize()})
+            program, records = load_pte(path)
+        loaded = program.module()
+        coord, atype = self.inputs()
+        coord, atype = coord[:, :5].to(DEVICE), atype[:, :5].to(DEVICE)
+        atype[1, 1] = -1
+        for frames, width in ((2, 5), (1, 2)):
+            with self.subTest(frames=frames, width=width):
+                check_graph_program(
+                    model,
+                    loaded,
+                    records.metadata,
+                    coord[:frames, :width],
+                    atype[:frames, :width],
+                )
 
-        The descriptor has no cut-off, so a cell would send the neighbour-list
-        builder looking for an astronomical number of periodic images and the
-        run would die on allocation rather than on a readable error.
-        """
-        coord, atype, _ = self.inputs()
+    def test_molecular_input_limits(self) -> None:
+        """Periodic systems and frames with fewer than two atoms are unsupported."""
+        coord, atype = self.inputs()
         model = self.build_torch_model(coord.shape[1])
-        small = 8
-        box = torch.eye(3, dtype=torch.float64).reshape(1, 9) * 20.0
+        box = torch.eye(3, dtype=coord.dtype).reshape(1, 9) * 20.0
         with self.assertRaisesRegex(ValueError, "periodic"):
-            model.forward(
-                torch.as_tensor(coord[:1, :small].reshape(1, -1)),
-                torch.as_tensor(atype[:1, :small]),
-                box.to(next(model.parameters()).device),
-            )
+            model(coord[:1], atype[:1], box)
+        with self.assertRaisesRegex(ValueError, "periodic"):
+            forward_graph(model, coord[:1], atype[:1], box)
+        for size in (0, 1):
+            with (
+                self.subTest(size=size),
+                self.assertRaisesRegex(ValueError, "2 real atoms"),
+            ):
+                forward_graph(model, coord[:1, :size], atype[:1, :size])
 
     def test_coordinate_derivatives(self) -> None:
         """Self pairs and coincident virtual tokens have zero distance derivatives."""
@@ -586,14 +588,9 @@ class TestUniMolPtExpt(unittest.TestCase):
             torch.testing.assert_close(value, derivative, atol=1e-8, rtol=1e-6)
 
     def test_gradients_flow(self) -> None:
-        coord, atype, nlist = self.inputs()
+        coord, atype = self.inputs()
         model = self.build_torch_model(coord.shape[1])
-        ret = model.forward_lower(
-            torch.as_tensor(coord.reshape(len(self.n_real), -1)),
-            torch.as_tensor(atype),
-            torch.as_tensor(nlist),
-            None,
-        )
+        ret = forward_graph(model, coord, atype)
         ret["token_logits"].sum().backward()
         named = dict(model.named_parameters())
         # The heads alone would satisfy "some parameter has a gradient", so the

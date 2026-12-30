@@ -19,6 +19,10 @@ from deepmd.dpmodel.neighbor.graph import (
     frame_id_from_n_node,
 )
 
+from .graph_cases import (
+    atomic_energy_reference,
+)
+
 
 def test_frame_id_ragged():
     fid = frame_id_from_n_node(np.array([3, 5, 2], dtype=np.int64))  # N=10
@@ -206,12 +210,7 @@ def _ener_model_ragged(sel=(200,)):
 
 
 def test_rectangular_free_view_equivalence():
-    """GATE: rectangular nf=2, nloc=5 graph path == legacy dense path bit-identical.
-
-    Proves the flat-N rewrite does not perturb the rectangular special case.
-    public call_common with neighbor_graph_method='dense' must match 'legacy'
-    on energy / energy_redu / mask at rtol/atol 1e-12 (non-binding sel=[200]).
-    """
+    """Unpack two equal-size frames and compare each with its atomic reference."""
     nf, nloc = 2, 5
     rng = np.random.default_rng(7)
     coord = rng.normal(size=(nf, nloc, 3)) * 1.5
@@ -219,14 +218,14 @@ def test_rectangular_free_view_equivalence():
     box = np.tile(np.eye(3).reshape(1, 9) * 20.0, (nf, 1))  # large PBC box
     model = _ener_model_ragged(sel=[200])  # non-binding sel
     g = model.call_common(coord, atype, box, neighbor_graph_method="dense")
-    d = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    d = atomic_energy_reference(model, coord, atype, box)
     for k in ("energy", "energy_redu", "mask"):
         np.testing.assert_allclose(
             np.asarray(g[k]),
             np.asarray(d[k]),
             rtol=1e-12,
             atol=1e-12,
-            err_msg=f"graph vs legacy mismatch for key '{k}'",
+            err_msg=f"graph vs atomic reference mismatch for key '{k}'",
         )
 
 

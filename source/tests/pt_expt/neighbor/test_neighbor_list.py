@@ -245,10 +245,9 @@ ALL_MODELS = {
     "hybrid": model_hybrid,
 }
 
-# Smooth DPA1 attention includes padded slots in the dense softmax but
-# only physical neighbors in the graph softmax. This affects concat and
-# strip embeddings. DPA2 compensates for padding and retains the tight bound.
-KNOWN_GRAPH_DENSE_DIVERGENT = {"dpa1_smooth", "se_atten_v2"}
+# Smooth DPA1 attention includes vacant keys only on bounded graphs.
+# DPA2 compensates for padding and retains the tighter bound.
+VACANCY_SENSITIVE_ATTENTION = {"dpa1_smooth", "se_atten_v2"}
 
 
 def _system(
@@ -464,7 +463,7 @@ def test_pt_expt_equivalence(name: str, periodic: bool, multiframe: bool) -> Non
     positions = torch.as_tensor(coord, device=env.DEVICE)
     types = torch.as_tensor(atype, device=env.DEVICE)
     cell = torch.as_tensor(box, device=env.DEVICE) if periodic else None
-    dense = model(
+    bounded = model(
         positions.clone().requires_grad_(),
         types,
         box=cell,
@@ -480,7 +479,7 @@ def test_pt_expt_equivalence(name: str, periodic: bool, multiframe: bool) -> Non
     )
     for key in ("energy", "atom_energy", "force", "virial", "atom_virial"):
         torch.testing.assert_close(
-            dense[key], vesin[key], rtol=1e-9, atol=1e-9, msg=f"{name} {key}"
+            bounded[key], vesin[key], rtol=1e-9, atol=1e-9, msg=f"{name} {key}"
         )
 
     if periodic and not multiframe:
@@ -488,9 +487,9 @@ def test_pt_expt_equivalence(name: str, periodic: bool, multiframe: bool) -> Non
             positions.clone().requires_grad_(), types, box=cell, do_atomic_virial=True
         )
         rtol, atol = (
-            (1e-3, 3e-5) if name in KNOWN_GRAPH_DENSE_DIVERGENT else (1e-10, 1e-12)
+            (1e-3, 3e-5) if name in VACANCY_SENSITIVE_ATTENTION else (1e-10, 1e-12)
         )
         for key in ("energy", "force", "virial"):
             torch.testing.assert_close(
-                default[key], dense[key], rtol=rtol, atol=atol, msg=f"{name} {key}"
+                default[key], bounded[key], rtol=rtol, atol=atol, msg=f"{name} {key}"
             )

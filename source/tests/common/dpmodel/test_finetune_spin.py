@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for dpmodel spin model finetune: _get_spin_sampled_func, change_out_bias, change_type_map."""
+"""Physical labels and virtual-site inputs during spin-model fine-tuning."""
 
 import copy
 import unittest
@@ -72,9 +72,14 @@ def _make_spin_model(
     )
 
     CM = make_model(DPAtomicModel, T_Bases=(NativeOP, BaseModel))
-    backbone = CM(descriptor, fitting, type_map=type_map_backbone)
-
     spin = Spin(use_spin=use_spin, virtual_scale=virtual_scale)
+    backbone = CM(
+        descriptor,
+        fitting,
+        type_map=type_map_backbone,
+        pair_exclude_types=spin.get_pair_exclude_types(),
+        atom_exclude_types=spin.get_atom_exclude_types(),
+    )
     return SpinModel(backbone_model=backbone, spin=spin)
 
 
@@ -108,71 +113,6 @@ def _make_sample_data(
     ]
 
 
-class TestSpinModelGetSpinSampledFunc(unittest.TestCase):
-    """Test _get_spin_sampled_func correctly transforms spin data (dpmodel)."""
-
-    def setUp(self) -> None:
-        self.type_map = ["Ni", "O"]
-        self.model = _make_spin_model(
-            type_map=self.type_map,
-            use_spin=[True, False],
-            virtual_scale=[0.3140],
-            sel=[10, 10],
-        )
-        self.rng = np.random.RandomState(GLOBAL_SEED)
-
-    def test_spin_data_transformation(self) -> None:
-        nframes, nloc, ntypes = 2, 6, 2
-        sampled = _make_sample_data(nframes, nloc, ntypes, self.rng)
-
-        def sampled_func() -> list[dict]:
-            return sampled
-
-        spin_sampled_func = self.model._get_spin_sampled_func(sampled_func)
-        spin_sampled = spin_sampled_func()
-
-        for i, sys_data in enumerate(spin_sampled):
-            original = sampled[i]
-            # coord should be doubled (real + virtual)
-            assert sys_data["coord"].shape[1] == 2 * nloc
-            # atype should be doubled
-            assert sys_data["atype"].shape[1] == 2 * nloc
-            # spin should not be in the transformed data
-            assert "spin" not in sys_data
-            # energy should be preserved
-            np.testing.assert_array_equal(sys_data["energy"], original["energy"])
-            # natoms should be transformed correctly
-            natoms = original["natoms"]
-            expected_natoms = np.concatenate(
-                [2 * natoms[:, :2], natoms[:, 2:], natoms[:, 2:]], axis=-1
-            )
-            np.testing.assert_array_equal(sys_data["natoms"], expected_natoms)
-
-    def test_coord_values(self) -> None:
-        """Verify virtual coordinates = real + spin * virtual_scale."""
-        nframes, nloc, ntypes = 1, 4, 2
-        sampled = _make_sample_data(nframes, nloc, ntypes, self.rng)
-
-        spin_sampled = self.model._get_spin_sampled_func(lambda: sampled)()
-
-        original = sampled[0]
-        transformed = spin_sampled[0]
-        coord = original["coord"]  # (nframes, nloc, 3)
-        spin = original["spin"]
-        atype = original["atype"]
-        virtual_scale_mask = self.model.virtual_scale_mask
-
-        # Real coords should be unchanged
-        np.testing.assert_array_equal(transformed["coord"][:, :nloc], coord)
-        # Virtual coords = real + spin * scale
-        expected_virtual = coord + spin * virtual_scale_mask[atype].reshape(
-            nframes, nloc, 1
-        )
-        np.testing.assert_allclose(
-            transformed["coord"][:, nloc:], expected_virtual, atol=1e-12
-        )
-
-
 class TestSpinModelChangeOutBias(unittest.TestCase):
     """Test change_out_bias for dpmodel SpinModel."""
 
@@ -186,22 +126,33 @@ class TestSpinModelChangeOutBias(unittest.TestCase):
         )
         self.rng = np.random.RandomState(GLOBAL_SEED)
 
-    def test_change_out_bias_runs(self) -> None:
-        """Test that change_out_bias does not raise with spin model."""
-        sampled = _make_sample_data(2, 6, 2, self.rng)
-        old_bias = copy.deepcopy(self.model.backbone_model.get_out_bias())
-        self.model.change_out_bias(sampled, bias_adjust_mode="set-by-statistic")
-        new_bias = self.model.backbone_model.get_out_bias()
-        # Bias should have changed
-        assert not np.allclose(old_bias, new_bias), "Bias was not updated"
+    def test_coord_values(self) -> None:
+        """Site partners inherit the type and displacement of their owners."""
+        sample = _make_sample_data(1, 4, 2, self.rng)[0]
+        coord, atype, spin = sample["coord"], sample["atype"], sample["spin"]
+        sites, types = self.model.process_spin_input(coord, atype, spin)
+        np.testing.assert_array_equal(types, np.concatenate((atype, atype + 2), axis=1))
+        np.testing.assert_array_equal(sites[:, :4], coord)
+        expected = coord + spin * np.where(atype == 0, 0.314, 0.0)[..., None]
+        np.testing.assert_allclose(sites[:, 4:], expected, atol=1e-12)
 
-    def test_change_out_bias_with_callable(self) -> None:
-        """Test change_out_bias with a callable (lazy sampled func)."""
+    def test_change_out_bias(self) -> None:
+        """Initial statistics and recalibration count only physical atoms."""
         sampled = _make_sample_data(2, 6, 2, self.rng)
-        old_bias = copy.deepcopy(self.model.backbone_model.get_out_bias())
-        self.model.change_out_bias(lambda: sampled, bias_adjust_mode="set-by-statistic")
-        new_bias = self.model.backbone_model.get_out_bias()
-        assert not np.allclose(old_bias, new_bias), "Bias was not updated"
+        original = copy.deepcopy(sampled[0])
+        expected = np.linalg.lstsq(
+            original["natoms"][:, 2:], original["energy"], rcond=None
+        )[0]
+        for source in (sampled, lambda: sampled):
+            self.model.change_out_bias(source, bias_adjust_mode="set-by-statistic")
+            bias = self.model.get_out_bias()[0]
+            np.testing.assert_allclose(bias[:2], expected)
+            np.testing.assert_array_equal(bias[2:], 0.0)
+        self.model.compute_or_load_stat(lambda: sampled)
+        np.testing.assert_allclose(self.model.get_out_bias()[0], bias)
+        self.assertEqual(set(sampled[0]), set(original))
+        for name, value in original.items():
+            np.testing.assert_array_equal(sampled[0][name], value)
 
 
 class TestSpinModelChangeTypeMap(unittest.TestCase):
@@ -224,7 +175,7 @@ class TestSpinModelChangeTypeMap(unittest.TestCase):
 
 
 class TestSpinModelWithDefaultFparam(unittest.TestCase):
-    """Test _get_spin_sampled_func injects default fparam (dpmodel)."""
+    """Spin-model calibration with default frame parameters."""
 
     def setUp(self) -> None:
         self.type_map = ["Ni", "O"]
@@ -240,19 +191,18 @@ class TestSpinModelWithDefaultFparam(unittest.TestCase):
         self.rng = np.random.RandomState(GLOBAL_SEED)
 
     def test_fparam_injected(self) -> None:
-        """Test that _get_spin_sampled_func + _make_wrapped_sampler injects fparam."""
+        """A missing frame condition predicts the configured default during fitting."""
         sampled = _make_sample_data(2, 6, 2, self.rng)
-        assert "fparam" not in sampled[0]
-
-        spin_sampled = self.model._get_spin_sampled_func(lambda: sampled)()
-
-        for sys_data in spin_sampled:
-            assert "fparam" in sys_data, (
-                "_make_wrapped_sampler did not inject default fparam"
-            )
-            nframe = sys_data["atype"].shape[0]
-            assert sys_data["fparam"].shape == (nframe, 2)
-            np.testing.assert_allclose(sys_data["fparam"][0], self.default_fparam)
+        row = sampled[0]
+        row["energy"] = self.model(
+            row["coord"],
+            row["atype"],
+            row["spin"],
+            fparam=np.tile(self.default_fparam, (2, 1)),
+        )["energy"]
+        self.model.change_out_bias(lambda: sampled)
+        np.testing.assert_allclose(self.model.get_out_bias(), 0.0, atol=1e-12)
+        self.assertNotIn("fparam", row)
 
 
 if __name__ == "__main__":

@@ -257,14 +257,8 @@ lmp.command(f"processors {args.processors}")
 lmp.command("units metal")
 lmp.command(f"boundary {args.boundary}")
 lmp.command("atom_style atomic")
-# ``atom_modify map yes`` is required when single-rank dispatch goes
-# through the regular artifact of a use_loc_mapping=False .pt2: the
-# C++ side needs the LAMMPS global-id->local-index map to build the
-# ``mapping`` tensor. It is harmless under multi-rank.  The
-# ``--no-atom-map`` flag omits this line so the no-atom-map fallback
-# (multi-rank with-comm path) and fail-fast (no with-comm artifact)
-# branches can be exercised — LAMMPS rejects ``atom_modify map no``,
-# so omitting the command is the only way to leave the map disabled.
+# On one rank a message-passing model reads features by owner index.
+# With multiple ranks the halo exchange supplies those features instead.
 if not args.no_atom_map:
     lmp.command("atom_modify map yes")
 lmp.command("neighbor 2.0 bin")

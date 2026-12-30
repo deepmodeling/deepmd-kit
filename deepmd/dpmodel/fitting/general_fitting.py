@@ -14,6 +14,7 @@ import numpy as np
 
 from deepmd.config.type_map import (
     get_index_between_two_maps,
+    map_atom_ener,
     map_atom_exclude_types,
 )
 from deepmd.data.stat_file import (
@@ -38,7 +39,6 @@ from deepmd.dpmodel.nn.expert_route import (
     ExpertComponent,
     ExpertCondition,
     UnitRoute,
-    element_slots,
 )
 from deepmd.dpmodel.nn.network import (
     ExpertFittingNet,
@@ -127,9 +127,9 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
     exclude_types: list[int]
             Atomic contributions of the excluded atom types are set zero.
     remove_vaccum_contribution: list[bool], optional
-        Remove vacuum contribution before the bias is added. The list assigned each
-        type. For `mixed_types` provide `[True]`, otherwise it should be a list of the same
-        length as `ntypes` signaling if or not removing the vacuum contribution for the atom types in the list.
+        Subtract the output at the zero descriptor before adding the bias.
+        Each entry applies to one network, so a mixed-type fitting uses
+        ``[True]`` and a per-type fitting uses one flag per type.
     vacuum_ref: bool
         Reference the network output of every atom to the output of the same
         network for an isolated atom of the same type under the same frame
@@ -165,6 +165,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
     # :meth:`fold_vacuum_reference`. A subclass extends this tuple rather than
     # replacing it.
     CONFIG_DERIVED_ARRAYS = ("vacuum_table",)
+    atom_ener: list[float | None] | None = None
 
     def __init__(
         self,
@@ -695,17 +696,14 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         )
         assert self.mixed_types, "Only models in mixed types can perform type changing!"
         remap_index, has_new_type = get_index_between_two_maps(self.type_map, type_map)
-        if self.moe is not None:
-            # The element increments stay with their elements, which are
-            # named before the types change.
-            if self.moe["element"] is True:
-                self.moe = {**self.moe, "element": list(self.type_map)}
-            self.element_slot = element_slots(
-                self.moe["element"], len(type_map), type_map
-            )
+        self.remap_element_slots(type_map)
         self.type_map = type_map
         self.ntypes = len(type_map)
         self.reinit_exclude(map_atom_exclude_types(self.exclude_types, remap_index))
+        # The prescribed values follow the types. The zero-descriptor
+        # reference belongs to the shared network and survives a subset.
+        if self.atom_ener:
+            self.atom_ener = map_atom_ener(self.atom_ener, remap_index)
         if has_new_type:
             xp = array_api_compat.array_namespace(self.bias_atom_e)
             extend_shape = [len(type_map), *list(self.bias_atom_e.shape[1:])]

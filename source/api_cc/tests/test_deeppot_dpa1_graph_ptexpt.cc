@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Test C++ inference for the NeighborGraph (graph-schema) .pt2 path of the
-// pt_expt backend.  The graph model is a dpa1(attn_layer=0) descriptor exported
-// with lower_kind="graph" (gen_dpa1.py section B).
-//
-// Reference values (deeppot_dpa1_graph.expected) come from an INDEPENDENT
-// nlist (dense-quartet) evaluation of the same weights, so a match validates
-// the graph AOTI ABI/geometry, not just self-consistency.  A second, persisted
-// nlist .pt2 of the same weights (deeppot_dpa1_graph_nlist_ref.pt2) is loaded
-// alongside the graph model so arbitrary system sizes (dynamic edge axis) can
-// be cross-checked graph≈dense live without baking more reference blocks.
+// Full and bounded DPA1 graphs share weights. With attention disabled and
+// all neighbors inside the selection limit, both compute the same potential.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -22,8 +14,8 @@
 
 namespace {
 constexpr const char* kGraphModel = "../../tests/infer/deeppot_dpa1_graph.pt2";
-constexpr const char* kNlistRefModel =
-    "../../tests/infer/deeppot_dpa1_graph_nlist_ref.pt2";
+constexpr const char* kBoundedModel =
+    "../../tests/infer/deeppot_dpa1_graph_bounded_ref.pt2";
 constexpr const char* kRefPath =
     "../../tests/infer/deeppot_dpa1_graph.expected";
 }  // namespace
@@ -44,15 +36,12 @@ class TestInferDpa1GraphPtExpt : public ::testing::Test {
   double expected_tot_e;
   std::vector<VALUETYPE> expected_tot_v;
 
-  // Graph-schema model under test.
   static deepmd::DeepPot dp;
-  // Independent nlist (dense) model with identical weights — used as a live
-  // graph≈dense oracle for arbitrary system sizes.
   static deepmd::DeepPot dp_ref;
 
   static void SetUpTestSuite() {
     dp.init(kGraphModel);
-    dp_ref.init(kNlistRefModel);
+    dp_ref.init(kBoundedModel);
   }
 
   void SetUp() override {
@@ -138,7 +127,7 @@ TYPED_TEST(TestInferDpa1GraphPtExpt, cpu_build_nlist_sys2_dynamic_edges) {
 
   // 12 atoms: original 6 stacked with a +13 z-shifted copy, box doubled in z.
   // Same local density as the 6-atom fixture, so per-atom neighbor counts stay
-  // far below sel=30 and graph(carry-all) == dense(sel-truncated).
+  // far below the bounded model's limit of 30.
   std::vector<VALUETYPE> coord2 = {
       12.83, 2.56, 2.18,  12.09, 2.87, 2.74,  00.25, 3.32, 1.68,
       3.36,  3.00, 1.81,  3.51,  2.51, 2.60,  4.27,  3.22, 1.56,
@@ -354,7 +343,7 @@ TYPED_TEST(TestInferDpa1GraphPtExpt, cpu_build_nlist_tiny_no_edges) {
     EXPECT_TRUE(std::isfinite(virial_g[ii]));
     EXPECT_LT(fabs(virial_g[ii]), EPSILON);
   }
-  // graph == dense for the isolated-atom limit.
+  // Isolated atoms have the same energy in both programs.
   EXPECT_LT(fabs(ener_g - ener_r), EPSILON);
   for (int ii = 0; ii < natoms_t * 3; ++ii) {
     EXPECT_LT(fabs(force_g[ii] - force_r[ii]), EPSILON);

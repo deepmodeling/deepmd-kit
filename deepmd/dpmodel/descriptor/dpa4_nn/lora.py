@@ -516,7 +516,6 @@ _OVERRIDE_FREEZE_LEAF_NAMES: frozenset[str] = frozenset(
 # Submodule paths (rooted at the SeZMModel) that get fully unfrozen.
 _UNFREEZE_SUBMODULE_PATHS: tuple[str, ...] = (
     "atomic_model.fitting_net",
-    "atomic_model.dens_fitting_net",
     "atomic_model.descriptor.radial_embedding",
     "atomic_model.descriptor.env_seed_embedding",
     "atomic_model.descriptor.film_scale_norm",

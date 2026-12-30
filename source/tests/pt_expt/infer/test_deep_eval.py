@@ -27,18 +27,12 @@ from deepmd.infer import (
 from deepmd.pt_expt.descriptor.se_e2_a import (
     DescrptSeA,
 )
-from deepmd.pt_expt.export.inputs import (
-    nlist_sample,
-)
 from deepmd.pt_expt.export.serialization import (
     deserialize_to_file,
     serialize_from_file,
 )
 from deepmd.pt_expt.fitting import (
     EnergyFittingNet,
-)
-from deepmd.pt_expt.infer.auto_batch_size import (
-    AutoBatchSize,
 )
 from deepmd.pt_expt.infer.charge_state import (
     charge_states,
@@ -98,10 +92,7 @@ def _introspection_archive(descriptor_type: str) -> tuple[str, int]:
             path = archive.name
         try:
             deserialize_to_file(
-                path,
-                {"model": model.serialize()},
-                do_atomic_virial=descriptor_type == "se_e2_a",
-                lower_kind="nlist",
+                path, {"model": model.serialize(), "bounded_neighbors": True}
             )
         except BaseException:
             os.unlink(path)
@@ -208,7 +199,23 @@ class TestChargeStateBoundary(unittest.TestCase):
             single_charge_state([[1, 2], [3, 4]], self.WIDTH)
 
 
-def _check_dense_inference(
+def _assert_energy_outputs(
+    output: tuple[np.ndarray, ...], reference: dict[str, torch.Tensor], *, atomic: bool
+) -> None:
+    keys = ("energy", "force", "virial")
+    if atomic:
+        keys += ("atom_energy", "atom_virial")
+    for key, actual in zip(keys, output, strict=True):
+        np.testing.assert_allclose(
+            actual,
+            reference[key].detach().cpu().numpy(),
+            rtol=1e-10,
+            atol=1e-10,
+            err_msg=key,
+        )
+
+
+def _check_bounded_inference(
     model: EnergyModel, dp: DeepPot, other: DeepPot | None = None
 ) -> None:
     """Match the eager model for different box, frame and atom counts."""
@@ -227,18 +234,8 @@ def _check_dense_inference(
             None if cells is None else torch.as_tensor(cells, device=DEVICE),
             do_atomic_virial=periodic,
         )
-        keys = ("energy", "force", "virial")
-        if periodic:
-            keys += ("atom_energy", "atom_virial")
         output = dp.eval(coords, cells, types, atomic=periodic)
-        for key, actual in zip(keys, output, strict=True):
-            np.testing.assert_allclose(
-                actual,
-                ref[key].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=key,
-            )
+        _assert_energy_outputs(output, ref, atomic=periodic)
         if other is not None:
             other_output = other.eval(coords, cells, types, atomic=periodic)
             for left, right in zip(output, other_output, strict=True):
@@ -246,7 +243,7 @@ def _check_dense_inference(
 
 
 class TestDeepEvalEner(unittest.TestCase):
-    """Dense exported-program inference and lower-level neighbor handling."""
+    """Exported predictions for distance-ranked neighborhoods."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -260,6 +257,9 @@ class TestDeepEvalEner(unittest.TestCase):
 
     def test_model_api(self) -> None:
         evaluator = self.dp.deep_eval
+        self.assertEqual(evaluator.metadata["lower_input_kind"], "graph")
+        self.assertTrue(evaluator.metadata["bounded_neighbors"])
+        self.assertEqual(evaluator.metadata["graph_selection_limit"], sum(self.sel))
         self.assertIsInstance(evaluator.get_model(), torch.nn.Module)
         self.assertIs(evaluator.model_type, DeepPot)
         self.assertEqual(evaluator.get_model_def_script(), {})
@@ -302,42 +302,34 @@ class TestDeepEvalEner(unittest.TestCase):
                     np.testing.assert_allclose(value, reference, rtol=1e-10, atol=1e-10)
 
     def test_eval_consistency(self) -> None:
-        _check_dense_inference(self.model, self.dp)
+        _check_bounded_inference(self.model, self.dp)
 
     def test_dynamic_shapes(self) -> None:
-        """The program and portable weights reproduce the dense lower at runtime sizes."""
-        exported = self.dp.deep_eval.get_model()
+        """The nearest atom can follow more than sum(sel) other candidates."""
         restored = EnergyModel.deserialize(serialize_from_file(self.path)["model"])
-        restored = restored.double().eval()
+        restored = restored.double().to(DEVICE).eval()
         width = sum(self.sel)
-        for nloc, padding in ((2, 0), (5, width), (10, 0)):
-            inputs = nlist_sample(
-                self.model, nloc=nloc, device=DEVICE, neighbor_padding=padding
-            ).named()
-            if padding:
-                # The closest neighbors can lie beyond the fixed-width prefix.
-                permutation = np.random.default_rng(42).permutation(width + padding)
-                inputs["nlist"] = inputs["nlist"][:, :, permutation]
-            output = exported(*inputs.values())
-            inputs["extended_coord"].requires_grad_()
-            expected = self.model.forward_common_lower(**inputs, do_atomic_virial=True)
-            portable = restored.forward_common_lower(**inputs, do_atomic_virial=True)
-            for key in ("energy", "energy_redu", "energy_derv_r", "energy_derv_c"):
-                for actual in (output[key], portable[key]):
-                    torch.testing.assert_close(
-                        actual, expected[key], rtol=1e-10, atol=1e-10, msg=key
-                    )
-            if padding:
-                inputs["nlist"] = inputs["nlist"][:, :, :width]
-                truncated = self.model.forward_common_lower(
-                    **inputs, do_atomic_virial=True
+        coords = np.random.default_rng(GLOBAL_SEED).uniform(0.7, 2.0, (1, width + 2, 3))
+        coords[0, 0] = 0.0
+        coords[0, -1] = [0.5, 0.0, 0.0]
+        types = np.arange(width + 2, dtype=np.int32) % self.nt
+        energies = {}
+        for size in (2, width + 1, width + 2):
+            x, t = coords[:, :size], types[:size]
+            output = self.dp.eval(x, None, t, atomic=True)
+            for model in (self.model, restored):
+                reference = model(
+                    torch.as_tensor(x, device=DEVICE),
+                    torch.as_tensor(t[None], dtype=torch.long, device=DEVICE),
+                    do_atomic_virial=True,
                 )
-                assert not torch.allclose(
-                    truncated["energy_redu"],
-                    expected["energy_redu"],
-                    rtol=1e-10,
-                    atol=1e-10,
-                )
+                _assert_energy_outputs(output, reference, atomic=True)
+            energies[size] = output[3][0, 0]
+        self.assertFalse(
+            np.allclose(
+                energies[width + 2], energies[width + 1], rtol=1e-10, atol=1e-10
+            )
+        )
 
     @unittest.skipUnless(
         importlib.util.find_spec("ase") is not None, "ase not installed"
@@ -363,92 +355,46 @@ class TestDeepEvalEner(unittest.TestCase):
             for value, reference in zip(actual, expected, strict=True):
                 np.testing.assert_allclose(value, reference, rtol=1e-10, atol=1e-10)
 
-    @unittest.skipUnless(
-        importlib.util.find_spec("ase") is not None, "ase not installed"
+
+def test_ase_image_edges() -> None:
+    """ASE preserves distinct images and owner indices across frames."""
+    from itertools import (
+        product,
     )
-    def test_build_nlist_ase(self) -> None:
-        """The ASE and native builders produce the same neighbor sets."""
-        import ase.neighborlist
 
-        from deepmd.dpmodel.neighbor.nlist import (
-            build_neighbor_list,
-            extend_coord_with_ghosts,
+    neighborlist = pytest.importorskip("ase.neighborlist")
+
+    from deepmd.dpmodel.neighbor.graph.ase_builder import (
+        ase_image_edges,
+    )
+
+    coords = np.array([[[0.0, 0, 0], [1.0, 0, 0]], [[0.5, 0, 0], [2.0, 0, 0]]])
+    types = np.array([[0, 1], [1, 0]], dtype=np.int64)
+    rcut = 4.0
+    cell = np.diag([3.0, 8.0, 8.0])
+    neighbors = neighborlist.NewPrimitiveNeighborList(cutoffs=rcut, bothways=True)
+    centers, dst, src, images, ranks = ase_image_edges(
+        neighbors, coords, types, np.stack([cell, cell]), rcut
+    )
+    assert ranks is not None
+    actual = sorted(
+        zip(
+            dst.tolist(),
+            src.tolist(),
+            images.tolist(),
+            ranks.tolist(),
+            strict=True,
         )
-        from deepmd.dpmodel.neighbor.region import (
-            normalize_coord,
-        )
-
-        rng = np.random.default_rng(GLOBAL_SEED + 13)
-        natoms = 5
-        coords = rng.random((1, natoms, 3)) * 8.0
-        cells = np.eye(3).reshape(1, 9) * 10.0
-        atom_types = np.array([i % self.nt for i in range(natoms)], dtype=np.int32)
-        atom_types_2d = atom_types.reshape(1, -1)
-
-        dp_ase = DeepPot(
-            self.path,
-            neighbor_list=ase.neighborlist.NewPrimitiveNeighborList(
-                cutoffs=self.rcut,
-                bothways=True,
-            ),
-        )
-        deep_eval = dp_ase.deep_eval
-
-        # ASE path
-        ext_coord_ase, _ext_atype_ase, nlist_ase, _mapping_ase = (
-            deep_eval._dense_neighbors.build_ase(
-                deep_eval.neighbor_list, coords, cells, atom_types_2d
-            )
-        )
-
-        # Native path
-        box_input = cells.reshape(1, 3, 3)
-        coord_normalized = normalize_coord(coords, box_input)
-        ext_coord_nat, ext_atype_nat, _mapping_nat = extend_coord_with_ghosts(
-            coord_normalized,
-            atom_types_2d,
-            cells,
-            self.rcut,
-        )
-        sel = self.sel
-        nlist_nat = build_neighbor_list(
-            ext_coord_nat,
-            ext_atype_nat,
-            natoms,
-            self.rcut,
-            sel,
-            distinguish_types=not self.model.mixed_types(),
-        )
-        ext_coord_nat = ext_coord_nat.reshape(1, -1, 3)
-
-        # Compare: for each local atom, the set of neighbor relative
-        # coordinates should match (ghost ordering may differ).
-        for ii in range(natoms):
-            # ASE neighbors
-            nn_ase = nlist_ase[0, ii]
-            mask_ase = nn_ase >= 0
-            rel_ase = ext_coord_ase[0, nn_ase[mask_ase]] - coords[0, ii]
-
-            # Native neighbors
-            nn_nat = nlist_nat[0, ii]
-            mask_nat = nn_nat >= 0
-            rel_nat = ext_coord_nat[0, nn_nat[mask_nat]] - coords[0, ii]
-
-            # Sort by distance then by coordinates for deterministic order
-            def _sort_key(rel: np.ndarray) -> np.ndarray:
-                dist = np.linalg.norm(rel, axis=-1, keepdims=True)
-                return np.concatenate([dist, rel], axis=-1)
-
-            order_ase = np.lexsort(_sort_key(rel_ase).T)
-            order_nat = np.lexsort(_sort_key(rel_nat).T)
-
-            np.testing.assert_allclose(
-                rel_ase[order_ase],
-                rel_nat[order_nat],
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"atom {ii}: neighbor relative coords differ",
-            )
+    )
+    expected = []
+    for frame, points in enumerate(coords):
+        # The local cell precedes the two translations in the first shell.
+        for i, j, (rank, shift) in product(range(2), range(2), enumerate((0, -1, 1))):
+            image = points[j] + shift * cell[0]
+            if 0 < np.linalg.norm(image - points[i]) <= rcut:
+                expected.append((2 * frame + i, 2 * frame + j, image.tolist(), rank))
+    np.testing.assert_array_equal(centers, coords.reshape(-1, 3))
+    assert actual == sorted(expected)
 
 
 class TestDeepEvalEnerPt2(unittest.TestCase):
@@ -523,7 +469,7 @@ class TestDeepEvalEnerPt2(unittest.TestCase):
             np.testing.assert_array_equal(test, ref)
 
     def test_pt2_vs_pte_consistency(self) -> None:
-        _check_dense_inference(self.model, self.dp, self.dp_pte)
+        _check_bounded_inference(self.model, self.dp, self.dp_pte)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires a visible CUDA device")
@@ -575,7 +521,7 @@ class TestDeepEvalCpuPackageOnCuda(unittest.TestCase):
         )
 
 
-def test_dense_conditioned_inference(tmp_path: Path) -> None:
+def test_bounded_conditioned_inference(tmp_path: Path) -> None:
     """Both formats use a default frame parameter and required atom parameters."""
     ds = DescrptSeA(4.0, 0.5, [8, 6], seed=GLOBAL_SEED)
     fitting = EnergyFittingNet(
@@ -601,8 +547,6 @@ def test_dense_conditioned_inference(tmp_path: Path) -> None:
         aparam=torch.as_tensor(ap.reshape(1, 5, 2), device=DEVICE),
         do_atomic_virial=True,
     )
-    keys = ("energy", "force", "virial", "atom_energy", "atom_virial")
-    expected = tuple(ref[key].detach().cpu().numpy() for key in keys)
     for suffix in (".pte", ".pt2"):
         path = str(tmp_path / f"conditioned{suffix}")
         deserialize_to_file(path, {"model": model.serialize()}, do_atomic_virial=True)
@@ -614,14 +558,12 @@ def test_dense_conditioned_inference(tmp_path: Path) -> None:
                 dp.eval(coords, cells, types)
             actual = dp.eval(coords, cells, types, aparam=ap, atomic=True)
             explicit = dp.eval(coords, cells, types, aparam=ap, fparam=[0.5])
-            for value, reference in zip(actual, expected, strict=True):
-                np.testing.assert_allclose(value, reference, rtol=1e-10, atol=1e-10)
+            _assert_energy_outputs(actual, ref, atomic=True)
             for value, default in zip(explicit, actual[:3], strict=True):
                 np.testing.assert_allclose(value, default, rtol=1e-10, atol=1e-10)
             for kwargs in ({"aparam": ap + 0.5}, {"aparam": ap, "fparam": [1.0]}):
                 changed = dp.eval(coords, cells, types, **kwargs)
                 assert not np.allclose(changed[0], actual[0])
-            expected = actual
 
 
 class TestEvalTypeEbd(unittest.TestCase):
@@ -662,16 +604,15 @@ class TestEvalDescriptor(unittest.TestCase):
             ("dpa1", self.dp_dpa1, self.dim_descrpt_dpa1),
         ):
             with self.subTest(descriptor=name):
-                descriptor = dp.eval_descriptor(*args)
-                atomic = dp.eval_fitting_last_layer(*args)
+                self.assertEqual(dp.deep_eval.metadata["lower_input_kind"], "graph")
+                self.assertTrue(dp.deep_eval.metadata["bounded_neighbors"])
+                descriptor, atomic, structural = dp.eval_embedding(
+                    *args, dtype="native"
+                )
                 self.assertEqual(descriptor.shape, (1, 6, width))
-                if name == "dpa1":
-                    features = dp.eval_embedding(*args, dtype="native")
-                    np.testing.assert_allclose(features[0], descriptor)
-                    np.testing.assert_allclose(features[1], atomic)
-                    np.testing.assert_allclose(
-                        features[2], atomic.sum(axis=1), atol=1e-12
-                    )
+                np.testing.assert_allclose(descriptor, dp.eval_descriptor(*args))
+                np.testing.assert_allclose(atomic, dp.eval_fitting_last_layer(*args))
+                np.testing.assert_allclose(structural, atomic.sum(axis=1), atol=1e-12)
                 # SE-A fits each type separately. DPA1 shares a single network.
                 fitting = dp.deep_eval._dpmodel.atomic_model.fitting_net
                 energy = dp.eval(*args, atomic=True)[3]
@@ -948,7 +889,7 @@ class TestEvalDescriptorASE(unittest.TestCase):
         importlib.util.find_spec("ase") is not None, "ase not installed"
     )
     def test_eval_descriptor_ase_vs_native(self) -> None:
-        """eval_descriptor with ASE nlist matches native nlist."""
+        """Descriptor values agree between ASE and native searches."""
         import ase.neighborlist
 
         dp_ase = DeepPot(
@@ -974,7 +915,7 @@ class TestEvalDescriptorASE(unittest.TestCase):
         importlib.util.find_spec("ase") is not None, "ase not installed"
     )
     def test_eval_fitting_last_layer_ase_vs_native(self) -> None:
-        """eval_fitting_last_layer with ASE nlist matches native nlist."""
+        """Last-layer features agree between ASE and native searches."""
         import ase.neighborlist
 
         dp_ase = DeepPot(
@@ -1000,13 +941,7 @@ class TestEvalDescriptorASE(unittest.TestCase):
 
 
 class TestDeepEvalNlistBackend(unittest.TestCase):
-    """Dispatch + equivalence of the ``nlist_backend`` selection (.pte path).
-
-    The vesin O(N) neighbor-list strategy must, through the compiled
-    ``forward_common_lower``, give identical results to the dense native
-    builder; the dispatch must validate the choice and fall back / raise
-    according to ``auto`` / ``native`` / ``vesin``.
-    """
+    """Search backends select equivalent bounded neighborhoods."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1113,6 +1048,63 @@ class TestDeepEvalNlistBackend(unittest.TestCase):
         for value, reference in zip(actual, expected, strict=True):
             np.testing.assert_allclose(value, reference, rtol=1e-9, atol=1e-9)
 
+    def test_nv_embedding_at_a_distance_tie(self) -> None:
+        """A single retained neighbor must agree for features and energies."""
+        from itertools import (
+            permutations,
+        )
+
+        from deepmd.pt_expt.descriptor.dpa1 import (
+            DescrptDPA1,
+        )
+        from deepmd.pt_expt.neighbor.nv_nlist import (
+            is_nv_available,
+        )
+
+        if not is_nv_available(DEVICE):
+            self.skipTest("nvalchemi-toolkit-ops is required")
+        descriptor = DescrptDPA1(
+            1.0,
+            0.3,
+            1,
+            ntypes=2,
+            neuron=[4, 8],
+            axis_neuron=2,
+            attn_layer=0,
+            seed=GLOBAL_SEED,
+        )
+        descriptor.disable_graph_lower()
+        fitting = EnergyFittingNet(
+            2,
+            descriptor.get_dim_out(),
+            neuron=[8, 8],
+            mixed_types=True,
+            seed=GLOBAL_SEED,
+        )
+        model = EnergyModel(descriptor, fitting, type_map=["O", "H"]).double().eval()
+        evaluator = DeepEval(
+            model,
+            DeepPot._energy_output_def(),
+            auto_batch_size=False,
+            nlist_backend="nv",
+        )
+        # Axis permutations are equidistant in exact arithmetic. A change
+        # in the reduction order can change the species of the nearest atom.
+        v = np.random.default_rng(GLOBAL_SEED).uniform(0.19, 0.28, (128, 3))
+        coords = np.stack(
+            [np.zeros_like(v), *(v[:, cols] for cols in permutations(range(3)))], axis=1
+        )
+        types = np.array([0, 0, 1, 0, 1, 1, 0])
+        atomic = evaluator.eval_fitting_last_layer(coords, None, types)
+        energy = evaluator.eval(coords, None, types, atomic=True)["energy"]
+        final = fitting.nets[()].layers[-1]
+        projection = (
+            atomic @ final.w.detach().cpu().numpy() + final.b.detach().cpu().numpy()
+        )
+        np.testing.assert_allclose(
+            projection, energy.reshape(projection.shape), rtol=1e-10, atol=1e-10
+        )
+
     def test_eval_descriptor_vesin_matches_native(self) -> None:
         """The native and vesin builders agree for a type-specific selection."""
         if not self._vesin_available():
@@ -1206,34 +1198,32 @@ class TestDeepEvalEnerChgSpinPt2(unittest.TestCase):
         cells = np.eye(3).reshape(1, 9) * 10.0
         atom_types = np.array([i % self.nt for i in range(natoms)], dtype=np.int32)
 
-        e0, f0, v0 = self.dp.eval(
-            coords, cells, atom_types, charge_spin=np.array([[0.0, 0.0]])
+        model = EnergyModel.deserialize(self.model_data["model"]).to(DEVICE).eval()
+        states = np.array([[0.0, 0.0], [1.0, 2.0]])
+        coords = coords.repeat(2, axis=0)
+        cells = cells.repeat(2, axis=0)
+        reference = model(
+            torch.as_tensor(coords, device=DEVICE),
+            torch.as_tensor(
+                np.tile(atom_types, (2, 1)), dtype=torch.long, device=DEVICE
+            ),
+            torch.as_tensor(cells, device=DEVICE),
+            charge_spin=torch.as_tensor(states, device=DEVICE),
+            do_atomic_virial=True,
         )
-        e1, f1, v1 = self.dp.eval(
-            coords, cells, atom_types, charge_spin=np.array([[1.0, 2.0]])
-        )
-
-        assert not np.allclose(e0, e1), (
-            "Changing charge_spin did not change output — charge_spin may be ignored"
-        )
-
-        for states in (np.array([0, 0, 1, 2]), [[0, 0], [1, 2]]):
-            with (
-                self.subTest(states=states),
-                mock.patch.object(
-                    self.dp.deep_eval, "auto_batch_size", AutoBatchSize(natoms)
-                ),
+        first, second = reference["energy"]
+        self.assertFalse(torch.allclose(first, second))
+        with DeepPot(self.tmpfile.name, auto_batch_size=natoms) as split:
+            for dp, condition in (
+                (self.dp, states),
+                (split, states.ravel()),
+                (split, states.tolist()),
             ):
-                actual = self.dp.eval(
-                    coords.repeat(2, axis=0),
-                    cells.repeat(2, axis=0),
-                    atom_types,
-                    charge_spin=states,
-                )
-                for result, first, second in zip(
-                    actual, (e0, f0, v0), (e1, f1, v1), strict=True
-                ):
-                    np.testing.assert_allclose(result, np.concatenate([first, second]))
+                with self.subTest(condition=condition):
+                    actual = dp.eval(
+                        coords, cells, atom_types, charge_spin=condition, atomic=True
+                    )
+                    _assert_energy_outputs(actual, reference, atomic=True)
 
     def test_unaddressable_states_are_rejected(self) -> None:
         """DPA3 gathers table rows, so it serves integers in range only."""

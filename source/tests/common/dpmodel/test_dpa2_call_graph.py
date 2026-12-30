@@ -34,6 +34,10 @@ from deepmd.dpmodel.neighbor.nlist import (
     get_multiple_nlist_key,
 )
 
+from .graph_cases import (
+    atomic_energy_reference,
+)
+
 
 def _make_block(**kwargs) -> DescrptBlockRepformers:
     cfg = {
@@ -349,12 +353,6 @@ class TestDPA2UsesGraphLowerGates:
         assert descr.uses_graph_lower() is False
         assert not DescrptDPA2.deserialize(descr.serialize()).uses_graph_lower()
 
-    def test_compress_gate(self) -> None:
-        descr = _make_dpa2()
-        assert descr.uses_graph_lower() is True
-        descr.compress = True
-        assert descr.uses_graph_lower() is False
-
 
 class TestDPA2StaticGraph:
     @pytest.mark.parametrize(
@@ -513,10 +511,7 @@ def _make_energy_model(
 
 
 class TestDPA2ModelEnergyCarryAll:
-    """Model-level: ``EnergyModel(dpa2).call_common(...,
-    neighbor_graph_method="dense")`` vs the dense route at NON-binding sel
-    (mirrors ``test_dpa1_graph_model_energy.py``).
-    """
+    """Compare full graph energies against the independent atomic slot equations."""
 
     @pytest.mark.parametrize("periodic", [True, False])
     def test_energy_parity_non_binding_sel(self, periodic) -> None:
@@ -530,7 +525,7 @@ class TestDPA2ModelEnergyCarryAll:
             box = np.eye(3).reshape(1, 9) * 20.0
         model = _make_energy_model()
 
-        dense = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+        dense = atomic_energy_reference(model, coord, atype, box)
         graph = model.call_common(coord, atype, box, neighbor_graph_method="dense")
 
         np.testing.assert_allclose(
@@ -580,7 +575,7 @@ class TestDPA2AttentionCarryAllSmoothParity:
         atype = np.array([[0, 1, 0, 1, 0, 1, 0, 1]], dtype=np.int64)
         model = _make_attn_energy_model()
 
-        dense = model.call_common(coord, atype, None, neighbor_graph_method="legacy")
+        dense = atomic_energy_reference(model, coord, atype, None)
         graph = model.call_common(coord, atype, None, neighbor_graph_method="dense")
 
         np.testing.assert_allclose(

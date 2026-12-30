@@ -89,9 +89,9 @@ The sections {ref}`training_data <training/training_data>` and {ref}`validation_
 
   - `"mix:N"`: mixed-nloc batching for LMDB data sets. Frames of different atom counts share a batch, which is closed only when the next frame would push its atom axis past `N`. How that axis is laid out follows from the model and needs no configuration of its own:
 
-    - A descriptor reading a **flat** node axis takes the frames of a batch concatenated. `N` counts real atoms, nothing is padded, and the frames are packed in the shuffled order they arrive in, so one batch stays mixed in system size.
+    - For models that support **flat** batches, the loader concatenates frames in shuffled order. `N` counts real atoms, with no padding.
 
-    - Every other descriptor reads a **rectangular** `(nframes, nloc, ...)` axis, on which the frames of a batch must share one atom count. Frames are therefore sorted by atom count and padded up to the widest one of their batch, which makes `N` the padded-slot count `nframes * max_nloc`. The padded slots hold phantom atoms marked `atype = -1`, which the neighbor list, the model and the loss all skip. Sorting is what keeps their number small, and it also makes the packing optimal: no arrangement of the same frames under the same budget yields fewer batches.
+    - Other models use **rectangular** batches with shape `(nframes, nloc, ...)`. The loader sorts frames by atom count and pads each frame to the widest one in its batch. Here `N` counts all slots including padding, `nframes * max_nloc`. The neighbor search, model and loss skip padding atoms marked `atype = -1`. Sorting minimizes the number of batches under this budget.
 
     Either way, a lone frame with more than `N` atoms still forms a batch of its own. Every other rule keeps a batch uniform in atom count, which leaves batches under-filled wherever an atom-count group is small; `"mix:N"` keeps them all close to `N` atoms instead.
 
@@ -182,6 +182,18 @@ The fraction ranges from 0 to 1 and defaults to 1. Setting `enable_amp` override
 - {ref}`save_dir <training/save_dir>` The directory where periodic checkpoints are written. It is created recursively if missing, while the `model.ckpt.pt` symlinks and the `checkpoint` pointer file stay in the working directory. Defaults to the working directory.
 - {ref}`max_ckpt_keep <training/max_ckpt_keep>` The number of recent periodic checkpoints retained for each checkpoint family. EMA checkpoints inherit this window by default; {ref}`ema_ckpt_keep <training/ema_ckpt_keep>` may override it when a different EMA window is required.
 - {ref}`ckpt_keep_ratio <training/ckpt_keep_ratio>` An alternative to `max_ckpt_keep` that keeps a sliding window of `ceil(ckpt_keep_ratio * ceil(numb_steps / save_freq))` most recent checkpoints, i.e. the final `ckpt_keep_ratio` fraction of the run by step. It overrides `max_ckpt_keep` (and `ema_ckpt_keep`) when set, and works the same whether the run length is given by `numb_steps` or `numb_epoch`.
+
+## CUDA training
+
+On NVIDIA GPUs, set {envvar}`DP_CUDA_TRAIN` to `2` to use fused training where supported.
+
+```bash
+DP_CUDA_TRAIN=2 dp train input.json
+```
+
+To keep DPA4 and DPA4C training in FP32, set `descriptor.use_amp` to `false`, omit `training.enable_amp` and keep `training.enable_tf32` off. See [mixed precision](#mixed-precision) for BF16 and FP16 settings.
+
+For [Hessian-vector products](../model/train-energy-hessian.md#hessian-vector-products), both `exact` and `finite_difference` disable AMP and TF32 for the Hessian calculation. The finite-difference method uses fused force evaluations where supported.
 
 ## Resume training
 

@@ -15,6 +15,8 @@ from .deep_eval import (
     DeepEval,
 )
 
+_DEFAULT_GRID_BATCH_SIZE = 4096
+
 
 class DeepDensity(DeepEval):
     """Charge density evaluated on grid points.
@@ -28,21 +30,13 @@ class DeepDensity(DeepEval):
     auto_batch_size : bool or int or AutoBatchSize, default: True
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
-    neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class to produce the neighbor list. If None, the
-        neighbor list will be built natively in the model.
     **kwargs : dict
         Keyword arguments.
     """
 
     @property
     def output_def(self) -> ModelOutputDef:
-        """Get the output definition of this model.
-
-        The output definition is identical to that of the density
-        fitting net of the model: the density is predicted on grid
-        points, and is neither reducible nor differentiable.
-        """
+        """Request a scalar at each query point without force or virial outputs."""
         return ModelOutputDef(
             FittingOutputDef(
                 [
@@ -50,6 +44,7 @@ class DeepDensity(DeepEval):
                         "density",
                         [1],
                         reducible=False,
+                        query=True,
                         r_differentiable=False,
                         c_differentiable=False,
                     ),
@@ -66,7 +61,7 @@ class DeepDensity(DeepEval):
         fparam: np.ndarray | None = None,
         aparam: np.ndarray | None = None,
         mixed_type: bool = False,
-        grid_batch_size: int | None = 4096,
+        grid_batch_size: int | None = _DEFAULT_GRID_BATCH_SIZE,
         **kwargs: Any,
     ) -> np.ndarray:
         """Evaluate the density on grid points.
@@ -82,11 +77,12 @@ class DeepDensity(DeepEval):
             The types of the atoms. If mixed_type is False, the shape is (natoms,);
             otherwise, the shape is (nframes, natoms).
         grid : np.ndarray
-            The coordinates of the grid points, in shape (nframes, ngrid, 3).
+            Cartesian positions with shape (nframes, ngrid, 3), or (ngrid, 3)
+            for a single frame.
         fparam : np.ndarray, optional
             The frame parameters, by default None.
         aparam : np.ndarray, optional
-            The atomic parameters, by default None.
+            Grid queries have no per-atom parameters. This must be None.
         mixed_type : bool, optional
             Whether the atom_types is mixed type, by default False.
         grid_batch_size : int or None, optional
@@ -103,65 +99,54 @@ class DeepDensity(DeepEval):
         density
             The density on the grid points, in shape (nframes, ngrid).
         """
-        (
+        if aparam is not None:
+            raise ValueError("Grid queries do not accept atomic parameters.")
+        return self._eval_grid(
             coords,
             cells,
             atom_types,
-            fparam,
-            aparam,
-            nframes,
-            _,
-        ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
+            grid,
+            fparam=fparam,
+            mixed_type=mixed_type,
+            grid_batch_size=grid_batch_size,
+            **kwargs,
+        )["density"]
+
+    def _eval_grid(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: list[int] | np.ndarray,
+        grid: np.ndarray,
+        *,
+        fparam: np.ndarray | None = None,
+        mixed_type: bool = False,
+        grid_batch_size: int | None = _DEFAULT_GRID_BATCH_SIZE,
+        **kwargs: Any,
+    ) -> dict[str, np.ndarray]:
+        """Assemble density and any requested point mask in query order."""
+        coords, cells, atom_types, fparam, _, nframes, _ = self._standard_input(
+            coords, cells, atom_types, fparam, None, mixed_type
+        )
         grid = self._standard_grid(grid, nframes)
-        if grid_batch_size is not None and grid_batch_size <= 0:
+        assert grid is not None
+        if grid_batch_size is None:
+            grid_batch_size = grid.shape[1]
+        if grid_batch_size <= 0:
             raise ValueError("grid_batch_size must be positive or None")
-        if grid_batch_size is None or grid.shape[1] <= grid_batch_size:
-            grid_slices = (grid,)
-        else:
-            grid_slices = tuple(
-                grid[:, begin : begin + grid_batch_size]
-                for begin in range(0, grid.shape[1], grid_batch_size)
-            )
-        density_chunks = []
-        for grid_chunk in grid_slices:
-            results = self.deep_eval.eval(
-                coords,
-                cells,
-                atom_types,
-                False,
-                fparam=fparam,
-                aparam=aparam,
-                grid=grid_chunk,
-                **kwargs,
-            )
-            density_chunks.append(results["density"].reshape(nframes, -1))
-        return np.concatenate(density_chunks, axis=1)
 
-    @staticmethod
-    def _standard_grid(grid: np.ndarray, nframes: int) -> np.ndarray:
-        """Normalise the grid coordinates to ``(nframes, ngrid, 3)``.
-
-        The auto batcher slices every argument with ``ndim > 1`` along axis
-        0, so a natural single-frame ``(ngrid, 3)`` input would silently be
-        truncated to one grid point; carry the frame dimension explicitly.
-        """
-        arr = np.asarray(grid)
-        if arr.ndim == 2:
-            if nframes != 1:
-                raise ValueError(
-                    f"grid of shape {arr.shape} is ambiguous for {nframes} "
-                    "frames; pass grid with shape (nframes, ngrid, 3)"
-                )
-            arr = arr[None, ...]
-        if arr.ndim != 3 or arr.shape[-1] != 3:
-            raise ValueError(
-                f"grid must have shape (nframes, ngrid, 3), got {arr.shape}"
+        chunks: dict[str, list[np.ndarray]] = {}
+        for start in range(0, grid.shape[1], grid_batch_size):
+            points = grid[:, start : start + grid_batch_size]
+            result = self.deep_eval.eval(
+                coords, cells, atom_types, fparam=fparam, grid=points, **kwargs
             )
-        if arr.shape[0] != nframes:
-            raise ValueError(f"grid has {arr.shape[0]} frames but coord has {nframes}")
-        if arr.shape[1] == 0:
-            raise ValueError("grid must contain at least one point per frame")
-        return arr
+            for key, value in result.items():
+                chunks.setdefault(key, []).append(value.reshape(points.shape[:2]))
+        return {
+            key: parts[0] if len(parts) == 1 else np.concatenate(parts, axis=1)
+            for key, parts in chunks.items()
+        }
 
 
 __all__ = ["DeepDensity"]

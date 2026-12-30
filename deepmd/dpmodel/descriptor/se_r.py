@@ -39,6 +39,9 @@ from deepmd.dpmodel.neighbor.env_mat import (
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+)
 from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
@@ -61,6 +64,15 @@ from deepmd.utils.version import (
 
 from .base_descriptor import (
     BaseDescriptor,
+)
+from .descriptor import (
+    neighbor_capacity,
+)
+from .make_base_descriptor import (
+    GraphFeatures,
+)
+from .se import (
+    se_graph_sum,
 )
 
 
@@ -143,6 +155,8 @@ class DescrptSeR(NativeOP, BaseDescriptor):
     _tabulate_points = staticmethod(tabulate_points)
     _rescale = 1.0 / 5.0
 
+    uses_neighbor_slots = True
+
     def __init__(
         self,
         rcut: float,
@@ -173,6 +187,7 @@ class DescrptSeR(NativeOP, BaseDescriptor):
         self.rcut = rcut
         self.rcut_smth = rcut_smth
         self.sel = sel
+        self.nnei = neighbor_capacity(sel)
         self.ntypes = len(self.sel)
         self.neuron = neuron
         self.resnet_dt = resnet_dt
@@ -208,7 +223,6 @@ class DescrptSeR(NativeOP, BaseDescriptor):
             )
         self.embeddings = embeddings
         self.env_mat = EnvMat(self.rcut, self.rcut_smth, protection=self.env_protection)
-        self.nnei = np.sum(self.sel).item()
         self.davg = np.zeros(
             [self.ntypes, self.nnei, 1], dtype=PRECISION_DICT[self.precision]
         )
@@ -264,6 +278,10 @@ class DescrptSeR(NativeOP, BaseDescriptor):
         """Return the neighbor capacity of each species."""
         return self.sel
 
+    def supports_graph_vacuum(self) -> bool:
+        """Isolated centers retain all normalized vacant slots."""
+        return True
+
     def mixed_types(self) -> bool:
         """Returns if the descriptor requires a neighbor list that distinguish different
         atomic types or not.
@@ -279,7 +297,7 @@ class DescrptSeR(NativeOP, BaseDescriptor):
         return False
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the descriptor needs sorted nlist when using `forward_lower`."""
+        """Whether external neighbor rows require sorting by distance."""
         return False
 
     def get_env_protection(self) -> float:
@@ -536,6 +554,17 @@ class DescrptSeR(NativeOP, BaseDescriptor):
         res = xyz_scatter * self._rescale
         res = xp.reshape(res, (nf, nloc, ng))
         return res, None, None, None, ww
+
+    def call_graph(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        type_embedding: Array | None = None,
+        comm_dict: dict | None = None,
+    ) -> GraphFeatures:
+        """Return SE-R invariants on the flat node axis."""
+        mean = se_graph_sum(self, graph, atype, radial_only=True)
+        return GraphFeatures.for_fitting(mean * self._rescale)
 
     def serialize(self) -> dict:
         """Serialize the descriptor to dict."""

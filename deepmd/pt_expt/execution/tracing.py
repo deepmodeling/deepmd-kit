@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Symbolic traces of graph and neighbor-list models with live parameter bindings."""
+"""Symbolic traces of graph models with live parameter bindings."""
 
 from collections.abc import (
     Iterator,
@@ -16,6 +16,7 @@ import torch
 
 from deepmd.dpmodel.model.base_model import (
     model_output_kind,
+    model_uses_bounded_neighbors,
 )
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
@@ -29,25 +30,15 @@ from deepmd.pt_expt.execution.capabilities import (
     check_graph_trace_torch_version,
     check_mesh_compile_torch_version,
 )
-from deepmd.pt_expt.execution.compat import (
-    build_make_fx_decompositions,
-    forbidden_dims_from_model,
-    next_safe_prime,
-    trace_pad_dim,
-)
 from deepmd.pt_expt.execution.compiler import (
     compile_lower,
     graph_decompositions,
 )
 from deepmd.pt_expt.execution.graph import (
     GraphInputs,
-    evaluate_nlist,
 )
 from deepmd.pt_expt.execution.samples import (
     build_graph_sample,
-)
-from deepmd.pt_expt.model.graph_lower import (
-    model_uses_bounded_neighbors,
 )
 
 
@@ -135,6 +126,7 @@ def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
         type(fitting),
         tuple(map(id, desc.parameters())) or (id(desc),),
         tuple(map(id, fitting.parameters())) or (id(fitting),),
+        tuple(getattr(fitting, "remove_vaccum_contribution", None) or ()),
         fitting.vacuum_ref,
         fitting.needs_vacuum_descriptor(),
         reference_conditions,
@@ -210,124 +202,6 @@ def _trace_task_buffers(
     finally:
         for buf, value in zip(buffers, originals, strict=True):
             buf.owner._buffers[buf.name] = value
-
-
-@torch.inference_mode(False)
-def compile_nlist(
-    model: torch.nn.Module,
-    ext_coord: torch.Tensor,
-    ext_atype: torch.Tensor,
-    ext_spin: torch.Tensor | None,
-    nlist: torch.Tensor,
-    mapping: torch.Tensor,
-    fparam: torch.Tensor | None,
-    aparam: torch.Tensor | None,
-    compile_opts: dict[str, Any] | None = None,
-    charge_spin: torch.Tensor | None = None,
-    task_buffers: tuple[TaskBuffer, ...] = (),
-    hessian_width: int | None = None,
-    request: frozenset[str] | None = None,
-    do_atomic_virial: bool = False,
-) -> torch.nn.Module:
-    """Trace and compile the extended-coordinate lower with dynamic batch axes.
-
-    Parameters
-    ----------
-    model : torch.nn.Module
-        The (uncompiled) model.
-    ext_coord, ext_atype, ext_spin, nlist, mapping, fparam, aparam
-        Sample tensors used to seed the symbolic tracer.
-        ``ext_spin`` is present for virtual-atom spin models and follows the
-        same extended-node axis as coordinates and atom types.
-    compile_opts : dict or None
-        User-supplied inductor options.  These are merged on top of the
-        built-in defaults (user values take precedence).
-    charge_spin : torch.Tensor or None
-        Frame-level charge and spin conditioning used by the traced model.
-    task_buffers : tuple of TaskBuffer
-        Branch-local values passed as FX inputs, allowing structurally
-        equivalent tasks to share the same graph.
-    hessian_width
-        Local atom slots per frame for a Cartesian Hessian.
-    request
-        Public fields selected before tracing the requested derivatives.
-    do_atomic_virial
-        Whether the lower also returns the per-atom virial.
-
-    Returns
-    -------
-    compiled : torch.nn.Module
-        The compiled ``forward_lower`` callable.
-    """
-    from torch.fx.experimental.proxy_tensor import (
-        make_fx,
-    )
-
-    # The model's current mode decides what gets traced, and the caller keys
-    # the resulting graph by that same mode.  It matters inside
-    # task_deriv_one: the autograd.grad that computes forces is decomposed
-    # with create_graph=self.training, so a train-mode trace keeps the
-    # double-backward the force loss needs to reach the weights, while an
-    # eval-mode trace omits it.
-    task_buf_vals_trace = task_buffer_values(task_buffers)
-
-    def fn(
-        extended_coord: torch.Tensor,
-        extended_atype: torch.Tensor,
-        extended_spin: torch.Tensor | None,
-        nlist: torch.Tensor,
-        mapping: torch.Tensor | None,
-        fparam: torch.Tensor | None,
-        aparam: torch.Tensor | None,
-        charge_spin: torch.Tensor | None,
-        *task_buf_vals: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
-        extended_coord = extended_coord.detach().requires_grad_(True)
-        with _trace_task_buffers(task_buffers, task_buf_vals):
-            return evaluate_nlist(
-                model,
-                extended_coord,
-                extended_atype,
-                nlist,
-                mapping,
-                fparam,
-                aparam,
-                charge_spin,
-                ext_spin=extended_spin,
-                hessian_width=hessian_width,
-                request=request,
-                do_atomic_virial=do_atomic_virial,
-            )
-
-    # Equal sample dimensions receive the same FX symbol. The frame
-    # count must remain independent of all model and neighborhood widths.
-    forbidden = forbidden_dims_from_model(model, task_buf_vals_trace)
-    forbidden.update((ext_coord.shape[1], ext_atype.shape[1], *nlist.shape[1:]))
-    if charge_spin is not None:
-        forbidden.add(charge_spin.shape[1])
-    trace_nf = next_safe_prime(5, forbidden)
-    sample = tuple(
-        None if tensor is None else trace_pad_dim(tensor[:1], 0, trace_nf)
-        for tensor in (
-            ext_coord,
-            ext_atype,
-            ext_spin,
-            nlist,
-            mapping,
-            fparam,
-            aparam,
-            charge_spin,
-        )
-    )
-
-    traced_lower = make_fx(
-        fn,
-        tracing_mode="symbolic",
-        _allow_non_fake_inputs=True,
-        decomposition_table=build_make_fx_decompositions(),
-    )(*sample, *task_buf_vals_trace)
-
-    return compile_lower(traced_lower, compile_opts)
 
 
 @torch.inference_mode(False)
@@ -472,7 +346,10 @@ def compile_graph(
         fn,
         tracing_mode="symbolic",
         _allow_non_fake_inputs=True,
-        decomposition_table=graph_decompositions(compute_hessian=compute_hessian),
+        decomposition_table=graph_decompositions(
+            compute_hessian=compute_hessian,
+            bounded=selection is not None,
+        ),
     )(*arguments, *topology_values, *counts, *sample_directions, *task_buf_vals_trace)
 
     # Dynamic edge-to-frame reductions use scalar indices that Inductor's

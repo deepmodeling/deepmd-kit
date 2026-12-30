@@ -6,12 +6,11 @@
 #include <torch/csrc/inductor/aoti_package/model_package_loader.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
-#include <iostream>
 #include <map>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 
 #include "canonicalPTExpt.h"
 #include "common.h"
@@ -21,6 +20,7 @@
 #include "hostPTExpt.h"
 #include "local_node_extent.h"
 #include "neighbor_list.h"
+#include "rankedPTExpt.h"
 
 using deepmd::ptexpt::check_call_charge_spin;
 using deepmd::ptexpt::extract_outputs;
@@ -28,12 +28,12 @@ using deepmd::ptexpt::translate_error;
 
 using namespace deepmd;
 
-DeepPotPTExpt::DeepPotPTExpt(ptexpt::ModelPackage& package) {
+DeepPotPTExpt::DeepPotPTExpt(ptexpt::ModelPackage& package)
+    : program_(std::make_unique<ptexpt::ProgramMetadata>(package.program)) {
   const auto& metadata = package.metadata;
   if (package.program.spin_scheme != ptexpt::SpinScheme::None) {
     throw deepmd::deepmd_exception("Spin models require DeepSpin.");
   }
-  lower_input_is_graph_ = package.program.kind == "graph";
   lower_input_is_canonical_ =
       package.program.kind == ptexpt::kCanonicalLowerKind;
   long_range_ = lower_input_is_canonical_ ? package.program.long_range
@@ -60,13 +60,7 @@ DeepPotPTExpt::DeepPotPTExpt(ptexpt::ModelPackage& package) {
                           .at("spacing")
                           .get<double>();
     }
-    if (!lower_input_is_graph_ && !lower_input_is_canonical_) {
-      throw deepmd::deepmd_exception(
-          "a model with a long-range module requires the graph or the "
-          "compact canonical lower.");
-    }
   }
-  graph_reads_source_csr_ = lower_input_is_graph_ && package.program.source_csr;
   canonical_replicated_domain_ = package.program.replicated_domain;
   package.load(*this, /*single_threaded=*/true);
   package.load_comm(*this);
@@ -92,8 +86,9 @@ void DeepPotPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
       [&] { ptexpt::ModelPackage::set_condition(*this, charge_spin); });
 }
 
+template <typename Graph>
 std::vector<torch::Tensor> DeepPotPTExpt::run_model_graph(
-    const GraphTensorPack& graph,
+    const Graph& graph,
     const torch::Tensor& fparam,
     const torch::Tensor& aparam,
     const torch::Tensor& charge_spin,
@@ -126,8 +121,28 @@ std::vector<torch::Tensor> DeepPotPTExpt::run_model_graph(
 }
 
 void DeepPotPTExpt::check_frame_domain(const std::vector<double>& box,
+                                       const std::vector<int>& types,
                                        int ghosts,
                                        int ranks) const {
+  if (program_->molecular) {
+    if (!box.empty() || ghosts || ranks > 1) {
+      throw deepmd_exception(
+          "Molecular inference requires a complete non-periodic frame on one "
+          "rank, without ghost atoms.");
+    }
+    const auto atoms = std::count_if(types.begin(), types.end(),
+                                     [](int type) { return type >= 0; });
+    if (atoms < program_->min_frame_size) {
+      throw deepmd_exception("Molecular inference requires at least " +
+                             std::to_string(program_->min_frame_size) +
+                             " atoms, got " + std::to_string(atoms) + ".");
+    }
+    if (program_->max_frame_size && atoms > *program_->max_frame_size) {
+      throw deepmd_exception("Molecular inference accepts at most " +
+                             std::to_string(*program_->max_frame_size) +
+                             " atoms, got " + std::to_string(atoms) + ".");
+    }
+  }
   if (!long_range_) {
     return;
   }
@@ -165,24 +180,7 @@ void DeepPotPTExpt::check_long_range_box(const std::vector<double>& box) const {
         "or m in every dimension), or train the module with periodic: true.");
   }
   if (!box.empty()) {
-    // A cell whose volume is a vanishing fraction of the product of the
-    // lengths of its lattice vectors, or not finite, spans no lattice.
-    const double volume =
-        std::abs(box[0] * (box[4] * box[8] - box[5] * box[7]) -
-                 box[1] * (box[3] * box[8] - box[5] * box[6]) +
-                 box[2] * (box[3] * box[7] - box[4] * box[6]));
-    double lengths = 1.0;
-    for (int d = 0; d < 3; ++d) {
-      lengths *=
-          std::sqrt(box[3 * d] * box[3 * d] + box[3 * d + 1] * box[3 * d + 1] +
-                    box[3 * d + 2] * box[3 * d + 2]);
-    }
-    if (!(volume > 1e-6 * lengths)) {
-      throw deepmd::deepmd_exception(
-          "the cell of a periodic system needs three independent lattice "
-          "vectors, but its volume is " +
-          std::to_string(volume) + "; pass no cell for a non-periodic system.");
-    }
+    ptexpt::checked_cell_volume(box);
   }
 }
 
@@ -202,23 +200,16 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
                             const std::vector<VALUETYPE>& aparam,
                             const std::vector<double>& charge_spin,
                             const bool atomic) {
-  ptexpt::check_atomic_virial(atomic, do_atomic_virial);
+  ptexpt::check_atomic_virial(atomic, program_->do_atomic_virial);
   check_call_charge_spin(charge_spin, 1, settable_chgspin, dchgspin > 0,
                          default_chg_spin_, chg_spin_table_ranges_);
   const auto device = gpu_enabled ? torch::Device(torch::kCUDA, gpu_id)
                                   : torch::Device(torch::kCPU);
   ptexpt::check_frame_box(box.size());
-  ptexpt::ExternalFrame<VALUETYPE> frame(coord, atype, aparam, nghost, ntypes,
-                                         daparam);
   const bool multi_rank = lmp_list.nprocs > 1;
-  const bool graph = lower_input_is_graph_ || lower_input_is_canonical_;
-  const bool exchange = ptexpt::use_communication(
-      lmp_list, frame.ghosts,
-      !lower_input_is_canonical_ && has_message_passing_, graph,
-      has_comm_artifact_, with_comm_loader != nullptr);
-
-  const std::vector<double> long_range_box(box.begin(), box.end());
-  check_frame_domain(long_range_box, frame.ghosts, lmp_list.nprocs);
+  const bool bounded = program_->bounded;
+  const bool exchange = ptexpt::use_communication(lmp_list, *program_,
+                                                  with_comm_loader != nullptr);
   if (canonical_graph_requires_halo() && multi_rank &&
       lmp_list.world == nullptr) {
     throw deepmd::deepmd_exception(
@@ -234,6 +225,28 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
         "carries none (InputNlist::world).");
   }
   const void* const world = multi_rank ? lmp_list.world : nullptr;
+  const bool collective =
+      exchange ||
+      (multi_rank && (canonical_graph_requires_halo() || long_range_));
+  ptexpt::ExternalFrame<VALUETYPE> frame(coord, atype, aparam, nghost, ntypes,
+                                         daparam, collective);
+  const int nloc = frame.owned;
+  // A ranked graph keeps image rows for the host's reverse communication.
+  // Messages on a single domain read owner features at those images.
+  const bool fold = !bounded && !multi_rank;
+  const std::vector<double> long_range_box(box.begin(), box.end());
+  check_frame_domain(long_range_box, frame.types, frame.ghosts,
+                     lmp_list.nprocs);
+  ptexpt::Communication comm;
+  if (exchange) {
+    comm.prepare(lmp_list, nloc, frame.ghosts, &frame.selected);
+    // The node count is invariant until the next synchronized rebuild.
+    if (!bounded && (ago == 0 || !graph_comm_preflight_done_)) {
+      graph_comm_preflight_done_ = false;
+      comm.check_graph_size(frame.total, frame.finite);
+      graph_comm_preflight_done_ = true;
+    }
+  }
   if (!frame.total && !exchange) {
     ptexpt::check_fparam_size(fparam, default_fparam_, dfparam);
     // Long-range collectives include empty domains.
@@ -245,72 +258,65 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
                                       atom_energy, atom_virial, atomic);
   }
 
-  if (!graph) {
-    frame.pad_empty_partition(daparam);
-  }
-  const int nloc = frame.owned;
-  ptexpt::Communication comm;
-  if (exchange) {
-    comm.prepare(lmp_list, nloc, frame.ghosts, &frame.selected, frame.phantoms);
-    // The node count is invariant until the next synchronized rebuild.
-    if (graph && (ago == 0 || !graph_comm_preflight_done_)) {
-      graph_comm_preflight_done_ = false;
-      comm.check_graph_size(frame.total);
-      graph_comm_preflight_done_ = true;
-    }
-  }
-
-  // A dense program consumes the owner table. Graph builders use it only
-  // when folding single-rank image indices onto their local owners.
+  // Only the candidate indices and ownership survive between rebuilds.
+  // Distances, exclusions and neighbor ranks depend on the current frame.
   const bool device_compact = lower_input_is_canonical_ && gpu_enabled;
+  const ptexpt::RankedGraph ranked{*program_, pair_exclude_table_};
   if (ago == 0) {
-    if (graph) {
-      auto topology =
-          frame.skin(lmp_list, nghost, canonical_requires_reciprocal_);
-      if (device_compact) {
-        std::tie(edge_index_tensor, edge_index_ext_tensor) =
-            uploadSkinTopology(topology, device);
-      } else {
-        skin_topology_ = std::move(topology);
+    const auto layout =
+        fold ? ptexpt::SourceRows::Folded : ptexpt::SourceRows::Extended;
+    auto topology =
+        frame.skin(lmp_list, nghost, layout, canonical_requires_reciprocal_);
+    if (bounded) {
+      std::tie(edge_index_tensor, edge_index_ext_tensor) =
+          ranked.upload(std::move(topology), device);
+      if (program_->reads_owner && !exchange) {
+        owner_tensor_ = frame.owner_index(lmp_list, device);
       }
+    } else if (device_compact) {
+      std::tie(edge_index_tensor, edge_index_ext_tensor) =
+          uploadSkinTopology(topology, device);
     } else {
-      frame.rebuild(nlist_data, lmp_list, nghost, mapping_,
-                    has_message_passing_ && !exchange);
-      std::tie(mapping_tensor, firstneigh_tensor) = ptexpt::dense_topology(
-          nlist_data.jlist, mapping_, nnei, device, frame.phantoms);
+      skin_topology_ = std::move(topology);
     }
   }
 
-  const auto fparam_tensor =
-      ptexpt::make_fparam_tensor(fparam, default_fparam_, dfparam, device);
+  const auto dtype = program_->coord_dtype();
+  const auto fparam_tensor = ptexpt::make_fparam_tensor(fparam, default_fparam_,
+                                                        dfparam, device, dtype);
   const auto aparam_tensor =
-      ptexpt::make_aparam_tensor(frame.aparam, nloc, daparam, device);
+      ptexpt::make_aparam_tensor(frame.aparam, nloc, daparam, device, dtype);
   const auto condition = ptexpt::make_chg_spin_tensor(
-      charge_spin.empty() ? default_chg_spin_ : charge_spin, dchgspin, device);
+      charge_spin.empty() ? default_chg_spin_ : charge_spin, dchgspin, device,
+      dtype);
+  const int count = fold ? nloc : frame.total;
+  const auto positions = bounded || device_compact || long_range_
+                             ? ptexpt::cartesian_tensor(frame.coord, device)
+                             : at::Tensor();
+  const auto node_coord =
+      long_range_ ? positions.narrow(0, 0, count) : at::Tensor();
+  const auto evaluate = [&](const auto& graph) {
+    return run_model_graph(
+        graph, fparam_tensor,
+        extend_graph_aparam(aparam_tensor, count, nloc, daparam), condition,
+        node_coord, long_range_box, comm.tensors);
+  };
   std::vector<at::Tensor> values;
-  if (!graph) {
-    const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
-    values = ptexpt::run_dense(
-        exchange ? *with_comm_loader : *loader,
-        ptexpt::cartesian_tensor(frame.coord, device),
-        ptexpt::type_tensor(frame.types, frame.total, device), {},
-        firstneigh_tensor, mapping_tensor, pair_exclude_table_, ntypes,
-        fparam_tensor, aparam_tensor, condition, comm.tensors);
+  if (bounded) {
+    auto graph = ranked.assemble(
+        edge_index_tensor, edge_index_ext_tensor, positions,
+        ptexpt::type_tensor(frame.types, count, device), count, nloc);
+    if (program_->reads_owner && !exchange) {
+      graph.owner_index = owner_tensor_;
+    }
+    values = evaluate(graph);
   } else {
-    // The host assembler consumes displacements directly. Only long-range
-    // programs and the device assembler need a coordinate tensor.
-    const auto positions = device_compact || long_range_
-                               ? ptexpt::cartesian_tensor(frame.coord, device)
-                               : at::Tensor();
-    const std::int64_t count = multi_rank ? frame.total : nloc;
-    const auto node_coord =
-        long_range_ ? positions.narrow(0, 0, count) : at::Tensor();
     const auto options = torch::dtype(torch::kInt64).device(device);
     const auto nodes = torch::full({1}, count, options);
     const auto owned = multi_rank ? torch::full({1}, nloc, options) : nodes;
     const ptexpt::HostGraph model{
         pair_exclude_host_, ntypes, rcut, graph_edge_fp32_,
-        graph_reads_source_csr_ || lower_input_is_canonical_ || exchange};
+        program_->source_csr || lower_input_is_canonical_ || exchange};
     const auto assemble_host = [&]() {
       return model.assemble(skin_topology_, frame.coord, frame.types, nodes,
                             owned);
@@ -338,18 +344,15 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
           long_range_ ? ptexpt::cell_tensor(long_range_box) : at::Tensor()};
       values = inputs.evaluate(*this, ptexpt::host_tally(atomic));
     } else {
-      values = run_model_graph(
-          assemble_host(), fparam_tensor,
-          extend_graph_aparam(aparam_tensor, count, nloc, daparam), condition,
-          node_coord, long_range_box, comm.tensors);
+      values = evaluate(assemble_host());
     }
   }
 
   std::map<std::string, torch::Tensor> output_map;
   extract_outputs(output_map, output_keys, values);
-  const ptexpt::FrameOutputs outputs{output_map, nloc, graph, multi_rank};
-  outputs.copy({frame.original, atype.size(), frame.phantoms, false}, ener,
-               force, virial, atom_energy, atom_virial, atomic);
+  const ptexpt::FrameOutputs outputs{output_map, nloc, multi_rank && !bounded};
+  outputs.copy({frame.original, atype.size()}, ener, force, virial, atom_energy,
+               atom_virial, atomic);
 }
 
 template void DeepPotPTExpt::compute<double, std::vector<ENERGYTYPE>>(
@@ -398,7 +401,7 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
                             const std::vector<VALUETYPE>& aparam,
                             const std::vector<double>& charge_spin,
                             const bool atomic) {
-  ptexpt::check_atomic_virial(atomic, do_atomic_virial);
+  ptexpt::check_atomic_virial(atomic, program_->do_atomic_virial);
   const int nframes = ptexpt::frame_count(coord, atype.size());
   if (nframes > 1) {
     // Multi-frame: loop over frames and concatenate
@@ -412,13 +415,18 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
                          dchgspin > 0, default_chg_spin_,
                          chg_spin_table_ranges_);
   const std::vector<double> long_range_box(box.begin(), box.end());
-  check_frame_domain(long_range_box);
+  check_frame_domain(long_range_box, atype);
   const auto device = gpu_enabled ? torch::Device(torch::kCUDA, gpu_id)
                                   : torch::Device(torch::kCPU);
-  ptexpt::StandaloneFrame frame(coord, atype, box, ntypes, rcut);
+  // A purely molecular model reads positions directly, without a search.
+  const double cutoff =
+      program_->molecular && program_->selection_limit < 0 ? 0.0 : rcut;
+  ptexpt::StandaloneFrame frame(coord, atype, box, ntypes, cutoff,
+                                program_->bounded);
   const int nloc = frame.owned;
-  const auto fparam_tensor =
-      ptexpt::make_fparam_tensor(fparam, default_fparam_, dfparam, device);
+  const auto dtype = program_->coord_dtype();
+  const auto fparam_tensor = ptexpt::make_fparam_tensor(fparam, default_fparam_,
+                                                        dfparam, device, dtype);
   std::vector<VALUETYPE> local_aparam;
   const auto& params =
       frame.local_field("aparam", aparam, daparam, local_aparam);
@@ -427,26 +435,35 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
                                       atom_energy, atom_virial, atomic);
   }
   const auto aparam_tensor =
-      ptexpt::make_aparam_tensor(params, nloc, daparam, device);
-  const auto charge_spin_tensor = ptexpt::make_chg_spin_tensor(
-      charge_spin.empty() ? default_chg_spin_ : charge_spin, dchgspin, device);
-
-  const bool graph = lower_input_is_graph_ || lower_input_is_canonical_;
+      ptexpt::make_aparam_tensor(params, nloc, daparam, device, dtype);
+  const auto condition = ptexpt::make_chg_spin_tensor(
+      charge_spin.empty() ? default_chg_spin_ : charge_spin, dchgspin, device,
+      dtype);
+  const auto positions = program_->bounded || long_range_
+                             ? ptexpt::cartesian_tensor(frame.coord, device)
+                             : at::Tensor();
+  const auto node_coord =
+      long_range_ ? positions.narrow(0, 0, nloc) : at::Tensor();
+  const auto evaluate = [&](const auto& graph) {
+    return run_model_graph(
+        graph, fparam_tensor,
+        extend_graph_aparam(aparam_tensor, nloc, nloc, daparam), condition,
+        node_coord, long_range_box);
+  };
   std::vector<at::Tensor> values;
-  if (graph) {
+  if (program_->bounded) {
+    const ptexpt::RankedGraph ranked{*program_, pair_exclude_table_};
+    values = evaluate(ranked.standalone(frame, positions, device));
+  } else {
     const ptexpt::HostGraph model{
         pair_exclude_host_, ntypes, rcut, graph_edge_fp32_,
-        graph_reads_source_csr_ || lower_input_is_canonical_};
+        program_->source_csr || lower_input_is_canonical_};
     const auto pack = frame.graph(model, device);
-    const auto node_coord =
-        long_range_
-            ? ptexpt::cartesian_tensor(frame.coord, device).narrow(0, 0, nloc)
-            : at::Tensor();
     if (lower_input_is_canonical_) {
       const auto compact = compactCanonicalGraph(pack);
       const ptexpt::CanonicalInputs inputs{
           compact,
-          charge_spin_tensor,
+          condition,
           nullptr,
           nullptr,
           {},
@@ -454,27 +471,15 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
           long_range_ ? ptexpt::cell_tensor(long_range_box) : at::Tensor()};
       values = inputs.evaluate(*this, ptexpt::host_tally(atomic));
     } else {
-      values = run_model_graph(
-          pack, fparam_tensor,
-          extend_graph_aparam(aparam_tensor, nloc, nloc, daparam),
-          charge_spin_tensor, node_coord, long_range_box);
+      values = evaluate(pack);
     }
-  } else {
-    const auto [mapping, neighbors] =
-        ptexpt::dense_topology(frame.neighbors, frame.owners, nnei, device);
-    const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
-    values = ptexpt::run_dense(
-        *loader, ptexpt::cartesian_tensor(frame.coord, device),
-        ptexpt::type_tensor(frame.types, frame.types.size(), device), {},
-        neighbors, mapping, pair_exclude_table_, ntypes, fparam_tensor,
-        aparam_tensor, charge_spin_tensor);
   }
 
   std::map<std::string, torch::Tensor> output_map;
   extract_outputs(output_map, output_keys, values);
-  const ptexpt::FrameOutputs outputs{output_map, nloc, graph};
-  outputs.copy({frame.mapping, atype.size(), 0, true}, ener, force, virial,
-               atom_energy, atom_virial, atomic);
+  const ptexpt::FrameOutputs outputs{output_map, nloc};
+  outputs.copy({frame.mapping, atype.size()}, ener, force, virial, atom_energy,
+               atom_virial, atomic);
 }
 
 template <typename VALUETYPE, typename ENERGYVTYPE>
@@ -702,9 +707,10 @@ void DeepPotPTExpt::compute_edges_gpu_impl(double* d_atom_energy,
         "compute_edges_gpu cannot serve a compact canonical artifact; use "
         "compute_canonical_graph_gpu.");
   }
-  if (!lower_input_is_graph_) {
+  if (!supports_device_edge_inference()) {
     throw deepmd_exception(
-        "compute_edges_gpu requires a graph-input .pt2 model.");
+        "compute_edges_gpu requires a complete neighbor graph. Use a host "
+        "neighbor list for a model with bounded neighborhoods.");
   }
   constexpr bool edge_fp32 = std::is_same_v<EDGE_TYPE, float>;
   if (edge_fp32 != graph_edge_fp32_) {
@@ -723,8 +729,9 @@ void DeepPotPTExpt::compute_edges_gpu_impl(double* d_atom_energy,
   const bool extended = nnode != nloc;
   // A domain can send features even if its own graph has no ghost nodes.
   const bool multi_rank = comm_nlist && comm_nlist->nprocs > 1;
-  const bool needs_exchange = has_message_passing_ && (extended || multi_rank);
-  const bool use_with_comm = has_comm_artifact_ && comm_nlist;
+  const bool needs_exchange =
+      program_->has_message_passing && (extended || multi_rank);
+  const bool use_with_comm = program_->has_comm_artifact && comm_nlist;
   if (long_range_ && (extended || comm_nlist != nullptr)) {
     throw deepmd::deepmd_exception(
         "compute_edges_gpu: a model with a long-range module evaluates a "
@@ -745,7 +752,7 @@ void DeepPotPTExpt::compute_edges_gpu_impl(double* d_atom_energy,
         "compute_edges_gpu requires a CUDA device but the model was loaded on "
         "CPU.");
   }
-  if (!do_atomic_virial) {
+  if (!program_->do_atomic_virial) {
     throw deepmd::deepmd_exception(
         "compute_edges_gpu always returns the per-atom virial, but this .pt2 "
         "model was exported without it (do_atomic_virial=False).");
@@ -962,12 +969,11 @@ void DeepPotPTExpt::compute_canonical_graph_gpu(
 }
 
 bool DeepPotPTExpt::uses_fp32_edge_vectors() const {
-  return (lower_input_is_graph_ || lower_input_is_canonical_) &&
-         graph_edge_fp32_;
+  return supports_device_edge_inference() && graph_edge_fp32_;
 }
 
 bool DeepPotPTExpt::supports_device_edge_inference() const {
-  return lower_input_is_graph_ || lower_input_is_canonical_;
+  return !program_->bounded;
 }
 
 bool DeepPotPTExpt::uses_canonical_graph_inference() const {

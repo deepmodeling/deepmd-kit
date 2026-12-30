@@ -1,10 +1,24 @@
 # Atomic electron populations
 
-This page describes the [population input for titanium dioxide](../../examples/population/train/input_torch.json). Training and prediction for this task are unavailable in the command-line and Python inference interfaces. See the {ref}`DeepPopulation paper <cite-deeppopulation>` for an application to small-polaron transport.
+Predict the number of electrons in each spin channel of every atom.
+See the {ref}`DeepPopulation paper <cite-deeppopulation>` for an application
+to small-polaron transport. From the source directory, train and test
+the [titanium dioxide model](../../examples/population/train/input_torch.json).
 
-## Data and output format
+```bash
+cd examples/population/train
+dp train input_torch.json
+dp test -m model.ckpt.pt -s ../data -d sample
+```
 
-Store `atomic_population.npy` in each `set.*` directory with shape `(nframes, natoms, 2)`. The last dimension holds the $\alpha$ and $\beta$ populations in that order. Keep atoms in coordinate order. The `DeepPopulation.eval` result is a one-element tuple containing an array of the same shape.
+This checks the training data. Use a separate system to measure prediction
+errors on unseen frames. The test reports MAE and RMSE over both channels
+of the included atoms. Each row of `sample.population.out` gives the
+reference α and β values followed by the predicted α and β values.
+
+## Data format
+
+Store `atomic_population.npy` in each `set.*` directory with shape `(nframes, natoms, 2)`. The last dimension holds the $\alpha$ and $\beta$ populations in that order. Keep atoms in coordinate order. The titanium dioxide example sets `numb_aparam` to 1 and supplies one value per atom in `aparam.npy`.
 
 ## Fitting network and loss
 
@@ -26,7 +40,8 @@ Here $\Delta$ denotes prediction minus reference. The prefactor suffixes `pop_al
 {
   "model": {
     "fitting_net": {
-      "type": "population"
+      "type": "population",
+      "numb_aparam": 1
     }
   },
   "loss": {
@@ -48,3 +63,29 @@ Here $\Delta$ denotes prediction minus reference. The prefactor suffixes `pop_al
   }
 }
 ```
+
+## Predict populations
+
+Use the [Python input conventions](../inference/python.md) for coordinates,
+cells and atom types. For the titanium dioxide model, pass `aparam` with
+shape `(nframes, natoms, 1)`. Omit it for a model without atomic parameters.
+
+```python
+from pathlib import Path
+
+import numpy as np
+
+from deepmd.infer.deep_population import DeepPopulation
+
+data = Path("../data/set.000")
+atype = np.loadtxt(data.parent / "type.raw", dtype=int)
+coord = np.load(data / "coord.npy")
+cell = np.load(data / "box.npy")
+aparam = np.load(data / "aparam.npy")[..., None]
+with DeepPopulation("model.ckpt.pt") as model:
+    (population,) = model.eval(coord, cell, atype, aparam=aparam)
+```
+
+The returned tuple contains one array with shape `(nframes, natoms, 2)`
+in the original atom order, `(50, 288, 2)` in this example. The last axis
+follows the α, β label order.

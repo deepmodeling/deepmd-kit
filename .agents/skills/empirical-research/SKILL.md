@@ -26,9 +26,10 @@ within the task's permissions and compute budget.
 ## Choose an informative control
 
 - **Model or graph change.** Hold weights and geometry fixed. Compare selected
-  neighbors and ownership before comparing energies. If an image tie matters,
-  compare both the exact tie and a small displacement. Two wrappers calling
-  the same changed function provide no independent reference.
+  neighbors and ownership before comparing energies. Verify the precision
+  of coordinates, cells and query points at selection. Test exclusions at the
+  last occupied slot against each consumer's own reference. For an image tie,
+  compare the exact tie and a small displacement on each side.
 - **Implementation retirement.** Capture the original input, weights, masks,
   output axes and a nontrivial gradient before removing the reference.
   Record enough information to reproduce it independently. Verify an axis
@@ -37,7 +38,9 @@ within the task's permissions and compute budget.
   and the parameter group it must reach. Compare eager and compiled paths.
   For finite differences, control stochastic layers after sharing and rebuild
   the geometry at each displacement. Vary step size when rounding and
-  truncation compete.
+  truncation compete. For a composite potential, compare gradients by
+  parameter owner. Interrupting one term's parameter dependence must fail
+  the check even when the predicted forces and curvature remain identical.
 - **Training change.** Start from the same original checkpoint and consumed
   sample. Distinguish a mismatch in forward evaluation, gradients, optimizer
   state or the first update. Check the actual shared parameters. For a
@@ -45,13 +48,19 @@ within the task's permissions and compute budget.
   before any fitting step can compensate for a missing contribution.
 - **Native or deployment change.** Confirm the loaded library, device and
   selected implementation. Freeze each revision from the same weights when
-  export changes. Exercise the downstream consumer. Check strides, ownership
-  and stream ordering if shape and dtype agree but execution differs.
+  export changes. Exercise the downstream consumer. Change one dependency
+  of a cached layout while preserving its size and compare with a fresh
+  session. For simulation neighbor lists, change a single pair cutoff while
+  keeping the maximum cutoff fixed. Check strides, ownership and stream
+  ordering when shape and dtype agree but results differ.
 - **Speed or memory claim.** Check numerical parity first. Match hardware,
   precision, requested fields, batch and graph workload. Separate compilation
   and warm-up. Interleave repeated measurements where practical. Account for
   asynchronous execution at measurement boundaries. Compare equivalent memory
-  metrics. Profile the dominant cost before changing an algorithm.
+  metrics. Capture numerical snapshots separately from timings. A hook can
+  change allocator reuse and CUDA Graph replay long after removal. Check
+  replay counts with and without instrumentation before attributing a change
+  to a kernel.
 
 ## Keep evidence proportionate
 

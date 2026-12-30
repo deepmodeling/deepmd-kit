@@ -458,7 +458,6 @@ def freeze(
     *,
     with_comm: bool = True,
     compress: bool = False,
-    atomic_virial: bool = False,
 ) -> None:
     """Freeze a training checkpoint into a .pte/.pt2 exported model.
 
@@ -467,14 +466,14 @@ def freeze(
     model : str
         Path to the checkpoint file (.pt).
     output : str
-        Output path. Without an explicit ``.pte`` or ``.pt2`` suffix, graph
-        inputs select ``.pt2`` and bounded neighbor lists select ``.pte``.
+        Output path. Without an explicit ``.pte`` or ``.pt2`` suffix, full
+        neighborhoods select ``.pt2`` and bounded neighborhoods select ``.pte``.
     head : str or None
         Head to freeze in multi-task mode.
     lower_kind : str
-        ``"auto"`` uses a graph when available. ``"graph"`` requests a complete
-        cutoff neighborhood. ``"nlist"`` is valid only for models that support
-        selection-limited neighbor lists.
+        ``"auto"`` preserves the selected head's neighborhood and chooses
+        the graph layout. ``"graph"`` uses the standard layout with the same
+        neighborhood. ``"nlist"`` requests a bounded neighborhood where supported.
     with_comm : bool, optional
         Include a communication artifact for models with cross-rank message
         passing, by default True. Disable for single-process inference.
@@ -483,9 +482,6 @@ def freeze(
         default settings of ``dp compress`` and selects the accelerated graph
         schema for eligible ``.pt2`` models without compiling an intermediate
         artifact.
-    atomic_virial : bool, optional
-        Export atomic virials for a fixed-size neighbor list. Graph models
-        always include them.
     """
     from deepmd.pt_expt.export.checkpoint import (
         export_checkpoint,
@@ -498,7 +494,6 @@ def freeze(
         lower_kind=lower_kind,
         with_comm=with_comm,
         compress=compress,
-        atomic_virial=atomic_virial,
     )
     log_citations(keys)
 

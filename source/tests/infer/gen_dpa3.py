@@ -56,9 +56,7 @@ def main() -> None:
 
     pt2_path = os.path.join(base_dir, "deeppot_dpa3.pt2")
     print(f"Exporting to {pt2_path} ...")  # noqa: T201
-    deserialize_to_file(
-        pt2_path, model_record(config), do_atomic_virial=True, lower_kind="nlist"
-    )
+    deserialize_to_file(pt2_path, model_record(config), do_atomic_virial=True)
 
     # Multi-rank LAMMPS variant (use_loc_mapping=False) — produces a
     # dual-artifact .pt2 with the with-comm AOTI module nested inside

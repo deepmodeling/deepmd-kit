@@ -42,7 +42,7 @@
 using namespace LAMMPS_NS;
 using namespace std;
 
-int PairDeepBaseModel::get_node_rank() {
+int LAMMPS_NS::deepmd_node_rank(MPI_Comm world) {
   int rank = 0;
   MPI_Comm_rank(world, &rank);
 

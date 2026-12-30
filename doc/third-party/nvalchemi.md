@@ -12,7 +12,7 @@ pip install 'deepmd-kit[torch,nvalchemi]' ase
 
 The default installation targets CUDA 13 (NVIDIA driver R580+). On CUDA 12 drivers (R525–R575), install with `uv pip install --torch-backend=cu126 'deepmd-kit[torch,nvalchemi]' 'warp-lang<1.18' ase`, or use a `+cu12` wheel from NVIDIA Warp GitHub Releases.
 
-Use an energy model with a full neighbor graph. You can load a checkpoint directly or [freeze it to `.pt2`](../freeze/freeze.md). For models that require fixed-size neighbor lists, use [ASE](ase.md) or [LAMMPS](lammps-command.md).
+Use an energy model with a full neighbor graph. You can load a checkpoint directly or [freeze it to `.pt2`](../freeze/freeze.md). For models with bounded neighborhoods, use [ASE](ase.md) or [LAMMPS](lammps-command.md).
 
 | Model source            | How to load it                                                                        |
 | ----------------------- | ------------------------------------------------------------------------------------- |

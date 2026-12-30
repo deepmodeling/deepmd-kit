@@ -82,11 +82,37 @@ def make_native_spin_model(T_Model: type) -> type:
                 raise NotImplementedError(
                     "native spin is not supported for a model with a long-range module"
                 )
+            self._set_spin(spin)
+
+        def _set_spin(self, spin: Spin) -> None:
+            """Bind the magnetic mask and serialized settings to one type order."""
             self.spin = spin
-            self.ntypes_real = self.spin.ntypes_real
-            # Per-real-type 0/1 spin gate, derived from ``use_spin`` and hence
-            # rebuilt here rather than adopted from a checkpoint.
-            self.spin_mask = self.spin.get_spin_mask()
+            self.ntypes_real = spin.ntypes_real
+            self.spin_mask = spin.get_spin_mask()
+
+        def change_type_map(
+            self, type_map: list[str], model_with_new_type_stat: Any | None = None
+        ) -> None:
+            """Select the same magnetic species as the remapped atomic model.
+
+            Parameters
+            ----------
+            type_map
+                A permutation or subset of the model's elements.
+            model_with_new_type_stat
+                Optional statistics source for the atomic model.
+            """
+            source = self.get_type_map()
+            super().change_type_map(type_map, model_with_new_type_stat)
+            indices = [source.index(name) for name in type_map]
+            scale = self.spin.virtual_scale
+            self._set_spin(
+                Spin(
+                    use_spin=self.spin.use_spin[indices].tolist(),
+                    virtual_scale=None if scale is None else scale[indices].tolist(),
+                    allow_missing_label=self.spin.allow_missing_label,
+                )
+            )
 
         @staticmethod
         def has_spin() -> bool:
@@ -199,9 +225,6 @@ def make_native_spin_model(T_Model: type) -> type:
                 do_atomic_virial=do_atomic_virial,
                 spin=spin,
                 charge_spin=charge_spin,
-                # dpmodel: opt into the carry-all NeighborGraph builder (the
-                # only lower that consumes model-level spin).
-                neighbor_graph_method="dense",
             )
             return self._translate_eager_call(
                 model_ret, atype, do_atomic_virial=do_atomic_virial
@@ -243,14 +266,9 @@ def make_native_spin_model(T_Model: type) -> type:
 
 @BaseModel.register("native_spin")
 class NativeSpinEnergyModel(make_native_spin_model(EnergyModel)):
-    r"""Native-spin energy model (dpmodel backend).
+    """Evaluate the native-spin energy and spin activity on physical atoms.
 
-    dpmodel is energy-only for this model: it forwards through the
-    NeighborGraph lower (energy-only by design -- see
-    :meth:`~deepmd.dpmodel.model.make_model.make_model._call_common_graph`),
-    so ``call`` returns ``energy``/``atom_energy``/``mask_mag`` with
-    ``force``/``force_mag``/``virial`` as ``None`` placeholders. Force and
-    magnetic force are produced by autograd in the pt_expt backend.
-    Currently the DPA4/SeZM descriptor is the only one declaring
-    ``supports_native_spin()``.
+    The descriptor requires every neighbor inside its cutoff. NumPy returns
+    the atomic and total energy and a magnetic activity mask. Derivatives
+    remain unset until evaluated by a differentiable backend.
     """

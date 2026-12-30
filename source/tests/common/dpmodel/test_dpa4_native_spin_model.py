@@ -101,30 +101,14 @@ class TestDPA4NativeSpinModel:
         with pytest.raises(RuntimeError, match=legacy_type):
             BaseModel.deserialize(data)
 
-    def test_dense_route_spin_raises(self):
-        # The model IS the standard model (is-a): call_common is its own.
-        with pytest.raises(NotImplementedError, match="NeighborGraph"):
-            self.model.call_common(
-                self.coord,
-                self.atype,
-                self.box,
-                spin=self.spin,
-                neighbor_graph_method="legacy",
-            )
-
-    def test_output_bias_predictor_rejects_dense_spin_route(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        atomic = self.model.atomic_model
-        monkeypatch.setattr(atomic, "uses_graph_lower", lambda: False)
-        model_forward = atomic._get_forward_wrapper_func()
-
-        with pytest.raises(NotImplementedError, match="NeighborGraph"):
-            model_forward(
-                self.coord,
-                self.atype,
-                self.box,
-                spin=self.spin,
+    def test_output_bias_predictor_uses_native_spin(self) -> None:
+        """Bias calibration evaluates the same spin-dependent atomic energies."""
+        predict = self.model.atomic_model._get_forward_wrapper_func()
+        for spin in (self.spin, 2.0 * self.spin):
+            actual = predict(self.coord, self.atype, self.box, spin=spin)
+            expected = self.model.call(self.coord, self.atype, spin, box=self.box)
+            np.testing.assert_allclose(
+                actual["energy"], expected["atom_energy"], rtol=1e-12, atol=1e-12
             )
 
     def test_add_chg_spin_ebd_combined_builds_and_conditions(self):

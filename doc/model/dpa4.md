@@ -89,22 +89,18 @@ DPA4 presets are named `dpa4-<size>-<version>`.
 | `v20260911` | `nano`, `mini`, `neo`, `air`, `plus`, `pro`, `max`, `ultra` |
 | `v20260820` | `nano`, `mini`, `neo`, `air`, `plus`, `pro`                 |
 
-DPA4.5 presets are named `dpa4.5-<size>-<version>`. They define
-O(3)-equivariant DPA4 models.
+DPA4.5 presets are named `dpa4.5-<size>-<version>`.
 
 | Version     | Available sizes                                    |
 | ----------- | -------------------------------------------------- |
 | `v20261111` | `nano`, `mini`, `neo`, `air`, `plus`, `pro`, `max` |
 
-Every DPA4.5 preset conditions its descriptor on the charge and spin
-multiplicity of the frame (`add_chg_spin_ebd`, default `[0, 1]`) and asks its
-fitting network for the isolated-atom energy reference
-([`vacuum_ref`](train-energy.md#isolated-atom-energy-reference)), which takes
-effect on an input that assigns the isolated-atom energies
-(`preset_out_bias`). An element is then referenced to the condition its table
-entry names, or to the default condition when the entry names none, so the
-table decides whether an atom without neighbors is pinned or keeps the
-deviation learned for another electronic state.
+DPA4.5 presets are O(3)-equivariant and condition the descriptor on frame
+charge and spin multiplicity (`add_chg_spin_ebd`). With `preset_out_bias`,
+their energy fitting uses the
+[isolated-atom energy reference](train-energy.md#isolated-atom-energy-reference)
+(`vacuum_ref`). Each element is referenced to the condition in its table
+entry or, if omitted, to the default condition.
 
 Train DPA4.5 models with the HybridMuon optimizer and a weight decay of 0.03:
 
@@ -120,13 +116,12 @@ Train DPA4.5 models with the HybridMuon optimizer and a weight decay of 0.03:
 The [DPA4.5 example](../../examples/water/dpa4/input_dpa45.json) is a complete
 input with this optimizer and [zone bridging](#zone-bridging).
 
-A DPA4.5 model also takes the total charge and the spin multiplicity of each
-frame. Put a `charge_spin.npy` file with one `[charge, multiplicity]` pair per
-frame in the sets of a system; frames without it are treated as neutral
-singlets. Change that default with `descriptor.default_chg_spin`. At
-inference, give the pair through the `charge_spin` keyword of the
-[LAMMPS pair style](../third-party/lammps-command.md) or through
-`atoms.info["charge_spin"]` in ASE.
+To supply frame charge and spin multiplicity, place a `charge_spin.npy` file
+with one `[charge, multiplicity]` pair per frame in each system's `set.*`
+directory. DPA4.5 treats frames without it as neutral singlets (`[0, 1]`).
+Change this default with `descriptor.default_chg_spin`. At inference, pass the
+pair via the `charge_spin` keyword in [LAMMPS](../third-party/lammps-command.md)
+or `atoms.info["charge_spin"]` in ASE.
 
 For multi-task training, a preset beside `model_dict` applies to all branches
 and their shared descriptor and fitting settings. A preset inside a branch
@@ -215,7 +210,8 @@ a GPU without native bfloat16 support. It has no effect on a CPU.
 Use `training.enable_compile` to compile training and `training.enable_tf32` to allow TF32. See [mixed precision](../train/training-advanced.md#mixed-precision) for the interaction between `training.enable_amp` and `descriptor.use_amp`.
 
 Training precision and inference precision are configured separately. Check
-validation errors when changing precision settings.
+validation errors when changing precision settings. See [CUDA training](../train/training-advanced.md#cuda-training)
+for acceleration options and Hessian-vector products.
 
 ### Other training tasks
 
@@ -223,13 +219,10 @@ For multi-task training, see the
 [multi-task guide](../train/multi-task-training.md) and the
 [DPA4 example](../../examples/water/dpa4/input_multitask.json).
 
-For [property fitting](train-fitting-property.md), use a standard model with `descriptor.type` set to `dpa4`. Set `fitting_net.type` and `loss.type` to `property`. The [property example](../../examples/property/train/input_dpa4.json) trains three properties from `band_prop.npy`. Set `property_name`, `task_dim` and `intensive` to match your labels.
-
-### Direct-force denoising (DeNS)
-
-The [DeNS input](../../examples/water/dpa4/input_dens.json) documents the `dens` loss for direct forces and coordinate denoising. This task is unavailable in the training and inference commands. It is distinct from [electron density on a grid](train-fitting-density.md).
-
-The `dens` task combines energy supervision with two vector targets. Clean atoms use normalized direct forces. With probability `dens_prob`, a batch also contains corrupted atoms. Each real atom in that batch is selected with probability `dens_corrupt_ratio` and displaced by Gaussian noise $\epsilon$ with standard deviation $\sigma =$ `dens_std`. The target for a displaced atom is $\epsilon/\sigma$. Both terms use the number of real atoms in the batch as the denominator. `dens_denoising_pos_coefficient` weights the noise term. The `sel` setting limits the neighbor count for this task.
+For [property fitting](train-fitting-property.md), set `fitting_net.type`
+and `loss.type` to `property`. The [property example](../../examples/property/train/input_dpa4.json)
+trains three properties from `band_prop.npy`. Set `property_name`, `task_dim`
+and `intensive` to match your labels.
 
 ## Zone bridging
 
@@ -620,7 +613,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 mpirun -np 4 lmp -in in.lammps
 With KOKKOS, run `mpirun -np 4 lmp -k on g 4 -sf kk -in in.lammps` on one node.
 The number after `-k on g` is the number of GPUs per node.
 Keep the default communication settings when freezing a model for multiple
-MPI ranks. A DPA4 model with a [long-range module](long-range.md)
+MPI ranks. A DPA4 model with a [long-range module](long-range.md#training-and-inference)
 requires a single MPI rank.
 
 Use CUDA-aware MPI and keep the default `comm_style brick`.
@@ -641,9 +634,9 @@ features, and their sum over each structure:
 dp embed -m model.ckpt.pt -s /path/to/system -o embedding.hdf5
 ```
 
-For models without spin, use the training checkpoint or a `.pt2` file from
-either freeze command. See [model embeddings](../inference/embedding.md) for
-the output format and Python interface.
+For models without spin, use the training checkpoint or a frozen model.
+See [model embeddings](../inference/embedding.md) for the output format
+and Python interface.
 
 ## Citation
 

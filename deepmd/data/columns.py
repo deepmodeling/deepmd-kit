@@ -24,6 +24,7 @@ import numpy as np
 
 from deepmd.data.fields import (
     batch_find_flag,
+    frame_point_count,
 )
 from deepmd.env import (
     GLOBAL_ENER_FLOAT_PRECISION,
@@ -89,17 +90,7 @@ def grid_extent(
         raise ValueError(
             f"The frame count of data {path} is {shape[0]}, expected {nframes}"
         )
-    if (len(shape) == 3 and shape[-1] != ndof) or shape[-1] % ndof:
-        raise ValueError(
-            f"The data {path} has trailing dimension {shape[-1]} "
-            f"incompatible with the declared ndof {ndof}"
-        )
-    points = shape[1] if len(shape) == 3 else shape[1] // ndof
-    if points == 0:
-        raise ValueError(
-            f"The frame-major data {path} must contain at least one point per frame"
-        )
-    return points
+    return frame_point_count(shape[1:], ndof, path)
 
 
 Column = tuple[DPPath, np.memmap | h5py.Dataset]

@@ -22,12 +22,21 @@ from deepmd.dpmodel.array_api import (
 )
 from deepmd.dpmodel.common import (
     NativeOP,
+    get_xp_precision,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
 )
 from deepmd.dpmodel.descriptor.make_base_descriptor import (
     GraphFeatures,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    full_graph_views,
+    needs_ranked_view,
+    ranked_graph_view,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     nlist_distinguish_types,
@@ -101,14 +110,14 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             )
         formatted_descript_list = []
         for ii in descrpt_list:
-            if isinstance(ii, BaseDescriptor):
+            if isinstance(ii, (BaseDescriptor, self._descriptor_base)):
                 formatted_descript_list.append(ii)
             elif isinstance(ii, dict):
                 ii = ii.copy()
                 # only pass if not already set
                 ii.setdefault("type_map", type_map)
                 ii.setdefault("ntypes", ntypes)
-                formatted_descript_list.append(BaseDescriptor(**ii))
+                formatted_descript_list.append(self._descriptor_base(**ii))
             else:
                 raise NotImplementedError
         self.descrpt_list = formatted_descript_list
@@ -119,6 +128,9 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             raise ValueError(
                 "A hybrid descriptor cannot update the contact clamp of a child."
             )
+        self.requires_global_count = any(
+            child.requires_global_count for child in self.descrpt_list
+        )
         self.numb_descrpt = len(self.descrpt_list)
         for ii in range(1, self.numb_descrpt):
             assert (
@@ -171,6 +183,17 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             descriptor.requires_full_neighbor_list() for descriptor in self.descrpt_list
         )
 
+    def uses_graph_lower(self) -> bool:
+        """Full neighborhoods are shared only by children requiring every edge."""
+        return all(
+            child.requires_full_neighbor_list() and child.uses_graph_lower()
+            for child in self.descrpt_list
+        )
+
+    def uses_compact_edge_pairs(self) -> bool:
+        """Whether any child enumerates edge pairs with data-dependent sizes."""
+        return any(child.uses_compact_edge_pairs() for child in self.descrpt_list)
+
     def min_frame_size(self) -> int:
         """Smallest supported number of real atoms in a frame."""
         return max(child.min_frame_size() for child in self.descrpt_list)
@@ -179,13 +202,46 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         """Keep molecular coordinates alongside any local neighborhoods."""
         return any(child.requires_complete_frames() for child in self.descrpt_list)
 
+    def supports_ranked_graph(self) -> bool:
+        """Only children that consume edges need a bounded neighborhood."""
+        local = [child for child in self.descrpt_list if needs_ranked_view(child)]
+        return bool(local) and all(child.supports_ranked_graph() for child in local)
+
+    @property
+    def uses_neighbor_slots(self) -> bool:
+        """Hybrid selection bounds even children that can use all neighbors."""
+        return self.supports_ranked_graph()
+
+    def ranked_edge_precision(self) -> str | None:
+        """Retain the original endpoints when child precisions differ."""
+        precisions = {
+            child.ranked_edge_precision()
+            for child in self.descrpt_list
+            if needs_ranked_view(child)
+        }
+        return precisions.pop() if len(precisions) == 1 else None
+
+    def graph_output_dtype(self, xp: Any, edge_dtype: Any) -> Any:
+        """Concatenated features follow the interface precision."""
+        return get_xp_precision(xp, "global")
+
+    def supports_graph_export(self) -> bool:
+        """Each child must be traceable on the shared node axis."""
+        return all(child.supports_graph_export() for child in self.descrpt_list)
+
+    def supports_graph_vacuum(self) -> bool:
+        """Isolated reference atoms cannot supply complete molecular frames."""
+        if self.uses_graph_lower():
+            return all(child.supports_graph_vacuum() for child in self.descrpt_list)
+        return self.supports_ranked_graph() and not self.requires_complete_frames()
+
     def iter_leaf_descriptors(self) -> Iterator[BaseDescriptor]:
         for descriptor in self.descrpt_list:
             yield from descriptor.iter_leaf_descriptors()
 
     def get_rcut(self) -> float:
         """Returns the cut-off radius."""
-        return np.max([descrpt.get_rcut() for descrpt in self.descrpt_list]).item()
+        return max(descrpt.get_rcut() for descrpt in self.descrpt_list)
 
     def get_dim_chg_spin(self) -> int:
         """Returns the dimension of charge_spin input (0 if not supported)."""
@@ -196,6 +252,10 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
     def has_chg_spin_ebd(self) -> bool:
         """Returns whether any sub-descriptor carries a charge/spin condition."""
         return any(descrpt.has_chg_spin_ebd() for descrpt in self.descrpt_list)
+
+    def supports_charge_spin(self) -> bool:
+        """Whether any child consumes the frame charge and spin multiplicity."""
+        return any(child.supports_charge_spin() for child in self.descrpt_list)
 
     def set_reference_charge_spin(self, conditions: Any) -> None:
         """Forward the reference condition to every sub-descriptor."""
@@ -335,17 +395,8 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         """
         return all(descrpt.supports_edge_parallel() for descrpt in self.descrpt_list)
 
-    def dense_lower_supports_comm(self) -> bool:
-        """Returns whether every child's DENSE lower implements comm_dict.
-
-        ALL rather than ANY: the dense with-comm trace passes ``comm_dict``
-        to every child, so one child whose dense adapter raises on it (DPA4)
-        makes the whole hybrid's dense comm path non-viable.
-        """
-        return all(descrpt.dense_lower_supports_comm() for descrpt in self.descrpt_list)
-
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the descriptor needs sorted nlist when using `forward_lower`."""
+        """Whether external neighbor rows require sorting by distance."""
         return True
 
     def get_env_protection(self) -> float:
@@ -413,6 +464,12 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             stddev_list.append(stddev_item)
         return mean_list, stddev_list
 
+    def compression_needs_min_nbor_dist(self) -> bool:
+        """Resolve the distance once if any child needs it to build its tables."""
+        return any(
+            child.compression_needs_min_nbor_dist() for child in self.descrpt_list
+        )
+
     def enable_compression(
         self,
         min_nbor_dist: float,
@@ -468,7 +525,8 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         coord_ext
             The extended coordinates of atoms. shape: nf x (nallx3)
         atype_ext
-            The extended aotm types. shape: nf x nall
+            Extended atom types with shape (nf, nall). Negative types mark padding
+            for components that require complete frames.
         nlist
             The neighbor list. shape: nf x nloc x nnei
         mapping
@@ -488,29 +546,6 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         sw
             The smooth switch function.
         """
-        return self.call_with_energy(
-            coord_ext,
-            atype_ext,
-            nlist,
-            mapping=mapping,
-            fparam=fparam,
-            comm_dict=comm_dict,
-            charge_spin=charge_spin,
-        )[:5]
-
-    def call_with_energy(
-        self,
-        coord_ext: Array,
-        atype_ext: Array,
-        nlist: Array,
-        mapping: Array | None = None,
-        fparam: Array | None = None,
-        comm_dict: dict | None = None,
-        charge_spin: Array | None = None,
-    ) -> tuple[
-        Array, Array | None, Array | None, Array | None, Array | None, Array | None
-    ]:
-        """Evaluate every sub-descriptor and sum any additive site energies."""
         if self.nlist_cut_idx is None:
             raise NotImplementedError(
                 "A hybrid descriptor requiring a full neighbor list needs a "
@@ -518,6 +553,13 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             )
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         features = []
+        # Local children index type tables, while molecular children need
+        # the padding sentinels to identify all atoms in each frame.
+        local_types = (
+            xp.where(atype_ext >= 0, atype_ext, 0)
+            if self.requires_complete_frames()
+            else atype_ext
+        )
         if self.sel_no_mixed_types is not None:
             nl_distinguish_types = nlist_distinguish_types(
                 nlist,
@@ -537,27 +579,76 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             kwargs = {"comm_dict": comm_dict, "charge_spin": charge_spin}
             if fparam is not None:
                 kwargs["fparam"] = fparam
-            child_e = None
+            child_types = (
+                atype_ext if descrpt.requires_complete_frames() else local_types
+            )
             with self._descriptor_amp_context(descrpt):
-                if descrpt.has_additive_energy():
-                    odescriptor, gr, _g2, _h2, _sw, child_e = descrpt.call_with_energy(
-                        coord_ext, atype_ext, nl, mapping, **kwargs
-                    )
-                else:
-                    odescriptor, gr, _g2, _h2, _sw = descrpt(
-                        coord_ext, atype_ext, nl, mapping, **kwargs
-                    )[:5]
-            features.append(GraphFeatures(odescriptor, gr, child_e))
+                invariant, rotation = descrpt(
+                    coord_ext, child_types, nl, mapping, **kwargs
+                )[:2]
+            features.append(GraphFeatures(invariant, rotation))
 
         combined = _combine_features(features)
-        return (
-            combined.invariant,
-            combined.rot_mat,
-            None,
-            None,
-            None,
-            combined.site_energy,
-        )
+        return combined.invariant, combined.rot_mat, None, None, None
+
+    def call_graph(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        type_embedding: Array | None = None,
+        comm_dict: dict | None = None,
+        charge_spin: Array | None = None,
+    ) -> GraphFeatures:
+        """Evaluate each child on the shared nodes and its own neighborhood.
+
+        Full-neighborhood children share all edges up to each child's cutoff.
+        Molecular attention reads the entire frame independently of the
+        selection. Mixed children take a prefix of the parent row. Species-specific
+        children select their own per-type prefixes from the entire row,
+        including neighbors beyond the child's total number of slots.
+        Each child owns its type embedding and applies its own switch and
+        descriptor exclusions after selection.
+        """
+        full_views = None
+        if self.requires_full_neighbor_list():
+            if graph.selection is not None or not self.uses_graph_lower():
+                raise ValueError(
+                    "A full neighbor list cannot be combined with bounded selection."
+                )
+            full_views = full_graph_views(
+                graph,
+                self.get_rcut(),
+                (child.get_rcut() for child in self.descrpt_list),
+            )
+        features = []
+        views = {}
+        for child in self.descrpt_list:
+            view = graph
+            if full_views is not None:
+                view = full_views[child.get_rcut()]
+            elif needs_ranked_view(child):
+                limit = child.get_nsel()
+                prefix = child.mixed_types()
+                precision = child.ranked_edge_precision()
+                key = (limit, prefix, precision)
+                if key not in views:
+                    views[key] = ranked_graph_view(
+                        graph, limit, precision=precision, prefix=prefix
+                    )
+                view = views[key]
+            kwargs = (
+                {"charge_spin": charge_spin} if child.supports_charge_spin() else {}
+            )
+            with self._descriptor_amp_context(child):
+                output = child.call_graph(
+                    view,
+                    atype,
+                    type_embedding=child.graph_type_embedding_table(),
+                    comm_dict=comm_dict,
+                    **kwargs,
+                )
+            features.append(output)
+        return _combine_features(features)
 
     @classmethod
     def update_sel(
@@ -612,6 +703,6 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         assert class_type == "hybrid"
         check_version_compatibility(data.pop("@version"), 1, 1)
         obj = cls(
-            list=[BaseDescriptor.deserialize(ii) for ii in data["list"]],
+            list=[cls._descriptor_base.deserialize(ii) for ii in data["list"]],
         )
         return obj

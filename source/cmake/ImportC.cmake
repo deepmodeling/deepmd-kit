@@ -1,7 +1,7 @@
 # Resolve the headers, client library and optional device bindings from one
 # prefix.
 set(DEEPMD_INCLUDE_C_DIR "${DEEPMD_C_ROOT}/include")
-foreach(header IN ITEMS c_api.h deepmd.hpp canonical_graph.h)
+foreach(header IN ITEMS c_api.h deepmd.hpp tensor.h canonical_graph.h)
   if(NOT EXISTS "${DEEPMD_INCLUDE_C_DIR}/deepmd/${header}")
     message(FATAL_ERROR "Missing ${DEEPMD_INCLUDE_C_DIR}/deepmd/${header}")
   endif()

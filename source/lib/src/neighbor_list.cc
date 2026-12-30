@@ -759,21 +759,35 @@ void copy_coord(std::vector<double>& out_c,
   ncell.resize(3);
   ngcell.resize(3);
   double to_face[3];
-  double cell_size[3];
   region.toFaceDistance(to_face);
+  // Both the local and the extended grid use flat int indices. Bound the
+  // next extent before converting to int or multiplying the accumulated size.
+  constexpr int limit = std::numeric_limits<int>::max();
+  int total_ncell = 1;
+  int loc_ncell = 1;
   for (int dd = 0; dd < 3; ++dd) {
-    ncell[dd] = to_face[dd] / rc;
-    if (ncell[dd] == 0) {
-      ncell[dd] = 1;
+    const double cells = to_face[dd] / rc;
+    if (!(cells > 0 && cells <= limit)) {
+      throw deepmd::deepmd_exception(
+          "Cell height and cutoff must define a finite, positive grid "
+          "dimension within the integer index range.");
     }
-    cell_size[dd] = to_face[dd] / ncell[dd];
-    ngcell[dd] = int(rc / cell_size[dd]) + 1;
-    assert(cell_size[dd] * ngcell[dd] >= rc);
+    ncell[dd] = std::max(1, static_cast<int>(cells));
+    const double cell_size = to_face[dd] / ncell[dd];
+    const double halo = rc / cell_size;
+    const int max_halo = (limit / total_ncell - ncell[dd]) / 2;
+    if (!(halo < max_halo)) {
+      throw deepmd::deepmd_exception(
+          "The neighbor grid including periodic images exceeds the integer "
+          "index range.");
+    }
+    ngcell[dd] = static_cast<int>(halo) + 1;
+    assert(cell_size * ngcell[dd] >= rc);
+    total_ncell *= 2 * ngcell[dd] + ncell[dd];
+    loc_ncell *= ncell[dd];
   }
-  int total_ncell = (2 * ngcell[0] + ncell[0]) * (2 * ngcell[1] + ncell[1]) *
-                    (2 * ngcell[2] + ncell[2]);
-  int loc_ncell = (ncell[0]) * (ncell[1]) * (ncell[2]);
-  int esti_ntotal = total_ncell / loc_ncell * nloc + 10;
+  const std::size_t esti_ntotal =
+      static_cast<std::size_t>(total_ncell / loc_ncell) * nloc + 10;
 
   // alloc
   out_c.reserve(esti_ntotal * 6);

@@ -75,8 +75,8 @@ The [quick-start notebook][quick-start] walks through an entire calculation.
 
 Use a [compatible checkpoint][pretrained] and its model configuration.
 DeePMD-kit 4 reads existing `pt_expt` training checkpoints directly.
-Check the source of a `.pt` file before using it. Checkpoints produced by
-the older TorchScript training implementation are incompatible.
+Check the [model format](./doc/troubleshooting/model-compatability.md)
+and selected branch before transferring weights.
 
 Prepare `input_finetune.json` with the target systems, validation data and
 learning rate. For a single-task checkpoint, run the following command in
@@ -99,8 +99,10 @@ potential = DeepPot("/path/to/model.pt")
 
 ## 🧠 Choose a model family
 
-[DPA4] uses SO(3)-equivariant message passing. [DPA4C] uses a compact one-hop
-descriptor and supports compressed CUDA inference in `float32`.
+[DPA4] uses equivariant message passing. [DPA4C] offers compact one- and
+two-block presets with compressed CUDA inference in `float32`. Both families
+use every eligible neighbor within the cutoff and support optional
+[short-range repulsion](./doc/model/dpa4.md#zone-bridging).
 The [model guide][model-guide] covers physical targets, precision, compression
 and deployment constraints.
 
@@ -116,7 +118,7 @@ and deployment constraints.
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | **Potential-energy surfaces**          | Energy, atomic forces, virials, Hessians, hybrid descriptors, pair tables, and linear model combinations           |
 | **Magnetic systems**                   | Spin-aware descriptors, atomic and magnetic forces, and spin-capable molecular dynamics                            |
-| **Electronic and response properties** | Dipoles, polarizabilities, density of states and custom property heads                                             |
+| **Electronic and response properties** | Dipoles, polarizabilities, density of states, atomic electron populations, grid densities and custom properties    |
 | **Long- and short-range physics**      | Learned long-range interactions, DPRc range correction for QM/MM and analytical ZBL bridging                       |
 | **Representation learning**            | Per-atom descriptors, fitting-network features, structural embeddings, clustering, and downstream auxiliary models |
 

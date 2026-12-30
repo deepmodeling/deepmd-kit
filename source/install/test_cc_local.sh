@@ -176,8 +176,11 @@ for name in ("border_op", "border_op_backward"):
 		PID7=$!
 		run_generator ${INFER_SCRIPT_PATH}/gen_spin_model_devi.py &
 		PID8=$!
+		run_generator ${INFER_SCRIPT_PATH}/gen_tensor.py &
+		tensor_pid=$!
 		wait $PID7
 		wait $PID8
+		wait "$tensor_pid"
 		run_generator_named gen_spin_reuse ${INFER_SCRIPT_PATH}/gen_spin.py --reuse-model-devi
 		# Both DPA3 producers must finish before corrupting copies of their
 		# nested communication programs for the load-failure cases.

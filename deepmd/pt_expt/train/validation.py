@@ -196,7 +196,6 @@ class FullValidator(FullValidatorBase):
                 coord_batch.reshape(-1, natoms, 3),
                 dtype=GLOBAL_PT_FLOAT_PRECISION,
                 device=env.DEVICE,
-                requires_grad=True,
             )
             type_input = torch.as_tensor(
                 atom_types_batch, dtype=torch.long, device=env.DEVICE

@@ -37,19 +37,21 @@ them. A failing check is not permission to relax a goal.
 
 ## Locate the work
 
-| Concern                                               | Start in                                                                                     |
-| ----------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| User commands, inputs and presets                     | `deepmd/entrypoints/`, `deepmd/config/`                                                      |
-| Model mathematics, neighborhoods and physical outputs | `deepmd/dpmodel/`                                                                            |
-| Parameters, execution and device implementations      | `deepmd/pt_expt/model/`, `deepmd/pt_expt/execution/`, `deepmd/pt_expt/kernels/`              |
-| Sampling, objectives, restart and metrics             | `deepmd/data/`, `deepmd/dpmodel/train/`, `deepmd/pt_expt/train/`, `deepmd/evaluation/`       |
-| Public predictions and frozen programs                | `deepmd/infer/`, `deepmd/pt_expt/infer/`, `deepmd/pt_expt/export/`                           |
-| Native algorithms, operators, SDK and simulators      | `source/lib/`, `source/op/`, `source/api_c/`, `source/api_cc/`, `source/lmp/`, `source/ipi/` |
+| Concern                                              | Start in                                                                                     |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| User commands, inputs and presets                    | `deepmd/entrypoints/`, `deepmd/config/`                                                      |
+| Model mathematics, graph inputs and physical outputs | `deepmd/dpmodel/`                                                                            |
+| Parameters, execution and device implementations     | `deepmd/pt_expt/model/`, `deepmd/pt_expt/execution/`, `deepmd/pt_expt/kernels/`              |
+| Sampling, objectives, restart and metrics            | `deepmd/data/`, `deepmd/dpmodel/train/`, `deepmd/pt_expt/train/`, `deepmd/evaluation/`       |
+| Public predictions and frozen programs               | `deepmd/infer/`, `deepmd/pt_expt/infer/`, `deepmd/pt_expt/export/`                           |
+| Native algorithms, operators, SDK and simulators     | `source/lib/`, `source/op/`, `source/api_c/`, `source/api_cc/`, `source/lmp/`, `source/ipi/` |
 
 Use `CONTRIBUTING.md` for setup, checks and contribution conventions.
 `skills/` contains the user workflows distributed with DeePMD-kit.
 Use the nearest behavior test under `source/tests/` or beside the native
 consumer. Run tests that write models in a scratch directory.
+For transferred scientific tasks, `source/tests/reference/` records
+independent inputs, parameters, predictions and derivative conventions.
 
 ## Deliver the change
 

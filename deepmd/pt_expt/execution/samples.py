@@ -18,6 +18,7 @@ import torch
 
 from deepmd.dpmodel.model.base_model import (
     graph_model,
+    model_uses_bounded_neighbors,
 )
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
@@ -47,9 +48,6 @@ from deepmd.pt_expt.execution.graph import (
 from deepmd.pt_expt.model.batch_graph import (
     BatchGraph,
     build_batch_graph,
-)
-from deepmd.pt_expt.model.graph_lower import (
-    model_uses_ranked_graph,
 )
 
 if TYPE_CHECKING:
@@ -114,7 +112,7 @@ def sample_geometry(
     )
 
 
-def _ranked_batch(
+def _bounded_batch(
     model: torch.nn.Module,
     coord: torch.Tensor,
     atype: torch.Tensor,
@@ -124,12 +122,42 @@ def _ranked_batch(
     single_frame: bool,
 ) -> BatchGraph:
     """Construct ranked rows for complete frames or one partition with a halo."""
+    nodes = atype.numel()
+    owned = nodes - 2
+    if single_frame and spin is not None and hasattr(type(model), "build_site_graph"):
+        from deepmd.pt_expt.model.spin_graph import (
+            build_spin_graph,
+        )
+
+        # Displace sites before truncating the physical candidate set. The
+        # owned prefix and halo each contain their own paired site blocks.
+        atom = torch.arange(nodes, device=atype.device, dtype=torch.int64)
+        dst, src = torch.where(atom[:owned, None] != atom[None, :])
+        return build_spin_graph(
+            model,
+            coord.reshape(nodes, 3),
+            atype.reshape(-1),
+            spin,
+            atype.new_tensor([nodes]),
+            atype.new_tensor([owned]),
+            torch.stack((src, dst)),
+            torch.ones_like(src, dtype=torch.bool),
+        )
+
     moments = None if spin is None else spin.reshape_as(coord)
-    batch = build_batch_graph(model, "dense", coord, atype, box, None, spin=moments)
+    grid = None
+    if model.has_grid():
+        # Use the final two centers as queries. Only real elements may
+        # supply neighbors, and at least one query samples the cluster.
+        coord[:, -1] = (coord[:, 0] + coord[:, 2]) * 0.5
+        coord, grid = coord[:, :-2], coord[:, -2:]
+        atype = atype[:, :-2] % (model.get_ntypes() - 1)
+    batch = build_batch_graph(
+        model, "dense", coord, atype, box, None, spin=moments, grid=grid
+    )
     if not single_frame:
         return batch
     graph = batch.graph
-    owned = atype.numel() - 2
     (rows,) = torch.where(graph.edge_index[1] < owned)
     graph = ordered_edge_view(graph, rows)
     graph.n_local = graph.n_node.new_tensor([owned])
@@ -208,7 +236,7 @@ def build_graph_sample(
     want_fparam, want_aparam, want_charge_spin
         Include each conditioning input if the model has the corresponding width.
     want_spin
-        Include nonzero physical moments.
+        Include nonzero physical moments and build any displaced sites.
     topology_names
         Ordered topologies read directly by the lower.
     task_buffers, num_probes
@@ -228,13 +256,14 @@ def build_graph_sample(
     taken = forbidden_dims_from_model(model, task_buffers)
     charge_width = model.get_dim_chg_spin()
     taken.update((1, 2, 3, 9, charge_width, num_probes))
-    ranked = model_uses_ranked_graph(model)
-    if canonicalize and not ranked:
+    bounded = model_uses_bounded_neighbors(model)
+    if canonicalize and not bounded:
         taken.add(5)  # Static width of the border-swap table.
     molecule = None
-    if ranked and model.atomic_model.requires_complete_frames():
+    limit = None
+    if bounded and model.atomic_model.requires_complete_frames():
         molecule = model.atomic_model
-    if ranked and needs_ranked_view(model.atomic_model):
+    if bounded and needs_ranked_view(model.atomic_model):
         limit = model.atomic_model.get_nsel()
         taken.update((*model.atomic_model.get_sel(), limit))
         # Four owned rows include a connected triplet and an isolated atom.
@@ -244,7 +273,7 @@ def build_graph_sample(
     ):
         nodes = nframes * width
         if molecule is None and (
-            nodes in taken or (not ranked and canonicalize and nodes + 1 in taken)
+            nodes in taken or (not bounded and canonicalize and nodes + 1 in taken)
         ):
             continue
         coord, atype, box = sample_geometry(
@@ -252,9 +281,12 @@ def build_graph_sample(
         )
         spin = None
         if want_spin:
-            components = torch.arange(nodes * 3, dtype=dtype, device=device)
-            spin = (0.1 + 0.05 * components).reshape(nodes, 3)
-        if not ranked:
+            # The search radius of displaced sites grows with the largest
+            # moment. Keep that bound independent of the number of frames.
+            spin = torch.linspace(
+                0.1, 1.0, nodes * 3, dtype=dtype, device=device
+            ).reshape(nodes, 3)
+        if not bounded:
             break
         if molecule is not None:
             box = None
@@ -265,7 +297,13 @@ def build_graph_sample(
             # any local descriptor that shares the parent selection.
             first = 1 if molecule.uses_neighbor_slots else 0
             coord[first:] /= model.get_rcut()
-        batch = _ranked_batch(model, coord, atype, box, spin, single_frame=single_frame)
+        if want_spin and not single_frame and limit == 1:
+            # Even an isolated spin can select its own partner. A padded
+            # physical row keeps the site and edge axes independent.
+            atype[-1, -1] = -1
+        batch = _bounded_batch(
+            model, coord, atype, box, spin, single_frame=single_frame
+        )
         graph, atype = batch.graph, batch.atype
         if graph.coord is not None:
             coord = graph.coord
@@ -280,7 +318,7 @@ def build_graph_sample(
         break
 
     taken.update((nodes, nodes + 1))
-    if not ranked:
+    if not bounded:
         # Pad the full cutoff search before constructing its CSR permutations.
         graph = build_neighbor_graph(
             coord, atype, box, model.get_rcut(), layout=GraphLayout(min_edges=0)
@@ -313,10 +351,10 @@ def build_graph_sample(
         "charge_spin": condition(want_charge_spin, nframes, charge_width),
         "spin": spin,
     }
-    if ranked and not (canonicalize or single_frame):
+    if bounded and not (canonicalize or single_frame):
         inputs = GraphInputs.from_batch(model, batch, coord, **conditions)
     else:
-        if ranked:
+        if bounded:
             n_local = graph.n_local if single_frame else graph.n_node.clone()
         inputs = GraphInputs.from_graph(
             graph, atype.reshape(-1), n_local=n_local, **conditions

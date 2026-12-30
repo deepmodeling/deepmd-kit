@@ -561,6 +561,7 @@ def test_compact_canonical_freeze(
             charge_spin=charge_spin,
             do_atomic_virial=True,
         )
+    assert expected["force"].abs().max() > 1e-6
     assert expected["force_mag"].abs().max() > 1e-6
     archive = tmp_path / "model.pt2"
     deserialize_to_file(
@@ -582,6 +583,7 @@ def test_compact_canonical_freeze(
             assert profile[f"{schedule}_bytes_per_node"] > 0
             assert profile[f"{schedule}_bytes_per_edge"] >= 0
     assert metadata["lower_input_kind"] == "dpa_canonical"
+    assert not metadata["graph_replicated_domain"]
     assert metadata["graph_edge_dtype"] == "float32"
     assert metadata["canonical_requires_source_csr"]
     assert not metadata["canonical_requires_reciprocal"]

@@ -39,6 +39,3 @@ dp test -m model.ckpt.pt -s ../data/data_3 -n 1
 The bundled systems provide energies and forces. They have no virial
 labels, so the training log shows `nan` for `mae_v` when that metric is
 enabled.
-
-`input_dens.json` records the direct-force denoising task for reference.
-Training with the `dens` loss is unavailable.

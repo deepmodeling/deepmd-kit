@@ -300,6 +300,7 @@ def _write_per_frame_details(
     suffix: str,
     reference: np.ndarray,
     prediction: np.ndarray,
+    mask: np.ndarray | None = None,
 ) -> None:
     """Write one detail file per frame of a chunk.
 
@@ -313,18 +314,21 @@ def _write_per_frame_details(
         Reference values with shape ``(nframes, ...)``.
     prediction : np.ndarray
         Predicted values with shape ``(nframes, ...)``.
+    mask : np.ndarray, optional
+        Boolean selection of rows to include in each frame.
     """
     assert context.detail_path is not None
     for index in range(reference.shape[0]):
         frame = context.frame_offset + index
+        ref, pred = reference[index], prediction[index]
+        if mask is not None:
+            valid = mask[index]
+            if not valid.any():
+                continue
+            ref, pred = ref[valid], pred[valid]
         save_txt_file(
             _detail_output_path(context, f".{suffix}.out", frame=frame),
-            np.hstack(
-                (
-                    reference[index].reshape(-1, 1),
-                    prediction[index].reshape(-1, 1),
-                )
-            ),
+            np.column_stack((ref.ravel(), pred.ravel())),
             header=f"{context.system} - {frame}: data_{suffix} pred_{suffix}",
             append=False,
         )

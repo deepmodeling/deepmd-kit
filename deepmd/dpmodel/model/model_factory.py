@@ -42,7 +42,7 @@ from deepmd.dpmodel.spin import (
 
 DPA4_TYPES = ("dpa4", *DESCRIPTOR_TYPE_ALIASES["dpa4"])
 DPA4_DESCRIPTOR_TYPES = (*DPA4_TYPES, "dpa4c", *DESCRIPTOR_TYPE_ALIASES["dpa4c"])
-_DPA4_FITTINGS = ("dpa4_ener", *FITTING_TYPE_ALIASES["dpa4_ener"])
+_DPA4_FITTINGS = ("dpa4_ener", *FITTING_TYPE_ALIASES["dpa4_ener"], "property")
 
 
 def _descriptor_leaves(descriptor: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -52,6 +52,23 @@ def _descriptor_leaves(descriptor: dict[str, Any]) -> Iterator[dict[str, Any]]:
             yield from _descriptor_leaves(child)
     else:
         yield descriptor
+
+
+def protect_grid_centers(descriptor: dict[str, Any]) -> None:
+    """Keep inverse distances finite when a query coincides with an atom.
+
+    All blocks in a hybrid share one protection distance. A positive value
+    on one block also supplies the default for its siblings.
+    """
+    blocks = list(env_protection_descriptors(descriptor))
+    explicit = {
+        block["env_protection"] for block in blocks if block.get("env_protection")
+    }
+    if len(explicit) > 1:
+        raise ValueError("Density descriptor blocks must use the same env_protection.")
+    protection = next(iter(explicit), 1e-6)
+    for block in blocks:
+        block["env_protection"] = protection
 
 
 def validate_descriptors(model: dict[str, Any]) -> None:
@@ -214,11 +231,6 @@ class ModelFactory:
     spin_model: type
     long_range_base: type
 
-    def _property_config(self, data: dict) -> dict:
-        if _has_bridging(data):
-            raise ValueError("Property fitting does not support analytical bridging.")
-        return data
-
     def get_model(self, data: dict) -> Any:
         """Construct a model from one training configuration without modifying it."""
         if "preset" in data:
@@ -228,7 +240,7 @@ class ModelFactory:
             raise NotImplementedError("`lora` is not supported.")
         is_property = data.get("fitting_net", {}).get("type") == "property"
         if is_property:
-            data = self._property_config(data)
+            data = resolve_property_model(data) or data
         if _has_bridging(data):
             data = expand_bridging_method(data, add_potential=not is_property)
         kind = data.get("type", "standard")
@@ -269,6 +281,8 @@ class ModelFactory:
         fitting_type = fitting_data.pop("type", "ener")
         fitting_cls = self.fitting_base.get_class_by_type(fitting_type)
         descriptor_data = copy.deepcopy(data["descriptor"])
+        if fitting_type == "density":
+            protect_grid_centers(descriptor_data)
         descriptor_cls = self.descriptor_base.get_class_by_type(
             descriptor_data.pop("type")
         )
@@ -341,7 +355,7 @@ class ModelFactory:
             )
         if fitting["type"] not in _DPA4_FITTINGS:
             raise ValueError(
-                "Model type 'dpa4' requires the DPA4/SeZM energy fitting net, but "
+                "Model type 'dpa4' requires a 'dpa4_ener' or 'property' fitting, but "
                 f"got fitting_net type '{fitting['type']}'."
             )
         return {

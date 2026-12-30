@@ -51,7 +51,43 @@ def test_training_systems_and_outputs(tmp_path: Path) -> None:
     }
 
 
-@pytest.mark.parametrize("interaction", ["long_range", "use_srtab"])
+def test_energy_reference_overrides() -> None:
+    """Only inherited references follow checkpoint indices in either energy head."""
+    params = {
+        "type_map": ["H", "O"],
+        "descriptor": {"type": "dpa3"},
+        "fitting_net": {"atom_ener": [None, 0.0]},
+    }
+    tuner = MFTFineTuner(
+        "model.pt",
+        downstream_task_type="ener",
+        type_map=["O", "H"],
+        fitting_net_params={"seed": 17},
+    )
+    manager = MFTConfigManager(tuner)
+
+    def check(expected: list[float | None]) -> None:
+        heads = manager.build(params)["model"]["model_dict"]
+        for head in heads.values():
+            assert head["fitting_net"]["atom_ener"] == expected
+
+    check([0.0, None])
+    tuner.fitting_net_params = {"atom_ener": [None, 0.0]}
+    check([None, 0.0])
+    tuner.type_map = ["O"]
+    tuner.fitting_net_params = {"atom_ener": [-2.0]}
+    check([-2.0])
+    tuner.type_map = ["H"]
+    tuner.fitting_net_params = {}
+    with pytest.raises(ValueError, match=r"atom_ener.*zero descriptor"):
+        manager.build(params)
+    tuner.fitting_net_params = {"atom_ener": []}
+    check([])
+    tuner.fitting_net_params = {"atom_ener": [0.0]}
+    check([0.0])
+
+
+@pytest.mark.parametrize("interaction", ["long_range", "use_srtab", "atom_ener"])
 def test_auxiliary_potential(interaction: str, tmp_path: Path, pretrained: str) -> None:
     """Before training, the selected energy, force and virial survive joint setup."""
     import torch
@@ -91,10 +127,13 @@ def test_auxiliary_potential(interaction: str, tmp_path: Path, pretrained: str) 
         }
         params["preset_out_bias"] = {"energy": [-1.0, -2.0]}
         params["fitting_net"]["vacuum_ref"] = True
-    else:
+    elif interaction == "use_srtab":
         table = tmp_path / "table.txt"
         table.write_text("0 3 2 1\n1 1 1 1\n2 0 0 0\n")
         params.update(use_srtab=str(table), sw_rmin=0.6, sw_rmax=2.0, smin_alpha=0.37)
+    else:
+        params["fitting_net"]["atom_ener"] = [None, 0.0]
+        params["descriptor"]["exclude_types"] = []
 
     original = get_model(params).eval()
     checkpoint = tmp_path / "energy.pt"
@@ -106,6 +145,26 @@ def test_auxiliary_potential(interaction: str, tmp_path: Path, pretrained: str) 
         fitting_net_params={"n_neuron": [16, 16], "seed": 97},
     )
     source, params, _ = load_pretrained(tuner.pretrained, tuner.aux_branch)
+    if interaction == "atom_ener":
+        tuner.fitting_net_params = None
+        tuner.type_map = ["O", "H"]
+        manager = MFTConfigManager(tuner)
+
+        def aux_references() -> list[float | None]:
+            heads = manager.build(params)["model"]["model_dict"]
+            return heads["Default"]["fitting_net"]["atom_ener"]
+
+        tuner.fitting_net_params |= {"seed": 17}
+        assert aux_references() == [0.0, None]
+        tuner.fitting_net_params["atom_ener"][1] = 0.5
+        assert aux_references() == [None, 0.5]
+        tuner.fitting_net_params["atom_ener"] = [None, 0.0]
+        assert aux_references() == [None, 0.0]
+        tuner.type_map = ["H"]
+        tuner.fitting_net_params = None
+        with pytest.raises(ValueError, match=r"atom_ener.*zero descriptor"):
+            MFTConfigManager(tuner).build(params)
+        tuner.fitting_net_params["atom_ener"] = [0.0]
     model, _ = preprocess_shared_params(MFTConfigManager(tuner).build(params)["model"])
     model, rules = get_finetune_rules(source, model, change_model_params=False)
     heads = model["model_dict"]
@@ -117,6 +176,8 @@ def test_auxiliary_potential(interaction: str, tmp_path: Path, pretrained: str) 
         [[[0.0, 0.0, 0.0], [1.15, 0.0, 0.0], [0.0, 1.4, 0.0]]]
     )
     types = torch.tensor([[0, 1, 0]], device=coords.device)
+    if interaction == "atom_ener":
+        types = torch.zeros_like(types)
     expected = original(coords, types)
     actual = target(coords, types)
     for key in ("energy", "force", "virial"):

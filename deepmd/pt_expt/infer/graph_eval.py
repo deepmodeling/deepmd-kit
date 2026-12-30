@@ -24,17 +24,22 @@ from deepmd.dpmodel.neighbor.graph import (
     check_complete_frames,
     check_periodic_cells,
     flatten_topologies,
+    pack_molecules,
+)
+from deepmd.dpmodel.neighbor.graph.ase_builder import (
+    ase_image_edges,
+)
+from deepmd.dpmodel.neighbor.graph.builder import (
+    ImageEdges,
 )
 from deepmd.dpmodel.output_def import (
     OutputVariableDef,
-)
-from deepmd.infer.nlist_builder import (
-    DenseNeighborList,
 )
 from deepmd.pt_expt.infer.graph_session import (
     GraphRequest,
     GraphSession,
     GraphSource,
+    full_graph_inputs,
     graph_inputs,
 )
 from deepmd.pt_expt.infer.loader import (
@@ -110,8 +115,8 @@ class GraphEvaluator(LoadedModel):
         if neighbor_graph_method != "auto" and self.metadata["bounded_neighbors"]:
             raise ValueError(
                 f"neighbor_graph_method={neighbor_graph_method!r} only applies to "
-                "graph artifacts with full neighborhoods. This model uses "
-                "a bounded neighborhood. Please use nlist_backend to select its builder."
+                "full neighborhoods. Use nlist_backend to select the search "
+                "for a bounded neighborhood."
             )
 
         self._setup_neighbor_backend(nlist_backend)
@@ -205,24 +210,35 @@ class GraphEvaluator(LoadedModel):
         if not self.metadata["bounded_neighbors"]:
             if self.neighbor_list is not None:
                 raise ValueError(
-                    "neighbor_list cannot be used with this graph-routed model: "
-                    "switching to the nlist lower would change its inference "
-                    "semantics. Use neighbor_graph_method='ase' for ASE-based "
-                    "graph construction, or load an explicitly exported "
-                    "nlist-form artifact."
+                    "neighbor_list cannot be used with a full neighborhood. "
+                    "Use neighbor_graph_method='ase' for ASE-based graph construction."
                 )
             if nlist_backend != "auto":
                 raise ValueError(
                     f"nlist_backend={nlist_backend!r} only applies to "
-                    "nlist-routed artifacts and cannot be used with this "
-                    "graph-routed model. Use neighbor_graph_method to select "
-                    "the graph builder."
+                    "bounded neighborhoods. Use neighbor_graph_method to "
+                    "select the full-neighborhood graph builder."
                 )
             self._neighbor_graph_method = self._resolve_neighbor_graph_method(
                 self._neighbor_graph_method, self._device
             )
             self._nlist_builder = None
             return
+        if self.metadata["has_grid"]:
+            if self.neighbor_list is not None or nlist_backend not in (
+                "auto",
+                "native",
+            ):
+                raise ValueError(
+                    "A grid requires the native search with atoms as the only "
+                    "neighbor sources. Omit neighbor_list and use nlist_backend='native'."
+                )
+            self._nlist_builder = None
+            return
+        # Complete molecules are nonperiodic. Their nominal radius covers
+        # every pair and is not a physical bin size for a spatial search.
+        if nlist_backend == "auto" and self.metadata.get("graph_reads_coord"):
+            nlist_backend = "native"
         ase_provided = self.neighbor_list is not None
         if nlist_backend in ("vesin", "nv"):
             if self._is_spin:
@@ -241,106 +257,54 @@ class GraphEvaluator(LoadedModel):
             else None
         )
 
-    @cached_property
-    def _dense_neighbors(self) -> DenseNeighborList:
-        return DenseNeighborList(
-            self._rcut,
-            self._sel,
-            self._mixed_types,
-            None if self._is_spin else self._pair_excl,
-            self._nlist_builder,
-        )
-
-    def _prepare_nlist_inputs(
+    def _ase_edges(
         self,
         coords: np.ndarray,
         cells: np.ndarray | None,
         atom_types: np.ndarray,
-        fparam: np.ndarray | None,
-        aparam: np.ndarray | None,
-        charge_spin: np.ndarray | None = None,
-        *,
-        spin: np.ndarray | None = None,
-    ) -> tuple:
-        """Build the dense lower and its map to local atoms."""
-        nframes, natoms = coords.shape[0], atom_types.shape[-1]
-        atom_types = self._expande_atype(atom_types, nframes, atom_types.ndim == 2)
-        positions = coords.reshape(nframes, natoms, 3)
-        moments = (
-            torch.as_tensor(spin, dtype=torch.float64, device=self._device)
-            if spin is not None
-            else None
+        spins: np.ndarray | None,
+    ) -> ImageEdges:
+        """Select ordinary rows on the host or cover every displaced site pair."""
+        displacement = None
+        if self.metadata.get("spin_scheme") == "deepspin":
+            from deepmd.dpmodel.model.spin_model import (
+                SpinModelBase,
+            )
+
+            displacement = SpinModelBase.virtual_displacement(
+                spins, atom_types, np.asarray(self.metadata["virtual_scale"])
+            )
+        edges = ase_image_edges(
+            self.neighbor_list,
+            coords,
+            atom_types,
+            cells,
+            self._rcut,
+            limit=self.metadata["graph_selection_limit"],
+            displacement=displacement,
         )
-        if self.neighbor_list is not None:
-            radius = None
-            if spin is not None:
-                from deepmd.dpmodel.model.spin_model import (
-                    SpinModel,
-                )
-
-                offset = SpinModel.virtual_displacement(
-                    spin, atom_types, np.asarray(self.metadata["virtual_scale"])
-                )
-                radius = self._rcut + 2 * np.linalg.norm(offset, axis=-1).max(
-                    initial=0.0
-                )
-            ext, types, neighbors, mapping = self._dense_neighbors.build_ase(
-                self.neighbor_list,
-                positions,
-                cells,
-                atom_types,
-                candidate_radius=radius,
+        return ImageEdges(
+            *(
+                None if field is None else torch.as_tensor(field, device=self._device)
+                for field in edges
             )
-            ext = torch.as_tensor(ext, dtype=torch.float64, device=self._device)
-            types = torch.as_tensor(types, dtype=torch.int64, device=self._device)
-            neighbors = torch.as_tensor(
-                neighbors, dtype=torch.int64, device=self._device
-            )
-            mapping = torch.as_tensor(mapping, dtype=torch.int64, device=self._device)
-        else:
-            xyz = torch.as_tensor(positions, dtype=torch.float64, device=self._device)
-            species = torch.as_tensor(
-                atom_types, dtype=torch.int64, device=self._device
-            )
-            box = self._vesin_search.upload_cells(cells, self._device)
-            if moments is None:
-                ext, types, neighbors, mapping = self._dense_neighbors.build_native(
-                    xyz, box, species
-                )
-            else:
-                from deepmd.pt_expt.model.spin_model import (
-                    build_spin_neighbors,
-                )
-
-                ext, types, neighbors, mapping = build_spin_neighbors(
-                    xyz,
-                    species,
-                    moments,
-                    box,
-                    self._rcut,
-                    sum(self._sel),
-                    self._virtual_scale,
-                )
-        geometry = (ext, types, neighbors, mapping)
-        if moments is not None:
-            ext_spin = torch.gather(moments, 1, mapping[..., None].expand(-1, -1, 3))
-            geometry = (ext, types, ext_spin, neighbors, mapping)
-        fp, ap = self._prepare_parameters(fparam, aparam, nframes, natoms, self._device)
-        condition = self._make_charge_spin_input(nframes, charge_spin)
-        return (*geometry, fp, ap, condition), mapping, nframes, natoms
+        )
 
     def _bounded_batch(
         self,
         coords: np.ndarray,
         cells: np.ndarray | None,
         atom_types: np.ndarray,
+        spins: np.ndarray | None,
         *,
         positions: torch.Tensor | None = None,
+        moments: torch.Tensor | None = None,
+        grid: np.ndarray | None = None,
     ) -> "BatchGraph":
         """Select the model's bounded neighborhood on the requested search backend."""
         from deepmd.pt_expt.model.batch_graph import (
             BatchGraph,
-            pack_molecules,
+            build_bounded_batch,
         )
         from deepmd.pt_expt.neighbor.ranked import (
             build_ranked_graph,
@@ -360,36 +324,61 @@ class GraphEvaluator(LoadedModel):
             if molecular or not external
             else None
         )
+        if grid is not None:
+            dtype = self._ranked_coord_dtype
+            # A reversed query axis has a negative NumPy stride, which
+            # tensors cannot represent even when the axis has length one.
+            if min(grid.strides) < 0:
+                grid = grid.copy()
+            return build_bounded_batch(
+                positions.to(dtype),
+                types,
+                box.to(dtype) if box is not None else None,
+                self._rcut,
+                self.metadata["graph_selection_limit"],
+                grid=torch.as_tensor(grid, device=self._device, dtype=dtype),
+                query_type=self.get_ntypes() - 1,
+                pair_excl=self._pair_excl,
+                edge_dtype=self._ranked_edge_dtype,
+            )
         molecules = None
         if molecular:
-            molecules = pack_molecules(
-                positions.to(self._ranked_coord_dtype),
-                types,
-                box,
-                min_frame_size=self.metadata["min_frame_size"],
-                max_frame_size=self.metadata["max_frame_size"],
+            molecules = BatchGraph(
+                *pack_molecules(
+                    positions.to(self._ranked_coord_dtype),
+                    types,
+                    box,
+                    min_frame_size=self.metadata["min_frame_size"],
+                    max_frame_size=self.metadata["max_frame_size"],
+                )
             )
             if "graph_selection_limit" not in self.metadata:
                 return molecules
             # A local term in a molecular composition uses the same real
             # atoms. A zero cell marks the absence of periodic images.
             cells = box = None
-        search = self._nlist_builder
+        candidates = None
         if external:
-            from deepmd.pt_expt.neighbor.ranked import (
-                ase_image_edges,
+            candidates = self._ase_edges(coords, cells, atom_types, spins)
+            positions = candidates.centers.reshape(nframes, natoms, 3)
+        if self.metadata.get("spin_scheme") == "deepspin":
+            from deepmd.pt_expt.model.spin_graph import (
+                build_site_graph,
             )
 
-            search = ase_image_edges(
-                self.neighbor_list,
-                coords,
-                atom_types,
-                cells,
-                self._rcut,
-                device=self._device,
+            return build_site_graph(
+                positions,
+                types,
+                moments.reshape(nframes, natoms, 3),
+                box.reshape(nframes, 9) if box is not None else None,
+                virtual_scale=self._virtual_scale,
+                rcut=self._rcut,
                 limit=self.metadata["graph_selection_limit"],
+                pair_excl=self._pair_excl,
+                coord_dtype=self._ranked_coord_dtype,
+                edge_dtype=self._ranked_edge_dtype,
+                candidates=candidates,
             )
-            positions = search.centers.reshape(nframes, natoms, 3)
         graph = build_ranked_graph(
             positions,
             types,
@@ -400,7 +389,7 @@ class GraphEvaluator(LoadedModel):
             pair_excl=self._pair_excl,
             edge_dtype=self._ranked_edge_dtype,
             coord_dtype=self._ranked_coord_dtype,
-            neighbor_list=search,
+            neighbor_list=candidates if candidates is not None else self._nlist_builder,
             sort_neighbors=not self.eager or self._model.need_sorted_nlist_for_lower(),
         )
         if molecules is None:
@@ -475,9 +464,10 @@ class GraphEvaluator(LoadedModel):
         charge_spin: np.ndarray | None = None,
         spins: np.ndarray | None = None,
         versions: tuple[object | None, object | None] = (None, None),
+        grid: np.ndarray | None = None,
     ) -> tuple[np.ndarray, ...]:
-        """Evaluate owned frames with ordinary or magnetic force outputs."""
-        keys = tuple(self._OUTPUT_KEYS.get(d.name) for d in request_defs)
+        """Evaluate the requested frame, atom and query outputs."""
+        keys = tuple(self._output_keys.get(d.name) for d in request_defs)
         nframes, natoms = coords.shape[0], atom_types.shape[-1]
         pairs = None
         request = self.graph_request(tuple(key for key in keys if key is not None))
@@ -505,6 +495,7 @@ class GraphEvaluator(LoadedModel):
                 aparam,
                 charge_spin,
                 spins=spins,
+                grid=grid,
                 do_atomic_virial=atomic,
             )
             controller = self.auto_batch_size
@@ -520,7 +511,9 @@ class GraphEvaluator(LoadedModel):
                 batch_size=controller,
             )
             if batch is not None and batch.node_index is not None:
-                result = batch.restore(dict(result), self.graph_outputs, natoms)
+                result = batch.restore(
+                    dict(result), self.graph_outputs, natoms, grid=grid
+                )
         else:
             session = self._session
             types = atom_types.reshape(-1)
@@ -546,7 +539,14 @@ class GraphEvaluator(LoadedModel):
                     result[key] = value.reshape(
                         nframes, natoms, *self.graph_outputs[key].shape
                     )
-        return self._collect_outputs(result, request_defs, keys, nframes, natoms)
+        return self._collect_outputs(
+            result,
+            request_defs,
+            keys,
+            nframes,
+            natoms,
+            ngrid=grid.shape[1] if grid is not None else 0,
+        )
 
     def evaluate_graph(
         self,
@@ -675,7 +675,11 @@ class GraphEvaluator(LoadedModel):
             return do_atomic_virial or bool(
                 self.metadata["canonical_requires_source_csr"]
             )
-        return bool(self.metadata.get("graph_source_csr", True))
+        return bool(
+            self.metadata.get(
+                "graph_source_csr", not self.metadata["bounded_neighbors"]
+            )
+        )
 
     def _graph_hessian(
         self,
@@ -702,12 +706,29 @@ class GraphEvaluator(LoadedModel):
             return torch.as_tensor(value, dtype=torch.float64, device=self._device)
 
         positions = tensor(coords)
-        graph, types, nf, nloc = self._build_device_graph(
-            coords, cells, atom_types, canonical=False, device_coords=positions
-        )
-        # Complete frames have no halo split. Compaction renumbers the
-        # endpoint rows but preserves the existing edge permutations.
-        batch = BatchGraph.from_rectangular(replace(graph, n_local=None), types)
+        nf, nloc = coords.shape[:2]
+        moments = tensor(spins) if spins is not None else None
+        if self.metadata["bounded_neighbors"]:
+            batch = self._bounded_batch(
+                coords, cells, atom_types, spins, positions=positions, moments=moments
+            )
+            if batch.node_index is None:
+                # Ranked rows retain the original frame slots. The Hessian
+                # uses the same Cartesian directions, including padded atoms.
+                index = torch.arange(nf * nloc, device=self._device, dtype=torch.int64)
+                batch = batch._replace(node_index=index)
+                types = batch.atype
+            else:
+                types = torch.as_tensor(
+                    self._expande_atype(atom_types, nf, atom_types.ndim == 2),
+                    dtype=torch.int64,
+                    device=self._device,
+                )
+        else:
+            graph, types, _, _ = self._build_device_graph(
+                coords, cells, atom_types, canonical=False, device_coords=positions
+            )
+            batch = BatchGraph.from_rectangular(replace(graph, n_local=None), types)
         fp, ap = self._prepare_parameters(fparam, aparam, nf, nloc, self._device)
         with use_batch_graph(self._model, batch):
             return forward_graph(
@@ -718,7 +739,7 @@ class GraphEvaluator(LoadedModel):
                 fp,
                 ap,
                 self._make_charge_spin_input(nf, charge_spin),
-                tensor(spins) if spins is not None else None,
+                moments,
                 executor=compiled,
                 compute_hessian=True,
                 do_atomic_virial=atomic,
@@ -734,8 +755,10 @@ class GraphEvaluator(LoadedModel):
         charge_spin: np.ndarray | None,
         *,
         spins: np.ndarray | None = None,
+        grid: np.ndarray | None = None,
         positions: torch.Tensor | None = None,
         descriptor_only: bool = False,
+        with_source_csr: bool = True,
     ) -> tuple["BatchGraph", "GraphInputs"]:
         """Bind predictions and hidden features to the same physical nodes."""
         from deepmd.pt_expt.execution.graph import (
@@ -745,11 +768,31 @@ class GraphEvaluator(LoadedModel):
             BatchGraph,
         )
 
+        moments = (
+            torch.as_tensor(spins, dtype=torch.float64, device=self._device).reshape(
+                -1, 3
+            )
+            if spins is not None
+            else None
+        )
         if self.metadata["bounded_neighbors"]:
-            batch = self._bounded_batch(coords, cells, atom_types, positions=positions)
+            batch = self._bounded_batch(
+                coords,
+                cells,
+                atom_types,
+                spins,
+                positions=positions,
+                moments=moments,
+                grid=grid,
+            )
         else:
             graph, types, _, _ = self._build_device_graph(
-                coords, cells, atom_types, canonical=False, device_coords=positions
+                coords,
+                cells,
+                atom_types,
+                canonical=False,
+                device_coords=positions,
+                with_source_csr=with_source_csr,
             )
             batch = BatchGraph(graph, types, None)
 
@@ -764,13 +807,6 @@ class GraphEvaluator(LoadedModel):
             if ap is not None:
                 ap = batch.nodes(ap.flatten(0, 1))
         cs = self._make_charge_spin_input(nframes, charge_spin)
-        moments = (
-            torch.as_tensor(spins, dtype=torch.float64, device=self._device).reshape(
-                -1, 3
-            )
-            if spins is not None
-            else None
-        )
         if self.metadata["bounded_neighbors"]:
             fp, ap, cs, moments = (
                 value.to(self._ranked_coord_dtype) if value is not None else None
@@ -799,8 +835,9 @@ class GraphEvaluator(LoadedModel):
         charge_spin: np.ndarray | None,
         *,
         spins: np.ndarray | None = None,
+        grid: np.ndarray | None = None,
         do_atomic_virial: bool = True,
-    ) -> tuple[tuple[torch.Tensor | None, ...], "BatchGraph | None"]:
+    ) -> tuple[tuple, "BatchGraph | None"]:
         """Bind the graph and keep its batch map for rectangular restoration."""
         from deepmd.pt_expt.neighbor.canonical_graph import (
             validate_reciprocal_canonical_graph,
@@ -824,7 +861,9 @@ class GraphEvaluator(LoadedModel):
                 aparam,
                 charge_spin,
                 spins=spins,
+                grid=grid,
                 positions=device_coords,
+                with_source_csr=self._wants_source_csr(do_atomic_virial),
             )
             tail = self._graph_tail(
                 batch.atype,
@@ -835,13 +874,15 @@ class GraphEvaluator(LoadedModel):
                 atom_types=atom_types,
             )
             if self.metadata.get("graph_reads_owner"):
-                # Python searches address local atoms directly. The same
-                # program can also consume halo rows with mapped owners.
-                owners = torch.arange(
-                    batch.atype.numel(), dtype=torch.int64, device=self._device
-                )
+                # The owner map indexes physical rows. A virtual pair shares
+                # one owner, while every query center has its own row.
+                owners = batch.node_index
+                if owners is None:
+                    owners = torch.arange(
+                        batch.atype.numel(), dtype=torch.int64, device=self._device
+                    )
                 tail = (owners, *tail)
-            return (*inputs.tensor_args(magnetic=inputs.spin is not None), *tail), batch
+            return graph_inputs(batch.graph, inputs, tail, eager=self.eager), batch
 
         graph, atype_t, nframes, natoms = self._build_device_graph(
             coords,
@@ -947,7 +988,7 @@ class GraphEvaluator(LoadedModel):
             return session.upload(name, value)
 
         return partial(
-            graph_inputs,
+            full_graph_inputs,
             types=atype,
             spin=moments,
             fparam=stage("fparam", fparam),
@@ -958,6 +999,7 @@ class GraphEvaluator(LoadedModel):
             tail=self._graph_tail(
                 atype, counts, positions, cells, session, atom_types=atom_types
             ),
+            eager=self.eager,
         )
 
     def _graph_tail(
@@ -1217,9 +1259,7 @@ class GraphEvaluator(LoadedModel):
             env,
         )
 
-        if self.metadata.get("lower_input_kind") == CANONICAL_LOWER_KIND:
-            return torch.float32
-        return env.PRECISION_DICT[self.metadata.get("graph_edge_dtype", "float64")]
+        return env.PRECISION_DICT[self.metadata["graph_edge_dtype"]]
 
     @cached_property
     def _pair_excl(self) -> "PairExcludeMask | None":

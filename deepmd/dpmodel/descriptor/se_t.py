@@ -36,6 +36,9 @@ from deepmd.dpmodel.neighbor.env_mat import (
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+)
 from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
@@ -58,6 +61,21 @@ from deepmd.utils.version import (
 
 from .base_descriptor import (
     BaseDescriptor,
+)
+from .descriptor import (
+    neighbor_capacity,
+)
+from .make_base_descriptor import (
+    GraphFeatures,
+)
+from .se import (
+    se_embedding,
+    se_graph_env,
+)
+from .se_angular import (
+    angular_pairs,
+    angular_rows,
+    has_angular_mean,
 )
 
 
@@ -127,6 +145,8 @@ class DescrptSeT(NativeOP, BaseDescriptor):
     _update_sel_cls = UpdateSel
     _tabulate_points = staticmethod(tabulate_points)
 
+    uses_neighbor_slots = True
+
     def __init__(
         self,
         rcut: float,
@@ -148,6 +168,7 @@ class DescrptSeT(NativeOP, BaseDescriptor):
         self.rcut = rcut
         self.rcut_smth = rcut_smth
         self.sel = sel
+        self.nnei = neighbor_capacity(sel)
         self.neuron = neuron
         self.filter_neuron = self.neuron
         self.set_davg_zero = set_davg_zero
@@ -189,7 +210,6 @@ class DescrptSeT(NativeOP, BaseDescriptor):
                 embeddings[embedding_idx].clear()
         self.embeddings = embeddings
         self.env_mat = EnvMat(self.rcut, self.rcut_smth, protection=self.env_protection)
-        self.nnei = sum(self.sel)
         self.davg = np.zeros(
             [self.ntypes, self.nnei, 4], dtype=PRECISION_DICT[self.precision]
         )
@@ -256,6 +276,10 @@ class DescrptSeT(NativeOP, BaseDescriptor):
         """Return the neighbor capacity of each species."""
         return self.sel
 
+    def supports_graph_vacuum(self) -> bool:
+        """Isolated centers retain all normalized vacant slots."""
+        return True
+
     def mixed_types(self) -> bool:
         """Returns if the descriptor requires a neighbor list that distinguish different
         atomic types or not.
@@ -271,7 +295,7 @@ class DescrptSeT(NativeOP, BaseDescriptor):
         return False
 
     def need_sorted_nlist_for_lower(self) -> bool:
-        """Returns whether the descriptor needs sorted nlist when using `forward_lower`."""
+        """Whether external neighbor rows require sorting by distance."""
         return False
 
     def get_env_protection(self) -> float:
@@ -435,10 +459,11 @@ class DescrptSeT(NativeOP, BaseDescriptor):
                 # nfnl x nt_i x nt_j
                 # env_ij = np.einsum("ijm,ikm->ijk", rr_i, rr_j)
                 env_ij = xp.sum(rr_i[:, :, None, :] * rr_j[:, None, :, :], axis=-1)
-                # nfnl x nt_i x nt_j x 1
-                env_ij_reshape = env_ij[:, :, :, None]
-                # nfnl x nt_i x nt_j x ng
-                gg = self.embeddings[embedding_idx].call(env_ij_reshape)
+                # Apply the scalar embedding to all ordered pairs in this block.
+                values = se_embedding(
+                    self, embedding_idx, xp.reshape(env_ij, (-1, 1)), angular=True
+                )
+                gg = xp.reshape(values, (*env_ij.shape, ng))
                 # nfnl x nt_i x nt_j x ng
                 # res_ij = np.einsum("ijk,ijkm->im", env_ij, gg)
                 res_ij = xp.sum(env_ij[:, :, :, None] * gg, axis=(1, 2))
@@ -446,6 +471,45 @@ class DescrptSeT(NativeOP, BaseDescriptor):
         # nf x nloc x ng
         result = xp.reshape(result, (nf, nloc, ng))
         return result, None, None, None, ww
+
+    def call_graph(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        type_embedding: Array | None = None,
+        comm_dict: dict | None = None,
+    ) -> GraphFeatures:
+        """Sum angular embeddings over the species blocks of each center."""
+        xp = array_api_compat.array_namespace(graph.edge_vec)
+        atype = xp.astype(atype, xp.int64, copy=False)
+        has_mean = has_angular_mean(self.davg)
+        rows = [
+            angular_rows(
+                group.dst,
+                group.count,
+                group.env,
+                group.vacant if has_mean else None,
+                atype,
+                keep=group.keep,
+            )
+            for group in se_graph_env(self, graph, atype)
+        ]
+
+        # Each unlike-species block occurs once. A same-species block
+        # contains both directions and the diagonal. The denominator uses
+        # the configured capacities even for partially occupied blocks.
+        # Build the data-dependent pair indices before launching any network.
+        # Otherwise each subsequent size query waits for the preceding network.
+        blocks = [
+            (ti, tj, angular_pairs(rows[ti], rows[tj]))
+            for ti, tj in itertools.combinations_with_replacement(range(self.ntypes), 2)
+        ]
+        result = 0
+        for ti, tj, pairs in blocks:
+            embedding = se_embedding(self, (ti, tj), pairs.dot, angular=True)
+            scale = self._pair_scale(ti, tj)
+            result = result + pairs.reduce(embedding, atype.shape[0]) * scale
+        return GraphFeatures.for_fitting(result)
 
     def serialize(self) -> dict:
         """Serialize the descriptor to dict."""

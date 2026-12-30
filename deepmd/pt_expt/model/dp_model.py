@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""PyTorch bindings for local, extended and flat model predictions."""
+"""PyTorch bindings for rectangular and flat graph predictions."""
 
 import torch
 
@@ -7,7 +7,7 @@ from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
 from deepmd.dpmodel.model.dp_model import (
-    DPModelCommon,
+    DPModelBase,
 )
 from deepmd.pt_expt.common import (
     auto_wrapped_class,
@@ -21,16 +21,20 @@ from .model import (
 )
 
 
-class DPModel(DPModelCommon, TorchModel, BaseModel):
+class DPModel(DPModelBase, TorchModel, BaseModel):
     """Construct the live PyTorch children without a serialization round trip."""
 
+    graph_exportable = True
+    ragged_batches = False
     atomic_model_cls = auto_wrapped_class(DPAtomicModel)
-    forward = DPModelCommon.call
-    forward_lower = DPModelCommon.call_lower
+    forward = DPModelBase.call
 
 
 class RaggedModel(DPModel):
     """Evaluate graph models over concatenated frames with a flat node axis."""
+
+    full_graph_head = True
+    ragged_batches = True
 
     def forward_ragged(
         self,
@@ -47,11 +51,16 @@ class RaggedModel(DPModel):
         request: frozenset[str] | None = None,
     ) -> dict[str, torch.Tensor]:
         """Return flat atomic and per-frame predictions for a frame-major batch."""
-        result = self.call_common_ragged(
+        from deepmd.pt_expt.execution.graph import (
+            internal_graph_output,
+        )
+
+        result = internal_graph_output(
+            self,
             coord,
             atype,
-            n_node,
             box,
+            n_node=n_node,
             fparam=fparam,
             aparam=aparam,
             do_atomic_virial=do_atomic_virial,

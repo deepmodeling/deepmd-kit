@@ -36,8 +36,18 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.dpmodel.atomic_model import (
+    BaseAtomicModel,
+    DPAtomicModel,
+)
 from deepmd.dpmodel.common import (
     NativeOP,
+)
+from deepmd.dpmodel.descriptor.base_descriptor import BaseDescriptor as BaseDescriptorDP
+from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
+from deepmd.dpmodel.model.spin_model import SpinModel as SpinModelDP
+from deepmd.utils.plugin import (
+    check_graph_implementation,
 )
 
 # ---------------------------------------------------------------------------
@@ -101,9 +111,8 @@ _AUTO_WRAPPED_CLASSES: dict[type, type] = {}
 def auto_wrapped_class(cls: type) -> type:
     """Return the cached ``torch_module`` auto-wrap of a dpmodel class.
 
-    Creates a subclass with a generic ``forward`` that delegates to ``call``,
-    then applies ``torch_module`` to get full ``__setattr__`` / post-init
-    list conversion.  The wrapped class is cached per dpmodel type.
+    The backend binds child deserialization before applying ``torch_module``.
+    The wrapped class is cached per dpmodel type.
 
     Invariant: construct this wrapped class directly whenever live,
     constructor-supplied components must retain non-serialized runtime
@@ -122,14 +131,16 @@ def auto_wrapped_class(cls: type) -> type:
         The ``torch_module``-wrapped subclass.
     """
     if cls not in _AUTO_WRAPPED_CLASSES:
-        namespace: dict[str, Any] = {
-            "forward": lambda self, *args, **kwargs: self.call(*args, **kwargs)
-        }
-        if hasattr(cls, "_descriptor_amp_context"):
+        namespace: dict[str, Any] = {}
+        if issubclass(cls, DPAtomicModel):
+            from deepmd.pt_expt.descriptor import (
+                BaseDescriptor,
+            )
             from deepmd.pt_expt.runtime.precision import (
                 descriptor_amp_context,
             )
 
+            namespace["base_descriptor_cls"] = BaseDescriptor
             namespace["_descriptor_amp_context"] = staticmethod(descriptor_amp_context)
         if hasattr(cls, "_deserialize_child"):
             namespace["_deserialize_child"] = staticmethod(_deserialize_atomic_child)
@@ -140,16 +151,12 @@ def auto_wrapped_class(cls: type) -> type:
 
 def _deserialize_atomic_child(data: dict) -> torch.nn.Module:
     """Validate each child against the capabilities of its PyTorch descriptor."""
-    from deepmd.dpmodel.atomic_model.base_atomic_model import (
-        BaseAtomicModel,
-    )
-
     child_cls = BaseAtomicModel.get_class_by_type(data["type"])
     return auto_wrapped_class(child_cls).deserialize(data)
 
 
 def _auto_wrap_native_op(value: NativeOP) -> torch.nn.Module:
-    """Auto-wrap any NativeOP as a torch.nn.Module via ``torch_module``.
+    """Restore registered model types in the backend and wrap other NativeOPs.
 
     Parameters
     ----------
@@ -161,6 +168,18 @@ def _auto_wrap_native_op(value: NativeOP) -> torch.nn.Module:
     torch.nn.Module
         The wrapped pt_expt module, deserialized from value's serialized state.
     """
+    if isinstance(value, (BaseModelDP, SpinModelDP)):
+        from deepmd.pt_expt.model import (
+            BaseModel,
+        )
+
+        return BaseModel.deserialize(value.serialize())
+    if isinstance(value, BaseDescriptorDP):
+        from deepmd.pt_expt.descriptor import (
+            BaseDescriptor,
+        )
+
+        return BaseDescriptor.deserialize(value.serialize())
     cls = type(value)
     wrapped_cls = auto_wrapped_class(cls)
     if not (hasattr(value, "serialize") and hasattr(wrapped_cls, "deserialize")):
@@ -585,22 +604,37 @@ def to_torch_array(array: Any) -> torch.Tensor | None:
     return torch.as_tensor(array, device=parameter_device())
 
 
+def check_graph_model(cls: type) -> None:
+    """Require a model to implement the graph lower or delegate its full interface."""
+    graph = getattr(cls, "forward_common_lower_graph", None)
+    if (
+        (not callable(graph) and not hasattr(cls, "graph_model"))
+        or getattr(graph, "__isabstractmethod__", False)
+        or any(
+            callable(getattr(cls, method, None))
+            for method in (
+                "call_lower",
+                "call_common_lower",
+                "forward_lower",
+                "forward_common_lower",
+            )
+        )
+    ):
+        raise TypeError(
+            f"PT-expt model {cls.__name__} must implement forward_common_lower_graph "
+            "without a fixed-width neighbor-list lower."
+        )
+
+
 def torch_module(module: type) -> type[torch.nn.Module]:
     """Convert a dpmodel component to a torch.nn.Module.
 
     This decorator wraps a dpmodel class to make it a PyTorch module, handling
     initialization, attribute setting, and method delegation automatically.
 
-    **Auto-generated methods:**
-
-    - If the wrapped class has a ``call()`` method but does not explicitly define
-      ``forward()``, a ``forward()`` method will be auto-generated that delegates
-      to ``call()``.
-    - If the wrapped class has a ``call_lower()`` method but does not explicitly
-      define ``forward_lower()``, a ``forward_lower()`` method will be auto-generated
-      that delegates to ``call_lower()``.
-    - Explicit ``forward()`` or ``forward_lower()`` definitions in the wrapped class
-      are always respected and will not be overridden.
+    Atomic models consume graphs and invoke descriptor ``call_graph``
+    methods. Standalone descriptor calls accept explicit neighbor rows
+    and expose per-slot features through the shared ``call`` interface.
 
     Parameters
     ----------
@@ -618,6 +652,8 @@ def torch_module(module: type) -> type[torch.nn.Module]:
     ... class MyModule(NativeOP):
     ...     pass  # forward() auto-generated from call() if it exists
     """
+    if issubclass(module, (BaseModelDP, SpinModelDP)):
+        check_graph_model(module)
 
     @wraps(module, updated=())
     class TorchModule(module, torch.nn.Module):
@@ -661,35 +697,35 @@ def torch_module(module: type) -> type[torch.nn.Module]:
                 state_dict.pop(prefix + name, None)
             super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-    # A statistics prediction covers every frame of a sampled system, and the
-    # reference rows of a vacuum reference beside them; evaluate it in bounded,
-    # gradient-free inference batches.
+    # Bias calibration evaluates all sampled frames in gradient-free batches.
     if hasattr(module, "_get_forward_wrapper_func"):
 
-        def _get_forward_wrapper_func(self: Any) -> Callable:
+        def _get_forward_wrapper_func(
+            self: Any, *, atomic_forward: Callable | None = None
+        ) -> Callable:
             from deepmd.pt_expt.infer.auto_batch_size import (
                 batch_stat_forward,
             )
 
-            return batch_stat_forward(module._get_forward_wrapper_func(self))
+            forward = module._get_forward_wrapper_func(
+                self, atomic_forward=atomic_forward
+            )
+            return batch_stat_forward(forward)
 
         TorchModule._get_forward_wrapper_func = _get_forward_wrapper_func
 
-    # Auto-generate forward -> call redirect if not explicitly defined
-    if hasattr(module, "call") and "forward" not in module.__dict__:
-
-        def forward(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN001
-            return self.call(*args, **kwargs)
-
-        TorchModule.forward = forward
-
-    # Auto-generate forward_lower -> call_lower redirect if not explicitly defined
-    if hasattr(module, "call_lower") and "forward_lower" not in module.__dict__:
-
-        def forward_lower(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN001
-            return self.call_lower(*args, **kwargs)
-
-        TorchModule.forward_lower = forward_lower
+    if issubclass(module, BaseAtomicModel):
+        check_graph_implementation(module, "forward_atomic_graph", ("forward_atomic",))
+        check_graph_implementation(
+            module, "forward_common_atomic_graph", ("forward_common_atomic",)
+        )
+        # Both atomic entry points consume the same graph. The common entry
+        # additionally applies masks, calibration and output statistics.
+        TorchModule.forward_atomic = module.forward_atomic_graph
+        TorchModule.forward_common_atomic = module.forward_common_atomic_graph
+        TorchModule.forward = TorchModule.call = module.forward_common_atomic_graph
+    elif hasattr(module, "call") and "forward" not in module.__dict__:
+        TorchModule.forward = NativeOP.__call__
 
     # Auto-register dpmodel base → pt_expt converter so that auto-wrapped
     # parent objects (e.g. atomic models) get pt_expt sub-components instead
