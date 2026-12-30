@@ -721,15 +721,15 @@ void execute(const Tensor& rows,
              const Tensor& swaps,
              const Tensor& communicator,
              bool reverse) {
-  TORCH_CHECK(rows.dim() == 2 && rows.is_contiguous() &&
+#ifdef DEEPMD_TORCH_HAS_CUDA
+  const bool supported_device = rows.device().is_cpu() || rows.is_cuda();
+#else
+  const bool supported_device = rows.device().is_cpu();
+#endif
+  TORCH_CHECK(rows.dim() == 2 && rows.is_contiguous() && supported_device &&
                   rows.device() == send_nodes.device() &&
                   (rows.scalar_type() == at::kFloat ||
-                   rows.scalar_type() == at::kDouble) &&
-#ifdef DEEPMD_TORCH_HAS_CUDA
-                  (rows.is_cuda() || rows.device().is_cpu()),
-#else
-                  rows.device().is_cpu(),
-#endif
+                   rows.scalar_type() == at::kDouble),
               "border_exchange: expected a contiguous float32 or float64 "
               "matrix on the device of the send list");
   if (rows.scalar_type() == at::kFloat) {

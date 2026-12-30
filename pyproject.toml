@@ -305,6 +305,15 @@ test-command = [
     "python {project}/tools/ci/check_reports.py --strict plugin.xml",
 ]
 
+[[tool.cibuildwheel.overrides]]
+select = "*-win_amd64"
+inherit.test-command = "append"
+test-requires = ["pytest", "pytest-timeout"]
+test-command = [
+    "pytest --junitxml=junction.xml {project}/tests/python/data/sources/test_lmdb_merge.py::TestMergeDestination::test_merge_preserves_junction_chain",
+    "python {project}/tools/ci/check_reports.py --strict --count 1 junction.xml",
+]
+
 [tool.cibuildwheel.macos]
 repair-wheel-command = """delocate-wheel --require-archs {delocate_archs} -w {dest_dir} -v {wheel} --ignore-missing-dependencies"""
 
