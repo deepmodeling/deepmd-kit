@@ -726,7 +726,7 @@ class TestEvalDiagSpinModel(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        from deepmd.model import (
+        from deepmd.execution.bindings.factory import (
             get_model,
         )
 
@@ -844,16 +844,14 @@ class TestDeepEvalNlistBackend(unittest.TestCase):
         cls.path, _ = _introspection_archive("se_e2_a")
 
     def _vesin_available(self) -> bool:
-        from deepmd.execution.neighbor.vesin_neighbor_list import (
+        from deepmd.execution.neighbor.vesin.search import (
             is_vesin_torch_available,
         )
 
         return is_vesin_torch_available()
 
     def test_default_is_auto(self) -> None:
-        from deepmd.execution.neighbor import (
-            auto_neighbor_list,
-        )
+        from deepmd.execution.neighbor import ranked as auto_neighbor_list
 
         for vesin_available, nv_available, expected in (
             (False, False, False),
@@ -885,14 +883,12 @@ class TestDeepEvalNlistBackend(unittest.TestCase):
             DeepPot(self.path, nlist_backend="bogus")
 
     def test_requested_backend_unavailable_raises(self) -> None:
-        from deepmd.execution.neighbor import (
-            auto_neighbor_list,
-        )
+        from deepmd.execution.neighbor import ranked as auto_neighbor_list
 
         with (
             self.subTest(method="vesin"),
             mock.patch(
-                "deepmd.execution.neighbor.vesin_neighbor_list.is_vesin_torch_available",
+                "deepmd.execution.neighbor.vesin.search.is_vesin_torch_available",
                 return_value=False,
             ),
             self.assertRaisesRegex(ImportError, r"vesin\[torch\]"),
@@ -928,7 +924,7 @@ class TestDeepEvalNlistBackend(unittest.TestCase):
 
     @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
     def test_nv_matches_native_multiframe(self) -> None:
-        from deepmd.execution.neighbor.nv_nlist import (
+        from deepmd.execution.neighbor.nvalchemi.runtime import (
             is_nv_available,
         )
 
@@ -954,7 +950,7 @@ class TestDeepEvalNlistBackend(unittest.TestCase):
         from deepmd.execution.descriptors.dpa1 import (
             DescrptDPA1,
         )
-        from deepmd.execution.neighbor.nv_nlist import (
+        from deepmd.execution.neighbor.nvalchemi.runtime import (
             is_nv_available,
         )
 
@@ -1024,7 +1020,7 @@ class TestDeepEvalEnerChgSpinPt2(unittest.TestCase):
     def setUpClass(cls) -> None:
         import copy
 
-        from deepmd.dpmodel.model import get_model as dp_get_model
+        from deepmd.config.factory import get_model as dp_get_model
 
         cls.nt = 2
         cls.default_chg_spin = [-1.0, 2.0]
@@ -1174,7 +1170,7 @@ def _charge_state_model(resnet_dt: bool) -> torch.nn.Module:
         compressed model with one is frozen to the graph lower, and one
         without it to the compact canonical lower on CUDA.
     """
-    from deepmd.model import get_model as torch_get_model
+    from deepmd.execution.bindings.factory import get_model as torch_get_model
 
     model = torch_get_model(
         {
@@ -1382,10 +1378,10 @@ class TestCanonicalChargeStateRoutes(TestCompressedChargeStateRoutes):
         from deepmd.execution.neighbor import (
             canonical_graph,
         )
-        from deepmd.execution.neighbor.nv_nlist import (
+        from deepmd.execution.neighbor.nvalchemi.runtime import (
             is_nv_available,
         )
-        from deepmd.execution.neighbor.vesin_neighbor_list import (
+        from deepmd.execution.neighbor.vesin.search import (
             is_vesin_torch_available,
         )
 

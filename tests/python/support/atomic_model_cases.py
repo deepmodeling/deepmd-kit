@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from pathlib import (
-    Path,
-)
 from types import (
     ModuleType,
 )
@@ -9,6 +6,9 @@ from typing import (
     ClassVar,
 )
 
+from ...cases.paths import (
+    WATER_TABLE,
+)
 from .atomic_model_checks import (
     AtomicModelTestCase,
 )
@@ -20,15 +20,6 @@ from .descriptor_cases import (
 )
 from .fitting_cases import (
     make_fitting,
-)
-
-ZBL_TABLE = str(
-    Path(__file__).parents[2]
-    / "cases"
-    / "data"
-    / "water"
-    / "zbl_tab_potential"
-    / "H2O_tab_potential.txt"
 )
 
 
@@ -113,7 +104,7 @@ class ZBLAtomicModelTest(AtomicModelTestCase):
         )
         model = cls.model_class(ds, ft, type_map=cls.expected_type_map)
         pair_model = cls.pair_class(
-            ZBL_TABLE,
+            WATER_TABLE,
             cls.expected_rcut,
             cls.expected_sel,
             type_map=cls.expected_type_map,

@@ -4,7 +4,7 @@
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.common import (
+from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.train.update.learning_rate import (

@@ -5,7 +5,12 @@ import sys
 import pytest
 import torch
 
-import deepmd.env as common_env
+from deepmd.data.lmdb import (
+    workers,
+)
+from deepmd.execution.runtime import (
+    threads,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
     resolve_device,
@@ -51,7 +56,7 @@ def test_nvidia_target(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_lmdb_num_workers_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "12")
-    assert common_env.get_lmdb_num_workers() == 12
+    assert workers.get_lmdb_num_workers() == 12
 
 
 @pytest.mark.parametrize(
@@ -68,7 +73,7 @@ def test_lmdb_num_workers_rejects_invalid_override(
 ) -> None:
     monkeypatch.setenv("DP_LMDB_NUM_WORKERS", configured)
     with pytest.raises(ValueError, match=expected_error):
-        common_env.get_lmdb_num_workers()
+        workers.get_lmdb_num_workers()
 
 
 @pytest.mark.parametrize(
@@ -83,7 +88,7 @@ def test_lmdb_num_workers_rejects_invalid_local_world_size(
     monkeypatch.delenv("DP_LMDB_NUM_WORKERS", raising=False)
     monkeypatch.setenv("LOCAL_WORLD_SIZE", configured)
     with pytest.raises(ValueError, match=expected_error):
-        common_env.get_lmdb_num_workers()
+        workers.get_lmdb_num_workers()
 
 
 def test_lmdb_num_workers_falls_back_without_affinity(
@@ -91,9 +96,9 @@ def test_lmdb_num_workers_falls_back_without_affinity(
 ) -> None:
     monkeypatch.delenv("DP_LMDB_NUM_WORKERS", raising=False)
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
-    monkeypatch.delattr(common_env.os, "sched_getaffinity", raising=False)
-    monkeypatch.setattr(common_env.os, "cpu_count", lambda: 12)
-    assert common_env.get_lmdb_num_workers() == 12
+    monkeypatch.delattr(workers.os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(workers.os, "cpu_count", lambda: 12)
+    assert workers.get_lmdb_num_workers() == 12
 
 
 def test_lmdb_num_workers_partitions_node_budget(
@@ -102,12 +107,12 @@ def test_lmdb_num_workers_partitions_node_budget(
     monkeypatch.delenv("DP_LMDB_NUM_WORKERS", raising=False)
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
     monkeypatch.setattr(
-        common_env.os,
+        workers.os,
         "sched_getaffinity",
         lambda _pid: set(range(80)),
         raising=False,
     )
-    assert common_env.get_lmdb_num_workers() == 16
+    assert workers.get_lmdb_num_workers() == 16
 
 
 def test_threads_already_initialized(
@@ -118,7 +123,7 @@ def test_threads_already_initialized(
     def initialized(count: int) -> None:
         raise RuntimeError("thread pool already initialized")
 
-    monkeypatch.setattr(common_env, "get_default_nthreads", lambda: (1, 1))
+    monkeypatch.setattr(threads, "get_default_nthreads", lambda: (1, 1))
     for pool in ("num_interop_threads", "num_threads"):
         monkeypatch.setattr(torch, f"get_{pool}", lambda: 2)
         monkeypatch.setattr(torch, f"set_{pool}", initialized)

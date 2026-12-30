@@ -14,6 +14,9 @@ import torch
 from deepmd.dpmodel.serialization import (
     CANONICAL_LOWER_KIND,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.kernels.dpa4c.canonical import (
     op_available,
 )
@@ -29,8 +32,11 @@ from deepmd.execution.neighbor.canonical_graph import (
     validate_canonical_graph_shapes,
     validate_reciprocal_canonical_graph,
 )
-from deepmd.execution.neighbor.vesin_search import (
+from deepmd.execution.neighbor.vesin.search import (
     VesinNeighborSearch,
+)
+from deepmd.execution.programs.archive import (
+    ArchiveRecords,
 )
 from deepmd.execution.programs.contract import (
     CanonicalRoute,
@@ -39,9 +45,6 @@ from deepmd.execution.programs.contract import (
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
-)
-from deepmd.export.archive import (
-    ArchiveRecords,
 )
 from deepmd.export.compress import (
     compress_model,
@@ -61,11 +64,8 @@ from deepmd.infer.session import (
 from deepmd.infer.session.torch import (
     InferenceSession,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.infer.dpa4_fixtures import (
+from ...cases.models.dpa4 import (
     four_atom_spin_inputs,
 )
 
@@ -351,7 +351,7 @@ def test_gpu_n1_storage2_boundary(
     physical_edges: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Fused operator frame outputs match at the N=1 two-slot shape boundary."""
-    from ..kernels.dpa4c import (
+    from ..execution.kernels.dpa4c.support import (
         _build_descriptor,
         _energy_fitting,
         _fused_arguments,
@@ -414,7 +414,7 @@ def test_gpu_multinode_request_sequence(
     radial_modes: int,
 ) -> None:
     """Full -> placeholder -> full sequence preserves frame outputs and restores atom virial."""
-    from ..kernels.dpa4c import (
+    from ..execution.kernels.dpa4c.support import (
         _build_descriptor,
         _energy_fitting,
         _fused_arguments,

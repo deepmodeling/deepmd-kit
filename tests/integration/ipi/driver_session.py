@@ -23,10 +23,14 @@ from pathlib import (
     Path,
 )
 
+from ...cases.paths import (
+    model_dir,
+)
+
 
 def water_model() -> Path:
     """Use the same generated water model as the native API tests."""
-    model = Path(os.environ["DEEPMD_TEST_MODEL_DIR"]).resolve() / "deeppot_sea.pt2"
+    model = model_dir() / "deeppot_sea.pt2"
     if not model.is_file():
         raise FileNotFoundError(f"Build deepmd_test_model_sea to generate {model}")
     return model

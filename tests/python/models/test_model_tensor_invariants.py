@@ -32,11 +32,11 @@ from deepmd.execution.runtime import (
     env,
 )
 
+from ...cases.paths import (
+    WATER_TABLE,
+)
 from ...cases.seed import (
     GLOBAL_SEED,
-)
-from ..support.atomic_model_cases import (
-    ZBL_TABLE,
 )
 from ..support.descriptor_cases import (
     dpa1,
@@ -140,7 +140,7 @@ class TestZBLModelTorch(TorchModelTest, AutodiffTest, unittest.TestCase):
         cls.expected_sel_type = []
         dp_model = DPAtomicModel(ds, ft, type_map=cls.expected_type_map)
         pair_model = PairTabAtomicModel(
-            ZBL_TABLE,
+            WATER_TABLE,
             cls.expected_rcut,
             cls.expected_sel,
             type_map=cls.expected_type_map,

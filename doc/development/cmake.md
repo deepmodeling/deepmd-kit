@@ -1,15 +1,15 @@
 # Build and test a native change
 
 Configure DeePMD-kit from the repository root. Choose the smallest target
-that exercises the change. Code under `cpp/ops/core/` can run independently
+that exercises the change. Code under `src/cpp/ops/core/` can run independently
 of PyTorch. Testing model execution also requires the operators under
-`cpp/ops/torch/` and the loader in `cpp/runtime/`.
+`src/cpp/ops/torch/` and the loader in `src/cpp/runtime/`.
 
 Each operator family groups its device implementations together.
-For example, `cpp/ops/core/tabulation/` contains CPU code in `cpu/` and
+For example, `src/cpp/ops/core/tabulation/` contains CPU code in `cpu/` and
 kernels shared by CUDA and HIP builds in `gpu/shared/`.
-NVIDIA-specific code goes in `gpu/nv/`, as in `cpp/ops/torch/graph/`.
-The same convention applies in `python/deepmd/execution/kernels/`.
+NVIDIA-specific code goes in `gpu/nv/`, as in `src/cpp/ops/torch/graph/`.
+The same convention applies in `src/python/deepmd/execution/kernels/`.
 
 ## Run the algorithm tests
 
@@ -47,7 +47,7 @@ ctest --test-dir "$build" -R '^runUnitTests_(c|cc)$' --no-tests=error --output-o
 ```
 
 The C and C++ suites live in `tests/cpp/api_c/` and `tests/cpp/api_cc/`.
-CTest prepares their model fixtures from `tests/cases/infer/`. They go
+CTest prepares their model fixtures from `tests/cases/deployment/`. They go
 under `$build/tests/models` by default. To prepare just the SE-A model
 for a debugger, build the `deepmd_test_model_sea` target. Use a separate
 fixture directory for each incompatible build.
@@ -57,6 +57,24 @@ and the actual device of the test tensors. A CPU build of PyTorch can
 accompany a GPU build of the core library. PyTorch also uses the `cuda`
 device type for ROCm. Verify that the intended kernel ran and compare its
 outputs and required derivatives with the reference implementation.
+
+## Check DPA4 kernel launch settings
+
+On an NVIDIA GPU with the matching PyTorch build, run the command for
+the installed kernel library from the checkout root. These small edge
+counts check one kernel family in cuTile or Triton.
+
+```bash
+python tools/kernels/sweep_cutile_dpa4.py --lmax 1 --cf 32 --kernels force_assembly --edges 16384
+python tools/kernels/sweep_triton_dpa4.py --lmax 1 --cf 32 --kernels point_train --edges 2048
+```
+
+Each command prints a table entry for the selected GPU. To regenerate
+an entry, choose the angular degree (`--lmax`) and width per focus
+(`--cf`) of the target workload and omit `--edges` for the full sweep
+size. The scripts name the corresponding launch table in their module
+documentation. Verify the selected kernel on a full training or inference
+step with matching inputs, precision and outputs before comparing times.
 
 ## Verify an installed SDK
 

@@ -11,12 +11,12 @@ import pytest
 from . import (
     constants,
 )
+from .launch import (
+    run_pair,
+)
 from .models import (
     MODEL_DIR,
     read_expected_ref,
-)
-from .mpi import (
-    run_pair,
 )
 from .pair import (
     CENTROID_ORDER,
@@ -135,7 +135,7 @@ def test_pair_deepspin_mpi_matches_single_rank(
             data_files[split],
             model,
             nprocs=ranks,
-            runner="run_mpi_native_spin.py",
+            runner="native_spin",
             args=["--pair-style", pair_style],
             timeout=120,
         )

@@ -24,8 +24,8 @@ def source_key(root: Path) -> str:
         "tools/build_backend",
         "tools/ci",
         "tests/cases",
-        "python/deepmd",
-        "cpp",
+        "src/python/deepmd",
+        "src/cpp",
     )
     digest = hashlib.sha256()
     for entry in inputs:

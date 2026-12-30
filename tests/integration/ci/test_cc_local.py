@@ -11,6 +11,10 @@ from pathlib import (
 
 import pytest
 
+from ...cases.paths import (
+    REPO_ROOT,
+)
+
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux" or not shutil.which("cmake"),
     reason="Requires Linux and CMake",
@@ -18,7 +22,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_models_and_ctest(tmp_path: Path) -> None:
-    script = Path(__file__).parents[3] / "tools/ci/test_cc_local.sh"
+    script = REPO_ROOT / "tools/ci/test_cc_local.sh"
     build = tmp_path / "build"
     libs = tmp_path / "prefix/lib"
     libs.mkdir(parents=True)

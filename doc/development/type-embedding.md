@@ -1,19 +1,19 @@
 # Check atom type embeddings
 
-A [type embedding](../model/train-se-e2-a-tebd.md) assigns a vector to
+A [type embedding](../model/representations/type-embeddings.md) assigns a vector to
 each chemical species. When two calculations agree for one element but
 differ for a mixture, check the table order, the order of each pair and
 the treatment of virtual atoms.
 
 ## Trace the DPA-1 table
 
-[DPA-1](../model/train-se-atten.md) constructs `TypeEmbedNet` in
-`python/deepmd/dpmodel/descriptor/dpa1.py`. The input to the network is
+[DPA-1](../model/representations/dpa1.md) constructs `TypeEmbedNet` in
+`src/python/deepmd/dpmodel/descriptor/dpa1.py`. The input to the network is
 a one-hot vector per species or, with `use_econf_tebd`, its electronic
 configuration. Each output vector has length `tebd_dim`.
 
 DPA-1 enables padding. For $n$ species the first $n$ rows follow
-`type_map` and row $n$ is zero. In `python/deepmd/dpmodel/nn/type_embed.py`,
+`type_map` and row $n$ is zero. In `src/python/deepmd/dpmodel/nn/type_embed.py`,
 `take_type_embedding` maps negative types to this final row before
 gathering. With `type_map` equal to `["O", "H"]`, indices `[1, -1, 0]`
 therefore select hydrogen, padding and oxygen, in that order. A zero type
@@ -35,7 +35,7 @@ and species according to `tebd_input_mode`.
   $R_{ij} + R_{ij} \odot G_{ij}$, where $\odot$ denotes elementwise
   multiplication.
 
-In `python/deepmd/dpmodel/descriptor/attention.py`, `strip_type_table`
+In `src/python/deepmd/dpmodel/descriptor/attention.py`, `strip_type_table`
 constructs the type gates for DPA-1 and DPA-2. In the two-sided table,
 the neighbor index varies fastest. For zero-based type indices $a$ at
 the center and $b$ at the neighbor, `strip_type_index` selects $a(n+1)+b$
@@ -49,7 +49,7 @@ invariant features passed to the head.
 Run the virtual-type checks from the repository root.
 
 ```bash
-python -m pytest -q -rs tests/python/layers/test_type_embedding_virtual.py
+python -m pytest -q -rs tests/python/models/layers/test_type_embedding_virtual.py
 ```
 
 For changes to pair indexing, compare both orders of an unlike pair

@@ -57,5 +57,5 @@ Single-task fields
 ------------------
 
 .. dargs::
-   :module: deepmd.utils.argcheck
+   :module: deepmd.config.input
    :func: gen_args

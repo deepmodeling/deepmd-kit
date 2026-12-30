@@ -25,7 +25,7 @@ from deepmd.train.workflow import (
     get_trainer,
 )
 
-from ...cases.restart import (
+from ...cases.training.restart import (
     _config,
     _write_directory,
 )

@@ -31,8 +31,14 @@ from deepmd.dpmodel.model.base_model import (
 from deepmd.evaluation.compare import (
     build_tester,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.bindings.models import (
     EnergyModel,
+)
+from deepmd.execution.bindings.records import (
+    serialize_model,
 )
 from deepmd.execution.bindings.state import (
     ModelState,
@@ -42,9 +48,6 @@ from deepmd.execution.neighbor.graph_builder import (
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
-)
-from deepmd.export.archive import (
-    serialize_model,
 )
 from deepmd.export.checkpoint import (
     export_checkpoint,
@@ -59,19 +62,16 @@ from deepmd.infer.graph.neighbors import (
 from deepmd.infer.session.torch import (
     InferenceSession,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.checkpoints import (
+from ...cases.seed import (
+    GLOBAL_SEED,
+)
+from ...cases.training.checkpoints import (
     _build_graph_dpa1_model_and_params,
     _build_model_and_params,
     _save_multitask_checkpoint,
     _save_pt_checkpoint,
     _save_pt_checkpoint_compiled,
-)
-from ...cases.seed import (
-    GLOBAL_SEED,
 )
 
 
@@ -230,9 +230,7 @@ class TestNeighborGraphMethodResolution(unittest.TestCase):
 
     def test_neighbor_strategy_uses_frame_count(self) -> None:
         """The search policy depends on device, frame count and available backends."""
-        from deepmd.execution.neighbor import (
-            auto_neighbor_list,
-        )
+        from deepmd.execution.neighbor import ranked as auto_neighbor_list
 
         vesin = auto_neighbor_list.VesinNeighborList
         nv = auto_neighbor_list.NvNeighborList
@@ -274,13 +272,15 @@ class TestNeighborGraphMethodResolution(unittest.TestCase):
     def test_explicit_resolution(self) -> None:
         """Every implemented graph builder is accepted without rewriting."""
         with (
-            mock.patch("deepmd.execution.neighbor.nv_nlist.require_nv_available"),
+            mock.patch(
+                "deepmd.execution.neighbor.nvalchemi.runtime.require_nv_available"
+            ),
             mock.patch(
                 "deepmd.execution.neighbor.cell_graph_builder.is_cell_search_available",
                 return_value=True,
             ),
             mock.patch(
-                "deepmd.execution.neighbor.vesin_neighbor_list.is_vesin_torch_available",
+                "deepmd.execution.neighbor.vesin.search.is_vesin_torch_available",
                 return_value=True,
             ),
         ):
@@ -842,11 +842,11 @@ class TestTorchLoadPtMultiTask(unittest.TestCase):
 
     def test_freeze_compiled_alias(self) -> None:
         """Freeze selects the trained branch and exports its own script."""
+        from deepmd.execution.bindings.records import (
+            deserialize_export_model,
+        )
         from deepmd.export import (
             serialization,
-        )
-        from deepmd.export.archive import (
-            deserialize_export_model,
         )
 
         with mock.patch.object(
@@ -884,11 +884,11 @@ class TestTorchLoadPtNativeSpinDPA4(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        from ...cases.native_spin import (
+        from ...cases.models.native_spin import (
             NATIVE_SPIN_CONFIG,
             _build_native_spin_model_cpu,
         )
-        from ...cases.spin import (
+        from ...cases.models.spin import (
             ATYPE,
             BOX,
             COORD,
@@ -995,7 +995,7 @@ class TestTorchLoadPtSpinMultiTask(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        from ...cases.spin import (
+        from ...cases.models.spin import (
             ATYPE,
             BOX,
             COORD,

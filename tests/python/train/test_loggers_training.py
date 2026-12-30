@@ -23,12 +23,14 @@ from deepmd.loggers import (
     is_node_main_process,
     set_log_handles,
 )
-from deepmd.loggers.training import (
+from deepmd.train.reporting.curve import (
     format_training_message,
+)
+from deepmd.train.reporting.summary import (
     log_parameter_counts,
 )
 
-_LOGGER = "deepmd.loggers.training"
+_LOGGER = "deepmd.train.reporting.summary"
 
 
 @pytest.fixture
@@ -172,7 +174,7 @@ def test_lmdb_scan_worker_inherits_the_rank_file(
         collect_lmdb_sampling_groups,
     )
 
-    from ...cases.lmdb import (
+    from ...cases.data.lmdb import (
         _create_lmdb,
     )
 

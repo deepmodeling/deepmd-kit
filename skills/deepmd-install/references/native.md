@@ -56,20 +56,34 @@ On Linux, if the archive provides `download_libtorch.sh`, run it inside
 the extracted prefix with network access and source the resulting
 `libtorch_env.sh` in each job. Offline, provide the same LibTorch
 release and device variant with its `lib` on the library search path.
-For example, to use a matching PyTorch installation and a `lib` SDK
-layout in the job shell, run
+For a matching PyTorch installation, including a combined Python and SDK
+build, activate that environment in each Linux job. With a `lib` SDK layout,
+include the NVIDIA libraries that ship separately from PyTorch, such as NCCL.
 
 ```bash
-torch_lib=$(python -c 'import torch; print(torch.__path__[0] + "/lib")')
-export LD_LIBRARY_PATH="$deepmd_root/lib:$torch_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-ldd "$deepmd_root/lib/libdeepmd_runtime.so"
+torch_dirs=$(python - <<'PY'
+from pathlib import Path
+
+import torch
+
+root = Path(torch.__file__).resolve().parent
+dirs = [root / "lib", *sorted(root.parent.glob("nvidia/*/lib"))]
+print(":".join(map(str, dirs)))
+PY
+)
+export LD_LIBRARY_PATH="$deepmd_root/lib:$torch_dirs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+ldd "$deepmd_root/lib/libdeepmd_runtime.so" "$deepmd_root/lib/libdeepmd_op_pt.so"
 ```
 
-Resolve any missing dependencies. An SDK normally finds the runtime
-beside its libraries. If supplied separately, set `DP_BACKEND_PLUGIN_PATH`
-to the directory containing `libdeepmd_runtime.so` from the same build.
-Keep its `libdeepmd_op_pt.so` available. This path selects the model
-runtime. LAMMPS discovers its own pair style plugin separately.
+Check both listings for missing libraries and paths to other SDKs.
+For an MPI build, include the matching MPI library directory in
+`LD_LIBRARY_PATH`, for example `$VIRTUAL_ENV/lib` for the MPICH wheel.
+
+An SDK normally finds the runtime beside its libraries. If supplied
+separately, set `DP_BACKEND_PLUGIN_PATH` to the directory containing
+`libdeepmd_runtime.so` from the same build. Keep its `libdeepmd_op_pt.so`
+available. This path selects the model runtime. LAMMPS discovers its own
+pair style plugin separately.
 
 ## Build a full SDK if needed
 
@@ -100,8 +114,9 @@ CMAKE_ARGS="-DBUILD_CPP_IF=ON -DDEEPMD_INSTALL_SDK=ON" \
 cmake --install build/combined --component sdk --prefix "$deepmd_root"
 ```
 
-Use `dp skills read deepmd-simulation` to check a prediction in the
-installed client. A successful link alone cannot check the model runtime,
+On Linux, [set the library search path](#use-an-existing-sdk) for the
+combined build. Use `dp skills read deepmd-simulation` to check a prediction
+in the installed client. A successful link alone cannot check the model runtime,
 which loads when the client opens a model.
 
 ## Add a plugin to an existing LAMMPS installation

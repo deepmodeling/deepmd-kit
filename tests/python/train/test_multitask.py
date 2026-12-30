@@ -19,9 +19,12 @@ import numpy as np
 import pytest
 import torch
 
-import deepmd.utils.random as dp_random
+import deepmd.data.random as dp_random
 from deepmd.config.compat import (
     update_deepmd_input,
+)
+from deepmd.config.input import (
+    normalize,
 )
 from deepmd.config.multi_task import (
     preprocess_shared_params,
@@ -38,14 +41,14 @@ from deepmd.data.paths import (
 from deepmd.data.samples import (
     make_stat_input,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.bindings.state import (
     ModelState,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
-)
-from deepmd.model import (
-    get_model,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
@@ -57,20 +60,17 @@ from deepmd.train.workflow import (
     get_trainer,
     resolve_training,
 )
-from deepmd.utils.argcheck import (
-    normalize,
-)
 
-from ...cases.data_files import (
+from ...cases.paths import (
     WATER_DATA,
 )
-from ...cases.multitask import (
+from ...cases.training.multitask import (
     _descriptor_dpa3,
     _descriptor_se_e2_a,
     _generate_random_data_dir,
     _make_multitask_config,
 )
-from ..execution.compile_utils import (
+from ..execution.programs.compile_utils import (
     REQUIRES_SUPPORTED_COMPILE,
     assert_compiled_training_matches_eager,
 )
@@ -842,7 +842,7 @@ def test_shared_potential_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Resume a curvature update on the potential trained by the energy task."""
-    from ...cases.restart import (
+    from ...cases.training.restart import (
         _assert_records_equal,
         _record_training,
         _write_lmdb,

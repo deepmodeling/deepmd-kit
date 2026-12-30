@@ -161,6 +161,29 @@ CMAKE_ARGS="-DBUILD_CPP_IF=ON -DDEEPMD_INSTALL_SDK=ON" \
 cmake --install build/combined --component sdk --prefix "$deepmd_root"
 ```
 
+On Linux, the SDK prefix lies outside the Python wheel's library layout.
+In each job, activate the build environment and add its PyTorch libraries
+and any NVIDIA dependencies, including NCCL, to the search path.
+
+```bash
+torch_dirs=$(python - <<'PY'
+from pathlib import Path
+
+import torch
+
+root = Path(torch.__file__).resolve().parent
+dirs = [root / "lib", *sorted(root.parent.glob("nvidia/*/lib"))]
+print(":".join(map(str, dirs)))
+PY
+)
+export LD_LIBRARY_PATH="$deepmd_root/lib:$torch_dirs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+ldd "$deepmd_root/lib/libdeepmd_runtime.so" "$deepmd_root/lib/libdeepmd_op_pt.so"
+```
+
+Check both listings for missing libraries and paths to other SDKs.
+For an MPI build, include the matching MPI library directory in
+`LD_LIBRARY_PATH`, for example `$VIRTUAL_ENV/lib` for the MPICH wheel.
+
 ## Select build options
 
 These settings apply when compiling from source. For settings read by

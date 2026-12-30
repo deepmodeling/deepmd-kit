@@ -138,11 +138,11 @@ def test_frozen_contact_geometry(
     from deepmd.config.bridging import (
         expand_bridging_method,
     )
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
     from deepmd.execution.bindings.state import (
         ModelState,
-    )
-    from deepmd.model import (
-        get_model,
     )
 
     params = {

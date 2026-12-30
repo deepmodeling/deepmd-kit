@@ -16,7 +16,7 @@ from deepmd.dpmodel.spin import (
     Spin,
 )
 
-from ...cases.graphs import (
+from ...cases.data.graphs import (
     FixedNeighbors,
 )
 from .descriptor_cases import (

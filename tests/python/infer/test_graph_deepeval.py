@@ -14,10 +14,13 @@ import torch
 from deepmd.cli.main import (
     main,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.bindings.state import (
     ModelState,
 )
-from deepmd.execution.neighbor.vesin_neighbor_list import (
+from deepmd.execution.neighbor.vesin.search import (
     is_vesin_torch_available,
 )
 from deepmd.execution.runtime.env import (
@@ -26,11 +29,8 @@ from deepmd.execution.runtime.env import (
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.dpa1 import (
+from ...cases.models.dpa1 import (
     DPA1_CONFIG,
 )
 from .energy_checks import (
@@ -255,7 +255,7 @@ def test_graph_evaluator_physical_frame_counts() -> None:
             neighbor_graph_method="dense",
             neighbor_skin=0.0,
         )
-        return InputBuilder(search, eager=False)
+        return InputBuilder(search)
 
     coords = np.array(
         [

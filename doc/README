@@ -12,6 +12,6 @@ Open build/doc/html/index.html. To check external links, run
     make -C doc linkcheck
 
 Sphinx reads commands, training options and Python API documentation from
-the installed package. Doxygen reads the headers in cpp/include. Reinstall
-the package after changing Python sources. Run examples separately in a
-training environment to verify the commands and predictions.
+the installed package. Doxygen reads the headers in src/cpp/include.
+Reinstall the package after changing Python sources. Run examples
+separately in a training environment to verify the commands and predictions.

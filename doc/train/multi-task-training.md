@@ -43,11 +43,11 @@ For a shared descriptor with parameters $\theta_d$ and task-specific fitting wei
 
 ### Share only part of the model
 
-A descriptor reference such as `"environment"` shares the full descriptor (level 0). DPA-1, DPA-2, DPA-3 and [SE-T with type embeddings](../model/train-se-e3-tebd.md) also accept `"environment:1"` to share only the type embedding. Use level 0 with DPA4 and DPA4C.
+A descriptor reference such as `"environment"` shares the full descriptor (level 0). DPA-1, DPA-2, DPA-3 and [SE-T with type embeddings](../model/representations/se-e3-tebd.md) also accept `"environment:1"` to share only the type embedding. Use level 0 with DPA4 and DPA4C.
 
 To share a fitting network, refer to one `shared_dict` entry from both tasks. Output biases and case embeddings remain task-specific. In a fresh model, set `dim_case_embd` to the number of tasks to assign distinct one-hot task codes. The example uses two codes and provides `Water2` as an alias for `water_2`. Omitting the task during testing selects `water_1` through its `Default` alias.
 
-For [latent-charge interactions](../model/long-range.md), reference a complete `long_range` entry in `shared_dict`. This shares the charge network and kernel parameters. Each task retains its own case code and reciprocal grid limits.
+For [latent-charge interactions](../model/interactions/long-range.md), reference a complete `long_range` entry in `shared_dict`. This shares the charge network and kernel parameters. Each task retains its own case code and reciprocal grid limits.
 
 ## Allocate the training steps
 
@@ -77,6 +77,6 @@ See the [single-task fields](train-input.rst) for settings shared with an ordina
 
 ```{eval-rst}
 .. dargs::
-   :module: deepmd.utils.argcheck
+   :module: deepmd.config.input
    :func: gen_args_multi_task
 ```

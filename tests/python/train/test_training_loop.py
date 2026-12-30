@@ -20,7 +20,7 @@ import pytest
 from deepmd.data.progress import (
     collect_training_data_progress,
 )
-from deepmd.train.reporting.curve import (
+from deepmd.train.run import (
     TrainStepResult,
 )
 from deepmd.train.tasks import (
@@ -31,7 +31,7 @@ from deepmd.train.workflow import (
     get_trainer,
 )
 
-from ...cases.restart import (
+from ...cases.training.restart import (
     _config,
     _write_directory,
 )
@@ -107,11 +107,13 @@ def test_skipped_display_step(
     assert middle == 3.0 if average else math.isnan(middle)
 
 
-@pytest.mark.parametrize("average", [False, True])
+@pytest.mark.parametrize(
+    ("average", "validation_failure"), [(False, False), (True, False), (True, True)]
+)
 def test_display_failure_reaches_peers(
-    training_config: dict[str, Any], average: bool
+    training_config: dict[str, Any], average: bool, validation_failure: bool
 ) -> None:
-    """A skipped batch permits progress, but an applied NaN stops every rank."""
+    """A skipped update exempts only its training metrics, even with silent logs."""
     training_config["training"].update(numb_steps=3, disp_freq=1, disp_avg=average)
     notifications: list[bool] = []
 
@@ -119,9 +121,8 @@ def test_display_failure_reaches_peers(
         notifications.append(failed)
         return failed
 
-    for rank, message in enumerate(
-        ("NaN detected", "Rank 0 failed during training display")
-    ):
+    failure = "Infinity detected" if validation_failure else "NaN detected"
+    for rank, message in enumerate((failure, "Rank 0 failed during training display")):
         trainer = get_trainer(training_config)
         trainer.is_distributed = True
         trainer.rank = rank
@@ -130,9 +131,18 @@ def test_display_failure_reaches_peers(
             broadcast if rank == 0 else lambda _: notifications.pop(0)
         )
         skipped = TrainStepResult("Default", 0, step_applied=False)
-        applied = TrainStepResult("Default", 1, train_results={"rmse": float("nan")})
-        trainer.train_step = Mock(side_effect=[skipped, applied])
-        with pytest.raises(RuntimeError, match=message):
+        if validation_failure:
+            second = TrainStepResult("Default", 1, step_applied=False)
+            trainer.evaluate_validation = Mock(
+                side_effect=[{"rmse": 0.0}, {"rmse": math.inf}]
+            )
+        else:
+            second = TrainStepResult("Default", 1, train_results={"rmse": math.nan})
+        trainer.train_step = Mock(side_effect=[skipped, second])
+        with (
+            patch.object(trainer.lcurve_writer, "log_results"),
+            pytest.raises(RuntimeError, match=message),
+        ):
             trainer.run()
         assert trainer.train_step.call_count == 2
         if rank:
@@ -190,9 +200,7 @@ def test_multitask_display_preserves_shared_training_stream(
     result = trainer.train_step(active, 0)
     before = collect_training_data_progress(training_readers(trainer.tasks))
     try:
-        train, valid = trainer.collect_display_results(
-            active_task=active, step=0, step_result=result
-        )
+        train, valid = trainer.collect_display_results(result)
         assert before == collect_training_data_progress(training_readers(trainer.tasks))
         assert math.isnan(train["second"]["rmse"])
         assert all(math.isfinite(values["rmse"]) for values in valid.values())

@@ -9,7 +9,7 @@ from typing import (
 import numpy as np
 import torch
 
-from deepmd.dpmodel.common import (
+from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.execution.runtime import (

@@ -3,12 +3,10 @@
 
 import pytest
 
-from deepmd.utils.bibliography import (
+from deepmd.citation import (
     SOFTWARE_KEY,
     bibliography,
     log_citations,
-)
-from deepmd.utils.citation import (
     model_citation_keys,
 )
 
@@ -67,7 +65,7 @@ def test_freeze_reports_the_selected_papers_once(
         }
     )
     assert keys == ["Li_2026_DPA4", "Zhang_2026_multitaskfinetuning"]
-    with caplog.at_level("INFO", logger="deepmd.utils.bibliography"):
+    with caplog.at_level("INFO", logger="deepmd.citation"):
         log_citations([*keys, *keys])
     (message,) = caplog.messages
     entries = bibliography()

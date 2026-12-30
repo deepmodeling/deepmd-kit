@@ -78,7 +78,7 @@ DeePMD-kit is distributed under the
 [install]: https://docs.deepmodeling.com/projects/deepmd/en/latest/install/index.html
 [lammps]: https://docs.deepmodeling.com/projects/deepmd/en/latest/third-party/lammps-command.html
 [models]: https://docs.deepmodeling.com/projects/deepmd/en/latest/model/index.html
-[pretrained]: https://docs.deepmodeling.com/projects/deepmd/en/latest/model/pretrained.html
+[pretrained]: https://docs.deepmodeling.com/projects/deepmd/en/latest/model/selection/pretrained.html
 [python]: https://docs.deepmodeling.com/projects/deepmd/en/latest/inference/python.html
 [test]: https://docs.deepmodeling.com/projects/deepmd/en/latest/test/test.html
 [train]: https://docs.deepmodeling.com/projects/deepmd/en/latest/train/index.html

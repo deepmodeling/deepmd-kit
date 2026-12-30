@@ -15,18 +15,18 @@ from packaging.version import (
     Version,
 )
 
-from ...cases import (
+from ...cases.data import (
     water,
 )
 from . import (
     constants,
 )
+from .launch import (
+    run_pair,
+)
 from .models import (
     MODEL_DIR,
     read_expected_ref,
-)
-from .mpi import (
-    run_pair,
 )
 from .pair import (
     CENTROID_ORDER,

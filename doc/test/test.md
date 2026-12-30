@@ -35,7 +35,7 @@ For a [multi-task model](../train/multi-task-training.md), use `--task` with the
 Mean absolute error (MAE) averages absolute residuals. Root mean square error (RMSE) takes the square root of the mean of squared residuals. Each quantity uses its own labeled samples. The summary pools those samples across systems.
 
 - Energy errors use frame totals in eV. For `Energy RMSE/Natoms`, each residual is divided by the frame's real atom count before squaring. The same rule applies to the virial per atom.
-- Force errors pool the three Cartesian components of all real atoms in eV/Å. A padded slot with type `-1` contributes no components. For [spin models](../model/train-energy-spin.md), magnetic force errors use the model's magnetic-site mask.
+- Force errors pool the three Cartesian components of all real atoms in eV/Å. A padded slot with type `-1` contributes no components. For [spin models](../model/outputs/spin.md), magnetic force errors use the model's magnetic-site mask.
 - Use `--atomic` for an energy model only when atomic energy labels (`atom_ener`) are available. The resulting errors measure the model's atomic contributions against those labels.
 
 ## Read the detail files
@@ -64,7 +64,7 @@ For symmetric virial labels, pass `--symm-virial` to compare $(\Xi+\Xi^\mathsf{T
 
 ## Test other outputs
 
-The selected model determines the labels and units used by `dp test`. Supply the corresponding [tensor](../model/train-fitting-tensor.md), [density of states](../model/train-fitting-dos.md), [property](../model/train-fitting-property.md), [electron density](../model/train-fitting-density.md) or [population](../model/train-fitting-population.md) data. For electron density, each reference value corresponds to a grid point. For populations, the two channels correspond to a selected atom.
+The selected model determines the labels and units used by `dp test`. Supply the corresponding [tensor](../model/outputs/tensor.md), [density of states](../model/outputs/dos.md), [property](../model/outputs/property.md), [electron density](../model/outputs/density.md) or [population](../model/outputs/population.md) data. For electron density, each reference value corresponds to a grid point. For populations, the two channels correspond to a selected atom.
 
 ## Evaluate descriptors
 

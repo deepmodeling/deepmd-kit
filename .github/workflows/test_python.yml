@@ -5,24 +5,26 @@ on:
     inputs:
       python:
         type: string
-        required: true
+        default: ""
       device:
         type: string
         default: cpu
 
 env:
   CUDA_VISIBLE_DEVICES: ${{ inputs.device == 'cuda' && '0' || '' }}
-  SUITE: ${{ inputs.device }}-${{ inputs.python }}
+  SUITE: ${{ inputs.device }}-${{ inputs.python || 'default' }}
 
 jobs:
   build:
-    name: Build and collect ${{ inputs.device }} Python ${{ inputs.python }}
+    name: Build and collect ${{ inputs.device }} Python ${{ inputs.python || 'default' }}
     runs-on: &runner ${{ fromJSON(inputs.device == 'cuda' && '["self-hosted","gpu","linux-x64"]' || '["ubuntu-22.04"]') }}
     outputs:
       groups: ${{ steps.collect.outputs.groups }}
+      python: ${{ steps.setup.outputs.python }}
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-tests
+      - id: setup
+        uses: ./.github/actions/setup-tests
         with:
           python: ${{ inputs.python }}
           device: ${{ inputs.device }}
@@ -35,10 +37,16 @@ jobs:
           restore-keys: timings-${{ env.SUITE }}-
       - id: collect
         env:
-          SPLITS: ${{ inputs.device == 'cuda' && 3 || 12 }}
+          MAX_SHARDS: ${{ inputs.device == 'cuda' && 3 || 12 }}
         run: |
-          tools/ci/python_tests.sh collect "$SPLITS"
-          python -c 'import os; print("groups=" + str(list(range(1, int(os.environ["SPLITS"]) + 1))))' >> "$GITHUB_OUTPUT"
+          tools/ci/python_tests.sh collect "$MAX_SHARDS"
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+
+          plan = json.loads(Path("build/reports/plan.json").read_text())
+          print(f"groups={list(range(1, len(plan['groups']) + 1))}")
+          PY
       - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ env.SUITE }}
@@ -59,7 +67,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-tests
         with:
-          python: ${{ inputs.python }}
+          python: ${{ needs.build.outputs.python }}
           device: ${{ inputs.device }}
       - uses: actions/download-artifact@v8
         with:
@@ -79,7 +87,7 @@ jobs:
           if-no-files-found: error
 
   reports:
-    needs: shard
+    needs: [build, shard]
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -88,7 +96,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ inputs.python }}
+          python-version: ${{ needs.build.outputs.python }}
       - run: python -m pip install pytest coverage
       - uses: actions/download-artifact@v8
         with:

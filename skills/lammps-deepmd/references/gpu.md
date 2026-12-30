@@ -76,7 +76,10 @@ and number of owned atoms (192 here) when available. A warm-up record with
 steps before concluding that CUDA graph replay occurred.
 
 To confirm which compressed CUDA kernels execute inside LAMMPS, collect
-a kernel trace when NVIDIA Nsight Systems is available.
+a kernel trace when NVIDIA Nsight Systems is available. Keep the Kokkos
+arguments identical to the numerical check. In particular, use
+`-k on g 1 d 1` in the profiling command as well when targeting the second
+visible GPU.
 
 ```sh
 nsys profile --trace=cuda --sample=none --cpuctxsw=none --cuda-graph-trace=node \

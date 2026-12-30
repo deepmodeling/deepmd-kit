@@ -13,19 +13,21 @@ from dargs.dargs import (
     ArgumentTypeError,
 )
 
+from deepmd.config.arguments.training import (
+    training_args,
+)
 from deepmd.config.compat import (
     drop_inert_checkpoint_options,
     update_deepmd_input,
+)
+from deepmd.config.input import (
+    normalize,
 )
 from deepmd.config.precision import (
     AmpSchedule,
 )
 from deepmd.dpmodel.descriptor import (
     BaseDescriptor,
-)
-from deepmd.utils.argcheck import (
-    normalize,
-    training_args,
 )
 
 

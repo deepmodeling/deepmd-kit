@@ -8,14 +8,14 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from ...cases.infer import (
+from ...cases.deployment.generators import (
     gen_spin,
 )
-from ...cases.infer.gen_common import (
+from ...cases.deployment.generators.gen_common import (
     _inference_reference,
 )
 from ...cases.paths import (
-    infer_path,
+    DEPLOYMENT_INPUTS,
 )
 
 _DPA3 = ("deeppot_dpa3_spin.pt2", "deeppot_dpa3_spin_mpi.pt2")
@@ -35,14 +35,16 @@ def test_spin_artifacts(
     from deepmd.dpmodel.serialization import (
         load_dp_model,
     )
-    from deepmd.export import (
-        serialization,
-    )
-    from deepmd.export.archive import (
-        archive_extra_files,
+    from deepmd.execution.bindings.records import (
         deserialize_export_model,
+    )
+    from deepmd.execution.programs.archive import (
+        archive_extra_files,
         read_archive,
         write_pt2_entries,
+    )
+    from deepmd.export import (
+        serialization,
     )
     from deepmd.export.metadata import (
         archive_metadata,
@@ -76,13 +78,13 @@ def test_spin_artifacts(
         with pytest.raises(FileNotFoundError, match=_DEVI):
             gen_spin.main(reuse_model_devi=True)
         # Equal shapes with independently seeded weights cannot be reused.
-        other = load_dp_model(str(infer_path / "deeppot_dpa_spin_md1.yaml"))
+        other = load_dp_model(str(DEPLOYMENT_INPUTS / "deeppot_dpa_spin_md1.yaml"))
         export(str(source), other, do_atomic_virial=True)
         with pytest.raises(ValueError, match="architecture or weights"):
             gen_spin.main(reuse_model_devi=True)
         assert not (tmp_path / _BASE).exists()
         source.unlink()
-        original = load_dp_model(str(infer_path / "deeppot_dpa_spin_md0.yaml"))
+        original = load_dp_model(str(DEPLOYMENT_INPUTS / "deeppot_dpa_spin.yaml"))
         export(str(source), original, do_atomic_virial=True)
         for missing in _DPA3:
             pending = (tmp_path / missing).rename(tmp_path / "pending")

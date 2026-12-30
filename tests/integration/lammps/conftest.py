@@ -8,6 +8,9 @@ from collections.abc import (
 from concurrent.futures import (
     ProcessPoolExecutor,
 )
+from functools import (
+    cache,
+)
 from multiprocessing import (
     get_context,
 )
@@ -22,12 +25,18 @@ import numpy as np
 import pytest
 
 
-def _evaluate(model: Path, *args: Any, **kwargs: Any) -> tuple[np.ndarray, ...]:
+@cache
+def _reference(model: Path) -> Callable[..., tuple[np.ndarray, ...]]:
+    """Load each immutable test archive once in the module's worker process."""
     from deepmd.infer import (
         DeepPot,
     )
 
-    return DeepPot(str(model)).eval(*args, **kwargs)
+    return DeepPot(str(model)).eval
+
+
+def _evaluate(model: Path, *args: Any, **kwargs: Any) -> tuple[np.ndarray, ...]:
+    return _reference(model)(*args, **kwargs)
 
 
 @pytest.fixture(scope="module")

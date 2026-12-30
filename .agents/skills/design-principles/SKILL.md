@@ -11,41 +11,52 @@ meaning changes, who owns the state and how long it must remain valid.
 
 ## Put the rule with its owner
 
-Follow the input through the relevant modules in `python/deepmd/`.
+Follow the input through the relevant modules in [deepmd](../../../src/python/deepmd/).
 
-- `cli/` parses commands, `config/` resolves inputs and `data/` supplies
-  batches with label availability.
-- `dpmodel/` defines the physics, outputs and independent NumPy reference.
-  `execution/` binds PyTorch state, derivatives, compilation and kernels.
-- `checkpoint.py` reads weights and selects a task. `train/` owns updates
-  and restart. `evaluation/` aggregates errors. `infer/` runs predictions
-  and `export/` produces deployment programs.
+- `cli/` parses commands. `config/` resolves external syntax and presets
+  using component definitions. `data/` reads, samples and batches frames
+  with their conditions and label availability.
+- `dpmodel/` defines the physics, outputs and NumPy reference. Keep it
+  usable without PyTorch. `execution/` binds PyTorch parameters and buffers
+  and implements derivatives, compilation and kernels. The neighbor search
+  supplies candidates. The descriptor decides which ones contribute.
+- `pretrained/` locates named models. `execution/checkpoint.py` reads a
+  checkpoint and selects its task. `train/` owns objectives, updates and
+  restart. `evaluation/` combines errors and valid counts for full
+  validation and `dp test`.
+- In `infer/`, `api/` adapts user inputs and results, `session/` holds
+  model state and `graph/` prepares inputs and manages replay. `export/`
+  freezes and packages a model. Both workflows share the
+  [archive code](../../../src/python/deepmd/execution/programs/archive.py)
+  for `.pte` and `.pt2`. Keep record inspection independent of training
+  and compilation.
 
-For a new scalar property, check the [property head](../../../python/deepmd/dpmodel/fitting/property_fitting.py)
+For a new scalar property, check the [property head](../../../src/python/deepmd/dpmodel/fitting/property_fitting.py)
 for the label, width and reduction. A different readout can reuse the
 features and training loop. A grid density also changes the evaluation
 points. Keep that distinction in the geometry and model.
 
 ## Decide what to share
 
-If changing one physical convention requires two callers to change together,
-define it once. Keep similar calculations separate when their rules evolve
-independently. Extract an interface for concrete differences between real
-consumers. Remove redundant state, branches, forwarding and switches first.
+If a change to one physical convention would require two callers to change
+together, define it once and remove the duplicate branches. Keep similar
+calculations separate when their rules evolve independently. Introduce an
+interface only for concrete differences between real consumers. Remove
+redundant state, forwarding and switches first. For equivalent behavior,
+speed, clarity and extensibility, prefer less code in the finished design.
 
-Favor better algorithms, memory layout, batching and parallelism. Isolate
-device-specific code where measurements justify it. Preserve the same
+Favor better algorithms, memory layout, batching and parallelism. Prepare
+the execution plan before the hot loop. Let each resource owner decide
+when a change in weights, buffers, topology or stream invalidates reuse.
+Isolate device-specific code where measurements justify it. Preserve the
 numerical contract, including the derivatives the workload requires.
-For equivalent behavior, speed, clarity and extensibility, prefer less
-code in the finished design.
 
-Native operators belong in `cpp/ops/`, runtime resources in `cpp/runtime/`
-and public C and C++ entry points in `cpp/api/`. Keep Python adapters in
-`deepmd.integrations` and host code such as LAMMPS in the top-level
-`integrations/`. Group numerical implementations by function. Keep
-CPU code in `cpu/`, NVIDIA-specific code in `gpu/nv/` and kernels
-used across GPU vendors in `gpu/shared/`. Check the runtime and the
-registered operator before selecting a vendor implementation. PyTorch
+Keep Python adapters in `deepmd.integrations` and host code such as LAMMPS
+in `src/integrations/`. In `src/cpp/`, `api/` exposes the C and C++ interfaces,
+`runtime/` manages programs and resources, and `ops/` groups numerical
+implementations by function. Use `cpu/` for CPU code, `gpu/nv/` for NVIDIA
+code and `gpu/shared/` for kernels used across GPU vendors. Check the
+target and registered implementation before selecting a kernel. PyTorch
 uses the `cuda` device type for ROCm as well.
 
 ## Complete the change

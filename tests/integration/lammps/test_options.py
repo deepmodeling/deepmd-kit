@@ -11,7 +11,7 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from ...cases import (
+from ...cases.data import (
     water,
 )
 from .models import (

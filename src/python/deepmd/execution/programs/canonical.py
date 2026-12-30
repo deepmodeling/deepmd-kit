@@ -1,0 +1,329 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Compact canonical graph prediction and tracing for energy models."""
+
+from typing import (
+    Any,
+    ClassVar,
+)
+
+import torch
+from torch.fx.experimental.proxy_tensor import (
+    make_fx,
+)
+
+from deepmd.dpmodel.model.ener_model import (
+    EnergyOutput,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    has_periodic_topology,
+)
+from deepmd.dpmodel.precision import (
+    get_xp_precision,
+)
+from deepmd.execution.bindings.vacuum import (
+    fused_atom_bias,
+    uses_fp64_vacuum,
+)
+from deepmd.execution.geometry.batch import (
+    check_owned_frames,
+)
+from deepmd.execution.graph import (
+    GraphInputs,
+)
+from deepmd.execution.programs.contract import (
+    CanonicalRoute,
+    CanonicalStatus,
+    resolve_canonical_lower,
+)
+
+
+class CanonicalEnergy(EnergyOutput):
+    """Energy evaluation and deployment on compact canonical graphs."""
+
+    full_graph_head: ClassVar[bool] = True
+
+    def forward_lower_canonical_graph(
+        self,
+        atype: torch.Tensor,
+        n_node: torch.Tensor,
+        n_local: torch.Tensor,
+        source: torch.Tensor,
+        edge_vec: torch.Tensor,
+        destination_row_ptr: torch.Tensor,
+        source_row_ptr: torch.Tensor,
+        source_order: torch.Tensor,
+        *,
+        do_atomic_virial: bool,
+        spin: torch.Tensor | None = None,
+        charge_spin: torch.Tensor | None = None,
+        coord: torch.Tensor | None = None,
+        communicator: torch.Tensor | None = None,
+        box: torch.Tensor | None = None,
+        halo_send: torch.Tensor | None = None,
+        halo_swaps: torch.Tensor | None = None,
+        n_global: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Evaluate a compact canonical deployment graph.
+
+        The evaluator selected by
+        :func:`~deepmd.execution.programs.contract.resolve_canonical_lower`
+        serves the model: the fused operators of a compact canonical engine,
+        or the graph forward of the model itself on a ``NeighborGraph`` view
+        of the compact graph.
+
+        Parameters
+        ----------
+        atype
+            Flat local-plus-halo atom types with shape ``(N,)``, int64.
+        n_node
+            Per-frame total node counts with shape ``(nf,)``, int64.
+        n_local
+            Per-frame owned node counts with shape ``(nf,)``, int64.
+        source
+            Source-node indices with shape ``(S,)``, uint32 or int64, or their
+            exported byte carrier with shape ``(S, W)`` for ``W`` equal to
+            four or eight bytes.
+        edge_vec
+            Destination-major edge vectors with shape ``(S, 3)``, float32.
+        destination_row_ptr
+            Destination CSR offsets with shape ``(N + 1,)``, int64.
+        source_row_ptr
+            Source CSR offsets with shape ``(N + 1,)``, int64. A DPA4C model
+            evaluated by a fused operator, which every DPA4C model without a
+            long-range module is, also accepts a two-entry placeholder, which
+            declines the per-atom virial; that output is then zero.
+        source_order
+            Source-grouped edge positions with shape ``(S,)``, int64, or a
+            two-entry placeholder alongside a placeholder ``source_row_ptr``.
+        do_atomic_virial
+            Whether to return the per-node virial.
+        spin
+            Per-node magnetic moments with shape ``(N, 3)`` for a native-spin
+            model, or ``None``. Ghost rows carry their owner's moment.
+        charge_spin
+            The charge/spin condition of every frame with shape ``(nf,
+            dim_chg_spin)``, float64, for a model that reads it as an input
+            (``get_dim_chg_spin() > 0``); ``None`` otherwise.
+        coord
+            Node positions with shape ``(N, 3)`` in Å, float64, for a model
+            with a long-range module; ``None`` otherwise.
+        communicator
+            For a model with a long-range module or with further
+            message-passing blocks, the address of the MPI_Comm handle of a
+            frame decomposed into domains, one per rank, as an int64 CPU
+            tensor of one element, whose owned nodes are then those of one
+            domain; zero or ``None`` for a complete frame.
+        box
+            For a model with a long-range module, the cells of the frames
+            with shape ``(nf, 9)``, float64 on the CPU, the rows of every
+            row-major 3x3 cell its lattice vectors; a zero row marks a
+            complete non-periodic frame, and ``None`` non-periodic frames.
+            The halo nodes of a periodic frame are images of its owned
+            nodes.
+        n_global
+            Optional global owned counts with shape ``(nf,)`` for intensive
+            quantities, passed after the border plan when present.
+        halo_send, halo_swaps
+            For a model with further message-passing blocks, the send list and
+            the swap table of the border plan of a single frame (see
+            :class:`~deepmd.execution.neighbor.canonical_graph.BorderPlan`), with
+            ``communicator``; ``None`` for a frame without halo nodes.
+
+        Returns
+        -------
+        dict[str, torch.Tensor]
+            Public energy-model outputs on the flat node axis.
+        """
+        return self._evaluate_canonical_graph(
+            resolve_canonical_lower(self),
+            atype,
+            n_node=n_node,
+            n_local=n_local,
+            source=source,
+            edge_vec=edge_vec,
+            destination_row_ptr=destination_row_ptr,
+            source_row_ptr=source_row_ptr,
+            source_order=source_order,
+            do_atomic_virial=do_atomic_virial,
+            spin=spin,
+            charge_spin=charge_spin,
+            coord=coord,
+            communicator=communicator,
+            box=box,
+            halo_send=halo_send,
+            halo_swaps=halo_swaps,
+            n_global=n_global,
+        )
+
+    def _evaluate_canonical_graph(
+        self,
+        route: CanonicalRoute,
+        atype: torch.Tensor,
+        *,
+        do_atomic_virial: bool,
+        spin: torch.Tensor | None = None,
+        charge_spin: torch.Tensor | None = None,
+        coord: torch.Tensor | None = None,
+        communicator: torch.Tensor | None = None,
+        box: torch.Tensor | None = None,
+        halo_send: torch.Tensor | None = None,
+        halo_swaps: torch.Tensor | None = None,
+        atom_bias: torch.Tensor | None = None,
+        **graph_inputs: torch.Tensor | None,
+    ) -> dict[str, torch.Tensor]:
+        """Evaluate a bound route on its compact graph and optional frame inputs."""
+        from deepmd.execution.neighbor.canonical_graph import (
+            BorderPlan,
+            CanonicalGraph,
+            neighbor_graph_from_canonical,
+            validate_canonical_graph_shapes,
+        )
+
+        if (halo_send is None) != (halo_swaps is None):
+            raise ValueError(
+                "the send list and the swap table of a border plan come together"
+            )
+        if route.status is CanonicalStatus.REJECTED:
+            raise ValueError(route.reason)
+        if route.status is not CanonicalStatus.SELECTED:
+            raise ValueError("model is not eligible for compact canonical deployment")
+        graph = CanonicalGraph(**graph_inputs)
+        validate_canonical_graph_shapes(graph, atype.shape[0])
+        border = None
+        if halo_send is not None and halo_swaps is not None:
+            if communicator is None:
+                communicator = torch.zeros(1, dtype=torch.int64, device="cpu")
+            border = BorderPlan(halo_send, halo_swaps, communicator)
+        if route.evaluator == "graph":
+            # The graph forward differentiates the energy with respect to the
+            # edge vectors and assembles the force over both CSR views.
+            view = neighbor_graph_from_canonical(graph, atype.shape[0])
+            model_ret = self.forward_common_lower_graph(
+                GraphInputs(view, atype, spin=spin, charge_spin=charge_spin),
+                do_atomic_virial=do_atomic_virial,
+                comm_dict=border,
+            )
+            return self._translate_eager_call(
+                model_ret, atype, do_atomic_virial=do_atomic_virial
+            )
+        assert route.engine is not None and route.parts is not None
+        learned, _ = route.parts
+        if learned.has_long_range():
+            if coord is None:
+                raise ValueError(
+                    "a model with a long-range module reads the node positions"
+                )
+            if box is not None and not has_periodic_topology(
+                learned.required_topologies()
+            ):
+                from torch._subclasses.fake_tensor import (
+                    is_fake,
+                )
+
+                if not is_fake(box) and bool(torch.any(box != 0)):
+                    raise ValueError(
+                        "A non-periodic long-range model cannot evaluate a periodic cell."
+                    )
+                box = None
+            check_owned_frames(graph.n_node, graph.n_local, communicator, box)
+        if atom_bias is None:
+            atom_bias = fused_atom_bias(self.atomic_model, learned)
+        energy, atom_energy, force, virial, atom_virial, force_mag, mask = (
+            route.engine.evaluate(
+                self,
+                route,
+                graph,
+                atype,
+                atom_bias,
+                do_atomic_virial=do_atomic_virial,
+                spin=spin,
+                charge_spin=charge_spin,
+                coord=coord,
+                communicator=communicator,
+                box=box,
+                border=border,
+            )
+        )
+        result = {
+            "atom_energy": atom_energy,
+            "energy": energy,
+            "force": force,
+            "virial": virial,
+            "mask": mask,
+        }
+        if spin is not None and (force_mag is None or force_mag.ndim != 2):
+            raise RuntimeError(
+                "canonical native-spin inference did not return a "
+                "per-node magnetic force"
+            )
+        if force_mag is not None and force_mag.ndim == 2:
+            result["force_mag"] = force_mag
+        if do_atomic_virial:
+            result["atom_virial"] = atom_virial
+        if self.has_spin():
+            result["mask_mag"] = self._spin_active_mask(atype)
+        return result
+
+    def trace_canonical_graph(
+        self,
+        inputs: dict[str, torch.Tensor],
+        *,
+        route: CanonicalRoute,
+        do_atomic_virial: bool,
+        **make_fx_kwargs: Any,
+    ) -> torch.fx.GraphModule:
+        """Trace a bound energy evaluator in deployment argument order.
+
+        The input mapping carries the compact graph followed by the optional
+        spin, frame condition, long-range and communication tensors and the
+        global atom counts. The same names and order bind the FX placeholders.
+        """
+        long_range = "coord" in inputs
+        border = "halo_send" in inputs
+        if (
+            ("box" in inputs) != long_range
+            or ("halo_swaps" in inputs) != border
+            or ("communicator" in inputs) != (long_range or border)
+        ):
+            raise ValueError(
+                "Compact graph tracing requires positions and cells together, "
+                "both halo tensors for border exchange, and a communicator "
+                "with either group."
+            )
+        if ("spin" in inputs) != self.has_spin():
+            raise ValueError("Compact graph moments must match the model's spin input.")
+
+        # The condition has a fixed FP64 interface. A native-spin model
+        # may consume it at the precision of its moments and geometry.
+        cast_condition = False
+        if "spin" in inputs and "charge_spin" in inputs:
+            descriptor = self.get_descriptor()
+            cast_condition = (
+                descriptor.has_additive_spin_energy()
+                and not getattr(descriptor, "use_amp_infer", False)
+                and get_xp_precision(torch, descriptor.precision) == torch.float32
+                and get_xp_precision(torch, self.get_fitting_net().precision.lower())
+                == torch.float32
+            )
+
+        # The isolated-site energy is evaluated in FP64 on the host before
+        # make_fx installs the proxy mode that traces live model arithmetic.
+        atom_bias = None
+        if route.parts is not None and uses_fp64_vacuum(route.parts[0]):
+            atom_bias = fused_atom_bias(self.atomic_model, route.parts[0])
+
+        def lower(*values: torch.Tensor) -> dict[str, torch.Tensor]:
+            tensors = dict(zip(inputs, values, strict=True))
+            if cast_condition:
+                tensors["charge_spin"] = tensors["charge_spin"].float()
+            return self._evaluate_canonical_graph(
+                route, **tensors, do_atomic_virial=do_atomic_virial, atom_bias=atom_bias
+            )
+
+        module = make_fx(lower, **make_fx_kwargs)(*inputs.values())
+        placeholders = (node for node in module.graph.nodes if node.op == "placeholder")
+        for node, name in zip(placeholders, inputs, strict=True):
+            node._rename(name)
+            node.target = node.name
+        module.recompile()
+        return module

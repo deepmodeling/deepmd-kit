@@ -26,7 +26,14 @@ endif()
 
 function(deepmd_add_native_test target)
   cmake_parse_arguments(PARSE_ARGV 1 test "" "" "DEFAULTS")
-  add_executable(${target} ${test_UNPARSED_ARGUMENTS})
+  if(test_UNPARSED_ARGUMENTS)
+    set(test_sources ${test_UNPARSED_ARGUMENTS})
+  else()
+    file(GLOB_RECURSE test_sources CONFIGURE_DEPENDS test_*.cc)
+  endif()
+  add_executable(${target} ${test_sources})
+  target_include_directories(${target}
+                             PRIVATE "${PROJECT_SOURCE_DIR}/tests/cpp/support")
   deepmd_target_defaults(${target} ${test_DEFAULTS})
   target_link_libraries(${target} PRIVATE GTest::gtest_main)
   add_test(NAME ${target} COMMAND ${target})
@@ -53,16 +60,12 @@ endfunction()
 function(deepmd_add_api_test target)
   cmake_parse_arguments(PARSE_ARGV 1 test "" "" "SHARED_SOURCES")
   if(TARGET deepmd_runtime)
-    file(GLOB test_sources CONFIGURE_DEPENDS test_*.cc)
     # The tests instantiate graph assembly and communicator helpers inline.
-    set(api_defaults OPENMP MPI)
+    deepmd_add_native_test(${target} DEFAULTS OPENMP MPI)
   else()
-    set(test_sources ${test_SHARED_SOURCES})
+    deepmd_add_native_test(${target} ${test_SHARED_SOURCES})
   endif()
-  deepmd_add_native_test(${target} ${test_sources} DEFAULTS ${api_defaults})
   target_compile_features(${target} PRIVATE cxx_std_17)
-  target_include_directories(${target}
-                             PRIVATE "${PROJECT_SOURCE_DIR}/tests/cpp")
   target_link_libraries(${target} PRIVATE ${LIB_DEEPMD_CC})
   target_precompile_headers(${target} PRIVATE [["test_utils.h"]]
                             ${test_UNPARSED_ARGUMENTS})
@@ -73,7 +76,7 @@ function(deepmd_add_api_test target)
       ${target} PRIVATE BUILD_PYTORCH DP_TEST_CASES="${test_cases}"
                         DP_TEST_MODELS="${DEEPMD_TEST_MODEL_DIR}")
     target_include_directories(${target}
-                               PRIVATE "${PROJECT_SOURCE_DIR}/cpp/runtime")
+                               PRIVATE "${DEEPMD_CPP_SOURCE_DIR}/runtime")
     target_link_libraries(${target} PRIVATE deepmd_json ${TORCH_LIBRARIES})
     set_tests_properties(
       ${target}

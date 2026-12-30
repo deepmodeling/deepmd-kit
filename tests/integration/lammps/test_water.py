@@ -14,19 +14,19 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from ...cases import (
+from ...cases.data import (
     water,
 )
 from . import (
     constants,
 )
+from .launch import (
+    run_mpi,
+    run_mpi_model_deviation,
+)
 from .models import (
     MODEL_DIR,
     read_expected_ref,
-)
-from .mpi import (
-    run_mpi,
-    run_mpi_model_deviation,
 )
 from .pair import (
     CENTROID_COMMANDS,
@@ -332,7 +332,7 @@ def test_pair_deepmd_mpi_subcommunicators(
     output_a = tmp_path / "forces_a.out"
     output_b = tmp_path / "forces_b.out"
     run_mpi(
-        "run_mpi_pair_subcommunicators.py",
+        "subcommunicators",
         4,
         data["metal"],
         model.path,

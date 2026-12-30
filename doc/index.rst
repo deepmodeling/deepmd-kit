@@ -32,8 +32,8 @@ Start with a single-task energy checkpoint named ``model.pt`` and a
 
 Check the element order and the errors on the first frame. To assess
 accuracy, :doc:`test on independent structures <test/test>` that cover
-the conditions of interest. For a :doc:`pretrained model <model/pretrained>`
-with multiple tasks, :doc:`select the task <model/show-model-info>` before
+the conditions of interest. For a :doc:`pretrained model <model/selection/pretrained>`
+with multiple tasks, :doc:`select the task <model/selection/inspect>` before
 evaluation.
 
 Train from reference data

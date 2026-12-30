@@ -6,4 +6,4 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 export COVERAGE_FILE="$PWD/build/.coverage"
 python -m coverage combine build/reports
-python -m coverage xml --include='python/deepmd/**,python/dpa_adapt/**' -o build/coverage.xml
+python -m coverage xml --include='src/python/deepmd/**,src/python/dpa_adapt/**' -o build/coverage.xml

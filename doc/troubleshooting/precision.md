@@ -27,7 +27,7 @@ Additional steps can increase validation error even as training error falls.
 
 ## Errors grow in dense configurations
 
-[Measure the neighbor counts](../model/sel.md#measure-the-counts) at the
+[Measure the neighbor counts](../model/selection/neighbors.md#measure-the-counts) at the
 model cutoff on the densest configurations you expect. For a bounded
 descriptor, compare the maxima with `sel` in model element order.
 A shortage of slots can truncate a neighborhood. The DPA4C model in the
@@ -39,7 +39,7 @@ the same atom. A cutoff larger than half the cell width can therefore
 be valid. Check that the simulation engine also supplies those images.
 Choose the cutoff by testing which interactions the model must resolve.
 For slowly decaying interactions, consider a
-[long-range model](../model/long-range.md).
+[long-range model](../model/interactions/long-range.md).
 
 ## Training errors are small but held-out errors are large
 
@@ -51,5 +51,5 @@ same incomplete data can agree and still share a large error.
 
 If discrepancies arise only after changing numerical settings, compare
 the same weights and configurations at both
-[precisions](../model/precision.md). Report differences by quantity
+[precisions](../model/selection/precision.md). Report differences by quantity
 and unit before deciding which precision is adequate.

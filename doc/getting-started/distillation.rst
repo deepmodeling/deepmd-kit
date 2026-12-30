@@ -12,7 +12,7 @@ Prepare a teacher
 
 Use a fresh copy of the :doc:`water example <quick_start>` with
 :doc:`dpdata <../third-party/dpdata>` installed. Train a :doc:`DPA4.5
-<../model/dpa4>` teacher for two steps and check that its type map is
+<../model/representations/dpa4>` teacher for two steps and check that its type map is
 ``['O', 'H']``.
 
 .. code-block:: bash

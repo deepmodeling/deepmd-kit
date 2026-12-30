@@ -270,7 +270,7 @@ def check_graph_export(
     do_atomic_virial: bool = False,
 ) -> tuple[torch.nn.Module, TraceInputs]:
     """Reload a dynamic graph program and return its verified runtime arguments."""
-    from deepmd.export.archive import (
+    from deepmd.execution.bindings.records import (
         serialize_model,
     )
 

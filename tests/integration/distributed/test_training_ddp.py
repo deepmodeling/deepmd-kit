@@ -42,21 +42,22 @@ from deepmd.train.workflow import (
     resolve_training,
 )
 
-from ...cases.data_files import (
+from ...cases.paths import (
+    REFERENCE,
     WATER_DATA,
 )
-from ...cases.lmdb_training import (
-    _create_test_lmdb,
-)
-from ...cases.multitask import (
-    _descriptor_se_e2_a,
-    _make_multitask_config,
-)
-from ...cases.training import (
+from ...cases.training.config import (
     _create_small_system,
     _make_config,
 )
-from ...python.execution.compile_utils import (
+from ...cases.training.lmdb_training import (
+    _create_test_lmdb,
+)
+from ...cases.training.multitask import (
+    _descriptor_se_e2_a,
+    _make_multitask_config,
+)
+from ...python.execution.programs.compile_utils import (
     REQUIRES_SUPPORTED_COMPILE,
 )
 from .ddp_launcher import (
@@ -214,7 +215,7 @@ def test_ddp_multitask_gradient(data: tuple[str, str]) -> None:
 
 def test_ddp_population() -> None:
     """Both ranks agree on consecutive population updates."""
-    data = Path(__file__).parents[2] / "cases" / "reference" / "population" / "data"
+    data = REFERENCE / "population" / "data"
     config = _make_config(str(data), str(data), numb_steps=2)
     config["model"] = {
         "preset": "dpa4c-mini-v20261111",
@@ -445,18 +446,19 @@ def test_ddp_multitask_finetune(
     for name, value in initial.items():
         if "type_embedding" in name:
             continue
-        key = name.replace("model_3.", "model_2.").replace("model_4.", "model_1.")
+        field = name.rsplit(".", 1)[-1]
+        target_value = target_state["model.Default." + name.split(".", 2)[2]]
+        if field in {"type_mask", "_min_nbor_dist"}:
+            # Masks follow the target types and distances follow the target frames.
+            torch.testing.assert_close(value, target_value, msg=name)
+            checked.add(field)
+            continue
         if "model_4." in name and ".descriptor." not in name:
             continue
         if "model_1." not in name and name.endswith(("out_bias", "out_std")):
             continue
-        old = previous[key]
-        field = name.rsplit(".", 1)[-1]
-        target_value = target_state["model.Default." + name.split(".", 2)[2]]
-        if field == "type_mask":
-            # Pair masks include the virtual type on both axes.
-            torch.testing.assert_close(value, target_value)
-            continue
+        key = name.replace("model_3.", "model_2.")
+        old = previous[key.replace("model_4.", "model_1.")]
         if field in {"mean", "stddev"}:
             torch.testing.assert_close(value[2], target_value[2])
             checked.add(field)
@@ -465,7 +467,7 @@ def test_ddp_multitask_finetune(
             assert old.shape[axis] == 2 and value.shape[axis] == 3, name
             value = value.narrow(axis, 0, 2)
         torch.testing.assert_close(value, old, msg=name)
-    assert checked == {"mean", "stddev"}
+    assert checked == {"mean", "stddev", "type_mask", "_min_nbor_dist"}
 
 
 def _tensor_shapes(state: dict) -> dict[str, list[int]]:

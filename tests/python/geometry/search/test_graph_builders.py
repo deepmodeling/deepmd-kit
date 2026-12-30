@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Compare full-cutoff searches on the same geometry and active edge rows."""
+
+from collections.abc import (
+    Callable,
+)
+
+import numpy as np
+import pytest
+import torch
+
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    build_neighbor_graph,
+)
+from deepmd.execution.neighbor import (
+    cell_graph_builder,
+)
+from deepmd.execution.neighbor.nvalchemi import graph as nv_graph_builder
+from deepmd.execution.neighbor.nvalchemi.runtime import (
+    is_nv_available,
+)
+from deepmd.execution.neighbor.vesin import graph as vesin_graph_builder
+from deepmd.execution.neighbor.vesin.search import (
+    is_vesin_torch_available,
+)
+
+from .graph_checks import (
+    assert_csr_consistent,
+    edge_multiset,
+    graph_system,
+)
+
+requires_nv = pytest.mark.skipif(
+    not is_nv_available("cuda"),
+    reason="CUDA and nvalchemi-toolkit-ops are required",
+)
+
+
+searches = pytest.mark.parametrize(
+    ("build", "device"),
+    [
+        pytest.param(
+            cell_graph_builder.build_neighbor_graph_cell,
+            "cpu",
+            marks=pytest.mark.skipif(
+                not cell_graph_builder.is_cell_search_available(),
+                reason="The native CPU cell-list search is unavailable",
+            ),
+            id="cell",
+        ),
+        pytest.param(
+            vesin_graph_builder.build_neighbor_graph_vesin,
+            "cpu",
+            marks=pytest.mark.skipif(
+                not is_vesin_torch_available(), reason="Vesin is unavailable"
+            ),
+            id="vesin",
+        ),
+        pytest.param(
+            nv_graph_builder.build_neighbor_graph_nv, "cuda", marks=requires_nv, id="nv"
+        ),
+    ],
+)
+
+
+@searches
+@pytest.mark.parametrize(
+    ("periodic", "exclude", "layout"),
+    [
+        (False, False, "plain"),
+        (True, False, "canonical"),
+        (False, True, "plain"),
+        (True, True, "views"),
+        (False, True, "compact"),
+        (True, True, "canonical"),
+    ],
+)
+def test_image_edges_and_derivatives(
+    build: Callable[..., NeighborGraph],
+    device: str,
+    periodic: bool,
+    exclude: bool,
+    layout: str,
+) -> None:
+    """Check multiplicities, padding, pair exclusions, CSR views and gradients."""
+    coord, atype, box = graph_system(periodic)
+    coord = coord.reshape(1, 4, 3).to(device)
+    atype = atype.to(device)
+    if periodic:
+        # A virtual copy coinciding with a real atom cannot enter either endpoint.
+        coord = torch.cat((coord, coord[:, :1]), dim=1)
+        atype = torch.cat((atype, atype.new_tensor([[-1]])), dim=1)
+        box = box.reshape(1, 3, 3).to(device)
+    coord.requires_grad_()
+    pairs = PairExcludeMask(2, [(0, 1)]) if exclude else None
+    dense = build_neighbor_graph(coord, atype, box, 2.0)
+    expected = dense
+    if exclude:
+        src, dst = dense.edge_index
+        types = atype.reshape(-1)
+        expected = dense.mask_edges(types[src] == types[dst])
+        assert expected.edge_mask.sum() < dense.edge_mask.sum()
+    actual = build(
+        coord,
+        atype,
+        box,
+        2.0,
+        pair_excl=pairs,
+        with_csr=layout != "plain",
+        canonicalize=layout == "canonical",
+        compact=layout == "compact",
+    )
+    assert actual.edge_index.device == actual.edge_vec.device == coord.device
+    assert edge_multiset(actual) == edge_multiset(expected)
+    assert torch.all(atype.reshape(-1)[actual.edge_index[:, actual.edge_mask]] >= 0)
+    if layout != "plain":
+        assert_csr_consistent(actual)
+        if layout == "canonical":
+            assert actual.destination_sorted
+        elif build is cell_graph_builder.build_neighbor_graph_cell:
+            assert actual.destination_sorted == (layout == "compact")
+        if layout == "compact":
+            assert actual.edge_mask.all()
+    if periodic and not exclude:
+        gradient = torch.autograd.grad(actual.edge_vec.square().sum(), coord)[0]
+        reference = torch.autograd.grad(dense.edge_vec.square().sum(), coord)[0]
+        assert reference.any()
+        torch.testing.assert_close(gradient, reference)
+
+
+@searches
+def test_flattened_frames(build: Callable[..., NeighborGraph], device: str) -> None:
+    """Flattening Cartesian coordinates preserves independent frame neighborhoods."""
+    dev = torch.device(device)
+    rng = np.random.default_rng(0)
+    coord = torch.tensor(
+        rng.random((3, 5, 3)) * 3.0, dtype=torch.float64, device=dev
+    ).reshape(3, -1)
+    box = (
+        (torch.eye(3, dtype=torch.float64, device=dev) * 4.0)
+        .reshape(1, 3, 3)
+        .repeat(3, 1, 1)
+    )
+    atype = torch.tensor(
+        [[0, 1, 0, 1, 0], [1, 0, 1, 0, 1], [0, 0, 1, 1, 0]],
+        dtype=torch.int64,
+        device=dev,
+    )
+    ng_ref = build_neighbor_graph(coord, atype, box, 2.0)
+    ng = build(coord, atype, box, 2.0)
+    torch.testing.assert_close(ng.n_node, ng_ref.n_node)
+    assert edge_multiset(ng) == edge_multiset(ng_ref)

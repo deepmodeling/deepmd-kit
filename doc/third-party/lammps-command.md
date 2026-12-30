@@ -188,7 +188,7 @@ uses one norm for the whole virial tensor, so choose its thresholds separately.
 ## pair_style `deepspin`
 
 Use `atom_style spin` and `deepspin` for a [virtual-atom spin
-model](../model/train-energy-spin.md) {cite:p}`Yang_PhysRevB_2024_v110_p64427`.
+model](../model/outputs/spin.md) {cite:p}`Yang_PhysRevB_2024_v110_p64427`.
 Provide only the physical atoms in the data file. The
 {download}`virtual-site input <../../examples/deployment/lammps/spin/in.virtual>` reads
 a {download}`four-atom NiO cell <../../examples/datasets/nio/virtual.data>`.
@@ -214,8 +214,8 @@ the larger virtual displacements.
 
 ## pair_style `dpa4spin`
 
-Use `dpa4spin` for native magnetic moments in [DPA4](../model/dpa4.md)
-and [DPA4C](../model/dpa4c.md). Set `units metal` and `atom_style spin`.
+Use `dpa4spin` for native magnetic moments in [DPA4](../model/representations/dpa4.md)
+and [DPA4C](../model/representations/dpa4c.md). Set `units metal` and `atom_style spin`.
 Enable the atom map before reading the system on a single MPI rank. The
 {download}`native-spin input <../../examples/deployment/lammps/spin/in.native>` uses
 a {download}`64-atom NiO cell <../../examples/datasets/nio/native.data>`.
@@ -297,7 +297,7 @@ Check convergence against another perturbation before using the result.
 
 ## compute `deeptensor/atom`
 
-Use a frozen [dipole or polarizability model](../model/train-fitting-tensor.md)
+Use a frozen [dipole or polarizability model](../model/outputs/tensor.md)
 without spin, frame parameters or atom parameters. This compute does not
 change forces. It always maps LAMMPS type $i$ to model index $i-1$,
 independent of `pair_coeff`. Number oxygen first for `["O", "H"]`.

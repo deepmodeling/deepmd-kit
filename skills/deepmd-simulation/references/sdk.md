@@ -85,9 +85,14 @@ returned string with `DP_DeleteChar`. For extra inputs,
 query `DP_DeepPotGetDimFParam` and `DP_DeepPotGetDimAParam`
 and pass a vector of the corresponding width per frame or per atom per
 frame. For charge-conditioned models, query `DP_DeepPotGetDimChgSpin`
-and set a shared charge and multiplicity with `DP_DeepPotSetChargeSpin`,
-or pass per-frame conditions to `DP_DeepPotCompute3`. Magnetic models
-use `DeepSpin` with one moment vector per atom, including zeros on
+and set the charge and multiplicity with `DP_DeepPotSetChargeSpin` in C
+or `set_charge_spin` in C++. A model with the state folded into its tables,
+such as compressed DPA4C, serves one state at a time. Group frames by state
+and call the setter before each change. Only models that read charge and
+multiplicity as runtime inputs accept different per-frame conditions in
+`DP_DeepPotCompute3`.
+
+Magnetic models use `DeepSpin` with one moment vector per atom, including zeros on
 nonmagnetic atoms. See `dp skills read deepmd-interactions`.
 
 ## Supply neighbors or device buffers

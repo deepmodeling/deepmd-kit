@@ -12,7 +12,11 @@ from pathlib import (
 
 import pytest
 
-INSTALL = Path(__file__).parents[3] / "tools/ci"
+from ...cases.paths import (
+    REPO_ROOT,
+)
+
+INSTALL = REPO_ROOT / "tools/ci"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires GNU/Linux shell tools")

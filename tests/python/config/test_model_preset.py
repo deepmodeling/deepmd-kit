@@ -9,17 +9,19 @@ import pytest
 from deepmd.config.compat import (
     update_deepmd_input,
 )
+from deepmd.config.input import (
+    normalize,
+)
 from deepmd.config.multi_task import (
     preprocess_shared_params,
 )
 from deepmd.config.presets import (
     MODEL_PRESETS,
-    PERIODIC_TABLE,
     expand_model_preset,
     get_model_preset,
 )
-from deepmd.utils.argcheck import (
-    normalize,
+from deepmd.dpmodel.elements import (
+    PERIODIC_TABLE,
 )
 
 TRAINING = {"training_data": {"systems": ["fake"]}, "numb_steps": 10}
@@ -271,13 +273,13 @@ def test_duo_preset_adds_one_block_to_its_grade() -> None:
 
 def test_preset_type_order_and_runtime_settings() -> None:
     from deepmd.dpmodel.elements.configuration import (
-        type_map,
+        electronic_configuration_embedding,
     )
 
     # Architecture grades share the element order. Training controls
     # remain user choices, independent of the selected grade.
     for name, preset in MODEL_PRESETS.items():
-        assert preset["type_map"] == type_map, name
+        assert preset["type_map"] == list(electronic_configuration_embedding), name
         assert "bridging_method" not in preset, name
         for region in ("descriptor", "fitting_net"):
             assert {"use_amp", "seed", "sel", "trainable"}.isdisjoint(preset[region]), (

@@ -13,7 +13,7 @@ cmake_path(ABSOLUTE_PATH DEEPMD_TEST_MODEL_DIR BASE_DIRECTORY
 set(test_cases "${CMAKE_CURRENT_SOURCE_DIR}/cases")
 
 if(TARGET deepmd_runtime)
-  add_subdirectory(cases/infer)
+  add_subdirectory(cases/deployment)
 endif()
 if(BUILD_CPP_IF AND NOT DEEPMD_C_ROOT)
   include(NativeTests)

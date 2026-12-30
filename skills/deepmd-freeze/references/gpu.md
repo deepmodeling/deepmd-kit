@@ -28,16 +28,18 @@ export CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 2 --query-gpu=uuid --format=csv,noh
 A single visible GPU has process index 0. Set `DEVICE` to override any
 earlier `DEVICE=cpu`. When several GPUs are visible, `cuda:N` uses index
 N within the visible set. An unindexed `DEVICE=cuda` uses `LOCAL_RANK`
-or 0 if unset.
+or 0 if unset. For example, if the scheduler exposes two devices and
+you are using the second, set `DEVICE=cuda:1` instead of `cuda:0` below.
+Use the selected index in the compilation log and profiler checks.
 
 ```sh
 export DEVICE=cuda:0
 python - <<'PY'
+import os
 import torch
 
 assert torch.version.cuda and torch.version.hip is None
-assert torch.cuda.device_count() == 1
-gpu = torch.cuda.get_device_properties(0)
+gpu = torch.cuda.get_device_properties(os.environ["DEVICE"])
 print(torch.__version__, torch.version.cuda, gpu.name, gpu.uuid)
 PY
 ```
@@ -68,7 +70,7 @@ precision and disable automatic mixed precision. CUDA level 2 allows
 fused evaluation for eligible models. Leave the neighborhood and MPI
 options at their defaults.
 
-Check for a successful export, a compilation message naming `cuda:0`,
+Check for a successful export, a compilation message naming the selected device,
 and one tested frame. Expect about 0.29 eV/atom energy RMSE and 0.89
 eV/Å force RMSE. If compilation fails or the expected route is missing,
 verify the installed libraries and the model constraints in
@@ -83,6 +85,7 @@ with CUDA profiling support and permission to collect device events.
 
 ```sh
 python - <<'PY'
+import os
 from pathlib import Path
 
 import numpy as np
@@ -90,15 +93,17 @@ import torch
 from deepmd.infer import DeepPot
 from torch.profiler import ProfilerActivity, profile
 
+device = torch.device(os.environ["DEVICE"])
+torch.cuda.set_device(device)
 data = Path("datasets/water/tiny")
 xyz = np.load(data / "set.000/coord.npy")[:1]
 box = np.load(data / "set.000/box.npy")[:1]
 types = np.loadtxt(data / "type.raw", dtype=int)
 
-with DeepPot("model.ckpt-2.pt", device="cuda:0") as source:
+with DeepPot("model.ckpt-2.pt", device=device) as source:
     reference = source.eval(xyz, box, types, atomic=True)
 
-with DeepPot("water-gpu.pt2", device="cuda:0") as model:
+with DeepPot("water-gpu.pt2", device=device) as model:
     meta = model.metadata
     print(model.session.device, meta["program_layout"]["device"])
     print(meta["lower_input_kind"], meta.get("canonical_evaluator"))
@@ -123,7 +128,7 @@ PY
 
 Check each result independently.
 
-- The selected device is `cuda:0`. The compiled target is `cuda`.
+- The selected device matches `DEVICE`. The compiled target is `cuda`.
   A `.pt2` fixes the device type. It does not reserve a physical card.
   Passing an explicit device to `DeepPot` rejects an incompatible
   compiled target. Rebuild for a different target.
@@ -131,7 +136,7 @@ Check each result independently.
   `float32` edge vectors and `True` for per-atom virial support.
   A generic `graph` evaluator can be valid for other configurations.
 - Check the trace for `deepmd::dpa4c_canonical_compress_energy_force`
-  and `DeviceType.CUDA 0` entries for `deepmd_dpa4c::forward_kernel`
+  and CUDA entries on the selected device for `deepmd_dpa4c::forward_kernel`
   and `deepmd_dpa4c::edge_backward_kernel`. The operator may be listed
   as a CPU event because the host launches the kernels. Missing device
   events leave the GPU path unverified. Check profiler permissions and

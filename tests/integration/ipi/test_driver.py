@@ -11,7 +11,7 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from ...cases.water import (
+from ...cases.data.water import (
     BOX,
     COORD,
     SEA,

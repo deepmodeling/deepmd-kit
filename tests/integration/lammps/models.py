@@ -9,12 +9,16 @@ from pathlib import (
 import numpy as np
 import pytest
 
+from ...cases.paths import (
+    model_dir,
+)
+
 if not os.environ.get("DEEPMD_TEST_MODEL_DIR"):
     pytest.skip(
         "Set DEEPMD_TEST_MODEL_DIR to the CMake test models", allow_module_level=True
     )
 
-MODEL_DIR = Path(os.environ["DEEPMD_TEST_MODEL_DIR"]).resolve()
+MODEL_DIR = model_dir()
 
 
 def read_expected_ref(path: Path) -> dict[str, dict[str, np.ndarray]]:

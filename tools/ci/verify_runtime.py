@@ -44,21 +44,27 @@ def _check_neighbors(device: str, *, shard: bool) -> None:
     """Exercise automatic inference search independently of compact graph kernels."""
     import torch
 
-    from deepmd.execution.neighbor.auto_neighbor_list import (
-        make_neighbor_list,
-    )
-    from deepmd.execution.neighbor.nv_nlist import (
+    from deepmd.execution.neighbor.nvalchemi.bounded import (
         NvNeighborList,
+    )
+    from deepmd.execution.neighbor.nvalchemi.runtime import (
         require_nv_available,
     )
-    from deepmd.execution.neighbor.vesin_neighbor_list import (
+    from deepmd.execution.neighbor.ranked import (
+        AdaptiveNeighborList,
+        build_ranked_graph,
+        make_neighbor_list,
+    )
+    from deepmd.execution.neighbor.vesin.bounded import (
         VesinNeighborList,
-        is_vesin_torch_available,
+    )
+    from deepmd.execution.neighbor.vesin.search import (
+        require_vesin_available,
     )
 
+    require_nv_available(device, "CUDA test suite")
+    require_vesin_available(torch.device(device))
     if shard:
-        require_nv_available(device, "CUDA test shard")
-        assert is_vesin_torch_available()
         return
 
     # The batch is wide enough to exercise the external periodic cell list
@@ -68,17 +74,22 @@ def _check_neighbors(device: str, *, shard: bool) -> None:
     coords = torch.cartesian_prod(axis, axis, axis).repeat(2, 1, 1)
     cell = (torch.eye(3, dtype=coords.dtype, device=device) * width).repeat(2, 1, 1)
     types = torch.zeros(coords.shape[:2], dtype=torch.long, device=device)
-    search = make_neighbor_list("auto", coords.device, return_mode="edges")
+    search = make_neighbor_list("auto", coords.device)
+    assert isinstance(search, AdaptiveNeighborList), search
     for frames, expected in ((1, VesinNeighborList), (2, NvNeighborList)):
         active = search.resolve(coords[:frames], types[:frames])
         assert isinstance(active, expected), (frames, active)
-        graph = active.build(
+        graph = build_ranked_graph(
             coords[:frames],
             types[:frames],
             cell[:frames],
             1.25,
             [8],
-            return_mode="edges",
+            neighbor_list=active,
+            pair_excl=None,
+            edge_dtype=coords.dtype,
+            coord_dtype=coords.dtype,
+            sort_neighbors=False,
         )
         # Each site of the simple cubic lattice has six images in this shell.
         assert graph.edge_vec.device == coords.device

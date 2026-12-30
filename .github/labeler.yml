@@ -2,9 +2,9 @@
 Python:
   - changed-files:
       - any-glob-to-any-file:
-          - python/**/*
+          - src/python/**/*
           - tests/**/*.py
-          - benchmarks/**/*.py
+          - tools/kernels/**/*.py
 Docs:
   - changed-files:
       - any-glob-to-any-file:
@@ -18,7 +18,7 @@ build:
       - any-glob-to-any-file:
           - CMakeLists.txt
           - cmake/**/*
-          - "{cpp,integrations,tests}/**/{CMakeLists.txt,*.cmake,*.cmake.in}"
+          - "{src/cpp,src/integrations,tests}/**/{CMakeLists.txt,*.cmake,*.cmake.in}"
           - pyproject.toml
           - tools/{build,build_backend,release}/**/*
           - tools/ci/wheel.sh
@@ -29,49 +29,55 @@ build:
 C:
   - changed-files:
       - any-glob-to-any-file:
-          - cpp/api/c/**/*
-          - cpp/include/deepmd/{atomic_outputs.h,c_api.h,canonical_graph.h,deepmd.hpp,tensor.h}
+          - src/cpp/api/c/**/*
+          - src/cpp/include/deepmd/{atomic_outputs.h,c_api.h,canonical_graph.h,deepmd.hpp,tensor.h}
           - tests/cpp/api_c/**/*
-          - tests/cpp/*.h
+          - tests/cpp/support/!(device_buffer|periodic_environment|model_test_utils|program_metadata).h
 C++:
   - changed-files:
       - any-glob-to-any-file:
-          - cpp/{api/cc,include,runtime}/**/*
+          - src/cpp/{api/cc,include,runtime}/**/*
           - tests/cpp/api_cc/**/*
-          - tests/cpp/*.h
+          - tests/cpp/support/!(device_buffer|periodic_environment).h
 Core:
   - changed-files:
       - any-glob-to-any-file:
-          - cpp/ops/core/**/*
+          - src/cpp/ops/core/**/*
           - tests/cpp/lib/**/*
+          - tests/cpp/support/{device_buffer,periodic_environment}.h
 OP:
   - changed-files:
-      - any-glob-to-any-file: cpp/ops/torch/**/*
+      - any-glob-to-any-file: src/cpp/ops/torch/**/*
 
 # The shared sources build with CUDA and HIP. Each device directory also
 # contains host dispatch code, headers and template instantiations.
 CUDA:
   - changed-files:
       - any-glob-to-any-file:
-          - cpp/ops/**/gpu/{nv,shared}/**/*
-          - cpp/include/deepmd/{device,gpu_cuda,gpu_common,cuda_execution_stream,graph_replay}.h
-          - python/deepmd/execution/kernels/**/gpu/nv/**/*
-          - tests/python/kernels/*cuda*.py
+          - src/cpp/ops/**/gpu/{nv,shared}/**/*
+          - src/cpp/include/deepmd/{device,gpu_cuda,gpu_common,cuda_execution_stream,graph_replay}.h
+          - src/python/deepmd/execution/kernels/**/gpu/nv/**/*
+          - tests/cpp/support/device_buffer.h
+          - tests/python/execution/kernels/dpa4c/!(__init__|test_cache).py
+          - tests/python/execution/kernels/{so2,test_so2_*,test_dpa4_accelerated,test_edge_env_mat_triton}.py
+          - tests/python/execution/kernels/test_{fitting_*,graph_fitting,grid_pair_train,segment_softmax}.py
+          - tools/kernels/**/*.py
 ROCM:
   - changed-files:
       - any-glob-to-any-file:
-          - cpp/ops/**/gpu/shared/**/*
-          - cpp/include/deepmd/{device,gpu_common,gpu_rocm}.h
+          - src/cpp/ops/**/gpu/shared/**/*
+          - src/cpp/include/deepmd/{device,gpu_common,gpu_rocm}.h
+          - tests/cpp/support/device_buffer.h
 
 LAMMPS:
   - changed-files:
       - any-glob-to-any-file:
-          - integrations/lammps/**/*
-          - python/deepmd/integrations/lammps.py
+          - src/integrations/lammps/**/*
+          - src/python/deepmd/integrations/lammps.py
           - tests/integration/lammps/**/*
 i-PI:
   - changed-files:
       - any-glob-to-any-file:
-          - integrations/ipi/**/*
-          - python/deepmd/cli/ipi.py
+          - src/integrations/ipi/**/*
+          - src/python/deepmd/cli/ipi.py
           - tests/integration/ipi/**/*

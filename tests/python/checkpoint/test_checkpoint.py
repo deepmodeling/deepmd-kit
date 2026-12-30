@@ -5,7 +5,7 @@ import logging
 
 import pytest
 
-from deepmd.checkpoint import (
+from deepmd.execution.checkpoint import (
     apply_pt_checkpoint_defaults,
     select_checkpoint_head,
 )
@@ -45,7 +45,7 @@ def test_property_head_restores_only_omitted_settings(
         "models": [{"fitting_net": {"type": "property"}}],
     }
     state = {"_extra_state": {"model_params": script}}
-    with caplog.at_level(logging.WARNING, logger="deepmd.checkpoint"):
+    with caplog.at_level(logging.WARNING, logger="deepmd.execution.checkpoint"):
         selected = select_checkpoint_head(state, "water")
 
     assert selected.params["task"] == "inline"
@@ -69,7 +69,7 @@ def test_checkpoint_defaults_preserve_explicit_config(
         "fitting_net": {"type": "property", "property_name": "foo"},
     }
 
-    with caplog.at_level(logging.WARNING, logger="deepmd.checkpoint"):
+    with caplog.at_level(logging.WARNING, logger="deepmd.execution.checkpoint"):
         apply_pt_checkpoint_defaults(model_params, checkpoint_params)
 
     assert model_params["fitting_net"]["distinguish_types"] is False
@@ -82,7 +82,7 @@ def test_checkpoint_defaults_preserve_explicit_config(
             "distinguish_types": True,
         },
     }
-    with caplog.at_level(logging.WARNING, logger="deepmd.checkpoint"):
+    with caplog.at_level(logging.WARNING, logger="deepmd.execution.checkpoint"):
         apply_pt_checkpoint_defaults(explicit_params, checkpoint_params)
 
     assert explicit_params["fitting_net"]["distinguish_types"] is True

@@ -19,6 +19,9 @@ import torch
 from deepmd.config.compat import (
     update_deepmd_input,
 )
+from deepmd.config.input import (
+    normalize,
+)
 from deepmd.data.array.system import (
     DeepmdDataSystem,
 )
@@ -29,6 +32,9 @@ from deepmd.data.distance import (
 from deepmd.data.fields import (
     DataRequirementItem,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.bindings.state import (
     ModelState,
 )
@@ -38,9 +44,6 @@ from deepmd.execution.runtime.env import (
 )
 from deepmd.infer.session.torch import (
     InferenceSession,
-)
-from deepmd.model import (
-    get_model,
 )
 from deepmd.train import run as training_module
 from deepmd.train.loss import (
@@ -57,18 +60,15 @@ from deepmd.train.workflow import (
     get_trainer,
     resolve_training,
 )
-from deepmd.utils.argcheck import (
-    normalize,
-)
 
-from ...cases.data_files import (
+from ...cases.paths import (
     WATER_TABLE,
 )
-from ...cases.training import (
+from ...cases.training.config import (
     _create_small_system,
     _make_config,
 )
-from ..execution.compile_utils import (
+from ..execution.programs.compile_utils import (
     REQUIRES_SUPPORTED_COMPILE,
     assert_compiled_predictions_match,
     assert_compiled_training_matches_eager,
@@ -735,7 +735,8 @@ def test_bounded_neighbors_persist_across_restart(water: dict) -> None:
     water["model"]["descriptor"] = copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN)
     config, _, _ = resolve_training(water)
     with patch(
-        "deepmd.execution.neighbor.nv_nlist.is_nv_available", return_value=False
+        "deepmd.execution.neighbor.nvalchemi.runtime.is_nv_available",
+        return_value=False,
     ):
         trainer = get_trainer(copy.deepcopy(config))
     task = trainer.tasks["Default"]
@@ -888,7 +889,7 @@ def test_compiled_batch_shapes(water: dict, descriptor: str) -> None:
 @REQUIRES_SUPPORTED_COMPILE
 def test_compiled_varying_nframes_with_params(water: dict) -> None:
     """Frame and atom feature widths must stay fixed when batch sizes equal them."""
-    from ...cases.multitask import (
+    from ...cases.training.multitask import (
         _generate_random_data_dir,
     )
 

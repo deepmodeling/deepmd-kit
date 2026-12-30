@@ -22,7 +22,7 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
     """Portable records and checkpoints preserve the source neighborhood and outputs."""
     import torch
 
-    from deepmd.dpmodel.model import get_model as reference_model
+    from deepmd.config.factory import get_model as reference_model
     from deepmd.dpmodel.model.base_model import (
         model_output_kind,
         model_uses_bounded_neighbors,
@@ -30,6 +30,9 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
     from deepmd.dpmodel.serialization import (
         model_constants,
         save_dp_model,
+    )
+    from deepmd.execution.bindings.factory import (
+        get_model,
     )
     from deepmd.execution.bindings.state import (
         ModelState,
@@ -43,11 +46,8 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
     from deepmd.infer.session.torch import (
         InferenceSession,
     )
-    from deepmd.model import (
-        get_model,
-    )
 
-    from ...cases.dpa1 import (
+    from ...cases.models.dpa1 import (
         DPA1_CONFIG,
     )
 

@@ -45,13 +45,13 @@ Other observables
 Models and checkpoints
 ----------------------
 
-Use :func:`~deepmd.checkpoint.select_checkpoint_head` to select one task
+Use :func:`~deepmd.execution.checkpoint.select_checkpoint_head` to select one task
 from a training checkpoint. For portable models, the NumPy interface reads
 the model definition and arrays from a ``.dp`` file.
 
-.. autofunction:: deepmd.checkpoint.load_model_state
+.. autofunction:: deepmd.execution.checkpoint.load_model_state
 
-.. autofunction:: deepmd.checkpoint.select_checkpoint_head
+.. autofunction:: deepmd.execution.checkpoint.select_checkpoint_head
 
 .. autofunction:: deepmd.dpmodel.serialization.load_dp_model
 

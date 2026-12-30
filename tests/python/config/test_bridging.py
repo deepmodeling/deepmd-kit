@@ -9,7 +9,6 @@ from dargs.dargs import (
 )
 
 from deepmd.config.bridging import (
-    drop_retired_descriptor_options,
     drop_retired_window_options,
     expand_bridging_method,
     resolve_bridging_options,
@@ -18,11 +17,14 @@ from deepmd.config.bridging import (
 from deepmd.config.compat import (
     update_deepmd_input,
 )
+from deepmd.config.input import (
+    normalize,
+)
 from deepmd.data.fields import (
     min_pair_dist_requirement,
 )
-from deepmd.utils.argcheck import (
-    normalize,
+from deepmd.dpmodel.neighbor.short_range import (
+    drop_retired_descriptor_options,
 )
 
 

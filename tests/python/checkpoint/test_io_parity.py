@@ -13,7 +13,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.model import (
+from deepmd.config.factory import (
     get_model,
 )
 from deepmd.dpmodel.serialization import (
@@ -79,11 +79,11 @@ class TestDeepPot(unittest.TestCase):
         """Reload a checkpoint and a NumPy record with the same weights."""
         import torch
 
+        from deepmd.execution.bindings.records import (
+            deserialize_export_model,
+        )
         from deepmd.execution.bindings.state import (
             ModelState,
-        )
-        from deepmd.export.archive import (
-            deserialize_export_model,
         )
         from deepmd.export.serialization import (
             serialize_from_file,

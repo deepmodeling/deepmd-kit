@@ -25,6 +25,9 @@ import torch
 from deepmd.config.compat import (
     update_deepmd_input,
 )
+from deepmd.config.input import (
+    normalize,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -40,14 +43,11 @@ from deepmd.train.update.amp import (
 from deepmd.train.workflow import (
     get_trainer,
 )
-from deepmd.utils.argcheck import (
-    normalize,
-)
 
-from ...cases.data_files import (
+from ...cases.paths import (
     WATER_DATA,
 )
-from ...cases.training import (
+from ...cases.training.config import (
     _make_config,
 )
 

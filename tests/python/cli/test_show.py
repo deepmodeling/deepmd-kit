@@ -17,17 +17,17 @@ from deepmd.cli.main import (
 from deepmd.cli.show import (
     show,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.checkpoints import (
+from ...cases.training.checkpoints import (
     _build_model_and_params,
     _save_multitask_checkpoint,
     _save_pt_checkpoint,

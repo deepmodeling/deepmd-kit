@@ -13,7 +13,7 @@ Keep `water/` as the working directory. It contains `quickstart/`, `datasets/` a
 
 ## Check the run
 
-The `dpa4c-nano-v20261111` {ref}`preset <model-presets>` defines a [DPA4C](../model/dpa4c.md) energy model. It fits the energies and forces in `datasets/water/tiny`. The data summary should show one periodic system, 192 atoms per frame and two batches of one frame each. The type map assigns index 0 to oxygen and 1 to hydrogen.
+The `dpa4c-nano-v20261111` {ref}`preset <model-presets>` defines a [DPA4C](../model/representations/dpa4c.md) energy model. It fits the energies and forces in `datasets/water/tiny`. The data summary should show one periodic system, 192 atoms per frame and two batches of one frame each. The type map assigns index 0 to oxygen and 1 to hydrogen.
 
 | File                                    | What to check                                                                                                            |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
@@ -44,15 +44,15 @@ dp train quickstart/dpa4.5.json -o dpa4.5.out.json
 
 The explicit DPA4C input lists the descriptor and fitting network settings supplied by the preset. The `model.descriptor`, `model.fitting_net` and `model.type_map` entries in `dpa4c_explicit.out.json` and `out.json` should agree.
 
-The [DPA4.5](../model/dpa4.md) input selects `dpa4.5-nano-v20261111` and keeps the same element order. The two runs write their learning curves to `dpa4c_explicit.out` and `dpa4.5.out` and their checkpoints under `dpa4c_explicit/` and `dpa4.5/`, respectively.
+The [DPA4.5](../model/representations/dpa4.md) input selects `dpa4.5-nano-v20261111` and keeps the same element order. The two runs write their learning curves to `dpa4c_explicit.out` and `dpa4.5.out` and their checkpoints under `dpa4c_explicit/` and `dpa4.5/`, respectively.
 
 ## Train on your own systems
 
 Work in a separate run directory. Copy `quickstart/dpa4c.json` to `input.json` there and change the following entries together.
 
-1. Set `model.type_map` to the ordered list of element names. Check the mapping against each [data system](../data/system.md). DPA4C uses all neighbors within its cutoff. For a model with a bounded neighborhood, check the [neighbor counts](../model/sel.md).
+1. Set `model.type_map` to the ordered list of element names. Check the mapping against each [data system](../data/system.md). DPA4C uses all neighbors within its cutoff. For a model with a bounded neighborhood, check the [neighbor counts](../model/selection/neighbors.md).
 1. Set {ref}`training_data.systems <training/training_data/systems>` to your training paths. Put held-out systems in {ref}`validation_data.systems <training/validation_data/systems>`. Check the [batch sizes and sampling probabilities](training-advanced.md#choose-batches) in the startup summary.
-1. Choose the [outputs and loss](../model/train-energy.md) for the available labels. A recorded zero is a target value. Leave unavailable labels out of the data.
+1. Choose the [outputs and loss](../model/outputs/energy.md) for the available labels. A recorded zero is a target value. Leave unavailable labels out of the data.
 1. Set `training.numb_steps` to the total number of steps, `disp_freq` to the reporting interval and `save_freq` to the checkpoint interval. Check the [input reference](train-input.rst) for the remaining fields.
 
 Use `dp train input.json` in your run directory. To start a run from Python, pass the same input path to `train`. For example, in a fresh copy of the offline example, run

@@ -55,7 +55,7 @@ _preset_names = ", ".join(f"``{name}``" for name in MODEL_PRESETS)
 rst_epilog = f".. |MODEL_PRESETS| replace:: {_preset_names}"
 autodoc_member_order = "bysource"
 
-breathe_projects_source = {"deepmd": ("../cpp/include", ["deepmd"])}
+breathe_projects_source = {"deepmd": ("../src/cpp/include", ["deepmd"])}
 breathe_default_project = "deepmd"
 breathe_domain_by_file_pattern = {"*c_api.h": "c", "*canonical_graph.h": "c"}
 breathe_doxygen_config_options = {
@@ -114,6 +114,6 @@ def linkcode_resolve(domain: str, info: dict[str, str]) -> str | None:
     lines, start = inspect.getsourcelines(obj)
     path = source.relative_to(package).as_posix()
     return (
-        f"https://github.com/deepmodeling/deepmd-kit/blob/{revision}/python/deepmd/"
+        f"https://github.com/deepmodeling/deepmd-kit/blob/{revision}/src/python/deepmd/"
         f"{path}#L{start}-L{start + len(lines) - 1}"
     )

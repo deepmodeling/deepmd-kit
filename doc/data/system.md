@@ -29,13 +29,19 @@ on-disk shape with the axes after the frame axis flattened in row-major
 order. Within a Cartesian vector, store x, y, z consecutively. Within a
 matrix, store xx, xy, xz, yx, yy, yz, zx, zy, zz.
 
-| Input           | Shape      | Meaning                                                                     |
-| --------------- | ---------- | --------------------------------------------------------------------------- |
-| `coord.npy`     | `(F, 3*N)` | Atomic positions in Å, required                                             |
-| `box.npy`       | `(F, 9)`   | Cell vectors in Å, required for periodic frames                             |
-| `fparam.npy`    | `(F, P)`   | `P = numb_fparam` model inputs per frame                                    |
-| `aparam.npy`    | `(F, N*A)` | `A = numb_aparam` inputs per atom, with the parameter index varying fastest |
-| `numb_copy.npy` | `(F,)`     | Optional nonnegative integer training multiplicity per frame, default 1     |
+| Input             | Shape      | Meaning                                                                     |
+| ----------------- | ---------- | --------------------------------------------------------------------------- |
+| `coord.npy`       | `(F, 3*N)` | Atomic positions in Å, required                                             |
+| `box.npy`         | `(F, 9)`   | Cell vectors in Å, required for periodic frames                             |
+| `fparam.npy`      | `(F, P)`   | `P = numb_fparam` model inputs per frame                                    |
+| `aparam.npy`      | `(F, N*A)` | `A = numb_aparam` inputs per atom, with the parameter index varying fastest |
+| `charge_spin.npy` | `(F, 2)`   | Total charge in elementary charge units, followed by spin multiplicity      |
+| `numb_copy.npy`   | `(F,)`     | Optional nonnegative integer training multiplicity per frame, default 1     |
+
+For [charge and spin conditioning](../model/outputs/spin.md#frame-charge-and-spin-multiplicity),
+check the row for each frame against the electronic state of its labels.
+If `charge_spin.npy` is missing, the [DPA4.5 presets](../model/representations/dpa4.md#frame-state-and-energy-reference)
+use a neutral singlet even for charged or open-shell molecules.
 
 Keep the units of any extra parameters consistent between training and
 prediction. For example, `examples/training/parameters` uses the electronic temperature
@@ -53,26 +59,26 @@ in the atomic model.
 | `drdq.npy`         | `(F, 3*N*Q)` | Coordinate derivatives with respect to `Q` generalized coordinates, in Å per generalized coordinate unit |
 | `hessian.npy`      | `(F, 9*N*N)` | Full energy Hessian in eV/Å², with both Cartesian axes in the same atom order                            |
 
-Choose labels to match the [energy loss](../model/train-energy.md).
+Choose labels to match the [energy loss](../model/outputs/energy.md).
 Keep the frame order identical in every array. A zero label is a measured
 value. For optional labels missing from some frames, group the frames by
 available fields into separate sets and omit the missing arrays, or use
 [LMDB](#lmdb-datasets) with per-frame availability. Check the requirements
-for [Hessian supervision](../model/train-energy-hessian.md) and
-[spin models](../model/train-energy-spin.md) before omitting their labels.
+for [Hessian supervision](../model/outputs/hessian.md) and
+[spin models](../model/outputs/spin.md) before omitting their labels.
 
 Other targets have their own units, output axes and selection rules. See
-[dipoles and polarizabilities](../model/train-fitting-tensor.md),
-[properties](../model/train-fitting-property.md),
-[density of states](../model/train-fitting-dos.md),
-[grid densities](../model/train-fitting-density.md) and
-[electron populations](../model/train-fitting-population.md).
+[dipoles and polarizabilities](../model/outputs/tensor.md),
+[properties](../model/outputs/property.md),
+[density of states](../model/outputs/dos.md),
+[grid densities](../model/outputs/density.md) and
+[electron populations](../model/outputs/population.md).
 
 ## Mixed type
 
 Use a descriptor that accepts different atom types across frames, such as
-[DPA4.5](../model/dpa4.md), [DPA-1](../model/train-se-atten.md),
-[DPA-2](../model/dpa2.md) or [DPA3](../model/dpa3.md). For a system with
+[DPA4.5](../model/representations/dpa4.md), [DPA-1](../model/representations/dpa1.md),
+[DPA-2](../model/representations/dpa2.md) or [DPA3](../model/representations/dpa3.md). For a system with
 `N` slots per frame, write
 `N` zeros in `type.raw` and list all type names in `type_map.raw`. Put a
 `real_atom_types.npy` array of shape `(F, N)` in every set. Each row gives

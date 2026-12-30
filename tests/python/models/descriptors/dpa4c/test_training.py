@@ -1,0 +1,267 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Parameter roles, force training, precision and graph capture."""
+
+import dataclasses
+from typing import (
+    Any,
+)
+
+import numpy as np
+import pytest
+import torch
+
+from deepmd.dpmodel.descriptor.dpa4c import DescrptDPA4C as DPDescrptDPA4C
+from deepmd.execution.descriptors.dpa4c import (
+    DescrptDPA4C,
+)
+from deepmd.execution.runtime import (
+    env,
+)
+from deepmd.train.update.hybrid_muon import (
+    parameter_roles,
+)
+
+from .support import (
+    CONFIG,
+    build_graph,
+    dense_inputs,
+    edge_features,
+    evaluate,
+)
+from .tensors import (
+    CLAMP,
+    tensor_cluster,
+    tensor_descriptor,
+)
+
+BASIS_CONFIG = {
+    **CONFIG,
+    "n_radial": 8,
+    "precision": "float32",
+    "type_map": ["O", "H"],
+}
+
+# The ordered-pair and angular paths vary with radial modes and degree.
+# Two blocks exercise a clamped transition with unequal cutoffs. Three
+# blocks exercise repeated transport with a uniform cutoff.
+RADIAL = {"channels": 16, "lmax": 3, "radial_modes": 3}
+STRUCTURES = [
+    {"channels": 16, "lmax": 2, "radial_modes": 0},
+    {"channels": 32, "lmax": 4, "radial_modes": 0},
+    {**RADIAL, **CLAMP, "rcut": [3.0, 2.5], "n_blocks": 2},
+    {**RADIAL, "n_blocks": 3},
+]
+
+
+def test_fixed_basis_types_freeze_the_basis() -> None:
+    """``/fix`` basis types keep the DPA4C basis parameters out of training."""
+    for family in ("bessel", "gaussian"):
+        fixed = DescrptDPA4C(**BASIS_CONFIG, basis_type=f"{family}/fix")
+        assert fixed.radial_basis.basis_family == family
+        assert not fixed.radial_basis.adam_freqs.requires_grad
+        frozen = [name for name, p in fixed.named_parameters() if not p.requires_grad]
+        assert frozen == ["radial_basis.adam_freqs"]
+        assert fixed.serialize()["basis_type"] == f"{family}/fix"
+
+
+def test_first_radial_layer_uses_adamw() -> None:
+    """The descriptor routes the layer that reads the radial basis to AdamW.
+
+    The attention of a multi-block descriptor stays on the default route.
+    """
+    descriptor = DescrptDPA4C(
+        **{**BASIS_CONFIG, "rcut": [3.0, 2.5]}, n_blocks=2, radial_modes=2
+    )
+    roles = zip(descriptor.parameters(), parameter_roles(descriptor), strict=True)
+    assert {p for p, role in roles if role == "adamw"} == {
+        descriptor.radial_embedding.layers[0].w
+    }
+
+
+def test_soft_saturation_preserves_float16_values_and_derivatives() -> None:
+    from deepmd.dpmodel.descriptor.dpa4c_nn.attention import (
+        soft_saturate,
+    )
+    from deepmd.execution.kernels.dpa4c.attention import (
+        _soft_saturate,
+    )
+
+    value = torch.tensor(
+        [-65504.0, -600.0, -2.0, -1.0, 0.0, 1.0, 2.0, 600.0, 65504.0],
+        dtype=torch.float16,
+        device=env.DEVICE,
+        requires_grad=True,
+    )
+    reference = value.detach().double().requires_grad_(True)
+    expected = reference / torch.sqrt(1.0 + (reference / 2.0) ** 2)
+    (expected_first,) = torch.autograd.grad(
+        expected.sum(), reference, create_graph=True
+    )
+    (expected_second,) = torch.autograd.grad(expected_first.sum(), reference)
+    for saturate in (soft_saturate, _soft_saturate):
+        result = saturate(value, 2.0)
+        (first,) = torch.autograd.grad(result.sum(), value, create_graph=True)
+        (second,) = torch.autograd.grad(first.sum(), value)
+        for actual, target in zip(
+            (result, first, second),
+            (expected, expected_first, expected_second),
+            strict=True,
+        ):
+            torch.testing.assert_close(
+                actual, target.to(torch.float16), rtol=3e-3, atol=5e-4
+            )
+
+
+@pytest.mark.parametrize("structure", [*STRUCTURES, {**RADIAL, **CLAMP}])
+def test_numpy_pytorch_parity_and_parameter_gradients(
+    structure: dict[str, Any],
+) -> None:
+    """The NumPy features and both training derivatives use the same geometry."""
+    descriptor = tensor_descriptor(**structure).eval()
+    coord, atype = tensor_cluster()
+    coord.requires_grad_(True)
+    coord_ext, atype_ext, mapping, nlist = dense_inputs(descriptor, coord, atype)
+    result = descriptor(coord_ext, atype_ext, nlist, mapping=mapping)[0]
+    reference = DPDescrptDPA4C.deserialize(descriptor.serialize())(
+        coord_ext.detach().cpu().numpy(),
+        atype_ext.cpu().numpy(),
+        nlist.cpu().numpy(),
+        mapping=mapping.cpu().numpy(),
+    )[0]
+    np.testing.assert_allclose(
+        result.detach().cpu().numpy(),
+        reference,
+        atol=3e-12,
+        rtol=3e-12,
+    )
+
+    # A feature loss reaches every parameter directly. A force loss reaches
+    # those same parameters through a coordinate derivative.
+    parameters = dict(descriptor.named_parameters())
+    gradients = torch.autograd.grad(
+        result.square().mean(), tuple(parameters.values()), retain_graph=True
+    )
+    for name, gradient in zip(parameters, gradients, strict=True):
+        assert torch.isfinite(gradient).all(), name
+    (force_gradient,) = torch.autograd.grad(
+        result.square().sum(), coord, create_graph=True
+    )
+    assert torch.count_nonzero(force_gradient)
+    for index, block in enumerate(descriptor.attentions):
+        name = f"attentions.{index}.adam_field_gain"
+        assert name in parameters
+        assert parameters[name] is block.adam_field_gain
+        assert parameters[name].requires_grad
+    parameter_gradients = torch.autograd.grad(
+        force_gradient.square().mean(),
+        tuple(parameters.values()),
+        allow_unused=True,
+    )
+    for name, gradient in zip(
+        parameters,
+        parameter_gradients,
+        strict=True,
+    ):
+        assert gradient is not None, name
+        assert torch.isfinite(gradient).all(), name
+
+
+@pytest.mark.parametrize("structure", STRUCTURES)
+def test_torch_export_matches_eager(structure: dict[str, Any]) -> None:
+    descriptor = tensor_descriptor(**structure).eval()
+    coord_ext, atype_ext, mapping, nlist = dense_inputs(descriptor, *tensor_cluster())
+    exported = torch.export.export(
+        descriptor,
+        (coord_ext, atype_ext, nlist),
+        kwargs={"mapping": mapping},
+        strict=False,
+    )
+    torch.testing.assert_close(
+        exported.module()(coord_ext, atype_ext, nlist, mapping=mapping)[0],
+        descriptor(coord_ext, atype_ext, nlist, mapping=mapping)[0],
+    )
+
+
+def test_coordinate_gradient_matches_finite_difference() -> None:
+    descriptor = tensor_descriptor()
+    coord, atype = tensor_cluster()
+    coord.requires_grad_(True)
+    output = evaluate(descriptor, coord, atype)
+    cotangent = torch.linspace(
+        -0.8,
+        1.1,
+        output.numel(),
+        dtype=output.dtype,
+        device=output.device,
+    ).reshape_as(output)
+    (gradient,) = torch.autograd.grad((output * cotangent).sum(), coord)
+
+    epsilon = 1e-6
+    # Each frame perturbs one Cartesian coordinate of the same cluster.
+    steps = torch.eye(coord.numel(), device=coord.device, dtype=coord.dtype) * epsilon
+    delta = steps.reshape(-1, *coord.shape[1:])
+    probes = torch.cat((coord.detach() + delta, coord.detach() - delta))
+    perturbed = evaluate(descriptor, probes, atype.expand(probes.shape[0], -1))
+    values = (perturbed * cotangent).sum(dim=(1, 2))
+    plus, minus = values.chunk(2)
+    finite_difference = ((plus - minus) / (2 * epsilon)).reshape_as(coord)
+    torch.testing.assert_close(
+        gradient,
+        finite_difference,
+        atol=3e-8,
+        rtol=3e-8,
+    )
+
+
+@pytest.mark.skipif(
+    env.DEVICE.type != "cuda",
+    reason="autocast only engages on CUDA",
+)
+@pytest.mark.parametrize("training", [True, False])
+@pytest.mark.parametrize(("amp_infer", "use_amp"), [(False, True), (True, False)])
+def test_amp_spans_the_edge_stage_and_stops_at_its_boundary(
+    use_amp: bool,
+    amp_infer: bool,
+    training: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Training and evaluation choose autocast independently.
+
+    The radial trunk and its mode head emit the autocast dtype. Destination
+    reductions and readout operate in the original single precision. CUDA
+    autocast leaves double operands unchanged.
+    """
+    with monkeypatch.context() as context:
+        context.setenv("DP_AMP_INFER", "1" if amp_infer else "0")
+        descriptor = tensor_descriptor(
+            channels=32, radial_modes=4, precision="float32", use_amp=use_amp
+        )
+    descriptor.train(training)
+    graph, atype_local = build_graph(descriptor, *tensor_cluster())
+    graph = dataclasses.replace(
+        graph,
+        edge_vec=graph.edge_vec.to(torch.float32),
+    )
+
+    observed: list[torch.dtype] = []
+    handles = [
+        layer.register_forward_hook(
+            lambda module, args, output: observed.append(output.dtype)
+        )
+        for layer in (
+            *descriptor.radial_embedding.layers,
+            descriptor.radial_mode_head,
+        )
+    ]
+    try:
+        features = edge_features(descriptor, graph, atype_local)
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    active = use_amp if training else amp_infer
+    expected = torch.bfloat16 if active else torch.float32
+    assert observed and all(dtype is expected for dtype in observed)
+    for feature in features:
+        assert feature.dtype == torch.float32
+        assert torch.isfinite(feature).all()

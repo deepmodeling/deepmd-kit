@@ -43,12 +43,16 @@ python "$split" merge plan
 ```
 
 Keep the pytest arguments identical for collection and execution. The
-first number is the shard count during collection and the one-based shard
-index during execution. The merge checks coverage against the plan and
-reports passes, skips and durations. Inspect `plan/shard-*.json` for skip
-reasons and `plan/plan.json` for modules skipped during collection. A
-missing test ID can indicate a changed dependency or a different test
-selection. Recollect after resolving the difference.
+number after the plan directory sets the maximum shard count for `collect`
+and the one-based shard index for `run`. Tests sharing a module fixture
+stay together. A small selection can therefore produce fewer shards than
+requested. Run each group listed in `plan/plan.json` once. The merge
+checks coverage against the plan and reports passes, skips and durations.
+
+Inspect `plan/shard-*.json` for skip reasons and `plan/plan.json` for
+modules skipped during collection. A missing test ID can indicate a
+changed dependency or a different test selection. Recollect after
+resolving the difference.
 
 ## Check the build and device
 

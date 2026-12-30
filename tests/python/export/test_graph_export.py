@@ -125,7 +125,7 @@ def test_graph_export_aparam_flat_node_axis() -> None:
     The static width of two must remain distinct from the symbolic frame
     count in both single-node and multi-frame evaluation.
     """
-    from deepmd.model import (
+    from deepmd.execution.bindings.factory import (
         get_model,
     )
 

@@ -79,17 +79,9 @@ fi
 # The Python exporter and the native client must use the packaged operators.
 sh -n "$package/download_libtorch.sh"
 DP_ENABLE_PYTORCH=0 install_packages "${torch[@]}" .
-model="$PWD/tests/cases/infer/deeppot_sea.yaml"
+model="$PWD/tests/cases/deployment/inputs/deeppot_sea.yaml"
+torch_dirs=$("$PYTHON_BIN" tools/build/torch_library_path.py)
 cd "$work"
-torch_dirs=$("$PYTHON_BIN" - <<'PY'
-from pathlib import Path
-
-import torch
-
-root = Path(torch.__file__).resolve().parent
-print(":".join(map(str, [root / "lib", *sorted(root.parent.glob("nvidia/*/lib"))])))
-PY
-)
 export LD_LIBRARY_PATH="$package/lib:$torch_dirs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ldd "$package/lib/libdeepmd_runtime.so" "$package/lib/libdeepmd_op_pt.so" | tee runtime.ldd
 if grep -q "not found" runtime.ldd; then

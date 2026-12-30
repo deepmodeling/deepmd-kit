@@ -11,7 +11,7 @@ from typing import (
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.model import get_model as get_reference_model
+from deepmd.config.factory import get_model as get_reference_model
 from deepmd.dpmodel.serialization import (
     save_dp_model,
 )
@@ -50,7 +50,7 @@ def _config(descriptor: str, dim_aparam: int = 1) -> dict:
 
 
 def _backend(descriptor: str, *, auto_batch_size: bool = False) -> DeepEval:
-    from deepmd.model import (
+    from deepmd.execution.bindings.factory import (
         get_model,
     )
 

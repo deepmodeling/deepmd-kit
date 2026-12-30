@@ -107,7 +107,7 @@ Check the device in the startup log and look for the second step in `dpa4.5.out`
 
 ### Mixed precision
 
-Set {ref}`training.enable_amp <training/enable_amp>` to `"bf16"` or `"fp16"` for automatic mixed precision on supported GPUs. On NVIDIA GPUs, BF16 requires compute capability 8.0 or higher and FP16 requires 7.0 or higher. FP16 uses dynamic loss scaling. A rejected update consumes a batch without advancing the learning-rate schedule. On CPU an explicit AMP request gives a warning and training runs without AMP. [Hessian supervision](../model/train-energy-hessian.md) disables AMP and TF32 for the derivative calculation.
+Set {ref}`training.enable_amp <training/enable_amp>` to `"bf16"` or `"fp16"` for automatic mixed precision on supported GPUs. On NVIDIA GPUs, BF16 requires compute capability 8.0 or higher and FP16 requires 7.0 or higher. FP16 uses dynamic loss scaling. A rejected update consumes a batch without advancing the learning-rate schedule. On CPU an explicit AMP request gives a warning and training runs without AMP. [Hessian supervision](../model/outputs/hessian.md) disables AMP and TF32 for the derivative calculation.
 
 To use BF16 for the first 90% of the run, set `training.enable_amp` to `"bf16:0.9"`. The remaining steps disable both AMP and TF32, even if `training.enable_tf32` is enabled. The fraction applies to the total step count, including steps completed before restart.
 

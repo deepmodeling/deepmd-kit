@@ -1,23 +1,23 @@
 # Develop a model component
 
 Start with the quantity that should change. The [water example](../../examples/quickstart/dpa4c.json)
-uses [DPA4C](../model/dpa4c.md) to represent each local environment.
+uses [DPA4C](../model/representations/dpa4c.md) to represent each local environment.
 The energy head maps the resulting features to atomic energies. Changing
 the features can leave the head, energy reduction, derivatives and training
 loop intact.
 
 If the features already express the information you need, check the
-[fitting options](../model/train-fitting-property.md) first. For example,
+[fitting options](../model/outputs/property.md) first. For example,
 a scalar averaged over valid atoms can use the property head with
 `task_dim` set to 1 and `intensive` enabled. A distinct head declares its shape
 and reduction in `output_def`. See `PropertyFittingNet` in
-`python/deepmd/dpmodel/fitting/property_fitting.py`.
+`src/python/deepmd/dpmodel/fitting/property_fitting.py`.
 
 ## Add a built-in descriptor
 
 Follow the [explicit DPA4C input](../../examples/quickstart/dpa4c_explicit.json)
 from `model.descriptor.type` to the energy head. Python source paths in this
-section are relative to `python/deepmd/`.
+section are relative to `src/python/deepmd/`.
 
 1. Use `DescrptDPA4C` in `dpmodel/descriptor/dpa4c.py` as a guide. Register
    the canonical name with `BaseDescriptor.register` and import the class
@@ -29,9 +29,9 @@ section are relative to `python/deepmd/`.
 1. Implement the contract of `BaseDescriptor` and `DescriptorOp` in
    `dpmodel/descriptor/`. The model factory supplies `ntypes` and
    `type_map`. Use the same element order for parameter rows, exclusions
-   and statistics. Override `update_sel` only when the descriptor needs a neighbor survey. Implement
-   `compute_input_stats` for calibration. A descriptor with no input
-   statistics can return from calibration without modifying its state.
+   and statistics. Override `update_sel` only for descriptors that need
+   neighbor counts or minimum distances from the dataset. Calibration
+   uses `compute_input_stats` independently of neighbor selection.
 1. Implement `call_graph` on the shared definition. It receives a
    `NeighborGraph` and the flat array of atom types. The atomic model
    also passes `type_embedding` and `comm_dict` as keywords, even when
@@ -61,10 +61,10 @@ Use `dpmodel/neighbor/graph/` for periodic images, ownership and selection.
 A cutoff in Å defines the candidate region. The descriptor determines which
 candidates contribute.
 
-- DPA4C uses every eligible neighbor inside the cutoff. Verify that
-  changing storage capacity leaves the result unchanged. For message
-  passing, include an image whose force must return to its owner.
-- [SE-A](../model/train-se-e2-a.md) uses distance-ranked slots per element.
+- DPA4 and DPA4C use every eligible neighbor inside the cutoff. Check
+  a crowded environment against the complete set of neighbors. For
+  message passing, include an image whose force must return to its owner.
+- [SE-A](../model/representations/se-e2-a.md) uses distance-ranked slots per element.
   Check the order of exclusions and truncation. Use the same slot order
   for statistics. An empty slot can contribute after normalization and a
   nonlinear embedding. Test both a vacancy and an excess of neighbors.
@@ -77,7 +77,7 @@ declaring `supports_graph_vacuum`.
 The explicit neighbor table passed to `call` uses `-1` for a vacancy.
 Select the slots by hand for a small system and compare the result to
 graph evaluation with identical weights and nonuniform statistics.
-See `tests/python/descriptors/descriptor_cases.py` in the repository.
+See `tests/python/models/descriptors/descriptor_cases.py` in the repository.
 
 ## Package an external component
 
@@ -192,7 +192,7 @@ root="$PWD"
 work=$(mktemp -d)
 cd "$work"
 dp doc-train-input --out-type json_schema > train.schema.json
-suite="$root/tests/python/descriptors/test_dpa4c.py"
+suite="$root/tests/python/models/descriptors/dpa4c/test_dpa4c.py"
 python -m pytest -q -rs \
     "${suite}::TestDPA4C::test_numpy_pytorch_parity_and_parameter_gradients" \
     "$root/tests/python/models/test_plugin.py"

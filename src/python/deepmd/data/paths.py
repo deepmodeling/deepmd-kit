@@ -1,0 +1,384 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Paths and system discovery for NumPy directories and HDF5 containers."""
+
+from __future__ import (
+    annotations,
+)
+
+from abc import (
+    ABC,
+    abstractmethod,
+)
+from pathlib import (
+    Path,
+)
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+)
+from weakref import (
+    WeakValueDictionary,
+)
+
+import h5py
+import numpy as np
+from wcmatch.glob import (
+    GLOBSTAR,
+    globfilter,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
+    from typing_extensions import (
+        Self,
+    )
+
+
+class DPPath(ABC):
+    """Access a dataset or statistics group in a directory or HDF5 file.
+
+    Parameters
+    ----------
+    path
+        Directory or HDF5 file name, optionally followed by ``#/group``.
+    mode
+        File access mode. A read-only path rejects every write operation.
+    """
+
+    mode: str
+
+    def __new__(cls, path: str | Path, mode: str = "r") -> Self:
+        if cls is DPPath:
+            if Path(path).is_dir():
+                return super().__new__(DPOSPath)
+            if Path(str(path).partition("#")[0]).is_file():
+                return super().__new__(DPH5Path)
+            raise FileNotFoundError(f"{path} not found")
+        return super().__new__(cls)
+
+    @abstractmethod
+    def load_numpy(self) -> np.ndarray:
+        """Read an array."""
+
+    @abstractmethod
+    def load_txt(self, **kwargs: Any) -> np.ndarray:
+        """Read an array from a text field or its HDF5 counterpart."""
+
+    @abstractmethod
+    def save_numpy(self, arr: np.ndarray) -> None:
+        """Write an array, replacing a previous value at this path."""
+
+    @abstractmethod
+    def glob(self, pattern: str) -> list[DPPath]:
+        """Match paths relative to this directory or group."""
+
+    def rglob(self, pattern: str) -> list[DPPath]:
+        """Match a pattern recursively."""
+        return self.glob("**/" + pattern)
+
+    @abstractmethod
+    def is_file(self) -> bool:
+        """Return whether the path identifies a file or dataset."""
+
+    @abstractmethod
+    def is_dir(self) -> bool:
+        """Return whether the path identifies a directory or group."""
+
+    @abstractmethod
+    def __truediv__(self, key: str) -> DPPath:
+        """Resolve a relative path."""
+
+    @abstractmethod
+    def __lt__(self, other: DPPath) -> bool:
+        """Order paths within a container."""
+
+    @abstractmethod
+    def __str__(self) -> str:
+        """Return the path including its container."""
+
+    def __repr__(self) -> str:
+        return f"{type(self)} ({self!s})"
+
+    def __eq__(self, other: object) -> bool:
+        return str(self) == str(other)
+
+    def __hash__(self) -> int:
+        return hash(str(self))
+
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        """Final path component."""
+
+    @abstractmethod
+    def mkdir(self, parents: bool = False, exist_ok: bool = False) -> None:
+        """Create a directory or group."""
+
+    def _check_writable(self) -> None:
+        if self.mode == "r":
+            raise ValueError(f"Cannot write to read-only path {self}.")
+
+
+class DPOSPath(DPPath):
+    """Data stored in a directory."""
+
+    def __init__(self, path: str | Path, mode: str = "r") -> None:
+        self.mode = mode
+        self.path = Path(path)
+
+    def __getnewargs__(self) -> tuple[Path, str]:
+        return self.path, self.mode
+
+    def load_numpy(self) -> np.ndarray:
+        return np.load(self.path)
+
+    def load_txt(self, **kwargs: Any) -> np.ndarray:
+        return np.loadtxt(self.path, **kwargs)
+
+    def save_numpy(self, arr: np.ndarray) -> None:
+        self._check_writable()
+        with self.path.open("wb") as stream:
+            np.save(stream, arr)
+
+    def glob(self, pattern: str) -> list[DPPath]:
+        return [type(self)(p, mode=self.mode) for p in self.path.glob(pattern)]
+
+    def is_file(self) -> bool:
+        return self.path.is_file()
+
+    def is_dir(self) -> bool:
+        return self.path.is_dir()
+
+    def __truediv__(self, key: str) -> DPOSPath:
+        return type(self)(self.path / key, mode=self.mode)
+
+    def __lt__(self, other: DPOSPath) -> bool:
+        return self.path < other.path
+
+    def __str__(self) -> str:
+        return str(self.path)
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+    def mkdir(self, parents: bool = False, exist_ok: bool = False) -> None:
+        self._check_writable()
+        self.path.mkdir(parents=parents, exist_ok=exist_ok)
+
+
+# Several systems may share one HDF5 file. Its readers own the handle,
+# so releasing the last live path also releases the file descriptor.
+_readers: WeakValueDictionary[str, h5py.File] = WeakValueDictionary()
+
+
+class DPH5Path(DPPath):
+    """Data stored in HDF5, with groups as directories and datasets as files."""
+
+    def __init__(self, path: str | Path, mode: str = "r") -> None:
+        self.mode = mode
+        self.root_path, _, name = str(path).partition("#")
+        self._name = name or "/"
+        handle = _readers.get(self.root_path) if mode == "r" else None
+        if handle is None or not handle.id.valid:
+            handle = h5py.File(self.root_path, mode)
+            if mode == "r":
+                _readers[self.root_path] = handle
+        self._handle = handle
+
+    @property
+    def root(self) -> h5py.File:
+        """Live file shared by all views of this container."""
+        return self._handle
+
+    def writable_file(self) -> h5py.File:
+        """Acquire write access before mutating the container."""
+        self._check_writable()
+        return self.root
+
+    def _at(self, name: str) -> Self:
+        child = object.__new__(type(self))
+        child.mode = self.mode
+        child.root_path = self.root_path
+        child._handle = self._handle
+        child._name = name
+        return child
+
+    def load_numpy(self) -> np.ndarray:
+        return self.root[self._name][:]
+
+    def load_txt(self, dtype: np.dtype | None = None, **kwargs: Any) -> np.ndarray:
+        array = self.load_numpy()
+        return array.astype(dtype) if dtype is not None else array
+
+    def save_numpy(self, arr: np.ndarray) -> None:
+        file = self.writable_file()
+        if self._name in file:
+            del file[self._name]
+        file.create_dataset(self._name, data=arr)
+        file.flush()
+
+    def _descendants(self) -> list[str]:
+        group = self.root.get(self._name)
+        if not isinstance(group, h5py.Group):
+            return []
+        keys: list[str] = []
+        group.visit(lambda key: keys.append(self._connect_path(key)))
+        return keys
+
+    def _matching(self, keys: list[str], pattern: str) -> list[DPPath]:
+        return [
+            self._at(name)
+            for name in globfilter(keys, self._connect_path(pattern), flags=GLOBSTAR)
+        ]
+
+    def glob(self, pattern: str) -> list[DPPath]:
+        return self._matching(self._descendants(), pattern)
+
+    def is_file(self) -> bool:
+        return isinstance(self.root.get(self._name), h5py.Dataset)
+
+    def is_dir(self) -> bool:
+        return isinstance(self.root.get(self._name), h5py.Group)
+
+    def __truediv__(self, key: str) -> Self:
+        return self._at(self._connect_path(key))
+
+    def _connect_path(self, key: str) -> str:
+        return f"{self._name.rstrip('/')}/{key.lstrip('/')}"
+
+    def __lt__(self, other: DPH5Path) -> bool:
+        return (self.root_path, self._name) < (other.root_path, other._name)
+
+    def __str__(self) -> str:
+        return f"{self.root_path}#{self._name}"
+
+    @property
+    def name(self) -> str:
+        return self._name.rsplit("/", 1)[-1]
+
+    def mkdir(self, parents: bool = False, exist_ok: bool = False) -> None:
+        self._check_writable()
+        entry = self.root.get(self._name)
+        if entry is not None:
+            if not isinstance(entry, h5py.Group) or not exist_ok:
+                raise FileExistsError(f"{self} already exists.")
+            return
+        file = self.writable_file()
+        if parents:
+            file.require_group(self._name)
+        else:
+            file.create_group(self._name)
+        file.flush()
+
+
+DatasetFormat = Literal["deepmd", "lmdb"]
+
+
+def is_lmdb(systems: str) -> bool:
+    """Return whether a path identifies an LMDB dataset."""
+    return systems.endswith(".lmdb") or Path(systems, "data.mdb").is_file()
+
+
+def _inside_lmdb(path: Path, root: Path) -> bool:
+    for parent in path.parents:
+        if parent == root:
+            break
+        if is_lmdb(str(parent)):
+            return True
+    return False
+
+
+def _system_candidates(root: DPPath, patterns: list[str] | None) -> Iterator[DPPath]:
+    """Visit matching directories and groups, preserving source traversal order."""
+    searches = ["*"] if patterns is None else patterns
+    if isinstance(root, DPH5Path):
+        # One traversal supplies all patterns. Only groups with a type marker
+        # need an HDF5 lookup to distinguish a dataset from a nested group.
+        keys = root._descendants()
+        marked = {key.rsplit("/", 1)[0] for key in keys if key.endswith("/type.raw")}
+        groups = [key for key in keys if key in marked]
+        for pattern in searches:
+            yield from root._matching(groups, "**/" + pattern)
+    else:
+        for pattern in searches:
+            yield from root.rglob(pattern)
+    if patterns is None:
+        yield root
+
+
+def expand_sys_str(
+    root_dir: str | Path,
+    *,
+    formats: tuple[DatasetFormat, ...] = ("deepmd",),
+    patterns: list[str] | None = None,
+) -> list[str]:
+    """Discover data systems beneath one directory or HDF5 container.
+
+    Parameters
+    ----------
+    root_dir : str or Path
+        A data system, a parent directory, or a DeePMD HDF5 path.
+    formats : tuple of str
+        Accepted leaf formats. ``deepmd`` recognizes ``type.raw`` in NPY
+        directories and HDF5 groups; ``lmdb`` recognizes LMDB directories.
+    patterns : list of str, optional
+        Recursive glob patterns selecting system paths. A directly supplied
+        LMDB dataset is terminal and does not require a glob match.
+
+    Returns
+    -------
+    list[str]
+        Discovered system paths. Unpatterned DeePMD traversal retains its
+        established order, with the root system last. Overlapping patterns
+        include each matched path once.
+    """
+    root_name = str(root_dir)
+    if is_lmdb(root_name):
+        return [root_name] if "lmdb" in formats else []
+
+    root = DPPath(root_name)
+    systems: dict[str, None] = {}
+    for candidate in _system_candidates(root, patterns):
+        name = str(candidate)
+        if isinstance(candidate, DPOSPath):
+            path = candidate.path
+            if not candidate.is_dir():
+                continue
+            if path != root.path and _inside_lmdb(path, root.path):
+                continue
+            if is_lmdb(name):
+                if "lmdb" in formats:
+                    systems[name] = None
+                continue
+        if "deepmd" in formats and (candidate / "type.raw").is_file():
+            systems[name] = None
+    return list(systems)
+
+
+def process_systems(
+    systems: str | list[str],
+    patterns: list[str] | None = None,
+    *,
+    formats: tuple[DatasetFormat, ...] = ("deepmd", "lmdb"),
+) -> list[str]:
+    """Expand every input path through the same format-aware discovery.
+
+    Explicit input order and repeated input paths are preserved, so an
+    input list defines the order used by per-system sampling probabilities.
+    Each entry may name a dataset directly or a parent containing datasets.
+    """
+    paths = [systems] if isinstance(systems, str) else systems
+    if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
+        raise ValueError(
+            f"Invalid systems value {systems!r}: expected str or list[str]."
+        )
+    return [
+        system
+        for path in paths
+        for system in expand_sys_str(path, formats=formats, patterns=patterns)
+    ]

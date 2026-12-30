@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from deepmd.data import random as dp_random
 from deepmd.data.progress import (
     preserve_training_data_progress,
 )
@@ -26,9 +27,8 @@ from deepmd.train.tasks import (
 from deepmd.train.workflow import (
     get_trainer,
 )
-from deepmd.utils import random as dp_random
 
-from ...cases.restart import (
+from ...cases.training.restart import (
     _assert_records_equal,
     _config,
     _record_training,

@@ -19,8 +19,17 @@ from deepmd.cli.main import (
 from deepmd.dpmodel.serialization import (
     deserialize_model,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.bindings.records import (
+    restore_neighborhood,
+)
 from deepmd.execution.bindings.state import (
     ModelState,
+)
+from deepmd.execution.programs.archive import (
+    read_archive,
 )
 from deepmd.execution.runtime import (
     env,
@@ -29,10 +38,6 @@ from deepmd.export import compress as compression
 from deepmd.export import (
     serialization,
     snapshot,
-)
-from deepmd.export.archive import (
-    read_archive,
-    restore_neighborhood,
 )
 from deepmd.export.checkpoint import (
     export_checkpoint,
@@ -43,11 +48,8 @@ from deepmd.infer import (
 from deepmd.integrations.ase import (
     DP,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.water_model import (
+from ...cases.models.water_model import (
     _config,
     _write_checkpoint,
 )

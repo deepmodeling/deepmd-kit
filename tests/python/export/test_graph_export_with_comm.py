@@ -6,23 +6,23 @@ import copy
 import pytest
 import torch
 
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.graph import (
     GraphInputs,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.bounded_descriptors import (
-    DPA2_CONFIG,
-)
-from ...cases.exchange import (
+from ...cases.data.exchange import (
     _self_exchange,
 )
-from ...cases.infer.dpa4_fixtures import (
+from ...cases.models.bounded_descriptors import (
+    DPA2_CONFIG,
+)
+from ...cases.models.dpa4 import (
     dpa4_model_config,
 )
 from .export_helpers import (
@@ -128,7 +128,7 @@ def test_native_spin_graph_lower_takes_border_plan(
     The communicator, send list and swap table follow the 14 graph-spin
     arguments only when the main program performs a halo exchange.
     """
-    from deepmd.dpmodel.model import get_model as _get_dp_model
+    from deepmd.config.factory import get_model as _get_dp_model
 
     dp_cfg = copy.deepcopy(config)
     dp_cfg.pop("type", None)  # generic builder; the dpa4 alias routes alike

@@ -14,15 +14,15 @@ from unittest.mock import (
 import numpy as np
 import pytest
 
-from deepmd.checkpoint import (
-    load_model_state,
-    select_checkpoint_head,
-)
 from deepmd.cli.main import (
     main,
 )
-from deepmd.model import (
+from deepmd.execution.bindings.factory import (
     restore_model_state,
+)
+from deepmd.execution.checkpoint import (
+    load_model_state,
+    select_checkpoint_head,
 )
 from deepmd.train.prepare.initialization import (
     prepare_task_configs,
@@ -33,7 +33,7 @@ from deepmd.train.workflow import (
     train,
 )
 
-from ...cases.data_files import (
+from ...cases.paths import (
     WATER_SINGLE,
 )
 from ...python.support.stat_file import (
@@ -194,7 +194,7 @@ def test_auto_selection_uses_selected_device(
         DEVICE,
     )
 
-    from ...python.geometry.neighbor_batches import (
+    from ...python.geometry.selection.neighbor_batches import (
         make_data,
     )
 

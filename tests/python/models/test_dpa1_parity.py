@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
 
-from deepmd.dpmodel.model.ener_model import EnergyModel as EnergyModelDP
-from deepmd.utils.argcheck import (
+from deepmd.config.arguments.model import (
     model_args,
 )
+from deepmd.dpmodel.model.ener_model import EnergyModel as EnergyModelDP
 
 from ..support.model_parity import (
     ModelTest,

@@ -102,7 +102,7 @@ whole process, including a simulator that loads the operators.
 
 Use `high` (default) for a float64 Python model interface or `low` for
 float32. Total energy uses float64 in either case. See
-[model precision](model/precision.md) for individual components.
+[model precision](model/selection/precision.md) for individual components.
 :::
 
 The optional CUDA, Triton, CuTe and cuTile kernels described below

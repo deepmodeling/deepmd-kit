@@ -18,7 +18,7 @@ from deepmd.data.stat_file import (
     StatFileSpec,
     open_stat_file,
 )
-from deepmd.dpmodel.common import (
+from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 

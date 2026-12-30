@@ -33,19 +33,19 @@ Confirm that the model lists O before H and the test reports one frame with fini
 
 ## Select a task
 
-For a [multi-task checkpoint](../train/multi-task-training.md), [inspect the task names](../model/show-model-info.md) with `dp show` and its `model-branch` attribute. Pass one name or alias to `--task` when freezing, even if a default task exists. Use a separate output file for each task. Load each export without a task argument.
+For a [multi-task checkpoint](../train/multi-task-training.md), [inspect the task names](../model/selection/inspect.md) with `dp show` and its `model-branch` attribute. Pass one name or alias to `--task` when freezing, even if a default task exists. Use a separate output file for each task. Load each export without a task argument.
 
-In Python, `deepmd.export.checkpoint.export_checkpoint` takes the checkpoint and destination paths, accepts the task as `head`, and returns the selected task's citation keys. For a model with an active mixture-of-experts router, [merge the experts](../model/dpa4.md#merging-an-moe-model) for the intended task and state before exporting.
+In Python, `deepmd.export.checkpoint.export_checkpoint` takes the checkpoint and destination paths, accepts the task as `head`, and returns the selected task's citation keys. For a model with an active mixture-of-experts router, [merge the experts](../model/representations/dpa4.md#merging-an-moe-model) for the intended task and state before exporting.
 
 ## Choose the neighborhood
 
 The default `--lower-kind auto` preserves the task's neighborhood and selects a layout for the target. `--lower-kind graph` requests the standard graph layout with the same neighborhood.
 
-- A bounded neighborhood keeps the model's limits on neighbor counts, such as `sel` for [SE-A](../model/train-se-e2-a.md). Virtual-atom spin models use bounded neighborhoods.
-- A full neighborhood includes all eligible neighbors within the cutoff. [DPA4 and DPA4.5](../model/dpa4.md) and [DPA4C](../model/dpa4c.md) require full neighborhoods, including for native spin.
-- For [DPA-1](../model/train-se-atten.md#neighbor-selection) and [DPA-2](../model/dpa2.md#neighbor-selection), `--lower-kind nlist` requests bounded neighbors. Truncation and normalization can change predictions. Test the result on representative structures.
+- A bounded neighborhood keeps the model's limits on neighbor counts, such as `sel` for [SE-A](../model/representations/se-e2-a.md). Virtual-atom spin models use bounded neighborhoods.
+- A full neighborhood includes all eligible neighbors within the cutoff. [DPA4 and DPA4.5](../model/representations/dpa4.md) and [DPA4C](../model/representations/dpa4c.md) require full neighborhoods, including for native spin.
+- For [DPA-1](../model/representations/dpa1.md#neighbor-selection) and [DPA-2](../model/representations/dpa2.md#neighbor-selection), `--lower-kind nlist` requests bounded neighbors. Truncation and normalization can change predictions. Test the result on representative structures.
 
-For [Uni-Mol](../model/unimol.md), supply a complete nonperiodic molecule. Frozen energy models include per-atom virials. Compare totals first, since different models can distribute the same virial differently among atoms.
+For [Uni-Mol](../model/representations/unimol.md), supply a complete nonperiodic molecule. Frozen energy models include per-atom virials. Compare totals first, since different models can distribute the same virial differently among atoms.
 
 ## Prepare for a simulation
 

@@ -62,13 +62,13 @@ Choose [task probabilities](multi-task-training.md#allocate-the-training-steps) 
 
 ## New tasks of an MoE model
 
-A [mixture-of-experts model](../model/dpa4.md#mixture-of-experts-moe) shares some weights across tasks. A new task inherits those weights and starts without pretrained task-specific increments. With `fitting_net.moe` the fitting network is also shared and inherited. Retain the same order of elements with individual weights in `moe.element`.
+A [mixture-of-experts model](../model/representations/dpa4.md#mixture-of-experts-moe) shares some weights across tasks. A new task inherits those weights and starts without pretrained task-specific increments. With `fitting_net.moe` the fitting network is also shared and inherited. Retain the same order of elements with individual weights in `moe.element`.
 
 A model trained without experts, including a merged model, can initialize a compatible model with `moe` enabled on the descriptor or fitting network. Added increments start at zero. Existing expert counts and element assignments must match. With `--use-pretrain-script`, a source network's `moe` settings take precedence when present. Otherwise the target can supply them.
 
 ## Initializing native spin from a spin-free checkpoint
 
-For a [DPA4 or DPA4.5](../model/dpa4.md#spin) or [DPA4C](../model/dpa4c.md#native-spin) native-spin target, use a spin-free model of the same descriptor family and an identical ordered `type_map`. Set `model.spin.scheme` to `"native"` and configure `use_spin` for the magnetic elements. These target settings also apply with `--use-pretrain-script`. In a multi-task input, check each source and target pair.
+For a [DPA4 or DPA4.5](../model/representations/dpa4.md#spin) or [DPA4C](../model/representations/dpa4c.md#native-spin) native-spin target, use a spin-free model of the same descriptor family and an identical ordered `type_map`. Set `model.spin.scheme` to `"native"` and configure `use_spin` for the magnetic elements. These target settings also apply with `--use-pretrain-script`. In a multi-task input, check each source and target pair.
 
 Spin channels widen the first fitting layer's input. To transfer the layer, its residual connection must be inactive in both models. For a layer that supports residuals, check that the output width differs from both the input width and twice the input width before and after widening. Otherwise initialize a fresh fitting with `--task RANDOM` or a per-task `finetune_head` of `"RANDOM"`.
 

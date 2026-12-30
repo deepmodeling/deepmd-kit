@@ -11,8 +11,14 @@ import torch
 from deepmd.config.compat import (
     update_deepmd_input,
 )
+from deepmd.config.input import (
+    normalize,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -21,15 +27,12 @@ from deepmd.execution.bindings.models import (
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.model import (
-    get_model,
-)
-from deepmd.utils.argcheck import (
-    normalize,
-)
 
-from ...cases.infer.dpa4_fixtures import (
+from ...cases.models.dpa4 import (
     jitter_zero_arrays,
+)
+from ...cases.paths import (
+    DATA,
 )
 
 
@@ -209,7 +212,7 @@ class TestGetModelDPA4(unittest.TestCase):
 
         model = _make_raw_model_config(bridging_method="ZBL")
         model["descriptor"]["exclude_types"] = [[0, 1]]
-        data = Path(__file__).parents[2] / "cases" / "data" / "init_frz_model"
+        data = DATA / "init_frz_model"
         config = {
             "model": model,
             "training": {
@@ -282,7 +285,7 @@ class TestGetModelDPA4(unittest.TestCase):
                     get_model(copy.deepcopy(model))
 
     def test_reordered_child_exclusion(self) -> None:
-        from ...cases.infer.dpa4_fixtures import (
+        from ...cases.models.dpa4 import (
             check_reordered_child_exclusion,
         )
 

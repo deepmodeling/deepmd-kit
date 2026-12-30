@@ -69,11 +69,11 @@ def pretrained(tmp_path: Path) -> str:
     """Create two different descriptors so selecting the first task is observable."""
     import torch
 
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
     from deepmd.execution.bindings.state import (
         ModelState,
-    )
-    from deepmd.model import (
-        get_model,
     )
 
     params = {}

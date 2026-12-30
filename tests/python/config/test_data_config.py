@@ -8,6 +8,7 @@ from pathlib import (
 import numpy as np
 import pytest
 
+from deepmd.data import random as dp_random
 from deepmd.data.config import (
     resolve_data_groups,
 )
@@ -18,7 +19,10 @@ from deepmd.data.sampling import (
 from deepmd.data.sources import (
     get_data,
 )
-from deepmd.utils import random as dp_random
+
+from ...cases.paths import (
+    DATA,
+)
 
 
 def test_group_probabilities_do_not_equalize_unweighted_groups() -> None:
@@ -87,7 +91,7 @@ def test_single_lmdb_groups_retain_internal_auto_prob() -> None:
 
 
 def test_numpy_groups_follow_the_training_seed() -> None:
-    system = str(Path(__file__).parents[2] / "cases" / "data" / "property" / "double")
+    system = str(DATA / "property" / "double")
     config = [{"systems": system, "batch_size": size} for size in (1, 2)]
     sequences = []
     for _ in range(2):

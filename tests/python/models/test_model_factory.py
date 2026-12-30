@@ -12,7 +12,7 @@ from unittest.mock import (
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.model import (
+from deepmd.config.factory import (
     get_model,
 )
 from deepmd.dpmodel.model.base_model import (

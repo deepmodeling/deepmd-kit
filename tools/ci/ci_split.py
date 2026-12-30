@@ -98,8 +98,8 @@ def _split_items(
 
     # Shard size breaks ties for zero-duration units. The assignment depends
     # only on the collected IDs and estimates, independent of collection order.
-    groups = [_TestGroup() for _ in range(splits)]
-    heap = [(0.0, 0, index) for index in range(splits)]
+    groups = [_TestGroup() for _ in range(min(splits, len(estimates)))]
+    heap = [(0.0, 0, index) for index in range(len(groups))]
     owners: dict[str, _TestGroup] = {}
     units = [(math.fsum(times), key) for key, times in estimates.items()]
     for duration, key in sorted(units, key=lambda unit: (-unit[0], unit[1])):
@@ -144,8 +144,8 @@ class _Partition:
             cache = self.directory / "durations.json"
             timings = json.loads(cache.read_text()) if cache.exists() else {}
             groups = _split_items(items, timings, self.group)
-            if any(not group.items for group in groups):
-                raise pytest.UsageError("empty shard, reduce the number of shards")
+            if not groups:
+                raise pytest.UsageError("no tests selected for the CI plan")
             plan.write_text(
                 json.dumps(
                     {
@@ -247,7 +247,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("collect", "run", "merge"))
     parser.add_argument("directory", type=Path)
-    parser.add_argument("number", type=int, nargs="?", help="Shard count or index")
+    parser.add_argument(
+        "number", type=int, nargs="?", help="Maximum shard count or shard index"
+    )
     parser.add_argument("pytest_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.mode == "merge":

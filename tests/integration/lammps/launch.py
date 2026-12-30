@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Run isolated LAMMPS instances and read their atom-ID ordered output."""
+
+from __future__ import (
+    annotations,
+)
+
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+from contextlib import (
+    suppress,
+)
+from pathlib import (
+    Path,
+)
+from typing import (
+    Any,
+)
+
+import numpy as np
+import pytest
+
+from ...cases.paths import (
+    REPO_ROOT,
+)
+
+
+def _run(
+    command: list[str],
+    *,
+    cwd: Path,
+    ranks: int | None,
+    timeout: float,
+    diagnostic: str | None,
+) -> str:
+    """Stop the entire MPI process group on timeout, including ranks with open pipes."""
+    if ranks is not None:
+        command = ["mpirun", "-n", str(ranks), *command]
+    with subprocess.Popen(
+        command,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            output, _ = process.communicate()
+            pytest.fail(f"{command} exceeded {timeout:g} seconds\n{output}")
+        if diagnostic is None:
+            assert process.returncode == 0, output
+        else:
+            assert process.returncode != 0, output
+            assert diagnostic in output, output
+        return output
+
+
+def run_lmp(
+    workdir: Path,
+    commands: str | list[str],
+    *,
+    ranks: int = 1,
+    kokkos: list[str] | None = None,
+    diagnostic: str | None = None,
+    timeout: float = 120,
+) -> str:
+    """Run the installed LAMMPS executable with a rank-shared input file."""
+    script = workdir / "in.lmp"
+    if isinstance(commands, list):
+        commands = "\n".join(commands) + "\n"
+    script.write_text(commands)
+    command = ["lmp"]
+    if kokkos is not None:
+        executable = Path(os.environ["DEEPMD_KOKKOS_LMP"])
+        assert executable.is_absolute() and executable.is_file(), (
+            "Kokkos LAMMPS executable is required"
+        )
+        command = [str(executable), *kokkos]
+    return _run(
+        [*command, "-log", "none", "-in", script.name],
+        cwd=workdir,
+        ranks=ranks if ranks > 1 else None,
+        timeout=timeout,
+        diagnostic=diagnostic,
+    )
+
+
+def run_mpi(
+    runner: str,
+    ranks: int,
+    *args: str | Path,
+    timeout: float = 600,
+    diagnostic: str | None = None,
+) -> None:
+    """Execute a package module on each rank, including one-rank reference runs."""
+    _run(
+        [sys.executable, "-m", f"{__package__}.mpi.{runner}", *map(str, args)],
+        cwd=REPO_ROOT,
+        ranks=ranks,
+        timeout=timeout,
+        diagnostic=diagnostic,
+    )
+
+
+def run_pair(
+    data: Path,
+    model: Path,
+    *,
+    nprocs: int = 2,
+    processors: str | None = None,
+    args: list[str] | None = None,
+    runner: str = "graph",
+    diagnostic: str | None = None,
+    timeout: float = 600,
+) -> dict[str, Any]:
+    """Run a pair style and check either its numerical output or its diagnostic."""
+    grid = processors or f"{nprocs} 1 1"
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory) / "atoms.npz"
+        run_mpi(
+            runner,
+            nprocs,
+            data.resolve(),
+            model.resolve(),
+            output,
+            "--processors",
+            grid,
+            *(args or []),
+            timeout=timeout,
+            diagnostic=diagnostic,
+        )
+        if diagnostic is not None:
+            return {}
+        with np.load(output) as fields:
+            return dict(fields)
+
+
+def run_mpi_model_deviation(
+    data_file: Path,
+    model_file: Path,
+    second_model_file: Path,
+    deviation_file: Path,
+    *,
+    extra_args: list[str],
+) -> float:
+    """Run a two-rank model deviation and return the driving model energy."""
+    output = deviation_file.with_suffix(".energy")
+    run_mpi(
+        "deviation",
+        2,
+        data_file,
+        model_file,
+        second_model_file,
+        deviation_file,
+        output,
+        *extra_args,
+    )
+    return float(output.read_text())

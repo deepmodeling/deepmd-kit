@@ -47,8 +47,8 @@ compile)
 	;;
 default)
 	python -m pytest -q -rs --junitxml="$reports/default.xml" \
-		"$root/tests/python/kernels/test_so2_value_train.py::test_unsupported_value_dtypes_are_rejected" \
-		"$root/tests/python/kernels/test_dpa4c_cuda.py::test_selective_compilation_preset_union_and_fallback"
+		"$root/tests/python/execution/kernels/test_so2_value_train.py::test_unsupported_value_dtypes_are_rejected" \
+		"$root/tests/python/execution/kernels/dpa4c/test_selection.py::test_selective_compilation_preset_union_and_fallback"
 	python "$ci/check_reports.py" --strict --count 3 "$reports/default.xml"
 	;;
 numpy)
@@ -57,7 +57,7 @@ numpy)
 	python -m pytest -q -rs --junitxml="$reports/numpy.xml" \
 		"$root/tests/python/config/test_argcheck_training.py" \
 		"$root/tests/python/models/test_dp_model.py" \
-		"$root/tests/python/descriptors/test_dpa1_graph_model_energy.py::test_binding_sel_preserves_neighbor_selection"
+		"$root/tests/python/models/descriptors/dpa1/test_dpa1_graph_model_energy.py::test_binding_sel_preserves_neighbor_selection"
 	python "$ci/check_reports.py" --strict "$reports/numpy.xml"
 	;;
 *)

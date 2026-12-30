@@ -27,6 +27,9 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_neighbor_graph,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.bindings.models import (
     EnergyModel,
 )
@@ -42,14 +45,11 @@ from deepmd.execution.runtime import (
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.infer.dpa4_fixtures import (
+from ...cases.models.dpa4 import (
     jitter_zero_arrays,
 )
-from ...cases.vacuum_reference import (
+from ...cases.models.vacuum_reference import (
     BIAS,
     CONFIG,
     PRESET,

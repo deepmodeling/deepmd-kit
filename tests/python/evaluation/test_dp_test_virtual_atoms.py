@@ -14,11 +14,11 @@ import pytest
 from deepmd.cli.main import (
     main,
 )
+from deepmd.config.factory import (
+    get_model,
+)
 from deepmd.data.array.reader import (
     DeepmdData,
-)
-from deepmd.dpmodel.model import (
-    get_model,
 )
 from deepmd.dpmodel.serialization import (
     save_dp_model,

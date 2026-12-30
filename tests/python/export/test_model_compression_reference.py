@@ -14,6 +14,9 @@ from numpy.polynomial import (
 from deepmd.cli.main import (
     main,
 )
+from deepmd.config.factory import (
+    get_model,
+)
 from deepmd.dpmodel.compression.tables import (
     build_tables,
 )
@@ -37,9 +40,6 @@ from deepmd.dpmodel.descriptor.se_t import (
 )
 from deepmd.dpmodel.descriptor.se_t_tebd import (
     DescrptSeTTebd,
-)
-from deepmd.dpmodel.model import (
-    get_model,
 )
 from deepmd.dpmodel.model.base_model import (
     BaseModel,

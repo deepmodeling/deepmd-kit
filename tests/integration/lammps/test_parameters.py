@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Frame and atom parameters for LAMMPS .pt2 models."""
 
-import subprocess
 from collections.abc import (
     Callable,
     Iterator,
@@ -13,8 +12,11 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from ...cases import (
+from ...cases.data import (
     water,
+)
+from .launch import (
+    run_lmp,
 )
 from .models import (
     MODEL_DIR,
@@ -294,20 +296,6 @@ def test_minimize_parameter_source(tmp_path: Path, use_compute: bool) -> None:
         'print "RUN_COMPLETED"',
         "minimize 0 1e-6 2 10",
     ]
-    run = subprocess.run(
-        ["lmp", "-log", "none"],
-        input="\n".join(commands) + "\n",
-        cwd=tmp_path,
-        text=True,
-        capture_output=True,
-        timeout=120,
-    )
-    assert "RUN_COMPLETED" in run.stdout.splitlines(), run.stdout
-    if use_compute:
-        assert run.returncode != 0
-        assert (
-            "Compute-derived model parameters are unsupported during minimization"
-            in run.stdout + run.stderr
-        )
-    else:
-        assert run.returncode == 0, run.stdout + run.stderr
+    diagnostic = "Compute-derived model parameters are unsupported during minimization"
+    output = run_lmp(tmp_path, commands, diagnostic=diagnostic if use_compute else None)
+    assert "RUN_COMPLETED" in output.splitlines(), output

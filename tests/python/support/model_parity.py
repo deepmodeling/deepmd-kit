@@ -14,27 +14,27 @@ from typing import (
 import h5py
 import numpy as np
 
-from deepmd.dpmodel.common import (
+from deepmd.config.arguments.model import (
+    model_args,
+)
+from deepmd.config.factory import get_model as get_model_dp
+from deepmd.data.paths import (
+    DPPath,
+)
+from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
-from deepmd.dpmodel.model import get_model as get_model_dp
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
-from deepmd.env import (
+from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
-from deepmd.utils.argcheck import (
-    model_args,
-)
-from deepmd.utils.path import (
-    DPPath,
-)
 
-from ...cases.graphs import (
+from ...cases.data.graphs import (
     FixedNeighbors,
 )
-from ...cases.water import (
+from ...cases.data.water import (
     BOX,
     COORD,
     TYPE_OH,

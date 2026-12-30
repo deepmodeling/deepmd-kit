@@ -10,7 +10,7 @@ from pathlib import (
 import pytest
 
 from ...cases.paths import (
-    infer_path,
+    DEPLOYMENT_INPUTS,
 )
 
 
@@ -31,7 +31,7 @@ def test_lammps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     main(["skills", "example", "water"])
     water = tmp_path / "water"
-    data = load_dp_model(str(infer_path / "deeppot_sea.yaml"))
+    data = load_dp_model(str(DEPLOYMENT_INPUTS / "deeppot_sea.yaml"))
     deserialize_to_file(str(water / "model.pt2"), data, do_atomic_virial=True)
     # Continue from the packaged static frame to exercise a second force call.
     subprocess.run(

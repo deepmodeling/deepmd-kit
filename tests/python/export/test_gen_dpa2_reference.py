@@ -10,25 +10,25 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.bindings.records import (
+    serialize_model,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
-)
-from deepmd.export.archive import (
-    serialize_model,
 )
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.bounded_descriptors import (
-    DPA2_CONFIG,
-)
-from ...cases.infer.gen_dpa2 import (
+from ...cases.deployment.generators.gen_dpa2 import (
     _eval_bounded_reference,
     _export_bounded_reference,
+)
+from ...cases.models.bounded_descriptors import (
+    DPA2_CONFIG,
 )
 
 

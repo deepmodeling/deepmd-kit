@@ -8,7 +8,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.common import (
+from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
 )

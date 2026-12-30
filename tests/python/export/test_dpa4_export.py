@@ -28,6 +28,9 @@ import torch
 from deepmd.dpmodel.output_def import (
     translate_output,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.bindings.models import (
     BaseModel,
 )
@@ -41,16 +44,13 @@ from deepmd.export.checkpoint import (
 from deepmd.export.serialization import (
     deserialize_to_file,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.infer.dpa4_fixtures import (
+from ...cases.models.dpa4 import (
     dpa4_model_config,
     four_atom_spin_inputs,
     jitter_zero_arrays,
 )
-from ...cases.native_spin import (
+from ...cases.models.native_spin import (
     NATIVE_SPIN_CONFIG,
     _build_native_spin_model_cpu,
 )
@@ -639,7 +639,7 @@ def test_native_spin_chg_spin_graph_freeze(tmp_path: Path) -> None:
         DescrptDPA4,
     )
 
-    from ...cases.native_spin import (
+    from ...cases.models.native_spin import (
         COMBINED_CHG_SPIN_CONFIG,
     )
 

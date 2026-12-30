@@ -1,9 +1,9 @@
 # Array construction checks
 
-Run the Pylint hook from the repository root to check both Python packages.
+Run the Pylint hook from the repository root to check both packages in `src/python/` and the kernel tools in `tools/kernels/`.
 
 ```sh
-pre-commit run pylint --all-files
+prek run pylint --all-files
 ```
 
 For calls such as `torch.zeros`, `xp.ones` and `np.empty`, specify the intended precision and placement. Use the input array as the reference when the result should share its dtype and device.

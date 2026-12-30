@@ -3,7 +3,7 @@
 
 import numpy as np
 
-from deepmd.dpmodel.model import (
+from deepmd.config.factory import (
     get_model,
 )
 from deepmd.dpmodel.model.spin_model import (

@@ -53,7 +53,7 @@ def main() -> int:
         raise RuntimeError(f"expected MPI libraries under {prefix}, got {libraries}")
 
     root = Path(__file__).resolve().parents[2]
-    suite = root / "tests/python/geometry/test_canonical_graph.py"
+    suite = root / "tests/python/geometry/topology/test_canonical_graph.py"
     if gpu:
         probe = torch.ones(1, device="cuda")
         torch.cuda.synchronize()

@@ -20,6 +20,12 @@ from unittest import (
 import pytest
 import torch
 
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.bindings.records import (
+    serialize_model,
+)
 from deepmd.execution.kernels.dispatch import (
     kernel_setting,
 )
@@ -31,14 +37,10 @@ from deepmd.execution.runtime import (
 )
 from deepmd.export import (
     aoti,
-    archive,
     package,
     serialization,
     snapshot,
     tracing,
-)
-from deepmd.model import (
-    get_model,
 )
 
 _INFER_LEVELS = (
@@ -68,7 +70,7 @@ def test_export_kernel_levels(
     expected: tuple[str | None, ...],
 ) -> None:
     """The model constructor and trace see identical target kernel levels."""
-    from ...cases.water_model import (
+    from ...cases.models.water_model import (
         _config,
     )
 
@@ -77,7 +79,7 @@ def test_export_kernel_levels(
     if explicit is not None:
         monkeypatch.setenv("DP_CUDA_INFER", explicit)
     model = get_model(_config("dpa4" if kind == "SeZM" else kind))
-    record = archive.serialize_model(model, None)
+    record = serialize_model(model, None)
     if kind in ("dpa4", "SeZM"):
         record["model"]["descriptor"]["type"] = kind
     deserialize = snapshot.deserialize_export_model
@@ -170,7 +172,7 @@ def test_communication_artifact_is_optional(
     mode: str,
 ) -> None:
     """A destination changes only once all requested programs are packaged."""
-    from ...cases.infer.dpa4_fixtures import (
+    from ...cases.models.dpa4 import (
         dpa4_model_config,
     )
 

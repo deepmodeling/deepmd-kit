@@ -1,17 +1,11 @@
 # Contributing to DeePMD-kit
 
-Before starting development, preparing a pull request or reviewing a change,
-read [AGENTS.md](AGENTS.md) and all three linked guides in full.
-These standards apply to contributors and their coding agents.
-
-- [Design principles](.agents/skills/design-principles/SKILL.md) help locate
-  the component that owns a decision.
-- [Project goals](.agents/skills/project-goals/SKILL.md) identify the user
-  results and scientific guarantees to preserve.
-- [Empirical research](.agents/skills/empirical-research/SKILL.md) explains
-  how to distinguish competing explanations with a focused check.
-
-Use the examples and checks relevant to your change.
+For help running a calculation, start with the [workflow guides](AGENTS.md#use-deepmd-kit).
+Before changing the project, preparing a pull request or reviewing one,
+read the [development instructions](AGENTS.md#develop-deepmd-kit) and
+all three standards in full. They cover [design](.agents/skills/design-principles/SKILL.md),
+[scientific and compatibility requirements](.agents/skills/project-goals/SKILL.md)
+and [verification](.agents/skills/empirical-research/SKILL.md).
 
 ## Report a problem or propose a change
 
@@ -33,13 +27,12 @@ A concrete example helps others assess the effects on existing models.
 Create a branch from the current `master` of
 [deepmodeling/deepmd-kit](https://github.com/deepmodeling/deepmd-kit).
 Follow the [source installation guide](doc/install/install-from-source.md)
-to prepare an isolated Python environment, install a compatible PyTorch
-build and set up your compiler. From the repository root, point the
-extension build at that PyTorch installation and install the checkout
-in editable mode with the test dependencies.
+to prepare an isolated Python environment and compiler. For a specific
+device, follow the [PyTorch setup](doc/install/install-from-source.md#select-a-pytorch-build)
+and apply the indicated build options to the following editable install.
+Run it from the repository root to include the test dependencies.
 
 ```bash
-export PYTORCH_ROOT="$(python -c 'import torch; print(torch.__path__[0])')"
 python -m pip install -e '.[test]'
 ```
 
@@ -65,15 +58,16 @@ python -m pytest -q -rs "$root/tests/python/cli/test_argument_parser.py"
 ```
 
 For an editable installation, the module path should point into
-`python/deepmd/` in your checkout. Check the selected tests and skip reasons.
-Remove your temporary files after inspecting the results.
+`src/python/deepmd/` in your checkout. Check the selected tests and
+skip reasons. Remove your temporary files after inspecting the results.
 
 - For [model components](doc/development/create-a-model.md), compare the
   physical outputs and the gradients the task uses. Start from the
   [water input](examples/quickstart/dpa4c.json).
 - For [native changes](doc/development/cmake.md), build the affected
-  target and exercise its consumer. Run host tests under `tests/integration/`
-  for changes to simulation interfaces.
+  target and run CTest in the build directory. Exercise the installed
+  client. Native tests live under `tests/cpp/`, host tests under
+  `tests/integration/` and shared fixtures under `tests/cases/`.
 - For [CI and packaging](doc/development/cicd.md), check which tests,
   artifacts and devices were used. Reproduce the affected selection locally
   when possible.

@@ -13,6 +13,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.config.input import (
+    normalize,
+)
 from deepmd.data.array.system import (
     DeepmdDataSystem,
 )
@@ -48,15 +51,12 @@ from deepmd.train.update.gradient import (
 from deepmd.train.workflow import (
     get_trainer,
 )
-from deepmd.utils.argcheck import (
-    normalize,
-)
 
-from ...cases.restart import (
+from ...cases.training.restart import (
     _config,
     _write_lmdb,
 )
-from ..execution.compile_utils import (
+from ..execution.programs.compile_utils import (
     REQUIRES_SUPPORTED_COMPILE,
 )
 

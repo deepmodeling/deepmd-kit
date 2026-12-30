@@ -32,9 +32,12 @@ import msgpack
 import numpy as np
 import torch
 
-import deepmd.utils.random as dp_random
+import deepmd.data.random as dp_random
 from deepmd.config.compat import (
     update_deepmd_input,
+)
+from deepmd.config.input import (
+    normalize,
 )
 from deepmd.data.batch import (
     normalize_batch,
@@ -84,16 +87,13 @@ from deepmd.train.workflow import (
     get_trainer,
     resolve_training,
 )
-from deepmd.utils.argcheck import (
-    normalize,
-)
 
-from ...cases.lmdb_training import (
+from ...cases.training.lmdb_training import (
     _create_test_lmdb,
     _encode_array,
     _make_frame,
 )
-from ...python.execution.compile_utils import (
+from ...python.execution.programs.compile_utils import (
     REQUIRES_SUPPORTED_COMPILE,
 )
 
@@ -379,7 +379,7 @@ class TestLmdbDataSystemGetBatch(unittest.TestCase):
 
     def test_ragged_filter_uses_the_consumed_pass_length(self) -> None:
         """Prefetching a shorter pass does not hide the current pass's last frame."""
-        from ...cases.lmdb import (
+        from ...cases.data.lmdb import (
             _create_mixed_nloc_lmdb,
         )
 
@@ -682,7 +682,7 @@ class TestLmdbDatasetGroups(unittest.TestCase):
 
     def test_task_policy_uses_grouped_epoch_lengths(self) -> None:
         """The task probabilities follow the workloads of their own readers."""
-        from ...cases.multitask import (
+        from ...cases.training.multitask import (
             _descriptor_se_e2_a,
             _make_multitask_config,
         )

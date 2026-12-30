@@ -9,7 +9,7 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.dpmodel.common import (
+from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.dpmodel.neighbor.graph import (

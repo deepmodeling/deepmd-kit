@@ -9,7 +9,7 @@ from scipy.constants import (
     physical_constants,
 )
 
-from ...cases.water import (
+from ...cases.data.water import (
     COORD,
     TYPE_OH,
 )

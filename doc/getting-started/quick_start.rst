@@ -35,7 +35,7 @@ in eV/Å.
 Train the potential
 -------------------
 
-Train a :doc:`DPA4C <../model/dpa4c>` potential on energies and forces.
+Train a :doc:`DPA4C <../model/representations/dpa4c>` potential on energies and forces.
 The input selects ``dpa4c-nano-v20261111`` with single-precision weights.
 Each step uses one frame.
 
@@ -107,7 +107,7 @@ Compare model inputs
 The example includes two other inputs for the same frames. Use a fresh
 copy of the example for each training run.
 
-* ``quickstart/dpa4.5.json`` selects :doc:`DPA4.5 <../model/dpa4>` with
+* ``quickstart/dpa4.5.json`` selects :doc:`DPA4.5 <../model/representations/dpa4>` with
   ``dpa4.5-nano-v20261111``. Compare the training errors in ``dpa4.5.out``.
 * ``quickstart/dpa4c_explicit.json`` specifies the DPA4C descriptor and
   energy fitting network directly. Compare its settings with those of
@@ -119,5 +119,5 @@ Use your own structures
 :doc:`Convert a labeled trajectory <../data/dpdata>` and reserve independent
 structures for :doc:`testing <../test/test>`. Train on configurations that
 span the compositions, temperatures and densities of interest. Recheck
-the element order, :doc:`neighbor counts <../model/sel>` and label units
-before using a different system.
+the element order, :doc:`interaction cutoff <../model/selection/neighbors>`
+and label units before using a different system.

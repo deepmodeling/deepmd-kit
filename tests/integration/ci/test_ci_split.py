@@ -16,6 +16,10 @@ from tools.ci.ci_split import (
     _split_items,
 )
 
+from ...cases.paths import (
+    REPO_ROOT,
+)
+
 pytest_plugins = ("pytester",)
 
 
@@ -44,7 +48,8 @@ def test_fixture_sharing_and_independent_functions(pytester: pytest.Pytester) ->
         def test_other() -> None: ...
         """
     )
-    groups = _split_items(items, {}, splits=3)
+    # Each independent unit can occupy one runner, even with a larger budget.
+    groups = _split_items(items, {}, splits=len(items))
     assert [group.items for group in groups] == [items[:3], items[3:5], items[5:]]
     assert [group.unit_count for group in groups] == [1, 1, 1]
 
@@ -76,7 +81,7 @@ def test_lpt_respects_durations_and_collection_order(pytester: pytest.Pytester) 
 
 def test_partition_reports(tmp_path: Path) -> None:
     """Check the collected union, skipped cases and exit status through pytest."""
-    script = Path(__file__).parents[3] / "tools/ci/ci_split.py"
+    script = REPO_ROOT / "tools/ci/ci_split.py"
     suite = tmp_path / "test_sample.py"
     suite.write_text(
         "import pytest\n"

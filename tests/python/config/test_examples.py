@@ -10,7 +10,7 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from deepmd.common import (
+from deepmd.config.input import (
     j_loader,
 )
 from deepmd.train.workflow import (
@@ -71,11 +71,11 @@ def test_explicit_dpa4c_matches_preset() -> None:
     """The two DPA4C recipes describe the same potential on the packaged water frame."""
     import torch
 
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
     from deepmd.execution.runtime.env import (
         DEVICE,
-    )
-    from deepmd.model import (
-        get_model,
     )
 
     preset = j_loader(_QUICKSTART / "dpa4c.json")

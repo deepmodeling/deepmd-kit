@@ -19,6 +19,9 @@ import torch
 from deepmd.dpmodel.neighbor.graph.selection import (
     ordered_edge_view,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
@@ -39,11 +42,8 @@ from deepmd.export.metadata import (
 from deepmd.export.serialization import (
     deserialize_to_file,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.exchange import (
+from ...cases.data.exchange import (
     _DPA3_CONFIG,
     _self_comm_dict,
     _self_exchange,
@@ -184,7 +184,7 @@ def test_hybrid_gnn_uses_separate_border_program() -> None:
 
 def test_bridged_dpa4_border_program() -> None:
     """An analytical bridge preserves DPA4's cross-rank feature exchange."""
-    from ...cases.bridging import (
+    from ...cases.models.bridging import (
         ZBL_CONFIG,
     )
 

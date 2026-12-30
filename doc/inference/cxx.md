@@ -115,7 +115,7 @@ For a virtual-spin model, `DeepSpin::virtual_scale()` returns displacement multi
 
 ## Dipoles and polarizabilities
 
-Use `deepmd::DeepTensor` or `deepmd::hpp::DeepTensor` with a [dipole or polarizability model](../model/train-fitting-tensor.md) frozen to `.pt2`. Choose a model without spin, frame parameters or atomic parameters.
+Use `deepmd::DeepTensor` or `deepmd::hpp::DeepTensor` with a [dipole or polarizability model](../model/outputs/tensor.md) frozen to `.pt2`. Choose a model without spin, frame parameters or atomic parameters.
 
 For one frame of $N$ sites, call `compute(global, atomic, coord, atype, box)`. Use an empty `box` for a nonperiodic system. The output width $D$ is 3 for a dipole and 9 for a polarizability matrix. Arrays are flat in row-major order.
 

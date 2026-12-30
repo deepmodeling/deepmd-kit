@@ -89,7 +89,7 @@ Use a fresh LAMMPS source tree. Add the following line once at the end of
 its `cmake/CMakeLists.txt`. The build will use the SDK under `deepmd_root`.
 
 ```cmake
-include("$ENV{deepmd_source_dir}/integrations/lammps/builtin.cmake")
+include("$ENV{deepmd_source_dir}/src/integrations/lammps/builtin.cmake")
 ```
 
 Keep `deepmd_source_dir` exported during configuration and builds.

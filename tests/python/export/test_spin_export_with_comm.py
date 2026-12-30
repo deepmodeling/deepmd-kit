@@ -11,7 +11,7 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.model import get_model as get_model_dp
+from deepmd.config.factory import get_model as get_model_dp
 from deepmd.execution.bindings.models import (
     SpinModel,
 )
@@ -22,10 +22,10 @@ from deepmd.execution.graph import (
     GraphInputs,
 )
 
-from ...cases.exchange import (
+from ...cases.data.exchange import (
     _self_comm_dict,
 )
-from ...cases.virtual_spin import (
+from ...cases.models.virtual_spin import (
     SPIN_DATA,
     SPIN_DPA3_DATA,
 )

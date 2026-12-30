@@ -45,8 +45,8 @@ keywords = ["deepmd"]
 deepmd = "deepmd.integrations.lammps:get_plugin_dir"
 
 [project.entry-points."dpgui"]
-"DeePMD-kit" = "deepmd.utils.argcheck:gen_args"
-"DeePMD-kit Multi-task" = "deepmd.utils.argcheck:gen_args_multi_task"
+"DeePMD-kit" = "deepmd.config.input:gen_args"
+"DeePMD-kit Multi-task" = "deepmd.config.input:gen_args_multi_task"
 
 [project.entry-points."dpdata.plugins"]
 deepmd_driver = "deepmd.integrations.dpdata"
@@ -99,6 +99,8 @@ dpa-adapt = [
     "dpdata",
     "ase",
     "rdkit",
+    "pandas",
+    "openpyxl>=3.1.5",
 ]
 gui = [
     "dpgui",
@@ -151,7 +153,6 @@ numpy-reference = [
     'wcmatch',
     'packaging',
     'ml_dtypes',
-    'mendeleev',
     'array-api-compat',
     'lmdb',
     'msgpack',
@@ -198,13 +199,13 @@ sdist.include = [
     "/CITATIONS.bib",
     "/CMakeLists.txt",
     "/cmake/**",
-    "/cpp/**",
-    "/integrations/**",
+    "/src/cpp/**",
+    "/src/integrations/**",
     "/tools/build_backend/*.py",
     "/tools/build/install_cuda.sh",
-    "/python/**/*.py",
-    "/python/**/*.json",
-    "/python/**/*.npz",
+    "/src/python/**/*.py",
+    "/src/python/**/*.json",
+    "/src/python/**/*.npz",
     "/skills/**/*.md",
     "/skills/**/*.lammps",
     "/skills/**/assets/*.py",
@@ -233,12 +234,12 @@ sdist.include = [
     "/examples/deployment/native/water.h",
 ]
 sdist.exclude = [
-    "/python/deepmd/_version.py",
+    "/src/python/deepmd/_version.py",
     "__pycache__/", "*.pyc", "*.log", "build/", "!/tools/build/", "node_modules/",
     "CMakeCache.txt", "CMakeFiles/", "cmake_install.cmake", "compile_commands.json",
     "*.o", "*.obj", "*.so", "*.so.*", "*.a", "*.dylib", "*.dll", "*.exe",
 ]
-wheel.packages = {deepmd = "python/deepmd", dpa_adapt = "python/dpa_adapt"}
+wheel.packages = {deepmd = "src/python/deepmd", dpa_adapt = "src/python/dpa_adapt"}
 wheel.exclude = ["deepmd/_skills/**", "!deepmd/_skills/**/*.md", "!deepmd/_skills/**/*.lammps", "!deepmd/_skills/**/assets/*.py"]
 wheel.py-api = "py310"
 build-dir = "build/{wheel_tag}"
@@ -358,12 +359,12 @@ DP_ENABLE_PYTORCH = "1"
 [tool.isort]
 profile = "black"
 force_grid_wrap = 1
-src_paths = ["python", "."]
+src_paths = ["src/python", "."]
 
 [tool.ruff]
-src = ["python", "."]
+src = ["src/python", "."]
 extend-exclude = [
-    "cpp/third_party/**",
+    "src/cpp/third_party/**",
 ]
 
 [tool.ruff.format]
@@ -424,7 +425,7 @@ convention = "numpy"
 
 [tool.ruff.lint.flake8-tidy-imports]
 banned-module-level-imports = [
-    "deepmd.model",
+    "deepmd.execution.bindings.factory",
     "deepmd.execution.bindings.models",
     "torch",
 ]
@@ -436,23 +437,22 @@ banned-module-level-imports = [
 runtime-evaluated-base-classes = ["torch.nn.Module"]
 
 [tool.ruff.lint.extend-per-file-ignores]
-"python/deepmd/integrations/nvalchemi/**" = ["TID253"]
-"python/deepmd/model.py" = ["TID253"]
-"python/deepmd/execution/**" = ["TID253", "B905"]
-"python/deepmd/train/**" = ["TID253", "B905"]
-"python/deepmd/export/**" = ["TID253", "B905"]
-"python/deepmd/infer/session/{torch,loader}.py" = ["TID253", "B905"]
-"python/deepmd/infer/graph/{evaluator,inputs,neighbors,program,replay,verlet}.py" = ["TID253", "B905"]
+"src/python/deepmd/integrations/nvalchemi/**" = ["TID253"]
+"src/python/deepmd/execution/**" = ["TID253", "B905"]
+"src/python/deepmd/train/**" = ["TID253", "B905"]
+"src/python/deepmd/export/**" = ["TID253", "B905"]
+"src/python/deepmd/infer/session/{torch,loader}.py" = ["TID253", "B905"]
+"src/python/deepmd/infer/graph/{evaluator,inputs,neighbors,program,replay,verlet}.py" = ["TID253", "B905"]
 # Tests import the implementations they exercise directly.
 "tests/**" = ["ANN", "TID253"]
 "**/*.ipynb" = ["T20"]  # printing in a nb file is expected
-# Standalone examples and benchmarks import the runtime and print results.
-"benchmarks/*.py" = ["T20", "TID253"]
+# Standalone examples and kernel tools import the runtime and print results.
+"tools/kernels/*.py" = ["T20", "TID253"]
 "examples/**/*.py" = ["T20", "TID253"]
 
 [tool.coverage.paths]
-deepmd = ["python/deepmd", "*/site-packages/deepmd"]
-dpa_adapt = ["python/dpa_adapt", "*/site-packages/dpa_adapt"]
+deepmd = ["src/python/deepmd", "*/site-packages/deepmd"]
+dpa_adapt = ["src/python/dpa_adapt", "*/site-packages/dpa_adapt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python", "tests/integration"]
@@ -476,14 +476,16 @@ conflicts = [
 ]
 cache-keys = [
     { file = "pyproject.toml" },
+    { file = "README.md" },
+    { file = "LICENSE" },
     { file = "tools/build_backend/*.py" },
     { file = "CMakeLists.txt" },
     { file = "cmake/**/*" },
-    { file = "cpp/**/*" },
-    { file = "integrations/**/*" },
-    { file = "python/**/*.py" },
-    { file = "python/**/*.npz" },
-    { file = "python/**/*.json" },
+    { file = "src/cpp/**/*" },
+    { file = "src/integrations/**/*" },
+    { file = "src/python/**/*.py" },
+    { file = "src/python/**/*.npz" },
+    { file = "src/python/**/*.json" },
     { file = "CITATIONS.bib" },
     { file = "skills/**/*" },
     { file = "examples/quickstart/*" },
@@ -504,7 +506,16 @@ cache-keys = [
     { env = "CUDA_VERSION" },
     { env = "CUDAToolkit_ROOT" },
     { env = "CUDA_HOME" },
+    { env = "CUDACXX" },
+    { env = "CUDAHOSTCXX" },
+    { env = "CUDAARCHS" },
     { env = "TORCH_CUDA_ARCH_LIST" },
+    { env = "ROCM_ROOT" },
+    { env = "ROCM_PATH" },
+    { env = "HIPCXX" },
+    { env = "HIPFLAGS" },
+    { env = "HIP_HIPCC_FLAGS" },
+    { env = "PYTORCH_ROCM_ARCH" },
     { env = "PYTORCH_VERSION" },
     { env = "PYTORCH_ROOT" },
 ]

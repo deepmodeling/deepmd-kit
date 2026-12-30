@@ -22,15 +22,20 @@ from deepmd.dpmodel.serialization import (
     load_dp_model,
     save_dp_model,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.bindings.records import (
+    restore_neighborhood,
+)
+from deepmd.execution.programs.archive import (
+    read_archive,
+)
 from deepmd.execution.programs.capabilities import (
     check_graph_trace_torch_version,
 )
 from deepmd.execution.programs.contract import (
     graph_edge_dtype,
-)
-from deepmd.export.archive import (
-    read_archive,
-    restore_neighborhood,
 )
 from deepmd.export.metadata import (
     Communication,
@@ -51,17 +56,14 @@ from deepmd.export.tracing import (
 from deepmd.infer.session.torch import (
     InferenceSession,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.bounded_descriptors import (
+from ...cases.models.bounded_descriptors import (
     DPA2_CONFIG,
 )
-from ...cases.dpa1 import (
+from ...cases.models.dpa1 import (
     DPA1_CONFIG,
 )
-from ...cases.infer.dpa4_fixtures import (
+from ...cases.models.dpa4 import (
     dpa4_model_config,
     four_atom_spin_inputs,
 )
@@ -78,7 +80,7 @@ def _build_dpa1_data(config: dict | None = None) -> dict:
     config : dict, optional
         Model config to build from.  Defaults to ``DPA1_CONFIG``.
     """
-    from deepmd.dpmodel.model import (
+    from deepmd.config.factory import (
         get_model,
     )
 
@@ -187,7 +189,7 @@ def test_requires_artifact_metadata(
 
 def test_mesh_graph_signature_preserves_static_inputs() -> None:
     """The conditional mesh graph keeps the source CSR and optional parameter slots."""
-    from ...cases.long_range import (
+    from ...cases.models.long_range import (
         _periodic_model,
     )
 
@@ -221,7 +223,7 @@ def test_checkpoint_export_through_portable_record(tmp_path: Path) -> None:
         DeepPot,
     )
 
-    from ...cases.checkpoints import (
+    from ...cases.training.checkpoints import (
         _build_model_and_params,
     )
 
@@ -318,7 +320,7 @@ def test_dpa4_through_dp_preserves_graph(tmp_path: Path) -> None:
         DeepPot,
     )
 
-    from ...cases.water_model import (
+    from ...cases.models.water_model import (
         _write_checkpoint,
     )
 
@@ -415,7 +417,7 @@ def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
 
 def test_virtual_spin_metadata() -> None:
     """The virtual-site displacement scale belongs to the physical spin model."""
-    from ...cases.virtual_spin import (
+    from ...cases.models.virtual_spin import (
         SPIN_DATA,
     )
 
@@ -437,7 +439,7 @@ def test_native_spin_auto_pte_preserves_full_graph(tmp_path: Path) -> None:
         DeepPot,
     )
 
-    from ...cases.native_spin import (
+    from ...cases.models.native_spin import (
         _build_native_spin_model_cpu,
     )
 

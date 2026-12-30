@@ -23,12 +23,12 @@ jobs:
           path: lammps-headers
           sparse-checkout: src
       - run: |
-          echo 'configure_file(integrations/lammps/deepmd_version.h.in "$ENV{RUNNER_TEMP}/deepmd_version.h" @ONLY)' > "$RUNNER_TEMP/version.cmake"
+          echo 'configure_file(src/integrations/lammps/deepmd_version.h.in "$ENV{RUNNER_TEMP}/deepmd_version.h" @ONLY)' > "$RUNNER_TEMP/version.cmake"
           cmake -P "$RUNNER_TEMP/version.cmake"
           c++ -std=c++17 -fsyntax-only -DLMPPLUGIN -DLAMMPS_VERSION_NUMBER=${{ matrix.version }} \
-            -I"$RUNNER_TEMP" -Icpp/include \
+            -I"$RUNNER_TEMP" -Isrc/cpp/include \
             -Ilammps-headers/src -Ilammps-headers/src/STUBS -Ilammps-headers/src/EXTRA-FIX \
-            integrations/lammps/{pair_base,pair_deepmd,pair_deepspin,compute_deeptensor_atom}.cpp
+            src/integrations/lammps/{pair_base,pair_deepmd,pair_deepspin,compute_deeptensor_atom}.cpp
   buildcc:
     name: Build C++
     runs-on: ubuntu-22.04

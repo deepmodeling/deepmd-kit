@@ -53,7 +53,7 @@ Interactions and physical properties
   :cite:p:`Wang_ApplPhysLett_2019_v114_p244101` and the NLH screening
   function :cite:p:`Nordlund_PhysRevA_2025_v111_p32818,Nordlund_PhysRevA_2025_v112_p59901`.
   DeePMD-kit fits its own coefficients to the reference data
-  :cite:p:`Nordlund_Zenodo_2024_v1`. See :doc:`model/dpa4` for attribution
+  :cite:p:`Nordlund_Zenodo_2024_v1`. See :doc:`model/representations/dpa4` for attribution
   and modifications.
 * DPRc range correction :cite:p:`Zeng_JChemTheoryComput_2021_v17_p6993`.
 * DeepSPIN with virtual atoms :cite:p:`Yang_PhysRevB_2024_v110_p64427`.

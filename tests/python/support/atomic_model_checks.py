@@ -12,7 +12,7 @@ from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 
-from ...cases.graphs import (
+from ...cases.data.graphs import (
     FixedNeighbors,
 )
 from ...cases.seed import (

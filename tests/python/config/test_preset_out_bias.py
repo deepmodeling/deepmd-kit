@@ -10,19 +10,21 @@ from pathlib import (
 import numpy as np
 
 from deepmd.config.output_bias import (
-    REFERENCE_CHARGE_SPIN_KEY,
-    REFERENCE_SPIN_KEY,
     bundled_preset_out_bias_tables,
-    check_preset_out_bias,
     load_preset_out_bias_table,
     normalize_preset_out_bias,
+    resolve_preset_out_bias_tables,
+)
+from deepmd.dpmodel.elements.output_bias import (
+    REFERENCE_CHARGE_SPIN_KEY,
+    REFERENCE_SPIN_KEY,
+    check_preset_out_bias,
     override_assigned_bias,
     preset_out_bias_rows,
     recover_nonfinite_preset_bias,
     remap_preset_out_bias,
-    resolve_preset_out_bias_tables,
 )
-from deepmd.config.type_map import (
+from deepmd.dpmodel.elements.type_map import (
     get_index_between_two_maps,
 )
 

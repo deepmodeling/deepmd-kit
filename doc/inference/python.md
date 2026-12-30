@@ -75,10 +75,10 @@ The first three outputs always follow this order for an energy model.
 Use the [cell volume and sign convention](../test/test.md#evaluate-stress) to convert the virial to stress. Additional outputs follow in this order when present.
 
 - `atomic=True` adds atomic energies `(B, N, 1)` and atomic virials `(B, N, 9)`. These are model contributions. Dividing a frame total by the number of real atoms gives the average per atom.
-- A [spin model](../model/train-energy-spin.md) takes `spin` in $\mu_B$ with shape `(B, N, 3)` and adds magnetic forces in eV/$\mu_B$ with shape `(B, N, 3)` and a magnetic-site mask `(B, N, 1)`. Use only sites selected by the mask.
-- If `model.supports_hessian` is true, `hessian=True` requests the [energy Hessian](../model/train-energy-hessian.md) in eV/Å². It comes last, with shape `(B, 3*N, 3*N)` and both axes ordered by atom, then $x,y,z$. Models with `model.has_hessian` return it by default.
+- A [spin model](../model/outputs/spin.md) takes `spin` in $\mu_B$ with shape `(B, N, 3)` and adds magnetic forces in eV/$\mu_B$ with shape `(B, N, 3)` and a magnetic-site mask `(B, N, 1)`. Use only sites selected by the mask.
+- If `model.supports_hessian` is true, `hessian=True` requests the [energy Hessian](../model/outputs/hessian.md) in eV/Å². It comes last, with shape `(B, 3*N, 3*N)` and both axes ordered by atom, then $x,y,z$. Models with `model.has_hessian` return it by default.
 
-Supply any [additional model inputs](embedding.md#supply-model-conditions) required by the selected task. Use `DeepPopulation` for [atomic electron populations](../model/train-fitting-population.md#predict-populations) and `DeepDensity` for [electron density at query points](../model/train-fitting-density.md#predict-on-a-grid).
+Supply any [additional model inputs](embedding.md#supply-model-conditions) required by the selected task. Use `DeepPopulation` for [atomic electron populations](../model/outputs/population.md#predict-populations) and `DeepDensity` for [electron density at query points](../model/outputs/density.md#predict-on-a-grid).
 
 Reuse the model across frames. Give each concurrent worker its own instance. The `with` block releases the model's resources on exit. Call `model.close()` explicitly if you manage its lifetime yourself.
 
@@ -110,7 +110,7 @@ The `"vesin"` and `"nv"` searches require CPU or NVIDIA CUDA tensors and the cor
 
 ### Bounded neighborhoods
 
-For models with a neighbor limit such as [SE-A](../model/train-se-e2-a.md), set `nlist_backend` and leave `neighbor_graph_method` at its default.
+For models with a neighbor limit such as [SE-A](../model/representations/se-e2-a.md), set `nlist_backend` and leave `neighbor_graph_method` at its default.
 
 | `nlist_backend` | Search                                                                                                                 |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------- |
@@ -123,6 +123,6 @@ Bounded spin and grid models use the native search by default. With an external 
 
 ### Full neighborhoods
 
-For models such as [DPA4](../model/dpa4.md) and [DPA4C](../model/dpa4c.md), set `neighbor_graph_method`. Leave `nlist_backend` at its default and omit `neighbor_list`.
+For models such as [DPA4](../model/representations/dpa4.md) and [DPA4C](../model/representations/dpa4c.md), set `neighbor_graph_method`. Leave `nlist_backend` at its default and omit `neighbor_list`.
 
 The default `"auto"` selects a search for the device and frame count. Explicit choices are `"vesin"`, `"nv"` (NVALCHEMI), `"cell"`, `"ase"` and `"dense"`. The `"cell"` search runs on the CPU. The `"dense"` search checks every pair and can exhaust memory on large systems. See [NVALCHEMI](../third-party/nvalchemi.md) for batched dynamics and relaxation.

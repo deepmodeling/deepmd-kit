@@ -11,7 +11,7 @@ from deepmd.execution.runtime import (
     env,
 )
 
-from ...cases.vacuum import (
+from ...cases.models.vacuum import (
     make_model,
 )
 

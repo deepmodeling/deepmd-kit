@@ -64,7 +64,7 @@ Linux, C++ standard library ABI flag with the running package.
 
 ```bash
 python - <<'PY'
-from deepmd.env import GLOBAL_CONFIG, SHARED_LIB_DIR
+from deepmd.execution.runtime.build import GLOBAL_CONFIG, SHARED_LIB_DIR
 import torch
 
 print("Directory", SHARED_LIB_DIR)
@@ -84,7 +84,7 @@ On Linux, check dependencies with the active PyTorch libraries available.
 On macOS use `otool -L` on the installed library.
 
 ```bash
-dp_lib=$(python -c 'from deepmd.env import SHARED_LIB_DIR; print(SHARED_LIB_DIR)')
+dp_lib=$(python -c 'from deepmd.execution.runtime.build import SHARED_LIB_DIR; print(SHARED_LIB_DIR)')
 torch_lib=$(python -c 'import torch; print(torch.__path__[0] + "/lib")')
 LD_LIBRARY_PATH="$torch_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$dp_lib/libdeepmd_op_pt.so"
 ```

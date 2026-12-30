@@ -14,17 +14,17 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from ...cases import (
+from ...cases.data import (
     water,
 )
 from . import (
     constants,
 )
+from .launch import (
+    run_mpi_model_deviation,
+)
 from .models import (
     MODEL_DIR,
-)
-from .mpi import (
-    run_mpi_model_deviation,
 )
 from .pair import (
     CENTROID_ORDER,

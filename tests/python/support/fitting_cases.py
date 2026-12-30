@@ -14,7 +14,7 @@ from deepmd.dpmodel import (
     fitting,
 )
 
-from ...cases.neighbor_lists import (
+from ...cases.data.neighbor_lists import (
     TestCaseSingleFrameWithNlist,
 )
 from ...cases.seed import (

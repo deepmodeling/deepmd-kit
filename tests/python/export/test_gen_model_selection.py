@@ -19,7 +19,7 @@ def generator(monkeypatch, tmp_path):
         serialization,
     )
 
-    from ...cases.infer import gen_dpa4c_long_range as module
+    from ...cases.deployment.generators import gen_dpa4c_long_range as module
 
     calls = {"graph": [], "compressed": [], "mesh": [], "metadata": [], "reference": []}
     monkeypatch.setattr(module, "prepare_runtime", lambda: None)

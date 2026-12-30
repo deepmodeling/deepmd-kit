@@ -60,7 +60,10 @@ from nvalchemi.neighbors import (
 from deepmd.dpmodel.serialization import (
     save_dp_model,
 )
-from deepmd.execution.neighbor.nv_nlist import (
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.neighbor.nvalchemi.runtime import (
     is_nv_available,
 )
 from deepmd.execution.runtime import (
@@ -95,22 +98,19 @@ from deepmd.integrations.nvalchemi.matrix_graph import (
     GraphBatch,
     MatrixGraph,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.bounded_descriptors import (
+from ...cases.models.bounded_descriptors import (
     DPA1_CONFIG,
 )
-from ...cases.canonical import (
+from ...cases.models.canonical import (
     _CONFIG,
     _model,
 )
-from ...cases.dpa4c import (
+from ...cases.models.dpa4c import (
     _compressed_config,
 )
-from ...cases.long_range import _config as long_range_config
-from ...cases.water_model import (
+from ...cases.models.long_range import _config as long_range_config
+from ...cases.models.water_model import (
     _write_checkpoint,
 )
 

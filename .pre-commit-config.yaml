@@ -1,4 +1,4 @@
-exclude: ^cpp/third_party/(?!README\.md$)
+exclude: ^src/cpp/third_party/(?!README\.md$)
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
@@ -131,11 +131,11 @@ repos:
         language: pygrep
         entry: DeepMD|DeepMd|Pytorch|Numpy|Github|Lammps|I-Pi|I-PI|i-Pi
         # The host and its tests use the PairDeepMD and Lammps identifiers.
-        exclude: ^(\.pre-commit-config\.yaml|integrations/lammps/.*\.(cpp|h)|tests/integration/lammps/.*\.py)$
+        exclude: ^(\.pre-commit-config\.yaml|src/integrations/lammps/.*\.(cpp|h)|tests/integration/lammps/.*\.py)$
   # Tensor and array construction
   - repo: https://github.com/pylint-dev/pylint/
     rev: v4.0.6
     hooks:
       - id: pylint
         entry: env PYTHONPATH=tools/lint pylint
-        files: ^python/
+        files: ^(src/python|tools/kernels)/

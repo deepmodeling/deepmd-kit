@@ -1,6 +1,6 @@
 ignore:
   - "tests/**"
-  - "cpp/third_party/**"
+  - "src/cpp/third_party/**"
 coverage:
   status:
     project:
@@ -19,37 +19,37 @@ component_management:
     - component_id: module_python
       name: Python
       paths:
-        - python/**
+        - src/python/**
     - component_id: module_op
       name: PyTorch operators
       paths:
-        - cpp/ops/torch/**
+        - src/cpp/ops/torch/**
     - component_id: module_core
       name: Core
       paths:
-        - cpp/ops/core/**
-        - cpp/ops/runtime/**
+        - src/cpp/ops/core/**
+        - src/cpp/ops/runtime/**
     - component_id: module_runtime
       name: Runtime
       paths:
-        - cpp/runtime/**
+        - src/cpp/runtime/**
     - component_id: module_headers
       name: SDK headers
       paths:
-        - cpp/include/deepmd/**
+        - src/cpp/include/deepmd/**
     - component_id: module_cpp
       name: C++ API
       paths:
-        - cpp/api/cc/**
+        - src/cpp/api/cc/**
     - component_id: module_c
       name: C API
       paths:
-        - cpp/api/c/**
+        - src/cpp/api/c/**
     - component_id: module_lammps
       name: LAMMPS
       paths:
-        - integrations/lammps/**
+        - src/integrations/lammps/**
     - component_id: module_ipi
       name: i-PI
       paths:
-        - integrations/ipi/**
+        - src/integrations/ipi/**

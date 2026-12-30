@@ -26,9 +26,19 @@ from deepmd.cli.main import (
 from deepmd.config.compat import (
     update_deepmd_input,
 )
+from deepmd.config.input import (
+    normalize,
+)
 from deepmd.dpmodel.model.base_model import BaseModel as DPBaseModel
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.bindings.records import (
+    deserialize_export_model,
+    serialize_model,
 )
 from deepmd.execution.bindings.state import (
     ModelState,
@@ -38,10 +48,6 @@ from deepmd.execution.kernels.dpa4c import (
 )
 from deepmd.execution.runtime.batch_size import (
     AutoBatchSize,
-)
-from deepmd.export.archive import (
-    deserialize_export_model,
-    serialize_model,
 )
 from deepmd.export.serialization import (
     deserialize_to_file,
@@ -54,15 +60,9 @@ from deepmd.infer import (
 from deepmd.infer.session.torch import (
     InferenceSession,
 )
-from deepmd.model import (
-    get_model,
-)
-from deepmd.utils.argcheck import (
-    normalize,
-)
 
 from ...cases.paths import (
-    CASES,
+    REFERENCE,
 )
 
 # A small fp64 DPA4 conditioned on the frame charge state, with a frame and an
@@ -636,7 +636,7 @@ def test_graph_descriptors_and_tensor_fittings(
     real = _ATYPES >= 0
     np.testing.assert_array_equal(actual[0][~real], 0.0)
     np.testing.assert_array_equal(actual[1][~real], 0.0)
-    with np.load(CASES / "reference" / "embedding_reference.npz") as reference:
+    with np.load(REFERENCE / "embedding_reference.npz") as reference:
         expected = tuple(
             reference[f"{descriptor['type']}_{name}"]
             for name in ("descriptor", "atomic_feature", "structural_feature")
@@ -774,6 +774,7 @@ def test_portable_charge_route_and_constants(tmp_path, monkeypatch):
         canonical,
     )
     from deepmd.execution.programs.contract import (
+        CanonicalStatus,
         resolve_canonical_lower,
     )
     from deepmd.export.snapshot import (
@@ -788,16 +789,18 @@ def test_portable_charge_route_and_constants(tmp_path, monkeypatch):
     model.atomic_model.descriptor.enable_compression(1.4, table_stride_1=0.01)
     frozen_path = os.path.join(tmp_path, "compressed.pt2")
     data = {"model": model.serialize()}
-    with monkeypatch.context() as route:
+    with monkeypatch.context() as patch:
         target = torch.device("cuda")
-        assert canonical.canonical_model_eligible(model, device=target)
         for available in (True, False):
-            route.setattr(
+            patch.setattr(
                 canonical, "op_available", lambda available=available: available
             )
-            assert resolve_canonical_lower(model, device=target).evaluator == (
-                "dpa4c" if available else None
-            )
+            route = resolve_canonical_lower(model, device=target)
+            assert route.evaluator == ("dpa4c" if available else None)
+            if not available:
+                assert route.status is CanonicalStatus.FALLBACK
+                assert route.reason is not None
+                assert "dpa4c_canonical_compress_energy_force" in route.reason
             snapshot = resolve_export(frozen_path, data, "auto", device=target)
             assert snapshot.lower_kind == ("dpa_canonical" if available else "graph")
     monkeypatch.setattr(canonical, "op_available", lambda: False)

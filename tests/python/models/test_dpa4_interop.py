@@ -13,21 +13,21 @@ import torch
 from deepmd.config.compat import (
     update_deepmd_input,
 )
+from deepmd.config.input import (
+    normalize,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.bindings.models import (
     BaseModel,
 )
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.model import (
-    get_model,
-)
 from deepmd.train.update.hybrid_muon import (
     HybridMuonOptimizer,
     parameter_roles,
-)
-from deepmd.utils.argcheck import (
-    normalize,
 )
 
 _DPA4_RAW_CONFIG = {

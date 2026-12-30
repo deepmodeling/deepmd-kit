@@ -20,8 +20,14 @@ from deepmd.dpmodel.neighbor.exclusions import (
 from deepmd.dpmodel.serialization import (
     deserialize_model,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.bindings.models import (
     EnergyModel,
+)
+from deepmd.execution.bindings.records import (
+    serialize_model,
 )
 from deepmd.execution.descriptors import (
     DescrptDPA1,
@@ -39,9 +45,6 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.cxx_op import (
     ENABLE_CUSTOMIZED_OP,
 )
-from deepmd.export.archive import (
-    serialize_model,
-)
 from deepmd.export.compress import (
     compress_file,
     compress_model,
@@ -53,11 +56,8 @@ from deepmd.export.serialization import (
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.bounded_descriptors import (
+from ...cases.models.bounded_descriptors import (
     DPA2_CONFIG,
 )
 from ...cases.seed import (

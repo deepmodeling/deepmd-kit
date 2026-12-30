@@ -90,11 +90,11 @@ def test_auxiliary_potential(
     """Before training, the selected energy, force and virial survive joint setup."""
     import torch
 
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
     from deepmd.execution.bindings.state import (
         ModelState,
-    )
-    from deepmd.model import (
-        get_model,
     )
     from deepmd.train.prepare.finetune import (
         transfer_finetune_weights,

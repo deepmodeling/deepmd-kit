@@ -11,10 +11,10 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from ...cases.infer import (
+from ...cases.deployment.generators import (
     gen_common,
 )
-from ...cases.infer.gen_common import (
+from ...cases.deployment.generators.gen_common import (
     derive_pair_exclude_pt2,
     reuse_pt2,
 )
@@ -48,7 +48,7 @@ def _fixture_archive(
     from deepmd.dpmodel.serialization import (
         model_to_array_records,
     )
-    from deepmd.export.archive import (
+    from deepmd.execution.programs.archive import (
         write_pt2_entries,
     )
 
@@ -138,10 +138,10 @@ def test_pair_exclusion_changes_only_metadata(tmp_path, in_place):
 @pytest.mark.parametrize("exclude_types", [[], [[0, 1]]])
 def test_dpa1_serialization_keeps_pair_exclusion_metadata(exclude_types):
     pytest.importorskip("torch")
-    from deepmd.dpmodel.model import (
+    from deepmd.config.factory import (
         get_model,
     )
-    from deepmd.export.archive import (
+    from deepmd.execution.bindings.records import (
         deserialize_export_model,
     )
     from deepmd.export.metadata import (

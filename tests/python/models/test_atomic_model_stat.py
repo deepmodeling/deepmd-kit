@@ -11,6 +11,9 @@ from typing import (
 import numpy as np
 import pytest
 
+from deepmd.config.factory import (
+    get_model,
+)
 from deepmd.data.stat_file import (
     StatFileSpec,
     open_stat_file,
@@ -29,7 +32,6 @@ from deepmd.dpmodel.fitting import (
 )
 from deepmd.dpmodel.model import (
     BaseModel,
-    get_model,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,

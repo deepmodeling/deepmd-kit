@@ -19,7 +19,7 @@ from deepmd.dpmodel.output_def import (
     check_deriv,
 )
 
-from ...cases.graphs import (
+from ...cases.data.graphs import (
     FixedNeighbors,
 )
 from ...cases.seed import (

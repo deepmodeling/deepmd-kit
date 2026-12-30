@@ -4,14 +4,14 @@ Compression tabulates eligible embedding networks so that an inference program c
 
 ## Choose a compatible model
 
-| Model and destination                                                                                    | Effect of compression                                                                                                                               |
-| -------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A portable model such as SE-A that supports tabulation in NumPy                                          | NumPy evaluates the tabulated embeddings                                                                                                            |
-| A bounded-neighborhood export (`.pte` or `.pt2`) or a [DPA-2](../model/dpa2.md#model-compression) export | The archive stores tables for conversion. Its inference program evaluates the original embedding networks                                           |
-| A full-neighborhood [DPA-1](../model/train-se-atten.md#model-compression) export                         | The program uses the tables with zero attention layers. With attention, it evaluates the original networks and stores the type table for conversion |
-| A [DPA4C](../model/dpa4c.md#model-compression) export                                                    | The program uses the radial tables. Check the model and target requirements before export                                                           |
+| Model and destination                                                                                                    | Effect of compression                                                                                                                               |
+| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A portable model such as SE-A that supports tabulation in NumPy                                                          | NumPy evaluates the tabulated embeddings                                                                                                            |
+| A bounded-neighborhood export (`.pte` or `.pt2`) or a [DPA-2](../model/representations/dpa2.md#model-compression) export | The archive stores tables for conversion. Its inference program evaluates the original embedding networks                                           |
+| A full-neighborhood [DPA-1](../model/representations/dpa1.md#model-compression) export                                   | The program uses the tables with zero attention layers. With attention, it evaluates the original networks and stores the type table for conversion |
+| A [DPA4C](../model/representations/dpa4c.md#model-compression) export                                                    | The program uses the radial tables. Check the model and target requirements before export                                                           |
 
-Compression preserves the selected neighborhood. [DPA4 and DPA4.5](../model/dpa4.md) do not support this operation. For eligible checkpoints, add `--compress` to [`dp freeze`](freeze.md) to tabulate while exporting. Select the task at freeze time for a multi-task checkpoint.
+Compression preserves the selected neighborhood. [DPA4 and DPA4.5](../model/representations/dpa4.md) do not support this operation. For eligible checkpoints, add `--compress` to [`dp freeze`](freeze.md) to tabulate while exporting. Select the task at freeze time for a multi-task checkpoint.
 
 ## Tabulate an existing model
 
@@ -54,6 +54,6 @@ p_l(t) = y(x_l) + y'(x_l)t + \tfrac12 y''(x_l)t^2
 
 The remaining three coefficients solve $p_l(h)=y(x_{l+1})$, $p_l'(h)=y'(x_{l+1})$ and $p_l''(h)=y''(x_{l+1})$. Adjacent polynomials therefore match in value, slope and curvature. Between knots the interpolation is approximate.
 
-A fused implementation can combine interpolation with the next matrix product. For [SE-A](../model/train-se-e2-a.md), the product $\mathcal G^\mathsf{T}\mathcal R$ is a sum of outer products of the embedding and environment rows. Accumulating a row as soon as it is evaluated avoids storing the entire embedding matrix. The performance benefit depends on the actual inference program and hardware.
+A fused implementation can combine interpolation with the next matrix product. For [SE-A](../model/representations/se-e2-a.md), the product $\mathcal G^\mathsf{T}\mathcal R$ is a sum of outer products of the embedding and environment rows. Accumulating a row as soon as it is evaluated avoids storing the entire embedding matrix. The performance benefit depends on the actual inference program and hardware.
 
 This explanation is adapted from Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

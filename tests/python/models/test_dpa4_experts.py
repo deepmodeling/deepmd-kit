@@ -13,13 +13,12 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.checkpoint import (
-    load_model_state,
-    select_checkpoint_head,
-)
 from deepmd.cli.main import (
     main,
     parse_args,
+)
+from deepmd.config.input import (
+    normalize,
 )
 from deepmd.config.multi_task import (
     preprocess_shared_params,
@@ -40,11 +39,19 @@ from deepmd.dpmodel.nn.expert_linear import (
 from deepmd.dpmodel.nn.expert_route import (
     frame_states,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+    restore_model_state,
+)
 from deepmd.execution.bindings.models import (
     BaseModel,
 )
 from deepmd.execution.bindings.state import (
     ModelState,
+)
+from deepmd.execution.checkpoint import (
+    load_model_state,
+    select_checkpoint_head,
 )
 from deepmd.execution.programs.tracing import (
     model_structure_key,
@@ -61,10 +68,6 @@ from deepmd.export.serialization import (
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.model import (
-    get_model,
-    restore_model_state,
-)
 from deepmd.train.prepare.bias import (
     change_bias,
 )
@@ -74,14 +77,11 @@ from deepmd.train.prepare.moe_merge import (
 from deepmd.train.update.hybrid_muon import (
     parameter_roles,
 )
-from deepmd.utils.argcheck import (
-    normalize,
-)
 
-from ...cases.infer.dpa4_fixtures import (
+from ...cases.models.dpa4 import (
     dpa4_model_config,
 )
-from ..execution.compile_utils import (
+from ..execution.programs.compile_utils import (
     REQUIRES_SUPPORTED_COMPILE,
 )
 

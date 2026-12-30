@@ -10,7 +10,7 @@ from numpy.typing import (
     ArrayLike,
 )
 
-from ...cases import (
+from ...cases.data import (
     water,
 )
 from . import (
@@ -21,6 +21,18 @@ from . import (
 NIO_COORD = water.COORD[[0, 1, 4, 5]]
 NIO_SPIN = np.array([[0, 0, 1.2737], [0, 0, 1.2737], [0, 0, 0], [0, 0, 0]])
 NIO_TYPES = np.array([1, 1, 2, 2])
+
+# Three Ni sites with independent moments and three nonmagnetic O sites.
+MAGNETIC_COORD = np.array(
+    [
+        [1.0, 1.0, 1.0],
+        [3.2, 1.4, 1.1],
+        [1.3, 1.8, 1.0],
+        [0.4, 1.2, 1.6],
+        [3.6, 2.0, 1.3],
+        [3.4, 0.7, 1.7],
+    ]
+)
 
 ZBL_COORD = np.array(
     [
@@ -73,6 +85,24 @@ def write_lmp_data(
             for atom in range(1, len(coord) + 1):
                 speed = 150.0 if atom == migrating_atom else 0.0
                 stream.write(f"{atom} {speed} 0 0\n")
+
+
+def write_magnetic_data(
+    path: Path,
+    box: np.ndarray,
+    coord: np.ndarray,
+    *,
+    magnitude: float = 0.0,
+    migrating_atom: int | None = None,
+) -> None:
+    """Set the first Ni moment along an off-axis direction, keeping the others fixed."""
+    spin = np.zeros((6, 3))
+    spin[0] = magnitude * np.array([2.0, -1.0, 2.0]) / 3.0
+    spin[1] = [-0.07, 0.09, 0.03]
+    spin[2] = [0.02, -0.06, 0.08]
+    write_lmp_data(
+        box, coord, [1, 1, 1, 2, 2, 2], path, spin=spin, migrating_atom=migrating_atom
+    )
 
 
 def write_water(directory: Path, *, extra_type: bool) -> dict[str, Path]:

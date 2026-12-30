@@ -9,6 +9,10 @@ import unittest
 import numpy as np
 import torch
 
+from deepmd.config.factory import get_model as reference_model
+from deepmd.config.input import (
+    normalize,
+)
 from deepmd.dpmodel.descriptor.unimol import (
     UNIMOL_ELEMENTS,
 )
@@ -17,45 +21,41 @@ from deepmd.dpmodel.descriptor.unimol import (
     unimol_vocabulary,
 )
 from deepmd.dpmodel.model import BaseModel as ReferenceModel
-from deepmd.dpmodel.model import get_model as reference_model
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.bindings.models import (
     BaseModel,
     UniMolPretrainModel,
 )
+from deepmd.execution.bindings.unimol import (
+    apply_unimol_backbone,
+    split_unimol_state_dict,
+)
 from deepmd.execution.graph import (
     forward_graph,
+)
+from deepmd.execution.programs.archive import (
+    load_pte,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.export.archive import (
-    load_pte,
-)
 from deepmd.export.serialization import (
     deserialize_to_file,
-)
-from deepmd.model import (
-    get_model,
 )
 from deepmd.train.loss.unimol import (
     UniMolLoss,
 )
-from deepmd.utils.argcheck import (
-    normalize,
-)
-from deepmd.utils.unimol_checkpoint import (
-    apply_unimol_backbone,
-    split_unimol_state_dict,
-)
 
 from ...cases.paths import (
-    CASES,
+    REFERENCE,
 )
 from ..export.export_helpers import (
     check_graph_program,
 )
 
-GOLDEN = CASES / "reference" / "unimol_v1_golden.npz"
+GOLDEN = REFERENCE / "unimol_v1_golden.npz"
 SMALL = {"layers": 2, "dim": 32, "ffn": 64, "heads": 4, "vocab": 31}
 
 
@@ -552,7 +552,7 @@ class TestUniMolTraining(unittest.TestCase):
 
         import lmdb
 
-        from deepmd.utils.unimol_data import (
+        from deepmd.data.lmdb.unimol import (
             convert_unimol_lmdb,
         )
 

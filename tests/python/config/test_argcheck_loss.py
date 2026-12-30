@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import pytest
 
-from deepmd.utils.argcheck import (
+from deepmd.config.arguments.loss import (
     loss_args,
 )
 

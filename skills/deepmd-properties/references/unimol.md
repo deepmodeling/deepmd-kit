@@ -96,8 +96,8 @@ a fresh directory. The input contains Python pickles, which can run
 code when loaded.
 
 ```bash
-python -m deepmd.utils.unimol_data ligands/train.lmdb training.lmdb
-python -m deepmd.utils.unimol_data ligands/valid.lmdb validation.lmdb
+python -m deepmd.data.lmdb.unimol ligands/train.lmdb training.lmdb
+python -m deepmd.data.lmdb.unimol ligands/valid.lmdb validation.lmdb
 ```
 
 Use the output directories in `training_data.systems` and
@@ -123,7 +123,7 @@ To read a local released Uni-Mol v1 encoder, match the presence of
 hydrogen atoms in your data to the chosen weights.
 
 ```python
-from deepmd.utils.unimol_checkpoint import descriptor_from_unimol_checkpoint
+from deepmd.execution.bindings.unimol import descriptor_from_unimol_checkpoint
 
 descriptor = descriptor_from_unimol_checkpoint("mol_pre_all_h_220816.pt")
 ```

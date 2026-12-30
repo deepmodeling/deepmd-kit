@@ -24,7 +24,7 @@ from deepmd.dpmodel.model.ener_model import (
     EnergyModel,
 )
 
-from ...cases.vacuum_reference import (
+from ...cases.models.vacuum_reference import (
     BIAS,
     TYPE_MAP,
 )

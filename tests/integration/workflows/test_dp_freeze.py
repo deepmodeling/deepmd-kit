@@ -12,25 +12,25 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.checkpoint import (
-    load_model_state,
-    select_checkpoint_head,
-)
 from deepmd.cli.main import (
     main,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
+    restore_model_state,
 )
 from deepmd.execution.bindings.state import (
     ModelState,
 )
+from deepmd.execution.checkpoint import (
+    load_model_state,
+    select_checkpoint_head,
+)
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.model import (
-    get_model,
-    restore_model_state,
-)
 
-from ...cases.se_e2_a import (
+from ...cases.models.se_e2_a import (
     model_se_e2_a,
 )
 
@@ -38,7 +38,7 @@ from ...cases.se_e2_a import (
 @pytest.fixture(scope="module")
 def bounded_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Train on two six-atom frames and validate on three H-O-H frames."""
-    from ...cases.training import (
+    from ...cases.training.config import (
         _create_small_system,
         _make_config,
     )
@@ -244,7 +244,7 @@ def test_dpa4_variant_default_freeze_is_multi_rank(
     tmp_path: Path, native_spin: bool
 ) -> None:
     """Preserve the recorded contacts, graph communication and atomic derivatives."""
-    from ...cases.bridging import (
+    from ...cases.models.bridging import (
         ZBL_CONFIG,
     )
 

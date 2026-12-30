@@ -35,10 +35,10 @@ from deepmd.train.loss.unimol_transform import (
 )
 
 from ...cases.paths import (
-    CASES,
+    REFERENCE,
 )
 
-GOLDEN = CASES / "reference" / "unimol_v1_golden.npz"
+GOLDEN = REFERENCE / "unimol_v1_golden.npz"
 SEED, EPOCH, INDICES = 1, 1, [0, 1]
 SMALL = {"layers": 2, "dim": 32, "ffn": 64, "heads": 4, "k": 128, "vocab": 31}
 

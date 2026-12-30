@@ -17,7 +17,7 @@ from deepmd.dpmodel.neighbor.nlist import (
     apply_pair_exclusion_nlist,
 )
 
-from ...cases.neighbor_lists import (
+from ...cases.data.neighbor_lists import (
     TestCaseSingleFrameWithNlist,
     TestCaseSingleFrameWithNlistWithVirtual,
 )

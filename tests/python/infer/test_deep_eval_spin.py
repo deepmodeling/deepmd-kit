@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.model import get_model as get_model_dp
+from deepmd.config.factory import get_model as get_model_dp
 from deepmd.execution.bindings.models import (
     SpinModel,
 )
@@ -33,14 +33,14 @@ from deepmd.infer.session.torch import (
     InferenceSession,
 )
 
-from ...cases.spin import (
+from ...cases.models.spin import (
     ATYPE,
     BOX,
     COORD,
     SPIN,
     SPIN_CONFIG,
 )
-from ...cases.virtual_spin import (
+from ...cases.models.virtual_spin import (
     SPIN_DPA3_DATA,
 )
 from .metadata import (

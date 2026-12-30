@@ -11,8 +11,8 @@ from dargs import (
 from deepmd.cli.main import (
     main,
 )
-from deepmd.utils import (
-    argcheck,
+from deepmd.config.arguments.plugin import (
+    ArgsPlugin,
 )
 
 
@@ -31,7 +31,7 @@ def test_training_input_json(
 
 def test_nested_plugin_defaults() -> None:
     """One definition serves all nested uses without sharing mutable defaults."""
-    plugins = argcheck.ArgsPlugin()
+    plugins = ArgsPlugin()
     revision = 0
 
     @plugins.register("leaf", alias=["legacy"])

@@ -12,10 +12,8 @@ import array_api_strict as xp
 
 from deepmd.execution.runtime.budget import (
     AutoBatchSize,
-    RetrySignal,
-)
-from deepmd.utils.errors import (
     OutOfMemoryError,
+    RetrySignal,
 )
 
 

@@ -13,6 +13,9 @@ import numpy as np
 import pytest
 
 from deepmd import (
+    resources,
+)
+from deepmd.cli import (
     skills,
 )
 from deepmd.cli.main import (
@@ -22,7 +25,9 @@ from tools.build_backend.config import (
     read_pyproject,
 )
 
-ROOT = Path(__file__).resolve().parents[3]
+from ...cases.paths import (
+    REPO_ROOT,
+)
 
 
 def test_read_offline(tmp_path: Path) -> None:
@@ -41,7 +46,9 @@ def test_read_offline(tmp_path: Path) -> None:
         text=True,
         check=True,
     )
-    guide = (ROOT / "skills" / "deepmd-train" / "SKILL.md").read_text(encoding="utf-8")
+    guide = (REPO_ROOT / "skills" / "deepmd-train" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
     assert result.stdout.endswith(guide)
     listing = dict(
         line.split(maxsplit=1)
@@ -56,9 +63,9 @@ def test_resource_locations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
     """The installed guide takes precedence over a source checkout."""
-    package = tmp_path / "python" / "deepmd"
+    package = tmp_path / "src" / "python" / "deepmd"
     package.mkdir(parents=True)
-    monkeypatch.setattr(skills, "__file__", str(package / "skills.py"))
+    monkeypatch.setattr(resources, "__file__", str(package / "skills.py"))
     (tmp_path / "pyproject.toml").touch()
     assert not skills.workflow_help("deepmd-train")
     for action in (["list"], ["read", "deepmd-train"], ["example", "water"]):
@@ -99,7 +106,7 @@ def test_reference_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     private.write_text("outside")
     alias = tmp_path / "alias"
     alias.symlink_to(package, target_is_directory=True)
-    monkeypatch.setattr(skills, "__file__", str(alias / "skills.py"))
+    monkeypatch.setattr(resources, "__file__", str(alias / "skills.py"))
     assert skills.read_skill("guide") == "guide"
     (guide / "escape.md").symlink_to(private)
     with pytest.raises(ValueError):
@@ -110,7 +117,7 @@ def test_water_example(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The offline copy contains the water workflows and preserves user changes."""
     monkeypatch.chdir(tmp_path)
     main(["skills", "example", "water"])
-    source = ROOT / "examples"
+    source = REPO_ROOT / "examples"
     includes = read_pyproject()["tool"]["scikit-build"]["sdist"]["include"]
     expected = {
         name.removeprefix("/examples/")

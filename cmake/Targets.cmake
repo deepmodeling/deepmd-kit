@@ -13,8 +13,8 @@ endif()
 function(deepmd_public_headers target)
   target_include_directories(
     ${target}
-    PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/cpp/include>
-           $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/cpp/include/deepmd>
+    PUBLIC "$<BUILD_INTERFACE:${DEEPMD_CPP_SOURCE_DIR}/include>"
+           "$<BUILD_INTERFACE:${DEEPMD_PUBLIC_HEADERS_DIR}>"
            $<INSTALL_INTERFACE:include>)
 endfunction()
 

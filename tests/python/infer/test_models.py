@@ -9,7 +9,7 @@ from deepmd.infer import (
     DeepPot,
 )
 
-from ...cases.infer.case import (
+from ...cases.deployment.case import (
     get_cases,
 )
 from ..support.serialization import (

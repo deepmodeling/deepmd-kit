@@ -39,11 +39,11 @@ def reference_model(reference: dict) -> DPModel:
     """Construct a model with the weights of the independent calculation."""
     import torch
 
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
     from deepmd.execution.runtime.env import (
         DEVICE,
-    )
-    from deepmd.model import (
-        get_model,
     )
 
     model = get_model(reference["model"]).to(DEVICE)

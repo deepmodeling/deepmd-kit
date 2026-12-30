@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 const assert = require('assert').strict;
 const deepmd = require(process.argv[3] || 'deepmd-kit');
-const potential = new deepmd.DeepPot(process.argv[2]);
+const model = process.argv[2];
+
+// Constructor overload resolution must preserve the model loader's diagnostic.
+assert.throws(
+    () => new deepmd.DeepPot(`${model}.missing.pt2`), /\.missing\.pt2/);
+const potential = new deepmd.DeepPot(model);
 
 function vector(Type, values) {
   const result = new Type(values.length);

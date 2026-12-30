@@ -27,6 +27,9 @@ from ase import (
     Atoms,
 )
 
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.bindings.state import (
     ModelState,
 )
@@ -46,11 +49,8 @@ from deepmd.integrations import (
 from deepmd.integrations.ase import (
     DP,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.water_model import (
+from ...cases.models.water_model import (
     _config,
     _write_checkpoint,
 )
@@ -173,7 +173,7 @@ def test_failed_automatic_freeze_preserves_published_artifact(
         monkeypatch.setattr(
             Path, "replace", mock.Mock(side_effect=RuntimeError("publish failed"))
         )
-    caplog.set_level(logging.INFO, logger="deepmd.utils.bibliography")
+    caplog.set_level(logging.INFO, logger="deepmd.citation")
     with pytest.raises(RuntimeError, match=f"{stage} failed"):
         DP(tmp_path / "model.pt", freeze=True)
     assert "Please cite" not in caplog.text
@@ -363,8 +363,8 @@ def test_freeze_uses_one_snapshot(
     tmp_path: Path, head: str | None, expected: str | None
 ) -> None:
     """Alias resolution, bias and task identity survive replacement of the source."""
-    from deepmd import model as model_module
-    from deepmd.export.archive import (
+    from deepmd.execution.bindings import factory as model_module
+    from deepmd.execution.bindings.records import (
         deserialize_export_model,
     )
 
@@ -503,7 +503,7 @@ def test_automatic_freeze_single_artifact_matches_eager(
         for reference, result in zip(evaluate(), expected, strict=True):
             np.testing.assert_allclose(result, reference, rtol=rtol, atol=atol)
     caplog.clear()
-    caplog.set_level(logging.INFO, logger="deepmd.utils.bibliography")
+    caplog.set_level(logging.INFO, logger="deepmd.citation")
     with mock.patch(
         "torch._inductor.aoti_compile_and_package",
         wraps=torch._inductor.aoti_compile_and_package,

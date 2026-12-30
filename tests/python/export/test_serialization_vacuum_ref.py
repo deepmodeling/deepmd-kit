@@ -10,8 +10,14 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.bindings.models import (
     BaseModel,
+)
+from deepmd.execution.bindings.records import (
+    restore_neighborhood,
 )
 from deepmd.execution.bindings.vacuum import (
     fused_atom_bias,
@@ -30,19 +36,13 @@ from deepmd.execution.kernels.launch import (
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.export.archive import (
-    restore_neighborhood,
-)
 from deepmd.export.snapshot import (
     _cpu_reference_descriptors,
     prepare_model,
     resolve_export,
 )
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.vacuum_reference import (
+from ...cases.models.vacuum_reference import (
     CONFIG,
     PRESET,
 )

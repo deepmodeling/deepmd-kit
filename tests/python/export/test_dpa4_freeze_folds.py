@@ -33,12 +33,12 @@ from deepmd.execution.runtime import (
     env,
 )
 
-from ...cases.dpa4_descriptor import (
+from ...cases.models.dpa4 import (
+    jitter_zero_arrays,
+)
+from ...cases.models.dpa4_descriptor import (
     descriptor_cluster,
     preset_descriptor_options,
-)
-from ...cases.infer.dpa4_fixtures import (
-    jitter_zero_arrays,
 )
 
 # Representative (SO(3) grid, kmax, branches, bias, parity, lmax) layouts

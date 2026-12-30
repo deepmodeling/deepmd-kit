@@ -11,6 +11,10 @@ from pathlib import (
 
 import pytest
 
+from ...cases.paths import (
+    REPO_ROOT,
+)
+
 
 @pytest.mark.skipif(
     sys.platform != "linux" or not shutil.which("cmake"),
@@ -18,7 +22,7 @@ import pytest
 )
 def test_source_build_selection(tmp_path: Path) -> None:
     source = tmp_path / "project"
-    scripts = Path(__file__).parents[3] / "tools" / "build"
+    scripts = REPO_ROOT / "tools" / "build"
     install = shutil.copytree(scripts, source / "tools" / "build")
     # A language-free project exercises CMake option selection without compilers.
     (source / "CMakeLists.txt").write_text(

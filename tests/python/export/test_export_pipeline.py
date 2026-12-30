@@ -9,21 +9,23 @@ from pathlib import (
 import pytest
 import torch
 
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.bindings.records import (
+    restore_neighborhood,
+)
+from deepmd.execution.programs.archive import (
+    load_pte,
+)
 from deepmd.execution.programs.samples import (
     sample_geometry,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.export.archive import (
-    load_pte,
-    restore_neighborhood,
-)
 from deepmd.export.serialization import (
     deserialize_to_file,
-)
-from deepmd.model import (
-    get_model,
 )
 
 from .export_helpers import (

@@ -8,8 +8,8 @@ from __future__ import (
 import importlib
 import os
 import sys
-from pathlib import (
-    Path,
+from typing import (
+    TYPE_CHECKING,
 )
 
 import pytest
@@ -26,7 +26,14 @@ from tools.build_backend.dynamic_metadata import (
     dynamic_wheel,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+from ...cases.paths import (
+    REPO_ROOT,
+)
+
+if TYPE_CHECKING:
+    from pathlib import (
+        Path,
+    )
 
 
 @pytest.fixture(autouse=True)

@@ -89,6 +89,11 @@ else
 	"$ci/uv_with_retry.sh" pip install "${torch[@]}" "deepmd-kit[$extras] @ file://${wheels[0]}"
 	if [[ $mode == native ]]; then
 		cmake --install "$root/build/native" --component sdk --prefix "$root/build/install"
+		# The SDK lives outside site-packages. Each host prepends its own SDK.
+		if [[ -n ${GITHUB_ENV:-} ]]; then
+			torch_dirs=$(python "$root/tools/build/torch_library_path.py")
+			echo "LD_LIBRARY_PATH=$torch_dirs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >>"$GITHUB_ENV"
+		fi
 	fi
 	if [[ $mode == python ]]; then
 		uv pip freeze --exclude deepmd-kit >"$wheelhouse/requirements.txt"

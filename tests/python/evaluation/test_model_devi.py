@@ -19,7 +19,7 @@ from deepmd.infer import (
     DeepPot,
 )
 
-from ...cases.checkpoints import (
+from ...cases.training.checkpoints import (
     _build_graph_dpa1_model_and_params,
     _save_pt_checkpoint,
 )

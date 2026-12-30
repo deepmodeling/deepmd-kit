@@ -23,7 +23,7 @@ def test_descriptor_loads_selected_component() -> None:
 
 def test_training_loads_selected_component(tmp_path: Path) -> None:
     """An entry point can supply both a descriptor and its training schema."""
-    from ...cases.training import (
+    from ...cases.training.config import (
         _make_config,
     )
 
@@ -36,12 +36,12 @@ def test_training_loads_selected_component(tmp_path: Path) -> None:
 
 
 def _register_descriptor() -> None:
-    from deepmd.execution.descriptors import (
-        BaseDescriptor,
-    )
-    from deepmd.utils.argcheck import (
+    from deepmd.config.arguments.descriptor import (
         descrpt_args_plugin,
         descrpt_se_a_args,
+    )
+    from deepmd.execution.descriptors import (
+        BaseDescriptor,
     )
 
     # Plugin initialization can itself query a built-in class.
@@ -82,11 +82,11 @@ def _check_descriptor(plugin: Mock) -> None:
     external = BaseDescriptor(type="external", **params)
     assert isinstance(external, DescrptSeA)
 
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
     from deepmd.execution.bindings.models import (
         BaseModel,
-    )
-    from deepmd.model import (
-        get_model,
     )
 
     # A backend-specific plugin can inherit the graph implementation and
@@ -137,12 +137,12 @@ if __name__ == "__main__":
 
     with patch.object(metadata, "entry_points", _discover):
         import deepmd.execution.runtime  # noqa: F401
+        from deepmd.config.input import (
+            gen_json,
+        )
         from deepmd.dpmodel.descriptor import DescrptSeA as NumPySeA
         from deepmd.dpmodel.descriptor.base_descriptor import (
             BaseDescriptor as NumPyDescriptor,
-        )
-        from deepmd.utils.argcheck import (
-            gen_json,
         )
 
         assert NumPyDescriptor.get_class_by_type("se_e2_a") is NumPySeA

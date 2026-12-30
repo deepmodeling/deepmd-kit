@@ -18,25 +18,25 @@ from deepmd.cli.main import (
 from deepmd.dpmodel.serialization import (
     read_saved_min_nbor_dist,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.bindings.records import (
+    restore_neighborhood,
+    serialize_model,
+)
 from deepmd.export import compress as compress_mod
 from deepmd.export import (
     serialization,
 )
-from deepmd.export.archive import (
-    restore_neighborhood,
-    serialize_model,
-)
-from deepmd.model import (
-    get_model,
-)
 
-from ...cases.bounded_descriptors import (
+from ...cases.models.bounded_descriptors import (
     DPA1_CONFIG,
 )
-from ...cases.dpa4c import (
+from ...cases.models.dpa4c import (
     _compressed_config,
 )
-from ...cases.spin import (
+from ...cases.models.spin import (
     SPIN_CONFIG,
 )
 

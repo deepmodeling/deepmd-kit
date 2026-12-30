@@ -1,6 +1,4 @@
 include(CMakePackageConfigHelpers)
-list(TRANSFORM DEEPMD_C_HEADERS
-     PREPEND "${PROJECT_SOURCE_DIR}/cpp/include/deepmd/")
 set(targets_export_name ${PROJECT_NAME}Targets)
 set(generated_dir "${PROJECT_BINARY_DIR}/generated")
 set(cmake_files_install_dir "lib/cmake/${PROJECT_NAME}")
@@ -61,7 +59,7 @@ if(DEEPMD_INSTALL_SDK)
       DESTINATION "${cmake_files_install_dir}"
       ${DEEPMD_SDK_COMPONENT})
     install(
-      DIRECTORY cpp/include/deepmd
+      DIRECTORY "${DEEPMD_PUBLIC_HEADERS_DIR}"
       DESTINATION include
       ${DEEPMD_SDK_COMPONENT} FILES_MATCHING
       PATTERN "*.h"
@@ -70,14 +68,14 @@ if(DEEPMD_INSTALL_SDK)
       PATTERN "graph_replay.h" EXCLUDE)
     if(ENABLE_PYTORCH)
       install(
-        FILES cpp/include/deepmd/cuda_execution_stream.h
-              cpp/include/deepmd/graph_replay.h
+        FILES "${DEEPMD_PUBLIC_HEADERS_DIR}/cuda_execution_stream.h"
+              "${DEEPMD_PUBLIC_HEADERS_DIR}/graph_replay.h"
         DESTINATION include/deepmd
         ${DEEPMD_SDK_COMPONENT})
     endif()
     set(DEEPMD_RUNTIME_PREFIX "@CMAKE_INSTALL_PREFIX@")
     deepmd_install_config(
-      cpp/include/deepmd/version.h.in "${generated_dir}/version.h"
+      "${DEEPMD_PUBLIC_HEADERS_DIR}/version.h.in" "${generated_dir}/version.h"
       include/deepmd ${DEEPMD_SDK_COMPONENT})
   endif()
 
@@ -142,6 +140,7 @@ if(PACKAGE_C)
     file(TOUCH \"\${stage}/.deepmd-package\")
     "
     COMPONENT package_c)
+  list(TRANSFORM DEEPMD_C_HEADERS PREPEND "${DEEPMD_PUBLIC_HEADERS_DIR}/")
   install(
     FILES ${DEEPMD_C_HEADERS}
     DESTINATION "${package_root}/include/deepmd"

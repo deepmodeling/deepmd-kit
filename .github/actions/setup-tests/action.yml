@@ -10,13 +10,18 @@ inputs:
   toolkit:
     description: Install the native CUDA toolchain
     default: "false"
+outputs:
+  python:
+    description: Selected Python version
+    value: ${{ steps.python.outputs.python-version }}
 runs:
   using: composite
   steps:
     - id: versions
       shell: bash
       run: cat tools/build/versions.env >> "$GITHUB_OUTPUT"
-    - uses: actions/setup-python@v7
+    - id: python
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ inputs.python || steps.versions.outputs.PYTHON_VERSION }}
     - uses: astral-sh/setup-uv@v7

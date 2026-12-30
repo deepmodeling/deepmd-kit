@@ -28,7 +28,7 @@ jobs:
           - os: windows-2022
             platform_id: win_amd64
             dp_variant: cpu
-          # linux-aarch64
+          # Exercise the minimum supported Python version on Linux AArch64.
           - os: ubuntu-24.04-arm
             python: 310
             platform_id: manylinux_aarch64
@@ -77,12 +77,15 @@ jobs:
           path: ./wheelhouse/*.whl
   build_sdist:
     name: Build source distribution
+    outputs:
+      python: ${{ steps.setup.outputs.python }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/setup-tests
+      - id: setup
+        uses: ./.github/actions/setup-tests
       - name: Build the source distribution and verify independent NumPy evaluation
         env:
           DP_ENABLE_PYTORCH: "0"
@@ -172,7 +175,7 @@ jobs:
       - uses: actions/setup-python@v7
         name: Install Python
         with:
-          python-version: "3.11"
+          python-version: ${{ needs.build_sdist.outputs.python }}
       - run: pip install dumb-pypi
       - run: |
           ls dist/packages > package_list.txt

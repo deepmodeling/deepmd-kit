@@ -18,7 +18,7 @@ from jsonschema import (
 from deepmd.config.compat import (
     update_deepmd_input,
 )
-from deepmd.utils.argcheck import (
+from deepmd.config.input import (
     gen_json_schema,
     normalize,
 )

@@ -10,7 +10,7 @@ from typing import (
 
 import numpy as np
 
-from ...cases.neighbor_lists import (
+from ...cases.data.neighbor_lists import (
     TestCaseSingleFrameWithNlist,
 )
 from ...cases.seed import (

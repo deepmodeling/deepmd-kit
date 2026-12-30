@@ -32,13 +32,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      - id: versions
+        run: cat tools/build/versions.env >> "$GITHUB_OUTPUT"
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: ${{ steps.versions.outputs.PYTHON_VERSION }}
 
-      - id: versions
-        run: cat tools/build/versions.env >> "$GITHUB_OUTPUT"
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:

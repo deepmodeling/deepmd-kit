@@ -21,7 +21,6 @@ jobs:
     uses: ./.github/workflows/test_python.yml
     with:
       device: cuda
-      python: "3.11"
 
   native:
     if: *requested

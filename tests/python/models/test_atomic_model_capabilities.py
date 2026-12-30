@@ -5,6 +5,9 @@ import copy
 
 import pytest
 
+from deepmd.config.factory import (
+    get_model,
+)
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
@@ -23,11 +26,8 @@ from deepmd.dpmodel.descriptor.dpa4 import (
 from deepmd.dpmodel.fitting import (
     InvarFitting,
 )
-from deepmd.dpmodel.model import (
-    get_model,
-)
 
-from ...cases.bridging import (
+from ...cases.models.bridging import (
     TYPE_MAP,
     ZBL_CONFIG,
 )

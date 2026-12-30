@@ -18,7 +18,7 @@ protein in water.
 
 ## Amber interface to DeePMD-kit
 
-The York Lab at Rutgers University developed the [DPRc](../model/dprc.md)
+The York Lab at Rutgers University developed the [DPRc](../model/interactions/dprc.md)
 correction and the `sander` interface {cite:p}`Zeng_JChemTheoryComput_2021_v17_p6993`.
 Check the [Amber manuals](https://ambermd.org/Manuals.php) for `&dprc`
 and the [AmberDPRc examples](https://gitlab.com/RutgersLBSR/AmberDPRc/)

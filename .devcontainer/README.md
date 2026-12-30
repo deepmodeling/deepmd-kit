@@ -5,10 +5,11 @@ Setup installs CPU PyTorch, MPICH, LAMMPS, CMake, prek, and the test and documen
 The editable Python package and native SDK in `build/install` use the same debug build in `build/dev`.
 See [versions.env](../tools/build/versions.env) for the default tool versions.
 
-From the repository root, check the CLI and list the plugins discovered by the LAMMPS wheel.
+From the repository root, check the CLI, confirm that Python loads the editable package from `src/python/deepmd/` and list the plugins discovered by the LAMMPS wheel.
 
 ```bash
 dp --version
+python -c 'import deepmd; print(deepmd.__file__)'
 echo 'plugin list' | lmp -log none
 ```
 

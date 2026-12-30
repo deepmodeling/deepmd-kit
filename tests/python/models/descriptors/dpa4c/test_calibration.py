@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Descriptor calibration for magnetic, charged and periodic samples."""
+
+import numpy as np
+import pytest
+
+from deepmd.dpmodel.descriptor.dpa4c import (
+    DescrptDPA4C,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    build_neighbor_graph,
+)
+
+from .support import (
+    ATYPE,
+    CONFIG,
+    COORD,
+    evaluate,
+    make_charge_descriptor,
+    make_spin_descriptor,
+)
+
+pytestmark = pytest.mark.cpu_ci
+
+#: Per-type moment scales of the calibration corpus. The second magnetic type
+#: is rare and carries a much larger moment than the first.
+CORPUS_MOMENT_SCALE = (1.0, 4.0, 0.0)
+
+
+def test_serialization_roundtrip_preserves_fixed_structure() -> None:
+    descriptor = DescrptDPA4C(**CONFIG)
+    descriptor.compute_input_stats([{"coord": COORD, "atype": ATYPE}])
+    reference = evaluate(descriptor)
+
+    # The two neighborhood masses are standardized rather than merely
+    # rescaled: their information lies on an offset far larger than any
+    # other invariant carries, so only these coordinates take a mean.
+    geometry_end = descriptor.get_dim_out() - descriptor.channels
+    mass = slice(geometry_end - 2, geometry_end)
+    assert np.all(descriptor.mean[mass] > 0.0)
+    np.testing.assert_array_equal(np.delete(descriptor.mean, mass), 0.0)
+
+    data = descriptor.serialize()
+    assert data["radial_embedding"]["mlp_layers"] == [4, 24, 8]
+    assert data["channels"] == 8
+    assert data["lmax"] == 2
+    assert "bispectrum_ranks" not in data
+    assert data["readout"]["channels"] == 8
+    assert data["readout"]["lmax"] == 2
+    assert "bispectrum_ranks" not in data["readout"]
+
+    restored = DescrptDPA4C.deserialize(data)
+    result = evaluate(restored)
+    np.testing.assert_array_equal(result, reference)
+    np.testing.assert_array_equal(restored.mean, descriptor.mean)
+    np.testing.assert_array_equal(restored.stddev, descriptor.stddev)
+
+    del data["radial_embedding"]["@variables"]["0.matrix"]
+    with pytest.raises(ValueError, match=r"0\.matrix"):
+        DescrptDPA4C.deserialize(data)
+
+    default_data = DescrptDPA4C(rcut=3.0, ntypes=1, use_amp=True).serialize()
+    assert default_data["channels"] == 32
+    assert default_data["lmax"] == 2
+    assert default_data["radial_modes"] == 0
+    # Mixed precision is an execution policy supplied at load time, so a
+    # checkpoint must not carry it.
+    assert "use_amp" not in default_data
+
+
+def periodic_sample(
+    rng: np.random.Generator, types: list[int], frames: int, cell: float
+) -> dict[str, np.ndarray]:
+    """Draw independent frames of the same composition in a cubic cell."""
+    return {
+        "coord": rng.uniform(0.0, cell, size=(frames, len(types), 3)),
+        "atype": np.tile(types, (frames, 1)),
+        "box": np.tile(np.eye(3).reshape(1, 9) * cell, (frames, 1)),
+    }
+
+
+def magnetic_sample() -> dict[str, np.ndarray]:
+    """Sample one rare magnetic atom per frame alongside common and inert types."""
+    rng = np.random.default_rng(47)
+    sample = periodic_sample(rng, [0, 0, 0, 2, 0, 2, 0, 0, 2, 0, 0, 1], 8, 9.0)
+    scale = np.take(CORPUS_MOMENT_SCALE, sample["atype"])[..., None]
+    sample["spin"] = rng.normal(size=sample["coord"].shape) * scale
+    return sample
+
+
+def calibrated_descriptor(corpus: list[dict]) -> DescrptDPA4C:
+    """Return a three-type magnetic descriptor calibrated on ``corpus``."""
+    descriptor = make_spin_descriptor(ntypes=3, use_spin=[True, True, False])
+    descriptor.compute_input_stats(corpus)
+    return descriptor
+
+
+def test_calibration_of_magnetic_moments_and_spin_coordinates() -> None:
+    sample = magnetic_sample()
+    descriptor = calibrated_descriptor([sample])
+    reference = np.ones(4)
+    square = np.sum(sample["spin"] ** 2, axis=-1)
+    for kind in (0, 1):
+        reference[kind] = np.sqrt(np.mean(square[sample["atype"] == kind]))
+    np.testing.assert_allclose(descriptor.spin.spin_reference, reference, rtol=1e-12)
+    # The rare species keeps its own scale rather than the population one, so
+    # the conditioned moments of the two magnetic types land on one scale.
+    assert reference[1] / reference[0] > 3.0
+    # A type observed only with a vanishing moment, and the padding row, keep
+    # the unit reference that leaves the raw spin untouched.
+    assert descriptor.spin.spin_reference[2] == 1.0
+    assert descriptor.spin.spin_reference[3] == 1.0
+
+    start = descriptor.readout.get_dim_out()
+    stddev = descriptor.stddev[start : start + descriptor.spin.get_dim_out()]
+    # Every spin coordinate activates on a magnetic corpus, so none of them
+    # falls back to the identity preconditioner, and none is driven to the
+    # extreme gain of an unanchored spin table.
+    assert np.all(stddev > 0.0)
+    assert not np.any(stddev == 1.0)
+    assert float(stddev.max() / stddev.min()) < 1.0e4
+
+    # Both input packings calibrate the same observed moments.
+    renamed = sample.copy()
+    renamed["model_spin"] = renamed.pop("spin")
+    other = calibrated_descriptor([renamed])
+    np.testing.assert_array_equal(
+        other.spin.spin_reference, descriptor.spin.spin_reference
+    )
+    np.testing.assert_array_equal(other.stddev, descriptor.stddev)
+
+
+def test_calibration_rejects_a_corpus_without_moments() -> None:
+    # A key mismatch would otherwise leave a unit reference magnitude and an
+    # identity preconditioner on most spin coordinates, with no error.
+    sample = magnetic_sample()
+    del sample["spin"]
+    with pytest.raises(ValueError, match="requires a per-node magnetic"):
+        calibrated_descriptor([sample])
+
+
+def test_charge_calibration_broadcasts_single_pairs() -> None:
+    """An explicit row per frame and either single-pair shape are equivalent."""
+    sample = periodic_sample(np.random.default_rng(3), [0, 1] * 4, 6, 9.0)
+    pair = np.array([[-1.0, 2.0]])
+    explicit = make_charge_descriptor()
+    explicit.compute_input_stats([{**sample, "charge_spin": np.tile(pair, (6, 1))}])
+    for condition in (pair, pair[0]):
+        broadcast = make_charge_descriptor()
+        broadcast.compute_input_stats([{**sample, "charge_spin": condition}])
+        np.testing.assert_array_equal(broadcast.mean, explicit.mean)
+        np.testing.assert_array_equal(broadcast.stddev, explicit.stddev)
+    default = make_charge_descriptor()
+    default.compute_input_stats([sample])
+    assert not np.allclose(explicit.stddev, default.stddev)
+
+
+def test_calibration_samples_each_frame_charge_state() -> None:
+    """Calibrated geometric features attain the type-table RMS on mixed states."""
+    sample = periodic_sample(np.random.default_rng(3), [0, 1] * 4, 6, 9.0)
+    states = np.tile([[-1.0, 2.0], [2.0, 3.0]], (3, 1))
+    descriptor = make_charge_descriptor()
+    descriptor.compute_input_stats([{**sample, "charge_spin": states}])
+
+    # Read the complete batch with explicit frame conditions. Calibration
+    # draws single frames and must associate each one with the same state.
+    graph = build_neighbor_graph(
+        sample["coord"], sample["atype"], sample["box"], descriptor.get_rcut()
+    )
+    features = descriptor.call_graph(
+        graph, sample["atype"].reshape(-1), charge_spin=states
+    ).invariant
+    geometry = features[:, : -descriptor.channels]
+    table = descriptor.type_embedding.call()[: descriptor.ntypes]
+    target = np.sqrt(np.mean(table**2))
+    np.testing.assert_allclose(
+        np.sqrt(np.mean(geometry**2, axis=0)), target, rtol=1e-12
+    )
+    np.testing.assert_allclose(geometry[:, -2:].mean(axis=0), 0.0, atol=1e-12)
+
+
+def floor_descriptor(density_floor: float) -> DescrptDPA4C:
+    return DescrptDPA4C(
+        **{**CONFIG, "rcut": 4.0, "seed": 5}, density_floor=density_floor
+    )
+
+
+def test_the_absolute_floor_has_no_measured_state() -> None:
+    """An unset floor keeps the default and stores no envelope mass."""
+    descriptor = floor_descriptor(0.0)
+    assert descriptor._degree_floor() == pytest.approx(0.25)
+    assert "envelope_mass" not in descriptor.serialize()["@variables"]
+    sample = periodic_sample(np.random.default_rng(31), [0, 1] * 6, 4, 8.0)
+    descriptor.compute_input_stats([sample])
+    assert "envelope_mass" not in descriptor.serialize()["@variables"]
+    restored = DescrptDPA4C.deserialize(descriptor.serialize())
+    assert restored.density_floor == 0.0
+    assert not hasattr(restored, "envelope_mass")
+
+
+def test_calibrated_floor_uses_mean_squared_envelope_mass() -> None:
+    """Reconstruct the mass from all periodic pair distances in the cubic cell."""
+    sample = periodic_sample(np.random.default_rng(31), [0, 1] * 6, 4, 8.0)
+    descriptor = floor_descriptor(8.0)
+    descriptor.compute_input_stats([sample])
+    coord = sample["coord"]
+    # The cutoff is half the box length, so one minimum image suffices.
+    delta = coord[:, :, None, :] - coord[:, None, :, :]
+    delta -= 8.0 * np.rint(delta / 8.0)
+    x = np.linalg.norm(delta, axis=-1) / 4.0
+    x = x[(x > 0.0) & (x < 1.0)]
+    envelope = (1 - x) ** 4 * (1 + 4 * x + 10 * x**2 + 20 * x**3 + 35 * x**4)
+    mean_mass = np.sum(envelope**2) / sample["atype"].size
+    np.testing.assert_allclose(descriptor.envelope_mass, [mean_mass], rtol=1e-12)
+    assert descriptor._degree_floor() == pytest.approx(8.0 * mean_mass)
+
+    restored = DescrptDPA4C.deserialize(descriptor.serialize())
+    assert restored.density_floor == 8.0
+    np.testing.assert_array_equal(restored.envelope_mass, descriptor.envelope_mass)
+    assert restored._degree_floor() == pytest.approx(descriptor._degree_floor())
+
+
+def test_the_floor_raises_a_negative_value() -> None:
+    with pytest.raises(ValueError, match="density_floor"):
+        floor_descriptor(-1.0)
+
+
+def test_a_floor_record_without_its_mass_keeps_the_default() -> None:
+    """A record written by an earlier release restores without a stored mass."""
+    data = floor_descriptor(0.0).serialize()
+    data.pop("density_floor", None)
+    data["@variables"].pop("envelope_mass", None)
+    data["@version"] = 4
+    restored = DescrptDPA4C.deserialize(data)
+    assert restored.density_floor == 0.0
+    assert restored._degree_floor() == pytest.approx(0.25)
+
+
+def test_shared_replicas_merge_their_measured_masses() -> None:
+    """Two branches entering training average their masses by atom count."""
+    base = floor_descriptor(8.0)
+    replica = floor_descriptor(8.0)
+    base.envelope_mass[...] = 2.0
+    base.envelope_count = 3.0
+    replica.envelope_mass[...] = 6.0
+    replica.envelope_count = 1.0
+    replica.share_params(base, 0, model_prob=1.0)
+    assert base.envelope_mass[0] == pytest.approx(3.0)
+    assert replica.envelope_mass is base.envelope_mass
+    # A restored checkpoint already carries the merged mass, so a resume
+    # shares the value without folding it in a second time.
+    survivor = floor_descriptor(8.0)
+    survivor.envelope_mass[...] = 4.0
+    survivor.envelope_count = 2.0
+    survivor.share_params(base, 0, resume=True)
+    assert base.envelope_mass[0] == pytest.approx(3.0)

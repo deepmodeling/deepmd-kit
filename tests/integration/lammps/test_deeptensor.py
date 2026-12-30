@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from ...cases.paths import (
-    CASES,
+    REFERENCE,
 )
 from . import (
     constants,
@@ -23,7 +23,7 @@ from .pair import (
     atomic_lammps_commands,
 )
 
-REFERENCE = CASES / "reference" / "tensor" / "case.json"
+TENSOR_CASE = REFERENCE / "tensor" / "case.json"
 
 
 def _atomic_tensor(lmp: Lammps) -> np.ndarray:
@@ -48,7 +48,7 @@ def test_compute_deeptensor_atom(
 ) -> None:
     """Check all tensor columns by atom ID, including a model without derivatives."""
     model = MODEL_DIR / f"deeptensor_{task}.pt2"
-    expected = np.array(json.loads(REFERENCE.read_text())[task])
+    expected = np.array(json.loads(TENSOR_CASE.read_text())[task])
     data = water_data[units]
     scale = constants.dist_metal2si if units == "si" else 1.0
 
@@ -109,7 +109,7 @@ def test_compute_deeptensor_atom(
 def test_deeptensor_pair_cutoffs(water_data: dict[str, Path]) -> None:
     """Changing only the O-H pair cutoff must preserve the water dipoles."""
     model = MODEL_DIR / "deeptensor_dipole.pt2"
-    expected = np.array(json.loads(REFERENCE.read_text())["dipole"])
+    expected = np.array(json.loads(TENSOR_CASE.read_text())["dipole"])
     data = water_data["metal"]
 
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:

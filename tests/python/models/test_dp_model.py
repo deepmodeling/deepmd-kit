@@ -15,10 +15,10 @@ from deepmd.dpmodel.model.ener_model import (
     EnergyModel,
 )
 
-from ...cases.graphs import (
+from ...cases.data.graphs import (
     FixedNeighbors,
 )
-from ...cases.neighbor_lists import (
+from ...cases.data.neighbor_lists import (
     TestCaseSingleFrameWithNlist,
     TestCaseSingleFrameWithoutNlist,
 )

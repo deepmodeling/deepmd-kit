@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Regression tests for spin inputs in the NumPy evaluator."""
 
-from pathlib import (
-    Path,
-)
-
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.model import (
+from deepmd.config.factory import (
     get_model,
 )
 from deepmd.infer import (
     DeepEval,
 )
 
-MODEL_FILE = Path(__file__).parents[2] / "cases" / "infer" / "deeppot_dpa_spin.yaml"
-PLAIN_MODEL_FILE = Path(__file__).parents[2] / "cases" / "infer" / "deeppot_dpa.yaml"
+from ...cases.paths import (
+    DEPLOYMENT_INPUTS,
+)
+
+MODEL_FILE = DEPLOYMENT_INPUTS / "deeppot_dpa_spin.yaml"
+PLAIN_MODEL_FILE = DEPLOYMENT_INPUTS / "deeppot_dpa.yaml"
 ATOM_TYPES = np.array([0, 1, 1, 0, 1, 1], dtype=np.int32)
 COORD = np.array(
     [

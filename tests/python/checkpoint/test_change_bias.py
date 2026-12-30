@@ -14,25 +14,25 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.checkpoint import (
-    load_model_state,
-    select_checkpoint_head,
-)
 from deepmd.cli.main import (
     main,
 )
-from deepmd.dpmodel.common import (
+from deepmd.dpmodel.array_api import (
     to_numpy_array,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
+    restore_model_state,
+)
+from deepmd.execution.checkpoint import (
+    load_model_state,
+    select_checkpoint_head,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
 from deepmd.infer import (
     DeepPot,
-)
-from deepmd.model import (
-    get_model,
-    restore_model_state,
 )
 from deepmd.train.prepare.bias import (
     change_model_out_bias,
@@ -49,7 +49,7 @@ from deepmd.train.workflow import (
 from ...cases.paths import (
     EXAMPLES,
 )
-from ...cases.training import (
+from ...cases.training.config import (
     _make_config,
 )
 
