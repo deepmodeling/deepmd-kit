@@ -340,6 +340,10 @@ def test_host_staging_zero_copy_and_empty_parameters() -> None:
     arr = np.arange(6, dtype=np.float32).reshape(2, 3)
     staged = host_tensor(arr, device="cpu")
     assert staged.dtype == torch.float32 and staged.data_ptr() == arr.ctypes.data
+    column = np.ndarray((6, 1), dtype=arr.dtype, buffer=arr, strides=(4, 1))
+    packed = host_tensor(column, device="cpu")
+    assert packed.data_ptr() == column.ctypes.data
+    np.testing.assert_array_equal(packed.numpy(), column)
 
     ro, be = np.broadcast_to(arr[:1], (2, 3)), arr.astype(">f4")[::-1][1:2]
     with warnings.catch_warnings(record=True) as caught:

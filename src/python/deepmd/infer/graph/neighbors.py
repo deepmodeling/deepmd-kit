@@ -437,6 +437,7 @@ class NeighborSearch:
             box,
             self._rcut,
             self.pair_excl,
+            automatic=self._neighbor_graph_method == "auto",
             canonical=canonical,
             with_source_csr=with_source_csr,
             edge_dtype=self.edge_dtype,

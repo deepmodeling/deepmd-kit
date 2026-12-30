@@ -129,4 +129,4 @@ For an ordinary bounded energy model, you can pass a dedicated `ase.neighborlist
 
 For models such as [DPA4](../model/representations/dpa4.md) and [DPA4C](../model/representations/dpa4c.md), set `neighbor_graph_method`. Leave `nlist_backend` at its default and omit `neighbor_list`.
 
-The default `"auto"` selects a search for the device and frame count. Explicit choices are `"vesin"`, `"nv"` (NVALCHEMI), `"cell"`, `"ase"` and `"dense"`. The `"cell"` search runs on the CPU. The `"dense"` search checks every pair and can exhaust memory on large systems. See [NVALCHEMI](../third-party/nvalchemi.md) for batched dynamics and relaxation.
+The default `"auto"` selects a search for the device, frame count and number of atoms per frame. Explicit choices are `"vesin"`, `"nv"` (NVALCHEMI), `"cell"`, `"ase"` and `"dense"`. The `"cell"` search runs on the CPU. The `"dense"` search checks every pair and can exhaust memory on large systems. See [NVALCHEMI](../third-party/nvalchemi.md) for batched dynamics and relaxation.

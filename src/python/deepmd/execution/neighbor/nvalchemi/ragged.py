@@ -60,6 +60,7 @@ __all__ = [
     "search_verlet_pairs",
     "supports_flat_nv_search",
     "try_build_flat_neighbor_graph_nv",
+    "within_native_frame_limit",
 ]
 
 
@@ -211,6 +212,15 @@ def _search_and_decode_nv_matrix(
         winding=winding,
         with_images=with_images,
     )
+
+
+def within_native_frame_limit(natoms: int, *, periodic: bool) -> bool:
+    """Check the native single-frame width before allocating search storage.
+
+    The count kernel also checks the image stencil for thin and skew cells.
+    Batched searches use their own limits.
+    """
+    return natoms <= (512 if periodic else 1024)
 
 
 def supports_flat_nv_search(
@@ -370,6 +380,7 @@ def build_canonical_graph_nv(
     rcut: float,
     *,
     with_source_csr: bool,
+    allow_matrix: bool = True,
 ) -> CanonicalGraph | None:
     """Build a compact graph from complete flat frames without exclusions.
 
@@ -377,9 +388,13 @@ def build_canonical_graph_nv(
     Only the active prefix enters the source ordering, which is required if
     the evaluator reads it or per-atom virials are requested. The caller
     retains the rectangular layout if the flat CUDA search is unavailable.
+    When another provider handles large image stencils, disabling the matrix
+    search returns control to that provider before allocating a matrix.
     """
     cell = box.reshape(len(n_node), 3, 3).to(coord.dtype) if box is not None else None
-    pairs = _search_pairs(coord, atype, n_node, cell, rcut, False)
+    pairs = _search_pairs(
+        coord, atype, n_node, cell, rcut, False, allow_matrix=allow_matrix
+    )
     if pairs is None:
         return None
     assert pairs.edge_vec is not None

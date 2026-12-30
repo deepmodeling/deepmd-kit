@@ -193,6 +193,17 @@ class ModelEvaluator(ModelInfo, ABC):
             for key in self._default_keys
             if self.graph_outputs[key].category != OutputVariableCategory.DERV_C_REDU
         )
+        # Explicit readouts from simulation clients can match the ordered
+        # default requests. Only fully supported tuples bypass validation.
+        self._standard_requests = frozenset(
+            keys
+            for keys in (
+                self._atomic_keys,
+                self._default_keys,
+                self._default_keys_without_virial,
+            )
+            if self._available_outputs.issuperset(keys)
+        )
 
     @property
     def available_outputs(self) -> frozenset[str]:
@@ -289,6 +300,8 @@ class ModelEvaluator(ModelInfo, ABC):
             names = (output,) if isinstance(output, str) else tuple(output)
             if not names:
                 raise ValueError("Select at least one model output.")
+            if names in self._standard_requests:
+                return names
             self._check_schema_names(names)
             # Equivalent requests share one graph and replay layout.
             keys = (
@@ -306,6 +319,8 @@ class ModelEvaluator(ModelInfo, ABC):
             if hessian and not self.get_has_hessian():
                 self._check_hessian()
                 keys = (*keys, "hessian")
+            if keys in self._standard_requests:
+                return keys
         self._validate_request(keys, explicit=output is not None)
         return keys
 

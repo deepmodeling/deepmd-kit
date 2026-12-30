@@ -361,6 +361,7 @@ def build_inference_graph(
     rcut: float,
     pair_excl: PairExcludeMask | None,
     *,
+    automatic: bool,
     canonical: bool,
     with_source_csr: bool,
     edge_dtype: torch.dtype,
@@ -396,6 +397,37 @@ def build_inference_graph(
                 rcut,
                 edge_dtype=edge_dtype,
             )
+        # Small compact frames can fill destination rows directly. Vesin
+        # handles wider frames and cells outside the native image bounds.
+        native_first = (
+            automatic
+            and canonical
+            and method == "vesin"
+            and coord.is_cuda
+            and nf == 1
+            and ragged.within_native_frame_limit(width, periodic=box is not None)
+        )
+        # Compacting a padded frame would change the offsets of later frames.
+        if (method == "nv" or native_first) and not has_padding:
+            positions = coord.reshape(-1, 3)
+            types = atype.reshape(-1)
+            counts = types.new_full((nf,), width)
+            if canonical:
+                graph = ragged.build_canonical_graph_nv(
+                    positions,
+                    types,
+                    counts,
+                    box,
+                    rcut,
+                    with_source_csr=with_source_csr,
+                    allow_matrix=method == "nv",
+                )
+            else:
+                graph = ragged.try_build_flat_neighbor_graph_nv(
+                    positions, types, counts, box, rcut, None, with_csr=True
+                )
+            if graph is not None:
+                return graph
         if method == "vesin" and canonical:
             return build_canonical_graph_vesin(
                 coord,
@@ -405,21 +437,6 @@ def build_inference_graph(
                 node_mask=atype >= 0 if has_padding else None,
                 with_source_csr=with_source_csr,
             )
-        # Compacting a padded frame would change the offsets of later frames.
-        if method == "nv" and not has_padding:
-            positions = coord.reshape(-1, 3)
-            types = atype.reshape(-1)
-            counts = types.new_full((nf,), width)
-            if canonical:
-                graph = ragged.build_canonical_graph_nv(
-                    positions, types, counts, box, rcut, with_source_csr=with_source_csr
-                )
-            else:
-                graph = ragged.try_build_flat_neighbor_graph_nv(
-                    positions, types, counts, box, rcut, None, with_csr=True
-                )
-            if graph is not None:
-                return graph
     return build_neighbor_graph_for_method(
         method, coord, atype, box, rcut, pair_excl, canonicalize=True, search=search
     )

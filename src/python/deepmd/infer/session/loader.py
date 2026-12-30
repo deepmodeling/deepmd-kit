@@ -140,9 +140,10 @@ def load_model(
 
 def _load_archive(path: str, device: torch.device | None) -> ModelBinding:
     """Bind a frozen program without materializing its portable feature weights."""
-    register_archive_kernels()
     fold = None
     if path.endswith(".pte"):
+        # Exported graphs need the original operator schemas before placement.
+        register_archive_kernels()
         if device is None:
             device = backend_device()
         program, records = load_pte(path)
@@ -173,6 +174,8 @@ def _load_archive(path: str, device: torch.device | None) -> ModelBinding:
                 "Freeze the model on the requested device type."
             )
 
+        if target == "cuda":
+            register_archive_kernels()
         package = load_package(path, device)
         if records.charge_state is not None:
             fold = ChargeStateFold(

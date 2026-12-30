@@ -22,6 +22,7 @@ from deepmd.execution.neighbor.canonical_graph import (
 from deepmd.execution.neighbor.nvalchemi.ragged import (
     has_ragged_kernels,
     search_verlet_pairs,
+    within_native_frame_limit,
 )
 from deepmd.execution.neighbor.nvalchemi.runtime import (
     is_nv_available,
@@ -258,7 +259,8 @@ class VerletPairs:
 
         use_nv = self.method == "nv"
         if self._native and (
-            use_nv or len(self.positions) <= (512 if box is not None else 1024)
+            use_nv
+            or within_native_frame_limit(len(self.positions), periodic=box is not None)
         ):
             result = search_verlet_pairs(
                 self.positions, self.count, box, radius, allow_matrix=use_nv

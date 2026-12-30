@@ -82,10 +82,10 @@ class DeepEval(ModelInfo):
         spin models require ``"auto"`` or ``"native"``, as does an ASE instance.
     neighbor_graph_method : str, default: "auto"
         For full PyTorch neighborhoods, leave ``nlist_backend="auto"`` and
-        omit ``neighbor_list``. The default depends on the device and frame
-        count. Explicit choices are ``"dense"``, ``"ase"``, ``"cell"``, ``"vesin"``
-        and ``"nv"``. The CPU-only ``"cell"`` search transfers the graph to
-        the model device.
+        omit ``neighbor_list``. The default depends on the device, frame
+        count and number of atoms per frame. Explicit choices are ``"dense"``,
+        ``"ase"``, ``"cell"``, ``"vesin"`` and ``"nv"``. The CPU-only ``"cell"``
+        search transfers the graph to the model device.
     neighbor_skin : float, default: 0.0
         Search skin in Å for PyTorch models. Zero disables Verlet caching.
     """

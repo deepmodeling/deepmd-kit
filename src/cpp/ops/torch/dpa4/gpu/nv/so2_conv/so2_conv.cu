@@ -413,8 +413,8 @@ conv_backward(torch::Tensor grad_out,
               torch::Tensor dst,
               torch::Tensor src_order,
               torch::Tensor src_rowptr,
-              torch::Tensor dst_order,
-              torch::Tensor dst_rowptr,
+              const c10::optional<torch::Tensor>& dst_order,
+              const c10::optional<torch::Tensor>& dst_rowptr,
               torch::Tensor runs,
               torch::Tensor kc,
               torch::Tensor cb,
@@ -449,7 +449,10 @@ conv_backward(torch::Tensor grad_out,
   check_csr(src_order, src_rowptr, c, dev, "dpa4_so2_conv_backward");
   if (x_dst.defined()) {
     check_destination(x, x_dst, "dpa4_so2_conv_backward");
-    check_csr(dst_order, dst_rowptr, c, dev, "dpa4_so2_conv_backward");
+    TORCH_CHECK(
+        dst_order && dst_rowptr,
+        "dpa4_so2_conv_backward: x_dst requires the destination CSR view");
+    check_csr(*dst_order, *dst_rowptr, c, dev, "dpa4_so2_conv_backward");
   }
 
   // Each source segment writes its entire node row. Run and degree-kernel
@@ -504,7 +507,7 @@ conv_backward(torch::Tensor grad_out,
                     g_alpha.data_ptr<float>(), stream);
   // Destination segments accumulate the per-edge rows in stable order.
   auto g_x_dst = x_dst.defined()
-                     ? dpa4::segment_sum_csr(g_edge, dst_order, dst_rowptr)
+                     ? dpa4::segment_sum_csr(g_edge, *dst_order, *dst_rowptr)
                      : torch::empty({0}, x.options());
   return {g_x, g_x_dst, g_runs, g_kc, g_alpha};
 }
@@ -524,7 +527,7 @@ TORCH_LIBRARY_FRAGMENT(deepmd, m) {
   m.def(
       "dpa4_so2_conv_backward(Tensor grad_out, Tensor z_all, Tensor x, "
       "Tensor? x_dst, Tensor dst, Tensor src_order, Tensor src_rowptr, "
-      "Tensor dst_order, Tensor dst_rowptr, Tensor runs, "
+      "Tensor? dst_order, Tensor? dst_rowptr, Tensor runs, "
       "Tensor kc, Tensor cb, Tensor w0, Tensor w1, Tensor gw, Tensor alpha, "
       "Tensor head_gate, Tensor rescale, int lmax, int focus_dim, int rank) "
       "-> (Tensor g_x, Tensor g_x_dst, Tensor g_runs, Tensor g_kc, "

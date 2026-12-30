@@ -48,6 +48,7 @@ from deepmd.infer.graph.evaluator import (
     GraphEvaluator,
 )
 from deepmd.infer.graph.program import (
+    BoxedGraph,
     LiveGraph,
 )
 from deepmd.infer.session.base import (
@@ -137,6 +138,11 @@ class InferenceSession(ModelEvaluator):
         binding = load_model(model_file, head, device)
         self.model_path = model_file if isinstance(model_file, str) else None
         self.device = binding.device
+        # AOTInductor fixes operator choices at compile time. Neighbor
+        # searches use the input device and still require its CUDA guard.
+        self._execution_scope = (
+            cuda_device if isinstance(binding.runner, BoxedGraph) else kernel_target
+        )
         self.metadata = binding.metadata
         self.output_def = binding.output_def
         self._model_def_script = binding.script
@@ -297,7 +303,7 @@ class InferenceSession(ModelEvaluator):
         coords, cells, grid = grid_input_coordinates(coords, cells, grid, aparam)
         # Live derivatives require ordinary tensors from input construction
         # onward. The graph request controls gradient recording.
-        with torch.inference_mode(not self.eager), kernel_target(self.device):
+        with torch.inference_mode(not self.eager), self._execution_scope(self.device):
             result = self.graph.evaluate(
                 coords,
                 cells,

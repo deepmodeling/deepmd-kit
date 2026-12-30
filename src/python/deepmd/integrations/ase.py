@@ -401,9 +401,6 @@ class DP(Calculator):
                 count=len(numbers),
             )
 
-        inputs = {name: target.info.get(name) for name in _INFO_INPUTS}
-        if spin is not None:
-            inputs["spin"] = spin
         # ASE asks for one property at a time. Optimizers often request
         # forces after energy, or stress after forces, at the same geometry.
         # Keep these requests together on subsequent steps until reset.
@@ -423,9 +420,12 @@ class DP(Calculator):
             cells=cell,
             atom_types=atype,
             output=output,
+            charge_spin=target.info.get("charge_spin"),
+            fparam=target.info.get("fparam"),
+            aparam=target.info.get("aparam"),
+            spin=spin,
             # Replacing either snapshot establishes a new input version.
-            _input_versions=InputVersions(types_version=atype, cell_version=cell),
-            **inputs,
+            _input_versions=InputVersions(atype, cell),
         )
 
         energy = outputs["energy"][0, 0]

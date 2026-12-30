@@ -26,19 +26,16 @@ def host_tensor(
 ) -> torch.Tensor:
     """Bind a NumPy view to Torch, sharing compatible host storage.
 
-    A singleton axis can have a negative stride even when NumPy reports
-    C-contiguous storage. Torch also requires native byte order and a
-    writable buffer.
+    NumPy allows arbitrary byte strides on singleton and empty axes even
+    in C-contiguous arrays. Torch requires nonnegative whole-element strides,
+    native byte order and a writable buffer.
     """
     array = np.asarray(value)
-    if not array.dtype.isnative:
+    if not array.dtype.isnative or not array.flags.writeable:
         array = array.astype(array.dtype.newbyteorder("="), order="C")
-    elif (
-        not array.flags.c_contiguous
-        or not array.flags.writeable
-        or min(array.strides, default=0) < 0
-    ):
-        array = array.copy(order="C")
+    else:
+        # Ravel normalizes strides without copying C-contiguous storage.
+        array = array.ravel().reshape(array.shape)
     return torch.as_tensor(array, dtype=dtype, device=device)
 
 

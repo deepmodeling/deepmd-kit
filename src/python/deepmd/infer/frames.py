@@ -11,6 +11,8 @@ from typing import (
 
 import numpy as np
 
+_INT32_MIN = np.iinfo(np.int32).min
+
 
 class InputVersions(NamedTuple):
     """Identify immutable host snapshots by identity.
@@ -72,12 +74,14 @@ def standardize_geometry(
     if types.size and not (
         types.dtype.kind in "iuf"
         and types.max() < ntypes
-        and (types.dtype == np.int32 or types.min().item() >= np.iinfo(np.int32).min)
+        and (types.dtype == np.int32 or types.min().item() >= _INT32_MIN)
     ):
         raise ValueError(
             f"Expected int32 atom types in [0, {ntypes}) or negative padding."
         )
-    indices = types.astype(np.int32, copy=False)
+    # Graph searches already consume int64 indices. Preserve either native
+    # index width through host batching to avoid narrowing and widening again.
+    indices = types if types.dtype == np.int64 else types.astype(np.int32, copy=False)
     if types.dtype.kind == "f" and not np.array_equal(indices, types):
         raise ValueError("Atom types must be integer indices.")
     if cells is not None:

@@ -147,8 +147,8 @@ def _backward_fake(
     dst: torch.Tensor,
     src_order: torch.Tensor,
     src_rowptr: torch.Tensor,
-    dst_order: torch.Tensor,
-    dst_rowptr: torch.Tensor,
+    dst_order: torch.Tensor | None,
+    dst_rowptr: torch.Tensor | None,
     runs: torch.Tensor,
     kc: torch.Tensor,
     cb: torch.Tensor,
@@ -205,10 +205,11 @@ def _setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple) -> None:
         rank,
     ) = inputs
     del null_logit, rad0
+    # Only the two-source adjoint reduces onto destination nodes.
     ctx.save_for_backward(
         x_dst,
-        dst_order,
-        dst_rowptr,
+        dst_order if x_dst is not None else None,
+        dst_rowptr if x_dst is not None else None,
         output[1],
         output[2],
         output[3],
