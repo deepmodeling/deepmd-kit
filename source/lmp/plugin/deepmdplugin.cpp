@@ -14,7 +14,11 @@
 #include "pair_deepmd.h"
 #include "pair_deepspin.h"
 #include "pair_dpa4spin.h"
+#ifdef DP_INSTALLED_LAMMPS
+#include <lammps/version.h>
+#else
 #include "version.h"
+#endif
 #if LAMMPS_VERSION_NUMBER >= 20220328
 #include "pppm_dplr.h"
 #endif

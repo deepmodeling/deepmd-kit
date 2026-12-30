@@ -56,19 +56,29 @@ TEST(PTExptGraphReplay, ProducerRecapturesChangedOutputs) {
                                   }};
 
   for (int i = 0; i < 3; ++i) {
+    const auto before = replay.revision();
     replay.invalidate(Replay::Pool::Retain);
+    const auto retired = replay.revision();
+    EXPECT_EQ(retired, before + (i != 0));
     auto slot = output.select(0, i);
     auto evaluate = [&] { slot.add_(torch::full_like(slot, i + 1)); };
     replay.warmup(evaluate, producer);
+    EXPECT_EQ(replay.revision(), retired);
     ASSERT_TRUE(replay.capture(device, evaluate, producer));
+    EXPECT_EQ(replay.revision(), retired + 1);
     EXPECT_EQ(bound, nullptr);
     // A rank can retire a capture before its first collective launch.
     if (i != 1) {
       replay.replay();
     }
     done.record(stream);
+    EXPECT_EQ(replay.revision(), retired + 1);
   }
+  const auto active = replay.revision();
   replay.invalidate();
+  EXPECT_EQ(replay.revision(), active + 1);
+  replay.invalidate();
+  EXPECT_EQ(replay.revision(), active + 1);
   EXPECT_TRUE(torch::equal(output.cpu(), torch::tensor({2.0f, 2.0f, 6.0f})));
 }
 #endif

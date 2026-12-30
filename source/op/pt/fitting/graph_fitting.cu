@@ -57,6 +57,7 @@
 // full-tensor elementwise passes rather than FLOPs. The head bias arrives as a
 // device tensor so that symbolic tracing never reads a value host-side.
 
+#include <ATen/cuda/CUDABlas.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAFunctions.h>
@@ -80,7 +81,9 @@
 #include "device/cuda_device_profile.h"
 #include "device/simt_gemm.cuh"
 #include "device/transpose_planes.cuh"
-#include "graph_fitting.h"
+#include "fitting_products.cuh"
+#include "fitting_runs.h"
+#include "split_fitting.cuh"
 
 namespace {
 
@@ -92,38 +95,7 @@ using namespace deepmd_gemm;
     TORCH_CHECK(err == cudaSuccess, what, ": ", cudaGetErrorString(err)); \
   } while (0)
 
-// sigma(z) = (1 + tanh(z/2)) / 2. The identity is not the detour it looks
-// like: CUDA's tanhf is a branch-free sequence of one MUFU.EX2 and one
-// MUFU.RCP, whereas an accurate expf carries a branchy slow path and the
-// intrinsic __expf still needs a reciprocal to finish the sigmoid. Measured
-// per kernel instance at one million nodes, the identity beats both, and the
-// only faster form is fully approximate, worth 0.5% of the fitting forward
-// against an approximate division and exponential.
-__device__ __forceinline__ float sigmoid(float z) {
-  return 0.5f * (1.f + tanhf(0.5f * z));
-}
-
-// Activation codes follow
-// deepmd.pt_expt.kernels.triton.dpa1.activation.ACT_CODES (0 = tanh, 1 = silu).
-// Value and derivative are separate because the forward needs only the former
-// and the backward only the latter.
-template <int ACT>
-__device__ __forceinline__ float act_value(float z) {
-  if constexpr (ACT == 0) {
-    return tanhf(z);
-  }
-  return z * sigmoid(z);
-}
-
-template <int ACT>
-__device__ __forceinline__ float act_derivative(float z) {
-  if constexpr (ACT == 0) {
-    const float a = tanhf(z);
-    return 1.f - a * a;
-  }
-  const float s = sigmoid(z);
-  return s * (1.f + z * (1.f - s));
-}
+using fitting_mma::atomic_bias;
 
 long ceil_div(long a, long b) { return (a + b - 1) / b; }
 
@@ -160,16 +132,26 @@ __device__ __forceinline__ float4 scale4(float s, float4 v) {
   return make_float4(s * v.x, s * v.y, s * v.z, s * v.w);
 }
 
+__device__ __forceinline__ float4 timestep(float4 v, const float* dt, int c) {
+  if (!dt) {
+    return v;
+  }
+  const float4 t = load4_ro(dt + c);
+  return make_float4(v.x * t.x, v.y * t.y, v.z * t.z, v.w * t.w);
+}
+
 template <int ACT>
 __device__ __forceinline__ float4 act_value4(float4 z) {
-  return make_float4(act_value<ACT>(z.x), act_value<ACT>(z.y),
-                     act_value<ACT>(z.z), act_value<ACT>(z.w));
+  using fitting_mma::activation;
+  return make_float4(activation(ACT, z.x).x, activation(ACT, z.y).x,
+                     activation(ACT, z.z).x, activation(ACT, z.w).x);
 }
 
 template <int ACT>
 __device__ __forceinline__ float4 act_derivative4(float4 z) {
-  return make_float4(act_derivative<ACT>(z.x), act_derivative<ACT>(z.y),
-                     act_derivative<ACT>(z.z), act_derivative<ACT>(z.w));
+  using fitting_mma::activation;
+  return make_float4(activation(ACT, z.x).y, activation(ACT, z.y).y,
+                     activation(ACT, z.z).y, activation(ACT, z.w).y);
 }
 
 /// Large tile, 8 x 8 accumulators per lane, for grids of several waves.
@@ -199,6 +181,7 @@ struct CotangentStager {
   float4 g[Map::count];
   float4 bias[Map::count];
   const float* b;
+  const float* dt;
   const float* w_head;
   int extent;
 
@@ -207,10 +190,11 @@ struct CotangentStager {
                              const double* d_e,
                              const float* w_head_,
                              const float* b_,
+                             const float* dt_,
                              long row0,
                              long nodes,
                              int extent_)
-      : b(b_), w_head(w_head_), extent(extent_) {
+      : b(b_), dt(dt_), w_head(w_head_), extent(extent_) {
 #pragma unroll
     for (int s = 0; s < Map::count; ++s) {
       const long row = min(row0 + Map::line(s), nodes - 1);
@@ -236,6 +220,9 @@ struct CotangentStager {
         g[s] = valid ? load4_ro(dh_src[s] + k0) : zero4();
       }
       bias[s] = valid && b ? load4_ro(b + k) : zero4();
+      if (valid) {
+        g[s] = timestep(g[s], dt, k);
+      }
       if (k + kLookahead * Tile::depth < extent) {
         prefetch_l2(pre_src[s] + k0 + kLookahead * Tile::depth);
         if constexpr (!kSeed) {
@@ -275,6 +262,7 @@ struct LayerForward {
   const float* x;             //!< (nodes, din) layer input.
   const float* w;             //!< (din, dout) weight.
   const float* b;             //!< (dout,) bias or nullptr.
+  const float* dt;            //!< (dout,) timestep or nullptr.
   float* pre;                 //!< (nodes, dout) pre-activation or nullptr.
   float* y;                   //!< (nodes, dout) activation, null for the last.
   const float* w_head;        //!< (dout,) head weight.
@@ -284,6 +272,7 @@ struct LayerForward {
   float* head_partial;        //!< (groups, nodes) partial dots of the head.
   double* e;                  //!< (nodes,) atomic energy.
   long nodes;
+  long ntypes;
   int din;
   int x_stride;
   int dout;
@@ -337,6 +326,7 @@ __global__ void __launch_bounds__(
         store4(p.pre + t, z);
       }
       float4 v = act_value4<ACT>(add4(z, p.b ? load4_ro(p.b + n) : zero4()));
+      v = timestep(v, p.dt, n);
       if (p.residual) {
         // A square layer reads its input row as aligned quads unless the
         // input itself is misaligned.
@@ -400,7 +390,7 @@ __global__ void __launch_bounds__(
     const long m = tile.row0 + r;
     if (m < p.nodes) {
       p.e[m] = head_energy(partial + r, Tile::rows, groups, p.b_head,
-                           p.bias_atom_e[p.atype[m]]);
+                           atomic_bias(p.bias_atom_e, p.ntypes, p.atype[m]));
     }
   }
 }
@@ -411,13 +401,15 @@ __global__ void head_finalize_kernel(long nodes,
                                      const float* __restrict__ partial,
                                      const float* __restrict__ b_head,
                                      const double* __restrict__ bias_atom_e,
+                                     long ntypes,
                                      const long* __restrict__ atype,
                                      double* __restrict__ e) {
   const long n = blockIdx.x * (long)blockDim.x + threadIdx.x;
   if (n >= nodes) {
     return;
   }
-  e[n] = head_energy(partial + n, nodes, groups, b_head, bias_atom_e[atype[n]]);
+  e[n] = head_energy(partial + n, nodes, groups, b_head,
+                     atomic_bias(bias_atom_e, ntypes, atype[n]));
 }
 
 // ---------------------------------------------------------------------------
@@ -434,12 +426,14 @@ struct LayerBackward {
   const float* w_head;     //!< (dout,) head weight.
   const float* pre;        //!< (nodes, dout) saved pre-activation.
   const float* b;          //!< (dout,) bias or nullptr.
+  const float* dt;         //!< (dout,) timestep or nullptr.
   const float* w;          //!< (din, dout) weight.
   float* out;              //!< (nodes, din) cotangent of the layer input, or
                            //!< the dpre of the layer below if below_pre is set.
   const float* below_pre;  //!< (nodes, din) pre-activation of the layer below
                            //!< to emit dpre for, or nullptr.
   const float* below_b;    //!< (din,) bias of the layer below or nullptr.
+  const float* below_dt;
   long nodes;
   int din;
   int out_stride;
@@ -463,8 +457,8 @@ __global__ void __launch_bounds__(Tile::threads, Tile::min_blocks)
       if constexpr (kSource == Cotangent::kFormed) {
         return StagerA(p.dh, tile.row0, p.nodes, p.dout);
       } else {
-        return StagerA(p.pre, p.dh, p.d_e, p.w_head, p.b, tile.row0, p.nodes,
-                       p.dout);
+        return StagerA(p.pre, p.dh, p.d_e, p.w_head, p.b, p.dt, tile.row0,
+                       p.nodes, p.dout);
       }
     }();
     WeightTransposeStager<Tile> sb(p.w, tile.col0, p.dout, p.din);
@@ -506,6 +500,7 @@ __global__ void __launch_bounds__(Tile::threads, Tile::min_blocks)
         const float4 bias = p.below_b ? load4_ro(p.below_b + n) : zero4();
         const float4 slope =
             act_derivative4<ACT>(add4(load4_ro(p.below_pre + t), bias));
+        v = timestep(v, p.below_dt, n);
         v = make_float4(v.x * slope.x, v.y * slope.y, v.z * slope.z,
                         v.w * slope.w);
       }
@@ -671,21 +666,7 @@ struct FusedShape {
 // pullback, including the seed multiplication before the sigmoid factor.
 // ---------------------------------------------------------------------------
 
-struct SwiGLUPair {
-  float value;
-  float gate;
-  float sigmoid;
-
-  __device__ SwiGLUPair(float v, float g)
-      : value(v), gate(g), sigmoid(1.f / (1.f + expf(-g))) {}
-
-  __device__ float activation() const { return value * (gate * sigmoid); }
-
-  __device__ void pullback(float seed, float& dv, float& dg) const {
-    dv = seed * gate * sigmoid;
-    dg = seed * value * sigmoid * fmaf(gate, 1.f - sigmoid, 1.f);
-  }
-};
+using deepmd::SwiGLUPair;
 
 // Both row routes use 64 columns to leave register space for the
 // running sum and the partial dot. The shorter tile stages two
@@ -695,29 +676,15 @@ using SwiGLUTall = GemmTile<64, 64, 8, 4, 8, 2, 2, 3>;
 constexpr int kSwiGLUThreads = 256;
 constexpr int kSwiGLUFragment = 8;
 
-// Lane j accumulates columns j + 256 k in order. Each warp reduces its
-// partials through the same tree, then lane zero adds the warps in order.
-__device__ __forceinline__ void swiglu_energy(const FusedNetwork& p,
-                                              long node,
-                                              double energy,
-                                              double* partial) {
-  for (int d = 16; d; d >>= 1) {
-    energy += __shfl_down_sync(0xffffffffu, energy, d);
-  }
-  if (!(threadIdx.x & 31)) {
-    partial[threadIdx.x / 32] = energy;
-  }
-  __syncthreads();
-  if (!threadIdx.x) {
-    double sum = p.b_head ? p.b_head[0] : 0.;
-    for (int k = 0; k < kSwiGLUThreads / 32; ++k) {
-      sum += partial[k];
-    }
-    p.e[node] = sum + p.bias_atom_e[p.atype[node]];
-  }
+// The head reduction reuses h while the last gate adjoints remain in dz.
+__host__ __device__ constexpr int gate_activation_words(int rows, int width) {
+  constexpr int partial = kSwiGLUThreads / 32 * sizeof(double) / sizeof(float);
+  return rows * width < partial ? partial : rows * width;
 }
 
-// Each CTA owns a complete panel through both gated layers and their VJP.
+using fitting_mma::row_energy;
+
+// Each CTA owns a complete panel through all gated layers and their VJP.
 // Column j and j+H form a value/gate pair. All rows of the panel use the
 // same weight load. The shared activation panel becomes the input cotangent
 // of the upper layer after the head consumes its last feature.
@@ -725,14 +692,19 @@ template <int Rows>
 __global__ void swiglu_network(FusedNetwork p, int width) {
   extern __shared__ float memory[];
   float* h = memory;
-  float* dz = h + Rows * width;
+  float* dz = h + gate_activation_words(Rows, width);
   const int lane = threadIdx.x;
   const long base = static_cast<long>(blockIdx.x) * Rows;
   const int count = min(static_cast<long>(Rows), p.nodes - base);
   const int pair = 2 * width;
   double energy[Rows] = {};
   if (p.x) {
-    for (int layer = 0; layer < 2; ++layer) {
+    for (int layer = 0; layer < p.n_layer; ++layer) {
+      const bool last = layer + 1 == p.n_layer;
+      // The last projection reads h and can publish its adjoint into dz.
+      const bool alternate = (p.n_layer - layer) % 2 == 0;
+      const auto* previous = alternate ? dz : h;
+      auto* next = alternate ? h : dz;
       const int depth = layer ? width : p.din;
       for (int j = lane; j < width; j += blockDim.x) {
         float value[Rows], gate[Rows];
@@ -756,8 +728,8 @@ __global__ void swiglu_network(FusedNetwork p, int width) {
               if (i >= count) {
                 continue;
               }
-              const float x =
-                  layer ? h[i * width + k] : p.x[(base + i) * p.din_stride + k];
+              const float x = layer ? previous[i * width + k]
+                                    : p.x[(base + i) * p.din_stride + k];
               dv[i] = fmaf(x, v, dv[i]);
               dg[i] = fmaf(x, g, dg[i]);
             }
@@ -775,19 +747,19 @@ __global__ void swiglu_network(FusedNetwork p, int width) {
           }
           const float v = value[i], g = gate[i];
           const SwiGLUPair z(v, g);
-          if (p.saved && (!layer || !p.d_x)) {
+          if (p.saved && (!last || !p.d_x)) {
             float* pre = p.saved + (layer * p.nodes + base + i) * pair + j;
             pre[0] = v;
             pre[width] = g;
           }
-          if (layer) {
+          if (last) {
             energy[i] += double(z.activation()) * p.w_head[j];
             if (p.d_x) {
               const float seed = float(p.d_e[base + i]) * p.w_head[j];
               z.pullback(seed, dz[i * pair + j], dz[i * pair + width + j]);
             }
           } else {
-            h[i * width + j] = z.activation();
+            next[i * width + j] = z.activation();
           }
         }
       }
@@ -797,7 +769,7 @@ __global__ void swiglu_network(FusedNetwork p, int width) {
 #pragma unroll
     for (int i = 0; i < Rows; ++i) {
       if (i < count) {
-        swiglu_energy(p, base + i, energy[i], partial);
+        row_energy(p, base + i, energy[i], partial, kSwiGLUThreads / 32);
         __syncthreads();
       }
     }
@@ -805,13 +777,14 @@ __global__ void swiglu_network(FusedNetwork p, int width) {
       return;
     }
   }
-  for (int layer = 1; layer >= 0; --layer) {
-    if (!layer || !p.x) {
+  for (int layer = p.n_layer - 1; layer >= 0; --layer) {
+    const bool last = layer + 1 == p.n_layer;
+    if (!last || !p.x) {
       for (int t = lane; t < count * width; t += blockDim.x) {
         const int i = t / width, j = t % width;
         const float* pre = p.saved + (layer * p.nodes + base + i) * pair + j;
         const SwiGLUPair z(pre[0], pre[width]);
-        const float seed = layer ? float(p.d_e[base + i]) * p.w_head[j] : h[t];
+        const float seed = last ? float(p.d_e[base + i]) * p.w_head[j] : h[t];
         z.pullback(seed, dz[i * pair + j], dz[i * pair + width + j]);
       }
       __syncthreads();
@@ -893,7 +866,7 @@ struct SwiGLUStager {
 __global__ void swiglu_head(FusedNetwork p, int width) {
   __shared__ double partial[kSwiGLUThreads / 32];
   const long node = blockIdx.x;
-  float* pre = p.saved + (p.nodes + node) * 2 * width;
+  float* pre = p.saved + ((p.n_layer - 1) * p.nodes + node) * 2 * width;
   double energy = 0.;
   for (int j = threadIdx.x; j < width; j += kSwiGLUThreads) {
     const SwiGLUPair z(pre[j], pre[j + width]);
@@ -903,21 +876,21 @@ __global__ void swiglu_head(FusedNetwork p, int width) {
       z.pullback(float(p.d_e[node]) * w, pre[j], pre[j + width]);
     }
   }
-  swiglu_energy(p, node, energy, partial);
+  row_energy(p, node, energy, partial, kSwiGLUThreads / 32);
 }
 
 // A CTA owns one output tile, including the matching gate columns in the
 // pullback of the upper map. Only that CTA reads those lower pre-activations
 // during the transpose, so their cotangents can replace them in place.
-template <class Tile, int Layer, bool Backward>
+template <class Tile, bool Hidden, bool Backward>
 __global__ void __launch_bounds__(Tile::threads, Tile::min_blocks)
-    swiglu_projection(FusedNetwork p, int width) {
+    swiglu_projection(FusedNetwork p, int width, int layer) {
   __shared__ __align__(16) GemmStorage<Tile> smem;
   const int pair = 2 * width;
-  const int input = Layer ? width : p.din;
+  const int input = Hidden ? width : p.din;
   const int outputs = Backward ? input : pair;
   const int depth = Backward ? pair : input;
-  float* sheet = p.saved + Layer * p.nodes * pair;
+  float* sheet = p.saved + layer * p.nodes * pair;
   const LaneOrigin o = lane_origin<Tile>();
   const TileIndex tile = tile_index<Tile>(outputs);
   Accumulators<Tile> acc{};
@@ -925,7 +898,7 @@ __global__ void __launch_bounds__(Tile::threads, Tile::min_blocks)
 #pragma unroll
     for (int j = 0; j < Tile::tn; ++j) {
       const int col = tile.col0 + accumulator_col<Tile>(o, j / 4) + j % 4;
-      const float bias = p.b[Layer] && col < pair ? p.b[Layer][col] : 0.f;
+      const float bias = p.b[layer] && col < pair ? p.b[layer][col] : 0.f;
 #pragma unroll
       for (int i = 0; i < Tile::tm; ++i) {
         acc[i][j] = bias;
@@ -933,10 +906,10 @@ __global__ void __launch_bounds__(Tile::threads, Tile::min_blocks)
     }
   }
   {
-    WeightStager<Tile> sb(Backward ? p.wt[Layer] : p.w[Layer], tile.col0, depth,
-                          Backward ? p.pitch[Layer] : pair);
-    if constexpr (Layer && !Backward) {
-      SwiGLUStager<Tile> sa(p.saved, tile.row0, p.nodes, width);
+    WeightStager<Tile> sb(Backward ? p.wt[layer] : p.w[layer], tile.col0, depth,
+                          Backward ? p.pitch[layer] : pair);
+    if constexpr (Hidden && !Backward) {
+      SwiGLUStager<Tile> sa(sheet - p.nodes * pair, tile.row0, p.nodes, width);
       gemm_mainloop<Tile, false, kSwiGLUFragment>(smem, sa, sb, depth, o, acc);
     } else {
       InputStager<Tile, true> sa(Backward ? sheet : p.x, tile.row0, p.nodes,
@@ -959,8 +932,8 @@ __global__ void __launch_bounds__(Tile::threads, Tile::min_blocks)
       const float4 q = accumulator_quad<Tile>(acc, i, g);
       if constexpr (!Backward) {
         store4(sheet + m * pair + n, q);
-      } else if constexpr (Layer) {
-        float* pre = p.saved + m * pair + n;
+      } else if constexpr (Hidden) {
+        float* pre = sheet - p.nodes * pair + m * pair + n;
         const float4 v = load4_rw(pre);
         const float4 z = load4_rw(pre + width);
         float4 dv, dg;
@@ -1488,7 +1461,7 @@ __device__ __forceinline__ void panel_energy(const FusedNetwork& p,
   for (int r = threadIdx.x; r < rows; r += S::threads) {
     const long m = row0 + r;
     p.e[m] = head_energy(partial + r, S::rows, S::width / kHeadGroup, p.b_head,
-                         p.bias_atom_e[p.atype[m]]);
+                         atomic_bias(p.bias_atom_e, p.ntypes, p.atype[m]));
   }
 }
 
@@ -1760,7 +1733,7 @@ __global__ void __launch_bounds__(S::threads, fused_min_blocks<S>())
                                             v.z * slope.z, v.w * slope.w);
             store_feature_quad<S>(act, n, r, dpre);
             exchange.publish(r, n, dpre);
-            if (r < rows) {
+            if (p.residual[l - 1] && r < rows) {
               store4(p.saved + (l - 1) * sheet + mc * S::width + n, v);
             }
           } else if (r < rows && n < p.din) {
@@ -1805,12 +1778,19 @@ using deepmd::kTransposeTile;
 
 /// A single launch transposes every layer into its own zero-padded sheet.
 /// The input layer and the hidden layers can have different row counts.
-__global__ void transpose_weights_kernel(
-    const __grid_constant__ FusedNetwork p,
-    int width,
-    const __grid_constant__ TransposedSheets sheets) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#define DP_FITTING_PARAM const
+#else
+#define DP_FITTING_PARAM const __grid_constant__
+#endif
+__global__ void transpose_weights_kernel(DP_FITTING_PARAM FusedNetwork p,
+                                         int width,
+                                         int hidden,
+                                         DP_FITTING_PARAM TransposedSheets
+                                             sheets) {
+#undef DP_FITTING_PARAM
   const int l = blockIdx.z;
-  const int din = l == 0 ? p.din : width;
+  const int din = l == 0 ? p.din : hidden;
   const int row = blockIdx.x * kTransposeTile;
   const int col = blockIdx.y * kTransposeTile;
   if (row < p.pitch[l]) {
@@ -1823,15 +1803,11 @@ __global__ void transpose_weights_kernel(
 // Launch.
 // ---------------------------------------------------------------------------
 
-/// Dispatch a kernel template over the two supported activation codes.
-template <typename Fn>
-void dispatch_activation(long act, Fn&& launch) {
-  if (act == 0) {
-    launch(std::integral_constant<int, 0>{});
-  } else {
-    launch(std::integral_constant<int, 1>{});
-  }
-}
+using deepmd::FittingNetwork;
+
+// Positive keys identify measured fused shapes.
+constexpr int64_t kFittingPerLayer = -1;
+constexpr int64_t kFittingRules = 0;
 
 /// The tiles break even at four and a half small CTAs per SM on the fitting
 /// shapes of the DPA4C presets on sm_120.
@@ -1879,18 +1855,23 @@ void launch_swiglu_tiles(cudaStream_t stream,
                          const FusedNetwork& p,
                          int width) {
   const unsigned forward = Tile::blocks(p.nodes, 2 * width);
-  swiglu_projection<Tile, 0, false>
-      <<<forward, Tile::threads, 0, stream>>>(p, width);
-  swiglu_projection<Tile, 1, false>
-      <<<forward, Tile::threads, 0, stream>>>(p, width);
+  swiglu_projection<Tile, false, false>
+      <<<forward, Tile::threads, 0, stream>>>(p, width, 0);
+  for (int l = 1; l < p.n_layer; ++l) {
+    swiglu_projection<Tile, true, false>
+        <<<forward, Tile::threads, 0, stream>>>(p, width, l);
+  }
   swiglu_head<<<p.nodes, kSwiGLUThreads, 0, stream>>>(p, width);
   if (!p.d_x) {
     return;
   }
-  swiglu_projection<Tile, 1, true>
-      <<<Tile::blocks(p.nodes, width), Tile::threads, 0, stream>>>(p, width);
-  swiglu_projection<Tile, 0, true>
-      <<<Tile::blocks(p.nodes, p.din), Tile::threads, 0, stream>>>(p, width);
+  for (int l = p.n_layer - 1; l > 0; --l) {
+    swiglu_projection<Tile, true, true>
+        <<<Tile::blocks(p.nodes, width), Tile::threads, 0, stream>>>(p, width,
+                                                                     l);
+  }
+  swiglu_projection<Tile, false, true>
+      <<<Tile::blocks(p.nodes, p.din), Tile::threads, 0, stream>>>(p, width, 0);
 }
 
 void launch_swiglu_panels(cudaStream_t stream,
@@ -1899,9 +1880,12 @@ void launch_swiglu_panels(cudaStream_t stream,
                           int64_t route) {
   const auto panel = [&](auto rows) {
     constexpr int r = decltype(rows)::value;
-    const int sheets = p.d_x ? 3 : 1;
-    swiglu_network<r><<<ceil_div(p.nodes, r), kSwiGLUThreads,
-                        sheets * r * width * sizeof(float), stream>>>(p, width);
+    const int sheets = p.d_x ? 3 : (p.n_layer > 2 ? 2 : 1);
+    const int bytes =
+        (gate_activation_words(r, width) + (sheets - 1) * r * width) *
+        sizeof(float);
+    swiglu_network<r>
+        <<<ceil_div(p.nodes, r), kSwiGLUThreads, bytes, stream>>>(p, width);
   };
   if (route == 1) {
     panel(std::integral_constant<int, 1>{});
@@ -1920,7 +1904,8 @@ cudaError_t deepmd::launch_swiglu(cudaStream_t stream,
                                   int64_t route) {
   // A tiled forward uses both value/gate sheets. Only a seeded pullback
   // overwrites them with cotangents and reads the packed transpose.
-  const bool tiled = p.x && p.din % 4 == 0 && p.din_stride % 4 == 0 &&
+  const bool tiled = p.x && width % 4 == 0 && p.din % 4 == 0 &&
+                     p.din_stride % 4 == 0 &&
                      reinterpret_cast<std::uintptr_t>(p.x) % 16 == 0 &&
                      reinterpret_cast<std::uintptr_t>(p.d_x) % 16 == 0 &&
                      reinterpret_cast<std::uintptr_t>(p.wt[0]) % 16 == 0;
@@ -1966,7 +1951,7 @@ bool launch_layer_forward(cudaStream_t stream,
     const unsigned grid = Tile::blocks(p.nodes, p.dout);
     const bool vector =
         p.x_stride % 4 == 0 && reinterpret_cast<std::uintptr_t>(p.x) % 16 == 0;
-    dispatch_activation(act, [&](auto tag) {
+    dispatch_fitting_activation<true>(act, [&](auto tag) {
       constexpr int kAct = decltype(tag)::value;
       if (vector) {
         layer_forward_kernel<Tile, kAct, true>
@@ -1992,7 +1977,7 @@ void launch_layer_backward(cudaStream_t stream,
   dispatch_tile(p.nodes, p.din, [&](auto tile) {
     using Tile = decltype(tile);
     const unsigned grid = Tile::blocks(p.nodes, p.din);
-    dispatch_activation(act, [&](auto tag) {
+    dispatch_fitting_activation<true>(act, [&](auto tag) {
       constexpr int kAct = decltype(tag)::value;
       switch (source) {
         case Cotangent::kHead:
@@ -2016,36 +2001,6 @@ void launch_layer_backward(cudaStream_t stream,
 
 namespace {
 
-FittingLayerPlan validate_fitting_forward_inputs(
-    const char* operation,
-    const torch::Tensor& x,
-    const torch::Tensor& atype,
-    const std::vector<torch::Tensor>& ws,
-    const torch::Tensor& bias_atom_e,
-    int64_t act) {
-  TORCH_CHECK(x.dim() == 2 && x.is_cuda() && x.is_contiguous() &&
-                  x.scalar_type() == torch::kFloat32,
-              operation, ": x must be contiguous CUDA fp32 with shape (N, D)");
-  TORCH_CHECK(atype.dim() == 1 && atype.size(0) == x.size(0) &&
-                  atype.is_cuda() && atype.is_contiguous() &&
-                  atype.device() == x.device() &&
-                  atype.scalar_type() == torch::kInt64,
-              operation,
-              ": atype must be contiguous CUDA int64 with shape (N,) on "
-              "the device of x");
-  const FittingLayerPlan plan = fitting_layer_plan(ws, act);
-  TORCH_CHECK(
-      plan.n_layer > 0 && ws[0].dim() == 2 && ws[0].size(0) == x.size(1),
-      operation, ": the first fitting weight must match the input width");
-  TORCH_CHECK(bias_atom_e.dim() == 1 && bias_atom_e.is_cuda() &&
-                  bias_atom_e.is_contiguous() &&
-                  bias_atom_e.device() == x.device() &&
-                  bias_atom_e.scalar_type() == torch::kFloat64,
-              operation,
-              ": bias_atom_e must be contiguous CUDA fp64 on the device of x");
-  return plan;
-}
-
 /// Whether `t` is a contiguous tensor of `dtype` on the current CUDA device,
 /// or empty when `optional`.
 bool resident_parameter(const torch::Tensor& t,
@@ -2063,10 +2018,9 @@ bool aligned_parameter(const torch::Tensor& t) {
          reinterpret_cast<std::uintptr_t>(t.data_ptr()) % 16 == 0;
 }
 
-/// The kernels read the weight of every layer as aligned float4 from a
-/// contiguous fp32 (din, dout) matrix on the device they run on, the layers
-/// chain, and every hidden width is a positive multiple of four.
-void check_weights(const std::vector<torch::Tensor>& ws, int columns) {
+/// Vectorized panels require aligned addresses. A partial vector at a
+/// row boundary selects the scalar path.
+void check_weights(const std::vector<torch::Tensor>& ws) {
   TORCH_CHECK(!ws.empty(), "graph_fitting: the network has no layer");
   for (size_t l = 0; l < ws.size(); ++l) {
     TORCH_CHECK(resident_parameter(ws[l], torch::kFloat32, false) &&
@@ -2074,12 +2028,6 @@ void check_weights(const std::vector<torch::Tensor>& ws, int columns) {
                 "graph_fitting: the weight of layer ", l,
                 " must be a contiguous, 16-byte aligned fp32 matrix on the "
                 "current CUDA device");
-    TORCH_CHECK(ws[l].size(1) > 0 && ws[l].size(1) % 4 == 0,
-                "graph_fitting: the width of layer ", l,
-                " must be a positive multiple of four, got ", ws[l].size(1));
-    TORCH_CHECK(l == 0 || ws[l].size(0) * columns == ws[l - 1].size(1),
-                "graph_fitting: layer ", l, " takes ", ws[l].size(0),
-                " features, but layer ", l - 1, " yields ", ws[l - 1].size(1));
   }
 }
 
@@ -2090,38 +2038,25 @@ void check_parameters(const std::vector<torch::Tensor>& ws,
                       const std::vector<int64_t>& resnets,
                       const torch::Tensor& w_head,
                       int columns = 1) {
-  check_weights(ws, columns);
-  TORCH_CHECK(bs.size() == ws.size() && resnets.size() == ws.size(),
-              "graph_fitting: expected one bias and one residual flag per "
-              "fitting layer, got ",
-              bs.size(), " and ", resnets.size(), " for ", ws.size(),
-              " layers");
-  for (size_t l = 0; l < ws.size(); ++l) {
-    TORCH_CHECK(resident_parameter(bs[l], torch::kFloat32, true) &&
-                    aligned_parameter(bs[l]) &&
-                    (bs[l].numel() == 0 || bs[l].numel() == ws[l].size(1)),
-                "graph_fitting: the bias of layer ", l,
-                " must be empty or a contiguous, 16-byte aligned fp32 vector "
-                "of the layer width on the current CUDA device");
+  check_weights(ws);
+  check_fitting_layout(ws, bs, resnets, w_head, columns);
+  for (const auto& b : bs) {
+    TORCH_CHECK(
+        resident_parameter(b, torch::kFloat32, true) && aligned_parameter(b),
+        "graph_fitting: expected an aligned CUDA FP32 bias or timestep");
   }
   TORCH_CHECK(resident_parameter(w_head, torch::kFloat32, false) &&
-                  aligned_parameter(w_head) &&
-                  w_head.numel() * columns == ws.back().size(1),
-              "graph_fitting: the head weight must be a contiguous, 16-byte "
-              "aligned fp32 tensor of ",
-              ws.back().size(1), " entries on the current CUDA device");
+                  aligned_parameter(w_head),
+              "graph_fitting: expected an aligned CUDA FP32 head");
 }
 
 /// `check_parameters` together with the head bias and the per-type energy
 /// bias of a pass that forms the energy.
-void check_energy_parameters(const std::vector<torch::Tensor>& ws,
-                             const std::vector<torch::Tensor>& bs,
-                             const std::vector<int64_t>& resnets,
-                             const torch::Tensor& w_head,
-                             const torch::Tensor& b_head,
-                             const torch::Tensor& bias_atom_e,
-                             int columns = 1) {
-  check_parameters(ws, bs, resnets, w_head, columns);
+void check_energy_parameters(const FittingNetwork& network) {
+  const auto& b_head = network.b_head;
+  const auto& bias_atom_e = network.bias_atom_e;
+  check_parameters(network.ws, network.bs, network.resnets, network.w_head,
+                   network.plan.columns_per_channel);
   TORCH_CHECK(
       resident_parameter(b_head, torch::kFloat32, true) && b_head.numel() <= 1,
       "graph_fitting: the head bias must be empty or a single fp32 "
@@ -2132,37 +2067,102 @@ void check_energy_parameters(const std::vector<torch::Tensor>& ws,
               "the current CUDA device");
 }
 
-}  // namespace
+// Tiled FP32 fallback for variable-width gates, networks exceeding the
+// fused parameter block, and rows with a partial vector. Each slab reuses
+// the per-layer activation slots, including when x and d_x alias.
+void linear(bool reverse,
+            int nodes,
+            int din,
+            int dout,
+            int stride,
+            const float* weight,
+            const float* input,
+            float* output,
+            bool residual = false) {
+  const float alpha = 1.f, beta = residual ? 1.f : 0.f;
+  TORCH_CUDABLAS_CHECK(cublasGemmEx(
+      at::cuda::getCurrentCUDABlasHandle(), reverse ? CUBLAS_OP_T : CUBLAS_OP_N,
+      CUBLAS_OP_N, reverse ? din : dout, nodes, reverse ? dout : din, &alpha,
+      weight, CUDA_R_32F, dout, input, CUDA_R_32F, reverse ? dout : stride,
+      &beta, output, CUDA_R_32F, reverse ? stride : dout,
+      CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+}
+
+__global__ void layer_output(LayerForward p, int act, float* rows) {
+  const long n = blockIdx.x, base = n * p.dout;
+  const bool gated = act == kFittingSwiGLU;
+  const int width = gated ? p.dout / 2 : p.dout;
+  double sum = 0.;
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    auto affine = [&](int c) {
+      float z = rows[base + c] + (p.b ? p.b[c] : 0.f);
+      if (p.pre) {
+        p.pre[base + c] = z;
+      }
+      return z;
+    };
+    const float z = affine(j);
+    const float value =
+        gated ? SwiGLUPair(z, affine(j + width)).activation()
+              : deepmd::activation(act, z).x * (p.dt ? p.dt[j] : 1.f) +
+                    (p.residual ? p.x[n * p.x_stride + j] : 0.f);
+    if (p.y) {
+      rows[base + j] = value;
+    } else {
+      sum += double(value) * p.w_head[j];
+    }
+  }
+  if (!p.y) {
+    __shared__ double partial[kSwiGLUThreads / 32];
+    row_energy(p, n, sum, partial, kSwiGLUThreads / 32);
+  }
+}
+
+__global__ void layer_cotangent(LayerBackward p, int act, float* dz) {
+  const long n = blockIdx.x, base = n * p.dout;
+  const bool gated = act == kFittingSwiGLU;
+  const int width = gated ? p.dout / 2 : p.dout;
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    const float g = p.dh ? p.dh[n * width + j] : float(p.d_e[n]) * p.w_head[j];
+    if (p.residual) {
+      p.out[n * p.out_stride + j] = g;
+    }
+    if (gated) {
+      SwiGLUPair(p.pre[base + j], p.pre[base + width + j])
+          .pullback(g, dz[base + j], dz[base + width + j]);
+    } else {
+      dz[base + j] =
+          (p.dt ? g * p.dt[j] : g) * deepmd::activation(act, p.pre[base + j]).y;
+    }
+  }
+}
 
 // Evaluate the network over one contiguous run of nodes. Every full-width
 // tensor is indexed from the run's first node, so the same code serves the
 // whole node axis and a single tile of it. ``saved`` and ``activation`` are
 // 16-byte aligned and sized for the run, not for the system.
 void fitting_forward_range(cudaStream_t stream,
-                           const FittingLayerPlan& plan,
+                           const FittingNetwork& network,
                            const float* x,
                            long input_width,
                            const long* atype,
-                           const std::vector<torch::Tensor>& ws,
-                           const std::vector<torch::Tensor>& bs,
-                           const std::vector<int64_t>& resnets,
-                           const torch::Tensor& w_head,
-                           const torch::Tensor& b_head,
-                           const torch::Tensor& bias_atom_e,
-                           int64_t act,
                            long run_nodes,
                            float* saved,
                            float* const activation[2],
                            double* e,
-                           long input_stride) {
-  check_energy_parameters(ws, bs, resnets, w_head, b_head, bias_atom_e);
+                           long input_stride = -1) {
+  const auto& plan = network.plan;
+  const auto& ws = network.ws;
+  const auto& bs = network.bs;
   const float* cur = x;
   int din = (int)input_width;
   int x_stride = (int)(input_stride >= 0 ? input_stride : input_width);
   LayerForward p{};
-  p.w_head = w_head.data_ptr<float>();
-  p.b_head = b_head.numel() ? b_head.data_ptr<float>() : nullptr;
-  p.bias_atom_e = bias_atom_e.data_ptr<double>();
+  p.w_head = network.w_head.data_ptr<float>();
+  p.b_head =
+      network.b_head.numel() ? network.b_head.data_ptr<float>() : nullptr;
+  p.bias_atom_e = network.bias_atom_e.data_ptr<double>();
+  p.ntypes = network.bias_atom_e.numel();
   p.atype = atype;
   p.e = e;
   p.nodes = run_nodes;
@@ -2173,6 +2173,7 @@ void fitting_forward_range(cudaStream_t stream,
     p.x = cur;
     p.w = ws[l].data_ptr<float>();
     p.b = bs[l].numel() ? bs[l].data_ptr<float>() : nullptr;
+    p.dt = has_timestep(bs[l]) ? p.b + dout : nullptr;
     p.pre = saved ? saved + plan.offset[l] * run_nodes : nullptr;
     // The last layer stores no activation; its slot, which it does not read,
     // holds the partial head dots instead.
@@ -2181,17 +2182,24 @@ void fitting_forward_range(cudaStream_t stream,
     p.din = din;
     p.x_stride = x_stride;
     p.dout = dout;
-    p.residual = resnets[l] && dout == din ? 1 : 0;
-    finalize = launch_layer_forward(stream, p, act);
+    p.residual = network.resnets[l] && dout == din;
+    if (plan.gated() || !plan.vector_rows) {
+      auto* rows = activation[l & 1];
+      linear(false, run_nodes, din, dout, x_stride, p.w, cur, rows);
+      layer_output<<<run_nodes, kSwiGLUThreads, 0, stream>>>(p, network.act,
+                                                             rows);
+    } else {
+      finalize = launch_layer_forward(stream, p, network.act);
+    }
     FITTING_CHECK_LAUNCH("graph_fitting layer");
     cur = p.y;
-    din = dout;
+    din = dout / plan.columns_per_channel;
     x_stride = dout;
   }
   if (finalize) {
     head_finalize_kernel<<<ceil_div(run_nodes, 256), 256, 0, stream>>>(
         run_nodes, (int)ceil_div(din, kHeadGroup), p.head_partial, p.b_head,
-        p.bias_atom_e, atype, e);
+        p.bias_atom_e, p.ntypes, atype, e);
     FITTING_CHECK_LAUNCH("graph_fitting head");
   }
 }
@@ -2214,8 +2222,7 @@ void fitting_backward_range(cudaStream_t stream,
                             float* dh,
                             float* dh_next,
                             float* d_x,
-                            long input_stride) {
-  check_parameters(ws, bs, resnets, w_head);
+                            long input_stride = -1) {
   // Layer l writes its input cotangent to the slot its successor did not
   // write, or to d_x for the first layer. Above a layer without identity
   // residual whose GEMM spans several column tiles it writes that layer's dpre
@@ -2237,23 +2244,33 @@ void fitting_backward_range(cudaStream_t stream,
     p.pre = saved + plan.offset[l] * run_nodes;
     p.b = bs[l].numel() ? bs[l].data_ptr<float>() : nullptr;
     p.w = ws[l].data_ptr<float>();
+    p.dt = has_timestep(bs[l]) ? p.b + ws[l].size(1) : nullptr;
     p.out = l > 0 ? slot[(plan.n_layer - 1 - l) & 1] : d_x;
     p.below_pre = emit ? saved + plan.offset[l - 1] * run_nodes : nullptr;
     p.below_b =
         emit && bs[l - 1].numel() ? bs[l - 1].data_ptr<float>() : nullptr;
+    p.below_dt = emit && has_timestep(bs[l - 1]) ? p.below_b + ws[l - 1].size(1)
+                                                 : nullptr;
     p.din = (int)ws[l].size(0);
     p.out_stride =
         l > 0 ? p.din : (int)(input_stride >= 0 ? input_stride : p.din);
     p.dout = (int)ws[l].size(1);
     p.residual = residual(l) ? 1 : 0;
-    launch_layer_backward(stream, p, source, act);
+    if (plan.gated() || !plan.vector_rows) {
+      // dpre occupies slot 0. The narrow upstream cotangent in slot 1
+      // remains live until every value and gate pair has consumed it.
+      p.out = l ? dh_next : d_x;
+      layer_cotangent<<<run_nodes, kSwiGLUThreads, 0, stream>>>(p, act, dh);
+      linear(true, run_nodes, p.din, p.dout, p.out_stride, p.w, dh, p.out,
+             p.residual);
+    } else {
+      launch_layer_backward(stream, p, source, act);
+    }
     FITTING_CHECK_LAUNCH("graph_fitting backward layer");
     p.dh = p.out;
     source = emit ? Cotangent::kFormed : Cotangent::kChain;
   }
 }
-
-namespace {
 
 /// Launch configuration of ``panels`` panels under shape S: one CTA per
 /// panel, in clusters of S::cluster consecutive CTAs. ``cluster`` holds the
@@ -2319,27 +2336,12 @@ bool accepted(cudaError_t error) {
   return false;
 }
 
-/// What the current device runs of shape S, which no run changes and which
-/// each device therefore answers once.
+// Minimum device resources across both strict activations. A refused
+// query reports zero capacity so execution can use the per-layer route.
 struct FusedCapacity {
-  /// Lower virtual architecture of the code that the device runs for the two
-  /// activations: that of the native code it selected, which may be an
-  /// earlier minor revision of its own (compute_80 on sm_86), or the PTX
-  /// target that the driver compiled from.
-  int version;
-  /// Clusters of the shape that the device keeps resident at once for both
-  /// activations; zero for a single-CTA shape, and zero unless the device
-  /// launches clusters, the images were compiled for compute_90 or later, and
-  /// it launches clusters of S::cluster CTAs of this kernel, which a device or
-  /// partition with fewer multiprocessors per GPC may not. The runtime counts
-  /// the resident clusters against the multiprocessors of each GPC and seats
-  /// several CTAs on one multiprocessor where their registers and shared
-  /// memory allow, which the narrow network does.
-  int clusters;
-  /// CTAs of a single-CTA shape that a multiprocessor keeps resident at once
-  /// for both activations, which sets the waves in which a run of its panels
-  /// passes; zero for a cluster shape and where the device refuses the query.
-  int resident;
+  int version;   // Selected PTX architecture, possibly below the device.
+  int clusters;  // Concurrent clusters on the device for a clustered shape.
+  int resident;  // Active CTAs per SM for a single-CTA shape.
 };
 
 template <class S>
@@ -2352,29 +2354,24 @@ FusedCapacity fused_capacity() {
   if (known != capacities.end()) {
     return known->second;
   }
-  // A query the device or the driver refuses reads as a version of zero or as
-  // no resident cluster, so the shape is not used and the per-layer kernels
-  // serve the run instead of the call failing.
   FusedCapacity capacity{std::numeric_limits<int>::max(), 0,
                          S::cluster == 1 ? std::numeric_limits<int>::max() : 0};
-  for (const long act : {0L, 1L}) {
-    dispatch_activation(act, [&](auto tag) {
-      constexpr int kAct = decltype(tag)::value;
-      const auto kernel = fused_network_kernel<S, kAct>;
-      cudaFuncAttributes attributes{};
-      const bool known = accepted(cudaFuncGetAttributes(&attributes, kernel));
-      capacity.version =
-          std::min(capacity.version, known ? attributes.ptxVersion : 0);
-      if constexpr (S::cluster == 1) {
-        int resident = 0;
-        if (!accepted(set_fused_attributes<S>(kernel)) ||
-            !accepted(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &resident, kernel, S::threads, S::bytes))) {
-          resident = 0;
-        }
-        capacity.resident = std::min(capacity.resident, resident);
+  const auto kernels = {fused_network_kernel<S, kFittingTanh>,
+                        fused_network_kernel<S, kFittingSilu>};
+  for (auto kernel : kernels) {
+    cudaFuncAttributes attributes{};
+    const bool known = accepted(cudaFuncGetAttributes(&attributes, kernel));
+    capacity.version =
+        std::min(capacity.version, known ? attributes.ptxVersion : 0);
+    if constexpr (S::cluster == 1) {
+      int resident = 0;
+      if (!accepted(set_fused_attributes<S>(kernel)) ||
+          !accepted(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+              &resident, kernel, S::threads, S::bytes))) {
+        resident = 0;
       }
-    });
+      capacity.resident = std::min(capacity.resident, resident);
+    }
   }
   int cluster_launch = 0;
   const bool launches_clusters =
@@ -2383,25 +2380,21 @@ FusedCapacity fused_capacity() {
       cluster_launch != 0;
   if (S::cluster > 1 && launches_clusters && capacity.version >= 90) {
     capacity.clusters = std::numeric_limits<int>::max();
-    for (const long act : {0L, 1L}) {
-      dispatch_activation(act, [&](auto tag) {
-        constexpr int kAct = decltype(tag)::value;
-        const auto kernel = fused_network_kernel<S, kAct>;
-        cudaLaunchAttribute cluster;
-        const cudaLaunchConfig_t config =
-            fused_launch_config<S>(1, nullptr, &cluster);
-        int largest = 0;
-        int clusters = 0;
-        if (!accepted(set_fused_attributes<S>(kernel)) ||
-            !accepted(cudaOccupancyMaxPotentialClusterSize(&largest, kernel,
-                                                           &config)) ||
-            largest < S::cluster ||
-            !accepted(
-                cudaOccupancyMaxActiveClusters(&clusters, kernel, &config))) {
-          clusters = 0;
-        }
-        capacity.clusters = std::min(capacity.clusters, clusters);
-      });
+    for (auto kernel : kernels) {
+      cudaLaunchAttribute cluster;
+      const cudaLaunchConfig_t config =
+          fused_launch_config<S>(1, nullptr, &cluster);
+      int largest = 0;
+      int clusters = 0;
+      if (!accepted(set_fused_attributes<S>(kernel)) ||
+          !accepted(cudaOccupancyMaxPotentialClusterSize(&largest, kernel,
+                                                         &config)) ||
+          largest < S::cluster ||
+          !accepted(
+              cudaOccupancyMaxActiveClusters(&clusters, kernel, &config))) {
+        clusters = 0;
+      }
+      capacity.clusters = std::min(capacity.clusters, clusters);
     }
   }
   capacities.emplace(device, capacity);
@@ -2547,55 +2540,10 @@ bool visit_compared_shapes(long width, bool latency, Fn&& visit) {
   });
 }
 
-/// Dispatch the fused network over the hidden widths it is compiled for.
-/// Returns whether it passed a shape to ``launch``.
-///
-/// A run of more panels than multiprocessors takes the throughput shape of its
-/// width, the fastest on sm_120 of those that fit the register and
-/// shared-memory budgets: the narrow widths take 32-node panels, four CTAs
-/// per SM at a width of 64, three at 96 and two at 192, whose small lane
-/// tiles keep the most panels in flight, and a width of 256 takes 64-node
-/// panels on one CTA per SM, which stream each weight slice to half as many
-/// CTAs as 32-node panels and so keep the L2 traffic within the FMA rate. A
-/// width of 96 moves on to 64-node panels of twelve warps, two CTAs per SM in
-/// place of three, once a run fills two waves of them, or once they pass it in
-/// fewer waves than the 32-node panels, each shape at the CTAs per SM that the
-/// device keeps resident. Such a panel streams each weight slice once for twice
-/// the nodes of a 32-node panel, and on sm_120 the larger panels take 6% less
-/// time at 100,800 nodes and 11% less at 131,072, the default node tile; from
-/// two waves on, this gain outweighs the cost of their last, partly filled
-/// wave, and below two waves a wave fewer outweighs it: on the 92
-/// multiprocessors of an L20, one wave of 64-node panels takes 0.064 ms at
-/// 10,296 nodes against 0.078 ms for two waves of 32-node panels.
-///
-/// A width that the 128 columns of the per-layer large tile divide is left to
-/// the per-layer kernels at runs of more panels than multiprocessors on a
-/// device whose fp32 ridge lies below width / 4, the FLOP per byte of a hidden
-/// layer of those kernels: bound there by the arithmetic rather than by the
-/// activation traffic that the fusion saves, they use more of the fp32 peak
-/// than the fused panels, and at a width of 256 on an H20, whose ridge is 10,
-/// they shorten the LAMMPS step by 1% to 6%. At a width of 384 the per-layer
-/// kernels, whose 64 x 128 tiles reuse each weight slice across twice the
-/// nodes, serve such a run on every device: a 32-node panel of that width
-/// takes 94,848 bytes of shared memory, a multiprocessor of sm_120 to itself,
-/// so the run would pass in waves of one panel per multiprocessor.
-///
-/// A smaller run splits its 32-node panels over the largest cluster, of the
-/// divisors of width / 32 above one, of which the device keeps one per panel
-/// resident at once; the cluster divides the FMAs of each panel between its
-/// CTAs. A cluster above the portable size of eight takes the non-portable
-/// cluster attribute and runs where the device launches clusters of its size.
-/// A run too large for any cluster in one wave, or on a device without
-/// clusters, takes the latency shape: 32-node panels on the most lanes their
-/// tile allows, each alone on its multiprocessor, with a ring deep enough to
-/// keep the weight stream ahead of the FMAs without other panels to hide its
-/// latency. The ring runs ahead through asynchronous copies, so
-/// fitting_fused_serves leaves such a run to the per-layer kernels on a kernel
-/// image of compute capability 7.x, whose copies are plain loads and stores.
-/// The tail of a tiled call that graph_fitting_energy_gradient serves with the
-/// fused network takes such a shape nevertheless, since that operator decides
-/// once for the runs of the call; the fused energy-force operator of DPA4C
-/// decides the tail by its own size (fitting_route).
+// A latency run has at most one 32-row panel per SM. Fit its largest
+// resident cluster first. Throughput runs prefer narrower panels until
+// a wider tile eliminates a wave or fills two waves. Where FP32 throughput
+// limits a full large tile, leave the contraction to per-layer kernels.
 template <typename Fn>
 bool dispatch_fused_shape(long width, long run_nodes, Fn&& launch) {
   const long sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
@@ -2645,7 +2593,7 @@ void with_fused_route(long width, long run_nodes, int64_t route, Fn&& launch) {
                               });
   TORCH_CHECK(launched, "graph_fitting fused network: no fused shape serves ",
               run_nodes, " nodes of hidden width ", width, " on route ", route,
-              "; fitting_fused_serves and fitting_route select the routes");
+              "");
 }
 
 /// Whether the device runs shape S on a run of ``run_nodes`` nodes: an image
@@ -2679,8 +2627,8 @@ int tile_resident() {
     return known->second;
   }
   int resident = std::numeric_limits<int>::max();
-  for (const long act : {0L, 1L}) {
-    dispatch_activation(act, [&](auto tag) {
+  for (int act : {kFittingTanh, kFittingSilu}) {
+    dispatch_fitting_activation<>(act, [&](auto tag) {
       constexpr int kAct = decltype(tag)::value;
       int forward = 0;
       int backward = 0;
@@ -2789,166 +2737,123 @@ int64_t table_choice(const std::vector<int64_t>& table, long run_nodes) {
   return choices[interval];
 }
 
-/// Row pitch of the transposed weight ``w``: its input width rounded up to
-/// whole quads.
-long transposed_pitch(const torch::Tensor& w) {
-  return (w.size(0) + 3) / 4 * 4;
-}
-
-/// Point the transposed weights of ``p`` into ``wt``, one (width, pitch)
-/// sheet per layer in order.
-void place_transposed_weights(FusedNetwork& p,
-                              const std::vector<torch::Tensor>& ws,
-                              const float* wt) {
-  long offset = 0;
-  for (size_t l = 0; l < ws.size(); ++l) {
-    p.pitch[l] = static_cast<int>(transposed_pitch(ws[l]));
-    p.wt[l] = wt + offset;
-    offset += ws[l].size(1) * p.pitch[l];
-  }
-}
-
-/// The plan of a fused network holds one layer per weight, at most
-/// ``kFusedLayers`` of them, which take at least one input feature and share
-/// one hidden width, the width that selects the kernel.
-void check_fused_plan(const FittingLayerPlan& plan,
-                      const std::vector<torch::Tensor>& ws) {
-  TORCH_CHECK(plan.n_layer == static_cast<int>(ws.size()) &&
-                  plan.n_layer <= kFusedLayers,
-              "graph_fitting: the fused network holds one plan layer per "
-              "weight and at most ",
-              kFusedLayers, " layers, got ", plan.n_layer, " and ", ws.size());
-  TORCH_CHECK(ws[0].size(0) > 0,
-              "graph_fitting: the fused network takes at least one input "
-              "feature");
-  for (int l = 1; l < plan.n_layer; ++l) {
-    TORCH_CHECK(ws[l].size(1) == ws[0].size(1),
-                "graph_fitting: the fused network takes one hidden width, got ",
-                ws[0].size(1), " and ", ws[l].size(1));
-  }
-}
-
-/// Whether the fused kernel computes the network: one to eight hidden layers
-/// of one width, every layer after the first square, and an input of at least
-/// one feature.
-bool fused_network_eligible(const FittingLayerPlan& plan,
-                            const std::vector<torch::Tensor>& ws) {
-  if (plan.n_layer < 1 || plan.n_layer > kFusedLayers || ws[0].size(0) < 1) {
-    return false;
-  }
-  const long width = ws[0].size(1);
-  for (int l = 0; l < plan.n_layer; ++l) {
-    if (ws[l].size(1) != width || (l > 0 && ws[l].size(0) != width)) {
-      return false;
+// Every layer except the first reads one hidden row. Both row pitches
+// are rounded up to four floats for the vectorized transpose.
+long place_transposed_weights(FusedNetwork* net,
+                              const FittingLayerPlan& plan,
+                              long din,
+                              const float* wt = nullptr) {
+  const long first = ceil_div(din, 4) * 4;
+  const long hidden = ceil_div(plan.hidden_width(), 4) * 4;
+  if (net) {
+    for (int l = 0; l < plan.n_layer; ++l) {
+      net->pitch[l] = l ? hidden : first;
+      net->wt[l] = wt;
+      wt += net->pitch[l] * plan.width_max;
     }
   }
-  return true;
+  return (first + (plan.n_layer - 1) * hidden) * plan.width_max;
 }
 
-}  // namespace
+// Every layer contributes at most width_max columns. Equality means
+// the entire chain fits a single hidden width and the parameter arrays.
+bool fused_network_eligible(const FittingLayerPlan& plan,
+                            int limit = kFusedLayers) {
+  return plan.n_layer > 0 && plan.n_layer <= limit &&
+         plan.saved_width() == plan.n_layer * plan.width_max;
+}
 
-bool fitting_fused_serves(const FittingLayerPlan& plan,
-                          const std::vector<torch::Tensor>& ws,
-                          long run_nodes) {
+// A panel retains a whole row and its two adjoint branches, with up to
+// four rows resident. Larger matrices stream through per-layer GEMMs.
+bool gate_panel_fits(long width) {
+  return width > 0 &&
+         width <=
+             long(at::cuda::getCurrentDeviceProperties()->sharedMemPerBlock) /
+                 (3 * 4 * sizeof(float));
+}
+
+// Select the same default shape for the route query and for execution.
+// Latency panels depend on asynchronous copies, available with SM80 PTX.
+// A throughput shape also needs a valid single-panel tail.
+int64_t fitting_rule(const FittingLayerPlan& plan,
+                     const std::vector<torch::Tensor>& ws,
+                     long run_nodes) {
+  if (!fused_network_eligible(plan)) {
+    return kFittingPerLayer;
+  }
+  const long width = plan.hidden_width();
   if (plan.gated()) {
-    return true;
+    if (!gate_panel_fits(width)) {
+      return kFittingPerLayer;
+    }
+    return swiglu_rule(run_nodes, width,
+                       ws[0].size(0) % 4 == 0 && width % 4 == 0);
   }
-  if (!fused_network_eligible(plan, ws)) {
-    return false;
+  if (!plan.vector_rows) {
+    return kFittingPerLayer;
   }
-  const long width = ws[0].size(1);
-  const auto* properties = at::cuda::getCurrentDeviceProperties();
-  bool serves = false;
+  const long panels = ceil_div(run_nodes, 32);
+  const long sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  int64_t key = kFittingPerLayer;
   dispatch_fused_shape(width, run_nodes, [&](auto shape) {
     using S = decltype(shape);
-    // The kernel streams its weights by asynchronous copies, which an image
-    // compiled for compute capability 7.x performs as plain loads and stores.
-    // The panels of a throughput shape share a multiprocessor and hide the
-    // weight stream behind each other, so they serve images of compute
-    // capability 7.0 and later; a latency shape runs each panel alone on its
-    // multiprocessor and keeps the stream ahead of its FMAs through the
-    // asynchronous copies of its ring alone, so it serves images of 8.0 and
-    // later. An image of an earlier architecture leaves the run to the
-    // per-layer kernels at every width.
-    //
-    // A run of few panels leaves each panel's pass through the whole network
-    // on one multiprocessor, while the per-layer kernels spread every layer
-    // over the device; a cluster splits each panel between several CTAs
-    // instead. A single CTA per panel serves once the run's 32-node panels
-    // cover the share of the multiprocessors its shape names -- half of them,
-    // and three quarters for a width of 256 -- from which the latency shapes
-    // outrun the per-layer kernels on sm_120.
-    const long panels = ceil_div(run_nodes, 32);
-    const long sms = properties->multiProcessorCount;
-    serves = fused_capacity<S>().version >= (panels <= sms ? 80 : 70) &&
-             (S::cluster > 1 || 4 * panels >= S::serve_quarters * sms);
+    if (fused_capacity<S>().version >= (panels <= sms ? 80 : 70) &&
+        (S::cluster > 1 || 4 * panels >= S::serve_quarters * sms)) {
+      key = S::key;
+    }
   });
-  // graph_fitting_energy_gradient decides once for the runs of a tiled call
-  // and launches its tail with a shape of the tail's own size, so a run is
-  // served only where every shorter run finds a shape as well. The fused
-  // energy-force operator of DPA4C decides its tail by its own size but takes
-  // the same rule, so that the two operators route a run of one size alike. A
-  // tail of more panels than multiprocessors takes the throughput list of its
-  // width, as the served run does: one shape, or at a width of 96 the 64-node
-  // panels only where the device keeps them resident and otherwise the
-  // 32-node panels, which take less shared memory. A shorter tail takes the
-  // latency list, which ends with a single-CTA shape that launch_first_fit
-  // takes at any panel count once the device admits its shared memory; a
-  // device that admits less than every shape, below compute capability 8.0,
-  // launches no clusters, so its latency list serves every run size or none,
-  // and a run of one panel stands for every tail.
-  return serves && dispatch_fused_shape(width, 1, [](auto) {});
+  return key != kFittingPerLayer && dispatch_fused_shape(width, 1, [](auto) {})
+             ? key
+             : kFittingPerLayer;
 }
 
+// Apply the freeze-time table only for a route supported by this device
+// and run size. The strict routes share their FP32 contraction order.
 int64_t fitting_route(const FittingLayerPlan& plan,
                       const std::vector<torch::Tensor>& ws,
                       long run_nodes,
                       const std::vector<int64_t>& table) {
   const int64_t choice = table_choice(table, run_nodes);
   if (plan.gated()) {
+    if (!fused_network_eligible(plan) ||
+        !gate_panel_fits(plan.hidden_width())) {
+      return kFittingPerLayer;
+    }
     const auto& rows = kSwiGLURows;
     return std::find(rows.begin(), rows.end(), choice) != rows.end()
                ? choice
                : kFittingRules;
   }
-  if (choice == kFittingPerLayer) {
+  if (choice == kFittingPerLayer || !plan.vector_rows) {
     return kFittingPerLayer;
   }
-  if (choice > 0 && fused_network_eligible(plan, ws) &&
+  if (choice > 0 && fused_network_eligible(plan) &&
       visit_fused_shapes(ws[0].size(1), [&](auto shape) {
         using S = decltype(shape);
         return S::key == choice && fused_shape_runs<S>(run_nodes);
       })) {
     return choice;
   }
-  return fitting_fused_serves(plan, ws, run_nodes) ? kFittingRules
-                                                   : kFittingPerLayer;
-}
-
-long fitting_fused_transposed_floats(const std::vector<torch::Tensor>& ws) {
-  long total = 0;
-  for (const auto& w : ws) {
-    total += w.size(1) * transposed_pitch(w);
-  }
-  return total;
+  return fitting_rule(plan, ws, run_nodes) == kFittingPerLayer
+             ? kFittingPerLayer
+             : kFittingRules;
 }
 
 void fitting_fused_transpose(cudaStream_t stream,
                              const FittingLayerPlan& plan,
                              const std::vector<torch::Tensor>& ws,
                              float* wt) {
-  check_weights(ws, plan.columns_per_channel);
-  check_fused_plan(plan, ws);
+  check_weights(ws);
+  TORCH_CHECK(fused_network_eligible(plan),
+              "graph_fitting: invalid transpose shape");
   FusedNetwork p{};
   TransposedSheets sheets{};
-  for (int l = 0; l < plan.n_layer; ++l) {
-    p.w[l] = ws[l].data_ptr<float>();
-  }
   p.din = (int)ws[0].size(0);
-  place_transposed_weights(p, ws, wt);
+  place_transposed_weights(&p, plan, p.din, wt);
   // The sheets lie in the caller's writable ``wt``.
   int pitch = 0;
   for (int l = 0; l < plan.n_layer; ++l) {
+    p.w[l] = ws[l].data_ptr<float>();
     sheets.wt[l] = const_cast<float*>(p.wt[l]);
     pitch = std::max(pitch, p.pitch[l]);
   }
@@ -2957,150 +2862,362 @@ void fitting_fused_transpose(cudaStream_t stream,
                   (unsigned)ceil_div(width, kTransposeTile),
                   (unsigned)plan.n_layer);
   const dim3 block(kTransposeTile, deepmd::kTransposeThreadsY);
-  transpose_weights_kernel<<<grid, block, 0, stream>>>(p, width, sheets);
+  transpose_weights_kernel<<<grid, block, 0, stream>>>(
+      p, width, plan.hidden_width(), sheets);
   FITTING_CHECK_LAUNCH("graph_fitting weight transpose");
 }
 
-FittingChunkPlan fitting_chunk_plan(const FittingLayerPlan& plan,
-                                    const std::vector<torch::Tensor>& ws,
-                                    long nodes,
-                                    long run,
-                                    const std::vector<int64_t>& routes) {
-  TORCH_CHECK(nodes >= 0, "fitting_chunk_plan: node count must be non-negative",
-              ", got ", nodes);
-  if (nodes == 0) {
-    return {};
-  }
-  TORCH_CHECK(run > 0, "fitting_chunk_plan: run size must be positive, got ",
-              run);
-  FittingChunkPlan chunk{};
-  chunk.run = run;
-  chunk.full_count = nodes / run;
-  chunk.tail = nodes % run;
-  if (chunk.full_count > 0) {
-    chunk.full_route = fitting_route(plan, ws, run, routes);
-  }
-  if (chunk.tail > 0) {
-    chunk.tail_route = fitting_route(plan, ws, chunk.tail, routes);
-    if (chunk.full_count == 0) {
-      chunk.full_route = chunk.tail_route;
-    }
-  } else {
-    chunk.tail_route = chunk.full_route;
-  }
-  chunk.per_layer_nodes = std::max(
-      chunk.full_count > 0 && chunk.full_route == kFittingPerLayer ? run : 0L,
-      chunk.tail > 0 && chunk.tail_route == kFittingPerLayer ? chunk.tail : 0L);
-  chunk.needs_transpose =
-      (chunk.full_count > 0 && chunk.full_route != kFittingPerLayer) ||
-      (chunk.tail > 0 && chunk.tail_route != kFittingPerLayer);
-  return chunk;
-}
-
+// Only the exchange between CTAs or a tiled SwiGLU projection needs
+// temporary state on forward-only runs.
 long fitting_output_workspace(const FittingLayerPlan& plan,
-                              const FittingChunkPlan& chunk) {
-  const auto size = [&](long nodes, int64_t route) -> long {
-    if (!nodes || route == kFittingPerLayer) {
-      return 0;
+                              long nodes,
+                              int64_t route) {
+  if (plan.gated()) {
+    if (route == kFittingRules) {
+      route = swiglu_rule(nodes, plan.hidden_width(), true);
     }
-    if (plan.gated()) {
-      // An unaligned descriptor can only reduce this upper bound by
-      // selecting a scalar panel instead of a tiled projection.
-      if (route == kFittingRules) {
-        route = swiglu_rule(nodes, plan.hidden_width(), true);
-      }
-      return route >= SwiGLUShort::rows ? nodes * plan.saved_width() : 0;
-    }
-    bool exchange = false;
-    if (plan.n_layer > 1) {
-      with_fused_route(plan.width_max, nodes, route, [&](auto shape) {
-        exchange = decltype(shape)::cluster > 1;
-      });
-    }
-    return exchange ? nodes * plan.width_max : 0;
-  };
-  return std::max(size(chunk.full_count ? chunk.run : 0, chunk.full_route),
-                  size(chunk.tail, chunk.tail_route));
-}
-
-const float* fitting_validate_transposed_weights(
-    const torch::Tensor& packed,
-    const std::vector<torch::Tensor>& ws,
-    const char* context) {
-  if (!packed.defined() || packed.numel() == 0) {
-    return nullptr;
+    return route >= SwiGLUShort::rows ? nodes * plan.saved_width() : 0;
   }
-  TORCH_CHECK(!ws.empty(), context,
-              ": fitting weights must be non-empty when validating packed "
-              "transposed weights");
-  const long elements = fitting_fused_transposed_floats(ws);
-  TORCH_CHECK(packed.dim() == 1 && packed.scalar_type() == torch::kFloat32 &&
-                  packed.device() == ws.front().device() &&
-                  packed.is_contiguous() && packed.numel() == elements &&
-                  reinterpret_cast<std::uintptr_t>(packed.data_ptr()) % 16 == 0,
-              context, ": packed fitting transpose must be a 1-D contiguous, ",
-              "16-byte aligned float32 tensor of ", elements,
-              " elements on the weight device");
-  return packed.data_ptr<float>();
+  bool exchange = false;
+  if (plan.n_layer > 1) {
+    with_fused_route(plan.width_max, nodes, route, [&](auto shape) {
+      exchange = decltype(shape)::cluster > 1;
+    });
+  }
+  return exchange ? nodes * plan.width_max : 0;
 }
 
-deepmd::FusedNetwork fitting_parameters(const FittingLayerPlan& plan,
-                                        const std::vector<torch::Tensor>& ws,
-                                        const std::vector<torch::Tensor>& bs,
-                                        const std::vector<int64_t>& resnets,
-                                        const torch::Tensor& w_head,
-                                        const torch::Tensor& b_head,
-                                        const torch::Tensor& bias_atom_e,
-                                        const float* wt) {
-  check_energy_parameters(ws, bs, resnets, w_head, b_head, bias_atom_e,
-                          plan.columns_per_channel);
-  check_fused_plan(plan, ws);
-  TORCH_CHECK(!plan.gated() || (!resnets[0] && !resnets[1]),
-              "SwiGLU requires two non-residual layers");
-  FusedNetwork p{};
+}  // namespace
+
+deepmd::FittingRuns::FittingRuns(cudaStream_t stream,
+                                 const FittingNetwork& f,
+                                 long run,
+                                 long nodes,
+                                 std::optional<std::vector<int64_t>> table,
+                                 const torch::TensorOptions& f32,
+                                 Derivative derivative,
+                                 FittingSplit split)
+    : fitting_(f), split_(std::move(split)), run_(run) {
+  if (!nodes) {
+    return;
+  }
+  TORCH_CHECK(nodes > 0 && run > 0, "graph_fitting: invalid run size");
+  check_energy_parameters(f);
+  const auto& plan = f.plan;
+  if (f.products && !split_.tiled()) {
+    split_ = fitting_split(plan, f.ws, f.products, f.packed_weights, run,
+                           plan.gated());
+    TORCH_CHECK(split_.tiled(),
+                "graph_fitting: requested split products unavailable for this "
+                "network or device");
+  }
+  if (split_.tiled()) {
+    // A fused readout owns its scratch. Other split paths reuse the same
+    // sheet for each slab, including a partial tail.
+    if (split_.retry.defined() || split_.workspace.defined()) {
+      saved_ =
+          torch::empty({split_.storage_rows(run) * plan.saved_width()}, f32);
+    }
+    return;
+  }
+
+  const auto routes = std::move(table).value_or(std::vector<int64_t>{});
+  const bool gradients = derivative != Derivative::None;
+  const bool per_layer = f.act == kFittingGelu ||
+                         std::any_of(f.bs.begin(), f.bs.end(), has_timestep);
+  bool transpose = false;
+  long layer_rows = 0, elements = 0;
+  auto select = [&](long count) {
+    const auto route =
+        per_layer ? kFittingPerLayer : fitting_route(plan, f.ws, count, routes);
+    if (route == kFittingPerLayer) {
+      layer_rows = std::max(layer_rows, count);
+    } else if (gradients) {
+      transpose = true;
+    } else {
+      elements =
+          std::max(elements, fitting_output_workspace(plan, count, route));
+    }
+    return route;
+  };
+  full_route_ = select(std::min(run, nodes));
+  tail_route_ = nodes > run && nodes % run ? select(nodes % run) : full_route_;
+  if (transpose) {
+    const long size =
+        place_transposed_weights(nullptr, plan, f.ws.front().size(0));
+    if (f.wt) {
+      transposed_ = *f.wt;
+      TORCH_CHECK(resident_parameter(transposed_, torch::kFloat32, false) &&
+                      transposed_.dim() == 1 && transposed_.numel() == size &&
+                      size && aligned_parameter(transposed_),
+                  "graph fitting: packed fitting transpose must be a 1-D "
+                  "contiguous, 16-byte aligned float32 tensor of ",
+                  size, " elements on the weight device");
+    } else {
+      transposed_ = torch::empty({size}, f32);
+      fitting_fused_transpose(stream, plan, f.ws,
+                              transposed_.data_ptr<float>());
+    }
+  }
+  if (layer_rows) {
+    const auto sheet = layer_rows * plan.width_max;
+    scratch_ = torch::empty({std::min(plan.n_layer, 2), sheet}, f32);
+    slot_[0] = scratch_.data_ptr<float>();
+    slot_[1] = slot_[0] + (plan.n_layer > 1 ? sheet : 0);
+    kept_ = derivative == Derivative::Deferred;
+  }
+  if (gradients) {
+    elements = (kept_ ? nodes : run) * plan.saved_width();
+  }
+  if (elements) {
+    saved_ = torch::empty({elements}, f32);
+  }
+}
+
+namespace {
+template <class Net = FusedNetwork>
+Net fitting_parameters(const FittingNetwork& f, const float* wt = nullptr) {
+  const auto& plan = f.plan;
+  const auto& ws = f.ws;
+  const auto& bs = f.bs;
+  if constexpr (std::is_same_v<Net, FusedNetwork>) {
+    TORCH_CHECK(fused_network_eligible(plan),
+                "graph_fitting: invalid fused network shape");
+  }
+  Net p{};
   for (int l = 0; l < plan.n_layer; ++l) {
     p.w[l] = ws[l].data_ptr<float>();
     p.b[l] = bs[l].numel() ? bs[l].data_ptr<float>() : nullptr;
-    p.residual[l] = resnets[l] && ws[l].size(0) == ws[l].size(1) ? 1 : 0;
+    p.residual[l] = f.resnets[l] && ws[l].size(0) == ws[l].size(1);
+    if constexpr (std::is_same_v<Net, fitting_mma::Network>) {
+      p.scaled[l] = has_timestep(bs[l]);
+    }
   }
-  p.w_head = w_head.data_ptr<float>();
-  p.b_head = b_head.numel() ? b_head.data_ptr<float>() : nullptr;
-  p.bias_atom_e = bias_atom_e.data_ptr<double>();
+  p.w_head = f.w_head.data_ptr<float>();
+  p.b_head = f.b_head.numel() ? f.b_head.data_ptr<float>() : nullptr;
+  p.bias_atom_e = f.bias_atom_e.data_ptr<double>();
+  p.ntypes = f.bias_atom_e.numel();
   p.din = static_cast<int>(ws[0].size(0));
-  p.din_stride = p.din;
   p.n_layer = plan.n_layer;
-  if (wt) {
-    place_transposed_weights(p, ws, wt);
+  if constexpr (std::is_same_v<Net, FusedNetwork>) {
+    p.din_stride = p.din;
+    if (wt) {
+      place_transposed_weights(&p, plan, p.din, wt);
+    }
   }
   return p;
 }
+}  // namespace
 
-void fitting_energy_gradient_range(cudaStream_t stream,
-                                   const FittingLayerPlan& plan,
-                                   const float* x,
-                                   long input_width,
-                                   const long* atype,
-                                   const std::vector<torch::Tensor>& ws,
-                                   const std::vector<torch::Tensor>& bs,
-                                   const std::vector<int64_t>& resnets,
-                                   const torch::Tensor& w_head,
-                                   const torch::Tensor& b_head,
-                                   const torch::Tensor& bias_atom_e,
-                                   int64_t act,
-                                   const float* wt,
-                                   const double* d_e,
-                                   long run_nodes,
-                                   float* saved,
-                                   double* e,
+namespace fitting_mma {
+
+void bind_weights(Network& net, const FittingSplit& split, int hidden) {
+  auto* plane = reinterpret_cast<__half*>(split.weights.data_ptr<at::Half>());
+  for (int l = 0; l < net.n_layer; ++l) {
+    net.split[l] = plane;
+    plane +=
+        2L * planes(split.products) * net.width * (l ? hidden : pitch(net.din));
+  }
+}
+
+// The frozen layout follows the compiled MMA instruction, including a
+// portable PTX image executing on a more recent device.
+int layout(const FittingLayerPlan& plan, int products) {
+  if (at::cuda::getCurrentDeviceProperties()->major < 7) {
+    return 0;
+  }
+  const int width = plan.width_max;
+  if (width > kPanel || plan.hidden_width() % 16) {
+    return plan.gated() ? FittingSplit::kGatedRowMajor
+                        : FittingSplit::kRowMajor;
+  }
+  cudaFuncAttributes attr{};
+  auto kernel = products == 6 ? pack_weights<true> : pack_weights<false>;
+  if (!accepted(cudaFuncGetAttributes(&attr, kernel))) {
+    return 0;
+  }
+  return dp_gpu::cuda_mma_columns(attr.ptxVersion);
+}
+
+}  // namespace fitting_mma
+
+FittingSplit fitting_split(const FittingLayerPlan& plan,
+                           const std::vector<torch::Tensor>& ws,
+                           int64_t products,
+                           const std::optional<torch::Tensor>& packed_weights,
+                           long run,
+                           bool gated) {
+  using namespace fitting_mma;
+  check_fitting_products(products);
+  TORCH_CHECK(gated == plan.gated(), "graph_fitting: inconsistent gate layout");
+  if (!products) {
+    return {};
+  }
+  const long h = plan.width_max, hidden = plan.hidden_width();
+  const long din = ws.at(0).size(0);
+  if (din > std::numeric_limits<int>::max() - 15 ||
+      h > std::numeric_limits<int>::max() / planes(products) /
+              std::max<long>(h, pitch(din)) ||
+      !fused_network_eligible(plan, kMaxLayers)) {
+    return {};
+  }
+  check_weights(ws);
+  const int vector = layout(plan, products);
+  if (!vector) {
+    return {};
+  }
+  FittingSplit split;
+  split.products = products;
+  if (run) {
+    if (vector <= FittingSplit::kGatedRowMajor) {
+      // Reuse one slab for every run. Keep GEMM offsets in int range.
+      const long ld = std::max<long>(h, pitch(din));
+      const long sms =
+          at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+      const long rows =
+          std::min({run, 256 * sms, std::max(1L, (1L << 24) / ld)});
+      // FP32 product and residual followed by FP16 operand planes.
+      const long size = ld + h + (ld * planes(products) + 1) / 2;
+      split.workspace = torch::empty({rows, size}, ws[0].options());
+    }
+    split.retry = torch::empty({2, split.storage_rows(run)},
+                               ws[0].options().dtype(torch::kInt32));
+  }
+  const long count =
+      2 * planes(products) * h * (pitch(din) + (plan.n_layer - 1) * hidden);
+  if (packed_weights && packed_weights->numel()) {
+    const auto& w = *packed_weights;
+    TORCH_CHECK(w.numel() == count && w.dim() == 2 &&
+                    resident_parameter(w, torch::kFloat16, false) &&
+                    aligned_parameter(w),
+                "graph_fitting: invalid packed_weights for these layers");
+    if (w.size(1) == vector) {
+      split.weights = w;
+      return split;
+    }
+  }
+  split.weights = torch::empty({count / vector, vector},
+                               ws[0].options().dtype(torch::kFloat16));
+  Network net{};
+  net.width = h;
+  net.din = din;
+  net.n_layer = plan.n_layer;
+  for (int l = 0; l < net.n_layer; ++l) {
+    net.w[l] = ws[l].data_ptr<float>();
+  }
+  bind_weights(net, split, hidden);
+  auto pack = products == 6 ? pack_weights<true> : pack_weights<false>;
+  const dim3 grid(pitch(std::max(h, din)) / 16, pitch(h) / 16, plan.n_layer);
+  pack<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(net, hidden,
+                                                           split.row_major());
+  FITTING_CHECK_LAUNCH("graph_fitting split weights");
+  return split;
+}
+
+torch::Tensor graph_fitting_prepare(const std::vector<torch::Tensor>& ws,
+                                    int64_t products,
+                                    bool gated) {
+  TORCH_CHECK(!ws.empty(), "graph_fitting: the network has no layer");
+  const c10::cuda::CUDAGuard guard(ws[0].device());
+  auto split = fitting_split(fitting_layer_plan(ws, gated ? kFittingSwiGLU : 0),
+                             ws, products, std::nullopt, 0, gated);
+  return split.weights.defined()
+             ? split.weights
+             : torch::empty({0}, ws[0].options().dtype(torch::kFloat16));
+}
+
+void deepmd::FittingRuns::backward(cudaStream_t stream,
+                                   long begin,
+                                   long count,
+                                   const double* seed,
                                    float* d_x,
-                                   int64_t route,
-                                   long input_stride) {
-  auto p = fitting_parameters(plan, ws, bs, resnets, w_head, b_head,
-                              bias_atom_e, wt);
+                                   long input_stride) const {
+  if (d_x && !split_.tiled() && route_for(count) == kFittingPerLayer) {
+    const auto& f = fitting_;
+    fitting_backward_range(stream, f.plan, seed, saved(begin), f.ws, f.bs,
+                           f.resnets, f.w_head, f.act, count, slot_[0],
+                           slot_[1], d_x, input_stride);
+  }
+}
+
+void deepmd::FittingRuns::forward(cudaStream_t stream,
+                                  long first,
+                                  long run_nodes,
+                                  const float* x,
+                                  float* d_x,
+                                  long input_width,
+                                  const long* atype,
+                                  const double* d_e,
+                                  double* e,
+                                  long input_stride) const {
+  const auto& plan = fitting_.plan;
+  const auto act = fitting_.act;
+  const auto route = route_for(run_nodes);
+  const auto& split = split_;
+  auto* state = saved(first);
+  if (!split.tiled() && route == kFittingPerLayer) {
+    fitting_forward_range(stream, fitting_, x, input_width, atype, run_nodes,
+                          d_x ? state : nullptr, slot_, e, input_stride);
+    return;
+  }
+  if (split.tiled()) {
+    using namespace fitting_mma;
+    const int h = plan.width_max, layers = plan.n_layer,
+              products = split.products;
+    auto net = fitting_parameters<Network>(fitting_);
+    net.stride = input_stride < 0 ? input_width : input_stride;
+    net.width = h;
+    net.saved = state;
+    net.first_bias = split.first_bias;
+    bind_weights(net, split, plan.hidden_width());
+    net.retry = reinterpret_cast<unsigned*>(split.retry.data_ptr<int>());
+    if (split.workspace.defined()) {
+      net.workspace = split.workspace.data_ptr<float>();
+    }
+    const long sms =
+        at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const long slab = split.storage_rows(run_nodes);
+    for (long begin = 0; begin < run_nodes; begin += slab) {
+      net.nodes = std::min(slab, run_nodes - begin);
+      net.x = x + begin * net.stride;
+      net.d_x = d_x ? d_x + begin * net.stride : nullptr;
+      net.e = e + begin;
+      net.d_e = d_e ? d_e + begin : nullptr;
+      net.atype = atype + begin;
+      C10_CUDA_CHECK(cudaMemsetAsync(net.retry, 0,
+                                     2 * net.nodes * sizeof(unsigned), stream));
+      auto execute = [&](auto tag) {
+        constexpr int code = decltype(tag)::value;
+        constexpr bool gated = code == kFittingSwiGLU;
+        if (net.workspace) {
+          auto launch = products == 6 ? run_blas<6, gated> : run_blas<3, gated>;
+          launch(net, stream, act);
+        } else {
+          auto kernel = d_x ? (products == 6 ? forward_vjp<code, 6, true>
+                                             : forward_vjp<code, 3, true>)
+                            : (products == 6 ? forward_vjp<code, 6, false>
+                                             : forward_vjp<code, 3, false>);
+          const auto bytes = shared_bytes(h, layers + int(gated), products);
+          kernel<<<ceil_div(net.nodes, kRows), gated ? h : h * 2, bytes,
+                   stream>>>(net);
+          FITTING_CHECK_LAUNCH("graph_fitting split energy and gradient");
+        }
+        retry_rows<code>
+            <<<std::min(ceil_div(net.nodes, 32), sms),
+               std::min((h + 31) / 32 * 32, kPanel), 0, stream>>>(net);
+      };
+      dispatch_fitting_activation<true, true>(act, execute);
+      FITTING_CHECK_LAUNCH("graph_fitting retry");
+    }
+    return;
+  }
+  const auto* wt =
+      transposed_.defined() ? transposed_.data_ptr<float>() : nullptr;
+  auto p = fitting_parameters(fitting_, wt);
   p.x = x;
   p.atype = atype;
   p.d_e = d_e;
-  p.saved = saved;
+  p.saved = state;
   p.e = e;
   p.d_x = d_x;
   p.nodes = run_nodes;
@@ -3115,7 +3232,7 @@ void fitting_energy_gradient_range(cudaStream_t stream,
   }
   const auto launch = [&](auto shape) {
     using S = decltype(shape);
-    dispatch_activation(act, [&](auto tag) {
+    dispatch_fitting_activation<>(act, [&](auto tag) {
       constexpr int kAct = decltype(tag)::value;
       const auto kernel = d_x ? fused_network_kernel<S, kAct, true>
                               : fused_network_kernel<S, kAct, false>;
@@ -3126,7 +3243,7 @@ void fitting_energy_gradient_range(cudaStream_t stream,
       C10_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, p));
     });
   };
-  with_fused_route(ws[0].size(1), run_nodes, route, launch);
+  with_fused_route(plan.width_max, run_nodes, route, launch);
 }
 
 // Forward: per-atom energy (fp64 (N, 1)) plus the flat saved buffer of the
@@ -3143,7 +3260,7 @@ std::tuple<torch::Tensor, torch::Tensor> graph_fitting(
     torch::Tensor bias_atom_e,
     int64_t act) {
   const FittingLayerPlan plan = validate_fitting_forward_inputs(
-      "graph_fitting", x, atype, ws, bias_atom_e, act);
+      "graph_fitting", x, atype, ws, bias_atom_e, act, torch::kCUDA);
   const c10::cuda::CUDAGuard device_guard(x.device());
   const long n_node = x.size(0);
   auto f32 = x.options().dtype(torch::kFloat32);
@@ -3152,10 +3269,12 @@ std::tuple<torch::Tensor, torch::Tensor> graph_fitting(
   if (n_node == 0) {
     return {e, saved};
   }
-  if (plan.gated()) {
-    // A separate backward consumes both value/gate sheets.
-    auto p = fitting_parameters(plan, ws, bs, resnets, w_head, b_head,
-                                bias_atom_e, nullptr);
+  const FittingNetwork network{plan,   ws,     {},          bs, resnets,
+                               w_head, b_head, bias_atom_e, act};
+  check_energy_parameters(network);
+  if (plan.gated() && fitting_rule(plan, ws, n_node) != kFittingPerLayer) {
+    // A separate backward consumes all value/gate sheets.
+    auto p = fitting_parameters(network);
     p.x = x.data_ptr<float>();
     p.atype = atype.data_ptr<long>();
     p.nodes = n_node;
@@ -3177,79 +3296,16 @@ std::tuple<torch::Tensor, torch::Tensor> graph_fitting(
   float* activation[2] = {
       act_buf[0].data_ptr<float>(),
       slots > 1 ? act_buf[1].data_ptr<float>() : act_buf[0].data_ptr<float>()};
-  fitting_forward_range(
-      at::cuda::getCurrentCUDAStream(), plan, x.data_ptr<float>(), x.size(1),
-      atype.data_ptr<long>(), ws, bs, resnets, w_head, b_head, bias_atom_e, act,
-      n_node, saved.data_ptr<float>(), activation, e.data_ptr<double>());
+  fitting_forward_range(at::cuda::getCurrentCUDAStream(), network,
+                        x.data_ptr<float>(), x.size(1), atype.data_ptr<long>(),
+                        n_node, saved.data_ptr<float>(), activation,
+                        e.data_ptr<double>());
   return {e, saved};
 }
 
 // Backward: d_x from the upstream d_e (fp64 (N, 1)). The saved pre-activation
 // extent and fitting widths determine the output shape, so the descriptor is
 // not retained solely for shape metadata.
-void graph_fitting_backward_core(torch::Tensor d_e,
-                                 torch::Tensor saved,
-                                 std::vector<torch::Tensor> ws,
-                                 std::vector<torch::Tensor> bs,
-                                 std::vector<int64_t> resnets,
-                                 torch::Tensor w_head,
-                                 int64_t act,
-                                 torch::Tensor d_x) {
-  const FittingLayerPlan plan = fitting_layer_plan(ws, act);
-  TORCH_CHECK(plan.saved_width() > 0 && saved.numel() % plan.saved_width() == 0,
-              "graph_fitting_backward: saved buffer does not match the "
-              "fitting widths");
-  const long n_node = saved.numel() / plan.saved_width();
-  const long input_width = ws[0].size(0);
-  TORCH_CHECK(d_x.dim() == 2 && d_x.size(0) == n_node &&
-                  d_x.size(1) == input_width &&
-                  d_x.scalar_type() == torch::kFloat32 && d_x.is_cuda() &&
-                  d_x.is_contiguous(),
-              "graph_fitting_backward: output must be contiguous CUDA "
-              "fp32 with shape (N, input_width)");
-  // Guard the empty system before the division by ``n_node`` below.
-  if (n_node == 0) {
-    return;
-  }
-  const c10::cuda::CUDAGuard device_guard(saved.device());
-  auto f32 = saved.options().dtype(torch::kFloat32);
-  auto d_e_c = d_e.contiguous();
-  if (plan.gated()) {
-    check_parameters(ws, bs, resnets, w_head, plan.columns_per_channel);
-    TORCH_CHECK(
-        d_e_c.numel() == n_node && d_e_c.device() == saved.device() &&
-            saved.is_contiguous() && d_x.device() == saved.device(),
-        "SwiGLU backward requires one seed per saved node on the same device");
-    auto wt = torch::empty({fitting_fused_transposed_floats(ws)}, f32);
-    auto stream = at::cuda::getCurrentCUDAStream();
-    fitting_fused_transpose(stream, plan, ws, wt.data_ptr<float>());
-    FusedNetwork p{};
-    p.d_e = d_e_c.data_ptr<double>();
-    p.w_head = w_head.data_ptr<float>();
-    p.saved = saved.data_ptr<float>();
-    p.nodes = n_node;
-    p.din = input_width;
-    p.din_stride = p.din;
-    p.d_x = d_x.data_ptr<float>();
-    place_transposed_weights(p, ws, wt.data_ptr<float>());
-    C10_CUDA_CHECK(
-        deepmd::launch_swiglu(stream, p, plan.hidden_width(), kFittingRules));
-    return;
-  }
-  const auto scratch = [&](bool needed) {
-    return needed ? torch::empty({n_node, plan.width_max}, f32)
-                  : torch::empty({0}, f32);
-  };
-  auto dh = scratch(plan.n_layer > 1);
-  auto dh_next = scratch(plan.n_layer > 2);
-  fitting_backward_range(at::cuda::getCurrentCUDAStream(), plan,
-                         d_e_c.data_ptr<double>(), saved.data_ptr<float>(), ws,
-                         bs, resnets, w_head, act, n_node,
-                         plan.n_layer > 1 ? dh.data_ptr<float>() : nullptr,
-                         plan.n_layer > 2 ? dh_next.data_ptr<float>() : nullptr,
-                         d_x.data_ptr<float>());
-}
-
 torch::Tensor graph_fitting_backward(torch::Tensor d_e,
                                      torch::Tensor saved,
                                      std::vector<torch::Tensor> ws,
@@ -3262,46 +3318,90 @@ torch::Tensor graph_fitting_backward(torch::Tensor d_e,
               "graph_fitting_backward: saved buffer does not match the "
               "fitting widths");
   const long n_node = saved.numel() / plan.saved_width();
-  auto d_x = torch::empty({n_node, ws[0].size(0)}, saved.options());
-  graph_fitting_backward_core(d_e, saved, std::move(ws), std::move(bs),
-                              std::move(resnets), w_head, act, d_x);
+  const long input_width = ws[0].size(0);
+  TORCH_CHECK(
+      saved.is_cuda() && saved.is_contiguous() && aligned_parameter(saved) &&
+          saved.scalar_type() == torch::kFloat32 && d_e.numel() == n_node &&
+          d_e.device() == saved.device(),
+      "graph_fitting_backward: expected aligned contiguous CUDA FP32 state and "
+      "one seed per saved node on the same device");
+  auto d_x = torch::empty({n_node, input_width}, saved.options());
+  if (!n_node) {
+    return d_x;
+  }
+  const c10::cuda::CUDAGuard device_guard(saved.device());
+  auto f32 = saved.options().dtype(torch::kFloat32);
+  auto d_e_c = d_e.contiguous();
+  check_parameters(ws, bs, resnets, w_head, plan.columns_per_channel);
+  if (plan.gated() && fitting_rule(plan, ws, n_node) != kFittingPerLayer) {
+    auto wt = torch::empty(
+        {place_transposed_weights(nullptr, plan, input_width)}, f32);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    fitting_fused_transpose(stream, plan, ws, wt.data_ptr<float>());
+    FusedNetwork p{};
+    p.d_e = d_e_c.data_ptr<double>();
+    p.w_head = w_head.data_ptr<float>();
+    p.saved = saved.data_ptr<float>();
+    p.nodes = n_node;
+    p.n_layer = plan.n_layer;
+    p.din = input_width;
+    p.din_stride = p.din;
+    p.d_x = d_x.data_ptr<float>();
+    place_transposed_weights(&p, plan, p.din, wt.data_ptr<float>());
+    C10_CUDA_CHECK(
+        deepmd::launch_swiglu(stream, p, plan.hidden_width(), kFittingRules));
+    return d_x;
+  }
+  const long sheet = n_node * plan.width_max;
+  const int slots =
+      std::min(plan.n_layer - int(!plan.gated() && plan.vector_rows), 2);
+  auto scratch = torch::empty({slots, sheet}, f32);
+  float* dh = scratch.data_ptr<float>();
+  fitting_backward_range(
+      at::cuda::getCurrentCUDAStream(), plan, d_e_c.data_ptr<double>(),
+      saved.data_ptr<float>(), ws, bs, resnets, w_head, act, n_node, dh,
+      slots > 1 ? dh + sheet : nullptr, d_x.data_ptr<float>());
   return d_x;
 }
 
-// Energy and input gradient in one pass over node tiles.
-//
-// Inference knows the head cotangent before the forward runs -- it is the
-// ownership mask -- so the two directions need not be separated by the whole
-// node axis. Walking tiles instead retires each tile's pre-activations as soon
-// as its backward consumes them, which replaces the largest node-scale
-// allocation of a step with one of tile size. The network is evaluated per
-// node, so no tile needs anything from another and nothing is recomputed.
-//
-// ``tile`` of zero, or any value covering the system, degenerates to a single
-// run and reproduces the untiled sequence exactly. A network and run that the
-// fused network serves take it instead of the per-layer sequence, with the
-// same results bit for bit.
-//
-// The cotangent replaces the descriptor in place. A tile reads its descriptor
-// rows in the first layer and writes their cotangent in the last, and no later
-// tile revisits them, so the two never need separate node-scale allocations;
-// inference has no further use for the descriptor once the forward has read
-// it. Only the energy is returned.
-torch::Tensor fitting_energy_gradient(torch::Tensor x,
-                                      torch::Tensor atype,
-                                      std::vector<torch::Tensor> ws,
-                                      std::vector<torch::Tensor> bs,
-                                      std::vector<int64_t> resnets,
-                                      torch::Tensor w_head,
-                                      torch::Tensor b_head,
-                                      torch::Tensor bias_atom_e,
-                                      int64_t act,
-                                      torch::Tensor seed,
-                                      int64_t tile,
-                                      const torch::Tensor& packed,
-                                      const std::vector<int64_t>& routes) {
-  const FittingLayerPlan plan = validate_fitting_forward_inputs(
-      "graph_fitting_energy_gradient", x, atype, ws, bias_atom_e, act);
+// The ownership mask supplies the seed before the forward run, so each
+// tile can replace its descriptor rows with their cotangents in place.
+namespace {
+// The routed overload takes a frozen FP32 transpose and route table.
+// The default overload takes a product count and optional split planes.
+template <bool Routed>
+torch::Tensor graph_fitting_energy_gradient(
+    torch::Tensor x,
+    torch::Tensor atype,
+    std::vector<torch::Tensor> ws,
+    std::vector<torch::Tensor> bs,
+    std::vector<int64_t> resnets,
+    torch::Tensor w_head,
+    torch::Tensor b_head,
+    torch::Tensor bias_atom_e,
+    int64_t act,
+    torch::Tensor seed,
+    int64_t tile,
+    std::conditional_t<Routed, const torch::Tensor&, int64_t> mode,
+    std::conditional_t<Routed,
+                       const std::vector<int64_t>&,
+                       const std::optional<torch::Tensor>&> metadata) {
+  std::optional<torch::Tensor> packed, packed_weights;
+  std::vector<int64_t> routes;
+  int64_t products = 0;
+  if constexpr (Routed) {
+    if (mode.numel()) {
+      packed = mode;
+    }
+    routes = metadata;
+  } else {
+    check_fitting_products(mode);
+    products = mode;
+    packed_weights = metadata;
+  }
+  const FittingLayerPlan plan =
+      validate_fitting_forward_inputs("graph_fitting_energy_gradient", x, atype,
+                                      ws, bias_atom_e, act, torch::kCUDA);
   const c10::cuda::CUDAGuard device_guard(x.device());
   const long n_node = x.size(0);
   const long input_width = x.size(1);
@@ -3318,71 +3418,21 @@ torch::Tensor fitting_energy_gradient(torch::Tensor x,
       "per node on the device of x");
 
   const long run = tile > 0 ? std::min<long>(tile, n_node) : n_node;
-  auto saved = torch::empty({run * plan.saved_width()}, f32);
   auto stream = at::cuda::getCurrentCUDAStream();
-  if (fitting_fused_serves(plan, ws, run)) {
-    torch::Tensor transposed;
-    const float* wt = fitting_validate_transposed_weights(
-        packed, ws, "graph_fitting_energy_gradient");
-    if (wt == nullptr) {
-      transposed = torch::empty({fitting_fused_transposed_floats(ws)}, f32);
-      wt = transposed.data_ptr<float>();
-      fitting_fused_transpose(stream, plan, ws, transposed.data_ptr<float>());
-    }
-    for (long begin = 0; begin < n_node; begin += run) {
-      const long count = std::min(run, n_node - begin);
-      fitting_energy_gradient_range(
-          stream, plan, x.data_ptr<float>() + begin * input_width, input_width,
-          atype.data_ptr<long>() + begin, ws, bs, resnets, w_head, b_head,
-          bias_atom_e, act, wt, seed_c.data_ptr<double>() + begin, count,
-          saved.data_ptr<float>(), e.data_ptr<double>() + begin,
-          x.data_ptr<float>() + begin * input_width,
-          plan.gated() ? fitting_route(plan, ws, count, routes)
-                       : kFittingRules);
-    }
-    return e;
-  }
-  // The backward reads only the saved pre-activations, never the activations,
-  // so the forward ping-pong and the two cotangent buffers never hold live
-  // data at the same time and share one allocation.
-  const int slots = plan.n_layer > 1 ? 2 : 1;
-  auto scratch = torch::empty({slots, run, plan.width_max}, f32);
-  float* slot[2] = {
-      scratch[0].data_ptr<float>(),
-      slots > 1 ? scratch[1].data_ptr<float>() : scratch[0].data_ptr<float>()};
+  const deepmd::FittingNetwork network{
+      plan,   ws,          packed, bs,       resnets,       w_head,
+      b_head, bias_atom_e, act,    products, packed_weights};
+  const deepmd::FittingRuns runs(stream, network, run, n_node,
+                                 std::move(routes), f32);
   for (long begin = 0; begin < n_node; begin += run) {
-    const long count = std::min(run, n_node - begin);
-    fitting_forward_range(
-        stream, plan, x.data_ptr<float>() + begin * input_width, input_width,
-        atype.data_ptr<long>() + begin, ws, bs, resnets, w_head, b_head,
-        bias_atom_e, act, count, saved.data_ptr<float>(), slot,
+    float* first = x.data_ptr<float>() + begin * input_width;
+    runs.output_and_cotangent(
+        stream, begin, std::min(run, n_node - begin), first, first, input_width,
+        atype.data_ptr<long>() + begin, seed_c.data_ptr<double>() + begin,
         e.data_ptr<double>() + begin);
-    fitting_backward_range(stream, plan, seed_c.data_ptr<double>() + begin,
-                           saved.data_ptr<float>(), ws, bs, resnets, w_head,
-                           act, count, slot[0],
-                           plan.n_layer > 1 ? slot[1] : nullptr,
-                           x.data_ptr<float>() + begin * input_width);
   }
   return e;
 }
-
-torch::Tensor graph_fitting_energy_gradient(torch::Tensor x,
-                                            torch::Tensor atype,
-                                            std::vector<torch::Tensor> ws,
-                                            std::vector<torch::Tensor> bs,
-                                            std::vector<int64_t> resnets,
-                                            torch::Tensor w_head,
-                                            torch::Tensor b_head,
-                                            torch::Tensor bias_atom_e,
-                                            int64_t act,
-                                            torch::Tensor seed,
-                                            int64_t tile) {
-  return fitting_energy_gradient(x, atype, std::move(ws), std::move(bs),
-                                 std::move(resnets), w_head, b_head,
-                                 bias_atom_e, act, seed, tile, {}, {});
-}
-
-namespace {
 
 // Queries of the freeze-time measurement of the fitting routes
 // (deepmd/pt_expt/kernels/fitting_routes.py) and of its tests. They answer for
@@ -3407,7 +3457,11 @@ std::vector<int64_t> graph_fitting_route_choices(int64_t device,
   if (act == kFittingSwiGLU) {
     TORCH_CHECK(din > 0, "SwiGLU route choices require a positive input width");
     const auto& rows = kSwiGLURows;
-    return {rows.begin(), din % 4 == 0 ? rows.end() : rows.begin() + 3};
+    if (!gate_panel_fits(width)) {
+      return {};
+    }
+    return {rows.begin(),
+            din % 4 == 0 && width % 4 == 0 ? rows.end() : rows.begin() + 3};
   }
   const long sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
   std::vector<int64_t> keys;
@@ -3428,17 +3482,7 @@ int64_t graph_fitting_route_rule(std::vector<torch::Tensor> ws,
   TORCH_CHECK(!ws.empty() && ws[0].is_cuda(),
               "graph_fitting_route_rule: the weights must be CUDA tensors");
   const c10::cuda::CUDAGuard device_guard(ws[0].device());
-  const FittingLayerPlan plan = fitting_layer_plan(ws, act);
-  if (plan.gated()) {
-    return swiglu_rule(run_nodes, plan.hidden_width(), ws[0].size(0) % 4 == 0);
-  }
-  if (!fitting_fused_serves(plan, ws, run_nodes)) {
-    return kFittingPerLayer;
-  }
-  int64_t key = kFittingPerLayer;
-  dispatch_fused_shape(ws[0].size(1), run_nodes,
-                       [&](auto shape) { key = decltype(shape)::key; });
-  return key;
+  return fitting_rule(fitting_layer_plan(ws, act), ws, run_nodes);
 }
 
 /// The route that the fused energy-force operator takes for the
@@ -3455,20 +3499,8 @@ int64_t graph_fitting_route_resolve(std::vector<torch::Tensor> ws,
   return fitting_route(fitting_layer_plan(ws, act), ws, run_nodes, table);
 }
 
-/// Inclusive upper bounds of the run sizes sampled at freeze time. SwiGLU
-/// samples the panel and tile transitions and extends its final interval.
-/// For elementwise activations the bounds end at ``max_nodes``. Inside each
-/// band none of the routes that a measurement compares
-/// (visit_compared_shapes and the per-layer kernels) changes the number of
-/// waves of its grids on the device, and no rule changes the route of the
-/// network of hidden width ``width`` and input width ``din``: the cluster
-/// capacities and the serve gates of the latency shapes, the waves of the
-/// single-CTA shapes compared above one panel per multiprocessor, the waves of
-/// the per-layer tiles on every column count of the network and the switch
-/// between the two tiles, and the switch between the latency and the
-/// throughput shapes. A route keeps its waves inside such a band, but not the
-/// fill of its last wave, which the measurement samples at both ends of the
-/// band.
+// Sample both ends of bands where the dispatch and number of resident
+// waves stay fixed. Only the fill of the last wave changes within a band.
 std::vector<int64_t> graph_fitting_route_bands(int64_t device,
                                                int64_t width,
                                                int64_t din,
@@ -3491,7 +3523,7 @@ std::vector<int64_t> graph_fitting_route_bands(int64_t device,
       add(panels * sms);
     }
     const auto limit = small_tile_limit<SwiGLUShort>(sms, width);
-    if (din % 4 == 0 && limit > 2 * sms) {
+    if (din % 4 == 0 && width % 4 == 0 && limit > 2 * sms) {
       add(limit);
       add(2 * limit);
     }
@@ -3556,11 +3588,12 @@ TORCH_LIBRARY_FRAGMENT(deepmd, m) {
       "Tensor bias_atom_e, int act, Tensor seed, int tile, Tensor packed, "
       "int[] routes) -> Tensor");
   m.impl("graph_fitting_energy_gradient.routed", torch::kCUDA,
-         &fitting_energy_gradient);
+         &graph_fitting_energy_gradient<true>);
+  m.impl("graph_fitting_prepare", torch::kCUDA, &graph_fitting_prepare);
   m.impl("graph_fitting", torch::kCUDA, &graph_fitting);
   m.impl("graph_fitting_backward", torch::kCUDA, &graph_fitting_backward);
   m.impl("graph_fitting_energy_gradient", torch::kCUDA,
-         &graph_fitting_energy_gradient);
+         &graph_fitting_energy_gradient<false>);
   m.def("graph_fitting_route_fingerprint(int device) -> int[]",
         &graph_fitting_route_fingerprint);
   m.def(

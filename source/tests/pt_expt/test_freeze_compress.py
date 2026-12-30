@@ -80,6 +80,53 @@ def test_freeze_cli_compression_option(
         entrypoints.main(flags)
     assert freeze.call_args.kwargs["compress"] is compress
     assert freeze.call_args.kwargs["with_comm"] is (no_comm is None)
+    assert freeze.call_args.kwargs["fitting_precision"] == "auto"
+
+
+@pytest.mark.parametrize("command", ["freeze", "compress"])
+@pytest.mark.parametrize("mode", ["auto", "fp32", "fp16x6", "fp16x3"])
+def test_cli_fitting_precision(tmp_path: Path, command: str, mode: str) -> None:
+    args = ["--pt-expt", command, "--fitting-precision", mode, "-o", "model.pt2"]
+    if command == "freeze":
+        checkpoint = tmp_path / "model.pt"
+        checkpoint.touch()
+        args.extend(["-c", str(checkpoint), "--compress"])
+    with (
+        mock.patch("deepmd.loggers.loggers.set_log_handles"),
+        mock.patch.object(entrypoints, "freeze") as freeze,
+        mock.patch(
+            "deepmd.pt_expt.entrypoints.compress.enable_compression"
+        ) as compress,
+    ):
+        entrypoints.main(parse_args(args))
+    call = freeze if command == "freeze" else compress
+    assert call.call_args.kwargs["fitting_precision"] == mode
+
+
+@pytest.mark.parametrize("command", ["freeze", "compress"])
+def test_cli_rejects_invalid_fitting_precision(command: str) -> None:
+    with pytest.raises(SystemExit):
+        parse_args(["--pt-expt", command, "--fitting-precision", "fp16"])
+    with pytest.raises(SystemExit):
+        parse_args(["--pt", command, "--fitting-precision", "fp16x6"])
+
+
+@pytest.mark.parametrize("mode", ["fp32", "fp16x3", "fp16x6"])
+@pytest.mark.parametrize(
+    ("kind", "compress"), [("dpa4c", True), ("dpa4c", False), ("dense", False)]
+)
+def test_explicit_fitting_precision_requires_cuda_dpa4c(
+    tmp_path: Path, kind: str, compress: bool, mode: str
+) -> None:
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", kind)
+    with pytest.raises(ValueError, match=rf"{mode} requires .*CUDA DPA4C"):
+        entrypoints.freeze(
+            str(checkpoint),
+            str(tmp_path / "model.pt2"),
+            compress=compress,
+            with_comm=False,
+            fitting_precision=mode,
+        )
 
 
 @pytest.mark.parametrize("backend", ["pt", "tf", "pd", "jax"])
@@ -221,6 +268,7 @@ def test_freeze_compression_changes_snapshot_before_export(
         str(tmp_path / "model.pt2"),
         compress=compress,
         with_comm=False,
+        fitting_precision="fp32",
     )
     model = captured["data"]["model"]
     assert ("compress" in model["descriptor"]) is compress
@@ -232,6 +280,7 @@ def test_freeze_compression_changes_snapshot_before_export(
         atol=1e-7,
     )
     assert captured["options"]["with_comm"] is False
+    assert captured["options"]["fitting_precision"] == "fp32"
     # a .pt2 archive of a graph model selects its lower schema at export
     assert captured["options"]["lower_kind"] == "auto"
     assert checkpoint.read_bytes() == original

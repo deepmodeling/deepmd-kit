@@ -31,6 +31,23 @@ foreach(dependency IN ITEMS Kokkos::CUDA Kokkos::LIBDL)
     target_link_libraries(deepmd_lmp_objects PRIVATE ${dependency})
   endif()
 endforeach()
+if(Kokkos_ENABLE_CUDA
+   AND TARGET deepmd_backend_ptexpt
+   AND NOT DP_USING_C_API)
+  # The plugin borrows the host runtime. A standalone device test links it.
+  add_executable(test_compact_direct EXCLUDE_FROM_ALL
+                 ../tests/test_compact_direct.cpp)
+  deepmd_target_defaults(test_compact_direct)
+  target_include_directories(
+    test_compact_direct
+    PRIVATE "$<TARGET_PROPERTY:deepmd_lmp_objects,INCLUDE_DIRECTORIES>")
+  target_compile_definitions(
+    test_compact_direct
+    PRIVATE "$<TARGET_PROPERTY:deepmd_lmp_objects,COMPILE_DEFINITIONS>")
+  target_link_libraries(test_compact_direct
+                        PRIVATE Kokkos::kokkos ${LIB_DEEPMD_CC} ${LIB_DEEPMD})
+  set(kokkos_test test_compact_direct)
+endif()
 if(Kokkos_ENABLE_CUDA AND NOT Kokkos_COMPILE_LANGUAGE STREQUAL "CUDA")
   kokkos_compiler_is_nvcc(is_nvcc "${CMAKE_CXX_COMPILER}")
   if(NOT is_nvcc AND (NOT DEFINED Kokkos_LAUNCH_COMPILER
@@ -40,7 +57,7 @@ if(Kokkos_ENABLE_CUDA AND NOT Kokkos_COMPILE_LANGUAGE STREQUAL "CUDA")
         set(${tool} "${host_${tool}}")
       endif()
     endforeach()
-    kokkos_compilation(TARGET deepmd_lmp_objects ${plugins})
+    kokkos_compilation(TARGET deepmd_lmp_objects ${plugins} ${kokkos_test})
   endif()
 endif()
 
@@ -50,4 +67,12 @@ if(TARGET ${LIB_DEEPMD})
     target_include_directories(
       deepmd_lmp_objects PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../lib/include")
   endif()
+endif()
+
+deepmd_kokkos_host(deepmd_lmp_objects "${lmp_src}")
+if(DEEPMD_LAMMPS_RESIDENT)
+  add_executable(test_resident_leaders EXCLUDE_FROM_ALL
+                 ../tests/test_resident_leaders.cpp)
+  target_compile_features(test_resident_leaders PRIVATE cxx_std_20)
+  target_link_libraries(test_resident_leaders PRIVATE MPI::MPI_CXX)
 endif()

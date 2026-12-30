@@ -211,10 +211,7 @@ class CompactCanonicalHalo {
                        int owned,
                        int nall,
                        const int* map) {
-    if (d_required.extent(0) < static_cast<std::size_t>(nall)) {
-      d_required = Kokkos::View<int*, DeviceType>(
-          "compact_canonical:halo_required", nall);
-    }
+    compact_reserve(d_required, "compact_canonical:halo_required", nall);
     const auto atoms = list.d_ilist;
     const auto counts = list.d_numneigh;
     const auto neighbors = list.d_neighbors;
@@ -479,18 +476,19 @@ class CompactCanonicalGhostFold {
     std::copy_n(k_rows.view_host().data(), rows.size(), rows.begin());
   }
 
-  // The centroid tally is additive. A folded local domain already has
-  // one row per contributing owner. Extended domains map and fold all nine
+  // Both stress tallies are additive. A folded local domain already has
+  // one row per contributing owner. Extended domains map and fold the requested
   // components on the device before staging only the owned rows.
   template <class PairKokkos>
-  void tally_centroid(LAMMPS* lmp,
-                      PairKokkos* pair,
-                      const CanonicalNodesKokkos<DeviceType>& nodes,
-                      Kokkos::View<double*, DeviceType> values,
-                      double scale,
-                      double** tally) {
+  void tally_virial(LAMMPS* lmp,
+                    PairKokkos* pair,
+                    const CanonicalNodesKokkos<DeviceType>& nodes,
+                    Kokkos::View<double*, DeviceType> values,
+                    double scale,
+                    double** tally,
+                    int width) {
     if (!nodes.extended) {
-      tally_local(nodes, values, scale, tally);
+      tally_local(nodes, values, scale, tally, width);
       return;
     }
     const int local = lmp->atom->nlocal;
@@ -498,34 +496,34 @@ class CompactCanonicalGhostFold {
     const auto model2loc = nodes.d_model2loc;
     Kokkos::Array<int, 9> components;
     std::copy_n(kModelVirial, 9, components.data());
-    reserve_rows(9 * static_cast<std::size_t>(total));
+    reserve_rows(width * static_cast<std::size_t>(total));
     k_rows.clear_sync_state();
     k_rows.template modify<DeviceType>();
     auto rows = k_rows.template view<DeviceType>();
     Kokkos::deep_copy(typename DeviceType::execution_space(), rows, 0.0);
     Kokkos::parallel_for(
-        "compact_canonical:centroid",
+        "compact_canonical:stress",
         Kokkos::RangePolicy<DeviceType>(0, nodes.total),
         KOKKOS_LAMBDA(const int m) {
           const int atom = model2loc(m);
-          for (int k = 0; k < 9; ++k) {
-            rows(9 * atom + k) = scale * values(9 * m + components[k]);
+          for (int k = 0; k < width; ++k) {
+            rows(width * atom + k) = scale * values(9 * m + components[k]);
           }
         });
     if (!dynamic_cast<CommKokkos*>(lmp->comm)) {
       k_rows.sync_host();
     }
-    fold_rows(lmp->comm, lmp->world, pair, 9);
+    fold_rows(lmp->comm, lmp->world, pair, width);
     auto host = k_rows.view_host();
     if (k_rows.need_sync_host()) {
-      const auto owned = Kokkos::make_pair(0, 9 * local);
+      const auto owned = Kokkos::make_pair(0, width * local);
       Kokkos::deep_copy(Kokkos::subview(host, owned),
                         Kokkos::subview(rows, owned));
     }
     k_rows.clear_sync_state();
     for (int i = 0; i < local; ++i) {
-      for (int k = 0; k < 9; ++k) {
-        tally[i][k] += host(9 * i + k);
+      for (int k = 0; k < width; ++k) {
+        tally[i][k] += host(width * i + k);
       }
     }
   }
@@ -651,22 +649,20 @@ class CompactCanonicalGhostFold {
   void tally_local(const CanonicalNodesKokkos<DeviceType>& nodes,
                    Kokkos::View<double*, DeviceType> values,
                    double scale,
-                   double** tally) {
+                   double** tally,
+                   int width) {
     if (!nodes.owned) {
       return;
     }
     const auto model2loc = nodes.k_model2loc.view_host();
     const auto count = 9 * static_cast<std::size_t>(nodes.owned);
-    if (h_local_virial.extent(0) < count) {
-      h_local_virial =
-          decltype(h_local_virial)("compact_canonical:local_virial", count);
-    }
+    compact_reserve(h_local_virial, "compact_canonical:local_virial", count);
     const auto rows = Kokkos::make_pair(std::size_t{0}, count);
     auto host = Kokkos::subview(h_local_virial, rows);
     Kokkos::deep_copy(host, Kokkos::subview(values, rows));
     for (int m = 0; m < nodes.owned; ++m) {
       const int i = nodes.has_null_types ? model2loc(m) : m;
-      add_model_virial(tally[i], host.data() + 9 * m, scale, 1., 9);
+      add_model_virial(tally[i], host.data() + 9 * m, scale, 1., width);
     }
   }
 

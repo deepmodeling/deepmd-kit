@@ -1,5 +1,6 @@
 include(lammps.cmake)
-if(LAMMPS_VERSION)
+include(plugin/host.cmake)
+if(LAMMPS_VERSION AND NOT lmp_installed)
   include(FetchContent)
   FetchContent_Declare(
     lammps_download
@@ -8,8 +9,16 @@ if(LAMMPS_VERSION)
   FetchContent_MakeAvailable(lammps_download)
   set(LAMMPS_SOURCE_ROOT "${lammps_download_SOURCE_DIR}")
 endif()
-if(LAMMPS_SOURCE_ROOT)
+if(LAMMPS_SOURCE_ROOT AND NOT lmp_installed)
   set(lmp_src "${LAMMPS_SOURCE_ROOT}/src")
+endif()
+if(DEEPMD_LAMMPS_RESIDENT AND NOT lmp_src)
+  message(
+    FATAL_ERROR
+      "DEEPMD_LAMMPS_RESIDENT requires a LAMMPS plugin build. Set LAMMPS_DIR or LAMMPS_SOURCE_ROOT."
+  )
+endif()
+if(lmp_src)
   deepmd_lammps_version("${lmp_src}/version.h" LAMMPS_VERSION_NUMBER)
   message(
     STATUS "LAMMPS plugin for version ${LAMMPS_VERSION_NUMBER} at ${lmp_src}")

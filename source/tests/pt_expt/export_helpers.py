@@ -38,6 +38,7 @@ def trace_model(
     with_comm: bool = False,
     aoti: bool = False,
     device: torch.device | None = None,
+    fitting_precision: str = "auto",
 ) -> TracedLower:
     """Trace a model through the exporter's model preparation without compiling a package."""
     from deepmd.pt_expt.export.snapshot import (
@@ -52,7 +53,10 @@ def trace_model(
     snapshot = resolve_export(path, data, lower_kind, device=device)
     with snapshot.kernel_policy():
         prepared = prepare_model(
-            snapshot, do_atomic_virial=do_atomic_virial, with_comm=with_comm
+            snapshot,
+            do_atomic_virial=do_atomic_virial,
+            with_comm=with_comm,
+            fitting_precision=fitting_precision,
         )
         return trace_lower(prepared, with_comm=with_comm)
 

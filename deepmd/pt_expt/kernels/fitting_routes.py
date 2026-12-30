@@ -801,7 +801,7 @@ def prepare_fitting_weights(networks: tuple[torch.nn.Module, ...]) -> None:
     )
 
     for fitting in networks:
-        weights = fitting_operator_arguments(fitting).weights
+        weights = fitting_operator_arguments(fitting, inference=True).weights
         planes = [
             torch.nn.functional.pad(w.mT, (0, -w.shape[0] % 4)).flatten()
             for w in weights

@@ -15,6 +15,10 @@
 #include <cstdint>
 
 #include "graph/pair_potential.h"
+#include "readout_widths.h"
+#if defined(__CUDACC__) || defined(__MUSACC__)
+#include "device/mma_primitives.cuh"
+#endif
 
 namespace deepmd_dpa4c {
 
@@ -74,6 +78,10 @@ struct Arguments {
   // overlaps the scan of the row instead of stalling the first use of every
   // line. A caller may size the storage beyond the edges.
   bool prefetch_bonds = false;
+  // A fused readout consumes the normalized moments and both divisors.
+  bool defer_readout = false;
+  // Emit twelve float4s per row for the reciprocal edge scan.
+  bool paired_adjoint = false;
   int coupling_count = 0;
   float table_stride = 0.0f;
   float table_max = 0.0f;
@@ -97,6 +105,10 @@ struct Arguments {
   const void* edge_index = nullptr;
   const void* destination_order = nullptr;
   const float* edge_vec = nullptr;
+  // Packed image positions and model owners replace stored edge vectors.
+  const std::int32_t* packed_images = nullptr;
+  float length_scale = 0.0f;
+  float cutoff_squared = 0.0f;
   const bool* edge_mask = nullptr;
   const long* destination_row_ptr = nullptr;
   const long* atype = nullptr;
@@ -114,6 +126,12 @@ struct Arguments {
   const float* pair_mixing = nullptr;
   const float* type_embedding = nullptr;
   const float* readout_matrices = nullptr;
+  // Only a terminal fitting head can absorb the type embedding, the
+  // calibration and the degree alignments. Its readout has OutputType
+  // columns, scaled by gain. A null vector probe denotes the identity.
+  const float* readout_gain = nullptr;
+  const float* vector_probe = nullptr;
+  const float* tensor_probe = nullptr;
   const int* coupling_meta = nullptr;
   const int* coupling_entry = nullptr;
   const float* coupling_value = nullptr;
@@ -240,22 +258,6 @@ constexpr float kForceFixedLimit = 1073741824.0f;
 constexpr int aligned4(int count) { return (count + 3) / 4 * 4; }
 constexpr int aligned8(int count) { return (count + 7) / 8 * 8; }
 
-constexpr int triangular(int width) { return width * (width + 1) / 2; }
-
-constexpr int degree_one_width(int channels) {
-  int exponent = 0;
-  for (int value = channels; value > 1; value >>= 1) {
-    ++exponent;
-  }
-  const int width = 1 << ((exponent + 1) / 2);
-  return width < 4 ? 4 : width;
-}
-
-constexpr int degree_two_width(int channels) {
-  const int width = degree_one_width(channels) >> 1;
-  return width < 4 ? 4 : width;
-}
-
 // Functions on which the single-type and slotted scans expand the
 // scalar-only channels, the channels from ``C1`` on that feed degree zero
 // alone.
@@ -368,7 +370,7 @@ constexpr int coupling_record_count(int lmax) {
 // footprint, not the register file, is what bounds the backward's resident
 // blocks once the scalar width grows, and how soon it binds depends on the
 // device's shared-memory capacity rather than on its architecture generation.
-// Both widths are compiled and :func:`BackwardLauncher::prefer_wide_nodes`
+// Both widths are compiled and :func:`DescriptorLauncher::prefer_wide_nodes`
 // picks between them from what the occupancy API reports for the running
 // device. A width is a lane count, so it must be a power of two and must not
 // exceed the warp.
@@ -454,6 +456,7 @@ constexpr float kLockstepWindow = 4.0f;
 template <int Channels, int Lmax, int SpinMode, int NodeLanes = 0>
 struct Profile {
   static constexpr bool HasOrbit = SpinMode == 1;
+  static constexpr int Degree = Lmax;
   static constexpr int C0 = Channels;
   static constexpr int C1 = degree_one_width(Channels);
   static constexpr int C2 = degree_two_width(Channels);
@@ -688,6 +691,20 @@ constexpr int slot_resident_warps() {
 
 /// Compile-time spin shard layout for bispectrum descriptors.
 enum class SpinLayout : int { None = 0, Inline = 1 };
+
+/// Visit only non-spin shapes supplied by this build.
+template <class Function>
+bool visit_profile(int channels, int degree, Function fn) {
+#define DPA4C_BISPECTRUM_FIRST(C, L, TAG, LAYOUT) \
+  if constexpr (LAYOUT == SpinLayout::None) {     \
+    if (channels == C && degree == L) {           \
+      fn(Profile<C, L, 0>{});                     \
+      return true;                                \
+    }                                             \
+  }
+#include "kernel_shapes.def"
+  return false;
+}
 
 /// One direction of the descriptor for one scalar width, angular degree, and
 /// spin layout. Instantiated across generated parallel shards

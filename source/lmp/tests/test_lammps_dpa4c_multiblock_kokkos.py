@@ -107,7 +107,8 @@ def test_multiblock_halo_survives_neighbor_rebuild(
 
 
 @pytest.mark.parametrize("every", [1, 2])
-def test_single_block_force_return(tmp_path: Path, every: int) -> None:
+@pytest.mark.parametrize("layout", ["packed", "mapped"])
+def test_single_block_force_return(tmp_path: Path, every: int, layout: str) -> None:
     if os.environ.get("DPA4SPIN_KOKKOS_REQUIRED") != "1":
         pytest.skip("requires the CUDA Kokkos plugin")
     model = (
@@ -122,13 +123,25 @@ def test_single_block_force_return(tmp_path: Path, every: int) -> None:
         system["atype"].astype(int) + 1,
         data,
     )
+    # Reserve an unused NULL type to exercise the mapped layout with
+    # exactly the same atoms, reference energy, forces and virial.
+    options = []
+    if layout == "mapped":
+        options = ["--pair-coeff", "* * O H NULL", "--mass3", "1"]
     result = run_mpi_pair_runner(
         Path(__file__).with_name("run_mpi_pair_deepmd_dpa3_pt2.py"),
         data,
         model,
         nprocs=2,
         processors="2 1 1",
-        runner_args=["--kokkos", "--neigh-every", str(every), "--check-domain-rows"],
+        runner_args=[
+            "--kokkos",
+            "--neigh-every",
+            str(every),
+            "--check-domain-rows",
+            layout,
+            *options,
+        ],
         capture=True,
         timeout=180,
     )

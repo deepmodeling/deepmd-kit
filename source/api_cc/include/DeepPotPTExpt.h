@@ -45,7 +45,9 @@ namespace deepmd {
  * @brief PyTorch Exportable (AOTInductor .pt2) implementation for Deep
  *Potential.
  **/
-class DeepPotPTExpt : public DeepPotBackend, public ModelCitations {
+class DeepPotPTExpt : public DeepPotBackend,
+                      public ModelCitations,
+                      public PackedCanonical {
  public:
   /**
    * @brief DP constructor without initialization.

@@ -156,12 +156,16 @@ def _canonical_layout(
             f"n_blocks={descriptor.n_blocks}, spin={spin_desc}; "
             "rebuild with -DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON for custom shapes"
         )
-    if not fitting_eligible(fitting, gated=False):
+    if not fitting_eligible(
+        fitting, gated=False if readout else None, inference=readout is None
+    ):
         return (
-            "the energy fitting is not one the fused fitting kernels reproduce "
-            "(float32 with tanh or silu hidden layers whose widths are "
-            "multiples of four, without width-doubling residuals, resnet_dt, "
-            "frame or atomic parameters or a case embedding)"
+            "the fused energy fitting requires one mixed-type float32 network "
+            "with a linear scalar head and tanh or SiLU layers of any positive "
+            "width. Short-range inference also supports GELU, layer timesteps "
+            "and constant-width SwiGLU without timesteps. Width-doubling "
+            "residuals, frame or atomic parameters, case embeddings, experts "
+            "and excluded types are unsupported"
         )
     return CanonicalRoute(
         status=CanonicalStatus.SELECTED,
@@ -280,6 +284,65 @@ def canonical_model_eligible(
     with kernel_target(target):
         layout = _canonical_layout(atomic, atomic.fused_decomposition(), device=target)
     return not isinstance(layout, str)
+
+
+@dataclasses.dataclass(frozen=True)
+class _SplitFitting:
+    products: int = 0
+    weights: torch.Tensor | None = None
+    readout: torch.Tensor | None = None
+
+
+@torch.no_grad()
+def prepare_split_fitting(route: CanonicalRoute, products: int) -> CanonicalRoute:
+    """Pack immutable weights once on the target and trace the result on CPU."""
+    from deepmd.pt_expt.kernels.graph_fitting import (
+        SWIGLU,
+        fitting_operator_arguments,
+    )
+
+    if route.readout is not None:
+        return route
+    assert route.parts is not None and route.device is not None
+    learned, _ = route.parts
+    descriptor = learned.descriptor
+    network = fitting_operator_arguments(learned.fitting_net, inference=True)
+    weights = network.weights
+    inputs, width = weights[0].shape
+    hidden = width // network.columns_per_channel
+    folded = None
+    # A charge-state update replaces the type embedding after export.
+    if (
+        descriptor.charge_spin_embedding is None
+        and not descriptor.compress_spin_type.numel()
+        and descriptor.compress_output_mean.numel() == inputs
+        and not (network.residuals[0] and inputs == width)
+        and width % 16 == 0
+        and all(w.shape == (hidden, width) for w in weights[1:])
+    ):
+        projection = torch.ops.deepmd.dpa4c_fold_readout(
+            descriptor.compress_readout_matrices,
+            descriptor.compress_output_mean,
+            descriptor.compress_output_inv_std,
+            descriptor.compress_type_embedding,
+            weights[0],
+            network.biases[0],
+        )
+        if projection.numel():
+            folded = projection
+            rows = inputs - descriptor.compress_type_embedding.shape[1]
+            weights[0] = folded[: rows * width].reshape(rows, width)
+    packed = torch.ops.deepmd.graph_fitting_prepare(
+        [w.to(route.device) for w in weights], products, network.activation == SWIGLU
+    )
+    if not packed.numel():
+        return route
+    # Split fitting owns its transposes and uses no FP32 route table.
+    return dataclasses.replace(
+        route,
+        packed_weights=_SplitFitting(products, packed.cpu(), folded),
+        fitting_networks=(),
+    )
 
 
 def fitting_workload(
@@ -421,6 +484,28 @@ def _backward_shapes(
     )
 
 
+def _check_fitting_tail(
+    split_tensors: list[torch.Tensor] | None = None,
+    products: int = 0,
+    packed_weights: torch.Tensor | None = None,
+    folded_readout: torch.Tensor | None = None,
+    packed_images: torch.Tensor | None = None,
+    image_scale: float = 1.0,
+    force_only: bool = False,
+    *,
+    cpu: bool = False,
+) -> None:
+    if force_only and packed_images is None:
+        raise RuntimeError("force_only requires reciprocal packed images")
+    if cpu and packed_images is not None:
+        raise RuntimeError("reciprocal packed images require CUDA")
+    check_split_tensors(split_tensors)
+    if products not in (0, 3, 6):
+        raise RuntimeError("fitting products must be 0, 3 or 6")
+    if cpu and products:
+        raise RuntimeError("split fitting requires CUDA")
+
+
 def _energy_force_fake(
     edge_vec: torch.Tensor,
     source: torch.Tensor,
@@ -432,7 +517,7 @@ def _energy_force_fake(
     atype: torch.Tensor,
     *args: Any,
 ) -> tuple[torch.Tensor, ...]:
-    check_split_tensors(*args[_ENERGY_FORCE_TAIL_COUNT:])
+    _check_fitting_tail(*args[_ENERGY_FORCE_TAIL_COUNT:])
     del source, destination_row_ptr, source_row_ptr, source_order, n_local
     spin = args[_SPIN_ARGUMENT_SLOT]
     nodes = atype.shape[0]
@@ -505,7 +590,7 @@ def _cpu_energy_force(
         node_ownership_mask,
     )
 
-    check_split_tensors(*args[_ENERGY_FORCE_TAIL_COUNT:])
+    _check_fitting_tail(*args[_ENERGY_FORCE_TAIL_COUNT:], cpu=True)
     node_count = atype.shape[0]
     edge_storage = edge_vec.shape[0]
     device = edge_vec.device
@@ -878,6 +963,12 @@ def dpa4c_canonical_compress_energy_force(
     fitting_routes: list[int] | None = None,
     border: BorderPlan | None = None,
     charge_spin: torch.Tensor | None = None,
+    products: int = 0,
+    packed_weights: torch.Tensor | None = None,
+    folded_readout: torch.Tensor | None = None,
+    packed_images: torch.Tensor | None = None,
+    image_scale: float = 1.0,
+    force_only: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -954,6 +1045,25 @@ def dpa4c_canonical_compress_energy_force(
     charge_spin
         Optional per-frame electronic state from the canonical interface.
         Compressed DPA4C reads the state folded into its tables instead.
+    products
+        Zero for FP32 fitting, three or six for split CUDA products.
+    packed_weights
+        Precomputed split weights of an immutable fitting.
+    folded_readout
+        Terminal projection folded into the first split layer at export.
+    packed_images
+        Optional contiguous CUDA int32 rows of shape ``(images, 4)`` for
+        reciprocal single-block graphs without spin, contact clamps,
+        pair potentials or a source CSR. Each row stores three integer
+        coordinates and the model index of the owner. The first N rows
+        represent the model nodes in order. Additional images may share
+        owners. The 32-bit sources address these rows in reciprocal lists.
+        Their displacements replace the values of ``graph.edge_vec``.
+    image_scale
+        Length per integer coordinate in angstroms. Differences wrap as
+        signed 32-bit integers and must represent the desired physical bond.
+    force_only
+        Return forces from the packed scan, with zero energies and virials.
 
     Returns
     -------
@@ -1006,7 +1116,7 @@ def dpa4c_canonical_compress_energy_force(
             "descriptor has one block"
         )
 
-    network = fitting_operator_arguments(fitting, gated=False)
+    network = fitting_operator_arguments(fitting, inference=True)
     return torch.ops.deepmd.dpa4c_canonical_compress_energy_force(
         graph.edge_vec,
         graph.source,
@@ -1042,6 +1152,12 @@ def dpa4c_canonical_compress_energy_force(
         if descriptor.attentions
         else None,
         None,
+        products,
+        packed_weights if products else None,
+        folded_readout if products else None,
+        packed_images,
+        image_scale,
+        force_only,
     )
 
 
@@ -1154,6 +1270,7 @@ def evaluate(
 
     # The fused operator derives the ownership mask from the frame counts
     # itself, so nothing runs on the node axis around it.
+    packed = route.packed_weights or _SplitFitting()
     energy, atom_energy, force, virial, atom_virial, force_mag, mask = (
         dpa4c_canonical_compress_energy_force(
             descriptor,
@@ -1164,8 +1281,11 @@ def evaluate(
             spin,
             pair_table,
             *tables,
-            border,
+            border=border,
             charge_spin=charge_spin,
+            products=packed.products,
+            packed_weights=packed.weights,
+            folded_readout=packed.readout,
         )
     )
     return energy, atom_energy, force, virial, atom_virial, force_mag, mask

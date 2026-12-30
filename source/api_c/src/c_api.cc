@@ -1712,6 +1712,15 @@ bool DP_DeepPotUsesCanonicalGraphInference(DP_DeepPot* dp) {
   }
 }
 
+bool DP_DeepPotSupportsDirectGraph(DP_DeepPot* dp) {
+  try {
+    return dp->dp.supports_direct_graph();
+  } catch (deepmd::deepmd_exception& ex) {
+    dp->exception = std::string(ex.what());
+    return false;
+  }
+}
+
 bool DP_DeepPotCanonicalGraphRequiresSourceCSR(DP_DeepPot* dp) {
   try {
     return dp->dp.canonical_graph_requires_source_csr();

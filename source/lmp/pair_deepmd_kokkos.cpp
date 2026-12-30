@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <vector>
@@ -58,9 +59,15 @@ struct NodeVirialSum {
 template <class DeviceType>
 void PairDeepMDKokkos<DeviceType>::retire_models() {
   Base::retire_models();
+  this->packed_images = this->pair_stress = false;
+#if defined(KOKKOS_ENABLE_CUDA) && defined(DEEPMD_CANONICAL_BINDING)
+  images = {};
+#endif
+#ifdef DEEPMD_LMP_RESIDENT
+  resident_enable(false);
+#endif
   slabs.reset();
   // A same-size explicit graph can require a different edge precision.
-  edge_capacity = 0;
   d_edge_index = {};
   d_edge_vec_float = {};
   d_edge_vec = {};
@@ -139,105 +146,189 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
         "Use pair_style deepmd for this model.");
   }
   this->init_graph();
+#ifdef DEEPMD_CANONICAL_BINDING
+  this->pair_stress = this->canonical_graph && !this->long_range &&
+                      this->primary->supports_direct_graph();
+#ifdef KOKKOS_ENABLE_CUDA
+  this->packed_images = this->pair_stress && this->requirements.single_model &&
+                        !this->requirements.source_csr &&
+                        !this->compact_graph.nodes.has_null_types &&
+                        !(this->multi_rank && this->requirements.reads_halo) &&
+                        this->dist_unit_cvt_factor == 1.0;
+  images.valid = false;
+#endif
+#endif
+#ifdef DEEPMD_LMP_RESIDENT
+  resident_enable(false);
+  if (!d_resident_thermo.is_allocated()) {
+    d_resident_thermo =
+        decltype(d_resident_thermo)("deepmd/kk:resident_thermo");
+  }
+#endif
 }
 
 template <class DeviceType>
+double PairDeepMDKokkos<DeviceType>::memory_usage() {
+  double bytes = Base::memory_usage();
+#if defined(KOKKOS_ENABLE_CUDA) && defined(DEEPMD_CANONICAL_BINDING)
+  bytes += images.memory_usage();
+#endif
+#ifdef DEEPMD_LMP_RESIDENT
+  bytes += compact_view_bytes(d_resident_thermo);
+#endif
+  return bytes;
+}
+
+#ifdef DEEPMD_LMP_RESIDENT
+template <class DeviceType>
+void* PairDeepMDKokkos<DeviceType>::extract(const char* name, int& dim) {
+  if (!std::strcmp(name, "resident_thermo")) {
+    dim = 1;
+    return d_resident_thermo.data();
+  }
+  return Base::extract(name, dim);
+}
+#endif
+
+template <class DeviceType>
+void PairDeepMDKokkos<DeviceType>::prepare_images(
+    const NeighListKokkos<DeviceType>& list, ModelKokkosStep& frame) {
+#if defined(KOKKOS_ENABLE_CUDA) && defined(DEEPMD_CANONICAL_BINDING)
+  const auto x = this->atomKK->k_x.template view<DeviceType>();
+  const auto f = this->atomKK->k_f.template view<DeviceType>();
+  if constexpr (std::is_same_v<typename DeviceType::execution_space,
+                               Kokkos::Cuda> &&
+                std::is_same_v<typename decltype(x)::non_const_value_type,
+                               double> &&
+                std::is_same_v<typename decltype(f)::non_const_value_type,
+                               double>) {
+    const int n = this->atom->nlocal;
+    const auto& neighbor = *this->neighbor;
+    // Only a complete physical full list has a reverse local bond for each
+    // local edge. Image owners never establish reciprocity on their own.
+    if (!n || list.inum != n || this->atom->nghost > NEIGHMASK - n ||
+        this->atom->molecular || neighbor.includegroup || neighbor.exclude ||
+        f.stride(0) != 3 || f.stride(1) != 1 ||
+        (this->multi_rank && this->force->newton)) {
+      return;
+    }
+    this->atomKK->sync(this->execution_space, X_MASK | TYPE_MASK);
+    frame.rows = images.prepare(
+        this->compact_graph, list, neighbor, x,
+        this->atomKK->k_type.template view<DeviceType>(),
+        n + this->atom->nghost, this->cutoff, this->requirements.reads_halo);
+    if (frame.rows) {
+      frame.packed_owned = images.input.owned();
+      frame.energy = true;
+    }
+  }
+#endif
+}
+
+#if defined(KOKKOS_ENABLE_CUDA) && defined(DEEPMD_CANONICAL_BINDING)
+template <class DeviceType>
+void PairDeepMDKokkos<DeviceType>::evaluate_images(
+    deepmd_compat::DeepPot& model, const ModelKokkosStep& frame) {
+  auto& graph = this->compact_graph;
+  const auto& in = images.input;
+  const auto f = this->atomKK->k_f.template view<DeviceType>();
+  deepmd::DirectWriteback sink;
+  sink.force_only = frame.force_only;
+  sink.buffers = {reinterpret_cast<double*>(f.data()),
+                  this->d_atom_energy.data(),
+                  this->d_graph_virial.data(),
+                  in.nall,
+                  &in.refresh->expired,
+                  this->scale[1][1] * this->force_unit_cvt_factor,
+                  in.bucket ? &in.refresh->list.nlocal : nullptr};
+  if (in.source_capacity < std::size_t(graph.nodes.candidates.total)) {
+    sink.buffers.overflow = &in.refresh->overflow;
+  }
+  sink.prepare = [](void* context, void* stream,
+                    const deepmd::dpa4c::DirectWorkspace& work) {
+    static_cast<PairDeepMDKokkos*>(context)->images.input.update_direct(stream,
+                                                                        work);
+  };
+  deepmd::DirectEdges edges{in.source,
+                            reinterpret_cast<const int*>(in.packed),
+                            in.row_ptr,
+                            std::int64_t(in.source_capacity),
+                            static_cast<float>(1.0 / in.position_scale),
+                            this->cutoff * this->cutoff,
+                            true,
+                            &sink};
+#ifdef DEEPMD_LMP_RESIDENT
+  // A borrowed graph cannot resize its list on the next displacement.
+  if (borrow && edges.storage >= graph.nodes.candidates.total) {
+    edges.graphs = &graphs;
+    sink.buffers.thermo = d_resident_thermo.data();
+    sink.buffers.energy_scale = this->scale[1][1] * this->ener_unit_cvt_factor;
+#if defined(LMP_KOKKOS_NH_BOUNDARY) && LMP_KOKKOS_STEP_BATCH >= 2
+    // The direct short-range writer still has one force per physical image.
+    // The driver owns the entire force array and there are no extra terms.
+    // Capture the complete tally first, including after changing integrators.
+    if (had_full_graph && this->multi_rank && this->vflag_global &&
+        !this->eflag_global && !this->eflag_atom && !frame.per_atom &&
+        !frame.deviation && !frame.buffered() &&
+        sink.buffers.energy_scale != 0.0) {
+      sink.force_only = true;
+    }
+#endif
+  }
+#endif
+  DP_CanonicalStep step{};
+  graph.nodes.bind_types(step);
+  step.context = this;
+  step.bind_stream = [](void* context, void* stream) {
+    static_cast<PairDeepMDKokkos*>(context)->compact_graph.bind_stream(stream);
+  };
+  do {
+    edges.source = in.source;
+    edges.storage = std::int64_t(in.source_capacity);
+    const auto layout = static_cast<std::int64_t>(images.generation);
+    step.layout = &layout;
+    step.layout_size = 1;
+    deepmd::DirectEdges::Binding binding(in.source, &edges);
+    model.compute_canonical_graph_gpu(
+        sink.buffers.energies, this->d_out_force.data(), sink.buffers.virial,
+        nullptr, in.model_type, in.source, DP_CANONICAL_INDEX32, nullptr,
+        in.row_ptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        frame.packed_owned, frame.rows, edges.storage, frame.stream, &step);
+  } while (sink.buffers.overflow && images.retry());
+#if defined(DEEPMD_LMP_RESIDENT) && defined(LMP_KOKKOS_NH_BOUNDARY) && \
+    LMP_KOKKOS_STEP_BATCH >= 2
+  if (sink.force_only && !frame.force_only) {
+    auto x = this->atomKK->k_x.template view<DeviceType>();
+    deepmd_resident::image_tensor(
+        frame.stream, reinterpret_cast<const double*>(x.data()),
+        reinterpret_cast<const double*>(f.data()),
+        this->atom->nlocal + this->atom->nghost, this->d_graph_virial.data(),
+        sink.buffers.energy_scale);
+  }
+#endif
+}
+#endif
+
+template <class DeviceType>
 int PairDeepMDKokkos<DeviceType>::build_edges_device() {
-  const int nlocal = this->atom->nlocal;
-  const int nall = this->atom->nlocal + this->atom->nghost;
-  this->compact_graph.nodes.refresh(this->multi_rank &&
-                                    this->global_atoms.needs_membership());
-  const int nnode_model = this->compact_graph.nodes.total;
-
-  // === Neighbor list and atom views on the device ===
-  NeighListKokkos<DeviceType>* k_list =
-      static_cast<NeighListKokkos<DeviceType>*>(this->list);
-  const int inum = k_list->inum;
-  auto d_numneigh = k_list->d_numneigh;
-  auto d_neighbors = k_list->d_neighbors;
-  auto d_ilist = k_list->d_ilist;
-
+  auto& graph = this->compact_graph;
+  graph.nodes.refresh(this->multi_rank &&
+                      this->global_atoms.needs_membership());
   this->atomKK->sync(this->execution_space, X_MASK | TYPE_MASK);
-  auto x = this->atomKK->k_x.template view<DeviceType>();
-
-  const double cut = this->cutoff;
-  const double cutsq = cut * cut;
-  auto loc2model = this->compact_graph.nodes.d_loc2model;
-  auto candidate_to_model = this->compact_graph.nodes.d_candidate_to_model;
-  auto model2loc = this->compact_graph.nodes.d_model2loc;
-
-  // === Node types in the explicit graph's index layout ===
-  auto type = this->atomKK->k_type.template view<DeviceType>();
-  auto type_map = this->compact_graph.nodes.d_type_map;
-  if ((int)d_model_type.extent(0) < nnode_model) {
-    d_model_type = Kokkos::View<int*, DeviceType>("deepmd/kk:model_type", nall);
-  }
-  auto model_type = d_model_type;
-  Kokkos::parallel_for(
-      "deepmd/kk:mtype", Kokkos::RangePolicy<DeviceType>(0, nnode_model),
-      KOKKOS_LAMBDA(const int m) {
-        model_type(m) = type_map(type(model2loc(m)) - 1);
-      });
-
-  if ((int)d_edge_offset.extent(0) < nlocal + 1) {
-    d_edge_offset = Kokkos::View<std::int64_t*, DeviceType>(
-        "deepmd/kk:edge_offset", nlocal + 1);
-  }
-  auto edge_offset = d_edge_offset;
-  // An include group can omit centers. Their counts must be zero before
-  // the scan, including when storage is reused from a larger list.
-  if (inum < nlocal) {
-    Kokkos::deep_copy(typename DeviceType::execution_space(), edge_offset,
-                      std::int64_t{0});
-  }
-
-  // === Pass 1: per-center edge count (0 for a virtual center) ===
-  // A neighbour is the ghost's owner node (folded) or the ghost's own node
-  // (extended); a neighbour imaging a virtual atom is skipped.
-  Kokkos::parallel_for(
-      "deepmd/kk:count", Kokkos::RangePolicy<DeviceType>(0, inum),
-      KOKKOS_LAMBDA(const int ii) {
-        const int i = d_ilist(ii);
-        if (loc2model(i) < 0) {
-          edge_offset(i) = 0;
-          return;
-        }
-        const double xi = x(i, 0), yi = x(i, 1), zi = x(i, 2);
-        const int jnum = d_numneigh(i);
-        int c = 0;
-        for (int jj = 0; jj < jnum; ++jj) {
-          int j = d_neighbors(i, jj);
-          j &= NEIGHMASK;
-          if (candidate_to_model(j) < 0) {
-            continue;
-          }
-          const double dx = x(j, 0) - xi, dy = x(j, 1) - yi, dz = x(j, 2) - zi;
-          if (dx * dx + dy * dy + dz * dz < cutsq) {
-            ++c;
-          }
-        }
-        edge_offset(i) = c;
-      });
-
-  // === Exclusive prefix sum of the counts -> edge offsets, total = nedge ===
-  // An empty subdomain (nlocal == 0) has no edges and must not read the scan
-  // sentinel, which the empty scan would leave uninitialized.
-  std::int64_t nedge_total = 0;
-  if (nlocal > 0) {
-    Kokkos::parallel_scan(
-        "deepmd/kk:scan", Kokkos::RangePolicy<DeviceType>(0, nlocal),
-        KOKKOS_LAMBDA(const int i, std::int64_t& update, const bool final) {
-          const std::int64_t c = edge_offset(i);
-          if (final) {
-            edge_offset(i) = update;
-          }
-          update += c;
-          if (final && i == nlocal - 1) {
-            edge_offset(nlocal) = update;
-          }
-        });
-    Kokkos::deep_copy(nedge_total, Kokkos::subview(d_edge_offset, nlocal));
-  }
+  const auto* k_list = static_cast<NeighListKokkos<DeviceType>*>(this->list);
+  const int inum = k_list->inum;
+  const auto x = this->atomKK->k_x.template view<DeviceType>();
+  const auto d_numneigh = k_list->d_numneigh;
+  const auto d_neighbors = k_list->d_neighbors;
+  const auto d_ilist = k_list->d_ilist;
+  const auto loc2model = graph.nodes.d_loc2model;
+  const auto candidate_to_model = graph.nodes.d_candidate_to_model;
+  const double cutsq = this->cutoff * this->cutoff;
+  compact_reserve(d_model_type, "deepmd/kk:model_type", graph.nodes.total,
+                  this->atom->nlocal + this->atom->nghost);
+  const auto nedge_total = graph.count_rows(*k_list, graph.nodes.owned, inum,
+                                            nullptr, cutsq, d_model_type);
+  const auto edge_offset = graph.d_destination_row_ptr;
   if (nedge_total > std::numeric_limits<int>::max()) {
     this->error->one(
         FLERR,
@@ -247,26 +338,15 @@ int PairDeepMDKokkos<DeviceType>::build_edges_device() {
 
   // Keep the edge buffers allocated (non-null) even with no physical edges, so
   // an isolated-atom step still runs the model for its per-atom energy bias.
-  const int want = nedge > 0 ? nedge : 1;
-  if (edge_capacity < want) {
-    const std::int64_t grown = static_cast<std::int64_t>(want) + want / 8 + 64;
-    edge_capacity = static_cast<int>(grown > std::numeric_limits<int>::max()
-                                         ? std::numeric_limits<int>::max()
-                                         : grown);
-    // Size in size_t: at multi-million-atom scale 3 * edge_capacity exceeds the
-    // 32-bit range even though the edge count itself still fits int.
-    d_edge_index = Kokkos::View<int*, DeviceType>(
-        "deepmd/kk:edge_index", static_cast<std::size_t>(edge_capacity) * 2);
-    if (edge_vec_fp32) {
-      d_edge_vec_float = Kokkos::View<float*, DeviceType>(
-          "deepmd/kk:edge_vec_float",
-          static_cast<std::size_t>(edge_capacity) * 3);
-      d_edge_vec = Kokkos::View<double*, DeviceType>();
-    } else {
-      d_edge_vec = Kokkos::View<double*, DeviceType>(
-          "deepmd/kk:edge_vec", static_cast<std::size_t>(edge_capacity) * 3);
-      d_edge_vec_float = Kokkos::View<float*, DeviceType>();
-    }
+  const std::size_t want = std::max(1, nedge);
+  const auto capacity = std::min<std::size_t>(want + want / 8 + 64,
+                                              std::numeric_limits<int>::max());
+  compact_reserve(d_edge_index, "deepmd/kk:edge_index", 2 * want, 2 * capacity);
+  if (edge_vec_fp32) {
+    compact_reserve(d_edge_vec_float, "deepmd/kk:edge_vec_float", 3 * want,
+                    3 * capacity);
+  } else {
+    compact_reserve(d_edge_vec, "deepmd/kk:edge_vec", 3 * want, 3 * capacity);
   }
   auto edge_index = d_edge_index;
   auto edge_vec = d_edge_vec;
@@ -285,32 +365,24 @@ int PairDeepMDKokkos<DeviceType>::build_edges_device() {
         if (mi < 0) {
           return;
         }
-        const double xi = x(i, 0), yi = x(i, 1), zi = x(i, 2);
-        const int jnum = d_numneigh(i);
-        std::int64_t e = edge_offset(i);
-        for (int jj = 0; jj < jnum; ++jj) {
-          int j = d_neighbors(i, jj);
-          j &= NEIGHMASK;
-          const int mj = candidate_to_model(j);
-          if (mj < 0) {
-            continue;
-          }
-          const double dx = x(j, 0) - xi, dy = x(j, 1) - yi, dz = x(j, 2) - zi;
-          if (dx * dx + dy * dy + dz * dz < cutsq) {
-            edge_index(e) = mj;            // src (model node)
-            edge_index(nedge_l + e) = mi;  // dst (model node)
+        auto e = edge_offset(mi);
+        const auto emit = [&](int mj, double dx, double dy, double dz) {
+          edge_index(e) = mj;
+          edge_index(nedge_l + e) = mi;
+          const double delta[] = {dx, dy, dz};
+          for (int d = 0; d < 3; ++d) {
+            const double value = delta[d] * inv_dist;
             if (write_fp32_edge) {
-              edge_vec_float(3 * e + 0) = static_cast<float>(dx * inv_dist);
-              edge_vec_float(3 * e + 1) = static_cast<float>(dy * inv_dist);
-              edge_vec_float(3 * e + 2) = static_cast<float>(dz * inv_dist);
+              edge_vec_float(3 * e + d) = static_cast<float>(value);
             } else {
-              edge_vec(3 * e + 0) = dx * inv_dist;
-              edge_vec(3 * e + 1) = dy * inv_dist;
-              edge_vec(3 * e + 2) = dz * inv_dist;
+              edge_vec(3 * e + d) = value;
             }
-            ++e;
           }
-        }
+          ++e;
+        };
+        CanonicalNeighborRow::visit<false>(i, d_numneigh(i), x, d_neighbors,
+                                           cutsq, candidate_to_model.data(),
+                                           emit);
       });
   return nedge;
 }
@@ -339,10 +411,7 @@ const double* PairDeepMDKokkos<DeviceType>::model_node_positions() {
   }
   const int nnode_model = this->compact_graph.nodes.total;
   const auto size = 3 * static_cast<std::size_t>(nnode_model);
-  if (d_coord_model.extent(0) < size) {
-    d_coord_model =
-        Kokkos::View<double*, DeviceType>("deepmd/kk:coord_model", size);
-  }
+  compact_reserve(d_coord_model, "deepmd/kk:coord_model", size);
   auto coord_model = d_coord_model;
   auto model2loc = this->compact_graph.nodes.d_model2loc;
   const double inv_dist = 1.0 / this->dist_unit_cvt_factor;
@@ -360,6 +429,16 @@ const double* PairDeepMDKokkos<DeviceType>::model_node_positions() {
 
 template <class DeviceType>
 void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
+#ifdef DEEPMD_LMP_RESIDENT
+  // Every native evaluation ends the previous borrow, including stress steps.
+  had_full_graph = graphs.full != nullptr;
+  graphs = {};
+  // A rebuild can skip image packing on a stress step or an empty rank.
+  // The next packed evaluation must drop any speculative inner list.
+  if (this->neighbor->ago == 0) {
+    images.valid = false;
+  }
+#endif
   this->compute_device(*this, *this->primary, eflag, vflag);
 }
 
@@ -414,6 +493,13 @@ void PairDeepMDKokkos<DeviceType>::evaluate_model(
     double* atomic_virial,
     const DP_CanonicalStep* step) {
   auto& graph = this->compact_graph;
+#if defined(KOKKOS_ENABLE_CUDA) && defined(DEEPMD_CANONICAL_BINDING)
+  if (frame.packed_owned) {
+    evaluate_images(model, frame);
+    return;
+  }
+  images.valid = false;
+#endif
   if (frame.partitioned) {
     auto* list = static_cast<NeighListKokkos<DeviceType>*>(this->list);
     slabs->evaluate(graph, *list, this->cutoff, this->dist_unit_cvt_factor,
@@ -431,6 +517,13 @@ void PairDeepMDKokkos<DeviceType>::evaluate_model(
     const double* cell = this->long_range && !this->domain->nonperiodic
                              ? input.cell.data()
                              : nullptr;
+#ifdef DEEPMD_CANONICAL_BINDING
+    deepmd::PairVirial pair{this->d_pair_virial.data()};
+    std::optional<deepmd::PairVirial::Binding> binding;
+    if (atomic_virial && this->vflag_atom) {
+      binding.emplace(graph.d_edge_vec.data(), &pair);
+    }
+#endif
     model.compute_canonical_graph_gpu(
         frame.energy ? this->d_atom_energy.data() : nullptr,
         step ? nullptr : this->d_out_force.data(),

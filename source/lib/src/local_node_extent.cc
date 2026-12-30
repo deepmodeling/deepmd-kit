@@ -53,5 +53,7 @@ template class CanonicalBinding<bool>;
 template class CanonicalBinding<double*>;
 template class CanonicalBinding<CanonicalRetry*>;
 template class CanonicalBinding<CanonicalWorkspace*>;
+template class CanonicalBinding<DirectEdges*>;
+template class CanonicalBinding<PairVirial*>;
 
 }  // namespace deepmd
