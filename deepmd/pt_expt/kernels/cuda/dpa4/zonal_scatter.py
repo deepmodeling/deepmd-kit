@@ -122,7 +122,8 @@ def zonal_scatter(
         Zonal coupling with shape (E, R), ``R = (lmax + 1) ** 2 - 1`` packed
         non-scalar rows of degrees 1 to ``lmax``.
     radial : torch.Tensor
-        Per-edge radial features with shape (E, L, C), ``L > lmax``. Row ``r``
+        Per-edge radial features with shape (E, L, C). A single slot is
+        shared across all degrees. For ``L >= lmax``, row ``r``
         of the message reuses the radial feature of its own degree.
     dst : torch.Tensor
         Destination node index of every edge with shape (E,).

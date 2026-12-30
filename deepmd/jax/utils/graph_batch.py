@@ -5,6 +5,7 @@ from collections.abc import (
     Sequence,
 )
 from itertools import (
+    chain,
     pairwise,
 )
 from typing import (
@@ -13,18 +14,21 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils.exclude_mask import (
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.dpmodel.batch import (
+    split_batch,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     GraphLayout,
     pad_and_guard_edges,
 )
-from deepmd.dpmodel.utils.neighbor_graph.vesin_builder import (
+from deepmd.dpmodel.neighbor.graph.vesin_builder import (
     build_neighbor_graph_vesin,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 
@@ -167,8 +171,8 @@ def prepare_graph_batches(
     Returns
     -------
     labels : dict
-        Padded labels. Multiple batches additionally carry ``data_group``
-        frame identifiers and per-batch ``group_find_*`` availability arrays.
+        Padded labels and per-frame availability masks. Multiple batches
+        additionally carry ``data_group`` frame identifiers.
     inputs : dict
         One graph with compact physical nodes and edges preceding padding.
 
@@ -247,11 +251,14 @@ def _compact_graph_batch(
         "n_node": inputs["n_node"],
         "frame_mask": np.ones(nframes, dtype=np.bool_),
     }
-    for key, value in batch.items():
+    model_inputs, fields = split_batch(batch)
+    for key, value in chain(model_inputs.items(), fields.items()):
         if value is None or key in {"atype", "type", "n_node"}:
             continue
         if key.startswith("find_"):
-            labels[key] = bool(value)
+            # Keep availability on the frame axis even for homogeneous
+            # batches so the compiled input shape is independent of labels.
+            labels[key] = np.broadcast_to(np.asarray(value, dtype=np.bool_), (nframes,))
         elif key in atomic_keys:
             labels[key] = np.asarray(value).reshape(original_nodes, -1)[physical]
         elif key in frame_keys:
@@ -280,13 +287,6 @@ def _merge_graph_batches(
     labels = {}
     keys = sorted({key for current, _ in batches for key in current})
     for key in keys:
-        if key.startswith("find_"):
-            available = np.array(
-                [current.get(key, False) for current, _ in batches], dtype=np.bool_
-            )
-            labels[key] = bool(np.any(available))
-            labels[f"group_{key}"] = available
-            continue
         template = next(current[key] for current, _ in batches if key in current)
         counts = node_counts if key in atomic_keys else frame_counts
         values = [
@@ -333,8 +333,6 @@ def _pad_graph(
         ecapacity,
     )
     for key, value in labels.items():
-        if key.startswith(("find_", "group_find_")):
-            continue
         capacity = ncapacity if key in atomic_keys else fcapacity
         labels[key] = _pad_rows(
             value, capacity, -1 if key in ("type", "data_group") else 0

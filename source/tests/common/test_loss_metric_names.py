@@ -57,7 +57,7 @@ def _check_metrics(backend: str, kind: str, options: dict, found: float) -> None
     prediction, labels = _data()
     labels.update({f"find_{name}": found for name in list(labels)})
     if backend == "pt":
-        from deepmd.pt.utils.env import (
+        from deepmd.pt_expt.runtime.env import (
             DEVICE,
         )
 

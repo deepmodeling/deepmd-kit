@@ -17,18 +17,17 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     write_expected_ref,
 )
 
 
 def main():
+    prepare_runtime()
+
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-
-    ensure_inductor_compiler()
 
     # ---- 1. Model config (SE(A) + fparam + aparam + default_fparam) ----
     config = {
@@ -74,12 +73,9 @@ def main():
     from deepmd.pt.utils.serialization import (  # noqa: F401
         deserialize_to_file,
     )
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
-
-    # Load custom ops after deepmd.pt import to avoid double registration
-    load_custom_ops()
 
     base_dir = os.path.dirname(__file__)
 
@@ -140,17 +136,14 @@ def main():
     fparam_val = np.array([0.25852028], dtype=np.float64)
     aparam_val = np.array([0.25852028] * 6, dtype=np.float64)
 
-    # ---- 4. Compute deviation stats (LAMMPS nlist) ----
-    # The C++ Precomputed test only consumes the model-deviation aggregate
-    # statistics (expected_md_f, expected_md_v); per-model atom_energy/force/
-    # virial are not asserted on the C++ side, so we don't write them.
+    # Use the same two predictions for C++ deviation statistics and LAMMPS.
     dp0 = DeepPot(models[0])
     dp1 = DeepPot(models[1])
 
-    e0, f0, v0, ae0, av0 = dp0.eval(
+    e0, f0, v0, _, av0 = dp0.eval(
         coord, box, atype, fparam=fparam_val, aparam=aparam_val, atomic=True
     )
-    e1, f1, v1, ae1, av1 = dp1.eval(
+    _, f1, v1, _, av1 = dp1.eval(
         coord, box, atype, fparam=fparam_val, aparam=aparam_val, atomic=True
     )
 
@@ -205,6 +198,7 @@ def main():
     write_expected_ref(
         ref_path,
         sections={
+            "lammps": {"e": e0, "f": f0, "av": av0, "f2": f1, "av2": av1},
             "default": {
                 # Layout: (max, min, avg) for std_f; (max, min, mystd) for std_v.
                 "expected_md_f": np.array([max_std_f, min_std_f, avg_std_f]),

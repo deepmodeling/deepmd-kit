@@ -104,13 +104,13 @@ class TestStatFileIntegration(unittest.TestCase):
                 use_pretrain_script=False,
             )
 
-            # The main validation is that the code didn't crash with an unrecognized parameter
-            # and that the stat file directory was created.
             stat_path = Path(stat_file_path)
             self.assertTrue(stat_path.exists(), "Stat file path should be created")
             self.assertTrue(stat_path.is_dir(), "Stat file path should be a directory")
             type_path = stat_path / "O H"
             self.assertTrue(type_path.is_dir(), "Type-map stat directory should exist")
+            self.assertTrue((type_path / "bias_atom_energy").is_file())
+            self.assertTrue((type_path / "std_atom_energy").is_file())
             self.assertTrue(
                 any(child.is_dir() for child in type_path.iterdir()),
                 "Descriptor stat hash directory should be created",

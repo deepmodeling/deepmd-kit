@@ -5,7 +5,16 @@ from typing import (
     Any,
 )
 
-from deepmd.dpmodel.atomic_model.inner_potential import (
+from deepmd.config.bridging import (
+    DEFAULT_TRUNCATION,
+)
+from deepmd.dpmodel.descriptor.dpa4_serialization import (
+    normalize_sezm_atomic,
+)
+from deepmd.dpmodel.spin import (
+    Spin,
+)
+from deepmd.jax.atomic_model.inner_potential import (
     InnerPotentialAtomicModel,
 )
 from deepmd.jax.atomic_model.linear_atomic_model import (
@@ -17,23 +26,12 @@ from deepmd.jax.model.base_model import (
 from deepmd.jax.model.dp_linear_model import (
     LinearEnergyModel,
 )
-from deepmd.jax.model.ener_model import (
+from deepmd.jax.model.dp_model import (
     EnergyModel,
+    PropertyModel,
 )
 from deepmd.jax.model.native_spin_model import (
     NativeSpinEnergyModel,
-)
-from deepmd.jax.model.property_model import (
-    PropertyModel,
-)
-from deepmd.utils.bridging import (
-    DEFAULT_TRUNCATION,
-)
-from deepmd.utils.dpa4_serialization import (
-    normalize_sezm_atomic,
-)
-from deepmd.utils.spin import (
-    Spin,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

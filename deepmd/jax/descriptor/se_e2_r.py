@@ -8,10 +8,13 @@ from deepmd.jax.common import (
 from deepmd.jax.descriptor.base_descriptor import (
     BaseDescriptor,
 )
+from deepmd.jax.utils.update_sel import (
+    UpdateSel,
+)
 
 
 @BaseDescriptor.register("se_e2_r")
 @BaseDescriptor.register("se_r")
 @flax_module
 class DescrptSeR(DescrptSeRDP):
-    pass
+    _update_sel_cls = UpdateSel

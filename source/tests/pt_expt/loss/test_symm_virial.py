@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Gradients and validation use the same symmetric virial convention."""
 
+from contextlib import (
+    nullcontext,
+)
 from pathlib import (
     Path,
 )
@@ -18,8 +21,11 @@ from deepmd.dpmodel.loss.ener import (
 from deepmd.dpmodel.loss.ener_spin import (
     EnergySpinLoss,
 )
+from deepmd.dpmodel.train.validation import (
+    format_metric_for_log,
+    parse_validation_metric,
+)
 from deepmd.pt_expt.train.validation import (
-    FullValidationResult,
     FullValidator,
     build_full_validators,
 )
@@ -71,26 +77,27 @@ def test_virial_projection_gradients(spin: bool, mode: str) -> None:
 def test_full_validation_inherits_comparison_and_records_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    model = SimpleNamespace(
-        has_spin=lambda: False,
-        get_dim_fparam=lambda: 0,
-        get_dim_aparam=lambda: 0,
-        has_chg_spin_ebd=lambda: False,
-    )
+    model = torch.nn.Module()
+    model.get_dim_fparam = lambda: 0
+    model.get_dim_aparam = lambda: 0
     labels = {
-        "type": np.zeros((1, 2), dtype=np.int32),
-        "coord": np.zeros((1, 6)),
+        "type": np.array([[0, 0, 1]], dtype=np.int32),
+        "coord": np.zeros((1, 9)),
+        "energy": np.zeros((1, 1)),
+        "find_energy": 1.0,
+        "atom_ener_coeff": np.array([[1.0, -1.0, np.nan]]),
         "box": np.eye(3).reshape(1, 9),
         "virial": np.zeros((1, 9)),
         "find_virial": 1.0,
     }
-    data = SimpleNamespace(pbc=True, get_test=lambda: labels)
-    ema = SimpleNamespace(validation_state={}, apply_shadow=lambda _: None)
+    data = SimpleNamespace(pbc=True, iter_test=lambda *, chunk_atoms: (labels,))
+    ema = SimpleNamespace(validation_state={}, apply_shadow=lambda _: nullcontext())
     state = {"unrelated_training_state": 1}
     params = {
         "full_validation": True,
         "ema_full_validation": True,
         "full_val_start": 0.0,
+        "validation_freq": 1,
         "save_best": False,
         "full_val_file": str(tmp_path / "val.log"),
         "validation_metric": "V:RMSE",
@@ -106,28 +113,22 @@ def test_full_validation_inherits_comparison_and_records_it(
         checkpoint_dir=tmp_path,
         ensure_supported=lambda: None,
         model_ema=ema,
-        symm_virial=True,
+        loss=EnergyLoss(1.0, symm_virial=True, enable_atom_ener_coeff=True),
     )
     for validator in (live, averaged):
         monkeypatch.setattr(
             validator,
             "_predict_outputs",
             lambda **_: {
-                "virial": np.array([[0.0, 3.0, 0.0, -3.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+                "atom_energy": np.array([[1.0, -1.0, 0.0]]),
+                "mask": np.array([[1, 1, 0]]),
+                "virial": np.array([[0.0, 3.0, 0.0, -3.0, 0.0, 0.0, 0.0, 0.0, 0.0]]),
             },
         )
-        metrics = validator._evaluate_system(data)
-        assert metrics["rmse_v_per_atom"][0] == 0.0
+        result = validator.run(step_id=1, display_step=1, lr=1e-3, save_checkpoint=None)
+        assert result.metrics["rmse_e_per_atom"] == 1.0
+        assert result.metrics["rmse_v_per_atom"] == 0.0
         assert validator.state_store["full_validation_symm_virial"] is True
-        validator._write_log_file(
-            FullValidationResult(
-                display_step=1,
-                metrics={k: v[0] for k, v in metrics.items()},
-                selected_metric_key="rmse_v_per_atom",
-                selected_metric_value=0.0,
-                saved_best_path=None,
-            )
-        )
         content = validator.full_val_file.read_text()
         assert "symm_v=" not in content
         assert "SYMM_V_RMSE" in content
@@ -142,7 +143,7 @@ def test_full_validation_inherits_comparison_and_records_it(
             rank=0,
             restart_training=True,
             checkpoint_dir=tmp_path,
-            symm_virial=False,
+            loss=EnergyLoss(1.0),
         )
 
 
@@ -172,12 +173,7 @@ def test_multitask_without_full_validation_has_no_default_loss(tmp_path: Path) -
 
 @pytest.mark.parametrize("family", ["e", "v", "s"])
 def test_full_validation_symmetric_metric_labels(family: str) -> None:
-    from deepmd.dpmodel.train.validation import format_metric_for_log as shared_format
-    from deepmd.pt_expt.train.validation import format_metric_for_log as torch_format
-    from deepmd.pt_expt.train.validation import (
-        parse_validation_metric,
-    )
-    from deepmd.utils.eval_metrics import (
+    from deepmd.evaluation.metrics import (
         ENERGY_FULL_VALIDATION_PROFILE,
     )
 
@@ -191,10 +187,9 @@ def test_full_validation_symmetric_metric_labels(family: str) -> None:
         ) + family.upper()
         columns = profile.columns(f"{family}:rmse", symm_virial=enabled)
         assert any(label == f"{expected}_RMSE" for label, _ in columns)
-        for formatter in (shared_format, torch_format):
-            label, value, unit = formatter(
-                f"{family}:rmse", 1.0, profile, symm_virial=enabled
-            )
-            assert label == f"{expected}:RMSE"
-            assert value == 1000.0
-            assert unit
+        label, value, unit = format_metric_for_log(
+            f"{family}:rmse", 1.0, profile, symm_virial=enabled
+        )
+        assert label == f"{expected}:RMSE"
+        assert value == 1000.0
+        assert unit

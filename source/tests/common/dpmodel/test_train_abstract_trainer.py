@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import math
+from collections.abc import (
+    Callable,
+)
 from pathlib import (
     Path,
 )
@@ -8,16 +12,22 @@ from typing import (
 
 import pytest
 
+from deepmd.dpmodel.loss.ener import (
+    EnergyLoss,
+)
 from deepmd.dpmodel.train import (
     AbstractTrainer,
     LearningCurveWriter,
     RankContext,
     TrainerConfig,
-    TrainingMetricAccumulator,
     TrainingTask,
     TrainingTaskCollection,
     TrainStepResult,
 )
+from deepmd.dpmodel.train.trainer import (
+    run_on_chief,
+)
+from deepmd.utils import random as dp_random
 
 
 class DummyData:
@@ -44,15 +54,18 @@ class DummyTrainer(AbstractTrainer):
         trainer_config: TrainerConfig,
         *,
         rank_context: RankContext | None = None,
-        metric_accumulator: TrainingMetricAccumulator | None = None,
+        task_keys: tuple[str, ...] = ("Default",),
     ) -> None:
-        super().__init__(
-            trainer_config,
-            rank_context=rank_context,
-            metric_accumulator=metric_accumulator,
-        )
+        self.losses = {
+            key: EnergyLoss(
+                1.0, start_pref_e=0, limit_pref_e=0, start_pref_f=0, limit_pref_f=0
+            )
+            for key in task_keys
+        }
+        super().__init__(trainer_config, rank_context=rank_context)
         self.steps: list[tuple[str, int, float]] = []
         self.checkpoints: list[int] = []
+        self.skipped: set[int] = set()
 
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
         batch = task.training_data.get_batch()
@@ -60,19 +73,9 @@ class DummyTrainer(AbstractTrainer):
         return TrainStepResult(
             task_key=task.key,
             step=step,
-            payload=batch,
-            train_results={"rmse": batch["value"]},
+            train_results=None if step in self.skipped else {"rmse": batch["value"]},
+            step_applied=step not in self.skipped,
         )
-
-    def evaluate_training(
-        self,
-        task: TrainingTask,
-        step: int,
-        step_result: TrainStepResult | None,
-    ) -> dict[str, float]:
-        if step_result is None or step_result.task_key != task.key:
-            return {"rmse": 0.0}
-        return {"rmse": float(step_result.payload["value"])}
 
     def evaluate_validation(
         self,
@@ -159,8 +162,7 @@ def test_single_task_averages_only_training_steps(tmp_path: Path) -> None:
     valid_data = DummyData([20.0, 30.0])
     path = tmp_path / "averages.out"
     trainer = DummyTrainer(
-        TrainerConfig(num_steps=3, disp_freq=3, disp_file=str(path)),
-        metric_accumulator=TrainingMetricAccumulator({"Default": ("rmse",)}),
+        TrainerConfig(num_steps=3, disp_freq=3, disp_file=str(path), disp_avg=True)
     )
     trainer.run(TrainingTaskCollection.single(train_data, valid_data))
     rows = [
@@ -174,25 +176,69 @@ def test_single_task_averages_only_training_steps(tmp_path: Path) -> None:
     assert valid_data.index == 2
 
 
-def test_averaged_display_keeps_real_nan_guard(tmp_path: Path) -> None:
+@pytest.mark.parametrize("average", [False, True])
+def test_skipped_display_step(tmp_path: Path, average: bool) -> None:
+    """Only applied steps contribute, while validation keeps its own clock."""
+    path = tmp_path / "skipped.out"
     trainer = DummyTrainer(
-        TrainerConfig(num_steps=1, disp_file=str(tmp_path / "nan.out")),
-        metric_accumulator=TrainingMetricAccumulator({"Default": ("rmse",)}),
+        TrainerConfig(
+            num_steps=6, disp_freq=3, disp_file=str(path), disp_avg=average, save_freq=2
+        )
     )
-    with pytest.raises(RuntimeError, match="NaN detected"):
-        trainer.run(TrainingTaskCollection.single(DummyData([float("nan")])))
+    trainer.skipped = {0, 2, 3, 4, 5}
+    data = DummyData([float("nan"), 3.0, float("nan"), 7.0, 8.0, 9.0])
+    trainer.run(TrainingTaskCollection.single(data, DummyData([1.0, 2.0, 3.0])))
+    rows = [
+        line.split()
+        for line in path.read_text().splitlines()
+        if not line.startswith("#")
+    ]
+    assert [float(row[1]) for row in rows] == [1.0, 2.0, 3.0]
+    assert data.index == 6
+    assert trainer.checkpoints == [2, 4, 6]
+    first, middle, last = (float(row[2]) for row in rows)
+    assert math.isnan(first) and math.isnan(last)
+    assert middle == 3.0 if average else math.isnan(middle)
 
 
-def test_nonchief_resets_metric_windows(tmp_path: Path) -> None:
-    accumulator = TrainingMetricAccumulator({"Default": ("rmse",)})
-    trainer = DummyTrainer(
-        TrainerConfig(num_steps=2, disp_freq=2, disp_file=str(tmp_path / "rank.out")),
-        rank_context=RankContext(rank=1, world_size=2),
-        metric_accumulator=accumulator,
-    )
-    trainer.run(TrainingTaskCollection.single(DummyData([1.0, 3.0])))
-    assert accumulator.count("Default") == 0
-    assert not (tmp_path / "rank.out").exists()
+@pytest.mark.parametrize("average", [False, True])
+def test_display_failure_reaches_peers(tmp_path: Path, average: bool) -> None:
+    """A skipped batch permits progress, but an applied NaN stops every rank."""
+    notifications: list[bool] = []
+
+    class DistributedTrainer(DummyTrainer):
+        def _run_on_chief(self, action: Callable[[], None], *, operation: str) -> None:
+            def broadcast(failed: bool) -> bool:
+                if self.rank_context.is_chief:
+                    notifications.append(failed)
+                    return failed
+                return notifications.pop(0)
+
+            run_on_chief(
+                action,
+                is_chief=self.rank_context.is_chief,
+                synchronize_failure=broadcast,
+                operation=operation,
+            )
+
+    for rank, error in enumerate(
+        ("NaN detected", "Rank 0 failed during training display")
+    ):
+        trainer = DistributedTrainer(
+            TrainerConfig(
+                num_steps=3,
+                disp_freq=1,
+                disp_file=str(tmp_path / "nan.out"),
+                disp_avg=average,
+            ),
+            rank_context=RankContext(rank=rank, world_size=2),
+        )
+        trainer.skipped = {0}
+        data = DummyData([float("nan"), float("nan") if rank == 0 else 1.0, 2.0])
+        with pytest.raises(RuntimeError, match=error):
+            trainer.run(TrainingTaskCollection.single(data))
+        assert data.index == 2
+    assert not notifications
 
 
 def test_abstract_trainer_drives_single_task_loop(tmp_path: Path) -> None:
@@ -265,6 +311,7 @@ def test_non_chief_rank_skips_user_visible_outputs(tmp_path: Path) -> None:
             disp_freq=1,
             save_freq=1,
             timing_in_training=False,
+            disp_avg=True,
         ),
         rank_context=RankContext(rank=1, world_size=2),
     )
@@ -281,6 +328,7 @@ def test_non_chief_rank_skips_user_visible_outputs(tmp_path: Path) -> None:
         ("Default", 2, 3.0),
     ]
     assert trainer.checkpoints == []
+    assert trainer.metric_accumulator is None
     assert not lcurve.exists()
 
 
@@ -377,61 +425,81 @@ def test_abstract_trainer_tears_down_when_lcurve_open_fails(tmp_path: Path) -> N
     assert events == ["begin", "end"]
 
 
-def test_multitask_training_uses_single_task_as_collection_item(
-    tmp_path: Path,
+@pytest.mark.parametrize("average", [False, True])
+def test_multitask_display_preserves_training_stream(
+    tmp_path: Path, average: bool
 ) -> None:
+    """Validation draws must not move training cursors or change task choices."""
+
+    class SharedData(DummyData):
+        def state_dict(self) -> dict[str, int]:
+            return {"index": self.index}
+
+        def load_state_dict(self, state: dict[str, int]) -> None:
+            self.index = state["index"]
+
+    class ValidationData(DummyData):
+        def get_batch(self) -> dict[str, float]:
+            dp_random.random()
+            return super().get_batch()
+
     lcurve = tmp_path / "lcurve.out"
     trainer = DummyTrainer(
-        TrainerConfig(
-            num_steps=1,
-            disp_file=str(lcurve),
-            disp_freq=1,
-            save_freq=1,
-            timing_in_training=False,
-        )
+        TrainerConfig(num_steps=1, disp_file=str(lcurve), disp_avg=average),
+        task_keys=("task_a", "task_b"),
     )
+    shared = SharedData([1.0, 11.0])
     tasks = TrainingTaskCollection(
         [
-            TrainingTask(
-                "task_a",
-                DummyData([1.0]),
-                DummyData([11.0]),
-            ),
-            TrainingTask(
-                "task_b",
-                DummyData([2.0]),
-                DummyData([22.0]),
-            ),
+            TrainingTask("task_a", shared, shared),
+            TrainingTask("task_b", DummyData([2.0]), ValidationData([22.0])),
         ],
         probabilities={"task_a": 1.0, "task_b": 0.0},
     )
-
-    trainer.run(tasks)
+    before = dp_random.get_state()
+    tasks.select()
+    expected = dp_random.get_state()
+    dp_random.set_state(before)
+    try:
+        trainer.run(tasks)
+        assert dp_random.get_state() == expected
+    finally:
+        dp_random.set_state(before)
 
     assert trainer.steps == [("task_a", 0, 1.0)]
     assert trainer.checkpoints == [1]
     assert tasks["task_b"].training_data.index == 0
-    lcurve_text = lcurve.read_text()
-    assert "rmse_val_task_a" in lcurve_text
-    assert "rmse_trn_task_b" in lcurve_text
+    assert shared.index == 1
+    assert tasks["task_b"].validation_data.index == 1
+    header, _, row = lcurve.read_text().splitlines()
+    assert "rmse_val_task_a" in header
+    assert "rmse_trn_task_b" in header
+    assert row.split()[1:-1] == ["1.10e+01", "1.00e+00", "2.20e+01", "nan"]
 
 
 def test_symmetric_virial_uses_learning_curve_column_names(tmp_path: Path) -> None:
-    from deepmd.dpmodel.loss.ener import (
-        EnergyLoss,
-    )
-
     class VirialTrainer(DummyTrainer):
-        def evaluate_training(
-            self, task: TrainingTask, step: int, step_result: TrainStepResult | None
-        ) -> dict[str, float]:
-            return {"rmse": 1.0, "rmse_v": 2.0}
+        def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
+            return TrainStepResult(
+                task.key, step, train_results={"rmse": 1.0, "rmse_v": 2.0}
+            )
 
     rows = []
     for enabled in (False, True):
         path = tmp_path / f"curve_{enabled}.out"
         trainer = VirialTrainer(TrainerConfig(num_steps=1, disp_file=str(path)))
-        trainer.losses = {"Default": EnergyLoss(1.0, symm_virial=enabled)}
+        trainer.losses = {
+            "Default": EnergyLoss(
+                1.0,
+                start_pref_e=0,
+                limit_pref_e=0,
+                start_pref_f=0,
+                limit_pref_f=0,
+                start_pref_v=1,
+                limit_pref_v=1,
+                symm_virial=enabled,
+            )
+        }
         trainer.run(TrainingTaskCollection.single(DummyData([1.0])))
         content = path.read_text()
         assert "symm_v=" not in content

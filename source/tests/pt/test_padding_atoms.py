@@ -18,7 +18,7 @@ from deepmd.pt.model.model import (
 from deepmd.pt.model.task import (
     PropertyFittingNet,
 )
-from deepmd.pt.utils.utils import (
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 

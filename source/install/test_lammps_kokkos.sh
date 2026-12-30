@@ -14,7 +14,8 @@ PLUGIN_BUILD_DIR=${BUILD_ROOT}/plugin
 PLUGIN_DIR=${BUILD_ROOT}/autoload
 NVCC_WRAPPER=${LAMMPS_SOURCE_ROOT}/lib/kokkos/bin/nvcc_wrapper
 # CUDA compilation can use substantial memory per process.
-BUILD_JOBS=${CMAKE_BUILD_PARALLEL_LEVEL:-4}
+CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-4}
+. "${SCRIPT_PATH}/build_parallel.sh"
 
 if [[ ${DP_VARIANT:-} != cuda ]]; then
 	echo "This regression requires DP_VARIANT=cuda." >&2
@@ -59,7 +60,7 @@ cmake -S "${LAMMPS_SOURCE_ROOT}/cmake" -B "${LAMMPS_BUILD_DIR}" \
 	-D FFT=KISS \
 	-D FFT_KOKKOS=KISS \
 	"${MPI_ARGS[@]}"
-cmake --build "${LAMMPS_BUILD_DIR}" --target lmp --parallel "${BUILD_JOBS}"
+cmake --build "${LAMMPS_BUILD_DIR}" --target lmp
 
 cmake -S "${REPO_ROOT}/source" -B "${PLUGIN_BUILD_DIR}" \
 	-D CMAKE_BUILD_TYPE=Release \
@@ -73,11 +74,10 @@ cmake -S "${REPO_ROOT}/source" -B "${PLUGIN_BUILD_DIR}" \
 	-D DEEPMD_LAMMPS_KOKKOS=ON \
 	-D Kokkos_DIR="${LAMMPS_BUILD_DIR}/lib/kokkos" \
 	"${MPI_ARGS[@]}"
-cmake --build "${PLUGIN_BUILD_DIR}" --target deepmd_lmp --parallel "${BUILD_JOBS}"
+cmake --build "${PLUGIN_BUILD_DIR}" --target deepmd_lmp
 mkdir -p "${PLUGIN_DIR}"
 ln -sfn "${PLUGIN_BUILD_DIR}/lmp/plugin/libdeepmd_lmp.so" "${PLUGIN_DIR}/dpplugin.so"
 
-export LD_LIBRARY_PATH=${LAMMPS_BUILD_DIR}:${DEEPMD_C_ROOT}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
 # Record the spin fixture separately from the two pytest sessions below.
 # Keep a failed generator's report, then propagate its original exit status.
 mkdir -p "${BUILD_ROOT}/test-reports"
@@ -97,6 +97,7 @@ fi
 
 # The wheel's Python package loads its own liblammps by absolute path. Merely
 # setting LD_LIBRARY_PATH would therefore still test the non-Kokkos wheel.
+export LD_LIBRARY_PATH=${LAMMPS_BUILD_DIR}:${DEEPMD_C_ROOT}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
 export PYTHONPATH=${LAMMPS_SOURCE_ROOT}/python${PYTHONPATH:+:${PYTHONPATH}}
 export LAMMPS_PLUGIN_PATH=${PLUGIN_DIR}
 python - "${LAMMPS_SOURCE_ROOT}" "${LAMMPS_BUILD_DIR}" <<'PY'

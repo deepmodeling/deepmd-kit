@@ -10,6 +10,9 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.config.presets import (
+    expand_model_preset,
+)
 from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
@@ -17,10 +20,10 @@ from deepmd.dpmodel.model.expert_merge import (
     element_banks,
     learned_atomic_models,
 )
-from deepmd.dpmodel.utils.expert_linear import (
+from deepmd.dpmodel.nn.expert_linear import (
     is_expert_parameter,
 )
-from deepmd.dpmodel.utils.expert_route import (
+from deepmd.dpmodel.nn.expert_route import (
     frame_states,
 )
 from deepmd.infer import (
@@ -28,9 +31,6 @@ from deepmd.infer import (
 )
 from deepmd.main import (
     parse_args,
-)
-from deepmd.pt.optimizer.hybrid_muon import (
-    adam_route_patterns,
 )
 from deepmd.pt_expt.entrypoints.main import (
     change_bias,
@@ -40,34 +40,34 @@ from deepmd.pt_expt.entrypoints.main import (
 from deepmd.pt_expt.entrypoints.moe_merge import (
     moe_merge,
 )
+from deepmd.pt_expt.execution.tracing import (
+    model_structure_key,
+)
+from deepmd.pt_expt.export.serialization import (
+    deserialize_to_file,
+)
 from deepmd.pt_expt.model import (
     BaseModel,
 )
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
-from deepmd.pt_expt.train.training import (
-    _get_model_structure_key,
+from deepmd.pt_expt.model.state import (
+    ModelState,
 )
-from deepmd.pt_expt.train.wrapper import (
-    ModelWrapper,
-)
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     DEVICE,
 )
-from deepmd.pt_expt.utils.multi_task import (
+from deepmd.pt_expt.train.multi_task import (
     preprocess_shared_params,
-)
-from deepmd.pt_expt.utils.serialization import (
-    deserialize_to_file,
 )
 from deepmd.utils.argcheck import (
     normalize,
 )
-from deepmd.utils.model_preset import (
-    expand_model_preset,
-)
 
+from ...dpa4_fixtures import (
+    dpa4_model_config,
+)
 from ..compile_utils import (
     REQUIRES_SUPPORTED_COMPILE,
 )
@@ -174,7 +174,7 @@ def multitask_models(bridging_method=None, spin=None, bulk_spin=None):
         key: get_model(copy.deepcopy(params)).to(DEVICE)
         for key, params in config["model"]["model_dict"].items()
     }
-    wrapper = ModelWrapper(models)
+    wrapper = ModelState(models)
     wrapper.share_params(
         shared_links, model_key_prob_map=dict.fromkeys(models, 0.5), resume=True
     )
@@ -202,12 +202,12 @@ def load_checkpoint(path):
     state = torch.load(path, map_location=DEVICE, weights_only=True)["model"]
     params = state["_extra_state"]["model_params"]
     model = get_model(copy.deepcopy(params)).to(DEVICE)
-    ModelWrapper(model).load_state_dict(state)
+    ModelState(model).load_state_dict(state)
     return model.eval(), params
 
 
 def save_checkpoint(path, models, params) -> None:
-    torch.save({"model": ModelWrapper(models, model_params=params).state_dict()}, path)
+    torch.save({"model": ModelState(models, model_params=params).state_dict()}, path)
 
 
 def assert_same_output(actual, expected, atol=1e-10) -> None:
@@ -549,10 +549,7 @@ def test_branches_share_networks_and_keep_their_task() -> None:
 
 def test_tasks_never_share_a_compiled_graph() -> None:
     models, _ = multitask_models()
-    gas, bulk = (_get_model_structure_key(models[key]) for key in ("gas", "bulk"))
-    # The keys differ by the task of the branches, which the trace bakes in.
-    assert gas[-1] and gas[-1] != bulk[-1]
-    assert gas[-3:-1] == bulk[-3:-1]
+    assert model_structure_key(models["gas"]) != model_structure_key(models["bulk"])
 
 
 @REQUIRES_SUPPORTED_COMPILE
@@ -584,8 +581,8 @@ def test_export_refuses_a_router(tmp_path) -> None:
 def test_spin_free_branch_holds_its_own_state() -> None:
     """A spin-free branch shares the common layers of its native-spin base."""
     models, params = multitask_models(spin={"scheme": "native", "use_spin": ["O"]})
-    shared = ModelWrapper(models).state_dict()
-    own = ModelWrapper(
+    shared = ModelState(models).state_dict()
+    own = ModelState(
         {key: get_model(copy.deepcopy(value)) for key, value in params.items()}
     ).state_dict()
     assert shared.keys() == own.keys()
@@ -631,12 +628,22 @@ def test_merge_refusals(tmp_path) -> None:
 
 def test_magnetic_types_separate_compiled_graphs() -> None:
     """Native-spin branches with different magnetic types bake different masks."""
-    models, _ = multitask_models(
-        spin={"scheme": "native", "use_spin": ["O"]},
-        bulk_spin={"scheme": "native", "use_spin": ["H"]},
-    )
-    gas, bulk = (_get_model_structure_key(models[key]) for key in ("gas", "bulk"))
-    assert gas[1] != bulk[1]
+    models = []
+    for element in ("O", "O", "H"):
+        config = dpa4_model_config()
+        config["spin"] = {"scheme": "native", "use_spin": [element]}
+        model = get_model(config)
+        if models:
+            model.get_descriptor().share_params(
+                models[0].get_descriptor(), 0, resume=True
+            )
+            model.get_fitting_net().share_params(
+                models[0].get_fitting_net(), 0, resume=True
+            )
+        models.append(model)
+    first, same, other = map(model_structure_key, models)
+    assert first == same
+    assert first != other
 
 
 def test_task_increments_take_the_adam_path() -> None:
@@ -649,7 +656,7 @@ def test_task_increments_take_the_adam_path() -> None:
     """
     models, _ = multitask_models()
     model = models["gas"]
-    patterns = tuple(pattern.lower() for pattern in adam_route_patterns([model]))
+    patterns = tuple(pattern.lower() for pattern in model.adam_route_patterns())
     assert any(pattern.endswith("descriptor.task_weight.") for pattern in patterns)
     assert any(pattern.endswith("fitting_net.task_weight.") for pattern in patterns)
 

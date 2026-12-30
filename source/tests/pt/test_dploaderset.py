@@ -4,6 +4,9 @@ import unittest
 from pathlib import (
     Path,
 )
+from unittest.mock import (
+    patch,
+)
 
 from deepmd.common import (
     expand_sys_str,
@@ -42,6 +45,13 @@ class TestSampler(unittest.TestCase):
             shuffle=False,
         )
         return dataset.batch_sizes[0]
+
+    def test_no_workers(self) -> None:
+        with (
+            patch("deepmd.pt.utils.dataloader.env.NUM_WORKERS", 0),
+            patch("deepmd.pt.utils.dataloader.Pool", side_effect=AssertionError),
+        ):
+            self.assertEqual(self.get_batch_sizes(3), 3)
 
     def test_batchsize(self) -> None:
         # 192 atoms, 1 system

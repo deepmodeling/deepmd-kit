@@ -7,6 +7,14 @@ from typing import (
     Any,
 )
 
+# Derivatives on periodic images are folded back onto their local owners.
+EXTENDED_OUTPUT_NAMES = {
+    "force": "extended_force",
+    "force_mag": "extended_force_mag",
+    "atom_virial": "extended_virial",
+    "mask_mag": "extended_mask_mag",
+}
+
 
 def check_shape(
     shape: list[int],
@@ -234,6 +242,30 @@ class OutputVariableDef:
     def size(self) -> int:
         return self.output_size
 
+    def is_node_output(self) -> bool:
+        """Whether one node index selects a complete output value.
+
+        A Cartesian Hessian has two atom indices and is assembled per frame.
+        """
+        return (
+            self.atomic and self.category != OutputVariableCategory.DERV_R_DERV_R.value
+        )
+
+    def copy(self) -> "OutputVariableDef":
+        """Return an independent variable definition, including its shape."""
+        return OutputVariableDef(
+            self.name,
+            self.shape,
+            reducible=self.reducible,
+            r_differentiable=self.r_differentiable,
+            c_differentiable=self.c_differentiable,
+            atomic=self.atomic,
+            category=self.category,
+            r_hessian=self.r_hessian,
+            magnetic=self.magnetic,
+            intensive=self.intensive,
+        )
+
     def squeeze(self, dim: int) -> None:
         # squeeze the shape on given dimension
         if -len(self.shape) <= dim < len(self.shape) and self.shape[dim] == 1:
@@ -267,6 +299,19 @@ class FittingOutputDef:
 
     def get_data(self) -> dict[str, OutputVariableDef]:
         return self.var_defs
+
+    def is_energy(self, scalar: bool = True) -> bool:
+        """Return whether the fitting predicts differentiable energy components."""
+        energy = self.var_defs.get("energy")
+        return (
+            energy is not None
+            and energy.r_differentiable
+            and (not scalar or energy.shape == [1])
+        )
+
+    def copy(self) -> "FittingOutputDef":
+        """Return independent fitting variables for model-specific derivatives."""
+        return FittingOutputDef([field.copy() for field in self.var_defs.values()])
 
     def keys(self):  # noqa: ANN201
         return self.var_defs.keys()
@@ -320,6 +365,67 @@ class ModelOutputDef:
     ) -> dict[str, OutputVariableDef]:
         return self.var_defs
 
+    def public_keys(self, output_kind: str) -> dict[str, tuple[str, int]]:
+        """Map internal fields to public names and scalar fitting axes.
+
+        A standard head reduces one fitted quantity. Auxiliary outputs such
+        as the validity mask or a hidden representation have no reduction.
+        Dipole and polar tensor interfaces name the frame quantity with a
+        global prefix. A property may share their names without adopting
+        the tensor interface. The axis is zero for unchanged shapes and
+        negative for a fitting dimension preceding Cartesian components.
+        """
+        if not self.def_redu:
+            return {name: (name, 0) for name in self.var_defs}
+        fields: list[str] = []
+        for v in self.def_outp.get_data().values():
+            if v.reducible:
+                fields.append(v.name)
+        if len(fields) != 1:
+            raise ValueError("A standard model must reduce exactly one fitted output")
+        field = self.def_outp[fields[0]]
+        name = field.name
+        if output_kind in ("dipole", "polar"):
+            atomic, frame = output_kind, f"global_{output_kind}"
+        else:
+            atomic, frame = f"atom_{name}", name
+        keys: dict[str, tuple[str, int]] = {
+            name: (atomic, 0),
+            get_reduce_name(name): (frame, 0),
+        }
+        if field.magnetic:
+            keys["mask_mag"] = ("mask_mag", 0)
+        if field.r_differentiable:
+            dr, dc = get_deriv_name(name)
+            keys[dr] = ("force", -2)
+            if field.magnetic:
+                dr_mag, _ = get_deriv_name_mag(name)
+                keys[dr_mag] = ("force_mag", -2)
+            if field.c_differentiable:
+                keys[get_reduce_name(dc)] = ("virial", -2)
+                keys[dc] = ("atom_virial", -2)
+            # An explicit Hessian request can differentiate a live model
+            # without changing the default outputs of that model.
+            keys[get_hessian_name(name)] = ("hessian", -3)
+        keys["mask"] = ("mask", 0)
+        return keys
+
+    def translated(self, output_kind: str) -> dict[str, OutputVariableDef]:
+        """Describe the public outputs, retaining their internal source names.
+
+        A Cartesian Hessian retains its per-atom-pair component shape.
+        """
+        keys = self.public_keys(output_kind)
+        result: dict[str, OutputVariableDef] = {}
+        for source, (target, axis) in keys.items():
+            if source not in self.var_defs:
+                continue
+            definition = self.var_defs[source].copy()
+            if axis != 0 and source not in self.def_hess_r:
+                definition.squeeze(axis)
+            result[target] = definition
+        return result
+
     def keys(self):  # noqa: ANN201
         return self.var_defs.keys()
 
@@ -356,6 +462,66 @@ def get_deriv_name_mag(name: str) -> tuple[str, str]:
 
 def get_hessian_name(name: str) -> str:
     return name + "_derv_r_derv_r"
+
+
+def translate_output(
+    output_def: ModelOutputDef,
+    model_ret: dict[str, Any],
+    output_kind: str,
+    *,
+    local: bool = True,
+    do_atomic_virial: bool = False,
+    mask_mag: Any | None = None,
+    request: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Expose the requested outputs on the current node layout.
+
+    Parameters
+    ----------
+    output_def
+        Model definitions for the current head.
+    model_ret
+        Internal outputs with a rectangular or flat node axis.
+    output_kind
+        Physical model category, independent of user-defined names.
+    local
+        Whether derivatives already refer to local atoms.
+    do_atomic_virial
+        Whether to include the site contributions to the virial.
+    mask_mag
+        Native-spin activity mask on local atoms. A virtual-spin lower
+        instead reports its mask on the extended axis in model_ret.
+        Energy-only native spin exposes unavailable derivatives as None.
+    request
+        Public local names, or None for all available outputs.
+        Node counts and validity masks accompany partial results.
+    """
+    result = {}
+    for source, (target, axis) in output_def.public_keys(output_kind).items():
+        if request is not None and target not in request and source != "mask":
+            continue
+        if axis == -2 and target == "atom_virial" and not do_atomic_virial:
+            continue
+        if not local:
+            if axis == -3:
+                continue
+            if axis != 0 or (source == "mask_mag" and mask_mag is None):
+                target = EXTENDED_OUTPUT_NAMES.get(target, target)
+        value = model_ret.get(source)
+        if source == "mask_mag" and mask_mag is not None:
+            value = mask_mag
+        if value is None:
+            if mask_mag is not None and axis == -2:
+                result[target] = None
+            continue
+        # The fitting axis precedes one Cartesian axis for first
+        # derivatives and two for the Hessian.
+        if axis != 0 and value.shape[axis] == 1:
+            value = value[(..., 0) + (slice(None),) * (-axis - 1)]
+        result[target] = value
+    if "n_node" in model_ret:
+        result["n_node"] = model_ret["n_node"]
+    return result
 
 
 def apply_operation(var_def: OutputVariableDef, op: OutputVariableOperation) -> int:

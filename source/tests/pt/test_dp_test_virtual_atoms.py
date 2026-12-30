@@ -9,6 +9,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.data.reader import (
+    DeepmdData,
+)
 from deepmd.infer.deep_eval import (
     DeepEval,
 )
@@ -20,9 +23,6 @@ from deepmd.pt.model.model import (
 )
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
-)
-from deepmd.utils.data import (
-    DeepmdData,
 )
 
 

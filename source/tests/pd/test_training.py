@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import json
-import os
 import shutil
 import unittest
 from copy import (
@@ -10,23 +9,25 @@ from pathlib import (
     Path,
 )
 from unittest.mock import (
+    Mock,
     patch,
 )
 
 import numpy as np
 import paddle
+import pytest
 
+from deepmd.config.compat import (
+    convert_optimizer_v31_to_v32,
+)
 from deepmd.pd.entrypoints.main import (
     get_trainer,
 )
-from deepmd.pd.utils.env import (
-    enable_prim,
+from deepmd.pd.train.training import (
+    Trainer,
 )
 from deepmd.pd.utils.finetune import (
     get_finetune_rules,
-)
-from deepmd.utils.compat import (
-    convert_optimizer_v31_to_v32,
 )
 
 from .model.test_permutation import (
@@ -35,244 +36,142 @@ from .model.test_permutation import (
     model_se_e2_a,
 )
 
+_WATER = Path(__file__).parent / "water/data/data_0"
 
-class DPTrainTest:
-    def test_dp_train(self) -> None:
-        # test training from scratch
-        trainer = get_trainer(deepcopy(self.config))
+
+def _training_config(model: dict, system: Path = _WATER) -> dict:
+    with (Path(__file__).parent / "water/se_atten.json").open() as f:
+        config = convert_optimizer_v31_to_v32(json.load(f), warning=False)
+    config["model"] = deepcopy(model)
+    config["model"]["data_stat_nbatch"] = 2
+    training = config["training"]
+    for split in ("training_data", "validation_data"):
+        training[split]["systems"] = [str(system)]
+    training.update(numb_steps=1, save_freq=1)
+    return config
+
+
+def _check_training(config: dict) -> Trainer:
+    """Train, restore from the model script, and verify frozen parameters."""
+    source = get_trainer(deepcopy(config))
+    source.run()
+    checkpoint = source.save_ckpt + ".pd"
+    trained = source.wrapper.model.state_dict()
+
+    # Both scripts must select the same weights before taking a fine-tuning step.
+    model, links = get_finetune_rules(checkpoint, config["model"])
+    empty = dict(config["model"], descriptor={}, fitting_net={})
+    recovered, recovered_links = get_finetune_rules(checkpoint, empty)
+    assert recovered == model
+    for rule in (links["Default"], recovered_links["Default"]):
+        assert rule.get_model_branch() == "Default"
+        assert not rule.get_random_fitting()
+    target = deepcopy(config)
+    target["model"] = recovered
+    target["training"]["save_ckpt"] = "restored"
+    restored = get_trainer(
+        target, finetune_model=checkpoint, finetune_links=recovered_links
+    )
+    state = restored.wrapper.model.state_dict()
+    assert state.keys() == trained.keys()
+    for key, value in state.items():
+        if "out_bias" not in key and "out_std" not in key:
+            np.testing.assert_allclose(value.numpy(), trained[key].numpy())
+    restored.run()
+
+    fixed = deepcopy(config)
+    fixed["model"]["descriptor"]["trainable"] = False
+    fixed["model"]["fitting_net"]["trainable"] = False
+    fixed["training"]["save_ckpt"] = "frozen"
+    frozen = get_trainer(fixed)
+    before = deepcopy(frozen.model.state_dict())
+    frozen.run()
+    after = frozen.model.state_dict()
+    assert after.keys() == before.keys()
+    for key, value in after.items():
+        np.testing.assert_allclose(value.numpy(), before[key].numpy())
+    return source
+
+
+class TestTraining:
+    @pytest.fixture(autouse=True)
+    def workspace(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.chdir(tmp_path)
+
+    @pytest.mark.parametrize(
+        "model", [model_se_e2_a, model_dpa1, model_dpa2], ids=["sea", "dpa1", "dpa2"]
+    )
+    def test_energy(self, model: dict) -> None:
+        _check_training(_training_config(model))
+
+    def test_fparam(self, tmp_path: Path) -> None:
+        system = shutil.copytree(_WATER, tmp_path / "water")
+        data = system / "set.000"
+        # A large constant offset makes the second moment sensitive to frame order.
+        energy = np.load(data / "energy.npy").astype(np.float64)
+        fparam = energy - energy.mean() + 1.0
+        np.save(data / "fparam.npy", fparam)
+        config = _training_config(model_se_e2_a, system)
+        config["model"]["fitting_net"]["numb_fparam"] = 1
+        # Sample every frame so recomputed normalization matches the checkpoint.
+        config["model"]["data_stat_nbatch"] = 100
+        source = _check_training(config)
+        fitting = source.model.get_fitting_net()
+        np.testing.assert_allclose(fitting.fparam_avg.numpy(), [fparam.mean()])
+        np.testing.assert_allclose(fitting.fparam_inv_std.numpy(), [1.0 / fparam.std()])
+
+        checkpoint = source.save_ckpt + ".pd"
+        config["model"], links = get_finetune_rules(
+            checkpoint, config["model"], model_branch="RANDOM"
+        )
+        config["training"]["save_ckpt"] = "random"
+        trainer = get_trainer(config, finetune_model=checkpoint, finetune_links=links)
+        trained = source.wrapper.model.state_dict()
+        changed = False
+        for key, value in trainer.wrapper.model.state_dict().items():
+            if "out_bias" in key or "out_std" in key:
+                continue
+            if "fitting_net" in key and "fparam" not in key and "aparam" not in key:
+                changed |= not np.array_equal(value.numpy(), trained[key].numpy())
+            else:
+                np.testing.assert_allclose(value.numpy(), trained[key].numpy())
+        assert changed
         trainer.run()
-        state_dict_trained = trainer.wrapper.model.state_dict()
 
-        # test fine-tuning using same input
-        finetune_model = self.config["training"].get("save_ckpt", "model.ckpt") + ".pd"
-        self.config["model"], finetune_links = get_finetune_rules(
-            finetune_model,
-            self.config["model"],
+    def test_gradient_accumulation(self) -> None:
+        """The fourth backward pass triggers the first parameter update."""
+        config = _training_config(model_se_e2_a)
+        config["training"].update(numb_steps=4, acc_freq=4, save_freq=3)
+        trainer = get_trainer(config)
+        initial = {
+            key: value.numpy().copy()
+            for key, value in trainer.wrapper.named_parameters()
+        }
+        trainer.run()
+        pending = paddle.load(trainer.save_ckpt + "-3.pd")["model"]
+        for key, value in initial.items():
+            np.testing.assert_array_equal(pending[key].numpy(), value)
+        assert any(
+            not np.array_equal(value.numpy(), initial[key])
+            for key, value in trainer.wrapper.named_parameters()
         )
-        trainer_finetune = get_trainer(
-            deepcopy(self.config),
-            finetune_model=finetune_model,
-            finetune_links=finetune_links,
-        )
-
-        # test fine-tuning using empty input
-        self.config_empty = deepcopy(self.config)
-        if "descriptor" in self.config_empty["model"]:
-            self.config_empty["model"]["descriptor"] = {}
-        if "fitting_net" in self.config_empty["model"]:
-            self.config_empty["model"]["fitting_net"] = {}
-        self.config_empty["model"], finetune_links = get_finetune_rules(
-            finetune_model,
-            self.config_empty["model"],
-            change_model_params=True,
-        )
-        trainer_finetune_empty = get_trainer(
-            deepcopy(self.config_empty),
-            finetune_model=finetune_model,
-            finetune_links=finetune_links,
-        )
-
-        # test fine-tuning using random fitting
-        self.config["model"], finetune_links = get_finetune_rules(
-            finetune_model, self.config["model"], model_branch="RANDOM"
-        )
-        trainer_finetune_random = get_trainer(
-            deepcopy(self.config_empty),
-            finetune_model=finetune_model,
-            finetune_links=finetune_links,
-        )
-
-        # check parameters
-        state_dict_finetuned = trainer_finetune.wrapper.model.state_dict()
-        state_dict_finetuned_empty = trainer_finetune_empty.wrapper.model.state_dict()
-        state_dict_finetuned_random = trainer_finetune_random.wrapper.model.state_dict()
-        for state_key in state_dict_finetuned:
-            if "out_bias" not in state_key and "out_std" not in state_key:
-                np.testing.assert_allclose(
-                    state_dict_trained[state_key].numpy(),
-                    state_dict_finetuned[state_key].numpy(),
-                )
-                np.testing.assert_allclose(
-                    state_dict_trained[state_key].numpy(),
-                    state_dict_finetuned_empty[state_key].numpy(),
-                )
-                if (
-                    ("fitting_net" not in state_key)
-                    or ("fparam" in state_key)
-                    or ("aparam" in state_key)
-                ):
-                    np.testing.assert_allclose(
-                        state_dict_trained[state_key].numpy(),
-                        state_dict_finetuned_random[state_key].numpy(),
-                    )
-
-        # check running
-        trainer_finetune.run()
-        trainer_finetune_empty.run()
-        trainer_finetune_random.run()
-
-    def test_trainable(self) -> None:
-        fix_params = deepcopy(self.config)
-        fix_params["model"]["descriptor"]["trainable"] = False
-        fix_params["model"]["fitting_net"]["trainable"] = False
-        free_descriptor = hasattr(self, "not_all_grad") and self.not_all_grad
-        if free_descriptor:
-            # can not set requires_grad false for all parameters,
-            # because the input coord has no grad, thus the loss if all set to false
-            # we only check trainable for fitting net
-            fix_params["model"]["descriptor"]["trainable"] = True
-            trainer_fix = get_trainer(fix_params)
-            model_dict_before_training = deepcopy(
-                trainer_fix.model.get_fitting_net().state_dict()
-            )
-            trainer_fix.run()
-            model_dict_after_training = deepcopy(
-                trainer_fix.model.get_fitting_net().state_dict()
-            )
-        else:
-            trainer_fix = get_trainer(fix_params)
-            model_dict_before_training = deepcopy(trainer_fix.model.state_dict())
-            trainer_fix.run()
-            model_dict_after_training = deepcopy(trainer_fix.model.state_dict())
-        for key in model_dict_before_training:
-            np.testing.assert_allclose(
-                model_dict_before_training[key].numpy(),
-                model_dict_after_training[key].numpy(),
-            )
-
-    def tearDown(self) -> None:
-        for f in os.listdir("."):
-            if f.startswith("model") and f.endswith(".pd"):
-                if os.path.exists(f):
-                    os.remove(f)
-            if f in ["lcurve.out"]:
-                if os.path.exists(f):
-                    os.remove(f)
-            if f in ["stat_files"]:
-                if os.path.exists(f):
-                    shutil.rmtree(f)
-
-
-class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
-    def setUp(self) -> None:
-        input_json = str(Path(__file__).parent / "water/se_atten.json")
-        with open(input_json) as f:
-            self.config = json.load(f)
-        self.config = convert_optimizer_v31_to_v32(self.config, warning=False)
-        data_file = [str(Path(__file__).parent / "water/data/data_0")]
-        self.config["training"]["training_data"]["systems"] = data_file
-        self.config["training"]["validation_data"]["systems"] = data_file
-        self.config["model"] = deepcopy(model_se_e2_a)
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        enable_prim(True)
 
     @patch("deepmd.pd.train.training.model_change_out_bias")
     def test_zero_step_with_change_bias_saves_initial_checkpoint(
-        self, mocked_change_out_bias
+        self, mocked_change_out_bias: Mock
     ) -> None:
-        def keep_model(model, *_args, **_kwargs):
-            return model
-
-        mocked_change_out_bias.side_effect = keep_model
-        config = deepcopy(self.config)
-        config["training"]["numb_steps"] = 0
-        config["training"]["change_bias_after_training"] = True
+        config = _training_config(model_se_e2_a)
+        config["training"].update(numb_steps=0, change_bias_after_training=True)
         trainer = get_trainer(config)
         trainer.run()
-
-        expected_model = Path(trainer.save_ckpt + "-0.pd")
-        self.assertEqual(expected_model, trainer.latest_model)
-        self.assertTrue(expected_model.exists())
-        self.assertEqual(
-            expected_model,
-            Path(Path("checkpoint").read_text().strip()),
-        )
-        checkpoint = paddle.load(str(expected_model))
+        expected = Path(trainer.save_ckpt + "-0.pd")
+        assert trainer.latest_model == expected
+        assert Path(Path("checkpoint").read_text().strip()) == expected
+        checkpoint = paddle.load(str(expected))
         train_infos = checkpoint["model"]["_extra_state"]["train_infos"]
-        self.assertEqual(0, train_infos["step"])
-        self.assertEqual(0.0, train_infos["lr"])
+        assert train_infos["step"] == 0
+        assert train_infos["lr"] == 0.0
         mocked_change_out_bias.assert_not_called()
-
-    def tearDown(self) -> None:
-        DPTrainTest.tearDown(self)
-
-
-class TestEnergyModelGradientAccumulation(unittest.TestCase, DPTrainTest):
-    def setUp(self) -> None:
-        input_json = str(Path(__file__).parent / "water/se_atten.json")
-        with open(input_json) as f:
-            self.config = json.load(f)
-        self.config = convert_optimizer_v31_to_v32(self.config, warning=False)
-        data_file = [str(Path(__file__).parent / "water/data/data_0")]
-        self.config["training"]["training_data"]["systems"] = data_file
-        self.config["training"]["validation_data"]["systems"] = data_file
-        self.config["model"] = deepcopy(model_se_e2_a)
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.config["training"]["acc_freq"] = 4
-        enable_prim(True)
-
-    def tearDown(self) -> None:
-        DPTrainTest.tearDown(self)
-
-
-class TestFparam(unittest.TestCase, DPTrainTest):
-    """Test if `fparam` can be loaded correctly."""
-
-    def setUp(self) -> None:
-        input_json = str(Path(__file__).parent / "water/se_atten.json")
-        with open(input_json) as f:
-            self.config = json.load(f)
-        self.config = convert_optimizer_v31_to_v32(self.config, warning=False)
-        data_file = [str(Path(__file__).parent / "water/data/data_0")]
-        self.config["training"]["training_data"]["systems"] = data_file
-        self.config["training"]["validation_data"]["systems"] = data_file
-        self.config["model"] = deepcopy(model_se_e2_a)
-        self.config["model"]["fitting_net"]["numb_fparam"] = 1
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.set_path = Path(__file__).parent / "water/data/data_0" / "set.000"
-        shutil.copyfile(self.set_path / "energy.npy", self.set_path / "fparam.npy")
-        self.config["model"]["data_stat_nbatch"] = 100
-
-    def tearDown(self) -> None:
-        (self.set_path / "fparam.npy").unlink(missing_ok=True)
-        DPTrainTest.tearDown(self)
-
-
-class TestEnergyModelDPA1(unittest.TestCase, DPTrainTest):
-    def setUp(self) -> None:
-        input_json = str(Path(__file__).parent / "water/se_atten.json")
-        with open(input_json) as f:
-            self.config = json.load(f)
-        self.config = convert_optimizer_v31_to_v32(self.config, warning=False)
-        data_file = [str(Path(__file__).parent / "water/data/data_0")]
-        self.config["training"]["training_data"]["systems"] = data_file
-        self.config["training"]["validation_data"]["systems"] = data_file
-        self.config["model"] = deepcopy(model_dpa1)
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-
-    def tearDown(self) -> None:
-        DPTrainTest.tearDown(self)
-
-
-class TestEnergyModelDPA2(unittest.TestCase, DPTrainTest):
-    def setUp(self) -> None:
-        input_json = str(Path(__file__).parent / "water/se_atten.json")
-        with open(input_json) as f:
-            self.config = json.load(f)
-        self.config = convert_optimizer_v31_to_v32(self.config, warning=False)
-        data_file = [str(Path(__file__).parent / "water/data/data_0")]
-        self.config["training"]["training_data"]["systems"] = data_file
-        self.config["training"]["validation_data"]["systems"] = data_file
-        self.config["model"] = deepcopy(model_dpa2)
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-
-    def tearDown(self) -> None:
-        DPTrainTest.tearDown(self)
 
 
 class TestModelChangeOutBiasFittingStat(unittest.TestCase):

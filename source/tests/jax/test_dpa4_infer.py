@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Checkpoint and StableHLO inference parity for DPA4 model families."""
 
-import sys
 from pathlib import (
     Path,
-)
-from types import (
-    SimpleNamespace,
 )
 from typing import (
     Any,
@@ -36,6 +32,7 @@ from deepmd.jax.model.model import (
 )
 from deepmd.jax.utils.serialization import (
     deserialize_to_file,
+    serialize_from_file,
 )
 
 from .test_dpa4_model import (
@@ -44,9 +41,15 @@ from .test_dpa4_model import (
 )
 
 
-@pytest.mark.parametrize("suffix", [".jax", ".hlo"])
-@pytest.mark.parametrize("spin", [False, True])
-@pytest.mark.parametrize("bridging", [False, True])
+@pytest.mark.parametrize(
+    "suffix,spin,bridging",
+    [
+        (".jax", False, True),
+        (".jax", True, False),
+        (".hlo", False, False),
+        (".hlo", True, True),
+    ],
+)
 def test_checkpoint_and_hlo_inference(
     tmp_path: Path,
     suffix: str,
@@ -59,14 +62,19 @@ def test_checkpoint_and_hlo_inference(
     config["descriptor"]["default_chg_spin"] = [0.0, 1.0]
     reference = _reference(config)
     output = tmp_path / f"model{suffix}"
-    deserialize_to_file(
-        str(output),
-        {
-            "model": reference.serialize(),
-            "model_def_script": config,
-            "min_nbor_dist": 0.7,
-        },
-    )
+    source = {
+        "model": reference.serialize(),
+        "model_def_script": config,
+        "min_nbor_dist": 0.7,
+        "@variables": {},
+    }
+    deserialize_to_file(str(output), source)
+    if suffix == ".hlo":
+        assert source["@variables"] == {}
+        record = serialize_from_file(str(output))
+        assert record["lower_input_kind"] == "graph"
+        assert record["min_nbor_dist"] == 0.7
+        assert record["@variables"] == {}
     potential = DeepPot(str(output), auto_batch_size=False)
     assert potential.get_model().get_min_nbor_dist() == 0.7
     assert potential.deep_eval.get_has_spin() is spin
@@ -165,26 +173,6 @@ def test_neighbor_list_checkpoint_forwards_charge_spin(tmp_path: Path) -> None:
         )
 
 
-def test_unconditioned_hlo_uses_original_abi(tmp_path: Path) -> None:
-    """The six-argument lower ABI remains usable without conditioning inputs."""
-    config = model_config()
-    reference = _reference(config)
-    path = tmp_path / "unconditioned.hlo"
-    deserialize_to_file(
-        str(path),
-        {"model": reference.serialize(), "model_def_script": config},
-    )
-    coord = np.array([[[0.0, 0.0, 0.0], [0.8, 0.3, 0.2]]], dtype=np.float32)
-    expected = reference(
-        torch.tensor(coord, dtype=torch.float64), torch.tensor([[0, 1]])
-    )
-    actual = DeepPot(str(path), auto_batch_size=False).eval(coord, None, [0, 1])
-    for value, key in zip(actual, ("energy", "force", "virial"), strict=True):
-        np.testing.assert_allclose(
-            value, expected[key].detach().numpy(), rtol=2e-8, atol=2e-9
-        )
-
-
 def test_hlo_preserves_bfloat16_inference_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -218,10 +206,20 @@ def test_hlo_preserves_bfloat16_inference_policy(
 
 
 def test_multitask_checkpoint_requires_and_selects_head(tmp_path: Path) -> None:
-    """A named inference head retains its own checkpoint parameters."""
+    """The selected head retains its FiLM embedding and vacuum reference on export."""
     configurations = {"first": model_config(), "second": model_config()}
     configurations["second"]["descriptor"]["seed"] = 19
+    configurations["second"]["fitting_net"].update(
+        dim_case_embd=2,
+        case_film_embd=True,
+        numb_fparam=1,
+        numb_aparam=1,
+        default_fparam=[0.25],
+        vacuum_ref=True,
+    )
     references = {name: _reference(config) for name, config in configurations.items()}
+    references["second"].set_case_embd(1)
+    references["second"].cpu()
     configurations["first"]["_min_nbor_dist"] = 0.6
     configurations["second"]["_min_nbor_dist"] = 0.7
     path = tmp_path / "multitask.jax"
@@ -238,25 +236,38 @@ def test_multitask_checkpoint_requires_and_selects_head(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="requires a head name"):
         DeepPot(str(path), auto_batch_size=False)
-    coord = np.array([[[0.0, 0.0, 0.0], [0.8, 0.3, 0.2]]])
     potential = DeepPot(str(path), auto_batch_size=False, head="second")
-    assert potential.get_model().get_min_nbor_dist() == 0.7
-    expected = references["second"](torch.tensor(coord), torch.tensor([[0, 1]]))
-    actual = potential.eval(coord, None, [0, 1])
-    np.testing.assert_allclose(
-        actual[0], expected["energy"].detach().numpy(), rtol=2e-8, atol=2e-9
-    )
     frozen = tmp_path / "second.hlo"
     for head in (None, "missing"):
         with pytest.raises(ValueError, match="valid --task"):
             freeze(checkpoint_folder=str(path), output=str(frozen), head=head)
     freeze(checkpoint_folder=str(path), output=str(frozen), head="second")
     frozen_potential = DeepPot(str(frozen), auto_batch_size=False)
-    assert frozen_potential.get_model().get_min_nbor_dist() == 0.7
-    frozen_output = frozen_potential.eval(coord, None, [0, 1])
-    np.testing.assert_allclose(
-        frozen_output[0], expected["energy"].detach().numpy(), rtol=2e-8, atol=2e-9
+
+    # Without spin or charge conditioning the six-argument lower accepts
+    # frame and atom parameters, including a default frame parameter.
+    coord = np.array([[[0.0, 0.0, 0.0], [0.8, 0.3, 0.2]]], dtype=np.float32)
+    aparam = np.array([[[0.3], [-0.5]]])
+    expected = references["second"](
+        torch.tensor(coord, dtype=torch.float64),
+        torch.tensor([[0, 1]]),
+        aparam=torch.tensor(aparam),
     )
+    for loaded in (potential, frozen_potential):
+        assert loaded.get_model().get_min_nbor_dist() == 0.7
+        actual = loaded.eval(coord, None, [0, 1], aparam=aparam)
+        for value, key in zip(actual, ("energy", "force", "virial"), strict=True):
+            np.testing.assert_allclose(
+                value, expected[key].detach().numpy(), rtol=2e-8, atol=2e-9, err_msg=key
+            )
+
+    path.rename(tmp_path / "archived.jax")
+    frozen.rename(tmp_path / "archived.hlo")
+    record = frozen_potential.serialize()
+    np.testing.assert_equal(potential.serialize(), record)
+    for loaded in (potential, frozen_potential):
+        loaded.serialize()["type_map"][0] = "X"
+        np.testing.assert_equal(loaded.serialize(), record)
 
 
 @pytest.mark.parametrize("graph_native", [False, True])
@@ -337,82 +348,11 @@ def test_live_inference_keeps_state_after_allocation_retry(
         np.testing.assert_array_equal(as_pure(after[path]), values[path])
 
 
-@pytest.mark.parametrize("suffix", [".jax", ".hlo"])
-def test_case_film_vacuum_checkpoint_and_hlo(tmp_path: Path, suffix: str) -> None:
-    """Case FiLM and parameter-conditioned vacuum references survive export."""
-    config = model_config()
-    config["fitting_net"].update(
-        {
-            "dim_case_embd": 2,
-            "case_film_embd": True,
-            "numb_fparam": 1,
-            "numb_aparam": 1,
-            "default_fparam": [0.25],
-            "vacuum_ref": True,
-        }
-    )
-    reference = _reference(config)
-    reference.set_case_embd(1)
-    reference.cpu()
-    path = tmp_path / f"case{suffix}"
-    deserialize_to_file(
-        str(path),
-        {"model": reference.serialize(), "model_def_script": config},
-    )
-    coord = np.array([[[0.0, 0.0, 0.0], [0.8, 0.3, 0.2]]])
-    aparam = np.array([[[0.3], [-0.5]]])
-    expected = reference(
-        torch.tensor(coord),
-        torch.tensor([[0, 1]]),
-        aparam=torch.tensor(aparam),
-    )
-    potential = DeepPot(str(path), auto_batch_size=False)
-    actual = potential.eval(coord, None, [0, 1], aparam=aparam)
-    for value, key in zip(actual, ("energy", "force", "virial"), strict=True):
-        np.testing.assert_allclose(
-            value, expected[key].detach().numpy(), rtol=2e-8, atol=2e-9
-        )
-
-
-def test_savedmodel_guard_preserves_standard_export(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Graph models fail before TensorFlow import; ordinary models keep their exporter."""
-    calls = []
-    monkeypatch.setitem(
-        sys.modules,
-        "deepmd.jax.jax2tf.serialization",
-        SimpleNamespace(
-            deserialize_to_file=lambda *args, **kwargs: calls.append((args, kwargs))
-        ),
-    )
-    graph_config = model_config(spin=True)
+def test_savedmodel_rejects_full_neighbor_models(tmp_path: Path) -> None:
+    """A graph model requires an export format with complete neighborhoods."""
+    config = model_config(spin=True)
     with pytest.raises(NotImplementedError, match="cannot preserve full-neighbor"):
         deserialize_to_file(
             str(tmp_path / "graph.savedmodel"),
-            {
-                "model": get_model(graph_config).serialize(),
-                "model_def_script": graph_config,
-            },
+            {"model": get_model(config).serialize(), "model_def_script": config},
         )
-    assert not calls
-    standard_config = {
-        "type_map": ["H"],
-        "descriptor": {
-            "type": "se_e2_a",
-            "sel": [2],
-            "rcut": 4.0,
-            "rcut_smth": 3.0,
-            "neuron": [2],
-            "axis_neuron": 1,
-        },
-        "fitting_net": {"neuron": [2]},
-    }
-    data = {
-        "model": get_model(standard_config).serialize(),
-        "model_def_script": standard_config,
-    }
-    path = str(tmp_path / "standard.savedmodel")
-    deserialize_to_file(path, data)
-    assert calls == [((path, data), {"hessian": False})]

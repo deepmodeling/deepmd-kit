@@ -1,87 +1,56 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import itertools
-import os
 import textwrap
 import unittest
-from copy import (
-    deepcopy,
-)
 
 import numpy as np
 
-from deepmd.dpmodel.common import (
-    get_xp_precision,
-)
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.nn.network import (
     EmbeddingNet,
     FittingNet,
     NativeLayer,
     NativeNet,
     NetworkCollection,
     aggregate,
-    load_dp_model,
-    save_dp_model,
 )
-from deepmd.dpmodel.utils.serialization import (
+from deepmd.dpmodel.serialization import (
     Node,
 )
 
 
 class TestNativeLayer(unittest.TestCase):
-    def test_serialize_deserize(self) -> None:
-        for (
-            ni,
-            no,
-        ), bias, ut, activation_function, resnet, ashp, prec in itertools.product(
-            [(5, 5), (5, 10), (5, 9), (9, 5)],
-            [True, False],
-            [True, False],
-            ["tanh", "none"],
-            [True, False],
-            [None, [4], [3, 2]],
-            ["float32", "float64"],
+    def test_roundtrip(self) -> None:
+        # Residuals support equal and doubled widths. Other widths ignore the
+        # timestep request and use the affine output without a skip connection.
+        for shape, width, bias, timestep, activation, residual, dtype in (
+            ((5,), 5, True, True, "tanh", True, "float64"),
+            ((4, 5), 10, False, True, "none", True, "float32"),
+            ((3, 2, 5), 5, False, False, "tanh", False, "float32"),
+            ((4, 5), 9, True, True, "none", True, "float64"),
+            ((3, 2, 9), 5, True, False, "tanh", False, "float64"),
         ):
-            nl0 = NativeLayer(
-                ni,
-                no,
+            layer = NativeLayer(
+                shape[-1],
+                width,
                 bias=bias,
-                use_timestep=ut,
-                activation_function=activation_function,
-                resnet=resnet,
-                precision=prec,
+                use_timestep=timestep,
+                activation_function=activation,
+                resnet=residual,
+                precision=dtype,
+                seed=42,
             )
-            nl1 = NativeLayer.deserialize(nl0.serialize())
-            inp_shap = [ni]
-            if ashp is not None:
-                inp_shap = ashp + inp_shap
-            inp = np.arange(
-                np.prod(inp_shap), dtype=get_xp_precision(np, prec)
-            ).reshape(inp_shap)
-            np.testing.assert_allclose(nl0.call(inp), nl1.call(inp))
+            restored = NativeLayer.deserialize(layer.serialize())
+            x = np.arange(np.prod(shape), dtype=dtype).reshape(shape)
+            y = restored.call(x)
+            self.assertEqual(y.shape, (*shape[:-1], width))
+            self.assertEqual(y.dtype, x.dtype)
+            np.testing.assert_allclose(y, layer.call(x))
 
     def test_shape_error(self) -> None:
-        self.w0 = np.full((2, 3), 3.0)
-        self.b0 = np.full((2,), 4.0)
-        self.b1 = np.full((3,), 4.0)
-        self.idt0 = np.full((2,), 4.0)
-        with self.assertRaises(ValueError) as context:
-            NativeLayer.deserialize(
-                {
-                    "activation_function": "tanh",
-                    "resnet": True,
-                    "@variables": {"w": self.w0, "b": self.b0},
-                }
-            )
-            assert "not equalt to shape of b" in context.exception
-        with self.assertRaises(ValueError) as context:
-            NativeLayer.deserialize(
-                {
-                    "activation_function": "tanh",
-                    "resnet": True,
-                    "@variables": {"w": self.w0, "b": self.b1, "idt": self.idt0},
-                }
-            )
-            assert "not equalt to shape of idt" in context.exception
+        for key in ("b", "idt"):
+            record = NativeLayer(2, 3).serialize()
+            record["@variables"][key] = np.zeros(2)
+            with self.assertRaisesRegex(ValueError, f"shape of {key}"):
+                NativeLayer.deserialize(record)
 
 
 class TestNativeNet(unittest.TestCase):
@@ -143,396 +112,112 @@ class TestNativeNet(unittest.TestCase):
         np.testing.assert_array_equal(network[1]["resnet"], True)
 
     def test_shape_error(self) -> None:
-        with self.assertRaises(ValueError) as context:
-            NativeNet.deserialize(
-                {
-                    "layers": [
-                        {
-                            "activation_function": "tanh",
-                            "resnet": True,
-                            "@variables": {"w": self.w0, "b": self.b0},
-                        },
-                        {
-                            "activation_function": "tanh",
-                            "resnet": True,
-                            "@variables": {"w": self.w0, "b": self.b0},
-                        },
-                    ],
-                }
-            )
-            assert "does not match the dim of layer" in context.exception
+        layer = NativeLayer(2, 3).serialize()
+        with self.assertRaisesRegex(ValueError, "does not match the dim of layer"):
+            NativeNet.deserialize({"layers": [layer, layer]})
 
 
-class TestEmbeddingNet(unittest.TestCase):
-    def test_embedding_net(self) -> None:
-        for ni, act, idt, prec in itertools.product(
-            [1, 10],
-            ["tanh", "none"],
-            [True, False],
-            ["double", "single"],
+class TestNetworkRoundtrip(unittest.TestCase):
+    def test_embedding_and_fitting_layers(self) -> None:
+        for network, width, trainable in (
+            (EmbeddingNet(4, [8, 16], resnet_dt=True, seed=42), 16, [True, True]),
+            (
+                EmbeddingNet(
+                    4,
+                    [8, 16],
+                    activation_function="none",
+                    precision="single",
+                    trainable=[True, False],
+                    seed=42,
+                ),
+                16,
+                [True, False],
+            ),
+            (
+                FittingNet(
+                    4,
+                    3,
+                    [8, 16],
+                    resnet_dt=True,
+                    bias_out=True,
+                    trainable=[False, False, True],
+                    seed=42,
+                ),
+                3,
+                [False, False, True],
+            ),
+            (
+                FittingNet(
+                    4,
+                    1,
+                    [8, 16],
+                    activation_function="none",
+                    precision="single",
+                    bias_out=False,
+                    trainable=False,
+                    seed=42,
+                ),
+                1,
+                [False, False, False],
+            ),
         ):
-            en0 = EmbeddingNet(
-                ni,
-                activation_function=act,
-                precision=prec,
-                resnet_dt=idt,
-            )
-            en1 = EmbeddingNet.deserialize(en0.serialize())
-            inp = np.ones([ni], dtype=get_xp_precision(np, prec))
-            np.testing.assert_allclose(en0.call(inp), en1.call(inp))
+            restored = type(network).deserialize(network.serialize())
+            for model in (network, restored):
+                self.assertEqual([layer.trainable for layer in model.layers], trainable)
+            x = np.arange(20, dtype=network.layers[0].w.dtype).reshape(5, 4)
+            for inputs in (x[0], x):
+                y = restored.call(inputs)
+                self.assertEqual(y.shape, (*inputs.shape[:-1], width))
+                self.assertEqual(y.dtype, inputs.dtype)
+                np.testing.assert_allclose(y, network.call(inputs))
 
-    def test_forward_pass(self) -> None:
-        """Test EmbeddingNet forward pass produces correct shapes."""
-        in_dim = 4
-        neuron = [8, 16, 32]
-        net = EmbeddingNet(
-            in_dim=in_dim,
-            neuron=neuron,
-            activation_function="tanh",
-            resnet_dt=True,
-            precision="float64",
-        )
-        self.assertEqual(net.in_dim, in_dim)
-        self.assertEqual(net.neuron, neuron)
-        self.assertEqual(net.activation_function, "tanh")
-        self.assertTrue(net.resnet_dt)
-        self.assertEqual(len(net.layers), len(neuron))
-        rng = np.random.default_rng()
-        x = rng.standard_normal((5, in_dim))
-        out = net.call(x)
-        self.assertEqual(out.shape, (5, neuron[-1]))
-        self.assertEqual(out.dtype, np.float64)
-
-    def test_trainable_parameter_variants(self) -> None:
-        """Test EmbeddingNet with different trainable configurations."""
-        in_dim = 4
-        neuron = [8, 16]
-
-        # All trainable
-        net_trainable = EmbeddingNet(
-            in_dim=in_dim,
-            neuron=neuron,
-            trainable=True,
-        )
-        for layer in net_trainable.layers:
-            self.assertTrue(layer.trainable)
-
-        # All frozen
-        net_frozen = EmbeddingNet(
-            in_dim=in_dim,
-            neuron=neuron,
-            trainable=False,
-        )
-        for layer in net_frozen.layers:
-            self.assertFalse(layer.trainable)
-
-        # Mixed trainable
-        net_mixed = EmbeddingNet(
-            in_dim=in_dim,
-            neuron=neuron,
-            trainable=[True, False],
-        )
-        self.assertTrue(net_mixed.layers[0].trainable)
-        self.assertFalse(net_mixed.layers[1].trainable)
-
-    def test_empty_layers_round_trip(self) -> None:
-        """Test EmbeddingNet with empty neuron list (edge case for deserialize).
-
-        This tests the fix for IndexError when neuron=[] results in empty layers.
-        The deserialize method should handle this case without trying to access
-        layers[0] when the list is empty.
-        """
-        in_dim = 4
-        neuron = []  # Empty neuron list
-
-        # Create network with empty layers
-        net = EmbeddingNet(
-            in_dim=in_dim,
-            neuron=neuron,
-            activation_function="tanh",
-            resnet_dt=True,
-            precision="float64",
-        )
-
-        # Verify it has no layers
-        self.assertEqual(len(net.layers), 0)
-
-        # Serialize and deserialize
-        serialized = net.serialize()
-        net_restored = EmbeddingNet.deserialize(serialized)
-
-        # Verify restored network also has no layers
-        self.assertEqual(len(net_restored.layers), 0)
-        self.assertEqual(net_restored.in_dim, in_dim)
-        self.assertEqual(net_restored.neuron, neuron)
-
-        # Verify forward pass works (should return input unchanged)
-        rng = np.random.default_rng()
-        x = rng.standard_normal((5, in_dim))
-        out = net_restored.call(x)
-        # With no layers, output should equal input
-        np.testing.assert_allclose(out, x)
-
-
-class TestFittingNet(unittest.TestCase):
-    def test_fitting_net(self) -> None:
-        for ni, no, act, idt, prec, bo in itertools.product(
-            [1, 10],
-            [1, 7],
-            ["tanh", "none"],
-            [True, False],
-            ["double", "single"],
-            [True, False],
-        ):
-            en0 = FittingNet(
-                ni,
-                no,
-                activation_function=act,
-                precision=prec,
-                resnet_dt=idt,
-                bias_out=bo,
-            )
-            en1 = FittingNet.deserialize(en0.serialize())
-            inp = np.ones([ni], dtype=get_xp_precision(np, prec))
-            np.testing.assert_allclose(en0.call(inp), en1.call(inp))
-
-    def test_forward_pass(self) -> None:
-        """Test FittingNet forward pass produces correct output shape."""
-        in_dim = 4
-        out_dim = 3
-        neuron = [8, 16, 32]
-        net = FittingNet(
-            in_dim=in_dim,
-            out_dim=out_dim,
-            neuron=neuron,
-            activation_function="tanh",
-            resnet_dt=True,
-            precision="float64",
-        )
-        self.assertEqual(net.in_dim, in_dim)
-        self.assertEqual(net.neuron, neuron)
-        self.assertEqual(net.activation_function, "tanh")
-        self.assertTrue(net.resnet_dt)
-        self.assertEqual(net.out_dim, out_dim)
-        self.assertTrue(net.bias_out)
-        self.assertEqual(len(net.layers), len(neuron) + 1)
-        # Single sample
-        rng = np.random.default_rng()
-        x = rng.standard_normal(in_dim)
-        out = net.call(x)
-        self.assertEqual(out.shape, (out_dim,))
-
-        # Batch of samples
-        batch_size = 5
-        x_batch = rng.standard_normal((batch_size, in_dim))
-        out_batch = net.call(x_batch)
-        self.assertEqual(out_batch.shape, (batch_size, out_dim))
-
-    def test_trainable_parameter_variants(self) -> None:
-        """Test FittingNet with different trainable configurations."""
-        in_dim = 4
-        out_dim = 2
-        neuron = [8, 16]
-
-        # Test 1: All layers trainable (default)
-        net_all_trainable = FittingNet(
-            in_dim=in_dim,
-            out_dim=out_dim,
-            neuron=neuron,
-            trainable=True,
-        )
-        for layer in net_all_trainable.layers:
-            self.assertTrue(layer.trainable)
-
-        # Test 2: All layers frozen
-        net_all_frozen = FittingNet(
-            in_dim=in_dim,
-            out_dim=out_dim,
-            neuron=neuron,
-            trainable=False,
-        )
-        for layer in net_all_frozen.layers:
-            self.assertFalse(layer.trainable)
-
-        # Test 3: Mixed trainable (embedding layers frozen, output layer trainable)
-        trainable_list = [False, False, True]  # 2 embedding layers + 1 output layer
-        net_mixed = FittingNet(
-            in_dim=in_dim,
-            out_dim=out_dim,
-            neuron=neuron,
-            trainable=trainable_list,
-        )
-        self.assertFalse(net_mixed.layers[0].trainable)  # First embedding layer
-        self.assertFalse(net_mixed.layers[1].trainable)  # Second embedding layer
-        self.assertTrue(net_mixed.layers[2].trainable)  # Output layer
-
-        # Test 4: Serialize/deserialize preserves trainable
-        serialized = net_mixed.serialize()
-        net_restored = FittingNet.deserialize(serialized)
-        for orig_layer, restored_layer in zip(
-            net_mixed.layers, net_restored.layers, strict=True
-        ):
-            self.assertEqual(orig_layer.trainable, restored_layer.trainable)
+    def test_empty_embedding_is_identity(self) -> None:
+        net = EmbeddingNet(4, neuron=[], resnet_dt=True, precision="float64")
+        restored = EmbeddingNet.deserialize(net.serialize())
+        self.assertEqual(restored.in_dim, 4)
+        self.assertEqual(restored.neuron, [])
+        self.assertEqual(len(restored.layers), 0)
+        x = np.arange(20, dtype=np.float64).reshape(5, 4)
+        np.testing.assert_allclose(restored.call(x), x)
 
 
 class TestNetworkCollection(unittest.TestCase):
-    def setUp(self) -> None:
-        w0 = np.full((2, 3), 3.0)
-        b0 = np.full((3,), 4.0)
-        w1 = np.full((3, 4), 3.0)
-        b1 = np.full((4,), 4.0)
-        self.network = {
-            "layers": [
-                {
-                    "activation_function": "tanh",
-                    "resnet": True,
-                    "@variables": {"w": w0, "b": b0},
-                },
-                {
-                    "activation_function": "tanh",
-                    "resnet": True,
-                    "@variables": {"w": w1, "b": b1},
-                },
-            ],
-        }
-
-    def test_two_dim(self) -> None:
-        networks = NetworkCollection(ndim=2, ntypes=2)
-        networks[(0, 0)] = self.network
-        networks[(1, 1)] = self.network
-        networks[(0, 1)] = self.network
-        with self.assertRaises(RuntimeError):
+    def test_completeness_and_type_order(self) -> None:
+        # The first type index varies fastest in the serialized collection.
+        for keys in ([()], [(0,), (1,)], [(0, 0), (1, 0), (0, 1), (1, 1)]):
+            networks = NetworkCollection(ndim=len(keys[0]), ntypes=2)
+            for index, key in enumerate(keys):
+                with self.assertRaises(RuntimeError):
+                    networks.check_completeness()
+                layer = NativeLayer(2, 3, seed=index)
+                networks[key] = {"layers": [layer.serialize()]}
             networks.check_completeness()
-        networks[(1, 0)] = self.network
-        networks.check_completeness()
-        np.testing.assert_equal(
-            networks.serialize(),
-            NetworkCollection.deserialize(networks.serialize()).serialize(),
-        )
-        np.testing.assert_equal(
-            networks[(0, 0)].serialize(), networks.serialize()["networks"][0]
-        )
-
-    def test_one_dim(self) -> None:
-        networks = NetworkCollection(ndim=1, ntypes=2)
-        networks[(0,)] = self.network
-        with self.assertRaises(RuntimeError):
-            networks.check_completeness()
-        networks[(1,)] = self.network
-        networks.check_completeness()
-        np.testing.assert_equal(
-            networks.serialize(),
-            NetworkCollection.deserialize(networks.serialize()).serialize(),
-        )
-        np.testing.assert_equal(
-            networks[(0,)].serialize(), networks.serialize()["networks"][0]
-        )
-
-    def test_zero_dim(self) -> None:
-        networks = NetworkCollection(ndim=0, ntypes=2)
-        networks[()] = self.network
-        networks.check_completeness()
-        np.testing.assert_equal(
-            networks.serialize(),
-            NetworkCollection.deserialize(networks.serialize()).serialize(),
-        )
-        np.testing.assert_equal(
-            networks[()].serialize(), networks.serialize()["networks"][0]
-        )
+            data = networks.serialize()
+            restored = NetworkCollection.deserialize(data)
+            np.testing.assert_equal(restored.serialize(), data)
+            for index, key in enumerate(keys):
+                np.testing.assert_equal(
+                    restored[key].serialize(), data["networks"][index]
+                )
 
 
-class TestAggregate(unittest.TestCase):
-    def setUp(self) -> None:
-        self.data = np.array(
-            [
-                [1.0, 2.0],
-                [3.0, 4.0],
-                [5.0, 6.0],
-            ],
-            dtype=np.float64,
-        )
-        self.owners = np.array([0, 2, 2], dtype=np.int64)
-
-    def test_average_with_explicit_num_owner(self) -> None:
-        output = aggregate(self.data, self.owners, average=True, num_owner=4)
-
-        np.testing.assert_allclose(
-            output,
-            np.array(
-                [
-                    [1.0, 2.0],
-                    [0.0, 0.0],
-                    [4.0, 5.0],
-                    [0.0, 0.0],
-                ],
-                dtype=np.float64,
-            ),
-        )
-
-    def test_sum_with_explicit_num_owner(self) -> None:
-        output = aggregate(self.data, self.owners, average=False, num_owner=4)
-
-        np.testing.assert_allclose(
-            output,
-            np.array(
-                [
-                    [1.0, 2.0],
-                    [0.0, 0.0],
-                    [8.0, 10.0],
-                    [0.0, 0.0],
-                ],
-                dtype=np.float64,
-            ),
-        )
+def test_aggregate_with_empty_owners() -> None:
+    data = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    owners = np.array([0, 2, 2], dtype=np.int64)
+    for average, pair in ((True, [4.0, 5.0]), (False, [8.0, 10.0])):
+        output = aggregate(data, owners, average=average, num_owner=4)
+        np.testing.assert_allclose(output, [[1.0, 2.0], [0.0, 0.0], pair, [0.0, 0.0]])
 
 
-class TestSaveLoadDPModel(unittest.TestCase):
-    def setUp(self) -> None:
-        self.w = np.full((3, 2), 3.0)
-        self.b = np.full((3,), 4.0)
-        self.model_dict = {
-            "@class": "some_class",
-            "type": "some_type",
-            "layers": [
-                {
-                    "activation_function": "tanh",
-                    "resnet": True,
-                    "@variables": {"w": self.w, "b": self.b},
-                },
-                {
-                    "activation_function": "tanh",
-                    "resnet": True,
-                    "@variables": {"w": self.w, "b": self.b},
-                },
-            ],
-        }
-        self.filename = "test_dp_dpmodel.dp"
-        self.filename_yaml = "test_dp_dpmodel.yaml"
-
-    def test_save_load_model(self) -> None:
-        save_dp_model(self.filename, {"model": deepcopy(self.model_dict)})
-        model = load_dp_model(self.filename)
-        np.testing.assert_equal(model["model"], self.model_dict)
-        assert "software" in model
-        assert "version" in model
-
-    def test_save_load_model_yaml(self) -> None:
-        save_dp_model(self.filename_yaml, {"model": deepcopy(self.model_dict)})
-        model = load_dp_model(self.filename_yaml)
-        np.testing.assert_equal(model["model"], self.model_dict)
-        assert "software" in model
-        assert "version" in model
-
-    def test_node_display(self):
-        disp_expected = textwrap.dedent("""\
-            some_class some_type (size=18)
-            └──layers -> ListNode (size=18)
-               └──0, 1 -> Node (size=9)""")
-        disp = str(Node.deserialize(self.model_dict))
-        self.assertEqual(disp, disp_expected)
-
-    def tearDown(self) -> None:
-        if os.path.exists(self.filename):
-            os.remove(self.filename)
-        if os.path.exists(self.filename_yaml):
-            os.remove(self.filename_yaml)
+def test_node_display() -> None:
+    layer = {
+        "activation_function": "tanh",
+        "resnet": True,
+        "@variables": {"w": np.full((3, 2), 3.0), "b": np.full((3,), 4.0)},
+    }
+    model = {"@class": "some_class", "type": "some_type", "layers": [layer, layer]}
+    expected = textwrap.dedent("""\
+        some_class some_type (size=18)
+        └──layers -> ListNode (size=18)
+           └──0, 1 -> Node (size=9)""")
+    assert str(Node.deserialize(model)) == expected

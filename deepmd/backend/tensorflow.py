@@ -19,11 +19,11 @@ if TYPE_CHECKING:
         Namespace,
     )
 
+    from deepmd.dpmodel.neighbor.statistics import (
+        NeighborStat,
+    )
     from deepmd.infer.deep_eval import (
         DeepEvalBackend,
-    )
-    from deepmd.utils.neighbor_stat import (
-        NeighborStat,
     )
 
 

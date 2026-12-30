@@ -7,13 +7,12 @@
 #include <utility>
 #include <vector>
 
-#include "../../op/pt/dpa4c/node_type_summary.h"
+#include "../../op/pt/graph/node_type_summary.h"
 #include "DeepPot.h"
 #include "DeepSpin.h"
 #include "canonical_graph.h"
-#include "test_utils.h"
-// The shared cases follow the helpers of test_utils.h, which they call.
 #include "dpa4c_canonical_test_common.h"
+#include "ptexpt_test_utils.h"
 
 namespace deepmd_test {
 namespace dpa4c_canonical {
@@ -23,7 +22,7 @@ TEST(CanonicalNodeTypes, padding_preserves_dispatch_and_ghosts_contribute) {
     unsigned bitmap[1] = {};
     bool same = true;
     for (long type : types) {
-      same &= deepmd::dpa4c::scan_node_type(type, types.front(), bitmap);
+      same &= deepmd::scan_node_type(type, types.front(), bitmap);
     }
     return std::make_pair(same, bitmap[0]);
   };
@@ -40,6 +39,29 @@ TEST(CanonicalNodeBucket, reuses_logical_extent_after_large_shrink) {
   }
   EXPECT_EQ(bucket.update(511, 600), 512);
   EXPECT_EQ(bucket.update(0, 600), 0);
+}
+
+using TestStandaloneCanonical =
+    TestInferDpa4cCanonicalPtExpt<Potential<deepmd::DeepPot>>;
+
+TEST_F(TestStandaloneCanonical, padding_does_not_contribute) {
+  const std::vector<double> box;
+  double energy, padded_energy;
+  Results live, padded;
+  dp.compute(energy, live.force, live.virial, live.atom_energy,
+             live.atom_virial, system.coord, system.atype, box);
+  system.atype.insert(system.atype.begin(), -1);
+  system.coord.insert(system.coord.begin(), {0., 1.5, 1.5});
+  for (double x : {0., -20.}) {
+    system.coord[0] = x;
+    dp.compute(padded_energy, padded.force, padded.virial, padded.atom_energy,
+               padded.atom_virial, system.coord, system.atype, box);
+    EXPECT_EQ(padded_energy, energy);
+    EXPECT_EQ(padded.virial, live.virial);
+    check_removed_atom(padded.force, live.force, 3);
+    check_removed_atom(padded.atom_energy, live.atom_energy, 1);
+    check_removed_atom(padded.atom_virial, live.atom_virial, 9);
+  }
 }
 
 using Models = ::testing::Types<Potential<deepmd::DeepPot>,

@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import math
+from collections.abc import (
+    Iterator,
+)
+from contextlib import (
+    nullcontext,
+)
 from typing import (
     Any,
     NoReturn,
@@ -8,6 +14,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -17,11 +26,11 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
 )
-from deepmd.dpmodel.utils.nlist import (
-    nlist_distinguish_types,
+from deepmd.dpmodel.descriptor.make_base_descriptor import (
+    GraphFeatures,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
+from deepmd.dpmodel.neighbor.nlist import (
+    nlist_distinguish_types,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -29,6 +38,25 @@ from deepmd.utils.path import (
 from deepmd.utils.version import (
     check_version_compatibility,
 )
+
+
+def _combine_features(features: list[GraphFeatures]) -> GraphFeatures:
+    """Concatenate invariants and rotation bases in descriptor order."""
+    xp = array_api_compat.array_namespace(features[0].invariant)
+    rotations = [child.rot_mat for child in features if child.rot_mat is not None]
+    site_energy = None
+    for child in features:
+        if child.site_energy is not None:
+            site_energy = (
+                child.site_energy
+                if site_energy is None
+                else site_energy + xp.astype(child.site_energy, site_energy.dtype)
+            )
+    return GraphFeatures(
+        xp.concat([child.invariant for child in features], axis=-1),
+        xp.concat(rotations, axis=-2) if rotations else None,
+        site_energy,
+    )
 
 
 @BaseDescriptor.register("hybrid")
@@ -54,6 +82,9 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         Build a descriptor from the concatenation of the list of descriptors.
         The descriptor can be either an object or a dictionary.
     """
+
+    _descriptor_base = BaseDescriptor
+    _descriptor_amp_context = staticmethod(nullcontext)
 
     def __init__(
         self,
@@ -95,8 +126,13 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             ), (
                 f"number of atom types in {ii}th descriptor {self.descrpt_list[0].__class__.__name__} does not match others"
             )
-        # if hybrid sel is larger than sub sel, the nlist needs to be cut for each type
-        hybrid_sel = self.get_sel()
+        # A full-neighbor child has no finite selection width. Its parameters
+        # can be serialized without materializing any per-type slice indices.
+        if self.requires_full_neighbor_list():
+            self.nlist_cut_idx = None
+            self.sel_no_mixed_types = None
+            return
+        # If the hybrid selection is larger, slice each type for each child.
         nlist_cut_idx: list[Array] = []
         if self.mixed_types() and not all(
             descrpt.mixed_types() for descrpt in self.descrpt_list
@@ -121,7 +157,10 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             start_idx = np.cumsum(np.pad(hybrid_sel, (1, 0), "constant"))[:-1]
             end_idx = start_idx + np.array(sub_sel)
             cut_idx = np.concatenate(
-                [range(ss, ee) for ss, ee in zip(start_idx, end_idx, strict=True)]
+                [
+                    np.arange(ss, ee, dtype=np.int64)
+                    for ss, ee in zip(start_idx, end_idx, strict=True)
+                ]
             )
             nlist_cut_idx.append(cut_idx)
         self.nlist_cut_idx = nlist_cut_idx
@@ -131,6 +170,18 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         return any(
             descriptor.requires_full_neighbor_list() for descriptor in self.descrpt_list
         )
+
+    def min_frame_size(self) -> int:
+        """Smallest supported number of real atoms in a frame."""
+        return max(child.min_frame_size() for child in self.descrpt_list)
+
+    def requires_complete_frames(self) -> bool:
+        """Keep molecular coordinates alongside any local neighborhoods."""
+        return any(child.requires_complete_frames() for child in self.descrpt_list)
+
+    def iter_leaf_descriptors(self) -> Iterator[BaseDescriptor]:
+        for descriptor in self.descrpt_list:
+            yield from descriptor.iter_leaf_descriptors()
 
     def get_rcut(self) -> float:
         """Returns the cut-off radius."""
@@ -145,6 +196,35 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
     def has_chg_spin_ebd(self) -> bool:
         """Returns whether any sub-descriptor carries a charge/spin condition."""
         return any(descrpt.has_chg_spin_ebd() for descrpt in self.descrpt_list)
+
+    def set_reference_charge_spin(self, conditions: Any) -> None:
+        """Forward the reference condition to every sub-descriptor."""
+        for descrpt in self.descrpt_list:
+            descrpt.set_reference_charge_spin(conditions)
+
+    def has_additive_energy(self) -> bool:
+        """Return whether any sub-descriptor emits an additive site energy."""
+        return any(descrpt.has_additive_energy() for descrpt in self.descrpt_list)
+
+    def has_onsite_spin_energy(self) -> bool:
+        """Return whether any sub-descriptor emits an additive on-site spin energy."""
+        return any(descrpt.has_onsite_spin_energy() for descrpt in self.descrpt_list)
+
+    def onsite_spin_energy(self, spin: Array, atype: Array) -> Array | None:
+        """Aggregate additive on-site spin energies across sub-descriptors."""
+        xp = array_api_compat.array_namespace(spin, atype)
+        total = None
+        for descrpt in self.descrpt_list:
+            if not descrpt.has_onsite_spin_energy():
+                continue
+            child_e = descrpt.onsite_spin_energy(spin, atype)
+            if child_e is not None:
+                total = (
+                    child_e
+                    if total is None
+                    else total + xp.astype(child_e, total.dtype)
+                )
+        return total
 
     def get_default_chg_spin(self) -> list[float] | None:
         """Returns the default charge_spin value, or None.
@@ -202,6 +282,14 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             for pattern in descriptor.adam_route_patterns()
         ]
 
+    def adamw_route_patterns(self) -> list[str]:
+        """Collect child explicit AdamW override patterns under their indexed parameter paths."""
+        return [
+            f"descrpt_list.{index}.{pattern}"
+            for index, descriptor in enumerate(self.descrpt_list)
+            for pattern in descriptor.adamw_route_patterns()
+        ]
+
     def get_dim_out(self) -> int:
         """Returns the output dimension."""
         return np.sum([descrpt.get_dim_out() for descrpt in self.descrpt_list]).item()
@@ -209,6 +297,10 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
     def get_dim_emb(self) -> int:
         """Returns the output dimension."""
         return np.sum([descrpt.get_dim_emb() for descrpt in self.descrpt_list]).item()
+
+    def get_rotation_dim(self) -> int:
+        """Return the total width of the child rotation matrices."""
+        return sum(child.get_rotation_dim() for child in self.descrpt_list)
 
     def mixed_types(self) -> bool:
         """Returns if the descriptor requires a neighbor list that distinguish different
@@ -219,6 +311,10 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
     def has_message_passing(self) -> bool:
         """Returns whether the descriptor has message passing."""
         return any(descrpt.has_message_passing() for descrpt in self.descrpt_list)
+
+    def uses_multihop_geometry(self) -> bool:
+        """Whether any child depends on edges of another center."""
+        return any(child.uses_multihop_geometry() for child in self.descrpt_list)
 
     def has_message_passing_across_ranks(self) -> bool:
         """Returns whether per-layer node embeddings need MPI ghost exchange.
@@ -392,12 +488,36 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         sw
             The smooth switch function.
         """
+        return self.call_with_energy(
+            coord_ext,
+            atype_ext,
+            nlist,
+            mapping=mapping,
+            fparam=fparam,
+            comm_dict=comm_dict,
+            charge_spin=charge_spin,
+        )[:5]
+
+    def call_with_energy(
+        self,
+        coord_ext: Array,
+        atype_ext: Array,
+        nlist: Array,
+        mapping: Array | None = None,
+        fparam: Array | None = None,
+        comm_dict: dict | None = None,
+        charge_spin: Array | None = None,
+    ) -> tuple[
+        Array, Array | None, Array | None, Array | None, Array | None, Array | None
+    ]:
+        """Evaluate every sub-descriptor and sum any additive site energies."""
+        if self.nlist_cut_idx is None:
+            raise NotImplementedError(
+                "A hybrid descriptor requiring a full neighbor list needs a "
+                "graph lower. Its per-type neighbor slices can truncate edges."
+            )
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
-        out_descriptor = []
-        out_gr = []
-        out_g2 = None
-        out_h2 = None
-        out_sw = None
+        features = []
         if self.sel_no_mixed_types is not None:
             nl_distinguish_types = nlist_distinguish_types(
                 nlist,
@@ -414,22 +534,30 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
                 # mixed_types is True, but descrpt.mixed_types is False
                 assert nl_distinguish_types is not None
                 nl = nl_distinguish_types[:, :, nci]
-            odescriptor, gr, _g2, _h2, _sw = descrpt(
-                coord_ext,
-                atype_ext,
-                nl,
-                mapping,
-                fparam=fparam,
-                comm_dict=comm_dict,
-                charge_spin=charge_spin,
-            )[:5]
-            out_descriptor.append(odescriptor)
-            if gr is not None:
-                out_gr.append(gr)
+            kwargs = {"comm_dict": comm_dict, "charge_spin": charge_spin}
+            if fparam is not None:
+                kwargs["fparam"] = fparam
+            child_e = None
+            with self._descriptor_amp_context(descrpt):
+                if descrpt.has_additive_energy():
+                    odescriptor, gr, _g2, _h2, _sw, child_e = descrpt.call_with_energy(
+                        coord_ext, atype_ext, nl, mapping, **kwargs
+                    )
+                else:
+                    odescriptor, gr, _g2, _h2, _sw = descrpt(
+                        coord_ext, atype_ext, nl, mapping, **kwargs
+                    )[:5]
+            features.append(GraphFeatures(odescriptor, gr, child_e))
 
-        out_descriptor = xp.concat(out_descriptor, axis=-1)
-        out_gr = xp.concat(out_gr, axis=-2) if out_gr else None
-        return out_descriptor, out_gr, out_g2, out_h2, out_sw
+        combined = _combine_features(features)
+        return (
+            combined.invariant,
+            combined.rot_mat,
+            None,
+            None,
+            None,
+            combined.site_energy,
+        )
 
     @classmethod
     def update_sel(
@@ -437,7 +565,7 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         train_data: DeepmdDataSystem,
         type_map: list[str] | None,
         local_jdata: dict,
-    ) -> tuple[Array, Array]:
+    ) -> tuple[dict, float | None]:
         """Update the selection and perform neighbor statistics.
 
         Parameters
@@ -456,18 +584,16 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         float
             The minimum distance between two atoms
         """
-        local_jdata_cpy = local_jdata.copy()
-        new_list = []
-        min_nbor_dist = None
-        for sub_jdata in local_jdata["list"]:
-            new_sub_jdata, min_nbor_dist_ = BaseDescriptor.update_sel(
-                train_data, type_map, sub_jdata
+        children = []
+        distances = []
+        for child in local_jdata["list"]:
+            child, distance = cls._descriptor_base.update_sel(
+                train_data, type_map, child
             )
-            if min_nbor_dist_ is not None:
-                min_nbor_dist = min_nbor_dist_
-            new_list.append(new_sub_jdata)
-        local_jdata_cpy["list"] = new_list
-        return local_jdata_cpy, min_nbor_dist
+            if distance is not None:
+                distances.append(distance)
+            children.append(child)
+        return {**local_jdata, "list": children}, min(distances, default=None)
 
     def serialize(self) -> dict:
         return {

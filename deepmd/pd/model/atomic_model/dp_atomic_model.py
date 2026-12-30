@@ -14,14 +14,14 @@ import paddle
 from deepmd.dpmodel import (
     FittingOutputDef,
 )
+from deepmd.dpmodel.stats.output import (
+    get_redu_stat_scanner,
+)
 from deepmd.pd.model.descriptor.base_descriptor import (
     BaseDescriptor,
 )
 from deepmd.pd.model.task.base_fitting import (
     BaseFitting,
-)
-from deepmd.utils.out_stat import (
-    get_redu_stat_scanner,
 )
 from deepmd.utils.path import (
     DPPath,

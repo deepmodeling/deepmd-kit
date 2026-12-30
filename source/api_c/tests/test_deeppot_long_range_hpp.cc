@@ -7,9 +7,9 @@
 #include <string>
 #include <vector>
 
-#include "../../api_cc/tests/expected_ref.h"
 #include "DeepPotPTExpt.h"
 #include "deepmd.hpp"
+#include "expected_ref.h"
 #include "test_utils.h"
 
 namespace {

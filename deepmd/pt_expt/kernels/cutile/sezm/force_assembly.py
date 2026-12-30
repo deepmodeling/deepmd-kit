@@ -59,6 +59,7 @@ if CUTILE_AVAILABLE:
         row_ptr,
         force,
         virial,
+        identity_order: ct.Constant[int],
         sign: ct.Constant[float],
         accumulate: ct.Constant[int],
         compute_virial: ct.Constant[int],
@@ -97,9 +98,9 @@ if CUTILE_AVAILABLE:
             for position in range(start, stop, BE):
                 slot = position + ct.arange(BE, dtype=ct.int32)
                 live = slot < stop
-                entry = ct.gather(
-                    order, ct.where(live, slot, stop - 1), check_bounds=False
-                )
+                entry = ct.where(live, slot, stop - 1)
+                if not identity_order:
+                    entry = ct.gather(order, entry, check_bounds=False)
                 keep = ct.where(live.reshape((BE, 1)), 1.0, 0.0)
                 g = (
                     ct.load_advanced_indexing(
@@ -150,6 +151,7 @@ def _launch_forward(
         Per-edge displacement, ``(E, 3)``.
     dst_order, dst_row_ptr : Tensor
         Destination-sorted edge order and its CSR offsets over extended atoms.
+        An empty order denotes destination-major edge storage.
     src_order, src_row_ptr : Tensor
         Source-sorted edge order and its CSR offsets over extended atoms.
 
@@ -191,6 +193,7 @@ def _launch_forward(
                 row_ptr.to(torch.int32),
                 force,
                 virial,
+                int(order.numel() == 0),
                 sign,
                 accumulate,
                 compute_virial,

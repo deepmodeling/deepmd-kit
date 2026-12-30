@@ -1,49 +1,31 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Parity tests for the frame-aware DPA4 grid helper ``_project_frames``.
+"""DPA4 projections and grid operations on single and multiple frames."""
 
-These mirror the current pt ``deepmd.pt.model.descriptor.sezm_nn.grid_net``
-(refactored by PR #5552 to operate on coefficients). pt imports live inside
-the test functions because ruff TID253 bans module-level ``deepmd.pt`` imports
-under ``source/tests/common``.
-"""
+from collections.abc import (
+    Callable,
+)
+from typing import (
+    Any,
+)
 
+import array_api_compat
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import GridProduct as DPGridProduct
 from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
+    GridBranch,
+    GridMLP,
     _project_frames,
 )
 from deepmd.dpmodel.descriptor.dpa4_nn.so3 import ChannelLinear as DPChannelLinear
 
 
 @pytest.mark.parametrize("n_frames", [1, 2, 3])  # number of Wigner-D frames
-def test_project_frames_parity(n_frames) -> None:
-    """The dpmodel ``_project_frames`` matches pt with a weight-copied ChannelLinear."""
-    import torch
-
-    from deepmd.pt.model.descriptor.sezm_nn.grid_net import (
-        _project_frames as pt_project_frames,
-    )
-    from deepmd.pt.model.descriptor.sezm_nn.so3 import ChannelLinear as PTChannelLinear
-
+def test_project_frames_matches_per_frame_linear(n_frames: int) -> None:
+    """``_project_frames`` applies ``ChannelLinear`` independently to each frame."""
     c_in, c_out = 4, 6
-    # pin to CPU so torch.from_numpy fp64 inputs and the module agree under the
-    # CUDA-default-device CI configuration
-    pt_proj = PTChannelLinear(
-        in_channels=c_in,
-        out_channels=c_out,
-        dtype=torch.float64,
-        bias=False,
-        trainable=True,
-        seed=11,
-    ).to("cpu")
+    n_batch, coeff_dim, n_focus = 5, 9, 2
     rng = np.random.default_rng(2026)
-    with torch.no_grad():
-        for p in pt_proj.parameters():
-            p += torch.from_numpy(0.1 * rng.normal(size=tuple(p.shape)))
-    state = {k: v.detach().cpu().numpy() for k, v in pt_proj.state_dict().items()}
-    assert set(state) == {"weight"}
 
     dp_proj = DPChannelLinear(
         in_channels=c_in,
@@ -53,27 +35,21 @@ def test_project_frames_parity(n_frames) -> None:
         trainable=True,
         seed=11,
     )
-    dp_proj.weight = state["weight"]
+    dp_proj.weight = dp_proj.weight + 0.1 * rng.normal(size=dp_proj.weight.shape)
 
-    n_batch, coeff_dim, n_focus = 5, 9, 2
     coeff = rng.normal(size=(n_batch, coeff_dim, n_focus, n_frames * c_in))
-
-    dp_out = _project_frames(coeff, dp_proj, n_frames)
-    pt_out = pt_project_frames(torch.from_numpy(coeff), pt_proj, n_frames)
-    assert dp_out.shape == (n_batch, coeff_dim, n_focus, n_frames * c_out)
-    np.testing.assert_allclose(
-        np.asarray(dp_out),
-        pt_out.detach().cpu().numpy(),
-        rtol=1e-12,
-        atol=1e-12,
+    dp_out = np.asarray(_project_frames(coeff, dp_proj, n_frames))
+    per_frame = coeff.reshape(n_batch, coeff_dim, n_focus, n_frames, c_in)
+    expected = np.concatenate(
+        [np.asarray(dp_proj.call(per_frame[:, :, :, k, :])) for k in range(n_frames)],
+        axis=-1,
     )
+    assert dp_out.shape == (n_batch, coeff_dim, n_focus, n_frames * c_out)
+    np.testing.assert_allclose(dp_out, expected, rtol=1e-12, atol=1e-12)
 
 
 def test_project_frames_torch_namespace() -> None:
-    """``_project_frames`` on torch input matches the numpy-input result.
-
-    Array-API pitfall guard: the helper must work with any array namespace.
-    """
+    """``_project_frames`` on torch input matches the numpy-input result."""
     import torch
 
     c_in, c_out, n_frames = 4, 5, 2
@@ -98,66 +74,99 @@ def test_project_frames_torch_namespace() -> None:
     )
 
 
-def test_grid_product_parity() -> None:
-    """The dpmodel ``GridProduct`` matches pt over a real S2 projector's grid fns."""
-    import torch
+def _make_grid_fns(
+    to_mat: np.ndarray, from_mat: np.ndarray, n_frames: int
+) -> tuple[Callable[[Any], Any], Callable[[Any], Any]]:
+    """Build namespace-agnostic frame-aware ``to_grid``/``from_grid`` closures."""
 
-    from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import S2GridNet as DPS2GridNet
-    from deepmd.pt.model.descriptor.sezm_nn.grid_net import GridProduct as PTGridProduct
-    from deepmd.pt.model.descriptor.sezm_nn.grid_net import S2GridNet as PTS2GridNet
+    def to_grid(coeff: Any) -> Any:
+        xp = array_api_compat.array_namespace(coeff)
+        dev = array_api_compat.device(coeff)
+        mat = xp.asarray(to_mat, device=dev)
+        if mat.dtype != coeff.dtype:
+            mat = xp.astype(mat, coeff.dtype)
+        n_batch, coeff_dim, n_focus, _ = coeff.shape
+        cv = xp.reshape(coeff, (n_batch, coeff_dim, n_focus, n_frames, -1))
+        prod = mat[None, :, :, None, :, None] * cv[:, None, :, :, :, :]
+        prod = xp.sum(prod, axis=4)
+        return xp.sum(prod, axis=2)
 
-    lmax, channels, n_focus = 2, 4, 1
-    # op_type='glu' makes grid_op a GridProduct; we reuse the nets only for
-    # their (parameter-free, deterministic) _to_grid/_from_grid projectors.
-    pt_net = PTS2GridNet(
-        lmax=lmax,
-        channels=channels,
-        n_focus=n_focus,
-        mode="self",
-        op_type="glu",
-        dtype=torch.float64,
-        layout="ndfc",
-        grid_method="lebedev",
-        trainable=True,
-        seed=7,
-    ).to("cpu")
-    dp_net = DPS2GridNet(
-        lmax=lmax,
-        channels=channels,
-        n_focus=n_focus,
-        mode="self",
-        op_type="glu",
-        precision="float64",
-        layout="ndfc",
-        grid_method="lebedev",
-        trainable=True,
-        seed=7,
-    )
+    def from_grid(grid: Any) -> Any:
+        xp = array_api_compat.array_namespace(grid)
+        dev = array_api_compat.device(grid)
+        mat = xp.asarray(from_mat, device=dev)
+        if mat.dtype != grid.dtype:
+            mat = xp.astype(mat, grid.dtype)
+        n_batch, _, n_focus, n_channels = grid.shape
+        coeff_dim = from_mat.shape[0]
+        grid_p = xp.permute_dims(grid, (0, 2, 1, 3))
+        prod = mat[None, :, None, :, :, None] * grid_p[:, None, :, None, :, :]
+        prod = xp.sum(prod, axis=4)
+        return xp.reshape(prod, (n_batch, coeff_dim, n_focus, n_frames * n_channels))
 
-    coeff_dim = (lmax + 1) ** 2
-    rng = np.random.default_rng(314)
-    left = rng.normal(size=(5, coeff_dim, n_focus, channels))
-    right = rng.normal(size=(5, coeff_dim, n_focus, channels))
-    scalar = rng.normal(size=(5, n_focus, 2 * channels))
+    return to_grid, from_grid
 
-    dp_out = DPGridProduct().call(
-        left,
-        right,
-        scalar,
-        to_grid=dp_net._to_grid,
-        from_grid=dp_net._from_grid,
+
+@pytest.mark.parametrize(
+    "n_frames,mode,n_branches,backend",
+    [
+        (1, "self", 0, "numpy"),
+        (3, "self", 0, "torch"),
+        (1, "cross", 0, "torch"),
+        (2, "cross", 0, "torch"),
+        (2, "cross", 0, "numpy"),
+        (1, None, 1, "numpy"),
+        (2, None, 2, "numpy"),
+        (2, None, 1, "torch"),
+        (2, None, 2, "torch"),
+    ],
+)
+def test_grid_projection_roundtrip(
+    n_frames: int, mode: str | None, n_branches: int, backend: str
+) -> None:
+    """The serialized mixer preserves frame layout and NumPy and Torch values."""
+    channels, n_batch, coeff_dim, n_focus, grid_size = 4, 3, 9, 2, 7
+    rng = np.random.default_rng(404)
+    to_mat = rng.normal(size=(grid_size, coeff_dim, n_frames))
+    from_mat = rng.normal(size=(coeff_dim, n_frames, grid_size))
+    to_grid, from_grid = _make_grid_fns(to_mat, from_mat, n_frames)
+    config = {
+        "channels": channels,
+        "n_frames": n_frames,
+        "precision": "float64",
+        "trainable": True,
+        "seed": 5,
+    }
+    if mode is None:
+        mixer = GridBranch(n_branches=n_branches, **config)
+        scalar_pair = rng.normal(size=(n_batch, n_focus, 2 * channels))
+        mixer.router.weight += 0.1 * rng.normal(size=mixer.router.weight.shape)
+    else:
+        mixer = GridMLP(mode=mode, **config)
+        scalar_pair = None
+    for proj in (mixer.left_proj, mixer.right_proj, mixer.out_proj):
+        proj.weight += 0.1 * rng.normal(size=proj.weight.shape)
+
+    data = mixer.serialize()
+    assert data["@version"] == 1
+    assert data["config"]["n_frames"] == n_frames
+    restored = type(mixer).deserialize(data)
+    shape = (n_batch, coeff_dim, n_focus, n_frames * channels)
+    left, right = rng.normal(size=shape), rng.normal(size=shape)
+    expected = mixer.call(
+        left, right, scalar_pair, to_grid=to_grid, from_grid=from_grid
     )
-    pt_out = PTGridProduct()(
-        torch.from_numpy(left),
-        torch.from_numpy(right),
-        torch.from_numpy(scalar),
-        to_grid=pt_net._to_grid,
-        from_grid=pt_net._from_grid,
+    assert expected.shape == shape
+    if backend == "torch":
+        import torch
+
+        left = torch.from_numpy(left)
+        right = torch.from_numpy(right)
+        if scalar_pair is not None:
+            scalar_pair = torch.from_numpy(scalar_pair)
+    actual = restored.call(
+        left, right, scalar_pair, to_grid=to_grid, from_grid=from_grid
     )
-    assert dp_out.shape == (5, coeff_dim, n_focus, channels)
-    np.testing.assert_allclose(
-        np.asarray(dp_out),
-        pt_out.detach().cpu().numpy(),
-        rtol=1e-12,
-        atol=1e-12,
-    )
+    if backend == "torch":
+        actual = actual.detach().cpu().numpy()
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)

@@ -16,7 +16,7 @@ from deepmd.dpmodel.fitting.dpa4_ener import (
 from deepmd.dpmodel.fitting.dpa4_ener import (
     SeZMNetworkCollection as SeZMNetworkCollectionDP,
 )
-from deepmd.dpmodel.utils.expert_route import (
+from deepmd.dpmodel.nn.expert_route import (
     reject_moe,
 )
 from deepmd.jax.common import (

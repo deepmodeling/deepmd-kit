@@ -16,11 +16,11 @@ if TYPE_CHECKING:
         Namespace,
     )
 
+    from deepmd.dpmodel.neighbor.statistics import (
+        NeighborStat,
+    )
     from deepmd.infer.deep_eval import (
         DeepEvalBackend,
-    )
-    from deepmd.utils.neighbor_stat import (
-        NeighborStat,
     )
 
 
@@ -92,7 +92,7 @@ class DPModelBackend(Backend):
         type[NeighborStat]
             The neighbor statistics of the backend.
         """
-        from deepmd.dpmodel.utils.neighbor_stat import (
+        from deepmd.dpmodel.neighbor.neighbor_stat import (
             NeighborStat,
         )
 
@@ -107,7 +107,7 @@ class DPModelBackend(Backend):
         Callable[[str], dict]
             The serialize hook of the backend.
         """
-        from deepmd.dpmodel.utils.serialization import (
+        from deepmd.dpmodel.serialization import (
             serialize_from_file,
         )
 
@@ -122,7 +122,7 @@ class DPModelBackend(Backend):
         Callable[[str, dict], None]
             The deserialize hook of the backend.
         """
-        from deepmd.dpmodel.utils.serialization import (
+        from deepmd.dpmodel.serialization import (
             save_dp_model,
         )
 

@@ -9,7 +9,7 @@ import numpy as np
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.type_embed import TypeEmbedNet as TypeEmbedNetDP
+from deepmd.dpmodel.nn.type_embed import TypeEmbedNet as TypeEmbedNetDP
 from deepmd.utils.argcheck import (
     type_embedding_args,
 )
@@ -29,7 +29,7 @@ if INSTALLED_PT:
     import torch
 
     from deepmd.pt.model.network.network import TypeEmbedNetConsistent as TypeEmbedNetPT
-    from deepmd.pt.utils.env import DEVICE as PT_DEVICE
+    from deepmd.pt_expt.runtime.env import DEVICE as PT_DEVICE
 else:
     TypeEmbedNetPT = object
 if INSTALLED_TF:

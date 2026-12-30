@@ -18,6 +18,9 @@ import h5py
 import numpy as np
 import torch
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.pt.entrypoints.main import (
     get_trainer,
 )
@@ -32,13 +35,12 @@ from deepmd.pt.utils.multi_task import (
 )
 from deepmd.pt.utils.utils import (
     to_numpy_array,
+)
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
 )
 from deepmd.utils.path import (
     DPPath,

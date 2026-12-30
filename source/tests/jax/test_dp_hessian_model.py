@@ -19,7 +19,7 @@ from deepmd.jax.env import (
 from deepmd.jax.fitting.fitting import (
     EnergyFittingNet,
 )
-from deepmd.jax.model.ener_model import (
+from deepmd.jax.model import (
     EnergyModel,
 )
 

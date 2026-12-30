@@ -165,6 +165,16 @@ TYPED_TEST(TestInferDpa1GraphAparamPtExpt, lammps_nlist_aparam2) {
 
   double ener;
   std::vector<VALUETYPE> force_, virial;
+  // The external list covers a single frame and requires both parameter
+  // components for each local atom before selection.
+  auto two_frames = coord_cpy;
+  two_frames.insert(two_frames.end(), coord_cpy.begin(), coord_cpy.end());
+  EXPECT_THROW(dp.compute(ener, force_, virial, two_frames, atype_cpy, box,
+                          nall - nloc, inlist, 0, fparam, aparam),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(dp.compute(ener, force_, virial, coord_cpy, atype_cpy, box,
+                          nall - nloc, inlist, 0, fparam),
+               deepmd::deepmd_exception);
   dp.compute(ener, force_, virial, coord_cpy, atype_cpy, box, nall - nloc,
              inlist, 0, fparam, aparam);
   std::vector<VALUETYPE> force;

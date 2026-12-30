@@ -24,21 +24,21 @@ from einops import (
 from deepmd.dpmodel.descriptor.dpa4_nn.radial import (
     parse_basis_type,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.pt.model.network.mlp import (
     MLPLayer,
 )
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.env import (
-    PRECISION_DICT,
-    RESERVED_PRECISION_DICT,
-)
 from deepmd.pt.utils.utils import (
     ActivationFn,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
+    PRECISION_DICT,
+    RESERVED_PRECISION_DICT,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

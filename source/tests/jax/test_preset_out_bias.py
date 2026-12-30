@@ -8,7 +8,7 @@ import numpy as np
 from deepmd.jax.env import (
     jnp,
 )
-from deepmd.jax.model.ener_model import (
+from deepmd.jax.model import (
     EnergyModel,
 )
 from deepmd.jax.model.model import (

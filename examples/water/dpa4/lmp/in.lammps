@@ -18,9 +18,8 @@ read_data       water.lmp
 mass            1 16
 mass            2 2
 
-# AOTInductor models are dispatched by suffix: DeepPotPTExpt (the PyTorch
-# "exportable" backend) owns every .pt2 file via source/api_cc/src/DeepPotPTExpt.cc.
-# No plugin, no extra flags are required.
+# The .pt2 suffix selects the PyTorch Exportable backend implemented in
+# source/api_cc/src/pt_expt/DeepPotPTExpt.cc. No extra pair style flags are required.
 pair_style      deepmd frozen_model.pt2
 # The training type_map ordering is (O, H); element names on pair_coeff
 # map LAMMPS atom types 1/2 to those entries explicitly.

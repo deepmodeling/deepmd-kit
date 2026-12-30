@@ -9,13 +9,68 @@ from typing import (
     Any,
 )
 
-from deepmd.utils.data_system import (
+from deepmd.data.system import (
     DeepmdDataSystem,
+)
+from deepmd.dpmodel.descriptor.base_descriptor import (
+    BaseDescriptor,
+)
+from deepmd.dpmodel.model.model_factory import (
+    DPA4_TYPES,
+    model_type_for_fitting,
 )
 from deepmd.utils.plugin import (
     PluginVariant,
     make_plugin_registry,
 )
+
+
+def graph_model(model: Any) -> Any:
+    """Return the model that defines the physical inputs and outputs.
+
+    A frozen model delegates the whole interface. Wrappers that transform
+    inputs or outputs, such as virtual spin, own their physical interface.
+    """
+    # An attribute fallback to a backbone must not bypass its wrapper.
+    return model.graph_model if hasattr(type(model), "graph_model") else model
+
+
+def get_property_var_name(model: Any) -> str | None:
+    """Read optional property metadata from a live model or a frozen program."""
+    getter = getattr(graph_model(model), "get_var_name", None)
+    if getter is None:
+        return None
+    try:
+        return getter()
+    except NotImplementedError:
+        return None
+
+
+def model_output_kind(model: Any) -> str:
+    """Identify the physical quantity declared by a model.
+
+    Plugins and serialized programs can describe their outputs through
+    ``model_output_type()`` alone. A property can have the same name as a
+    physical output, so its metadata takes precedence over fixed names.
+    """
+    model = graph_model(model)
+    kind = getattr(model, "output_kind", None)
+    if kind is not None:
+        return kind
+    if get_property_var_name(model) is not None:
+        return "property"
+    names = model.model_output_type()
+    for name, kind in (
+        ("energy", "ener"),
+        ("dos", "dos"),
+        ("dipole", "dipole"),
+        ("polar", "polar"),
+        ("polarizability", "polar"),
+        ("wfc", "wfc"),
+    ):
+        if name in names:
+            return kind
+    raise RuntimeError(f"Unknown model outputs {names!r}")
 
 
 def make_base_model() -> type[object]:
@@ -104,6 +159,16 @@ def make_base_model() -> type[object]:
             Each pattern is a substring of a parameter name. Compositions
             prefix their children's patterns with the corresponding attribute
             names and indices.
+            """
+            return []
+
+        def adamw_route_patterns(self) -> list[str]:
+            """Return model-relative parameter name patterns forced to AdamW under HybridMuon.
+
+            Unlike :meth:`adam_route_patterns`, these patterns take precedence
+            over the ``adam_`` leaf-name convention (for example, lookup tables
+            that should receive decoupled weight decay) while still leaving
+            biases undecayed.
             """
             return []
 
@@ -249,10 +314,14 @@ def make_base_model() -> type[object]:
             float
                 The minimum distance between two atoms
             """
-            # getting model type based on fitting type
+            # Training configurations use fitting_net. Portable records use
+            # fitting and are only interpreted by deserialize.
             model_type = local_jdata.get("type", "standard")
             if model_type == "standard":
-                model_type = local_jdata.get("fitting", {}).get("type", "ener")
+                fitting_type = local_jdata.get("fitting_net", {}).get("type", "ener")
+                model_type = model_type_for_fitting(fitting_type)
+            elif model_type in DPA4_TYPES and model_type not in cls.get_plugins():
+                model_type = "dpa4_ener"
             cls = cls.get_class_by_type(model_type)
             return cls.update_sel(train_data, type_map, local_jdata)
 
@@ -332,4 +401,4 @@ class BaseModel(make_base_model()):
         Backend-independent BaseModel class.
     """
 
-    pass
+    _descriptor_base = BaseDescriptor

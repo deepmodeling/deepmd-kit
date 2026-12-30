@@ -8,7 +8,7 @@ from collections.abc import (
 
 import torch
 
-from deepmd.pt.cxx_op import (
+from deepmd.pt_expt.runtime.cxx_op import (
     ENABLE_CUSTOMIZED_OP,
 )
 

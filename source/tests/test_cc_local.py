@@ -40,6 +40,11 @@ MODELS = {
     "gen_dpa4c_canonical.py",
     "gen_dpa4c_long_range.py",
 }
+KOKKOS_MODELS = {
+    "gen_dpa4c_long_range.py": ["--compressed-only"],
+    "gen_dpa4.py": [],
+    "gen_dpa4c_canonical.py": [],
+}
 REPORTS = {Path(model).stem for model in MODELS} - {"gen_spin"} | {
     "gen_spin_dpa3",
     "gen_spin_reuse",
@@ -52,13 +57,14 @@ def build_tree(tmp_path):
     script = root / "source/install/test_cc_local.sh"
     script.parent.mkdir(parents=True)
     shutil.copy2(SCRIPT, script)
+    for helper in ("build_native.sh", "build_parallel.sh"):
+        shutil.copy2(SCRIPT.with_name(helper), script.parent)
     infer = root / "source/tests/infer"
     infer.mkdir(parents=True)
-    op = root / "source/build_tests/op/pt/libdeepmd_op_pt.so"
+    op = root / "dp_test/lib/libdeepmd_op_pt.so"
     op.parent.mkdir(parents=True)
     op.write_text("custom op from this build")
     c_api = root / "dp_test/lib/libdeepmd_c.so"
-    c_api.parent.mkdir(parents=True)
     c_api.touch()
     fake_package = tmp_path / "packages/deepmd"
     fake_package.mkdir(parents=True)
@@ -67,6 +73,16 @@ def build_tree(tmp_path):
         "import os\nfrom pathlib import Path\n"
         'SHARED_LIB_DIR = Path(os.environ["MOCK_SHARED_LIB_DIR"])\n'
     )
+    runtime = fake_package / "pt_expt/runtime"
+    runtime.mkdir(parents=True)
+    (runtime / "cxx_op.py").write_text(
+        "from deepmd.env import SHARED_LIB_DIR\n"
+        "def has_op(name):\n"
+        '    return name == "border_op" and (SHARED_LIB_DIR / "libdeepmd_op_pt.so").is_file()\n'
+    )
+    installed = tmp_path / "installed_ops"
+    installed.mkdir()
+    (installed / op.name).write_text("Python runtime")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     stub = f"""#!{sys.executable}
@@ -100,6 +116,7 @@ record = {{
     "name": name,
     "args": args,
     "ld": os.environ.get("LD_LIBRARY_PATH", ""),
+    "jobs": os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", ""),
     "gtest_output": os.environ.get("GTEST_OUTPUT", ""),
     "dpa1_ready": dpa1_ready.exists(),
     "dpa3_ready": dpa3_ready.exists() and dpa3_mpi_ready.exists(),
@@ -167,7 +184,8 @@ if name == "ctest":
         "MOCK_SPIN_DPA3_READY": str(infer / "deeppot_dpa3_spin.pt2"),
         "MOCK_SPIN_DPA3_MPI_READY": str(infer / "deeppot_dpa3_spin_mpi.pt2"),
         "MOCK_MODEL0_READY": str(infer / "deeppot_dpa_spin_md0.pt2"),
-        "MOCK_SHARED_LIB_DIR": str(tmp_path / "installed_ops"),
+        "MOCK_SHARED_LIB_DIR": str(installed),
+        "CMAKE_BUILD_PARALLEL_LEVEL": "1",
         "MOCK_FAIL": "",
         "MOCK_SCHEDULE_DIR": str(tmp_path / "schedule"),
         "MOCK_SCHEDULE_LOG": str(tmp_path / "schedule.jsonl"),
@@ -247,9 +265,13 @@ def test_default_still_builds_all_models_and_runs_ctest(build_tree):
     assert "BUILD_TESTING:BOOL=TRUE" in commands[0]["args"]
     assert "LAMMPS_VERSION=stable_22Jul2025_update2" in commands[0]["args"]
     assert [c["name"] for c in commands[:4]] == ["cmake", "cmake", "cmake", "python"]
-    assert commands[1]["args"][:2] == ["--build", "."]
+    assert commands[1]["args"] == ["--build", "."]
+    assert commands[1]["jobs"] == "1"
     assert commands[2]["args"] == ["--install", "."]
     check_ctest_report(root, commands[-1])
+    assert (
+        Path(commands[-1]["ld"].split(os.pathsep)[0]).resolve() == root / "dp_test/lib"
+    )
     assert set(generated_models(commands)) == MODELS
     assert len(generated_models(commands)) == len(MODELS) + 1
     assert generated_models(commands).count("gen_spin.py") == 2
@@ -272,7 +294,7 @@ def test_default_still_builds_all_models_and_runs_ctest(build_tree):
     assert not stale.exists()
     assert (
         Path(env["MOCK_SHARED_LIB_DIR"]) / "libdeepmd_op_pt.so"
-    ).read_text() == "custom op from this build"
+    ).read_text() == "Python runtime"
 
 
 @pytest.mark.parametrize("variant", ["cpu", "cuda"])
@@ -339,9 +361,9 @@ def test_build_only_installs_without_generating_models_or_running_ctest(
     assert stale.exists()
     assert not (root / "source/build_tests/generator-reports").exists()
     assert not (root / "source/build_tests/gtest-reports").exists()
-    assert (Path(env["MOCK_SHARED_LIB_DIR"]) / "libdeepmd_op_pt.so").exists() == (
-        pytorch == "TRUE"
-    )
+    assert all(c["name"] == "cmake" for c in commands)
+    installed_op = Path(env["MOCK_SHARED_LIB_DIR"]) / "libdeepmd_op_pt.so"
+    assert installed_op.read_text() == "Python runtime"
 
 
 def test_build_only_honors_explicit_lammps_version(
@@ -355,43 +377,43 @@ def test_build_only_honors_explicit_lammps_version(
     assert not generated_models(commands)
 
 
-def test_kokkos_models_reuse_build_and_preserve_other_fixtures(
-    build_tree: tuple[Path, Path, dict[str, str]],
+@pytest.mark.parametrize("failure", [pytest.param("", id="success"), *KOKKOS_MODELS])
+def test_kokkos_models_reuse_build_and_stop_on_failure(
+    build_tree: tuple[Path, Path, dict[str, str]], failure: str
 ) -> None:
-    root, _, _ = build_tree
+    root, _, env = build_tree
     infer = root / "source/tests/infer"
     keep = infer / "other_model.pt2"
-    keep.touch()
+    keep.write_text("unrelated fixture")
     stale = [
         infer / f"deeppot_dpa4c_long_range_compressed.{ext}"
         for ext in ("pt2", "pte", "expected")
     ]
     for path in stale:
         path.touch()
-    result, commands = run_script(build_tree, "--models-only=kokkos")
-    assert result.returncode == 0, result.stderr
-    assert [c["name"] for c in commands] == ["python", "python", "python"]
-    assert commands[0]["args"][0] == "-c"
-    assert generated_models(commands) == [
-        "gen_dpa4c_long_range.py",
-        "gen_dpa4c_canonical.py",
-    ]
-    assert commands[1]["args"][0] == "-u"
-    assert commands[1]["args"][2:] == ["--compressed-only"]
-    assert commands[2]["args"][0] == "-u"
-    assert commands[2]["args"][2:] == []
-    reports = generator_reports(root)
-    assert len(reports) == 2
-    assert {path.stem for path in reports} == {
-        "gen_dpa4c_long_range",
-        "gen_dpa4c_canonical",
-    }
-    assert {row["exit_status"] for row in reports.values()} == {"0"}
+
+    result, commands = run_script(build_tree, "--models-only=kokkos", MOCK_FAIL=failure)
+    assert result.returncode == (17 if failure else 0), result.stderr
+    assert all(c["name"] == "python" for c in commands)
+    installed_op = Path(env["MOCK_SHARED_LIB_DIR"]) / "libdeepmd_op_pt.so"
+    assert installed_op.read_text() == "Python runtime"
     assert not (root / "source/build_tests/gtest-reports").exists()
-    assert (
-        Path(commands[1]["ld"].split(os.pathsep)[0]).resolve() == root / "dp_test/lib"
+
+    models = list(KOKKOS_MODELS)
+    if failure:
+        models = models[: models.index(failure) + 1]
+    generators = (c for c in commands if c["args"][0] == "-u")
+    for command, model in zip(generators, models, strict=True):
+        mode, script, *flags = command["args"]
+        assert mode == "-u"
+        assert Path(script).resolve() == infer / model
+        assert flags == KOKKOS_MODELS[model]
+        assert command["ld"].split(os.pathsep)[0] == env["MOCK_SHARED_LIB_DIR"]
+    reports = generator_reports(root)
+    assert sorted((p.stem, row["exit_status"]) for p, row in reports.items()) == sorted(
+        (Path(model).stem, "17" if model == failure else "0") for model in models
     )
-    assert keep.exists()
+    assert keep.read_text() == "unrelated fixture"
     assert not any(path.exists() for path in stale)
 
 
@@ -406,7 +428,7 @@ def test_kokkos_models_reject_missing_cuda_or_pytorch(build_tree, override):
 
 @pytest.mark.parametrize(
     "missing",
-    ["dp_test/lib/libdeepmd_c.so", "source/build_tests/op/pt/libdeepmd_op_pt.so"],
+    ["dp_test/lib/libdeepmd_c.so", "dp_test/lib/libdeepmd_op_pt.so"],
 )
 def test_kokkos_models_require_the_existing_build(build_tree, missing):
     root, _, _ = build_tree
@@ -414,6 +436,15 @@ def test_kokkos_models_require_the_existing_build(build_tree, missing):
     result, commands = run_script(build_tree, "--models-only=kokkos")
     assert result.returncode != 0
     assert not commands
+
+
+def test_missing_python_operator_stops_before_generation(build_tree):
+    _, _, env = build_tree
+    (Path(env["MOCK_SHARED_LIB_DIR"]) / "libdeepmd_op_pt.so").unlink()
+    result, commands = run_script(build_tree, "--models-only=kokkos")
+    assert result.returncode != 0
+    assert "C++ fixtures require" in result.stderr
+    assert not generated_models(commands)
 
 
 @pytest.mark.parametrize(
@@ -443,20 +474,6 @@ def test_default_propagates_generator_failures(build_tree, model):
     if model in {"gen_dpa2.py", "gen_dpa3.py", "gen_dpa4.py"}:
         assert "gen_fparam_aparam.py" not in generated_models(commands)
         assert "gen_corrupt_with_comm.py" not in generated_models(commands)
-
-
-@pytest.mark.parametrize("model", ["gen_dpa4c_long_range.py", "gen_dpa4c_canonical.py"])
-def test_kokkos_models_propagate_generator_failure(
-    build_tree: tuple[Path, Path, dict[str, str]], model: str
-) -> None:
-    root, _, _ = build_tree
-    result, _ = run_script(build_tree, "--models-only=kokkos", MOCK_FAIL=model)
-    assert result.returncode == 17
-    reports = {path.stem: row for path, row in generator_reports(root).items()}
-    assert len(reports) == (1 if model == "gen_dpa4c_long_range.py" else 2)
-    assert reports[Path(model).stem]["exit_status"] == "17"
-    if model == "gen_dpa4c_canonical.py":
-        assert reports["gen_dpa4c_long_range"]["exit_status"] == "0"
 
 
 @pytest.mark.parametrize(

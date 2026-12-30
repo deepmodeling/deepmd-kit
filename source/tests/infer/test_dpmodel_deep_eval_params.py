@@ -9,7 +9,7 @@ import pytest
 from deepmd.dpmodel.model.model import (
     get_model,
 )
-from deepmd.dpmodel.utils.serialization import (
+from deepmd.dpmodel.serialization import (
     save_dp_model,
 )
 from deepmd.infer import (
@@ -111,33 +111,6 @@ def _assert_outputs_equal(actual: dict, expected: dict) -> None:
 
 
 @pytest.mark.parametrize("auto_batch_size", [False, len(ATOM_TYPES)])
-def test_shared_fparam_is_tiled_before_batching(
-    model_file: str, auto_batch_size: bool | int
-) -> None:
-    """A single frame-parameter vector applies to every input frame."""
-    full_aparam = np.tile(APARAM_PER_ATOM, (NFRAMES, 1, 1))
-    # Evaluate shorthand first on a fresh batcher. On GPU, a successful
-    # reference call would otherwise grow the batch size and remove the split
-    # this regression is intended to exercise.
-    actual = _backend(model_file, auto_batch_size).eval(
-        COORDS,
-        BOXES,
-        ATOM_TYPES,
-        fparam=FPARAM.tolist(),
-        aparam=full_aparam,
-    )
-    expected = _backend(model_file, auto_batch_size=False).eval(
-        COORDS,
-        BOXES,
-        ATOM_TYPES,
-        fparam=np.tile(FPARAM, (NFRAMES, 1)),
-        aparam=full_aparam,
-    )
-
-    _assert_outputs_equal(actual, expected)
-
-
-@pytest.mark.parametrize("auto_batch_size", [False, len(ATOM_TYPES)])
 @pytest.mark.parametrize(
     ("shared_aparam", "full_aparam"),
     [
@@ -152,26 +125,26 @@ def test_shared_fparam_is_tiled_before_batching(
     ],
     ids=("per-atom", "all-atoms"),
 )
-def test_shared_aparam_is_tiled_before_batching(
+def test_shared_parameters_are_tiled_before_batching(
     model_file: str,
     auto_batch_size: bool | int,
     shared_aparam: np.ndarray,
     full_aparam: np.ndarray,
 ) -> None:
-    """Both documented atomic-parameter shorthand forms are frame-major."""
-    full_fparam = np.tile(FPARAM, (NFRAMES, 1))
+    """Frame and atomic shorthand expand before any automatic batch split."""
+    # A fresh batcher keeps the split independent of any reference evaluation.
     actual = _backend(model_file, auto_batch_size).eval(
         COORDS,
         BOXES,
         ATOM_TYPES,
-        fparam=full_fparam,
+        fparam=FPARAM.tolist(),
         aparam=shared_aparam,
     )
     expected = _backend(model_file, auto_batch_size=False).eval(
         COORDS,
         BOXES,
         ATOM_TYPES,
-        fparam=full_fparam,
+        fparam=np.tile(FPARAM, (NFRAMES, 1)),
         aparam=full_aparam,
     )
 

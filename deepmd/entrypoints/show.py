@@ -1,21 +1,67 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
+from collections.abc import (
+    Callable,
+)
+from contextlib import (
+    nullcontext,
+)
+from copy import (
+    copy,
+)
 from typing import (
     Any,
 )
 
-from deepmd.infer.deep_eval import (
-    DeepEval,
+from deepmd.backend.backend import (
+    Backend,
 )
-from deepmd.utils.econf_embd import (
-    sort_element_type,
-)
-from deepmd.utils.model_branch_dict import (
+from deepmd.config.branches import (
     OrderedDictTableWrapper,
     get_model_dict,
 )
+from deepmd.dpmodel.elements.configuration import (
+    sort_element_type,
+)
+from deepmd.dpmodel.output_def import (
+    FittingOutputDef,
+    ModelOutputDef,
+)
+from deepmd.infer.deep_eval import (
+    DeepEval,
+    DeepEvalBackend,
+)
+from deepmd.pretrained.registry import (
+    resolve_model_source,
+)
 
 log = logging.getLogger(__name__)
+
+
+def _head_loader(filename: str) -> Callable[[str | int], DeepEval | DeepEvalBackend]:
+    """Bind inspection to one source, sharing checkpoint weights across heads."""
+    source = resolve_model_source(str(filename))
+    if not source.endswith(".pt"):
+        return lambda head: DeepEval(source, head=head)
+
+    from deepmd.pt_expt.checkpoint import (
+        CheckpointPath,
+    )
+
+    checkpoint = CheckpointPath(source)
+    evaluator = Backend.detect_backend_by_model(checkpoint)().deep_eval
+
+    def load(head: str | int) -> DeepEvalBackend:
+        # Each evaluator consumes its own path. A shallow copy shares the
+        # probed model state without retaining optimizer state or copying tensors.
+        return evaluator(
+            copy(checkpoint),
+            ModelOutputDef(FittingOutputDef([])),
+            head=head,
+            no_jit=True,
+        )
+
+    return load
 
 
 def show(
@@ -24,142 +70,109 @@ def show(
     ATTRIBUTES: list[str],
     **kwargs: Any,
 ) -> None:
-    model = DeepEval(INPUT, head=0)
-    model_params = model.get_model_def_script()
-    model_is_multi_task = "model_dict" in model_params
-    log.info("This is a multitask model") if model_is_multi_task else log.info(
-        "This is a singletask model"
-    )
+    load = _head_loader(INPUT)
+    with load(0) as model:
+        model_params = model.get_model_def_script()
+        _show_definition(model, model_params, ATTRIBUTES)
+        if "observed-type" in ATTRIBUTES or "serialization-tree" in ATTRIBUTES:
+            _show_heads(model, model_params, load, ATTRIBUTES)
 
-    if "model-branch" in ATTRIBUTES:
-        #  The model must be multitask mode
-        if not model_is_multi_task:
+
+def _show_definition(
+    model: DeepEval | DeepEvalBackend,
+    model_params: dict[str, Any],
+    attributes: list[str],
+) -> None:
+    branches = model_params.get("model_dict")
+    task = "multitask" if branches is not None else "singletask"
+    log.info("This is a %s model", task)
+
+    if "model-branch" in attributes:
+        if branches is None:
             raise RuntimeError(
                 "The 'model-branch' option requires a multitask model."
                 " The provided model does not meet this criterion."
             )
-        model_branches = list(model_params["model_dict"].keys())
-        model_branches += ["RANDOM"]
-        _, model_branch_dict = get_model_dict(model_params["model_dict"])
+        _, details = get_model_dict(branches)
         log.info(
-            f"Available model branches are {model_branches}, "
-            f"where 'RANDOM' means using a randomly initialized fitting net."
+            "Available model branches are %s, "
+            "where 'RANDOM' means using a randomly initialized fitting net.",
+            [*branches, "RANDOM"],
         )
         log.info(
-            "Detailed information: \n"
-            + OrderedDictTableWrapper(model_branch_dict).as_table()
+            "Detailed information: \n%s", OrderedDictTableWrapper(details).as_table()
         )
-    if "type-map" in ATTRIBUTES:
-        if model_is_multi_task:
-            model_branches = list(model_params["model_dict"].keys())
-            for branch in model_branches:
-                type_map = model_params["model_dict"][branch]["type_map"]
-                log.info(f"The type_map of branch {branch} is {type_map}")
-        elif "type_map" in model_params:
-            type_map = model_params["type_map"]
-            log.info(f"The type_map is {type_map}")
-        else:
-            type_map = model.get_type_map()
-            log.info(f"The type_map is {type_map}")
-    if "descriptor" in ATTRIBUTES:
-        if model_is_multi_task:
-            model_branches = list(model_params["model_dict"].keys())
-            for branch in model_branches:
-                descriptor = model_params["model_dict"][branch]["descriptor"]
-                log.info(f"The descriptor parameter of branch {branch} is {descriptor}")
-        elif "descriptor" in model_params:
-            descriptor = model_params["descriptor"]
-            log.info(f"The descriptor parameter is {descriptor}")
+
+    for option, key, label in (
+        ("type-map", "type_map", "type_map"),
+        ("descriptor", "descriptor", "descriptor parameter"),
+        ("fitting-net", "fitting_net", "fitting_net parameter"),
+    ):
+        if option not in attributes:
+            continue
+        if branches is not None:
+            for branch, params in branches.items():
+                log.info("The %s of branch %s is %s", label, branch, params[key])
+        elif key in model_params:
+            log.info("The %s is %s", label, model_params[key])
+        elif key == "type_map":
+            log.info("The type_map is %s", model.get_type_map())
         else:
             log.warning(
-                "Descriptor parameters not available "
-                "(model was not frozen with training config)."
+                "%s parameters not available "
+                "(model was not frozen with training config).",
+                option.replace("-", " ").capitalize(),
             )
-    if "fitting-net" in ATTRIBUTES:
-        if model_is_multi_task:
-            model_branches = list(model_params["model_dict"].keys())
-            for branch in model_branches:
-                fitting_net = model_params["model_dict"][branch]["fitting_net"]
-                log.info(
-                    f"The fitting_net parameter of branch {branch} is {fitting_net}"
-                )
-        elif "fitting_net" in model_params:
-            fitting_net = model_params["fitting_net"]
-            log.info(f"The fitting_net parameter is {fitting_net}")
-        else:
-            log.warning(
-                "Fitting net parameters not available "
-                "(model was not frozen with training config)."
-            )
-    if "size" in ATTRIBUTES:
+
+    if "size" in attributes:
         size_dict = model.get_model_size()
-        log_prefix = " for a single branch model" if model_is_multi_task else ""
-        log.info(f"Parameter counts{log_prefix}:")
-        for k in sorted(size_dict):
-            log.info(f"Parameters in {k}: {size_dict[k]:,}")
+        suffix = " for a single branch model" if branches is not None else ""
+        log.info("Parameter counts%s:", suffix)
+        for key in sorted(size_dict):
+            log.info("Parameters in %s: %s", key, f"{size_dict[key]:,}")
 
-    if "observed-type" in ATTRIBUTES:
-        if model_is_multi_task:
-            log.info("The observed types for each branch: ")
-            total_observed_types_list = []
-            model_branches = list(model_params["model_dict"].keys())
-            for branch in model_branches:
-                if (
-                    model_params["model_dict"][branch]
-                    .get("info", {})
-                    .get("observed_type", None)
-                    is not None
-                ):
-                    observed_type_list = model_params["model_dict"][branch]["info"][
-                        "observed_type"
-                    ]
-                    observed_types = {
-                        "type_num": len(observed_type_list),
-                        "observed_type": observed_type_list,
-                    }
-                else:
-                    tmp_model = DeepEval(INPUT, head=branch, no_jit=True)
-                    observed_types = tmp_model.get_observed_types()
-                log.info(
-                    f"{branch}: Number of observed types: {observed_types['type_num']} "
-                )
-                log.info(
-                    f"{branch}: Observed types: {observed_types['observed_type']} "
-                )
-                total_observed_types_list += [
-                    tt
-                    for tt in observed_types["observed_type"]
-                    if tt not in total_observed_types_list
-                ]
-            log.info(
-                f"TOTAL number of observed types in the model: {len(total_observed_types_list)} "
-            )
-            log.info(
-                f"TOTAL observed types in the model: {sort_element_type(total_observed_types_list)} "
-            )
-        else:
-            log.info("The observed types for this model: ")
-            observed_type_list = model_params.get("info", {}).get("observed_type")
-            if observed_type_list is not None:
-                observed_types = {
-                    "type_num": len(observed_type_list),
-                    "observed_type": observed_type_list,
-                }
-            else:
-                observed_types = model.get_observed_types()
-            log.info(f"Number of observed types: {observed_types['type_num']} ")
-            log.info(f"Observed types: {observed_types['observed_type']} ")
 
-    if "serialization-tree" in ATTRIBUTES:
-        from deepmd.dpmodel.utils.serialization import (
+def _show_heads(
+    first: DeepEval | DeepEvalBackend,
+    model_params: dict[str, Any],
+    load: Callable[[str | int], DeepEval | DeepEvalBackend],
+    attributes: list[str],
+) -> None:
+    """Inspect each head once and retain only display text for the tree section."""
+    show_observed = "observed-type" in attributes
+    show_tree = "serialization-tree" in attributes
+    branches = model_params.get("model_dict")
+    if show_observed:
+        scope = "each branch" if branches is not None else "this model"
+        log.info("The observed types for %s: ", scope)
+    if show_tree:
+        from deepmd.dpmodel.serialization import (
             Node,
         )
 
-        if model_is_multi_task:
-            for branch in model_params["model_dict"]:
-                branch_model = DeepEval(INPUT, head=branch)
-                root = Node.deserialize(branch_model.serialize())
-                log.info("Model serialization tree of branch %s:\n%s", branch, root)
-        else:
-            root = Node.deserialize(model.serialize())
-            log.info("Model serialization tree:\n%s", root)
+    total: list[str] = []
+    trees = {}
+    definitions = branches if branches is not None else {None: model_params}
+    for index, (branch, params) in enumerate(definitions.items()):
+        observed = (
+            params.get("info", {}).get("observed_type") if show_observed else None
+        )
+        if show_tree or observed is None:
+            with nullcontext(first) if index == 0 else load(branch) as model:
+                if show_observed and observed is None:
+                    observed = model.get_observed_types()["observed_type"]
+                if show_tree:
+                    trees[branch] = str(Node.deserialize(model.serialize()))
+        if show_observed:
+            prefix = f"{branch}: " if branch is not None else ""
+            log.info("%sNumber of observed types: %d ", prefix, len(observed))
+            log.info("%sObserved types: %s ", prefix, observed)
+            total.extend(observed)
+
+    if show_observed and branches is not None:
+        elements = sort_element_type(list(dict.fromkeys(total)))
+        log.info("TOTAL number of observed types in the model: %d ", len(elements))
+        log.info("TOTAL observed types in the model: %s ", elements)
+    for branch, tree in trees.items():
+        suffix = f" of branch {branch}" if branch is not None else ""
+        log.info("Model serialization tree%s:\n%s", suffix, tree)

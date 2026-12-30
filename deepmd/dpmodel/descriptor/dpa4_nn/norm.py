@@ -233,6 +233,7 @@ class EquivariantRMSNorm(NativeOP):
         in_dtype = x.dtype
         x = xp.astype(x, get_xp_precision(xp, self.precision))
         scalar_mask = xp_asarray_nodetach(xp, self.scalar_mask, device=device)
+        balance_weight = xp_asarray_nodetach(xp, self.balance_weight, device=device)
 
         # === Step 1. Center the scalar row ===
         # (N, 1, F, 1) channel mean of the l=0 row, read and subtracted through
@@ -243,7 +244,6 @@ class EquivariantRMSNorm(NativeOP):
         x = x - scalar_mean * scalar_mask
 
         # === Step 2. Compute a shared degree-balanced RMS ===
-        balance_weight = xp_asarray_nodetach(xp, self.balance_weight, device=device)
         mean_variance = xp.sum((x * x) * balance_weight[:, None, None], axis=(1, 3))
         inv_rms = 1.0 / xp.sqrt(mean_variance + self.eps)
         inv_rms = inv_rms[:, None, :, None]  # (N, 1, F, 1)

@@ -19,4 +19,4 @@ from deepmd.jax.descriptor.base_descriptor import (
 @BaseDescriptor.register("hybrid")
 @flax_module
 class DescrptHybrid(DescrptHybridDP):
-    pass
+    _descriptor_base = BaseDescriptor

@@ -24,7 +24,7 @@ from deepmd.dpmodel.array_api import (
     xp_add_at,
     xp_maximum_at,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     softplus_t,
 )
 

@@ -48,16 +48,13 @@ from einops import (
     rearrange,
 )
 
-from deepmd.dpmodel.utils import EnvMat as DPEnvMat
-from deepmd.dpmodel.utils.seed import (
+from deepmd.config.bridging import (
+    DEFAULT_SUPPORT,
+    drop_retired_descriptor_options,
+)
+from deepmd.dpmodel.neighbor.env_mat import EnvMat as DPEnvMat
+from deepmd.dpmodel.nn.seed import (
     child_seed,
-)
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.env import (
-    PRECISION_DICT,
-    RESERVED_PRECISION_DICT,
 )
 from deepmd.pt.utils.exclude_mask import (
     PairExcludeMask,
@@ -69,12 +66,19 @@ from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
     use_amp_infer,
 )
-from deepmd.pt_expt.utils.contact_clamp import (
+from deepmd.pt_expt.neighbor.contact_clamp import (
     ContactClamp,
 )
-from deepmd.utils.bridging import (
-    DEFAULT_SUPPORT,
-    drop_retired_descriptor_options,
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
+    PRECISION_DICT,
+    RESERVED_PRECISION_DICT,
+)
+from deepmd.pt_expt.train.spin_finetune import (
+    _expanded_dpa4_state,
+    _expanded_spin_state,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -118,7 +122,7 @@ if TYPE_CHECKING:
         Generator,
     )
 
-    from deepmd.utils.data_system import (
+    from deepmd.data.system import (
         DeepmdDataSystem,
     )
     from deepmd.utils.path import (
@@ -127,27 +131,29 @@ if TYPE_CHECKING:
 
 
 def _reject_exportable_options(options: dict[str, Any]) -> None:
-    """
-    Refuse the descriptor options that only the exportable backend implements.
+    """Reject DPA4 options implemented by the pt_expt backend only.
 
-    Parameters
-    ----------
-    options : dict[str, Any]
-        Descriptor options, as constructor keywords or as the input section.
+    The PyTorch backend implements the base DPA4 architecture
+    (``dpa4-*-v20260911``). Options implemented only in ``pt_expt`` are
+    accepted at their neutral defaults so normalized configs load cleanly,
+    and rejected explicitly when enabled.
 
     Raises
     ------
     NotImplementedError
-        If a per-block ``rcut`` or ``mixing_layers`` list, a ``density_floor``,
-        ``readout_norm``, a ``readout_kmax``, ``parity`` without native spin,
-        or a mixture of experts (``moe``) is requested.
+        If any exportable-only option is requested.
     """
+    from deepmd.dpmodel.descriptor.dpa4 import (
+        unsupported_pt_expt_only_dpa4_options,
+    )
+
     layers = options.get("so2_layers")
     if layers is None:
         layers = options.get("mixing_layers")
     requested = {
         "rcut": isinstance(options.get("rcut"), (list, tuple)),
         "mixing_layers": isinstance(layers, (list, tuple)),
+        "ffn_blocks": isinstance(options.get("ffn_blocks"), (list, tuple)),
         "density_floor": options.get("density_floor") is not None,
         "readout_norm": bool(options.get("readout_norm")),
         "parity": bool(options.get("parity")) and options.get("use_spin") is None,
@@ -155,6 +161,7 @@ def _reject_exportable_options(options: dict[str, Any]) -> None:
         "moe": options.get("moe") is not None,
     }
     refused = [name for name, value in requested.items() if value]
+    refused.extend(unsupported_pt_expt_only_dpa4_options(options))
     if refused:
         raise NotImplementedError(
             f"The DPA4 options {refused} are implemented by the pt_expt backend "
@@ -468,12 +475,12 @@ class DescrptSeZM(BaseDescriptor, nn.Module):
         Fraction of each pair's data edge at and below which the separation the
         descriptor reads is frozen; ``None`` reads every separation unchanged.
         The bridging composition sets it beside its analytical potential (see
-        :class:`~deepmd.dpmodel.utils.contact_clamp.ContactClamp`), and it needs
+        :class:`~deepmd.dpmodel.neighbor.contact_clamp.ContactClamp`), and it needs
         a ``type_map`` of element symbols.
     contact_support
         Rank, counted from the smallest, of the distinct per-frame shortest
         separation of a pair that becomes its data edge (see
-        :class:`~deepmd.dpmodel.utils.contact_clamp.ContactClamp`).
+        :class:`~deepmd.dpmodel.neighbor.contact_clamp.ContactClamp`).
     add_chg_spin_ebd
         If True, add frame-level charge/spin condition embedding to scalar type
         features before edge features are built.
@@ -570,19 +577,32 @@ class DescrptSeZM(BaseDescriptor, nn.Module):
         readout_kmax: int | None = None,
         parity: bool = False,
         moe: dict[str, Any] | None = None,
+        **exportable_options: Any,
     ) -> None:
         super().__init__()
+        from deepmd.dpmodel.descriptor.dpa4 import (
+            PT_EXPT_ONLY_DPA4_DEFAULTS,
+        )
+
+        unknown = set(exportable_options) - PT_EXPT_ONLY_DPA4_DEFAULTS.keys()
+        if unknown:
+            raise TypeError(
+                f"DescrptSeZM.__init__() got unexpected keyword argument(s): {sorted(unknown)}"
+            )
         _reject_exportable_options(
             {
                 "rcut": rcut,
+                "basis_type": basis_type,
                 "mixing_layers": mixing_layers,
                 "so2_layers": so2_layers,
+                "ffn_blocks": ffn_blocks,
                 "density_floor": density_floor,
                 "readout_norm": readout_norm,
                 "readout_kmax": readout_kmax,
                 "parity": parity,
                 "use_spin": use_spin,
                 "moe": moe,
+                **exportable_options,
             }
         )
 
@@ -1603,15 +1623,13 @@ class DescrptSeZM(BaseDescriptor, nn.Module):
         nf, n_per_frame = extended_atype.shape[:2]
         parallel = comm_dict is not None
         if parallel:
-            # The border exchange and the owned-atom read-out assume one MPI
-            # rank's single-frame extended layout (LAMMPS, the with-comm export
-            # trace, and the parity tests all provide it). nf > 1 would silently
-            # mix frames into wrong forces, so it is rejected outright.
+            # Border exchange and the owned-atom read-out use the single-frame
+            # extended layout of one MPI rank. Batches would mix frames.
             if nf != 1:
                 raise ValueError("parallel `comm_dict` inference requires nf == 1")
             # Imported lazily so plain pt inference never pulls the custom-op
             # registration module onto its import path.
-            from deepmd.pt_expt.utils.comm import (
+            from deepmd.pt_expt.execution.communication import (
                 ensure_comm_registered,
             )
 
@@ -2178,16 +2196,7 @@ class DescrptSeZM(BaseDescriptor, nn.Module):
         torch.Tensor
             Boolean mask with shape (E,), True means keep.
         """
-        if self.emask.no_exclusion:
-            return torch.ones_like(src, dtype=torch.bool, device=src.device)
-        type_i = atype_flat.index_select(0, dst)
-        type_j = atype_flat.index_select(0, src)
-        type_i = torch.where(type_i >= 0, type_i, self.ntypes)
-        type_j = torch.where(type_j >= 0, type_j, self.ntypes)
-        type_ij = type_i * (self.ntypes + 1) + type_j
-        type_mask = self.emask.type_mask.to(device=atype_flat.device)
-        keep = type_mask.index_select(0, type_ij.to(dtype=torch.long))
-        return keep.to(dtype=torch.bool)
+        return self.emask.edge_mask(atype_flat, src, dst)
 
     @staticmethod
     def _broadcast_grid_setting(
@@ -2475,6 +2484,10 @@ class DescrptSeZM(BaseDescriptor, nn.Module):
     def get_type_map(self) -> list[str]:
         return self.type_map if self.type_map is not None else []
 
+    def requires_full_neighbor_list(self) -> bool:
+        """Every neighbor inside the cutoff contributes independently of ``sel``."""
+        return True
+
     def supports_native_spin(self) -> bool:
         """SeZM accepts per-atom ``spin`` vectors (native magnetic conditioning)."""
         return True
@@ -2519,17 +2532,7 @@ class DescrptSeZM(BaseDescriptor, nn.Module):
         return True
 
     def has_message_passing_across_ranks(self) -> bool:
-        """SeZM reads ghost-neighbour features at every interaction block.
-
-        A domain-decomposed run must exchange them through ``border_op``, so
-        multi-rank inference always needs the with-comm exchange. Whether
-        multi-rank is POSSIBLE at all is :meth:`supports_edge_parallel`,
-        which is ``True`` for every configuration.
-        """
-        return True
-
-    def supports_edge_parallel(self) -> bool:
-        """Multi-rank inference is supported for every SeZM configuration."""
+        """Each interaction block reads ghost features from neighboring ranks."""
         return True
 
     def need_sorted_nlist_for_lower(self) -> bool:
@@ -2930,3 +2933,6 @@ class DescrptSeZM(BaseDescriptor, nn.Module):
             error_msgs,
         )
         self.version = float(self.version_tensor.item())
+
+
+_expanded_spin_state.register(DescrptSeZM, _expanded_dpa4_state)

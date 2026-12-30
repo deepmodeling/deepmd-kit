@@ -1,12 +1,8 @@
 #include <math.h>
 
-#if GOOGLE_CUDA
-#include <mutex>
-#include <unordered_map>
-#endif
-
 #include "device.h"
 #include "tabulate.h"
+#include "tabulate_gpu.cuh"
 
 #define MM 4
 #define KK 4
@@ -310,7 +306,10 @@ __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
   GPU_DYNAMIC_SHARED_MEM_DECL(int, _data)
 #endif
   const int_64 block_idx = blockIdx.x;  // nloc
-  const int thread_idx = threadIdx.x;   // last_layer_size
+  const int thread_idx = blockIdx.y * blockDim.x + threadIdx.x;
+  if (thread_idx >= last_layer_size) {
+    return;
+  }
   FPTYPE ago = GpuShuffleSync(0xffffffff, em_x[block_idx * nnei + nnei - 1], 0);
   bool unloop = false;
   int breakpoint = nnei - 1;
@@ -526,7 +525,10 @@ __global__ void tabulate_fusion_se_a_grad_grad_fifth_order_polynomial(
   bool enable_se_atten = two_embed != nullptr;
   GPU_DYNAMIC_SHARED_MEM_DECL(int, _data);
   const int_64 block_idx = blockIdx.x;  // nloc
-  const int thread_idx = threadIdx.x;   // last_layer_size
+  const int thread_idx = blockIdx.y * blockDim.x + threadIdx.x;
+  if (thread_idx >= last_layer_size) {
+    return;
+  }
   FPTYPE ago = GpuShuffleSync(0xffffffff, em_x[block_idx * nnei + nnei - 1], 0);
   bool unloop = false;
   int breakpoint = nnei - 1;
@@ -1082,140 +1084,350 @@ __global__ void tabulate_fusion_se_r_grad_grad_fifth_order_polynomial(
   }
 }
 
-template <typename FPTYPE, int MTILE>
-void launch_tabulate_fusion_se_a(FPTYPE* out,
-                                 const FPTYPE* table,
-                                 const FPTYPE* table_info,
-                                 const FPTYPE* em_x,
-                                 const FPTYPE* em,
-                                 const FPTYPE* two_embed,
-                                 const int nloc,
-                                 const int nnei,
-                                 const int last_layer_size,
-                                 const bool is_sorted) {
-  tabulate_fusion_se_a_fifth_order_polynomial<FPTYPE, MTILE, KK>
+namespace deepmd {
+namespace detail {
+
+namespace {
+
+// Each column accumulates its own basis vector. CUDA keeps that vector in
+// registers, so one block per row can exceed the register file for a wide
+// table. ROCm shares the full row and requires every lane at its barrier.
+struct SeAColumnLaunch {
 #if GOOGLE_CUDA
-      <<<nloc, last_layer_size>>>
+  SeAColumnLaunch(int nloc, int width, size_t)
+      : grid(nloc, (width + TPB - 1) / TPB),
+        threads(width < TPB ? width : TPB),
+        shared_bytes(0) {}
 #elif TENSORFLOW_USE_ROCM
-      <<<nloc, last_layer_size, sizeof(FPTYPE) * MTILE * last_layer_size>>>
-#else
-#error "should not touch here"
+  SeAColumnLaunch(int nloc, int width, size_t column_bytes)
+      : grid(nloc), threads(width), shared_bytes(width * column_bytes) {}
 #endif
-      (out, table, em_x, em, two_embed, table_info[0], table_info[1],
-       table_info[2], table_info[3], table_info[4], nnei, last_layer_size,
-       is_sorted);
+
+  dim3 grid;
+  int threads;
+  size_t shared_bytes;
+};
+
+}  // namespace
+
+template <typename FPTYPE>
+template <int MTILE>
+void TabulateSeAGpu<FPTYPE>::launch_forward(FPTYPE* out) const {
+  const SeAColumnLaunch launch(nloc, last_layer_size, sizeof(FPTYPE) * MTILE);
+  tabulate_fusion_se_a_fifth_order_polynomial<FPTYPE, MTILE, KK>
+      <<<launch.grid, launch.threads, launch.shared_bytes, stream>>>(
+          out, table, em_x, em, two_embed, table_info[0], table_info[1],
+          table_info[2], table_info[3], table_info[4], nnei, last_layer_size,
+          is_sorted);
 }
 
 #if GOOGLE_CUDA
 namespace {
 
-struct CudaSharedMemoryLimits {
-  size_t standard;
-  size_t opt_in;
-};
-
-CudaSharedMemoryLimits get_cuda_shared_memory_limits(const int device) {
-  static std::mutex cache_mutex;
-  static std::unordered_map<int, CudaSharedMemoryLimits> cache;
-  std::lock_guard<std::mutex> lock(cache_mutex);
-  const auto cached = cache.find(device);
-  if (cached != cache.end()) {
-    return cached->second;
+// The static breakpoint also consumes shared memory. The compiler controls its
+// alignment, so the runtime attributes determine the usable dynamic capacity.
+template <typename Kernel>
+bool can_cache_gradient(Kernel kernel, size_t bytes) {
+  cudaFuncAttributes attributes;
+  DPErrcheck(cudaFuncGetAttributes(&attributes, kernel));
+  if (bytes <= static_cast<size_t>(attributes.maxDynamicSharedSizeBytes)) {
+    return true;
   }
-
-  cudaDeviceProp properties;
-  DPErrcheck(cudaGetDeviceProperties(&properties, device));
-  const CudaSharedMemoryLimits limits{
-      properties.sharedMemPerBlock,
-      properties.sharedMemPerBlockOptin,
-  };
-  cache.emplace(device, limits);
-  return limits;
+  int device = 0;
+  int limit = 0;
+  DPErrcheck(cudaGetDevice(&device));
+  DPErrcheck(cudaDeviceGetAttribute(
+      &limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+  if (bytes + attributes.sharedSizeBytes > static_cast<size_t>(limit)) {
+    return false;
+  }
+  // All widths opt into the same capacity. Concurrent launches on the same
+  // device therefore cannot lower one another's dynamic allowance.
+  DPErrcheck(cudaFuncSetAttribute(
+      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+      static_cast<int>(limit - attributes.sharedSizeBytes)));
+  return true;
 }
 
 }  // namespace
 #endif
 
-template <typename FPTYPE, int MTILE>
-void launch_tabulate_fusion_se_a_grad(FPTYPE* dy_dem_x,
-                                      FPTYPE* dy_dem,
-                                      FPTYPE* dy_dtwo,
-                                      const FPTYPE* table,
-                                      const FPTYPE* table_info,
-                                      const FPTYPE* em_x,
-                                      const FPTYPE* em,
-                                      const FPTYPE* two_embed,
-                                      const FPTYPE* dy,
-                                      const int nloc,
-                                      const int nnei,
-                                      const int last_layer_size,
-                                      const bool is_sorted) {
-#if GOOGLE_CUDA
+template <typename FPTYPE>
+template <int MTILE>
+void TabulateSeAGpu<FPTYPE>::launch_grad(FPTYPE* dy_dem_x,
+                                         FPTYPE* dy_dem,
+                                         FPTYPE* dy_dtwo,
+                                         const FPTYPE* dy) const {
   const size_t shared_memory = sizeof(FPTYPE) * MTILE * last_layer_size;
-  int device = 0;
-  DPErrcheck(cudaGetDevice(&device));
-  const CudaSharedMemoryLimits limits = get_cuda_shared_memory_limits(device);
-  const size_t shared_memory_limit =
-      limits.standard > limits.opt_in ? limits.standard : limits.opt_in;
-  if (shared_memory <= shared_memory_limit) {
-    auto kernel =
-        tabulate_fusion_se_a_grad_fifth_order_polynomial<FPTYPE, MTILE, KK,
-                                                         true>;
-    if (shared_memory > limits.standard) {
-      DPErrcheck(cudaFuncSetAttribute(
-          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-          static_cast<int>(shared_memory)));
-    }
-    kernel<<<nloc, KK * WARP_SIZE, shared_memory>>>(
-        dy_dem_x, dy_dem, dy_dtwo, table, em_x, em, two_embed, dy,
-        table_info[0], table_info[1], table_info[2], table_info[3],
-        table_info[4], nnei, last_layer_size, is_sorted);
-  } else {
+#if GOOGLE_CUDA
+  auto kernel =
+      tabulate_fusion_se_a_grad_fifth_order_polynomial<FPTYPE, MTILE, KK, true>;
+  if (!can_cache_gradient(kernel, shared_memory)) {
     tabulate_fusion_se_a_grad_fifth_order_polynomial<FPTYPE, MTILE, KK, false>
-        <<<nloc, KK * WARP_SIZE>>>(dy_dem_x, dy_dem, dy_dtwo, table, em_x, em,
-                                   two_embed, dy, table_info[0], table_info[1],
-                                   table_info[2], table_info[3], table_info[4],
-                                   nnei, last_layer_size, is_sorted);
+        <<<nloc, KK * WARP_SIZE, 0, stream>>>(
+            dy_dem_x, dy_dem, dy_dtwo, table, em_x, em, two_embed, dy,
+            table_info[0], table_info[1], table_info[2], table_info[3],
+            table_info[4], nnei, last_layer_size, is_sorted);
+    return;
   }
-#elif TENSORFLOW_USE_ROCM
+#endif
   tabulate_fusion_se_a_grad_fifth_order_polynomial<FPTYPE, MTILE, KK, true>
-      <<<nloc, KK * WARP_SIZE, sizeof(FPTYPE) * MTILE * last_layer_size>>>(
+      <<<nloc, KK * WARP_SIZE, shared_memory, stream>>>(
           dy_dem_x, dy_dem, dy_dtwo, table, em_x, em, two_embed, dy,
           table_info[0], table_info[1], table_info[2], table_info[3],
           table_info[4], nnei, last_layer_size, is_sorted);
-#else
-#error "should not touch here"
-#endif
 }
 
-template <typename FPTYPE, int MTILE>
-void launch_tabulate_fusion_se_a_grad_grad(FPTYPE* dz_dy,
-                                           const FPTYPE* table,
-                                           const FPTYPE* table_info,
-                                           const FPTYPE* em_x,
-                                           const FPTYPE* em,
-                                           const FPTYPE* two_embed,
-                                           const FPTYPE* dz_dy_dem_x,
-                                           const FPTYPE* dz_dy_dem,
-                                           const FPTYPE* dz_dy_dtwo,
-                                           const int nloc,
-                                           const int nnei,
-                                           const int last_layer_size,
-                                           const bool is_sorted) {
+template <typename FPTYPE>
+template <int MTILE>
+void TabulateSeAGpu<FPTYPE>::launch_grad_grad(FPTYPE* dz_dy,
+                                              const FPTYPE* dz_dy_dem_x,
+                                              const FPTYPE* dz_dy_dem,
+                                              const FPTYPE* dz_dy_dtwo) const {
+  const SeAColumnLaunch launch(nloc, last_layer_size, sizeof(FPTYPE) * MTILE);
   tabulate_fusion_se_a_grad_grad_fifth_order_polynomial<FPTYPE, MTILE, KK>
-#if GOOGLE_CUDA
-      <<<nloc, last_layer_size>>>(
-#elif TENSORFLOW_USE_ROCM
-      <<<nloc, last_layer_size, sizeof(FPTYPE) * MTILE * last_layer_size>>>(
-#else
-#error "should not touch here"
-#endif
+      <<<launch.grid, launch.threads, launch.shared_bytes, stream>>>(
           dz_dy, table, em_x, em, two_embed, dz_dy_dem_x, dz_dy_dem, dz_dy_dtwo,
           table_info[0], table_info[1], table_info[2], table_info[3],
           table_info[4], nnei, last_layer_size, is_sorted);
 }
 
-namespace deepmd {
+template <typename FPTYPE>
+void TabulateSeAGpu<FPTYPE>::forward(FPTYPE* out) const {
+  check_se_a_basis_dimension(ndescrpt);
+  if (nloc <= 0) {
+    return;
+  }
+  if (nnei <= 0) {
+    // The reduction over an empty neighbor dimension has a non-empty result.
+    DPErrcheck(gpuMemsetAsync(
+        out, 0, sizeof(FPTYPE) * nloc * ndescrpt * last_layer_size, stream));
+    return;
+  }
+  if (ndescrpt == 4) {
+    launch_forward<4>(out);
+  } else if (ndescrpt == 9) {
+    launch_forward<9>(out);
+  } else if (ndescrpt == 16) {
+    launch_forward<16>(out);
+  } else {
+    launch_forward<25>(out);
+  }
+  DPErrcheck(gpuGetLastError());
+}
+
+template <typename FPTYPE>
+void TabulateSeAGpu<FPTYPE>::grad(FPTYPE* dy_dem_x,
+                                  FPTYPE* dy_dem,
+                                  FPTYPE* dy_dtwo,
+                                  const FPTYPE* dy) const {
+  check_se_a_basis_dimension(ndescrpt);
+  if (nloc <= 0 || nnei <= 0) {
+    return;
+  }
+  if (is_sorted) {
+    // The folded suffix is independent of every entry after its first
+    // sentinel. Unsorted launches write all entries directly.
+    const size_t bytes = sizeof(FPTYPE) * nloc * nnei;
+    DPErrcheck(gpuMemsetAsync(dy_dem_x, 0, bytes, stream));
+    DPErrcheck(gpuMemsetAsync(dy_dem, 0, bytes * ndescrpt, stream));
+    if (two_embed != nullptr) {
+      DPErrcheck(gpuMemsetAsync(dy_dtwo, 0, bytes * last_layer_size, stream));
+    }
+  }
+  if (ndescrpt == 4) {
+    launch_grad<4>(dy_dem_x, dy_dem, dy_dtwo, dy);
+  } else if (ndescrpt == 9) {
+    launch_grad<9>(dy_dem_x, dy_dem, dy_dtwo, dy);
+  } else if (ndescrpt == 16) {
+    launch_grad<16>(dy_dem_x, dy_dem, dy_dtwo, dy);
+  } else {
+    launch_grad<25>(dy_dem_x, dy_dem, dy_dtwo, dy);
+  }
+  DPErrcheck(gpuGetLastError());
+}
+
+template <typename FPTYPE>
+void TabulateSeAGpu<FPTYPE>::grad_grad(FPTYPE* dz_dy,
+                                       const FPTYPE* dz_dy_dem_x,
+                                       const FPTYPE* dz_dy_dem,
+                                       const FPTYPE* dz_dy_dtwo) const {
+  check_se_a_basis_dimension(ndescrpt);
+  if (nloc <= 0) {
+    return;
+  }
+  if (nnei <= 0) {
+    // The reduction over an empty neighbor dimension has a non-empty result.
+    DPErrcheck(gpuMemsetAsync(
+        dz_dy, 0, sizeof(FPTYPE) * nloc * ndescrpt * last_layer_size, stream));
+    return;
+  }
+  if (ndescrpt == 4) {
+    launch_grad_grad<4>(dz_dy, dz_dy_dem_x, dz_dy_dem, dz_dy_dtwo);
+  } else if (ndescrpt == 9) {
+    launch_grad_grad<9>(dz_dy, dz_dy_dem_x, dz_dy_dem, dz_dy_dtwo);
+  } else if (ndescrpt == 16) {
+    launch_grad_grad<16>(dz_dy, dz_dy_dem_x, dz_dy_dem, dz_dy_dtwo);
+  } else {
+    launch_grad_grad<25>(dz_dy, dz_dy_dem_x, dz_dy_dem, dz_dy_dtwo);
+  }
+  DPErrcheck(gpuGetLastError());
+}
+
+template <typename FPTYPE>
+void TabulateSeTGpu<FPTYPE>::forward(FPTYPE* out) const {
+  if (nloc <= 0) {
+    return;
+  }
+  tabulate_fusion_se_t_fifth_order_polynomial<FPTYPE, MM, KK>
+      <<<nloc, last_layer_size, 0, stream>>>(
+          out, table, em_x, em, table_info[0], table_info[1], table_info[2],
+          table_info[3], table_info[4], nnei_i, nnei_j, last_layer_size);
+  DPErrcheck(gpuGetLastError());
+}
+
+template <typename FPTYPE>
+void TabulateSeTGpu<FPTYPE>::grad(FPTYPE* dy_dem_x,
+                                  FPTYPE* dy_dem,
+                                  const FPTYPE* dy) const {
+  if (nloc <= 0 || nnei_i <= 0 || nnei_j <= 0) {
+    return;
+  }
+  tabulate_fusion_se_t_grad_fifth_order_polynomial<FPTYPE, MM, KK>
+      <<<nloc, KK * WARP_SIZE, sizeof(FPTYPE) * last_layer_size, stream>>>(
+          dy_dem_x, dy_dem, table, em_x, em, dy, table_info[0], table_info[1],
+          table_info[2], table_info[3], table_info[4], nnei_i, nnei_j,
+          last_layer_size);
+  DPErrcheck(gpuGetLastError());
+}
+
+template <typename FPTYPE>
+void TabulateSeTGpu<FPTYPE>::grad_grad(FPTYPE* dz_dy,
+                                       const FPTYPE* dz_dy_dem_x,
+                                       const FPTYPE* dz_dy_dem) const {
+  if (nloc <= 0) {
+    return;
+  }
+  tabulate_fusion_se_t_grad_grad_fifth_order_polynomial<FPTYPE, MM, KK>
+      <<<nloc, last_layer_size, 0, stream>>>(
+          dz_dy, table, em_x, em, dz_dy_dem_x, dz_dy_dem, table_info[0],
+          table_info[1], table_info[2], table_info[3], table_info[4], nnei_i,
+          nnei_j, last_layer_size);
+  DPErrcheck(gpuGetLastError());
+}
+
+template <typename FPTYPE>
+void TabulateSeTGpu<FPTYPE>::forward_tebd(FPTYPE* out) const {
+  if (nloc <= 0 || nnei_i <= 0 || nnei_j <= 0) {
+    return;
+  }
+  const int_64 total_work = static_cast<int_64>(nloc) * nnei_i * nnei_j;
+  const int num_threads = TPB;
+  const int num_blocks = (total_work + num_threads - 1) / num_threads;
+
+  tabulate_fusion_se_t_tebd_fifth_order_polynomial<FPTYPE, MM, KK>
+      <<<num_blocks, num_threads, 0, stream>>>(
+          out, table, em_x, em, table_info[0], table_info[1], table_info[2],
+          table_info[3], table_info[4], nnei_i, nnei_j, last_layer_size,
+          total_work);
+  DPErrcheck(gpuGetLastError());
+}
+
+template <typename FPTYPE>
+void TabulateSeTGpu<FPTYPE>::grad_tebd(FPTYPE* dy_dem_x,
+                                       const FPTYPE* dy) const {
+  if (nloc <= 0 || nnei_i <= 0 || nnei_j <= 0) {
+    return;
+  }
+  const int_64 total_work = static_cast<int_64>(nloc) * nnei_i * nnei_j;
+  const int num_threads = TPB;
+  const int num_blocks = (total_work + num_threads - 1) / num_threads;
+
+  tabulate_fusion_se_t_tebd_grad_fifth_order_polynomial<FPTYPE, MM, KK>
+      <<<num_blocks, num_threads, 0, stream>>>(
+          dy_dem_x, table, em_x, em, dy, table_info[0], table_info[1],
+          table_info[2], table_info[3], table_info[4], nnei_i, nnei_j,
+          last_layer_size, total_work);
+  DPErrcheck(gpuGetLastError());
+}
+
+template <typename FPTYPE>
+void TabulateSeTGpu<FPTYPE>::grad_grad_tebd(FPTYPE* dz_dy,
+                                            const FPTYPE* dz_dy_dem_x) const {
+  if (nloc <= 0 || nnei_i <= 0 || nnei_j <= 0) {
+    return;
+  }
+  const int_64 total_work = static_cast<int_64>(nloc) * nnei_i * nnei_j;
+  const int num_threads = TPB;
+  const int num_blocks = (total_work + num_threads - 1) / num_threads;
+
+  tabulate_fusion_se_t_tebd_grad_grad_fifth_order_polynomial<FPTYPE, MM, KK>
+      <<<num_blocks, num_threads, 0, stream>>>(
+          dz_dy, table, em_x, em, dz_dy_dem_x, table_info[0], table_info[1],
+          table_info[2], table_info[3], table_info[4], nnei_i, nnei_j,
+          last_layer_size, total_work);
+  DPErrcheck(gpuGetLastError());
+}
+
+template <typename FPTYPE>
+void TabulateSeRGpu<FPTYPE>::forward(FPTYPE* out) const {
+  if (nloc <= 0 || nnei <= 0) {
+    return;
+  }
+  tabulate_fusion_se_r_fifth_order_polynomial<FPTYPE, MM, KK>
+      <<<nloc, last_layer_size, 0, stream>>>(
+          out, table, em, table_info[0], table_info[1], table_info[2],
+          table_info[3], table_info[4], nnei, last_layer_size);
+  DPErrcheck(gpuGetLastError());
+}
+
+template <typename FPTYPE>
+void TabulateSeRGpu<FPTYPE>::grad(FPTYPE* dy_dem, const FPTYPE* dy) const {
+  if (nloc <= 0 || nnei <= 0) {
+    return;
+  }
+  tabulate_fusion_se_r_grad_fifth_order_polynomial<FPTYPE, MM, KK>
+      <<<nloc, KK * WARP_SIZE, 0, stream>>>(
+          dy_dem, table, em, dy, table_info[0], table_info[1], table_info[2],
+          table_info[3], table_info[4], nnei, last_layer_size);
+  DPErrcheck(gpuGetLastError());
+}
+
+template <typename FPTYPE>
+void TabulateSeRGpu<FPTYPE>::grad_grad(FPTYPE* dz_dy,
+                                       const FPTYPE* dz_dy_dem) const {
+  if (nloc <= 0 || nnei <= 0) {
+    return;
+  }
+  tabulate_fusion_se_r_grad_grad_fifth_order_polynomial<FPTYPE, MM, KK>
+      <<<nloc, last_layer_size, 0, stream>>>(
+          dz_dy, table, em, dz_dy_dem, table_info[0], table_info[1],
+          table_info[2], table_info[3], table_info[4], nnei, last_layer_size);
+  DPErrcheck(gpuGetLastError());
+}
+
+template struct TabulateSeAGpu<float>;
+template struct TabulateSeAGpu<double>;
+template struct TabulateSeTGpu<float>;
+template struct TabulateSeTGpu<double>;
+template struct TabulateSeRGpu<float>;
+template struct TabulateSeRGpu<double>;
+
+}  // namespace detail
+
+namespace {
+
+// The installed pointer-only ABI has no stream or readiness token. Its callers
+// may produce inputs on any stream and consume results immediately on return.
+template <typename Launch>
+void tabulate_synchronously(Launch launch) {
+  DPErrcheck(gpuDeviceSynchronize());
+  launch();
+  DPErrcheck(gpuDeviceSynchronize());
+}
+
+}  // namespace
+
 template <typename FPTYPE>
 void tabulate_fusion_se_a_gpu(FPTYPE* out,
                               const FPTYPE* table,
@@ -1228,39 +1440,12 @@ void tabulate_fusion_se_a_gpu(FPTYPE* out,
                               const int last_layer_size,
                               const bool is_sorted,
                               const int ndescrpt) {
-  detail::check_se_a_basis_dimension(ndescrpt);
-  if (nloc <= 0) {
-    return;
-  }
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  if (nnei <= 0) {
-    // The descriptor does not carry the empty neighbor dimension, so its
-    // mathematically empty reduction must be materialized explicitly.
-    DPErrcheck(
-        gpuMemset(out, 0, sizeof(FPTYPE) * nloc * ndescrpt * last_layer_size));
-    DPErrcheck(gpuDeviceSynchronize());
-    return;
-  }
-  if (ndescrpt == 4) {
-    launch_tabulate_fusion_se_a<FPTYPE, 4>(out, table, table_info, em_x, em,
-                                           two_embed, nloc, nnei,
-                                           last_layer_size, is_sorted);
-  } else if (ndescrpt == 9) {
-    launch_tabulate_fusion_se_a<FPTYPE, 9>(out, table, table_info, em_x, em,
-                                           two_embed, nloc, nnei,
-                                           last_layer_size, is_sorted);
-  } else if (ndescrpt == 16) {
-    launch_tabulate_fusion_se_a<FPTYPE, 16>(out, table, table_info, em_x, em,
-                                            two_embed, nloc, nnei,
-                                            last_layer_size, is_sorted);
-  } else {
-    launch_tabulate_fusion_se_a<FPTYPE, 25>(out, table, table_info, em_x, em,
-                                            two_embed, nloc, nnei,
-                                            last_layer_size, is_sorted);
-  }
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
+  tabulate_synchronously([&] {
+    const detail::TabulateSeAGpu<FPTYPE> op{
+        nullptr, table, table_info,      em_x,      em,      two_embed,
+        nloc,    nnei,  last_layer_size, is_sorted, ndescrpt};
+    op.forward(out);
+  });
 }
 
 template <typename FPTYPE>
@@ -1278,40 +1463,12 @@ void tabulate_fusion_se_a_grad_gpu(FPTYPE* dy_dem_x,
                                    const int last_layer_size,
                                    const bool is_sorted,
                                    const int ndescrpt) {
-  detail::check_se_a_basis_dimension(ndescrpt);
-  if (nloc <= 0 || nnei <= 0) {
-    return;
-  }
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  DPErrcheck(gpuMemset(dy_dem_x, 0, sizeof(FPTYPE) * nloc * nnei));
-  DPErrcheck(gpuMemset(dy_dem, 0, sizeof(FPTYPE) * nloc * nnei * ndescrpt));
-  if (two_embed != nullptr && is_sorted) {
-    // The sorted-padding fast path writes only the first sentinel. Explicitly
-    // clear the unused tail because framework output buffers are uninitialized.
-    DPErrcheck(
-        gpuMemset(dy_dtwo, 0, sizeof(FPTYPE) * nloc * nnei * last_layer_size));
-  }
-
-  if (ndescrpt == 4) {
-    launch_tabulate_fusion_se_a_grad<FPTYPE, 4>(
-        dy_dem_x, dy_dem, dy_dtwo, table, table_info, em_x, em, two_embed, dy,
-        nloc, nnei, last_layer_size, is_sorted);
-  } else if (ndescrpt == 9) {
-    launch_tabulate_fusion_se_a_grad<FPTYPE, 9>(
-        dy_dem_x, dy_dem, dy_dtwo, table, table_info, em_x, em, two_embed, dy,
-        nloc, nnei, last_layer_size, is_sorted);
-  } else if (ndescrpt == 16) {
-    launch_tabulate_fusion_se_a_grad<FPTYPE, 16>(
-        dy_dem_x, dy_dem, dy_dtwo, table, table_info, em_x, em, two_embed, dy,
-        nloc, nnei, last_layer_size, is_sorted);
-  } else {
-    launch_tabulate_fusion_se_a_grad<FPTYPE, 25>(
-        dy_dem_x, dy_dem, dy_dtwo, table, table_info, em_x, em, two_embed, dy,
-        nloc, nnei, last_layer_size, is_sorted);
-  }
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
+  tabulate_synchronously([&] {
+    const detail::TabulateSeAGpu<FPTYPE> op{
+        nullptr, table, table_info,      em_x,      em,      two_embed,
+        nloc,    nnei,  last_layer_size, is_sorted, ndescrpt};
+    op.grad(dy_dem_x, dy_dem, dy_dtwo, dy);
+  });
 }
 
 template <typename FPTYPE>
@@ -1329,41 +1486,12 @@ void tabulate_fusion_se_a_grad_grad_gpu(FPTYPE* dz_dy,
                                         const int last_layer_size,
                                         const bool is_sorted,
                                         const int ndescrpt) {
-  detail::check_se_a_basis_dimension(ndescrpt);
-  if (nloc <= 0) {
-    return;
-  }
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  if (nnei <= 0) {
-    // Unlike the neighbor-shaped inputs, dz_dy remains non-empty and must be
-    // initialized to the zero second derivative of an empty reduction.
-    DPErrcheck(gpuMemset(dz_dy, 0,
-                         sizeof(FPTYPE) * nloc * ndescrpt * last_layer_size));
-    DPErrcheck(gpuDeviceSynchronize());
-    return;
-  }
-  DPErrcheck(
-      gpuMemset(dz_dy, 0, sizeof(FPTYPE) * nloc * ndescrpt * last_layer_size));
-  if (ndescrpt == 4) {
-    launch_tabulate_fusion_se_a_grad_grad<FPTYPE, 4>(
-        dz_dy, table, table_info, em_x, em, two_embed, dz_dy_dem_x, dz_dy_dem,
-        dz_dy_dtwo, nloc, nnei, last_layer_size, is_sorted);
-  } else if (ndescrpt == 9) {
-    launch_tabulate_fusion_se_a_grad_grad<FPTYPE, 9>(
-        dz_dy, table, table_info, em_x, em, two_embed, dz_dy_dem_x, dz_dy_dem,
-        dz_dy_dtwo, nloc, nnei, last_layer_size, is_sorted);
-  } else if (ndescrpt == 16) {
-    launch_tabulate_fusion_se_a_grad_grad<FPTYPE, 16>(
-        dz_dy, table, table_info, em_x, em, two_embed, dz_dy_dem_x, dz_dy_dem,
-        dz_dy_dtwo, nloc, nnei, last_layer_size, is_sorted);
-  } else {
-    launch_tabulate_fusion_se_a_grad_grad<FPTYPE, 25>(
-        dz_dy, table, table_info, em_x, em, two_embed, dz_dy_dem_x, dz_dy_dem,
-        dz_dy_dtwo, nloc, nnei, last_layer_size, is_sorted);
-  }
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
+  tabulate_synchronously([&] {
+    const detail::TabulateSeAGpu<FPTYPE> op{
+        nullptr, table, table_info,      em_x,      em,      two_embed,
+        nloc,    nnei,  last_layer_size, is_sorted, ndescrpt};
+    op.grad_grad(dz_dy, dz_dy_dem_x, dz_dy_dem, dz_dy_dtwo);
+  });
 }
 
 template <typename FPTYPE>
@@ -1376,17 +1504,12 @@ void tabulate_fusion_se_t_gpu(FPTYPE* out,
                               const int nnei_i,
                               const int nnei_j,
                               const int last_layer_size) {
-  if (nloc <= 0) {
-    return;
-  }
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  tabulate_fusion_se_t_fifth_order_polynomial<FPTYPE, MM, KK>
-      <<<nloc, last_layer_size>>>(
-          out, table, em_x, em, table_info[0], table_info[1], table_info[2],
-          table_info[3], table_info[4], nnei_i, nnei_j, last_layer_size);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
+  tabulate_synchronously([&] {
+    const detail::TabulateSeTGpu<FPTYPE> op{nullptr, table,  table_info,
+                                            em_x,    em,     nloc,
+                                            nnei_i,  nnei_j, last_layer_size};
+    op.forward(out);
+  });
 }
 
 template <typename FPTYPE>
@@ -1401,21 +1524,12 @@ void tabulate_fusion_se_t_grad_gpu(FPTYPE* dy_dem_x,
                                    const int nnei_i,
                                    const int nnei_j,
                                    const int last_layer_size) {
-  if (nloc <= 0) {
-    return;
-  }
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  DPErrcheck(gpuMemset(dy_dem_x, 0, sizeof(FPTYPE) * nloc * nnei_i * nnei_j));
-  DPErrcheck(gpuMemset(dy_dem, 0, sizeof(FPTYPE) * nloc * nnei_i * nnei_j));
-
-  tabulate_fusion_se_t_grad_fifth_order_polynomial<FPTYPE, MM, KK>
-      <<<nloc, KK * WARP_SIZE, sizeof(FPTYPE) * last_layer_size>>>(
-          dy_dem_x, dy_dem, table, em_x, em, dy, table_info[0], table_info[1],
-          table_info[2], table_info[3], table_info[4], nnei_i, nnei_j,
-          last_layer_size);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
+  tabulate_synchronously([&] {
+    const detail::TabulateSeTGpu<FPTYPE> op{nullptr, table,  table_info,
+                                            em_x,    em,     nloc,
+                                            nnei_i,  nnei_j, last_layer_size};
+    op.grad(dy_dem_x, dy_dem, dy);
+  });
 }
 
 template <typename FPTYPE>
@@ -1430,23 +1544,14 @@ void tabulate_fusion_se_t_grad_grad_gpu(FPTYPE* dz_dy,
                                         const int nnei_i,
                                         const int nnei_j,
                                         const int last_layer_size) {
-  if (nloc <= 0) {
-    return;
-  }
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  DPErrcheck(gpuMemset(dz_dy, 0, sizeof(FPTYPE) * nloc * last_layer_size));
-
-  tabulate_fusion_se_t_grad_grad_fifth_order_polynomial<FPTYPE, MM, KK>
-      <<<nloc, last_layer_size>>>(dz_dy, table, em_x, em, dz_dy_dem_x,
-                                  dz_dy_dem, table_info[0], table_info[1],
-                                  table_info[2], table_info[3], table_info[4],
-                                  nnei_i, nnei_j, last_layer_size);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
+  tabulate_synchronously([&] {
+    const detail::TabulateSeTGpu<FPTYPE> op{nullptr, table,  table_info,
+                                            em_x,    em,     nloc,
+                                            nnei_i,  nnei_j, last_layer_size};
+    op.grad_grad(dz_dy, dz_dy_dem_x, dz_dy_dem);
+  });
 }
 
-// SE_T_TEBD kernels - preserve full nt_i x nt_j structure unlike SE_T
 template <typename FPTYPE>
 void tabulate_fusion_se_t_tebd_gpu(FPTYPE* out,
                                    const FPTYPE* table,
@@ -1457,24 +1562,12 @@ void tabulate_fusion_se_t_tebd_gpu(FPTYPE* out,
                                    const int nnei_i,
                                    const int nnei_j,
                                    const int last_layer_size) {
-  if (nloc <= 0 || nnei_i <= 0 || nnei_j <= 0) {
-    return;
-  }
-  const int_64 total_work = (int_64)nloc * nnei_i * nnei_j;
-  // Use fixed number of threads per block
-  const int num_threads = TPB;
-  // Calculate number of blocks needed
-  const int num_blocks = (total_work + num_threads - 1) / num_threads;
-
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  tabulate_fusion_se_t_tebd_fifth_order_polynomial<FPTYPE, MM, KK>
-      <<<num_blocks, num_threads>>>(out, table, em_x, em, table_info[0],
-                                    table_info[1], table_info[2], table_info[3],
-                                    table_info[4], nnei_i, nnei_j,
-                                    last_layer_size, total_work);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
+  tabulate_synchronously([&] {
+    const detail::TabulateSeTGpu<FPTYPE> op{nullptr, table,  table_info,
+                                            em_x,    em,     nloc,
+                                            nnei_i,  nnei_j, last_layer_size};
+    op.forward_tebd(out);
+  });
 }
 
 template <typename FPTYPE>
@@ -1488,23 +1581,12 @@ void tabulate_fusion_se_t_tebd_grad_gpu(FPTYPE* dy_dem_x,
                                         const int nnei_i,
                                         const int nnei_j,
                                         const int last_layer_size) {
-  if (nloc <= 0 || nnei_i <= 0 || nnei_j <= 0) {
-    return;
-  }
-  const int_64 total_work = (int_64)nloc * nnei_i * nnei_j;
-  const int num_threads = TPB;
-  const int num_blocks = (total_work + num_threads - 1) / num_threads;
-
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  DPErrcheck(gpuMemset(dy_dem_x, 0, sizeof(FPTYPE) * total_work));
-  tabulate_fusion_se_t_tebd_grad_fifth_order_polynomial<FPTYPE, MM, KK>
-      <<<num_blocks, num_threads>>>(dy_dem_x, table, em_x, em, dy,
-                                    table_info[0], table_info[1], table_info[2],
-                                    table_info[3], table_info[4], nnei_i,
-                                    nnei_j, last_layer_size, total_work);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
+  tabulate_synchronously([&] {
+    const detail::TabulateSeTGpu<FPTYPE> op{nullptr, table,  table_info,
+                                            em_x,    em,     nloc,
+                                            nnei_i,  nnei_j, last_layer_size};
+    op.grad_tebd(dy_dem_x, dy);
+  });
 }
 
 template <typename FPTYPE>
@@ -1518,25 +1600,12 @@ void tabulate_fusion_se_t_tebd_grad_grad_gpu(FPTYPE* dz_dy,
                                              const int nnei_i,
                                              const int nnei_j,
                                              const int last_layer_size) {
-  if (nloc <= 0 || nnei_i <= 0 || nnei_j <= 0) {
-    return;
-  }
-  const int_64 total_work = (int_64)nloc * nnei_i * nnei_j;
-  const int num_threads = TPB;
-  const int num_blocks = (total_work + num_threads - 1) / num_threads;
-
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  DPErrcheck(
-      gpuMemset(dz_dy, 0, sizeof(FPTYPE) * total_work * last_layer_size));
-
-  tabulate_fusion_se_t_tebd_grad_grad_fifth_order_polynomial<FPTYPE, MM, KK>
-      <<<num_blocks, num_threads>>>(dz_dy, table, em_x, em, dz_dy_dem_x,
-                                    table_info[0], table_info[1], table_info[2],
-                                    table_info[3], table_info[4], nnei_i,
-                                    nnei_j, last_layer_size, total_work);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
+  tabulate_synchronously([&] {
+    const detail::TabulateSeTGpu<FPTYPE> op{nullptr, table,  table_info,
+                                            em_x,    em,     nloc,
+                                            nnei_i,  nnei_j, last_layer_size};
+    op.grad_grad_tebd(dz_dy, dz_dy_dem_x);
+  });
 }
 
 template <typename FPTYPE>
@@ -1547,17 +1616,11 @@ void tabulate_fusion_se_r_gpu(FPTYPE* out,
                               const int nloc,
                               const int nnei,
                               const int last_layer_size) {
-  if (nloc <= 0) {
-    return;
-  }
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  tabulate_fusion_se_r_fifth_order_polynomial<FPTYPE, MM, KK>
-      <<<nloc, last_layer_size>>>(out, table, em, table_info[0], table_info[1],
-                                  table_info[2], table_info[3], table_info[4],
-                                  nnei, last_layer_size);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
+  tabulate_synchronously([&] {
+    const detail::TabulateSeRGpu<FPTYPE> op{nullptr, table, table_info,     em,
+                                            nloc,    nnei,  last_layer_size};
+    op.forward(out);
+  });
 }
 
 template <typename FPTYPE>
@@ -1569,19 +1632,11 @@ void tabulate_fusion_se_r_grad_gpu(FPTYPE* dy_dem,
                                    const int nloc,
                                    const int nnei,
                                    const int last_layer_size) {
-  if (nloc <= 0) {
-    return;
-  }
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  DPErrcheck(gpuMemset(dy_dem, 0, sizeof(FPTYPE) * nloc * nnei));
-
-  tabulate_fusion_se_r_grad_fifth_order_polynomial<FPTYPE, MM, KK>
-      <<<nloc, KK * WARP_SIZE, sizeof(FPTYPE) * MM * last_layer_size>>>(
-          dy_dem, table, em, dy, table_info[0], table_info[1], table_info[2],
-          table_info[3], table_info[4], nnei, last_layer_size);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
+  tabulate_synchronously([&] {
+    const detail::TabulateSeRGpu<FPTYPE> op{nullptr, table, table_info,     em,
+                                            nloc,    nnei,  last_layer_size};
+    op.grad(dy_dem, dy);
+  });
 }
 
 template <typename FPTYPE>
@@ -1593,19 +1648,11 @@ void tabulate_fusion_se_r_grad_grad_gpu(FPTYPE* dz_dy,
                                         const int nloc,
                                         const int nnei,
                                         const int last_layer_size) {
-  if (nloc <= 0) {
-    return;
-  }
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  DPErrcheck(
-      gpuMemset(dz_dy, 0, sizeof(FPTYPE) * nloc * nnei * last_layer_size));
-  tabulate_fusion_se_r_grad_grad_fifth_order_polynomial<FPTYPE, MM, KK>
-      <<<nloc, last_layer_size, sizeof(FPTYPE) * MM * last_layer_size>>>(
-          dz_dy, table, em, dz_dy_dem, table_info[0], table_info[1],
-          table_info[2], table_info[3], table_info[4], nnei, last_layer_size);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
+  tabulate_synchronously([&] {
+    const detail::TabulateSeRGpu<FPTYPE> op{nullptr, table, table_info,     em,
+                                            nloc,    nnei,  last_layer_size};
+    op.grad_grad(dz_dy, dz_dy_dem);
+  });
 }
 
 template void tabulate_fusion_se_a_gpu<float>(float* out,

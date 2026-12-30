@@ -9,6 +9,9 @@ import warnings
 import dpdata
 import numpy as np
 
+from deepmd.dpmodel.stats.output import (
+    compute_stats_from_redu,
+)
 from deepmd.tf.common import j_loader as dp_j_loader
 from deepmd.tf.entrypoints.main import (
     main,
@@ -18,9 +21,6 @@ from deepmd.tf.env import (
     tf,
 )
 from deepmd.tf.utils import random as dp_random
-from deepmd.utils.out_stat import (
-    compute_stats_from_redu,
-)
 
 if GLOBAL_NP_FLOAT_PRECISION == np.float32:
     global_default_fv_hh = 1e-2
@@ -598,22 +598,15 @@ def check_continuity(f, cc, rcut, delta):
 
 
 def check_smooth_efv(sess, energy, force, virial, feed_dict, t_coord, rcut, delta=1e-5):
-    """Check the smoothness of e, f and v
-    the returned values are de, df, dv
-    de[0] are supposed to be closed to de[1]
-    df[0] are supposed to be closed to df[1]
-    dv[0] are supposed to be closed to dv[1].
-    """
-    base_dict = feed_dict.copy()
-    coord0 = base_dict.pop(t_coord)
-    [fe, ff, fv] = [
-        lambda coord: sess.run(ii, feed_dict={**base_dict, t_coord: coord}).reshape(-1)
-        for ii in [energy, force, virial]
-    ]
-    [de, df, dv] = [
-        check_continuity(ii, coord0, rcut, delta=delta) for ii in [fe, ff, fv]
-    ]
-    return de, df, dv
+    """Return energy, force and virial pairs on either side of the cutoff."""
+
+    def evaluate(coord: np.ndarray) -> tuple[np.ndarray, ...]:
+        return sess.run(
+            (energy, force, virial), feed_dict={**feed_dict, t_coord: coord}
+        )
+
+    left, right = check_continuity(evaluate, feed_dict[t_coord], rcut, delta)
+    return tuple((a.ravel(), b.ravel()) for a, b in zip(left, right, strict=True))
 
 
 def run_dp(cmd: str) -> int:
@@ -971,7 +964,7 @@ class DataSystem:
                 )
 
         if run_opt is not None:
-            self.print_summary(run_opt)
+            self.print_summary()
 
         self.prob_nbatches = [float(i) for i in self.nbatches] / np.sum(self.nbatches)
 

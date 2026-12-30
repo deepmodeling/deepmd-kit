@@ -35,11 +35,11 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.expert_linear import (
+from deepmd.dpmodel.nn.expert_linear import (
     EXPERT_VARIANTS,
     ExpertWeights,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (
@@ -558,7 +558,7 @@ class SO3Linear(NativeOP):
 class ExpertChannelLinear(ExpertWeights, ChannelLinear):
     """Expert variant of :class:`ChannelLinear`.
 
-    See :class:`~deepmd.dpmodel.utils.expert_linear.ExpertWeights`.
+    See :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`.
     """
 
     PLAIN = ChannelLinear
@@ -567,7 +567,7 @@ class ExpertChannelLinear(ExpertWeights, ChannelLinear):
 class ExpertFocusLinear(ExpertWeights, FocusLinear):
     """Expert variant of :class:`FocusLinear`.
 
-    See :class:`~deepmd.dpmodel.utils.expert_linear.ExpertWeights`.
+    See :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`.
     """
 
     PLAIN = FocusLinear
@@ -610,7 +610,7 @@ class ExpertSO3Linear(ExpertWeights, SO3Linear):
 
     Every increment keeps the degree-wise layout of the weight, so the map
     stays equivariant for any conditions (see
-    :class:`~deepmd.dpmodel.utils.expert_linear.ExpertWeights`).
+    :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`).
     """
 
     PLAIN = SO3Linear

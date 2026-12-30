@@ -5,6 +5,9 @@ from typing import (
 
 import array_api_compat
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -12,11 +15,9 @@ from deepmd.dpmodel.loss.loss import (
     Loss,
 )
 from deepmd.dpmodel.loss.reduction import (
-    masked_atom_mean,
-    masked_global_rmse,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
+    has_labels,
+    label_frames,
+    tensor_mse,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -97,69 +98,36 @@ class TensorLoss(Loss):
         per-atom weights and padding masks.
         """
         del learning_rate, mae
-        first_key = next(iter(model_dict))
-        xp = array_api_compat.array_namespace(model_dict[first_key])
-
-        if self.enable_atomic_weight:
-            atomic_weight = xp.reshape(label_dict["atom_weight"], (-1, 1))
-        else:
-            atomic_weight = 1.0
-
         loss = 0
         more_loss = {}
-
-        if (
-            self.has_local_weight
-            and self.tensor_name in model_dict
-            and "atom_" + self.label_name in label_dict
-        ):
-            find_local = label_dict.get("find_atom_" + self.label_name, 0.0)
-            local_weight = self.local_weight * find_local
-            local_pred = xp.reshape(
-                model_dict[self.tensor_name], (-1, natoms, self.tensor_size)
+        for atomic, weight in ((True, self.local_weight), (False, self.global_weight)):
+            if not weight:
+                continue
+            pred_key = self.tensor_name if atomic else "global_" + self.tensor_name
+            key = "atom_" + self.label_name if atomic else self.label_name
+            if pred_key not in model_dict or key not in label_dict:
+                continue
+            frames = label_frames(label_dict, key)
+            mse, rmse = tensor_mse(
+                model_dict[pred_key],
+                label_dict[key],
+                self.tensor_size,
+                natoms,
+                model_dict.get("mask"),
+                frames,
+                atomic=atomic,
+                weights=(
+                    label_dict["atom_weight"]
+                    if atomic and self.enable_atomic_weight
+                    else None
+                ),
             )
-            local_label = xp.reshape(
-                label_dict["atom_" + self.label_name], (-1, natoms, self.tensor_size)
+            loss += weight * mse
+            scope = "local" if atomic else "global"
+            more_loss[f"rmse_{scope}_{self.tensor_name}"] = self.display_if_exist(
+                rmse, has_labels(frames)
             )
-            diff = xp.reshape(local_pred - local_label, (-1, self.tensor_size))
-            diff = diff * atomic_weight
-            if "mask" in model_dict:
-                # Idiom 1 (per-atom masked mean, ncomp=tensor_size).
-                maskf = xp.astype(model_dict["mask"], diff.dtype)  # [nf, natoms]
-                diff3d = xp.reshape(
-                    diff, (local_pred.shape[0], natoms, self.tensor_size)
-                )
-                l2_local_loss = masked_atom_mean(
-                    xp.square(diff3d), maskf, self.tensor_size
-                )
-            else:
-                l2_local_loss = xp.mean(xp.square(diff))
-            loss += local_weight * l2_local_loss
-            more_loss[f"rmse_local_{self.tensor_name}"] = self.display_if_exist(
-                xp.sqrt(l2_local_loss), find_local
-            )
-
-        if (
-            self.has_global_weight
-            and "global_" + self.tensor_name in model_dict
-            and self.label_name in label_dict
-        ):
-            find_global = label_dict.get("find_" + self.label_name, 0.0)
-            global_weight = self.global_weight * find_global
-            global_pred = xp.reshape(
-                model_dict["global_" + self.tensor_name], (-1, self.tensor_size)
-            )
-            global_label = xp.reshape(
-                label_dict[self.label_name], (-1, self.tensor_size)
-            )
-            diff = global_pred - global_label
-            # idiom 3: global tensor is already padding-invariant; plain mean suffices
-            l2_global_loss = xp.mean(xp.square(diff))
-            loss += global_weight * l2_global_loss
-            more_loss[f"rmse_global_{self.tensor_name}"] = self.display_if_exist(
-                masked_global_rmse(diff, model_dict.get("mask"), natoms), find_global
-            )
-
+        xp = array_api_compat.array_namespace(next(iter(model_dict.values())))
         more_loss["rmse"] = xp.sqrt(loss)
         return loss, more_loss
 
@@ -175,6 +143,16 @@ class TensorLoss(Loss):
             if enabled
         )
         return ("rmse", *names)
+
+    @property
+    def metric_labels(self) -> dict[str, tuple[str, ...]]:
+        """Resolve the local and global labels for the configured tensor."""
+        labels = {}
+        if self.has_local_weight:
+            labels[f"rmse_local_{self.tensor_name}"] = ("atom_" + self.label_name,)
+        if self.has_global_weight:
+            labels[f"rmse_global_{self.tensor_name}"] = (self.label_name,)
+        return labels
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:

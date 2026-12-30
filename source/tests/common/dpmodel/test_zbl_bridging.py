@@ -8,15 +8,24 @@ with the learned one, not a flag on it.
 """
 
 import copy
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 import pytest
 
+from deepmd.dpmodel.atomic_model.dp_atomic_model import (
+    DPAtomicModel,
+)
 from deepmd.dpmodel.atomic_model.inner_potential import (
     InnerPotentialAtomicModel,
 )
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
+)
+from deepmd.dpmodel.elements.radii import (
+    covalent_radii_from_type_map,
 )
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
@@ -26,9 +35,6 @@ from deepmd.dpmodel.model.dp_linear_model import (
 )
 from deepmd.dpmodel.model.model import (
     get_model,
-)
-from deepmd.utils.element_radii import (
-    covalent_radii_from_type_map,
 )
 
 ZBL_CONFIG = {
@@ -216,7 +222,14 @@ def test_zbl_child_equals_composition_minus_learned():
     )
 
 
-def test_zbl_serialize_roundtrip_energy_identical():
+def test_zbl_serialize_roundtrip_energy_identical(tmp_path: Path) -> None:
+    from deepmd.dpmodel.serialization import (
+        save_dp_model,
+    )
+    from deepmd.infer.deep_pot import (
+        DeepPot,
+    )
+
     model = get_model(copy.deepcopy(ZBL_CONFIG))
     coord, atype, box = _close_pair_inputs()
     data = model.serialize()
@@ -233,6 +246,15 @@ def test_zbl_serialize_roundtrip_energy_identical():
     ]
     np.testing.assert_allclose(e1, e2, rtol=1e-12)
 
+    public = m2(coord, atype, box=box)
+    np.testing.assert_allclose(public["energy"], e1, rtol=1e-12)
+    np.testing.assert_allclose(public["atom_energy"].sum(axis=1), e1, rtol=1e-12)
+    path = str(tmp_path / "bridged.dp")
+    save_dp_model(path, {"model": data})
+    energy, _, _, atomic, _ = DeepPot(path).eval(coord, box, atype[0], atomic=True)
+    np.testing.assert_allclose(energy, e1, rtol=1e-12)
+    np.testing.assert_allclose(atomic, public["atom_energy"], rtol=1e-12)
+
 
 def test_zbl_atomic_dense_route_raises():
     zbl = InnerPotentialAtomicModel(type_map=["Ni", "O"], rcut=4.0, sel=[8])
@@ -246,20 +268,16 @@ def test_inner_potential_supports_graph_lower():
     assert zbl.uses_graph_lower() is True
 
 
-def test_linear_graph_lower_requires_all_children():
-    """A composition is graph-capable iff EVERY child supports the graph lower.
-
-    Regression: a dense-only child (a bare-minimum stand-in for
-    ``PairTabAtomicModel``, standard DP+ZBL) forces the whole linear model
-    onto the dense route, even alongside a graph-capable child -- otherwise
-    the graph route would call ``forward_atomic_graph`` on the dense-only
-    child, which does not implement it.
-    """
+def test_linear_graph_lower_requires_all_children() -> None:
+    """Dense-only and graph-only children have no common evaluation route."""
 
     class _GraphChild(InnerPotentialAtomicModel):
         pass  # inherits uses_graph_lower() -> True
 
     class _DenseOnlyChild(InnerPotentialAtomicModel):
+        def requires_full_neighbor_list(self) -> bool:
+            return False
+
         def uses_graph_lower(self) -> bool:
             return False
 
@@ -279,11 +297,18 @@ def test_linear_graph_lower_requires_all_children():
         weights="sum",
     )
     assert mixed.uses_graph_lower() is False
+    assert mixed.requires_full_neighbor_list()
+    model = LinearEnergyModel(atomic_model_=mixed)
+    coord, atype, box = _close_pair_inputs()
+    with pytest.raises(NotImplementedError, match="graph lower"):
+        model(coord, atype, box)
+    with pytest.raises(NotImplementedError, match="full neighbor list"):
+        model.call_common(coord, atype, box, neighbor_graph_method="legacy")
 
 
 def test_zbl_atomic_graph_values():
     """Atomic-model wrapper reproduces the truncated pair energy."""
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
 
@@ -303,7 +328,7 @@ def test_zbl_atomic_graph_values():
 
 def _pair_energy(model, natoms=2, r=1.0):
     """Total ZBL energy of one pair at distance ``r``, all atoms of type 0."""
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
 
@@ -354,7 +379,7 @@ class TestInnerPotentialChangeTypeMap:
         # the new type is now addressable -- a stale (length-2) table raises
         # IndexError here
         graph_atype = np.full(2, 2, dtype=np.int64)
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             NeighborGraph,
         )
 
@@ -594,44 +619,12 @@ class TestCompositionDefaultsRequireAgreement:
     learned default.
     """
 
-    class _Fake:
-        """Learned-child stand-in with its own fparam default."""
-
-        def __init__(self, dim: int, default) -> None:
-            self._dim, self._default = dim, default
-
-        def mixed_types(self) -> bool:
-            return True
-
-        def get_type_map(self) -> list:
-            return ["Ni", "O"]
-
-        def get_intensive(self) -> bool:
-            return False
-
-        def get_dim_fparam(self) -> int:
-            return self._dim
-
-        def get_dim_aparam(self) -> int:
-            return 0
-
-        def get_dim_chg_spin(self) -> int:
-            return 0
-
-        def has_default_fparam(self) -> bool:
-            return self._default is not None
-
-        def get_default_fparam(self):
-            return self._default
-
-        def has_default_chg_spin(self) -> bool:
-            return False
-
-        def get_default_chg_spin(self):
-            return None
-
-        def has_long_range(self) -> bool:
-            return False
+    @staticmethod
+    def _learned(dim: int, default: list[float] | None) -> DPAtomicModel:
+        config = copy.deepcopy(ZBL_CONFIG)
+        config.pop("bridging_method")
+        config["fitting_net"].update(numb_fparam=dim, default_fparam=default, seed=7)
+        return get_model(config).atomic_model
 
     def _compose(self, children):
         return LinearEnergyAtomicModel(children, type_map=["Ni", "O"], weights="sum")
@@ -644,7 +637,7 @@ class TestCompositionDefaultsRequireAgreement:
         consumers wanting different widths cannot both be satisfied.
         """
         with pytest.raises(ValueError, match="fparam dimension"):
-            self._compose([self._Fake(3, None), self._Fake(2, None)])
+            self._compose([self._learned(3, None), self._learned(2, None)])
 
     def test_dimension_and_default_align_with_the_learned_child(self) -> None:
         """Learned + ZBL inherits BOTH the dimension and the default.
@@ -656,17 +649,17 @@ class TestCompositionDefaultsRequireAgreement:
         # anti-vacuity: the analytical child really is a non-consumer
         assert zbl.get_dim_fparam() == 0
         assert zbl.get_dim_aparam() == 0
-        m = self._compose([self._Fake(3, [0.5, 0.5, 0.5]), zbl])
+        m = self._compose([self._learned(3, [0.5, 0.5, 0.5]), zbl])
         assert m.get_dim_fparam() == 3
         assert m.get_default_fparam() == [0.5, 0.5, 0.5]
 
     def test_differing_defaults_expose_none(self) -> None:
-        m = self._compose([self._Fake(1, [0.0]), self._Fake(1, [1.0])])
+        m = self._compose([self._learned(1, [0.0]), self._learned(1, [1.0])])
         assert m.has_default_fparam() is False
         assert m.get_default_fparam() is None
 
     def test_matching_defaults_are_exposed(self) -> None:
-        m = self._compose([self._Fake(1, [1.0]), self._Fake(1, [1.0])])
+        m = self._compose([self._learned(1, [1.0]), self._learned(1, [1.0])])
         assert m.has_default_fparam() is True
         assert m.get_default_fparam() == [1.0]
 
@@ -674,12 +667,12 @@ class TestCompositionDefaultsRequireAgreement:
         """Learned + ZBL must still inherit the learned default."""
         zbl = InnerPotentialAtomicModel(type_map=["Ni", "O"], rcut=4.0, sel=[8])
         assert zbl.get_dim_fparam() == 0  # anti-vacuity: really a non-consumer
-        m = self._compose([self._Fake(1, [0.5]), zbl])
+        m = self._compose([self._learned(1, [0.5]), zbl])
         assert m.has_default_fparam() is True
         assert m.get_default_fparam() == [0.5]
 
     def test_active_child_without_default_exposes_none(self) -> None:
-        m = self._compose([self._Fake(1, [1.0]), self._Fake(1, None)])
+        m = self._compose([self._learned(1, [1.0]), self._learned(1, None)])
         assert m.has_default_fparam() is False
 
 
@@ -861,20 +854,16 @@ class TestCanonicalComposition:
         with pytest.raises(ValueError, match="exactly one learned"):
             get_model(cfg)
 
-    def test_standard_builder_rejects_the_flag(self) -> None:
-        """Direct standard construction with the flag fails fast instead of
-        silently dropping the analytical term.
-        """
-        from deepmd.dpmodel.model.model import (
-            get_standard_model,
-        )
-
-        with pytest.raises(ValueError, match="bridging_method"):
-            get_standard_model(copy.deepcopy(ZBL_CONFIG))
-
 
 class TestCanonicalCompositionGuards:
     """Fail-fast guards of the shared linear builder."""
+
+    def test_portable_fitting_cannot_be_replaced_by_family_defaults(self) -> None:
+        cfg = _canonical_config()
+        child = cfg["models"][0]
+        child["fitting"] = child.pop("fitting_net")
+        with pytest.raises(ValueError, match="fitting_net"):
+            get_model(cfg)
 
     def test_mean_weights_with_inner_child_raise(self) -> None:
         """`weights: "mean"` would silently halve both energy terms."""
@@ -925,26 +914,20 @@ class TestCanonicalCompositionGuards:
         skips the analytical one (the default neighbor-stat phase would
         otherwise crash with ``KeyError: 'descriptor'``).
         """
-        from deepmd.dpmodel.model.dp_model import (
-            DPModelCommon,
+        from deepmd.dpmodel.neighbor.update_sel import (
+            UpdateSel,
         )
         from deepmd.utils.argcheck import (
             model_args,
         )
 
-        seen = []
-
-        def _fake_update_sel(train_data, type_map, sub):
-            seen.append(copy.deepcopy(sub))
-            return sub, 0.9
-
-        monkeypatch.setattr(DPModelCommon, "update_sel", staticmethod(_fake_update_sel))
+        monkeypatch.setattr(UpdateSel, "get_nbor_stat", lambda *a, **kw: (0.9, [9]))
         cfg = model_args().normalize_value(_canonical_config(), trim_pattern="_*")
+        cfg["models"][0]["descriptor"]["sel"] = "auto"
         updated, min_dist = BaseModel.update_sel(None, cfg["type_map"], cfg)
         assert min_dist == 0.9
-        assert len(seen) == 1  # only the learned child
-        assert "descriptor" in seen[0]
-        assert updated["models"][1]["type"] == "inner_potential"
+        assert updated["models"][0]["descriptor"]["sel"] == 12
+        assert updated["models"][1] == cfg["models"][1]
 
 
 class TestConsumeOrRejectGuards:
@@ -963,7 +946,7 @@ class TestConsumeOrRejectGuards:
         """The sugar expansion keeps trainer-owned `lora` at the top level;
         dpmodel has no trainer to consume it.
         """
-        from deepmd.utils.bridging import (
+        from deepmd.config.bridging import (
             expand_bridging_method,
         )
 

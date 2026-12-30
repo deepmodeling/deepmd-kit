@@ -8,6 +8,8 @@ import torch
 
 from deepmd.pt.utils.utils import (
     to_numpy_array,
+)
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 
@@ -16,7 +18,7 @@ from ..common.backend import (
 )
 
 
-class PTTestCase(BackendTestCase):
+class PTModule(BackendTestCase):
     """Common test case."""
 
     module: "torch.nn.Module"
@@ -61,11 +63,6 @@ class PTTestCase(BackendTestCase):
         cls._get_deserialized_module.cache_clear()
         cls._get_script_module.cache_clear()
         torch.cuda.empty_cache()
-
-    def test_jit(self) -> None:
-        if getattr(self, "skip_test_jit", False):
-            self.skipTest("Skip test jit.")
-        self.script_module
 
     @classmethod
     def convert_to_numpy(cls, xx: torch.Tensor) -> np.ndarray:
@@ -112,6 +109,13 @@ class PTTestCase(BackendTestCase):
                 forward_lower = create_wrapper_method(module.forward_lower)
 
         return wrapper_module()
+
+
+class PTTestCase(PTModule):
+    """Check scripting for standalone modules without an exported model API."""
+
+    def test_jit(self) -> None:
+        self.script_module
 
 
 def _to_torch_tensor(xx):

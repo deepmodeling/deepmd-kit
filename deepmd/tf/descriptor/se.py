@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import re
 
-from deepmd.dpmodel.utils.network import (
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
+from deepmd.dpmodel.nn.network import (
     EmbeddingNet,
     NetworkCollection,
 )
@@ -15,9 +18,6 @@ from deepmd.tf.utils.graph import (
 )
 from deepmd.tf.utils.update_sel import (
     UpdateSel,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 from .descriptor import (

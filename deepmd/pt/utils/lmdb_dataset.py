@@ -18,23 +18,39 @@ from torch.utils.data import (
     Sampler,
 )
 
-from deepmd.dpmodel.utils.lmdb_data import (
-    LmdbBatchIterator,
-    LmdbBatchSampler,
-    LmdbDataReader,
-    LmdbDecodeConfig,
-    LmdbTestData,
+from deepmd.data.fields import (
+    DataRequirementItem,
+    require_scalar_find_flag,
+)
+from deepmd.data.lmdb.batch import (
     collate_lmdb_frames,
+)
+from deepmd.data.lmdb.fields import (
+    LmdbDecodeConfig,
+)
+from deepmd.data.lmdb.layout import (
+    resolve_per_atom_keys,
+)
+from deepmd.data.lmdb.prefetch import (
+    LmdbBatchIterator,
+)
+from deepmd.data.lmdb.reader import (
+    LmdbDataReader,
+)
+from deepmd.data.lmdb.sampling import (
+    LmdbBatchSampler,
     collect_lmdb_sampling_groups,
     compute_block_targets,
+)
+from deepmd.data.lmdb.validation import (
+    LmdbTestData,
+    LmdbTestDataNlocView,
+)
+from deepmd.data.paths import (
     is_lmdb,
-    resolve_per_atom_keys,
 )
 from deepmd.env import (
     get_lmdb_num_workers,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 log = logging.getLogger(__name__)
@@ -62,9 +78,8 @@ def _collate_lmdb_batch(
     via ``array_api_compat``).
 
     Frames of different atom counts are padded to the batch maximum; the
-    padded slots carry the phantom atom type. Frames need not agree on label
-    availability: a label only some of them carry is reported unavailable
-    for the whole batch.
+    padded slots carry the phantom atom type. Scalar loss weights require
+    uniform source availability within the batch.
 
     Parameters
     ----------
@@ -91,7 +106,16 @@ def _collate_lmdb_batch(
                 else:
                     tf[key] = torch.as_tensor(val)
             torch_frames.append(tf)
-        return collate_lmdb_frames(torch_frames, per_atom_keys)
+        collated = collate_lmdb_frames(torch_frames, per_atom_keys)
+        _check_label_flags(collated)
+        return collated
+
+
+def _check_label_flags(batch: dict[str, Any]) -> None:
+    """Reject mixed labels when scalar-only sampling cannot separate them."""
+    for key, value in batch.items():
+        if key.startswith("find_"):
+            require_scalar_find_flag(key, value)
 
 
 def _lmdb_batch_to_torch(
@@ -100,6 +124,7 @@ def _lmdb_batch_to_torch(
     pin_memory: bool,
 ) -> dict[str, Any]:
     """Convert a contiguous NumPy LMDB batch to CPU tensors."""
+    _check_label_flags(batch)
     converted: dict[str, Any] = {}
     with torch.device("cpu"):
         for key, value in batch.items():
@@ -219,6 +244,8 @@ class LmdbDataset(Dataset):
         seed: int | None = None,
     ) -> None:
         self._reader = LmdbDataReader(lmdb_path, type_map, batch_size)
+        # The PyTorch loss applies one scalar weight to each label per batch.
+        self._reader._use_scalar_groups(True)
         self._collate = functools.partial(
             _collate_lmdb_batch, config=self._reader.decode_config
         )
@@ -412,6 +439,11 @@ class LmdbDataset(Dataset):
         return self._reader.batch_sizes
 
     # --- PyTorch-specific trainer compatibility ---
+
+    @property
+    def data_systems(self) -> list[LmdbTestDataNlocView]:
+        """Expose the reader's validation views for the selected fields."""
+        return self._reader.data_systems
 
     @property
     def systems(self) -> list:

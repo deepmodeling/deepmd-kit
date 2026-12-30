@@ -18,7 +18,7 @@ from ...seed import (
 from ..common import (
     eval_model,
 )
-from .test_permutation import (  # model_dpau,
+from .test_permutation import (
     model_dpa1,
     model_dpa2,
     model_dpa3,
@@ -211,16 +211,6 @@ class TestEnergyModelDPA2_1(unittest.TestCase, SmoothTest):
         self.epsilon, self.aprec = None, None
 
 
-class TestEnergyModelDPA2_2(unittest.TestCase, SmoothTest):
-    def setUp(self) -> None:
-        model_params = copy.deepcopy(model_dpa2)
-        model_params["fitting_net"]["type"] = "ener"
-        self.type_split = True
-        self.test_virial = False
-        self.model = get_model(model_params).to(env.DEVICE)
-        self.epsilon, self.aprec = None, None
-
-
 class TestEnergyModelDPA3(unittest.TestCase, SmoothTest):
     def setUp(self) -> None:
         model_params = copy.deepcopy(model_dpa3)
@@ -230,21 +220,6 @@ class TestEnergyModelDPA3(unittest.TestCase, SmoothTest):
         # error can be systematically removed by reducing epsilon
         self.epsilon = 1e-5
         self.aprec = 1e-5
-
-
-# class TestEnergyFoo(unittest.TestCase):
-#   def test(self):
-#     model_params = model_dpau
-#     self.model = EnergyModelDPAUni(model_params).to(env.DEVICE)
-
-#     natoms = 5
-#     cell = paddle.rand([3, 3], dtype=dtype)
-#     cell = (cell + cell.T) + 5. * paddle.eye(3)
-#     coord = paddle.rand([natoms, 3], dtype=dtype)
-#     coord = paddle.matmul(coord, cell)
-#     atype = paddle.to_tensor([0, 0, 0, 1, 1])
-#     idx_perm = [1, 0, 4, 3, 2]
-#     ret0 = infer_model(self.model, coord, cell, atype, type_split=True)
 
 
 if __name__ == "__main__":

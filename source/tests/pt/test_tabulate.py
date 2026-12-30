@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     get_activation_fn,
 )
 from deepmd.pt.utils.tabulate import (
@@ -191,7 +191,7 @@ class TestDPTabulate(unittest.TestCase):
         TF custom ops don't support functype=0, so we validate the numpy
         derivative helpers and unaggregated tabulate ops directly.
         """
-        from deepmd.utils.tabulate_math import (
+        from deepmd.dpmodel.compression.tables import (
             grad,
             grad_grad,
         )
@@ -217,7 +217,7 @@ class TestDPTabulate(unittest.TestCase):
 
     def test_softplus_activation_is_numerically_stable(self) -> None:
         """Test softplus tabulation helpers on large extrapolated inputs."""
-        from deepmd.utils.tabulate_math import (
+        from deepmd.dpmodel.compression.tables import (
             grad,
             grad_grad,
         )
@@ -235,7 +235,7 @@ class TestDPTabulate(unittest.TestCase):
 
     def test_softplus_derivatives_match_finite_differences(self) -> None:
         """Test softplus derivatives against finite differences on both branches."""
-        from deepmd.utils.tabulate_math import (
+        from deepmd.dpmodel.compression.tables import (
             grad,
             grad_grad,
         )

@@ -24,11 +24,14 @@ if TYPE_CHECKING:
         Namespace,
     )
 
+    from deepmd.dpmodel.neighbor.statistics import (
+        NeighborStat,
+    )
     from deepmd.infer.deep_eval import (
         DeepEvalBackend,
     )
-    from deepmd.utils.neighbor_stat import (
-        NeighborStat,
+    from deepmd.nvalchemi import (
+        NValchemiAdapter,
     )
 
 
@@ -121,7 +124,8 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
         """
         best: type[Backend] | None = None
         best_score = 0
-        for backend in Backend.get_backends().values():
+        # Aliases share a class. Probe it once and retain registry order for ties.
+        for backend in dict.fromkeys(Backend.get_backends().values()):
             score = backend.match_filename(filename)
             if score > best_score:
                 best_score = score
@@ -129,6 +133,36 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
         if best is None:
             raise ValueError(f"Cannot detect the backend of the model file {filename}.")
         return best
+
+    @staticmethod
+    def read_model(filename: str, *, training: bool) -> dict:
+        """Read portable weights and, when requested, transferable training state."""
+        from inspect import (
+            signature,
+        )
+
+        if filename.endswith(".pt"):
+            from deepmd.pt_expt.checkpoint import (
+                CheckpointPath,
+            )
+
+            filename = CheckpointPath(filename, training=training)
+        backend = Backend.detect_backend_by_model(filename)
+        if not backend.features & Backend.Feature.IO:
+            raise ValueError(f"Backend {backend.name!r} cannot serialize {filename!r}.")
+        reader = backend().serialize_hook
+        if "training" in signature(reader).parameters:
+            return reader(filename, training=training)
+        return reader(filename)
+
+    @staticmethod
+    def detect_backend_by_output(filename: str) -> type["Backend"]:
+        """Resolve a writer from the requested format without opening the target."""
+        writers = Backend.get_backends_by_feature(Backend.Feature.IO)
+        for backend in dict.fromkeys(writers.values()):
+            if filename.endswith(tuple(backend.output_suffixes or backend.suffixes)):
+                return backend
+        raise ValueError(f"Unsupported output model format: {filename}")
 
     class Feature(Flag):
         """Feature flag to indicate whether the backend supports certain features."""
@@ -141,6 +175,8 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
         """Support neighbor statistics."""
         IO = auto()
         """Support IO hook."""
+        NVALCHEMI = auto()
+        """Support graph inference with NVIDIA ALCHEMI."""
 
     name: ClassVar[str] = "Unknown"
     """The formal name of the backend.
@@ -153,6 +189,10 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
     """The supported suffixes of the saved model.
 
     The first element is considered as the default suffix."""
+    output_suffixes: ClassVar[tuple[str, ...] | None] = None
+    """Writable formats when only a subset of the backend suffixes is writable."""
+    training_suffixes: ClassVar[tuple[str, ...]] = ()
+    """Checkpoint formats that accept portable training state."""
     preserves_lower_input_kind: ClassVar[bool] = False
     """Whether the IO hook preserves lower-ABI metadata without materializing it.
 
@@ -197,6 +237,15 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
         pass
 
     @property
+    def nvalchemi_adapter(self) -> type["NValchemiAdapter"]:
+        """Return the tensor adapter for the nvalchemi dynamics engine."""
+        raise NotImplementedError(
+            f"The {self.name} backend does not support nvalchemi. "
+            "Use dp convert-backend to produce a graph-native PT-expt model, "
+            "or use ASE or LAMMPS."
+        )
+
+    @property
     @abstractmethod
     def neighbor_stat(self) -> type["NeighborStat"]:
         """The neighbor statistics of the backend.
@@ -222,12 +271,12 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
 
     @property
     @abstractmethod
-    def deserialize_hook(self) -> Callable[[str, dict], None]:
+    def deserialize_hook(self) -> Callable[[str, dict], list[str] | None]:
         """The deserialize hook to convert the dictionary to a model file.
 
         Returns
         -------
-        Callable[[str, dict], None]
-            The deserialize hook of the backend.
+        Callable[[str, dict], list[str] | None]
+            The hook may return the ordered method citation keys stored in the artifact.
         """
         pass

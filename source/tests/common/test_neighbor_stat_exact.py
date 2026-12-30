@@ -18,7 +18,7 @@ from types import (
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.utils.neighbor_stat import (
+from deepmd.dpmodel.neighbor.neighbor_stat import (
     NeighborStat,
 )
 

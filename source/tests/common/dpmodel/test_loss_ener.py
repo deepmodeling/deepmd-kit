@@ -6,11 +6,11 @@ from pathlib import (
 
 import numpy as np
 
+from deepmd.data.reader import (
+    DeepmdData,
+)
 from deepmd.dpmodel.loss.ener import (
     EnergyLoss,
-)
-from deepmd.utils.data import (
-    DeepmdData,
 )
 
 from ...seed import (

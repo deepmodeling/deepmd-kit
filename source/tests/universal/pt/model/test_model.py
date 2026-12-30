@@ -1,21 +1,20 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
+from copy import (
+    deepcopy,
+)
+from typing import (
+    ClassVar,
+)
 
 import torch
 
+from deepmd.pt.model import (
+    descriptor,
+)
 from deepmd.pt.model.atomic_model import (
     DPAtomicModel,
     PairTabAtomicModel,
-)
-from deepmd.pt.model.descriptor import (
-    DescrptDPA1,
-    DescrptDPA2,
-    DescrptDPA3,
-    DescrptHybrid,
-    DescrptSeA,
-    DescrptSeR,
-    DescrptSeT,
-    DescrptSeTTebd,
 )
 from deepmd.pt.model.model import (
     DipoleModel,
@@ -34,891 +33,189 @@ from deepmd.pt.model.task import (
     PolarFittingNet,
     PropertyFittingNet,
 )
-from deepmd.utils.spin import (
-    Spin,
-)
 
 from ....consistent.common import (
-    parameterized,
+    parameterized_cases,
 )
-from ...common.cases.model.model import (
-    DipoleModelTest,
-    DosModelTest,
-    EnerModelTest,
-    LinearEnerModelTest,
-    PolarModelTest,
-    PropertyModelTest,
-    SpinEnerModelTest,
-    ZBLModelTest,
+from ...common.cases.atomic_model.atomic_model import (
+    ZBL_TABLE,
 )
-from ...dpmodel.descriptor.test_descriptor import (
+from ...common.cases.descriptor.descriptor import (
     DescriptorParamDPA1,
-    DescriptorParamDPA1EnergyModelList,
     DescriptorParamDPA2,
-    DescriptorParamDPA2EnergyModelList,
     DescriptorParamDPA3,
-    DescriptorParamDPA3EnergyModelList,
     DescriptorParamHybrid,
-    DescriptorParamHybridMixed,
     DescriptorParamHybridMixedTTebd,
     DescriptorParamSeA,
-    DescriptorParamSeAEnergyModelList,
-    DescriptorParamSeR,
-    DescriptorParamSeREnergyModelList,
-    DescriptorParamSeT,
-    DescriptorParamSeTEnergyModelList,
-    DescriptorParamSeTTebd,
-    DescriptorParamSeTTebdEnergyModelList,
 )
-from ...dpmodel.fitting.test_fitting import (
+from ...common.cases.fitting.fitting import (
     FittingParamDipole,
-    FittingParamDipoleList,
     FittingParamDos,
-    FittingParamDosList,
-    FittingParamEnergy,
-    FittingParamEnergyList,
     FittingParamPolar,
-    FittingParamPolarList,
     FittingParamProperty,
-    FittingParamPropertyList,
 )
-from ...dpmodel.model.test_model import (
-    skip_model_tests,
+from ...common.cases.model.model import (
+    ModelTest,
+    SpinEnerModelTest,
+    energy_cases,
+    spin_cases,
+)
+from ...common.cases.model.utils import (
+    AutodiffTest,
+    DeviceTest,
 )
 from ..backend import (
-    PTTestCase,
-)
-
-defalut_des_param = [
-    DescriptorParamSeA,
-    DescriptorParamSeR,
-    DescriptorParamSeT,
-    DescriptorParamSeTTebd,
-    DescriptorParamDPA1,
-    DescriptorParamDPA2,
-    DescriptorParamDPA3,
-    DescriptorParamHybrid,
-    DescriptorParamHybridMixed,
-]
-defalut_fit_param = [
-    FittingParamEnergy,
-    FittingParamDos,
-    FittingParamDipole,
-    FittingParamPolar,
-    FittingParamProperty,
-]
-
-ENERGY_DESCRIPTOR_PARAMS = (
-    *[(param_func, DescrptSeA) for param_func in DescriptorParamSeAEnergyModelList],
-    *[(param_func, DescrptSeR) for param_func in DescriptorParamSeREnergyModelList],
-    *[(param_func, DescrptSeT) for param_func in DescriptorParamSeTEnergyModelList],
-    *[
-        (param_func, DescrptSeTTebd)
-        for param_func in DescriptorParamSeTTebdEnergyModelList
-    ],
-    *[(param_func, DescrptDPA1) for param_func in DescriptorParamDPA1EnergyModelList],
-    *[(param_func, DescrptDPA2) for param_func in DescriptorParamDPA2EnergyModelList],
-    *[(param_func, DescrptDPA3) for param_func in DescriptorParamDPA3EnergyModelList],
-    (DescriptorParamHybrid, DescrptHybrid),
-    (DescriptorParamHybridMixed, DescrptHybrid),
-    (DescriptorParamHybridMixedTTebd, DescrptHybrid),
-)
-
-DEFAULT_DESCRIPTOR_PARAMS = (
-    (DescriptorParamSeA, DescrptSeA),
-    (DescriptorParamSeR, DescrptSeR),
-    (DescriptorParamSeT, DescrptSeT),
-    (DescriptorParamSeTTebd, DescrptSeTTebd),
-    (DescriptorParamDPA1, DescrptDPA1),
-    (DescriptorParamDPA2, DescrptDPA2),
-    (DescriptorParamDPA3, DescrptDPA3),
-)
-
-DEFAULT_DESCRIPTOR_PARAMS_WITH_HYBRID = (
-    *DEFAULT_DESCRIPTOR_PARAMS,
-    (DescriptorParamHybrid, DescrptHybrid),
-    (DescriptorParamHybridMixed, DescrptHybrid),
-    (DescriptorParamHybridMixedTTebd, DescrptHybrid),
-)
-
-DEFAULT_DPA_DESCRIPTOR_PARAMS = (
-    (DescriptorParamDPA1, DescrptDPA1),
-    (DescriptorParamDPA2, DescrptDPA2),
-    (DescriptorParamDPA3, DescrptDPA3),
-)
-
-DEFAULT_DPA_DESCRIPTOR_PARAMS_WITH_HYBRID = (
-    *DEFAULT_DPA_DESCRIPTOR_PARAMS,
-    (DescriptorParamHybridMixed, DescrptHybrid),
-    (DescriptorParamHybridMixedTTebd, DescrptHybrid),
-)
-
-DEFAULT_DPA12_DESCRIPTOR_PARAMS = (
-    (DescriptorParamDPA1, DescrptDPA1),
-    (DescriptorParamDPA2, DescrptDPA2),
-)
-
-DEFAULT_DPA12_DESCRIPTOR_PARAMS_WITH_HYBRID = (
-    *DEFAULT_DPA12_DESCRIPTOR_PARAMS,
-    (DescriptorParamHybridMixed, DescrptHybrid),
-    (DescriptorParamHybridMixedTTebd, DescrptHybrid),
-)
-
-DEFAULT_VEC_DESCRIPTOR_PARAMS = (
-    (DescriptorParamSeA, DescrptSeA),
-    (DescriptorParamDPA1, DescrptDPA1),
-    (DescriptorParamDPA2, DescrptDPA2),
-    (DescriptorParamDPA3, DescrptDPA3),
-)
-
-DEFAULT_VEC_DESCRIPTOR_PARAMS_WITH_HYBRID = (
-    *DEFAULT_VEC_DESCRIPTOR_PARAMS,
-    (DescriptorParamHybrid, DescrptHybrid),
-    (DescriptorParamHybridMixed, DescrptHybrid),
-)
-
-DEFAULT_SPIN_DESCRIPTOR_PARAMS = (
-    (DescriptorParamSeA, DescrptSeA),
-    (DescriptorParamSeR, DescrptSeR),
-    (DescriptorParamSeT, DescrptSeT),
-    (DescriptorParamSeTTebd, DescrptSeTTebd),
-    (DescriptorParamDPA1, DescrptDPA1),
-    (DescriptorParamDPA2, DescrptDPA2),
-    # unsupported for SpinModel to hybrid both mixed_types and no-mixed_types descriptor
-    (DescriptorParamHybridMixed, DescrptHybrid),
-    (DescriptorParamHybridMixedTTebd, DescrptHybrid),
-)
-
-DEFAULT_SPIN_FIT_DESCRIPTOR_PARAMS = (
-    (DescriptorParamSeA, DescrptSeA),
-    (DescriptorParamSeR, DescrptSeR),
-    (DescriptorParamSeT, DescrptSeT),
-    (DescriptorParamSeTTebd, DescrptSeTTebd),
-    (DescriptorParamDPA1, DescrptDPA1),
-    (DescriptorParamDPA2, DescrptDPA2),
+    PTModule,
 )
 
 
-@parameterized(
-    des_parameterized=(
-        ENERGY_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
-        ((FittingParamEnergy, EnergyFittingNet),),  # fitting_class_param & class
-    ),
-    fit_parameterized=(
-        DEFAULT_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
-        (
-            *[(param_func, EnergyFittingNet) for param_func in FittingParamEnergyList],
-        ),  # fitting_class_param & class
-    ),
-)
-class TestEnergyModelPT(unittest.TestCase, EnerModelTest, PTTestCase):
+class PTModelTest(ModelTest, DeviceTest, PTModule):
+    model_class = EnergyModel
+    fitting_class = EnergyFittingNet
+
     @property
-    def modules_to_test(self):
-        skip_test_jit = getattr(self, "skip_test_jit", False)
-        modules = PTTestCase.modules_to_test.fget(self)
-        if not skip_test_jit:
-            # for Model, we can test script module API
-            modules += [
-                self._script_module
-                if hasattr(self, "_script_module")
-                else self.script_module
-            ]
-        return modules
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        EnerModelTest.setUpClass()
-        (DescriptorParam, Descrpt) = cls.param[0]
-        (FittingParam, Fitting) = cls.param[1]
-        # set special precision
-        if Descrpt in [DescrptDPA2]:
-            cls.epsilon_dict["test_smooth"] = 1e-8
-        if Descrpt in [DescrptSeT, DescrptSeTTebd]:
-            # computational expensive
-            cls.expected_sel = [i // 2 for i in cls.expected_sel]
-        cls.input_dict_ds = DescriptorParam(
-            len(cls.expected_type_map),
-            cls.expected_rcut,
-            cls.expected_rcut / 2,
-            cls.expected_sel,
-            cls.expected_type_map,
-        )
-
-        # set skip tests
-        skiptest, skip_reason = skip_model_tests(cls)
-        if skiptest:
-            raise cls.skipTest(cls, skip_reason)
-
-        ds = Descrpt(**cls.input_dict_ds)
-        cls.input_dict_ft = FittingParam(
-            ntypes=len(cls.expected_type_map),
-            dim_descrpt=ds.get_dim_out(),
-            mixed_types=ds.mixed_types(),
-            type_map=cls.expected_type_map,
-        )
-        ft = Fitting(
-            **cls.input_dict_ft,
-        )
-        cls.module = EnergyModel(
-            ds,
-            ft,
-            type_map=cls.expected_type_map,
-        )
-        # only test jit API once for different models
+    def modules_to_test(self) -> list[torch.nn.Module]:
+        """Exercise the scripted API once per default architecture."""
+        modules = super().modules_to_test
+        _, params, descriptor_options, fitting_options = self.param
         if (
-            DescriptorParam not in defalut_des_param
-            or FittingParam not in defalut_fit_param
+            not descriptor_options
+            and not fitting_options
+            and params is not DescriptorParamHybridMixedTTebd
         ):
-            cls.skip_test_jit = True
-        else:
-            with torch.jit.optimized_execution(False):
-                cls._script_module = torch.jit.script(cls.module)
-        cls.output_def = cls.module.translated_output_def()
-        cls.expected_has_message_passing = ds.has_message_passing()
-        cls.expected_sel_type = ft.get_sel_type()
-        cls.expected_dim_fparam = ft.get_dim_fparam()
-        cls.expected_dim_aparam = ft.get_dim_aparam()
+            modules.append(self.script_module)
+        return modules
 
+
+@parameterized_cases(*energy_cases(descriptor))
+class TestEnergyModelPT(PTModelTest, AutodiffTest, unittest.TestCase):
     @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # Reordering the FP64 neighbor sums can expose roundoff in nearly
+        # cancelling Cartesian components of the force and virial.
+        cls.aprec_dict.update(rotation=1e-13, permutation=1e-13)
+        if cls.param[0] is descriptor.DescrptDPA2:
+            cls.epsilon_dict["test_smooth"] = 1e-8
 
 
-@parameterized(
-    des_parameterized=(
-        DEFAULT_DESCRIPTOR_PARAMS_WITH_HYBRID,  # descrpt_class_param & class
-        ((FittingParamDos, DOSFittingNet),),  # fitting_class_param & class
-    ),
-    fit_parameterized=(
-        DEFAULT_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
-        (
-            *[(param_func, DOSFittingNet) for param_func in FittingParamDosList],
-        ),  # fitting_class_param & class
+# Vector and scalar heads both support typed and mixed neighbors.
+HEAD_CASES = (
+    (descriptor.DescrptSeA, DescriptorParamSeA, {}, {}),
+    (descriptor.DescrptDPA1, DescriptorParamDPA1, {}, {}),
+    (
+        descriptor.DescrptDPA1,
+        DescriptorParamDPA1,
+        {},
+        {"numb_param": 2},
     ),
 )
-class TestDosModelPT(unittest.TestCase, DosModelTest, PTTestCase):
-    @property
-    def modules_to_test(self):
-        skip_test_jit = getattr(self, "skip_test_jit", False)
-        modules = PTTestCase.modules_to_test.fget(self)
-        if not skip_test_jit:
-            # for Model, we can test script module API
-            modules += [
-                self._script_module
-                if hasattr(self, "_script_module")
-                else self.script_module
-            ]
-        return modules
+
+
+@parameterized_cases(*HEAD_CASES)
+class TestDosModelPT(PTModelTest, unittest.TestCase):
+    model_class = DOSModel
+    fitting_class = DOSFittingNet
+    fitting_params = FittingParamDos
+    expected_model_output_type: ClassVar[list[str]] = ["dos", "mask"]
 
     @classmethod
     def setUpClass(cls) -> None:
-        DosModelTest.setUpClass()
-        (DescriptorParam, Descrpt) = cls.param[0]
-        (FittingParam, Fitting) = cls.param[1]
-        # set special precision
+        super().setUpClass()
         cls.aprec_dict["test_smooth"] = 1e-4
-        if Descrpt in [DescrptDPA2]:
-            cls.epsilon_dict["test_smooth"] = 1e-8
-        if Descrpt in [DescrptSeT, DescrptSeTTebd]:
-            # computational expensive
-            cls.expected_sel = [i // 2 for i in cls.expected_sel]
-        cls.input_dict_ds = DescriptorParam(
-            len(cls.expected_type_map),
-            cls.expected_rcut,
-            cls.expected_rcut / 2,
-            cls.expected_sel,
-            cls.expected_type_map,
-        )
-
-        # set skip tests
-        skiptest, skip_reason = skip_model_tests(cls)
-        if skiptest:
-            raise cls.skipTest(cls, skip_reason)
-
-        ds = Descrpt(**cls.input_dict_ds)
-        cls.input_dict_ft = FittingParam(
-            ntypes=len(cls.expected_type_map),
-            dim_descrpt=ds.get_dim_out(),
-            mixed_types=ds.mixed_types(),
-            type_map=cls.expected_type_map,
-        )
-        ft = Fitting(
-            **cls.input_dict_ft,
-        )
-        cls.module = DOSModel(
-            ds,
-            ft,
-            type_map=cls.expected_type_map,
-        )
-        # only test jit API once for different models
-        if (
-            DescriptorParam not in defalut_des_param
-            or FittingParam not in defalut_fit_param
-        ):
-            cls.skip_test_jit = True
-        else:
-            with torch.jit.optimized_execution(False):
-                cls._script_module = torch.jit.script(cls.module)
-        cls.output_def = cls.module.translated_output_def()
-        cls.expected_has_message_passing = ds.has_message_passing()
-        cls.expected_sel_type = ft.get_sel_type()
-        cls.expected_dim_fparam = ft.get_dim_fparam()
-        cls.expected_dim_aparam = ft.get_dim_aparam()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
 
 
-@parameterized(
-    des_parameterized=(
-        DEFAULT_VEC_DESCRIPTOR_PARAMS_WITH_HYBRID,  # descrpt_class_param & class
-        ((FittingParamDipole, DipoleFittingNet),),  # fitting_class_param & class
-    ),
-    fit_parameterized=(
-        DEFAULT_VEC_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
-        (
-            *[(param_func, DipoleFittingNet) for param_func in FittingParamDipoleList],
-        ),  # fitting_class_param & class
-    ),
+@parameterized_cases(
+    *HEAD_CASES,
+    (descriptor.DescrptHybrid, DescriptorParamHybrid, {}, {}),
 )
-class TestDipoleModelPT(unittest.TestCase, DipoleModelTest, PTTestCase):
-    @property
-    def modules_to_test(self):
-        skip_test_jit = getattr(self, "skip_test_jit", False)
-        modules = PTTestCase.modules_to_test.fget(self)
-        if not skip_test_jit:
-            # for Model, we can test script module API
-            modules += [
-                self._script_module
-                if hasattr(self, "_script_module")
-                else self.script_module
-            ]
-        return modules
+class TestDipoleModelPT(PTModelTest, unittest.TestCase):
+    model_class = DipoleModel
+    fitting_class = DipoleFittingNet
+    fitting_params = FittingParamDipole
+    expected_model_output_type: ClassVar[list[str]] = ["dipole", "mask"]
+    model_output_equivariant: ClassVar[list[str]] = ["dipole", "global_dipole"]
 
     @classmethod
     def setUpClass(cls) -> None:
-        DipoleModelTest.setUpClass()
-        (DescriptorParam, Descrpt) = cls.param[0]
-        (FittingParam, Fitting) = cls.param[1]
-        # set special precision
-        if Descrpt in [DescrptDPA2]:
-            cls.epsilon_dict["test_smooth"] = 1e-8
-        cls.aprec_dict["test_forward"] = 1e-10  # for dipole force when near zero
-        cls.aprec_dict["test_rot"] = 1e-10  # for dipole force when near zero
-        cls.aprec_dict["test_trans"] = 1e-10  # for dipole force when near zero
-        cls.aprec_dict["test_permutation"] = 1e-10  # for dipole force when near zero
-        cls.input_dict_ds = DescriptorParam(
-            len(cls.expected_type_map),
-            cls.expected_rcut,
-            cls.expected_rcut / 2,
-            cls.expected_sel,
-            cls.expected_type_map,
-        )
-
-        # set skip tests
-        skiptest, skip_reason = skip_model_tests(cls)
-        if skiptest:
-            raise cls.skipTest(cls, skip_reason)
-
-        ds = Descrpt(**cls.input_dict_ds)
-        cls.input_dict_ft = FittingParam(
-            ntypes=len(cls.expected_type_map),
-            dim_descrpt=ds.get_dim_out(),
-            mixed_types=ds.mixed_types(),
-            type_map=cls.expected_type_map,
-            embedding_width=ds.get_dim_emb(),
-        )
-        ft = Fitting(
-            **cls.input_dict_ft,
-        )
-        cls.module = DipoleModel(
-            ds,
-            ft,
-            type_map=cls.expected_type_map,
-        )
-        # only test jit API once for different models
-        if (
-            DescriptorParam not in defalut_des_param
-            or FittingParam not in defalut_fit_param
-        ):
-            cls.skip_test_jit = True
-        else:
-            with torch.jit.optimized_execution(False):
-                cls._script_module = torch.jit.script(cls.module)
-        cls.output_def = cls.module.translated_output_def()
-        cls.expected_has_message_passing = ds.has_message_passing()
-        cls.expected_sel_type = ft.get_sel_type()
-        cls.expected_dim_fparam = ft.get_dim_fparam()
-        cls.expected_dim_aparam = ft.get_dim_aparam()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
+        super().setUpClass()
+        # The dipole force can approach zero.
+        for name in ("test_forward", "rotation", "translation", "permutation"):
+            cls.aprec_dict[name] = 1e-10
 
 
-@parameterized(
-    des_parameterized=(
-        DEFAULT_VEC_DESCRIPTOR_PARAMS_WITH_HYBRID,  # descrpt_class_param & class
-        ((FittingParamPolar, PolarFittingNet),),  # fitting_class_param & class
-    ),
-    fit_parameterized=(
-        DEFAULT_VEC_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
-        (
-            *[(param_func, PolarFittingNet) for param_func in FittingParamPolarList],
-        ),  # fitting_class_param & class
-    ),
+@parameterized_cases(
+    *HEAD_CASES,
+    (descriptor.DescrptDPA3, DescriptorParamDPA3, {}, {}),
 )
-class TestPolarModelPT(unittest.TestCase, PolarModelTest, PTTestCase):
-    @property
-    def modules_to_test(self):
-        skip_test_jit = getattr(self, "skip_test_jit", False)
-        modules = PTTestCase.modules_to_test.fget(self)
-        if not skip_test_jit:
-            # for Model, we can test script module API
-            modules += [
-                self._script_module
-                if hasattr(self, "_script_module")
-                else self.script_module
-            ]
-        return modules
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        PolarModelTest.setUpClass()
-        (DescriptorParam, Descrpt) = cls.param[0]
-        (FittingParam, Fitting) = cls.param[1]
-        # set special precision
-        if Descrpt in [DescrptDPA2]:
-            cls.epsilon_dict["test_smooth"] = 1e-8
-        cls.input_dict_ds = DescriptorParam(
-            len(cls.expected_type_map),
-            cls.expected_rcut,
-            cls.expected_rcut / 2,
-            cls.expected_sel,
-            cls.expected_type_map,
-        )
-
-        # set skip tests
-        skiptest, skip_reason = skip_model_tests(cls)
-        if skiptest:
-            raise cls.skipTest(cls, skip_reason)
-
-        ds = Descrpt(**cls.input_dict_ds)
-        cls.input_dict_ft = FittingParam(
-            ntypes=len(cls.expected_type_map),
-            dim_descrpt=ds.get_dim_out(),
-            mixed_types=ds.mixed_types(),
-            type_map=cls.expected_type_map,
-            embedding_width=ds.get_dim_emb(),
-        )
-        ft = Fitting(
-            **cls.input_dict_ft,
-        )
-        cls.module = PolarModel(
-            ds,
-            ft,
-            type_map=cls.expected_type_map,
-        )
-        # only test jit API once for different models
-        if (
-            DescriptorParam not in defalut_des_param
-            or FittingParam not in defalut_fit_param
-        ):
-            cls.skip_test_jit = True
-        else:
-            with torch.jit.optimized_execution(False):
-                cls._script_module = torch.jit.script(cls.module)
-        cls.output_def = cls.module.translated_output_def()
-        cls.expected_has_message_passing = ds.has_message_passing()
-        cls.expected_sel_type = ft.get_sel_type()
-        cls.expected_dim_fparam = ft.get_dim_fparam()
-        cls.expected_dim_aparam = ft.get_dim_aparam()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
+class TestPolarModelPT(PTModelTest, unittest.TestCase):
+    model_class = PolarModel
+    fitting_class = PolarFittingNet
+    fitting_params = FittingParamPolar
+    expected_model_output_type: ClassVar[list[str]] = ["polarizability", "mask"]
+    model_output_equivariant: ClassVar[list[str]] = ["polar", "global_polar"]
 
 
-@parameterized(
-    des_parameterized=(
-        DEFAULT_DPA12_DESCRIPTOR_PARAMS_WITH_HYBRID,  # descrpt_class_param & class
-        ((FittingParamEnergy, EnergyFittingNet),),  # fitting_class_param & class
-    ),
-    fit_parameterized=(
-        DEFAULT_DPA12_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
-        (
-            *[(param_func, EnergyFittingNet) for param_func in FittingParamEnergyList],
-        ),  # fitting_class_param & class
-    ),
+@parameterized_cases(*HEAD_CASES)
+class TestPropertyModelPT(PTModelTest, unittest.TestCase):
+    model_class = PropertyModel
+    fitting_class = PropertyFittingNet
+    fitting_params = FittingParamProperty
+    expected_model_output_type: ClassVar[list[str]] = ["band_prop", "mask"]
+
+
+@parameterized_cases(
+    (descriptor.DescrptDPA1, DescriptorParamDPA1, {}, {}),
+    (descriptor.DescrptDPA2, DescriptorParamDPA2, {}, {"numb_param": 2}),
 )
-class TestZBLModelPT(unittest.TestCase, ZBLModelTest, PTTestCase):
-    @property
-    def modules_to_test(self):
-        skip_test_jit = getattr(self, "skip_test_jit", False)
-        modules = PTTestCase.modules_to_test.fget(self)
-        if not skip_test_jit:
-            # for Model, we can test script module API
-            modules += [
-                self._script_module
-                if hasattr(self, "_script_module")
-                else self.script_module
-            ]
-        return modules
+class TestZBLModelPT(PTModelTest, AutodiffTest, unittest.TestCase):
+    expected_type_map: ClassVar[list[str]] = ["O", "H", "B"]
 
     @classmethod
-    def setUpClass(cls) -> None:
-        ZBLModelTest.setUpClass()
-        (DescriptorParam, Descrpt) = cls.param[0]
-        (FittingParam, Fitting) = cls.param[1]
-        # set special precision
-        # zbl weights not so smooth
+    def build_model(cls) -> DPZBLModel:
+        cls.expected_sel = [46, 92, 10]
         cls.aprec_dict["test_smooth"] = 5e-2
-        cls.input_dict_ds = DescriptorParam(
-            len(cls.expected_type_map),
-            cls.expected_rcut,
-            cls.expected_rcut / 2,
-            cls.expected_sel,
-            cls.expected_type_map,
-        )
-
-        # set skip tests
-        skiptest, skip_reason = skip_model_tests(cls)
-        if skiptest:
-            raise cls.skipTest(cls, skip_reason)
-
-        ds = Descrpt(**cls.input_dict_ds)
-        cls.input_dict_ft = FittingParam(
-            ntypes=len(cls.expected_type_map),
-            dim_descrpt=ds.get_dim_out(),
-            mixed_types=ds.mixed_types(),
-            type_map=cls.expected_type_map,
-        )
-        ft = Fitting(
-            **cls.input_dict_ft,
-        )
-        dp_model = DPAtomicModel(
-            ds,
-            ft,
-            type_map=cls.expected_type_map,
-        )
-        pt_model = PairTabAtomicModel(
-            cls.tab_file["use_srtab"],
+        ds, ft = cls.make_components(cls.expected_type_map, cls.expected_sel)
+        cls.expected_sel_type = []
+        dp_model = DPAtomicModel(ds, ft, type_map=cls.expected_type_map)
+        pair_model = PairTabAtomicModel(
+            ZBL_TABLE,
             cls.expected_rcut,
             cls.expected_sel,
             type_map=cls.expected_type_map,
         )
-        cls.module = DPZBLModel(
+        return DPZBLModel(
             dp_model,
-            pt_model,
-            sw_rmin=cls.tab_file["sw_rmin"],
-            sw_rmax=cls.tab_file["sw_rmax"],
-            smin_alpha=cls.tab_file["smin_alpha"],
+            pair_model,
+            sw_rmin=0.2,
+            sw_rmax=4.0,
+            smin_alpha=0.1,
             type_map=cls.expected_type_map,
         )
-        # only test jit API once for different models
-        if (
-            DescriptorParam not in defalut_des_param
-            or FittingParam not in defalut_fit_param
-        ):
-            cls.skip_test_jit = True
-        else:
-            with torch.jit.optimized_execution(False):
-                cls._script_module = torch.jit.script(cls.module)
-        cls.output_def = cls.module.translated_output_def()
-        cls.expected_has_message_passing = ds.has_message_passing()
-        cls.expected_dim_fparam = ft.get_dim_fparam()
-        cls.expected_dim_aparam = ft.get_dim_aparam()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
 
 
-@parameterized(
-    des_parameterized=(
-        DEFAULT_SPIN_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
-        ((FittingParamEnergy, EnergyFittingNet),),  # fitting_class_param & class
-    ),
-    fit_parameterized=(
-        DEFAULT_SPIN_FIT_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
-        (
-            *[(param_func, EnergyFittingNet) for param_func in FittingParamEnergyList],
-        ),  # fitting_class_param & class
-    ),
-)
-class TestSpinEnergyModelDP(unittest.TestCase, SpinEnerModelTest, PTTestCase):
-    @property
-    def modules_to_test(self):
-        skip_test_jit = getattr(self, "skip_test_jit", False)
-        modules = PTTestCase.modules_to_test.fget(self)
-        if not skip_test_jit:
-            # for Model, we can test script module API
-            modules += [
-                self._script_module
-                if hasattr(self, "_script_module")
-                else self.script_module
-            ]
-        return modules
+@parameterized_cases(*spin_cases(descriptor))
+class TestSpinEnergyModelPT(
+    SpinEnerModelTest, PTModelTest, AutodiffTest, unittest.TestCase
+):
+    spin_class = SpinEnergyModel
 
     @classmethod
     def setUpClass(cls) -> None:
-        SpinEnerModelTest.setUpClass()
-        (DescriptorParam, Descrpt) = cls.param[0]
-        (FittingParam, Fitting) = cls.param[1]
-        cls.epsilon_dict["test_smooth"] = 1e-6
-        cls.aprec_dict["test_smooth"] = 5e-5
-        cls.aprec_dict["test_rot"] = 1e-10  # for test stability
-        # set special precision
-        if Descrpt in [DescrptDPA2, DescrptHybrid]:
-            cls.epsilon_dict["test_smooth"] = 1e-8
-        if Descrpt in [DescrptSeT, DescrptSeTTebd]:
-            # computational expensive
-            cls.expected_sel = [i // 2 for i in cls.expected_sel]
-
-        spin = Spin(
-            use_spin=cls.spin_dict["use_spin"],
-            virtual_scale=cls.spin_dict["virtual_scale"],
-        )
-        spin_type_map = cls.expected_type_map + [
-            item + "_spin" for item in cls.expected_type_map
-        ]
-        if Descrpt in [DescrptSeA, DescrptSeR, DescrptSeT]:
-            spin_sel = cls.expected_sel + cls.expected_sel
-        else:
-            cls.expected_sel = [i * 2 for i in cls.expected_sel]
-            spin_sel = cls.expected_sel
-        pair_exclude_types = spin.get_pair_exclude_types()
-        atom_exclude_types = spin.get_atom_exclude_types()
-        cls.input_dict_ds = DescriptorParam(
-            len(spin_type_map),
-            cls.expected_rcut,
-            cls.expected_rcut / 2,
-            spin_sel,
-            spin_type_map,
-            env_protection=1e-6,
-            exclude_types=pair_exclude_types,
-        )
-
-        # set skip tests
-        skiptest, skip_reason = skip_model_tests(cls)
-        if skiptest:
-            raise cls.skipTest(cls, skip_reason)
-
-        ds = Descrpt(**cls.input_dict_ds)
-        cls.input_dict_ft = FittingParam(
-            ntypes=len(spin_type_map),
-            dim_descrpt=ds.get_dim_out(),
-            mixed_types=ds.mixed_types(),
-            type_map=spin_type_map,
-        )
-        ft = Fitting(
-            **cls.input_dict_ft,
-        )
-        backbone_model = EnergyModel(
-            ds,
-            ft,
-            type_map=spin_type_map,
-            atom_exclude_types=atom_exclude_types,
-            pair_exclude_types=pair_exclude_types,
-        )
-        cls.module = SpinEnergyModel(backbone_model=backbone_model, spin=spin)
-        # only test jit API once for different models
-        if (
-            DescriptorParam not in defalut_des_param
-            or FittingParam not in defalut_fit_param
-        ):
-            cls.skip_test_jit = True
-        else:
-            with torch.jit.optimized_execution(False):
-                cls._script_module = torch.jit.script(cls.module)
-        cls.output_def = cls.module.translated_output_def()
-        cls.expected_has_message_passing = ds.has_message_passing()
-        cls.expected_sel_type = ft.get_sel_type()
-        cls.expected_dim_fparam = ft.get_dim_fparam()
-        cls.expected_dim_aparam = ft.get_dim_aparam()
-        # this option can be removed after other backends support spin virial
-        cls.test_spin_virial = True
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
+        super().setUpClass()
+        cls.aprec_dict.update(rotation=1e-10, permutation=1e-13)
 
 
-@parameterized(
-    des_parameterized=(
-        DEFAULT_VEC_DESCRIPTOR_PARAMS_WITH_HYBRID,  # descrpt_class_param & class
-        ((FittingParamProperty, PropertyFittingNet),),  # fitting_class_param & class
-    ),
-    fit_parameterized=(
-        DEFAULT_VEC_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
-        (
-            *[
-                (param_func, PropertyFittingNet)
-                for param_func in FittingParamPropertyList
-            ],
-        ),  # fitting_class_param & class
-    ),
+@parameterized_cases(
+    (descriptor.DescrptDPA1, DescriptorParamDPA1, {}, {}),
+    (descriptor.DescrptDPA3, DescriptorParamDPA3, {}, {"numb_param": 2}),
 )
-class TestPropertyModelPT(unittest.TestCase, PropertyModelTest, PTTestCase):
-    @property
-    def modules_to_test(self):
-        skip_test_jit = getattr(self, "skip_test_jit", False)
-        modules = PTTestCase.modules_to_test.fget(self)
-        if not skip_test_jit:
-            # for Model, we can test script module API
-            modules += [
-                self._script_module
-                if hasattr(self, "_script_module")
-                else self.script_module
-            ]
-        return modules
-
+class TestLinearEnergyModelPT(PTModelTest, AutodiffTest, unittest.TestCase):
     @classmethod
-    def setUpClass(cls) -> None:
-        PropertyModelTest.setUpClass()
-        (DescriptorParam, Descrpt) = cls.param[0]
-        (FittingParam, Fitting) = cls.param[1]
-        # set special precision
-        if Descrpt in [DescrptDPA2]:
-            cls.epsilon_dict["test_smooth"] = 1e-8
-        cls.input_dict_ds = DescriptorParam(
-            len(cls.expected_type_map),
-            cls.expected_rcut,
-            cls.expected_rcut / 2,
-            cls.expected_sel,
-            cls.expected_type_map,
-        )
-
-        # set skip tests
-        skiptest, skip_reason = skip_model_tests(cls)
-        if skiptest:
-            raise cls.skipTest(cls, skip_reason)
-
-        ds = Descrpt(**cls.input_dict_ds)
-        cls.input_dict_ft = FittingParam(
-            ntypes=len(cls.expected_type_map),
-            dim_descrpt=ds.get_dim_out(),
-            mixed_types=ds.mixed_types(),
-            type_map=cls.expected_type_map,
-            embedding_width=ds.get_dim_emb(),
-        )
-        ft = Fitting(
-            **cls.input_dict_ft,
-        )
-        cls.module = PropertyModel(
-            ds,
-            ft,
-            type_map=cls.expected_type_map,
-        )
-        # only test jit API once for different models
-        if (
-            DescriptorParam not in defalut_des_param
-            or FittingParam not in defalut_fit_param
-        ):
-            cls.skip_test_jit = True
-        else:
-            with torch.jit.optimized_execution(False):
-                cls._script_module = torch.jit.script(cls.module)
-        cls.output_def = cls.module.translated_output_def()
-        cls.expected_has_message_passing = ds.has_message_passing()
-        cls.expected_sel_type = ft.get_sel_type()
-        cls.expected_dim_fparam = ft.get_dim_fparam()
-        cls.expected_dim_aparam = ft.get_dim_aparam()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
-
-
-@parameterized(
-    des_parameterized=(
-        DEFAULT_DPA_DESCRIPTOR_PARAMS_WITH_HYBRID,  # descrpt_class_param & class
-        ((FittingParamEnergy, EnergyFittingNet),),  # fitting_class_param & class
-    ),
-    fit_parameterized=(
-        DEFAULT_DPA_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
-        (
-            *[(param_func, EnergyFittingNet) for param_func in FittingParamEnergyList],
-        ),  # fitting_class_param & class
-    ),
-)
-class TestLinearEnergyModelPT(unittest.TestCase, LinearEnerModelTest, PTTestCase):
-    @property
-    def modules_to_test(self):
-        skip_test_jit = getattr(self, "skip_test_jit", False)
-        modules = PTTestCase.modules_to_test.fget(self)
-        if not skip_test_jit:
-            # for Model, we can test script module API
-            modules += [
-                self._script_module
-                if hasattr(self, "_script_module")
-                else self.script_module
-            ]
-        return modules
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        LinearEnerModelTest.setUpClass()
-        (DescriptorParam, Descrpt) = cls.param[0]
-        (FittingParam, Fitting) = cls.param[1]
-        # set special precision
+    def build_model(cls) -> LinearEnergyModel:
         cls.aprec_dict["test_smooth"] = 1e-5
-        cls.input_dict_ds = DescriptorParam(
-            len(cls.expected_type_map),
-            cls.expected_rcut,
-            cls.expected_rcut / 2,
-            cls.expected_sel,
-            cls.expected_type_map,
+        ds, ft = cls.make_components(cls.expected_type_map, cls.expected_sel)
+        model = DPAtomicModel(ds, ft, type_map=cls.expected_type_map)
+        return LinearEnergyModel(
+            [model, deepcopy(model)], type_map=cls.expected_type_map
         )
-
-        # set skip tests
-        skiptest, skip_reason = skip_model_tests(cls)
-        if skiptest:
-            raise cls.skipTest(cls, skip_reason)
-
-        ds1, ds2 = Descrpt(**cls.input_dict_ds), Descrpt(**cls.input_dict_ds)
-        cls.input_dict_ft = FittingParam(
-            ntypes=len(cls.expected_type_map),
-            dim_descrpt=ds1.get_dim_out(),
-            mixed_types=ds1.mixed_types(),
-            type_map=cls.expected_type_map,
-        )
-        ft1 = Fitting(
-            **cls.input_dict_ft,
-        )
-        ft2 = Fitting(
-            **cls.input_dict_ft,
-        )
-        dp_model1 = DPAtomicModel(
-            ds1,
-            ft1,
-            type_map=cls.expected_type_map,
-        )
-        dp_model2 = DPAtomicModel(
-            ds2,
-            ft2,
-            type_map=cls.expected_type_map,
-        )
-        cls.module = LinearEnergyModel(
-            [dp_model1, dp_model2],
-            type_map=cls.expected_type_map,
-        )
-        # only test jit API once for different models
-        if (
-            DescriptorParam not in defalut_des_param
-            or FittingParam not in defalut_fit_param
-        ):
-            cls.skip_test_jit = True
-        else:
-            with torch.jit.optimized_execution(False):
-                cls._script_module = torch.jit.script(cls.module)
-        cls.output_def = cls.module.translated_output_def()
-        cls.expected_has_message_passing = ds1.has_message_passing()
-        cls.expected_dim_fparam = ft1.get_dim_fparam()
-        cls.expected_dim_aparam = ft1.get_dim_aparam()
-        cls.expected_sel_type = ft1.get_sel_type()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()

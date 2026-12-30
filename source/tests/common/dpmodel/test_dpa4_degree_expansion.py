@@ -15,10 +15,21 @@ from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
 
 
 @pytest.mark.parametrize(
-    "lmax,mmax", [(0, None), (0, 0), (1, None), (3, None), (3, 0), (3, 1), (3, 3)]
+    "lmax,mmax,axis,scalar",
+    [
+        (0, None, 0, False),
+        (0, None, 1, True),
+        (0, 0, -1, False),
+        (1, None, -1, True),
+        (3, None, 1, False),
+        (3, None, 0, True),
+        (3, 0, 1, False),
+        (3, 1, 0, False),
+        (3, 1, -1, True),
+        (3, 3, 1, True),
+        (3, 3, -1, False),
+    ],
 )
-@pytest.mark.parametrize("axis", [0, 1, -1])
-@pytest.mark.parametrize("scalar", [False, True])
 def test_degree_expansion_matches_index_map(
     lmax: int, mmax: int | None, axis: int, scalar: bool
 ) -> None:

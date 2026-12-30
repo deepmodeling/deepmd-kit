@@ -8,6 +8,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.tf.env import (
     GLOBAL_TF_FLOAT_PRECISION,
     op_module,
@@ -16,9 +19,6 @@ from deepmd.tf.env import (
 from deepmd.tf.utils.network import (
     embedding_net,
     one_layer,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 from .descriptor import (

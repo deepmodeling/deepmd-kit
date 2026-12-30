@@ -17,7 +17,7 @@ from packaging.version import (
 from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
 )
-from deepmd.dpmodel.utils.network import NativeLayer as NativeLayerDP
+from deepmd.dpmodel.nn.network import NativeLayer as NativeLayerDP
 from deepmd.jax import (
     common,
 )

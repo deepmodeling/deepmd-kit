@@ -10,17 +10,17 @@ import unittest.mock
 
 import numpy as np
 
+from deepmd.data.lmdb.reader import (
+    LmdbDataReader,
+)
 from deepmd.dpmodel.descriptor.unimol import (
     UNIMOL_ELEMENTS,
 )
 from deepmd.dpmodel.loss.unimol import (
     UniMolLoss,
 )
-from deepmd.dpmodel.utils.lmdb_data import (
-    LmdbDataReader,
-)
-from deepmd.dpmodel.utils.unimol_transform import (
-    make_unimol_data_transform,
+from deepmd.dpmodel.loss.unimol_transform import (
+    UniMolFrameTransform,
 )
 from deepmd.utils.unimol_data import (
     convert_unimol_lmdb,
@@ -117,7 +117,7 @@ class TestUniMolDataConversion(unittest.TestCase):
         convert_unimol_lmdb(self.src, dst, type_map=type_map, map_size=1 << 24)
         reader = LmdbDataReader(dst, type_map)
         plain = reader[0]
-        reader.set_frame_transform(make_unimol_data_transform(type_map, seed=1))
+        reader.set_frame_transform(UniMolFrameTransform(type_map, seed=1))
         corrupted = reader[0]
 
         self.assertEqual(
@@ -155,31 +155,27 @@ class TestUniMolDataConversion(unittest.TestCase):
         dst = os.path.join(self.tmp, "revisited")
         convert_unimol_lmdb(self.src, dst, type_map=type_map, map_size=1 << 24)
         reader = LmdbDataReader(dst, type_map)
-        reader.set_frame_transform(make_unimol_data_transform(type_map, seed=1))
+        reader.set_frame_transform(UniMolFrameTransform(type_map, seed=1))
         first = np.asarray(reader[0]["unimol_token_target"]).copy()
         second = np.asarray(reader[0]["unimol_token_target"]).copy()
         self.assertFalse(np.array_equal(first, second))
 
-    def test_the_transform_survives_a_worker_process(self) -> None:
-        """LMDB decoding runs in spawned workers, which pickle the decoder config.
-
-        Each batch sends a fresh copy, so anything the transform carries is
-        reset over and over. A counter would therefore freeze the corruption,
-        and a closure would not have made it across at all.
-        """
+    def test_worker_replays_each_sampled_visit(self) -> None:
+        """Worker assignment and retries preserve the corruption of each row."""
         type_map = [*UNIMOL_ELEMENTS, "[MASK]"]
-        transform = make_unimol_data_transform(type_map, seed=1)
-        frame = {
-            "coord": np.array(
-                [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.0], [0.0, 0.0, 1.5]] * 4
-            ),
-            "atype": np.array([0, 1, 2, 3] * 4, dtype=np.int64),
-        }
-        drawn = set()
-        for _ in range(12):
-            revived = pickle.loads(pickle.dumps(transform))
-            drawn.add(revived(frame, 0)["unimol_token_target"].tobytes())
-        self.assertGreater(len(drawn), 1)
+        dst = os.path.join(self.tmp, "workers")
+        self._convert(dst, type_map=type_map)
+        reader = LmdbDataReader(dst, type_map)
+        transform = UniMolFrameTransform(type_map, seed=1)
+        reader.set_frame_transform(transform)
+        first = reader.decode_batch([0, 0], draw=(17, 0, 1, 0))
+        self.assertFalse(np.array_equal(first["coord"][0], first["coord"][1]))
+        reader.set_frame_transform(pickle.loads(pickle.dumps(transform)))
+        second = reader.decode_batch([0, 0], draw=(17, 0, 2, 0))
+        self.assertFalse(np.array_equal(first["coord"], second["coord"]))
+        replay = reader.decode_batch([0, 0], draw=(17, 0, 1, 0))
+        for key in ("coord", "atype", "unimol_token_target"):
+            np.testing.assert_array_equal(first[key], replay[key])
 
     def test_the_objective_supplies_its_own_transform(self) -> None:
         """A trainer installs whatever the loss declares, and nothing else.
@@ -222,7 +218,7 @@ class TestUniMolDataConversion(unittest.TestCase):
         The frame is refused whatever the draw does.
         """
         wider = ["C", "N", "O", "H", "Mg", "[MASK]"]
-        transform = make_unimol_data_transform(wider, seed=1)
+        transform = UniMolFrameTransform(wider, seed=1)
         frame = {
             "coord": np.array(
                 [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.0], [0.0, 0.0, 1.5]]
@@ -235,7 +231,7 @@ class TestUniMolDataConversion(unittest.TestCase):
                 transform(frame, 0)
 
         # Without it, the same frame goes through.
-        ordinary = make_unimol_data_transform(["C", "N", "O", "H", "[MASK]"], seed=1)
+        ordinary = UniMolFrameTransform(["C", "N", "O", "H", "[MASK]"], seed=1)
         ordinary(
             {
                 "coord": frame["coord"],
@@ -244,60 +240,29 @@ class TestUniMolDataConversion(unittest.TestCase):
             0,
         )
 
-    def test_the_same_seed_corrupts_the_same_way_twice(self) -> None:
-        """Two runs of one configuration have to agree.
-
-        The number standing in for the epoch used to come from OS entropy, so
-        the documented guarantee -- reproducible when a single process decodes
-        -- did not actually hold. It is derived from the seed now.
-
-        The generator lives in a module-level table so that it survives the
-        transform being re-created for every batch in a worker. Clearing that
-        table is what a fresh process looks like.
-        """
-        from deepmd.dpmodel.utils import unimol_transform as transform_module
-
+    def test_direct_reads_have_independent_reproducible_streams(self) -> None:
+        """Unscheduled reads advance only the transform that handles them."""
         type_map = [*UNIMOL_ELEMENTS, "[MASK]"]
         frame = {
             "coord": np.arange(48, dtype=np.float64).reshape(16, 3),
             "atype": np.zeros(16, dtype=np.int64),
         }
 
-        def one_run():
-            transform_module._EPOCH_STREAMS.clear()
-            transform = make_unimol_data_transform(type_map, seed=1, stream="training")
+        def visits(seed: int, stream: str) -> list[bytes]:
+            transform = UniMolFrameTransform(type_map, seed=seed, stream=stream)
             return [
-                transform(dict(frame), 0)["unimol_token_target"].tolist()
-                for _ in range(3)
+                transform(frame, 0)["unimol_token_target"].tobytes() for _ in range(3)
             ]
 
-        first, second = one_run(), one_run()
-        self.assertEqual(first, second)
-        # and it is not reproducible by being frozen: the visits differ
-        self.assertGreater(len({tuple(v) for v in first}), 1)
-        # a different seed gives a different stream
-        transform_module._EPOCH_STREAMS.clear()
-        other = make_unimol_data_transform(type_map, seed=2, stream="training")
-        self.assertNotEqual(
-            first[0], other(dict(frame), 0)["unimol_token_target"].tolist()
-        )
-
-    def test_training_and_validation_do_not_share_a_stream(self) -> None:
-        type_map = [*UNIMOL_ELEMENTS, "[MASK]"]
-        frame = {
-            "coord": np.arange(48, dtype=np.float64).reshape(16, 3),
-            "atype": np.zeros(16, dtype=np.int64),
-        }
-        train = make_unimol_data_transform(type_map, seed=1, stream="training")
-        valid = make_unimol_data_transform(type_map, seed=1, stream="validation")
-        self.assertNotEqual(
-            train(dict(frame), 0)["unimol_token_target"].tolist(),
-            valid(dict(frame), 0)["unimol_token_target"].tolist(),
-        )
+        first = visits(1, "training")
+        self.assertGreater(len(set(first)), 1)
+        self.assertEqual(first, visits(1, "training"))
+        self.assertNotEqual(first, visits(2, "training"))
+        self.assertNotEqual(first, visits(1, "validation"))
 
     def test_transform_requires_the_mask_pseudo_element(self) -> None:
         with self.assertRaisesRegex(ValueError, r"\[MASK\]"):
-            make_unimol_data_transform(list(UNIMOL_ELEMENTS))
+            UniMolFrameTransform(list(UNIMOL_ELEMENTS))
 
     def _convert(self, dst, **kwargs):
         return convert_unimol_lmdb(self.src, dst, map_size=1 << 24, **kwargs)

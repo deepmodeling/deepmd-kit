@@ -4,7 +4,7 @@
 ``expand_bridging_method`` is the ONE owner of the sugar: it rewrites a
 flag-form config into the canonical ``linear_ener`` composition over the
 learned model and an ``inner_potential`` sub-model. These tests pin the
-key routing, the legacy exclusion promotion, and the rejections.
+key routing, pair exclusion scopes, and the rejections.
 """
 
 import copy
@@ -18,10 +18,7 @@ from dargs.dargs import (
     ArgumentKeyError,
 )
 
-from deepmd.utils.argcheck import (
-    normalize,
-)
-from deepmd.utils.bridging import (
+from deepmd.config.bridging import (
     DEFAULT_CLAMP,
     DEFAULT_SUPPORT,
     DEFAULT_TRUNCATION,
@@ -30,11 +27,14 @@ from deepmd.utils.bridging import (
     expand_bridging_method,
     resolve_bridging_options,
 )
-from deepmd.utils.compat import (
+from deepmd.config.compat import (
     update_deepmd_input,
 )
-from deepmd.utils.data import (
+from deepmd.data.fields import (
     min_pair_dist_requirement,
+)
+from deepmd.utils.argcheck import (
+    normalize,
 )
 
 
@@ -239,16 +239,16 @@ def test_routing_covers_the_argcheck_schema() -> None:
     argcheck without deciding its routing fails here instead of silently
     landing on the learned child (how top-level `lora` once broke).
     """
+    from deepmd.config.bridging import (
+        _COMPOSITION_KEYS,
+        _LEARNED_CHILD_KEYS,
+        _TRAINER_KEYS,
+        BRIDGING_OPTIONS,
+    )
     from deepmd.utils.argcheck import (
         model_args,
         sezm_model_args,
         standard_model_args,
-    )
-    from deepmd.utils.bridging import (
-        _COMPOSITION_KEYS,
-        _CONSUMED_KEYS,
-        _LEARNED_CHILD_KEYS,
-        _TRAINER_KEYS,
     )
 
     schema_keys = {"type"}
@@ -258,7 +258,7 @@ def test_routing_covers_the_argcheck_schema() -> None:
 
     routing = [
         set(_COMPOSITION_KEYS),
-        set(_CONSUMED_KEYS),
+        set(BRIDGING_OPTIONS),
         set(_TRAINER_KEYS),
         set(_LEARNED_CHILD_KEYS),
     ]
@@ -269,7 +269,7 @@ def test_routing_covers_the_argcheck_schema() -> None:
     assert schema_keys == routed, (
         f"unrouted argcheck keys: {sorted(schema_keys - routed)}; "
         f"routed keys absent from the schema: {sorted(routed - schema_keys)}. "
-        "Decide the routing in deepmd.utils.bridging and update the "
+        "Decide the routing in deepmd.config.bridging and update the "
         "corresponding tuple."
     )
 
@@ -286,30 +286,15 @@ def test_exclusions_move_to_composition_level() -> None:
     assert "atom_exclude_types" not in learned
 
 
-def test_descriptor_exclude_types_promotion() -> None:
-    """Legacy pt semantics: a descriptor-scoped exclusion on a bridged
-    model also governs the analytical term.
-    """
+@pytest.mark.parametrize("pairs", [[], [[0, 0]], [[1, 0]]])
+def test_descriptor_exclusions_stay_on_learned_child(pairs):
     data = _flag_config()
     data["descriptor"]["exclude_types"] = [[0, 1]]
+    if pairs:
+        data["pair_exclude_types"] = pairs
     out = expand_bridging_method(data)
-    assert out["pair_exclude_types"] == [[0, 1]]
-
-
-def test_descriptor_exclude_types_mismatch_raises() -> None:
-    data = _flag_config()
-    data["descriptor"]["exclude_types"] = [[0, 1]]
-    data["pair_exclude_types"] = [[0, 0]]
-    with pytest.raises(ValueError, match="must match"):
-        expand_bridging_method(data)
-
-
-def test_matching_exclusions_pass() -> None:
-    data = _flag_config()
-    data["descriptor"]["exclude_types"] = [[0, 1]]
-    data["pair_exclude_types"] = [[0, 1]]
-    out = expand_bridging_method(data)
-    assert out["pair_exclude_types"] == [[0, 1]]
+    assert out["pair_exclude_types"] == pairs
+    assert out["models"][0]["descriptor"]["exclude_types"] == [[0, 1]]
 
 
 @pytest.mark.parametrize(
@@ -348,14 +333,14 @@ class TestIsBridgedSezmConfig:
         }
 
     def test_canonical_shape_is_recognized(self) -> None:
-        from deepmd.utils.bridging import (
+        from deepmd.config.bridging import (
             is_bridged_sezm_config,
         )
 
         assert is_bridged_sezm_config(self._canonical())
 
     def test_descriptor_type_alone_is_recognized(self) -> None:
-        from deepmd.utils.bridging import (
+        from deepmd.config.bridging import (
             is_bridged_sezm_config,
         )
 
@@ -364,7 +349,7 @@ class TestIsBridgedSezmConfig:
         assert is_bridged_sezm_config(cfg)
 
     def test_non_linear_type_is_not(self) -> None:
-        from deepmd.utils.bridging import (
+        from deepmd.config.bridging import (
             is_bridged_sezm_config,
         )
 
@@ -373,7 +358,7 @@ class TestIsBridgedSezmConfig:
         assert not is_bridged_sezm_config(cfg)
 
     def test_linear_without_inner_child_is_not(self) -> None:
-        from deepmd.utils.bridging import (
+        from deepmd.config.bridging import (
             is_bridged_sezm_config,
         )
 
@@ -382,7 +367,7 @@ class TestIsBridgedSezmConfig:
         assert not is_bridged_sezm_config(cfg)
 
     def test_non_dpa4_learned_child_is_not(self) -> None:
-        from deepmd.utils.bridging import (
+        from deepmd.config.bridging import (
             is_bridged_sezm_config,
         )
 
@@ -396,7 +381,7 @@ def test_route_canonical_learned_options_copies_and_conflicts() -> None:
     is copied onto the child when absent, accepted when equal, and
     rejected when the two levels differ.
     """
-    from deepmd.utils.bridging import (
+    from deepmd.config.bridging import (
         route_canonical_learned_options,
     )
 
@@ -427,7 +412,7 @@ def test_routing_helper_handles_every_learned_key_uniformly() -> None:
     levels differ. Pins uniformity, so a future per-key special case in the
     helper cannot land untested.
     """
-    from deepmd.utils.bridging import (
+    from deepmd.config.bridging import (
         _LEARNED_CHILD_KEYS,
         route_canonical_learned_options,
     )
@@ -445,7 +430,7 @@ def test_routing_resolves_argcheck_default_conflicts() -> None:
     the set-by-user provenance; the helper recovers it by comparing against
     the argcheck default, so only two explicit non-default values conflict.
     """
-    from deepmd.utils.bridging import (
+    from deepmd.config.bridging import (
         route_canonical_learned_options,
     )
 

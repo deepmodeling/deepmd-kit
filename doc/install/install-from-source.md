@@ -21,6 +21,18 @@ deepmd_source_dir=`pwd`
 
 ## Install the Python interface
 
+### CUDA requirements for PyTorch
+
+The NVIDIA driver provides access to the GPU. PyTorch CUDA wheels supply runtime libraries. A successful `torch.cuda.is_available()` check does not verify that you can compile CUDA code.
+
+Install the matching CUDA toolkit for CUDA source builds and jobs that compile CUDA code with PyTorch Inductor or C++ extensions. Use `pip install -v` to see source build warnings. Set `CUDA_HOME` in each job before starting Python, including in batch scripts and containers. Check the compiler and the toolkit path PyTorch sees:
+
+```sh
+export CUDA_HOME=/path/to/cuda
+"$CUDA_HOME/bin/nvcc" --version
+python -c 'from torch.utils.cpp_extension import CUDA_HOME; print(CUDA_HOME)'
+```
+
 ### Install Backend's Python interface
 
 First, check the Python version on your machine.
@@ -190,8 +202,6 @@ Remove any conflicting CUDA paths (such as `-DCUDAToolkit_ROOT=...`) from `CMAKE
 CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DCMAKE_CUDA_COMPILER=\"$CUDACXX\"" SKBUILD_BUILD_DIR="" \
   DP_VARIANT=cuda DP_ENABLE_PYTORCH=1 DP_ENABLE_TENSORFLOW=0 python -m pip install -Cbuild-dir= .
 ```
-
-If a job compiles CUDA code at runtime, set `CUDA_HOME` in the job and check it with `python -c 'from torch.utils.cpp_extension import CUDA_HOME; print(CUDA_HOME)'`.
 :::
 
 ::::
@@ -614,6 +624,16 @@ This helps CPU-only PyTorch builds use CUDA-enabled PyTorch wheels without requi
 {{ pytorch_icon }} If `TRUE`, also compile the float64 variants of the CUDA kernels that accelerate DPA4 training.
 Training runs these kernels in float32 or bfloat16 only; the float64 variants serve the numerical consistency tests of the fused operators and add substantial build time.
 When installing with `pip`, pass the option through {envvar}`CMAKE_ARGS`, for example `CMAKE_ARGS="-DDEEPMD_ENABLE_DPA4_FP64=ON"`.
+:::
+
+:::{cmake:variable} DEEPMD_ENABLE_DPA4_ALL_SHAPES
+
+**Type**: `BOOL` (`ON`/`OFF`), Default: `OFF`
+
+{{ pytorch_icon }} Enable extended CUDA kernel shapes for custom DPA4C models.
+The default build covers all official DPA4C presets.
+Enabling additional shapes increases build time and library size.
+When installing with `pip`, pass the option through {envvar}`CMAKE_ARGS`, for example `CMAKE_ARGS="-DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON"`.
 :::
 
 :::{cmake:variable} ENABLE_NATIVE_OPTIMIZATION

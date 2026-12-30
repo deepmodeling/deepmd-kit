@@ -17,12 +17,16 @@
 #include <mutex>
 
 #include "DeepSpin.h"
+#include "graph_assembly.h"
 
-// Forward-declare to keep the private header out of the public one. Defined in
-// commonPTExpt.h.
 namespace deepmd::ptexpt {
+class ModelPackage;
+struct CanonicalInputs;
+struct CanonicalRequest;
 class ChargeStateFold;
+class GlobalAtomCount;
 class CanonicalExecution;
+class CanonicalPlanner;
 struct HaloTensors;
 }  // namespace deepmd::ptexpt
 
@@ -31,9 +35,6 @@ class AOTIModelPackageLoader;
 }
 
 namespace deepmd {
-
-struct GraphTensorPack;
-struct CanonicalGraphTensorPack;
 
 /**
  * @brief PyTorch Exportable (AOTInductor .pt2) backend for the native spin
@@ -79,7 +80,7 @@ struct CanonicalGraphTensorPack;
  * ghost nodes before each block through the halo exchange that either ABI
  * takes as an input.
  **/
-class NativeSpinPTExpt : public DeepSpinBackend {
+class NativeSpinPTExpt : public DeepSpinBackend, public ModelCitations {
  public:
   NativeSpinPTExpt();
   ~NativeSpinPTExpt() override;
@@ -147,6 +148,9 @@ class NativeSpinPTExpt : public DeepSpinBackend {
    * @param[in] charge_spin The condition, of length ``dim_chg_spin()``.
    **/
   void set_charge_spin(const std::vector<double>& charge_spin) override;
+
+  bool requires_global_natoms() const override;
+  void set_global_natoms(std::int64_t count) override;
   void get_type_map(std::string& type_map) override;
   bool is_aparam_nall() const override { return false; };
   bool has_default_fparam() const override {
@@ -324,25 +328,27 @@ class NativeSpinPTExpt : public DeepSpinBackend {
    * @param[in] edge_storage Allocated edge capacity.
    * @param[in] stream Caller stream; see DeepSpin::compute_canonical_graph_gpu.
    */
-  void compute_canonical_graph_gpu(double* d_atom_energy,
-                                   double* d_force,
-                                   double* d_force_mag,
-                                   double* d_virial,
-                                   double* d_atom_virial,
-                                   const std::int64_t* d_atype,
-                                   const void* d_source,
-                                   DP_CanonicalIndexWidth index_width,
-                                   const float* d_edge_vec,
-                                   const std::int64_t* d_destination_row_ptr,
-                                   const std::int64_t* d_source_row_ptr,
-                                   const std::int64_t* d_source_order,
-                                   const float* d_spin,
-                                   void* world,
-                                   const DP_HaloExchange* halo,
-                                   const std::int64_t nloc,
-                                   const std::int64_t nall_nodes,
-                                   const std::int64_t edge_storage,
-                                   void* stream) override;
+  void compute_canonical_graph_gpu(
+      double* d_atom_energy,
+      double* d_force,
+      double* d_force_mag,
+      double* d_virial,
+      double* d_atom_virial,
+      const std::int64_t* d_atype,
+      const void* d_source,
+      DP_CanonicalIndexWidth index_width,
+      const float* d_edge_vec,
+      const std::int64_t* d_destination_row_ptr,
+      const std::int64_t* d_source_row_ptr,
+      const std::int64_t* d_source_order,
+      const float* d_spin,
+      void* world,
+      const DP_HaloExchange* halo,
+      const std::int64_t nloc,
+      const std::int64_t nall_nodes,
+      const std::int64_t edge_storage,
+      void* stream,
+      const DP_CanonicalStep* step = nullptr) override;
 
   bool uses_canonical_graph_inference() const override;
 
@@ -353,6 +359,11 @@ class NativeSpinPTExpt : public DeepSpinBackend {
   bool uses_native_spin_scheme() const override;
 
  private:
+  friend class ptexpt::ModelPackage;
+  friend struct ptexpt::CanonicalInputs;
+  friend struct ptexpt::CanonicalRequest;
+  void load_package(ptexpt::ModelPackage& package);
+
   /**
    * @brief Evaluate with a pre-built neighbor list (LAMMPS path).
    *
@@ -434,21 +445,6 @@ class NativeSpinPTExpt : public DeepSpinBackend {
                      const bool atomic);
 
   /**
-   * @brief Run the compact canonical native-spin forward.
-   *
-   * Positional order: the eight dual-CSR graph tensors, then the per-node
-   * moment at index 8, then the charge/spin condition of a model that reads
-   * it as an input, then, for a model with further message-passing blocks,
-   * the communicator ``world`` and the halo exchange of the node set.
-   */
-  std::vector<torch::Tensor> run_model_canonical(
-      const CanonicalGraphTensorPack& graph,
-      const torch::Tensor& spin,
-      const torch::Tensor& charge_spin,
-      const void* world,
-      const ptexpt::HaloTensors& halo);
-
-  /**
    * @brief Run the NeighborGraph native-spin forward.
    *
    * Positional order: the ten NeighborGraph tensors, the per-node moment at
@@ -467,21 +463,9 @@ class NativeSpinPTExpt : public DeepSpinBackend {
                                              const ptexpt::HaloTensors& halo);
 
   /**
-   * @brief Apply model-level pair exclusion, canonicalize the payload and run.
+   * @brief Evaluate a destination-grouped host graph on the model device.
    *
-   * The shared tail of both host paths: pair exclusion is a build-time
-   * transform applied exactly once here, the destination-major
-   * canonicalization follows, and the ABI branch decides whether the payload
-   * is narrowed to the compact dual-CSR form or fed to the NeighborGraph
-   * forward. The returned map holds the artifact's public output keys with the
-   * per-atom virial in its ``(N, 9)`` layout.
-   *
-   * The charge/spin condition is not marshalled per call: the NeighborGraph
-   * forward reads the condition currently in force, and the compact one
-   * carries it in its frozen tables.
-   *
-   * @param[in,out] graph Graph payload for ``node_count`` nodes; consumed in
-   *   place by the canonicalization.
+   * @param[in] graph Graph with the model exclusions and cutoff applied.
    * @param[in] node_count Number of graph nodes.
    * @param[in] nloc Number of owned nodes, the prefix of the node axis.
    * @param[in] spin Per-node moment, shape ``(node_count, 3)``.
@@ -489,33 +473,26 @@ class NativeSpinPTExpt : public DeepSpinBackend {
    *   the model carries a default or declares no width.
    * @param[in] aparam Atomic parameter, ``nloc * dim_aparam`` values, or empty
    *   when the model declares no width.
+   * @param[in] charge_spin Optional charge and spin multiplicity.
+   * @param[in] atomic Whether atomic energy and virial are requested.
    * @param[in] world Communicator of the ranks a decomposed system spans, or
    *   null; the lower of a model with further message-passing blocks reads
    *   it with ``halo``.
    * @param[in] halo Halo exchange of the node set for that lower, or null
    *   for a node set without halo nodes.
    */
+  template <typename T>
   std::map<std::string, torch::Tensor> run_graph_payload(
-      GraphTensorPack& graph,
+      const GraphTensorPack& graph,
       const std::int64_t node_count,
       const std::int64_t nloc,
       const torch::Tensor& spin,
-      const std::vector<double>& fparam,
-      const std::vector<double>& aparam,
+      const std::vector<T>& fparam,
+      const std::vector<T>& aparam,
       const std::vector<double>& charge_spin,
+      bool atomic,
       const void* world = nullptr,
       const ptexpt::HaloTensors* halo = nullptr);
-
-  /**
-   * @brief Bind the flat artifact outputs to their metadata key names.
-   */
-  void extract_outputs(std::map<std::string, torch::Tensor>& output_map,
-                       const std::vector<torch::Tensor>& flat_outputs);
-
-  /**
-   * @brief Translate PyTorch exceptions into DeePMD-kit exceptions.
-   */
-  void translate_error(std::function<void()> f);
 
   bool inited;
   // Every width below is a property of the loaded archive.  They read as zero
@@ -538,6 +515,7 @@ class NativeSpinPTExpt : public DeepSpinBackend {
   // explicitly, initialised from the archive and replaced by
   // ``set_charge_spin``.
   std::vector<double> default_chg_spin_;
+  std::unique_ptr<ptexpt::GlobalAtomCount> global_count_;
   /** Half-open row range of each charge-state value, from the archive. */
   std::vector<std::pair<double, double> > chg_spin_table_ranges_;
   double rcut;
@@ -559,11 +537,10 @@ class NativeSpinPTExpt : public DeepSpinBackend {
   // from the ``graph_edge_dtype`` metadata field. The compact ABI is float32
   // by definition and validates that at load.
   bool graph_edge_fp32_ = false;
-  // Whether the descriptor has further message-passing blocks, which read
-  // intermediate features of neighbouring nodes; either lower then refreshes
-  // the features of the halo nodes of an extended node set through the halo
-  // exchange it takes as an input.
-  bool has_message_passing_ = false;
+  // Whether the primary graph program reads the halo send list and swaps.
+  bool graph_main_halo_ = false;
+  // Whether the NeighborGraph program reads the source-major permutation.
+  bool graph_reads_source_csr_ = false;
   std::vector<bool> use_spin_;
   std::vector<std::string> type_map;
   std::vector<std::string> output_keys;  // sorted internal output key names
@@ -573,12 +550,12 @@ class NativeSpinPTExpt : public DeepSpinBackend {
   // the ingestion seam applies it exactly once and the exported lower consumes
   // a pre-excluded payload.
   torch::Tensor pair_exclude_table_;
-  // Cached LAMMPS skin topology, rebuilt whenever ``ago == 0``. The
-  // model-cutoff edge set is recomputed from it on-device every step.
-  NeighborListData nlist_data;
-  std::vector<std::int64_t> mapping_;
-  at::Tensor edge_index_tensor;      // node-space edges (folded or extended)
-  at::Tensor edge_index_ext_tensor;  // extended-atom edges, for the geometry
+  std::vector<int> pair_exclude_host_;
+  // A rebuild fixes both node counts and the skin topology. Only a compact
+  // CUDA program consumes the skin directly on the model device.
+  SkinTopology skin_topology_;
+  at::Tensor node_count_tensor_, owned_count_tensor_;
+  at::Tensor edge_index_tensor, edge_index_ext_tensor;
   std::unique_ptr<torch::inductor::AOTIModelPackageLoader> loader;
   // The charge/spin condition of the device-resident evaluations of a compact
   // lower that reads it as an input, on the model device, which a replay reads
@@ -587,12 +564,14 @@ class NativeSpinPTExpt : public DeepSpinBackend {
   // CUDA-graph replay of repeated device-resident canonical evaluations,
   // declared after the loader and the condition so that the graph is released
   // before the constants and the condition it reads.
+  std::int64_t condition_generation_ = 0;
+  std::unique_ptr<ptexpt::CanonicalPlanner> planner_;
   std::unique_ptr<deepmd::ptexpt::CanonicalExecution> canonical_execution_;
   // Serializes the runs of the model, which runs on a single-threaded runner,
   // the device-resident entry point, whose replay of canonical evaluations
   // keeps its graph across calls, and the replacement of the constants. The
   // mutex is recursive because a replayed evaluation enters the runner again.
-  std::recursive_mutex evaluation_mutex_;
+  mutable std::recursive_mutex evaluation_mutex_;
   // The charge/spin condition a compressed descriptor folded into the
   // constants of its lower, re-runnable so that a condition chosen at runtime
   // can be served.  Null for an uncompressed model, which reads its condition

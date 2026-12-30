@@ -18,15 +18,8 @@ from typing import (
 import torch
 import torch.nn as nn
 
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
-)
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.env import (
-    PRECISION_DICT,
-    RESERVED_PRECISION_DICT,
 )
 from deepmd.pt.utils.utils import (
     ActivationFn,
@@ -35,6 +28,13 @@ from deepmd.pt.utils.utils import (
 from deepmd.pt_expt.kernels.utils import (
     triton_infer_level,
     triton_train_level,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
+    PRECISION_DICT,
+    RESERVED_PRECISION_DICT,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

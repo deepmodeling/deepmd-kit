@@ -1,6 +1,6 @@
 #!/bin/bash
 
-source ./env.sh
+source ./env.sh || exit 1
 
 # Install/unInstall package files in LAMMPS
 # mode = 0/1/2 for uninstall/install/update
@@ -35,7 +35,7 @@ if (test $1 = 1); then
 		echo "Must install KSPACE package with USER-DEEPMD package"
 		exit 1
 	fi
-	if (test ! -e ../fix_ttm.cpp); then
+	if ((lmp_version >= 20210831)) && (test ! -e ../fix_ttm.cpp); then
 		echo "Must install EXTRA-FIX package with USER-DEEPMD package"
 		exit 1
 	fi

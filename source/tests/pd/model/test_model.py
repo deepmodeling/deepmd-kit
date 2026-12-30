@@ -22,7 +22,7 @@ from pathlib import (
 from deepmd.common import (
     expand_sys_str,
 )
-from deepmd.dpmodel.utils.learning_rate import LearningRateExp as MyLRExp
+from deepmd.dpmodel.train.learning_rate import LearningRateExp as MyLRExp
 from deepmd.pd.loss import (
     EnergyStdLoss,
 )

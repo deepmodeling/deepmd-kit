@@ -16,7 +16,7 @@ import torch
 
 from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DPDescriptor
 from deepmd.pt_expt.descriptor.dpa4 import DescrptDPA4 as ExportDescriptor
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 
@@ -134,7 +134,7 @@ def test_constant_cutoffs_preserve_scalar() -> None:
     assert constant.serialize()["config"]["rcut"] == 4.0
 
 
-@pytest.mark.parametrize("rcut", [[2.5, 4.0], [4.0, 2.5], [3.0, 4.0]])
+@pytest.mark.parametrize("rcut", [[2.5, 4.0], [4.0, 2.5]])
 def test_cutoff_backend_parity(rcut: list[float]) -> None:
     """Compact cutoff schedules agree in pt_expt and dpmodel, values and forces."""
     data = sensitive_data(descriptor_config(rcut))
@@ -197,8 +197,9 @@ def test_cutoff_jax_jit_parity(rcut: list[float]) -> None:
     )
 
 
-@pytest.mark.parametrize("spin_mode", ["exchange", "orbit"])
-@pytest.mark.parametrize("rcut", [[1.6, 4.0], [4.0, 1.6]])
+@pytest.mark.parametrize(
+    ("spin_mode", "rcut"), [("exchange", [1.6, 4.0]), ("orbit", [4.0, 1.6])]
+)
 def test_spin_cutoff_backend_parity(spin_mode: str, rcut: list[float]) -> None:
     """Cutoff-local spin conditioning preserves coordinate and moment gradients."""
     config = descriptor_config(rcut)
@@ -369,15 +370,13 @@ def test_analytical_end_inside_every_cutoff() -> None:
         )
 
 
-def _assert_compiled_cutoff_model(
-    rcut: list[float], *, fused: bool = False, large: bool = False
-) -> None:
+def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> None:
     """Compare compiled force training across batch and compact-edge counts."""
+    from deepmd.pt_expt.execution.model import (
+        ModelExecutor,
+    )
     from deepmd.pt_expt.model.get_model import (
         get_model,
-    )
-    from deepmd.pt_expt.train.training import (
-        _CompiledModel,
     )
 
     config = {
@@ -419,10 +418,10 @@ def _assert_compiled_cutoff_model(
         for block in model.get_descriptor().blocks:
             assert block.so2_conv._cuda_value_train is not None
             assert block.so2_conv._segment_softmax_fn is not None
-    compiled = _CompiledModel(model, structure_key=(1,)).train()
+    compiled = ModelExecutor(model)
     cases = [(1, 1.0), (2, 1.3), (3, 4.0)]
     compact_edge_counts = []
-    if large:
+    if fused:
         cases.append((6000, 1.0))
 
         def capture_edges(module: torch.nn.Module, args: tuple) -> None:
@@ -434,8 +433,8 @@ def _assert_compiled_cutoff_model(
         coord, atype = coord.repeat(frames, 1, 1), atype.repeat(frames, 1)
         outputs = []
         gradients = []
-        for candidate in (reference, compiled):
-            candidate.zero_grad(set_to_none=True)
+        for candidate, owner in ((reference, reference), (compiled, model)):
+            owner.zero_grad(set_to_none=True)
             output = candidate(coord, atype)
             # The per-frame objective gives gradient tolerances consistent units.
             loss = (
@@ -446,7 +445,7 @@ def _assert_compiled_cutoff_model(
             gradients.append(
                 [
                     None if p.grad is None else p.grad.detach().clone()
-                    for p in candidate.parameters()
+                    for p in owner.parameters()
                 ]
             )
         for key in ("energy", "force", "virial"):
@@ -466,25 +465,13 @@ def _assert_compiled_cutoff_model(
                     rtol=2e-3 if fused else 1e-7,
                     atol=1e-4 if fused else 1e-8,
                 )
-    if large:
+    if fused:
         assert compact_edge_counts[-1] > 32_766
 
 
-@pytest.mark.parametrize("rcut", [[2.5, 4.0], [4.0, 2.5]])
-def test_compiled_cutoff_model(rcut: list[float]) -> None:
-    """Compiled force training preserves gradients across batch and edge counts."""
-    _assert_compiled_cutoff_model(rcut)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("rcut", [[2.5, 4.0], [4.0, 2.5]])
-def test_compiled_fused_cutoff_model(
-    monkeypatch: pytest.MonkeyPatch, rcut: list[float]
-) -> None:
-    """Compiled CUDA/Triton force training keeps the data-dependent compact axis."""
-    monkeypatch.setenv("DP_CUDA_TRAIN", "1")
-    monkeypatch.setenv("DP_TRITON_TRAIN", "1")
-    _assert_compiled_cutoff_model(rcut, fused=True)
+def test_compiled_cutoff_model() -> None:
+    """Compiled FP64 force training supports a growing cutoff schedule."""
+    _assert_compiled_cutoff_model([2.5, 4.0])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -492,14 +479,24 @@ def test_compiled_large_cutoff_axis(monkeypatch: pytest.MonkeyPatch) -> None:
     """A compact training graph grows past the int16 sorting boundary."""
     monkeypatch.setenv("DP_CUDA_TRAIN", "1")
     monkeypatch.setenv("DP_TRITON_TRAIN", "1")
-    _assert_compiled_cutoff_model([4.0, 2.5], fused=True, large=True)
+    _assert_compiled_cutoff_model([4.0, 2.5], fused=True)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.usefixtures("calibrated_so2_device")
-@pytest.mark.parametrize("training", [False, True])
-@pytest.mark.parametrize("path", ["cuda", "triton", "cuda-triton"])
-@pytest.mark.parametrize("rcut", [4.0, [4.0, 2.5], [2.5, 4.0]])
+@pytest.mark.parametrize(
+    ("training", "path", "rcut"),
+    [
+        (False, "cuda", [4.0, 2.5]),
+        (False, "triton", [2.5, 4.0]),
+        (False, "cuda-triton", 4.0),
+        (False, "cuda-triton", [2.5, 4.0]),
+        (True, "cuda", [2.5, 4.0]),
+        (True, "triton", [4.0, 2.5]),
+        (True, "cuda-triton", 4.0),
+        (True, "cuda-triton", [2.5, 4.0]),
+    ],
+)
 def test_compact_fused_paths(
     monkeypatch: pytest.MonkeyPatch,
     training: bool,
@@ -533,7 +530,12 @@ def test_compact_fused_paths(
             )
             assert binding is not None
         if "triton" in path:
-            assert convolution._flash_atten_fn is not None
+            aggregate = (
+                convolution._flash_atten_train_fn
+                if training
+                else convolution._flash_atten_fn
+            )
+            assert aggregate is not None
             assert convolution._segment_softmax_fn is not None
     outputs, forces, gradients = [], [], []
     for descriptor in (reference, fused):

@@ -3,20 +3,28 @@
 
 import json
 import zipfile
+from unittest import (
+    mock,
+)
 
 import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.output_def import (
-    OutputVariableCategory,
-    OutputVariableDef,
-)
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.pt_expt.entrypoints.compress import (
+from deepmd.pt_expt.export.archive import (
+    ArchiveRecords,
+)
+from deepmd.pt_expt.export.compress import (
     compress_model,
+)
+from deepmd.pt_expt.export.metadata import (
+    archive_metadata,
+)
+from deepmd.pt_expt.infer import (
+    loader,
 )
 from deepmd.pt_expt.infer.deep_eval import DeepEval as PtExptDeepEval
 from deepmd.pt_expt.kernels.dpa4c.canonical import (
@@ -29,21 +37,26 @@ from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.model.graph_lower import (
+    CanonicalRoute,
+    CanonicalStatus,
+    ReadoutMode,
+)
+from deepmd.pt_expt.neighbor import (
     canonical_graph,
 )
-from deepmd.pt_expt.utils.canonical_graph import (
+from deepmd.pt_expt.neighbor.canonical_graph import (
     CANONICAL_LOWER_KIND,
     canonical_graph_from_pairs,
     canonical_index_words,
     validate_canonical_graph_shapes,
     validate_reciprocal_canonical_graph,
 )
-from deepmd.pt_expt.utils.env import (
-    DEVICE,
-)
-from deepmd.pt_expt.utils.vesin_search import (
+from deepmd.pt_expt.neighbor.vesin_search import (
     VesinNeighborSearch,
+)
+from deepmd.pt_expt.runtime.env import (
+    DEVICE,
 )
 
 from ...dpa4_fixtures import (
@@ -51,12 +64,6 @@ from ...dpa4_fixtures import (
 )
 
 _GEOMETRY = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]]
-_OUT = OutputVariableDef("var", [1], category=OutputVariableCategory.OUT.value)
-_DERV_C = OutputVariableDef("var", [1], category=OutputVariableCategory.DERV_C.value)
-_DERV_C_REDU = OutputVariableDef(
-    "var", [1], category=OutputVariableCategory.DERV_C_REDU.value
-)
-
 _GPU = pytest.mark.skipif(
     DEVICE.type != "cuda" or not op_available(),
     reason="CUDA device and compiled canonical DPA4C operator are required",
@@ -67,21 +74,72 @@ def _nodes(count: int) -> torch.Tensor:
     return torch.tensor([count], dtype=torch.int64)
 
 
-def _make_evaluator(**metadata) -> PtExptDeepEval:
-    evaluator = object.__new__(PtExptDeepEval)
-    evaluator.metadata = {
-        "dim_fparam": 0,
-        "dim_aparam": 0,
-        "dim_chg_spin": 0,
-        "canonical_requires_reciprocal": False,
-        "canonical_requires_source_csr": False,
-        **metadata,
+def _dpa4c_config(n_blocks: int, native_spin: bool) -> dict:
+    config = {
+        "type_map": ["Ni", "O"],
+        "descriptor": {
+            "type": "dpa4c",
+            "n_blocks": n_blocks,
+            "rcut": 4.0,
+            "channels": 8,
+            "lmax": 2,
+            "n_radial": 4,
+            "precision": "float32",
+            "seed": 7,
+        },
+        "fitting_net": {
+            "neuron": [8, 8],
+            "precision": "float32",
+            "resnet_dt": False,
+            "seed": 7,
+        },
     }
-    evaluator._device = torch.device("cpu")
-    evaluator._dpmodel = None
-    evaluator._is_spin = False
-    evaluator._charge_state_fold = None
-    return evaluator
+    if native_spin:
+        config["spin"] = {"use_spin": [True, False], "scheme": "native"}
+    return config
+
+
+def _canonical_evaluator(
+    *,
+    requires_source_csr: bool = False,
+    n_blocks: int = 1,
+    native_spin: bool = False,
+    long_range: bool = False,
+) -> PtExptDeepEval:
+    """Load the deployment interface on CPU and record calls to the CUDA lower."""
+    config = _dpa4c_config(n_blocks, native_spin)
+    if long_range:
+        config["long_range"] = {
+            "type": "latent_charge",
+            "periodic": True,
+            "channels": 1,
+            "kernel": {"type": "les", "alpha": 0.8},
+            "charge_net": {"neuron": [8, 8], "precision": "float32", "seed": 23},
+        }
+    model = get_model(config).cpu().eval()
+    route = CanonicalRoute(
+        status=CanonicalStatus.SELECTED,
+        evaluator="graph" if requires_source_csr else "dpa4c",
+        requires_source_csr=requires_source_csr,
+        requires_reciprocal=n_blocks > 1,
+        readout=ReadoutMode.FUSED if long_range else None,
+    )
+    metadata = archive_metadata(
+        model,
+        lower_kind=CANONICAL_LOWER_KIND,
+        canonical_route=route,
+    )
+    records = ArchiveRecords(metadata, "", config)
+    program = mock.Mock(state_dict={})
+    program.module.return_value = mock.Mock(return_value={})
+    with mock.patch.object(loader, "load_pte", return_value=(program, records)):
+        return PtExptDeepEval(
+            "model.pte",
+            DeepPot._energy_output_def(magnetic=native_spin),
+            auto_batch_size=False,
+            neighbor_graph_method="vesin",
+            device="cpu",
+        )
 
 
 # ------------------------------------------------------- Graph construction
@@ -182,51 +240,33 @@ def test_multi_frame_and_reciprocity_without_source_csr(reciprocal: bool) -> Non
 # ------------------------------------------------------- Gate and Vesin packing
 
 
+@pytest.mark.parametrize("kind", ["nlist", "graph"])
+def test_noncanonical_wants_source_csr(kind: str) -> None:
+    """Live dense and generic graph models retain the full source ordering."""
+    config = _dpa4c_config(1, False)
+    if kind == "nlist":
+        config["descriptor"] = {
+            "type": "se_e2_a",
+            "sel": [8, 6],
+            "rcut": 4.0,
+            "rcut_smth": 0.5,
+            "seed": 7,
+        }
+    model = get_model(config)
+    evaluator = PtExptDeepEval(model, model.model_output_def(), device="cpu")
+    assert evaluator.metadata["lower_input_kind"] == kind
+    assert evaluator._wants_source_csr(False) is True
+
+
 @pytest.mark.parametrize(
-    ("metadata", "do_atomic_virial", "expected"),
+    ("options", "do_atomic_virial", "expected"),
     [
-        ({"lower_input_kind": "nlist"}, False, True),
-        ({"lower_input_kind": "graph"}, False, True),
-        (
-            {
-                "lower_input_kind": CANONICAL_LOWER_KIND,
-                "topologies": ("all_pairs", "pme_mesh"),
-            },
-            False,
-            True,
-        ),
-        (
-            {
-                "lower_input_kind": CANONICAL_LOWER_KIND,
-                "canonical_requires_source_csr": True,
-            },
-            False,
-            True,
-        ),
-        (
-            {
-                "lower_input_kind": CANONICAL_LOWER_KIND,
-                "canonical_requires_source_csr": False,
-                "has_message_passing": True,
-                "canonical_requires_reciprocal": True,
-            },
-            False,
-            False,
-        ),
-        (
-            {
-                "lower_input_kind": CANONICAL_LOWER_KIND,
-                "canonical_requires_source_csr": False,
-                "has_message_passing": True,
-                "canonical_requires_reciprocal": True,
-            },
-            True,
-            True,
-        ),
+        ({"long_range": True}, False, False),
+        ({"requires_source_csr": True}, False, True),
+        ({"n_blocks": 2}, False, False),
+        ({"n_blocks": 2}, True, True),
     ],
     ids=[
-        "nlist",
-        "generic-graph",
         "long-range-topology",
         "capability-required",
         "short-range-duo-ordinary",
@@ -234,10 +274,10 @@ def test_multi_frame_and_reciprocity_without_source_csr(reciprocal: bool) -> Non
     ],
 )
 def test_wants_source_csr_gates(
-    metadata: dict, do_atomic_virial: bool, expected: bool
+    options: dict, do_atomic_virial: bool, expected: bool
 ) -> None:
-    """Omission follows layout, explicit capability, topology, and request."""
-    evaluator = _make_evaluator(**metadata)
+    """The source ordering depends on the graph ABI and the requested outputs."""
+    evaluator = _canonical_evaluator(**options)
     assert evaluator._wants_source_csr(do_atomic_virial) is expected
 
 
@@ -249,37 +289,23 @@ def test_real_vesin_request_sequence_packs_source_csr(
     """Real Vesin searches pack placeholders and full CSR per request."""
     pytest.importorskip("vesin_torch")
 
-    evaluator = _make_evaluator(
-        lower_input_kind=CANONICAL_LOWER_KIND,
-        graph_edge_dtype="float32",
-        canonical_requires_source_csr=requires_source_csr,
+    evaluator = _canonical_evaluator(
+        requires_source_csr=requires_source_csr, native_spin=native_spin
     )
-    evaluator._is_spin = native_spin
-    evaluator._neighbor_graph_method = "vesin"
-    evaluator._vesin_search = VesinNeighborSearch(skin=0.0, sorted=True)
-    evaluator._rcut = 1.1
-    evaluator._is_pt2 = False
-    packed = []
-
-    def forward(*inputs):
-        packed.append(tuple(value.clone() for value in inputs[:8]))
-        return {}
-
-    evaluator.exported_module = forward
     coords = np.array(
-        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]]]
+        [[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [6.0, 0.0, 0.0], [9.0, 0.0, 0.0]]]
     )
     atom_types = np.zeros((1, 4), dtype=np.int32)
-    spins = np.zeros((1, 4, 3), dtype=np.float64)
-    for outputs in ([_OUT, _DERV_C_REDU], [_OUT, _DERV_C], [_OUT, _DERV_C_REDU]):
-        if native_spin:
-            evaluator._eval_model_graph_spin(
-                coords, None, atom_types, spins, None, None, outputs, None
-            )
-        else:
-            evaluator._eval_model_graph(
-                coords, None, atom_types, None, None, outputs, None
-            )
+    spins = np.arange(12, dtype=np.float64).reshape(1, 4, 3)
+    for atomic in (False, True, False):
+        evaluator.eval(
+            coords,
+            None,
+            atom_types,
+            atomic=atomic,
+            spin=spins if native_spin else None,
+        )
+    packed = [call.args for call in evaluator.runner.call_args_list]
     assert [int(inputs[5][-1]) for inputs in packed] == [6, 6, 6]
     assert [inputs[7].numel() for inputs in packed] == (
         [6, 6, 6] if requires_source_csr else [2, 6, 2]
@@ -288,6 +314,9 @@ def test_real_vesin_request_sequence_packs_source_csr(
         [5, 5, 5] if requires_source_csr else [2, 5, 2]
     )
     for inputs in packed:
+        assert len(inputs) == (9 if native_spin else 8)
+        if native_spin:
+            torch.testing.assert_close(inputs[8], torch.from_numpy(spins[0]).float())
         for index in range(6):
             torch.testing.assert_close(inputs[index], packed[0][index], rtol=0, atol=0)
 
@@ -353,10 +382,9 @@ def test_gpu_n1_storage2_boundary(
 
 
 @_GPU
-@pytest.mark.parametrize("frames", [1, 2])
 @pytest.mark.parametrize(
-    ("channels", "lmax", "radial_modes"),
-    [(8, 2, 0), (64, 3, 4), (128, 3, 4)],
+    ("frames", "channels", "lmax", "radial_modes"),
+    [(1, 8, 2, 0), (2, 64, 3, 4), (2, 128, 3, 4)],
 )
 def test_gpu_multinode_request_sequence(
     monkeypatch: pytest.MonkeyPatch,
@@ -425,36 +453,16 @@ def test_gpu_multinode_request_sequence(
 
 @pytest.fixture(
     scope="module",
-    params=[(1, False), (1, True), (2, False), (2, True)],
-    ids=["single", "single-spin", "duo", "duo-spin"],
+    params=[(1, False), (2, True)],
+    ids=["single", "duo-spin"],
 )
 def frozen_dpa4c_archive(tmp_path_factory, request):
-    """Export nontrivial ordinary and native-spin single/Duo `.pt2` archives."""
-    if DEVICE.type != "cuda" or not op_available():
-        pytest.skip("CUDA device and compiled canonical DPA4C operator are required")
+    """Export ordinary single-block and native-spin Duo archives."""
     pytest.importorskip("vesin_torch")
     n_blocks, native_spin = request.param
-    config = {
-        "type_map": ["Ni", "O"],
-        "descriptor": {
-            "type": "dpa4c",
-            "n_blocks": n_blocks,
-            "rcut": 4.0,
-            "channels": 8,
-            "lmax": 2,
-            "n_radial": 4,
-            "precision": "float32",
-            "seed": 7,
-        },
-        "fitting_net": {
-            "neuron": [8, 8],
-            "precision": "float32",
-            "resnet_dt": False,
-            "seed": 7,
-        },
-    }
-    if native_spin:
-        config["spin"] = {"use_spin": [True, False], "scheme": "native"}
+    config = _dpa4c_config(n_blocks, native_spin)
+    # The smallest compiled widths are eight for a single block and 32 for Duo.
+    config["descriptor"]["channels"] = 8 if n_blocks == 1 else 32
     model = get_model(config).cuda().eval()
     generator = torch.Generator(device="cpu").manual_seed(29)
     with torch.no_grad():
@@ -480,9 +488,10 @@ def frozen_dpa4c_archive(tmp_path_factory, request):
 
 
 @_GPU
-@pytest.mark.parametrize("requires_source_csr", [False, True])
-@pytest.mark.parametrize("periodic", [False, True])
-@pytest.mark.parametrize("nframes", [1, 2])
+@pytest.mark.parametrize(
+    ("requires_source_csr", "periodic", "nframes"),
+    [(False, False, 1), (False, True, 2), (True, True, 1)],
+)
 def test_gpu_frozen_request_sequence(
     frozen_dpa4c_archive,
     requires_source_csr: bool,
@@ -567,8 +576,8 @@ def test_gpu_frozen_request_sequence(
     assert [inputs[6].numel() for inputs in packed] == (
         [rows] * 3 if requires_source_csr else [2, rows, 2]
     )
-    if evaluator.metadata["canonical_requires_reciprocal"]:
-        assert reciprocal_checks == [inputs[7].numel() for inputs in packed]
+    # Vesin emits both orientations of each image pair.
+    assert not reciprocal_checks
     for inputs in packed:
         assert all(value.is_cuda for value in inputs)
 

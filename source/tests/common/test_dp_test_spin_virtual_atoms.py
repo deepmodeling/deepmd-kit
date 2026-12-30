@@ -8,13 +8,16 @@ from types import (
 import numpy as np
 import pytest
 
+from deepmd.evaluation.metrics import (
+    compute_full_validation_spin_metrics,
+)
+from deepmd.evaluation.reduction import (
+    merge_weighted_errors,
+    weighted_average,
+)
 from deepmd.infer.model_test.ener import (
     SpinEnerTester,
     _OptionalEnerOutputs,
-)
-from deepmd.utils.weight_avg import (
-    merge_weighted_errors,
-    weighted_average,
 )
 
 pytestmark = pytest.mark.filterwarnings("error::RuntimeWarning")
@@ -76,6 +79,25 @@ def _evaluate_spin(
             find_force=find_force,
             find_atom_pref=0.0,
         )
+        if not legacy:
+            validation = compute_full_validation_spin_metrics(
+                {
+                    "force": force[frame_slice],
+                    "force_mag": magnetic[frame_slice],
+                    "mask_mag": mask[frame_slice],
+                },
+                {
+                    "type": atype,
+                    "coord": np.zeros_like(force[frame_slice]),
+                    "force": reference[frame_slice],
+                    "force_mag": magnetic_reference[frame_slice],
+                    "find_force": find_force,
+                    "find_force_mag": find_magnetic,
+                },
+                natoms,
+                has_pbc=False,
+            )
+            assert validation == errors
         return errors, details
 
     before = [a.copy() for a in (force, reference, magnetic, magnetic_reference, mask)]

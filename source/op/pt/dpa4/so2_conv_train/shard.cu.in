@@ -4,7 +4,7 @@
 // in instantiate.cuh; CMake selects one degree and scalar type per source so
 // expensive nvcc template compilation runs in parallel.
 
-#define DPA4_SCT_L @DPA4_SCT_L@
-#define DPA4_SCT_TYPE @DPA4_SCT_TYPE@
+#define DPA4_SCT_L @_degree@
+#define DPA4_SCT_TYPE @_type@
 
-#include "@DPA4_SCT_INSTANTIATE_HEADER@"
+#include "dpa4/so2_conv_train/instantiate.cuh"

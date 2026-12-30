@@ -9,7 +9,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils.env_mat import (
+from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
 from deepmd.tf.common import (

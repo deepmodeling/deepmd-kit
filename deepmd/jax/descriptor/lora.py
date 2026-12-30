@@ -40,8 +40,8 @@ from deepmd.dpmodel.descriptor.dpa4_nn.so3 import (
 from deepmd.dpmodel.fitting.dpa4_ener import (
     _set_trainable_metadata,
 )
-from deepmd.dpmodel.utils.network import NativeLayer as NativeLayerDP
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.network import NativeLayer as NativeLayerDP
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.jax.common import (
