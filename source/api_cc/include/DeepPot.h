@@ -12,6 +12,17 @@
 #include "neighbor_list.h"
 
 namespace deepmd {
+// Optional archive capability. As with ModelCitations, a separate base lets
+// older backend plugins continue to serve ordinary canonical evaluations.
+class PackedCanonical {
+ public:
+  bool supports_direct_graph() const { return packed_images_; }
+
+ protected:
+  ~PackedCanonical() = default;
+  bool packed_images_ = false;
+};
+
 /**
  * @brief Deep Potential.
  **/
@@ -910,6 +921,9 @@ class DeepPot : public DeepBaseModel {
    * @brief Whether the loaded artifact uses the compact canonical graph ABI.
    */
   bool uses_canonical_graph_inference() const;
+
+  /** Whether a compact producer can bind a physical image list. */
+  bool supports_direct_graph() const;
 
   /**
    * @brief Whether every compact canonical evaluation needs the source CSR.

@@ -91,6 +91,13 @@ void DeepPotPTExpt::init(const std::string& model,
   package.load(*this, /*single_threaded=*/true);
   package.load_comm(*this);
   package.load_graph(*this);
+#ifdef DEEPMD_TORCH_HAS_CUDA
+  packed_images_ = gpu_enabled && lower_input_is_canonical_ &&
+                   metadata.value("canonical_evaluator", "") == "dpa4c" &&
+                   !long_range_ && !canonical_requires_source_csr_ &&
+                   (!canonical_requires_reciprocal_ || has_message_passing_) &&
+                   pair_exclude_host_.empty();
+#endif
   inited = true;
 }
 

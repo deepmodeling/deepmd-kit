@@ -4,17 +4,46 @@
 #include <c10/cuda/CUDAException.h>
 #include <torch/types.h>
 
+#include <algorithm>
+#include <cmath>
+
 #include "device/cuda_device_profile.h"
 #include "half_edge.cuh"
+#include "radial_hermite.h"
 
 namespace deepmd_dpa4c {
 
 // Host preparation and dispatch for the CUDA kernels in half_edge.cuh.
+inline torch::Tensor hermite_suffix(const torch::Tensor& table,
+                                    const torch::Tensor& pair_film,
+                                    const Arguments& args) {
+  if (!std::isnormal(args.table_stride) || !std::isnormal(args.rcut)) {
+    return {};
+  }
+  // The validated cache is (ordered pairs, channels, scale/bias).
+  const int channels = args.table_width;
+  const auto film = pair_film.cpu().abs().amax(0);
+  const auto source = table.cpu();
+  auto result = torch::empty({table.size(0), 4 * channels}, source.options());
+  int first = static_cast<int>(table.size(0));
+  while (first > 0 &&
+         radial::reduce_interval(
+             source.data_ptr<float>() + 6L * channels * (first - 1),
+             result.data_ptr<float>() + 4L * channels * (first - 1), first - 1,
+             args.table_stride, args.rcut, film.data_ptr<float>(), channels)) {
+    --first;
+  }
+  if (first == table.size(0)) {
+    return {};
+  }
+  return result.narrow(0, first, table.size(0) - first).to(table.device());
+}
+
 // A single run can retain the active half of each physical row. With
 // several blocks and several runs, the backward reaches that run only
 // after all intervening blocks, so it replays the same filter from CSR.
 struct HalfScan : HalfRows {
-  torch::Tensor storage;
+  torch::Tensor storage, coefficients;
   bool force_only = false, paired = false;
   using Launch = void (*)(const HalfScan&,
                           const Arguments&,
@@ -46,6 +75,14 @@ struct HalfScan : HalfRows {
       kernel<<<n, kRowThreads, 0, stream>>>(a, rows, check);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+
+  void use_table(const torch::Tensor& suffix, int intervals) {
+    if (suffix.defined()) {
+      coefficients = suffix;
+      cubic = {reinterpret_cast<const float4*>(coefficients.data_ptr<float>()),
+               static_cast<int>(intervals - coefficients.size(0))};
+    }
   }
 
   void prepare(int channels,

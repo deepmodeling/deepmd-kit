@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <type_traits>
 #include <vector>
 
 #include "canonical_profile.h"
@@ -285,7 +286,8 @@ class GraphReplay {
   void run(const Key& key,
            const int device,
            Evaluate&& evaluate,
-           Producer producer = {}) {
+           Producer producer = {},
+           bool retain = false) {
 #ifdef DEEPMD_TORCH_HAS_CUDA
     if (graph_ && key == key_) {
       misses_ = 0;
@@ -295,7 +297,7 @@ class GraphReplay {
     // The final tally of a run and the initial tally of the next may
     // both request extra outputs. Retain the steady graph through this
     // boundary if a second workspace fits.
-    if (graph_ && producer.bind_stream && misses_ < 2 &&
+    if (graph_ && !retain && producer.bind_stream && misses_ < 2 &&
         GraphMemoryBudget(device).has_headroom(pool_bytes_)) {
       ++misses_;
       evaluate();
@@ -321,7 +323,7 @@ class GraphReplay {
     // A failed instantiation can hold graph memory past capture. Check
     // headroom before committing storage to this layout.
     if (!failed_key_ && can_capture(producer.bind_stream != nullptr) &&
-        capture(device, evaluate, producer)) {
+        capture(device, evaluate, producer, retain)) {
       if (canonical_profiling()) {
         canonical_profile(device) << "event=replay scope=local state=graph"
                                   << " pool_bytes=" << pool_bytes_ << '\n';
@@ -340,6 +342,7 @@ class GraphReplay {
     (void)key;
     (void)device;
     (void)producer;
+    (void)retain;
     evaluate();
 #endif
   }
@@ -358,15 +361,23 @@ class GraphReplay {
 
  private:
 #ifdef DEEPMD_TORCH_HAS_CUDA
-  // Older libtorch releases do not expose the instantiated executable.
+  // Older libtorch releases expose neither retained graphs nor executables.
   template <class Graph>
-  static auto upload(Graph& graph, cudaStream_t stream, int)
-      -> decltype(graph.raw_cuda_graph_exec(), void()) {
+  static auto upload(Graph& graph, cudaStream_t stream, bool retain, int)
+      -> decltype(graph.raw_cuda_graph_exec(),
+                  graph.instantiate(),
+                  graph.raw_cuda_graph()) {
+    if (retain) {
+      graph.instantiate();
+    }
     C10_CUDA_CHECK(cudaGraphUpload(graph.raw_cuda_graph_exec(), stream));
+    return retain ? graph.raw_cuda_graph() : nullptr;
   }
 
   template <class Graph>
-  static void upload(Graph&, cudaStream_t, long) {}
+  static cudaGraph_t upload(Graph&, cudaStream_t, bool, long) {
+    return nullptr;
+  }
 
   // The producer uses the same stream as libtorch for warmup and capture.
   class ProducerStream {
@@ -484,10 +495,13 @@ class GraphReplay {
       // The last launch covers all uses of this executable's private pool,
       // even if the caller changed streams or destroyed the launch stream.
       (shared_done_ ? *shared_done_ : local_done_).synchronize();
+      source_ = nullptr;
 #ifdef DEEPMD_GRAPH_PRIVATE_POOLS
       const auto id = graph_->pool();
 #endif
       graph_.reset();
+      // Borrowers must drop the old handle during eager warmup as well.
+      ++revision_;
 #ifdef DEEPMD_GRAPH_PRIVATE_POOLS
       if (!pool_ && pool == Pool::Release &&
           c10::cuda::CUDACachingAllocator::name() == "native") {
@@ -570,10 +584,14 @@ class GraphReplay {
    *
    * @return Whether the capture succeeded.
    */
-  template <class Evaluate>
-  bool capture(const int device, Evaluate& evaluate, Producer producer) {
+  template <class Evaluate, class Graph = at::cuda::CUDAGraph>
+  bool capture(const int device,
+               Evaluate& evaluate,
+               Producer producer,
+               bool retain = false) {
     const std::lock_guard<std::mutex> device_wide(device_wide_mutex());
-    std::unique_ptr<at::cuda::CUDAGraph> graph;
+    std::unique_ptr<Graph> graph;
+    cudaGraph_t source = nullptr;
     bool partial_graph_ended = false;
     try {
       const auto index = static_cast<c10::DeviceIndex>(device);
@@ -594,7 +612,12 @@ class GraphReplay {
       }
       const auto before =
           pool_ ? 0 : alloc::getDeviceStats(device).reserved_bytes[0].current;
-      graph = std::make_unique<at::cuda::CUDAGraph>();
+      if constexpr (std::is_constructible_v<Graph, bool>) {
+        graph = std::make_unique<Graph>(retain);
+      } else {
+        retain = false;
+        graph = std::make_unique<Graph>();
+      }
       // Kokkos can supply a blocking stream. Capturing there would make
       // the allocator's legacy-stream operations depend on the capture.
       // Record the producer, evaluator and consumer on one nonblocking
@@ -617,7 +640,7 @@ class GraphReplay {
       }
       graph->capture_end();
       partial_graph_ended = true;
-      upload(*graph, stream.stream(), 0);
+      source = upload(*graph, stream.stream(), retain, 0);
       if (pool_) {
         measure_pool();
       } else {
@@ -648,12 +671,34 @@ class GraphReplay {
       return false;
     }
     graph_ = std::move(graph);
+    source_ = source;
+    ++revision_;
     device_ = device;
     return true;
   }
 
+  bool matches(const Key& key) const { return graph_ && key_ == key; }
+  cudaGraph_t source(const Key& key) const {
+    return matches(key) ? source_ : nullptr;
+  }
+  std::uint64_t revision() const { return revision_; }
+
+  // A second tally must also fit during warmup, before either slot has
+  // captured. Near capacity, release the other slot's private blocks.
+  void make_room() {
+    if (pool_ && !graph_) {
+      measure_pool();
+    }
+    if ((pool_ || graph_) &&
+        !GraphMemoryBudget(device_).has_headroom(pool_bytes_)) {
+      invalidate();
+    }
+  }
+
  private:
   Key key_;
+  cudaGraph_t source_ = nullptr;
+  std::uint64_t revision_ = 0;
   int device_ = 0;
   bool failed_key_ = false;
   int misses_ = 0;

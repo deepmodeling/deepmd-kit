@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 #include "graph_compress.cuh"
@@ -13,6 +14,31 @@ namespace deepmd_dpa4c {
 
 // row_scan.cuh uses edge-vector distance windows and type slots. These rows
 // resolve packed periodic images and combine both endpoints before scattering.
+
+struct Hermite {
+  const float4* coefficients = nullptr;
+  // The largest possible index is interval_count - 1. An empty suffix
+  // therefore needs no separate device pointer test.
+  int first = std::numeric_limits<int>::max();
+
+  // The index is relative to the selected table. Resolve the suffix offset
+  // once per bond, before the channel lanes share the key.
+  static constexpr unsigned cubic_bit = 1u << 31;
+  static constexpr unsigned inactive = ~0u;
+
+  __device__ __forceinline__ unsigned key(TableLocation loc, float h) const {
+    const bool short_row = loc.index >= first &&
+                           fabsf(loc.coordinate - 0.5f * h) <= (9.0f / 16) * h;
+    const unsigned offset = short_row ? cubic_bit - first : 0u;
+    return loc.index < 0 ? inactive : static_cast<unsigned>(loc.index) + offset;
+  }
+};
+
+__device__ __forceinline__ float2 hermite_pair(float4 p, float t) {
+  const float a = fmaf(p.w, t, p.z);
+  const float b = fmaf(a, t, p.y);
+  return make_float2(fmaf(b, t, p.x), fmaf(fmaf(p.w, t, a), t, b));
+}
 
 constexpr int kRowWarps = 4;
 constexpr int kRowThreads = kRowWarps * kWarpSize;
@@ -26,6 +52,7 @@ struct HalfRows {
   static constexpr int stride = 96;
   int* degree = nullptr;
   std::uint32_t* ids = nullptr;
+  Hermite cubic;
 };
 
 // The mode splines depend only on distance. The weights, like FiLM, belong
@@ -89,16 +116,26 @@ __device__ __forceinline__ void channel_film(
 template <class P, bool Modes, bool Cartesian = false>
 __device__ __forceinline__ void half_splines(
     const Arguments& args,
-    int interval,
+    Hermite cubic,
+    unsigned key,
     int c,
     float x,
     float2 (&out)[HalfLayout<P>::Tiles]) {
-  const auto row = table_row(args.table, {interval, x, false},
-                             Modes ? args.table_width : P::C0);
+  const int interval = static_cast<int>(key & ~Hermite::cubic_bit);
+  if (!Modes && (key & Hermite::cubic_bit)) {
+    const auto* p = cubic.coefficients + c + long(P::C0) * interval;
 #pragma unroll
-  for (int t = 0; t < HalfLayout<P>::Tiles; ++t) {
-    out[t] =
-        evaluate_table_with_derivative<Cartesian>(row, c + t * P::C1, x, false);
+    for (int t = 0; t < HalfLayout<P>::Tiles; ++t) {
+      out[t] = hermite_pair(__ldg(p + t * P::C1), x);
+    }
+  } else {
+    const auto row = table_row(args.table, {interval, x, false},
+                               Modes ? args.table_width : P::C0);
+#pragma unroll
+    for (int t = 0; t < HalfLayout<P>::Tiles; ++t) {
+      out[t] = evaluate_table_with_derivative<Cartesian>(row, c + t * P::C1, x,
+                                                         false);
+    }
   }
 }
 
@@ -204,15 +241,16 @@ __device__ __forceinline__ void half_forward_row(Arguments args,
       // rows keep the neighbor type in the third field as before.
       float basis[9];
       fill_angular_basis(g, basis);
+      const auto code = rows.cubic.key(loc, args.table_stride);
       // Keep an invalid radial coordinate non-finite without issuing an
       // out-of-bounds coefficient load. The normal frame check rejects it.
-      const bool valid = loc.index >= 0;
+      const bool valid = code != Hermite::inactive;
       if constexpr (Modes) {
         modes[slot].template load<P>(args, valid ? loc : TableLocation{});
       }
       radial[slot] =
           make_float4(valid ? loc.coordinate : __uint_as_float(0x7fc00000u),
-                      __int_as_float(valid ? loc.index : 0),
+                      __uint_as_float(valid ? code : 0u),
                       mono ? basis[6] : __int_as_float(tj), basis[8]);
     }
     if (retain && rows.ids) {
@@ -233,12 +271,12 @@ __device__ __forceinline__ void half_forward_row(Arguments args,
       g.uy = edge.y;
       g.uz = edge.z;
       g.envelope = edge.w;
-      const int code = __float_as_int(key.y);
+      const unsigned code = __float_as_uint(key.y);
       if constexpr (!mono) {
         channel_film<P>(scale, film + type * P::C0);
       }
       float2 splines[Tiles];
-      half_splines<P, Modes>(args, code, channel, key.x, splines);
+      half_splines<P, Modes>(args, rows.cubic, code, channel, key.x, splines);
       float scalar = 0.f;
       // Scalar-only channels share one envelope-weighted sum per mode.
       // Only the leading tile also feeds the angular moments.
@@ -637,7 +675,7 @@ __device__ __forceinline__ void half_backward_row(Arguments args,
     const unsigned row = local >= 0 && local < args.node_count
                              ? static_cast<unsigned>(local)
                              : ~0u;
-    int interval = -1;
+    unsigned interval = Hermite::inactive;
     if (head + lane < end && (cached || id < first_node || i < id)) {
       const uint4 image = __ldg(images + id);
       const float3 d = packed_displacement(origin, image, args.length_scale);
@@ -652,7 +690,8 @@ __device__ __forceinline__ void half_backward_row(Arguments args,
           if constexpr (Modes) {
             modes[lane].load<P>(args, loc);
           }
-          interval = loc.index;
+          interval = !Modes ? rows.cubic.key(loc, args.table_stride)
+                            : static_cast<unsigned>(loc.index);
         }
         // Only the virial needs the raw displacement. For a force pass
         // share the direction itself, exactly as in the forward scan.
@@ -669,8 +708,8 @@ __device__ __forceinline__ void half_backward_row(Arguments args,
       // Shuffles include all lanes, even in a partial or overflowing row.
       const int slot = base + lane / W;
       const unsigned neighbor = __shfl_sync(kWarpMask, row, slot);
-      const int code = __shfl_sync(kWarpMask, interval, slot);
-      if (code < 0) {
+      const unsigned code = __shfl_sync(kWarpMask, interval, slot);
+      if (code == Hermite::inactive) {
         continue;
       }
       // The physical image decides reciprocity. Its owner is used for
@@ -695,7 +734,8 @@ __device__ __forceinline__ void half_backward_row(Arguments args,
       g.uz = Tally ? delta.z * radial.x : delta.z;
       const float slope = radial.z;
       float2 spline[Adjoint::Tiles];
-      half_splines<P, Modes, Packed>(args, code, c, radial.w, spline);
+      half_splines<P, Modes, Packed>(args, rows.cubic, code, c, radial.w,
+                                     spline);
       Adjoint a = self;
       const auto* shape = Modes ? modes + slot : nullptr;
       float3 other = {};

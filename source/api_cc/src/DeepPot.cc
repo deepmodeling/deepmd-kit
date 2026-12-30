@@ -807,6 +807,11 @@ bool DeepPot::uses_canonical_graph_inference() const {
   return dp->uses_canonical_graph_inference();
 }
 
+bool DeepPot::supports_direct_graph() const {
+  const auto* model = dynamic_cast<const PackedCanonical*>(dp.get());
+  return model && model->supports_direct_graph();
+}
+
 bool DeepPot::canonical_graph_requires_source_csr() const {
   return dp->canonical_graph_requires_source_csr();
 }

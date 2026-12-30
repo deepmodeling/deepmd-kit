@@ -1509,6 +1509,16 @@ class DeepPot : public DeepBaseModel {
   }
 
   /**
+   * @brief Query whether a compact producer can bind a physical image list.
+   * @since API version 34
+   */
+  bool supports_direct_graph() const {
+    const bool result = DP_DeepPotSupportsDirectGraph(dp);
+    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    return result;
+  }
+
+  /**
    * @brief Query whether a compact canonical evaluation of a node set with
    * halo nodes requires its halo exchange; see
    * DP_DeepPotCanonicalGraphRequiresHalo.

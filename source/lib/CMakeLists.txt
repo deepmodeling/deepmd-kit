@@ -88,6 +88,7 @@ if(DEEPMD_INSTALL_SDK)
           include/canonical_profile.h
           include/coord.h
           include/device.h
+          include/direct_workspace.h
           include/env_mat.h
           include/env_mat_nvnmd.h
           include/errors.h

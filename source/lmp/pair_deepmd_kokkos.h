@@ -23,6 +23,10 @@ PairStyle(deepmd/kk/host,PairDeepMDKokkos<LMPHostType>);
 #include "pair_deepmd.h"
 #include "pair_model_kokkos.h"
 
+#if defined(KOKKOS_ENABLE_CUDA) && defined(DEEPMD_CANONICAL_BINDING)
+#include "compact_direct_graph_kokkos.h"
+#endif
+
 namespace LAMMPS_NS {
 
 // The ordinary pair accepts explicit graphs and compact canonical graphs.
@@ -37,6 +41,7 @@ class PairDeepMDKokkos : public PairModelKokkos<DeviceType, PairDeepMD, false> {
   void settings(int, char**) override;
   void init_style() override;
   void compute(int, int) override;
+  double memory_usage() override;
 
   // CUDA extended lambdas require public enclosing functions.
   int build_edges_device();
@@ -45,6 +50,11 @@ class PairDeepMDKokkos : public PairModelKokkos<DeviceType, PairDeepMD, false> {
 
  private:
   void retire_models() override;
+  void prepare_images(const NeighListKokkos<DeviceType>&, ModelKokkosStep&);
+#if defined(KOKKOS_ENABLE_CUDA) && defined(DEEPMD_CANONICAL_BINDING)
+  CompactDirectRows<DeviceType> images;
+  void evaluate_images(deepmd_compat::DeepPot&, const ModelKokkosStep&);
+#endif
   struct Inputs {
     const double* positions = nullptr;
     std::array<double, 9> cell{};
@@ -64,11 +74,9 @@ class PairDeepMDKokkos : public PairModelKokkos<DeviceType, PairDeepMD, false> {
   // Explicit edge input uses src then dst in edge_index and one Cartesian
   // displacement per edge. The artifact fixes the displacement precision.
   Kokkos::View<int*, DeviceType> d_model_type;
-  Kokkos::View<std::int64_t*, DeviceType> d_edge_offset;
   Kokkos::View<int*, DeviceType> d_edge_index;
   Kokkos::View<double*, DeviceType> d_edge_vec;
   Kokkos::View<float*, DeviceType> d_edge_vec_float;
-  int edge_capacity = 0;
   bool edge_vec_fp32 = false;
 };
 

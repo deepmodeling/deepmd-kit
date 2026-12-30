@@ -64,6 +64,7 @@ class FittingRuns {
               FittingSplit split = {});
 
   const FittingSplit& split() const { return split_; }
+  const torch::Tensor& transpose() const { return transposed_; }
 
   // Inputs and outputs start at this run's first row. d_x may alias x.
   // Pad x with zeros through input_stride for vector loads. A forward-only

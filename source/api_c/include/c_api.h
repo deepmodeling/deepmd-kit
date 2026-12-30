@@ -16,7 +16,7 @@ extern "C" {
 /** C API version. Bumped whenever the API is changed.
  * @since API version 22
  */
-#define DP_C_API_VERSION 33
+#define DP_C_API_VERSION 34
 
 /**
  * @brief Neighbor list.
@@ -636,6 +636,12 @@ extern bool DP_DeepPotUsesFP32EdgeVectors(DP_DeepPot* dp);
  * @since API version 28
  */
 extern bool DP_DeepPotUsesCanonicalGraphInference(DP_DeepPot* dp);
+
+/**
+ * @brief Query whether a compact producer can bind a physical image list.
+ * @since API version 34
+ */
+extern bool DP_DeepPotSupportsDirectGraph(DP_DeepPot* dp);
 
 /**
  * @brief Query whether every compact canonical evaluation reads the source

@@ -330,6 +330,60 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   }
 
   // CUDA extended lambdas require public enclosing functions.
+  // Both layouts preserve owner order when NULL atoms are removed. Only
+  // the canonical CSR needs the empty rows for source-only nodes.
+  template <class Types>
+  std::int64_t count_rows(const List& list,
+                          int rows,
+                          int inum,
+                          const int* centers,
+                          double cutsq,
+                          Types types) {
+    const auto model2loc = nodes.d_model2loc;
+    const auto type = atomKK->k_type.template view<DeviceType>();
+    const auto type_map = nodes.d_type_map;
+    Kokkos::parallel_for(
+        "compact_canonical:node_type",
+        Kokkos::RangePolicy<DeviceType>(0, nodes.total),
+        KOKKOS_LAMBDA(int m) { types(m) = type_map(type(model2loc(m)) - 1); });
+    const auto slots = std::size_t(rows) + 1;
+    compact_reserve(d_destination_row_ptr,
+                    "compact_canonical:destination_row_ptr", slots);
+    const auto offsets = d_destination_row_ptr;
+    const auto x = atomKK->k_x.template view<DeviceType>();
+    const auto centers_list = list.d_ilist;
+    const auto degrees = list.d_numneigh;
+    const auto neighbors = list.d_neighbors;
+    const auto loc2model = nodes.d_loc2model;
+    const auto mapping = nodes.d_candidate_to_model;
+    // Unlisted centers, ghost rows and the final CSR slot all start at zero.
+    Kokkos::deep_copy(Space(), offsets, std::int64_t{0});
+    Kokkos::parallel_for(
+        "compact_canonical:count", Kokkos::RangePolicy<DeviceType>(0, inum),
+        KOKKOS_LAMBDA(int ii) {
+          const int i = centers ? centers[ii] : centers_list(ii);
+          const int m = loc2model(i);
+          if (m >= 0) {
+            offsets(m) = CanonicalNeighborRow::visit<false>(
+                i, degrees(i), x, neighbors, cutsq, mapping.data());
+          }
+        });
+    std::int64_t total = 0;
+    Kokkos::parallel_scan(
+        "compact_canonical:destination_scan",
+        Kokkos::RangePolicy<DeviceType, Kokkos::IndexType<std::size_t>>(0,
+                                                                        slots),
+        KOKKOS_LAMBDA(std::size_t m, std::int64_t& sum, bool final) {
+          const auto count = offsets(m);
+          if (final) {
+            offsets(m) = sum;
+          }
+          sum += count;
+        },
+        total);
+    return total;
+  }
+
   // The counted fill orders each survivor by a 16-bit quantized length,
   // then the source tag and candidate slot. Its count and fill use the same
   // double-precision cutoff test, including images across periodic faces.
@@ -349,10 +403,6 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     auto d_ilist = k_list->d_ilist;
     auto loc2model = nodes.d_loc2model;
     auto candidate_to_model = nodes.d_candidate_to_model;
-    auto model2loc = nodes.d_model2loc;
-    auto type = atomKK->k_type.template view<DeviceType>();
-    auto type_map = nodes.d_type_map;
-    auto model_type = d_model_type;
     auto x = atomKK->k_x.template view<DeviceType>();
     auto tag = atomKK->k_tag.template view<DeviceType>();
     auto destination_row_ptr = d_destination_row_ptr;
@@ -361,58 +411,8 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       Kokkos::deep_copy(typename DeviceType::execution_space(), d_source_counts,
                         std::int64_t{0});
     }
-    Kokkos::parallel_for(
-        "compact_canonical:node_type",
-        Kokkos::RangePolicy<DeviceType>(0, node_count_int),
-        KOKKOS_LAMBDA(const int m) {
-          model_type(m) = type_map(type(model2loc(m)) - 1);
-        });
-
-    // === Per-node edge count, then its prefix sum ===
-    Kokkos::deep_copy(typename DeviceType::execution_space(),
-                      d_destination_row_ptr, std::int64_t{0});
-    Kokkos::parallel_for(
-        "compact_canonical:count", Kokkos::RangePolicy<DeviceType>(0, inum),
-        KOKKOS_LAMBDA(const int ii) {
-          const int i = centers ? centers[ii] : d_ilist(ii);
-          const int mi = loc2model(i);
-          if (mi < 0) {
-            return;
-          }
-          const double xi = x(i, 0);
-          const double yi = x(i, 1);
-          const double zi = x(i, 2);
-          const int jnum = d_numneigh(i);
-          std::int64_t count = 0;
-          for (int jj = 0; jj < jnum; ++jj) {
-            const int j = d_neighbors(i, jj) & NEIGHMASK;
-            const int mj = candidate_to_model(j);
-            if (mj < 0) {
-              continue;
-            }
-            const double dx = x(j, 0) - xi;
-            const double dy = x(j, 1) - yi;
-            const double dz = x(j, 2) - zi;
-            if (dx * dx + dy * dy + dz * dz < cutsq) {
-              ++count;
-            }
-          }
-          destination_row_ptr(mi) = count;
-        });
-    Kokkos::parallel_scan(
-        "compact_canonical:destination_scan",
-        Kokkos::RangePolicy<DeviceType>(0, node_count_int),
-        KOKKOS_LAMBDA(const int node, std::int64_t& update, const bool final) {
-          const std::int64_t count = destination_row_ptr(node);
-          if (final) {
-            destination_row_ptr(node) = update;
-          }
-          update += count;
-          if (final && node == node_count_int - 1) {
-            destination_row_ptr(node_count_int) = update;
-          }
-        });
-    const auto edge_count = read_edge_count(node_count_int);
+    const auto edge_count =
+        count_rows(*k_list, node_count_int, inum, centers, cutsq, d_model_type);
     reserve_edges(edge_count);
 
     // === Fill from team scratch ===
@@ -445,9 +445,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
                                neighbor_lanes);
           key_scratch keys(team.team_scratch(scratch_level), key_capacity);
 
-          const double xi = x(i, 0);
-          const double yi = x(i, 1);
-          const double zi = x(i, 2);
+          const CanonicalNeighborRow row(x, i);
           const int jnum = d_numneigh(i);
           const int lane = team.team_rank();
           const std::int64_t edge = destination_row_ptr(mi);
@@ -459,17 +457,12 @@ class CompactCanonicalGraphKokkos : protected Pointers {
             const int jj = base + lane;
             Key key = Order::make(kRejected, 0);
             if (jj < jnum) {
-              const int j = d_neighbors(i, jj) & NEIGHMASK;
-              if (candidate_to_model(j) >= 0) {
-                const double dx = x(j, 0) - xi;
-                const double dy = x(j, 1) - yi;
-                const double dz = x(j, 2) - zi;
-                const double length2 = dx * dx + dy * dy + dz * dz;
-                if (length2 < cutsq) {
-                  const auto level =
-                      static_cast<std::uint32_t>(length2 * key_scale);
-                  key = Order::make((level << 16) | jj, tag(j));
-                }
+              const auto bond = row.read(x, d_neighbors(i, jj));
+              const auto length2 = bond.squared();
+              if (candidate_to_model(bond.image) >= 0 && length2 < cutsq) {
+                const auto level =
+                    static_cast<std::uint32_t>(length2 * key_scale);
+                key = Order::make((level << 16) | jj, tag(bond.image));
               }
             }
             lane_key(lane) = key;
@@ -495,16 +488,13 @@ class CompactCanonicalGraphKokkos : protected Pointers {
           // === Emit the row in key order ===
           for (int slot = lane; slot < count; slot += neighbor_lanes) {
             const int jj = Order::position(keys(slot)) & Order::mask;
-            const int j = d_neighbors(i, jj) & NEIGHMASK;
-            const int mj = candidate_to_model(j);
+            const auto bond = row.read(x, d_neighbors(i, jj));
+            const int mj = candidate_to_model(bond.image);
             const std::int64_t position = edge + slot;
             source(position) = static_cast<std::uint32_t>(mj);
-            edge_vec(3 * position + 0) =
-                static_cast<float>((x(j, 0) - xi) * inv_dist);
-            edge_vec(3 * position + 1) =
-                static_cast<float>((x(j, 1) - yi) * inv_dist);
-            edge_vec(3 * position + 2) =
-                static_cast<float>((x(j, 2) - zi) * inv_dist);
+            edge_vec(3 * position + 0) = static_cast<float>(bond.dx * inv_dist);
+            edge_vec(3 * position + 1) = static_cast<float>(bond.dy * inv_dist);
+            edge_vec(3 * position + 2) = static_cast<float>(bond.dz * inv_dist);
             if (source_csr) {
               Kokkos::atomic_fetch_add(&source_counts(mj), std::int64_t{1});
             }
@@ -553,9 +543,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
         Kokkos::RangePolicy<DeviceType>(space, 0, nall),
         KOKKOS_LAMBDA(const int a) {
           for (int d = 0; d < 3; ++d) {
-            packed(a, d) = static_cast<int>(
-                static_cast<std::uint32_t>(static_cast<std::int64_t>(
-                    Kokkos::nearbyint(x(a, d) * position_scale))));
+            packed(a, d) = compact_image_coordinate(x(a, d) * position_scale);
           }
           packed(a, 3) = candidate_to_model(a);
           if (source_csr && a < row_count) {
@@ -790,9 +778,8 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   }
 
  private:
-  static constexpr int neighbor_lanes = 32;
-  // Eight adjacent centers share a 32-byte neighbor-list sector.
-  static constexpr int fill_warps = 8;
+  static constexpr int neighbor_lanes = CanonicalNeighborRow::lanes;
+  static constexpr int fill_warps = CanonicalNeighborRow::warps;
   static constexpr int stable_steps = 128;
   // Shortest edge axis the traced program accepts.
   static constexpr std::int64_t min_storage_edges = 2;
@@ -815,23 +802,19 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     return 0;
   }
 
+ public:
   void reserve_rows(std::size_t model_rows, int nall, bool source_csr) {
-    if (d_model_type.extent(0) < model_rows) {
-      d_model_type = Kokkos::View<std::int64_t*, DeviceType>(
-          "compact_canonical:model_type",
-          std::max<std::size_t>(nall, model_rows));
-    }
-    if (d_destination_row_ptr.extent(0) < model_rows + 1) {
-      d_destination_row_ptr = Kokkos::View<std::int64_t*, DeviceType>(
-          "compact_canonical:destination_row_ptr", model_rows + 1);
-    }
-    if (source_csr && d_source_row_ptr.extent(0) < model_rows + 1) {
-      d_source_counts = Kokkos::View<std::int64_t*, DeviceType>(
-          "compact_canonical:source_counts", model_rows);
-      d_source_row_ptr = Kokkos::View<std::int64_t*, DeviceType>(
-          "compact_canonical:source_row_ptr", model_rows + 1);
-      d_source_cursor = Kokkos::View<std::int64_t*, DeviceType>(
-          "compact_canonical:source_cursor", model_rows);
+    compact_reserve(d_model_type, "compact_canonical:model_type", model_rows,
+                    nall);
+    compact_reserve(d_destination_row_ptr,
+                    "compact_canonical:destination_row_ptr", model_rows + 1);
+    if (source_csr) {
+      compact_reserve(d_source_counts, "compact_canonical:source_counts",
+                      model_rows);
+      compact_reserve(d_source_row_ptr, "compact_canonical:source_row_ptr",
+                      model_rows + 1);
+      compact_reserve(d_source_cursor, "compact_canonical:source_cursor",
+                      model_rows);
     }
   }
 
@@ -840,6 +823,22 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   // cutoffs makes the wrapped difference exact for all candidate pairs.
   // The displacement error from rounding both coordinates is at most one
   // step, about 1.5e-8 length units for a neighbor cutoff of eight.
+  struct ImageStorage {
+    int* packed;
+    unsigned long long* ticket;
+    unsigned long long* status;
+    double scale;
+  };
+  ImageStorage reserve_images(int nall, int teams) {
+    compact_reserve(d_packed, "compact_canonical:packed", nall);
+    compact_reserve(d_fill_status, "compact_canonical:fill_status", teams);
+    compact_reserve(d_fill_ticket, "compact_canonical:fill_ticket", 1);
+    const int bits = std::ilogb(std::ldexp(1.0, 29) / neighbor->cutneighmax);
+    return {d_packed.data(), d_fill_ticket.data(), d_fill_status.data(),
+            std::ldexp(1.0, bits)};
+  }
+
+ private:
   void prepare_fill(List* k_list,
                     int nall,
                     int inum,
@@ -854,15 +853,9 @@ class CompactCanonicalGraphKokkos : protected Pointers {
                                                : kCompactCanonicalSlotBits<24>;
     const double fill_key_levels =
         static_cast<double>((1u << (32 - fill_slot_bits)) - 1u);
-    const int position_bits =
-        std::ilogb(std::ldexp(1.0, 29) / neighbor->cutneighmax);
-    const double position_scale = std::ldexp(1.0, position_bits);
-    const double step = std::ldexp(1.0, -position_bits);
-    const float vector_scale = static_cast<float>(step * inv_dist);
-    if ((int)d_packed.extent(0) < nall) {
-      d_packed = Kokkos::View<int* [4], Kokkos::LayoutRight, DeviceType>(
-          "compact_canonical:packed", nall);
-    }
+    const int teams = (inum + fill_warps - 1) / fill_warps;
+    const double position_scale = reserve_images(nall, teams).scale;
+    const float vector_scale = static_cast<float>(inv_dist / position_scale);
     // The cutoff and the key scale in squared fixed-point steps. The scale
     // derives from the rounded cutoff, which keeps every key of a squared
     // length below that cutoff within the key bits.
@@ -870,15 +863,6 @@ class CompactCanonicalGraphKokkos : protected Pointers {
         static_cast<float>(cutsq * position_scale * position_scale);
     const float fill_key_scale =
         static_cast<float>(fill_key_levels / fill_cutsq);
-    const int teams = (inum + fill_warps - 1) / fill_warps;
-    if ((int)d_fill_status.extent(0) < teams) {
-      d_fill_status = Kokkos::View<unsigned long long*, DeviceType>(
-          "compact_canonical:fill_status", teams);
-    }
-    if (d_fill_ticket.extent(0) == 0) {
-      d_fill_ticket = Kokkos::View<unsigned long long*, DeviceType>(
-          "compact_canonical:fill_ticket", 1);
-    }
     fill = {k_list,         nall,       teams,          fill_keys,
             position_scale, fill_cutsq, fill_key_scale, vector_scale,
             source_csr,     inum,       centers};
@@ -955,12 +939,8 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   // Scan scratch must outlive both the recording stream and its replays.
   // A captured scan cannot borrow a transient execution space's scratch.
   void prepare_sources() {
-    if (d_source_order.extent(0) < edge_capacity) {
-      d_source_order = Kokkos::View<std::int64_t*, DeviceType>(
-          Kokkos::view_alloc(Kokkos::WithoutInitializing,
-                             "compact_canonical:source_order"),
-          edge_capacity);
-    }
+    compact_reserve<false>(d_source_order, "compact_canonical:source_order",
+                           edge_capacity);
 #if defined(KOKKOS_ENABLE_CUDA)
     if constexpr (std::is_same_v<Space, Kokkos::Cuda>) {
       if (scan_nodes >= nodes.total) {
@@ -970,12 +950,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       check_cuda(cub::DeviceScan::ExclusiveSum(
           nullptr, bytes, d_source_counts.data(), d_source_row_ptr.data(),
           nodes.total, Space().cuda_stream()));
-      if (d_scan.extent(0) < bytes) {
-        d_scan = Kokkos::View<unsigned char*, DeviceType>(
-            Kokkos::view_alloc(Kokkos::WithoutInitializing,
-                               "compact_canonical:scan"),
-            bytes);
-      }
+      compact_reserve<false>(d_scan, "compact_canonical:scan", bytes);
       scan_nodes = nodes.total;
     }
 #endif
@@ -1003,6 +978,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
 #endif
 #endif
 
+ public:
   // Largest edge storage sized by the candidate total rather than by the
   // edge count read back after the fill: 1/64 of the device memory. The
   // readback holds the host until the fill ends, so the device idles while
@@ -1023,6 +999,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     return 0;
   }
 
+ private:
   // Initial sizing and callers that cannot retry use the exact count.
   // The pinned copy waits only for work on the graph producer's stream.
   std::int64_t read_edge_count(const int node_count) {
