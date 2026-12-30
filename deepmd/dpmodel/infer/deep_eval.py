@@ -145,12 +145,20 @@ class DeepEval(DeepEvalBackend):
         return self.dp.get_dim_chg_spin()
 
     def has_default_chg_spin(self) -> bool:
-        """Check if the model has default charge_spin values.
+        """Check if the model can evaluate with omitted ``charge_spin``.
 
-        ``has_default_chg_spin`` was merged into ``get_default_chg_spin`` on
-        the live-model interfaces; this wrapper method is kept for API
-        stability and computes the predicate directly.
+        Single models rely on ``get_default_chg_spin() is not None``.
+        Composite models such as ``LinearEnergyModel`` forward ``None`` to
+        each child, so they can evaluate without explicit ``charge_spin``
+        whenever every conditioned child has its own default fallback even if
+        children do not share one agreed default.
         """
+        model = getattr(self.dp, "backbone_model", self.dp)
+        atomic_model = getattr(model, "atomic_model", None)
+        if atomic_model is not None and hasattr(
+            atomic_model, "has_default_chg_spin_fallback"
+        ):
+            return atomic_model.has_default_chg_spin_fallback()
         return self.dp.get_default_chg_spin() is not None
 
     @property

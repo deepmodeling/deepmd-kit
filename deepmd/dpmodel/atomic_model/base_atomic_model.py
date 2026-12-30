@@ -388,6 +388,16 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         """Get the default charge_spin values."""
         return None
 
+    def has_default_chg_spin_fallback(self) -> bool:
+        """Return whether omitted ``charge_spin`` can fall back to defaults.
+
+        For a single atomic model, this is equivalent to
+        ``self.get_default_chg_spin() is not None``. Composite atomic models
+        override this when each conditioned child resolves its own default on
+        omitted input even if children do not share one agreed default.
+        """
+        return self.get_default_chg_spin() is not None
+
     def reinit_atom_exclude(
         self,
         exclude_types: list[int] = [],

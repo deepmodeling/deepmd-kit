@@ -122,15 +122,14 @@ def test_atomic_spin_and_frame_condition(tmp_path: Path) -> None:
     np.testing.assert_allclose(result[:, -1], [0.5, 2.0])
 
 
-def _save_dpa3_dpmodel(
-    path: Path,
+def _dpa3_model_config(
     *,
     seed: int,
     add_chg_spin_ebd: bool,
     default_chg_spin: list[float] | None,
-) -> Path:
-    """Serialize a small NumPy (dpmodel) DPA3 energy model for testing."""
-    config = {
+) -> dict:
+    """Build a small DPA3 energy model config for testing."""
+    return {
         "type_map": ["O", "H"],
         "descriptor": {
             "type": "dpa3",
@@ -155,6 +154,49 @@ def _save_dpa3_dpmodel(
             "seed": seed,
         },
         "fitting_net": {"neuron": [4, 4], "seed": seed},
+    }
+
+
+def _save_dpa3_dpmodel(
+    path: Path,
+    *,
+    seed: int,
+    add_chg_spin_ebd: bool,
+    default_chg_spin: list[float] | None,
+) -> Path:
+    """Serialize a small NumPy (dpmodel) DPA3 energy model for testing."""
+    config = _dpa3_model_config(
+        seed=seed,
+        add_chg_spin_ebd=add_chg_spin_ebd,
+        default_chg_spin=default_chg_spin,
+    )
+    model = get_model(copy.deepcopy(config))
+    save_dp_model(
+        str(path),
+        {"model": model.serialize(), "model_def_script": config},
+    )
+    return path
+
+
+def _save_linear_dpa3_dpmodel(
+    path: Path,
+    *,
+    child_defaults: list[list[float] | None],
+    seeds: list[int],
+) -> Path:
+    """Serialize a linear_ener NumPy dpmodel combining conditioned DPA3 children."""
+    config = {
+        "type": "linear_ener",
+        "type_map": ["O", "H"],
+        "weights": "mean",
+        "models": [
+            _dpa3_model_config(
+                seed=seed,
+                add_chg_spin_ebd=True,
+                default_chg_spin=default_cs,
+            )
+            for seed, default_cs in zip(seeds, child_defaults, strict=True)
+        ],
     }
     model = get_model(copy.deepcopy(config))
     save_dp_model(
@@ -272,5 +314,106 @@ def test_dpmodel_ensemble_charge_spin_model_devi(tmp_path: Path) -> None:
             models=[str(plain_path), str(cond_required_path)],
             system=str(sys_dir),
             output=str(tmp_path / "dpmodel_devi_req.out"),
+            frequency=1,
+        )
+
+
+def test_dpmodel_linear_differing_child_defaults_model_devi(tmp_path: Path) -> None:
+    """Linear models with differing child defaults keep child-specific fallback."""
+    plain_path = _save_dpa3_dpmodel(
+        tmp_path / "plain.dp",
+        seed=11,
+        add_chg_spin_ebd=False,
+        default_chg_spin=None,
+    )
+    child1_path = _save_dpa3_dpmodel(
+        tmp_path / "child1.dp",
+        seed=12,
+        add_chg_spin_ebd=True,
+        default_chg_spin=[0.0, 1.0],
+    )
+    child2_path = _save_dpa3_dpmodel(
+        tmp_path / "child2.dp",
+        seed=13,
+        add_chg_spin_ebd=True,
+        default_chg_spin=[1.0, 2.0],
+    )
+    linear_differing_path = _save_linear_dpa3_dpmodel(
+        tmp_path / "linear_differing.dp",
+        child_defaults=[[0.0, 1.0], [1.0, 2.0]],
+        seeds=[12, 13],
+    )
+    linear_missing_path = _save_linear_dpa3_dpmodel(
+        tmp_path / "linear_missing.dp",
+        child_defaults=[[0.0, 1.0], None],
+        seeds=[12, 14],
+    )
+
+    plain_dp = DeepPot(str(plain_path))
+    child1_dp = DeepPot(str(child1_path))
+    child2_dp = DeepPot(str(child2_path))
+    linear_differing_dp = DeepPot(str(linear_differing_path))
+    linear_missing_dp = DeepPot(str(linear_missing_path))
+
+    # Shared-default agreement stays None when child defaults differ, while the
+    # evaluator capability predicate recognizes that every conditioned child can
+    # evaluate with omitted charge_spin.
+    assert linear_differing_dp.deep_eval.dp.get_default_chg_spin() is None
+    assert linear_differing_dp.has_chg_spin_ebd()
+    assert linear_differing_dp.has_default_chg_spin()
+
+    # If any conditioned child lacks a default, omitted charge_spin must be
+    # rejected by requiring charge_spin.npy.
+    assert linear_missing_dp.deep_eval.dp.get_default_chg_spin() is None
+    assert linear_missing_dp.has_chg_spin_ebd()
+    assert not linear_missing_dp.has_default_chg_spin()
+
+    coord = np.array(
+        [
+            [0.0, 0.0, 0.0, 0.96, 0.0, 0.0, 0.0, 0.96, 0.0],
+            [0.0, 0.0, 0.0, 1.02, 0.0, 0.0, 0.0, 0.98, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    box = np.tile(np.diag([10.0, 10.0, 10.0]).reshape(1, 9), (2, 1))
+    atype = np.array([0, 1, 1], dtype=np.int32)
+
+    # Evaluating the linear model without charge_spin must use each child's own
+    # default ([0, 1] and [1, 2]), not broadcast one default to both children.
+    e_child1 = child1_dp.eval(coord, box, atype, charge_spin=[0.0, 1.0])[0]
+    e_child2 = child2_dp.eval(coord, box, atype, charge_spin=[1.0, 2.0])[0]
+    e_linear_default = linear_differing_dp.eval(coord, box, atype)[0]
+    np.testing.assert_allclose(e_linear_default, 0.5 * (e_child1 + e_child2))
+
+    e_plain_per_atom = plain_dp.eval(coord, box, atype)[0] / len(atype)
+    e_linear_per_atom = e_linear_default / len(atype)
+    expected_devi = np.std(
+        np.stack([e_plain_per_atom, e_linear_per_atom], axis=0), axis=0
+    )[:, 0]
+
+    # Dataset without charge_spin.npy: succeeds when all conditioned children
+    # have defaults (even differing ones), fails when any conditioned child does not.
+    sys_dir = tmp_path / "sys_no_cs"
+    sys_dir.mkdir()
+    (sys_dir / "type.raw").write_text("0\n1\n1\n")
+    (sys_dir / "type_map.raw").write_text("O\nH\n")
+    set_dir = sys_dir / "set.000"
+    set_dir.mkdir()
+    np.save(set_dir / "coord.npy", coord)
+    np.save(set_dir / "box.npy", box)
+
+    devi_cli = make_model_devi(
+        models=[str(plain_path), str(linear_differing_path)],
+        system=str(sys_dir),
+        output=str(tmp_path / "linear_differing_devi.out"),
+        frequency=1,
+    )[0]
+    np.testing.assert_allclose(devi_cli[:, -1], expected_devi)
+
+    with pytest.raises(RuntimeError, match="charge_spin"):
+        make_model_devi(
+            models=[str(plain_path), str(linear_missing_path)],
+            system=str(sys_dir),
+            output=str(tmp_path / "linear_missing_devi.out"),
             frequency=1,
         )

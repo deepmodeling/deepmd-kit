@@ -344,5 +344,83 @@ class TestChangeTypeMap(unittest.TestCase):
             np.testing.assert_array_equal(submodel.received_atype[-1], atype)
 
 
+class TestChargeSpinDefaultFallback(unittest.TestCase):
+    """Distinguish child-specific charge_spin fallback from a single shared default."""
+
+    class _ChgSpinStub(_RecordingAtomicModel):
+        def __init__(
+            self,
+            type_map: list[str],
+            *,
+            conditioned: bool,
+            default_chg_spin: list[float] | None,
+        ) -> None:
+            super().__init__(type_map)
+            self._conditioned = conditioned
+            self._default_chg_spin = default_chg_spin
+
+        def has_chg_spin_ebd(self) -> bool:
+            return self._conditioned
+
+        def get_dim_chg_spin(self) -> int:
+            return 2 if self._conditioned else 0
+
+        def get_default_chg_spin(self) -> list[float] | None:
+            return self._default_chg_spin if self._conditioned else None
+
+    def _compose(self, models: list) -> LinearEnergyAtomicModel:
+        return LinearEnergyAtomicModel(
+            models=models, type_map=["O", "H"], weights="mean"
+        )
+
+    def test_differing_child_defaults_allow_omitted_input(self) -> None:
+        m1 = self._ChgSpinStub(
+            ["O", "H"], conditioned=True, default_chg_spin=[0.0, 1.0]
+        )
+        m2 = self._ChgSpinStub(
+            ["O", "H"], conditioned=True, default_chg_spin=[1.0, 2.0]
+        )
+        linear = self._compose([m1, m2])
+        self.assertTrue(linear.has_chg_spin_ebd())
+        self.assertIsNone(linear.get_default_chg_spin())
+        self.assertTrue(linear.has_default_chg_spin_fallback())
+
+    def test_missing_child_default_rejects_omitted_input(self) -> None:
+        m1 = self._ChgSpinStub(
+            ["O", "H"], conditioned=True, default_chg_spin=[0.0, 1.0]
+        )
+        m2 = self._ChgSpinStub(["O", "H"], conditioned=True, default_chg_spin=None)
+        linear = self._compose([m1, m2])
+        self.assertTrue(linear.has_chg_spin_ebd())
+        self.assertIsNone(linear.get_default_chg_spin())
+        self.assertFalse(linear.has_default_chg_spin_fallback())
+
+    def test_plain_children_only_report_false(self) -> None:
+        p1 = self._ChgSpinStub(["O", "H"], conditioned=False, default_chg_spin=None)
+        p2 = self._ChgSpinStub(["O", "H"], conditioned=False, default_chg_spin=None)
+        linear = self._compose([p1, p2])
+        self.assertFalse(linear.has_chg_spin_ebd())
+        self.assertIsNone(linear.get_default_chg_spin())
+        self.assertFalse(linear.has_default_chg_spin_fallback())
+
+    def test_nested_linear_preserves_child_fallback(self) -> None:
+        m1 = self._ChgSpinStub(
+            ["O", "H"], conditioned=True, default_chg_spin=[0.0, 1.0]
+        )
+        m2 = self._ChgSpinStub(
+            ["O", "H"], conditioned=True, default_chg_spin=[1.0, 2.0]
+        )
+        plain = self._ChgSpinStub(["O", "H"], conditioned=False, default_chg_spin=None)
+        inner = self._compose([m1, m2])
+        outer = self._compose([inner, plain])
+        self.assertIsNone(outer.get_default_chg_spin())
+        self.assertTrue(outer.has_default_chg_spin_fallback())
+
+        missing = self._ChgSpinStub(["O", "H"], conditioned=True, default_chg_spin=None)
+        outer_missing = self._compose([inner, missing])
+        self.assertIsNone(outer_missing.get_default_chg_spin())
+        self.assertFalse(outer_missing.has_default_chg_spin_fallback())
+
+
 if __name__ == "__main__":
     unittest.main(warnings="ignore")

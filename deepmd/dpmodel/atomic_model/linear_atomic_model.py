@@ -986,6 +986,22 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             lambda m: m.get_default_chg_spin(),
         )[1]
 
+    def has_default_chg_spin_fallback(self) -> bool:
+        """Whether every conditioned child can evaluate with omitted ``charge_spin``.
+
+        Unlike :meth:`get_default_chg_spin`, which requires all conditioned
+        children to agree on one shared value, omitting ``charge_spin``
+        forwards ``None`` to each child so every conditioned child falls back
+        to its own default independently.
+        """
+        consumers = self._chg_spin_consumers()
+        return bool(consumers) and all(
+            m.has_default_chg_spin_fallback()
+            if hasattr(m, "has_default_chg_spin_fallback")
+            else m.get_default_chg_spin() is not None
+            for m in consumers
+        )
+
     def has_default_fparam(self) -> bool:
         """Whether every active child shares one default frame parameter."""
         return self._agreed_default(
