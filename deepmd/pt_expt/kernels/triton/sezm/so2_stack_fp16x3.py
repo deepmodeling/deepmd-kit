@@ -657,7 +657,7 @@ def _mixing_stack_fp16x3_bwd_impl(
             "shapes to the fp32 mixing stack"
         )
     device, dtype = grad_out.device, grad_out.dtype
-    grad_alpha = torch.empty((n_edge, n_focus), device=device, dtype=dtype)
+    grad_alpha = torch.empty((n_edge, n_focus), device=device, dtype=alpha.dtype)
     grad_u0 = torch.empty((n_focus, n_edge, row), device=device, dtype=dtype)
     if _has_no_edges(n_edge):
         return grad_u0, grad_alpha
@@ -818,7 +818,7 @@ def _(
     _, n_focus, n_edge, row = z_all.shape
     return (
         z_all.new_empty((n_focus, n_edge, row)),
-        z_all.new_empty((n_edge, n_focus)),
+        alpha.new_empty((n_edge, n_focus)),
     )
 
 

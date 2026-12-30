@@ -7,7 +7,11 @@ from unittest.mock import (
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import (
+    FakeTensorMode,
+)
 
+from deepmd.pt_expt.kernels.triton.sezm import so2_stack_fp16x3 as fp16x3
 from deepmd.pt_expt.kernels.triton.sezm import so2_value_path as vp
 
 pytestmark = pytest.mark.skipif(
@@ -253,3 +257,55 @@ def test_frozen_force_loss_second_derivative() -> None:
         results.append((output, force, *gradients))
     for actual, expected in zip(*results, strict=True):
         torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("edges", [0, 37])
+def test_stack_grad_alpha_dtype(edges: int) -> None:
+    """Eager and fake backward outputs follow the FP32 competition weights."""
+    inputs = tuple(
+        value if i == 4 else value.half()
+        for i, value in enumerate(_inputs(edges, 1, 2, 2, 32, True))
+    )
+    grad_alpha = vp._mixing_stack_bwd_impl(*inputs, 2, 32, True)[1]
+    assert grad_alpha.dtype == inputs[4].dtype
+    train_args = (None, None, None, 2, 32, True)
+    assert (
+        vp._mixing_stack_train_bwd_impl(*inputs, *train_args)[1].dtype
+        == grad_alpha.dtype
+    )
+
+    with FakeTensorMode() as mode:
+        fake = tuple(mode.from_tensor(value) for value in inputs)
+        assert vp._mixing_stack_bwd_op(*fake, 2, 32, True)[1].dtype == grad_alpha.dtype
+        assert (
+            vp._mixing_stack_train_bwd_op(*fake, *train_args)[1].dtype
+            == grad_alpha.dtype
+        )
+        # The fp16x3 stack does not save the final activation.
+        fp16x3_grad = fp16x3._mixing_stack_fp16x3_bwd_op(
+            *fake[:3], *fake[4:], 2, 32, True
+        )[1]
+        assert fp16x3_grad.dtype == grad_alpha.dtype
+
+
+@pytest.mark.parametrize(
+    "value", [35.0, 256.0], ids=["sum-overflow", "product-overflow"]
+)
+def test_stack_grad_alpha_preserves_fp16_products_before_fp32_accumulation(
+    value: float,
+) -> None:
+    """Keep the gradient exact when the sum or a single product exceeds FP16."""
+    if not vp.SO2_VALUE_PATH_TRITON_AVAILABLE:
+        pytest.skip("the SO2 Triton value path is required")
+    n_edge, n_focus, lmax, focus_dim, block_m = 4096, 4, 2, 64, 32
+    row = (3 * lmax + 1) * focus_dim
+    g = torch.full((n_edge, n_focus, row), value, dtype=torch.float16, device="cuda")
+    out = torch.full_like(g, value)
+    alpha = torch.full((n_edge, n_focus), 2.0, dtype=torch.float32, device="cuda")
+    ga = torch.empty((n_edge, n_focus), dtype=alpha.dtype, device="cuda")
+    grid = ((n_edge + block_m - 1) // block_m, n_focus)
+    vp._stack_grad_alpha_kernel[grid](
+        g, out, alpha, ga, n_edge, L=lmax, CF=focus_dim, BLOCK_M=block_m
+    )
+    expected = ((g.double() * out.double()).sum(-1) / alpha.double()).float()
+    torch.testing.assert_close(ga, expected, atol=0.0, rtol=0.0)
