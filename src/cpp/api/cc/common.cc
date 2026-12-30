@@ -10,7 +10,6 @@
 
 #include "AtomMap.h"
 #include "select_map.h"
-#include "version.h"
 
 template <typename VALUETYPE>
 void deepmd::select_by_type(std::vector<int>& fwd_map,
@@ -455,28 +454,4 @@ void deepmd::read_file_to_string(std::string model, std::string& file_content) {
   } else {
     throw deepmd::deepmd_exception("Failed to open file: " + model);
   }
-}
-
-void deepmd::print_summary(const std::string& pre) {
-  int num_intra_nthreads, num_inter_nthreads;
-  deepmd::get_env_nthreads(num_intra_nthreads, num_inter_nthreads);
-  std::cout << pre << "installed to:       " + global_install_prefix << "\n";
-  std::cout << pre << "source:             " + global_git_summ << "\n";
-  std::cout << pre << "source branch:      " + global_git_branch << "\n";
-  std::cout << pre << "source commit:      " + global_git_hash << "\n";
-  std::cout << pre << "source commit at:   " + global_git_date << "\n";
-#if defined(DEEPMD_USE_CUDA)
-  std::cout << pre << "build variant:      cuda"
-            << "\n";
-#elif defined(DEEPMD_USE_ROCM)
-  std::cout << pre << "build variant:      rocm"
-            << "\n";
-#else
-  std::cout << pre << "build variant:      cpu"
-            << "\n";
-#endif
-  std::cout << pre << "intra_op_parallelism_threads: " << num_intra_nthreads
-            << "\n";
-  std::cout << pre << "inter_op_parallelism_threads: " << num_inter_nthreads
-            << std::endl;
 }

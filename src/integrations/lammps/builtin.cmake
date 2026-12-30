@@ -1,8 +1,5 @@
 # Include at the end of the LAMMPS cmake/CMakeLists.txt.
 find_package(DeePMD CONFIG REQUIRED)
-get_target_property(_deepmd_c DeePMD::deepmd_c LOCATION)
-get_filename_component(_deepmd_libdir "${_deepmd_c}" DIRECTORY)
-get_filename_component(DEEPMD_RUNTIME_PREFIX "${_deepmd_libdir}" DIRECTORY)
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/Sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/lammps.cmake")

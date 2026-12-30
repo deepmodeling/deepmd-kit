@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common.h"
+#include "version.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -280,4 +281,31 @@ const deepmd::Runtime& deepmd::model_runtime(const std::string& model,
 void deepmd::load_op_library() {
   static std::once_flag loaded;
   std::call_once(loaded, [] { load_operators(loaded_runtime()); });
+}
+
+void deepmd::print_summary(const std::string& pre) {
+  int num_intra_nthreads, num_inter_nthreads;
+  deepmd::get_env_nthreads(num_intra_nthreads, num_inter_nthreads);
+  const auto& directory = sdk_directory();
+  if (!directory.empty()) {
+    std::cout << pre << "SDK library path:   " << directory << "\n";
+  }
+  std::cout << pre << "source:             " + global_git_summ << "\n";
+  std::cout << pre << "source branch:      " + global_git_branch << "\n";
+  std::cout << pre << "source commit:      " + global_git_hash << "\n";
+  std::cout << pre << "source commit at:   " + global_git_date << "\n";
+#if defined(DEEPMD_USE_CUDA)
+  std::cout << pre << "build variant:      cuda"
+            << "\n";
+#elif defined(DEEPMD_USE_ROCM)
+  std::cout << pre << "build variant:      rocm"
+            << "\n";
+#else
+  std::cout << pre << "build variant:      cpu"
+            << "\n";
+#endif
+  std::cout << pre << "intra_op_parallelism_threads: " << num_intra_nthreads
+            << "\n";
+  std::cout << pre << "inter_op_parallelism_threads: " << num_inter_nthreads
+            << std::endl;
 }

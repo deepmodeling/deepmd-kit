@@ -644,7 +644,6 @@ void PairDeepBaseModel::print_summary(const string pre) const {
     DP_PrintSummary(pre.c_str());
 #endif
     cout << pre << ">>> Info of lammps module:" << endl;
-    cout << pre << "use deepmd-kit at:  " << STR_DEEPMD_ROOT << endl;
     cout << pre << "source:             " << STR_GIT_SUMM << endl;
     cout << pre << "source branch:      " << STR_GIT_BRANCH << endl;
     cout << pre << "source commit:      " << STR_GIT_HASH << endl;
