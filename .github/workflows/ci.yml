@@ -158,7 +158,13 @@ jobs:
         pass_library,
         pass_cuda,
       ]
-    if: needs.plan.outputs.full == 'true'
+    # The CUDA suite can be skipped by design. Its selection check still
+    # runs, so downstream jobs must distinguish a skip from a failed check.
+    if: >-
+      needs.plan.outputs.full == 'true' && needs.wheels.result == 'success' &&
+      needs.pass_python.result == 'success' && needs.pass_native.result == 'success' &&
+      needs.pass_sdk.result == 'success' && needs.pass_library.result == 'success' &&
+      needs.pass_cuda.result == 'success' && !cancelled()
     permissions:
       contents: read
       packages: write
@@ -222,7 +228,9 @@ jobs:
         pass_wheels,
         pass_cuda,
       ]
-    if: &release-tag github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: &release-tag >-
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.pass_wheels.result == 'success' && !failure() && !cancelled()
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -259,7 +267,10 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository_owner == 'deepmodeling'
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+      github.repository_owner == 'deepmodeling' &&
+      needs.pass_wheels.result == 'success' && !failure() && !cancelled()
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
