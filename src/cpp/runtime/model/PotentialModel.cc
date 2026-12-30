@@ -155,14 +155,14 @@ void PotentialModel::compute(std::vector<double>& ener,
   const std::vector<double> long_range_box(box.begin(), box.end());
   check_frame_domain(long_range_box, frame.types, frame.ghosts,
                      lmp_list.nprocs);
+  topology_.prepare(frame, lmp_list, nghost, ago, program, device, exchange);
   Communication comm;
   if (exchange) {
     comm.prepare(lmp_list, nloc, frame.ghosts, &frame.selected);
-    // The node count is invariant until the next synchronized rebuild.
-    if (!bounded && (ago == 0 || !graph_comm_preflight_done_)) {
-      graph_comm_preflight_done_ = false;
+    // Selection can empty just one rank on a reused host list. All ranks
+    // must agree before entering the complete graph's feature exchanges.
+    if (!bounded) {
       comm.check_graph_size(frame.total, frame.finite);
-      graph_comm_preflight_done_ = true;
     }
   }
   if (!frame.total && !exchange) {
@@ -179,27 +179,7 @@ void PotentialModel::compute(std::vector<double>& ener,
     return FrameOutputs::zero(atype.size(), ener, force, virial, atomic);
   }
 
-  // Only the candidate indices and ownership survive between rebuilds.
-  // Distances, exclusions and neighbor ranks depend on the current frame.
   const bool device_compact = program.canonical && device.is_cuda();
-  const RankedGraph ranked{program, session_.pair_exclude_table};
-  if (ago == 0) {
-    const auto layout = fold ? SourceRows::Folded : SourceRows::Extended;
-    auto topology = frame.skin(lmp_list, nghost, layout, program.reciprocal);
-    if (bounded) {
-      std::tie(edge_index_tensor, edge_index_ext_tensor) =
-          ranked.upload(std::move(topology), device);
-      if (program.reads_owner && !exchange) {
-        owner_tensor_ = frame.owner_index(lmp_list, device);
-      }
-    } else if (device_compact) {
-      std::tie(edge_index_tensor, edge_index_ext_tensor) =
-          uploadSkinTopology(topology, device);
-    } else {
-      skin_topology_ = std::move(topology);
-    }
-  }
-
   const auto dtype = program.coord_dtype();
   const auto fparam_tensor = make_fparam_tensor(
       fparam, session_.default_fparam, session_.dfparam, device, dtype);
@@ -218,31 +198,28 @@ void PotentialModel::compute(std::vector<double>& ener,
   };
   std::vector<at::Tensor> values;
   if (bounded) {
+    const RankedGraph ranked{program, session_.pair_exclude_table};
     auto graph =
-        ranked.assemble(edge_index_tensor, edge_index_ext_tensor, positions,
+        ranked.assemble(topology_.index, topology_.images, positions,
                         type_tensor(frame.types, count, device), count, nloc);
-    if (program.reads_owner && !exchange) {
-      graph.owner_index = owner_tensor_;
-    }
+    graph.owner_index = topology_.owners;
     values = evaluate(graph);
   } else {
-    const auto options = torch::dtype(torch::kInt64).device(device);
-    const auto nodes = torch::full({1}, count, options);
-    const auto owned = multi_rank ? torch::full({1}, nloc, options) : nodes;
     const HostGraph model{session_.pair_exclude_host, program.ntypes,
                           program.rcut, program.edge_fp32,
                           program.source_csr || program.canonical || exchange};
     const auto assemble_host = [&]() {
-      return model.assemble(skin_topology_, frame.coord, frame.types, nodes,
-                            owned);
+      return model.assemble(topology_.host, frame.coord, frame.types,
+                            topology_.nodes, topology_.local);
     };
     if (program.canonical) {
       const auto compact =
           device_compact
               ? assembleCanonicalGraph(
-                    edge_index_tensor, edge_index_ext_tensor, positions,
-                    type_tensor(frame.types, count, device), nodes, owned,
-                    session_.pair_exclude_table, program.ntypes, program.rcut,
+                    topology_.index, topology_.images, positions,
+                    type_tensor(frame.types, count, device), topology_.nodes,
+                    topology_.local, session_.pair_exclude_table,
+                    program.ntypes, program.rcut,
                     atomic.virial || program.source_csr)
               : compactCanonicalGraph(assemble_host());
       std::optional<HaloTensors> halo;
@@ -523,7 +500,7 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
         "compute_edges_gpu cannot serve a compact canonical artifact; use "
         "compute_canonical_graph_gpu.");
   }
-  if (!supports_device_edge_inference()) {
+  if (program.bounded) {
     throw deepmd_exception(
         "compute_edges_gpu requires a complete neighbor graph. Use a host "
         "neighbor list for a model with bounded neighborhoods.");
@@ -780,7 +757,7 @@ bool PotentialModel::uses_fp32_edge_vectors() const {
 }
 
 bool PotentialModel::supports_device_edge_inference() const {
-  return !session_.program.bounded;
+  return session_.device.is_cuda() && !session_.program.bounded;
 }
 
 bool PotentialModel::has_long_range() const {

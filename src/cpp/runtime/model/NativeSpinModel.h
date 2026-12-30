@@ -235,11 +235,6 @@ class NativeSpinModel final : public EnergyModel<DeepSpinBackend> {
       bool atomic_virial,
       const void* world = nullptr,
       const HaloTensors* halo = nullptr);
-
-  // The topology and node counts remain fixed between neighbor rebuilds.
-  SkinTopology skin_topology_;
-  at::Tensor node_count_tensor_, owned_count_tensor_;
-  at::Tensor edge_index_tensor, edge_index_ext_tensor;
 };
 
 }  // namespace deepmd::runtime

@@ -9,7 +9,6 @@
 #include <iostream>
 #include <map>
 #include <string>
-#include <tuple>
 #include <vector>
 
 #include "common.h"
@@ -136,15 +135,6 @@ void NativeSpinModel::compute(std::vector<double>& ener,
   const int nloc = frame.owned;
   const int nall_real = frame.total;
 
-  // Domain decomposition keeps the extended local-plus-ghost node set so that
-  // ghost force and magnetic force rows survive for the reverse
-  // communication; a single rank folds ghosts onto their local owners, which
-  // needs the LAMMPS atom map to resolve an owner.
-  if (!multi_rank && frame.ghosts > 0 && !lmp_list.mapping) {
-    throw deepmd_exception(
-        "Single-rank inference with ghosts requires 'atom_modify map yes' "
-        "or an explicit InputNlist.mapping to resolve their local owners.");
-  }
   if (exchange && !world) {
     throw deepmd::deepmd_exception(
         "a model with further message-passing blocks exchanges the features "
@@ -153,6 +143,7 @@ void NativeSpinModel::compute(std::vector<double>& ener,
         "(InputNlist::world).");
   }
 
+  topology_.prepare(frame, lmp_list, nghost, ago, program, device, exchange);
   if (nall_real == 0) {
     // A rank holding neither a real local atom nor a real ghost contributes
     // nothing, while the exported graph requires at least one node.
@@ -167,20 +158,6 @@ void NativeSpinModel::compute(std::vector<double>& ener,
   auto moments = gather_rows(spin, frame.original, node_count, 3);
   const auto spin_tensor = cartesian_tensor(
       moments, device, program.canonical ? torch::kFloat32 : torch::kFloat64);
-  if (ago == 0) {
-    const auto layout = multi_rank ? SourceRows::Extended : SourceRows::Folded;
-    auto topology = frame.skin(lmp_list, nghost, layout, program.reciprocal);
-    if (device_compact) {
-      std::tie(edge_index_tensor, edge_index_ext_tensor) =
-          uploadSkinTopology(topology, device);
-    } else {
-      skin_topology_ = std::move(topology);
-    }
-    const auto options = torch::dtype(torch::kInt64).device(device);
-    node_count_tensor_ = torch::full({1}, node_count, options);
-    owned_count_tensor_ =
-        multi_rank ? torch::full({1}, nloc, options) : node_count_tensor_;
-  }
   std::optional<HaloTensors> halo;
   if (exchange) {
     halo = halo_tensors(lmp_list, frame.selected, nloc, device);
@@ -188,10 +165,10 @@ void NativeSpinModel::compute(std::vector<double>& ener,
   std::map<std::string, torch::Tensor> output_map;
   if (device_compact) {
     const auto graph = assembleCanonicalGraph(
-        edge_index_tensor, edge_index_ext_tensor,
+        topology_.index, topology_.images,
         cartesian_tensor(frame.coord, device),
-        type_tensor(frame.types, node_count, device), node_count_tensor_,
-        owned_count_tensor_, session_.pair_exclude_table, program.ntypes,
+        type_tensor(frame.types, node_count, device), topology_.nodes,
+        topology_.local, session_.pair_exclude_table, program.ntypes,
         program.rcut, atomic.virial || program.source_csr);
     const auto condition = session_.condition_tensor(charge_spin);
     const CanonicalInputs inputs{
@@ -202,8 +179,8 @@ void NativeSpinModel::compute(std::vector<double>& ener,
     const HostGraph model{session_.pair_exclude_host, program.ntypes,
                           program.rcut, program.edge_fp32,
                           program.source_csr || program.canonical};
-    const auto graph = model.assemble(skin_topology_, frame.coord, frame.types,
-                                      node_count_tensor_, owned_count_tensor_);
+    const auto graph = model.assemble(topology_.host, frame.coord, frame.types,
+                                      topology_.nodes, topology_.local);
     output_map = run_graph_payload(graph, node_count, nloc, spin_tensor, fparam,
                                    frame.aparam, charge_spin, atomic.virial,
                                    world, halo ? &*halo : nullptr);

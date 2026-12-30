@@ -213,12 +213,6 @@ class PotentialModel final : public EnergyModel<DeepPotBackend> {
                               const int nall_nodes,
                               const InputNlist* comm_nlist);
 
-  // Only candidate indices and image owners persist between rebuilds.
-  SkinTopology skin_topology_;
-  at::Tensor edge_index_tensor, edge_index_ext_tensor, owner_tensor_;
-  // All ranks agree on nonempty node sets at each synchronized rebuild.
-  bool graph_comm_preflight_done_ = false;
-
   /**
    * @brief Multi-frame loop for standalone compute (no nlist).
    */

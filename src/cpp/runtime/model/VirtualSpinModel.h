@@ -126,8 +126,6 @@ class VirtualSpinModel final : public EnergyModel<DeepSpinBackend> {
                 const std::vector<double>& charge_spin) override;
 
  private:
-  // Only candidate indices and image owners persist between rebuilds.
-  at::Tensor edge_index_tensor, edge_index_ext_tensor, owner_tensor_;
   // Per-species displacement factors for the two-site neighbor search.
   torch::Tensor virtual_scale_;
 };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include "graph/external.h"
 #include "session/energy.h"
 
 namespace deepmd::runtime {
@@ -49,6 +50,7 @@ class EnergyModel : public Interface {
 
  protected:
   EnergySession session_;
+  ExternalTopology topology_;
 };
 
 }  // namespace deepmd::runtime

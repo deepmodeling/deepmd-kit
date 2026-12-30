@@ -2,7 +2,6 @@
 #include "model/VirtualSpinModel.h"
 
 #include <map>
-#include <tuple>
 #include <type_traits>
 
 #include "execution/halo.h"
@@ -88,30 +87,19 @@ void VirtualSpinModel::compute(std::vector<double>& ener,
   const bool exchange = session_.use_communication(lmp_list);
   ExternalFrame<VALUETYPE> frame(coord, atype, aparam, nghost, program.ntypes,
                                  session_.daparam, exchange);
+  topology_.prepare(frame, lmp_list, nghost, ago, program, device, exchange);
   if (!frame.total && !exchange) {
     check_fparam_size(fparam, session_.default_fparam, session_.dfparam);
     return FrameOutputs::zero(atype.size(), ener, force, virial, atomic,
                               &force_mag);
   }
-  if (ago == 0) {
-    // A message-passing layer can read an owner's features for an image.
-    // The geometry and all physical derivatives retain the image index.
-    std::tie(edge_index_tensor, edge_index_ext_tensor) =
-        RankedGraph::upload(frame.skin(lmp_list, nghost, SourceRows::Paired),
-                            device, frame.owned, frame.total);
-    if (program.reads_owner && !exchange) {
-      owner_tensor_ = frame.owner_index(lmp_list, device);
-    }
-  }
-
   Communication comm;
   if (exchange) {
     comm.prepare(lmp_list, frame.owned, frame.ghosts, &frame.selected);
   }
-  const auto output_map =
-      run_graph(frame, frame.total, frame.original, edge_index_tensor,
-                edge_index_ext_tensor, exchange ? at::Tensor() : owner_tensor_,
-                spin, fparam, frame.aparam, charge_spin, comm.tensors);
+  const auto output_map = run_graph(
+      frame, frame.total, frame.original, topology_.index, topology_.images,
+      topology_.owners, spin, fparam, frame.aparam, charge_spin, comm.tensors);
   const FrameOutputs outputs{output_map, frame.owned};
   outputs.copy({frame.original, atype.size()}, ener, force, virial, atomic,
                &force_mag);

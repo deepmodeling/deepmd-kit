@@ -9,7 +9,9 @@
 
 #include "DeepPot.h"
 #include "expected_ref.h"
+#include "model_test_utils.h"
 #include "neighbor_list.h"
+#include "session/archive.h"
 #include "test_utils.h"
 
 namespace {
@@ -86,7 +88,10 @@ TYPED_TEST(TestInferDpa1Graph, model_capabilities) {
       "Zhang_NpjComputMater_2024_v10_p94"};
   EXPECT_EQ(dp.get_citation_keys(), citations);
   EXPECT_EQ(dp_ref.get_citation_keys(), citations);
-  EXPECT_TRUE(dp.supports_device_edge_inference());
+  deepmd::runtime::ArchiveReader reader(kGraphModel);
+  const auto metadata = deepmd::runtime::read_metadata(reader);
+  EXPECT_EQ(dp.supports_device_edge_inference(),
+            metadata.at("program_layout").at("device") == "cuda");
   EXPECT_FALSE(dp_ref.supports_device_edge_inference());
   EXPECT_FALSE(dp.uses_fp32_edge_vectors());
   EXPECT_FALSE(dp.uses_canonical_graph_inference());
@@ -308,6 +313,44 @@ TYPED_TEST(TestInferDpa1Graph, compact_external_rows) {
     for (std::size_t i = 0; i < virial.size(); ++i) {
       EXPECT_NEAR(stress[i], virial[i], EPSILON);
     }
+  }
+}
+
+// Switching the excluded site preserves both the compact type sequence and
+// the number of edges, but changes the two endpoints of the interacting pair.
+TYPED_TEST(TestInferDpa1Graph, external_selection_reuse) {
+  using VALUETYPE = TypeParam;
+  using Values = std::vector<VALUETYPE>;
+  const Values box{46, 0, 0, 0, 46, 0, 0, 0, 46};
+  const std::vector<int> first{0, -1, 1, 0}, second{0, 1, -1, 0};
+  for (auto* model : {&this->dp, &this->dp_ref}) {
+    Values coord{0, 0, 0, 1, 0, 0, 20, 0, 0, 21.2, 0, 0};
+    deepmd::NeighborListData rows;
+    rows.ilist = {0, 1, 2, 3};
+    rows.jlist = {{1}, {0}, {3}, {2}};
+    deepmd::InputNlist list;
+    rows.make_inlist(list);
+    double energy, reference;
+    Values force, virial, ref_force, ref_virial;
+    const auto check = [&](const std::vector<int>& types, int ago) {
+      SCOPED_TRACE(ago);
+      model->compute(energy, force, virial, coord, types, box, 0, list, ago);
+      model->compute(reference, ref_force, ref_virial, coord, types, box);
+      check_filtered_totals(energy, virial, reference, ref_virial);
+      ASSERT_EQ(force.size(), ref_force.size());
+      for (std::size_t i = 0; i < force.size(); ++i) {
+        EXPECT_NEAR(force[i], ref_force[i], EPSILON);
+      }
+    };
+    check(first, 0);
+    check(second, 1);
+    // A rebuild while all sites are excluded must retire the old pairs
+    // even when exactly the same sites subsequently return.
+    std::swap(coord[0], coord[9]);
+    rows.jlist = {{2}, {3}, {0}, {1}};
+    rows.make_inlist(list);
+    check(std::vector<int>(4, -1), 0);
+    check(second, 1);
   }
 }
 

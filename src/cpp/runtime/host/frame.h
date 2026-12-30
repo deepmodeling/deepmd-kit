@@ -577,7 +577,8 @@ struct ExternalFrame {
     coord.resize(3 * original.size());
     // The producer of a distributed list guarantees finite coordinates on
     // all ranks. A rank cannot reject a frame alone before an exchange.
-    // Synchronized graph rebuilds include this check in their size vote.
+    // Complete graphs with a communication program include the check in
+    // their collective size vote.
     for (std::size_t i = 0; i < original.size(); ++i) {
       const auto atom = static_cast<std::size_t>(original[i]);
       const auto* point = positions.data() + 3 * atom;

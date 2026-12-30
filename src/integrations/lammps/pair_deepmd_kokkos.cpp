@@ -84,8 +84,9 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
   if (!this->primary->supports_device_edge_inference()) {
     this->error->all(
         FLERR,
-        "Pair style deepmd/kk requires a full-neighborhood .pt2 model. "
-        "Use pair style deepmd for a bounded neighborhood.");
+        "Pair style deepmd/kk requires a full-neighborhood .pt2 model "
+        "exported for the GPU. Use pair style deepmd for CPU models "
+        "or bounded neighborhoods.");
   }
   // A local edge graph folds ghost neighbours onto their local owner through
   // the atom map; without it the fold returns -1 and corrupts the graph.
@@ -113,9 +114,9 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
         model.has_long_range() != this->primary->has_long_range()) {
       this->error->all(
           FLERR,
-          "pair style deepmd/kk evaluates the models of an ensemble on "
-          "the graph of the first one, so they must share its cutoff, "
-          "input schema and long-range module.");
+          "Pair style deepmd/kk requires full-neighborhood GPU models "
+          "with the same cutoff, input schema and long-range module "
+          "for every member of an ensemble.");
     }
     if (this->canonical_graph) {
       this->requirements.include(model);
@@ -381,7 +382,7 @@ PairDeepMDKokkos<DeviceType>::prepare_inputs(const ModelKokkosStep& frame) {
                                  *this->comm, graph, &this->world)
                            : this->make_comm_nlist());
   }
-  if (graph.nodes.owned || input.comm) {
+  if (this->long_range && (graph.nodes.owned || input.comm)) {
     input.positions = model_node_positions();
   }
   if (graph.nodes.has_null_types && !input.atomic.empty()) {
