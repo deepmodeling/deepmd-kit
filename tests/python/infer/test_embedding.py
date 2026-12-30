@@ -769,7 +769,9 @@ def _charge_model():
     return model, model_params
 
 
-def test_portable_charge_route_and_constants(tmp_path, monkeypatch):
+def test_portable_charge_route_and_constants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
+) -> None:
     from deepmd.execution.kernels.dpa4c import (
         canonical,
     )
@@ -790,18 +792,17 @@ def test_portable_charge_route_and_constants(tmp_path, monkeypatch):
     frozen_path = os.path.join(tmp_path, "compressed.pt2")
     data = {"model": model.serialize()}
     with monkeypatch.context() as patch:
-        target = torch.device("cuda")
         for available in (True, False):
             patch.setattr(
                 canonical, "op_available", lambda available=available: available
             )
-            route = resolve_canonical_lower(model, device=target)
+            route = resolve_canonical_lower(model, device=nvidia_target)
             assert route.evaluator == ("dpa4c" if available else None)
             if not available:
                 assert route.status is CanonicalStatus.FALLBACK
                 assert route.reason is not None
                 assert "dpa4c_canonical_compress_energy_force" in route.reason
-            snapshot = resolve_export(frozen_path, data, "auto", device=target)
+            snapshot = resolve_export(frozen_path, data, "auto", device=nvidia_target)
             assert snapshot.lower_kind == ("dpa_canonical" if available else "graph")
     monkeypatch.setattr(canonical, "op_available", lambda: False)
     monkeypatch.setattr(graph_compress, "op_available", lambda *args: False)

@@ -235,10 +235,11 @@ struct Launch {
 
   void moment(Pass pass) const {
     const bool is_sorted = op.kernel == Kernel::SeASorted;
-    const auto& basis = op.features[1];
+    const Tensor& basis = op.features[1];
     const T* em = basis.data_ptr<T>();
-    const T* two =
-        op.features.size() == 3 ? op.features[2].data_ptr<T>() : nullptr;
+    const T* two = op.features.size() == 3
+                       ? op.features[2].template data_ptr<T>()
+                       : nullptr;
     const int nloc = basis.size(0);
     const int nnei = basis.size(1);
     const int components = basis.size(2);
@@ -281,7 +282,7 @@ struct Launch {
   }
 
   void angular(Pass pass) const {
-    const auto& pairs = op.features[1];
+    const Tensor& pairs = op.features[1];
     const T* em = pairs.data_ptr<T>();
     const int nloc = pairs.size(0);
     const int ni = pairs.size(1);

@@ -510,7 +510,9 @@ def _embed(
         size = ntypes * width
         inputs = xp.concat((xp.reshape(slots, (size, 1)), radial), axis=0)
         values = se_embedding(descriptor, (species,), inputs)
-        return xp.reshape(values[:size, :], (ntypes, width, ng)), values[size:, :]
+        return xp.reshape(values[:size, :], (ntypes, width, ng)), values[
+            size : values.shape[0], :
+        ]
 
     # A fixed edge axis keeps center selection independent of device-side
     # counts. Each vacant block needs only its own center network.
@@ -525,7 +527,9 @@ def _embed(
         inputs = xp.concat((slots[ti, :, :], radial), axis=0)
         values = se_embedding(descriptor, (ti, species), inputs)
         vacant.append(values[:width, :])
-        real = xp.where((centers == ti)[:, None], values[width:, :], real)
+        real = xp.where(
+            (centers == ti)[:, None], values[width : values.shape[0], :], real
+        )
     return xp.stack(vacant, axis=0), real
 
 
@@ -593,7 +597,7 @@ def _project_blocks(
     # Slot indices are unique. The first occupied row identifies the center
     # of each block, and unused blocks contribute a zero matrix to center zero.
     size = blocks * block
-    centers = segment_sum(dst, slot, size)[::block]
+    centers = segment_sum(dst, slot, size)[:size:block]
     g = xp.reshape(segment_sum(embedding, slot, size), (blocks, block, ng))
     r = xp.reshape(segment_sum(env, slot, size), (blocks, block, env.shape[1]))
     return centers, xp.matmul(xp.matrix_transpose(r), g)

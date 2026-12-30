@@ -70,6 +70,7 @@ _GPU = pytest.mark.skipif(
 
 def test_multiblock_communication_is_specific_to_the_lower(
     monkeypatch: pytest.MonkeyPatch,
+    nvidia_target: torch.device,
 ) -> None:
     """Canonical halo exchange belongs to its main ABI, not a sibling archive."""
     config = _compressed_config(32)
@@ -87,7 +88,7 @@ def test_multiblock_communication_is_specific_to_the_lower(
         if kind == "dpa_canonical":
             model.get_descriptor().enable_compression(0.5)
         data = {"model": model.serialize()}
-        snapshot = resolve_export("model.pt2", data, kind, device=torch.device("cuda"))
+        snapshot = resolve_export("model.pt2", data, kind, device=nvidia_target)
         metadata = archive_metadata(
             snapshot.model, lower_kind=kind, canonical_route=snapshot.route
         )
@@ -867,7 +868,7 @@ def test_a_multi_block_export_reads_its_border_plan(
     ],
 )
 def test_a_multi_block_model_the_canonical_operators_cannot_serve_is_refused(
-    change: dict, condition: str
+    change: dict, condition: str, nvidia_target: torch.device
 ) -> None:
     """A compressed model of several blocks is refused rather than evaluated uncompressed.
 
@@ -891,7 +892,7 @@ def test_a_multi_block_model_the_canonical_operators_cannot_serve_is_refused(
     pattern = f"compact canonical.*{condition}"
     assert re.search(
         pattern,
-        compressed_export_unsupported_reason(model, device=torch.device("cuda")) or "",
+        compressed_export_unsupported_reason(model, device=nvidia_target) or "",
     )
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     with pytest.raises(ValueError, match=pattern):
@@ -899,7 +900,7 @@ def test_a_multi_block_model_the_canonical_operators_cannot_serve_is_refused(
             "model.pt2",
             {"model": model.serialize()},
             "auto",
-            device=torch.device("cuda"),
+            device=nvidia_target,
         )
 
 
@@ -922,7 +923,9 @@ def test_linear_model_rejects_incompatible_neighborhoods() -> None:
         )
 
 
-def test_compression_checks_each_term_of_a_linear_model() -> None:
+def test_compression_checks_each_term_of_a_linear_model(
+    nvidia_target: torch.device,
+) -> None:
     """A multi-block term needs a canonical evaluator for the entire composition."""
     first = _compressed_config(32)
     second = _compressed_config(32)
@@ -934,16 +937,15 @@ def test_compression_checks_each_term_of_a_linear_model() -> None:
         "weights": "mean",
     }
     model = get_model(config).to("cpu").eval()
-    cuda = torch.device("cuda")
-    reason = compressed_export_unsupported_reason(model, device=cuda)
+    reason = compressed_export_unsupported_reason(model, device=nvidia_target)
     assert reason is not None and "composition cannot be fused" in reason
     model.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
     data = {"model": model.serialize()}
     for kind in ("auto", "graph", "dpa_canonical"):
         with pytest.raises(ValueError, match=re.escape(reason)):
-            resolve_export("model.pt2", data, kind, device=cuda)
+            resolve_export("model.pt2", data, kind, device=nvidia_target)
     with pytest.raises(ValueError, match="requires all neighbors"):
-        resolve_export("model.pt2", data, "nlist", device=cuda)
+        resolve_export("model.pt2", data, "nlist", device=nvidia_target)
     cpu = resolve_export("model.pt2", data, "auto", device=torch.device("cpu"))
     assert cpu.lower_kind == "graph"
 
@@ -951,6 +953,7 @@ def test_compression_checks_each_term_of_a_linear_model() -> None:
 def test_compression_preflight_checks_canonical_operator_availability(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    nvidia_target: torch.device,
 ) -> None:
     config = _compressed_config(32)
     config["descriptor"]["n_blocks"] = 2
@@ -961,8 +964,7 @@ def test_compression_preflight_checks_canonical_operator_availability(
         kernel_target,
     )
 
-    target = torch.device("cuda")
-    with kernel_target(target):
+    with kernel_target(nvidia_target):
         monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
         assert can_auto_compress(model)
         monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: False)
@@ -971,22 +973,24 @@ def test_compression_preflight_checks_canonical_operator_availability(
         assert reason is not None and "lacks the compact canonical operators" in reason
     plain = {"model": model.serialize()}
     model.get_descriptor().enable_compression(0.5)
-    route = resolve_canonical_lower(model, device=target)
+    route = resolve_canonical_lower(model, device=nvidia_target)
     assert route.status is CanonicalStatus.REJECTED and route.reason == reason
 
     monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
     data = {"model": model.serialize()}
     path = str(tmp_path / "model.pt2")
-    snapshot = resolve_export(path, data, "auto", device=target)
+    snapshot = resolve_export(path, data, "auto", device=nvidia_target)
     assert snapshot.lower_kind == "dpa_canonical"
     assert snapshot.route is not None and snapshot.route.evaluator == "dpa4c"
-    assert resolve_export(path, plain, "graph", device=target).lower_kind == "graph"
+    assert (
+        resolve_export(path, plain, "graph", device=nvidia_target).lower_kind == "graph"
+    )
     with pytest.raises(ValueError, match="requires the compact canonical"):
-        resolve_export(path, data, "graph", device=target)
+        resolve_export(path, data, "graph", device=nvidia_target)
     with pytest.raises(ValueError, match="requires the compact canonical"):
-        trace_model(data, lower_kind="graph", device=target)
+        trace_model(data, lower_kind="graph", device=nvidia_target)
     with pytest.raises(ValueError, match="requires all neighbors"):
-        trace_model(data, lower_kind="nlist", device=target)
+        trace_model(data, lower_kind="nlist", device=nvidia_target)
 
 
 def test_cpu_rejects_compressed_models_with_canonical_charge_tables() -> None:
@@ -1009,6 +1013,7 @@ def test_cpu_rejects_compressed_models_with_canonical_charge_tables() -> None:
 
 def test_a_freeze_judges_a_case_embedding_as_the_export_folds_it(
     monkeypatch: pytest.MonkeyPatch,
+    nvidia_target: torch.device,
 ) -> None:
     """A model of several blocks with a case embedding deploys compressed.
 
@@ -1023,9 +1028,7 @@ def test_a_freeze_judges_a_case_embedding_as_the_export_folds_it(
     config["fitting_net"]["dim_case_embd"] = 2
     model = get_model(config).to("cpu").eval()
     model.set_case_embd(1)
-    assert (
-        compressed_export_unsupported_reason(model, device=torch.device("cuda")) is None
-    )
+    assert compressed_export_unsupported_reason(model, device=nvidia_target) is None
     assert model.get_fitting_net().dim_case_embd == 2
 
 

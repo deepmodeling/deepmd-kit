@@ -313,6 +313,7 @@ def test_checkpoint_default_warns_without_export(
 def test_automatic_freeze_reuses_kernel_policy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    nvidia_target: torch.device,
     kind: str,
     head: str | None,
     override: tuple[str, str] | None,
@@ -345,8 +346,7 @@ def test_automatic_freeze_reuses_kernel_policy(
         raise RuntimeError("stop before tracing")
 
     # Only the export target is CUDA. Tracing parameters stay on the host.
-    monkeypatch.setattr(snapshot, "backend_device", lambda device: torch.device("cuda"))
-    monkeypatch.setattr(snapshot, "is_nvidia", lambda device: device.type == "cuda")
+    monkeypatch.setattr(snapshot, "backend_device", lambda device: nvidia_target)
     monkeypatch.setattr(snapshot, "prepare_model", capture)
     with pytest.raises(RuntimeError, match="stop before tracing"):
         DP(checkpoint, freeze=True, head=head)
