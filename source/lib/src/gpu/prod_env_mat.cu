@@ -9,6 +9,8 @@ namespace cub = hipcub;
 #error "should not touch here"
 #endif
 
+#include <type_traits>
+
 #include "device.h"
 #include "fmt_nlist.h"
 #include "prod_env_mat.h"
@@ -60,7 +62,11 @@ __device__ inline FPTYPE dev_dot(FPTYPE* arr1, FPTYPE* arr2) {
 
 template <typename FPTYPE>
 __device__ inline void spline5_switch(
-    FPTYPE& vv, FPTYPE& dd, FPTYPE& xx, const float& rmin, const float& rmax) {
+    FPTYPE& vv,
+    FPTYPE& dd,
+    const FPTYPE& xx,
+    const typename std::common_type<FPTYPE>::type& rmin,
+    const typename std::common_type<FPTYPE>::type& rmax) {
   if (xx < rmin) {
     dd = (FPTYPE)0.;
     vv = (FPTYPE)1.;
@@ -400,8 +406,8 @@ __global__ void compute_env_mat_a(FPTYPE* em,
                                   const int* type,
                                   const int* nlist,
                                   const int nnei,
-                                  const float rmin,
-                                  const float rmax,
+                                  const FPTYPE rmin,
+                                  const FPTYPE rmax,
                                   const int nloc,
                                   const int nall) {
   // <<<nframes * nloc, TPB>>>
@@ -541,8 +547,8 @@ __global__ void compute_env_mat_r(FPTYPE* em,
                                   const int* type,
                                   const int* nlist,
                                   const int nnei,
-                                  const float rmin,
-                                  const float rmax,
+                                  const FPTYPE rmin,
+                                  const FPTYPE rmax,
                                   const int nloc,
                                   const int nall) {
   // <<<nframes * nloc, TPB>>>
@@ -694,8 +700,8 @@ void prod_env_mat_a_gpu(FPTYPE* em,
                         const int nloc,
                         const int nall,
                         const int nframes,
-                        const float rcut,
-                        const float rcut_smth,
+                        const typename std::common_type<FPTYPE>::type rcut,
+                        const typename std::common_type<FPTYPE>::type rcut_smth,
                         const std::vector<int> sec,
                         const int* f_type) {
   DPErrcheck(gpuGetLastError());
@@ -741,8 +747,8 @@ void prod_env_mat_r_gpu(FPTYPE* em,
                         const int nloc,
                         const int nall,
                         const int nframes,
-                        const float rcut,
-                        const float rcut_smth,
+                        const typename std::common_type<FPTYPE>::type rcut,
+                        const typename std::common_type<FPTYPE>::type rcut_smth,
                         const std::vector<int> sec) {
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
@@ -817,8 +823,8 @@ template void prod_env_mat_a_gpu<double>(double* em,
                                          const int nloc,
                                          const int nall,
                                          const int nframes,
-                                         const float rcut,
-                                         const float rcut_smth,
+                                         const double rcut,
+                                         const double rcut_smth,
                                          const std::vector<int> sec,
                                          const int* f_type);
 template void prod_env_mat_r_gpu<float>(float* em,
@@ -854,8 +860,8 @@ template void prod_env_mat_r_gpu<double>(double* em,
                                          const int nloc,
                                          const int nall,
                                          const int nframes,
-                                         const float rcut,
-                                         const float rcut_smth,
+                                         const double rcut,
+                                         const double rcut_smth,
                                          const std::vector<int> sec);
 template void format_nbor_list_gpu<float>(int* nlist,
                                           const float* coord,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <type_traits>
 #include <vector>
 
 namespace deepmd {
@@ -14,8 +15,8 @@ void env_mat_a_cpu(std::vector<FPTYPE>& descrpt_a,
                    const int& i_idx,
                    const std::vector<int>& fmt_nlist,
                    const std::vector<int>& sec,
-                   const float& rmin,
-                   const float& rmax);
+                   const typename std::common_type<FPTYPE>::type& rmin,
+                   const typename std::common_type<FPTYPE>::type& rmax);
 
 template <typename FPTYPE>
 void env_mat_r_cpu(std::vector<FPTYPE>& descrpt_a,
@@ -26,8 +27,8 @@ void env_mat_r_cpu(std::vector<FPTYPE>& descrpt_a,
                    const int& i_idx,
                    const std::vector<int>& fmt_nlist_a,
                    const std::vector<int>& sec_a,
-                   const float& rmin,
-                   const float& rmax);
+                   const typename std::common_type<FPTYPE>::type& rmin,
+                   const typename std::common_type<FPTYPE>::type& rmax);
 
 }  // namespace deepmd
 

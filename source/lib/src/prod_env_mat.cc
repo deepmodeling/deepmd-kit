@@ -12,23 +12,24 @@
 using namespace deepmd;
 
 template <typename FPTYPE>
-void deepmd::prod_env_mat_a_cpu(FPTYPE* em,
-                                FPTYPE* em_deriv,
-                                FPTYPE* rij,
-                                int* nlist,
-                                const FPTYPE* coord,
-                                const int* type,
-                                const InputNlist& inlist,
-                                const int max_nbor_size,
-                                const FPTYPE* avg,
-                                const FPTYPE* std,
-                                const int nloc,
-                                const int nall,
-                                const int nframes,
-                                const float rcut,
-                                const float rcut_smth,
-                                const std::vector<int> sec,
-                                const int* f_type) {
+void deepmd::prod_env_mat_a_cpu(
+    FPTYPE* em,
+    FPTYPE* em_deriv,
+    FPTYPE* rij,
+    int* nlist,
+    const FPTYPE* coord,
+    const int* type,
+    const InputNlist& inlist,
+    const int max_nbor_size,
+    const FPTYPE* avg,
+    const FPTYPE* std,
+    const int nloc,
+    const int nall,
+    const int nframes,
+    const typename std::common_type<FPTYPE>::type rcut,
+    const typename std::common_type<FPTYPE>::type rcut_smth,
+    const std::vector<int> sec,
+    const int* f_type) {
   if (f_type == NULL) {
     f_type = type;
   }
@@ -132,22 +133,23 @@ void deepmd::prod_env_mat_a_cpu(FPTYPE* em,
 }
 
 template <typename FPTYPE>
-void deepmd::prod_env_mat_r_cpu(FPTYPE* em,
-                                FPTYPE* em_deriv,
-                                FPTYPE* rij,
-                                int* nlist,
-                                const FPTYPE* coord,
-                                const int* type,
-                                const InputNlist& inlist,
-                                const int max_nbor_size,
-                                const FPTYPE* avg,
-                                const FPTYPE* std,
-                                const int nloc,
-                                const int nall,
-                                const int nframes,
-                                const float rcut,
-                                const float rcut_smth,
-                                const std::vector<int> sec) {
+void deepmd::prod_env_mat_r_cpu(
+    FPTYPE* em,
+    FPTYPE* em_deriv,
+    FPTYPE* rij,
+    int* nlist,
+    const FPTYPE* coord,
+    const int* type,
+    const InputNlist& inlist,
+    const int max_nbor_size,
+    const FPTYPE* avg,
+    const FPTYPE* std,
+    const int nloc,
+    const int nall,
+    const int nframes,
+    const typename std::common_type<FPTYPE>::type rcut,
+    const typename std::common_type<FPTYPE>::type rcut_smth,
+    const std::vector<int> sec) {
   const int nnei = sec.back();
   const int nem = nnei * 1;
   assert(nframes * nloc == inlist.inum);
@@ -258,8 +260,8 @@ template void deepmd::prod_env_mat_a_cpu<double>(double* em,
                                                  const int nloc,
                                                  const int nall,
                                                  const int nframes,
-                                                 const float rcut,
-                                                 const float rcut_smth,
+                                                 const double rcut,
+                                                 const double rcut_smth,
                                                  const std::vector<int> sec,
                                                  const int* f_type);
 
@@ -294,8 +296,8 @@ template void deepmd::prod_env_mat_r_cpu<double>(double* em,
                                                  const int nloc,
                                                  const int nall,
                                                  const int nframes,
-                                                 const float rcut,
-                                                 const float rcut_smth,
+                                                 const double rcut,
+                                                 const double rcut_smth,
                                                  const std::vector<int> sec);
 
 template void deepmd::prod_env_mat_r_cpu<float>(float* em,

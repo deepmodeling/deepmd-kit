@@ -121,16 +121,17 @@ void env_mat_a(std::vector<double>& descrpt_a,
 }
 
 template <typename FPTYPE>
-void deepmd::env_mat_a_cpu(std::vector<FPTYPE>& descrpt_a,
-                           std::vector<FPTYPE>& descrpt_a_deriv,
-                           std::vector<FPTYPE>& rij_a,
-                           const std::vector<FPTYPE>& posi,
-                           const std::vector<int>& type,
-                           const int& i_idx,
-                           const std::vector<int>& fmt_nlist_a,
-                           const std::vector<int>& sec_a,
-                           const float& rmin,
-                           const float& rmax) {
+void deepmd::env_mat_a_cpu(
+    std::vector<FPTYPE>& descrpt_a,
+    std::vector<FPTYPE>& descrpt_a_deriv,
+    std::vector<FPTYPE>& rij_a,
+    const std::vector<FPTYPE>& posi,
+    const std::vector<int>& type,
+    const int& i_idx,
+    const std::vector<int>& fmt_nlist_a,
+    const std::vector<int>& sec_a,
+    const typename std::common_type<FPTYPE>::type& rmin,
+    const typename std::common_type<FPTYPE>::type& rmax) {
   // compute the diff of the neighbors
   rij_a.resize(sec_a.back() * 3);
   fill(rij_a.begin(), rij_a.end(), (FPTYPE)0.0);
@@ -300,16 +301,17 @@ void env_mat_r(std::vector<double>& descrpt,
 }
 
 template <typename FPTYPE>
-void deepmd::env_mat_r_cpu(std::vector<FPTYPE>& descrpt_a,
-                           std::vector<FPTYPE>& descrpt_a_deriv,
-                           std::vector<FPTYPE>& rij_a,
-                           const std::vector<FPTYPE>& posi,
-                           const std::vector<int>& type,
-                           const int& i_idx,
-                           const std::vector<int>& fmt_nlist,
-                           const std::vector<int>& sec,
-                           const float& rmin,
-                           const float& rmax) {
+void deepmd::env_mat_r_cpu(
+    std::vector<FPTYPE>& descrpt_a,
+    std::vector<FPTYPE>& descrpt_a_deriv,
+    std::vector<FPTYPE>& rij_a,
+    const std::vector<FPTYPE>& posi,
+    const std::vector<int>& type,
+    const int& i_idx,
+    const std::vector<int>& fmt_nlist,
+    const std::vector<int>& sec,
+    const typename std::common_type<FPTYPE>::type& rmin,
+    const typename std::common_type<FPTYPE>::type& rmax) {
   // compute the diff of the neighbors
   rij_a.resize(sec.back() * 3);
   fill(rij_a.begin(), rij_a.end(), (FPTYPE)0.0);
@@ -373,8 +375,8 @@ template void deepmd::env_mat_a_cpu<double>(
     const int& i_idx,
     const std::vector<int>& fmt_nlist,
     const std::vector<int>& sec,
-    const float& rmin,
-    const float& rmax);
+    const double& rmin,
+    const double& rmax);
 
 template void deepmd::env_mat_a_cpu<float>(std::vector<float>& descrpt_a,
                                            std::vector<float>& descrpt_a_deriv,
@@ -396,8 +398,8 @@ template void deepmd::env_mat_r_cpu<double>(
     const int& i_idx,
     const std::vector<int>& fmt_nlist,
     const std::vector<int>& sec,
-    const float& rmin,
-    const float& rmax);
+    const double& rmin,
+    const double& rmax);
 
 template void deepmd::env_mat_r_cpu<float>(std::vector<float>& descrpt_r,
                                            std::vector<float>& descrpt_r_deriv,
