@@ -27,15 +27,15 @@ from deepmd.pt.model.model.transform_output import (
     communicate_extended_output,
     fit_output_to_model_output,
 )
-from deepmd.pt.utils.env import (
+from deepmd.pt.utils.nlist import (
+    extend_input_and_build_neighbor_list,
+    nlist_distinguish_types,
+)
+from deepmd.pt_expt.runtime.env import (
     GLOBAL_PT_ENER_FLOAT_PRECISION,
     GLOBAL_PT_FLOAT_PRECISION,
     PRECISION_DICT,
     RESERVED_PRECISION_DICT,
-)
-from deepmd.pt.utils.nlist import (
-    extend_input_and_build_neighbor_list,
-    nlist_distinguish_types,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -87,6 +87,12 @@ def make_model(T_AtomicModel: type[BaseAtomicModel]) -> type:
             """Prefix the atomic model's AdamW patterns with its parameter path."""
             return [
                 f"atomic_model.{p}" for p in self.atomic_model.adam_route_patterns()
+            ]
+
+        def adamw_route_patterns(self) -> list[str]:
+            """Prefix the atomic model's explicit AdamW override patterns with its parameter path."""
+            return [
+                f"atomic_model.{p}" for p in self.atomic_model.adamw_route_patterns()
             ]
 
         def model_output_def(self) -> ModelOutputDef:
@@ -335,6 +341,7 @@ def make_model(T_AtomicModel: type[BaseAtomicModel]) -> type:
             self,
             merged: Any,
             bias_adjust_mode: str = "change-by-statistic",
+            preset_out_bias: dict | None = None,
         ) -> None:
             """Change the output bias of atomic model according to the input data and the pretrained model.
 
@@ -355,10 +362,16 @@ def make_model(T_AtomicModel: type[BaseAtomicModel]) -> type:
                 'change-by-statistic' : perform predictions on labels of target dataset,
                         and do least square on the errors to obtain the target shift as bias.
                 'set-by-statistic' : directly use the statistic output bias in the target dataset.
+            preset_out_bias : dict, optional
+                Per-call preset override. Omit to use the configured preset;
+                pass an empty dict to fit without fixing preset outputs.
+                Non-finite stored cells covered by the checkpoint preset are
+                recovered before residual fitting; finite values are retained.
             """
             self.atomic_model.change_out_bias(
                 merged,
                 bias_adjust_mode=bias_adjust_mode,
+                preset_out_bias=preset_out_bias,
                 model_forward=self.predict_atomic_outputs_for_stat,
             )
 

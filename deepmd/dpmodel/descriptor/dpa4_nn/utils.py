@@ -24,6 +24,12 @@ import numpy as np
 ATTN_RES_MODES = ("none", "independent", "dependent")
 
 
+def kernels_enabled(module: Any) -> bool:
+    """Check the bound operators against the current derivative and dtype requirements."""
+    policy = getattr(module, "_kernel_policy", None)
+    return policy is None or policy(module.training)
+
+
 def init_trunc_normal_fan_in_out(
     weight: np.ndarray,
     seed: int | list[int] | None,

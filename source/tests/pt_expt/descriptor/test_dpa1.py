@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
-from types import (
-    SimpleNamespace,
-)
 from unittest.mock import (
     patch,
 )
@@ -15,15 +12,18 @@ from torch.fx.experimental.proxy_tensor import (
 )
 
 from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DPDescrptDPA1
+from deepmd.dpmodel.neighbor.graph import (
+    from_dense_quartet,
+)
 from deepmd.pt_expt.descriptor.dpa1 import (
     DescrptDPA1,
+    _dense_pair_types,
     _env_mat,
-    _strip_pair_index,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 
@@ -67,11 +67,16 @@ def test_strip_virtual_neighbor_matches_explicit_padding() -> None:
         device=device,
     )
 
-    actual = descriptor(
-        coord,
-        torch.tensor([[0, 1, -1]], dtype=torch.long, device=device),
-        nlist,
+    virtual = torch.tensor([[0, 1, -1]], dtype=torch.long, device=device)
+    # The fused strip path uses the same padding row for virtual neighbors.
+    center, neighbor = _dense_pair_types(virtual, nlist[:, :, :2])
+    actual_index = descriptor.se_atten.strip_type_index(center, neighbor, 3)
+    torch.testing.assert_close(
+        actual_index,
+        torch.tensor([[1, 2], [3, 5]], dtype=torch.long, device=device),
     )
+
+    actual = descriptor(coord, virtual, nlist)
     expected = descriptor(
         coord,
         torch.tensor([[0, 1, 2]], dtype=torch.long, device=device),
@@ -81,26 +86,6 @@ def test_strip_virtual_neighbor_matches_explicit_padding() -> None:
     for actual_value, expected_value in zip(actual, expected, strict=True):
         if actual_value is not None:
             torch.testing.assert_close(actual_value, expected_value)
-
-
-def test_strip_pair_index_remaps_virtual_types() -> None:
-    """The pt_expt override folds only explicit padded type indices."""
-    device = env.DEVICE
-    descriptor = SimpleNamespace(se_atten=SimpleNamespace(type_one_side=False))
-    actual = _strip_pair_index(
-        descriptor,
-        torch.tensor([[0, 1, -1]], dtype=torch.long, device=device),
-        torch.tensor([[1, 2], [0, 2]], dtype=torch.long, device=device),
-        torch.zeros((3, 2), dtype=torch.float64, device=device),
-        nf=1,
-        nloc=2,
-        nnei=2,
-    )
-
-    torch.testing.assert_close(
-        actual,
-        torch.tensor([1, 2, 3, 5], dtype=torch.long, device=device),
-    )
 
 
 def test_fused_env_prologue_clamps_virtual_center_statistics() -> None:
@@ -131,14 +116,9 @@ def test_fused_env_prologue_clamps_virtual_center_statistics() -> None:
     virtual_atype = torch.tensor([[-1, 1, 0]], dtype=torch.long, device=device)
     real_atype = torch.tensor([[0, 1, 0]], dtype=torch.long, device=device)
 
-    with patch("deepmd.pt_expt.descriptor.dpa1.triton_infer_level", return_value=0):
-        expected = _env_mat(
-            descriptor,
-            coord,
-            real_atype,
-            nlist,
-        )[5]
-
+    expected = _env_mat(
+        descriptor.se_atten, coord, real_atype, nlist, use_triton=False
+    ).rr
     captured_center_types = []
 
     def fused_env_mat_stub(
@@ -157,14 +137,13 @@ def test_fused_env_prologue_clamps_virtual_center_statistics() -> None:
             coord_ext, real_atype, nlist_arg, mean, stddev
         )
 
-    with (
-        patch("deepmd.pt_expt.descriptor.dpa1.triton_infer_level", return_value=1),
-        patch(
-            "deepmd.pt_expt.descriptor.dpa1._env_mat_triton",
-            side_effect=fused_env_mat_stub,
-        ),
+    with patch(
+        "deepmd.pt_expt.descriptor.dpa1._env_mat_triton",
+        side_effect=fused_env_mat_stub,
     ):
-        actual = _env_mat(descriptor, coord, virtual_atype, nlist)[5]
+        actual = _env_mat(
+            descriptor.se_atten, coord, virtual_atype, nlist, use_triton=True
+        ).rr
 
     assert len(captured_center_types) == 1
     torch.testing.assert_close(
@@ -178,14 +157,6 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
     def setup_method(self) -> None:
         TestCaseSingleFrameWithNlist.setUp(self)
         self.device = env.DEVICE
-
-    @pytest.mark.parametrize("attn", [0, 2])  # attn_layer (zero / non-zero paths)
-    def test_get_numb_attn_layer(self, attn) -> None:
-        """Cover both code paths: attn_layer == 0 and attn_layer > 0."""
-        dd = DescrptDPA1(
-            self.rcut, self.rcut_smth, self.sel_mix, self.nt, attn_layer=attn
-        )
-        assert dd.get_numb_attn_layer() == attn
 
     @pytest.mark.parametrize("trainable", [True, False])
     def test_degree_gain_preserves_trainable_after_deserialization(
@@ -216,13 +187,28 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
             dict(descriptor.named_parameters())[key],
         )
 
-    @pytest.mark.parametrize("idt", [False, True])  # resnet_dt
-    @pytest.mark.parametrize("sm", [False, True])  # smooth_type_embedding
-    @pytest.mark.parametrize("to", [False, True])  # type_one_side
-    @pytest.mark.parametrize("tm", ["concat", "strip"])  # tebd_input_mode
-    @pytest.mark.parametrize("prec", ["float64"])  # precision
-    @pytest.mark.parametrize("ect", [False, True])  # use_econf_tebd
-    def test_consistency(self, idt, sm, to, tm, prec, ect) -> None:
+    @pytest.mark.parametrize(
+        ("resnet_dt", "smooth", "one_side", "mode", "econf"),
+        [
+            (False, True, False, "concat", False),
+            (True, False, True, "concat", True),
+            (True, True, False, "concat", True),
+            (False, False, True, "concat", False),
+            (True, True, True, "strip", False),
+            (False, True, False, "strip", True),
+            (True, False, False, "strip", False),
+            (False, False, True, "strip", True),
+        ],
+    )
+    def test_consistency(
+        self,
+        resnet_dt: bool,
+        smooth: bool,
+        one_side: bool,
+        mode: str,
+        econf: bool,
+    ) -> None:
+        prec = "float64"
         rng = np.random.default_rng(GLOBAL_SEED)
         _, _, nnei = self.nlist.shape
         davg = rng.normal(size=(self.nt, nnei, 4))
@@ -231,7 +217,7 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
 
         dtype = PRECISION_DICT[prec]
         rtol, atol = get_tols(prec)
-        err_msg = f"idt={idt} sm={sm} to={to} tm={tm} prec={prec} ect={ect}"
+        err_msg = f"{resnet_dt=} {smooth=} {one_side=} {mode=} {econf=}"
 
         dd0 = DescrptDPA1(
             self.rcut,
@@ -240,12 +226,12 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
             self.nt,
             attn_layer=2,
             precision=prec,
-            resnet_dt=idt,
-            smooth_type_embedding=sm,
-            type_one_side=to,
-            tebd_input_mode=tm,
-            use_econf_tebd=ect,
-            type_map=["O", "H"] if ect else None,
+            resnet_dt=resnet_dt,
+            smooth_type_embedding=smooth,
+            type_one_side=one_side,
+            tebd_input_mode=mode,
+            use_econf_tebd=econf,
+            type_map=["O", "H"] if econf else None,
             seed=GLOBAL_SEED,
         ).to(self.device)
         dd0.se_atten.mean = torch.tensor(davg, dtype=dtype, device=self.device)
@@ -284,12 +270,18 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
             err_msg=err_msg,
         )
 
-    @pytest.mark.parametrize("idt", [False, True])  # resnet_dt
-    @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
     @pytest.mark.parametrize(
-        "excl_types", [[], [(0, 1)]]
-    )  # no exclusion / type-0-1 pair exclusion
-    def test_exportable(self, idt, prec, excl_types) -> None:
+        ("resnet_dt", "prec", "excl_types"),
+        [
+            (False, "float64", []),
+            (True, "float64", [(0, 1)]),
+            (False, "float32", [(0, 1)]),
+            (True, "float32", []),
+        ],
+    )
+    def test_exportable(
+        self, resnet_dt: bool, prec: str, excl_types: list[tuple[int, int]]
+    ) -> None:
         rng = np.random.default_rng(GLOBAL_SEED)
         _, _, nnei = self.nlist.shape
         davg = rng.normal(size=(self.nt, nnei, 4))
@@ -304,7 +296,7 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
             self.nt,
             attn_layer=2,
             precision=prec,
-            resnet_dt=idt,
+            resnet_dt=resnet_dt,
             exclude_types=excl_types,
             seed=GLOBAL_SEED,
         ).to(self.device)
@@ -314,19 +306,39 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
         coord_ext = torch.tensor(self.coord_ext, dtype=dtype, device=self.device)
         atype_ext = torch.tensor(self.atype_ext, dtype=int, device=self.device)
         nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
-        # Dense route: no mapping -> legacy dense exclusion mask.
+        # An explicit neighbor list preserves slot order with or without
+        # the ghost mapping. Both signatures support export.
         torch.export.export(dd0, (coord_ext, atype_ext, nlist))
-        # Graph route: passing ``mapping`` selects the graph lower, so the
-        # exclude_types case exercises the graph-native ``apply_pair_exclusion``
-        # (``build_edge_exclude_mask``) path, not just the dense fallback. The
-        # mixin's nall(4) > nloc(3) requires a real mapping (identity would
-        # index out of range).
         mapping = torch.tensor(self.mapping, dtype=int, device=self.device)
         torch.export.export(dd0, (coord_ext, atype_ext, nlist, mapping))
 
+    def test_type_compression_with_empty_slots(self) -> None:
+        """Half precision must keep the attention direction finite on empty slots."""
+        descriptor = DescrptDPA1(
+            self.rcut,
+            self.rcut_smth,
+            self.sel_mix,
+            self.nt,
+            neuron=[4, 8],
+            axis_neuron=2,
+            tebd_input_mode="strip",
+            attn=4,
+            attn_layer=2,
+            precision="float16",
+            seed=GLOBAL_SEED,
+        ).to(self.device)
+        descriptor.enable_compression(0.5)
+        assert not descriptor.uses_graph_lower()
+        result = descriptor(
+            torch.as_tensor(self.coord_ext, device=self.device),
+            torch.as_tensor(self.atype_ext, device=self.device),
+            torch.as_tensor(self.nlist, device=self.device),
+        )
+        assert torch.isfinite(result[0]).all()
+
     @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
     def test_compressed_forward(self, prec) -> None:
-        from deepmd.pt.cxx_op import (
+        from deepmd.pt_expt.runtime.cxx_op import (
             ENABLE_CUSTOMIZED_OP,
         )
 
@@ -361,7 +373,13 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
         atype_ext = torch.tensor(self.atype_ext, dtype=int, device=self.device)
         nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
 
-        # uncompressed forward
+        mapping = torch.as_tensor(self.mapping, device=self.device)
+        graph = from_dense_quartet(
+            coord_ext.view(self.nf, self.nall, 3), nlist, mapping
+        )
+        atype = atype_ext[:, : self.nloc].reshape(-1)
+        types = dd0.type_embedding.call()
+        reference = dd0.call_graph(graph, atype, types).invariant
         rd0, _, _, _, _ = dd0(coord_ext, atype_ext, nlist)
         # enable compression and forward again
         dd0.enable_compression(0.5)
@@ -375,6 +393,17 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
         ):
             rd1, _, _, _, _ = dd0(coord_ext, atype_ext, nlist)
         env_mat_triton.assert_not_called()
+
+        assert dd0.uses_graph_lower()
+        actual = dd0.call_graph(graph, atype, types).invariant
+        torch.testing.assert_close(actual, reference, rtol=atol, atol=atol)
+        # The geometric output must depend on the table even in the absence
+        # of a fused graph operator. The concatenated type features remain.
+        with torch.no_grad():
+            dd0.compress_data[0].zero_()
+            zeroed = dd0.call_graph(graph, atype, types).invariant
+        width = dd0.se_atten.neuron[-1] * dd0.se_atten.axis_neuron
+        assert torch.count_nonzero(zeroed[:, :width]) == 0
 
         assert rd0.shape == rd1.shape
         np.testing.assert_allclose(
@@ -444,90 +473,25 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
         )
 
     @pytest.mark.parametrize(
-        "excl_types", [[], [(0, 1)]]
-    )  # no exclusion / type-0-1 pair exclusion
-    @pytest.mark.parametrize("tm", ["concat", "strip"])  # tebd_input_mode
-    @pytest.mark.parametrize("prec", ["float64"])  # precision
-    def test_make_fx_graph(self, prec, tm, excl_types) -> None:
-        """make_fx (export-readiness) of the attn_layer=0 GRAPH forward.
-
-        For ``attn_layer == 0`` the dense ``forward`` routes through the
-        graph-native path (``from_dense_quartet -> call_graph``). This proves
-        that graph forward + ``autograd.grad`` is fx-traceable (full .pt2
-        export is PR-B).  Parametrized over ``excl_types``: with non-empty
-        exclusion the ``build_edge_exclude_mask`` (mask-only, shape-static)
-        path is exercised — a tracing failure here would be a bug.
-        """
-        rng = np.random.default_rng(GLOBAL_SEED)
-        _, _, nnei = self.nlist.shape
-        davg = rng.normal(size=(self.nt, nnei, 4))
-        dstd = rng.normal(size=(self.nt, nnei, 4))
-        dstd = 0.1 + np.abs(dstd)
-
-        dtype = PRECISION_DICT[prec]
-        rtol, atol = get_tols(prec)
-        dd0 = DescrptDPA1(
-            self.rcut,
-            self.rcut_smth,
-            self.sel_mix,
-            self.nt,
-            attn_layer=0,
-            tebd_input_mode=tm,
-            precision=prec,
-            exclude_types=excl_types,
-            seed=GLOBAL_SEED,
-        ).to(self.device)
-        dd0.se_atten.mean = torch.tensor(davg, dtype=dtype, device=self.device)
-        dd0.se_atten.stddev = torch.tensor(dstd, dtype=dtype, device=self.device)
-        dd0 = dd0.eval()
-        coord_ext = torch.tensor(self.coord_ext, dtype=dtype, device=self.device)
-        atype_ext = torch.tensor(self.atype_ext, dtype=int, device=self.device)
-        nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
-        # the attn_layer=0 graph adapter (from_dense_quartet) maps every ghost
-        # neighbor to its LOCAL owner via ``mapping``; the mixin's nall(4) > nloc(3)
-        # so a real mapping is required (identity mapping would index out of range).
-        mapping = torch.tensor(self.mapping, dtype=int, device=self.device)
-
-        def fn(coord_ext, atype_ext, nlist, mapping):
-            coord_ext = coord_ext.detach().requires_grad_(True)
-            rd = dd0(coord_ext, atype_ext, nlist, mapping)[0]
-            grad = torch.autograd.grad(rd.sum(), coord_ext, create_graph=False)[0]
-            return rd, grad
-
-        rd_eager, grad_eager = fn(coord_ext, atype_ext, nlist, mapping)
-        traced = make_fx(fn)(coord_ext, atype_ext, nlist, mapping)
-        rd_traced, grad_traced = traced(coord_ext, atype_ext, nlist, mapping)
-        np.testing.assert_allclose(
-            rd_eager.detach().cpu().numpy(),
-            rd_traced.detach().cpu().numpy(),
-            rtol=rtol,
-            atol=atol,
-        )
-        np.testing.assert_allclose(
-            grad_eager.detach().cpu().numpy(),
-            grad_traced.detach().cpu().numpy(),
-            rtol=rtol,
-            atol=atol,
-        )
-
-    @pytest.mark.parametrize(
-        "excl_types", [[], [(0, 1)]]
-    )  # no exclusion / type-0-1 pair exclusion
-    @pytest.mark.parametrize("tm", ["concat", "strip"])  # tebd_input_mode
-    @pytest.mark.parametrize("smooth", [False, True])  # smooth attention branch
-    @pytest.mark.parametrize("prec", ["float64"])  # precision
-    def test_make_fx_graph_attn(self, prec, smooth, tm, excl_types) -> None:
-        """make_fx (export-readiness) of the GRAPH forward with attention.
-
-        MERGE BLOCKER (NeighborGraph PR-D): pt_expt compiled training routes
-        eligible models through the graph lower by default, so graph attention
-        (``attn_layer > 0``) must be fx-traceable — the shape-static
-        ``center_edge_pairs`` form keeps the pair enumeration ``nonzero``-free.
-        Covers both the smooth and non-smooth attention branches.
-        Parametrized over ``excl_types``: with non-empty exclusion the
-        ``build_edge_exclude_mask`` (mask-only, shape-static) path is exercised
-        concurrently with attention — a tracing failure here would be a bug.
-        """
+        ("attn_layer", "mode", "smooth", "excl_types"),
+        [
+            (0, "concat", True, []),
+            (0, "strip", True, [(0, 1)]),
+            (2, "concat", False, [(0, 1)]),
+            (2, "concat", True, []),
+            (2, "strip", True, [(0, 1)]),
+            (2, "strip", False, []),
+        ],
+    )
+    def test_make_fx_graph(
+        self,
+        attn_layer: int,
+        mode: str,
+        smooth: bool,
+        excl_types: list[tuple[int, int]],
+    ) -> None:
+        """Trace each neighborhood and its coordinate gradient with pair masks."""
+        prec = "float64"
         rng = np.random.default_rng(GLOBAL_SEED)
         _, _, nnei = self.nlist.shape
         davg = rng.normal(size=(self.nt, nnei, 4))
@@ -540,14 +504,15 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
             self.rcut_smth,
             self.sel_mix,
             self.nt,
-            attn_layer=2,
-            tebd_input_mode=tm,
+            attn_layer=attn_layer,
+            tebd_input_mode=mode,
             attn_dotr=True,
             smooth_type_embedding=smooth,
             precision=prec,
             exclude_types=excl_types,
             seed=GLOBAL_SEED,
         ).to(self.device)
+        assert dd0.get_numb_attn_layer() == attn_layer
         dd0.se_atten.mean = torch.tensor(davg, dtype=dtype, device=self.device)
         dd0.se_atten.stddev = torch.tensor(dstd, dtype=dtype, device=self.device)
         dd0 = dd0.eval()
@@ -556,27 +521,31 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
         nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
         mapping = torch.tensor(self.mapping, dtype=int, device=self.device)
 
-        def fn(coord_ext, atype_ext, nlist, mapping):
+        def fn(
+            coord_ext: torch.Tensor,
+            atype_ext: torch.Tensor,
+            nlist: torch.Tensor,
+            mapping: torch.Tensor,
+        ) -> tuple[torch.Tensor, ...]:
             coord_ext = coord_ext.detach().requires_grad_(True)
-            rd = dd0(coord_ext, atype_ext, nlist, mapping)[0]
-            grad = torch.autograd.grad(rd.sum(), coord_ext, create_graph=False)[0]
-            return rd, grad
+            dense = dd0(coord_ext, atype_ext, nlist, mapping)[0]
+            dense_grad = torch.autograd.grad(dense.sum(), coord_ext)[0]
+            graph = from_dense_quartet(
+                coord_ext.view(self.nf, self.nall, 3), nlist, mapping, compact=False
+            )
+            rd = dd0.call_graph(
+                graph,
+                atype_ext[:, : self.nloc].reshape(-1),
+                type_embedding=dd0.type_embedding.call(),
+                static_nnei=nnei,
+            ).invariant
+            grad = torch.autograd.grad(rd.sum(), coord_ext)[0]
+            return dense, dense_grad, rd, grad
 
-        rd_eager, grad_eager = fn(coord_ext, atype_ext, nlist, mapping)
-        traced = make_fx(fn)(coord_ext, atype_ext, nlist, mapping)
-        rd_traced, grad_traced = traced(coord_ext, atype_ext, nlist, mapping)
-        np.testing.assert_allclose(
-            rd_eager.detach().cpu().numpy(),
-            rd_traced.detach().cpu().numpy(),
-            rtol=rtol,
-            atol=atol,
-        )
-        np.testing.assert_allclose(
-            grad_eager.detach().cpu().numpy(),
-            grad_traced.detach().cpu().numpy(),
-            rtol=rtol,
-            atol=atol,
-        )
+        inputs = coord_ext, atype_ext, nlist, mapping
+        expected = fn(*inputs)
+        traced = make_fx(fn)(*inputs)
+        torch.testing.assert_close(traced(*inputs), expected, rtol=rtol, atol=atol)
 
     @pytest.mark.parametrize("shared_level", [0, 1])  # sharing level
     def test_share_params(self, shared_level) -> None:

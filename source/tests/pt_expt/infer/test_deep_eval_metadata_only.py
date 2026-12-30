@@ -1,27 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Metadata-only loading tests for the pt_expt DeepEval.
-
-Exercises the "no ``model.json``" fallback path added to
-:class:`deepmd.pt_expt.infer.deep_eval.DeepEval`: pt_expt ``.pte`` /
-``.pt2`` archives are loadable when they only ship ``extra/metadata.json``
-(matching the contract the C++ ``DeepPotPTExpt`` reader enforces).
-
-Strategy
---------
-1. Build a tiny pt_expt SeA energy model and freeze it to a regular
-   ``.pte`` (the fast path; ``.pt2`` AOTInductor compilation is too
-   heavy for a routine unit test).
-2. Read back that ``.pte`` and record the reference outputs.
-3. Copy all archive entries except ``extra/model.json`` into a
-   metadata-only variant.
-4. Load the metadata-only archive via ``DeepPot`` and assert that the
-   metadata-level accessors and the numeric ``eval`` result are
-   **bitwise identical** to the reference.
-5. Verify that the dpmodel-only hooks (``eval_descriptor``,
-   ``eval_typeebd``, ``eval_fitting_last_layer``) raise
-   :class:`NotImplementedError` in metadata-only mode, since they
-   inherently need the deserialised dpmodel instance.
-"""
+"""Check deployment metadata, predictions and inspection without portable weights."""
 
 from __future__ import (
     annotations,
@@ -43,14 +21,14 @@ from deepmd.infer import (
 from deepmd.pt_expt.descriptor.se_e2_a import (
     DescrptSeA,
 )
+from deepmd.pt_expt.export.serialization import (
+    deserialize_to_file,
+)
 from deepmd.pt_expt.fitting import (
     EnergyFittingNet,
 )
 from deepmd.pt_expt.model import (
     EnergyModel,
-)
-from deepmd.pt_expt.utils.serialization import (
-    deserialize_to_file,
 )
 
 
@@ -75,16 +53,13 @@ class TestDeepEvalMetadataOnlyPte(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        torch.manual_seed(0)
-
-        # ----- build a tiny fp64 SeA energy model -----
         cls.rcut = 4.0
         cls.rcut_smth = 0.5
         cls.sel = [6, 6]
         cls.type_map = ["O", "H"]
         cls.ntypes = len(cls.type_map)
 
-        ds = DescrptSeA(cls.rcut, cls.rcut_smth, cls.sel)
+        ds = DescrptSeA(cls.rcut, cls.rcut_smth, cls.sel, seed=0)
         ft = EnergyFittingNet(
             cls.ntypes,
             ds.get_dim_out(),
@@ -135,6 +110,11 @@ class TestDeepEvalMetadataOnlyPte(unittest.TestCase):
 
     def test_metadata_level_accessors_match(self) -> None:
         """All metadata-level queries agree between the two archives."""
+        for dp in (self.dp_full, self.dp_meta):
+            self.assertEqual(dp.deep_eval.get_numb_dos(), 0)
+            self.assertFalse(dp.supports_hessian)
+            with self.assertRaisesRegex(NotImplementedError, "Hessian"):
+                dp.eval(self.coord, self.cell, self.atype, hessian=True)
         full = self.dp_full.deep_eval
         meta = self.dp_meta.deep_eval
         self.assertEqual(full.get_rcut(), meta.get_rcut())
@@ -142,72 +122,54 @@ class TestDeepEvalMetadataOnlyPte(unittest.TestCase):
         self.assertEqual(full.get_type_map(), meta.get_type_map())
         self.assertEqual(full.get_dim_fparam(), meta.get_dim_fparam())
         self.assertEqual(full.get_dim_aparam(), meta.get_dim_aparam())
+        self.assertEqual(full.has_default_fparam(), meta.has_default_fparam())
         self.assertEqual(full.get_sel_type(), meta.get_sel_type())
         self.assertEqual(full.get_has_spin(), meta.get_has_spin())
         self.assertEqual(full.get_use_spin(), meta.get_use_spin())
         self.assertIs(full.model_type, meta.model_type)
 
-    def test_internal_attributes_match(self) -> None:
-        """The hot-path attributes hoisted in both init paths must agree."""
-        full = self.dp_full.deep_eval
-        meta = self.dp_meta.deep_eval
         self.assertEqual(list(full._sel), list(meta._sel))
         self.assertEqual(bool(full._mixed_types), bool(meta._mixed_types))
         self.assertEqual(full._rcut, meta._rcut)
         self.assertEqual(list(full._type_map), list(meta._type_map))
 
-    def test_dpmodel_presence(self) -> None:
-        """``_dpmodel`` is the single signal that separates the two modes."""
         self.assertIsNotNone(self.dp_full.deep_eval._dpmodel)
         self.assertIsNone(self.dp_meta.deep_eval._dpmodel)
 
-    # ----- numeric parity -------------------------------------------
-
     def test_eval_numeric_parity(self) -> None:
-        """``DeepPot.eval`` must be bitwise identical across the two archives."""
-        e_full, f_full, v_full = self.dp_full.eval(
-            self.coord, self.cell, self.atype, atomic=False
-        )[:3]
-        e_meta, f_meta, v_meta = self.dp_meta.eval(
-            self.coord, self.cell, self.atype, atomic=False
-        )[:3]
-        np.testing.assert_array_equal(
-            e_meta, e_full, err_msg="energy mismatch between full / meta-only"
+        """All requested outputs are bitwise identical across the two archives."""
+        inputs = self.coord, self.cell, self.atype
+        for atomic in (False, True):
+            full = self.dp_full.eval(*inputs, atomic=atomic)
+            meta = self.dp_meta.eval(*inputs, atomic=atomic)
+            for actual, expected in zip(meta, full, strict=True):
+                np.testing.assert_array_equal(actual, expected)
+
+    def test_full_archive_parameter_count(self) -> None:
+        counts = self.dp_full.get_model_size()
+        self.assertEqual(
+            counts["total"], sum(p.numel() for p in self.model.parameters())
         )
-        np.testing.assert_array_equal(
-            f_meta, f_full, err_msg="force mismatch between full / meta-only"
-        )
-        np.testing.assert_array_equal(
-            v_meta, v_full, err_msg="virial mismatch between full / meta-only"
+        self.assertEqual(
+            self.dp_full.get_observed_types(), {"type_num": 0, "observed_type": []}
         )
 
-    def test_eval_atomic_parity(self) -> None:
-        """Atomic outputs (atom_energy / atom_virial) match as well."""
-        full_out = self.dp_full.eval(self.coord, self.cell, self.atype, atomic=True)
-        meta_out = self.dp_meta.eval(self.coord, self.cell, self.atype, atomic=True)
-        self.assertEqual(len(full_out), len(meta_out))
-        for ref, test in zip(full_out, meta_out, strict=True):
-            np.testing.assert_array_equal(test, ref)
+    def test_inspection_requires_model_json(self) -> None:
+        for method in ("get_model_size", "get_observed_types", "serialize"):
+            with self.subTest(method=method):
+                with self.assertRaisesRegex(NotImplementedError, "metadata-only"):
+                    getattr(self.dp_meta, method)()
 
-    # ----- dpmodel-only hooks must degrade to NotImplementedError ---
-
-    def test_eval_descriptor_requires_dpmodel(self) -> None:
+        evaluator = self.dp_meta.deep_eval
         with self.assertRaises(NotImplementedError):
-            self.dp_meta.deep_eval.eval_descriptor(self.coord, self.cell, self.atype)
-
-    def test_eval_fitting_last_layer_requires_dpmodel(self) -> None:
-        with self.assertRaises(NotImplementedError):
-            self.dp_meta.deep_eval.eval_fitting_last_layer(
-                self.coord, self.cell, self.atype
-            )
-
-    def test_eval_typeebd_requires_dpmodel(self) -> None:
-        with self.assertRaises(NotImplementedError):
-            self.dp_meta.deep_eval.eval_typeebd()
-
-
-class TestDeepEvalMetadataOnlyGuards(unittest.TestCase):
-    """Error-path coverage that is independent of the .pte fixture."""
+            evaluator.eval_typeebd()
+        for evaluate in (evaluator.eval_descriptor, evaluator.eval_fitting_last_layer):
+            with self.assertRaises(NotImplementedError):
+                evaluate(self.coord, self.cell, self.atype)
+        with self.assertRaisesRegex(
+            NotImplementedError, "requires the dpmodel instance"
+        ):
+            evaluator.eval_embedding(self.coord, self.cell, self.atype)
 
     def test_missing_metadata_json_is_rejected(self) -> None:
         """A ``.pte`` stripped of ``metadata.json`` must raise on load.
@@ -215,23 +177,20 @@ class TestDeepEvalMetadataOnlyGuards(unittest.TestCase):
         Metadata is the minimum contract — unlike ``model.json`` it
         must always be present.
         """
-        torch.manual_seed(0)
-        ds = DescrptSeA(4.0, 0.5, [6, 6])
-        ft = EnergyFittingNet(2, ds.get_dim_out(), mixed_types=ds.mixed_types(), seed=1)
-        model = EnergyModel(ds, ft, type_map=["a", "b"]).to(torch.float64).eval()
+        # Keep a real exported program in the broken archive. Reuse the
+        # immutable full fixture instead of tracing another identical graph
+        # merely to remove its metadata; all other entries are copied intact.
         with tempfile.TemporaryDirectory() as tmp:
-            full = Path(tmp) / "full.pte"
             broken = Path(tmp) / "no_metadata.pte"
-            deserialize_to_file(str(full), {"model": model.serialize()})
             with (
-                zipfile.ZipFile(full, "r") as zin,
+                zipfile.ZipFile(self.full_path, "r") as zin,
                 zipfile.ZipFile(broken, "w") as zout,
             ):
                 for info in zin.infolist():
                     if info.filename.endswith("extra/metadata.json"):
                         continue
                     zout.writestr(info, zin.read(info.filename))
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "missing 'metadata.json'"):
                 DeepPot(str(broken))
 
 

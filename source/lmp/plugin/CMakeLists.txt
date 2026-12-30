@@ -1,227 +1,179 @@
-if(DEFINED LAMMPS_SOURCE_ROOT OR DEFINED LAMMPS_VERSION)
-  message(STATUS "enable LAMMPS plugin mode")
-  add_library(lammps_interface INTERFACE)
-  if(DEFINED LAMMPS_VERSION)
-    cmake_minimum_required(VERSION 3.25.2)
-    include(FetchContent)
-    FetchContent_Declare(
-      lammps_download
-      GIT_REPOSITORY https://github.com/lammps/lammps
-      GIT_TAG ${LAMMPS_VERSION})
-    message(STATUS "STARTING DOWNLOAD LAMMPS TO: "
-                   ${CMAKE_BINARY_DIR}/_deps/lammps_download-src)
-    FetchContent_MakeAvailable(lammps_download)
-    set(LAMMPS_SOURCE_ROOT ${CMAKE_BINARY_DIR}/_deps/lammps_download-src)
-  endif()
-  set(LAMMPS_HEADER_DIR ${LAMMPS_SOURCE_ROOT}/src)
-  message(STATUS "LAMMPS_HEADER_DIR is ${LAMMPS_HEADER_DIR}")
+option(DEEPMD_LAMMPS_KOKKOS
+       "Build the Kokkos device pair style in the LAMMPS plugin" OFF)
+if(DEEPMD_LAMMPS_KOKKOS)
+  set(CMAKE_CXX_EXTENSIONS OFF)
+  find_package(Kokkos CONFIG REQUIRED COMPONENTS separable_compilation)
+endif()
 
-  target_include_directories(lammps_interface INTERFACE ${LAMMPS_HEADER_DIR})
-
-  if("$ENV{DP_USE_MPICH2}" STREQUAL "1")
-    # See https://stackoverflow.com/a/47976518/9567349
-    set(MPI_EXECUTABLE_SUFFIX ".mpich")
-  endif()
-
-  find_package(MPI)
-  if(MPI_FOUND)
-    set(LAMMPS_MPI_INCLUDE_DIRS ${MPI_CXX_INCLUDE_DIRS})
-    # LAMMPS has linked MPI; do not link twice
-    # target_link_libraries(lammps_interface INTERFACE MPI::MPI_CXX)
-    target_include_directories(lammps_interface
-                               INTERFACE ${LAMMPS_MPI_INCLUDE_DIRS})
-  else()
-    # Use LAMMPS serial mpi.h header
-    target_include_directories(lammps_interface
-                               INTERFACE "${LAMMPS_HEADER_DIR}/STUBS")
-  endif()
-
-  # get_lammps_version
-  # https://github.com/lammps/lammps/blob/c2a12f97c5f665852fb38fdd4922f7dd2e77a0a1/cmake/Modules/LAMMPSUtils.cmake#L27-L46
-  # include(${LAMMPS_SOURCE_ROOT}/cmake/Modules/LAMMPSUtils.cmake) Since May 15,
-  # 2025, the output of get_lammps_version is changed. We vendor the old
-  # get_lammps_version
-  # https://github.com/lammps/lammps/commit/b3e7121535863df3db487cd3e6a68c080bf2a6b4#diff-1214db0d1c015a50103f61f8ff7896053dec7ebc1edb930d6ef8bb07282f52abR75
-
-  function(_get_lammps_version version_header variable)
-    file(STRINGS ${version_header} line REGEX LAMMPS_VERSION)
-    set(MONTHS
-        x
-        Jan
-        Feb
-        Mar
-        Apr
-        May
-        Jun
-        Jul
-        Aug
-        Sep
-        Oct
-        Nov
-        Dec)
-    string(REGEX
-           REPLACE "#define LAMMPS_VERSION \"([0-9]+) ([A-Za-z]+) ([0-9]+)\""
-                   "\\1" day "${line}")
-    string(REGEX
-           REPLACE "#define LAMMPS_VERSION \"([0-9]+) ([A-Za-z]+) ([0-9]+)\""
-                   "\\2" month "${line}")
-    string(REGEX
-           REPLACE "#define LAMMPS_VERSION \"([0-9]+) ([A-Za-z]+) ([0-9]+)\""
-                   "\\3" year "${line}")
-    string(STRIP ${day} day)
-    string(STRIP ${month} month)
-    string(STRIP ${year} year)
-    list(FIND MONTHS "${month}" month)
-    string(LENGTH ${day} day_length)
-    string(LENGTH ${month} month_length)
-    if(day_length EQUAL 1)
-      set(day "0${day}")
-    endif()
-    if(month_length EQUAL 1)
-      set(month "0${month}")
-    endif()
-    set(${variable}
-        "${year}${month}${day}"
-        PARENT_SCOPE)
-  endfunction()
-
-  _get_lammps_version(${LAMMPS_HEADER_DIR}/version.h LAMMPS_VERSION_NUMBER)
-  set(LAMMPS_VERSION_NUMBER
-      ${LAMMPS_VERSION_NUMBER}
-      PARENT_SCOPE)
-  message(STATUS "LAMMPS version is ${LAMMPS_VERSION_NUMBER}")
-
-  configure_file("../deepmd_version.h.in"
-                 "${CMAKE_CURRENT_BINARY_DIR}/deepmd_version.h" @ONLY)
-
-  file(
-    GLOB
-    LMP_SRC
-    deepmdplugin.cpp
-    ../*.cpp
-    ${LAMMPS_SOURCE_ROOT}/src/KSPACE/pppm.cpp # for pppm_dplr
-    ${LAMMPS_SOURCE_ROOT}/src/KSPACE/fft3d.cpp
-    ${LAMMPS_SOURCE_ROOT}/src/KSPACE/fft3d_wrap.cpp
-    ${LAMMPS_SOURCE_ROOT}/src/KSPACE/remap.cpp
-    ${LAMMPS_SOURCE_ROOT}/src/KSPACE/remap_wrap.cpp)
-  if(LAMMPS_VERSION_NUMBER GREATER 20210831)
-    list(APPEND LMP_SRC ${LAMMPS_SOURCE_ROOT}/src/EXTRA-FIX/fix_ttm.cpp
-    )# for ttm
-  endif()
-
-  set(libname "deepmd_lmp")
-  if(BUILD_PY_IF)
-    set(libname "${libname}plugin")
-  endif()
-
-  add_library(${libname} MODULE ${LMP_SRC})
-
-  option(DEEPMD_LAMMPS_KOKKOS
-         "Build the Kokkos device pair style in the LAMMPS plugin" OFF)
-  if(DEEPMD_LAMMPS_KOKKOS)
-    find_package(Kokkos CONFIG REQUIRED)
-    target_compile_definitions(${libname} PRIVATE LMP_KOKKOS)
-    target_include_directories(${libname} PRIVATE ${LAMMPS_HEADER_DIR}/KOKKOS)
-
-    # A runtime LAMMPS plugin must use the Kokkos runtime already linked into
-    # liblammps. Linking the static Kokkos libraries here creates a second CUDA
-    # runtime instance and corrupts its shutdown state when the plugin is
-    # unloaded. Import only the compile/link flags needed for Kokkos device
-    # code; unresolved Kokkos symbols are resolved by liblammps at load time.
-    # Kokkos::kokkos is an umbrella target whose usage requirements may live
-    # only on its component targets, notably in LAMMPS build-tree packages. Copy
-    # those non-link properties without importing the static runtimes.
-    set(_kokkos_interface_targets
-        Kokkos::kokkos Kokkos::kokkoscore Kokkos::kokkoscontainers
-        Kokkos::kokkosalgorithms Kokkos::kokkossimd)
-    foreach(_kokkos_target IN LISTS _kokkos_interface_targets)
-      if(TARGET ${_kokkos_target})
-        foreach(_kokkos_property IN
-                ITEMS INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS
-                      LINK_OPTIONS COMPILE_FEATURES)
-          get_target_property(_kokkos_value ${_kokkos_target}
-                              INTERFACE_${_kokkos_property})
-          if(_kokkos_value)
-            list(APPEND _kokkos_${_kokkos_property} ${_kokkos_value})
-          endif()
-        endforeach()
-      endif()
-    endforeach()
-    target_include_directories(${libname} SYSTEM
-                               PRIVATE ${_kokkos_INCLUDE_DIRECTORIES})
-    target_compile_definitions(${libname}
-                               PRIVATE ${_kokkos_COMPILE_DEFINITIONS})
-    target_compile_options(${libname} PRIVATE ${_kokkos_COMPILE_OPTIONS})
-    target_link_options(${libname} PRIVATE ${_kokkos_LINK_OPTIONS})
-    target_compile_features(${libname} PRIVATE ${_kokkos_COMPILE_FEATURES})
-    if(TARGET Kokkos::CUDA)
-      target_link_libraries(${libname} PRIVATE Kokkos::CUDA)
-    endif()
-    if(TARGET Kokkos::LIBDL)
-      target_link_libraries(${libname} PRIVATE Kokkos::LIBDL)
+# The LAMMPS build owns the ABI and package selection. Both bundled Kokkos
+# exports live two directories below that build. A standalone Kokkos build can
+# have the same layout but does not define the LAMMPS package option.
+set(lmp_build "${LAMMPS_DIR}")
+if(DEEPMD_LAMMPS_KOKKOS AND NOT lmp_build)
+  get_filename_component(kokkos_build "${Kokkos_DIR}/../.." ABSOLUTE)
+  if(EXISTS "${kokkos_build}/CMakeCache.txt")
+    load_cache("${kokkos_build}" READ_WITH_PREFIX bundled_ PKG_KOKKOS)
+    if(DEFINED bundled_PKG_KOKKOS)
+      set(lmp_build "${kokkos_build}")
     endif()
   endif()
-
-  # link: libdeepmd
-  if(DP_USING_C_API)
-    target_link_libraries(${libname} PUBLIC ${LIB_DEEPMD_C})
-    target_precompile_headers(${libname} PUBLIC [["deepmd.hpp"]])
-    remove_definitions(-D_GLIBCXX_USE_CXX11_ABI=${OP_CXX_ABI})
-    if("$ENV{LMP_CXX11_ABI_0}" STREQUAL "1")
-      add_definitions(-D_GLIBCXX_USE_CXX11_ABI=0)
-    endif()
-  else()
-    target_link_libraries(${libname} PUBLIC ${LIB_DEEPMD_CC})
-    target_compile_definitions(${libname} PUBLIC "DP_USE_CXX_API")
+endif()
+if(lmp_build AND EXISTS "${lmp_build}/CMakeCache.txt")
+  set_property(
+    DIRECTORY
+    APPEND
+    PROPERTY CMAKE_CONFIGURE_DEPENDS "${lmp_build}/CMakeCache.txt")
+  load_cache(
+    "${lmp_build}"
+    READ_WITH_PREFIX
+      host_
+      CMAKE_HOME_DIRECTORY
+      BUILD_MPI
+      MPI_CXX_HEADER_DIR
+      MPI_CXX_COMPILE_DEFINITIONS
+      LAMMPS_SIZES
+      LAMMPS_LONGLONG_TO_LONG
+      PKG_KSPACE
+      FFT_SINGLE
+      PKG_EXTRA-FIX
+      PKG_KOKKOS
+      KOKKOS_PREC
+      KOKKOS_LAYOUT
+      Kokkos_COMPILE_LAUNCHER
+      Kokkos_NVCC_WRAPPER)
+  # FetchContent can provide a second checkout of the host release.
+  deepmd_lammps_version("${host_CMAKE_HOME_DIRECTORY}/../src/version.h"
+                        host_version)
+  if(NOT host_version STREQUAL LAMMPS_VERSION_NUMBER)
+    message(
+      FATAL_ERROR
+        "LAMMPS build ${lmp_build} uses ${host_version}, expected ${LAMMPS_VERSION_NUMBER}"
+    )
   endif()
-  target_link_libraries(${libname} PUBLIC lammps_interface)
-  target_include_directories(
-    ${libname}
-    PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..
-            ${LAMMPS_SOURCE_ROOT}/src/PLUGIN ${LAMMPS_SOURCE_ROOT}/src/KSPACE
-            ${LAMMPS_SOURCE_ROOT}/src)
-  if(LAMMPS_VERSION_NUMBER GREATER 20210831)
-    target_include_directories(
-      ${libname} PRIVATE ${LAMMPS_SOURCE_ROOT}/src/EXTRA-FIX) # for ttm
+endif()
+
+# The Python loader and SDK require distinct module names. Both use the same
+# compiled styles and plugin entry point.
+add_library(deepmd_lmp_objects OBJECT deepmdplugin.cpp)
+set_target_properties(deepmd_lmp_objects PROPERTIES POSITION_INDEPENDENT_CODE
+                                                    ON)
+deepmd_target_defaults(deepmd_lmp_objects)
+deepmd_lammps_sources(
+  deepmd_lmp_objects "${lmp_src}" "${LAMMPS_VERSION_NUMBER}"
+  "${DEEPMD_LAMMPS_KOKKOS}" "${host_PKG_KSPACE}" "${host_PKG_EXTRA-FIX}")
+target_include_directories(deepmd_lmp_objects PRIVATE "${lmp_src}"
+                                                      "${lmp_src}/PLUGIN")
+target_compile_definitions(deepmd_lmp_objects PRIVATE LMPPLUGIN)
+
+if(DP_USING_C_API)
+  target_link_libraries(deepmd_lmp_objects PRIVATE ${LIB_DEEPMD_C})
+  if("$ENV{LMP_CXX11_ABI_0}" STREQUAL "1")
+    target_compile_definitions(deepmd_lmp_objects
+                               PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
   endif()
-  if(CMAKE_SYSTEM_NAME STREQUAL Darwin)
-    set_target_properties(${libname} PROPERTIES LINK_FLAGS
-                                                "-Wl,-undefined,dynamic_lookup")
-  else()
-    set_target_properties(
-      ${libname} PROPERTIES INSTALL_RPATH "$ORIGIN;${BACKEND_LIBRARY_PATH}"
-                            LINK_FLAGS "-rdynamic")
+  if(NOT DEEPMD_LAMMPS_KOKKOS)
+    target_precompile_headers(deepmd_lmp_objects PRIVATE [["deepmd.hpp"]])
   endif()
-  target_compile_definitions(
-    ${libname}
-    PRIVATE "LMPPLUGIN" # fix header path
-    PRIVATE "LAMMPS_VERSION_NUMBER=${LAMMPS_VERSION_NUMBER}")
-
-  if(CMAKE_TESTING_ENABLED)
-    target_link_libraries(${libname} PRIVATE coverage_config)
-  endif()
-
-  if(BUILD_PY_IF)
-    install(TARGETS ${libname} DESTINATION deepmd/lib/)
-  else(BUILD_PY_IF)
-    install(TARGETS ${libname} DESTINATION lib/)
-
-    if(${LAMMPS_VERSION_NUMBER} GREATER_EQUAL 20220324)
-      set(PLUGINNAME "dpplugin.so")
-      install(
-        CODE "execute_process( \
-        COMMAND ${CMAKE_COMMAND} -E make_directory \
-		${CMAKE_INSTALL_PREFIX}/lib/${libname}/   \
-        )")
-      install(
-        CODE "execute_process( \
-        COMMAND ${CMAKE_COMMAND} -E create_symlink \
-		../${CMAKE_SHARED_MODULE_PREFIX}${libname}${CMAKE_SHARED_MODULE_SUFFIX} \
-        ${CMAKE_INSTALL_PREFIX}/lib/${libname}/${PLUGINNAME}   \
-        )")
-    endif()
-  endif(BUILD_PY_IF)
-
 else()
-  message(STATUS "disable LAMMPS plugin mode")
+  target_link_libraries(deepmd_lmp_objects PRIVATE ${LIB_DEEPMD_CC})
+  target_compile_definitions(deepmd_lmp_objects PRIVATE DP_USE_CXX_API)
+endif()
+
+# Consume compile requirements transitively without linking another copy of a
+# runtime that the LAMMPS process already provides.
+function(deepmd_plugin_compile_requirements dependency)
+  target_include_directories(
+    deepmd_lmp_objects SYSTEM
+    PRIVATE "$<TARGET_PROPERTY:${dependency},INTERFACE_INCLUDE_DIRECTORIES>")
+  foreach(prop IN ITEMS COMPILE_DEFINITIONS COMPILE_OPTIONS COMPILE_FEATURES)
+    set_property(
+      TARGET deepmd_lmp_objects
+      APPEND
+      PROPERTY ${prop} "$<TARGET_PROPERTY:${dependency},INTERFACE_${prop}>")
+  endforeach()
+endfunction()
+
+# MPI symbols resolve against the host. Serial hosts use the same STUBS headers
+# even when MPI is present on the build machine.
+if(NOT DEFINED host_BUILD_MPI)
+  set(host_BUILD_MPI "${MPI_CXX_FOUND}")
+endif()
+if(host_BUILD_MPI)
+  if(NOT MPI_CXX_FOUND)
+    message(FATAL_ERROR "The selected LAMMPS host requires MPI C++ headers")
+  endif()
+  if(host_MPI_CXX_HEADER_DIR AND MPI_CXX_HEADER_DIR)
+    file(REAL_PATH "${host_MPI_CXX_HEADER_DIR}" host_mpi)
+    file(REAL_PATH "${MPI_CXX_HEADER_DIR}" plugin_mpi)
+    if(NOT host_mpi STREQUAL plugin_mpi)
+      message(
+        FATAL_ERROR
+          "LAMMPS uses MPI headers in ${host_mpi}, plugin uses ${plugin_mpi}")
+    endif()
+  endif()
+  deepmd_plugin_compile_requirements(MPI::MPI_CXX)
+  target_compile_definitions(deepmd_lmp_objects
+                             PRIVATE ${host_MPI_CXX_COMPILE_DEFINITIONS})
+  if(host_LAMMPS_LONGLONG_TO_LONG)
+    target_compile_definitions(deepmd_lmp_objects
+                               PRIVATE LAMMPS_LONGLONG_TO_LONG)
+  endif()
+else()
+  target_include_directories(deepmd_lmp_objects PRIVATE "${lmp_src}/STUBS")
+endif()
+if(host_LAMMPS_SIZES)
+  string(TOUPPER "${host_LAMMPS_SIZES}" sizes)
+  target_compile_definitions(deepmd_lmp_objects PRIVATE LAMMPS_${sizes})
+endif()
+if(host_PKG_KSPACE AND host_FFT_SINGLE)
+  target_compile_definitions(deepmd_lmp_objects PRIVATE FFT_SINGLE)
+endif()
+
+set(plugins)
+if(BUILD_PY_IF)
+  list(APPEND plugins deepmd_lmpplugin)
+endif()
+if(DEEPMD_INSTALL_SDK OR NOT BUILD_PY_IF)
+  list(APPEND plugins deepmd_lmp)
+endif()
+foreach(plugin IN LISTS plugins)
+  add_library(${plugin} MODULE)
+  deepmd_target_defaults(${plugin})
+  target_link_libraries(${plugin} PRIVATE deepmd_lmp_objects)
+  if(APPLE)
+    target_link_options(${plugin} PRIVATE "LINKER:-undefined,dynamic_lookup")
+    deepmd_set_client_rpath(${plugin} "@loader_path" "@loader_path/..")
+  else()
+    # $ORIGIN can be lib or the autoload link's directory lib/deepmd_lmp.
+    deepmd_set_client_rpath(${plugin} "$ORIGIN" "$ORIGIN/..")
+  endif()
+endforeach()
+
+if(DEEPMD_LAMMPS_KOKKOS)
+  include(kokkos.cmake)
+endif()
+
+if(BUILD_PY_IF)
+  install(
+    TARGETS deepmd_lmpplugin
+    DESTINATION deepmd/lib
+    COMPONENT python)
+endif()
+if(DEEPMD_INSTALL_SDK)
+  install(
+    TARGETS deepmd_lmp
+    DESTINATION lib
+    ${DEEPMD_SDK_COMPONENT})
+  if(LAMMPS_VERSION_NUMBER GREATER_EQUAL 20220324)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/deepmd_lmp")
+    set(autoload "${CMAKE_CURRENT_BINARY_DIR}/deepmd_lmp/dpplugin.so")
+    file(
+      CREATE_LINK
+      "../${CMAKE_SHARED_MODULE_PREFIX}deepmd_lmp${CMAKE_SHARED_MODULE_SUFFIX}"
+      "${autoload}" SYMBOLIC)
+    install(
+      FILES "${autoload}"
+      DESTINATION lib/deepmd_lmp
+      ${DEEPMD_SDK_COMPONENT})
+  endif()
 endif()

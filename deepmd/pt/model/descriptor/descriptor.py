@@ -17,17 +17,17 @@ from typing_extensions import (
     Self,
 )
 
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
+)
 from deepmd.pt.model.network.network import (
     TypeEmbedNet,
-)
-from deepmd.pt.utils import (
-    env,
 )
 from deepmd.pt.utils.env_mat_stat import (
     EnvMatStatSe,
 )
-from deepmd.utils.env_mat_stat import (
-    StatItem,
+from deepmd.pt_expt.runtime import (
+    env,
 )
 from deepmd.utils.path import (
     DPPath,

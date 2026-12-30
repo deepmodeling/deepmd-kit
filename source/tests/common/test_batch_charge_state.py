@@ -2,7 +2,7 @@
 """The batch boundary rejects a charge state no embedding row answers.
 
 Every backend reads its training batches through
-:func:`deepmd.dpmodel.utils.batch.normalize_batch`, whatever data system
+:func:`deepmd.dpmodel.batch.normalize_batch`, whatever data system
 produced them, and the charge and multiplicity gathers behind the condition
 are unguarded. A value that names no table row therefore has to fail here, on
 the numpy batch, rather than be truncated onto a neighbouring row inside the
@@ -17,11 +17,11 @@ from pathlib import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils.batch import (
-    normalize_batch,
-)
-from deepmd.utils.data import (
+from deepmd.data.reader import (
     DeepmdData,
+)
+from deepmd.dpmodel.batch import (
+    normalize_batch,
 )
 
 #: Conditions that address no table row, with the value each one violates.

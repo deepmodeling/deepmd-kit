@@ -14,15 +14,15 @@ from deepmd.dpmodel.fitting import (
 from deepmd.dpmodel.model.ener_model import (
     EnergyModel,
 )
-from deepmd.dpmodel.utils.exclude_mask import (
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     apply_pair_exclusion,
     build_neighbor_graph,
     from_dense_quartet,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 
@@ -33,22 +33,6 @@ def _atomic_model(sel=(30,), **kw):
     )
     ft = InvarFitting("energy", 2, ds.get_dim_out(), 1, mixed_types=True)
     return DPAtomicModel(ds, ft, type_map=["a", "b"])
-
-
-def test_forward_atomic_graph_matches_dense():
-    rng = np.random.default_rng(0)
-    coord = rng.normal(size=(1, 5, 3)) * 1.5
-    atype = np.array([[0, 1, 0, 1, 0]], dtype=np.int64)
-    am = _atomic_model()
-    ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
-        coord, atype, 4.0, [30], mixed_types=True, box=None
-    )
-    dense = am.forward_atomic(ext_coord, ext_atype, nlist, mapping=mapping)
-    ng = from_dense_quartet(ext_coord, nlist, mapping)
-    graph = am.forward_atomic_graph(ng, atype.reshape(-1))
-    np.testing.assert_allclose(
-        graph["energy"], dense["energy"].reshape(-1, 1), rtol=1e-12, atol=1e-12
-    )
 
 
 def test_forward_atomic_graph_flat_shape_and_parity():
@@ -80,17 +64,15 @@ def test_forward_common_atomic_graph_matches_dense():
     dense = am.forward_common_atomic(ext_coord, ext_atype, nlist, mapping=mapping)
     ng = from_dense_quartet(ext_coord, nlist, mapping)
     graph = am.forward_common_atomic_graph(ng, atype.reshape(-1))
-    # graph returns flat (N,*); reshape dense (nf,nloc,*) -> flat for comparison
+    assert graph["energy"].shape == (5, 1)
+    assert graph["mask"].shape == (5,)
     for k in ("energy", "mask"):
         g_arr = np.asarray(graph[k])
         d_arr = np.asarray(dense[k]).reshape(g_arr.shape)
         np.testing.assert_allclose(g_arr, d_arr, rtol=1e-12, atol=1e-12)
 
 
-# ── Feature-flag parity matrix (Task 6) ──────────────────────────────────────
-
-
-def _ener_model(sel, type_one_side=False, exclude_types=None):
+def _ener_model(sel: list[int], type_one_side: bool = False) -> EnergyModel:
     ds = DescrptDPA1(
         rcut=4.0,
         rcut_smth=0.5,
@@ -98,15 +80,20 @@ def _ener_model(sel, type_one_side=False, exclude_types=None):
         ntypes=2,
         attn_layer=0,
         type_one_side=type_one_side,
-        exclude_types=exclude_types or [],
     )
     ft = InvarFitting("energy", 2, ds.get_dim_out(), 1, mixed_types=True)
     return EnergyModel(ds, ft, type_map=["a", "b"])
 
 
-@pytest.mark.parametrize("virtual", [False, True])  # one local atype == -1
-@pytest.mark.parametrize("type_one_side", [False, True])  # tebd concat content
-@pytest.mark.parametrize("nf", [1, 2])  # single- and multi-frame
+@pytest.mark.parametrize(
+    "virtual,type_one_side,nf",
+    [
+        (False, False, 1),
+        (False, True, 2),
+        (True, False, 2),
+        (True, True, 1),
+    ],
+)
 def test_graph_matches_dense_over_flags(virtual, type_one_side, nf):
     rng = np.random.default_rng(2)
     nloc = 6
@@ -124,12 +111,6 @@ def test_graph_matches_dense_over_flags(virtual, type_one_side, nf):
         )
     if virtual:
         assert int(np.asarray(g["mask"])[0, -1]) == 0  # virtual atom masked
-
-
-def test_descriptor_exclude_types_is_graph_eligible():
-    """Descriptor-level exclude_types (Task 3): uses_graph_lower() is True."""
-    m = _ener_model([30], exclude_types=[(0, 1)])
-    assert m.atomic_model.descriptor.uses_graph_lower() is True
 
 
 def test_model_pair_exclude_types_graph_matches_dense():
@@ -234,7 +215,7 @@ def test_model_pair_exclude_applied_at_build_not_in_dense_lower():
     ``pair_exclude_types`` RAISES. Folding exclusion in at BUILD is correct and
     changes the output.
     """
-    from deepmd.dpmodel.utils.nlist import (
+    from deepmd.dpmodel.neighbor.nlist import (
         apply_pair_exclusion_nlist,
         extend_input_and_build_neighbor_list,
     )
@@ -354,20 +335,6 @@ def test_graph_matches_dense_with_atom_exclude():
     assert np.all(g_mask[0, type0_indices] == 0), (
         "excluded type-0 atoms must have mask==0"
     )
-
-
-def test_forward_common_atomic_graph_flat_shape():
-    rng = np.random.default_rng(1)
-    coord = rng.normal(size=(1, 5, 3)) * 1.5
-    atype = np.array([[0, 1, 0, 1, 0]], dtype=np.int64)
-    am = _atomic_model()
-    ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
-        coord, atype, 4.0, [30], mixed_types=True, box=None
-    )
-    ng = from_dense_quartet(ext_coord, nlist, mapping)
-    out = am.forward_common_atomic_graph(ng, atype.reshape(-1))
-    assert out["energy"].shape == (5, 1)  # flat (N, 1)
-    assert out["mask"].shape == (5,)  # flat (N,)
 
 
 def test_graph_nloc1_unravel_shapes():

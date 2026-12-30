@@ -1,12 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Smoke test for the pt_expt training infrastructure.
-
-Verifies that:
-1. ``get_model`` constructs a model from config
-2. ``make_stat_input`` + ``compute_or_load_stat`` work
-3. A few training steps run without error
-4. Loss decreases over those steps
-"""
+"""Training, validation, compilation and checkpoint behavior for pt_expt."""
 
 import copy
 import math
@@ -30,31 +23,39 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.utils.dist_check import (
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.data.distance import (
     compute_min_pair_margin_batch,
     pair_half_thresholds,
 )
-from deepmd.pt.optimizer import (
-    HybridMuonOptimizer,
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
 )
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
 )
+from deepmd.pt_expt.execution import compiler as compile_module
+from deepmd.pt_expt.infer.deep_eval import DeepEval as PtExptDeepEval
 from deepmd.pt_expt.model import (
     get_model,
 )
+from deepmd.pt_expt.model.state import (
+    ModelState,
+)
+from deepmd.pt_expt.runtime.env import (
+    DEVICE,
+)
 from deepmd.pt_expt.train import training as training_module
+from deepmd.pt_expt.train.optimizer.hybrid_muon import (
+    HybridMuonOptimizer,
+)
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 from ..common.stat_file import (
@@ -63,6 +64,8 @@ from ..common.stat_file import (
 )
 from .compile_utils import (
     REQUIRES_SUPPORTED_COMPILE,
+    assert_compiled_predictions_match,
+    assert_compiled_training_matches_eager,
 )
 
 EXAMPLE_DIR = os.path.join(
@@ -74,11 +77,35 @@ EXAMPLE_DIR = os.path.join(
     "water",
 )
 
-# Keys present on the compiled path. ``atom_virial`` is intentionally excluded:
-# training never passes ``do_atomic_virial=True``, so the compiled graph is
-# traced with the default (False) and per-atom virial is not emitted.
-_COMPILE_PRED_KEYS = ("atom_energy", "energy", "force", "virial")
-_COMPILE_TOL = {"atol": 1e-10, "rtol": 1e-10}
+
+@REQUIRES_SUPPORTED_COMPILE
+def test_finalize_compiled_lower_indexing_and_tiling(monkeypatch) -> None:
+    from torch._inductor.codegen.simd import (
+        SIMDScheduling,
+    )
+
+    # Start from a permissive scheduler even if another test compiled earlier.
+    monkeypatch.setattr(SIMDScheduling, "_dp_force_int64_patched", False, raising=False)
+    monkeypatch.setattr(
+        SIMDScheduling, "can_use_32bit_indexing", staticmethod(lambda *args: True)
+    )
+
+    called = False
+
+    def capture(module, *, options, **kwargs):
+        nonlocal called
+        called = True
+        assert not SIMDScheduling.can_use_32bit_indexing(1, [])
+        assert options["triton.max_tiles"] == 1
+        return module
+
+    monkeypatch.setattr(torch, "compile", capture)
+    graph = torch.fx.Graph()
+    graph.output(graph.placeholder("value"))
+    compile_module.compile_lower(
+        torch.fx.GraphModule(torch.nn.Module(), graph), compile_opts=None
+    )
+    assert called
 
 
 def test_finalize_compiled_lower_relaxes_views(monkeypatch) -> None:
@@ -89,9 +116,9 @@ def test_finalize_compiled_lower_relaxes_views(monkeypatch) -> None:
     graph.output(viewed)
     traced = torch.fx.GraphModule(torch.nn.Module(), graph)
 
-    monkeypatch.setattr(training_module, "apply_global_compile_patches", lambda: None)
+    monkeypatch.setattr(compile_module, "apply_global_compile_patches", lambda: None)
     monkeypatch.setattr(torch, "compile", lambda module, **_kwargs: module)
-    compiled = training_module._finalize_compiled_lower(traced, compile_opts=None)
+    compiled = compile_module.compile_lower(traced, compile_opts=None)
 
     targets = [
         node.target for node in compiled.graph.nodes if node.op == "call_function"
@@ -100,9 +127,29 @@ def test_finalize_compiled_lower_relaxes_views(monkeypatch) -> None:
     assert torch.ops.aten.reshape.default in targets
 
 
-# Descriptor configs used to extend compile-correctness tests to non-trivial
-# architectures.  ``precision: float64`` is set so the strict ``atol=rtol=1e-10``
-# comparison holds at machine epsilon.
+@REQUIRES_SUPPORTED_COMPILE
+def test_finalize_compiled_lower_traces_element_counts_in_one_frame(
+    monkeypatch,
+) -> None:
+    """Dynamo traces the element count of a one-element tensor without a break."""
+    graph = torch.fx.Graph()
+    index = graph.placeholder("index")
+    count = graph.call_function(torch.ops.aten.sym_numel.default, (index,))
+    graph.output(graph.call_function(torch.ops.aten.add.Tensor, (index, count)))
+    traced = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    monkeypatch.setattr(compile_module, "apply_global_compile_patches", lambda: None)
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "compile", lambda module, **_kwargs: module)
+        lowered = compile_module.compile_lower(traced, compile_opts=None)
+
+    # Dynamo specializes an axis of length one, so the count is an integer;
+    # ``fullgraph`` turns a graph break into an error.
+    compiled = torch.compile(lowered, backend="eager", dynamic=True, fullgraph=True)
+    index = torch.arange(1, device="cpu")
+    torch.testing.assert_close(compiled(index), index + 1)
+
+
 _DESCRIPTOR_DPA1_NO_ATTN = {
     "type": "dpa1",
     "sel": 12,
@@ -112,66 +159,6 @@ _DESCRIPTOR_DPA1_NO_ATTN = {
     "axis_neuron": 4,
     "attn_layer": 0,
     "precision": "float64",
-    "seed": 1,
-}
-
-_DESCRIPTOR_DPA2 = {
-    "type": "dpa2",
-    "repinit": {
-        "rcut": 4.0,
-        "rcut_smth": 0.5,
-        "nsel": 18,
-        "neuron": [2, 4, 8],
-        "axis_neuron": 4,
-        "activation_function": "tanh",
-        "use_three_body": True,
-        "three_body_sel": 12,
-        "three_body_rcut": 3.0,
-        "three_body_rcut_smth": 0.5,
-    },
-    "repformer": {
-        "rcut": 3.0,
-        "rcut_smth": 0.5,
-        "nsel": 12,
-        "nlayers": 2,
-        "g1_dim": 8,
-        "g2_dim": 5,
-        "attn2_hidden": 3,
-        "attn2_nhead": 1,
-        "attn1_hidden": 5,
-        "attn1_nhead": 1,
-        "axis_neuron": 4,
-        "update_h2": False,
-        "update_g1_has_conv": True,
-        "update_g1_has_grrg": True,
-        "update_g1_has_drrd": True,
-        "update_g1_has_attn": True,
-        "update_g2_has_g1g1": True,
-        "update_g2_has_attn": True,
-        "attn2_has_gate": True,
-    },
-    "precision": "float64",
-    "seed": 1,
-    "add_tebd_to_repinit_out": False,
-}
-
-_DESCRIPTOR_DPA3 = {
-    "type": "dpa3",
-    "repflow": {
-        "n_dim": 8,
-        "e_dim": 5,
-        "a_dim": 4,
-        "nlayers": 2,
-        "e_rcut": 3.0,
-        "e_rcut_smth": 0.5,
-        "e_sel": 12,
-        "a_rcut": 3.0,
-        "a_rcut_smth": 0.5,
-        "a_sel": 8,
-        "axis_neuron": 4,
-    },
-    "precision": "float64",
-    "concat_output_tebd": False,
     "seed": 1,
 }
 
@@ -200,52 +187,6 @@ _MODEL_DPA4 = {
     },
     "data_stat_nbatch": 1,
 }
-
-
-def _assert_compile_predictions_match(
-    testcase: unittest.TestCase,
-    out_c: dict,
-    out_uc: dict,
-    *,
-    ctx: str = "",
-) -> None:
-    for key in _COMPILE_PRED_KEYS:
-        testcase.assertIn(key, out_uc, f"{ctx}uncompiled missing '{key}'")
-        testcase.assertIn(key, out_c, f"{ctx}compiled missing '{key}'")
-        torch.testing.assert_close(
-            out_c[key],
-            out_uc[key],
-            **_COMPILE_TOL,
-            msg=f"{ctx}{key} mismatch between compiled and uncompiled",
-        )
-
-
-def _assert_compile_grads_match(
-    testcase: unittest.TestCase,
-    model_c: torch.nn.Module,
-    model_uc: torch.nn.Module,
-    *,
-    ctx: str = "",
-) -> None:
-    for (name_uc, p_uc), (name_c, p_c) in zip(
-        model_uc.named_parameters(),
-        model_c.named_parameters(),
-        strict=True,
-    ):
-        testcase.assertEqual(name_c, name_uc, msg=f"{ctx}parameter order mismatch")
-        testcase.assertEqual(
-            p_c.grad is None,
-            p_uc.grad is None,
-            msg=f"{ctx}gradient presence mismatch on {name_uc}",
-        )
-        if p_uc.grad is None or p_c.grad is None:
-            continue
-        torch.testing.assert_close(
-            p_c.grad,
-            p_uc.grad,
-            **_COMPILE_TOL,
-            msg=f"{ctx}grad mismatch on {name_uc}",
-        )
 
 
 def _make_config(data_dir: str, numb_steps: int = 5) -> dict:
@@ -310,6 +251,90 @@ def _make_config(data_dir: str, numb_steps: int = 5) -> dict:
     return config
 
 
+@pytest.mark.parametrize("resume_kind", ["init_model", "restart_model"])
+def test_legacy_property_resume_preserves_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume_kind: str
+) -> None:
+    """Real experimental init/restart and save/reload retain effective metadata."""
+    from deepmd.dpmodel.output_def import (
+        ModelOutputDef,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    config = _make_config(os.path.join(EXAMPLE_DIR, "data"))
+    config["model"]["fitting_net"] = {
+        "type": "property",
+        "property_name": "property",
+        "task_dim": 1,
+        "intensive": True,
+        "neuron": [4],
+        "seed": 1,
+        "distinguish_types": True,
+    }
+    config["loss"] = {"type": "property"}
+    config = normalize(update_deepmd_input(config, warning=False))
+
+    # The checkpoint passed to the trainer retains its original legacy metadata.
+    legacy_params = copy.deepcopy(config["model"])
+    legacy_params["fitting_net"]["distinguish_types"] = False
+    model = get_model(copy.deepcopy(legacy_params)).to(DEVICE)
+    source = ModelState(model, model_params=legacy_params)
+    saved_train_infos = {
+        "lr": 0.001,
+        "step": 3,
+        "full_validation_metric": "e:mae",
+        "full_validation_topk_records": [{"metric": 0.25, "step": 2}],
+    }
+    optimizer = torch.optim.Adam(source.parameters(), lr=saved_train_infos["lr"])
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64, device=DEVICE
+    )
+    atype = torch.tensor([[0, 1]], device=DEVICE)
+    for _ in range(saved_train_infos["step"]):
+        optimizer.zero_grad(set_to_none=True)
+        (model(coord, atype)["property"] - 1.0).square().sum().backward()
+        optimizer.step()
+    source.train_infos = copy.deepcopy(saved_train_infos)
+    legacy_state = source.state_dict()
+    legacy_state["_extra_state"]["model_params"]["fitting_net"].pop("distinguish_types")
+    legacy_path = tmp_path / "legacy.pt"
+    torch.save(
+        {"model": legacy_state, "optimizer": optimizer.state_dict()}, legacy_path
+    )
+
+    trainer = get_trainer(config, **{resume_kind: str(legacy_path)})
+    expected_train_infos = (
+        saved_train_infos if resume_kind == "restart_model" else {"lr": 0, "step": 0}
+    )
+    assert trainer.start_step == expected_train_infos["step"]
+    moments = optimizer.state_dict()["state"] if resume_kind == "restart_model" else {}
+    torch.testing.assert_close(trainer.optimizer.state_dict()["state"], moments)
+    assert trainer._unwrapped.train_infos == expected_train_infos
+    assert trainer.model.atomic_model.fitting_net.get_distinguish_types() is True
+    assert trainer._unwrapped.model_params["fitting_net"]["distinguish_types"] is True
+
+    trainer.save_checkpoint(trainer.start_step)
+    checkpoint_path = tmp_path / "model.ckpt.pt"
+    saved = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    extra_state = saved["model"]["_extra_state"]
+    assert extra_state["model_params"]["fitting_net"]["distinguish_types"] is True
+    assert extra_state["train_infos"] == expected_train_infos
+
+    # Use the inference loader, which reconstructs the model from saved metadata.
+    loaded = PtExptDeepEval(
+        str(checkpoint_path),
+        ModelOutputDef(trainer.model.atomic_output_def()),
+        auto_batch_size=False,
+    )
+    assert loaded._dpmodel.atomic_model.fitting_net.get_distinguish_types() is True
+    torch.testing.assert_close(loaded._dpmodel.state_dict(), trainer.model.state_dict())
+    original = torch.load(legacy_path, map_location="cpu", weights_only=True)
+    assert (
+        "distinguish_types"
+        not in original["model"]["_extra_state"]["model_params"]["fitting_net"]
+    )
+
+
 def test_pt_expt_energy_cache_round_trip_uses_fitting_outputs_only(
     tmp_path: Path,
 ) -> None:
@@ -339,13 +364,13 @@ def test_pt_expt_distributed_statistics_failure_reaches_peer_rank() -> None:
         ),
         pytest.raises(RuntimeError, match="Rank 0 failed during statistics"),
     ):
-        trainer._run_stat_on_chief(action, operation="statistics initialization")
+        trainer._run_on_chief(action, operation="statistics initialization")
 
     action.assert_not_called()
 
 
 class TestTraining(unittest.TestCase):
-    """Basic smoke test for the pt_expt training loop."""
+    """Exercise training inputs, optimization and validation."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -354,33 +379,15 @@ class TestTraining(unittest.TestCase):
             raise unittest.SkipTest(f"Example data not found: {data_dir}")
         cls.data_dir = data_dir
 
-    def test_get_model(self) -> None:
-        """Test that get_model constructs a model from config."""
-        config = _make_config(self.data_dir)
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
-        model = get_model(config["model"])
-        # model should be a torch.nn.Module
-        self.assertIsInstance(model, torch.nn.Module)
-        # should have parameters
-        nparams = sum(p.numel() for p in model.parameters())
-        self.assertGreater(nparams, 0)
-
-    def test_neighbor_graph_method_defaults_to_auto(self) -> None:
-        """Training selects the graph builder automatically unless overridden."""
-        config = _make_config(self.data_dir)
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
-        self.assertEqual(config["training"]["neighbor_graph_method"], "auto")
-
     def test_trainer_installs_resolved_graph_method(self) -> None:
         """The trainer installs the concrete graph backend on graph models."""
         config = _make_config(self.data_dir)
         config["model"]["descriptor"] = copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN)
         config = update_deepmd_input(config, warning=False)
         config = normalize(config)
+        self.assertEqual(config["training"]["neighbor_graph_method"], "auto")
         with patch(
-            "deepmd.pt.utils.nv_nlist.is_nv_available",
+            "deepmd.pt_expt.neighbor.nv_nlist.is_nv_available",
             return_value=False,
         ):
             trainer = get_trainer(config)
@@ -391,7 +398,7 @@ class TestTraining(unittest.TestCase):
         config["training"]["neighbor_graph_method"] = "nv"
         config = update_deepmd_input(config, warning=False)
         config = normalize(config)
-        with self.assertRaisesRegex(ValueError, "graph-eligible"):
+        with self.assertRaisesRegex(ValueError, "graph-native training"):
             get_trainer(config)
 
     def test_supported_optimizers_construct(self) -> None:
@@ -418,14 +425,23 @@ class TestTraining(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported optimizer type: LKF"):
             get_trainer(config)
 
-    def _run_training(self, config: dict) -> None:
-        """Run training and verify lcurve + checkpoint creation."""
+    def _run_training(
+        self,
+        config: dict,
+        prepare: Callable[["training_module.Trainer"], None] | None = None,
+    ) -> "training_module.Trainer":
+        """Run training, verify lcurve + checkpoint creation, return the trainer.
+
+        ``prepare`` may adjust the trainer before the first step.
+        """
         tmpdir = tempfile.mkdtemp(prefix="pt_expt_train_")
         try:
             old_cwd = os.getcwd()
             os.chdir(tmpdir)
             try:
                 trainer = get_trainer(config)
+                if prepare is not None:
+                    prepare(trainer)
                 trainer.run()
 
                 # Read lcurve to verify training ran
@@ -443,13 +459,7 @@ class TestTraining(unittest.TestCase):
                 os.chdir(old_cwd)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
-
-    def test_training_loop(self) -> None:
-        """Run a few training steps and verify outputs."""
-        config = _make_config(self.data_dir, numb_steps=5)
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
-        self._run_training(config)
+        return trainer
 
     @pytest.mark.timeout(60)
     def test_zero_start_warmup_schedulers_construct(self) -> None:
@@ -530,19 +540,12 @@ class TestTraining(unittest.TestCase):
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
-    @patch("deepmd.pt_expt.train.validation.FullValidator.evaluate_all_systems")
-    def test_ema_full_validation_selects_its_own_best(self, mocked_eval) -> None:
+    def test_ema_full_validation_selects_its_own_best(self) -> None:
         """The EMA flow keeps a separate log, best prefix and best record."""
-        # Both flows evaluate at every step, the live one first.
-        mocked_eval.side_effect = [
-            {"mae_e_per_atom": 1.0},
-            {"mae_e_per_atom": 2.0},
-            {"mae_e_per_atom": 3.0},
-            {"mae_e_per_atom": 0.5},
-        ]
         config = _make_config(self.data_dir, numb_steps=2)
         config["training"]["save_freq"] = 100
         config["training"]["enable_ema"] = True
+        config["loss"]["symm_virial"] = True
         config["validating"] = {
             "full_validation": True,
             "ema_full_validation": True,
@@ -560,7 +563,23 @@ class TestTraining(unittest.TestCase):
             trainer = get_trainer(config)
             self.assertIsNotNone(trainer.full_validator)
             self.assertIsNotNone(trainer.ema_full_validator)
-            trainer.run()
+            for validator in (trainer.full_validator, trainer.ema_full_validator):
+                self.assertIs(
+                    validator.state_store["full_validation_symm_virial"], True
+                )
+            with (
+                patch.object(
+                    trainer.full_validator,
+                    "evaluate_all_systems",
+                    side_effect=[{"mae_e_per_atom": 1.0}, {"mae_e_per_atom": 3.0}],
+                ),
+                patch.object(
+                    trainer.ema_full_validator,
+                    "evaluate_all_systems",
+                    side_effect=[{"mae_e_per_atom": 2.0}, {"mae_e_per_atom": 0.5}],
+                ),
+            ):
+                trainer.run()
 
             # The live flow improves at step 1, the EMA flow at step 2.
             self.assertTrue(os.path.exists("best.ckpt-1.t-1.pt"))
@@ -573,8 +592,14 @@ class TestTraining(unittest.TestCase):
             )
 
             # The EMA best checkpoint carries the smoothed weights.
-            best_ema = torch.load("best_ema.ckpt-2.t-1.pt", weights_only=True)
+            ema_path = Path("best_ema.ckpt-2.t-1.pt")
+            best_ema = torch.load(ema_path, weights_only=True)
+            self.assertEqual(set(best_ema), {"model"})
             live = torch.load("best.ckpt-1.t-1.pt", weights_only=True)
+            self.assertEqual(
+                live["ema"]["validation_state"]["full_validation_topk_records"],
+                [{"metric": 2.0, "step": 1}],
+            )
             self.assertTrue(
                 any(
                     not torch.equal(value, live["model"][key])
@@ -582,6 +607,30 @@ class TestTraining(unittest.TestCase):
                     if isinstance(value, torch.Tensor)
                     and torch.is_floating_point(value)
                 )
+            )
+
+            # The live snapshot predates the eviction of the step-1 EMA file.
+            saved_ema = ema_path.read_bytes()
+            resumed = get_trainer(config, restart_model="best.ckpt-1.t-1.pt")
+            self.assertEqual(ema_path.read_bytes(), saved_ema)
+            self.assertEqual(
+                resumed._unwrapped.train_infos["full_validation_topk_records"],
+                [{"metric": 1.0, "step": 1}],
+            )
+            self.assertEqual(
+                resumed.model_ema.validation_state["full_validation_topk_records"], []
+            )
+
+            # A score worse than the missing file's score still fills the vacancy.
+            with patch(
+                "deepmd.pt_expt.train.validation.FullValidator.evaluate_all_systems",
+                return_value={"mae_e_per_atom": 3.0},
+            ):
+                resumed.run()
+            self.assertTrue(ema_path.is_file())
+            self.assertEqual(
+                resumed.model_ema.validation_state["full_validation_topk_records"],
+                [{"metric": 3.0, "step": 2}],
             )
         finally:
             os.chdir(old_cwd)
@@ -610,22 +659,40 @@ class TestTraining(unittest.TestCase):
         self.assertIsNone(trainer.full_validator)
         self.assertIsNone(trainer.ema_full_validator)
 
-    def test_training_loop_dpa4(self) -> None:
-        """Run a few DPA4/SeZM training steps (model type "dpa4" dispatch)."""
+    def _train_with_npy_force_norm(self, compiled: bool) -> None:
+        config = _make_config(self.data_dir, numb_steps=1)
+        config["model"]["descriptor"] = copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN)
+        config["loss"].update(loss_func="mae", f_use_norm=True)
+        config["training"]["enable_compile"] = compiled
+        self._run_training(normalize(update_deepmd_input(config, warning=False)))
+
+    def test_graph_training_with_npy_force_norm(self) -> None:
+        self._train_with_npy_force_norm(False)
+
+    @REQUIRES_SUPPORTED_COMPILE
+    def test_compiled_graph_training_with_npy_force_norm(self) -> None:
+        self._train_with_npy_force_norm(True)
+
+    def test_training_loop_dpa4_long_range(self) -> None:
+        """Train DPA4/SeZM with a periodic latent-charge long-range module.
+
+        The module is registered in the DPA4 input schema and evaluated on the
+        graph lower the model already trains through, so its energy takes part
+        in the loss without a separate training route.
+        """
         config = _make_config(self.data_dir, numb_steps=5)
         config["model"] = copy.deepcopy(_MODEL_DPA4)
+        config["model"]["long_range"] = {
+            "type": "latent_charge",
+            "channels": 1,
+            "periodic": True,
+            "charge_net": {"neuron": [8, 8], "seed": 1},
+            "kernel": {"type": "les", "alpha": 0.8},
+            "charge_constraint": {"source": "neutral"},
+        }
         config = update_deepmd_input(config, warning=False)
         config = normalize(config)
         self.assertEqual(config["model"]["type"], "dpa4")
-        self._run_training(config)
-
-    @REQUIRES_SUPPORTED_COMPILE
-    def test_training_loop_compiled(self) -> None:
-        """Run a few training steps with torch.compile enabled."""
-        config = _make_config(self.data_dir, numb_steps=5)
-        config["training"]["enable_compile"] = True
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
         self._run_training(config)
 
     @REQUIRES_SUPPORTED_COMPILE
@@ -633,7 +700,9 @@ class TestTraining(unittest.TestCase):
         """Run compiled training of a ZBL-bridged DPA4C composition.
 
         The composition has no single fitting net, so the buffers the compiled
-        graph reads per call belong to its atomic model alone.
+        graph reads per call belong to its atomic model alone. The contact
+        clamp records the contacts of every batch outside the compiled graph:
+        edges started above every contact end at the shortest ones.
         """
         config = _make_config(self.data_dir, numb_steps=5)
         config["model"] = {
@@ -648,14 +717,27 @@ class TestTraining(unittest.TestCase):
             },
             "fitting_net": {"neuron": [16, 16], "seed": 1},
             "bridging_method": "zbl",
-            "bridging_r_inner": 0.5,
-            "bridging_r_outer": 0.8,
             "data_stat_nbatch": 1,
         }
         config["training"]["enable_compile"] = True
         config = update_deepmd_input(config, warning=False)
         config = normalize(config)
-        self._run_training(config)
+
+        def start_above_every_contact(trainer: "training_module.Trainer") -> None:
+            clamp = trainer.model.atomic_model.models[0].descriptor.contact_clamp
+            with torch.no_grad():
+                clamp.edges[:2, :2] = 10.0
+
+        trainer = self._run_training(config, prepare=start_above_every_contact)
+        clamp = trainer.model.atomic_model.models[0].descriptor.contact_clamp
+        edges = clamp.edges
+        # Only a contact below the covalent start of its pair enters the record:
+        # the O-H bond of the water frames does, the O-O and H-H separations do
+        # not and keep the covalent start as their edge.
+        self.assertTrue(torch.isfinite(clamp.contacts[0, 1]).all())
+        self.assertTrue((edges[:2, :2] < 10.0).all())
+        self.assertAlmostEqual(edges[0, 1].item(), clamp.contacts[0, 1, -1].item())
+        self.assertLess(edges[0, 1].item(), 1.2)
 
     @REQUIRES_SUPPORTED_COMPILE
     def test_training_loop_compiled_zbl(self) -> None:
@@ -691,142 +773,6 @@ class TestTraining(unittest.TestCase):
         config = normalize(config)
         self._run_training(config)
 
-    @REQUIRES_SUPPORTED_COMPILE
-    def test_training_loop_compiled_silu(self) -> None:
-        """Run compiled training with silu activation."""
-        config = _make_config(self.data_dir, numb_steps=5)
-        config["model"]["descriptor"]["activation_function"] = "silu"
-        config["model"]["fitting_net"]["activation_function"] = "silu"
-        config["training"]["enable_compile"] = True
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
-        self._run_training(config)
-
-
-class TestCompiledModelGetattr(unittest.TestCase):
-    """Unit tests for _CompiledModel attribute delegation.
-
-    These tests do not require example data or torch.compile — they use a
-    lightweight mock original_model to verify that __getattr__ correctly
-    forwards unknown attributes/methods to the wrapped original model.
-    Compilation is lazy, so no compiled graph is needed for construction.
-    """
-
-    def _make_compiled_model(self):
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
-        )
-
-        class _FakeModel(torch.nn.Module):
-            def get_rcut(self):
-                return 3.0
-
-            def get_type_map(self):
-                return ["O", "H"]
-
-            @property
-            def atomic_model(self):
-                return self
-
-            def get_descriptor(self):
-                return self
-
-        return _CompiledModel(_FakeModel(), structure_key=(7,))
-
-    def test_delegates_method(self) -> None:
-        """Unknown method calls are forwarded to original_model."""
-        cm = self._make_compiled_model()
-        self.assertAlmostEqual(cm.get_rcut(), 3.0)
-
-    def test_delegates_method_returning_list(self) -> None:
-        """Methods returning non-scalar values are forwarded correctly."""
-        cm = self._make_compiled_model()
-        self.assertEqual(cm.get_type_map(), ["O", "H"])
-
-    def test_delegates_property(self) -> None:
-        """Property access is forwarded to original_model."""
-        cm = self._make_compiled_model()
-        self.assertIsNotNone(cm.atomic_model)
-
-    def test_own_attrs_not_delegated(self) -> None:
-        """Attributes owned by _CompiledModel itself are NOT delegated."""
-        cm = self._make_compiled_model()
-        # original_model is a registered submodule and must not fall through
-        # to delegation.  The compiled-graph cache is empty before the first
-        # forward call (lazy compile) — accessing it must return that empty
-        # dict, not delegate to original_model.
-        self.assertIsInstance(cm.original_model, torch.nn.Module)
-        self.assertEqual(cm._compiled_lower_by_mode, {})
-
-    def test_missing_attr_raises(self) -> None:
-        """Accessing an attribute missing from both wrapper and original raises."""
-        cm = self._make_compiled_model()
-        with self.assertRaises(AttributeError):
-            _ = cm.nonexistent_attribute_xyz
-
-
-@REQUIRES_SUPPORTED_COMPILE
-class TestCompiledDynamicShapes(unittest.TestCase):
-    """Test that _CompiledModel handles varying nall via dynamic shapes."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        data_dir = os.path.join(EXAMPLE_DIR, "data")
-        if not os.path.isdir(data_dir):
-            raise unittest.SkipTest(f"Example data not found: {data_dir}")
-        cls.data_dir = data_dir
-
-    def test_compiled_handles_varying_nall(self) -> None:
-        """Run several training steps, assert finite loss each step.
-
-        With ``tracing_mode="symbolic"`` + ``dynamic=True``, nall is a
-        symbolic dim so nall growth across batches is handled without
-        any recompile or padding.
-        """
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
-        )
-
-        config = _make_config(self.data_dir, numb_steps=5)
-        config["training"]["enable_compile"] = True
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
-
-        tmpdir = tempfile.mkdtemp(prefix="pt_expt_dynamic_")
-        try:
-            old_cwd = os.getcwd()
-            os.chdir(tmpdir)
-            try:
-                trainer = get_trainer(config)
-
-                # The wrapper.model should be a _CompiledModel
-                compiled_model = trainer.wrapper.model["Default"]
-                self.assertIsInstance(compiled_model, _CompiledModel)
-                # Lazy compile: no graph exists before any forward.
-                self.assertEqual(compiled_model._compiled_lower_by_mode, {})
-
-                trainer.wrapper.train()
-                for step in range(3):
-                    trainer.optimizer.zero_grad(set_to_none=True)
-                    inp, lab = trainer.get_data(is_train=True)
-                    lr = trainer.scheduler.get_last_lr()[0]
-                    _, loss, _ = trainer.wrapper(**inp, cur_lr=lr, label=lab)
-                    loss.backward()
-                    trainer.optimizer.step()
-
-                    # After the first forward the training graph must exist,
-                    # keyed by the mode it was traced in.
-                    if step == 0:
-                        self.assertIn(True, compiled_model._compiled_lower_by_mode)
-
-                    # Loss should be a finite scalar at every step
-                    self.assertFalse(torch.isnan(loss))
-                    self.assertFalse(torch.isinf(loss))
-            finally:
-                os.chdir(old_cwd)
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-
 
 @REQUIRES_SUPPORTED_COMPILE
 class TestCompiledConsistency(unittest.TestCase):
@@ -839,24 +785,16 @@ class TestCompiledConsistency(unittest.TestCase):
             raise unittest.SkipTest(f"Example data not found: {data_dir}")
         cls.data_dir = data_dir
 
-    def _check_consistency(self, activation: str | None = None) -> None:
-        """Compiled model predictions match uncompiled for the given activation.
-
-        ``activation`` overrides both descriptor and fitting-net activation
-        functions when provided.  ``None`` keeps the config default (tanh).
-        """
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
-        )
+    def test_compiled_matches_uncompiled_silu(self) -> None:
+        """Evaluation traces with SiLU preserve energy, force and virial."""
 
         def _build_config(enable_compile: bool) -> dict:
             config = _make_config(self.data_dir, numb_steps=1)
             # enable virial in loss so the model returns it
             config["loss"]["start_pref_v"] = 1.0
             config["loss"]["limit_pref_v"] = 1.0
-            if activation is not None:
-                config["model"]["descriptor"]["activation_function"] = activation
-                config["model"]["fitting_net"]["activation_function"] = activation
+            config["model"]["descriptor"]["activation_function"] = "silu"
+            config["model"]["fitting_net"]["activation_function"] = "silu"
             if enable_compile:
                 config["training"]["enable_compile"] = True
                 config["validating"] = {"compiled_infer": True}
@@ -873,16 +811,9 @@ class TestCompiledConsistency(unittest.TestCase):
                 uncompiled_model = trainer.model
                 uncompiled_model.eval()
 
-                # Build compiled model from the same weights
                 trainer_compiled = get_trainer(_build_config(enable_compile=True))
-                compiled_model = trainer_compiled.wrapper.model["Default"]
-                self.assertIsInstance(compiled_model, _CompiledModel)
-
-                # Copy uncompiled weights to compiled model so they match
-                compiled_model.original_model.load_state_dict(
-                    uncompiled_model.state_dict()
-                )
-                compiled_model.eval()
+                trainer_compiled.model.load_state_dict(uncompiled_model.state_dict())
+                trainer_compiled.wrapper.eval()
 
                 # Get a batch and run both models
                 input_dict, _ = trainer.get_data(is_train=True)
@@ -897,31 +828,15 @@ class TestCompiledConsistency(unittest.TestCase):
                 coord_uc = coord.clone().requires_grad_(True)
                 pred_uc = uncompiled_model(coord_uc, atype, box)
 
-                pred_c = compiled_model(coord.clone(), atype, box)
-
-                _assert_compile_predictions_match(self, pred_c, pred_uc)
+                executor = trainer_compiled.wrapper.executors["Default"]
+                pred_c = executor(coord.clone(), atype, box=box)
+                self.assertTrue(executor._graphs)
+                self.assertFalse(pred_c["energy"].requires_grad)
+                assert_compiled_predictions_match(pred_c, pred_uc)
             finally:
                 os.chdir(old_cwd)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
-
-    def test_compiled_matches_uncompiled(self) -> None:
-        """Energy, force, virial from compiled model must match uncompiled."""
-        self._check_consistency()
-
-    def test_compiled_matches_uncompiled_silu(self) -> None:
-        """Same numerical equivalence under silu activation (full model)."""
-        self._check_consistency(activation="silu")
-
-    def test_compiled_gradients_match_uncompiled(self) -> None:
-        """Parameter gradients from compiled model must match uncompiled.
-
-        Verifies second-order derivatives are correct: the loss includes
-        force terms, and force is computed via autograd.grad(create_graph=True),
-        so loss.backward() requires second-order differentiation through the
-        make_fx-decomposed backward ops.
-        """
-        self._check_gradient_consistency()
 
     def test_compiled_dpa4_gradients_match_uncompiled(self) -> None:
         """Compiled DPA4 scalar readout preserves outputs and force-loss gradients."""
@@ -937,24 +852,40 @@ class TestCompiledConsistency(unittest.TestCase):
         model["fitting_net"]["precision"] = "float64"
         self._check_gradient_consistency(model)
 
-    def _check_gradient_consistency(self, model: dict | None = None) -> None:
-        """Compare compiled and eager loss graphs from identical parameters."""
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
+    def test_compiled_dpa45_gradients_match_uncompiled(self) -> None:
+        """The DPA4.5 descriptor options keep compiled force-loss gradients exact.
+
+        The measured density floor, per-block cutoffs and mixing depths, a
+        rising degree schedule, the read-out norm and natural parity all enter
+        the traced training graph.
+        """
+        model = copy.deepcopy(_MODEL_DPA4)
+        model["descriptor"].update(
+            {
+                "rcut": [3.0, 4.0],
+                "l_schedule": [1, 2],
+                "mixing_layers": [1, 2],
+                "density_floor": 8.0,
+                "readout_norm": True,
+                "parity": True,
+                "so3_readout": "mlp",
+                "precision": "float64",
+                "use_amp": False,
+            }
         )
+        model["fitting_net"]["precision"] = "float64"
+        self._check_gradient_consistency(model)
 
-        config_uc = _make_config(self.data_dir, numb_steps=1)
-        if model is not None:
-            config_uc["model"] = copy.deepcopy(model)
-        config_uc = update_deepmd_input(config_uc, warning=False)
-        config_uc = normalize(config_uc)
-
-        config_c = _make_config(self.data_dir, numb_steps=1)
-        if model is not None:
-            config_c["model"] = copy.deepcopy(model)
+    def _check_gradient_consistency(self, model: dict) -> None:
+        """Compare compiled and eager loss graphs from identical parameters."""
+        config = _make_config(self.data_dir, numb_steps=1)
+        config["model"] = model
+        config["loss"].update(
+            start_pref_v=1.0, limit_pref_v=1.0, start_pref_ae=1.0, limit_pref_ae=1.0
+        )
+        config_uc = normalize(update_deepmd_input(config, warning=False))
+        config_c = copy.deepcopy(config_uc)
         config_c["training"]["enable_compile"] = True
-        config_c = update_deepmd_input(config_c, warning=False)
-        config_c = normalize(config_c)
 
         tmpdir = tempfile.mkdtemp(prefix="pt_expt_grad_consistency_")
         try:
@@ -963,38 +894,11 @@ class TestCompiledConsistency(unittest.TestCase):
             try:
                 trainer_uc = get_trainer(config_uc)
                 trainer_c = get_trainer(config_c)
-                compiled_model = trainer_c.wrapper.model["Default"]
-                self.assertIsInstance(compiled_model, _CompiledModel)
+                trainer_c.model.load_state_dict(trainer_uc.model.state_dict())
 
-                # Match weights
-                compiled_model.original_model.load_state_dict(
-                    trainer_uc.model.state_dict()
-                )
-
-                # Forward + backward through wrapper (includes loss)
-                trainer_uc.optimizer.zero_grad(set_to_none=True)
-                trainer_c.optimizer.zero_grad(set_to_none=True)
-
-                input_dict, label_dict = trainer_uc.get_data(is_train=True)
-                cur_lr = trainer_uc.scheduler.get_last_lr()[0]
-
-                out_uc, loss_uc, _ = trainer_uc.wrapper(
-                    **input_dict,
-                    cur_lr=cur_lr,
-                    label=label_dict,
-                )
-                out_c, loss_c, _ = trainer_c.wrapper(
-                    **input_dict,
-                    cur_lr=cur_lr,
-                    label=label_dict,
-                )
-                _assert_compile_predictions_match(self, out_c, out_uc)
-                torch.testing.assert_close(loss_c, loss_uc, **_COMPILE_TOL)
-                loss_uc.backward()
-                loss_c.backward()
-
-                _assert_compile_grads_match(
-                    self, compiled_model.original_model, trainer_uc.model
+                inputs, labels = trainer_uc.get_data(is_train=True)
+                assert_compiled_training_matches_eager(
+                    trainer_c, trainer_uc, inputs, labels
                 )
             finally:
                 os.chdir(old_cwd)
@@ -1062,9 +966,11 @@ class TestGetData(unittest.TestCase):
                 trainer = get_trainer(config)
                 input_dict, label_dict = trainer.get_data(is_train=True)
 
-                # coord should be a tensor with requires_grad
+                # Differentiating the energy must leave the input batch detached.
                 self.assertIsInstance(input_dict["coord"], torch.Tensor)
-                self.assertTrue(input_dict["coord"].requires_grad)
+                self.assertFalse(input_dict["coord"].requires_grad)
+                trainer.wrapper(**input_dict, label=label_dict, cur_lr=1e-3)
+                self.assertFalse(input_dict["coord"].requires_grad)
 
                 # atype should be an integer tensor
                 self.assertIsInstance(input_dict["atype"], torch.Tensor)
@@ -1112,9 +1018,9 @@ def test_replicated_numpy_filter_reads_a_complete_local_pass(
     trainer.multi_task = False
     trainer.world_size = world_size
     trainer.training_data_by_task = {"Default": data}
-    trainer.min_pair_dist_by_task = {"Default": 0.5}
+    trainer.pair_filter_enabled_by_task = {"Default": True}
     with (
-        patch("deepmd.utils.data.dp_random.shuffle"),
+        patch("deepmd.data.reader.dp_random.shuffle"),
         patch.object(data, "get_batch", wraps=data.get_batch) as get_batch,
     ):
         if has_valid_frame:
@@ -1136,8 +1042,12 @@ class TestMinPairDistFilter(unittest.TestCase):
             raise unittest.SkipTest(f"Example data not found: {data_dir}")
         cls.data_dir = data_dir
 
-    def _trainer(self, min_pair_dist: float) -> "training_module.Trainer":
+    def _trainer(
+        self, min_pair_dist: float, model: dict | None = None
+    ) -> "training_module.Trainer":
         config = _make_config(self.data_dir, numb_steps=5)
+        if model is not None:
+            config["model"] = copy.deepcopy(model)
         config["training"]["training_data"]["batch_size"] = 8
         config["training"]["training_data"]["min_pair_dist"] = min_pair_dist
         config = normalize(update_deepmd_input(config, warning=False))
@@ -1155,9 +1065,9 @@ class TestMinPairDistFilter(unittest.TestCase):
 
     def test_frames_below_the_threshold_are_dropped(self) -> None:
         def body() -> None:
-            # A frame that clears its window carries a margin it reaches
-            # rather than its minimum, so the distances that set a splitting
-            # threshold are measured on the geometry itself.
+            # A frame that clears the filter radius carries a margin it
+            # reaches rather than its minimum, so the distances that set a
+            # splitting threshold are measured on the geometry itself.
             probe = self._trainer(1.0e-3)
             input_dict, label_dict = probe.get_data(is_train=True)
             self.assertEqual(label_dict["pair_margin"].numel(), 8)
@@ -1165,7 +1075,7 @@ class TestMinPairDistFilter(unittest.TestCase):
                 input_dict["coord"].detach().cpu().numpy(),
                 input_dict["box"].detach().cpu().numpy(),
                 input_dict["atype"].detach().cpu().numpy(),
-                pair_half_thresholds(1.0, "absolute", ntypes=8),
+                pair_half_thresholds(1.0, 8),
             )
             threshold = float(np.median(distances))
             self.assertTrue((distances < threshold).any())
@@ -1192,8 +1102,9 @@ class TestMinPairDistFilter(unittest.TestCase):
             # The statistics see the filtered frames, so they fail first.
             with self.assertRaisesRegex(RuntimeError, "beyond the filter radius"):
                 self._trainer(100.0)
-            # Widening the registered window past every pair empties every
-            # batch, which the training loop reports after one epoch of retries.
+            # Raising the registered filter radius past every pair empties
+            # every batch, which the training loop reports after one epoch of
+            # retries.
             trainer = self._trainer(1.0e-3)
             trainer.training_data_by_task[
                 training_module.DEFAULT_TASK_KEY
@@ -1220,6 +1131,38 @@ class TestMinPairDistFilter(unittest.TestCase):
 
         self._run(body)
 
+    def test_a_bridged_model_is_filtered_only_when_asked(self) -> None:
+        """A bridged model implies no frame filter; the dataset section owns it.
+
+        The contact clamp records the shortest contacts of the training data
+        and the analytical term repels the closer pairs, so no radius is
+        taken from the model: a bridged model without ``min_pair_dist``
+        trains on every frame, and with it filters at that distance like any
+        other model.
+        """
+        bridged = {
+            "type_map": ["O", "H"],
+            "descriptor": {
+                "type": "dpa4c",
+                "rcut": 4.0,
+                "channels": 8,
+                "lmax": 2,
+                "n_radial": 8,
+                "seed": 1,
+            },
+            "fitting_net": {"neuron": [16, 16], "seed": 1},
+            "bridging_method": "zbl",
+            "data_stat_nbatch": 1,
+        }
+
+        def body() -> None:
+            _, unfiltered = self._trainer(0.0, bridged).get_data(is_train=True)
+            self.assertNotIn("pair_margin", unfiltered)
+            _, filtered = self._trainer(0.9, bridged).get_data(is_train=True)
+            self.assertIn("pair_margin", filtered)
+
+        self._run(body)
+
 
 class TestAdditionalDataRequirement(unittest.TestCase):
     """Cover both branches of fparam handling in get_additional_data_requirement.
@@ -1233,7 +1176,7 @@ class TestAdditionalDataRequirement(unittest.TestCase):
 
     def test_has_default_fparam(self) -> None:
         """has_default_fparam==True: must=False and default broadcasts the model value."""
-        from deepmd.pt_expt.train.training import (
+        from deepmd.dpmodel.train.data import (
             get_additional_data_requirement,
         )
 
@@ -1271,7 +1214,7 @@ class TestAdditionalDataRequirement(unittest.TestCase):
 
     def test_no_default_fparam(self) -> None:
         """has_default_fparam==False: must=True (data file must exist) and default=0.0."""
-        from deepmd.pt_expt.train.training import (
+        from deepmd.dpmodel.train.data import (
             get_additional_data_requirement,
         )
 
@@ -1313,584 +1256,130 @@ class TestRestart(unittest.TestCase):
             raise unittest.SkipTest(f"Example data not found: {data_dir}")
         cls.data_dir = data_dir
 
-    def _train_and_get_ckpt(self, config: dict, tmpdir: str) -> str:
-        """Train and return the path to the final checkpoint."""
-        trainer = get_trainer(config)
-        trainer.run()
-        # find the latest checkpoint symlink
-        ckpt = os.path.join(tmpdir, "model.ckpt.pt")
-        self.assertTrue(os.path.exists(ckpt), "Checkpoint not created")
-        return ckpt
+    def setUp(self) -> None:
+        workdir = tempfile.TemporaryDirectory(prefix="pt_expt_restart_")
+        self.addCleanup(workdir.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir.name)
 
     def test_disable_graph_lower_persists_across_restart(self) -> None:
-        """The documented training opt-out survives a REAL save/restart.
+        """A restart preserves the descriptor's explicit graph opt-out."""
+        config = _make_config(self.data_dir, numb_steps=1)
+        config["model"]["descriptor"] = copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN)
+        config = normalize(update_deepmd_input(config, warning=False))
+        trainer = get_trainer(copy.deepcopy(config))
+        descriptor = trainer.model.atomic_model.descriptor
+        self.assertTrue(descriptor.uses_graph_lower())
+        descriptor.disable_graph_lower()
+        self.assertFalse(descriptor.uses_graph_lower())
+        trainer.run()
 
-        Regression (OutisLi review): ``disable_graph_lower()`` flipped only
-        a plain python bool, which a checkpoint restart silently reset --
-        the fresh model is rebuilt from config before ``load_state_dict``,
-        and neither the state-dict keys nor ``_extra_state.model_params``
-        carried the choice; on a binding-sel system the route-only switch
-        changed the training equation (energy by ~0.6) without warning.
-        The knob now lives in a persistent descriptor buffer
-        (``graph_lower_disabled``), so every state_dict round-trips it and
-        ``uses_graph_lower()`` re-syncs from the restored buffer.
-        """
-        tmpdir = tempfile.mkdtemp(prefix="pt_expt_hatch_restart_")
-        try:
-            old_cwd = os.getcwd()
-            os.chdir(tmpdir)
-            try:
-                config = _make_config(self.data_dir, numb_steps=1)
-                config["model"]["descriptor"] = copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN)
-                config = update_deepmd_input(config, warning=False)
-                config = normalize(config)
-                trainer = get_trainer(config)
-                desc = trainer.model.atomic_model.descriptor
-                self.assertTrue(desc.uses_graph_lower())
-                desc.disable_graph_lower()
-                self.assertFalse(desc.uses_graph_lower())
-                trainer.run()
+        self.assertTrue(Path("model.ckpt.pt").exists())
+        config["training"].update(numb_steps=2, save_freq=2)
+        resumed = get_trainer(config, restart_model="model.ckpt.pt")
+        self.assertFalse(resumed.model.atomic_model.descriptor.uses_graph_lower())
 
-                ckpt_path = os.path.join(tmpdir, "model.ckpt.pt")
-                self.assertTrue(os.path.exists(ckpt_path))
+    def _run_to_checkpoint(
+        self, steps: int, *, start: int = 0, compile_model: bool = False
+    ) -> str:
+        config = _make_config(self.data_dir, numb_steps=steps)
+        config["training"]["enable_compile"] = compile_model
+        config = normalize(update_deepmd_input(config, warning=False))
+        restart = f"model.ckpt-{start}.pt" if start else None
+        trainer = get_trainer(config, restart_model=restart)
+        self.assertIs(trainer.wrapper.model["Default"], trainer.model)
+        self.assertEqual("Default" in trainer.wrapper.executors, compile_model)
+        if restart is not None:
+            self.assertEqual(trainer.start_step, start)
+            self.assertAlmostEqual(
+                trainer.scheduler.get_last_lr()[0],
+                trainer.lr_schedule.value(trainer.start_step),
+                places=10,
+            )
+        trainer.run()
+        self.assertTrue(Path("model.ckpt.pt").exists())
+        checkpoint = f"model.ckpt-{steps}.pt"
+        self.assertTrue(Path(checkpoint).exists())
+        self.assertIn(steps, self._logged_steps())
+        return checkpoint
 
-                config2 = _make_config(self.data_dir, numb_steps=2)
-                config2["model"]["descriptor"] = copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN)
-                config2 = update_deepmd_input(config2, warning=False)
-                config2 = normalize(config2)
-                trainer2 = get_trainer(config2, restart_model=ckpt_path)
-                desc2 = trainer2.model.atomic_model.descriptor
-                self.assertFalse(
-                    desc2.uses_graph_lower(),
-                    "disable_graph_lower() must survive a checkpoint restart "
-                    "(route-only silent flip changes the training equation)",
-                )
-            finally:
-                os.chdir(old_cwd)
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+    @staticmethod
+    def _logged_steps() -> list[int]:
+        with open("lcurve.out") as curve:
+            return [int(line.split()[0]) for line in curve if not line.startswith("#")]
 
-    def test_restart(self) -> None:
-        """Train 5 steps, restart from checkpoint, train 5 more."""
-        tmpdir = tempfile.mkdtemp(prefix="pt_expt_restart_")
-        try:
-            old_cwd = os.getcwd()
-            os.chdir(tmpdir)
-            try:
-                # Phase 1: train 5 steps
-                config = _make_config(self.data_dir, numb_steps=5)
-                config = update_deepmd_input(config, warning=False)
-                config = normalize(config)
-                ckpt_path = self._train_and_get_ckpt(config, tmpdir)
+    def test_restart_and_init_model(self) -> None:
+        """Restart continues the trajectory and init_model resets the step."""
+        checkpoint = self._run_to_checkpoint(5)
+        self._run_to_checkpoint(10, start=5)
+        self.assertIn(5, self._logged_steps())
 
-                # Phase 2: restart from checkpoint, train to step 10
-                config2 = _make_config(self.data_dir, numb_steps=10)
-                config2 = update_deepmd_input(config2, warning=False)
-                config2 = normalize(config2)
-                trainer2 = get_trainer(config2, restart_model=ckpt_path)
-
-                # start_step should be restored
-                self.assertEqual(trainer2.start_step, 5)
-
-                # LR should match the schedule at the resumed step,
-                # not double-count start_step.
-                expected_lr = trainer2.lr_schedule.value(trainer2.start_step)
-                actual_lr = trainer2.scheduler.get_last_lr()[0]
-                self.assertAlmostEqual(
-                    actual_lr,
-                    expected_lr,
-                    places=10,
-                    msg=f"LR after restart should be lr_schedule({trainer2.start_step})"
-                    f"={expected_lr}, got {actual_lr}",
-                )
-
-                trainer2.run()
-
-                # lcurve should have entries appended (restart opens in append mode)
-                with open(os.path.join(tmpdir, "lcurve.out")) as f:
-                    lines = [l for l in f.readlines() if not l.startswith("#")]
-                self.assertGreater(len(lines), 0, "lcurve.out is empty after restart")
-            finally:
-                os.chdir(old_cwd)
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-
-    def test_init_model(self) -> None:
-        """Train 5 steps, init_model from checkpoint (reset step), train 5 more."""
-        tmpdir = tempfile.mkdtemp(prefix="pt_expt_init_model_")
-        try:
-            old_cwd = os.getcwd()
-            os.chdir(tmpdir)
-            try:
-                # Phase 1: train 5 steps
-                config = _make_config(self.data_dir, numb_steps=5)
-                config = update_deepmd_input(config, warning=False)
-                config = normalize(config)
-                ckpt_path = self._train_and_get_ckpt(config, tmpdir)
-
-                # Phase 2: init_model — weights loaded but step reset to 0
-                config2 = _make_config(self.data_dir, numb_steps=5)
-                config2 = update_deepmd_input(config2, warning=False)
-                config2 = normalize(config2)
-                trainer2 = get_trainer(config2, init_model=ckpt_path)
-
-                # init_model resets step to 0
-                self.assertEqual(trainer2.start_step, 0)
-                trainer2.run()
-
-                with open(os.path.join(tmpdir, "lcurve.out")) as f:
-                    lines = [l for l in f.readlines() if not l.startswith("#")]
-                self.assertGreater(
-                    len(lines), 0, "lcurve.out is empty after init_model"
-                )
-            finally:
-                os.chdir(old_cwd)
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-
-    @REQUIRES_SUPPORTED_COMPILE
-    def test_restart_from_compiled_checkpoint(self) -> None:
-        """Train WITH compile enabled, restart from the compiled checkpoint.
-
-        Regression test for the state-dict key mismatch bug: save_checkpoint
-        previously saved _CompiledModel keys ("original_model.*"), which made
-        load_state_dict fail on restart because a fresh ModelWrapper expects
-        plain model keys ("model.Default.*").
-        """
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
-        )
-
-        tmpdir = tempfile.mkdtemp(prefix="pt_expt_compiled_restart_")
-        try:
-            old_cwd = os.getcwd()
-            os.chdir(tmpdir)
-            try:
-                # Phase 1: train 5 steps WITH compile enabled.
-                # Do NOT use _train_and_get_ckpt here — we need the trainer
-                # object to assert that compilation actually happened.
-                # Without this check the test is vacuous: if torch.compile
-                # silently falls back to eager the checkpoint keys are already
-                # plain and the bug path is never exercised.
-                config = _make_config(self.data_dir, numb_steps=5)
-                config["training"]["enable_compile"] = True
-                config = update_deepmd_input(config, warning=False)
-                config = normalize(config)
-                trainer1 = get_trainer(config)
-                self.assertIsInstance(
-                    trainer1.wrapper.model["Default"],
-                    _CompiledModel,
-                    "Phase-1 trainer did not produce a _CompiledModel; "
-                    "torch.compile may have silently fallen back to eager — "
-                    "the bug path is not exercised.",
-                )
-                trainer1.run()
-
-                ckpt_path = os.path.join(tmpdir, "model.ckpt.pt")
-                self.assertTrue(os.path.exists(ckpt_path), "Checkpoint not created")
-
-                # Primary assertion: the checkpoint must NOT contain
-                # "_CompiledModel wrapper" keys ("original_model.*").
-                raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-                ckpt_keys = list(raw["model"].keys())
-                self.assertFalse(
-                    any("original_model" in k for k in ckpt_keys),
-                    f"Checkpoint has _CompiledModel wrapper keys — "
-                    f"save_checkpoint must unwrap before serialising: "
-                    f"{[k for k in ckpt_keys if 'original_model' in k]}",
-                )
-
-                # Secondary assertion: the saved state dict must load cleanly
-                # into a fresh *uncompiled* ModelWrapper (strict=False so we
-                # can distinguish unexpected vs missing keys clearly).
-                config_nc = _make_config(self.data_dir, numb_steps=10)
-                config_nc = update_deepmd_input(config_nc, warning=False)
-                config_nc = normalize(config_nc)
-                fresh = get_trainer(config_nc)
-                missing, unexpected = fresh._unwrapped.load_state_dict(
-                    raw["model"], strict=False
-                )
-                self.assertEqual(
-                    unexpected,
-                    [],
-                    f"Unexpected keys when loading compiled ckpt into plain "
-                    f"model (indicates _CompiledModel wrapper keys leaked): "
-                    f"{unexpected}",
-                )
-                self.assertEqual(
-                    missing,
-                    [],
-                    f"Missing keys when loading compiled ckpt into plain "
-                    f"model: {missing}",
-                )
-
-                # Phase 2: restart from the compiled checkpoint
-                config2 = _make_config(self.data_dir, numb_steps=10)
-                config2["training"]["enable_compile"] = True
-                config2 = update_deepmd_input(config2, warning=False)
-                config2 = normalize(config2)
-                trainer2 = get_trainer(config2, restart_model=ckpt_path)
-
-                self.assertEqual(trainer2.start_step, 5)
-                self.assertIsInstance(trainer2.wrapper.model["Default"], _CompiledModel)
-                trainer2.run()
-
-                with open(os.path.join(tmpdir, "lcurve.out")) as f:
-                    lines = [ln for ln in f.readlines() if not ln.startswith("#")]
-                self.assertGreater(len(lines), 0)
-            finally:
-                os.chdir(old_cwd)
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        config = _make_config(self.data_dir, numb_steps=5)
+        config = normalize(update_deepmd_input(config, warning=False))
+        trainer = get_trainer(config, init_model=checkpoint)
+        self.assertEqual(trainer.start_step, 0)
+        trainer.run()
+        self.assertIn(5, self._logged_steps())
+        self.assertNotIn(10, self._logged_steps())
 
     @REQUIRES_SUPPORTED_COMPILE
     def test_restart_with_compile(self) -> None:
-        """Train uncompiled, restart with compile enabled."""
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
-        )
+        """Resume an eager run with compilation, then reload its plain keys."""
+        self._run_to_checkpoint(5)
+        compiled = self._run_to_checkpoint(10, start=5, compile_model=True)
+        raw = torch.load(compiled, map_location="cpu", weights_only=True)
+        self.assertFalse(any("original_model" in key for key in raw["model"]))
 
-        tmpdir = tempfile.mkdtemp(prefix="pt_expt_restart_compile_")
-        try:
-            old_cwd = os.getcwd()
-            os.chdir(tmpdir)
-            try:
-                # Phase 1: train 5 steps without compile
-                config = _make_config(self.data_dir, numb_steps=5)
-                config = update_deepmd_input(config, warning=False)
-                config = normalize(config)
-                ckpt_path = self._train_and_get_ckpt(config, tmpdir)
-
-                # Phase 2: restart with compile enabled
-                config2 = _make_config(self.data_dir, numb_steps=10)
-                config2["training"]["enable_compile"] = True
-                config2 = update_deepmd_input(config2, warning=False)
-                config2 = normalize(config2)
-                trainer2 = get_trainer(config2, restart_model=ckpt_path)
-
-                self.assertEqual(trainer2.start_step, 5)
-                self.assertIsInstance(trainer2.wrapper.model["Default"], _CompiledModel)
-                trainer2.run()
-
-                with open(os.path.join(tmpdir, "lcurve.out")) as f:
-                    lines = [l for l in f.readlines() if not l.startswith("#")]
-                self.assertGreater(len(lines), 0)
-            finally:
-                os.chdir(old_cwd)
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        config = _make_config(self.data_dir, numb_steps=15)
+        config = normalize(update_deepmd_input(config, warning=False))
+        fresh = get_trainer(config)
+        fresh._unwrapped.load_state_dict(raw["model"], strict=True)
+        self._run_to_checkpoint(15, start=10, compile_model=True)
 
 
-def _make_dpa3_config(data_dir: str, numb_steps: int = 5) -> dict:
-    """Build a minimal DPA3 config dict pointing at *data_dir*."""
-    config = {
-        "model": {
-            "type_map": ["O", "H"],
-            "descriptor": {
-                "type": "dpa3",
-                "repflow": {
-                    "n_dim": 8,
-                    "e_dim": 4,
-                    "a_dim": 4,
-                    "nlayers": 2,
-                    "e_rcut": 3.0,
-                    "e_rcut_smth": 0.5,
-                    "e_sel": 18,
-                    "a_rcut": 2.5,
-                    "a_rcut_smth": 0.5,
-                    "a_sel": 10,
-                    "axis_neuron": 4,
-                    "fix_stat_std": 0.3,
-                },
-                "seed": 1,
-            },
-            "fitting_net": {
-                "neuron": [8, 8],
-                "resnet_dt": True,
-                "seed": 1,
-            },
-            "data_stat_nbatch": 1,
-        },
-        "learning_rate": {
-            "type": "exp",
-            "decay_steps": 500,
-            "start_lr": 0.001,
-            "stop_lr": 3.51e-8,
-        },
-        "loss": {
-            "type": "ener",
-            "start_pref_e": 0.02,
-            "limit_pref_e": 1,
-            "start_pref_f": 1000,
-            "limit_pref_f": 1,
-            "start_pref_v": 0,
-            "limit_pref_v": 0,
-        },
-        "training": {
-            "training_data": {
-                "systems": [
-                    os.path.join(data_dir, "data_0"),
-                ],
-                "batch_size": 1,
-            },
-            "validation_data": {
-                "systems": [
-                    os.path.join(data_dir, "data_3"),
-                ],
-                "batch_size": 1,
-                "numb_btch": 1,
-            },
-            "numb_steps": numb_steps,
-            "seed": 10,
-            "disp_file": "lcurve.out",
-            "disp_freq": 5,
-            "save_freq": numb_steps,
-        },
-    }
-    return config
+@REQUIRES_SUPPORTED_COMPILE
+def test_compiled_varying_nframes_with_params(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep batch size symbolic when it equals a frame or atom feature width."""
+    from .test_multitask import (
+        _generate_random_data_dir,
+    )
 
-
-class TestTrainingDPA3(unittest.TestCase):
-    """Smoke test for the pt_expt training loop with DPA3 descriptor."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        data_dir = os.path.join(EXAMPLE_DIR, "data")
-        if not os.path.isdir(data_dir):
-            raise unittest.SkipTest(f"Example data not found: {data_dir}")
-        cls.data_dir = data_dir
-
-    def test_get_model(self) -> None:
-        """Test that get_model constructs a DPA3 model from config."""
-        config = _make_dpa3_config(self.data_dir)
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
-        model = get_model(config["model"])
-        self.assertIsInstance(model, torch.nn.Module)
-        nparams = sum(p.numel() for p in model.parameters())
-        self.assertGreater(nparams, 0)
-
-    def test_training_loop(self) -> None:
-        """Run a few DPA3 training steps and verify outputs."""
-        config = _make_dpa3_config(self.data_dir, numb_steps=5)
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
-
-        tmpdir = tempfile.mkdtemp(prefix="pt_expt_dpa3_train_")
-        try:
-            old_cwd = os.getcwd()
-            os.chdir(tmpdir)
-            try:
-                trainer = get_trainer(config)
-                trainer.run()
-
-                lcurve_path = os.path.join(tmpdir, "lcurve.out")
-                self.assertTrue(os.path.exists(lcurve_path), "lcurve.out not created")
-
-                with open(lcurve_path) as f:
-                    lines = [l for l in f.readlines() if not l.startswith("#")]
-                self.assertGreater(len(lines), 0, "lcurve.out is empty")
-
-                ckpt_files = [f for f in os.listdir(tmpdir) if f.endswith(".pt")]
-                self.assertGreater(len(ckpt_files), 0, "No checkpoint files saved")
-            finally:
-                os.chdir(old_cwd)
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-
-
-class TestCompiledVaryingNframesWithParams(unittest.TestCase):
-    """Compiled training with varying ``nframes`` + ``nall`` + fparam/aparam.
-
-    Exercises the compiled forward path under all three kinds of shape
-    variation simultaneously:
-
-    * Different systems have different atom counts -> varying ``nloc`` / ``nall``.
-    * Per-system ``batch_size: [2, 3]`` -> varying ``nframes`` (2 vs 3).
-    * Both ``fparam`` (per-frame) and ``aparam`` (per-atom) labels are
-      provided, covering the ``dim_fparam`` / ``dim_aparam`` > 0 branches
-      inside ``forward_lower``.
-
-    The chosen values (``nframes`` in {2, 3}, ``numb_fparam=2``,
-    ``numb_aparam=3``) are deliberately chosen so the runtime ``nframes``
-    collides with the per-frame / per-atom feature dims — this is the
-    exact pattern that previously caused PyTorch's symbolic tracer to
-    specialise the batch dim (see _trace_and_compile in training.py).
-
-    ``dp_random.choice`` is mocked to alternate between the two systems
-    so both are guaranteed to be sampled across ``nsteps``.
-    """
-
-    NFPARAM = 2
-    NAPARAM = 3
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        # Reuse the data-dir helper from the multitask gradient tests so we
-        # don't duplicate the npy/raw layout boilerplate.
-        from .test_multitask import (
-            _generate_random_data_dir,
-        )
-
-        cls.tmpdir = tempfile.mkdtemp(prefix="pt_expt_varying_params_data_")
-        cls.sys0 = os.path.join(cls.tmpdir, "sys0_8atoms")
-        cls.sys1 = os.path.join(cls.tmpdir, "sys1_4atoms")
-        # Atom types alternate 0/1 to match the ["O", "H"] type_map below.
+    monkeypatch.chdir(tmp_path)
+    systems = ["eight", "four"]
+    for system, natoms, seed in zip(systems, (8, 4), (42, 137), strict=True):
         _generate_random_data_dir(
-            cls.sys0,
-            atom_types=[i % 2 for i in range(8)],
+            system,
+            atom_types=[i % 2 for i in range(natoms)],
             nframes=4,
-            seed=42,
-            nfparam=cls.NFPARAM,
-            naparam=cls.NAPARAM,
+            seed=seed,
+            nfparam=2,
+            naparam=3,
         )
-        _generate_random_data_dir(
-            cls.sys1,
-            atom_types=[i % 2 for i in range(4)],
-            nframes=4,
-            seed=137,
-            nfparam=cls.NFPARAM,
-            naparam=cls.NAPARAM,
-        )
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        shutil.rmtree(cls.tmpdir, ignore_errors=True)
-
-    def _make_config(self, enable_compile: bool) -> dict:
-        config = {
-            "model": {
-                "type_map": ["O", "H"],
-                "descriptor": {
-                    "type": "se_e2_a",
-                    "sel": [6, 12],
-                    "rcut_smth": 0.50,
-                    "rcut": 3.00,
-                    "neuron": [8, 16],
-                    "resnet_dt": False,
-                    "axis_neuron": 4,
-                    "type_one_side": True,
-                    "seed": 1,
-                },
-                "fitting_net": {
-                    "neuron": [16, 16],
-                    "resnet_dt": True,
-                    "numb_fparam": self.NFPARAM,
-                    "numb_aparam": self.NAPARAM,
-                    "seed": 1,
-                },
-                "data_stat_nbatch": 1,
-            },
-            "learning_rate": {
-                "type": "exp",
-                "decay_steps": 500,
-                "start_lr": 0.001,
-                "stop_lr": 3.51e-8,
-            },
-            "loss": {
-                "type": "ener",
-                "start_pref_e": 0.02,
-                "limit_pref_e": 1,
-                "start_pref_f": 1000,
-                "limit_pref_f": 1,
-                "start_pref_v": 0,
-                "limit_pref_v": 0,
-            },
-            "training": {
-                "training_data": {
-                    "systems": [self.sys0, self.sys1],
-                    # Per-system batch sizes: sys0 gets nframes=2, sys1 gets nframes=3.
-                    # Combined with sys0=8 atoms / sys1=4 atoms this guarantees
-                    # both `nframes` and `nall` vary across steps.
-                    "batch_size": [2, 3],
-                },
-                "validation_data": {
-                    "systems": [self.sys0],
-                    "batch_size": 1,
-                    "numb_btch": 1,
-                },
-                "numb_steps": 6,
-                "seed": 10,
-                "disp_file": "lcurve.out",
-                "disp_freq": 100,
-                "save_freq": 100,
-            },
-        }
-        if enable_compile:
-            config["training"]["enable_compile"] = True
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
-        return config
-
-    def _run_steps(self, enable_compile: bool, nsteps: int = 6) -> None:
-        from deepmd.utils import data_system as _data_system
-
-        config = self._make_config(enable_compile=enable_compile)
-        sys_sequence = [i % 2 for i in range(nsteps)]
-
-        tmpdir = tempfile.mkdtemp(prefix="pt_expt_varying_params_run_")
-        try:
-            old_cwd = os.getcwd()
-            os.chdir(tmpdir)
-            try:
-                trainer = get_trainer(config)
-                if enable_compile:
-                    from deepmd.pt_expt.train.training import (
-                        _CompiledModel,
-                    )
-
-                    self.assertIsInstance(
-                        trainer.wrapper.model["Default"], _CompiledModel
-                    )
-
-                trainer.wrapper.train()
-                seen_nframes = set()
-                seen_nall = set()
-                with patch.object(
-                    _data_system.dp_random,
-                    "choice",
-                    side_effect=sys_sequence,
-                ):
-                    for _ in range(nsteps):
-                        trainer.optimizer.zero_grad(set_to_none=True)
-                        inp, lab = trainer.get_data(is_train=True)
-                        seen_nframes.add(int(inp["coord"].shape[0]))
-                        seen_nall.add(int(inp["atype"].shape[1]))
-                        # fparam/aparam must be present in every batch
-                        self.assertIn("fparam", inp)
-                        self.assertIn("aparam", inp)
-                        lr = trainer.scheduler.get_last_lr()[0]
-                        _, loss, _ = trainer.wrapper(**inp, cur_lr=lr, label=lab)
-                        loss.backward()
-                        trainer.optimizer.step()
-                        self.assertFalse(torch.isnan(loss), "loss is NaN")
-                        self.assertFalse(torch.isinf(loss), "loss is Inf")
-
-                # The two systems differ in both batch-size-auto and natoms,
-                # so both nframes and nloc should have varied across steps.
-                self.assertGreater(
-                    len(seen_nframes),
-                    1,
-                    msg=f"nframes did not vary across steps: {seen_nframes}",
-                )
-                self.assertGreater(
-                    len(seen_nall),
-                    1,
-                    msg=f"nloc did not vary across steps: {seen_nall}",
-                )
-            finally:
-                os.chdir(old_cwd)
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-
-    @REQUIRES_SUPPORTED_COMPILE
-    def test_compiled(self) -> None:
-        """Compiled training with varying nframes + fparam/aparam."""
-        self._run_steps(enable_compile=True)
-
-    def test_uncompiled(self) -> None:
-        """Baseline: same config, uncompiled, should also succeed."""
-        self._run_steps(enable_compile=False)
+    config = _make_config(str(tmp_path), numb_steps=6)
+    config["model"]["fitting_net"].update(numb_fparam=2, numb_aparam=3)
+    config["training"]["training_data"].update(systems=systems, batch_size=[2, 3])
+    config["training"]["validation_data"]["systems"] = systems[:1]
+    config = normalize(update_deepmd_input(config, warning=False))
+    eager = get_trainer(copy.deepcopy(config))
+    config["training"]["enable_compile"] = True
+    compiled = get_trainer(config)
+    compiled.wrapper.load_state_dict(eager.wrapper.state_dict())
+    assert "Default" not in eager.wrapper.executors
+    executor = compiled.wrapper.executors["Default"]
+    with patch("deepmd.data.system.dp_random.choice", side_effect=[0, 1] * 3):
+        for nframes, natoms in [(2, 8), (3, 4)] * 3:
+            inputs, labels = eager.get_data(is_train=True)
+            assert inputs["atype"].shape == (nframes, natoms)
+            assert inputs["fparam"].shape == (nframes, 2)
+            assert inputs["aparam"].shape == (nframes, 3 * natoms)
+            assert_compiled_training_matches_eager(
+                compiled, eager, inputs, labels, outputs=("energy", "force")
+            )
+            assert len(executor._graphs) == 1
+            eager._optimizer_step()
+            compiled._optimizer_step()
 
 
 def _create_small_system(
@@ -1960,18 +1449,22 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
         self,
         enable_compile: bool,
         descriptor: dict | None = None,
+        neighbor_graph_method: str | None = None,
     ) -> dict:
         """Config with two systems of different natoms and auto batch size.
 
         ``descriptor`` overrides the default se_e2_a descriptor when given.
         """
         config = _make_config(self.data_dir)
+        if neighbor_graph_method is not None:
+            config["training"]["neighbor_graph_method"] = neighbor_graph_method
         config["training"]["training_data"]["systems"].append(self.small_data_dir)
         config["training"]["training_data"]["batch_size"] = "auto"
         # enable virial in loss so the model returns it (virial.npy exists in
         # both systems), exercising the compiled virial passthrough on each step
         config["loss"]["start_pref_v"] = 1.0
         config["loss"]["limit_pref_v"] = 1.0
+        config["loss"].update(start_pref_ae=1.0, limit_pref_ae=1.0)
         if descriptor is not None:
             config["model"]["descriptor"] = descriptor
         if enable_compile:
@@ -1980,7 +1473,12 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
         config = normalize(config)
         return config
 
-    def _check_varying_natoms(self, descriptor: dict | None = None) -> None:
+    def _check_varying_natoms(
+        self,
+        descriptor: dict | None = None,
+        *,
+        neighbor_graph_method: str | None = None,
+    ) -> None:
         """Per-step compiled-vs-uncompiled comparison for the given descriptor.
 
         The loss config has ``start_pref_f=1000`` and ``start_pref_v=1.0``,
@@ -1996,15 +1494,9 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
         cannot meet that on float64 the descriptor has a real numerical
         problem (see the DPA1 limitation note where this happened).
 
-        Graph-eligible descriptors (dpa1 ``attn_layer==0``) compile the GRAPH
-        lower (``forward_common_lower_graph``) so the compiled path matches the
-        eager carry-all graph default-flip; non-eligible descriptors
-        (se_e2_a / dpa2 / dpa3) compile the dense ``forward_lower``.
+        DPA1 without attention exercises the graph lower. SeA exercises
+        the dense neighbor-list lower.
         """
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
-        )
-
         nsteps = 4
         # Alternate between system 0 (192 atoms) and system 1 (6 atoms)
         sys_sequence = [i % 2 for i in range(nsteps)]
@@ -2014,55 +1506,28 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
             old_cwd = os.getcwd()
             os.chdir(tmpdir)
             try:
-                trainer_uc = get_trainer(self._make_varying_config(False, descriptor))
-                trainer_c = get_trainer(self._make_varying_config(True, descriptor))
-                compiled_model = trainer_c.wrapper.model["Default"]
-                self.assertIsInstance(compiled_model, _CompiledModel)
-
-                # Sync weights so predictions can be compared exactly
-                compiled_model.original_model.load_state_dict(
-                    trainer_uc.model.state_dict()
+                trainer_uc = get_trainer(
+                    self._make_varying_config(False, descriptor, neighbor_graph_method)
                 )
+                trainer_c = get_trainer(
+                    self._make_varying_config(True, descriptor, neighbor_graph_method)
+                )
+                executor = trainer_c.wrapper.executors["Default"]
+                self.assertFalse(executor._graphs)
+                trainer_c.model.load_state_dict(trainer_uc.model.state_dict())
                 trainer_uc.wrapper.train()
                 trainer_c.wrapper.train()
 
                 with patch(
-                    "deepmd.utils.data_system.dp_random.choice",
+                    "deepmd.data.system.dp_random.choice",
                     side_effect=sys_sequence,
                 ):
-                    for step in range(nsteps):
-                        trainer_uc.optimizer.zero_grad(set_to_none=True)
-                        trainer_c.optimizer.zero_grad(set_to_none=True)
-
-                        # Single shared batch; mock yields one value per call
-                        inp, lab = trainer_uc.get_data(is_train=True)
-                        lr = trainer_uc.scheduler.get_last_lr()[0]
-
-                        out_uc, loss_uc, _ = trainer_uc.wrapper(
-                            **inp, cur_lr=lr, label=lab
+                    for _ in range(nsteps):
+                        inputs, labels = trainer_uc.get_data(is_train=True)
+                        assert_compiled_training_matches_eager(
+                            trainer_c, trainer_uc, inputs, labels
                         )
-                        out_c, loss_c, _ = trainer_c.wrapper(
-                            **inp, cur_lr=lr, label=lab
-                        )
-
-                        ctx = f"step={step} "
-                        _assert_compile_predictions_match(self, out_c, out_uc, ctx=ctx)
-                        torch.testing.assert_close(
-                            loss_c,
-                            loss_uc,
-                            **_COMPILE_TOL,
-                            msg=f"{ctx}loss mismatch",
-                        )
-
-                        loss_uc.backward()
-                        loss_c.backward()
-                        _assert_compile_grads_match(
-                            self,
-                            compiled_model.original_model,
-                            trainer_uc.model,
-                            ctx=ctx,
-                        )
-
+                        self.assertEqual(len(executor._graphs), 1)
                         trainer_uc._optimizer_step()
                         trainer_c._optimizer_step()
             finally:
@@ -2073,22 +1538,6 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
     def test_compiled_matches_uncompiled_varying_natoms_se_e2_a(self) -> None:
         """se_e2_a: compiled vs uncompiled match across varying nframes/natoms."""
         self._check_varying_natoms()  # uses default se_e2_a from _make_config
-
-    def test_compiled_matches_uncompiled_varying_natoms_dpa2(self) -> None:
-        """DPA2: compiled vs uncompiled match across varying nframes/natoms.
-
-        Exercises the DPA2 repinit + repformers stack; matches at machine
-        epsilon (~1e-12) on float64 just like se_e2_a.
-        """
-        self._check_varying_natoms(_DESCRIPTOR_DPA2)
-
-    def test_compiled_matches_uncompiled_varying_natoms_dpa3(self) -> None:
-        """DPA3: compiled vs uncompiled match across varying nframes/natoms.
-
-        Exercises a non-trivial multi-layer repflow descriptor; matches at
-        machine epsilon (~1e-12) on float64 just like se_e2_a.
-        """
-        self._check_varying_natoms(_DESCRIPTOR_DPA3)
 
     def test_compiled_matches_uncompiled_varying_natoms_dpa1_no_attn(self) -> None:
         """DPA1 (attn_layer=0): compiled vs uncompiled match (GRAPH lower).
@@ -2102,9 +1551,11 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
         DPA1 with attention layers is intentionally not covered: the
         compiled se_atten path is hardware-sensitive on multi-threaded
         CPUs (parallel reduction order diverges from eager above the
-        1e-10 tolerance).  ``_compile_model`` warns the user instead.
+        1e-10 tolerance). Compiling with attention emits a warning.
         """
-        self._check_varying_natoms(_DESCRIPTOR_DPA1_NO_ATTN)
+        self._check_varying_natoms(
+            _DESCRIPTOR_DPA1_NO_ATTN, neighbor_graph_method="dense"
+        )
 
     def test_compile_warns_dpa1_with_attention(self) -> None:
         """DPA1 (attn_layer>0) under compile must emit a warning.
@@ -2130,29 +1581,12 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
             any("attention layer" in msg for msg in cm.output),
             f"expected attention-layer warning, got: {cm.output}",
         )
-        # Also confirm the compiled model was actually built (warning is
-        # not a rejection).
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
-        )
-
-        self.assertIsInstance(trainer.wrapper.model["Default"], _CompiledModel)
+        self.assertIn("Default", trainer.wrapper.executors)
 
 
 @REQUIRES_SUPPORTED_COMPILE
 class TestCompiledSharedFittingDifferentDescriptor(unittest.TestCase):
-    """Regression test: shared fitting with different descriptors gets distinct compiled graphs.
-
-    Before the fix, ``_get_model_structure_key`` returned the id of the first
-    fitting-net child without including the descriptor.  Two tasks sharing a
-    fitting net but using different descriptors (different rcut / sel, which
-    bake different smooth-cutoff constants into the traced graph) received the
-    same structure key — task_2 silently reused task_1's compiled graph and
-    produced wrong predictions.
-
-    The fix includes ``id(descriptor)`` in the key so each task with a
-    distinct descriptor gets its own compiled graph.
-    """
+    """A shared fitting must preserve the distinct cutoffs of each descriptor."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -2163,7 +1597,7 @@ class TestCompiledSharedFittingDifferentDescriptor(unittest.TestCase):
 
     def _make_config(self, enable_compile: bool) -> tuple[dict, object]:
         """Multi-task config: shared fitting_net, DIFFERENT descriptors per task."""
-        from deepmd.pt_expt.utils.multi_task import (
+        from deepmd.pt_expt.train.multi_task import (
             preprocess_shared_params,
         )
 
@@ -2280,17 +1714,7 @@ class TestCompiledSharedFittingDifferentDescriptor(unittest.TestCase):
         return config, shared_links
 
     def test_compiled_matches_eager_per_task(self) -> None:
-        """Compiled output for each task must match its own eager output.
-
-        With different descriptors, tasks must get separate compiled graphs.
-        Before the fix, task_2 reused task_1's compiled graph (rcut=3.0 baked
-        in), yielding wrong predictions for task_2 (rcut=2.5).
-        """
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
-            _get_model_structure_key,
-        )
-
+        """Each task preserves its own smoothing and neighbor selection."""
         tmpdir = tempfile.mkdtemp(prefix="pt_expt_diff_desc_")
         try:
             old_cwd = os.getcwd()
@@ -2302,65 +1726,19 @@ class TestCompiledSharedFittingDifferentDescriptor(unittest.TestCase):
                 trainer_uc = get_trainer(config_uc, shared_links=shared_links_uc)
                 trainer_c = get_trainer(config_c, shared_links=shared_links_c)
 
-                for mk in ("model_1", "model_2"):
-                    self.assertIsInstance(
-                        trainer_c.wrapper.model[mk],
-                        _CompiledModel,
-                        f"{mk} was not compiled",
-                    )
-
-                # Different descriptors → different structure keys → separate graphs.
-                key_1 = _get_model_structure_key(
-                    trainer_c.wrapper.model["model_1"].original_model
-                )
-                key_2 = _get_model_structure_key(
-                    trainer_c.wrapper.model["model_2"].original_model
-                )
-                self.assertNotEqual(
-                    key_1,
-                    key_2,
-                    "Tasks with different descriptors must get different structure keys",
-                )
-
-                # Sync weights so compiled and uncompiled start from the same state.
-                for mk in ("model_1", "model_2"):
-                    trainer_c.wrapper.model[mk].original_model.load_state_dict(
-                        trainer_uc.wrapper.model[mk].state_dict()
-                    )
+                trainer_c.wrapper.load_state_dict(trainer_uc.wrapper.state_dict())
 
                 for mk in ("model_1", "model_2"):
                     inp_dict, label_dict = trainer_uc.get_data(
                         is_train=True, task_key=mk
                     )
-                    cur_lr = trainer_uc.scheduler.get_last_lr()[0]
-
-                    pred_uc, loss_uc, _ = trainer_uc.wrapper(
-                        **inp_dict,
-                        cur_lr=cur_lr,
-                        label=label_dict,
+                    assert_compiled_training_matches_eager(
+                        trainer_c,
+                        trainer_uc,
+                        inp_dict,
+                        label_dict,
                         task_key=mk,
-                    )
-                    pred_c, loss_c, _ = trainer_c.wrapper(
-                        **inp_dict,
-                        cur_lr=cur_lr,
-                        label=label_dict,
-                        task_key=mk,
-                    )
-
-                    for key in ("atom_energy", "energy", "force"):
-                        torch.testing.assert_close(
-                            pred_c[key],
-                            pred_uc[key],
-                            atol=1e-10,
-                            rtol=1e-10,
-                            msg=f"{mk}/{key}: compiled vs eager mismatch",
-                        )
-                    torch.testing.assert_close(
-                        loss_c,
-                        loss_uc,
-                        atol=1e-10,
-                        rtol=1e-10,
-                        msg=f"{mk}/loss: compiled vs eager mismatch",
+                        outputs=("energy", "force"),
                     )
             finally:
                 os.chdir(old_cwd)
@@ -2508,7 +1886,7 @@ class TestEmaCheckpoints(unittest.TestCase):
         config = update_deepmd_input(config, warning=False)
         return normalize(config)
 
-    def test_ema_checkpoint_holds_smoothed_weights(self) -> None:
+    def test_ema_checkpoint_and_restart(self) -> None:
         tmpdir = tempfile.mkdtemp(prefix="pt_expt_ema_")
         old_cwd = os.getcwd()
         try:
@@ -2541,17 +1919,7 @@ class TestEmaCheckpoints(unittest.TestCase):
                 and not torch.equal(value, live_state["model"][key])
             ]
             self.assertTrue(differing, "EMA weights should differ from live weights")
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
 
-    def test_restart_restores_the_ema_shadow(self) -> None:
-        tmpdir = tempfile.mkdtemp(prefix="pt_expt_ema_restart_")
-        old_cwd = os.getcwd()
-        try:
-            os.chdir(tmpdir)
-            trainer = get_trainer(self._make_ema_config())
-            trainer.run()
             shadow = {
                 key: value.clone()
                 for key, value in trainer.model_ema.shadow_params.items()

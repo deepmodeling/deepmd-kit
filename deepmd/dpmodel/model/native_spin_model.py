@@ -3,9 +3,6 @@
 energy-model instantiation (``NativeSpinEnergyModel``).
 """
 
-from copy import (
-    deepcopy,
-)
 from typing import (
     Any,
 )
@@ -21,8 +18,9 @@ from deepmd.dpmodel.model.ener_model import (
 )
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
+    translate_output,
 )
-from deepmd.utils.spin import (
+from deepmd.dpmodel.spin import (
     Spin,
 )
 
@@ -36,18 +34,18 @@ class NativeSpinModelKind:
     relation between them -- an ``isinstance`` against one backend's
     concrete class is silently dead in the other. Backend seams that need a
     cross-backend family test check against this shared marker instead. The
-    motivating consumer is the with-comm freeze gate, where native spin
-    excludes only the DENSE lower; native-spin GRAPH lowers do participate
-    in the with-comm path and carry the nested artifact (issue #5906).
+    with-comm freeze gate is one such seam: the graph lower of a native-spin
+    model runs its cross-rank exchange in the main program, so a native-spin
+    archive never carries the nested with-comm artifact.
     """
 
 
 def make_native_spin_model(T_Model: type) -> type:
     """Make a native-spin model class from a standard model class.
 
-    The native scheme injects the per-atom spin vector directly into the
-    descriptor as an equivariant feature and obtains the magnetic force as
-    the negative spin gradient of the energy. No virtual atoms are created
+    The native scheme conditions the descriptor on time-even contractions
+    of per-atom moments and obtains the magnetic force as the negative spin
+    gradient of the energy. No virtual atoms are created
     (unlike :class:`~deepmd.dpmodel.model.spin_model.SpinModel`), so the
     neighbor list, type map and selection stay at the real-system sizes.
 
@@ -76,9 +74,14 @@ def make_native_spin_model(T_Model: type) -> type:
         """Native-spin variant of ``T_Model`` (see ``make_native_spin_model``)."""
 
         CONFIG_DERIVED_ARRAYS = ("spin_mask",)
+        _backbone_model_registry = T_Model
 
         def __init__(self, *args: Any, spin: Spin, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
+            if self.atomic_model.has_long_range():
+                raise NotImplementedError(
+                    "native spin is not supported for a model with a long-range module"
+                )
             self.spin = spin
             self.ntypes_real = self.spin.ntypes_real
             # Per-real-type 0/1 spin gate, derived from ``use_spin`` and hence
@@ -92,44 +95,9 @@ def make_native_spin_model(T_Model: type) -> type:
 
         def model_output_def(self) -> ModelOutputDef:
             """Get the spin-aware output def for the model."""
-            atomic_output_def = self.atomic_output_def()
+            atomic_output_def = self.atomic_output_def().copy()
             atomic_output_def["energy"].magnetic = True
             return ModelOutputDef(atomic_output_def)
-
-        def translated_output_def(self) -> dict[str, Any]:
-            """Get the translated output definition with public spin keys.
-
-            Maps internal output names to user-facing names, e.g.
-            ``energy`` -> ``atom_energy``, ``energy_redu`` -> ``energy``,
-            ``energy_derv_r`` -> ``force``, ``energy_derv_r_mag`` ->
-            ``force_mag``. Built from this class's OWN
-            :meth:`model_output_def` (which sets ``energy.magnetic = True``).
-            """
-            out_def_data = self.model_output_def().get_data()
-            model_output_type = self.model_output_type()
-            if "mask" in model_output_type:
-                model_output_type.pop(model_output_type.index("mask"))
-            var_name = model_output_type[0]
-            output_def = {
-                f"atom_{var_name}": out_def_data[var_name],
-                var_name: out_def_data[f"{var_name}_redu"],
-                "mask_mag": out_def_data["mask_mag"],
-            }
-            if self.do_grad_r(var_name):
-                output_def["force"] = deepcopy(out_def_data[f"{var_name}_derv_r"])
-                output_def["force"].squeeze(-2)
-                output_def["force_mag"] = deepcopy(
-                    out_def_data[f"{var_name}_derv_r_mag"]
-                )
-                output_def["force_mag"].squeeze(-2)
-            if self.do_grad_c(var_name):
-                output_def["virial"] = deepcopy(out_def_data[f"{var_name}_derv_c_redu"])
-                output_def["virial"].squeeze(-2)
-                output_def["atom_virial"] = deepcopy(out_def_data[f"{var_name}_derv_c"])
-                output_def["atom_virial"].squeeze(-2)
-            if "mask" in out_def_data:
-                output_def["mask"] = out_def_data["mask"]
-            return output_def
 
         def _spin_active_mask(self, atype: np.ndarray) -> np.ndarray:
             """Single owner of ``mask_mag``: ``(N|nf,nloc, 1)`` bool, True
@@ -157,34 +125,23 @@ def make_native_spin_model(T_Model: type) -> type:
             model_ret: dict[str, np.ndarray],
             atype: np.ndarray,
             do_atomic_virial: bool = False,
+            *,
+            request: frozenset[str] | None = None,
         ) -> dict[str, np.ndarray | None]:
-            """Single owner of the native-spin output translation, shared by
-            dpmodel/pt_expt ``call``/``forward`` and the graph export. Each
-            derivative key is the backend's value (pt_expt autograd) or
-            ``None`` (energy-only dpmodel); ``atom_virial`` is treated like
-            ``virial``, gated on ``do_atomic_virial``.
-            """
-            out: dict[str, np.ndarray | None] = {
-                "atom_energy": model_ret["energy"],
-                "energy": model_ret["energy_redu"],
-                "mask_mag": self._spin_active_mask(atype),
-            }
-            translated = [
-                ("energy_derv_r", "force"),
-                ("energy_derv_r_mag", "force_mag"),
-                ("energy_derv_c_redu", "virial"),
-            ]
-            if do_atomic_virial:
-                # Per-atom virial is opt-in (2.5x cost) -- only surfaced when
-                # requested, unlike the always-present reduced keys above.
-                translated.append(("energy_derv_c", "atom_virial"))
-            for kk_src, kk_dst in translated:
-                src = model_ret.get(kk_src)
-                out[kk_dst] = np.squeeze(src, axis=-2) if src is not None else None
-            for key in ("mask", "n_node"):
-                if key in model_ret:
-                    out[key] = model_ret[key]
-            return out
+            """Supply the activity mask for the requested native-spin outputs."""
+            mask = (
+                self._spin_active_mask(atype)
+                if request is None or "mask_mag" in request
+                else None
+            )
+            return translate_output(
+                self.model_output_def(),
+                model_ret,
+                self.output_kind,
+                do_atomic_virial=do_atomic_virial,
+                mask_mag=mask,
+                request=request,
+            )
 
         def call(
             self,
@@ -276,7 +233,7 @@ def make_native_spin_model(T_Model: type) -> type:
             backbone_cls = (
                 T_Model
                 if backbone_type == "standard"
-                else T_Model.get_class_by_type(backbone_type)
+                else cls._backbone_model_registry.get_class_by_type(backbone_type)
             )
             backbone = backbone_cls.deserialize(data)
             return cls(atomic_model_=backbone.atomic_model, spin=spin)

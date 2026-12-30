@@ -9,12 +9,14 @@ from paddle.io import (
     Dataset,
 )
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.reader import (
+    DeepmdData,
+)
 from deepmd.pd.utils.env import (
     NUM_WORKERS,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-    DeepmdData,
 )
 
 
@@ -45,16 +47,4 @@ class DeepmdDataSetForLoader(Dataset):
 
     def add_data_requirement(self, data_requirement: list[DataRequirementItem]) -> None:
         """Add data requirement for this data system."""
-        for data_item in data_requirement:
-            self._data_system.add(
-                data_item["key"],
-                data_item["ndof"],
-                atomic=data_item["atomic"],
-                must=data_item["must"],
-                high_prec=data_item["high_prec"],
-                type_sel=data_item["type_sel"],
-                repeat=data_item["repeat"],
-                default=data_item["default"],
-                dtype=data_item["dtype"],
-                output_natoms_for_type_sel=data_item["output_natoms_for_type_sel"],
-            )
+        self._data_system.add_data_requirements(data_requirement)

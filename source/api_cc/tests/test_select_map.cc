@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "common.h"
+#include "test_utils.h"
+
 template <class VALUETYPE>
 class TestSelectMap : public ::testing::Test {
  protected:

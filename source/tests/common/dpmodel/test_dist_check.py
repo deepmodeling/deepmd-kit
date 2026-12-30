@@ -5,13 +5,13 @@ import unittest
 
 import numpy as np
 
-from deepmd.dpmodel.utils.dist_check import (
+from deepmd.data.distance import (
     compute_min_pair_margin_batch,
     compute_min_pair_margin_single,
     pair_half_thresholds,
     select_frames,
 )
-from deepmd.utils.model_stat import (
+from deepmd.dpmodel.stats.samples import (
     make_stat_input,
 )
 
@@ -258,6 +258,24 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
         coords, boxes, types = self._frames(len(sizes), 0, seed=5, sizes=sizes)
         self._assert_matches_single(coords, boxes, types, n_node=sizes)
 
+    def test_periodic_threshold_is_independent_of_batch_partition(self) -> None:
+        """A pair at the threshold passes, its immediate predecessor fails."""
+        cutoff = 0.8
+        half = pair_half_thresholds(cutoff, 1)
+        distances = [np.nextafter(cutoff, 0.0), cutoff, np.nextafter(cutoff, 1.0)]
+        for nframes in (4, 8):
+            coord = np.zeros((nframes, 2, 3))
+            coord[:, 1, 0] = np.resize(distances, nframes)
+            margins = compute_min_pair_margin_batch(
+                coord.reshape(-1, 3),
+                np.tile(6.0 * np.eye(3).reshape(9), (nframes, 1)),
+                np.zeros(2 * nframes, dtype=np.int64),
+                half,
+                n_node=np.full(nframes, 2),
+                screened=True,
+            )
+            np.testing.assert_array_equal(margins >= 1.0, coord[:, 1, 0] >= cutoff)
+
     def test_frames_without_a_pair_carry_infinity(self) -> None:
         coords, boxes, types = self._frames(3, 1, seed=7)
         got = compute_min_pair_margin_batch(
@@ -420,23 +438,23 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
                 self.assertTrue((screened >= exact - 1e-12).all())
 
 
-class TestPairLengthScale(unittest.TestCase):
+class TestPairHalfThresholds(unittest.TestCase):
     """The window each pair carries is the sum of its two half-thresholds."""
 
-    def test_absolute_scale_is_a_plain_distance_floor(self) -> None:
-        """Every element gets the unit radius.
+    def test_filter_distance_is_a_plain_distance_floor(self) -> None:
+        """Every type gets half of the filter distance.
 
-        A pair's threshold is then the fraction itself and the margin is the
-        pair distance divided by it.
+        A pair's threshold is then the filter distance itself and the margin is
+        the pair distance divided by it.
         """
-        half = pair_half_thresholds(0.5, "absolute", ntypes=3)
+        half = pair_half_thresholds(0.5, 3)
         np.testing.assert_allclose(half, 0.25)
         coord = np.array([0.0, 0.0, 0.0, 0.8, 0.0, 0.0])
         atype = np.array([0, 2])
         margin = compute_min_pair_margin_single(coord, None, atype, half)
         np.testing.assert_allclose(margin, 0.8 / 0.5)
 
-    def test_covalent_scale_sizes_each_pair_separately(self) -> None:
+    def test_types_size_each_pair_separately(self) -> None:
         """Two pairs at one distance carry different margins."""
         half = np.array([0.1, 0.4])
         coord = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
@@ -467,8 +485,8 @@ class TestPairLengthScale(unittest.TestCase):
         )
         np.testing.assert_allclose(batched, [margins[0]])
 
-    def test_batch_matches_single_under_a_per_pair_scale(self) -> None:
-        """The batched scan owns the margin for element-dependent windows."""
+    def test_batch_matches_single_under_per_type_half_thresholds(self) -> None:
+        """The batched scan owns the margin for type-dependent windows."""
         half = np.array([0.18, 0.31, 0.46, 0.75, 0.2, 0.2, 0.2, 0.2])
         for clustered in (False, True):
             with self.subTest(clustered=clustered):
@@ -488,18 +506,11 @@ class TestPairLengthScale(unittest.TestCase):
                 )
                 np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-12)
 
-    def test_covalent_scale_needs_a_type_map(self) -> None:
-        with self.assertRaisesRegex(ValueError, "type_map"):
-            pair_half_thresholds(0.26, "covalent", ntypes=3)
-
-    def test_covalent_scale_reads_the_periodic_table(self) -> None:
-        half = pair_half_thresholds(0.5, "covalent", type_map=["H", "O"])
-        # Half of the Pyykko single-bond radii of hydrogen and oxygen.
-        np.testing.assert_allclose(half, [0.16, 0.315])
-
-    def test_unknown_scale_is_refused(self) -> None:
-        with self.assertRaisesRegex(ValueError, "length scale"):
-            pair_half_thresholds(0.26, "vdw", ntypes=3)
+    def test_non_positive_distance_is_refused(self) -> None:
+        for distance in (0.0, -0.5):
+            with self.subTest(distance=distance):
+                with self.assertRaisesRegex(ValueError, "must be positive"):
+                    pair_half_thresholds(distance, 3)
 
 
 class TestSelectFrames(unittest.TestCase):
@@ -531,7 +542,11 @@ class TestSelectFrames(unittest.TestCase):
             "energy": np.array([[10.0], [11.0], [12.0]]),
             "box": np.arange(27, dtype=np.float64).reshape(3, 9),
         }
-        kept = select_frames(batch, np.array([True, False, True]))
+        kept = select_frames(
+            batch,
+            np.array([True, False, True]),
+            per_atom_strides={"atype": 1, "coord": 1, "aparam": 2},
+        )
         np.testing.assert_array_equal(kept["n_node"], [2, 3])
         np.testing.assert_array_equal(kept["atype"], [0, 0, 2, 2, 2])
         np.testing.assert_array_equal(kept["coord"][:, 0], [0, 0, 2, 2, 2])
@@ -546,7 +561,9 @@ class TestSelectFrames(unittest.TestCase):
             "atype": np.array([0, 1, 2]),
             "energy": np.array([[10.0], [11.0], [12.0]]),
         }
-        kept = select_frames(batch, np.array([False, True, True]))
+        kept = select_frames(
+            batch, np.array([False, True, True]), per_atom_strides={"atype": 1}
+        )
         np.testing.assert_array_equal(kept["atype"], [1, 2])
         np.testing.assert_array_equal(kept["energy"][:, 0], [11.0, 12.0])
         np.testing.assert_array_equal(kept["n_node"], [1, 1])
@@ -607,6 +624,14 @@ class TestStatisticsFilter(unittest.TestCase):
         np.testing.assert_array_equal(packed[0]["coord"][:, 0], [0.0, 1.0, 2.0])
         # A system with fewer batches than requested is not resampled.
         np.testing.assert_array_equal(packed[1]["coord"][:, 0], [0.0, 1.0])
+
+    def test_one_pass_caps_each_system_at_its_own_length(self) -> None:
+        # A short system keeps its frames without wrapping around, and a long
+        # one still contributes all of its frames.
+        data = _CyclicDataSystem([[1.0, 1.0], [1.0, 1.0, 1.0, 1.0, 1.0]])
+        packed = make_stat_input(data, nbatches=5, one_pass=True)
+        np.testing.assert_array_equal(packed[0]["coord"][:, 0], [0.0, 1.0])
+        np.testing.assert_array_equal(packed[1]["coord"][:, 0], [0, 1, 2, 3, 4])
 
     def test_dataset_without_valid_frames_is_reported(self) -> None:
         data = _CyclicDataSystem([[0.2, 0.3], [0.1]])

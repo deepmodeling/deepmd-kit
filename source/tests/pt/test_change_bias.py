@@ -14,6 +14,9 @@ from pathlib import (
 import numpy as np
 import torch
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.pt.entrypoints.main import (
     get_trainer,
 )
@@ -36,14 +39,11 @@ from deepmd.pt.utils.multi_task import (
 from deepmd.pt.utils.stat import (
     make_stat_input,
 )
-from deepmd.pt.utils.utils import (
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
 )
 
 from .common import (
@@ -143,6 +143,32 @@ class TestChangeBias(unittest.TestCase):
         )
         expected_bias = expected_model.get_out_bias()
         torch.testing.assert_close(updated_bias, expected_bias)
+
+    def test_change_bias_ignores_checkpoint_preset(self) -> None:
+        checkpoint = torch.load(
+            str(self.model_path), map_location=DEVICE, weights_only=True
+        )
+        preset = {"energy": [1.0e6] * len(self.config["model"]["type_map"])}
+        checkpoint["model"]["_extra_state"]["model_params"]["preset_out_bias"] = preset
+        torch.save(checkpoint, self.model_path)
+        run_dp(
+            f"dp --pt change-bias {self.model_path!s} -s {self.data_file[0]} -o {self.model_path_data_bias!s}"
+        )
+        updated = torch.load(
+            str(self.model_path_data_bias), map_location=DEVICE, weights_only=True
+        )
+        model_params = updated["model"]["_extra_state"]["model_params"]
+        self.assertEqual(model_params["preset_out_bias"], preset)
+        wrapper = ModelWrapper(get_model_for_wrapper(model_params))
+        wrapper.load_state_dict(updated["model"])
+        expected_model = model_change_out_bias(
+            self.trainer.wrapper.model["Default"],
+            self.sampled,
+            _bias_adjust_mode="change-by-statistic",
+        )
+        torch.testing.assert_close(
+            wrapper.model["Default"].get_out_bias(), expected_model.get_out_bias()
+        )
 
     def test_change_bias_with_user_defined(self) -> None:
         user_bias = [0.1, 3.2, -0.5]

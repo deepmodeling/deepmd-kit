@@ -106,6 +106,11 @@ TYPED_TEST(TestInferDeepSpinAHPP, cpu_build_nlist) {
   // for (int ii = 0; ii < 3 * 3; ++ii) {
   //   EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
   // }
+
+  spin.pop_back();
+  EXPECT_THROW(
+      dp.compute(ener, force, force_mag, virial, coord, spin, atype, box),
+      deepmd::hpp::deepmd_exception);
 }
 
 TYPED_TEST(TestInferDeepSpinAHPP, cpu_build_nlist_atomic) {

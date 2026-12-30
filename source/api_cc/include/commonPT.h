@@ -7,6 +7,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#ifdef USE_MPI
+#include <mpi.h>
+#endif
 #include <limits>
 #include <map>
 #include <set>
@@ -16,10 +20,40 @@
 #include <utility>
 #include <vector>
 
+#include "canonical_graph.h"
 #include "common.h"
 #include "neighbor_list.h"
 
 namespace deepmd {
+
+/** TorchScript stores method citation keys one per line in an extra file. */
+inline std::vector<std::string> torchscript_citation_keys(
+    const std::string& text) {
+  std::istringstream input(text);
+  std::vector<std::string> keys;
+  std::string key;
+  while (std::getline(input, key)) {
+    if (!key.empty()) {
+      keys.push_back(key);
+    }
+  }
+  return keys;
+}
+
+// Border operators receive the MPI handle by value in an aligned int64
+// slot. Compact canonical halos instead carry the address of the handle.
+inline at::Tensor border_communicator(const void* world) {
+  std::int64_t slot = 0;
+#ifdef USE_MPI
+  static_assert(sizeof(MPI_Comm) <= sizeof(slot));
+  if (world) {
+    std::memcpy(&slot, world, sizeof(MPI_Comm));
+  }
+#endif
+  return torch::full(
+      {1}, slot,
+      torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64));
+}
 
 /**
  * @brief Build comm_dict tensors from sendlist/sendnum/recvnum buffers.
@@ -56,22 +90,13 @@ inline void build_comm_dict(torch::Dict<std::string, torch::Tensor>& comm_dict,
   torch::Tensor recvproc_tensor =
       torch::from_blob(lmp_list.recvproc, {nswap}, int32_option);
 
-  torch::Tensor communicator_tensor;
-  static std::int64_t null_communicator = 0;
-  if (lmp_list.world == nullptr) {
-    communicator_tensor =
-        torch::from_blob(&null_communicator, {1}, torch::kInt64);
-  } else {
-    communicator_tensor =
-        torch::from_blob(const_cast<void*>(lmp_list.world), {1}, torch::kInt64);
-  }
-
   comm_dict.insert_or_assign("send_list", sendlist_tensor);
   comm_dict.insert_or_assign("send_proc", sendproc_tensor);
   comm_dict.insert_or_assign("recv_proc", recvproc_tensor);
   comm_dict.insert_or_assign("send_num", sendnum_tensor);
   comm_dict.insert_or_assign("recv_num", recvnum_tensor);
-  comm_dict.insert_or_assign("communicator", communicator_tensor);
+  comm_dict.insert_or_assign("communicator",
+                             border_communicator(lmp_list.world));
 }
 
 /**
@@ -352,6 +377,24 @@ inline EdgeTensorPack createEdgeTensors(
   return pack;
 }
 
+/// Compute displacements and the model-cutoff mask in extended atom space.
+inline std::pair<torch::Tensor, torch::Tensor> skinDisplacements(
+    const torch::Tensor& src_ext,
+    const torch::Tensor& dst_ext,
+    const torch::Tensor& coord,
+    const double rcut) {
+  const auto flat = coord.reshape({-1, 3});
+  const auto vec =
+      flat.index_select(0, src_ext).sub_(flat.index_select(0, dst_ext));
+  // A fixed accumulation order keeps the FP64 cutoff test independent of
+  // the parallel reduction layout.
+  const auto dx = vec.select(1, 0);
+  const auto dy = vec.select(1, 1);
+  const auto dz = vec.select(1, 2);
+  const auto rr = (dy * dy).addcmul_(dx, dx).addcmul_(dz, dz);
+  return {vec, (rr > 1e-10) & (rr <= rcut * rcut)};
+}
+
 /**
  * @brief Compact a cached LAMMPS skin topology to the current cutoff edge set.
  *
@@ -366,13 +409,8 @@ inline EdgeTensorPack compactEdgeTensors(const torch::Tensor& edge_index,
                                          const torch::Tensor& edge_index_ext,
                                          const torch::Tensor& coord,
                                          const double rcut) {
-  const auto coord_flat = coord.reshape({-1, 3});
-  const auto src_ext = edge_index_ext.select(0, 0);
-  const auto dst_ext = edge_index_ext.select(0, 1);
-  const auto edge_vec_all =
-      coord_flat.index_select(0, src_ext) - coord_flat.index_select(0, dst_ext);
-  const auto rr = (edge_vec_all * edge_vec_all).sum(1);
-  const auto keep = (rr > 1e-10) & (rr <= rcut * rcut);
+  const auto [edge_vec_all, keep] = skinDisplacements(
+      edge_index_ext.select(0, 0), edge_index_ext.select(0, 1), coord, rcut);
   const auto real_idx = torch::nonzero(keep).reshape({-1});
 
   EdgeTensorPack pack;
@@ -418,61 +456,59 @@ struct CanonicalGraphTensorPack {
   torch::Tensor source_order;
 };
 
-/**
- * @brief Return the scalar type of compact canonical graph indices.
- *
- * Unsigned 32-bit tensors entered the public C++ API in PyTorch 2.3. Older
- * CPU-only libtorch releases can still build DeePMD-kit, but cannot execute
- * the GPU-only compact canonical graph path.
+/** Expose typed canonical indices as a zero-copy byte carrier for AOTInductor.
  */
-inline at::ScalarType canonicalGraphIndexType() {
-#if TORCH_VERSION_MAJOR > 2 || \
-    (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 3)
-  return torch::kUInt32;
-#else
-  throw deepmd_exception(
-      "compact canonical graph inference requires PyTorch 2.3 or later");
-#endif
+inline torch::Tensor canonicalIndexBytes(const torch::Tensor& index) {
+  auto shape = index.sizes().vec();
+  shape.push_back(index.element_size());
+  return index.view(torch::kUInt8).view(shape);
+}
+
+/// The compact ABI reserves at least two edge slots. Padding belongs to
+/// neither CSR view, and its source permutation is the identity.
+inline CanonicalGraphTensorPack padCanonicalGraph(
+    CanonicalGraphTensorPack graph) {
+  const auto count = graph.source.size(0);
+  if (count < 2) {
+    const auto padding = 2 - count;
+    graph.source = torch::cat(
+        {graph.source, torch::zeros({padding}, graph.source.options())});
+    graph.edge_vec = torch::cat(
+        {graph.edge_vec, torch::zeros({padding, 3}, graph.edge_vec.options())});
+    if (graph.source_order.defined()) {
+      graph.source_order =
+          torch::cat({graph.source_order,
+                      torch::arange(count, 2, graph.source_order.options())});
+    }
+  }
+  if (!graph.source_order.defined()) {
+    // The lower accepts two zero entries for each unused source view.
+    graph.source_row_ptr =
+        torch::zeros({2}, graph.destination_row_ptr.options());
+    graph.source_order = graph.source_row_ptr;
+  }
+  return graph;
 }
 
 inline CanonicalGraphTensorPack compactCanonicalGraph(
     const GraphTensorPack& graph) {
-  const std::int64_t edge_count =
-      graph.destination_row_ptr.select(0, graph.destination_row_ptr.size(0) - 1)
-          .item<std::int64_t>();
-  const std::int64_t storage_count = std::max<std::int64_t>(edge_count, 2);
-  if (static_cast<std::uint64_t>(storage_count) >
-      std::numeric_limits<std::uint32_t>::max()) {
-    throw deepmd_exception(
-        "compact canonical graph exceeds the uint32 edge-index range");
-  }
-  const auto index_type = canonicalGraphIndexType();
-  auto source = torch::zeros({storage_count},
-                             graph.edge_index.options().dtype(index_type));
-  auto edge_vec = torch::zeros({storage_count, 3},
-                               graph.edge_vec.options().dtype(torch::kFloat32));
-  auto source_order =
-      torch::arange(storage_count,
-                    graph.edge_index.options().dtype(torch::kInt64))
-          .to(index_type);
-  if (edge_count > 0) {
-    source.slice(0, 0, edge_count)
-        .copy_(graph.edge_index.select(0, 0)
-                   .slice(0, 0, edge_count)
-                   .to(index_type));
-    edge_vec.slice(0, 0, edge_count)
-        .copy_(graph.edge_vec.slice(0, 0, edge_count).to(torch::kFloat32));
-    source_order.slice(0, 0, edge_count)
-        .copy_(graph.source_order.slice(0, 0, edge_count).to(index_type));
-  }
-  return {graph.atype,
-          graph.n_node,
-          graph.n_local,
-          source,
-          edge_vec,
-          graph.destination_row_ptr,
-          graph.source_row_ptr,
-          source_order};
+  const auto count =
+      graph.destination_row_ptr.select(0, -1).item<std::int64_t>();
+  const auto index_type =
+      canonical_index_width(graph.atype.size(0)) == DP_CANONICAL_INDEX32
+          ? torch::kInt32
+          : torch::kInt64;
+  // Only the compact payload crosses devices when the host assembled the graph.
+  const auto device = graph.atype.device();
+  return padCanonicalGraph(
+      {graph.atype, graph.n_node, graph.n_local,
+       graph.edge_index.select(0, 0)
+           .slice(0, 0, count)
+           .to(index_type)
+           .to(device),
+       graph.edge_vec.slice(0, 0, count).to(torch::kFloat32).to(device),
+       graph.destination_row_ptr.to(device), graph.source_row_ptr.to(device),
+       graph.source_order.slice(0, 0, count).to(device)});
 }
 
 /**
@@ -643,11 +679,9 @@ inline void canonicalizeGraphPayload(GraphTensorPack& pack,
  * @brief Build NeighborGraph input tensors from a host neighbor list
  *        (single-rank, dynamic edge axis).
  *
- * Mirrors the edge schema but drops ``coord``/``edge_scatter_index`` and adds
- * ``n_node``. Edge construction is delegated to
- * ``createEdgeTensors``/``compactEdgeTensors``; the wrapper emits
- * ``n_node = [nloc]`` for the single frame and sets node types from the local
- * slice of ``atype_ext``.
+ * The graph carries one node per owned atom in a folded domain and one
+ * per extended atom in a distributed domain. Geometry always uses the
+ * extended coordinates, including periodic images.
  *
  * @param nlist Neighbor-list rows (local idx into the extended set).
  * @param coord Extended coordinates shaped as nall x 3.
@@ -669,7 +703,8 @@ inline void canonicalizeGraphPayload(GraphTensorPack& pack,
  *   including the real halo types). In the multi-rank
  *   case ``edge_index`` indexes the extended atoms directly, so ghost reaction
  *   forces land on the ghost rows and are folded to their owners by LAMMPS
- *   reverse-comm (no with-comm artifact / no border_op — dpa1 is non-MP).
+ *   reverse-comm; a message-passing model refreshes the ghost-node features
+ *   inside the program it runs on these tensors.
  */
 template <typename VALUETYPE>
 inline GraphTensorPack buildGraphTensors(
@@ -696,7 +731,7 @@ inline GraphTensorPack buildGraphTensors(
 
   // 2. Recompute geometry from the current coords on-device, filter by rcut and
   //    append the two masked dummy edges.  The model is compiled for float64
-  //    inputs, so build the coord tensor as float64 to match the edge path.
+  //    inputs, so compute displacements in double precision.
   std::vector<double> coord_d(coord.begin(), coord.end());
   at::Tensor coord_tensor =
       torch::from_blob(coord_d.data(), {static_cast<std::int64_t>(nall), 3},
@@ -749,8 +784,8 @@ inline GraphTensorPack buildGraphTensors(
  * used to be absorbed by broadcasting ``copy_`` (silent result corruption
  * for daparam > 1).
  *
- * Shared by ``DeepPotPTExpt`` and ``DeepSpinPTExpt``: both graph routes carry
- * aparam on the same flat node axis.
+ * Shared by ``DeepPotPTExpt`` and ``NativeSpinPTExpt``: both graph routes
+ * carry aparam on the same flat node axis.
  */
 inline at::Tensor extend_graph_aparam(const at::Tensor& aparam_tensor,
                                       std::int64_t n_node_count,
@@ -819,7 +854,7 @@ inline void check_graph_aparam_flat(const at::Tensor& aparam,
  *        ``edge_mask``.
  *
  * Inference-path twin of Python ``apply_pair_exclusion`` (mask-only mode) in
- * ``deepmd/dpmodel/utils/neighbor_graph/graph.py`` +
+ * ``deepmd/dpmodel/neighbor/graph/graph.py`` +
  * ``PairExcludeMask.build_edge_exclude_mask``.  Kept side-by-side reviewable:
  * same argument order (edge_index, edge_mask, atype, ...) and same variable
  * names (``type_ij``, ``keep``).
@@ -864,15 +899,12 @@ inline torch::Tensor applyPairExclusion(const torch::Tensor& edge_index,
  * @brief Dense-nlist pair-type exclusion: erase excluded neighbours to ``-1``.
  *
  * Inference-path twin of Python ``apply_pair_exclusion_nlist`` in
- * ``deepmd/dpmodel/utils/nlist.py`` +
+ * ``deepmd/dpmodel/neighbor/nlist.py`` +
  * ``PairExcludeMask.build_type_exclude_mask``. Same argument order (nlist,
  * atype_ext, ...) and same variable names (``type_ij``, ``keep``).
  *
- * OWNERSHIP: exclusion is a BUILD-time transform (decision #18/A4).  The
- * exported ``.pt2`` dense lower consumes a pre-excluded nlist and never
- * re-applies it, so the C++ ingestion seam is the sole owner: this helper is
- * called once on each dispatched dense run path (single-rank ``run_model`` and
- * multi-rank ``run_model_with_comm``), never twice on the same tensors.
+ * The dense program consumes a pre-excluded list. Both single-rank and
+ * distributed evaluations apply this transform once before dispatch.
  *
  * @param nlist (nf, nloc, nnei) int64 neighbour list; ``-1`` == empty slot.
  * @param atype_ext (nf, nall) int64 extended atom types.
@@ -1008,7 +1040,7 @@ inline void flatten_canonical_atom_virial(
 
 /**
  * @brief Remap NeighborGraph (graph-schema) native-spin public outputs onto
- *        the dense internal-key layout ``DeepSpinPTExpt::compute`` consumes.
+ *        the dense internal-key layout ``NativeSpinPTExpt`` consumes.
  *
  * The single-rank native-spin graph forward is LOCAL-only and additionally
  * emits ``force_mag`` (N, 3): per-node
@@ -1020,8 +1052,8 @@ inline void flatten_canonical_atom_virial(
  * ``remap_graph_outputs_to_dense_keys`` and additionally zero-pads
  * ``force_mag`` up to ``nall`` exactly like ``force`` (ghost rows already
  * folded onto their local owners via ``edge_index``), writing it to
- * ``energy_derv_r_mag`` -- the key ``DeepSpinPTExpt::compute`` reads for
- * every other lower schema (dense nlist / edge_vec).
+ * ``energy_derv_r_mag`` -- the key from which ``NativeSpinPTExpt`` reads
+ * the magnetic force.
  *
  * **Single-rank only** (``fold_to_local=true``, so ``N == nloc``).  The
  * multi-rank sibling is
@@ -1061,13 +1093,14 @@ inline void remap_graph_spin_outputs_to_dense_keys(
  * reverse-comm — exactly as the dense path returns its extended force.  No
  * zero-padding (unlike the single-rank helper).
  *
- * Shared by both multi-rank graph routes: non-message-passing models (dpa1)
+ * Shared by every multi-rank graph route: non-message-passing models (dpa1)
  * run this on the plain extended-region artifact (no comm), while
- * message-passing models (DPA2/DPA3) run it on the with-comm artifact's
- * output -- ``border_op`` inside that artifact fills ghost-node embeddings
- * in-place before the model reduces energy/force/virial, so by the time
- * outputs reach this function the two cases are indistinguishable: it is
- * the ``atom_energy[0:nloc]``-only reduction below that matters either way.
+ * message-passing models run it on the output of a program that fills the
+ * ghost-node embeddings before the model reduces energy/force/virial: the
+ * with-comm artifact of an energy model (``border_op``) or the main program
+ * of a native-spin model (its border plan). By the time outputs reach this
+ * function the cases are indistinguishable: it is the
+ * ``atom_energy[0:nloc]``-only reduction below that matters either way.
  *
  * Key differences from the single-rank helper:
  *   - ``energy_redu`` = sum of the LOCAL atom energies

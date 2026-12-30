@@ -34,11 +34,38 @@ See [How to control the parallelism of a job](./troubleshooting/howtoset_num_nod
 
 ## Python interface only
 
+:::{envvar} TORCH_CPP_LOG_LEVEL
+
+**Choices**: `INFO`, `WARNING`, `ERROR`, `FATAL`; **Default**: `ERROR`
+
+{{ pytorch_icon }} Minimum severity of PyTorch C++ log messages. DeePMD-kit sets
+this default before importing PyTorch, suppressing recoverable CUDA allocator
+retry warnings and other C++ INFO/WARNING messages. C++ errors, Python warnings,
+DeePMD-kit logs, and out-of-memory exceptions retain their usual behavior.
+An explicitly set value takes precedence. PyTorch reads this setting during
+initialization, so the default applies when DeePMD-kit is imported before PyTorch.
+:::
+
 :::{envvar} DP_INTERFACE_PREC
 
 **Choices**: `high`, `low`; **Default**: `high`
 
 Control high (double) or low (float) precision of training.
+:::
+
+:::{envvar} DP_CUDA_TRAIN
+
+**Choices**: `0`, `1`, `2`. **Default**: `0`
+
+{{ pytorch_icon }} Select CUDA training acceleration for `dp --pt-expt train`.
+
+- `0` disables CUDA training optimizations.
+- `1` enables individual CUDA operators.
+- `2` selects fused training when supported and otherwise uses individual operators.
+
+Unsupported model architectures automatically use individual operators or
+standard training. For mixed precision, set {ref}`training.enable_amp <training/enable_amp>`
+to `"bf16"` (compute capability 8.0 or higher) or `"fp16"` (7.0 or higher).
 :::
 
 :::{envvar} DP_AUTO_PARALLELIZATION
@@ -59,15 +86,53 @@ Control high (double) or low (float) precision of training.
 
 **Default**: `1024` on CPUs; automatically sized on GPUs
 
-Inference batch size, calculated by multiplying the number of frames with the number of atoms.
-Setting this variable disables automatic growth; out-of-memory errors can still
-reduce the batch size.
+The inference batch size is the number of frames times the number of atoms per
+frame. A positive value sets the initial atom budget and disables automatic
+growth. An out-of-memory error can still reduce the batch to as few as one frame.
 
-With the native PyTorch CUDA allocator, automatic multi-frame evaluation starts
-with one calibration frame and limits growth using the observed workspace and
-available device memory, leaving a 10% margin. This policy applies to both
-`dp test` and full validation in the PyTorch and PyTorch Exportable backends.
-Other GPU allocators and backends grow batches until an out-of-memory error.
+On GPUs, automatic sizing grows successful full batches when memory permits.
+After an out-of-memory error, inference retries the same input at a smaller
+batch size, preferring a size that has already succeeded. Repeated failures
+increase the interval between attempts to grow again. Short final batches
+do not trigger growth.
+
+This setting applies to `dp test` and full validation. Feature extraction that
+retries an entire input defers recovery probes until the evaluation succeeds.
+:::
+
+:::{envvar} DP_TEST_CHUNK_ATOMS
+
+**Default**: `1000000`
+
+Set the host-side work budget per `dp test` chunk. Each frame counts by its
+largest field extent in atoms, grid points or Hessian entries. A Cartesian
+Hessian for `N` atoms counts as `(3N)²` entries. Each chunk holds at least
+one frame.
+:::
+
+:::{envvar} DP_NEIGHBOR_STAT_BATCH_SIZE
+
+**Type**: positive integer; **Default**: `8`
+
+Maximum number of frames per neighbor-statistics calculation in the NumPy and
+PyTorch Exportable backends. This is independent of the training `batch_size`.
+All frames are included; per-batch minima and maxima are reduced over all sets.
+The PyTorch Exportable backend also retains `DP_INFER_BATCH_SIZE` and automatic
+out-of-memory recovery, which may reduce the actual batch below this frame cap.
+
+DPA4C energy-model training with `dp --pt-expt train` uses the PyTorch Exportable
+statistics implementation on the selected device. CUDA is used when available,
+unless `DEVICE=cpu` is set; the selected device is logged before statistics.
+
+The cap bounds pair-distance intermediates, not disk loading: each `set.*` is
+still loaded completely into host memory. A single frame must fit in memory.
+For periodic systems, image bounds are determined once from all cells in each
+`set.*` and reused by every frame batch, including out-of-memory retries. Each
+frame therefore uses the same image candidates as the original full-set
+calculation. This preserves its statistics independently of the frame cap or
+frame order within a set, apart from floating-point effects. Distances, cutoffs,
+and precision settings are unchanged; results across devices are not guaranteed
+to be bitwise equal.
 :::
 
 :::{envvar} DP_BACKEND

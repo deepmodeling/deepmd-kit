@@ -16,6 +16,7 @@ from __future__ import (
 )
 
 import logging
+import math
 from dataclasses import (
     dataclass,
 )
@@ -26,7 +27,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils.training_utils import (
+from deepmd.dpmodel.train.probability import (
     resolve_model_prob,
     resolve_model_prob_from_epochs,
 )
@@ -88,8 +89,9 @@ def resolve_step_schedule(
         Task keys in the order used by the trainer.  Single-task runs pass the
         one key under which their data is registered.
     training_data : Mapping[str, Any]
-        Training data of every task, keyed like ``model_keys``.  Only consulted
-        when multi-task sampling weights fall back to the per-task data size.
+        Training data of every task, keyed like ``model_keys``. Only consulted
+        when multi-task sampling weights default to native data sizes:
+        NumPy/HDF5 system counts or retained LMDB frame counts.
     epoch_length : Callable[[str], int]
         Maps a task key to the number of steps *this rank* performs during one
         epoch of that task.  Backends whose data pipeline is sharded across
@@ -117,6 +119,13 @@ def resolve_step_schedule(
         If the run length is unspecified, over-specified, or non-positive.
     """
     keys = list(model_keys)
+    policy = training_params.get("model_prob_policy", "native_size")
+    if policy not in ("native_size", "epoch_length"):
+        raise ValueError(
+            "training.model_prob_policy must be native_size or epoch_length"
+        )
+    if "model_prob_policy" in training_params and (not multi_task or len(keys) < 2):
+        raise ValueError("training.model_prob_policy requires at least two tasks")
     num_steps = training_params.get("numb_steps")
     num_epoch = training_params.get("numb_epoch")
     num_epoch_dict = training_params.get("num_epoch_dict") or {}
@@ -133,10 +142,13 @@ def resolve_step_schedule(
                 "Either training.numb_steps or training.num_epoch must be set."
             )
         num_epoch = float(num_epoch)
-        if num_epoch <= 0.0:
-            raise ValueError("training.num_epoch must be positive.")
+        if not math.isfinite(num_epoch) or num_epoch <= 0.0:
+            raise ValueError("training.numb_epoch must be finite and positive.")
         (total_numb_batch,) = _epoch_lengths(keys, epoch_length, broadcast)
-        steps = int(np.ceil(num_epoch * total_numb_batch))
+        target = num_epoch * total_numb_batch
+        if not math.isfinite(target):
+            raise ValueError("Training step count must be finite.")
+        steps = int(np.ceil(target))
         if is_node_main_process(rank):
             log.info(
                 "Computed num_steps=%d from num_epoch=%s and total_numb_batch=%d.",
@@ -174,6 +186,18 @@ def resolve_step_schedule(
             "Either training.numb_steps (multi-task only) or "
             "training.num_epoch_dict must be set."
         )
+    if policy == "epoch_length" and not training_params.get("model_prob"):
+        lengths = np.asarray(
+            _epoch_lengths(keys, epoch_length, broadcast), dtype=np.float64
+        )
+        model_prob = lengths / lengths.sum()
+        if is_node_main_process(rank):
+            log.info(
+                "Computed model_prob=%s from nominal epoch lengths %s.",
+                model_prob,
+                lengths,
+            )
+        return StepSchedule(num_steps=int(num_steps), model_prob=model_prob)
     model_prob = resolve_model_prob(
         keys,
         training_params.get("model_prob"),

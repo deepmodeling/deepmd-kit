@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "deepmd.hpp"
+#include "test_utils.h"
+
 template <class VALUETYPE>
 class TestSelectByType : public ::testing::Test {
  protected:

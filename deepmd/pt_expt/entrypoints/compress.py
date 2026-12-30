@@ -1,14 +1,29 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Compress a pt_expt model (.pte) by tabulating embedding nets."""
+"""Command-line model compression for PT-expt."""
 
-import logging
-
-from deepmd.pt_expt.utils.serialization import (
-    deserialize_to_file,
-    serialize_from_file,
+from pathlib import (
+    Path,
 )
 
-log = logging.getLogger(__name__)
+from deepmd.pt_expt.export.compress import (
+    compress_file,
+)
+from deepmd.utils.bibliography import (
+    log_citations,
+)
+
+
+def _archive_path(path: str) -> str:
+    suffix = Path(path).suffix
+    if not suffix:
+        return f"{path}.pte"
+    if suffix in (".pte", ".pt2"):
+        return path
+    raise ValueError(
+        f"dp --pt-expt compress requires .pte or .pt2 files, got {path!r}. "
+        "To compress a training checkpoint, use "
+        "dp --pt-expt freeze --compress -c MODEL.pt."
+    )
 
 
 def enable_compression(
@@ -18,15 +33,16 @@ def enable_compression(
     extrapolate: int = 5,
     check_frequency: int = -1,
     training_script: str | None = None,
+    recompute_min_nbor_dist: bool = False,
 ) -> None:
-    """Compress a .pte model by tabulating embedding nets.
+    """Compress a .pte or .pt2 model by tabulating embedding nets.
 
     Parameters
     ----------
     input_file : str
-        Path to the input .pte model file.
+        Path to the input .pte or .pt2 model file.
     output : str
-        Path to the output compressed .pte model file.
+        Path to the output compressed .pte or .pt2 model file.
     stride : float
         The uniform stride of the first table.
     extrapolate : int
@@ -36,116 +52,20 @@ def enable_compression(
     training_script : str or None
         Path to training script, used to compute min_nbor_dist if not
         stored in the model.
+    recompute_min_nbor_dist : bool
+        Ignore the min_nbor_dist stored in the model and recompute it from
+        the training data. Requires training_script. Only applies to models
+        whose compression consumes the statistic; it is ignored, with a
+        warning, for a model that tabulates over an analytically bounded
+        domain.
     """
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
+    keys = compress_file(
+        input_file=_archive_path(input_file),
+        output=_archive_path(output),
+        stride=stride,
+        extrapolate=extrapolate,
+        check_frequency=check_frequency,
+        training_script=training_script,
+        recompute_min_nbor_dist=recompute_min_nbor_dist,
     )
-
-    # 1. Load the .pte model
-    model_dict = serialize_from_file(input_file)
-    model = BaseModel.deserialize(model_dict["model"])
-
-    # 2. Get or compute min_nbor_dist. Measuring it is a dense all-pairs pass
-    #    over the training data, so it is only run for models that tabulate
-    #    from the shortest observed distance.
-    min_nbor_dist = model.get_min_nbor_dist()
-    if min_nbor_dist is None:
-        min_nbor_dist = model_dict.get("min_nbor_dist")
-    if min_nbor_dist is None and not model.compression_needs_min_nbor_dist():
-        log.info(
-            "The model tabulates over an analytically bounded domain; "
-            "skipping the neighbor statistics."
-        )
-        min_nbor_dist = 0.0
-    if min_nbor_dist is None:
-        log.info(
-            "Minimal neighbor distance is not saved in the model, "
-            "compute it from the training data."
-        )
-        if training_script is None:
-            raise ValueError(
-                "The model does not have a minimum neighbor distance, "
-                "so the training script and data must be provided "
-                "(via -t,--training-script)."
-            )
-        from deepmd.common import (
-            j_loader,
-        )
-        from deepmd.pt_expt.utils.update_sel import (
-            UpdateSel,
-        )
-        from deepmd.utils.compat import (
-            update_deepmd_input,
-        )
-        from deepmd.utils.data_system import (
-            get_data,
-        )
-
-        jdata = j_loader(training_script)
-        jdata = update_deepmd_input(jdata)
-        type_map = jdata["model"].get("type_map", None)
-        train_data = get_data(
-            jdata["training"]["training_data"],
-            0,
-            type_map,
-            None,
-        )
-        update_sel = UpdateSel()
-        min_nbor_dist = update_sel.get_min_nbor_dist(train_data)
-
-    model.min_nbor_dist = min_nbor_dist
-
-    # 3. Enable compression (also ensures fake ops are registered now that
-    #    the C++ custom op library is loaded via enable_compression imports)
-    from deepmd.pt_expt.utils.tabulate_ops import (
-        ensure_fake_registered,
-    )
-
-    ensure_fake_registered()
-
-    log.info("Enabling compression...")
-    model.enable_compression(
-        extrapolate,
-        stride,
-        stride * 10,
-        check_frequency,
-    )
-
-    # 4. Serialize the compressed model dict (includes tabulated data)
-    compressed_model_dict = model.serialize()
-
-    # 5. Re-export the compressed model.
-    #
-    # A geometrically compressed graph-lower descriptor (DPA1 / se_atten strip,
-    # attn_layer == 0) evaluates its tabulated embedding through fused CUDA
-    # operators that make_fx can trace, so its compressed graph exports directly
-    # to a graph-lower ``.pt2``: ``deserialize_to_file`` bakes the end-to-end
-    # fused table operator and the mandatory per-atom virial (see its docstring).
-    # Every other compressed descriptor keeps tabulated operators make_fx cannot
-    # trace: those export the UNCOMPRESSED graph and carry the compressed dict in
-    # ``model.json`` so ``deserialize()`` restores the compression state for the
-    # Python inference path.
-    from deepmd.pt_expt.model.graph_lower import (
-        model_uses_graph_lower,
-    )
-
-    model_def_script = model_dict.get("model_def_script")
-    if output.endswith(".pt2") and model_uses_graph_lower(model):
-        log.info("Re-exporting compressed graph...")
-        deserialize_to_file(
-            output,
-            {"model": compressed_model_dict, "model_def_script": model_def_script},
-            lower_kind="auto",
-        )
-    else:
-        log.info("Re-exporting compressed model...")
-        deserialize_to_file(
-            output,
-            {"model": model_dict["model"], "model_def_script": model_def_script},
-            model_json_override={
-                "model": compressed_model_dict,
-                "model_def_script": model_def_script,
-                "min_nbor_dist": float(min_nbor_dist),
-            },
-        )
-    log.info("Compressed model saved to %s", output)
+    log_citations(keys)

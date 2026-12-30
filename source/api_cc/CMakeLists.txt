@@ -1,95 +1,68 @@
-# libmd
+if(APPLE)
+  set(_origin "@loader_path")
+else()
+  set(_origin "$ORIGIN")
+endif()
 
-configure_file(${CMAKE_CURRENT_SOURCE_DIR}/include/version.h.in version.h @ONLY)
-
-file(GLOB LIB_SRC src/*.cc src/*.cpp)
-file(GLOB INC_SRC include/*.h ${CMAKE_CURRENT_BINARY_DIR}/version.h)
-
-set(DEEPMD_BACKEND_IMPL_SRC
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DataModifierTF.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepPotJAX.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepPotPD.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepPotPT.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepPotPTExpt.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepPotTF.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepSpinPT.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepSpinPTExpt.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepSpinTF.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepTensorPT.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepTensorTF.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/NativeSpinPTExpt.cc)
-set(DEEPMD_BACKEND_PLUGIN_SRC
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepPotJAXPlugin.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepPotPDPlugin.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepPotPTExptPlugin.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepPotPTPlugin.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeepPotTFPlugin.cc)
-list(REMOVE_ITEM LIB_SRC ${DEEPMD_BACKEND_IMPL_SRC}
-     ${DEEPMD_BACKEND_PLUGIN_SRC})
-
-set(libname "${LIB_DEEPMD_CC}")
-add_library(${libname} SHARED ${LIB_SRC})
-
-# link: libdeepmd. Backend runtimes are loaded through backend plugins.
-target_link_libraries(${libname} PUBLIC ${LIB_DEEPMD})
-
+# The C++ API dispatches through the plugin ABI and has no framework dependency.
+add_library(
+  ${LIB_DEEPMD_CC} SHARED
+  src/AtomMap.cc
+  src/BackendPlugin.cc
+  src/common.cc
+  src/DataModifier.cc
+  src/DeepBaseModel.cc
+  src/DeepPot.cc
+  src/DeepSpin.cc
+  src/DeepTensor.cc)
+deepmd_target_defaults(${LIB_DEEPMD_CC})
+# A backend loaded from a separate prefix must resolve against this SDK's core,
+# even when all its consumers enter through the plugin interface.
+target_link_libraries(
+  ${LIB_DEEPMD_CC}
+  PRIVATE "$<$<PLATFORM_ID:Linux>:-Wl,--push-state,--no-as-needed>"
+  PUBLIC ${LIB_DEEPMD}
+  PRIVATE "$<$<PLATFORM_ID:Linux>:-Wl,--pop-state>" ${CMAKE_DL_LIBS})
+target_compile_features(${LIB_DEEPMD_CC} PUBLIC cxx_std_11)
 target_include_directories(
-  ${libname}
+  ${LIB_DEEPMD_CC}
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../api_c/include>
          $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
          $<INSTALL_INTERFACE:include>)
-target_precompile_headers(${libname} PUBLIC [["common.h"]])
+target_precompile_headers(${LIB_DEEPMD_CC} PRIVATE [["common.h"]])
+set_target_properties(${LIB_DEEPMD_CC} PROPERTIES INSTALL_RPATH "${_origin}")
 
-if(Protobuf_LIBRARY)
-  target_link_libraries(${libname} PRIVATE ${Protobuf_LIBRARY})
-endif()
-
-set_target_properties(
-  ${libname}
-  PROPERTIES INSTALL_RPATH "$ORIGIN;${BACKEND_LIBRARY_PATH}"
-             INSTALL_RPATH_USE_LINK_PATH TRUE
-             BUILD_RPATH "$ORIGIN/../op/tf;$ORIGIN/../op/pt;$ORIGIN/../op/pd")
-target_compile_definitions(${libname} PRIVATE TF_PRIVATE)
-if(CMAKE_TESTING_ENABLED)
-  target_link_libraries(${libname} PRIVATE coverage_config)
-endif()
-target_compile_features(${libname} PUBLIC cxx_std_11)
-
-if(BUILD_PY_IF)
-  set(DEEPMD_API_CC_INSTALL_DESTINATION deepmd/lib/)
-else()
-  set(DEEPMD_API_CC_INSTALL_DESTINATION lib/)
-endif()
-
-function(deepmd_configure_backend_plugin target_name)
-  target_link_libraries(${target_name} PRIVATE ${LIB_DEEPMD_CC})
-  target_include_directories(
-    ${target_name}
-    PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>)
-  target_compile_features(${target_name} PUBLIC cxx_std_11)
-  set_target_properties(
-    ${target_name}
-    PROPERTIES INSTALL_RPATH "$ORIGIN;${BACKEND_LIBRARY_PATH}"
-               INSTALL_RPATH_USE_LINK_PATH TRUE
-               BUILD_RPATH "$ORIGIN/../op/tf;$ORIGIN/../op/pt;$ORIGIN/../op/pd")
-  if(CMAKE_TESTING_ENABLED)
-    target_link_libraries(${target_name} PRIVATE coverage_config)
+# The loader in libdeepmd_cc resolves operators by name in the build tree.
+# Installed plugins locate their operators in the same directory.
+foreach(operator IN ITEMS ${LIB_DEEPMD_OP} deepmd_op_pt deepmd_op_pd)
+  if(TARGET ${operator})
+    set_property(
+      TARGET ${LIB_DEEPMD_CC}
+      APPEND
+      PROPERTY BUILD_RPATH "$<TARGET_FILE_DIR:${operator}>")
   endif()
-  install(TARGETS ${target_name}
-          DESTINATION ${DEEPMD_API_CC_INSTALL_DESTINATION})
-  set_property(GLOBAL APPEND PROPERTY DEEPMD_BACKEND_PLUGIN_TARGETS
-                                      ${target_name})
+endforeach()
+deepmd_install_runtime(${LIB_DEEPMD_CC} EXPORT)
+
+function(deepmd_configure_backend_plugin target runtime_path)
+  deepmd_target_defaults(${target} ${ARGN})
+  target_link_libraries(${target} PRIVATE ${LIB_DEEPMD_CC})
+  target_include_directories(${target} PRIVATE src)
+  set_target_properties(
+    ${target} PROPERTIES BUILD_RPATH "${runtime_path}"
+                         INSTALL_RPATH "${_origin};${runtime_path}")
 endfunction()
 
 if(ENABLE_TENSORFLOW)
-  # TensorFlow helper functions in common.cc are compiled with BUILD_TENSORFLOW
-  # into this plugin so the main libdeepmd_cc can stay backend-neutral.
   add_library(
     deepmd_backend_tf SHARED
-    src/DataModifierTF.cc src/DeepPotTF.cc src/DeepPotTFPlugin.cc
-    src/DeepSpinTF.cc src/DeepTensorTF.cc src/common.cc)
-  deepmd_configure_backend_plugin(deepmd_backend_tf)
+    src/tf/commonTF.cc src/tf/DataModifierTF.cc src/tf/DeepPotTF.cc
+    src/tf/DeepPotTFPlugin.cc src/tf/DeepSpinTF.cc src/tf/DeepTensorTF.cc)
+  deepmd_configure_backend_plugin(deepmd_backend_tf
+                                  "${TensorFlow_LIBRARY_PATH}")
+  target_compile_definitions(deepmd_backend_tf PRIVATE BUILD_TENSORFLOW
+                                                       TF_PRIVATE)
   if(UNIX AND NOT APPLE)
     target_link_libraries(
       deepmd_backend_tf
@@ -100,85 +73,104 @@ if(ENABLE_TENSORFLOW)
       deepmd_backend_tf PRIVATE TensorFlow::tensorflow_cc
                                 TensorFlow::tensorflow_framework)
   endif()
-  target_compile_definitions(deepmd_backend_tf PRIVATE BUILD_TENSORFLOW
-                                                       TF_PRIVATE)
-  if(Protobuf_LIBRARY)
-    target_link_libraries(deepmd_backend_tf PRIVATE ${Protobuf_LIBRARY})
-  endif()
+  deepmd_install_runtime(deepmd_backend_tf PLUGIN)
 endif()
 
-if(ENABLE_PYTORCH AND "${OP_CXX_ABI_PT}" EQUAL "${OP_CXX_ABI}")
-  add_library(deepmd_backend_pt SHARED src/DeepPotPT.cc src/DeepPotPTPlugin.cc
-                                       src/DeepSpinPT.cc src/DeepTensorPT.cc)
-  deepmd_configure_backend_plugin(deepmd_backend_pt)
-  target_link_libraries(deepmd_backend_pt PRIVATE "${TORCH_LIBRARIES}")
-  target_compile_definitions(deepmd_backend_pt PRIVATE BUILD_PYTORCH)
-
+if(ENABLE_PYTORCH AND OP_CXX_ABI_PT EQUAL OP_CXX_ABI)
+  add_library(
+    deepmd_backend_pt SHARED src/pt/DeepPotPT.cc src/pt/DeepPotPTPlugin.cc
+                             src/pt/DeepSpinPT.cc src/pt/DeepTensorPT.cc)
   add_library(
     deepmd_backend_ptexpt SHARED
-    src/DeepPotPTExpt.cc src/DeepPotPTExptPlugin.cc src/DeepSpinPTExpt.cc
-    src/NativeSpinPTExpt.cc)
-  deepmd_configure_backend_plugin(deepmd_backend_ptexpt)
-  target_link_libraries(deepmd_backend_ptexpt PRIVATE "${TORCH_LIBRARIES}")
-  target_compile_definitions(deepmd_backend_ptexpt PRIVATE BUILD_PYTORCH)
+    src/pt_expt/DeepPotPTExpt.cc src/pt_expt/DeepPotPTExptPlugin.cc
+    src/pt_expt/DeepSpinPTExpt.cc src/pt_expt/NativeSpinPTExpt.cc)
+  deepmd_configure_backend_plugin(deepmd_backend_pt "${PyTorch_LIBRARY_PATH}"
+                                  MPI)
+  # ATen parallelizes host graph assembly through its OpenMP backend.
+  deepmd_configure_backend_plugin(deepmd_backend_ptexpt
+                                  "${PyTorch_LIBRARY_PATH}" OPENMP MPI)
+  foreach(backend IN ITEMS deepmd_backend_pt deepmd_backend_ptexpt)
+    target_link_libraries(${backend} PRIVATE "${TORCH_LIBRARIES}")
+    target_compile_definitions(${backend} PRIVATE BUILD_PYTORCH)
+    deepmd_install_runtime(${backend} PLUGIN)
+  endforeach()
+  target_include_directories(deepmd_backend_ptexpt PRIVATE ../op/pt/runtime)
+  if(DEEPMD_PT_CUDA)
+    target_compile_definitions(deepmd_backend_ptexpt
+                               PRIVATE DEEPMD_TORCH_HAS_CUDA)
+  endif()
 endif()
 
 if(ENABLE_JAX)
-  add_library(deepmd_backend_jax SHARED src/DeepPotJAX.cc
-                                        src/DeepPotJAXPlugin.cc)
-  deepmd_configure_backend_plugin(deepmd_backend_jax)
+  add_library(deepmd_backend_jax SHARED src/jax/DeepPotJAX.cc
+                                        src/jax/DeepPotJAXPlugin.cc)
+  deepmd_configure_backend_plugin(deepmd_backend_jax
+                                  "${TensorFlowC_LIBRARY_PATH}")
   target_link_libraries(deepmd_backend_jax PRIVATE TensorFlow::tensorflow_c)
   target_compile_definitions(deepmd_backend_jax PRIVATE BUILD_JAX)
-  if(ENABLE_TENSORFLOW)
-    # ENABLE_TENSORFLOW turns ENABLE_JAX on in source/CMakeLists.txt so
-    # TensorFlow-only user configurations keep the historical ability to load
-    # JAX2TF SavedModels. Define BUILD_TENSORFLOW too, matching the plugin
-    # wrapper guard and making that compatibility intentional.
-    target_compile_definitions(deepmd_backend_jax PRIVATE BUILD_TENSORFLOW)
-  endif()
+  deepmd_install_runtime(deepmd_backend_jax PLUGIN)
 endif()
 
-if(ENABLE_PADDLE AND NOT BUILD_PY_IF)
-  add_library(deepmd_backend_pd SHARED src/DeepPotPD.cc src/DeepPotPDPlugin.cc)
-  deepmd_configure_backend_plugin(deepmd_backend_pd)
-  target_link_libraries(deepmd_backend_pd PRIVATE "${PADDLE_LIBRARIES}")
+if(ENABLE_PADDLE
+   AND (NOT BUILD_PY_IF
+        OR DEEPMD_INSTALL_SDK
+        OR PACKAGE_C))
+  add_library(deepmd_backend_pd SHARED src/pd/DeepPotPD.cc
+                                       src/pd/DeepPotPDPlugin.cc)
+  deepmd_configure_backend_plugin(deepmd_backend_pd "${PADDLE_LIBRARY_PATH}")
+  target_link_libraries(deepmd_backend_pd PRIVATE Paddle::inference)
   target_compile_definitions(deepmd_backend_pd PRIVATE BUILD_PADDLE)
-  if(DP_VARIANT STREQUAL "rocm")
+  if(USE_ROCM_TOOLKIT)
     target_link_libraries(deepmd_backend_pd
                           PRIVATE "${hip_LIB_INSTALL_DIR}/libgalaxyhip.so")
   endif()
+  deepmd_install_runtime(deepmd_backend_pd PLUGIN SDK_ONLY)
 endif()
 
-if(BUILD_PY_IF)
-  install(TARGETS ${libname} DESTINATION deepmd/lib/)
-else(BUILD_PY_IF)
+if(DEEPMD_INSTALL_SDK)
+  # The C interface owns canonical_graph.h in both SDK and C-only packages.
   install(
-    TARGETS ${libname}
-    EXPORT ${CMAKE_PROJECT_NAME}Targets
-    DESTINATION lib/)
+    FILES include/AtomMap.h
+          include/BackendPlugin.h
+          include/common.h
+          include/commonPT.h
+          include/commonTF.h
+          include/DataModifier.h
+          include/DataModifierTF.h
+          include/DeepBaseModel.h
+          include/DeepPot.h
+          include/DeepPotJAX.h
+          include/DeepPotPD.h
+          include/DeepPotPT.h
+          include/DeepPotPTExpt.h
+          include/DeepPotTF.h
+          include/DeepSpin.h
+          include/DeepSpinPT.h
+          include/DeepSpinPTExpt.h
+          include/DeepSpinTF.h
+          include/DeepTensor.h
+          include/DeepTensorPT.h
+          include/DeepTensorTF.h
+          include/graph_assembly.h
+          include/NativeSpinPTExpt.h
+          include/tf_private.h
+          include/tf_public.h
+    DESTINATION include/deepmd
+    ${DEEPMD_SDK_COMPONENT})
 
-  install(FILES ${INC_SRC} DESTINATION include/deepmd)
-
-  # make a link to libdeepmd_cc_low.so for compatibility
+  # Keep the low-precision library name as a relative compatibility link.
+  set(library "${CMAKE_SHARED_LIBRARY_PREFIX}${LIB_DEEPMD_CC}")
+  set(low_library
+      "${CMAKE_CURRENT_BINARY_DIR}/${library}${LOW_PREC_VARIANT}${CMAKE_SHARED_LIBRARY_SUFFIX}"
+  )
+  file(CREATE_LINK "${library}${CMAKE_SHARED_LIBRARY_SUFFIX}" "${low_library}"
+       SYMBOLIC)
   install(
-    CODE "execute_process( \
-COMMAND ${CMAKE_COMMAND} -E create_symlink \
-${CMAKE_SHARED_LIBRARY_PREFIX}${libname}${CMAKE_SHARED_LIBRARY_SUFFIX} \
-${CMAKE_INSTALL_PREFIX}/lib/${CMAKE_SHARED_LIBRARY_PREFIX}${libname}${LOW_PREC_VARIANT}${CMAKE_SHARED_LIBRARY_SUFFIX}   \
-)")
-
-  if(CMAKE_TESTING_ENABLED)
-    add_subdirectory(tests)
-  endif()
-endif(BUILD_PY_IF)
+    FILES "${low_library}"
+    DESTINATION lib
+    ${DEEPMD_SDK_COMPONENT})
+endif()
 
 if(BUILD_TESTING)
-  # A compilation test to make sure api_cc can compile without any backend
-  add_library(deepmd_cc_test_no_backend SHARED ${LIB_SRC})
-  target_link_libraries(deepmd_cc_test_no_backend PUBLIC ${LIB_DEEPMD})
-  target_include_directories(
-    deepmd_cc_test_no_backend
-    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-           $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
-           $<INSTALL_INTERFACE:include>)
+  add_subdirectory(tests)
 endif()

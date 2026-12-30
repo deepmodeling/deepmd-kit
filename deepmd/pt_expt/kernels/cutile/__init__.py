@@ -8,8 +8,7 @@ executes, and a convolution whose layout it does not support falls back to the
 dense reference rather than to another accelerated backend.
 
 See :mod:`deepmd.pt_expt.kernels.cutile.common` for the properties of the tile
-model that shape every kernel here, and ``doc/outisli/dpa4_cutile.md`` for the
-measurements behind the design.
+model that determine kernel layouts.
 """
 
 from __future__ import (

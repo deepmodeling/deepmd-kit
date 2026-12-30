@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Tests for the backend-independent checkpoint layout and retention."""
 
+import os
 import platform
 from pathlib import (
     Path,
@@ -12,6 +13,9 @@ from deepmd.dpmodel.train import (
     CheckpointStore,
     build_checkpoint_stores,
     resolve_keep_ckpt_count,
+)
+from deepmd.dpmodel.train.checkpoint import (
+    checkpoint_files,
 )
 
 
@@ -65,6 +69,93 @@ def test_publish_reaches_across_save_dir(tmp_path: Path) -> None:
     _assert_prefix_alias(latest, path, "ckpts/model.ckpt-3.pt")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows publishes a copy")
+def test_checkpoint_alias_through_symlinked_directory(tmp_path: Path) -> None:
+    active = tmp_path / "runs" / "active"
+    active.mkdir(parents=True)
+    current = tmp_path / "current"
+    current.symlink_to(active, target_is_directory=True)
+    store = CheckpointStore(
+        current / "model.ckpt", save_dir=tmp_path / "numbered", max_keep=1
+    )
+    store.prepare()
+    # Publication replaces the numbered entry, not its old symlink target.
+    store.path_for(10).symlink_to("missing")
+    for step in (10, 20):
+        with checkpoint_files([store], step) as (path,):
+            path.write_text(str(step))
+        assert store.alias.samefile(store.path_for(step))
+        assert store.alias.read_text() == str(step)
+    assert not store.path_for(10).exists()
+
+
+@pytest.mark.parametrize(
+    "conflict", ["checkpoint", "model.ckpt.pt", "model_ema.ckpt.pt", "model.ckpt-2.pt"]
+)
+def test_checkpoint_layout_preserves_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conflict: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    sentinel = _write(Path(conflict) / "keep.txt")
+    with pytest.raises(IsADirectoryError, match=conflict):
+        stores = build_checkpoint_stores(
+            {"enable_ema": True}, num_steps=2, ema_prefix="model_ema.ckpt"
+        )
+        with checkpoint_files(stores, 2):
+            pytest.fail("A conflicting layout reached the checkpoint writer")
+    assert sentinel.is_file()
+    assert list(tmp_path.iterdir()) == [tmp_path / conflict]
+
+
+def test_checkpoint_layout_rejects_pointer_as_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="checkpoint"):
+        build_checkpoint_stores(
+            {"save_dir": "checkpoint"}, num_steps=1, ema_prefix="model_ema.ckpt"
+        )
+    assert not Path("checkpoint").exists()
+
+
+def test_repeated_checkpoint_publication_rolls_back_both_families(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    stores = build_checkpoint_stores(
+        {"enable_ema": True}, num_steps=1, ema_prefix="model_ema.ckpt"
+    )
+    if os.name != "nt":
+        stores[0].alias.symlink_to("missing")
+
+    def save(value: str) -> None:
+        with checkpoint_files(stores, 1) as paths:
+            for path in paths:
+                path.write_text(value)
+
+    save("first")
+    replace = Path.replace
+
+    def fail_pointer(path: Path, target: Path) -> Path:
+        if target == Path("checkpoint"):
+            raise OSError("pointer unavailable")
+        return replace(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_pointer)
+        with pytest.raises(OSError, match="pointer unavailable"):
+            save("second")
+    for store in stores:
+        assert store.alias.read_text() == "first"
+        assert store.path_for(1).read_text() == "first"
+    assert Path("checkpoint").read_text() == str(stores[0].path_for(1))
+
+    save("third")
+    for store in stores:
+        assert store.alias.read_text() == "third"
+        assert store.path_for(1).read_text() == "third"
+
+
 def test_prune_keeps_the_newest_checkpoints(tmp_path: Path) -> None:
     store = CheckpointStore(tmp_path / "model.ckpt", max_keep=2)
     for step in (1, 2, 3):
@@ -113,6 +204,7 @@ def test_prune_ignores_foreign_names_and_symlinks(tmp_path: Path) -> None:
     store = CheckpointStore(tmp_path / "model.ckpt", max_keep=1)
     other = _write(tmp_path / "best.ckpt-5.pt")
     unnumbered = _write(tmp_path / "model.ckpt-final.pt")
+    foreign = _write(store.path_for(4) / "keep.txt")
     current = _write(store.path_for(2))
     store.publish(current)
 
@@ -120,6 +212,7 @@ def test_prune_ignores_foreign_names_and_symlinks(tmp_path: Path) -> None:
 
     assert other.exists()
     assert unnumbered.exists()
+    assert foreign.exists()
     _assert_prefix_alias(tmp_path / "model.ckpt.pt", current, "model.ckpt-2.pt")
 
 

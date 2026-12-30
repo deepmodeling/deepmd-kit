@@ -56,7 +56,7 @@ docstring explains each tag in depth.
 The PyTorch ``torch.compile`` workarounds themselves -- the version
 guard, the process-global patches, the post-``make_fx`` FX graph
 repair, the trace-shape selection, and the Inductor option lockdown --
-live in :mod:`deepmd.pt.utils.compile_compat` so they can be reused
+live in :mod:`deepmd.pt_expt.execution.compat` so they can be reused
 independently of this model.
 
 Pipeline for one training batch
@@ -89,7 +89,7 @@ Pipeline for one training batch
               '-- communicate_extended_output
 
 Subsequent batches look up the cached callable at the same
-``(training, has_coord_corr)`` slot of ``compiled_core_compute_cache``.
+``training`` slot of ``compiled_core_compute_cache``.
 Each slot is retained independently, so train <-> eval toggles around every
 ``disp_freq`` / full-validation checkpoint reuse the other slot's compile
 product instead of evicting it (NOTE 7).
@@ -158,17 +158,16 @@ with fixed model dimensions.  ``nlist`` and ``mapping`` are clamped after
 the shape coercion so their index values stay valid for the trace-only
 sample.
 
-NOTE 2 -- Decomposing ``silu_backward``
----------------------------------------
+NOTE 2 -- Decomposing ``silu_backward`` and ``sgn``
+---------------------------------------------------
 
 PyTorch ships forward and first-order backward for SiLU but *no*
-symbolic higher-order derivative.  make_fx therefore emits
-``aten.silu_backward.default`` opaquely inside the first-derivative
-graph.  When Inductor later has to differentiate that op again for the
-optimizer step, it refuses because silu_backward is not differentiable
-in its registered form.  We pass an explicit decomposition
-``silu_backward -> sigmoid + pointwise mul`` to ``make_fx``; every
-pointwise piece then has a well-defined higher derivative of its own.
+symbolic higher-order derivative, while ``aten.sgn.default`` (emitted by
+``abs`` backward) queries concrete ``aten.size`` in its C++ second-order
+backward and specializes dynamic dimensions.  :func:`build_make_fx_decompositions`
+decomposes ``silu_backward`` into ``sigmoid`` and pointwise products and
+``sgn`` into ``sign``, keeping every traced first-derivative op twice
+differentiable under symbolic shapes.
 
 NOTE 3 -- Stripping autograd-inserted detach chains
 ---------------------------------------------------
@@ -281,19 +280,22 @@ both graphs.  The options are:
       Workaround for PyTorch <=2.11 bugs pytorch/pytorch#174379,
       #178080, #179494.  All three manifest only under data-dependent
       symbolic shapes -- exactly our edge count.
+* ``inplace_buffers=False``
+      Triton 3.7.1 can compute a reduction wrongly when the kernel stores
+      its result over an input that it loads in the same loop and the
+      tuned configuration replicates the block across warps; separate
+      output buffers leave no kernel that stores over its own inputs.
 
 NOTE 7 -- Multi-slot compile cache key
 --------------------------------------
 
-The key is ``(training, has_coord_corr)``:
+The key is ``training``:
 
 * ``self.training`` switches ``create_graph`` in ``edge_energy_deriv`` --
   it toggles the entire second-derivative branch on or off.
-* ``has_coord_corr`` selects the spin-virial correction branch, changing the
-  compiled callable arity from six tensor inputs to seven.
 
 No single compiled graph can serve both variants, so the cache is a
-``dict[tuple[bool, bool], Callable]`` named
+``dict[bool, Callable]`` named
 ``compiled_core_compute_cache``.  A single-slot
 cache would have to evict on every flip, which turns the normal
 training-loop pattern -- ``train -> eval at every disp_freq -> train``
@@ -343,12 +345,10 @@ The force autograd endpoint is the per-edge ``edge_vec`` leaf created inside
 ``core_compute`` (NOTE 11), so the runtime forward passes coordinates through
 as-is -- they are never a grad endpoint, and ``edge_vec.detach()`` inside
 ``core_compute`` already severs any upstream graph the batch might carry.
-The trace paths still ``detach()`` their coordinate input: ``compute_fn``
-(via ``_prepare_coord_for_trace``) and the export ``lower_fn`` do so to root
-the make_fx / export graph cleanly at ``edge_vec`` with no stray coordinate
-grad path.  ``autograd.grad`` then computes ``dE/d(edge_vec)`` against a graph
-of known shape and ownership, while the coordinate gather sits outside the
-differentiated region.
+The trace closure calls ``_prepare_coord_for_trace`` to detach its coordinate
+input and root the FX graph at ``edge_vec``.  The inner ``autograd.grad`` then
+computes ``dE/d(edge_vec)`` against a graph of known shape and ownership,
+while the coordinate gather sits outside the differentiated region.
 
 NOTE 10 -- Tail dummy edges
 ---------------------------
@@ -470,10 +470,13 @@ if TYPE_CHECKING:
 
     from jaxtyping import Float, Int
     from torch import Tensor
-    from deepmd.dpmodel.utils.neighbor_list import EdgeNeighborList, NeighborList
+    from deepmd.dpmodel.neighbor.neighbor_list import EdgeNeighborList, NeighborList
 
+from deepmd.config.bridging import (
+    DEFAULT_TRUNCATION,
+)
 from deepmd.dpmodel.atomic_model.inner_potential import (
-    InnerPotential as InnerPotentialDP,
+    check_end_inside_cutoff,
 )
 from deepmd.pt.model.atomic_model.sezm_atomic_model import (
     SeZMAtomicModel,
@@ -494,33 +497,31 @@ from deepmd.pt.model.model.transform_output import (
     edge_energy_deriv,
     fit_output_to_model_output,
 )
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.compile_compat import (
+from deepmd.pt_expt.execution.compat import (
     AM_PREFIX,
     FIT_PREFIX,
     apply_global_compile_patches,
     build_inductor_compile_options,
+    build_make_fx_decompositions,
     check_compile_torch_version,
     get_task_buffer_names,
     get_task_buffer_values,
     next_safe_prime,
     rebuild_graph_module,
-    relax_views_to_reshapes,
     strip_saved_tensor_detach,
     trace_pad_dim,
 )
-from deepmd.pt.utils.nv_nlist import (
-    NvNeighborList,
-    is_nv_available,
+from deepmd.pt_expt.neighbor.auto_neighbor_list import (
+    AdaptiveNeighborList,
 )
-from deepmd.pt_expt.utils.edge_schema import (
+from deepmd.pt_expt.neighbor.edge_list import (
     edge_schema_from_extended,
 )
-from deepmd.pt_expt.utils.vesin_neighbor_list import (
-    VesinNeighborList,
-    is_vesin_torch_available,
+from deepmd.pt_expt.nn.inner_potential import (
+    InnerPotential,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -531,49 +532,6 @@ log = logging.getLogger(__name__)
 SeZMModel_ = make_model(SeZMAtomicModel)
 
 
-def _select_neighbor_builder(nf: int, device: torch.device) -> NeighborList:
-    """Select the O(N) neighbor builder for the given batch shape and device.
-
-    A single CPU frame uses ``vesin``: its lightweight cell list has no
-    per-frame batching to amortize and avoids the ``nvalchemiops`` (Warp)
-    launch overhead. Every other case -- any CUDA input or any multi-frame
-    batch -- uses ``nvalchemiops``, whose batched kernel amortizes the launch
-    cost across frames. Both builders keep every neighbor within ``rcut``, so
-    the resulting edge set never depends on ``sel``. ``vesin`` also serves as
-    the fallback when ``nvalchemiops`` is absent.
-
-    Parameters
-    ----------
-    nf : int
-        Number of frames in the batch.
-    device : torch.device
-        Device of the input coordinates.
-
-    Returns
-    -------
-    NeighborList
-        A builder instance whose ``build`` method produces the neighbor list.
-
-    Raises
-    ------
-    RuntimeError
-        If neither ``nvalchemiops`` nor ``vesin`` is importable.
-    """
-    if device.type == "cpu" and nf == 1 and is_vesin_torch_available():
-        return VesinNeighborList()
-    if is_nv_available():
-        return NvNeighborList()
-    if is_vesin_torch_available():
-        return VesinNeighborList()
-    raise RuntimeError(
-        "SeZM neighbor-list construction requires a neighbor-list backend, but "
-        "neither 'vesin' nor 'nvalchemiops' is importable. Install one of:\n"
-        "  pip install 'vesin[torch]'        # portable CPU/CUDA cell list\n"
-        "  pip install nvalchemi-toolkit-ops # batched CUDA kernels\n"
-        "'vesin' also ships with the PyTorch extra: pip install 'deepmd-kit[torch]'."
-    )
-
-
 # Apply the process-global PyTorch workarounds the compile pipeline relies on
 # (autotune log suppression, DDP optimiser, and the 2.12 divisibility repair)
 # once, before the first compilation in this run.
@@ -582,7 +540,7 @@ apply_global_compile_patches()
 # ---------------------------------------------------------------------------
 # Multi-task compile sharing
 # ---------------------------------------------------------------------------
-# Maps (structure_key..., training, has_coord_corr) to the compiled callable.
+# Maps (structure_key..., training) to the compiled callable.
 # Tasks whose descriptor and fitting parameters share the same Python-object
 # identity after ``share_params(level=0)`` reuse one compiled graph, avoiding
 # N x compile-cache growth and duplicated DDP graph boundaries.
@@ -655,21 +613,27 @@ def _sezm_structure_key(model: SeZMModel) -> tuple[Any, ...]:
         bool(descriptor.random_gamma),
         descriptor.charge_spin_embedding is not None,
         descriptor.spin_embedding is not None,
-        descriptor.bridging_clamp is not None,
-        descriptor.bridging_switch is not None,
-        descriptor.bridging_f_inner,
-        descriptor.bridging_f_outer,
-        descriptor.bridging_scale,
+        descriptor.contact_clamp is not None,
         int(descriptor.get_dim_chg_spin()),
     )
     fitting_state = (
         _int_tuple(fitting.exclude_types),
         bool(fitting.needs_vacuum_descriptor()),
     )
-    atomic_state = (_int_tuple(atomic_model.atom_exclude_types),)
+    atomic_state = (
+        _int_tuple(atomic_model.atom_exclude_types),
+        _int_pair_tuple(atomic_model.pair_exclude_types),
+        # The reference conditions follow the task, the spin moments and the
+        # charge/spin conditions its preset names, and the trace bakes them
+        # in.
+        tuple(
+            (name, tuple(condition.flatten().tolist()))
+            for name, condition in atomic_model.vacuum_conditions().items()
+        ),
+    )
     model_state = (
         str(model.bridging_method),
-        model.inter_potential is not None,
+        None if model.inter_potential is None else model.inter_potential.truncation,
         tuple(model.get_type_map()),
     )
     return (
@@ -698,9 +662,10 @@ class SeZMModel(DPModelCommon, SeZMModel_):
     standard neighbor list and traces the local graph with ``make_fx`` for
     higher-order force training. Evaluation/inference compile usage is
     controlled by the `DP_COMPILE_INFER` environment variable read at model
-    initialization time. This path is experimental, requires ``torch==2.11``,
-    may still expose PyTorch compiler bugs, and can improve training speed by
-    roughly 2-3x on supported workloads.
+    initialization time. This path is experimental and requires a PyTorch
+    release listed in :data:`deepmd.pt_expt.execution.compat.SUPPORTED_COMPILE_TORCH`
+    and CUDA >= 12.6 on NVIDIA GPUs. It may still expose PyTorch compiler bugs
+    and can improve training speed by roughly 2-3x on supported workloads.
     """
 
     model_type = "SeZM"
@@ -711,6 +676,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         use_compile: bool = False,
         enable_tf32: bool = True,
         bridging_method: str = "none",
+        bridging_truncation: float = DEFAULT_TRUNCATION,
         lora: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
@@ -719,16 +685,17 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         self.redu_prec = env.GLOBAL_PT_ENER_FLOAT_PRECISION
         self.use_compile = bool(use_compile)
         self.enable_tf32 = bool(enable_tf32)
+        self._inference_neighbor_list: NeighborList | None = None
         # LoRA injection happens in Trainer.__init__ after pre-trained state is loaded.
         self.lora_config: dict[str, Any] | None = None if lora is None else dict(lora)
         self._dens_compiled = False
         self._core_compute_pending_compile_t0: float | None = None
-        self._core_compute_pending_compile_key: tuple[bool, bool] | None = None
+        self._core_compute_pending_compile_key: bool | None = None
         self._dens_pending_compile_t0: float | None = None
         # Store compiled callables outside the nn.Module tree so that
         # FSDP2 / DDP do not shard or sync its duplicated parameters.
         # ``compiled_core_compute_cache`` is keyed on
-        # ``(training, has_coord_corr)`` so every graph topology has its own
+        # ``training`` so every graph topology has its own
         # slot; flipping between train and eval for validation -- regular,
         # full, or EMA full -- therefore reuses cached compile products
         # instead of evicting the other mode.
@@ -764,13 +731,24 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         if self._env_use_compile_infer is True:
             check_compile_torch_version()
 
-        # === Bridging (optional short-range zone bridging) ===
+        # === Bridging (optional analytical close-contact repulsion) ===
         self.bridging_method: str = str(bridging_method).upper()
         self.inter_potential: InnerPotential | None = (
-            InnerPotential(type_map=self.get_type_map(), mode=self.bridging_method)
+            InnerPotential(
+                type_map=self.get_type_map(),
+                mode=self.bridging_method,
+                truncation=bridging_truncation,
+                precision=self.atomic_model.descriptor.precision,
+            )
             if self.bridging_method != "NONE"
             else None
         )
+        if self.inter_potential is not None:
+            check_end_inside_cutoff(
+                self.get_type_map(),
+                self.inter_potential.truncation,
+                self.atomic_model.descriptor.rcut,
+            )
 
     # =========================================================================
     # Forward Methods
@@ -1078,7 +1056,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         aparam: torch.Tensor | None = None,
         comm_dict: dict[str, torch.Tensor] | None = None,
         extended_atype: torch.Tensor | None = None,
-        extended_coord_corr: torch.Tensor | None = None,
         charge_spin: torch.Tensor | None = None,
         spin: torch.Tensor | None = None,
         input_prec: torch.dtype | None = None,
@@ -1099,8 +1076,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         ``border_op`` between blocks. ``extended_atype`` (shape ``(nf, nall)``)
         is then required so the descriptor can embed ghost atom types; ``atype``
         stays local ``(nf, nloc)`` for fitting and the energy read-out. The
-        parallel path always runs eager: its compiled artifact is produced
-        separately by the ``.pt2`` with-comm export, not by the runtime cache.
+        parallel path always runs eagerly outside the compiled core cache.
         """
         coord, _, fp, ap, inferred_input_prec = self._input_type_cast(
             coord,
@@ -1120,12 +1096,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             device=coord.device, dtype=torch.long
         )
         edge_mask = edge_mask.to(device=coord.device, dtype=torch.bool)
-        if extended_coord_corr is not None:
-            extended_coord_corr = extended_coord_corr.to(
-                device=coord.device, dtype=coord.dtype
-            )
-            if extended_coord_corr.ndim == 2:
-                extended_coord_corr = extended_coord_corr.reshape(atype.shape[0], -1, 3)
         if spin is not None:
             spin = spin.to(device=coord.device, dtype=coord.dtype)
         nf = atype.shape[0]
@@ -1147,6 +1117,23 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             dtype=coord.dtype,
             device=coord.device,
         )
+        # A bridged descriptor records the contacts of every training batch
+        # before it is evaluated, frame by frame; the record happens outside
+        # any compiled region.
+        clamp = self.atomic_model.descriptor.contact_clamp
+        if self.training and clamp is not None:
+            node_atype = atype if comm_dict is None else extended_atype
+            # The node axis holds the ``nf`` frames one after the other.
+            node_frame = torch.arange(
+                nf, dtype=torch.int64, device=node_atype.device
+            ).repeat_interleave(node_atype.shape[1])
+            clamp.observe_edges(
+                edge_vec.detach(),
+                edge_index,
+                node_atype.reshape(-1),
+                edge_mask,
+                node_frame,
+            )
         with self.tf32_precision_ctx():
             if should_compile:
                 fp, ap = self.convert_fp_ap(
@@ -1157,10 +1144,9 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                     dtype=coord.dtype,
                     device=coord.device,
                 )
-                has_coord_corr = extended_coord_corr is not None
                 if embedding_only:
                     # Eval-only graph: a single slot, with no
-                    # (training, coord_corr) key and no cross-task sharing.
+                    # training key and no cross-task sharing.
                     if self.compiled_embedding is None:
                         self.trace_and_compile(
                             coord,
@@ -1178,7 +1164,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                     compiled_core_compute = self.compiled_embedding
                     task_buf_order = self._embedding_task_buf_order
                 else:
-                    cache_key = (bool(self.training), has_coord_corr)
+                    cache_key = bool(self.training)
                     if cache_key not in self.compiled_core_compute_cache:
                         self.trace_and_compile(
                             coord,
@@ -1190,7 +1176,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                             fp,
                             ap,
                             charge_spin,
-                            extended_coord_corr=extended_coord_corr,
                             spin=spin,
                         )
                     compiled_core_compute = self.compiled_core_compute_cache[cache_key]
@@ -1213,19 +1198,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                             spin,
                             *task_buf_vals,
                         )
-                    elif extended_coord_corr is None:
-                        model_predict = compiled_core_compute(
-                            coord,
-                            atype,
-                            edge_index,
-                            edge_vec,
-                            edge_scatter_index,
-                            edge_mask,
-                            fp,
-                            ap,
-                            charge_spin,
-                            *task_buf_vals,
-                        )
                     else:
                         model_predict = compiled_core_compute(
                             coord,
@@ -1237,7 +1209,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                             fp,
                             ap,
                             charge_spin,
-                            extended_coord_corr,
                             *task_buf_vals,
                         )
                 if (
@@ -1247,9 +1218,8 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
                     log.info(
-                        "SeZM: finished compiling (mode=%s, coord_corr=%s) in %.2fs",
+                        "SeZM: finished compiling (mode=%s) in %.2fs",
                         "train" if self.training else "eval",
-                        has_coord_corr,
                         time.perf_counter() - self._core_compute_pending_compile_t0,
                         extra={"rank_scope": "all"},
                     )
@@ -1269,7 +1239,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                         charge_spin=charge_spin,
                         comm_dict=comm_dict,
                         extended_atype=extended_atype,
-                        extended_coord_corr=extended_coord_corr,
                         spin=spin,
                         embedding_only=embedding_only,
                         atomic_output_only=atomic_output_only,
@@ -1415,7 +1384,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         charge_spin: torch.Tensor | None = None,
         comm_dict: dict[str, torch.Tensor] | None = None,
         extended_atype: torch.Tensor | None = None,
-        extended_coord_corr: torch.Tensor | None = None,
         spin: torch.Tensor | None = None,
         embedding_only: bool = False,
         conservative: bool = True,
@@ -1457,9 +1425,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             Extended atom types with shape ``(nf, nall)``. Required when
             ``comm_dict`` is provided so the descriptor can embed ghost types;
             unused otherwise.
-        extended_coord_corr
-            Coordinates correction for virial with shape ``(nf, nscatter, 3)`` or
-            ``None``.
         spin
             Optional per-atom spin vectors with shape ``(nf, nloc, 3)`` for the
             native spin scheme. When provided on the conservative path, the
@@ -1542,8 +1507,8 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             descriptor_atype, descriptor_real_atom = self._sanitize_atom_types(
                 extended_atype
             )
+        edge_mask = self._apply_pair_exclusions(descriptor_atype, edge_index, edge_mask)
         inter_potential_edge_mask = self._make_inter_potential_edge_mask(
-            descriptor_atype,
             descriptor_real_atom,
             edge_index,
             edge_mask,
@@ -1558,7 +1523,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         # without ``comm_dict``, and ``extended_coord`` only supplies the device.
         fitting_net = self.atomic_model.fitting_net
         with nvtx_range("SeZM/descriptor"):
-            descriptor, _, vacuum, node_gate = descriptor_model.forward_with_edges(
+            descriptor, _, vacuum = descriptor_model.forward_with_edges(
                 extended_coord=coord,
                 extended_atype=descriptor_atype,
                 edge_index=edge_index,
@@ -1584,7 +1549,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                 aparam=aparam,
                 vacuum_descriptor=vacuum,
                 return_atomic_feature=embedding_only,
-                node_gate=node_gate,
             )
 
         # === Embedding short circuit ===
@@ -1648,7 +1612,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                 coord,
                 create_graph=False,
                 mask=fit_ret["mask"],
-                extended_coord_corr=extended_coord_corr,
             )
 
         # === Step 6. Force / virial via edge-force scatter ===
@@ -1672,7 +1635,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                 nf,
                 nscatter,
                 create_graph=self.training,
-                extended_coord_corr=extended_coord_corr,
                 spin_leaf=spin,
             )
         )
@@ -1752,6 +1714,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             nlist=nlist,
             mapping=mapping,
         )
+        edge_mask = self._apply_pair_exclusions(atype, edge_index, edge_mask)
 
         # === Step 2. Force embedding ===
         dens_fitting = self.atomic_model.get_dens_fitting_net()
@@ -1762,7 +1725,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
 
         # === Step 3. Descriptor forward with force embedding ===
         with nvtx_range("SeZM/descriptor_dens"):
-            descriptor, latent, vacuum, node_gate = descriptor_model.forward_with_edges(
+            descriptor, latent, vacuum = descriptor_model.forward_with_edges(
                 extended_coord=extended_coord[:, :nloc, :],
                 extended_atype=atype,
                 edge_index=edge_index,
@@ -1786,7 +1749,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                 aparam=aparam,
                 vacuum_descriptor=vacuum,
                 return_components=True,
-                node_gate=node_gate,
             )
         return torch.cat(
             [
@@ -1921,7 +1883,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         fp: torch.Tensor,
         ap: torch.Tensor,
         charge_spin: torch.Tensor,
-        extended_coord_corr: torch.Tensor | None = None,
         spin: torch.Tensor | None = None,
         embedding_only: bool = False,
     ) -> None:
@@ -1938,12 +1899,8 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         FSDP/DDP cannot see or shard its duplicated parameters.
         """
         check_compile_torch_version()
-        from torch._decomp import (
-            get_decompositions,
-        )
 
         mode = "train" if self.training else "eval"
-        has_coord_corr = extended_coord_corr is not None
         _compile_t0 = time.perf_counter()
 
         # --- Check module-level shared cache first ---
@@ -1951,24 +1908,22 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         # should share one compiled graph.  If a sibling task already compiled,
         # populate this instance's per-instance caches and return immediately.
         structure_key = _sezm_structure_key(self)
-        cache_key = (bool(self.training), has_coord_corr)
-        full_cache_key = structure_key + cache_key
+        cache_key = bool(self.training)
+        full_cache_key = (*structure_key, cache_key)
         if not embedding_only and full_cache_key in _SEZM_COMPILE_CACHE:
             self.compiled_core_compute_cache[cache_key] = _SEZM_COMPILE_CACHE[
                 full_cache_key
             ]
             self._task_buf_order_cache[cache_key] = _SEZM_TASK_BUF_ORDER[structure_key]
             log.debug(
-                "SeZM: reusing shared compiled graph (mode=%s, coord_corr=%s)",
+                "SeZM: reusing shared compiled graph (mode=%s)",
                 mode,
-                has_coord_corr,
             )
             return
 
         log.info(
-            "SeZM: start tracing and compiling (mode=%s, coord_corr=%s)",
+            "SeZM: start tracing and compiling (mode=%s)",
             mode,
-            has_coord_corr,
             extra={"rank_scope": "all"},
         )
 
@@ -2085,7 +2040,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                 finally:
                     _restore_task_bufs(_saved)
 
-        elif extended_coord_corr is None:
+        else:
 
             def compute_fn(
                 coord: torch.Tensor,
@@ -2111,42 +2066,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                         fparam=fp,
                         aparam=ap,
                         charge_spin=charge_spin,
-                        embedding_only=embedding_only,
-                    )
-                finally:
-                    _restore_task_bufs(_saved)
-
-        else:
-
-            def compute_fn(  # type: ignore[misc]
-                coord: torch.Tensor,
-                atype: torch.Tensor,
-                edge_index: torch.Tensor,
-                edge_vec: torch.Tensor,
-                edge_scatter_index: torch.Tensor,
-                edge_mask: torch.Tensor,
-                fp: torch.Tensor,
-                ap: torch.Tensor,
-                charge_spin: torch.Tensor,
-                extended_coord_corr: torch.Tensor,
-                *task_buf_vals: torch.Tensor,
-            ) -> dict[str, torch.Tensor]:
-                # NOTE: Spin virial uses a coordinate correction derived from the
-                # virtual-atom displacement.  Keeping it as a tensor input lets the
-                # compiled graph stay reusable across frames.
-                _saved = _patch_task_bufs(task_buf_vals)
-                try:
-                    return self.core_compute(
-                        _prepare_coord_for_trace(coord),
-                        atype,
-                        edge_index,
-                        edge_vec,
-                        edge_scatter_index,
-                        edge_mask,
-                        fparam=fp,
-                        aparam=ap,
-                        charge_spin=charge_spin,
-                        extended_coord_corr=extended_coord_corr,
                         embedding_only=embedding_only,
                     )
                 finally:
@@ -2222,26 +2141,16 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             spin_for_trace = trace_pad_dim(spin[:1], 0, trace_nf)
             spin_for_trace = trace_pad_dim(spin_for_trace, 1, trace_nloc)
             trace_args.append(spin_for_trace)
-        elif extended_coord_corr is not None:
-            corr_for_trace = trace_pad_dim(extended_coord_corr[:1], 0, trace_nf)
-            corr_for_trace = trace_pad_dim(corr_for_trace, 1, trace_nscatter)
-            trace_args.append(corr_for_trace)
         # Append task-buffer values last so they map to the *task_buf_vals
         # varargs in compute_fn.  Their shapes are static (they don't vary
         # batch-to-batch), so passing the actual tensors is correct; make_fx
         # will create one placeholder per element.
         trace_args.extend(task_buf_vals_trace)
 
-        # NOTE: Decompose ``silu_backward`` into primitive ops.
-        # PyTorch ships forward and first-order backward for SiLU but no
-        # symbolic higher-order derivative.  Without this decomposition
-        # make_fx would emit ``aten.silu_backward.default`` opaquely
-        # inside the first-derivative graph; when Inductor later has to
-        # differentiate that op again for the optimiser step, it refuses
-        # because silu_backward is not differentiable in its registered
-        # form.  Lowering to ``sigmoid + pointwise mul + ...`` gives
-        # every pointwise piece a well-defined higher derivative.
-        decomp_table = get_decompositions([torch.ops.aten.silu_backward.default])
+        # NOTE: Decompose ``silu_backward`` and ``sgn`` into primitive ops so
+        # the first-derivative graph stays twice differentiable without
+        # specializing symbolic shapes (see ``build_make_fx_decompositions``).
+        decomp_table = build_make_fx_decompositions()
 
         # NOTE: ``tracing_mode="symbolic"`` makes every shape a sympy
         # symbol so the compiled graph can later accept any
@@ -2291,7 +2200,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             traced = rebuild_graph_module(traced)
 
         # The conservative Inductor option set that keeps the dynamic edge
-        # graph lowerable is centralised in ``deepmd.pt.utils.compile_compat``;
+        # graph lowerable is centralised in ``deepmd.pt_expt.execution.compat``;
         # subclasses may augment it via ``_inductor_compile_options``.  The
         # inference lowering additionally disables the peak-memory reordering
         # pass, whose cost model is blind to the hint-less edge symbols of the
@@ -2306,7 +2215,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         # from parameter discovery (FSDP2/DDP would otherwise shard or
         # synchronise the wrapper's duplicated flat parameter views and
         # silently corrupt training).  The cache is keyed on
-        # ``(training, has_coord_corr)`` so that distinct graph topologies
+        # ``training`` so that distinct graph topologies
         # coexist without evicting each other on every ``model.eval()`` /
         # ``model.train()`` switch.
         # NOTE: ``dynamic=True`` emits a single kernel per traced
@@ -2369,11 +2278,13 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             def _inductor_inference_compiler(
                 fx_gm: torch.fx.GraphModule, fx_inputs: list[Any]
             ) -> Any:
+                # This callback lowers the forward-only AOTAutograd inference
+                # graph (the eval branch below owns it; training compiles
+                # through the separate torch.compile branch above).
                 # ``compile_options`` already includes ``triton.max_tiles=1``
-                # from ``build_inductor_compile_options``, so the 1D launch-grid
-                # constraint applies to both the training and evaluation graphs.
+                # from ``build_inductor_compile_options``.
                 with _ind_cfg.patch(compile_options):
-                    return compile_fx_inner(fx_gm, fx_inputs)
+                    return compile_fx_inner(fx_gm, fx_inputs, is_inference=True)
 
             # select_decomp_table keeps the decomposition set aligned with
             # Inductor's fallback set (a mismatch raises an aten._to_copy
@@ -2483,273 +2394,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         return build_inductor_compile_options(inference=inference)
 
     # =========================================================================
-    # Export Utilities
-    # =========================================================================
-
-    def trace_lower_exportable(
-        self,
-        fn: Any,
-        *sample_inputs: torch.Tensor | None,
-    ) -> torch.nn.Module:
-        """Trace a lower-interface closure into an exportable FX graph."""
-        check_compile_torch_version()
-        from torch._decomp import (
-            get_decompositions,
-        )
-
-        traced = make_fx(
-            fn,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
-            decomposition_table=get_decompositions(
-                [torch.ops.aten.silu_backward.default]
-            ),
-        )(*sample_inputs)
-        # make_fx can lower a reshape to an unsound aten.view when the fake
-        # stride diverges from the eager stride; relax views back to reshapes.
-        relax_views_to_reshapes(traced)
-        return traced
-
-    def forward_common_lower_exportable(
-        self,
-        coord: torch.Tensor,
-        atype: torch.Tensor,
-        edge_index: torch.Tensor,
-        edge_vec: torch.Tensor,
-        edge_scatter_index: torch.Tensor,
-        edge_mask: torch.Tensor,
-        fparam: torch.Tensor | None = None,
-        aparam: torch.Tensor | None = None,
-        charge_spin: torch.Tensor | None = None,
-    ) -> torch.nn.Module:
-        """Trace ``forward_common_lower`` into an exportable FX ``GraphModule``.
-
-        ``make_fx`` unfolds the inner ``autograd.grad(energy, edge_vec)``
-        that ``edge_energy_deriv`` performs for force and virial, so
-        the returned module can be handed to :func:`torch.export.export`
-        directly.  ``silu_backward`` is decomposed to primitive ops so
-        Inductor never sees an opaque higher-order derivative — the same
-        decomposition the training compile path uses.
-
-        Only the conservative ``ener`` mode is supported: ``dens``
-        emits a direct-force tensor that has no ``DeepPotPTExpt`` consumer.
-        """
-        if self.get_active_mode() == "dens":
-            raise NotImplementedError(
-                "SeZM export supports only the conservative `ener` path."
-            )
-
-        model = self
-
-        def lower_fn(
-            coord_: torch.Tensor,
-            atype_: torch.Tensor,
-            edge_index_: torch.Tensor,
-            edge_vec_: torch.Tensor,
-            edge_scatter_index_: torch.Tensor,
-            edge_mask_: torch.Tensor,
-            fparam_: torch.Tensor | None,
-            aparam_: torch.Tensor | None,
-            charge_spin_: torch.Tensor | None,
-        ) -> dict[str, torch.Tensor]:
-            # Detach INSIDE the traced closure so the exported graph never
-            # captures the upstream LAMMPS tensor.  The force-autograd
-            # endpoint is the per-edge ``edge_vec`` leaf created inside
-            # ``core_compute`` (edge-force scatter), so the coordinates carry
-            # no grad endpoint here.
-            coord_ = coord_.detach()
-            edge_vec_ = edge_vec_.detach()
-            return model.forward_common_lower(
-                coord_,
-                atype_,
-                edge_index_,
-                edge_vec_,
-                edge_scatter_index_,
-                edge_mask_,
-                fparam=fparam_,
-                aparam=aparam_,
-                charge_spin=charge_spin_,
-                # Export tracing must capture the eager lower graph itself.  The
-                # runtime compile cache is a deployment optimisation around that
-                # graph and must not be entered while make_fx is tracing it.
-                use_compile=False,
-            )
-
-        def fn(
-            coord_: torch.Tensor,
-            atype_: torch.Tensor,
-            edge_index_: torch.Tensor,
-            edge_vec_: torch.Tensor,
-            edge_scatter_index_: torch.Tensor,
-            edge_mask_: torch.Tensor,
-            fparam_: torch.Tensor | None,
-            aparam_: torch.Tensor | None,
-            charge_spin_: torch.Tensor | None,
-        ) -> dict[str, torch.Tensor]:
-            return lower_fn(
-                coord_,
-                atype_,
-                edge_index_,
-                edge_vec_,
-                edge_scatter_index_,
-                edge_mask_,
-                fparam_,
-                aparam_,
-                charge_spin_,
-            )
-
-        if self.get_dim_chg_spin() > 0:
-            charge_spin = self.convert_charge_spin(
-                charge_spin,
-                nf=atype.shape[0],
-                dtype=coord.dtype,
-                device=coord.device,
-            )
-        # Always include the charge_spin slot (possibly None) so the traced
-        # module's forward signature matches the freeze pipeline
-        # passes at runtime, regardless of whether the model is conditioned.
-        trace_inputs = (
-            coord,
-            atype,
-            edge_index,
-            edge_vec,
-            edge_scatter_index,
-            edge_mask,
-            fparam,
-            aparam,
-            charge_spin,
-        )
-
-        return self.trace_lower_exportable(
-            fn,
-            *trace_inputs,
-        )
-
-    def forward_common_lower_exportable_with_comm(
-        self,
-        coord: torch.Tensor,
-        atype: torch.Tensor,
-        extended_atype: torch.Tensor,
-        edge_index: torch.Tensor,
-        edge_vec: torch.Tensor,
-        edge_scatter_index: torch.Tensor,
-        edge_mask: torch.Tensor,
-        fparam: torch.Tensor | None,
-        aparam: torch.Tensor | None,
-        charge_spin: torch.Tensor | None,
-        send_list: torch.Tensor,
-        send_proc: torch.Tensor,
-        recv_proc: torch.Tensor,
-        send_num: torch.Tensor,
-        recv_num: torch.Tensor,
-        communicator: torch.Tensor,
-        nlocal: torch.Tensor,
-        nghost: torch.Tensor,
-    ) -> torch.nn.Module:
-        """Trace the parallel lower interface into an exportable FX ``GraphModule``.
-
-        This mirrors :meth:`forward_common_lower_exportable` but threads the
-        extended atom types and the eight ``border_op`` communication tensors as
-        explicit positional inputs, fixing the C++ ABI that ``DeepPotPTExpt``
-        uses for the multi-rank with-comm ``.pt2`` artifact. The opaque
-        ``deepmd_export::border_op`` is registered for tracing before
-        ``make_fx`` runs so its forward and reverse exchanges enter the graph as
-        external calls.
-        """
-        if self.get_active_mode() == "dens":
-            raise NotImplementedError(
-                "SeZM export supports only the conservative `ener` path."
-            )
-        # Imported lazily so plain pt inference never pulls the custom-op
-        # registration module onto its import path.
-        from deepmd.pt_expt.utils.comm import (
-            ensure_comm_registered,
-        )
-
-        ensure_comm_registered()
-
-        model = self
-
-        def fn(
-            coord_: torch.Tensor,
-            atype_: torch.Tensor,
-            extended_atype_: torch.Tensor,
-            edge_index_: torch.Tensor,
-            edge_vec_: torch.Tensor,
-            edge_scatter_index_: torch.Tensor,
-            edge_mask_: torch.Tensor,
-            fparam_: torch.Tensor | None,
-            aparam_: torch.Tensor | None,
-            charge_spin_: torch.Tensor | None,
-            send_list_: torch.Tensor,
-            send_proc_: torch.Tensor,
-            recv_proc_: torch.Tensor,
-            send_num_: torch.Tensor,
-            recv_num_: torch.Tensor,
-            communicator_: torch.Tensor,
-            nlocal_: torch.Tensor,
-            nghost_: torch.Tensor,
-        ) -> dict[str, torch.Tensor]:
-            # Detach inside the closure so the exported graph roots at the
-            # per-edge ``edge_vec`` leaf created in ``core_compute``, never at
-            # the upstream LAMMPS coordinate tensor.
-            coord_ = coord_.detach()
-            edge_vec_ = edge_vec_.detach()
-            comm_dict = {
-                "send_list": send_list_,
-                "send_proc": send_proc_,
-                "recv_proc": recv_proc_,
-                "send_num": send_num_,
-                "recv_num": recv_num_,
-                "communicator": communicator_,
-                "nlocal": nlocal_,
-                "nghost": nghost_,
-            }
-            return model.forward_common_lower(
-                coord_,
-                atype_,
-                edge_index_,
-                edge_vec_,
-                edge_scatter_index_,
-                edge_mask_,
-                fparam=fparam_,
-                aparam=aparam_,
-                comm_dict=comm_dict,
-                extended_atype=extended_atype_,
-                charge_spin=charge_spin_,
-                use_compile=False,
-            )
-
-        if self.get_dim_chg_spin() > 0:
-            charge_spin = self.convert_charge_spin(
-                charge_spin,
-                nf=atype.shape[0],
-                dtype=coord.dtype,
-                device=coord.device,
-            )
-        trace_inputs = (
-            coord,
-            atype,
-            extended_atype,
-            edge_index,
-            edge_vec,
-            edge_scatter_index,
-            edge_mask,
-            fparam,
-            aparam,
-            charge_spin,
-            send_list,
-            send_proc,
-            recv_proc,
-            send_num,
-            recv_num,
-            communicator,
-            nlocal,
-            nghost,
-        )
-        return self.trace_lower_exportable(fn, *trace_inputs)
-
-    # =========================================================================
     # Neighbor List Construction
     # =========================================================================
 
@@ -2764,6 +2408,19 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         """
         return True
 
+    def set_inference_neighbor_list(self, neighbor_list: NeighborList | None) -> None:
+        """Select inference geometry construction while retaining native forward.
+
+        The strategy is runtime state, independent of model parameters and
+        serialization. Training retains its own batch-aware builder policy.
+        """
+        self._inference_neighbor_list = neighbor_list
+
+    def _get_neighbor_builder(self) -> NeighborList:
+        if not self.training and self._inference_neighbor_list is not None:
+            return self._inference_neighbor_list
+        return AdaptiveNeighborList(method="native")
+
     def build_neighbor_list(
         self,
         coord: Float[Tensor, "nf nloc 3"] | Float[Tensor, "nf nloc_x3"],
@@ -2772,7 +2429,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
     ) -> EdgeNeighborList:
         """Build the unified edge-vector schema for the ``forward`` entry."""
         nf, nloc = atype.shape[:2]
-        return _select_neighbor_builder(nf, coord.device).build(
+        return self._get_neighbor_builder().build(
             coord.view(nf, nloc, 3),
             atype,
             box,
@@ -2788,18 +2445,18 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         box: Float[Tensor, "nf 9"] | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Build the historical extended-coordinate representation.
+        Build the extended-coordinate representation.
 
         This helper is retained for modes whose physical preprocessing still
-        requires explicit extended atoms, such as the denoising path and the spin
-        virtual-atom transform.  The conservative SeZM energy path converts the
+        requires explicit extended atoms, such as the denoising path.
+        The conservative SeZM energy path converts the
         result to :class:`EdgeNeighborList` before entering ``core_compute``.
 
-        Returns the :class:`~deepmd.dpmodel.utils.neighbor_list.NeighborList`
+        Returns the :class:`~deepmd.dpmodel.neighbor.neighbor_list.NeighborList`
         contract order ``(extended_coord, extended_atype, nlist, mapping)``.
         """
         nf, nloc = atype.shape[:2]
-        return _select_neighbor_builder(nf, coord.device).build(
+        return self._get_neighbor_builder().build(
             coord.view(nf, nloc, 3),
             atype,
             box,
@@ -3157,34 +2814,9 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         """Return whether the descriptor performs message passing."""
         return self.atomic_model.has_message_passing()
 
-    def supports_edge_parallel(self) -> bool:
-        """Whether the edge-based LAMMPS multi-rank with-comm artifact applies.
-
-        Delegates to the descriptor capability. Bridging participates since
-        issue #5906: the Source Freeze Propagation Gate's per-node partials
-        are completed across ranks (``_gate_partial_exchange``) and the
-        analytical ZBL injection reads extended types, so the parallel path
-        reproduces the folded one. The native spin scheme reuses the
-        edge_vec interface and therefore participates; only the deepspin
-        (virtual-atom) scheme uses the nlist interface and is excluded by
-        the freeze entry point's edge_vec gate.
-        """
-        descriptor = self.atomic_model.descriptor
-        return bool(descriptor.supports_edge_parallel())
-
     def export_lower_input_kind(self) -> str:
-        """Return the ABI consumed by the exported ``.pt2`` lower graph.
-
-        ``"edge_vec"`` means the graph receives the compact edge schema
-        (``coord``, ``atype``, ``edge_index``, ``edge_vec``,
-        ``edge_scatter_index``, ``edge_mask``) and the neighbor topology is
-        built on the C++ side, matching :class:`DeepPotPTExpt`. The native
-        spin scheme reuses this ABI with one extra per-local-atom spin input;
-        only the deepspin (virtual-atom) scheme overrides it to ``"nlist"``
-        because it expands virtual atoms inside the graph from the extended
-        neighbor list.
-        """
-        return "edge_vec"
+        """Preserve every neighbor inside the cutoff in portable model records."""
+        return "graph"
 
     # =========================================================================
     # Mode Management
@@ -3267,53 +2899,31 @@ class SeZMModel(DPModelCommon, SeZMModel_):
     # Bridging Helpers
     # =========================================================================
 
+    def _apply_pair_exclusions(
+        self, atype: torch.Tensor, edge_index: torch.Tensor, edge_mask: torch.Tensor
+    ) -> torch.Tensor:
+        pair_excl = self.atomic_model.pair_excl
+        if pair_excl is None:
+            return edge_mask
+        return edge_mask & pair_excl.edge_mask(
+            atype.reshape(-1), edge_index[0], edge_index[1]
+        )
+
     def _make_inter_potential_edge_mask(
         self,
-        atype: torch.Tensor,
         real_atom: torch.Tensor,
         edge_index: torch.Tensor,
         edge_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Build the complete validity mask for analytical pair energies.
-
-        The analytical term receives the pair exclusions of the descriptor and
-        skips every edge that touches a phantom atom. Atom exclusions do not
-        enter: they act on atomic outputs, so the final atom mask drops the
-        half-energy of an excluded atom while its partner keeps its own half,
-        as the composition of the other backends does.
-
-        Parameters
-        ----------
-        atype
-            Lookup-safe atom types with shape (nf, nall).
-        real_atom
-            Physical-atom mask with shape (nf, nall).
-        edge_index
-            Edge source and destination indices with shape (2, E).
-        edge_mask
-            Base edge-validity mask with shape (E,).
-
-        Returns
-        -------
-        torch.Tensor
-            Boolean analytical-potential mask with shape (E,).
-        """
+        """Drop phantom edges from the model-wide analytical interaction."""
         if self.inter_potential is None:
             return edge_mask
-
-        src = edge_index[0]
-        dst = edge_index[1]
-        real_atom_flat = real_atom.reshape(-1)
-        keep = (
+        real = real_atom.reshape(-1)
+        return (
             edge_mask
-            & real_atom_flat.index_select(0, src)
-            & real_atom_flat.index_select(0, dst)
+            & real.index_select(0, edge_index[0])
+            & real.index_select(0, edge_index[1])
         )
-
-        descriptor = self.atomic_model.descriptor
-        if descriptor.exclude_types:
-            keep = keep & descriptor._edge_type_keep_mask(atype.reshape(-1), src, dst)
-        return keep
 
     # =========================================================================
     # Type and Output Metadata
@@ -3388,10 +2998,15 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         """
         return {
             "@class": "Model",
-            "@version": 1,
+            "@version": 2,
             "type": self.model_type,
             "atomic_model": self.atomic_model.serialize(),
             "bridging_method": self.bridging_method,
+            "bridging_truncation": (
+                DEFAULT_TRUNCATION
+                if self.inter_potential is None
+                else self.inter_potential.truncation
+            ),
             "lora": self.lora_config,
         }
 
@@ -3412,11 +3027,33 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         """
         data = data.copy()
         version = int(data.pop("@version", 1))
-        check_version_compatibility(version, 1, 1)
+        check_version_compatibility(version, 2, 1)
+        if version == 1 and str(data.get("bridging_method", "none")).lower() not in (
+            "none",
+            "",
+        ):
+            raise ValueError(
+                "A model trained with a bridging window requires retraining."
+            )
         data.pop("@class", None)
         data.pop("type", None)
         atomic_model = SeZMAtomicModel.deserialize(data.pop("atomic_model"))
-        return cls(atomic_model_=atomic_model, **data)
+        model = cls(atomic_model_=atomic_model, **data)
+        model._restore_lora_trainability()
+        return model
+
+    def _restore_lora_trainability(self) -> None:
+        """Restore the adapter training policy after portable deserialization."""
+        if self.lora_config is not None:
+            from deepmd.pt.model.descriptor.sezm_nn.lora import (
+                apply_lora_to_sezm,
+            )
+
+            apply_lora_to_sezm(
+                self,
+                rank=int(self.lora_config["rank"]),
+                alpha=self.lora_config.get("alpha"),
+            )
 
     # =========================================================================
     # Context Managers
@@ -3468,119 +3105,3 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             yield
         finally:
             torch.set_float32_matmul_precision(prev_precision)
-
-
-# =============================================================================
-# InnerPotential: analytical pair potentials for bridging
-# =============================================================================
-
-
-class InnerPotential(torch.nn.Module):
-    r"""
-    Analytical pair potential module for Zone bridging.
-
-    Every supported potential is a screened Coulomb series in the pair
-    separation,
-
-    .. math::
-
-       V_{ab}(r) = \frac1r \sum_{k=1}^{4} A_{abk} e^{-c_{abk} r},
-
-    so one table of eight constants per ordered type pair describes all of
-    them. ``"ZBL"`` builds that table from the Ziegler-Biersack-Littmark
-    universal screening function, and ``"NLH"`` from the bundled
-    Nordlund-Lehtola-Hobler coefficients; the table itself is built by the
-    backend-agnostic :class:`~deepmd.dpmodel.atomic_model.inner_potential.InnerPotential`,
-    so both backends evaluate the same constants.
-
-    Each pair (i, j) contributes ``V(r_ij) / 2`` to both atom i and atom j,
-    avoiding double-counting from the symmetric neighbor list.
-
-    Parameters
-    ----------
-    type_map : list[str]
-        Element symbols (e.g. ``["O", "H"]``). Index in this list corresponds
-        to the ``atype`` integer values.
-    mode : str
-        Potential formula, ``"zbl"`` or ``"nlh"``. Case-insensitive.
-
-    Raises
-    ------
-    ValueError
-        If ``mode`` is not recognized, or if any element in ``type_map`` is
-        not found in the periodic table.
-    """
-
-    def __init__(self, type_map: list[str], mode: str = "zbl") -> None:
-        super().__init__()
-        mode = mode.upper()
-        if mode not in InnerPotentialDP.SUPPORTED_MODES:
-            raise ValueError(f"Unknown InnerPotential mode: {mode}")
-        self.mode = mode
-        self.ntypes = len(type_map)
-
-        # Derived from ``type_map`` and ``mode``, hence rebuilt on construction
-        # and kept out of the checkpoint.
-        self.register_buffer(
-            "series_table",
-            torch.tensor(
-                InnerPotentialDP.series_table_from_type_map(type_map, mode=mode),
-                dtype=torch.float64,
-                device=env.DEVICE,
-            ),
-            persistent=False,
-        )
-
-    def forward(
-        self,
-        edge_vec: torch.Tensor,
-        edge_index: torch.Tensor,
-        atype_flat: torch.Tensor,
-        edge_mask: torch.Tensor,
-        n_node: int,
-    ) -> torch.Tensor:
-        """
-        Compute per-atom pair energy from the sparse edge list.
-
-        The pair sum is evaluated from the descriptor's ``edge_vec`` so that
-        differentiating ``edge_vec`` (the edge-force-scatter leaf) routes the
-        analytical force / virial through the same single edge backward as the
-        learned energy.
-
-        Parameters
-        ----------
-        edge_vec
-            Edge vectors with shape (E, 3) in Å.
-        edge_index
-            Edge source/destination indices with shape (2, E).
-        atype_flat
-            Flat atom types with shape (N,).
-        edge_mask
-            Boolean mask with shape (E,). True means valid edge.
-        n_node : int
-            Number of flattened local nodes.
-
-        Returns
-        -------
-        torch.Tensor
-            Per-atom pair energy with shape (1, N, 1) in eV.
-        """
-        stride = self.ntypes + 1
-        src = edge_index[0].to(dtype=torch.long)
-        dst = edge_index[1].to(dtype=torch.long)
-        # Padded atoms carry type -1; their edges are masked below, so the
-        # table lookup only needs a valid index for them.
-        atype_row = atype_flat.clamp(min=0)
-
-        r = edge_vec.to(dtype=torch.float64).norm(dim=-1).clamp(min=1e-10)  # (E,)
-        # Row ``center * (T + 1) + neighbor``, the ordered-pair index the fused
-        # kernels use, with the destination as the center.
-        row = self.series_table[atype_row[dst] * stride + atype_row[src]]  # (E, 8)
-        pair_e = (row[:, :4] * torch.exp(-row[:, 4:] * r[:, None])).sum(-1) / r  # (E,)
-        pair_e = pair_e * edge_mask.to(dtype=pair_e.dtype)
-
-        # Half contribution to each destination atom
-        atom_energy = torch.zeros(n_node, dtype=pair_e.dtype, device=pair_e.device)
-        atom_energy.index_add_(0, dst, pair_e * 0.5)
-
-        return atom_energy.to(dtype=edge_vec.dtype).view(1, n_node, 1)

@@ -14,10 +14,10 @@
 
 #include "DeepSpin.h"
 
-// Forward-declare the temp-file helper from commonPTExpt.h.
 namespace deepmd::ptexpt {
+class ModelPackage;
 class TempFile;
-}
+}  // namespace deepmd::ptexpt
 
 namespace torch::inductor {
 class AOTIModelPackageLoader;
@@ -28,7 +28,7 @@ namespace deepmd {
  * @brief PyTorch Exportable (AOTInductor .pt2) implementation for Deep
  *Potential with spin.
  **/
-class DeepSpinPTExpt : public DeepSpinBackend {
+class DeepSpinPTExpt : public DeepSpinBackend, public ModelCitations {
  public:
   DeepSpinPTExpt();
   virtual ~DeepSpinPTExpt();
@@ -40,6 +40,9 @@ class DeepSpinPTExpt : public DeepSpinBackend {
             const std::string& file_content = "");
 
  private:
+  friend class ptexpt::ModelPackage;
+  void load_package(ptexpt::ModelPackage& package);
+
   /**
    * @brief Evaluate with nlist (LAMMPS path — extended forces).
    **/
@@ -275,162 +278,21 @@ class DeepSpinPTExpt : public DeepSpinBackend {
   std::vector<std::string> type_map;
   std::vector<std::string> output_keys;
   bool do_atomic_virial;  // whether model was exported with atomic virial corr
-  // Whether the exported graph consumes the compact edge schema (native spin,
-  // shared with DeepPotPTExpt) rather than the deepspin-scheme nlist contract.
-  bool lower_input_is_edge_ = false;
-  // Whether the exported graph consumes the NeighborGraph schema (native
-  // spin; single-rank runs run_model_graph, multi-rank runs
-  // run_model_graph_with_comm). Mutually exclusive with lower_input_is_edge_.
-  bool lower_input_is_graph_ = false;
-  // Edge-vector precision recorded by the .pt2 artifact for the graph route
-  // (mirrors DeepPotPTExpt); read from metadata ``graph_edge_dtype``.
-  bool graph_edge_fp32_ = false;
+  // Reserved fields preserve the installed backend's binary layout.
+  bool reserved_ = false;
   int nnei;  // expected nlist nnei dimension (= sum(sel))
   NeighborListData nlist_data;
-  at::Tensor mapping_tensor;         // cached mapping tensor (LAMMPS path)
-  at::Tensor firstneigh_tensor;      // cached nlist tensor (LAMMPS path)
-  at::Tensor edge_index_tensor;      // cached local-folded edges (edge path)
-  at::Tensor edge_index_ext_tensor;  // cached extended edges (edge path)
+  at::Tensor mapping_tensor;     // cached mapping tensor (LAMMPS path)
+  at::Tensor firstneigh_tensor;  // cached nlist tensor (LAMMPS path)
+  at::Tensor reserved_tensors_[2];
   std::unique_ptr<torch::inductor::AOTIModelPackageLoader> loader;
   // Optional with-comm artifact for multi-rank GNN spin inference.
   bool has_comm_artifact_ = false;
-  // Mirrors descriptor's has_message_passing(). See DeepPotPTExpt.h
-  // for the full rationale and gating role.
   bool has_message_passing_ = false;
-  // Whether the collective empty-rank preflight (allreduce of the minimum
-  // owned+ghost node count over the LAMMPS communicator, native-spin graph
-  // with-comm route) has PASSED for the current neighbor topology.  Twin of
-  // ``DeepPotPTExpt::graph_comm_preflight_done_``: the preflight re-runs
-  // whenever the with-comm graph branch is entered with ``ago == 0`` (every
-  // topology rebuild) or before its first success, because the node count
-  // shares the lifetime of the cached nlist/mapping/edge topology and
-  // re-running the collective on cache-hit (``ago > 0``) force calls would
-  // add a global synchronization per MD step with no added protection.
-  bool graph_comm_preflight_done_ = false;
-  // Model-level pair-type exclusion keep table, built ONCE in ``init`` from
-  // the ``pair_exclude_types`` metadata field (see DeepPotPTExpt.h for the
-  // full rationale).  UNDEFINED => no exclusion (identity).  Applied at the
-  // neighbor-graph BUILD seam (``applyPairExclusion``), never inside the
-  // exported lower.
-  torch::Tensor pair_exclude_table_;
+  // Per-species displacement factors for the two-site neighbor search.
+  torch::Tensor virtual_scale_;
   std::unique_ptr<deepmd::ptexpt::TempFile> with_comm_tempfile_;
   std::unique_ptr<torch::inductor::AOTIModelPackageLoader> with_comm_loader;
-
-  std::vector<torch::Tensor> run_model(const torch::Tensor& coord,
-                                       const torch::Tensor& atype,
-                                       const torch::Tensor& spin,
-                                       const torch::Tensor& nlist,
-                                       const torch::Tensor& mapping,
-                                       const torch::Tensor& fparam,
-                                       const torch::Tensor& aparam,
-                                       const torch::Tensor& charge_spin);
-
-  /**
-   * @brief Run the native-spin edge artifact: the energy edge schema plus the
-   * per-local-atom spin leaf.
-   */
-  std::vector<torch::Tensor> run_model_edges(
-      const torch::Tensor& coord,
-      const torch::Tensor& atype,
-      const torch::Tensor& edge_index,
-      const torch::Tensor& edge_vec,
-      const torch::Tensor& edge_scatter_index,
-      const torch::Tensor& edge_mask,
-      const torch::Tensor& spin,
-      const torch::Tensor& fparam,
-      const torch::Tensor& aparam,
-      const torch::Tensor& charge_spin);
-
-  /**
-   * @brief Run the native-spin NeighborGraph artifact: the 10 base graph
-   * tensors (see commonPT.h GraphTensorPack), the per-node spin leaf
-   * (always present, positional index 10), then the conditional
-   * fparam/aparam/charge_spin tail -- combined native-spin + charge-spin
-   * FiLM models carry charge_spin at slot 13, mirroring the energy graph
-   * ABI's optional charge_spin tail.  Single-rank; the multi-rank twin is
-   * ``run_model_graph_with_comm``.
-   */
-  std::vector<torch::Tensor> run_model_graph(
-      const torch::Tensor& atype,
-      const torch::Tensor& n_node,
-      const torch::Tensor& n_local,
-      const torch::Tensor& edge_index,
-      const torch::Tensor& edge_vec,
-      const torch::Tensor& edge_mask,
-      const torch::Tensor& destination_order,
-      const torch::Tensor& destination_row_ptr,
-      const torch::Tensor& source_order,
-      const torch::Tensor& source_row_ptr,
-      const torch::Tensor& spin,
-      const torch::Tensor& fparam,
-      const torch::Tensor& aparam,
-      const torch::Tensor& charge_spin);
-
-  /**
-   * @brief Run the native-spin parallel GRAPH artifact: run_model_graph's
-   * ABI (spin at positional index 10) with the 8 border_op comm tensors
-   * appended after the conditional fparam/aparam/charge_spin tail.
-   *
-   * ``spin`` is the EXTENDED per-node spin -- ghost rows carry their
-   * owner's value from the LAMMPS ``sp`` forward-comm, so spin itself needs
-   * no cross-rank exchange; only the per-block ghost FEATURE refresh rides
-   * ``border_op``.  Twin of ``DeepPotPTExpt::run_model_graph_with_comm``.
-   */
-  std::vector<torch::Tensor> run_model_graph_with_comm(
-      const torch::Tensor& atype,
-      const torch::Tensor& n_node,
-      const torch::Tensor& n_local,
-      const torch::Tensor& edge_index,
-      const torch::Tensor& edge_vec,
-      const torch::Tensor& edge_mask,
-      const torch::Tensor& destination_order,
-      const torch::Tensor& destination_row_ptr,
-      const torch::Tensor& source_order,
-      const torch::Tensor& source_row_ptr,
-      const torch::Tensor& spin,
-      const torch::Tensor& fparam,
-      const torch::Tensor& aparam,
-      const torch::Tensor& charge_spin,
-      const std::vector<at::Tensor>& comm_tensors);
-
-  /**
-   * @brief Run the native-spin parallel edge artifact: the energy edge
-   * with-comm schema (coord and extended types span the extended node set)
-   * plus the EXTENDED per-node spin leaf, then the 8 border_op comm tensors.
-   */
-  std::vector<torch::Tensor> run_model_edges_with_comm(
-      const torch::Tensor& coord,
-      const torch::Tensor& atype,
-      const torch::Tensor& extended_atype,
-      const torch::Tensor& edge_index,
-      const torch::Tensor& edge_vec,
-      const torch::Tensor& edge_scatter_index,
-      const torch::Tensor& edge_mask,
-      const torch::Tensor& spin,
-      const torch::Tensor& fparam,
-      const torch::Tensor& aparam,
-      const torch::Tensor& charge_spin,
-      const std::vector<at::Tensor>& comm_tensors);
-
-  /**
-   * @brief Run with-comm spin artifact: 5-8 base inputs (incl.
-   * extended_spin) + 8 comm tensors.
-   */
-  std::vector<torch::Tensor> run_model_with_comm(
-      const torch::Tensor& coord,
-      const torch::Tensor& atype,
-      const torch::Tensor& spin,
-      const torch::Tensor& nlist,
-      const torch::Tensor& mapping,
-      const torch::Tensor& fparam,
-      const torch::Tensor& aparam,
-      const torch::Tensor& charge_spin,
-      const std::vector<at::Tensor>& comm_tensors);
-
-  void extract_outputs(std::map<std::string, torch::Tensor>& output_map,
-                       const std::vector<torch::Tensor>& flat_outputs);
-
-  void translate_error(std::function<void()> f);
 };
 
 }  // namespace deepmd

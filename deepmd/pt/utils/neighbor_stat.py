@@ -6,19 +6,19 @@ from collections.abc import (
 import numpy as np
 import torch
 
-from deepmd.dpmodel.utils.neighbor_stat import (
-    NeighborStatOP,
-)
-from deepmd.pt.utils.auto_batch_size import (
-    AutoBatchSize,
-)
-from deepmd.pt.utils.env import (
-    DEVICE,
-)
-from deepmd.utils.data_system import (
+from deepmd.data.system import (
     DeepmdDataSystem,
 )
-from deepmd.utils.neighbor_stat import NeighborStat as BaseNeighborStat
+from deepmd.dpmodel.neighbor.neighbor_stat import (
+    NeighborStatOP,
+)
+from deepmd.dpmodel.neighbor.statistics import NeighborStat as BaseNeighborStat
+from deepmd.pt_expt.infer.auto_batch_size import (
+    AutoBatchSize,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
 
 
 class NeighborStat(BaseNeighborStat):
@@ -90,9 +90,9 @@ class NeighborStat(BaseNeighborStat):
             The cell.
         """
         minrr2, max_nnei = self.op(
-            torch.from_numpy(coord).to(DEVICE),
-            torch.from_numpy(atype).to(DEVICE),
-            torch.from_numpy(cell).to(DEVICE) if cell is not None else None,
+            torch.from_numpy(coord).to(env.DEVICE),
+            torch.from_numpy(atype).to(env.DEVICE),
+            torch.from_numpy(cell).to(env.DEVICE) if cell is not None else None,
         )
         minrr2 = minrr2.detach().cpu().numpy()
         max_nnei = max_nnei.detach().cpu().numpy()

@@ -1,24 +1,38 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from __future__ import (
+    annotations,
+)
+
 import io
 import json
 import logging
-from collections.abc import (
-    Callable,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
-    Optional,
 )
 
 import numpy as np
 import torch
 
+from deepmd.config.branches import (
+    get_model_dict,
+    resolve_checkpoint_head,
+)
+from deepmd.config.bridging import (
+    is_bridged_sezm_config,
+)
 from deepmd.dpmodel.common import PRECISION_DICT as NP_PRECISION_DICT
-from deepmd.dpmodel.output_def import (
-    ModelOutputDef,
-    OutputVariableCategory,
-    OutputVariableDef,
+from deepmd.dpmodel.elements.configuration import (
+    sort_element_type,
+)
+from deepmd.dpmodel.model.base_model import (
+    get_property_var_name,
+)
+from deepmd.infer.batch_size import (
+    RetrySignal,
+)
+from deepmd.infer.deep_density import (
+    DeepDensity,
 )
 from deepmd.infer.deep_dipole import (
     DeepDipole,
@@ -28,7 +42,7 @@ from deepmd.infer.deep_dos import (
 )
 from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
-    DeepEvalBackend,
+    FeatureEvaluator,
 )
 from deepmd.infer.deep_polar import (
     DeepGlobalPolar,
@@ -47,6 +61,8 @@ from deepmd.infer.deep_wfc import (
     DeepWFC,
 )
 from deepmd.pt.model.model import (
+    SeZMModel,
+    SeZMNativeSpinModel,
     get_model,
 )
 from deepmd.pt.model.model.transform_output import (
@@ -58,45 +74,49 @@ from deepmd.pt.model.network.network import (
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
 )
-from deepmd.pt.utils import (
-    env,
+from deepmd.pt.utils.utils import (
+    to_numpy_array,
 )
-from deepmd.pt.utils.auto_batch_size import (
+from deepmd.pt_expt.checkpoint import (
+    detect_pt_checkpoint_backend,
+    select_checkpoint_head,
+)
+from deepmd.pt_expt.infer.auto_batch_size import (
     AutoBatchSize,
 )
-from deepmd.pt.utils.env import (
-    DEVICE,
+from deepmd.pt_expt.kernels.utils import (
+    kernel_target,
+)
+from deepmd.pt_expt.neighbor.auto_neighbor_list import (
+    make_neighbor_list,
+)
+from deepmd.pt_expt.neighbor.vesin_search import (
+    VesinNeighborSearch,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
     GLOBAL_PT_FLOAT_PRECISION,
     RESERVED_PRECISION_DICT,
 )
-from deepmd.pt.utils.nv_nlist import (
-    NvNeighborList,
-    is_nv_available,
-)
-from deepmd.pt.utils.utils import (
-    to_numpy_array,
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
-)
-from deepmd.pt_expt.utils.vesin_neighbor_list import (
-    VesinNeighborList,
-    is_vesin_torch_available,
-)
-from deepmd.utils.batch_size import (
-    RetrySignal,
-)
-from deepmd.utils.bridging import (
-    is_bridged_sezm_config,
-)
-from deepmd.utils.econf_embd import (
-    sort_element_type,
-)
-from deepmd.utils.model_branch_dict import (
-    get_model_dict,
 )
 
 if TYPE_CHECKING:
-    import ase.neighborlist
+    from collections.abc import (
+        Callable,
+    )
 
+    from ase.neighborlist import (
+        NewPrimitiveNeighborList,
+    )
+
+    from deepmd.dpmodel.output_def import (
+        ModelOutputDef,
+        OutputVariableDef,
+    )
     from deepmd.pt.model.model.model import (
         BaseModel,
     )
@@ -113,7 +133,7 @@ _EMBEDDING_DTYPE_TO_TORCH = {
 def _is_sezm_model_params(model_params: dict[str, Any]) -> bool:
     """Return whether the params describe a SeZM / DPA4 model."""
     model_type = str(model_params.get("type", "")).lower()
-    if model_type in {"sezm", "dpa4", "sezm_spin"}:
+    if model_type in {"sezm", "dpa4"}:
         return True
     # canonical bridged spelling: linear_ener over [dpa4, inner_potential],
     # realized by the pt backend as a SeZMModel
@@ -126,7 +146,7 @@ def _is_sezm_model_params(model_params: dict[str, Any]) -> bool:
     return False
 
 
-class DeepEval(DeepEvalBackend):
+class DeepEval(FeatureEvaluator):
     """PyTorch backend implementation of DeepEval.
 
     Parameters
@@ -141,11 +161,23 @@ class DeepEval(DeepEvalBackend):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class to produce the neighbor list. If None, the
-        neighbor list will be built natively in the model.
+        External neighbor lists are unsupported for SeZM/DPA4. Use
+        ``neighbor_graph_method`` to select its full-neighborhood search.
+    nlist_backend : str, default: "auto"
+        Extended-coordinate neighbor search: ``"auto"``, ``"native"``,
+        ``"vesin"``, or ``"nv"``. Auto prefers Vesin for a single frame and
+        Toolkit-Ops for CUDA batches when available.
+    neighbor_graph_method : str, default: "auto"
+        SeZM/DPA4 inference search: ``"auto"``, ``"vesin"``, or ``"nv"``.
+        The strategy runs inside the model's native forward geometry stage.
+    neighbor_skin : float, default: 0.0
+        Vesin candidate-search skin in angstrom. Zero disables Verlet caching.
     **kwargs : dict
         Keyword arguments.
     """
+
+    # Only evaluation uses the requested output schema.
+    _supports_late_output_def = True
 
     def __init__(
         self,
@@ -153,72 +185,57 @@ class DeepEval(DeepEvalBackend):
         output_def: ModelOutputDef,
         *args: Any,
         auto_batch_size: bool | int | AutoBatchSize = True,
-        neighbor_list: Optional["ase.neighborlist.NewPrimitiveNeighborList"] = None,
+        neighbor_list: NewPrimitiveNeighborList | None = None,
         head: str | int | None = None,
         no_jit: bool = False,
         nlist_backend: str = "auto",
+        neighbor_graph_method: str = "auto",
+        neighbor_skin: float = 0.0,
         **kwargs: Any,
     ) -> None:
         self.output_def = output_def
         self.model_path = model_file
         self.neighbor_list = neighbor_list
+        self._neighbor_graph_method = neighbor_graph_method
+        self._vesin_search = VesinNeighborSearch(skin=neighbor_skin)
         # data modifier, populated only for frozen .pth models that carry one
         self.modifier = None
         if str(self.model_path).endswith(".pt"):
-            state_dict = torch.load(
-                model_file, map_location=env.DEVICE, weights_only=True
+            state_dict = self._take_checkpoint(model_file)
+            if detect_pt_checkpoint_backend(state_dict) == "pt-expt":
+                raise ValueError(
+                    "Checkpoint uses the PT-expt parameter dialect. "
+                    "Load it with `dp --pt-expt`."
+                )
+            state_dict, self.model_def_script, head = select_checkpoint_head(
+                state_dict, head
             )
-            if "model" in state_dict:
-                state_dict = state_dict["model"]
+            self.multi_task = head is not None
             self.input_param = state_dict["_extra_state"]["model_params"]
-            self.model_def_script = self.input_param
-            self.multi_task = "model_dict" in self.input_param
-            if self.multi_task:
-                model_alias_dict, model_branch_dict = get_model_dict(
-                    self.input_param["model_dict"]
-                )
-                model_keys = list(self.input_param["model_dict"].keys())
-                if head is None and "Default" in model_alias_dict:
-                    head = "Default"
-                    log.info(
-                        f"Using default head {model_alias_dict[head]} for multitask model."
-                    )
-                if isinstance(head, int):
-                    head = model_keys[0]
-                assert head is not None, (
-                    f"Head must be set for multitask model! Available heads are: {model_keys}, "
-                    f"use `dp --pt show your_model.pt model-branch` to show detail information."
-                )
-                if head not in model_alias_dict:
-                    # preprocess with potentially case-insensitive input
-                    head_lower = head.lower()
-                    for mk in model_alias_dict:
-                        if mk.lower() == head_lower:
-                            # mapped the first matched head
-                            head = mk
-                            break
-                # replace with alias
-                assert head in model_alias_dict, (
-                    f"No head or alias named {head} in model! Available heads are: {model_keys},"
-                    f"use `dp --pt show your_model.pt model-branch` to show detail information."
-                )
-                head = model_alias_dict[head]
-
-                self.input_param = self.input_param["model_dict"][head]
-                state_dict_head = {"_extra_state": state_dict["_extra_state"]}
-                for item in state_dict:
-                    if f"model.{head}." in item:
-                        state_dict_head[
-                            item.replace(f"model.{head}.", "model.Default.")
-                        ] = state_dict[item].clone()
-                state_dict = state_dict_head
-            model = get_model(self.input_param).to(DEVICE)
-            disable_jit = no_jit or _is_sezm_model_params(self.input_param)
+            with kernel_target(env.DEVICE):
+                model = get_model(self.input_param).to(env.DEVICE)
+            graph_lower = model.export_lower_input_kind() == "graph"
+            disable_jit = no_jit or graph_lower
             if not self.input_param.get("hessian_mode") and not disable_jit:
                 model = torch.jit.script(model)
             self.dp = ModelWrapper(model)
             missing, unexpected = self.dp.load_state_dict(state_dict, strict=False)
+            if isinstance(model, SeZMModel) and model.get_active_mode() == "dens":
+                raise ValueError(
+                    "SeZM/DPA4 denoising inference truncates neighbors to sel. "
+                    "Use an energy checkpoint for full-neighborhood inference."
+                )
             if missing:
+                if isinstance(model, SeZMNativeSpinModel):
+                    missing_weights = set(missing).intersection(
+                        name for name, _ in self.dp.named_parameters()
+                    )
+                    if missing_weights:
+                        raise ValueError(
+                            "Cannot evaluate a native-spin DPA4 checkpoint with missing "
+                            f"weights: {', '.join(sorted(missing_weights))}. Models trained "
+                            "with the previous native-spin architecture require retraining."
+                        )
                 log.warning(
                     "Checkpoint loaded with missing keys (likely from an older "
                     "version): %s",
@@ -230,6 +247,7 @@ class DeepEval(DeepEvalBackend):
                     unexpected,
                 )
         elif str(self.model_path).endswith(".pth"):
+            resolve_checkpoint_head(None, head)
             extra_files = {"data_modifier.pth": ""}
             model = torch.jit.load(
                 model_file, map_location=env.DEVICE, _extra_files=extra_files
@@ -250,6 +268,7 @@ class DeepEval(DeepEvalBackend):
                 self.model_def_script = json.loads(model_def_script)
             else:
                 self.model_def_script = {}
+            graph_lower = _is_sezm_model_params(self.model_def_script)
         else:
             raise ValueError("Unknown model file format!")
         self.dp.eval()
@@ -271,33 +290,58 @@ class DeepEval(DeepEvalBackend):
             self._has_spin = self._has_spin()
         selected_model_params = getattr(self, "input_param", self.model_def_script)
         self._has_hessian = selected_model_params.get("hessian_mode", False)
-        self._uses_edge_schema = (
-            _is_sezm_model_params(selected_model_params) and not self._has_spin
-        )
+        if graph_lower and self.neighbor_list is not None:
+            raise ValueError(
+                "neighbor_list cannot be used with a SeZM/DPA4 graph model. "
+                "Use neighbor_graph_method to select its neighbor search."
+            )
+        self._uses_edge_schema = graph_lower and not self._has_spin
         self._setup_nlist_backend(nlist_backend)
 
     def _setup_nlist_backend(self, nlist_backend: str) -> None:
         """Resolve the neighbor-list construction strategy from a user choice.
 
-        ``"native"`` uses the dense all-pairs builder; ``"vesin"`` / ``"nv"``
-        force the O(N) ``vesin.torch`` / ``nvalchemiops`` cell list (raising if
-        unavailable or the model/inputs are unsupported); ``"auto"`` picks the
-        first available O(N) builder (vesin, then nv) and otherwise falls back to
-        the native builder.  Results are unchanged either way -- only the
-        neighbor-search cost differs.
+        ``"native"`` retains the model's unbuffered construction policy and
+        ignores ``neighbor_skin``. For self-built SeZM/DPA4 models this is a
+        batch-aware Vesin/NV strategy, with dense carry-all edges only when both
+        optional libraries are unavailable. Other models retain their native
+        extended-coordinate construction. ``"vesin"`` / ``"nv"`` force the
+        corresponding search (raising for unavailable or unsupported inputs);
+        ``"auto"`` selects by frame count and available libraries. Results are
+        unchanged either way -- only the neighbor-search cost differs.
         """
         inner = self.dp.model["Default"]
         self_built = getattr(inner, "use_self_built_nlist", None)
         if callable(self_built) and self_built():
-            # The model builds its own neighbor list and runs the native path;
-            # an external strategy would bypass it, so always use native.
-            log.debug(
-                "Ignoring nlist_backend=%r: %s uses its own built-in neighbor list.",
-                nlist_backend,
-                type(inner).__name__,
-            )
+            # The strategy belongs to the model's geometry stage. Keeping the
+            # native forward entry preserves its compiled core computation.
+            configure = getattr(inner, "set_inference_neighbor_list", None)
             self._nlist_builder = None
+            if not callable(configure):
+                return
+            method = self._neighbor_graph_method
+            if method not in ("auto", "vesin", "nv"):
+                raise ValueError(
+                    "PT SeZM/DPA4 supports neighbor_graph_method 'auto', "
+                    f"'vesin', or 'nv'; got {method!r}."
+                )
+            if method != "auto" and nlist_backend != "auto":
+                raise ValueError(
+                    "Select only one of neighbor_graph_method and nlist_backend."
+                )
+            if method == "auto":
+                method = nlist_backend
+            configure(
+                make_neighbor_list(
+                    method, env.DEVICE, return_mode="edges", search=self._vesin_search
+                )
+            )
             return
+        if self._neighbor_graph_method != "auto":
+            raise ValueError(
+                "neighbor_graph_method applies to PT SeZM/DPA4 models; "
+                "use nlist_backend for this model."
+            )
         if nlist_backend not in ("auto", "vesin", "nv", "native"):
             raise ValueError(
                 f"Unknown nlist_backend '{nlist_backend}'; "
@@ -315,7 +359,7 @@ class DeepEval(DeepEvalBackend):
             # ModelWrapper.forward (which applies the data modifier); fall back
             # to the native path so the modifier is still applied.
             unsupported = "models with a data modifier"
-        elif "energy" not in inner.model_output_type():
+        elif self.model_type is not DeepPot:
             # _eval_lower_strategy reconstructs the backend output from the
             # forward_common_lower / communicate keys via _OUTDEF_DP2BACKEND,
             # which matches the model's own translation only for the energy
@@ -325,7 +369,6 @@ class DeepEval(DeepEvalBackend):
             unsupported = "non-energy models"
         ase_provided = self.neighbor_list is not None
 
-        builder = None
         if nlist_backend in ("vesin", "nv"):
             if unsupported is not None:
                 raise ValueError(
@@ -337,36 +380,11 @@ class DeepEval(DeepEvalBackend):
                     f"nlist_backend='{nlist_backend}' conflicts with an "
                     "explicitly supplied ASE neighbor_list; pass only one."
                 )
-            if nlist_backend == "vesin":
-                if not is_vesin_torch_available():
-                    raise ImportError(
-                        "nlist_backend='vesin' was requested but 'vesin.torch' "
-                        "is not installed. Install it (`pip install "
-                        "vesin[torch]`) or use nlist_backend='native' (or 'auto')."
-                    )
-                builder = VesinNeighborList()
-            elif DEVICE.type != "cuda":
-                raise ValueError(
-                    "nlist_backend='nv' requires CUDA inference tensors; "
-                    f"current DEVICE is {DEVICE!s}. Use nlist_backend='native' "
-                    "(or 'auto') for CPU inference."
-                )
-            elif not is_nv_available():
-                raise ImportError(
-                    "nlist_backend='nv' was requested but 'nvalchemi-toolkit-ops'"
-                    " is not installed. Install it (`pip install "
-                    "nvalchemi-toolkit-ops`) or use nlist_backend='native' "
-                    "(or 'auto')."
-                )
-            else:
-                builder = NvNeighborList()
-        elif nlist_backend == "auto" and unsupported is None and not ase_provided:
-            # Pick the first available O(N) builder; nv is GPU-only.
-            if is_vesin_torch_available():
-                builder = VesinNeighborList()
-            elif is_nv_available() and DEVICE.type == "cuda":
-                builder = NvNeighborList()
-        self._nlist_builder = builder
+        self._nlist_builder = (
+            make_neighbor_list(nlist_backend, env.DEVICE, search=self._vesin_search)
+            if unsupported is None and not ase_provided
+            else None
+        )
 
     def get_rcut(self) -> float:
         """Get the cutoff radius of this model."""
@@ -423,9 +441,12 @@ class DeepEval(DeepEvalBackend):
             raise NotImplementedError
 
     @property
-    def model_type(self) -> type["DeepEvalWrapper"]:
-        """The the evaluator of the model type."""
-        model_output_type = self.dp.model["Default"].model_output_type()
+    def model_type(self) -> type[DeepEvalWrapper]:
+        """Select a property by its fitting metadata before fixed output names."""
+        model = self.dp.model["Default"]
+        if get_property_var_name(model) is not None:
+            return DeepProperty
+        model_output_type = model.model_output_type()
         if "energy" in model_output_type:
             return DeepPot
         elif "dos" in model_output_type:
@@ -440,10 +461,18 @@ class DeepEval(DeepEvalBackend):
             return DeepWFC
         elif "population" in model_output_type:
             return DeepPopulation
-        elif self.get_var_name() in model_output_type:
-            return DeepProperty
+        elif "density" in model_output_type and self._model_has_grid(model):
+            return DeepDensity
         else:
             raise RuntimeError("Unknown model type")
+
+    @staticmethod
+    def _model_has_grid(model: Any) -> bool:
+        has_grid = getattr(model, "has_grid", None)
+        try:
+            return bool(has_grid()) if callable(has_grid) else False
+        except AttributeError:
+            return False
 
     def get_sel_type(self) -> list[int]:
         """Get the selected atom types of this model.
@@ -543,14 +572,44 @@ class DeepEval(DeepEvalBackend):
             The output of the evaluation. The keys are the names of the output
             variables, and the values are the corresponding output arrays.
         """
-        # convert all of the input to numpy array
-        atom_types = np.array(atom_types, dtype=np.int32)
-        coords = np.array(coords)
-        if cells is not None:
-            cells = np.array(cells)
-        natoms, numb_test = self._get_natoms_and_nframes(
-            coords, atom_types, len(atom_types.shape) > 1
+        coords, cells, atom_types, fparam, aparam, numb_test, natoms = (
+            self._batch_inputs(coords, cells, atom_types, fparam, aparam)
         )
+        if "grid" in kwargs and kwargs["grid"] is not None:
+            grid_input = np.ascontiguousarray(kwargs["grid"])
+            # the directional neighbor list is dense in ngrid x nall, so the
+            # batching size proxy must account for the grid extent, not just
+            # the atom count
+            ngrid = grid_input.size // (numb_test * 3)
+            out = self._eval_func(
+                self._eval_model_density, numb_test, max(natoms, ngrid)
+            )(
+                coords,
+                cells,
+                atom_types,
+                grid_input,
+                fparam,
+                aparam,
+                self._get_request_defs(atomic),
+                charge_spin,
+            )
+            # _eval_model_density returns a 1-element tuple; execute_all unwraps
+            # it when auto batching is enabled, but with auto_batch_size=False
+            # the inner function is called directly and the tuple survives.
+            # request_defs is ignored on this path: the density output is a
+            # single fixed variable, so atomic=True returns the same dict as
+            # atomic=False. Kept for signature parity with the other
+            # _eval_model_* paths.
+            if isinstance(out, tuple):
+                (out,) = out
+            return {"density": out}
+        if "density" in self.output_def.var_defs and self._model_has_grid(
+            self.dp.model["Default"]
+        ):
+            raise ValueError(
+                "grid is required to evaluate a density model; "
+                "pass grid=... with shape (nframes, ngrid, 3)"
+            )
         request_defs = self._get_request_defs(atomic)
         if "spin" not in kwargs or kwargs["spin"] is None:
             out = self._eval_func(self._eval_model, numb_test, natoms)(
@@ -561,103 +620,13 @@ class DeepEval(DeepEvalBackend):
                 coords,
                 cells,
                 atom_types,
-                np.array(kwargs["spin"]),
+                np.ascontiguousarray(kwargs["spin"]),
                 fparam,
                 aparam,
                 request_defs,
                 charge_spin,
             )
-        return dict(
-            zip(
-                [x.name for x in request_defs],
-                out,
-            )
-        )
-
-    def _get_request_defs(self, atomic: bool) -> list[OutputVariableDef]:
-        """Get the requested output definitions.
-
-        When atomic is True, all output_def are requested.
-        When atomic is False, only energy (tensor), force, and virial
-        are requested.
-
-        Parameters
-        ----------
-        atomic : bool
-            Whether to request the atomic output.
-
-        Returns
-        -------
-        list[OutputVariableDef]
-            The requested output definitions.
-        """
-        if atomic:
-            output_defs = list(self.output_def.var_defs.values())
-        else:
-            output_defs = [
-                x
-                for x in self.output_def.var_defs.values()
-                if x.category
-                in (
-                    OutputVariableCategory.OUT,
-                    OutputVariableCategory.REDU,
-                    OutputVariableCategory.DERV_R,
-                    OutputVariableCategory.DERV_C_REDU,
-                    OutputVariableCategory.DERV_R_DERV_R,
-                )
-            ]
-        if not self.get_has_hessian():
-            output_defs = [
-                x
-                for x in output_defs
-                if x.category != OutputVariableCategory.DERV_R_DERV_R
-            ]
-        return output_defs
-
-    def _eval_func(self, inner_func: Callable, numb_test: int, natoms: int) -> Callable:
-        """Wrapper method with auto batch size.
-
-        Parameters
-        ----------
-        inner_func : Callable
-            the method to be wrapped
-        numb_test : int
-            number of tests
-        natoms : int
-            number of atoms
-
-        Returns
-        -------
-        Callable
-            the wrapper
-        """
-        if self.auto_batch_size is not None:
-
-            def eval_func(*args: Any, **kwargs: Any) -> Any:
-                return self.auto_batch_size.execute_all(
-                    inner_func, numb_test, natoms, *args, **kwargs
-                )
-
-        else:
-            eval_func = inner_func
-        return eval_func
-
-    def _get_natoms_and_nframes(
-        self,
-        coords: np.ndarray,
-        atom_types: np.ndarray,
-        mixed_type: bool = False,
-    ) -> tuple[int, int]:
-        if mixed_type:
-            natoms = len(atom_types[0])
-        else:
-            natoms = len(atom_types)
-        if natoms == 0:
-            assert coords.size == 0
-        else:
-            coords = np.reshape(np.array(coords), [-1, natoms * 3])
-        nframes = coords.shape[0]
-        return natoms, nframes
+        return self._named_outputs(request_defs, out)
 
     def _eval_model(
         self,
@@ -669,34 +638,29 @@ class DeepEval(DeepEvalBackend):
         request_defs: list[OutputVariableDef],
         charge_spin: np.ndarray | None,
     ) -> tuple[np.ndarray, ...]:
-        model = self.dp.to(DEVICE)
+        model = self.dp.to(env.DEVICE)
         prec = NP_PRECISION_DICT[RESERVED_PRECISION_DICT[GLOBAL_PT_FLOAT_PRECISION]]
 
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
             natoms = len(atom_types)
-            atom_types = np.tile(atom_types, nframes).reshape(nframes, -1)
+            atom_types = self._expande_atype(atom_types, nframes, False)
         else:
             natoms = len(atom_types[0])
 
         coord_input = torch.tensor(
             coords.reshape([nframes, natoms, 3]).astype(prec),
             dtype=GLOBAL_PT_FLOAT_PRECISION,
-            device=DEVICE,
+            device=env.DEVICE,
         )
         type_input = torch.tensor(
             atom_types.astype(NP_PRECISION_DICT[RESERVED_PRECISION_DICT[torch.long]]),
             dtype=torch.long,
-            device=DEVICE,
+            device=env.DEVICE,
         )
-        if cells is not None:
-            box_input = torch.tensor(
-                cells.reshape([nframes, 3, 3]).astype(prec),
-                dtype=GLOBAL_PT_FLOAT_PRECISION,
-                device=DEVICE,
-            )
-        else:
-            box_input = None
+        box_input = self._vesin_search.upload_cells(
+            cells, env.DEVICE, GLOBAL_PT_FLOAT_PRECISION
+        )
         if fparam is not None:
             fparam_input = to_torch_tensor(
                 fparam.reshape(nframes, self.get_dim_fparam())
@@ -713,9 +677,7 @@ class DeepEval(DeepEvalBackend):
             charge_spin_input = to_torch_tensor(charge_spin.reshape(nframes, 2))
         else:
             charge_spin_input = None
-        do_atomic_virial = any(
-            x.category == OutputVariableCategory.DERV_C for x in request_defs
-        )
+        do_atomic_virial = self._needs_atomic_virial(request_defs)
         if self._nlist_builder is not None:
             batch_output = self._eval_lower_strategy(
                 coord_input,
@@ -773,6 +735,9 @@ class DeepEval(DeepEvalBackend):
         output so the caller's extraction is unchanged.
         """
         inner = self.dp.model["Default"]
+        # Older scripted models predate this optional keyword. Omitting an
+        # absent value preserves their schema without discarding supplied data.
+        charge_spin_kwargs = {} if charge_spin is None else {"charge_spin": charge_spin}
         if self._uses_edge_schema:
             edge_schema = self._nlist_builder.build(
                 coord,
@@ -791,7 +756,7 @@ class DeepEval(DeepEvalBackend):
                 edge_schema.edge_mask,
                 fparam=fparam,
                 aparam=aparam,
-                charge_spin=charge_spin,
+                **charge_spin_kwargs,
                 input_prec=coord.dtype,
             )
         else:
@@ -810,7 +775,7 @@ class DeepEval(DeepEvalBackend):
                 fparam=fparam,
                 aparam=aparam,
                 do_atomic_virial=do_atomic_virial,
-                charge_spin=charge_spin,
+                **charge_spin_kwargs,
             )
             predict = communicate_extended_output(
                 model_lower,
@@ -835,31 +800,31 @@ class DeepEval(DeepEvalBackend):
         request_defs: list[OutputVariableDef],
         charge_spin: np.ndarray | None,
     ) -> tuple[np.ndarray, ...]:
-        model = self.dp.to(DEVICE)
+        model = self.dp.to(env.DEVICE)
 
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
             natoms = len(atom_types)
-            atom_types = np.tile(atom_types, nframes).reshape(nframes, -1)
+            atom_types = self._expande_atype(atom_types, nframes, False)
         else:
             natoms = len(atom_types[0])
 
         coord_input = torch.tensor(
             coords.reshape([nframes, natoms, 3]),
             dtype=GLOBAL_PT_FLOAT_PRECISION,
-            device=DEVICE,
+            device=env.DEVICE,
         )
-        type_input = torch.tensor(atom_types, dtype=torch.long, device=DEVICE)
+        type_input = torch.tensor(atom_types, dtype=torch.long, device=env.DEVICE)
         spin_input = torch.tensor(
             spins.reshape([nframes, natoms, 3]),
             dtype=GLOBAL_PT_FLOAT_PRECISION,
-            device=DEVICE,
+            device=env.DEVICE,
         )
         if cells is not None:
             box_input = torch.tensor(
                 cells.reshape([nframes, 3, 3]),
                 dtype=GLOBAL_PT_FLOAT_PRECISION,
-                device=DEVICE,
+                device=env.DEVICE,
             )
         else:
             box_input = None
@@ -880,9 +845,7 @@ class DeepEval(DeepEvalBackend):
         else:
             charge_spin_input = None
 
-        do_atomic_virial = any(
-            x.category == OutputVariableCategory.DERV_C_REDU for x in request_defs
-        )
+        do_atomic_virial = self._needs_atomic_virial(request_defs)
         batch_output = model(
             coord_input,
             type_input,
@@ -916,31 +879,83 @@ class DeepEval(DeepEvalBackend):
                 )  # this is kinda hacky
         return tuple(results)
 
-    def _get_output_shape(
-        self, odef: OutputVariableDef, nframes: int, natoms: int
-    ) -> list[int]:
-        if odef.category == OutputVariableCategory.DERV_C_REDU:
-            # virial
-            return [nframes, *odef.shape[:-1], 9]
-        elif odef.category == OutputVariableCategory.REDU:
-            # energy
-            return [nframes, *odef.shape, 1]
-        elif odef.category == OutputVariableCategory.DERV_C:
-            # atom_virial
-            return [nframes, *odef.shape[:-1], natoms, 9]
-        elif odef.category == OutputVariableCategory.DERV_R:
-            # force
-            return [nframes, *odef.shape[:-1], natoms, 3]
-        elif odef.category == OutputVariableCategory.OUT:
-            # atom_energy, atom_tensor
-            # Something wrong here?
-            # return [nframes, *shape, natoms, 1]
-            return [nframes, natoms, *odef.shape, 1]
-        elif odef.category == OutputVariableCategory.DERV_R_DERV_R:
-            return [nframes, 3 * natoms, 3 * natoms]
-            # return [nframes, *odef.shape, 3 * natoms, 3 * natoms]
+    def _eval_model_density(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: np.ndarray,
+        grid: np.ndarray,
+        fparam: np.ndarray | None,
+        aparam: np.ndarray | None,
+        request_defs: list[OutputVariableDef],
+        charge_spin: np.ndarray | None,
+    ) -> tuple[np.ndarray, ...]:
+        model = self.dp.to(env.DEVICE)
+
+        nframes = coords.shape[0]
+        if len(atom_types.shape) == 1:
+            natoms = len(atom_types)
+            atom_types = self._expande_atype(atom_types, nframes, False)
         else:
-            raise RuntimeError("unknown category")
+            natoms = len(atom_types[0])
+
+        coord_input = torch.tensor(
+            coords.reshape([nframes, natoms, 3]),
+            dtype=GLOBAL_PT_FLOAT_PRECISION,
+            device=env.DEVICE,
+        )
+        type_input = torch.tensor(atom_types, dtype=torch.long, device=env.DEVICE)
+        grid_input = torch.tensor(
+            grid.reshape([nframes, -1, 3]),
+            dtype=GLOBAL_PT_FLOAT_PRECISION,
+            device=env.DEVICE,
+        )
+        ngrid = grid_input.shape[1]
+        if cells is not None:
+            box_input = torch.tensor(
+                cells.reshape([nframes, 3, 3]),
+                dtype=GLOBAL_PT_FLOAT_PRECISION,
+                device=env.DEVICE,
+            )
+        else:
+            box_input = None
+        if fparam is not None:
+            fparam_input = to_torch_tensor(
+                fparam.reshape(nframes, self.get_dim_fparam())
+            )
+        else:
+            fparam_input = None
+        if aparam is not None:
+            aparam_input = to_torch_tensor(
+                aparam.reshape(nframes, natoms, self.get_dim_aparam())
+            )
+        else:
+            aparam_input = None
+        if charge_spin is not None:
+            charge_spin_input = to_torch_tensor(charge_spin.reshape(nframes, 2))
+        else:
+            charge_spin_input = None
+
+        do_atomic_virial = self._needs_atomic_virial(request_defs)
+        batch_output = model(
+            coord_input,
+            type_input,
+            grid=grid_input,
+            box=box_input,
+            do_atomic_virial=do_atomic_virial,
+            fparam=fparam_input,
+            aparam=aparam_input,
+            charge_spin=charge_spin_input,
+        )
+        if isinstance(batch_output, tuple):
+            batch_output = batch_output[0]
+
+        results = []
+        pt_name = "density"
+        density_shape = [nframes, ngrid]
+        out = batch_output[pt_name].reshape(density_shape).detach().cpu().numpy()
+        results.append(out)
+        return tuple(results)
 
     def eval_typeebd(self) -> np.ndarray:
         """Evaluate output of type embedding network by using this model.
@@ -969,7 +984,7 @@ class DeepEval(DeepEvalBackend):
                 getattr(mm, "original_name", type(mm).__name__)
                 == TypeEmbedNetConsistent.__name__
             ):
-                out.append(mm(DEVICE))
+                out.append(mm(env.DEVICE))
         if not out:
             raise KeyError("The model has no type embedding networks.")
         typeebd = torch.cat(out, dim=1)
@@ -978,6 +993,24 @@ class DeepEval(DeepEvalBackend):
     def get_model_def_script(self) -> dict:
         """Get model definition script."""
         return self.model_def_script
+
+    def graph_freezer(
+        self, freeze_requested: bool
+    ) -> Callable[[str], list[str]] | None:
+        """Export the loaded SeZM branch through its portable model record."""
+        model = self.get_model()
+        if not isinstance(model, SeZMModel):
+            return None
+
+        from deepmd.pt.utils.serialization import (
+            serialize_model,
+        )
+        from deepmd.pt_expt.infer.loader import (
+            GraphFreezer,
+        )
+
+        record = serialize_model(model, self.input_param) if freeze_requested else {}
+        return GraphFreezer(env.DEVICE, record, compress=False)
 
     def serialize(self) -> dict[str, Any]:
         model = self.dp.model["Default"]
@@ -1038,7 +1071,7 @@ class DeepEval(DeepEvalBackend):
             "observed_type": sort_element_type(observed_type_list),
         }
 
-    def get_model(self) -> "BaseModel":
+    def get_model(self) -> BaseModel:
         """Get the PyTorch model.
 
         Returns
@@ -1048,53 +1081,31 @@ class DeepEval(DeepEvalBackend):
         """
         return self.dp.model["Default"]
 
-    def eval_descriptor(
+    def _prepare_embedding(
+        self, nframes: int, charge_spin: np.ndarray | None
+    ) -> np.ndarray | None:
+        if self._has_spin:
+            raise NotImplementedError(
+                "eval_embedding is not supported for spin models in the PyTorch backend."
+            )
+        if not hasattr(self.dp.model["Default"], "forward_embedding"):
+            raise NotImplementedError(
+                "eval_embedding requires a model frozen with forward_embedding "
+                "support. Please re-freeze the model with a newer DeePMD-kit version."
+            )
+        return charge_spin
+
+    def _eval_feature(
         self,
+        feature: str,
         coords: np.ndarray,
         cells: np.ndarray | None,
         atom_types: np.ndarray,
-        fparam: np.ndarray | None = None,
-        aparam: np.ndarray | None = None,
+        fparam: np.ndarray | None,
+        aparam: np.ndarray | None,
+        charge_spin: np.ndarray | None,
         **kwargs: Any,
     ) -> np.ndarray:
-        """Evaluate descriptors by using this DP.
-
-        .. deprecated::
-            Use :meth:`eval_embedding` instead, which returns the descriptor
-            together with the atomic and structural features in a single
-            forward pass. This method is a thin wrapper kept for compatibility.
-            For models frozen before ``forward_embedding`` existed, it falls
-            back to the descriptor hook baked into that TorchScript module.
-
-        Parameters
-        ----------
-        coords
-            The coordinates of atoms.
-            The array should be of size nframes x natoms x 3
-        cells
-            The cell of the region.
-            If None then non-PBC is assumed, otherwise using PBC.
-            The array should be of size nframes x 9
-        atom_types
-            The atom types
-            The list should contain natoms ints
-        fparam
-            The frame parameter.
-            The array can be of size :
-            - nframes x dim_fparam.
-            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
-        aparam
-            The atomic parameter
-            The array can be of size :
-            - nframes x natoms x dim_aparam.
-            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
-            - dim_aparam. Then all frames and atoms are provided with the same aparam.
-
-        Returns
-        -------
-        descriptor
-            Descriptors.
-        """
         model = self.dp.model["Default"]
         if not hasattr(model, "forward_embedding"):
             return self._eval_legacy_feature(
@@ -1103,90 +1114,15 @@ class DeepEval(DeepEvalBackend):
                 atom_types,
                 fparam,
                 aparam,
-                enable_hook=model.set_eval_descriptor_hook,
-                read_feature=model.eval_descriptor,
+                enable_hook=getattr(model, f"set_eval_{feature}_hook"),
+                read_feature=getattr(model, f"eval_{feature}"),
+                charge_spin=charge_spin,
                 **kwargs,
             )
-        descriptor, _, _ = self.eval_embedding(
-            coords,
-            cells,
-            atom_types,
-            fparam=fparam,
-            aparam=aparam,
-            dtype="native",
-            **kwargs,
+        outputs = self.eval_embedding(
+            coords, cells, atom_types, fparam, aparam, charge_spin, dtype="native"
         )
-        return descriptor
-
-    def eval_fitting_last_layer(
-        self,
-        coords: np.ndarray,
-        cells: np.ndarray | None,
-        atom_types: np.ndarray,
-        fparam: np.ndarray | None = None,
-        aparam: np.ndarray | None = None,
-        **kwargs: Any,
-    ) -> np.ndarray:
-        """Evaluate fitting before last layer by using this DP.
-
-        .. deprecated::
-            Use :meth:`eval_embedding` instead, which returns this activation as
-            the ``atomic_feature`` output. This method is a thin wrapper kept
-            for compatibility. For models frozen before ``forward_embedding``
-            existed, it falls back to the fitting-last-layer hook baked into
-            that TorchScript module.
-
-        Parameters
-        ----------
-        coords
-            The coordinates of atoms.
-            The array should be of size nframes x natoms x 3
-        cells
-            The cell of the region.
-            If None then non-PBC is assumed, otherwise using PBC.
-            The array should be of size nframes x 9
-        atom_types
-            The atom types
-            The list should contain natoms ints
-        fparam
-            The frame parameter.
-            The array can be of size :
-            - nframes x dim_fparam.
-            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
-        aparam
-            The atomic parameter
-            The array can be of size :
-            - nframes x natoms x dim_aparam.
-            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
-            - dim_aparam. Then all frames and atoms are provided with the same aparam.
-
-        Returns
-        -------
-        fitting
-            Fitting output before last layer.
-        """
-        model = self.dp.model["Default"]
-        if not hasattr(model, "forward_embedding"):
-            return self._eval_legacy_feature(
-                coords,
-                cells,
-                atom_types,
-                fparam,
-                aparam,
-                enable_hook=model.set_eval_fitting_last_layer_hook,
-                read_feature=model.eval_fitting_last_layer,
-                **kwargs,
-            )
-        _, atomic_feature, _ = self.eval_embedding(
-            coords,
-            cells,
-            atom_types,
-            fparam=fparam,
-            aparam=aparam,
-            dtype="native",
-            **kwargs,
-        )
-        return atomic_feature
+        return outputs[0 if feature == "descriptor" else 1]
 
     def _eval_legacy_feature(
         self,
@@ -1232,97 +1168,6 @@ class DeepEval(DeepEvalBackend):
             if not retry:
                 return to_numpy_array(feature)
 
-    def eval_embedding(
-        self,
-        coords: np.ndarray,
-        cells: np.ndarray | None,
-        atom_types: np.ndarray,
-        fparam: np.ndarray | None = None,
-        aparam: np.ndarray | None = None,
-        charge_spin: np.ndarray | None = None,
-        dtype: str = "fp32",
-        **kwargs: Any,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Evaluate the descriptor, atomic feature, and structural feature.
-
-        A single forward pass produces all three embeddings without any
-        force or virial autograd. The descriptor is the per-atom
-        local-environment representation; the atomic feature is the activation
-        after the last fitting hidden layer; the structural feature is the
-        masked atom-sum of the atomic feature, a whole-structure summary. For
-        models with a single shared fitting network, projecting the structural
-        feature through the fitting output layer reproduces the (bias-free)
-        total energy. The output precision is selected by ``dtype`` and
-        defaults to float32.
-
-        Parameters
-        ----------
-        coords
-            The coordinates of atoms.
-            The array should be of size nframes x natoms x 3
-        cells
-            The cell of the region.
-            If None then non-PBC is assumed, otherwise using PBC.
-            The array should be of size nframes x 9
-        atom_types
-            The atom types
-            The list should contain natoms ints
-        fparam
-            The frame parameter.
-            The array can be of size :
-            - nframes x dim_fparam.
-            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
-        aparam
-            The atomic parameter
-            The array can be of size :
-            - nframes x natoms x dim_aparam.
-            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
-            - dim_aparam. Then all frames and atoms are provided with the same aparam.
-        charge_spin
-            The frame-level charge and spin conditions.
-            The array should be of size nframes x 2
-        dtype
-            Output dtype: ``"fp32"``, ``"fp64"``, or ``"native"``.
-
-        Returns
-        -------
-        descriptor
-            The per-atom descriptor, of size nframes x natoms x dim_descriptor.
-        atomic_feature
-            The per-atom last hidden activation, of size
-            nframes x natoms x dim_hidden.
-        structural_feature
-            The per-structure pooled feature, of size nframes x dim_hidden.
-
-        Raises
-        ------
-        NotImplementedError
-            If the loaded model does not support embedding extraction.
-        """
-        if self._has_spin:
-            raise NotImplementedError(
-                "eval_embedding is not supported for spin models in the "
-                "PyTorch backend."
-            )
-        if dtype not in ("fp32", "fp64", "native"):
-            raise ValueError("dtype must be one of 'fp32', 'fp64', or 'native'.")
-        if not hasattr(self.dp.model["Default"], "forward_embedding"):
-            raise NotImplementedError(
-                "eval_embedding requires a model frozen with forward_embedding "
-                "support. Please re-freeze the model with a newer DeePMD-kit "
-                "version."
-            )
-        atom_types = np.array(atom_types, dtype=np.int32)
-        coords = np.array(coords)
-        if cells is not None:
-            cells = np.array(cells)
-        natoms, numb_test = self._get_natoms_and_nframes(
-            coords, atom_types, len(atom_types.shape) > 1
-        )
-        return self._eval_func(self._eval_embedding, numb_test, natoms)(
-            coords, cells, atom_types, fparam, aparam, charge_spin, dtype
-        )
-
     def _eval_embedding(
         self,
         coords: np.ndarray,
@@ -1333,7 +1178,7 @@ class DeepEval(DeepEvalBackend):
         charge_spin: np.ndarray | None,
         dtype: str,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        self.dp.to(DEVICE)
+        self.dp.to(env.DEVICE)
         # A data modifier augments physical outputs after the model forward in
         # ModelWrapper. It does not define or transform descriptor/fitting
         # features, so embeddings are intentionally taken from the neural model.
@@ -1343,25 +1188,25 @@ class DeepEval(DeepEvalBackend):
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
             natoms = len(atom_types)
-            atom_types = np.tile(atom_types, nframes).reshape(nframes, -1)
+            atom_types = self._expande_atype(atom_types, nframes, False)
         else:
             natoms = len(atom_types[0])
 
         coord_input = torch.tensor(
             coords.reshape([nframes, natoms, 3]).astype(prec),
             dtype=GLOBAL_PT_FLOAT_PRECISION,
-            device=DEVICE,
+            device=env.DEVICE,
         )
         type_input = torch.tensor(
             atom_types.astype(NP_PRECISION_DICT[RESERVED_PRECISION_DICT[torch.long]]),
             dtype=torch.long,
-            device=DEVICE,
+            device=env.DEVICE,
         )
         box_input = (
             torch.tensor(
                 cells.reshape([nframes, 3, 3]).astype(prec),
                 dtype=GLOBAL_PT_FLOAT_PRECISION,
-                device=DEVICE,
+                device=env.DEVICE,
             )
             if cells is not None
             else None

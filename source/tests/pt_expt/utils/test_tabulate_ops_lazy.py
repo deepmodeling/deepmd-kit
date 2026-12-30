@@ -1,21 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Regression tests for lazy fake-op registration in ``pt_expt.utils``.
+"""Lazy fake-op registration for tabulation kernels.
 
-Two failure modes, both surfaced when running ``dp test`` on the plain pt
-(torch.jit) backend in an environment WITHOUT the C++ custom op library
-(``libdeepmd_op_pt.so``):
-
-1. ``deepmd.pt.infer.deep_eval`` imports the vesin neighbor list from
-   ``deepmd.pt_expt.utils``. If that package eagerly imported ``tabulate_ops``
-   (which registers fake custom ops at import time), plain pt inference would
-   drag custom-op registration onto its path.
-
-2. When the C++ op library is absent, the pt descriptor fallbacks monkeypatch a
-   plain Python function onto ``torch.ops.deepmd.<op>`` (see e.g.
-   ``deepmd/pt/model/descriptor/se_a.py``). A bare ``hasattr`` guard then
-   returns True even though no real dispatcher op exists, and
-   ``register_fake`` raises ``RuntimeError: operator deepmd::... does not
-   exist``, crashing the import.
+Ordinary inference does not install export metadata. Without native
+operators, Python fallbacks on torch.ops must not receive fake kernels.
 """
 
 import subprocess
@@ -23,8 +10,11 @@ import sys
 import textwrap
 
 import torch
+from torch._subclasses.fake_tensor import (
+    FakeTensorMode,
+)
 
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.kernels import (
     tabulate_ops,
 )
 
@@ -34,7 +24,7 @@ def test_pt_deep_eval_does_not_eager_import_tabulate_ops() -> None:
 
     Run in a fresh interpreter so ``sys.modules`` is not polluted by the test
     session. Guards against re-introducing the eager
-    ``from deepmd.pt_expt.utils import tabulate_ops`` in the package ``__init__``.
+    ``from deepmd.pt_expt.kernels import tabulate_ops`` in the package ``__init__``.
     """
     code = textwrap.dedent(
         """
@@ -44,8 +34,8 @@ def test_pt_deep_eval_does_not_eager_import_tabulate_ops() -> None:
         leaked = [
             m
             for m in (
-                "deepmd.pt_expt.utils.tabulate_ops",
-                "deepmd.pt_expt.utils.comm",
+                "deepmd.pt_expt.kernels.tabulate_ops",
+                "deepmd.pt_expt.execution.communication",
             )
             if m in sys.modules
         ]
@@ -105,3 +95,21 @@ def test_ensure_fake_registered_skips_monkeypatched_fallback() -> None:
             ns.__dict__.pop(op_name, None)
         tabulate_ops._registered.clear()
         tabulate_ops._registered.update(saved_registered)
+
+
+def test_composite_operator_uses_its_decomposition_for_fake_tensors() -> None:
+    """Composite operators retain PyTorch's fake-tensor decomposition."""
+    with torch.library._scoped_library("deepmd_test_tabulate", "DEF") as library:
+        library.define("identity(Tensor x) -> Tensor")
+        library.impl("identity", lambda x: x + 1, "CompositeImplicitAutograd")
+
+        def fake(value: torch.Tensor) -> torch.Tensor:
+            raise AssertionError("Composite operators must use their decomposition")
+
+        tabulate_ops._try_register_fake("deepmd_test_tabulate::identity", fake)
+        with FakeTensorMode():
+            value = torch.ones((3, 4), device="cpu")
+            result = torch.ops.deepmd_test_tabulate.identity(value)
+        assert result.shape == value.shape
+        assert result.dtype == value.dtype
+        assert result.device == value.device

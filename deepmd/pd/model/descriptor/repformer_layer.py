@@ -3,7 +3,7 @@
 import paddle
 import paddle.nn as nn
 
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.pd.model.network.init import (

@@ -11,10 +11,10 @@ from deepmd.dpmodel.descriptor.se_atten_v2 import DescrptSeAttenV2 as DPDescrptS
 from deepmd.pt_expt.descriptor.se_atten_v2 import (
     DescrptSeAttenV2,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 
@@ -51,6 +51,29 @@ class TestDescrptSeAttenV2(TestCaseSingleFrameWithNlist):
         restored = DescrptSeAttenV2.deserialize(descriptor.serialize())
         assert restored.se_atten.trainable is False
         assert not any(parameter.requires_grad for parameter in restored.parameters())
+
+    def test_compressed_state_round_trip(self) -> None:
+        """The task neighborhood and frozen table ownership survive reloads."""
+        descriptor = DescrptSeAttenV2(
+            self.rcut,
+            self.rcut_smth,
+            self.sel_mix,
+            self.nt,
+            attn_layer=0,
+            neuron=[8, 16],
+            seed=GLOBAL_SEED,
+        ).eval()
+        descriptor.enable_compression(0.5)
+        assert descriptor.uses_graph_lower()
+        restored = DescrptSeAttenV2.deserialize(descriptor.serialize())
+        assert restored.state_dict().keys() == descriptor.state_dict().keys()
+        assert not restored.compress_data[0].requires_grad
+        assert not restored.compress_info[0].requires_grad
+        descriptor.disable_graph_lower()
+        restored.load_state_dict(descriptor.state_dict())
+        assert not restored.uses_graph_lower()
+        restored = DescrptSeAttenV2.deserialize(descriptor.serialize())
+        assert not restored.uses_graph_lower()
 
     @pytest.mark.parametrize("idt", [False, True])  # resnet_dt
     @pytest.mark.parametrize("to", [False, True])  # type_one_side
@@ -148,7 +171,7 @@ class TestDescrptSeAttenV2(TestCaseSingleFrameWithNlist):
 
     @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
     def test_compressed_forward(self, prec) -> None:
-        from deepmd.pt.cxx_op import (
+        from deepmd.pt_expt.runtime.cxx_op import (
             ENABLE_CUSTOMIZED_OP,
         )
 

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import json
 import warnings
-from collections.abc import (
-    Callable,
+from copy import (
+    deepcopy,
 )
 from typing import (
     TYPE_CHECKING,
@@ -12,44 +12,45 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.common import (
-    to_numpy_array,
+from deepmd.config.charge_state import (
+    validate_charge_states,
+)
+from deepmd.dpmodel.model.base_model import (
+    model_output_kind,
+)
+from deepmd.dpmodel.model.transform_output import (
+    communicate_extended_output,
+)
+from deepmd.dpmodel.neighbor.default import (
+    DefaultNeighborList,
 )
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
-    OutputVariableCategory,
     OutputVariableDef,
 )
-from deepmd.dpmodel.utils.serialization import (
+from deepmd.dpmodel.serialization import (
     load_dp_model,
 )
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
-from deepmd.infer.deep_dipole import (
-    DeepDipole,
-)
-from deepmd.infer.deep_dos import (
-    DeepDOS,
-)
 from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
 )
-from deepmd.infer.deep_polar import (
-    DeepPolar,
-)
-from deepmd.infer.deep_pot import (
-    DeepPot,
-)
-from deepmd.infer.deep_property import (
-    DeepProperty,
-)
-from deepmd.infer.deep_wfc import (
-    DeepWFC,
+from deepmd.infer.model_type import (
+    evaluator_type,
 )
 from deepmd.jax.common import (
     to_jax_array,
+)
+from deepmd.jax.env import (
+    jax,
+    jnp,
+    nnx,
+)
+from deepmd.jax.model.base_model import (
+    BaseModel,
 )
 from deepmd.jax.model.hlo import (
     HLO,
@@ -57,13 +58,19 @@ from deepmd.jax.model.hlo import (
 from deepmd.jax.utils.auto_batch_size import (
     AutoBatchSize,
 )
+from deepmd.jax.utils.graph_batch import (
+    prepare_graph_batch,
+)
+from deepmd.jax.utils.precision import (
+    MatmulPrecisionPolicy,
+)
 
 if TYPE_CHECKING:
     import ase.neighborlist
 
 
 class DeepEval(DeepEvalBackend):
-    """NumPy backend implementation of DeepEval.
+    """JAX checkpoint and frozen-artifact implementation of DeepEval.
 
     Parameters
     ----------
@@ -77,11 +84,13 @@ class DeepEval(DeepEvalBackend):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class to produce the neighbor list. If None, the
-        neighbor list will be built natively in the model.
+        External neighbor lists are unsupported for models requiring all
+        neighbors within the cutoff.
     **kwargs : dict
         Keyword arguments.
     """
+
+    _supports_late_output_def = True
 
     def __init__(
         self,
@@ -94,9 +103,70 @@ class DeepEval(DeepEvalBackend):
     ) -> None:
         self.output_def = output_def
         self.model_path = model_file
+        self._live_model = False
 
-        if model_file.endswith(".hlo"):
+        if model_file.endswith(".jax"):
+            from deepmd.jax.utils.serialization import (
+                _set_model_min_nbor_dist_from_data,
+                serialize_from_file,
+            )
+
+            data = serialize_from_file(model_file, training=False)
+            model_data = data["model"]
+            model_script = data["model_def_script"]
+            if "model_dict" in model_data:
+                head = kwargs.get("head")
+                if head is None:
+                    raise ValueError(
+                        "A multi-task checkpoint requires a head name; available heads: "
+                        + ", ".join(model_data["model_dict"])
+                    )
+                model_data = model_data["model_dict"][head]
+                model_script = model_script["model_dict"][head]
+            self.dp = BaseModel.deserialize(model_data)
+            _set_model_min_nbor_dist_from_data(
+                self.dp,
+                {**data, "model_def_script": model_script},
+            )
+            self.dp.model_def_script = json.dumps(model_script)
+            if model_script.get("hessian_mode", False):
+                self.dp.enable_hessian()
+            self.dp.eval()
+            self._live_model = True
+            precision = MatmulPrecisionPolicy()
+            graphdef, _ = nnx.split(self.dp)
+
+            def call_graph(
+                state: nnx.State,
+                inputs: dict[str, jax.Array | None],
+            ) -> dict[str, jax.Array]:
+                model = nnx.merge(graphdef, state)
+                with precision.applied(training=False):
+                    return model.call_common_lower_graph(**inputs)
+
+            def call_lower(
+                state: nnx.State,
+                inputs: dict[str, jax.Array | None],
+                *,
+                atomic_virial: bool,
+            ) -> dict[str, jax.Array | None]:
+                model = nnx.merge(graphdef, state)
+                with precision.applied(training=False):
+                    return model.call_common_lower(
+                        **inputs, do_atomic_virial=atomic_virial
+                    )
+
+            # Inference returns predictions only. Mutable NNX transforms also
+            # publish state outputs, which could replace healthy parameter
+            # arrays with failed asynchronous executions during OOM retries.
+            self._call_graph = jax.jit(call_graph)
+            self._call_lower = jax.jit(
+                call_lower,
+                static_argnames=("atomic_virial",),
+            )
+        elif model_file.endswith(".hlo"):
             model_data = load_dp_model(model_file)
+            self._hlo_model = model_data.get("model")
             self.dp = HLO(
                 stablehlo=model_data["@variables"]["stablehlo"].tobytes(),
                 stablehlo_atomic_virial=model_data["@variables"][
@@ -119,6 +189,15 @@ class DeepEval(DeepEvalBackend):
             self.dp = TFModelWrapper(model_file)
         else:
             raise ValueError("Unsupported file extension")
+        if (
+            neighbor_list is not None
+            and (self._live_model or isinstance(self.dp, HLO))
+            and self.dp.uses_full_neighbor_list()
+        ):
+            raise ValueError(
+                "neighbor_list cannot be used with a JAX model requiring all "
+                "neighbors within the cutoff. Omit it to use the full neighbor list."
+            )
         self.rcut = self.dp.get_rcut()
         self.type_map = self.dp.get_type_map()
         if isinstance(auto_batch_size, bool):
@@ -156,22 +235,7 @@ class DeepEval(DeepEvalBackend):
     @property
     def model_type(self) -> type["DeepEvalWrapper"]:
         """The evaluator of the model type."""
-        model = self.get_model()
-        model_output_type = model.model_output_type()
-        if "energy" in model_output_type:
-            return DeepPot
-        elif "dos" in model_output_type:
-            return DeepDOS
-        elif "dipole" in model_output_type:
-            return DeepDipole
-        elif "polar" in model_output_type or "polarizability" in model_output_type:
-            return DeepPolar
-        elif "wfc" in model_output_type:
-            return DeepWFC
-        elif self._get_property_var_name(model) in model_output_type:
-            return DeepProperty
-        else:
-            raise RuntimeError("Unknown model type")
+        return evaluator_type(model_output_kind(self.dp))
 
     def get_sel_type(self) -> list[int]:
         """Get the selected atom types of this model.
@@ -194,6 +258,24 @@ class DeepEval(DeepEvalBackend):
         """Get the number of spin atom types of this model."""
         return 0
 
+    def get_has_spin(self) -> bool:
+        """Whether this model accepts native-spin vectors."""
+        return self.dp.has_spin() if hasattr(self.dp, "has_spin") else False
+
+    def get_use_spin(self) -> list[bool]:
+        """Get the magnetic-type mask from the model configuration."""
+        if not self.get_has_spin():
+            return []
+        if self._live_model:
+            return self.dp.spin.use_spin.tolist()
+        from deepmd.dpmodel.spin import (
+            normalize_spin_use_spin,
+        )
+
+        return normalize_spin_use_spin(
+            self.get_model_def_script()["spin"]["use_spin"], self.type_map
+        )
+
     def serialize(self) -> dict[str, Any]:
         """Serialize the loaded model as a model tree.
 
@@ -210,14 +292,10 @@ class DeepEval(DeepEvalBackend):
 
             return get_model(self.get_model_def_script()).serialize()
 
-        from deepmd.jax.utils.serialization import (
-            serialize_from_file,
-        )
-
-        data = serialize_from_file(self.model_path)
-        if "model" not in data:
+        record = self.dp.serialize() if self._live_model else self._hlo_model
+        if record is None:
             raise RuntimeError("Serialized model data does not contain key 'model'.")
-        return data["model"]
+        return deepcopy(record)
 
     def eval(
         self,
@@ -271,116 +349,36 @@ class DeepEval(DeepEvalBackend):
         """
         # convert all of the input to numpy array
         charge_spin = kwargs.pop("charge_spin", None)
-        atom_types = np.array(atom_types, dtype=np.int32)
-        coords = np.array(coords)
-        if cells is not None:
-            cells = np.array(cells)
-        natoms, numb_test = self._get_natoms_and_nframes(
-            coords, atom_types, len(atom_types.shape) > 1
+        spin = kwargs.pop("spin", None)
+        coords, cells, atom_types, fparam, aparam, numb_test, natoms = (
+            self._batch_inputs(coords, cells, atom_types, fparam, aparam)
         )
+        if self.get_has_spin() and spin is None:
+            raise ValueError("This model requires eval(..., spin=spin_array).")
+        if not self.get_has_spin() and spin is not None:
+            raise ValueError("The model does not accept per-atom spin vectors.")
+        if spin is not None:
+            spin = np.asarray(spin, dtype=GLOBAL_NP_FLOAT_PRECISION).reshape(
+                -1, natoms, 3
+            )
+            spin = np.broadcast_to(spin, (numb_test, natoms, 3))
+        if self.has_chg_spin_ebd():
+            if charge_spin is None:
+                charge_spin = self.dp.get_default_chg_spin()
+            if charge_spin is None:
+                raise ValueError("The model requires charge_spin conditioning.")
+            charge_spin = np.asarray(
+                charge_spin, dtype=GLOBAL_NP_FLOAT_PRECISION
+            ).reshape(-1, self.get_dim_chg_spin())
+            charge_spin = np.broadcast_to(
+                charge_spin, (numb_test, self.get_dim_chg_spin())
+            )
+            validate_charge_states(charge_spin)
         request_defs = self._get_request_defs(atomic)
         out = self._eval_func(self._eval_model, numb_test, natoms)(
-            coords, cells, atom_types, fparam, aparam, charge_spin, request_defs
+            coords, cells, atom_types, fparam, aparam, charge_spin, request_defs, spin
         )
-        # ``AutoBatchSize.execute_all`` unwraps a single-output result out of
-        # its tuple, which would make ``zip`` iterate over the array's frame
-        # axis. Re-wrap so the request-def names line up (a single request def
-        # arises for global-only DOS/property inference at atomic=False).
-        if not isinstance(out, tuple):
-            out = (out,)
-        return dict(
-            zip(
-                [x.name for x in request_defs],
-                out,
-                strict=True,
-            )
-        )
-
-    def _get_request_defs(self, atomic: bool) -> list[OutputVariableDef]:
-        """Get the requested output definitions.
-
-        When atomic is True, all output_def are requested.
-        When atomic is False, only energy (tensor), force, and virial
-        are requested.
-
-        Parameters
-        ----------
-        atomic : bool
-            Whether to request the atomic output.
-
-        Returns
-        -------
-        list[OutputVariableDef]
-            The requested output definitions.
-        """
-        if atomic:
-            output_defs = list(self.output_def.var_defs.values())
-        else:
-            output_defs = [
-                x
-                for x in self.output_def.var_defs.values()
-                if x.category
-                in (
-                    OutputVariableCategory.REDU,
-                    OutputVariableCategory.DERV_R,
-                    OutputVariableCategory.DERV_C_REDU,
-                    OutputVariableCategory.DERV_R_DERV_R,
-                )
-            ]
-        # Avoid allocating the quadratic Hessian placeholder when the frozen
-        # model does not provide that output.
-        if not self.get_has_hessian():
-            output_defs = [
-                x
-                for x in output_defs
-                if x.category != OutputVariableCategory.DERV_R_DERV_R
-            ]
-        return output_defs
-
-    def _eval_func(self, inner_func: Callable, numb_test: int, natoms: int) -> Callable:
-        """Wrapper method with auto batch size.
-
-        Parameters
-        ----------
-        inner_func : Callable
-            the method to be wrapped
-        numb_test : int
-            number of tests
-        natoms : int
-            number of atoms
-
-        Returns
-        -------
-        Callable
-            the wrapper
-        """
-        if self.auto_batch_size is not None:
-
-            def eval_func(*args: Any, **kwargs: Any) -> Any:
-                return self.auto_batch_size.execute_all(
-                    inner_func, numb_test, natoms, *args, **kwargs
-                )
-
-        else:
-            eval_func = inner_func
-        return eval_func
-
-    def _get_natoms_and_nframes(
-        self,
-        coords: np.ndarray,
-        atom_types: np.ndarray,
-        mixed_type: bool = False,
-    ) -> tuple[int, int]:
-        if mixed_type:
-            natoms = len(atom_types[0])
-        else:
-            natoms = len(atom_types)
-        if natoms == 0:
-            assert coords.size == 0
-        else:
-            coords = np.reshape(np.array(coords), [-1, natoms * 3])
-        nframes = coords.shape[0]
-        return natoms, nframes
+        return self._named_outputs(request_defs, out)
 
     def _eval_model(
         self,
@@ -391,13 +389,14 @@ class DeepEval(DeepEvalBackend):
         aparam: np.ndarray | None,
         charge_spin: np.ndarray | None,
         request_defs: list[OutputVariableDef],
+        spin: np.ndarray | None = None,
     ) -> tuple[np.ndarray, ...]:
         model = self.dp
 
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
             natoms = len(atom_types)
-            atom_types = np.tile(atom_types, nframes).reshape(nframes, -1)
+            atom_types = self._expande_atype(atom_types, nframes, False)
         else:
             natoms = len(atom_types[0])
 
@@ -436,9 +435,7 @@ class DeepEval(DeepEvalBackend):
             else None
         )
 
-        do_atomic_virial = any(
-            x.category == OutputVariableCategory.DERV_C_REDU for x in request_defs
-        )
+        do_atomic_virial = self._needs_atomic_virial(request_defs)
         model_kwargs = {
             "box": to_jax_array(box_input),
             "fparam": to_jax_array(fparam_input),
@@ -447,58 +444,108 @@ class DeepEval(DeepEvalBackend):
         }
         if self.has_chg_spin_ebd():
             model_kwargs["charge_spin"] = to_jax_array(charge_spin_input)
-        batch_output = model(
-            to_jax_array(coord_input),
-            to_jax_array(type_input),
-            **model_kwargs,
-        )
+        if self.get_has_spin():
+            model_kwargs["spin"] = to_jax_array(spin)
+        if self._live_model:
+            batch_output = self._eval_live_model(
+                coord_input,
+                type_input,
+                box_input,
+                fparam_input,
+                aparam_input,
+                spin,
+                charge_spin_input,
+                do_atomic_virial,
+            )
+        else:
+            batch_output = model(
+                to_jax_array(coord_input),
+                to_jax_array(type_input),
+                **model_kwargs,
+            )
         if isinstance(batch_output, tuple):
             batch_output = batch_output[0]
-        for kk, vv in batch_output.items():
-            batch_output[kk] = to_numpy_array(vv)
+        return self._collect_outputs(batch_output, request_defs, None, nframes, natoms)
 
-        results = []
-        for odef in request_defs:
-            # HLO and TFModelWrapper return raw internal keys (not translated),
-            # so no key mapping is needed here.
-            dp_name = odef.name
-            if dp_name in batch_output:
-                shape = self._get_output_shape(odef, nframes, natoms)
-                if batch_output[dp_name] is not None:
-                    out = batch_output[dp_name].reshape(shape)
+    def _eval_live_model(
+        self,
+        coord: np.ndarray,
+        atype: np.ndarray,
+        box: np.ndarray | None,
+        fparam: np.ndarray | None,
+        aparam: np.ndarray | None,
+        spin: np.ndarray | None,
+        charge_spin: np.ndarray | None,
+        atomic_virial: bool,
+    ) -> dict[str, np.ndarray | jax.Array | None]:
+        """Evaluate a checkpoint with a host-built sparse or dense neighbor set."""
+        nf, nloc = atype.shape
+        state = nnx.state(self.dp)
+        if self.dp.uses_full_neighbor_list():
+            batch = {
+                "coord": coord,
+                "type": atype,
+                "box": box,
+                "find_box": box is not None,
+                "fparam": fparam,
+                "aparam": aparam,
+                "spin": spin,
+                "charge_spin": charge_spin,
+            }
+            _, inputs = prepare_graph_batch(
+                batch,
+                rcut=self.rcut,
+                ntypes=len(self.type_map),
+                pair_exclude_types=self.dp.atomic_model.pair_exclude_types,
+            )
+            outputs = self._call_graph(
+                state,
+                jax.tree.map(jnp.asarray, inputs),
+            )
+            physical = atype.reshape(-1) >= 0
+            nphysical = np.count_nonzero(physical)
+            result = {}
+            for key, value in outputs.items():
+                array = np.asarray(value)
+                if key.endswith("_redu"):
+                    result[key] = array[:nf]
+                elif nphysical == nf * nloc:
+                    result[key] = array[:nphysical].reshape(nf, nloc, *array.shape[1:])
                 else:
-                    out = np.full(shape, np.nan, dtype=GLOBAL_NP_FLOAT_PRECISION)
-                results.append(out)
-            else:
-                shape = self._get_output_shape(odef, nframes, natoms)
-                results.append(
-                    np.full(np.abs(shape), np.nan, dtype=GLOBAL_NP_FLOAT_PRECISION)
-                )  # this is kinda hacky
-        return tuple(results)
-
-    def _get_output_shape(
-        self, odef: OutputVariableDef, nframes: int, natoms: int
-    ) -> list[int]:
-        if odef.category == OutputVariableCategory.DERV_C_REDU:
-            # virial
-            return [nframes, *odef.shape[:-1], 9]
-        elif odef.category == OutputVariableCategory.REDU:
-            # energy
-            return [nframes, *odef.shape, 1]
-        elif odef.category == OutputVariableCategory.DERV_C:
-            # atom_virial
-            return [nframes, *odef.shape[:-1], natoms, 9]
-        elif odef.category == OutputVariableCategory.DERV_R:
-            # force
-            return [nframes, *odef.shape[:-1], natoms, 3]
-        elif odef.category == OutputVariableCategory.OUT:
-            # atom_energy, atom_tensor
-            return [nframes, natoms, *odef.shape, 1]
-        elif odef.category == OutputVariableCategory.DERV_R_DERV_R:
-            # hessian
-            return [nframes, 3 * natoms, 3 * natoms]
-        else:
-            raise RuntimeError("unknown category")
+                    rectangular = np.zeros(
+                        (nf * nloc, *array.shape[1:]), dtype=array.dtype
+                    )
+                    rectangular[physical] = array[:nphysical]
+                    result[key] = rectangular.reshape(nf, nloc, *array.shape[1:])
+            return result
+        coord_ext, atype_ext, nlist, mapping = DefaultNeighborList().build(
+            coord,
+            atype,
+            box,
+            self.rcut,
+            self.dp.get_sel(),
+            pair_excl=self.dp.atomic_model.pair_excl,
+        )
+        inputs = {
+            "extended_coord": coord_ext,
+            "extended_atype": atype_ext,
+            "nlist": nlist,
+            "mapping": mapping,
+            "fparam": fparam,
+            "aparam": aparam,
+            "charge_spin": charge_spin,
+        }
+        outputs = self._call_lower(
+            state,
+            jax.tree.map(to_jax_array, inputs),
+            atomic_virial=atomic_virial,
+        )
+        return communicate_extended_output(
+            outputs,
+            self.dp.model_output_def(),
+            jnp.asarray(mapping),
+            do_atomic_virial=atomic_virial,
+        )
 
     def get_model_def_script(self) -> dict:
         """Get model definition script."""

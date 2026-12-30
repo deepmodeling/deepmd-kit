@@ -12,6 +12,18 @@ from typing import (
 
 import torch
 
+from deepmd.config.output_bias import (
+    check_preset_out_bias,
+    normalize_preset_out_bias,
+    preset_out_bias_rows,
+    recover_nonfinite_preset_bias,
+    remap_preset_out_bias,
+)
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_atom_exclude_types,
+    map_pair_exclude_types,
+)
 from deepmd.dpmodel.atomic_model import (
     make_base_atomic_model,
 )
@@ -19,13 +31,15 @@ from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
 )
-from deepmd.dpmodel.utils.stat import (
+from deepmd.dpmodel.stats.bias import (
     collect_observed_types,
+)
+from deepmd.dpmodel.stats.output import (
+    get_redu_stat_scanner,
 )
 from deepmd.pt.utils import (
     AtomExcludeMask,
     PairExcludeMask,
-    env,
 )
 from deepmd.pt.utils.nlist import (
     extend_input_and_build_neighbor_list,
@@ -35,29 +49,19 @@ from deepmd.pt.utils.stat import (
 )
 from deepmd.pt.utils.utils import (
     to_numpy_array,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
-)
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_atom_exclude_types,
-    map_pair_exclude_types,
-)
-from deepmd.utils.out_stat import (
-    get_redu_stat_scanner,
 )
 from deepmd.utils.path import (
     DPPath,
 )
-from deepmd.utils.preset_out_bias import (
-    check_preset_out_bias,
-    normalize_preset_out_bias,
-    preset_out_bias_rows,
-    remap_preset_out_bias,
-)
 
 log = logging.getLogger(__name__)
 dtype = env.GLOBAL_PT_FLOAT_PRECISION
-device = env.DEVICE
 
 BaseAtomicModel_ = make_base_atomic_model(torch.Tensor)
 
@@ -128,7 +132,7 @@ class BaseAtomicModel(torch.nn.Module, BaseAtomicModel_):
         preset_observed_type
             User-specified observed types that take highest priority.
         """
-        from deepmd.dpmodel.utils.stat import (
+        from deepmd.dpmodel.stats.bias import (
             _restore_observed_type_from_file,
             _save_observed_type_to_file,
             collect_observed_types,
@@ -629,6 +633,7 @@ class BaseAtomicModel(torch.nn.Module, BaseAtomicModel_):
         bias_adjust_mode: str = "change-by-statistic",
         model_forward: Callable[..., dict[str, torch.Tensor]] | None = None,
         observed_type: list[str] | None = None,
+        preset_out_bias: dict | None = None,
     ) -> None:
         """Change the output bias according to the input data and the pretrained model.
 
@@ -654,6 +659,14 @@ class BaseAtomicModel(torch.nn.Module, BaseAtomicModel_):
             ('set-by-statistic') or their stored bias ('change-by-statistic'); no
             statistics are computed, read or written for such an output, whose
             output std keeps its stored value.
+        preset_out_bias : dict, optional
+            An explicit downstream preset. Assigned outputs use this bias and
+            skip fitting; other outputs fit residuals against the stored bias.
+            The model preset is used when omitted, preserving training and
+            fine-tuning behavior. Pass an empty dict to fit from the data
+            without reapplying the model's stored preset.
+            Before residual fitting, non-finite stored cells covered by the
+            checkpoint preset are recovered; finite adjusted cells are retained.
         model_forward : Callable[..., dict[str, torch.Tensor]], optional
             Predictor of the complete atomic outputs used by 'change-by-statistic'.
             Defaults to the forward of this atomic model; a model that adds
@@ -665,17 +678,46 @@ class BaseAtomicModel(torch.nn.Module, BaseAtomicModel_):
         if bias_adjust_mode not in ("change-by-statistic", "set-by-statistic"):
             raise RuntimeError("Unknown bias_adjust_mode mode: " + bias_adjust_mode)
         change = bias_adjust_mode == "change-by-statistic"
+        preset = (
+            normalize_preset_out_bias(preset_out_bias, self.type_map)
+            if preset_out_bias is not None
+            else self.preset_out_bias
+        )
         distinguish_types = self.get_compute_stats_distinguish_types()
-        check_preset_out_bias(self.preset_out_bias, self.bias_keys, distinguish_types)
+        check_preset_out_bias(preset, self.bias_keys, distinguish_types)
         sampled = sample_merged
+        # A per-call override must not propagate a corrupt checkpoint baseline.
+        if change and preset_out_bias is not None and self.preset_out_bias:
+            recovered = recover_nonfinite_preset_bias(
+                self.preset_out_bias,
+                self.type_map,
+                to_numpy_array(self.out_bias),
+                self.bias_keys,
+                [self.atomic_output_def()[kk].size for kk in self.bias_keys],
+            )
+            self._store_out_stat(
+                {kk: to_torch_tensor(vv) for kk, vv in recovered.items()}
+            )
         # === Step 1. Outputs fixed by the preset ===
         fitted_keys = self.bias_keys
-        if self.preset_out_bias:
+        if preset:
             if observed_type is None:
-                sampled = sample_merged() if callable(sample_merged) else sample_merged
-                observed_type = collect_observed_types(sampled, self.type_map)
+                scanner = get_redu_stat_scanner(sample_merged)
+                if scanner is not None:
+                    from deepmd.dpmodel.stats.bias import (
+                        observed_types_from_counts,
+                    )
+
+                    observed_type = observed_types_from_counts(
+                        scanner.natoms_total(self.get_ntypes()), self.type_map
+                    )
+                else:
+                    sampled = (
+                        sample_merged() if callable(sample_merged) else sample_merged
+                    )
+                    observed_type = collect_observed_types(sampled, self.type_map)
             rows = preset_out_bias_rows(
-                self.preset_out_bias,
+                preset,
                 self.type_map,
                 observed_type,
                 to_numpy_array(self.out_bias),
@@ -707,6 +749,7 @@ class BaseAtomicModel(torch.nn.Module, BaseAtomicModel_):
             rcond=self.rcond,
             stats_distinguish_types=distinguish_types,
             intensive=self.get_intensive(),
+            atom_exclude_types=self.atom_exclude_types,
         )
         self._store_out_stat(out_bias, out_std, add=change)
 
@@ -779,13 +822,13 @@ class BaseAtomicModel(torch.nn.Module, BaseAtomicModel_):
     def _default_bias(self) -> torch.Tensor:
         ntypes = self.get_ntypes()
         return torch.zeros(
-            [self.n_out, ntypes, self.max_out_size], dtype=dtype, device=device
+            [self.n_out, ntypes, self.max_out_size], dtype=dtype, device=env.DEVICE
         )
 
     def _default_std(self) -> torch.Tensor:
         ntypes = self.get_ntypes()
         return torch.ones(
-            [self.n_out, ntypes, self.max_out_size], dtype=dtype, device=device
+            [self.n_out, ntypes, self.max_out_size], dtype=dtype, device=env.DEVICE
         )
 
     def _varsize(

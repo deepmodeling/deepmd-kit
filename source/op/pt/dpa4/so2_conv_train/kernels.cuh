@@ -14,7 +14,8 @@
 
 #include <type_traits>
 
-#include "../sezm_types.cuh"
+#include "dpa4/sezm_mixer_layout.cuh"
+#include "dpa4/sezm_train_rows.cuh"
 
 namespace dpa4_sezm_kernels {
 
@@ -60,11 +61,9 @@ __device__ __forceinline__ acc_t sigmoid_a(acc_t x) {
 // decimal digits in both, which no later promotion recovers, while the tensor
 // itself is (E, F) scalars -- negligible next to the (E, F, ROW) surfaces.
 // ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
 template <typename scalar_t, int L, int RANK, int TE>
 __global__ void so2_value_fwd_kernel(
-    const scalar_t* __restrict__ x,
-    const long* __restrict__ src,
+    RotationRows<scalar_t> x,
     const scalar_t* __restrict__ wig,
     const scalar_t* __restrict__ kc,
     const scalar_t* __restrict__ cb,
@@ -79,13 +78,12 @@ __global__ void so2_value_fwd_kernel(
     scalar_t* __restrict__ u_final,
     typename acc_type<scalar_t>::type* __restrict__ alpha_out,
     long n_edge,
-    long x_sn,
-    long x_sd,
     int cf,
     int n_focus,
     int n_gated,
     bool apply_alpha,
     bool has_bias,
+    bool parity,
     typename acc_type<scalar_t>::type inv_tau,
     typename acc_type<scalar_t>::type label_smooth,
     typename acc_type<scalar_t>::type norm_eps) {
@@ -103,6 +101,7 @@ __global__ void so2_value_fwd_kernel(
   const int row_w = RED * cf;
   const int m0 = NS0 * cf;
   const int lg = L * cf;
+  const int m1 = parity ? lg : 2 * lg;
   const int frow = n_focus * row_w;
   // Tile-slot strides carry one word of padding: the row width is a
   // multiple of the bank count, so unpadded slots would land the TE-wide
@@ -132,13 +131,21 @@ __global__ void so2_value_fwd_kernel(
       }
       continue;
     }
-    const long s = src[edge];
-    const scalar_t* xb = x + s * x_sn + c;
     const scalar_t* db = wig + edge * NW;
     acc_t xr[DIM];
+    // The resident forward and both rotation derivatives use the same
+    // working-precision endpoint sum before promotion to the accumulator.
+    const auto gather = [&](const auto& rows) {
+      const auto channel = rows.channel(edge, c);
 #pragma unroll
-    for (int r = 0; r < DIM; ++r) {
-      xr[r] = (acc_t)xb[r * x_sd];
+      for (int r = 0; r < DIM; ++r) {
+        xr[r] = (acc_t)channel[r];
+      }
+    };
+    if (x.destination.data) {
+      gather(x);
+    } else {
+      gather(x.source);
     }
     acc_t xl[RED];
 #pragma unroll
@@ -178,54 +185,8 @@ __global__ void so2_value_fwd_kernel(
       for (int t = 0; t < RANK; ++t) {
         cbv[t] = (acc_t)cb[t * (long)c_wide + c];
       }
-      const scalar_t* kb = kc + edge * (long)(NS0 * NS0 + L * L) * RANK;
-#pragma unroll
-      for (int o = 0; o < NS0; ++o) {
-        acc_t acc = 0;
-#pragma unroll
-        for (int i = 0; i < NS0; ++i) {
-          if (RANK == 1) {
-            acc += (acc_t)kb[i * NS0 + o] * xl[i];
-          } else {
-            acc_t keff = 0;
-#pragma unroll
-            for (int t = 0; t < RANK; ++t) {
-              keff += (acc_t)kb[(i * NS0 + o) * RANK + t] * cbv[t];
-            }
-            acc += keff * xl[i];
-          }
-        }
-        if (RANK == 1) {
-          acc *= cbv[0];
-        }
-        ub[o * cf] = acc;
-      }
-#pragma unroll
-      for (int o = 0; o < L; ++o) {
-        acc_t an = 0, aq = 0;
-#pragma unroll
-        for (int i = 0; i < L; ++i) {
-          if (RANK == 1) {
-            const acc_t k = (acc_t)kb[NS0 * NS0 + i * L + o];
-            an += k * xl[NS0 + i];
-            aq += k * xl[NS0 + L + i];
-          } else {
-            acc_t keff = 0;
-#pragma unroll
-            for (int t = 0; t < RANK; ++t) {
-              keff += (acc_t)kb[(NS0 * NS0 + i * L + o) * RANK + t] * cbv[t];
-            }
-            an += keff * xl[NS0 + i];
-            aq += keff * xl[NS0 + L + i];
-          }
-        }
-        if (RANK == 1) {
-          an *= cbv[0];
-          aq *= cbv[0];
-        }
-        ub[(NS0 + o) * cf] = an;
-        ub[(NS0 + L + o) * cf] = aq;
-      }
+      const scalar_t* kb = kc + edge * (long)compact_columns(L, RANK);
+      degree_mix_rows<false, scalar_t, L, RANK>(xl, kb, cbv, ub, cf);
     }
   }
   __syncthreads();
@@ -314,8 +275,7 @@ __global__ void so2_value_fwd_kernel(
   acc_t* u_nxt = u_b;
   for (int layer = 0; layer < n_gated; ++layer) {
     const scalar_t* w0 = w0_all + (long)layer * n_focus * m0 * m0;
-    const scalar_t* w1 =
-        w1_all + (long)layer * n_focus * (row_w - m0) * (row_w - m0);
+    const scalar_t* w1 = w1_all + (long)layer * n_focus * m1 * m1;
     const scalar_t* gw = gw_all + (long)layer * n_focus * cf * lg;
     scalar_t* z_l = z_all + (long)layer * n_focus * n_edge * row_w;
 
@@ -399,9 +359,9 @@ __global__ void so2_value_fwd_kernel(
           }
         }
       } else {
-        const int m1 = row_w - m0;
         const scalar_t* w1f = w1 + (long)f * m1 * m1;
-        const int o1 = o - m0;
+        const int sign_offset = parity ? ((o - m0) / lg) * lg : 0;
+        const int o1 = (o - m0) % m1;
 #pragma unroll
         for (int e = 0; e < TE; ++e) {
           z[e] = 0;
@@ -411,7 +371,7 @@ __global__ void so2_value_fwd_kernel(
           const acc_t w = (acc_t)w1f[(long)i * m1 + o1];
 #pragma unroll
           for (int e = 0; e < TE; ++e) {
-            z[e] += u_cur[e * frow_p + f * row_w + m0 + i] * w;
+            z[e] += u_cur[e * frow_p + f * row_w + m0 + sign_offset + i] * w;
           }
         }
       }
@@ -445,9 +405,8 @@ __global__ void so2_value_fwd_kernel(
     const int o = col % row_w;
     const scalar_t* w0 =
         w0_all + (long)n_gated * n_focus * m0 * m0 + (long)f * m0 * m0;
-    const scalar_t* w1 = w1_all +
-                         (long)n_gated * n_focus * (row_w - m0) * (row_w - m0) +
-                         (long)f * (row_w - m0) * (row_w - m0);
+    const scalar_t* w1 =
+        w1_all + (long)n_gated * n_focus * m1 * m1 + (long)f * m1 * m1;
     acc_t z[TE];
 #pragma unroll
     for (int e = 0; e < TE; ++e) {
@@ -463,14 +422,14 @@ __global__ void so2_value_fwd_kernel(
         }
       }
     } else {
-      const int m1 = row_w - m0;
-      const int o1 = o - m0;
+      const int sign_offset = parity ? ((o - m0) / lg) * lg : 0;
+      const int o1 = (o - m0) % m1;
 #pragma unroll 4
       for (int i = 0; i < m1; ++i) {
         const acc_t w = (acc_t)w1[(long)i * m1 + o1];
 #pragma unroll
         for (int e = 0; e < TE; ++e) {
-          z[e] += u_cur[e * frow_p + f * row_w + m0 + i] * w;
+          z[e] += u_cur[e * frow_p + f * row_w + m0 + sign_offset + i] * w;
         }
       }
     }
@@ -497,8 +456,7 @@ __global__ void so2_value_fwd_kernel(
 // cudaGetLastError at the caller.
 // ---------------------------------------------------------------------------
 template <typename scalar_t, int L>
-cudaError_t launch_so2_value_fwd(const scalar_t* x,
-                                 const long* src,
+cudaError_t launch_so2_value_fwd(RotationRows<scalar_t> x,
                                  const scalar_t* wig,
                                  const scalar_t* kc,
                                  const scalar_t* cb,
@@ -513,13 +471,12 @@ cudaError_t launch_so2_value_fwd(const scalar_t* x,
                                  scalar_t* u_final,
                                  typename acc_type<scalar_t>::type* alpha_out,
                                  long n_edge,
-                                 long x_sn,
-                                 long x_sd,
                                  int cf,
                                  int n_focus,
                                  int n_gated,
                                  bool apply_alpha,
                                  bool has_bias,
+                                 bool parity,
                                  typename acc_type<scalar_t>::type inv_tau,
                                  typename acc_type<scalar_t>::type label_smooth,
                                  typename acc_type<scalar_t>::type norm_eps,
@@ -539,9 +496,9 @@ cudaError_t launch_so2_value_fwd(const scalar_t* x,
       }
     }
     kernel<<<n_blocks, kThreads, smem_bytes, stream>>>(
-        x, src, wig, kc, cb, w_fc, fc_bias, norm_scale, w0_all, w1_all, gw_all,
-        x_out, z_all, u_final, alpha_out, n_edge, x_sn, x_sd, cf, n_focus,
-        n_gated, apply_alpha, has_bias, inv_tau, label_smooth, norm_eps);
+        x, wig, kc, cb, w_fc, fc_bias, norm_scale, w0_all, w1_all, gw_all,
+        x_out, z_all, u_final, alpha_out, n_edge, cf, n_focus, n_gated,
+        apply_alpha, has_bias, parity, inv_tau, label_smooth, norm_eps);
     return cudaSuccess;
   };
   auto by_te = [&](auto rc) -> cudaError_t {

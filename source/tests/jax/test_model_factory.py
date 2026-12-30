@@ -1,26 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Test the JAX standard-model factory defaults the fitting type to energy.
+"""Standard JAX factory defaults and statistics on live NNX models."""
 
-dpmodel and TF2 both default ``fitting_net.type`` to ``"ener"`` (and tolerate a
-missing ``fitting_net`` block) when constructing a standard model.  The JAX
-factory used a bare ``data["fitting_net"].pop("type")``, so a config that omits
-``fitting_net`` or leaves ``type`` unset raised ``KeyError`` on JAX only.  In
-normal training this is masked because argcheck normalization fills the default
-before the factory runs; the factory is exposed when called with a raw dict.
-"""
-
-import unittest
 from pathlib import (
     Path,
 )
 
 import numpy as np
+import pytest
 
 from deepmd.jax.env import (
     jnp,
     nnx,
 )
-from deepmd.jax.model.ener_model import (
+from deepmd.jax.model import (
     EnergyModel,
 )
 from deepmd.jax.model.model import (
@@ -55,26 +47,12 @@ def _base_config() -> dict:
     }
 
 
-class TestJAXModelFactoryFittingDefault(unittest.TestCase):
-    def test_fitting_net_without_type_defaults_to_ener(self) -> None:
-        # fitting_net present but no "type": must default to energy.
-        data = _base_config()
-        model = get_model(data)
-        self.assertIsInstance(model, EnergyModel)
-
-    def test_fitting_net_omitted_defaults_to_ener(self) -> None:
-        # fitting_net block omitted entirely: must default to energy.
-        data = _base_config()
-        del data["fitting_net"]
-        model = get_model(data)
-        self.assertIsInstance(model, EnergyModel)
-
-    def test_explicit_fitting_type_preserved(self) -> None:
-        # Control: an explicit type is still honored.
-        data = _base_config()
-        data["fitting_net"]["type"] = "ener"
-        model = get_model(data)
-        self.assertIsInstance(model, EnergyModel)
+@pytest.mark.parametrize("omit_fitting", [False, True])
+def test_standard_model_defaults_to_energy(omit_fitting: bool) -> None:
+    config = _base_config()
+    if omit_fitting:
+        del config["fitting_net"]
+    assert isinstance(get_model(config), EnergyModel)
 
 
 def test_jax_array_assignment_preserves_variable_for_shape_change() -> None:
@@ -126,7 +104,3 @@ def test_jax_energy_cache_round_trip_uses_fitting_outputs_only(
             model.atomic_model.out_std,
         ):
             assert isinstance(value, nnx.Variable)
-
-
-if __name__ == "__main__":
-    unittest.main()

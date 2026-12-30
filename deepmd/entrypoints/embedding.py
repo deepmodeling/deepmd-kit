@@ -2,28 +2,41 @@
 """Evaluate model embeddings using a trained DeePMD-kit model."""
 
 import logging
-import os
+from collections.abc import (
+    Callable,
+    Iterator,
+)
 from pathlib import (
     Path,
 )
 from typing import (
     Any,
+    TypeVar,
 )
 
 import h5py
 import numpy as np
 
-from deepmd.common import (
+from deepmd.data.paths import (
     expand_sys_str,
+)
+from deepmd.data.reader import (
+    DeepmdData,
+)
+from deepmd.data.sampling import (
+    test_chunk_atoms,
 )
 from deepmd.infer.deep_eval import (
     DeepEval,
 )
-from deepmd.utils.data import (
-    DeepmdData,
+from deepmd.infer.inputs import (
+    add_model_conditions,
+    evaluate_batch,
 )
 
 __all__ = ["embedding"]
+
+_Features = TypeVar("_Features")
 
 log = logging.getLogger(__name__)
 
@@ -37,37 +50,85 @@ _HDF5_DATASET_KWARGS = {
 }
 
 
-def _unique_group_name(system_path: str, used_names: set[str]) -> str:
-    """
-    Return a collision-free HDF5 group name derived from a system path.
+def feature_systems(system: str, datafile: str | None) -> dict[str, str]:
+    """Assign a unique output name to each system in input order."""
+    if datafile is None:
+        paths = expand_sys_str(system)
+    else:
+        with open(datafile) as datalist:
+            paths = [line.strip() for line in datalist if line.strip()]
+    if not paths:
+        raise RuntimeError("Did not find valid system")
 
-    Parameters
-    ----------
-    system_path : str
-        The source system directory.
-    used_names : set[str]
-        Group names already assigned within the output file.
+    systems = {}
+    for path in paths:
+        base = Path(path).name or "system"
+        name = base
+        index = 1
+        while name in systems:
+            name = f"{base}_{index}"
+            index += 1
+        systems[name] = path
+    return systems
 
-    Returns
-    -------
-    str
-        A unique group name based on the system directory's base name.
-    """
-    base = os.path.basename(system_path.rstrip("/")) or "system"
-    name = base
-    idx = 1
-    while name in used_names:
-        name = f"{base}_{idx}"
-        idx += 1
-    used_names.add(name)
-    return name
+
+def feature_batches(
+    dp: DeepEval,
+    system_path: str,
+    evaluate: Callable[..., _Features],
+    dtype: str,
+) -> Iterator[tuple[int, np.ndarray, _Features]]:
+    """Yield system frame count, batch atom types and features in input order."""
+    data = DeepmdData(
+        system_path,
+        shuffle_test=False,
+        type_map=dp.get_type_map(),
+        sort_atoms=False,
+    )
+    add_model_conditions(dp, data)
+    for batch in data.iter_test(chunk_atoms=test_chunk_atoms()):
+        yield (
+            data.nframes,
+            batch["type"],
+            evaluate_batch(dp, data, batch, evaluate, dtype=dtype),
+        )
+
+
+def _write_embeddings(
+    group: h5py.Group, dp: DeepEval, system_path: str, dtype: str
+) -> None:
+    """Write contiguous frame batches with uniform input availability."""
+    datasets: dict[str, h5py.Dataset] = {}
+    start = 0
+    for total, types, features in feature_batches(
+        dp, system_path, dp.eval_embedding, dtype
+    ):
+        nframes = len(types)
+        descriptor, atomic, structural = features
+        for key, values in (
+            ("descriptor", descriptor),
+            ("atomic_feature", atomic),
+            ("structural_feature", structural),
+            ("atom_types", np.asarray(types, dtype=np.int32)),
+        ):
+            if start == 0:
+                datasets[key] = group.create_dataset(
+                    key,
+                    shape=(total, *values.shape[1:]),
+                    dtype=values.dtype,
+                    **_HDF5_DATASET_KWARGS,
+                )
+            datasets[key][start : start + nframes] = values
+        del features, descriptor, atomic, structural
+        start += nframes
+    group.attrs["nframes"] = start
 
 
 def embedding(
     *,
     model: str,
     system: str,
-    datafile: str,
+    datafile: str | None,
     output: str = "embedding.hdf5",
     head: str | None = None,
     dtype: str = "fp32",
@@ -86,13 +147,14 @@ def embedding(
         Path where the model is stored.
     system : str
         System directory; systems are detected recursively.
-    datafile : str
+    datafile : str, optional
         Path to a file listing system directories, one per line.
     output : str
         Output HDF5 file. Each system becomes a group holding the three
         embedding datasets.
     head : str, optional
-        (Supported backend: PyTorch) Task head if in multi-task mode.
+        (Supported backend: PyTorch, PyTorch Exportable) Task head if in
+        multi-task mode.
     dtype : str
         Output dtype for embedding arrays: ``"fp32"``, ``"fp64"``, or
         ``"native"``.
@@ -101,6 +163,12 @@ def embedding(
 
     Notes
     -----
+    Each system supplies the inputs the model conditions on, read as
+    ``dp test`` reads them: the frame parameters (``fparam``), the atomic
+    parameters (``aparam``), and the charge and spin multiplicity
+    (``charge_spin``). An optional one that the system does not carry falls
+    back to the default of the model.
+
     The output HDF5 file stores one group per system. The group name is the
     system directory's base name (de-duplicated on collision), and the source
     directory is recorded in the group's ``system`` attribute. Each group holds
@@ -117,94 +185,19 @@ def embedding(
     RuntimeError
         If no valid system was found.
     """
-    if datafile is not None:
-        with open(datafile) as datalist:
-            all_sys = [line.strip() for line in datalist if line.strip()]
-    else:
-        all_sys = expand_sys_str(system)
-
-    if len(all_sys) == 0:
-        raise RuntimeError("Did not find valid system")
-
-    dp = DeepEval(model, head=head)
-
+    systems = feature_systems(system, datafile)
     output_path = Path(output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with h5py.File(output_path, "w") as h5file:
+    with DeepEval(model, head=head) as dp, h5py.File(output_path, "w") as h5file:
         h5file.attrs["type_map"] = np.array(
             dp.get_type_map(), dtype=h5py.string_dtype()
         )
-        used_names: set[str] = set()
-        for system_path in all_sys:
-            log.info("# -------output of embedding------- ")
-            log.info(f"# processing system : {system_path}")
+        for name, path in systems.items():
+            log.info("Evaluating embeddings for %s", path)
+            group = h5file.create_group(name)
+            group.attrs["system"] = path
+            _write_embeddings(group, dp, path, dtype)
+            log.info("Stored group '%s' with %d frames", name, group.attrs["nframes"])
 
-            tmap = dp.get_type_map()
-            data = DeepmdData(
-                system_path,
-                set_prefix="set",
-                shuffle_test=False,
-                type_map=tmap,
-                sort_atoms=False,
-            )
-
-            test_data = data.get_test()
-            mixed_type = data.mixed_type
-            nframes = test_data["box"].shape[0]
-
-            coord = test_data["coord"].reshape([nframes, -1])
-            box = test_data["box"]
-            if not data.pbc:
-                box = None
-            if mixed_type:
-                atype = test_data["type"].reshape([nframes, -1])
-            else:
-                atype = test_data["type"][0]
-
-            fparam = None
-            if dp.get_dim_fparam() > 0 and "fparam" in test_data:
-                fparam = test_data["fparam"]
-            aparam = None
-            if dp.get_dim_aparam() > 0 and "aparam" in test_data:
-                aparam = test_data["aparam"]
-
-            log.info(f"# evaluating embeddings for {nframes} frames")
-            descriptor, atomic_feature, structural_feature = dp.eval_embedding(
-                coord,
-                box,
-                atype,
-                fparam=fparam,
-                aparam=aparam,
-                mixed_type=mixed_type,
-                dtype=dtype,
-            )
-
-            group_name = _unique_group_name(system_path, used_names)
-            group = h5file.create_group(group_name)
-            group.create_dataset("descriptor", data=descriptor, **_HDF5_DATASET_KWARGS)
-            group.create_dataset(
-                "atomic_feature", data=atomic_feature, **_HDF5_DATASET_KWARGS
-            )
-            group.create_dataset(
-                "structural_feature",
-                data=structural_feature,
-                **_HDF5_DATASET_KWARGS,
-            )
-            atom_types = np.asarray(atype, dtype=np.int32)
-            if atom_types.ndim == 1:
-                atom_types = np.tile(atom_types, (nframes, 1))
-            group.create_dataset("atom_types", data=atom_types, **_HDF5_DATASET_KWARGS)
-            group.attrs["nframes"] = int(nframes)
-            group.attrs["system"] = str(system_path)
-
-            log.info(
-                f"# stored group '{group_name}': "
-                f"descriptor {descriptor.shape}, "
-                f"atomic_feature {atomic_feature.shape}, "
-                f"structural_feature {structural_feature.shape}"
-            )
-            log.info("# ----------------------------------- ")
-
-    log.info(f"# embeddings saved to {output_path}")
-    log.info("# embedding completed successfully")
+    log.info("Embeddings saved to %s", output_path)

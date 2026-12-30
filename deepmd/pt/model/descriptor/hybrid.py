@@ -8,17 +8,17 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.pt.model.descriptor.base_descriptor import (
     BaseDescriptor,
 )
 from deepmd.pt.utils.nlist import (
     nlist_distinguish_types,
 )
-from deepmd.pt.utils.utils import (
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -64,17 +64,14 @@ class DescrptHybrid(BaseDescriptor, torch.nn.Module):
                 )
             else:
                 raise NotImplementedError
-        # A bridged child fades its fitting output through a readout gate,
-        # which a concatenated descriptor has no fitting output to apply to.
-        if any(
-            getattr(descrpt, "bridging_switch", None) is not None
-            for descrpt in formatted_descript_list
-        ):
-            raise NotImplementedError(
-                "A hybrid descriptor cannot carry a bridged child; bridge the "
-                "model with a single descriptor."
-            )
         self.descrpt_list = torch.nn.ModuleList(formatted_descript_list)
+        if any(
+            getattr(child, "contact_clamp", None) is not None
+            for child in self.descrpt_list
+        ):
+            raise ValueError(
+                "A hybrid descriptor cannot update the contact clamp of a child."
+            )
         self.numb_descrpt = len(self.descrpt_list)
         for ii in range(1, self.numb_descrpt):
             assert (
@@ -108,6 +105,10 @@ class DescrptHybrid(BaseDescriptor, torch.nn.Module):
                 [range(ss, ee) for ss, ee in zip(start_idx, end_idx)]
             ).astype(np.int64)
             self.nlist_cut_idx.append(to_torch_tensor(cut_idx))
+
+    def requires_full_neighbor_list(self) -> bool:
+        """Retain every neighbor required by any component descriptor."""
+        return any(child.requires_full_neighbor_list() for child in self.descrpt_list)
 
     def get_dim_chg_spin(self) -> int:
         """Returns the dimension of charge_spin input (0 if not supported)."""
@@ -186,6 +187,14 @@ class DescrptHybrid(BaseDescriptor, torch.nn.Module):
             f"descrpt_list.{index}.{pattern}"
             for index, descriptor in enumerate(self.descrpt_list)
             for pattern in descriptor.adam_route_patterns()
+        ]
+
+    def adamw_route_patterns(self) -> list[str]:
+        """Collect child explicit AdamW override patterns under their indexed parameter paths."""
+        return [
+            f"descrpt_list.{index}.{pattern}"
+            for index, descriptor in enumerate(self.descrpt_list)
+            for pattern in descriptor.adamw_route_patterns()
         ]
 
     def get_dim_out(self) -> int:

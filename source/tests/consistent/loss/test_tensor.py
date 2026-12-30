@@ -30,13 +30,9 @@ from .common import (
 if INSTALLED_PT:
     from deepmd.pt.loss.tensor import TensorLoss as TensorLossPT
     from deepmd.pt.utils.utils import to_numpy_array as torch_to_numpy
-    from deepmd.pt.utils.utils import to_torch_tensor as numpy_to_torch
+    from deepmd.pt_expt.runtime.tensor import to_torch_tensor as numpy_to_torch
 else:
     TensorLossPT = None
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.loss.tensor import TensorLoss as TensorLossPTExpt
-else:
-    TensorLossPTExpt = None
 if INSTALLED_JAX:
     from deepmd.jax.env import (
         jnp,
@@ -73,7 +69,7 @@ class TestTensor(CommonTest, LossTest, unittest.TestCase):
     dp_class = TensorLossDP
     tf2_class = TensorLossDP
     pt_class = TensorLossPT
-    pt_expt_class = TensorLossPTExpt
+    pt_expt_class = TensorLossDP
     jax_class = TensorLossDP
     array_api_strict_class = TensorLossDP
     args = loss_tensor()

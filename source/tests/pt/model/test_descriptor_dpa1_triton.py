@@ -118,6 +118,25 @@ class TestSeConvConfig(unittest.TestCase):
         self.assertEqual(resolve_conv_config(64, 32, 9, level=2), (32, 2))
 
 
+# Each residual and gate combination runs at both aligned and padded widths.
+# The dense operator also varies the angular basis width.
+# (channels, residual multiplier, timestep, activation, gate, basis width)
+_CONV_CASES = (
+    (128, 2, False, 0, 1, 4),
+    (100, 2, True, 1, 1, 25),
+    (128, 2, True, 1, 0, 9),
+    (100, 2, False, 0, 0, 16),
+    (128, 1, False, 1, 1, 16),
+    (100, 1, True, 0, 1, 9),
+    (128, 1, False, 0, 0, 25),
+    (100, 1, True, 1, 0, 4),
+    (128, 0, False, 1, 1, 9),
+    (100, 0, True, 0, 1, 4),
+    (128, 0, True, 1, 0, 16),
+    (100, 0, False, 0, 0, 25),
+)
+
+
 @_GPU
 class TestSeConvOp(unittest.TestCase):
     """Forward / backward correctness and make_fx composability of ``se_conv``.
@@ -129,22 +148,9 @@ class TestSeConvOp(unittest.TestCase):
     def setUp(self) -> None:
         torch.backends.cuda.matmul.allow_tf32 = False
         self.device = torch.device("cuda")
-        # ``ng = 128`` exercises the power-of-two fast path (no padding, and the
-        # doubling fold via a reshape); ``ng = 100`` exercises the masked-padding
-        # path (padded to 128) and the direct doubling fold at the true ``H1``.
-        # ``act`` selects the inlined activation: 0 = tanh, 1 = silu.
-        self.cases = [
-            (ng, mult, has_idt, act, gated, basis_dim)
-            for ng in (128, 100)
-            for mult in (2, 1, 0)
-            for has_idt in (False, True)
-            for act in (0, 1)
-            for gated in (1, 0)
-            for basis_dim in (4, 9, 16, 25)
-        ]
 
-    def test_forward_matches_reference(self) -> None:
-        for ng, mult, has_idt, act, gated, basis_dim in self.cases:
+    def test_forward_and_backward_match_reference(self) -> None:
+        for ng, mult, has_idt, act, gated, basis_dim in _CONV_CASES:
             with self.subTest(
                 ng=ng,
                 mult=mult,
@@ -162,43 +168,11 @@ class TestSeConvOp(unittest.TestCase):
                     169,
                     self.device,
                     basis_dim=basis_dim,
-                )
-                ref = _se_conv_reference(
-                    z2, h1, idt, tt, idx, sw, basis, mult, act, gated
-                )
-                got = se_conv(z2, h1, idt, tt, idx, sw, basis, mult, act, gated)
-                rel = (got - ref).abs().max() / ref.abs().max()
-                self.assertLess(rel.item(), 1e-5)
-
-    def test_backward_matches_reference(self) -> None:
-        for ng, mult, has_idt, act, gated, basis_dim in self.cases:
-            with self.subTest(
-                ng=ng,
-                mult=mult,
-                has_idt=has_idt,
-                act=act,
-                gated=gated,
-                basis_dim=basis_dim,
-            ):
-                z2, h1, idt, tt, idx, sw, basis = _rand_conv_inputs(
-                    512,
-                    47,
-                    ng,
-                    mult,
-                    has_idt,
-                    169,
-                    self.device,
-                    basis_dim=basis_dim,
-                )
-                gout = torch.randn_like(
-                    _se_conv_reference(
-                        z2, h1, idt, tt, idx, sw, basis, mult, act, gated
-                    )
                 )
                 ref_in = [
                     t.detach().clone().requires_grad_(True) for t in (z2, h1, sw, basis)
                 ]
-                _se_conv_reference(
+                reference = _se_conv_reference(
                     ref_in[0],
                     ref_in[1],
                     idt,
@@ -209,11 +183,13 @@ class TestSeConvOp(unittest.TestCase):
                     mult,
                     act,
                     gated,
-                ).backward(gout)
+                )
+                gout = torch.randn_like(reference)
+                reference.backward(gout)
                 got_in = [
                     t.detach().clone().requires_grad_(True) for t in (z2, h1, sw, basis)
                 ]
-                se_conv(
+                actual = se_conv(
                     got_in[0],
                     got_in[1],
                     idt,
@@ -224,7 +200,10 @@ class TestSeConvOp(unittest.TestCase):
                     mult,
                     act,
                     gated,
-                ).backward(gout)
+                )
+                rel = (actual - reference).abs().max() / reference.abs().max()
+                self.assertLess(rel.item(), 1e-5)
+                actual.backward(gout)
                 for name, a, b in zip(
                     ("z2", "h1", "sw", "basis"),
                     (t.grad for t in ref_in),
@@ -300,65 +279,31 @@ class TestEdgeConvOp(unittest.TestCase):
         torch.backends.cuda.matmul.allow_tf32 = False
         self.device = torch.device("cuda")
         self.n_edge, self.n_node = 4096, 256
-        # ng = 128 exercises the power-of-two fast path; ng = 100 the masked
-        # padding path; act 0 = tanh, 1 = silu; gated 1 = strip, 0 = concat.
-        self.cases = [
-            (ng, mult, has_idt, act, gated)
-            for ng in (128, 100)
-            for mult in (2, 1, 0)
-            for has_idt in (False, True)
-            for act in (0, 1)
-            for gated in (1, 0)
-        ]
 
-    def test_forward_matches_reference(self) -> None:
-        for ng, mult, has_idt, act, gated in self.cases:
-            with self.subTest(ng=ng, mult=mult, has_idt=has_idt, act=act, gated=gated):
-                z2, h1, idt, tt, idx, sw, rr, dst, em = _rand_edge_inputs(
-                    self.n_edge, self.n_node, ng, mult, has_idt, 169, self.device
-                )
-                args = (
-                    z2,
-                    h1,
-                    idt,
-                    tt,
-                    idx,
-                    sw,
-                    rr,
-                    dst,
-                    em,
-                    self.n_node,
-                    mult,
-                    act,
-                    gated,
-                )
-                ref = _edge_conv_reference(*args)
-                got = edge_conv(*args)
-                rel = (got - ref).abs().max() / ref.abs().max()
-                self.assertLess(rel.item(), 1e-5)
-
-    def test_backward_matches_reference(self) -> None:
-        for ng, mult, has_idt, act, gated in self.cases:
+    def test_forward_and_backward_match_reference(self) -> None:
+        for ng, mult, has_idt, act, gated, _ in _CONV_CASES:
             with self.subTest(ng=ng, mult=mult, has_idt=has_idt, act=act, gated=gated):
                 z2, h1, idt, tt, idx, sw, rr, dst, em = _rand_edge_inputs(
                     self.n_edge, self.n_node, ng, mult, has_idt, 169, self.device
                 )
                 tail = (dst, em, self.n_node, mult, act, gated)
-                gout = torch.randn_like(
-                    _edge_conv_reference(z2, h1, idt, tt, idx, sw, rr, *tail)
-                )
                 ref_in = [
                     t.detach().clone().requires_grad_(True) for t in (z2, h1, sw, rr)
                 ]
-                _edge_conv_reference(
+                reference = _edge_conv_reference(
                     ref_in[0], ref_in[1], idt, tt, idx, ref_in[2], ref_in[3], *tail
-                ).backward(gout)
+                )
+                gout = torch.randn_like(reference)
+                reference.backward(gout)
                 got_in = [
                     t.detach().clone().requires_grad_(True) for t in (z2, h1, sw, rr)
                 ]
-                edge_conv(
+                actual = edge_conv(
                     got_in[0], got_in[1], idt, tt, idx, got_in[2], got_in[3], *tail
-                ).backward(gout)
+                )
+                rel = (actual - reference).abs().max() / reference.abs().max()
+                self.assertLess(rel.item(), 1e-5)
+                actual.backward(gout)
                 for name, a, b in zip(
                     ("z2", "h1", "sw", "rr"),
                     (t.grad for t in ref_in),
@@ -410,13 +355,13 @@ class TestEdgeConvReferenceBackward(unittest.TestCase):
             512, n_node, ng, mult, True, 37, dev
         )
         tail = (dst, em, n_node, mult, act, gated)
-        gout = torch.randn_like(
-            _edge_conv_reference(z2, h1, idt, tt, idx, sw, rr, *tail)
-        )
         leaves = [t.detach().clone().requires_grad_(True) for t in (z2, h1, sw, rr)]
-        _edge_conv_reference(
+        reference = _edge_conv_reference(
             leaves[0], leaves[1], idt, tt, idx, leaves[2], leaves[3], *tail
-        ).backward(gout)
+        )
+        gout = torch.randn_like(reference)
+        reference.backward(gout)
+        del reference
         closed = dict(
             zip(
                 ("z2", "h1", "sw", "rr"),

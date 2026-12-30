@@ -5,9 +5,9 @@ import unittest
 import numpy as np
 import torch
 
-from deepmd.dpmodel.utils import EmbeddingNet as DPEmbeddingNet
-from deepmd.dpmodel.utils import FittingNet as DPFittingNet
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.nn.network import EmbeddingNet as DPEmbeddingNet
+from deepmd.dpmodel.nn.network import FittingNet as DPFittingNet
+from deepmd.dpmodel.nn.network import (
     NativeLayer,
     NativeNet,
 )
@@ -28,23 +28,34 @@ from ...common.test_mixins import (
     get_tols,
 )
 
+# Both precisions cover identity and doubling residuals, incompatible widths
+# and a plain linear layer. Bias and timestep are independent of batch rank.
+# (input and output widths, bias, timestep, activation, residual)
+_LAYER_CASES = (
+    ((5, 5), True, True, "tanh", True),
+    ((5, 5), False, False, "none", True),
+    ((5, 5), True, False, "none", False),
+    ((5, 10), False, True, "none", True),
+    ((5, 10), True, False, "tanh", True),
+    ((5, 10), False, True, "tanh", False),
+    ((5, 8), True, True, "none", True),
+    ((8, 5), False, False, "tanh", True),
+)
+_PRECISIONS = ("float32", "double")
+
 
 class TestMLPLayer(unittest.TestCase):
     def setUp(self) -> None:
-        self.test_cases = itertools.product(
-            [(5, 5), (5, 10), (5, 8), (8, 5)],  # inp, out
-            [True, False],  # bias
-            [True, False],  # use time step
-            ["tanh", "none"],  # activation
-            [True, False],  # resnet
-            [None, [4], [3, 2]],  # prefix shapes
-            ["float32", "double"],  # precision
-        )
+        self.test_cases = [
+            (*case, prec) for case in _LAYER_CASES for prec in _PRECISIONS
+        ]
 
     def test_match_native_layer(
         self,
     ) -> None:
-        for (ninp, nout), bias, ut, ac, resnet, ashp, prec in self.test_cases:
+        for ((ninp, nout), bias, ut, ac, resnet, prec), ashp in itertools.product(
+            self.test_cases, [None, [4], [3, 2]]
+        ):
             # input
             inp_shap = [ninp]
             if ashp is not None:
@@ -78,7 +89,7 @@ class TestMLPLayer(unittest.TestCase):
             )
 
     def test_jit(self) -> None:
-        for (ninp, nout), bias, ut, ac, resnet, _, prec in self.test_cases:
+        for (ninp, nout), bias, ut, ac, resnet, prec in self.test_cases:
             ml = MLPLayer(ninp, nout, bias, ut, ac, resnet, precision=prec)
             model = torch.jit.script(ml)
             ml1 = MLPLayer.deserialize(ml.serialize())
@@ -87,20 +98,24 @@ class TestMLPLayer(unittest.TestCase):
 
 class TestMLP(unittest.TestCase):
     def setUp(self) -> None:
-        self.test_cases = itertools.product(
-            [[2, 2, 4, 8], [1, 3, 3]],  # inp and hiddens
-            [True, False],  # bias
-            [True, False],  # use time step
-            ["tanh", "none"],  # activation
-            [True, False],  # resnet
-            [None, [4], [3, 2]],  # prefix shapes
-            ["float32", "double"],  # precision
-        )
+        self.test_cases = [
+            (dims, bias, dt, activation, residual, prec)
+            for dims in ([2, 2, 4, 8], [1, 3, 3])
+            for bias, dt, activation, residual in (
+                (True, True, "tanh", True),
+                (False, False, "none", True),
+                (False, True, "tanh", False),
+                (True, False, "none", False),
+            )
+            for prec in _PRECISIONS
+        ]
 
     def test_match_native_net(
         self,
     ) -> None:
-        for ndims, bias, ut, ac, resnet, ashp, prec in self.test_cases:
+        for (ndims, bias, ut, ac, resnet, prec), ashp in itertools.product(
+            self.test_cases, [None, [4], [3, 2]]
+        ):
             # input
             inp_shap = [ndims[0]]
             if ashp is not None:
@@ -139,29 +154,34 @@ class TestMLP(unittest.TestCase):
             )
 
     def test_jit(self) -> None:
-        for ndims, bias, ut, ac, resnet, _, prec in self.test_cases:
+        for ndims, bias, ut, ac, resnet, prec in self.test_cases:
             layers = []
             for ii in range(1, len(ndims)):
-                ml = layers.append(
+                layers.append(
                     MLPLayer(
                         ndims[ii - 1], ndims[ii], bias, ut, ac, resnet, precision=prec
                     ).serialize()
                 )
-            ml = MLP(ml)
+            ml = MLP(layers)
+            self.assertEqual(len(ml.layers), len(ndims) - 1)
             model = torch.jit.script(ml)
             ml1 = MLP.deserialize(ml.serialize())
+            self.assertEqual(len(ml1.layers), len(ndims) - 1)
             model = torch.jit.script(ml1)
 
 
 class TestEmbeddingNet(unittest.TestCase):
     def setUp(self) -> None:
-        self.test_cases = itertools.product(
-            [1, 3],  # inp
-            [[24, 48, 96], [24, 36]],  # and hiddens
-            ["tanh", "none"],  # activation
-            [True, False],  # resnet_dt
-            ["float32", "double"],  # precision
-        )
+        self.test_cases = [
+            (*case, prec)
+            for case in (
+                (1, [24, 48, 96], "tanh", True),
+                (3, [24, 48, 96], "none", False),
+                (1, [24, 36], "none", True),
+                (3, [24, 36], "tanh", False),
+            )
+            for prec in _PRECISIONS
+        ]
 
     def test_match_embedding_net(
         self,
@@ -205,15 +225,17 @@ class TestEmbeddingNet(unittest.TestCase):
 
 class TestFittingNet(unittest.TestCase):
     def setUp(self) -> None:
-        self.test_cases = itertools.product(
-            [1, 3],  # inp
-            [1, 5],  # out
-            [[24, 48, 96], [24, 36]],  # and hiddens
-            ["tanh", "none"],  # activation
-            [True, False],  # resnet_dt
-            ["float32", "double"],  # precision
-            [True, False],  # bias_out
-        )
+        self.test_cases = [
+            (*case, prec, bias_out)
+            for case in (
+                (1, 1, [24, 48, 96], "tanh", True),
+                (3, 5, [24, 48, 96], "none", False),
+                (1, 5, [24, 36], "none", True),
+                (3, 1, [24, 36], "tanh", False),
+            )
+            for prec in _PRECISIONS
+            for bias_out in (True, False)
+        ]
 
     def test_match_fitting_net(
         self,

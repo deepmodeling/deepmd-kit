@@ -23,8 +23,7 @@ import zipfile
 import gen_dpa4c_spin_lmp as host_fixture
 import numpy as np
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
 )
 
 CFG = copy.deepcopy(host_fixture.CFG)
@@ -83,8 +82,9 @@ def _check_metadata(path: str) -> None:
         "dim_fparam": 0,
         "dim_aparam": 0,
         "dim_chg_spin": 0,
-        "lower_input_kind": "dpa4c_canonical",
-        "canonical_index_dtype": "uint32",
+        "lower_input_kind": "dpa_canonical",
+        "canonical_index_dtype": "auto",
+        "canonical_index_storage": "byte_words",
         "graph_edge_dtype": "float32",
     }
     for key, value in expected.items():
@@ -95,6 +95,11 @@ def _check_metadata(path: str) -> None:
 
 
 def main() -> None:
+    prepare_runtime()
+
+    from deepmd.pt_expt.export.serialization import (
+        deserialize_to_file,
+    )
     from deepmd.pt_expt.kernels.dpa4c.canonical import (
         canonical_model_eligible,
         op_available,
@@ -102,11 +107,8 @@ def main() -> None:
     from deepmd.pt_expt.model.model import (
         BaseModel,
     )
-    from deepmd.pt_expt.utils.env import (
+    from deepmd.pt_expt.runtime.env import (
         DEVICE,
-    )
-    from deepmd.pt_expt.utils.serialization import (
-        deserialize_to_file,
     )
 
     if DEVICE.type != "cuda":
@@ -114,8 +116,6 @@ def main() -> None:
             "The dpa4spin/kk fixture requires a CUDA-enabled DeePMD build "
             "and a visible GPU (without DEVICE=cpu)."
         )
-    ensure_inductor_compiler()
-    load_custom_ops()
     if not op_available():
         raise RuntimeError(
             "The compressed canonical DPA4C CUDA operators are required."
@@ -123,7 +123,7 @@ def main() -> None:
     data = _build_model_data()
     assert canonical_model_eligible(BaseModel.deserialize(data["model"]))
     print(f"Exporting {OUT}")  # noqa: T201
-    deserialize_to_file(OUT, data, do_atomic_virial=True, lower_kind="dpa4c_canonical")
+    deserialize_to_file(OUT, data, do_atomic_virial=True, lower_kind="dpa_canonical")
     _check_metadata(OUT)
 
 

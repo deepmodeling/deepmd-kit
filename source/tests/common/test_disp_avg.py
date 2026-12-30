@@ -20,14 +20,24 @@ from unittest.mock import (
 
 import pytest
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.utils.argcheck import (
     normalize,
 )
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
 
 torch = pytest.importorskip("torch")
+
+
+def _training_metrics(backend: str, result: tuple[Any, ...]) -> dict[str, float]:
+    """Read metrics from PT's prediction/loss/metrics or PT-expt's loss/metrics/mask."""
+    metrics = result[2] if backend == "pt" else result[1]
+    return {
+        key: float(value.detach()) if torch.is_tensor(value) else float(value)
+        for key, value in metrics.items()
+        if "l2_" not in key
+    }
 
 
 def _config(multi_task: bool, validation: bool, disp_avg: bool) -> dict[str, Any]:
@@ -127,16 +137,7 @@ def test_display_matches_optimization_metrics(
         result = forward(*args, **kwargs)
         if trainer.wrapper.training:
             observations.append(
-                (
-                    kwargs.get("task_key", "Default"),
-                    {
-                        key: float(value.detach())
-                        if torch.is_tensor(value)
-                        else float(value)
-                        for key, value in result[2].items()
-                        if "l2_" not in key
-                    },
-                )
+                (kwargs.get("task_key", "Default"), _training_metrics(backend, result))
             )
         return result
 
@@ -236,15 +237,7 @@ def test_restart_starts_a_fresh_metric_window(
     def record_forward(*args: Any, **kwargs: Any) -> Any:
         result = forward(*args, **kwargs)
         if resumed.wrapper.training:
-            observed.append(
-                {
-                    key: float(value.detach())
-                    if torch.is_tensor(value)
-                    else float(value)
-                    for key, value in result[2].items()
-                    if "l2_" not in key
-                }
-            )
+            observed.append(_training_metrics(backend, result))
         return result
 
     if backend == "pt":

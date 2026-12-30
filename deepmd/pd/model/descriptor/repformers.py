@@ -5,8 +5,11 @@ from collections.abc import (
 
 import paddle
 
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
+)
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
 )
 from deepmd.pd.cxx_op import (
     ENABLE_CUSTOMIZED_OP,
@@ -38,9 +41,6 @@ from deepmd.pd.utils.spin import (
 )
 from deepmd.pd.utils.utils import (
     ActivationFn,
-)
-from deepmd.utils.env_mat_stat import (
-    StatItem,
 )
 from deepmd.utils.path import (
     DPPath,

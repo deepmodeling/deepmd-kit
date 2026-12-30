@@ -9,7 +9,7 @@ import unittest
 
 import numpy as np
 
-from deepmd.dpmodel.utils.learning_rate import (
+from deepmd.dpmodel.train.learning_rate import (
     LearningRateExp,
     LearningRateWSD,
 )
@@ -84,24 +84,20 @@ class TestLearningRateScheduleBuild(unittest.TestCase):
         lr_schedule = LearningRateSchedule({"start_lr": 1e-3})
         self.assertEqual(lr_schedule.start_lr(), 1e-3)
 
-    def test_value_after_build(self) -> None:
-        """Test value() works correctly after build()."""
-        lr_schedule = LearningRateSchedule(
-            {
-                "start_lr": 1e-3,
-                "stop_lr": 1e-5,
-                "type": "exp",
-                "decay_steps": 1000,
-            }
+    def test_exponential_graph_boundaries(self) -> None:
+        """Evaluate the graph before, at and after each decay boundary."""
+        schedule = LearningRateSchedule(
+            {"type": "exp", "start_lr": 1e-3, "stop_lr": 1e-5, "decay_steps": 500}
         )
-        global_step = tf.constant(0, dtype=tf.int64)
-        lr_schedule.build(global_step, num_steps=10000)
+        steps = [0, 499, 500, 501, 999, 1000, 1001]
+        with tf.Graph().as_default(), tf.Session() as session:
+            global_step = tf.placeholder(tf.int64, shape=())
+            lr = schedule.build(global_step, num_steps=1000)
+            values = [session.run(lr, feed_dict={global_step: step}) for step in steps]
 
-        # value() should work after build
-        lr_value = lr_schedule.value(5000)
-        expected = lr_schedule.base_lr.value(5000)
-
-        np.testing.assert_allclose(lr_value, expected, rtol=1e-10)
+        np.testing.assert_allclose(
+            values, [1e-3, 1e-3, 1e-4, 1e-4, 1e-4, 1e-5, 1e-5], rtol=1e-6
+        )
 
     def test_wsd_build_and_value(self) -> None:
         """Test TF wrapper with the WSD scheduler."""

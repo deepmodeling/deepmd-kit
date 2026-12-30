@@ -2,12 +2,12 @@
 
 import torch
 
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.region import (
+from deepmd.pt_expt.neighbor.region import (
     normalize_coord,
     to_face_distance,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 
 
@@ -219,15 +219,15 @@ def build_directional_neighbor_list(
 
     Parameters
     ----------
-    coord_central : torch.Tensor
+    coord_cntl : torch.Tensor
         coordinates of central atoms. assumed to be local atoms.
         shape [batch_size, nloc_central x 3]
-    atype_central : torch.Tensor
+    atype_cntl : torch.Tensor
         atomic types of central atoms. shape [batch_size, nloc_central]
         if type < 0 the atom is treated as virtual atoms.
-    coord_neighbor : torch.Tensor
+    coord_neig : torch.Tensor
         extended coordinates of neighbors atoms. shape [batch_size, nall_neighbor x 3]
-    atype_central : torch.Tensor
+    atype_neig : torch.Tensor
         extended atomic types of neighbors atoms. shape [batch_size, nall_neighbor]
         if type < 0 the atom is treated as virtual atoms.
     rcut : float
@@ -312,15 +312,14 @@ def nlist_distinguish_types(
     """
     nf, nloc, nnei = nlist.shape
     ret_nlist = []
-    # nloc x nall
-    tmp_atype = torch.tile(atype.unsqueeze(1), [1, nloc, 1])
     mask = nlist == -1
+    # Gather directly from (nf, nall) without materializing (nf, nloc, nall).
     # nloc x s(nsel)
     tnlist = torch.gather(
-        tmp_atype,
-        2,
-        nlist.masked_fill(mask, 0),
-    )
+        atype,
+        1,
+        nlist.masked_fill(mask, 0).reshape(nf, nloc * nnei),
+    ).view(nf, nloc, nnei)
     tnlist = tnlist.masked_fill(mask, -1)
     snsel = tnlist.shape[2]
     for ii, ss in enumerate(sel):

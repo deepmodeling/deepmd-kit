@@ -28,18 +28,17 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     write_expected_ref,
 )
 
 
 def main():
+    prepare_runtime()
+
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-
-    ensure_inductor_compiler()
 
     # ---- 1. DPA1 model config with type_one_side=True ----
     config = {
@@ -85,12 +84,9 @@ def main():
     from deepmd.pt.utils.serialization import (
         deserialize_to_file as pt_deserialize_to_file,
     )
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
-
-    # Load custom ops after deepmd.pt import to avoid double registration
-    load_custom_ops()
 
     base_dir = os.path.dirname(__file__)
 
@@ -187,9 +183,9 @@ def main():
     # ============================================================
     # attn_layer=0 disables the attention layers, making the descriptor
     # a plain two-body embedding (se_e2_a-like) that is eligible for the
-    # NeighborGraph forward path (forward_lower_graph_exportable).
+    # ordinary graph export.
     # Config mirrors DPA1_CONFIG in
-    # source/tests/pt_expt/utils/test_graph_pt2_metadata.py
+    # source/tests/pt_expt/export/test_graph_pt2_metadata.py
     graph_config = {
         "type_map": ["O", "H"],
         "descriptor": {
@@ -304,7 +300,7 @@ def main():
 
     # ---- B.5  Sanity-check: graph .pt2 vs nlist reference ----
     # Both use the SAME weights; at non-binding sel the math is equivalent.
-    # Verifies that forward_lower_graph_exportable + edge_energy_deriv match
+    # Verifies that the traced graph and its edge derivatives match
     # the nlist forward for this concrete system.
     dp_graph = DeepPot(graph_pt2_path)
 
@@ -366,10 +362,13 @@ def main():
     aparam_vals = (np.arange(1, 13, dtype=np.float64) * 0.1).reshape(1, 6, 2)
 
     # ---- C.1  Independent nlist reference (same weights, dense path) ----
+    # This oracle is consumed only here, never by a C++/LAMMPS loader. Keep
+    # the full exported dense forward/derivatives without compiling an AOTI
+    # package; the graph aparam artifact below still exercises native AOTI.
     aparam_nlist_ref_pt2 = os.path.join(
-        base_dir, "deeppot_dpa1_graph_aparam_nlist_ref.pt2"
+        base_dir, "deeppot_dpa1_graph_aparam_nlist_ref.pte"
     )
-    print(f"Exporting reference nlist .pt2 to {aparam_nlist_ref_pt2} ...")  # noqa: T201
+    print(f"Exporting reference nlist .pte to {aparam_nlist_ref_pt2} ...")  # noqa: T201
     pt_expt_deserialize_to_file(
         aparam_nlist_ref_pt2,
         copy.deepcopy(data_a),

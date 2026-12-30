@@ -10,6 +10,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
@@ -24,30 +27,34 @@ from deepmd.dpmodel.common import (
     to_numpy_array,
     to_numpy_dtype,
 )
-from deepmd.dpmodel.utils import (
-    EmbeddingNet,
-    EnvMat,
-    NetworkCollection,
-    PairExcludeMask,
+from deepmd.dpmodel.compression.tables import (
+    DPTabulate,
+)
+from deepmd.dpmodel.compression.tabulate import (
     tabulate_fusion,
+    tabulate_points,
 )
-from deepmd.dpmodel.utils.env_mat_stat import (
-    EnvMatStatSe,
+from deepmd.dpmodel.neighbor.env_mat import (
+    EnvMat,
 )
-from deepmd.dpmodel.utils.seed import (
-    child_seed,
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
 )
-from deepmd.dpmodel.utils.update_sel import (
+from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
+from deepmd.dpmodel.nn.network import (
+    EmbeddingNet,
+    NetworkCollection,
+)
+from deepmd.dpmodel.nn.seed import (
+    child_seed,
+)
+from deepmd.dpmodel.stats.env_mat import (
+    EnvMatStatSe,
 )
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.tabulate_math import (
-    DPTabulate,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -134,6 +141,8 @@ class DescrptSeR(NativeOP, BaseDescriptor):
     """
 
     _update_sel_cls = UpdateSel
+    _tabulate_points = staticmethod(tabulate_points)
+    _rescale = 1.0 / 5.0
 
     def __init__(
         self,
@@ -240,6 +249,10 @@ class DescrptSeR(NativeOP, BaseDescriptor):
         """Returns the embedding (g2) dimension of this descriptor."""
         raise NotImplementedError
 
+    def get_rotation_dim(self) -> int:
+        """Radial invariants provide no rotation matrix."""
+        return 0
+
     def get_rcut(self) -> float:
         """Returns cutoff radius."""
         return self.rcut
@@ -249,7 +262,7 @@ class DescrptSeR(NativeOP, BaseDescriptor):
         return self.rcut_smth
 
     def get_sel(self) -> list[int]:
-        """Returns cutoff radius."""
+        """Return the neighbor capacity of each species."""
         return self.sel
 
     def mixed_types(self) -> bool:
@@ -524,12 +537,13 @@ class DescrptSeR(NativeOP, BaseDescriptor):
                 tr = rr[:, :, sec[tt] : sec[tt + 1], :]
                 tr = tr * xp.astype(mm[:, :, :, None], tr.dtype)
                 gg = self.cal_g(tr, tt)
-                gg = xp.mean(gg, axis=2)
-                # nf x nloc x ng x 1
-                xyz_scatter += gg * (self.sel[tt] / self.nnei)
+                # An empty block has a zero sum and no mean. Reducing it
+                # keeps the zero gradients of its embedding parameters.
+                width = self.sel[tt]
+                mean = xp.mean(gg, axis=2) if width else xp.sum(gg, axis=2)
+                xyz_scatter += mean * (width / self.nnei)
 
-        res_rescale = 1.0 / 5.0
-        res = xyz_scatter * res_rescale
+        res = xyz_scatter * self._rescale
         res = xp.reshape(res, (nf, nloc, ng))
         return res, None, None, None, ww
 

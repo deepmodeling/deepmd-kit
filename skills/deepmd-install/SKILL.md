@@ -80,15 +80,16 @@ requirements from the matching official page before execution.
 Use pip for a released Python package and optional packaged LAMMPS. Start from
 the backend tab in the official easy-install page:
 
-| Backend    | Minimal package shape                                                                      |
-| ---------- | ------------------------------------------------------------------------------------------ |
-| PyTorch    | Install the selected PyTorch build, then `deepmd-kit` or `deepmd-kit[torch]` as documented |
-| TensorFlow | `deepmd-kit[cpu]` for CPU or the documented GPU/CUDA extras                                |
-| JAX        | `deepmd-kit[jax]`, plus the documented JAX accelerator package                             |
-| Paddle     | Install the documented Paddle package first, then `deepmd-kit`                             |
+| Backend    | Minimal package shape                                                      |
+| ---------- | -------------------------------------------------------------------------- |
+| PyTorch    | Install the selected PyTorch build, then `deepmd-kit[torch]` as documented |
+| TensorFlow | `deepmd-kit[cpu]` for CPU or the documented GPU/CUDA extras                |
+| JAX        | `deepmd-kit[jax]`, plus the documented JAX accelerator package             |
+| Paddle     | Install the documented Paddle package first, then `deepmd-kit`             |
 
-Add `lmp` or `ipi` to the extras only when requested and supported by the
-selected backend and platform. Normalize the selected release tag to its
+Add `lmp`, `ipi`, or `nvalchemi` to the extras only when requested and supported
+by the selected backend and platform (`cu12` and `cu13` are mutually exclusive
+CUDA runtime extras). Normalize the selected release tag to its
 package version, for example `v3.1.3` to `3.1.3`, and append an exact `==`
 constraint to the DeePMD-kit requirement after any extras. Install through the
 absolute target Python:
@@ -216,6 +217,10 @@ LAMMPS, use a packaged `lmp` when it satisfies the request. Otherwise follow
 the matching built-in or plugin instructions after the C/C++ interface
 succeeds. Enable Kokkos only when the requested LAMMPS runtime requires it,
 and select the architecture supported by that exact LAMMPS/Kokkos source tree.
+For LAMMPS runs on several GPUs, build LAMMPS and the DeePMD-kit C/C++
+interface against the same CUDA-aware MPI library, such as Open MPI with UCX,
+and enable its CUDA support and select UCX at run time as the matching LAMMPS
+page describes.
 
 ## 4. Verify the requested interface
 
@@ -233,8 +238,10 @@ An installation is complete only after the requested public interface runs:
 1. For C/C++, confirm the installed headers/libraries, then load a built
    library or run a linked client so the platform loader resolves its dynamic
    dependencies.
-1. For LAMMPS, run the selected binary with `-h`, require the exact DeePMD pair
-   style needed by the model, and run a short documented example.
+1. For LAMMPS, run the selected binary with `-h`; in plugin mode, also list the
+   loaded plugins with the `plugin list` command, because `-h` shows only the
+   built-in styles. Require the exact DeePMD pair style needed by the model, and
+   run a short documented example.
 1. For Docker, perform all applicable checks inside the selected image.
 
 On failure, stop at the first failing check and read

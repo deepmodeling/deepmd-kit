@@ -11,10 +11,10 @@ from deepmd.dpmodel.descriptor import DescrptSeR as DPDescrptSeR
 from deepmd.pt_expt.descriptor.se_r import (
     DescrptSeR,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 
@@ -131,7 +131,7 @@ class TestDescrptSeR(TestCaseSingleFrameWithNlist):
 
     @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
     def test_compressed_forward(self, prec) -> None:
-        from deepmd.pt.cxx_op import (
+        from deepmd.pt_expt.runtime.cxx_op import (
             ENABLE_CUSTOMIZED_OP,
         )
 

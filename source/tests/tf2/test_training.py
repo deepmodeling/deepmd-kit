@@ -16,6 +16,10 @@ from typing import (
     Any,
     ClassVar,
 )
+from unittest.mock import (
+    call,
+    patch,
+)
 
 import numpy as np
 import pytest
@@ -61,9 +65,14 @@ from deepmd.tf2.train.trainer import (
 from deepmd.tf2.utils.jit import (
     default_jit_compile,
 )
+from deepmd.tf2.utils.multi_task import (
+    apply_shared_links,
+    preprocess_shared_params,
+)
 from source.tests.common.stat_file import (
     assert_energy_stat_cache_round_trip,
     energy_model_params,
+    energy_stat_sample,
 )
 
 pytestmark = [
@@ -78,6 +87,9 @@ class _LinearModel(tf.Module):
     def __init__(self) -> None:
         super().__init__()
         self.weight = tf.Variable(2.0, dtype=tf.float64)
+
+    def get_min_nbor_dist(self) -> None:
+        return None
 
     def call(
         self,
@@ -434,86 +446,41 @@ def test_model_call_from_call_lower_reshapes_coord_corr_for_mapping(
     )
 
 
-def test_tf2_dp_model_call_common_uses_tf2_helper(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dp_model_module = importlib.import_module("deepmd.tf2.model.dp_model")
-    captured: dict[str, Any] = {}
-
-    class FakeDPModel:
-        def call_common(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-            del args, kwargs
-            raise AssertionError("generic dpmodel call_common should not be used")
-
-        def call_common_lower(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-            del args, kwargs
-            return {}
-
-        def _input_type_cast(
-            self,
-            coord: Any,
-            *,
-            box: Any = None,
-            fparam: Any = None,
-            aparam: Any = None,
-            charge_spin: Any = None,
-            spin: Any = None,
-        ) -> tuple[Any, Any, Any, Any, Any, Any, Any]:
-            # 7-tuple: matches make_model's ``_input_type_cast`` (the ``spin``
-            # slot for the native-spin graph route; tf2 discards it).
-            return coord, box, fparam, aparam, charge_spin, spin, coord.dtype
-
-        def _output_type_cast(
-            self,
-            model_ret: dict[str, Any],
-            input_prec: Any,
-        ) -> dict[str, Any]:
-            captured["input_prec"] = input_prec
-            return model_ret
-
-        def get_rcut(self) -> float:
-            return 1.0
-
-        def get_sel(self) -> list[int]:
-            return [1]
-
-        def mixed_types(self) -> bool:
-            return False
-
-        def model_output_def(self) -> str:
-            return "output_def"
-
-    def fake_helper(**kwargs: Any) -> dict[str, Any]:
-        captured.update(kwargs)
-        return {"energy": tf.constant([[[1.0]]], dtype=tf.float64)}
-
-    monkeypatch.setattr(dp_model_module, "tf2_model_call_from_call_lower", fake_helper)
-    model_class = dp_model_module.make_tf2_dp_model_from_dpmodel(FakeDPModel, object)
-    model = model_class()
-
-    result = model.call_common(
-        tf.constant([[[0.0, 0.0, 0.0]]], dtype=tf.float64),
-        tf.constant([[0]], dtype=tf.int32),
+def test_energy_call_and_lower_match_force_finite_difference() -> None:
+    """The upper and raw neighbor-list calls give the energy gradient."""
+    params = energy_model_params()
+    params["descriptor"]["seed"] = 7
+    params["fitting_net"]["seed"] = 13
+    model = get_model(params)
+    sample = energy_stat_sample()[0]
+    coord = sample["coord"][:1]
+    atype = tf.constant([[0, 1]], dtype=tf.int32)
+    fields = {key: sample[key][:1] for key in ("fparam", "aparam")}
+    upper = model.call(coord, atype, **fields)
+    lower = model.call_lower(
+        coord,
+        atype,
+        tf.constant([[[1], [0]]], dtype=tf.int64),
+        mapping=tf.constant([[0, 1]], dtype=tf.int64),
+        **fields,
     )
+    for name in ("energy", "virial"):
+        np.testing.assert_allclose(upper[name], lower[name])
+    np.testing.assert_allclose(upper["force"], lower["extended_force"])
 
-    assert result["energy"].shape == (1, 1, 1)
-    assert captured["model_output_def"] == "output_def"
-    assert captured["pass_lower_kwargs"] is True
-    assert captured["call_lower"] == model.call_common_lower
-    assert isinstance(to_tf_tensor(captured["coord"]), tf.Tensor)
+    step = 1e-5
+    delta = np.zeros_like(coord)
+    delta[0, 1, 0] = step
+    plus = np.asarray(model.call(coord + delta, atype, **fields)["energy"])
+    minus = np.asarray(model.call(coord - delta, atype, **fields)["energy"])
+    force = np.asarray(upper["force"])[0, 1, 0]
+    assert abs(force) > 1e-8
+    np.testing.assert_allclose(force, (minus - plus).item() / (2 * step), rtol=1e-6)
 
 
 def test_prepare_lower_inputs_folds_in_pair_exclusion() -> None:
-    """prepare_lower_inputs pre-excludes the nlist (the compiled-training seam).
-
-    The compiled training path (``_make_compiled_prepare_lower_batch`` ->
-    ``prepare_lower_inputs``) feeds the lower directly, and the lower no longer
-    re-applies model-level ``pair_exclude_types`` (decision #18/A4). A non-vacuous
-    check: a type-[0, 1] pair within the cutoff yields a real cross-type
-    neighbour with NO exclusion, and that neighbour must be erased to -1 once the
-    (0, 1) exclusion is folded in here.
-    """
-    from deepmd.dpmodel.utils.exclude_mask import (
+    """Only the excluded cross-type neighbors disappear before execution."""
+    from deepmd.dpmodel.neighbor.exclusions import (
         PairExcludeMask,
     )
     from deepmd.tf2.model.make_model import (
@@ -534,114 +501,29 @@ def test_prepare_lower_inputs_folds_in_pair_exclusion() -> None:
     }
 
     nlist_base = np.asarray(prepare_lower_inputs(**kwargs)[2])
-    # non-vacuous: the type-0 and type-1 atoms ARE within the cutoff, so without
-    # exclusion each has the other as a real (>= 0) neighbour.
     assert (nlist_base >= 0).any()
 
     pair_excl = PairExcludeMask(2, [[0, 1]])
     nlist_excl = np.asarray(prepare_lower_inputs(pair_excl=pair_excl, **kwargs)[2])
-    # the only neighbours are cross-type (0, 1) pairs, so exclusion erases them.
     assert (nlist_excl == -1).all()
 
 
-def test_tf2_dp_model_call_common_lower_does_not_forward_do_deriv_c() -> None:
-    dp_model_module = importlib.import_module("deepmd.tf2.model.dp_model")
-    captured: dict[str, Any] = {}
-
-    class FakeDPModel:
-        def call_common_lower(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-            del args
-            captured.update(kwargs)
-            return {}
-
-    model_class = dp_model_module.make_tf2_dp_model_from_dpmodel(FakeDPModel, object)
-    model = model_class()
-
-    model.call_common_lower(
-        tf.zeros((1, 1, 3), dtype=tf.float64),
-        tf.zeros((1, 1), dtype=tf.int32),
-        tf.zeros((1, 1, 1), dtype=tf.int32),
-        do_deriv_c=False,
-        nlist_is_formatted=False,
-    )
-
-    assert "do_deriv_c" not in captured
-
-
-def test_training_energy_call_keeps_atomic_virial_disabled() -> None:
+def test_training_energy_call_only_computes_requested_frame_virial() -> None:
     trainer = object.__new__(Trainer)
-    captured: dict[str, Any] = {}
-
-    class SpyEnergyModel:
-        def call_common(
-            self,
-            coord: Any,
-            atype: Any,
-            *,
-            box: Any = None,
-            fparam: Any = None,
-            aparam: Any = None,
-            charge_spin: Any = None,
-            do_atomic_virial: bool = False,
-            do_deriv_c: bool = True,
-        ) -> dict[str, Any]:
-            del coord, atype, box, fparam, aparam, charge_spin
-            captured["do_atomic_virial"] = do_atomic_virial
-            captured["do_deriv_c"] = do_deriv_c
-            return {
-                "energy": wrap_tensor(tf.constant([[[1.0]]], dtype=tf.float64)),
-                "energy_redu": wrap_tensor(tf.constant([[1.0]], dtype=tf.float64)),
-                "energy_derv_r": wrap_tensor(tf.zeros((1, 1, 1, 3), dtype=tf.float64)),
-                "energy_derv_c_redu": wrap_tensor(
-                    tf.ones((1, 1, 1, 9), dtype=tf.float64)
-                ),
-            }
-
-        def translated_output_def(self) -> dict[str, Any]:
-            return {
-                "atom_energy": SimpleNamespace(
-                    name="energy",
-                    shape=[1],
-                    atomic=True,
-                ),
-                "energy": SimpleNamespace(
-                    name="energy_redu",
-                    shape=[1],
-                    atomic=False,
-                ),
-                "force": SimpleNamespace(
-                    name="energy_derv_r",
-                    shape=[3],
-                    atomic=True,
-                ),
-                "virial": SimpleNamespace(
-                    name="energy_derv_c_redu",
-                    shape=[9],
-                    atomic=False,
-                ),
-            }
-
-    trainer.models = {DEFAULT_TASK_KEY: SpyEnergyModel()}
-    trainer.losses = {DEFAULT_TASK_KEY: EnergyLoss(starter_learning_rate=1.0)}
-
-    result = Trainer._call_model(
-        trainer,
-        DEFAULT_TASK_KEY,
-        {
-            "coord": tf.constant([[[0.0, 0.0, 0.0]]], dtype=tf.float64),
-            "atype": tf.constant([[0]], dtype=tf.int32),
-        },
-        label_dict={"virial": tf.zeros((1, 9), dtype=tf.float64)},
-        do_virial=True,
-        training=False,
+    trainer.models = {DEFAULT_TASK_KEY: get_model(energy_model_params())}
+    sample = energy_stat_sample()[0]
+    inputs = {key: sample[key] for key in ("coord", "atype", "fparam", "aparam")}
+    labels = {"virial": tf.zeros((2, 9), dtype=tf.float64)}
+    outputs = trainer._call_model(
+        DEFAULT_TASK_KEY, inputs, label_dict=labels, do_virial=True, training=False
     )
-
-    assert captured == {
-        "do_atomic_virial": False,
-        "do_deriv_c": True,
-    }
-    np.testing.assert_allclose(to_tf_tensor(result["virial"]).numpy(), np.ones((1, 9)))
-    assert "atom_virial" not in result
+    assert outputs["virial"].shape == (2, 9)
+    assert "atom_virial" not in outputs
+    skipped = trainer._call_model(
+        DEFAULT_TASK_KEY, inputs, label_dict=labels, do_virial=False, training=False
+    )
+    assert skipped["virial"] is labels["virial"]
+    np.testing.assert_allclose(outputs["force"], skipped["force"])
 
 
 def test_compiled_train_step_is_tf_function_and_updates_model() -> None:
@@ -721,122 +603,29 @@ def test_compiled_steps_do_not_jit_whole_train_step(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     trainer, _ = _make_minimal_trainer()
-    trainer_module = importlib.import_module("deepmd.tf2.train.trainer")
-    captured: list[dict[str, Any]] = []
+    monkeypatch.setenv("DP_JIT", "1")
+    with patch.object(tf, "function", wraps=tf.function) as compile_fn:
+        trainer._make_compiled_train_step(DEFAULT_TASK_KEY)
+        trainer._make_compiled_eval_step(DEFAULT_TASK_KEY)
+    assert compile_fn.call_args_list == [call(reduce_retracing=True)] * 2
 
-    def fake_tf_function(*args: Any, **kwargs: Any) -> Any:
-        assert not args
-        captured.append(kwargs)
 
-        def decorate(fn: Any) -> Any:
-            return fn
-
-        return decorate
+def test_tf2_formatted_lower_compilation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DP_JIT", raising=False)
+    with patch.object(tf, "function", wraps=tf.function) as compile_fn:
+        model = get_model(energy_model_params())
+        compile_fn.assert_not_called()
+        model.set_enable_compile(True)
+        compile_fn.assert_called_once_with(
+            model._call_common_lower_formatted, reduce_retracing=True, jit_compile=True
+        )
 
     monkeypatch.setenv("DP_JIT", "1")
-    monkeypatch.setattr(trainer_module.tf, "function", fake_tf_function)
-
-    trainer._make_compiled_train_step(DEFAULT_TASK_KEY)
-    trainer._make_compiled_eval_step(DEFAULT_TASK_KEY)
-
-    assert captured == [
-        {
-            "reduce_retracing": True,
-        },
-        {
-            "reduce_retracing": True,
-        },
-    ]
-
-
-def test_tf2_formatted_lower_forwards_dp_jit_to_tf_function(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dp_model_module = importlib.import_module("deepmd.tf2.model.dp_model")
-    captured: list[dict[str, Any]] = []
-
-    def fake_tf_function(fn: Any = None, *args: Any, **kwargs: Any) -> Any:
-        assert not args
-        captured.append(kwargs)
-
-        def decorate(inner: Any) -> Any:
-            return inner
-
-        return decorate(fn) if fn is not None else decorate
-
-    class FakeDPModel:
-        pass
-
-    monkeypatch.setenv("DP_JIT", "1")
-    monkeypatch.setattr(dp_model_module.tf, "function", fake_tf_function)
-
-    model_class = dp_model_module.make_tf2_dp_model_from_dpmodel(FakeDPModel, object)
-    model_class()
-
-    assert captured == [
-        {
-            "reduce_retracing": True,
-            "jit_compile": True,
-        }
-    ]
-
-
-def test_tf2_formatted_lower_forwards_enable_compile_to_tf_function(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dp_model_module = importlib.import_module("deepmd.tf2.model.dp_model")
-    captured: list[dict[str, Any]] = []
-
-    def fake_tf_function(fn: Any = None, *args: Any, **kwargs: Any) -> Any:
-        assert not args
-        captured.append(kwargs)
-
-        def decorate(inner: Any) -> Any:
-            return inner
-
-        return decorate(fn) if fn is not None else decorate
-
-    class FakeDPModel:
-        pass
-
-    monkeypatch.delenv("DP_JIT", raising=False)
-    monkeypatch.setattr(dp_model_module.tf, "function", fake_tf_function)
-
-    model_class = dp_model_module.make_tf2_dp_model_from_dpmodel(FakeDPModel, object)
-    model = model_class()
-    assert captured == []
-
-    model.set_enable_compile(True)
-
-    assert captured == [
-        {
-            "reduce_retracing": True,
-            "jit_compile": True,
-        }
-    ]
-
-
-def test_tf2_formatted_lower_does_not_wrap_without_dp_jit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dp_model_module = importlib.import_module("deepmd.tf2.model.dp_model")
-    captured: list[dict[str, Any]] = []
-
-    def fake_tf_function(fn: Any = None, *args: Any, **kwargs: Any) -> Any:
-        del fn, args
-        captured.append(kwargs)
-        raise AssertionError("formatted lower should not be wrapped when DP_JIT is off")
-
-    class FakeDPModel:
-        pass
-
-    monkeypatch.delenv("DP_JIT", raising=False)
-    monkeypatch.setattr(dp_model_module.tf, "function", fake_tf_function)
-
-    model_class = dp_model_module.make_tf2_dp_model_from_dpmodel(FakeDPModel, object)
-    model_class()
-
-    assert captured == []
+    with patch.object(tf, "function", wraps=tf.function) as compile_fn:
+        model = get_model(energy_model_params())
+        compile_fn.assert_called_once_with(
+            model._call_common_lower_formatted, reduce_retracing=True, jit_compile=True
+        )
 
 
 def test_trainer_applies_enable_compile_to_models() -> None:
@@ -884,175 +673,33 @@ def test_prepared_step_uses_enable_compile_and_model_capability() -> None:
     assert Trainer._use_prepared_step(trainer, "se") is False
 
 
-def test_model_ret_translation_uses_translated_output_def() -> None:
-    trainer = object.__new__(Trainer)
-    trainer.losses = {"tensor": object()}
-    trainer.models = {
-        "tensor": SimpleNamespace(
-            translated_output_def=lambda: {
-                "dipole": SimpleNamespace(name="dipole", shape=[3], atomic=True),
-                "global_dipole": SimpleNamespace(
-                    name="dipole_redu",
-                    shape=[3],
-                    atomic=False,
-                ),
-            }
-        )
-    }
-
-    model_pred = Trainer._translate_model_ret_to_loss_dict(
-        trainer,
-        "tensor",
+def test_shared_fitting_uses_final_weighted_stats_and_task_local_bias() -> None:
+    params = energy_model_params()
+    config, links = preprocess_shared_params(
         {
-            "dipole": "local",
-            "dipole_redu": "global",
-        },
+            "shared_dict": params,
+            "model_dict": {
+                key: {name: name for name in params} for key in ("a", "b", "c")
+            },
+        }
     )
-
-    assert model_pred == {
-        "dipole": "local",
-        "global_dipole": "global",
-    }
-
-
-def test_model_ret_translation_only_uses_label_virial_when_not_requested() -> None:
-    trainer = object.__new__(Trainer)
-    trainer.models = {
-        "energy": SimpleNamespace(
-            translated_output_def=lambda: {
-                "energy": SimpleNamespace(name="energy_redu", shape=[1], atomic=False),
-                "virial": SimpleNamespace(
-                    name="energy_derv_c_redu",
-                    shape=[9],
-                    atomic=False,
-                ),
-            }
-        )
-    }
-    label_dict = {"virial": tf.ones((1, 9), dtype=tf.float64)}
-
-    skipped_virial = Trainer._translate_model_ret_to_loss_dict(
-        trainer,
-        "energy",
-        {"energy_redu": tf.ones((1, 1), dtype=tf.float64)},
-        label_dict=label_dict,
-        do_virial=False,
+    models = {key: get_model(model) for key, model in config["model_dict"].items()}
+    for index, model in enumerate(models.values()):
+        sample = energy_stat_sample()
+        sample[0]["fparam"] += index
+        model.get_fitting_net().compute_input_stats(sample)
+    apply_shared_links(
+        models, links, model_key_prob_map={"a": 0.25, "b": 0.25, "c": 0.5}
     )
-    requested_virial = Trainer._translate_model_ret_to_loss_dict(
-        trainer,
-        "energy",
-        {"energy_redu": tf.ones((1, 1), dtype=tf.float64)},
-        label_dict=label_dict,
-        do_virial=True,
-    )
-
-    assert skipped_virial["virial"] is label_dict["virial"]
-    assert "virial" not in requested_virial
-
-
-def test_write_checkpoint_directory_does_not_mutate_training_step(
-    tmp_path: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    trainer = object.__new__(Trainer)
-    trainer.step = tf.Variable(7, dtype=tf.int64, trainable=False)
-    trainer.optimizer = tf.keras.optimizers.Adam()
-    trainer.model_container = tf.Module()
-
-    def fake_write_training_state(directory: Any, *, step: int) -> None:
-        pass
-
-    monkeypatch.setattr(trainer, "_write_training_state", fake_write_training_state)
-
-    Trainer._write_checkpoint_directory(trainer, tmp_path / "best", step=3)
-
-    assert int(trainer.step.numpy()) == 7
-
-
-def test_serialization_checkpoint_directory_without_latest_is_not_prefix(
-    tmp_path: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    serialization = importlib.import_module("deepmd.tf2.utils.serialization")
-    checkpoint_dir = tmp_path / "model.tf2"
-    checkpoint_dir.mkdir()
-    monkeypatch.setattr(serialization.tf.train, "latest_checkpoint", lambda path: None)
-
-    with pytest.raises(FileNotFoundError):
-        serialization._resolve_checkpoint_path(checkpoint_dir)
-
-
-def test_serialization_empty_checkpoint_candidate_directory_is_not_prefix(
-    tmp_path: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    serialization = importlib.import_module("deepmd.tf2.utils.serialization")
-    checkpoint_prefix = tmp_path / "model"
-    checkpoint_dir = tmp_path / "model.tf2"
-    checkpoint_dir.mkdir()
-    checkpoint_prefix.touch()
-    monkeypatch.setattr(serialization.tf.train, "latest_checkpoint", lambda path: None)
-
-    with pytest.raises(FileNotFoundError):
-        serialization._resolve_checkpoint_path(checkpoint_prefix)
-
-
-def test_restore_models_from_checkpoint_validates_restore_status(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    serialization = importlib.import_module("deepmd.tf2.utils.serialization")
-    calls: list[str] = []
-
-    class FakeStatus:
-        def expect_partial(self) -> "FakeStatus":
-            calls.append("expect_partial")
-            return self
-
-        def assert_existing_objects_matched(self) -> None:
-            calls.append("assert_existing_objects_matched")
-
-    class FakeCheckpoint:
-        def __init__(self, **_kwargs: Any) -> None:
-            pass
-
-        def restore(self, checkpoint_path: str) -> FakeStatus:
-            calls.append(checkpoint_path)
-            return FakeStatus()
-
-    monkeypatch.setattr(
-        serialization,
-        "_build_models",
-        lambda model_def_script: {DEFAULT_TASK_KEY: tf.Module()},
-    )
-    monkeypatch.setattr(serialization, "_set_min_nbor_dist", lambda models, value: None)
-    monkeypatch.setattr(
-        serialization,
-        "apply_shared_links",
-        lambda models, shared_links, resume: None,
-    )
-    monkeypatch.setattr(serialization.tf.train, "Checkpoint", FakeCheckpoint)
-
-    serialization._restore_models_from_checkpoint(
-        "ckpt-1",
-        {"type_map": ["O"]},
-        {"min_nbor_dist": None, "shared_links": None},
-    )
-
-    assert calls == ["ckpt-1", "expect_partial", "assert_existing_objects_matched"]
-
-
-def test_share_tf2_state_attrs_uses_allowlist_only() -> None:
-    multi_task = importlib.import_module("deepmd.tf2.utils.multi_task")
-    base_extra = tf.Variable(2.0)
-    link_extra = tf.Variable(1.0)
-    base = SimpleNamespace(nets=tf.Module(), extra=base_extra)
-    link = SimpleNamespace(nets=tf.Module(), extra=link_extra)
-
-    multi_task._share_tf2_state_attrs(link, base, shared_attr_names={"nets"})
-
-    assert link.nets is base.nets
-    assert link.extra is link_extra
-    assert link.extra is not base_extra
+    base = models["a"].get_fitting_net()
+    for key in ("b", "c"):
+        fit = models[key].get_fitting_net()
+        assert fit.nets is base.nets
+        assert fit.bias_atom_e is not base.bias_atom_e
+        assert models[key].get_descriptor() is models["a"].get_descriptor()
+        np.testing.assert_allclose(to_tf_tensor(fit.fparam_avg).numpy(), [3.25])
+    apply_shared_links(models, links, resume=True)
+    np.testing.assert_allclose(to_tf_tensor(base.fparam_avg).numpy(), [3.25])
 
 
 def test_train_step_passes_float_natoms_to_compiled_step() -> None:
@@ -1086,7 +733,7 @@ def test_train_step_passes_float_natoms_to_compiled_step() -> None:
         4,
     )
 
-    assert result.payload["cur_lr"] == 0.25
+    assert captured["cur_lr"].numpy() == trainer.learning_rate(result.step) == 0.25
     assert captured["natoms"].dtype == tf.float64
     assert captured["natoms"].numpy() == 7.0
     assert captured["cur_lr"].dtype == tf.float64

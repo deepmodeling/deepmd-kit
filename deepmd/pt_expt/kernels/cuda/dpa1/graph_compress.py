@@ -2,7 +2,7 @@
 """Bindings for the fused DPA1 compressed graph-lower descriptor operator.
 
 The CUDA operator ``deepmd::dpa1_graph_compress`` (see
-``source/op/pt/dpa1_graph_compress.cu``) evaluates the geo-compressed,
+``source/op/pt/dpa1/graph_compress.cu``) evaluates the geo-compressed,
 attention-free strip descriptor from the flat edge stream -- environment matrix,
 quintic spline table lookup of the geometric embedding, the precomputed strip
 type-pair gate, moment reduction and the ``G^T G`` contraction -- in two mega
@@ -40,8 +40,8 @@ __all__ = [
     "op_available",
 ]
 
-# Instantiated table widths in dpa1_graph_compress.cu; each divides the 256
-# threads per block, so the moment walk splits channels evenly. An arbitrary
+# Each width in dpa1/graph_compress_launch.h divides the 256 threads per
+# block, so the moment walk splits channels evenly. An arbitrary
 # ``ng`` is served by the smallest width that is at least ``ng``, zero-padding
 # the spline table and the type-pair gate so the extra channels contribute
 # nothing, and slicing them off the descriptor.
@@ -69,6 +69,10 @@ def ef_op_available() -> bool:
     """Whether all operators required by the fused inference assembly are loaded."""
     return (
         op_available()
+        and isinstance(
+            getattr(torch.ops.deepmd, "_dpa1_compressed_force", None),
+            torch._ops.OpOverloadPacket,
+        )
         and isinstance(
             getattr(torch.ops.deepmd, "graph_fitting", None),
             torch._ops.OpOverloadPacket,
@@ -451,8 +455,7 @@ def _cpu_env_and_gg(
     neighbor-axis reduction.
     """
     ev = edge_vec.to(torch.float32)
-    src, dst = edge_index[0], edge_index[1]
-    center_type = atype[dst]
+    center_type = atype[edge_index[1]]
     length = ev.norm(dim=-1, keepdim=True)
     length = length + (~edge_mask[:, None]).to(length.dtype)
     q = length + protection
@@ -677,6 +680,81 @@ def _cpu_backward(
     return d_ev.to(edge_vec.dtype)
 
 
+def _force_fake(
+    edge_vec: torch.Tensor,
+    n_node: torch.Tensor,
+    node_capacity: int,
+    do_atomic_virial: bool,
+    *args: Any,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        edge_vec.new_empty(node_capacity, 3),
+        edge_vec.new_empty(n_node.shape[0], 3, 3),
+        edge_vec.new_empty(node_capacity if do_atomic_virial else 0, 3, 3),
+    )
+
+
+def _force_cpu(
+    edge_vec: torch.Tensor,
+    n_node: torch.Tensor,
+    node_capacity: int,
+    do_atomic_virial: bool,
+    seed: torch.Tensor,
+    saved: torch.Tensor,
+    weights: list[torch.Tensor],
+    biases: list[torch.Tensor],
+    residuals: list[int],
+    head: torch.Tensor,
+    activation: int,
+    moment: torch.Tensor,
+    edge_index: torch.Tensor,
+    edge_mask: torch.Tensor | None,
+    destination_order: torch.Tensor | None,
+    destination_row_ptr: torch.Tensor,
+    source_order: torch.Tensor,
+    source_row_ptr: torch.Tensor,
+    *parameters: Any,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Evaluate the frozen reverse pass on the CPU sample used at export."""
+    if edge_mask is None:
+        from deepmd.pt_expt.neighbor.canonical_graph import (
+            canonical_cpu_topology,
+        )
+
+        edge_index, edge_mask, destination_order = canonical_cpu_topology(
+            edge_index, destination_row_ptr
+        )
+    gradient = torch.ops.deepmd.graph_fitting_backward(
+        seed, saved, weights, biases, residuals, head, activation
+    )
+    edge_gradient = torch.ops.deepmd.dpa1_graph_compress_backward(
+        gradient,
+        None,
+        moment,
+        edge_vec,
+        edge_index,
+        edge_mask,
+        destination_order,
+        destination_row_ptr,
+        *parameters,
+    )
+    force, atomic, virial, _ = torch.ops.deepmd.edge_force_virial(
+        edge_gradient,
+        edge_vec,
+        edge_index,
+        edge_mask,
+        destination_order,
+        destination_row_ptr,
+        source_order,
+        source_row_ptr,
+        n_node,
+        edge_vec.new_empty(0),
+        node_capacity,
+        do_atomic_virial,
+    )
+    return force, virial, atomic
+
+
 # ======================================================================
 # Registration and the public wrapper
 # ======================================================================
@@ -699,6 +777,8 @@ def ensure_registered() -> None:
     _cpu_library = torch.library.Library("deepmd", "IMPL")
     _cpu_library.impl("dpa1_graph_compress", _cpu_forward, "CPU")
     _cpu_library.impl("dpa1_graph_compress_backward", _cpu_backward, "CPU")
+    torch.library.register_fake("deepmd::_dpa1_compressed_force")(_force_fake)
+    _cpu_library.impl("_dpa1_compressed_force", _force_cpu, "CPU")
 
 
 def dpa1_graph_compress(
@@ -706,6 +786,7 @@ def dpa1_graph_compress(
     graph: Any,
     atype: torch.Tensor,
     type_embedding: torch.Tensor,
+    write_rotation: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Evaluate the fused geo-compressed DPA1 strip descriptor from the edge stream.
 
@@ -727,6 +808,8 @@ def dpa1_graph_compress(
         Flat node atom types with shape (N,), int64.
     type_embedding : torch.Tensor
         Type embedding table with shape (ntypes + 1, tebd_dim), fp32.
+    write_rotation : bool
+        Whether to materialize the equivariant rotation output.
 
     Returns
     -------
@@ -785,7 +868,7 @@ def dpa1_graph_compress(
         gate_table,
         int(se.type_one_side),
         int(desc.concat_output_tebd),
-        1,
+        int(write_rotation),
         int(se.smooth),
         int(se.axis_neuron),
         bool(graph.destination_sorted),
@@ -827,15 +910,11 @@ def dpa1_graph_compress_energy_force(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Evaluate compressed DPA1 energy, force, and virial without autograd.
 
-    The descriptor forward/backward and force assembly remain explicit custom
-    operators in the exported graph. The fitting forward/backward is evaluated
-    between them, so force is returned as a value and no autograd tape is
-    retained. Destination/source CSR tensors are part of the graph contract and
-    are reused by both descriptor and force kernels. A graph marked
-    ``destination_sorted`` selects direct destination-major addressing; edge
-    masks remain authoritative in both addressing modes. This inference-only
-    path suppresses the unused rotation output, and fitting backward does not
-    retain the descriptor after its last value use.
+    The descriptor and fitting forward passes provide the energy and the
+    saved tensors of the reverse pass. One operator owns the whole reverse
+    pass so a frozen session can omit it on an energy-only submission.
+    Compact graphs carry the source words and an implicit destination order.
+    Ordinary graphs retain the edge mask even in destination-major order.
 
     Parameters
     ----------
@@ -845,10 +924,8 @@ def dpa1_graph_compress_energy_force(
     fit : EnergyFittingNet
         The pt_expt fitting module (see
         :func:`~deepmd.pt_expt.kernels.graph_fitting.fitting_eligible`).
-    graph : NeighborGraph
-        The lowered neighbor graph (``edge_vec``, ``edge_index``, ``edge_mask``,
-        ``n_node``) with destination/source CSR. ``destination_sorted`` must be
-        true only when ``destination_order`` is the identity permutation.
+    graph : NeighborGraph or CanonicalGraph
+        Edge stream with destination and source CSR views.
     atype : torch.Tensor
         Flat node atom types with shape (N,), int64.
     type_embedding : torch.Tensor
@@ -875,20 +952,27 @@ def dpa1_graph_compress_energy_force(
     atom_virial : torch.Tensor
         Per-atom virial with shape (N, 3, 3) when requested, else empty (0, 3, 3).
     """
-    from deepmd.pt_expt.kernels.edge_force_virial import (
-        edge_force_virial,
+    from torch.fx.experimental.proxy_tensor import (
+        disable_proxy_modes_tracing,
     )
+
     from deepmd.pt_expt.kernels.edge_force_virial import (
-        ensure_registered as ensure_force_registered,
+        frame_scalar_sum,
     )
     from deepmd.pt_expt.kernels.graph_fitting import (
         ensure_registered as ensure_fitting_registered,
     )
+    from deepmd.pt_expt.kernels.graph_fitting import (
+        fitting_operator_arguments,
+    )
+    from deepmd.pt_expt.neighbor.canonical_graph import (
+        CanonicalGraph,
+    )
 
     ensure_registered()
     ensure_fitting_registered()
-    ensure_force_registered()
-    if (
+    compact = isinstance(graph, CanonicalGraph)
+    if not compact and (
         graph.destination_order is None
         or graph.destination_row_ptr is None
         or graph.source_order is None
@@ -898,62 +982,57 @@ def dpa1_graph_compress_energy_force(
             "compressed DPA1 inference requires destination/source CSR topology"
         )
     se = desc.se_atten
-    compress_data = desc.compress_data[0].contiguous()
-    gate_table = desc.type_embd_data.contiguous()
-    edge_vec = graph.edge_vec.to(compress_data.dtype).contiguous()
-    # Scalar spline metadata baked as constants (see dpa1_graph_compress), read
-    # with proxy tracing disabled so make_fx bakes plain floats.
-    from torch.fx.experimental.proxy_tensor import (
-        disable_proxy_modes_tracing,
-    )
-
-    with disable_proxy_modes_tracing():
-        lower, upper, table_max, stride0, stride1 = (
-            float(x) for x in desc.compress_info[0].tolist()[:5]
-        )
-    inverse_stddev = torch.reciprocal(se.stddev[:, 0, :]).contiguous()
-    degree_gain = (
+    table = desc.compress_data[0].contiguous()
+    edge_vec = graph.edge_vec.to(table.dtype).contiguous()
+    edge_index = graph.source if compact else graph.edge_index.contiguous()
+    edge_mask = None if compact else graph.edge_mask.contiguous()
+    destination_order = None if compact else graph.destination_order.contiguous()
+    destination_sorted = compact or bool(graph.destination_sorted)
+    destination_row_ptr = graph.destination_row_ptr.contiguous()
+    atype = atype.contiguous()
+    statistics = (
+        se.mean[:, 0, :].contiguous(),
+        torch.reciprocal(se.stddev[:, 0, :]).contiguous(),
         se.adam_degree_gain_raw.to(torch.float32).contiguous()
         if se.adam_degree_gain_raw is not None
-        else compress_data.new_empty(0)
-    )
-    descriptor, _rotation, moment = torch.ops.deepmd.dpa1_graph_compress(
-        edge_vec,
-        graph.edge_index.contiguous(),
-        graph.edge_mask.contiguous(),
-        graph.destination_order.contiguous(),
-        graph.destination_row_ptr.contiguous(),
-        atype.contiguous(),
-        type_embedding.contiguous(),
-        se.mean[:, 0, :].contiguous(),
-        inverse_stddev,
-        degree_gain,
-        compress_data,
-        gate_table,
+        else table.new_empty(0),
+        table,
+        desc.type_embd_data.contiguous(),
         int(se.type_one_side),
-        int(desc.concat_output_tebd),
-        0,
-        int(se.smooth),
-        int(se.axis_neuron),
-        bool(graph.destination_sorted),
-        lower,
-        upper,
-        table_max,
-        stride0,
-        stride1,
+    )
+    # The spline grid is constant at export. Only tensors enter proxy tracing.
+    with disable_proxy_modes_tracing():
+        grid = tuple(float(x) for x in desc.compress_info[0].tolist()[:5])
+    geometry = (
+        *grid,
         float(se.rcut),
         float(se.rcut_smth),
         float(se.env_protection),
         float(se.nnei),
+    )
+    forward = (
+        torch.ops.deepmd.dpa1_canonical_compress
+        if compact
+        else torch.ops.deepmd.dpa1_graph_compress
+    )
+    descriptor, _rotation, moment = forward(
+        edge_vec,
+        edge_index,
+        *(() if compact else (edge_mask, destination_order)),
+        destination_row_ptr,
+        atype,
+        type_embedding.contiguous(),
+        *statistics,
+        int(desc.concat_output_tebd),
+        0,
+        int(se.smooth),
+        int(se.axis_neuron),
+        *(() if compact else (destination_sorted,)),
+        *geometry,
         (int(se.lmax) + 1) ** 2,
     )
-    from deepmd.pt_expt.kernels.graph_fitting import (
-        fitting_operator_arguments,
-    )
-
     network = fitting_operator_arguments(fit)
-    atom_bias = atom_bias.to(torch.float64).contiguous()
-    atom_energy_raw, fitting_saved = torch.ops.deepmd.graph_fitting(
+    atom_energy_raw, saved = torch.ops.deepmd.graph_fitting(
         descriptor,
         atype,
         network.weights,
@@ -961,69 +1040,37 @@ def dpa1_graph_compress_energy_force(
         network.residuals,
         network.head_weight,
         network.head_bias,
-        atom_bias,
+        atom_bias.to(torch.float64).contiguous(),
         network.activation,
     )
-    owned = ownership[:, None].to(atom_energy_raw.dtype)
-    energy_seed = owned
-    atom_energy = atom_energy_raw * owned
-    from deepmd.pt_expt.kernels.edge_force_virial import (
-        frame_scalar_sum,
-    )
-
-    energy = frame_scalar_sum(atom_energy, graph.n_node)
     del descriptor
-    descriptor_gradient = torch.ops.deepmd.graph_fitting_backward(
-        energy_seed,
-        fitting_saved,
+    seed = ownership[:, None].to(atom_energy_raw.dtype)
+    atom_energy = atom_energy_raw * seed
+    energy = frame_scalar_sum(atom_energy, graph.n_node)
+    force, virial, atom_virial = torch.ops.deepmd._dpa1_compressed_force(
+        edge_vec,
+        graph.n_node,
+        node_capacity,
+        do_atomic_virial,
+        seed,
+        saved,
         network.weights,
         network.biases,
         network.residuals,
         network.head_weight,
         network.activation,
-    )
-    del fitting_saved
-    edge_gradient = torch.ops.deepmd.dpa1_graph_compress_backward(
-        descriptor_gradient,
-        None,
         moment,
-        edge_vec,
-        graph.edge_index,
-        graph.edge_mask,
-        graph.destination_order,
-        graph.destination_row_ptr,
-        atype,
-        se.mean[:, 0, :].contiguous(),
-        inverse_stddev,
-        degree_gain,
-        compress_data,
-        gate_table,
-        int(se.type_one_side),
-        int(se.smooth),
-        int(se.axis_neuron),
-        bool(graph.destination_sorted),
-        lower,
-        upper,
-        table_max,
-        stride0,
-        stride1,
-        float(se.rcut),
-        float(se.rcut_smth),
-        float(se.env_protection),
-        float(se.nnei),
-    )
-    force, atom_virial, virial, _ = edge_force_virial(
-        edge_gradient,
-        edge_vec,
-        graph.edge_index,
-        graph.edge_mask,
-        graph.destination_order,
-        graph.destination_row_ptr,
+        edge_index,
+        edge_mask,
+        destination_order,
+        destination_row_ptr,
         graph.source_order,
         graph.source_row_ptr,
-        graph.n_node,
-        edge_vec.new_empty(0),
-        node_capacity,
-        do_atomic_virial,
+        atype,
+        *statistics,
+        int(se.smooth),
+        int(se.axis_neuron),
+        destination_sorted,
+        *geometry,
     )
     return energy, atom_energy, force, virial, atom_virial

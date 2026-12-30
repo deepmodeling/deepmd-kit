@@ -11,6 +11,9 @@ from pathlib import (
     Path,
 )
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.pd.loss import (
     EnergyHessianStdLoss,
     EnergyStdLoss,
@@ -24,9 +27,6 @@ from deepmd.pd.utils.dataset import (
 )
 from deepmd.tf.loss.ener import (
     EnerStdLoss,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 from ..seed import (

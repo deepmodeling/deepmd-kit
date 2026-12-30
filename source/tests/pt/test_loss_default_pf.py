@@ -9,6 +9,9 @@ from pathlib import (
 import numpy as np
 import torch
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.pt.loss import (
     EnergyStdLoss,
 )
@@ -18,9 +21,6 @@ from deepmd.pt.utils import (
 )
 from deepmd.pt.utils.dataset import (
     DeepmdDataSetForLoader,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 from ..seed import (

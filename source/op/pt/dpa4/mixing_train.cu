@@ -39,12 +39,11 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#include <mutex>
 #include <tuple>
-#include <unordered_map>
 #include <vector>
 
 #include "sezm_train_ops.cuh"
+#include "train/cublaslt_train.h"
 
 namespace {
 
@@ -474,67 +473,42 @@ __global__ void mixing_entry_bwd_kernel(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Weight-gradient contraction C[b] = A[b]^T B[b] through cublasLt, or the
-// corresponding in-place accumulation when C already carries another route.
-//
-// The contraction reduces over the edge count, which dwarfs the output tile
-// (e.g. 384x384 over K ~ 1e4); served without workspace, the library
-// heuristic degrades to percent-level kernels for such shapes, while its
-// top choice with ample workspace is a split-K algorithm within a factor
-// ~1.5 of the traffic bound. The top candidates are timed once and cached per
-// shape, output mode and process.
-// ---------------------------------------------------------------------------
-struct LtShapeKey {
-  int m, n, lda, ldb, batch;
-  long k, sa, sb;
-  int dtype;
-  bool accumulate;
-  bool operator==(const LtShapeKey& o) const {
-    return m == o.m && n == o.n && lda == o.lda && ldb == o.ldb &&
-           batch == o.batch && k == o.k && sa == o.sa && sb == o.sb &&
-           dtype == o.dtype && accumulate == o.accumulate;
-  }
-};
+using deepmd::training::kLtWorkspaceBytes;
 
-struct LtShapeKeyHash {
-  size_t operator()(const LtShapeKey& s) const {
-    size_t h = (size_t)s.m;
-    for (long v : {(long)s.n, (long)s.lda, (long)s.ldb, (long)s.batch, s.k,
-                   s.sa, s.sb, (long)s.dtype, (long)s.accumulate}) {
-      h = h * 1000003u + (size_t)v;
-    }
-    return h;
-  }
-};
-
-constexpr size_t kLtWorkspaceBytes = 32u << 20;
-
-struct LtBmmKey {
-  long m, n, k;
-  int lda, ldb, ldc, ldd, batch;
-  long sa, sb, sc, sd;
-  int dtype;
-  bool trans_b, add;
-  bool operator==(const LtBmmKey& o) const {
-    return m == o.m && n == o.n && k == o.k && lda == o.lda && ldb == o.ldb &&
-           ldc == o.ldc && ldd == o.ldd && batch == o.batch && sa == o.sa &&
-           sb == o.sb && sc == o.sc && sd == o.sd && dtype == o.dtype &&
-           trans_b == o.trans_b && add == o.add;
-  }
-};
-
-struct LtBmmKeyHash {
-  size_t operator()(const LtBmmKey& s) const {
-    size_t h = (size_t)s.m;
-    for (long v : {s.n, s.k, (long)s.lda, (long)s.ldb, (long)s.ldc, (long)s.ldd,
-                   (long)s.batch, s.sa, s.sb, s.sc, s.sd, (long)s.dtype,
-                   (long)s.trans_b, (long)s.add}) {
-      h = h * 1000003u + (size_t)v;
-    }
-    return h;
-  }
-};
+void lt_contract(const at::Tensor& a,
+                 const at::Tensor& b,
+                 const at::Tensor& c,
+                 at::Tensor& d,
+                 const at::Tensor& workspace,
+                 cudaStream_t stream,
+                 bool transpose_a,
+                 bool accumulate) {
+  using namespace deepmd::training::lt;
+  const bool transpose_b = b.stride(2) != 1;
+  const auto dtype =
+      a.scalar_type() == at::kBFloat16 ? CUDA_R_16BF : CUDA_R_32F;
+  const Product product{d.size(1),
+                        d.size(2),
+                        b.size(1),
+                        d.size(0),
+                        {a.stride(1), a.stride(0)},
+                        {b.stride(transpose_b ? 2 : 1), b.stride(0)},
+                        {c.stride(1), c.stride(0)},
+                        {d.stride(1), d.stride(0)},
+                        dtype,
+                        dtype,
+                        CUBLAS_COMPUTE_32F,
+                        transpose_a,
+                        transpose_b,
+                        accumulate};
+  multiply(deepmd::training::current_lt_handle(), a.get_device(), stream,
+           workspace.data_ptr(), product, a.const_data_ptr(),
+           b.const_data_ptr(), c.const_data_ptr(), d.data_ptr(),
+           [&](auto trial) {
+             auto temp = at::empty_strided(d.sizes(), d.strides(), d.options());
+             trial(temp.data_ptr(), kLtWorkspaceBytes);
+           });
+}
 
 // D = A B, or D = C + A B when C is defined. The logical matrices are
 // row-major batches. A, C and D may be column blocks of a wider ROW buffer;
@@ -547,17 +521,20 @@ void lt_block_bmm(const at::Tensor& A,
                   at::Tensor& D,
                   const at::Tensor& workspace,
                   cudaStream_t stream) {
-  static std::mutex mu;
-  static std::unordered_map<LtBmmKey, cublasLtMatmulHeuristicResult_t,
-                            LtBmmKeyHash>
-      algo_cache;
-  static cublasLtHandle_t handle = [] {
-    cublasLtHandle_t h;
-    TORCH_CHECK(cublasLtCreate(&h) == CUBLAS_STATUS_SUCCESS,
-                "cublasLtCreate failed");
-    return h;
-  }();
-
+  // Reflection-preserving order blocks share one weight between two
+  // independent component stripes. Views retain the producer's row stride.
+  if (A.size(2) == 2 * B.size(1)) {
+    TORCH_INTERNAL_ASSERT(D.size(2) == 2 * B.size(2));
+    for (int sign = 0; sign < 2; ++sign) {
+      auto input = A.slice(2, sign * B.size(1), (sign + 1) * B.size(1));
+      auto output = D.slice(2, sign * B.size(2), (sign + 1) * B.size(2));
+      auto residual = C.defined()
+                          ? C.slice(2, sign * B.size(2), (sign + 1) * B.size(2))
+                          : at::Tensor();
+      lt_block_bmm(input, B, residual, output, workspace, stream);
+    }
+    return;
+  }
   const bool add = C.defined();
   if (A.scalar_type() == at::kDouble) {
     if (add) {
@@ -572,147 +549,7 @@ void lt_block_bmm(const at::Tensor& A,
   TORCH_INTERNAL_ASSERT(A.stride(2) == 1 && D.stride(2) == 1);
   TORCH_INTERNAL_ASSERT(!add || C.stride(2) == 1);
   TORCH_INTERNAL_ASSERT(B.stride(2) == 1 || B.stride(1) == 1);
-  const int batch = (int)A.size(0);
-  const long m = A.size(1);
-  const long k = A.size(2);
-  const long n = B.size(2);
-  const bool trans_b = B.stride(2) != 1;
-  const int ldb = (int)(trans_b ? B.stride(2) : B.stride(1));
-  const at::Tensor& C_layout = add ? C : D;
-  const LtBmmKey key{m,
-                     n,
-                     k,
-                     (int)A.stride(1),
-                     ldb,
-                     (int)C_layout.stride(1),
-                     (int)D.stride(1),
-                     batch,
-                     A.stride(0),
-                     B.stride(0),
-                     C_layout.stride(0),
-                     D.stride(0),
-                     (int)A.scalar_type(),
-                     trans_b,
-                     add};
-
-  const cudaDataType_t data_type =
-      A.scalar_type() == at::kBFloat16 ? CUDA_R_16BF : CUDA_R_32F;
-  cublasLtMatmulDesc_t op;
-  TORCH_CHECK(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) ==
-                  CUBLAS_STATUS_SUCCESS,
-              "cublasLtMatmulDescCreate failed");
-  const cublasOperation_t tb = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
-  cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb,
-                                 sizeof(tb));
-
-  cublasLtMatrixLayout_t la, lb, lc, ld;
-  const long b_rows = trans_b ? n : k;
-  const long b_cols = trans_b ? k : n;
-  cublasLtMatrixLayoutCreate(&la, data_type, m, k, key.lda);
-  cublasLtMatrixLayoutCreate(&lb, data_type, b_rows, b_cols, key.ldb);
-  cublasLtMatrixLayoutCreate(&lc, data_type, m, n, key.ldc);
-  cublasLtMatrixLayoutCreate(&ld, data_type, m, n, key.ldd);
-  const cublasLtOrder_t row_order = CUBLASLT_ORDER_ROW;
-  for (auto [layout, stride] : {std::pair{la, key.sa}, std::pair{lb, key.sb},
-                                std::pair{lc, key.sc}, std::pair{ld, key.sd}}) {
-    cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_ORDER,
-                                     &row_order, sizeof(row_order));
-    cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
-                                     &batch, sizeof(batch));
-    cublasLtMatrixLayoutSetAttribute(
-        layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride,
-        sizeof(stride));
-  }
-
-  cublasLtMatmulHeuristicResult_t algo;
-  bool have_algo = false;
-  {
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = algo_cache.find(key);
-    if (it != algo_cache.end()) {
-      algo = it->second;
-      have_algo = true;
-    }
-  }
-  if (!have_algo) {
-    cublasLtMatmulPreference_t pref;
-    cublasLtMatmulPreferenceCreate(&pref);
-    const size_t workspace_bytes = workspace.numel();
-    cublasLtMatmulPreferenceSetAttribute(
-        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes,
-        sizeof(workspace_bytes));
-    constexpr int kMaxCand = 8;
-    cublasLtMatmulHeuristicResult_t cands[kMaxCand];
-    int n_results = 0;
-    const cublasStatus_t heuristic_status = cublasLtMatmulAlgoGetHeuristic(
-        handle, op, la, lb, lc, ld, pref, kMaxCand, cands, &n_results);
-    cublasLtMatmulPreferenceDestroy(pref);
-    TORCH_CHECK(heuristic_status == CUBLAS_STATUS_SUCCESS && n_results > 0,
-                "cublasLt heuristic found no algorithm for block BMM shape "
-                "m=",
-                m, " n=", n, " k=", k);
-    algo = cands[0];
-    if (n_results > 1) {
-      // The output may be a column block of a wider activation. Matching its
-      // physical strides keeps every candidate under the exact production
-      // layout while private storage prevents the warm-up arbitration from
-      // touching the live traversal state.
-      auto bench_out = at::empty_strided(D.sizes(), D.strides(), D.options());
-      const float one = 1.0f;
-      const float beta = add ? 1.0f : 0.0f;
-      const void* bench_c =
-          add ? C.const_data_ptr() : bench_out.const_data_ptr();
-      cudaEvent_t ev0, ev1;
-      cudaEventCreate(&ev0);
-      cudaEventCreate(&ev1);
-      float best = -1.f;
-      for (int cand = 0; cand < n_results; ++cand) {
-        const auto run = [&] {
-          return cublasLtMatmul(
-              handle, op, &one, A.const_data_ptr(), la, B.const_data_ptr(), lb,
-              &beta, bench_c, lc, bench_out.data_ptr(), ld, &cands[cand].algo,
-              workspace.data_ptr(), workspace.numel(), stream);
-        };
-        if (run() != CUBLAS_STATUS_SUCCESS) {
-          continue;
-        }
-        cudaEventRecord(ev0, stream);
-        for (int rep = 0; rep < 3; ++rep) {
-          run();
-        }
-        cudaEventRecord(ev1, stream);
-        cudaEventSynchronize(ev1);
-        float ms = 0.f;
-        cudaEventElapsedTime(&ms, ev0, ev1);
-        if (best < 0.f || ms < best) {
-          best = ms;
-          algo = cands[cand];
-        }
-      }
-      cudaEventDestroy(ev0);
-      cudaEventDestroy(ev1);
-    }
-    std::lock_guard<std::mutex> lock(mu);
-    const auto [it, inserted] = algo_cache.emplace(key, algo);
-    if (!inserted) {
-      algo = it->second;
-    }
-  }
-
-  const float one = 1.0f;
-  const float beta = add ? 1.0f : 0.0f;
-  const void* C_ptr = add ? C.const_data_ptr() : D.const_data_ptr();
-  const cublasStatus_t st = cublasLtMatmul(
-      handle, op, &one, A.const_data_ptr(), la, B.const_data_ptr(), lb, &beta,
-      C_ptr, lc, D.data_ptr(), ld, &algo.algo, workspace.data_ptr(),
-      workspace.numel(), stream);
-  cublasLtMatrixLayoutDestroy(la);
-  cublasLtMatrixLayoutDestroy(lb);
-  cublasLtMatrixLayoutDestroy(lc);
-  cublasLtMatrixLayoutDestroy(ld);
-  cublasLtMatmulDescDestroy(op);
-  TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS, "cublasLtMatmul failed (", (int)st,
-              ") for block BMM shape m=", m, " n=", n, " k=", k);
+  lt_contract(A, B, add ? C : D, D, workspace, stream, false, add);
 }
 
 // The cuBLASLt path amortizes at the wide per-focus layouts. Narrow gate
@@ -753,21 +590,16 @@ void lt_weight_grad(const at::Tensor& A,
                     const at::Tensor& workspace,
                     cudaStream_t stream,
                     bool accumulate = false) {
-  static std::mutex mu;
-  static std::unordered_map<LtShapeKey, cublasLtMatmulHeuristicResult_t,
-                            LtShapeKeyHash>
-      algo_cache;
-  // A dedicated handle rather than the framework's: the framework couples
-  // its handle to its own workspace budget, under which the heuristic
-  // refuses every split-K candidate and degrades to the same kernels the
-  // contraction is escaping from.
-  static cublasLtHandle_t handle = [] {
-    cublasLtHandle_t h;
-    TORCH_CHECK(cublasLtCreate(&h) == CUBLAS_STATUS_SUCCESS,
-                "cublasLtCreate failed");
-    return h;
-  }();
-
+  // Both order signs differentiate the same weight; their contractions add.
+  if (A.size(2) == 2 * C.size(1)) {
+    TORCH_INTERNAL_ASSERT(B.size(2) == 2 * C.size(2));
+    lt_weight_grad(A.slice(2, 0, C.size(1)), B.slice(2, 0, C.size(2)), C,
+                   workspace, stream, accumulate);
+    lt_weight_grad(A.slice(2, C.size(1), A.size(2)),
+                   B.slice(2, C.size(2), B.size(2)), C, workspace, stream,
+                   true);
+    return;
+  }
   // The Lt path is a split-K accelerated fp32-compute contraction; the
   // double form (validation runs) keeps the exact dtype through ATen.
   if (A.scalar_type() == at::kDouble) {
@@ -780,131 +612,7 @@ void lt_weight_grad(const at::Tensor& A,
     return;
   }
 
-  const int batch = (int)A.size(0);
-  const long K = A.size(1);
-  const int m = (int)A.size(2);
-  const int n = (int)B.size(2);
-  const LtShapeKey key{
-      m, n,           (int)A.stride(1), (int)B.stride(1),     batch,
-      K, A.stride(0), B.stride(0),      (int)A.scalar_type(), accumulate};
-
-  const cudaDataType_t ab_type =
-      A.scalar_type() == at::kBFloat16 ? CUDA_R_16BF : CUDA_R_32F;
-  cublasLtMatmulDesc_t op;
-  TORCH_CHECK(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) ==
-                  CUBLAS_STATUS_SUCCESS,
-              "cublasLtMatmulDescCreate failed");
-  const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
-  cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta,
-                                 sizeof(ta));
-  cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb,
-                                 sizeof(tb));
-
-  cublasLtMatrixLayout_t la, lb, lc;
-  const cublasLtOrder_t row_order = CUBLASLT_ORDER_ROW;
-  cublasLtMatrixLayoutCreate(&la, ab_type, K, m, key.lda);
-  cublasLtMatrixLayoutCreate(&lb, ab_type, K, n, key.ldb);
-  cublasLtMatrixLayoutCreate(&lc, ab_type, m, n, n);
-  const long sc = (long)m * n;
-  for (auto [layout, stride] :
-       {std::pair{la, key.sa}, std::pair{lb, key.sb}, std::pair{lc, sc}}) {
-    cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_ORDER,
-                                     &row_order, sizeof(row_order));
-    cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
-                                     &batch, sizeof(batch));
-    cublasLtMatrixLayoutSetAttribute(
-        layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride,
-        sizeof(stride));
-  }
-
-  cublasLtMatmulHeuristicResult_t algo;
-  bool have_algo = false;
-  {
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = algo_cache.find(key);
-    if (it != algo_cache.end()) {
-      algo = it->second;
-      have_algo = true;
-    }
-  }
-  if (!have_algo) {
-    // The heuristic's top choice is not reliable across these shapes (on
-    // the non-64-aligned widths it picks a small-tile kernel ~1.5x off the
-    // best candidate), so the top candidates are timed once on the live
-    // operands and the fastest is cached. Candidate timing writes a private
-    // output because an accumulating caller's target already carries the
-    // first contraction.
-    cublasLtMatmulPreference_t pref;
-    cublasLtMatmulPreferenceCreate(&pref);
-    const size_t workspace_bytes = workspace.numel();
-    cublasLtMatmulPreferenceSetAttribute(
-        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes,
-        sizeof(workspace_bytes));
-    constexpr int kMaxCand = 8;
-    cublasLtMatmulHeuristicResult_t cands[kMaxCand];
-    int n_results = 0;
-    const cublasStatus_t heuristic_status = cublasLtMatmulAlgoGetHeuristic(
-        handle, op, la, lb, lc, lc, pref, kMaxCand, cands, &n_results);
-    cublasLtMatmulPreferenceDestroy(pref);
-    TORCH_CHECK(heuristic_status == CUBLAS_STATUS_SUCCESS && n_results > 0,
-                "cublasLt heuristic found no algorithm for the "
-                "weight-gradient shape m=",
-                m, " n=", n, " K=", K);
-    algo = cands[0];
-    if (n_results > 1) {
-      auto bench_out = at::zeros_like(C);
-      const float one = 1.0f;
-      const float beta = accumulate ? 1.0f : 0.0f;
-      cudaEvent_t ev0, ev1;
-      cudaEventCreate(&ev0);
-      cudaEventCreate(&ev1);
-      float best = -1.f;
-      for (int cand = 0; cand < n_results; ++cand) {
-        const auto run = [&] {
-          return cublasLtMatmul(handle, op, &one, A.const_data_ptr(), la,
-                                B.const_data_ptr(), lb, &beta,
-                                bench_out.data_ptr(), lc, bench_out.data_ptr(),
-                                lc, &cands[cand].algo, workspace.data_ptr(),
-                                workspace.numel(), stream);
-        };
-        if (run() != CUBLAS_STATUS_SUCCESS) {
-          continue;
-        }
-        cudaEventRecord(ev0, stream);
-        for (int rep = 0; rep < 3; ++rep) {
-          run();
-        }
-        cudaEventRecord(ev1, stream);
-        cudaEventSynchronize(ev1);
-        float ms = 0.f;
-        cudaEventElapsedTime(&ms, ev0, ev1);
-        if (best < 0.f || ms < best) {
-          best = ms;
-          algo = cands[cand];
-        }
-      }
-      cudaEventDestroy(ev0);
-      cudaEventDestroy(ev1);
-    }
-    std::lock_guard<std::mutex> lock(mu);
-    const auto [it, inserted] = algo_cache.emplace(key, algo);
-    if (!inserted) {
-      algo = it->second;
-    }
-  }
-
-  const float one = 1.0f;
-  const float beta = accumulate ? 1.0f : 0.0f;
-  const cublasStatus_t st = cublasLtMatmul(
-      handle, op, &one, A.const_data_ptr(), la, B.const_data_ptr(), lb, &beta,
-      C.data_ptr(), lc, C.data_ptr(), lc, &algo.algo, workspace.data_ptr(),
-      std::min<size_t>(workspace.numel(), algo.workspaceSize), stream);
-  cublasLtMatrixLayoutDestroy(la);
-  cublasLtMatrixLayoutDestroy(lb);
-  cublasLtMatrixLayoutDestroy(lc);
-  cublasLtMatmulDescDestroy(op);
-  TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS, "cublasLtMatmul failed (", (int)st,
-              ") for weight-gradient shape m=", m, " n=", n, " K=", K);
+  lt_contract(A, B, C, C, workspace, stream, true, accumulate);
 }
 
 void check_stack_inputs(const at::Tensor& u0,
@@ -1156,8 +864,12 @@ mixing_bwd(const at::Tensor& grad_out_in,
       u_final.options());
 
   // === Entry: undo the competition scale and the edge-major store ===
-  auto g_focus = at::empty({n_focus, n_edge, row_w}, u_final.options());
-  {
+  const bool direct = n_focus == 1 && !apply_alpha;
+  at::Tensor g_focus;
+  if (direct) {
+    g_focus = grad_out.view({n_focus, n_edge, row_w});
+  } else {
+    g_focus = at::empty({n_focus, n_edge, row_w}, u_final.options());
     DPA4_SEZM_DISPATCH_TYPES(u_final.scalar_type(), "mixing_entry_bwd", [&] {
       using acc_t = typename acc_type<scalar_t>::type;
       mixing_entry_bwd_kernel<scalar_t>
@@ -1205,9 +917,9 @@ mixing_bwd(const at::Tensor& grad_out_in,
   at::Tensor u_ping, u_pong;
   const long n_recovered = n_gated - (u0.has_value() && n_gated > 0 ? 1 : 0);
   if (n_recovered > 0) {
-    // The edge-gradient entry is dead after the final-layer contractions and
-    // has the exact focus-major layout required by the first recovery.
-    u_ping = g_focus;
+    // Only a private focus-major conversion can serve as recovery
+    // storage. The unscaled single-focus view belongs to the caller.
+    u_ping = direct ? at::empty_like(g_focus) : g_focus;
   }
   if (n_recovered > 1) {
     u_pong = at::empty({n_focus, n_edge, row_w}, u_final.options());
@@ -1587,8 +1299,9 @@ mixing_bwd2(const at::Tensor& grad_out_in,
       auto y1 = y_fm.slice(2, m0, row_w);
       at::bmm_out(y0, u_final.slice(2, 0, m0),
                   w0t_all[n_gated].transpose(1, 2));
-      at::bmm_out(y1, u_final.slice(2, m0, row_w),
-                  w1t_all[n_gated].transpose(1, 2));
+      lt_block_bmm(u_final.slice(2, m0, row_w),
+                   w1t_all[n_gated].transpose(1, 2), at::Tensor(), y1,
+                   lt_workspace, stream);
       y_fm.add_(u_final);
     }
     auto ha = h_alpha.value().to(u_final.scalar_type()).unsqueeze(-1);
@@ -1601,7 +1314,8 @@ mixing_bwd2(const at::Tensor& grad_out_in,
       auto hu0 = hu.slice(2, 0, m0);
       auto hu1 = hu.slice(2, m0, row_w);
       at::bmm_out(hu0, v.slice(2, 0, m0), w0t_all[n_gated]);
-      at::bmm_out(hu1, v.slice(2, m0, row_w), w1t_all[n_gated]);
+      lt_block_bmm(v.slice(2, m0, row_w), w1t_all[n_gated], at::Tensor(), hu1,
+                   lt_workspace, stream);
       hu.add_(v);
     }
     grad_u_final = hu;

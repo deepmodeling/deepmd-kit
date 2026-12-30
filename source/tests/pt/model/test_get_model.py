@@ -142,3 +142,24 @@ class TestGetModel(unittest.TestCase):
         model_params["preset_out_bias"] = {"energy": [None]}
         with self.assertRaises(ValueError):
             self.model = get_model(model_params).to(env.DEVICE)
+
+    def test_sezm_long_range_rejected(self) -> None:
+        """The pt backend refuses the long-range module it cannot serve."""
+        model_params = {
+            "type": "dpa4",
+            "type_map": ["O", "H"],
+            "long_range": {"type": "latent_charge"},
+        }
+        with self.assertRaisesRegex(NotImplementedError, "pt_expt"):
+            get_model(model_params)
+
+    def test_sezm_spin_long_range_rejected(self) -> None:
+        """The spin route of the pt backend refuses the long-range module too."""
+        model_params = {
+            "type": "dpa4",
+            "type_map": ["O", "H"],
+            "spin": {"scheme": "native"},
+            "long_range": {"type": "latent_charge"},
+        }
+        with self.assertRaisesRegex(NotImplementedError, "pt_expt"):
+            get_model(model_params)

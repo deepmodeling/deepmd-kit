@@ -16,6 +16,9 @@ from unittest.mock import (
 
 import torch
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.pt.entrypoints.main import (
     get_trainer,
 )
@@ -27,9 +30,6 @@ from deepmd.pt.utils.multi_task import (
 )
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
 )
 
 from .model.test_permutation import (

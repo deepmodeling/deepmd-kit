@@ -13,15 +13,15 @@ from typing import (
 from deepmd.backend.suffix import (
     format_model_suffix,
 )
+from deepmd.config.branches import (
+    select_model_branch,
+)
 from deepmd.dpmodel.entrypoints.compress_common import (
     enable_model_compression,
     resolve_min_nbor_dist,
 )
-from deepmd.dpmodel.utils.update_sel import (
+from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
-)
-from deepmd.tf2.entrypoints.freeze import (
-    select_model_branch,
 )
 from deepmd.tf2.model.base_model import (
     BaseModel,
@@ -52,7 +52,7 @@ def enable_compression(
         strict_prefer=True,
     )
     data = serialize_from_file(input_file)
-    data = select_model_branch(data, head=head)
+    data = select_model_branch(data, head=head or None)
     model = BaseModel.deserialize(data["model"])
     min_nbor_dist = resolve_min_nbor_dist(
         model,

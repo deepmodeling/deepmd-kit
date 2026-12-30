@@ -5,6 +5,9 @@ from __future__ import (
     annotations,
 )
 
+from contextlib import (
+    contextmanager,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -24,15 +27,12 @@ from deepmd.tf2.env import (
 from deepmd.tf2.utils.auto_batch_size import (
     AutoBatchSize,
 )
-from deepmd.utils.eval_metrics import (
-    FULL_VALIDATION_WEIGHTED_METRIC_KEYS,
-    compute_energy_type_metrics,
-)
-from deepmd.utils.weight_avg import (
-    weighted_average,
-)
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
     from deepmd.tf2.model.base_model import (
         BaseModel,
     )
@@ -51,6 +51,7 @@ class TF2FullValidator(FullValidatorBase):
         num_steps: int,
         rank: int,
         restart_training: bool,
+        loss: Any = None,
         checkpoint_dir: Any = None,
     ) -> None:
         self.validation_data = validation_data
@@ -62,68 +63,25 @@ class TF2FullValidator(FullValidatorBase):
             num_steps=num_steps,
             rank=rank,
             restart_training=restart_training,
+            loss=loss,
             checkpoint_dir=checkpoint_dir,
             best_checkpoint_suffix=".tf2",
         )
 
-    def evaluate_all_systems(self) -> dict[str, float]:
-        """Evaluate every validation system and aggregate metrics."""
-        system_metrics = [
-            self._evaluate_system(data_system)
-            for data_system in self._iter_validation_data_systems()
-        ]
-        aggregated = weighted_average([metric for metric in system_metrics if metric])
-        return {
-            metric_key: float(aggregated[metric_key])
-            for metric_key, _, _ in self.table_column_specs
-            if metric_key in aggregated
-        }
-
-    def _iter_validation_data_systems(self) -> Any:
-        validation_data = self.validation_data
-        if hasattr(validation_data, "data_systems"):
-            yield from validation_data.data_systems
+    @contextmanager
+    def evaluation_context(self) -> Iterator[None]:
+        """Keep training-only descriptor augmentation out of eager validation."""
+        descriptor = getattr(self.model.atomic_model, "descriptor", None)
+        set_training = getattr(descriptor, "set_training_mode", None)
+        if set_training is None:
+            yield
             return
-        if hasattr(validation_data, "get_test"):
-            yield validation_data
-            return
-        if hasattr(validation_data, "systems"):
-            for dataset in validation_data.systems:
-                yield getattr(dataset, "data_system", dataset)
-            return
-        raise TypeError(
-            "TF2 full validation expects a DeepmdDataSystem, DeepmdData-like "
-            f"object, or loader set; got {type(validation_data)!r}."
-        )
-
-    def _evaluate_system(self, data_system: Any) -> dict[str, tuple[float, float]]:
-        test_data = data_system.get_test()
-        natoms = int(test_data["type"].shape[1])
-        nframes = int(test_data["coord"].shape[0])
-        has_pbc = bool(getattr(data_system, "pbc", False))
-        include_virial = has_pbc and bool(test_data.get("find_virial", 0.0))
-        prediction = self._predict_outputs(
-            coord=test_data["coord"].reshape(nframes, -1),
-            atom_types=test_data["type"],
-            box=test_data["box"] if has_pbc else None,
-            fparam=test_data["fparam"]
-            if self.model.get_dim_fparam() > 0
-            and bool(test_data.get("find_fparam", 0.0))
-            else None,
-            aparam=test_data["aparam"] if self.model.get_dim_aparam() > 0 else None,
-            include_virial=include_virial,
-            natoms=natoms,
-            nframes=nframes,
-        )
-        shared_metrics = compute_energy_type_metrics(
-            prediction=prediction,
-            test_data=test_data,
-            natoms=natoms,
-            has_pbc=has_pbc,
-        )
-        return shared_metrics.as_weighted_average_errors(
-            FULL_VALIDATION_WEIGHTED_METRIC_KEYS
-        )
+        training = descriptor._in_training_mode()
+        set_training(False)
+        try:
+            yield
+        finally:
+            set_training(training)
 
     def _predict_outputs(
         self,
@@ -133,11 +91,18 @@ class TF2FullValidator(FullValidatorBase):
         box: np.ndarray | None,
         fparam: np.ndarray | None,
         aparam: np.ndarray | None,
+        charge_spin: np.ndarray | None,
+        include_atom_energy: bool = False,
         include_virial: bool,
         natoms: int,
         nframes: int,
     ) -> dict[str, np.ndarray]:
-        """Predict energy, force, and virial for the full validation batch."""
+        """Collect frame outputs or the atomic contributions for weighted energy."""
+        widths = self._prediction_widths(
+            natoms,
+            include_atom_energy=include_atom_energy,
+            include_virial=include_virial,
+        )
 
         def predict_batch(
             coord_batch: np.ndarray,
@@ -145,6 +110,7 @@ class TF2FullValidator(FullValidatorBase):
             box_batch: np.ndarray | None,
             fparam_batch: np.ndarray | None,
             aparam_batch: np.ndarray | None,
+            charge_spin_batch: np.ndarray | None,
         ) -> dict[str, np.ndarray]:
             batch_nframes = coord_batch.shape[0]
             model_output = self.model.call(
@@ -171,28 +137,22 @@ class TF2FullValidator(FullValidatorBase):
                 )
                 if aparam_batch is not None
                 else None,
-                do_atomic_virial=include_virial,
+                charge_spin=tf.convert_to_tensor(charge_spin_batch, tf.float64)
+                if charge_spin_batch is not None
+                else None,
+                do_atomic_virial=False,
             )
-            prediction = {
-                "energy": np.asarray(to_tf_tensor(model_output["energy"])).reshape(
-                    -1, 1
-                ),
-                "force": np.asarray(to_tf_tensor(model_output["force"])).reshape(
-                    -1, natoms * 3
-                ),
+            if include_virial and "virial" not in model_output:
+                raise KeyError(
+                    "Full validation requested virial metrics, but model "
+                    "output does not contain `virial`."
+                )
+            return {
+                key: np.asarray(to_tf_tensor(model_output[key])).reshape(-1, width)
+                for key, width in widths.items()
             }
-            if include_virial:
-                if "virial" not in model_output:
-                    raise KeyError(
-                        "Full validation requested virial metrics, but model "
-                        "output does not contain `virial`."
-                    )
-                prediction["virial"] = np.asarray(
-                    to_tf_tensor(model_output["virial"])
-                ).reshape(-1, 9)
-            return prediction
 
-        batch_prediction = self.auto_batch_size.execute_all(
+        return self.auto_batch_size.execute_all(
             predict_batch,
             nframes,
             natoms,
@@ -201,11 +161,5 @@ class TF2FullValidator(FullValidatorBase):
             box,
             fparam,
             aparam,
+            charge_spin,
         )
-        prediction = {
-            "energy": np.asarray(batch_prediction["energy"]),
-            "force": np.asarray(batch_prediction["force"]),
-        }
-        if include_virial:
-            prediction["virial"] = np.asarray(batch_prediction["virial"])
-        return prediction

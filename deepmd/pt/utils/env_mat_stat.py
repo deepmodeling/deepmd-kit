@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
 
-from deepmd.dpmodel.utils.env_mat_stat import (
+from deepmd.dpmodel.stats.env_mat import (
     EnvMatStat,
     EnvMatStatSe,
 )

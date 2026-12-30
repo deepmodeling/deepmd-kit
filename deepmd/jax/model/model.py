@@ -5,6 +5,12 @@ from deepmd.dpmodel.model.model_factory import (
 from deepmd.jax.atomic_model.dp_atomic_model import (
     DPAtomicModel,
 )
+from deepmd.jax.atomic_model.inner_potential import (
+    InnerPotentialAtomicModel,
+)
+from deepmd.jax.atomic_model.linear_atomic_model import (
+    LinearEnergyAtomicModel,
+)
 from deepmd.jax.atomic_model.pairtab_atomic_model import (
     PairTabAtomicModel,
 )
@@ -21,7 +27,25 @@ from deepmd.jax.model.dp_zbl_model import (
     DPZBLModel,
 )
 
-_model_factory = BackendModelFactory(
+
+class _JAXModelFactory(BackendModelFactory):
+    def get_model(self, data: dict) -> BaseModel:
+        """Apply JAX low-rank adapters after constructing the complete model."""
+        if data.get("lora") is None:
+            return super().get_model(data)
+
+        from deepmd.jax.descriptor.lora import (
+            apply_lora_to_sezm,
+        )
+
+        data = data.copy()
+        lora = data.pop("lora")
+        model = super().get_model(data)
+        apply_lora_to_sezm(model, rank=int(lora["rank"]), alpha=lora.get("alpha"))
+        return model
+
+
+get_model = _JAXModelFactory(
     descriptor_base=BaseDescriptor,
     fitting_base=BaseFitting,
     model_base=BaseModel,
@@ -29,7 +53,6 @@ _model_factory = BackendModelFactory(
     atomic_model=DPAtomicModel,
     pairtab_model=PairTabAtomicModel,
     zbl_model=DPZBLModel,
-)
-get_standard_model = _model_factory.get_standard_model
-get_zbl_model = _model_factory.get_zbl_model
-get_model = _model_factory.get_model
+    inner_potential_model=InnerPotentialAtomicModel,
+    linear_atomic_model=LinearEnergyAtomicModel,
+).get_model

@@ -7,7 +7,7 @@ import numpy as np
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.utils import tabulate_math as tm
+from deepmd.dpmodel.compression import tables as tm
 
 from ..consistent.common import (
     INSTALLED_ARRAY_API_STRICT,

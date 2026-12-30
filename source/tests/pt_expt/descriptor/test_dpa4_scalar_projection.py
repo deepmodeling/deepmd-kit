@@ -11,11 +11,12 @@ from deepmd.dpmodel.descriptor.dpa4_nn.so3 import (
     SO3Linear,
 )
 from deepmd.pt_expt.common import (
+    promote_trainable_tree,
     try_convert_module,
 )
 from deepmd.pt_expt.descriptor.dpa4 import (
+    _TRAINABLE_ATTRS,
     DescrptDPA4,
-    _promote_trainable_tree,
 )
 
 
@@ -97,7 +98,7 @@ def test_so3_linear_multi_focus_scalar_projection_matches_full() -> None:
         )
     )
     assert layer is not None
-    layer = _promote_trainable_tree(layer).to("cpu")
+    layer = promote_trainable_tree(layer, _TRAINABLE_ATTRS).to("cpu")
 
     torch.manual_seed(8430)
     full_input = torch.randn(

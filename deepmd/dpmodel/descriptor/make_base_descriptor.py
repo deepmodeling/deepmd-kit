@@ -5,20 +5,29 @@ from abc import (
 )
 from collections.abc import (
     Callable,
+    Iterator,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
+    ClassVar,
+    NamedTuple,
     NoReturn,
 )
+
+import array_api_compat
 
 from deepmd.common import (
     j_get_type,
 )
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
+from deepmd.dpmodel.common import (
+    get_xp_precision,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -27,6 +36,38 @@ from deepmd.utils.plugin import (
     PluginVariant,
     make_plugin_registry,
 )
+
+if TYPE_CHECKING:
+    from deepmd.dpmodel.nn.expert_route import (
+        ExpertScenario,
+    )
+
+
+class GraphFeatures(NamedTuple):
+    """Node features on a common graph axis before vacuum subtraction.
+
+    The optional Cartesian vectors have shape (N, 3, C1). The rotation
+    matrix belongs to the fitting and is independent of the vector channels.
+    The optional site energy has shape (N, 1) and excludes any separate
+    on-site spin energy supplied by ``onsite_spin_energy``.
+    """
+
+    invariant: Array
+    rot_mat: Array | None = None
+    site_energy: Array | None = None
+    l1: Array | None = None
+
+    @classmethod
+    def for_fitting(
+        cls, invariant: Array, rot_mat: Array | None = None
+    ) -> "GraphFeatures":
+        """Return features in the interface precision after descriptor evaluation."""
+        xp = array_api_compat.array_namespace(invariant)
+        dtype = get_xp_precision(xp, "global")
+        return cls(
+            xp.astype(invariant, dtype, copy=False),
+            xp.astype(rot_mat, dtype, copy=False) if rot_mat is not None else None,
+        )
 
 
 def make_base_descriptor(
@@ -54,6 +95,11 @@ def make_base_descriptor(
         # getattr probes; descriptors that configure them assign instance
         # attributes in __init__ (issue #5897). Mirrors the same defaults on
         # ``DescriptorBlock``.
+        # Slot-based descriptors consume a ranked neighborhood with a finite
+        # capacity. This is independent of the default execution protocol.
+        uses_neighbor_slots: ClassVar[bool] = False
+        manages_amp: ClassVar[bool] = False
+        requires_global_count: bool = False
         set_davg_zero: bool = False
         set_stddev_constant: bool = False
 
@@ -109,6 +155,10 @@ def make_base_descriptor(
             """Return descriptor-relative parameter name patterns for HybridMuon's AdamW path."""
             return []
 
+        def adamw_route_patterns(self) -> list[str]:
+            """Return descriptor-relative explicit AdamW override patterns for HybridMuon."""
+            return []
+
         def get_dim_chg_spin(self) -> int:
             """Returns the dimension of charge_spin input (0 if not supported)."""
             return 0
@@ -128,6 +178,24 @@ def make_base_descriptor(
             """
             return False
 
+        def set_reference_charge_spin(self, conditions: Any) -> None:
+            """Receive the charge/spin condition the isolated atoms reference.
+
+            The atomic model resolves the condition of the reference atom of
+            every type from the preset of its fitting (see
+            :mod:`deepmd.dpmodel.elements.vacuum_reference`) and passes it here. A
+            descriptor that measures a learned quantity from that condition
+            stores the table; a descriptor without such a quantity ignores it,
+            which is the concrete default.
+
+            Parameters
+            ----------
+            conditions : array-like
+                The charge and multiplicity of every type with shape
+                (ntypes, 2).
+            """
+            del conditions
+
         def get_geo_compress(self) -> bool:
             """Return whether geometric tabulated compression is active.
 
@@ -146,6 +214,30 @@ def make_base_descriptor(
         @abstractmethod
         def has_message_passing(self) -> bool:
             """Returns whether the descriptor has message passing."""
+
+        def get_rotation_dim(self) -> int:
+            """Number of vector rows available for a tensor fitting."""
+            return self.get_dim_emb()
+
+        def supports_ranked_export(self) -> bool:
+            """Whether the selected-edge implementation supports dynamic tracing."""
+            return False
+
+        def ranked_edge_precision(self) -> str | None:
+            """Precision of both endpoints before subtraction, or None for mixed consumers."""
+            return self.precision
+
+        def min_frame_size(self) -> int:
+            """Minimum number of valid atoms per frame."""
+            return 0
+
+        def requires_complete_frames(self) -> bool:
+            """Whether the descriptor consumes molecular coordinates directly."""
+            return False
+
+        def uses_multihop_geometry(self) -> bool:
+            """Whether a site energy can depend on edges of another center."""
+            return self.has_message_passing()
 
         def has_message_passing_across_ranks(self) -> bool:
             """Returns whether the descriptor's message passing extends across rank
@@ -192,6 +284,80 @@ def make_base_descriptor(
             """
             return False
 
+        def has_additive_spin_energy(self) -> bool:
+            """Whether the descriptor contributes a separate magnetic site energy."""
+            return False
+
+        @property
+        def has_direct_soc(self) -> bool:
+            """Whether the site energy couples spin orientation to local geometry."""
+            return False
+
+        def has_onsite_spin_energy(self) -> bool:
+            """Return whether the descriptor emits an additive on-site spin energy."""
+            return False
+
+        def onsite_spin_energy(self, spin: Any, atype: Any) -> Any | None:
+            """Return additive per-atom on-site spin energy with shape ``(N, 1)``, or ``None``."""
+            if self.has_onsite_spin_energy():
+                raise NotImplementedError(
+                    "A descriptor with on-site spin energy must implement onsite_spin_energy"
+                )
+            return None
+
+        def has_additive_energy(self) -> bool:
+            """Return whether the descriptor emits additive per-atom site energy."""
+            return False
+
+        def call_with_energy(
+            self,
+            coord_ext: Any,
+            atype_ext: Any,
+            nlist: Any,
+            mapping: Any = None,
+            comm_dict: dict | None = None,
+            **kwargs: Any,
+        ) -> tuple[Any, Any, Any, Any, Any, Any]:
+            """Evaluate ``call`` and return ``(descriptor, rot_mat, g2, h2, sw, site_energy)``."""
+            if self.has_additive_energy():
+                raise NotImplementedError(
+                    "A descriptor with additive energy on the dense path must implement call_with_energy"
+                )
+            return (
+                *self(
+                    coord_ext,
+                    atype_ext,
+                    nlist,
+                    mapping=mapping,
+                    comm_dict=comm_dict,
+                    **kwargs,
+                ),
+                None,
+            )
+
+        def get_l1_channels(self) -> int:
+            """Return the number of Cartesian vector channels in the final state."""
+            return 0
+
+        def supports_compressed_l1(self) -> bool:
+            """Whether compression preserves all vectors requested by ``return_l1``."""
+            return False
+
+        def call_graph(
+            self,
+            graph: Any,
+            atype: Array,
+            type_embedding: Array | None = None,
+            comm_dict: dict | None = None,
+            **kwargs: Any,
+        ) -> GraphFeatures:
+            """Return node features for a descriptor with a graph lower.
+
+            Descriptors with nonzero ``get_l1_channels()`` accept the
+            keyword ``return_l1=True`` to include Cartesian vectors.
+            """
+            raise NotImplementedError("This descriptor has no graph lower")
+
         def supports_charge_spin(self) -> bool:
             """Returns whether the descriptor conditions on a frame-level ``charge_spin`` input.
 
@@ -204,37 +370,110 @@ def make_base_descriptor(
             """
             return False
 
-        def uses_graph_lower(self) -> bool:
-            """Returns whether the descriptor supports the graph-native (NeighborGraph) lower.
+        def has_experts(self) -> bool:
+            """Returns whether the descriptor has a mixture of experts (MoE).
 
-            Declaring ``True`` obliges the descriptor to implement
-            ``call_graph``; the model layer routes ``forward_lower`` through
-            the NeighborGraph path only for descriptors that declare the
-            capability, and falls back to the legacy dense (nlist) lower
-            otherwise.
-
-            Concrete default ``False`` so descriptors across all backends
-            (which subclass this same base) stay on the dense lower until
-            they implement a graph-native forward; such descriptors override
-            this method (typically conditioning on their configuration and
-            on :meth:`disable_graph_lower`).
+            MoE makes the weights of a linear map depend on the
+            task of the model, on the element of the atom and on the
+            conditions of the frame (see
+            :mod:`deepmd.dpmodel.nn.expert_linear`). Declaring ``True``
+            obliges ``call_graph`` to accept a ``condition`` keyword carrying
+            the :class:`~deepmd.dpmodel.nn.expert_route.ExpertCondition`
+            of the nodes, which the atomic model builds, and obliges the
+            descriptor to implement :meth:`merge_experts` and
+            :meth:`expert_options`. The reference of an isolated atom then
+            follows its frame, so the descriptor also declares
+            ``supports_graph_vacuum``. Concrete default ``False``.
             """
             return False
 
-        def disable_graph_lower(self) -> None:
-            """Force the legacy dense (nlist) lower for this descriptor.
+        def has_expert_router(self) -> bool:
+            """Returns whether a router mixes experts by the conditions of the frames.
 
-            An explicit opt-out knob used by contexts where the graph-native
-            lower is unsupported or undesirable. After calling this,
-            :meth:`uses_graph_lower` must return ``False`` regardless of the
-            descriptor configuration.
-
-            Concrete default: a no-op, since a descriptor without a graph
-            lower is already dense-only. Descriptors overriding
-            :meth:`uses_graph_lower` must also override this to set their
-            escape hatch.
+            Such a descriptor is merged for a scenario before it is exported
+            (:meth:`merge_experts`). Concrete default ``False``.
             """
-            return None
+            return False
+
+        def merge_experts(self, scenario: "ExpertScenario") -> "BD":
+            """Returns the descriptor this descriptor is in one scenario.
+
+            The merge adds the increments of the task and the experts at the
+            coefficients of the scenario to the shared weights, and keeps the
+            increments of the elements the scenario names. The merged
+            descriptor has no router and no task of its own; without kept
+            elements it has no MoE at all. A descriptor with a
+            charge/spin condition takes that of the scenario as its default
+            (:meth:`get_default_chg_spin`). A descriptor without MoE is
+            its own merge, the concrete default.
+            """
+            return self
+
+        def expert_options(self) -> dict[str, Any]:
+            """Returns the input options that configure the MoE.
+
+            The keys are options of the input of the descriptor and the
+            values their present state, so that the input of a merged model
+            follows from its descriptor. Concrete default ``{}``.
+            """
+            return {}
+
+        def branch_local_parameters(self) -> list[Any]:
+            """Returns the parameters that a shared replica keeps per branch.
+
+            Branches of a multi-task model that share this descriptor hold
+            their own copies of these parameters (see :meth:`share_params`),
+            so what a branch computes is specific to the branch. They are
+            trained only when several branches share the remaining
+            parameters. Concrete default ``[]``.
+            """
+            return []
+
+        def element_banks(self) -> tuple[list[Any], list[int]]:
+            """Returns the parameters with one row per element slot, and the slot of every type.
+
+            Row ``z - 1`` of a bank belongs to the element slot ``z``, which
+            the atom types listed with that slot select; slot 0 has no row.
+            The descriptor reads the row of a slot only for the atoms of its
+            types, so the gradient of the rows of the types absent from a
+            batch is zero, which data-parallel training uses to reduce the
+            rows of the present types alone. Concrete default ``([], [])``.
+            """
+            return [], []
+
+        def iter_leaf_descriptors(self) -> Iterator["BD"]:
+            """Yield the constituent descriptors, or this descriptor if it is a leaf."""
+            yield self
+
+        def uses_graph_lower(self) -> bool:
+            """Whether the descriptor selects graph evaluation by default.
+
+            Graph export additionally requires :meth:`supports_graph_export`.
+            A bounded list is an alternative only when the descriptor does
+            not require every neighbor in the cutoff.
+            """
+            return False
+
+        def supports_graph_lower(self) -> bool:
+            """Whether the descriptor can evaluate a full neighbor graph.
+
+            Descriptors with a selectable neighbor limit report the capability
+            of their weights independently of the current selection.
+            """
+            return self.uses_graph_lower()
+
+        def disable_graph_lower(self) -> None:
+            """Select the bounded neighbor-list lower when available.
+
+            Descriptors with both lowers override this method to disable
+            graph evaluation. A full neighborhood cannot be represented by
+            a list truncated to the configured selection counts.
+            """
+            if self.requires_full_neighbor_list():
+                raise NotImplementedError(
+                    "A descriptor requiring a full neighbor list has no dense "
+                    "lower. The graph lower cannot be disabled."
+                )
 
         def uses_compact_edge_pairs(self) -> bool:
             """Returns whether the descriptor's graph lower traces compact edge pairs.
@@ -258,6 +497,10 @@ def make_base_descriptor(
             """
             return True
 
+        def graph_output_dtype(self, xp: Any, edge_dtype: Any) -> Any:
+            """Return the invariant feature dtype for the given edge-vector dtype."""
+            return edge_dtype
+
         def graph_edge_dtype(self) -> str:
             """Edge-geometry dtype the graph deployment artifact accepts.
 
@@ -274,6 +517,18 @@ def make_base_descriptor(
             """
             return True
 
+        def supports_canonical_graph(self) -> bool:
+            """Whether the graph lower evaluates the compact canonical graph.
+
+            A compact canonical lower that runs the graph forward of a model
+            views its graph, whose bond vectors are single precision, as a
+            destination-major ``NeighborGraph`` and passes the border plan of
+            a decomposed node set as ``comm_dict``, through which a descriptor
+            that reads features of ghost nodes refreshes them. Concrete
+            default ``False``.
+            """
+            return False
+
         def graph_type_embedding_table(self) -> Any | None:
             """Full type-embedding table consumed by the graph-route forward.
 
@@ -287,8 +542,21 @@ def make_base_descriptor(
             """
             return None
 
+        def requires_full_neighbor_list(self) -> bool:
+            """Whether every neighbor inside the cutoff must be retained.
+
+            This requirement is independent of graph-lower availability and
+            spin conditioning. Selection counts cannot bound the neighborhood
+            of a descriptor that requires every neighbor.
+            """
+            return False
+
+        def supports_ranked_graph(self) -> bool:
+            """Whether the descriptor can evaluate a graph with neighbor slots."""
+            return self.uses_neighbor_slots
+
         def supports_graph_vacuum(self) -> bool:
-            """Whether isolated-atom references can use the graph interface.
+            """Whether isolated references can be appended to the physical graph.
 
             Opting in requires ``call_graph`` to produce the same isolated
             reference as the dense compatibility path, when one exists;
@@ -403,6 +671,17 @@ def make_base_descriptor(
         def serialize(self) -> dict:
             """Serialize the obj to dict."""
             pass
+
+        @staticmethod
+        def validate_config(config: dict[str, Any]) -> None:
+            """Validate constraints between descriptor options before construction."""
+
+        @classmethod
+        def property_head_defaults(
+            cls, descriptor_cfg: dict[str, Any]
+        ) -> dict[str, Any] | None:
+            """Return default property fitting options when this descriptor enables graph property normalization."""
+            return None
 
         @classmethod
         def deserialize(cls, data: dict) -> "BD":

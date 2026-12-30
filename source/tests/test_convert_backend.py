@@ -1,183 +1,101 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from typing import (
+    ClassVar,
+)
+
 import pytest
 
 from deepmd.backend.backend import (
     Backend,
+)
+from deepmd.backend.dpmodel import (
+    DPModelBackend,
 )
 from deepmd.entrypoints.convert_backend import (
     convert_backend,
 )
 
 
-def test_convert_backend_uses_auto_for_unannotated_source(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "lower_input_kind", [None, "nlist", "graph", "dpa_canonical", "edge_vec"]
+)
+def test_convert_backend_selects_lower_kind(
+    monkeypatch: pytest.MonkeyPatch, lower_input_kind: str | None
 ) -> None:
-    captured: dict[str, object] = {}
+    """An unannotated source delegates lower selection to the target."""
+    source = {} if lower_input_kind is None else {"lower_input_kind": lower_input_kind}
+    calls = []
 
-    class InputBackend:
-        name = "input"
+    class InputBackend(DPModelBackend):
+        suffixes: ClassVar[list[str]] = [".input"]
 
         @staticmethod
         def serialize_hook(path: str) -> dict[str, str]:
-            return {"path": path}
+            return source.copy()
 
-    class OutputBackend:
-        name = "output"
-        preserves_lower_input_kind = False
+    class OutputBackend(DPModelBackend):
+        suffixes: ClassVar[list[str]] = [".output"]
 
         @staticmethod
         def deserialize_hook(
             path: str,
             data: dict[str, str],
             *,
-            lower_kind: str = "nlist",
-            do_atomic_virial: bool = False,
+            lower_kind: str,
+            do_atomic_virial: bool,
         ) -> None:
-            captured.update(
-                path=path,
-                data=data,
-                lower_kind=lower_kind,
-                do_atomic_virial=do_atomic_virial,
-            )
+            calls.append((path, data, lower_kind, do_atomic_virial))
 
-    def detect_backend(path: str) -> type[InputBackend] | type[OutputBackend]:
-        return InputBackend if path.endswith(".input") else OutputBackend
-
-    monkeypatch.setattr(Backend, "detect_backend_by_model", detect_backend)
-
+    backends = {"input": InputBackend, "output": OutputBackend}
+    monkeypatch.setattr(Backend, "get_backends", lambda: backends)
     convert_backend(INPUT="model.input", OUTPUT="model.output")
-
-    assert captured["lower_kind"] == "auto"
-    assert captured["do_atomic_virial"] is False
+    assert calls == [("model.output", source, lower_input_kind or "auto", False)]
 
 
 @pytest.mark.parametrize(
-    "lower_input_kind",
-    ["nlist", "graph", "dpa1_canonical", "dpa4c_canonical", "edge_vec"],
+    ("lower_input_kind", "preserves"),
+    [
+        (None, False),
+        ("auto", False),
+        ("nlist", False),
+        ("graph", False),
+        ("graph", True),
+    ],
 )
-def test_convert_backend_preserves_explicit_lower_kind(
-    monkeypatch: pytest.MonkeyPatch,
-    lower_input_kind: str,
-) -> None:
-    captured: dict[str, object] = {}
-
-    class InputBackend:
-        name = "input"
-
-        @staticmethod
-        def serialize_hook(path: str) -> dict[str, str]:
-            return {"path": path, "lower_input_kind": lower_input_kind}
-
-    class OutputBackend:
-        name = "output"
-        preserves_lower_input_kind = False
-
-        @staticmethod
-        def deserialize_hook(
-            path: str,
-            data: dict[str, str],
-            *,
-            lower_kind: str = "nlist",
-        ) -> None:
-            captured.update(path=path, data=data, lower_kind=lower_kind)
-
-    def detect_backend(path: str) -> type[InputBackend] | type[OutputBackend]:
-        return InputBackend if path.endswith(".input") else OutputBackend
-
-    monkeypatch.setattr(Backend, "detect_backend_by_model", detect_backend)
-
-    convert_backend(INPUT="model.input", OUTPUT="model.output")
-
-    assert captured["lower_kind"] == lower_input_kind
-
-
-@pytest.mark.parametrize("lower_input_kind", [None, "auto", "nlist"])
-def test_convert_backend_allows_dense_compatible_source_for_plain_output(
+def test_convert_backend_plain_output(
     monkeypatch: pytest.MonkeyPatch,
     lower_input_kind: str | None,
+    preserves: bool,
 ) -> None:
-    captured: dict[str, object] = {}
+    """A plain output hook can store a graph only if it preserves the schema."""
+    source = {} if lower_input_kind is None else {"lower_input_kind": lower_input_kind}
+    calls = []
 
-    class InputBackend:
-        name = "input"
+    class InputBackend(DPModelBackend):
+        suffixes: ClassVar[list[str]] = [".input"]
 
         @staticmethod
         def serialize_hook(path: str) -> dict[str, str]:
-            data = {"path": path}
-            if lower_input_kind is not None:
-                data["lower_input_kind"] = lower_input_kind
-            return data
+            return source.copy()
 
-    class OutputBackend:
+    class OutputBackend(DPModelBackend):
+        suffixes: ClassVar[list[str]] = [".output"]
+
         name = "output"
-        preserves_lower_input_kind = False
+        preserves_lower_input_kind = preserves
 
         @staticmethod
         def deserialize_hook(path: str, data: dict[str, str]) -> None:
-            captured.update(path=path, data=data)
+            calls.append((path, data))
 
-    def detect_backend(path: str) -> type[InputBackend] | type[OutputBackend]:
-        return InputBackend if path.endswith(".input") else OutputBackend
-
-    monkeypatch.setattr(Backend, "detect_backend_by_model", detect_backend)
-
-    convert_backend(INPUT="model.input", OUTPUT="model.output")
-
-    assert captured["path"] == "model.output"
-
-
-def test_convert_backend_rejects_graph_for_dense_only_output(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class InputBackend:
-        name = "input"
-
-        @staticmethod
-        def serialize_hook(path: str) -> dict[str, str]:
-            return {"path": path, "lower_input_kind": "graph"}
-
-    class OutputBackend:
-        name = "output"
-        preserves_lower_input_kind = False
-
-        @staticmethod
-        def deserialize_hook(path: str, data: dict[str, str]) -> None:
-            raise AssertionError("dense-only output hook must not be called")
-
-    def detect_backend(path: str) -> type[InputBackend] | type[OutputBackend]:
-        return InputBackend if path.endswith(".input") else OutputBackend
-
-    monkeypatch.setattr(Backend, "detect_backend_by_model", detect_backend)
-
-    with pytest.raises(ValueError, match="Cannot preserve lower_input_kind 'graph'"):
+    backends = {"input": InputBackend, "output": OutputBackend}
+    monkeypatch.setattr(Backend, "get_backends", lambda: backends)
+    if lower_input_kind == "graph" and not preserves:
+        with pytest.raises(
+            ValueError, match="Cannot preserve lower_input_kind 'graph'"
+        ):
+            convert_backend(INPUT="model.input", OUTPUT="model.output")
+        assert not calls
+    else:
         convert_backend(INPUT="model.input", OUTPUT="model.output")
-
-
-def test_convert_backend_preserves_graph_for_schema_neutral_output(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
-
-    class InputBackend:
-        name = "input"
-
-        @staticmethod
-        def serialize_hook(path: str) -> dict[str, str]:
-            return {"path": path, "lower_input_kind": "graph"}
-
-    class OutputBackend:
-        name = "output"
-        preserves_lower_input_kind = True
-
-        @staticmethod
-        def deserialize_hook(path: str, data: dict[str, str]) -> None:
-            captured.update(path=path, data=data)
-
-    def detect_backend(path: str) -> type[InputBackend] | type[OutputBackend]:
-        return InputBackend if path.endswith(".input") else OutputBackend
-
-    monkeypatch.setattr(Backend, "detect_backend_by_model", detect_backend)
-
-    convert_backend(INPUT="model.input", OUTPUT="model.output")
-
-    assert captured["data"]["lower_input_kind"] == "graph"
+        assert calls == [("model.output", source)]

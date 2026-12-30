@@ -17,13 +17,13 @@ from typing import (
 import torch
 import torch.nn as nn
 
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
     RESERVED_PRECISION_DICT,
 )
@@ -121,6 +121,7 @@ class EquivariantFFN(nn.Module):
         self,
         *,
         lmax: int,
+        parity: bool = False,
         channels: int,
         hidden_channels: int,
         kmax: int = 1,
@@ -137,6 +138,7 @@ class EquivariantFFN(nn.Module):
         seed: int | list[int] | None = None,
     ) -> None:
         super().__init__()
+        self.parity = bool(parity)
         self.lmax = int(lmax)
         self.channels = int(channels)
         self.hidden_channels = int(hidden_channels)
@@ -208,6 +210,7 @@ class EquivariantFFN(nn.Module):
             )
             if self.ffn_so3_grid:
                 self.act = SO3GridNet(
+                    parity=self.parity,
                     lmax=self.lmax,
                     kmax=self.kmax,
                     channels=self.hidden_channels,
@@ -223,6 +226,7 @@ class EquivariantFFN(nn.Module):
                 )
             else:
                 self.act = S2GridNet(
+                    parity=self.parity,
                     lmax=self.lmax,
                     channels=self.hidden_channels,
                     n_focus=1,
@@ -331,6 +335,7 @@ class EquivariantFFN(nn.Module):
             "@version": 1,
             "config": {
                 "lmax": self.lmax,
+                "parity": self.parity,
                 "channels": self.channels,
                 "hidden_channels": self.hidden_channels,
                 "kmax": self.kmax,

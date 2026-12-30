@@ -7,9 +7,7 @@ from typing import (
 )
 
 import numpy as np
-from lammps import (
-    PyLammps,
-)
+from lammps import lammps as Lammps
 from mpi4py import (
     MPI,
 )
@@ -40,42 +38,31 @@ def run_mpi_pair_deepmd(config: PairStyleConfig) -> None:
     parser.add_argument("--nopbc", action="store_true")
     args = parser.parse_args()
 
-    comm = MPI.COMM_WORLD
-    rank = comm.Get_rank()
-
-    lammps = PyLammps()
-    if args.balance:
-        # 4 and 2 atoms
-        lammps.processors("2 1 1")
-    else:
-        # 6 and 0 atoms
-        lammps.processors("1 2 1")
-    lammps.units("metal")
-    if args.nopbc:
-        lammps.boundary("f f f")
-    else:
-        lammps.boundary("p p p")
-    lammps.atom_style(config.atom_style)
-    lammps.neighbor("2.0 bin")
-    lammps.neigh_modify("every 10 delay 0 check no")
-    lammps.read_data(args.DATAFILE)
-    lammps.mass(f"1 {config.masses[0]}")
-    lammps.mass(f"2 {config.masses[1]}")
-    lammps.timestep(0.0005)
-    lammps.fix("1 all nve")
-
-    relative = 1.0
-    lammps.pair_style(
-        f"{config.pair_style} {args.PBFILE} {args.PBFILE2} "
-        f"out_file {args.MD_FILE} out_freq 1 atomic relative {relative}"
-    )
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    if rank == 0:
-        pe = lammps.eval("pe")
-        np.savetxt(args.OUTPUT, np.array([pe]))
-
-    # LAMMPS owns MPI resources, so its destructor must run before finalization.
-    # Changing this order can make the destructor call MPI after MPI_Finalize.
-    del lammps
+    # The x split owns 4 and 2 atoms, while the y split leaves one rank empty.
+    processors = "2 1 1" if args.balance else "1 2 1"
+    boundary = "f f f" if args.nopbc else "p p p"
+    # LAMMPS must release its communicator before MPI finalization.
+    with Lammps(cmdargs=["-log", "none"]) as lmp:
+        lmp.commands_list(
+            [
+                f"processors {processors}",
+                "units metal",
+                f"boundary {boundary}",
+                f"atom_style {config.atom_style}",
+                "neighbor 2.0 bin",
+                "neigh_modify every 10 delay 0 check no",
+                f"read_data {args.DATAFILE}",
+                f"mass 1 {config.masses[0]}",
+                f"mass 2 {config.masses[1]}",
+                "timestep 0.0005",
+                "fix 1 all nve",
+                f"pair_style {config.pair_style} {args.PBFILE} {args.PBFILE2} "
+                f"out_file {args.MD_FILE} out_freq 1 atomic relative 1.0",
+                "pair_coeff * *",
+                "run 0",
+            ]
+        )
+        pe = lmp.get_thermo("pe")
+        if MPI.COMM_WORLD.Get_rank() == 0:
+            np.savetxt(args.OUTPUT, np.array([pe]))
     MPI.Finalize()

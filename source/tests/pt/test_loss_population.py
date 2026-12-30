@@ -70,6 +70,22 @@ class TestPopulationLossZero(unittest.TestCase):
         _, loss, _ = loss_fn({}, model, label, natoms=natoms, learning_rate=1.0)
         self.assertAlmostEqual(loss.item(), 0.0, places=6)
 
+    def test_rmse_exact_match_gradient(self):
+        for real in (True, False):
+            with self.subTest(real=real):
+                pop = torch.ones(1, 2, 2, device=env.DEVICE, requires_grad=True)
+                mask = torch.full((1, 2), real, device=env.DEVICE)
+                model = FakeModel({"population": pop, "mask": mask})
+                loss_fn = PopulationLoss(loss_func="rmse", metric=["mae", "rmse"])
+                _, loss, metrics = loss_fn(
+                    {}, model, {"atom_population": pop.detach()}, natoms=2
+                )
+                loss.backward()
+                self.assertEqual(loss.item(), 0.0)
+                self.assertEqual(metrics["mae"].item(), 0.0)
+                self.assertEqual(metrics["rmse"].item(), 0.0)
+                torch.testing.assert_close(pop.grad, torch.zeros_like(pop))
+
 
 class TestPopulationLossNoFrameCancellation(unittest.TestCase):
     """Cross-frame sign cancellation must NOT reduce the total-term losses.

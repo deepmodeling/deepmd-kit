@@ -8,20 +8,19 @@ from typing import (
 )
 
 import array_api_compat
-import numpy as np
 
 from deepmd.dpmodel.array_api import (
     Array,
-    xp_take_along_axis,
+    xp_take_first_n,
+)
+from deepmd.dpmodel.math.safe_gradient import (
+    safe_for_sqrt,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
 )
-from deepmd.dpmodel.utils.safe_gradient import (
-    safe_for_sqrt,
-)
-from deepmd.utils.pair_tab import (
+from deepmd.dpmodel.pair_tab import (
     PairTab,
 )
 from deepmd.utils.path import (
@@ -34,6 +33,12 @@ from deepmd.utils.version import (
 from .base_atomic_model import (
     BaseAtomicModel,
 )
+
+
+def pair_distances(displacements: Array) -> Array:
+    """Return pair distances with zero derivative at coincident endpoints."""
+    xp = array_api_compat.array_namespace(displacements)
+    return safe_for_sqrt(xp.sum(displacements**2, axis=-1))
 
 
 @BaseAtomicModel.register("pairtab")
@@ -73,6 +78,8 @@ class PairTabAtomicModel(BaseAtomicModel):
         Mapping atom type to the name (str) of the type.
         For example `type_map[1]` gives the name of the type 1.
     """
+
+    uses_neighbor_slots = True
 
     def __init__(
         self,
@@ -255,220 +262,53 @@ class PairTabAtomicModel(BaseAtomicModel):
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
     ) -> dict[str, Array]:
-        del comm_dict  # pairtab is local; no MPI ghost exchange needed.
         xp = array_api_compat.array_namespace(extended_coord, extended_atype, nlist)
-        nframes, nloc, nnei = nlist.shape
+        nframes, nloc, _ = nlist.shape
         extended_coord = xp.reshape(extended_coord, (nframes, -1, 3))
-
-        # this will mask all -1 in the nlist
-        mask = nlist >= 0
-        masked_nlist = nlist * mask
-
-        atype = extended_atype[:, :nloc]  # (nframes, nloc)
-        pairwise_rr = self._get_pairwise_dist(
-            extended_coord, masked_nlist
-        )  # (nframes, nloc, nnei)
-
-        # (nframes, nloc, nnei), index type is int64.
-        dev = array_api_compat.device(extended_atype)
-        j_type = extended_atype[
-            xp.arange(extended_atype.shape[0], dtype=xp.int64, device=dev)[
-                :, None, None
-            ],
-            masked_nlist,
-        ]
-
-        raw_atomic_energy = self._pair_tabulated_inter(
-            nlist, atype, j_type, pairwise_rr
+        valid = nlist >= 0
+        neighbors = xp.where(valid, nlist, xp.zeros_like(nlist))
+        frame = xp.arange(
+            nframes, dtype=xp.int64, device=array_api_compat.device(nlist)
         )
-        atomic_energy = 0.5 * xp.sum(
-            xp.where(nlist != -1, raw_atomic_energy, xp.zeros_like(raw_atomic_energy)),
-            axis=-1,
+        energy = self._pair_energies(
+            xp_take_first_n(extended_atype, 1, nloc)[:, :, None],
+            extended_atype[frame[:, None, None], neighbors],
+            self._get_pairwise_dist(extended_coord, neighbors),
+            valid,
         )
-        atomic_energy = xp.reshape(atomic_energy, (nframes, nloc, 1))
+        return {"energy": 0.5 * xp.sum(energy, axis=-1, keepdims=True)}
 
-        return {"energy": atomic_energy}
-
-    def _pair_tabulated_inter(
-        self,
-        nlist: Array,
-        i_type: Array,
-        j_type: Array,
-        rr: Array,
+    def _pair_energies(
+        self, i_type: Array, j_type: Array, rr: Array, valid: Array
     ) -> Array:
-        """Pairwise tabulated energy.
+        """Interpolate the cubic spline on each valid directed pair.
 
-        Parameters
-        ----------
-        nlist : Array
-            The unmasked neighbour list. (nframes, nloc)
-        i_type : Array
-            The integer representation of atom type for all local atoms for all frames. (nframes, nloc)
-        j_type : Array
-            The integer representation of atom type for all neighbour atoms of all local atoms for all frames. (nframes, nloc, nnei)
-        rr : Array
-            The salar distance vector between two atoms. (nframes, nloc, nnei)
-
-        Returns
-        -------
-        np.ndarray
-            The masked atomic energy for all local atoms for all frames. (nframes, nloc, nnei)
-
-        Raises
-        ------
-        Exception
-            If the distance is beyond the table.
-
-        Notes
-        -----
-        This function is used to calculate the pairwise energy between two atoms.
-        It uses a table containing cubic spline coefficients calculated in PairTab.
+        The type indices broadcast to the shape of the distances. Each pair
+        gathers only the four coefficients of its interval. An extrapolated
+        table can end before the cutoff, beyond which the energy is zero.
         """
-        xp = array_api_compat.array_namespace(nlist, i_type, j_type, rr)
-        nframes, nloc, nnei = nlist.shape
-        rmin = self.tab_info[0]
-        hh = self.tab_info[1]
-        hi = 1.0 / hh
-
-        # jax jit does not support convert to a Python int, so we need to convert to xp.int64.
-        nspline = xp.astype(self.tab_info[2] + 0.1, xp.int64)
-
-        uu = (rr - rmin) * hi  # this is broadcasted to (nframes,nloc,nnei)
-
-        # if nnei of atom 0 has -1 in the nlist, uu would be 0.
-        # this is to handle the nlist where the mask is set to 0, so that we don't raise exception for those atoms.
-        uu = xp.where(nlist != -1, uu, nspline + 1)
-
-        # unsupported by jax
-        # if xp.any(uu < 0):
-        #     raise Exception("coord go beyond table lower boundary")
-
-        idx = xp.astype(uu, xp.int64)
-
-        uu -= idx
-        table_coef = self._extract_spline_coefficient(
-            i_type, j_type, idx, self.tab_data[...], nspline
-        )
-        table_coef = xp.reshape(table_coef, (nframes, nloc, nnei, 4))
-        ener = self._calculate_ener(table_coef, uu)
-        # here we need to overwrite energy to zero at rcut and beyond.
-        mask_beyond_rcut = rr >= self.rcut
-        # also overwrite values beyond extrapolation to zero
-        extrapolation_mask = rr >= self.tab.rmin + nspline * self.tab.hh
-        ener = xp.where(
-            xp.logical_or(mask_beyond_rcut, extrapolation_mask),
-            xp.zeros_like(ener),
-            ener,
-        )
-
-        return ener
+        xp = array_api_compat.array_namespace(rr)
+        rmin, step = self.tab_info[0], self.tab_info[1]
+        nspline = self.tab_data.shape[2]
+        valid = valid & (rr < self.rcut) & (rr < rmin + nspline * step)
+        grid = (rr - rmin) * (1.0 / step)
+        index = xp.astype(grid, xp.int64)
+        u = grid - xp.astype(index, grid.dtype)
+        coef = self.tab_data[i_type, j_type, xp.clip(index, 0, nspline - 1)]
+        a3, a2, a1, a0 = coef[..., 0], coef[..., 1], coef[..., 2], coef[..., 3]
+        energy = ((a3 * u + a2) * u + a1) * u + a0
+        return xp.where(valid, energy, xp.zeros_like(energy))
 
     @staticmethod
     def _get_pairwise_dist(coords: Array, nlist: Array) -> Array:
-        """Get pairwise distance `dr`.
-
-        Parameters
-        ----------
-        coords : Array
-            The coordinate of the atoms, shape of (nframes, nall, 3).
-        nlist
-            The masked nlist, shape of (nframes, nloc, nnei).
-
-        Returns
-        -------
-        np.ndarray
-            The pairwise distance between the atoms (nframes, nloc, nnei).
-        """
+        """Gather distances for nonnegative indices into the extended coordinates."""
         xp = array_api_compat.array_namespace(coords, nlist)
-        dev = array_api_compat.device(nlist)
-        # index type is int64
-        batch_indices = xp.arange(nlist.shape[0], dtype=xp.int64, device=dev)[
-            :, None, None
-        ]
-        neighbor_atoms = coords[batch_indices, nlist]
-        loc_atoms = coords[:, : nlist.shape[1], :]
-        pairwise_dr = loc_atoms[:, :, None, :] - neighbor_atoms
-        pairwise_rr = safe_for_sqrt(xp.sum(pairwise_dr**2, axis=-1))
-
-        return pairwise_rr
-
-    @staticmethod
-    def _extract_spline_coefficient(
-        i_type: Array,
-        j_type: Array,
-        idx: Array,
-        tab_data: Array,
-        nspline: np.int64,
-    ) -> Array:
-        """Extract the spline coefficient from the table.
-
-        Parameters
-        ----------
-        i_type : Array
-            The integer representation of atom type for all local atoms for all frames. (nframes, nloc)
-        j_type : Array
-            The integer representation of atom type for all neighbour atoms of all local atoms for all frames. (nframes, nloc, nnei)
-        idx : Array
-            The index of the spline coefficient. (nframes, nloc, nnei)
-        tab_data : Array
-            The table storing all the spline coefficient. (ntype, ntype, nspline, 4)
-        nspline : int
-            The number of splines in the table.
-
-        Returns
-        -------
-        np.ndarray
-            The spline coefficient. (nframes, nloc, nnei, 4), shape may be squeezed.
-        """
-        xp = array_api_compat.array_namespace(i_type, j_type, idx, tab_data)
-        # (nframes, nloc, nnei)
-        expanded_i_type = xp.broadcast_to(
-            i_type[:, :, xp.newaxis],
-            (i_type.shape[0], i_type.shape[1], j_type.shape[-1]),
+        frame = xp.arange(
+            nlist.shape[0], dtype=xp.int64, device=array_api_compat.device(nlist)
         )
-
-        # (nframes, nloc, nnei, nspline, 4)
-        expanded_tab_data = tab_data[expanded_i_type, j_type]
-
-        # (nframes, nloc, nnei, 1, 4)
-        expanded_idx = xp.broadcast_to(
-            idx[..., xp.newaxis, xp.newaxis], (*idx.shape, 1, 4)
-        )
-        clipped_indices = xp.astype(xp.clip(expanded_idx, 0, nspline - 1), xp.int64)
-
-        # (nframes, nloc, nnei, 4)
-        final_coef = xp.squeeze(
-            xp_take_along_axis(expanded_tab_data, clipped_indices, 3), axis=3
-        )
-
-        # when the spline idx is beyond the table, all spline coefficients are set to `0`, and the resulting ener corresponding to the idx is also `0`.
-        final_coef = xp.where(
-            xp.squeeze(expanded_idx, axis=3) > nspline,
-            xp.zeros_like(final_coef),
-            final_coef,
-        )
-        return final_coef
-
-    @staticmethod
-    def _calculate_ener(coef: Array, uu: Array) -> Array:
-        """Calculate energy using spline coeeficients.
-
-        Parameters
-        ----------
-        coef : Array
-            The spline coefficients. (nframes, nloc, nnei, 4)
-        uu : Array
-            The atom displancemnt used in interpolation and extrapolation (nframes, nloc, nnei)
-
-        Returns
-        -------
-        np.ndarray
-            The atomic energy for all local atoms for all frames. (nframes, nloc, nnei)
-        """
-        a3, a2, a1, a0 = coef[..., 0], coef[..., 1], coef[..., 2], coef[..., 3]
-        etmp = (a3 * uu + a2) * uu + a1  # this should be elementwise operations.
-        ener = etmp * uu + a0  # this energy has the extrapolated value when rcut > rmax
-        return ener
+        neighbor = coords[frame[:, None, None], nlist]
+        center = xp_take_first_n(coords, 1, nlist.shape[1])
+        return pair_distances(center[:, :, None, :] - neighbor)
 
     def get_dim_fparam(self) -> int:
         """Get the number (dimension) of frame parameters of this atomic model."""

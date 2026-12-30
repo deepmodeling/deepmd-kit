@@ -5,7 +5,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.utils.env_mat_stat import (
+from deepmd.dpmodel.stats.environment import (
     StatItem,
 )
 from deepmd.utils.path import (

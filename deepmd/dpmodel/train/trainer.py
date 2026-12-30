@@ -30,6 +30,9 @@ from dataclasses import (
     dataclass,
     field,
 )
+from functools import (
+    partial,
+)
 from pathlib import (
     Path,
 )
@@ -41,6 +44,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.progress import (
+    preserve_training_data_progress,
+)
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
@@ -48,15 +54,19 @@ from deepmd.loggers.training import (
     format_training_message,
     format_training_message_per_task,
 )
+from deepmd.utils import random as dp_random
 
+from .metrics import (
+    TrainingMetricAccumulator,
+)
 from .timing import (
     DisplayInterval,
     TrainingTimer,
 )
 
 if TYPE_CHECKING:
-    from .metrics import (
-        TrainingMetricAccumulator,
+    from deepmd.dpmodel.loss.loss import (
+        Loss,
     )
 
 DEFAULT_TASK_KEY = "Default"
@@ -74,12 +84,17 @@ def change_model_out_bias(
     *,
     bias_adjust_mode: str = "change-by-statistic",
     recompute_input_stats: bool = False,
+    preset_out_bias: dict | None = None,
 ) -> Any:
     """Change one model's output bias and log the before/after values."""
     old_bias = deepcopy(model.get_out_bias())
+    preset_kwargs = (
+        {"preset_out_bias": preset_out_bias} if preset_out_bias is not None else {}
+    )
     model.change_out_bias(
         sample_func,
         bias_adjust_mode=bias_adjust_mode,
+        **preset_kwargs,
     )
     new_bias = deepcopy(model.get_out_bias())
 
@@ -115,6 +130,32 @@ def change_model_out_bias_by_task(
     return models
 
 
+def run_on_chief(
+    action: Callable[[], None],
+    *,
+    is_chief: bool,
+    synchronize_failure: Callable[[bool], bool] | None,
+    operation: str,
+) -> None:
+    """Run a chief-only action and publish its outcome before the next collective.
+
+    The chief preserves the original exception and traceback. Other ranks
+    receive the failure flag even if the action exits before returning.
+    """
+    completed = False
+    try:
+        if is_chief:
+            action()
+        completed = True
+    finally:
+        if synchronize_failure is not None:
+            failed = synchronize_failure(not completed)
+            if failed and completed:
+                raise RuntimeError(
+                    f"Rank 0 failed during {operation}; see rank-0 logs."
+                )
+
+
 @dataclass(frozen=True)
 class RankContext:
     """Rank metadata used by a trainer.
@@ -146,6 +187,7 @@ class TrainerConfig:
     display_in_training: bool = True
     timing_in_training: bool = True
     restart_training: bool = False
+    disp_avg: bool = False
 
     @classmethod
     def from_training_params(
@@ -166,6 +208,7 @@ class TrainerConfig:
             start_step=int(start_step),
             disp_file=str(training_params.get("disp_file", "lcurve.out")),
             disp_freq=int(training_params.get("disp_freq", 1000)),
+            disp_avg=bool(training_params.get("disp_avg", False)),
             save_ckpt=str(training_params.get("save_ckpt", "model.ckpt")),
             save_freq=int(training_params.get("save_freq", 1000)),
             max_ckpt_keep=int(training_params.get("max_ckpt_keep", 5)),
@@ -261,6 +304,20 @@ class TrainingTaskCollection:
         """Whether more than one task is present."""
         return len(self._tasks) > 1
 
+    @property
+    def shared_training_data(self) -> dict[str, Any]:
+        """Training cursors also used as validation sources by any task."""
+        validation = {
+            id(task.validation_data)
+            for task in self
+            if task.validation_data is not None
+        }
+        return {
+            task.key: task.training_data
+            for task in self
+            if id(task.training_data) in validation
+        }
+
     def __len__(self) -> int:
         return len(self._tasks)
 
@@ -278,10 +335,8 @@ class TrainingTaskCollection:
         """Select a task according to the configured probabilities."""
         if len(self._keys) == 1:
             return self._tasks[self._keys[0]]
-        chooser = choice or np.random.choice
-        index = int(
-            chooser(np.arange(len(self._keys), dtype=np.int_), p=self._probabilities)
-        )
+        chooser = choice or dp_random.choice
+        index = int(chooser(len(self._keys), p=self._probabilities))
         return self._tasks[self._keys[index]]
 
     def _normalize_probabilities(
@@ -316,23 +371,54 @@ class TrainingTaskCollection:
 
 @dataclass
 class TrainStepResult:
-    """Backend payload returned from one optimizer step.
+    """Outcome of one training batch.
 
-    Averaged display consumes ``train_results`` as detached scalar metrics.
-    These may remain backend arrays until they are converted for display.
+    The zero-based step counts consumed batches. A rejected update advances
+    this clock but contributes no training metrics. The detached scalar
+    ``train_results`` describe the forward pass before the parameter update.
+    Interval averaging uses ``labels`` for per-metric availability. Neither
+    requires a host read until display.
     """
 
     task_key: str
     step: int
-    payload: Any = None
     train_results: Mapping[str, Any] | None = None
+    step_applied: bool = True
+    labels: Mapping[str, Any] | None = None
+
+    def display_metrics(self) -> Mapping[str, Any]:
+        """Return detached metrics when the current batch needs reporting."""
+        if self.train_results is None:
+            raise RuntimeError("train_step did not return the metrics for display.")
+        return self.train_results
 
 
 class LearningCurveWriter:
     """Formatter for learning-curve files and per-task training logs."""
 
-    def __init__(self, task_keys: Sequence[str] | None = None) -> None:
+    def __init__(
+        self,
+        task_keys: Sequence[str] | None = None,
+        *,
+        symm_virial_tasks: Sequence[str] = (),
+    ) -> None:
         self.task_keys = list(task_keys or [])
+        self.symm_virial_tasks = frozenset(symm_virial_tasks)
+
+    def _display_metrics(
+        self, metrics: Mapping[str, Any], task_key: str | None = None
+    ) -> Mapping[str, Any]:
+        """Label symmetric comparisons without changing internal metric keys."""
+        if task_key is None:
+            task_key = (
+                self.task_keys[0] if len(self.task_keys) == 1 else DEFAULT_TASK_KEY
+            )
+        if task_key not in self.symm_virial_tasks:
+            return metrics
+        return {
+            key.replace("_v", "_symm_v") if key in {"rmse_v", "mae_v"} else key: value
+            for key, value in metrics.items()
+        }
 
     def write_header(
         self,
@@ -388,7 +474,7 @@ class LearningCurveWriter:
                     format_training_message_per_task(
                         batch=step,
                         task_name=f"{task_key}_trn",
-                        rmse=task_train,
+                        rmse=self._display_metrics(task_train, task_key),
                         learning_rate=learning_rate,
                         check_total_rmse_nan=task_key not in unsampled_tasks,
                     )
@@ -399,7 +485,7 @@ class LearningCurveWriter:
                         format_training_message_per_task(
                             batch=step,
                             task_name=f"{task_key}_val",
-                            rmse=task_valid,
+                            rmse=self._display_metrics(task_valid, task_key),
                             learning_rate=None,
                         )
                     )
@@ -409,7 +495,7 @@ class LearningCurveWriter:
                 format_training_message_per_task(
                     batch=step,
                     task_name="trn",
-                    rmse=train_results,
+                    rmse=self._display_metrics(train_results),
                     learning_rate=learning_rate,
                     check_total_rmse_nan=not unsampled_tasks,
                 )
@@ -420,7 +506,7 @@ class LearningCurveWriter:
                     format_training_message_per_task(
                         batch=step,
                         task_name="val",
-                        rmse=valid_results,
+                        rmse=self._display_metrics(valid_results),
                         learning_rate=None,
                     )
                 )
@@ -441,6 +527,7 @@ class LearningCurveWriter:
                 task_train = train_results.get(task_key)
                 if not task_train:
                     continue
+                task_train = self._display_metrics(task_train, task_key)
                 task_valid = valid_task_results.get(task_key)
                 if task_valid:
                     for key in task_train:
@@ -453,6 +540,7 @@ class LearningCurveWriter:
                         header += f"   {key + '_trn_' + task_key:>11s}"
         else:
             assert not self._is_multitask(train_results)
+            train_results = self._display_metrics(train_results)
             if valid_results is not None:
                 assert not self._is_multitask(valid_results)
                 for key in train_results:
@@ -524,37 +612,58 @@ class LearningCurveWriter:
 class AbstractTrainer(ABC):
     """Backend-independent trainer driver.
 
-    Backend trainers implement one optimizer step, metric evaluation, learning
-    rate lookup, and checkpoint persistence.  This base class handles the
-    common training loop around those hooks. Backends opt into interval
-    averaging by supplying a ``metric_accumulator`` and detached
-    ``TrainStepResult.train_results``; display then uses those values instead
-    of calling ``evaluate_training``.
+    Backend trainers supply the task losses, one optimizer step, validation,
+    learning rate lookup, and checkpoint persistence. Display observes training
+    through the step result and evaluates validation on the resulting model.
     """
+
+    losses: Mapping[str, Loss]
 
     def __init__(
         self,
         trainer_config: TrainerConfig,
         *,
         rank_context: RankContext | None = None,
-        metric_accumulator: TrainingMetricAccumulator | None = None,
     ) -> None:
         self.trainer_config = trainer_config
         self.rank_context = rank_context or RankContext()
-        self.metric_accumulator = metric_accumulator
+        self.metric_accumulator: TrainingMetricAccumulator | None = None
+        if (
+            self.rank_context.is_chief
+            and trainer_config.display_in_training
+            and trainer_config.disp_avg
+        ):
+            self.metric_accumulator = TrainingMetricAccumulator(
+                {key: loss.training_metric_names for key, loss in self.losses.items()},
+                {key: loss.metric_labels for key, loss in self.losses.items()},
+            )
         self.lcurve_writer = LearningCurveWriter()
 
     def run(self, tasks: TrainingTaskCollection) -> None:
         """Run the common training loop."""
-        self.lcurve_writer = LearningCurveWriter(tasks.keys)
+        self.lcurve_writer = LearningCurveWriter(
+            tasks.keys,
+            symm_virial_tasks=[
+                key
+                for key, loss in self.losses.items()
+                if getattr(loss, "symm_virial", False)
+            ],
+        )
         start_step = self.trainer_config.start_step
         num_steps = self.trainer_config.num_steps
         fout: TextIO | None = None
+        self._training_failed = False
         try:
             if self.metric_accumulator is not None:
                 self.metric_accumulator.reset()
             self.on_train_begin(tasks)
             fout = self._open_learning_curve()
+            previous_header: str | None = ""
+            if fout is not None and fout.tell():
+                with Path(self.trainer_config.disp_file).open() as previous_curve:
+                    for line in previous_curve:
+                        if line.startswith("# step"):
+                            previous_header = line.rstrip()
             timer = TrainingTimer(
                 start_step=start_step,
                 num_steps=num_steps,
@@ -563,56 +672,34 @@ class AbstractTrainer(ABC):
             for step in range(start_step, num_steps):
                 task = self.select_task(tasks)
                 step_result = self.train_step(task, step)
-                if self.metric_accumulator is not None:
-                    if step_result.train_results is None:
-                        raise RuntimeError(
-                            "Averaged display requires train_step to return metrics."
-                        )
-                    self.metric_accumulator.add(task.key, step_result.train_results)
+                if step_result.step_applied and self.metric_accumulator is not None:
+                    self.metric_accumulator.add(
+                        task.key,
+                        step_result.display_metrics(),
+                        labels=step_result.labels,
+                    )
                 display_step = step + 1
 
                 if self._should_display(display_step):
-                    if self.rank_context.is_chief:
-                        train_results, valid_results = self.collect_display_results(
+                    self._run_on_chief(
+                        partial(
+                            self._display,
                             tasks,
-                            active_task=task,
-                            step=step,
-                            step_result=step_result,
-                        )
-                        current_lr = self.learning_rate(step)
-                        self.lcurve_writer.log_results(
-                            step=display_step,
-                            learning_rate=current_lr,
-                            train_results=train_results,
-                            valid_results=valid_results,
-                            unsampled_tasks=(
-                                [
-                                    key
-                                    for key in tasks.keys
-                                    if self.metric_accumulator.count(key) == 0
-                                ]
-                                if self.metric_accumulator is not None
-                                else ()
-                            ),
-                        )
-                        self._log_interval(timer.record(display_step))
-                        if fout is not None:
-                            if fout.tell() == 0:
-                                self.lcurve_writer.write_header(
-                                    fout,
-                                    train_results=train_results,
-                                    valid_results=valid_results,
-                                )
-                            self.lcurve_writer.write_row(
-                                fout,
-                                step=display_step,
-                                learning_rate=current_lr,
-                                train_results=train_results,
-                                valid_results=valid_results,
-                            )
+                            task,
+                            step_result,
+                            display_step,
+                            timer,
+                            fout,
+                            previous_header,
+                        ),
+                        operation=f"training display at step {display_step}",
+                    )
+                    previous_header = None
                     if self.metric_accumulator is not None:
                         self.metric_accumulator.reset()
 
+                # Release batch storage before validation or the next forward.
+                del step_result
                 self.run_full_validation(
                     step=step,
                     display_step=display_step,
@@ -625,18 +712,95 @@ class AbstractTrainer(ABC):
                     and display_step % self.trainer_config.save_freq == 0
                 ):
                     self.save_checkpoint(display_step)
+                self.on_iteration_end()
 
             if self._should_save_final_checkpoint():
                 self.save_checkpoint(num_steps)
             self._log_average_step_time(timer)
+        except BaseException:
+            self._training_failed = True
+            raise
         finally:
-            if fout is not None:
-                fout.close()
-            self.on_train_end(tasks)
+            try:
+                if fout is not None:
+                    fout.close()
+            except Exception:
+                if not self._training_failed:
+                    self._training_failed = True
+                    raise
+                log.exception("Could not close the learning curve")
+            finally:
+                self.on_train_end(tasks)
+
+    def _run_on_chief(self, action: Callable[[], None], *, operation: str) -> None:
+        """Run the action on rank zero. Distributed backends propagate failures."""
+        if self.rank_context.is_chief:
+            action()
+
+    def _display(
+        self,
+        tasks: TrainingTaskCollection,
+        task: TrainingTask,
+        result: TrainStepResult,
+        display_step: int,
+        timer: TrainingTimer,
+        fout: TextIO | None,
+        previous_header: str | None,
+    ) -> None:
+        """Report the interval without treating rejected updates as samples."""
+        step = display_step - 1
+        train, valid = self.collect_display_results(
+            tasks, active_task=task, step=step, step_result=result
+        )
+        if self.metric_accumulator is not None:
+            unsampled = [
+                key for key in tasks.keys if not self.metric_accumulator.count(key)
+            ]
+        else:
+            unsampled = [
+                key for key in tasks.keys if key != task.key or not result.step_applied
+            ]
+        lr = self.learning_rate(step)
+        self.lcurve_writer.log_results(
+            step=display_step,
+            learning_rate=lr,
+            train_results=train,
+            valid_results=valid,
+            unsampled_tasks=unsampled,
+        )
+        self._log_interval(timer.record(display_step))
+        if fout is None:
+            return
+        if previous_header is not None:
+            header = self.lcurve_writer.format_header(train, valid)
+            if header.splitlines()[0].rstrip() != previous_header:
+                fout.write(header)
+        self.lcurve_writer.write_row(
+            fout,
+            step=display_step,
+            learning_rate=lr,
+            train_results=train,
+            valid_results=valid,
+        )
 
     def select_task(self, tasks: TrainingTaskCollection) -> TrainingTask:
         """Select the task for the next optimizer step."""
         return tasks.select()
+
+    def on_iteration_end(self) -> None:
+        """Finish the iteration after periodic validation and checkpointing."""
+
+    def _training_metrics(
+        self, task_key: str, current: TrainStepResult | None
+    ) -> LossResults:
+        """Keep the same columns for every task, including unsampled ones."""
+        if self.metric_accumulator is not None:
+            return self.metric_accumulator.average(task_key)
+        names = self.losses[task_key].training_metric_names
+        if current is None or not current.step_applied:
+            return dict.fromkeys(names, float("nan"))
+        metrics = current.display_metrics()
+        return {name: float(metrics.get(name, float("nan"))) for name in names}
 
     def collect_display_results(
         self,
@@ -646,21 +810,19 @@ class AbstractTrainer(ABC):
         step: int,
         step_result: TrainStepResult,
     ) -> tuple[DisplayResults, DisplayResults | None]:
-        """Collect training and validation results for display."""
+        """Read training metrics without advancing another task's batch stream.
+
+        Validation advances its own cursors. If a caller shares a source
+        between training and validation, validation reads are speculative
+        on that source. Random draws never alter the next training choice.
+        """
         train_results: TaskResults = {}
         valid_results: TaskResults = {}
-        for task in tasks:
-            task_step_result = step_result if task.key == active_task.key else None
-            train_results[task.key] = (
-                self.metric_accumulator.average(task.key)
-                if self.metric_accumulator is not None
-                else self.evaluate_training(task, step, task_step_result)
-            )
-            valid_results[task.key] = self.evaluate_validation(
-                task,
-                step,
-                task_step_result,
-            )
+        with preserve_training_data_progress(tasks.shared_training_data):
+            for task in tasks:
+                current = step_result if task.key == active_task.key else None
+                train_results[task.key] = self._training_metrics(task.key, current)
+                valid_results[task.key] = self.evaluate_validation(task, step, current)
         if not tasks.is_multitask:
             return train_results[active_task.key], valid_results[active_task.key]
         return train_results, valid_results
@@ -697,15 +859,6 @@ class AbstractTrainer(ABC):
     @abstractmethod
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
         """Run one backend-specific optimizer step."""
-
-    @abstractmethod
-    def evaluate_training(
-        self,
-        task: TrainingTask,
-        step: int,
-        step_result: TrainStepResult | None,
-    ) -> LossResults:
-        """Evaluate training metrics for one task."""
 
     def evaluate_validation(
         self,

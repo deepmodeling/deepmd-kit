@@ -22,21 +22,45 @@ namespace deepmd_compat = deepmd;
 #endif
 namespace deepmd_compat = deepmd::hpp;
 #endif
-#include <fstream>
 #include <iostream>
 #include <map>
+
+#include "brick_neighbor_list.h"
+#include "global_atom_count.h"
+#include "model_deviation.h"
+#include "neighbor.h"
 #define FLOAT_PREC double
 
 namespace LAMMPS_NS {
+void prepare_parameter_computes(LAMMPS* lmp);
+void invoke_parameter_compute(LAMMPS* lmp, Compute* compute, int output);
+void make_fparam_from_compute(LAMMPS* lmp,
+                              const std::string& compute_fparam_id,
+                              int dim_fparam,
+                              std::vector<double>& fparam);
+void make_fparam_from_fix(LAMMPS* lmp,
+                          const std::string& fix_fparam_id,
+                          int dim_fparam,
+                          int fix_fparam_index,
+                          std::vector<double>& fparam);
+void make_aparam_from_compute(LAMMPS* lmp,
+                              const std::string& compute_aparam_id,
+                              int dim_aparam,
+                              std::vector<double>& aparam);
+
+void make_aparam_from_fix(LAMMPS* lmp,
+                          const std::string& id,
+                          int dim_aparam,
+                          std::vector<double>& aparam);
+
 class PairDeepBaseModel : public Pair {
  public:
-  PairDeepBaseModel(class LAMMPS*,
-                    const char*,
-                    deepmd_compat::DeepBaseModel&,
-                    deepmd_compat::DeepBaseModelDevi&);
+  enum class ModelStyle { DeepMD, DeepSpin, DPA4Spin };
+  PairDeepBaseModel(class LAMMPS*, ModelStyle);
   virtual ~PairDeepBaseModel() override;
   void* extract(const char*, int&) override;
   void init_style() override;
+  double memory_usage() override;
   void write_restart(FILE*) override;
   void read_restart(FILE*) override;
   double init_one(int i, int j) override;
@@ -52,39 +76,29 @@ class PairDeepBaseModel : public Pair {
   double ener_unit_cvt_factor, dist_unit_cvt_factor, force_unit_cvt_factor;
 
  protected:
-  // Bound (not copied) to the derived class's own model members. The derived
-  // members are still under construction when this base constructor runs, so
-  // copying them would read uninitialized state; a reference only records the
-  // address and resolves to the fully constructed model by first use. Used for
-  // the model summary and, in the C++ API build, the fully device-resident
-  // inference entry (see pair_deepmd_kokkos).
-  deepmd_compat::DeepBaseModel& deep_base;
-  deepmd_compat::DeepBaseModelDevi& deep_base_model_devi;
+  using Keyword = bool (*)(const std::string&);
+  const ModelStyle model_style;
+  virtual int model_device() { return get_node_rank(); }
+  Keyword keywords() const;
+  void reset_options();
+  virtual void parse_options(int narg, char** arg, int iarg, Keyword is_key);
+  void print_settings(const std::vector<std::string>& models,
+                      int numb_types) const;
+  void set_coefficients(int narg, char** arg);
+  void map_types(const std::vector<std::string>& model_types);
   virtual void allocate();
-  // The model-deviation gather arrays are owned by this pair style.  Keep
-  // their allocation in one place so repeated LAMMPS initialization cannot
-  // overwrite a live pointer and leak the previous allocation.
-  void ensure_model_deviation_buffers();
-  void destroy_model_deviation_buffers();
   double** scale;
-  unsigned numb_models;
   double cutoff;
-  int numb_types;
   int numb_types_spin;
-  std::vector<std::vector<double> > all_force;
-  std::ofstream fp;
-  int out_freq;
-  std::string out_file;
+  GlobalAtomCount global_atoms;
+  // An explicit frame parameter replaces only the frame source.
+  std::vector<double> step_parameters(bool override_frame = false);
+
+  // Options, outputs and file of the deviation of the ensemble of models.
+  ModelDeviation model_deviation;
   int dim_fparam;
   int dim_aparam;
   int dim_chg_spin;
-  int out_each;
-  int out_rel;
-  int out_rel_v;
-  int stdf_comm_buff_size;
-  bool single_model;
-  bool multi_models_mod_devi;
-  bool multi_models_no_mod_devi;
   bool is_restart;
   std::vector<double> virtual_len;
   std::vector<double> spin_norm;
@@ -94,19 +108,10 @@ class PairDeepBaseModel : public Pair {
   std::vector<double> fparam;
   std::vector<double> aparam;
   std::vector<double> charge_spin;
-  double eps;
-  double eps_v;
 
-  void make_fparam_from_compute(std::vector<double>& fparam);
-  bool do_compute_fparam;
-  std::string compute_fparam_id;
-  void make_fparam_from_fix(std::vector<double>& fparam);
-  bool do_fix_fparam;
-  std::string fix_fparam_id;
-  int fix_fparam_index;
-  void make_aparam_from_compute(std::vector<double>& aparam);
-  bool do_compute_aparam;
-  std::string compute_aparam_id;
+  std::string compute_fparam_id, fix_fparam_id;
+  std::string compute_aparam_id, fix_aparam_id;
+  int fix_fparam_index = -1;
 
   void parse_spin_vector_option(std::vector<double>& values,
                                 const std::string& option,
@@ -118,11 +123,9 @@ class PairDeepBaseModel : public Pair {
   void make_ttm_fparam(std::vector<double>& fparam);
 
   void make_ttm_aparam(std::vector<double>& dparam);
-  bool do_ttm;
   std::string ttm_fix_id;
-  int *counts, *displacements;
-  tagint *tagsend, *tagrecv;
-  double *stdfsend, *stdfrecv;
+  // pair_coeff persists across pair_style commands. Only these resolved
+  // indices depend on the currently loaded model.
   std::vector<int> type_idx_map;
 };
 
@@ -131,10 +134,5 @@ class PairDeepBaseModel : public Pair {
 void make_uniform_aparam(std::vector<double>& daparam,
                          const std::vector<double>& aparam,
                          const int& nlocal);
-void ana_st(double& max,
-            double& min,
-            double& sum,
-            const std::vector<double>& vec,
-            const int& nloc);
 
 #endif

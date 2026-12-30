@@ -191,15 +191,15 @@ def build_directional_neighbor_list(
 
     Parameters
     ----------
-    coord_central : paddle.Tensor
+    coord_cntl : paddle.Tensor
         coordinates of central atoms. assumed to be local atoms.
         shape [batch_size, nloc_central x 3]
-    atype_central : paddle.Tensor
+    atype_cntl : paddle.Tensor
         atomic types of central atoms. shape [batch_size, nloc_central]
         if type < 0 the atom is treated as virtual atoms.
-    coord_neighbor : paddle.Tensor
+    coord_neig : paddle.Tensor
         extended coordinates of neighbors atoms. shape [batch_size, nall_neighbor x 3]
-    atype_central : paddle.Tensor
+    atype_neig : paddle.Tensor
         extended atomic types of neighbors atoms. shape [batch_size, nall_neighbor]
         if type < 0 the atom is treated as virtual atoms.
     rcut : float
@@ -286,15 +286,14 @@ def nlist_distinguish_types(
     """
     nf, nloc, nnei = nlist.shape
     ret_nlist = []
-    # nloc x nall
-    tmp_atype = paddle.tile(atype.unsqueeze(1), [1, nloc, 1])
     mask = nlist == -1
+    # Gather directly from (nf, nall) without materializing (nf, nloc, nall).
     # nloc x s(nsel)
     tnlist = paddle.take_along_axis(
-        tmp_atype,
-        axis=2,
-        indices=nlist.masked_fill(mask, 0),
-    )
+        atype,
+        axis=1,
+        indices=nlist.masked_fill(mask, 0).reshape([nf, nloc * nnei]),
+    ).reshape([nf, nloc, nnei])
     tnlist = tnlist.masked_fill(mask, -1)
     snsel = tnlist.shape[2]
     for ii, ss in enumerate(sel):

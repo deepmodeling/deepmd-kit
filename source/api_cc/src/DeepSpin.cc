@@ -7,7 +7,6 @@
 #include "AtomMap.h"
 #include "BackendPlugin.h"
 #include "common.h"
-#include "device.h"
 
 using namespace deepmd;
 
@@ -62,12 +61,11 @@ void DeepSpin::compute(ENERGYTYPE& dener,
                        const std::vector<VALUETYPE>& fparam_,
                        const std::vector<VALUETYPE>& aparam_,
                        const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  std::vector<VALUETYPE> datom_energy_, datom_virial_;
-  dp->computew(dener_, dforce_, dforce_mag_, dvirial, datom_energy_,
-               datom_virial_, dcoord_, dspin_, datype_, dbox, fparam_, aparam_,
-               charge_spin, false);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size());
+  std::vector<ENERGYTYPE> energies;
+  compute(energies, dforce_, dforce_mag_, dvirial, dcoord_, dspin_, datype_,
+          dbox, fparam_, aparam_, charge_spin);
+  dener = energies.front();
 }
 
 template <typename VALUETYPE>
@@ -154,12 +152,11 @@ void DeepSpin::compute(ENERGYTYPE& dener,
                        const std::vector<VALUETYPE>& fparam_,
                        const std::vector<VALUETYPE>& aparam__,
                        const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  std::vector<VALUETYPE> datom_energy_, datom_virial_;
-  dp->computew(dener_, dforce_, dforce_mag_, dvirial, datom_energy_,
-               datom_virial_, dcoord_, dspin_, datype_, dbox, nghost, lmp_list,
-               ago, fparam_, aparam__, charge_spin, false);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size());
+  std::vector<ENERGYTYPE> energies;
+  compute(energies, dforce_, dforce_mag_, dvirial, dcoord_, dspin_, datype_,
+          dbox, nghost, lmp_list, ago, fparam_, aparam__, charge_spin);
+  dener = energies.front();
 }
 
 template <typename VALUETYPE>
@@ -260,11 +257,11 @@ void DeepSpin::compute(ENERGYTYPE& dener,
                        const std::vector<VALUETYPE>& fparam_,
                        const std::vector<VALUETYPE>& aparam_,
                        const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  dp->computew(dener_, dforce_, dforce_mag_, dvirial, datom_energy_,
-               datom_virial_, dcoord_, dspin_, datype_, dbox, fparam_, aparam_,
-               charge_spin, true);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size());
+  std::vector<ENERGYTYPE> energies;
+  compute(energies, dforce_, dforce_mag_, dvirial, datom_energy_, datom_virial_,
+          dcoord_, dspin_, datype_, dbox, fparam_, aparam_, charge_spin);
+  dener = energies.front();
 }
 template <typename VALUETYPE>
 void DeepSpin::compute(std::vector<ENERGYTYPE>& dener,
@@ -360,11 +357,12 @@ void DeepSpin::compute(ENERGYTYPE& dener,
                        const std::vector<VALUETYPE>& fparam_,
                        const std::vector<VALUETYPE>& aparam__,
                        const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  dp->computew(dener_, dforce_, dforce_mag_, dvirial, datom_energy_,
-               datom_virial_, dcoord_, dspin_, datype_, dbox, nghost, lmp_list,
-               ago, fparam_, aparam__, charge_spin, true);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size());
+  std::vector<ENERGYTYPE> energies;
+  compute(energies, dforce_, dforce_mag_, dvirial, datom_energy_, datom_virial_,
+          dcoord_, dspin_, datype_, dbox, nghost, lmp_list, ago, fparam_,
+          aparam__, charge_spin);
+  dener = energies.front();
 }
 template <typename VALUETYPE>
 void DeepSpin::compute(std::vector<ENERGYTYPE>& dener,
@@ -473,20 +471,27 @@ void DeepSpinBackend::compute_canonical_graph_gpu(
     double* d_atom_energy,
     double* d_force,
     double* d_force_mag,
+    double* d_virial,
     double* d_atom_virial,
     const std::int64_t* d_atype,
-    const std::uint32_t* d_source,
+    const void* d_source,
+    DP_CanonicalIndexWidth index_width,
     const float* d_edge_vec,
     const std::int64_t* d_destination_row_ptr,
     const std::int64_t* d_source_row_ptr,
-    const std::uint32_t* d_source_order,
+    const std::int64_t* d_source_order,
     const float* d_spin,
-    const int nloc,
-    const int nall_nodes,
-    const std::int64_t edge_storage) {
+    void* world,
+    const DP_HaloExchange* halo,
+    const std::int64_t nloc,
+    const std::int64_t nall_nodes,
+    const std::int64_t edge_storage,
+    void* stream,
+    const DP_CanonicalStep* step) {
   (void)d_atom_energy;
   (void)d_force;
   (void)d_force_mag;
+  (void)d_virial;
   (void)d_atom_virial;
   (void)d_atype;
   (void)d_source;
@@ -495,9 +500,13 @@ void DeepSpinBackend::compute_canonical_graph_gpu(
   (void)d_source_row_ptr;
   (void)d_source_order;
   (void)d_spin;
+  (void)world;
+  (void)halo;
   (void)nloc;
   (void)nall_nodes;
   (void)edge_storage;
+  (void)stream;
+  (void)step;
   throw deepmd::deepmd_exception(
       "compact canonical graph inference is only supported by a compatible "
       "PyTorch Exportable backend.");
@@ -505,35 +514,83 @@ void DeepSpinBackend::compute_canonical_graph_gpu(
 
 bool DeepSpinBackend::uses_canonical_graph_inference() const { return false; }
 
+bool DeepSpinBackend::canonical_graph_requires_source_csr() const {
+  return false;
+}
+
+bool DeepSpinBackend::canonical_graph_requires_halo() const { return false; }
+
 bool DeepSpinBackend::uses_native_spin_scheme() const { return false; }
 
 void DeepSpin::compute_canonical_graph_gpu(
     double* d_atom_energy,
     double* d_force,
     double* d_force_mag,
+    double* d_virial,
     double* d_atom_virial,
     const std::int64_t* d_atype,
-    const std::uint32_t* d_source,
+    const void* d_source,
+    DP_CanonicalIndexWidth index_width,
     const float* d_edge_vec,
     const std::int64_t* d_destination_row_ptr,
     const std::int64_t* d_source_row_ptr,
-    const std::uint32_t* d_source_order,
+    const std::int64_t* d_source_order,
     const float* d_spin,
-    const int nloc,
-    const int nall_nodes,
-    const std::int64_t edge_storage) {
+    void* world,
+    const DP_HaloExchange* halo,
+    const std::int64_t nloc,
+    const std::int64_t nall_nodes,
+    const std::int64_t edge_storage,
+    void* stream) {
+  compute_canonical_graph_gpu(
+      d_atom_energy, d_force, d_force_mag, d_virial, d_atom_virial, d_atype,
+      d_source, index_width, d_edge_vec, d_destination_row_ptr,
+      d_source_row_ptr, d_source_order, d_spin, world, halo, nloc, nall_nodes,
+      edge_storage, stream, nullptr);
+}
+
+void DeepSpin::compute_canonical_graph_gpu(
+    double* d_atom_energy,
+    double* d_force,
+    double* d_force_mag,
+    double* d_virial,
+    double* d_atom_virial,
+    const std::int64_t* d_atype,
+    const void* d_source,
+    DP_CanonicalIndexWidth index_width,
+    const float* d_edge_vec,
+    const std::int64_t* d_destination_row_ptr,
+    const std::int64_t* d_source_row_ptr,
+    const std::int64_t* d_source_order,
+    const float* d_spin,
+    void* world,
+    const DP_HaloExchange* halo,
+    const std::int64_t nloc,
+    const std::int64_t nall_nodes,
+    const std::int64_t edge_storage,
+    void* stream,
+    const DP_CanonicalStep* step) {
   // Backend-agnostic dispatch: backends that implement device-resident
   // canonical inference override the hook, while the others inherit the
   // throwing default. ``libdeepmd_cc`` does not link any backend, so the
   // dispatch stays virtual rather than casting to a concrete backend type.
   dp->compute_canonical_graph_gpu(
-      d_atom_energy, d_force, d_force_mag, d_atom_virial, d_atype, d_source,
-      d_edge_vec, d_destination_row_ptr, d_source_row_ptr, d_source_order,
-      d_spin, nloc, nall_nodes, edge_storage);
+      d_atom_energy, d_force, d_force_mag, d_virial, d_atom_virial, d_atype,
+      d_source, index_width, d_edge_vec, d_destination_row_ptr,
+      d_source_row_ptr, d_source_order, d_spin, world, halo, nloc, nall_nodes,
+      edge_storage, stream, step);
 }
 
 bool DeepSpin::uses_canonical_graph_inference() const {
   return dp->uses_canonical_graph_inference();
+}
+
+bool DeepSpin::canonical_graph_requires_source_csr() const {
+  return dp->canonical_graph_requires_source_csr();
+}
+
+bool DeepSpin::canonical_graph_requires_halo() const {
+  return dp->canonical_graph_requires_halo();
 }
 
 bool DeepSpin::uses_native_spin_scheme() const {

@@ -14,9 +14,11 @@ from __future__ import (
 )
 
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
+import array_api_compat
 import numpy as np
 
 from deepmd.dpmodel import (
@@ -24,7 +26,20 @@ from deepmd.dpmodel import (
     PRECISION_DICT,
     NativeOP,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.array_api import (
+    xp_asarray_nodetach,
+    xp_einsum,
+    xp_matmul,
+)
+from deepmd.dpmodel.common import (
+    to_numpy_array,
+)
+from deepmd.dpmodel.nn.expert_linear import (
+    ExpertContainer,
+    linear_with_experts,
+    map_args,
+)
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (
@@ -47,9 +62,18 @@ from .so3 import (
 from .utils import (
     get_promoted_dtype,
 )
+from .variables import (
+    collect_module_variables,
+    restore_module_variables,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Sequence,
+    )
 
 
-class EquivariantFFN(NativeOP):
+class EquivariantFFN(ExpertContainer, NativeOP):
     """
     Full equivariant FFN operating on all spherical harmonic degrees.
 
@@ -67,6 +91,15 @@ class EquivariantFFN(NativeOP):
         -> add scalar LinearSwiGLU branch to l=0
         -> SO3 linear (hidden -> out)
 
+    With ``experts`` every learnable map of the network (the two SO3 linear
+    maps and the maps inside the nonlinearity) is an expert map (see
+    :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`): the route
+    passed to :meth:`call` gives every row the increment of the task, the
+    increment of its element and the coefficients of the routed experts, so
+    every condition selects a complete set of network weights. The network is
+    one unit of the route: its rows enter the layout of the route once and
+    every map works on that layout.
+
     GatedActivation serves as the unified "activation" for equivariant networks,
     analogous to SiLU in standard MLPs, but respecting SO(3) equivariance:
     - l=0: Uses the specified activation function (or GLU variant when glu_activation=True)
@@ -75,6 +108,11 @@ class EquivariantFFN(NativeOP):
     When glu_activation=True, the first linear outputs 2*hidden_channels, then splits into
     value and gate branches. This transforms activations like silu->swiglu, gelu->geglu.
     The split approach is more efficient than two separate linear layers.
+
+    A frozen network with a scalar-routed branch grid path composes the branch
+    input projections into the first SO3 linear map (see
+    :meth:`prepare_inference_weights`). Training and serialization always
+    retain the separate projections.
 
     Parameters
     ----------
@@ -109,16 +147,29 @@ class EquivariantFFN(NativeOP):
         Whether to use bias in SO3Linear (l=0 bias), GatedActivation
         (gate linear bias), and the scalar point-wise projection when
         ``grid_mlp=True``.
+    experts
+        Number of experts and of element increments ``(n_experts, n_elements)``
+        of every learnable map; None builds a plain network.
     trainable
         Whether parameters are trainable.
     seed
         Random seed for weight initialization.
     """
 
+    # Freeze-time compositions of the learned maps. They are resolved from the
+    # parameters by ``prepare_inference_weights`` and never serialized.
+    CONFIG_DERIVED_ARRAYS = (
+        "_folded_weight",
+        "_folded_bias",
+        "_folded_scalar_weight",
+        "_folded_scalar_bias",
+    )
+
     def __init__(
         self,
         *,
         lmax: int,
+        parity: bool = False,
         channels: int,
         hidden_channels: int,
         kmax: int = 1,
@@ -131,10 +182,13 @@ class EquivariantFFN(NativeOP):
         glu_activation: bool = True,
         mlp_bias: bool = False,
         precision: str = DEFAULT_PRECISION,
+        experts: Sequence[int] | None = None,
         trainable: bool = True,
         seed: int | list[int] | None = None,
     ) -> None:
+        self.parity = bool(parity)
         self.lmax = int(lmax)
+        self.experts = None if experts is None else [int(n) for n in experts]
         self.channels = int(channels)
         self.hidden_channels = int(hidden_channels)
         self.kmax = int(kmax)
@@ -183,7 +237,9 @@ class EquivariantFFN(NativeOP):
                 if self.glu_activation
                 else self.hidden_channels
             )
-        self.so3_linear_1 = SO3Linear(
+        self.so3_linear_1 = linear_with_experts(
+            SO3Linear,
+            self.experts,
             lmax=self.lmax,
             in_channels=self.channels,
             out_channels=linear1_out_channels,
@@ -203,6 +259,7 @@ class EquivariantFFN(NativeOP):
             )
             if self.ffn_so3_grid:
                 self.act = SO3GridNet(
+                    parity=self.parity,
                     lmax=self.lmax,
                     kmax=self.kmax,
                     channels=self.hidden_channels,
@@ -213,11 +270,13 @@ class EquivariantFFN(NativeOP):
                     layout="ndfc",
                     grid_branches=max(1, self.grid_branch),
                     mlp_bias=self.mlp_bias,
+                    experts=self.experts,
                     trainable=trainable,
                     seed=seed_act,
                 )
             else:
                 self.act = S2GridNet(
+                    parity=self.parity,
                     lmax=self.lmax,
                     channels=self.hidden_channels,
                     n_focus=1,
@@ -230,6 +289,7 @@ class EquivariantFFN(NativeOP):
                     grid_method=self.s2_grid_method,
                     grid_branches=max(1, self.grid_branch),
                     mlp_bias=self.mlp_bias,
+                    experts=self.experts,
                     trainable=trainable,
                     seed=seed_act,
                 )
@@ -241,13 +301,16 @@ class EquivariantFFN(NativeOP):
                 activation_function=activation_function,
                 mlp_bias=self.mlp_bias,
                 layout="ndfc",
+                experts=self.experts,
                 trainable=trainable,
                 seed=seed_act,
             )
 
         # === Second SO3Linear for channel mixing ===
         # Zero-initialized so residual path starts near-identity.
-        self.so3_linear_2 = SO3Linear(
+        self.so3_linear_2 = linear_with_experts(
+            SO3Linear,
+            self.experts,
             lmax=self.lmax,
             in_channels=self.grid_n_frames * self.hidden_channels,
             out_channels=self.channels,
@@ -260,99 +323,259 @@ class EquivariantFFN(NativeOP):
         )
 
         self.trainable = bool(trainable)
+        self._clear_folded_weights()
 
-    def call(self, x: Any) -> Any:
+    def _expert_members(self) -> list[str]:
+        return ["so3_linear_1", "act", "so3_linear_2"]
+
+    def call(self, x: Any, route: Any = None) -> Any:
         """
         Parameters
         ----------
         x
             Input with shape (N, D, F, C) where D=(lmax+1)^2.
+        route
+            Route of the rows of ``x`` for this unit (see
+            :class:`~deepmd.dpmodel.nn.expert_route.UnitRoute`), with the
+            weights of :meth:`expert_maps`; required with ``experts``.
 
         Returns
         -------
         Array
             Output with shape (N, D, F, C).
         """
-        hidden = self._activate_hidden(x, scalar_only=False)
+        return self._forward(x, route, scalar_only=False)
 
-        # === Step 3. Per-degree output projection ===
-        return self.so3_linear_2(hidden)
-
-    def call_scalar(self, x: Any) -> Any:
+    def call_scalar(self, x: Any, route: Any = None) -> Any:
         """Evaluate the FFN for the ``l=0`` output only.
 
         Parameters
         ----------
         x : Array
             Input with shape ``(N, D, F, C)``.
+        route
+            Route of the rows of ``x`` for this unit; required with
+            ``experts``.
 
         Returns
         -------
         Array
             Scalar output with shape ``(N, 1, F, C)``.
         """
-        hidden = self._activate_hidden(x, scalar_only=True)
+        return self._forward(x, route, scalar_only=True)
 
-        # === Step 3. Scalar output projection ===
-        return self.so3_linear_2.call_scalar(hidden)
+    def _forward(self, x: Any, route: Any, *, scalar_only: bool) -> Any:
+        """Run the network on the rows of its route, for all or the scalar output."""
+        if route is not None:
+            x = route.enter(x)
+        hidden = self._activate_hidden(x, route, scalar_only=scalar_only)
+
+        # === Step 3. Per-degree output projection ===
+        project = self.so3_linear_2.call_scalar if scalar_only else self.so3_linear_2
+        out = project(hidden, *map_args(route, -1))
+        return out if route is None else route.leave(out)
 
     def _activate_hidden(
         self,
         x: Any,
+        route: Any = None,
         *,
         scalar_only: bool,
     ) -> Any:
         """Apply the input projection and equivariant nonlinearity."""
+        if self._folded_weight is not None and not getattr(self, "training", False):
+            if array_api_compat.is_torch_array(x):
+                x = x.contiguous()
+            return self._activate_folded(x, scalar_only=scalar_only)
+
         # === Step 1. Input up projection ===
-        x = self.so3_linear_1(x)
+        x = self.so3_linear_1(x, *map_args(route, 0))
 
         # === Step 2. Equivariant nonlinearity ===
+        # The maps of the nonlinearity lie between the two projections.
+        act_route = None if route is None else route.maps(1, -1)
         if self.use_grid_net:
-            x = self.act.call_scalar(x) if scalar_only else self.act(x)
+            x = (
+                self.act.call_scalar(x, route=act_route)
+                if scalar_only
+                else self.act(x, route=act_route)
+            )
         elif self.glu_activation:
             # Split into value and gate branches along channel dimension
             nc = (x.shape[-1] + 1) // 2
             x_val = x[..., :nc]
             x_gate = x[..., nc:]
             # Pass gate to GatedActivation for GLU-style gating
-            x = self.act(x_val, gate=x_gate)
+            x = self.act(x_val, gate=x_gate, route=act_route)
         else:
-            x = self.act(x)
+            x = self.act(x, route=act_route)
 
         if scalar_only and not self.use_grid_net:
             x = x[:, 0:1, :, :]
         return x
 
-    def _sub_modules(self) -> list[tuple[str, NativeOP]]:
-        """Sub-modules with their pt module names."""
-        return [
-            ("so3_linear_1", self.so3_linear_1),
-            ("act", self.act),
-            ("so3_linear_2", self.so3_linear_2),
-        ]
+    def prepare_inference_weights(self) -> None:
+        """
+        Compose the grid-branch input projections into the first SO3 linear map.
+
+        The branch grid net splits the output ``h = W1 x + b1`` of
+        ``so3_linear_1`` into the operands ``(u, v)`` and projects each Wigner-D
+        frame by the bias-free channel maps ``u P_u`` and ``v P_v`` before the
+        grid product. Both maps act on the channel axis only, so per degree
+        ``l``
+
+            u P_u = x (W1[l]_u P_u) + b1_u P_u,
+
+        and one degree-wise map with weight ``W1[l]_u P_u`` and ``l = 0`` bias
+        ``b1_u P_u`` yields the projected operand directly. The scalar path,
+        the scalar gate and the branch router read the unprojected scalar pair
+        ``(u, v)[l = 0, k = 0]``; it is kept as a separate ``l = 0`` map whose
+        weight is the frame-zero column block of ``W1[0]``. The composition is
+        evaluated in float64 and stored in the parameter precision.
+
+        The composed arrays are evaluation-only snapshots of the current
+        parameters: they are never serialized, training ignores them, and
+        loading variables discards them. Networks without a branch grid path,
+        with expert maps, or whose grid net computes in another precision are
+        left unchanged.
+
+        Raises
+        ------
+        RuntimeError
+            If the network is in training mode.
+        """
+        if getattr(self, "training", False):
+            raise RuntimeError("folded FFN weights require evaluation mode")
+        self._clear_folded_weights()
+        if not self._has_foldable_input():
+            return
+        n_frames = self.grid_n_frames
+        hidden = self.hidden_channels
+        frame_zero = self.act.frame_zero_index
+        grid_op = self.act.grid_op
+
+        # === Step 1. Compose each operand block with its branch projection ===
+        # Output columns of ``so3_linear_1`` are ordered (operand, frame, channel).
+        weight = to_numpy_array(self.so3_linear_1.weight)
+        dtype = weight.dtype
+        weight = weight.astype(np.float64).reshape(
+            self.lmax + 1, self.channels, 2, n_frames, hidden
+        )
+        proj = np.stack(
+            [
+                to_numpy_array(grid_op.left_proj.weight),
+                to_numpy_array(grid_op.right_proj.weight),
+            ]
+        ).astype(np.float64)  # (2, C, n_branches * C)
+        # Each (degree, frame, operand) batch multiplies all input channels
+        # by one projection. The folded columns retain operand-major order.
+        folded = (weight.swapaxes(1, 3) @ proj).swapaxes(1, 3)
+        self._folded_weight = folded.astype(dtype, order="C").reshape(
+            self.lmax + 1, self.channels, 1, -1
+        )
+        # === Step 2. Keep the unprojected scalar pair as an l=0 map ===
+        self._folded_scalar_weight = (
+            weight[0, :, :, frame_zero, :]
+            .reshape(self.channels, 2 * hidden)
+            .astype(dtype)
+        )
+        if self.mlp_bias:
+            bias = (
+                to_numpy_array(self.so3_linear_1.bias)
+                .astype(np.float64)
+                .reshape(2, n_frames, hidden)
+            )
+            self._folded_bias = (bias @ proj).reshape(-1).astype(dtype)
+            self._folded_scalar_bias = bias[:, frame_zero, :].reshape(-1).astype(dtype)
+
+    def _has_foldable_input(self) -> bool:
+        """Whether the branch input projections compose with ``so3_linear_1``."""
+        return (
+            self.use_grid_net
+            and self.use_grid_branch
+            and self.experts is None
+            and np.dtype(PRECISION_DICT[self.precision])
+            == np.dtype(self.compute_precision)
+        )
+
+    def _clear_folded_weights(self) -> None:
+        """Discard the evaluation-only composed input maps."""
+        self._folded_weight = None
+        self._folded_bias = None
+        self._folded_scalar_weight = None
+        self._folded_scalar_bias = None
+
+    def _activate_folded(self, x: Any, *, scalar_only: bool) -> Any:
+        """Evaluate the branch grid nonlinearity through the composed input map.
+
+        Parameters
+        ----------
+        x : Array
+            Input with shape ``(N, D, 1, C)``.
+        scalar_only : bool
+            Return only the ``l = 0`` hidden coefficient.
+
+        Returns
+        -------
+        Array
+            Hidden features with shape ``(N, D, 1, n_frames * H)``, or
+            ``(N, 1, 1, n_frames * H)`` when ``scalar_only``.
+        """
+        xp = array_api_compat.array_namespace(x)
+        device = array_api_compat.device(x)
+        # === Step 1. Projected operands from the composed degree-wise map ===
+        # (L+1, C, 1, 2*K*B*H) -> (D, C, 1, 2*K*B*H), as in ``SO3Linear``.
+        weight = xp_asarray_nodetach(xp, self._folded_weight[...], device=device)
+        expand_index = xp_asarray_nodetach(
+            xp, self.so3_linear_1.expand_index, device=device
+        )
+        hidden = xp_einsum("ndfi,difo->ndfo", x, xp.take(weight, expand_index, axis=0))
+        if self.mlp_bias:
+            bias = xp_asarray_nodetach(xp, self._folded_bias[...], device=device)
+            hidden = xp.concat(
+                [
+                    xp.astype(hidden[:, :1, :, :] + bias, hidden.dtype),
+                    hidden[:, 1:, :, :],
+                ],
+                axis=1,
+            )
+        # The degree-batched product leaves both operands strided. One stacked
+        # copy writes each of them contiguously for the fused grid product.
+        split = hidden.shape[-1] // 2
+        operands = xp.stack([hidden[..., :split], hidden[..., split:]], axis=0)
+        # === Step 2. Unprojected scalar pair (N, 1, 2*H) ===
+        # A two-dimensional (N, C) operand runs as one GEMM; the (N, 1, C)
+        # batch of single rows would run as a batched matrix-vector product.
+        n_rows = x.shape[0]
+        scalar_pair = xp_matmul(
+            xp.reshape(x[:, 0, :, :], (n_rows, self.channels)),
+            xp_asarray_nodetach(xp, self._folded_scalar_weight[...], device=device),
+        )
+        if self.mlp_bias:
+            scalar_pair = scalar_pair + xp_asarray_nodetach(
+                xp, self._folded_scalar_bias[...], device=device
+            )
+        # === Step 3. Grid branch product on the projected operands ===
+        scalar_pair = xp.reshape(scalar_pair, (n_rows, 1, 2 * self.hidden_channels))
+        if array_api_compat.is_torch_array(scalar_pair):
+            scalar_pair = scalar_pair.contiguous()
+        return self.act.call_projected(
+            operands[0],
+            operands[1],
+            scalar_pair,
+            scalar_only=scalar_only,
+        )
+
+    _VARIABLE_MODULES = ("so3_linear_1", "act", "so3_linear_2")
 
     def _variables(self) -> dict[str, Any]:
         """Variables keyed by the pt ``state_dict`` key names."""
-        variables: dict[str, Any] = {}
-        for prefix, sub in self._sub_modules():
-            for key, value in sub.serialize()["@variables"].items():
-                variables[f"{prefix}.{key}"] = value
-        return variables
+        return collect_module_variables(self, self._VARIABLE_MODULES)
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Load variables keyed by the pt ``state_dict`` key names."""
-        for attr, sub in self._sub_modules():
-            prefix = f"{attr}."
-            sub_variables = {
-                key[len(prefix) :]: value
-                for key, value in variables.items()
-                if key.startswith(prefix)
-            }
-            # Rebuild each sub-module via its own deserialize, reusing the freshly
-            # serialized config and injecting the loaded @variables.
-            data = sub.serialize()
-            data["@variables"] = sub_variables
-            setattr(self, attr, type(sub).deserialize(data))
+        restore_module_variables(self, variables, self._VARIABLE_MODULES)
+        self._clear_folded_weights()
 
     def serialize(self) -> dict[str, Any]:
         """Serialize the EquivariantFFN to a dict."""
@@ -361,6 +584,7 @@ class EquivariantFFN(NativeOP):
             "@version": 1,
             "config": {
                 "lmax": self.lmax,
+                "parity": self.parity,
                 "channels": self.channels,
                 "hidden_channels": self.hidden_channels,
                 "kmax": self.kmax,
@@ -373,6 +597,7 @@ class EquivariantFFN(NativeOP):
                 "activation_function": self.activation_function,
                 "glu_activation": self.glu_activation,
                 "mlp_bias": self.mlp_bias,
+                "experts": self.experts,
                 "trainable": self.trainable,
                 "seed": None,
             },

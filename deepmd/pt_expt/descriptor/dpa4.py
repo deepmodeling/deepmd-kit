@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from functools import (
+    partial,
+)
 from typing import (
     Any,
+    ClassVar,
 )
 
 import torch
@@ -11,24 +15,37 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4DP
 from deepmd.dpmodel.descriptor.dpa4_nn.activation import SwiGLU as SwiGLUDP
 from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import GridProduct as GridProductDP
-from deepmd.dpmodel.descriptor.dpa4_nn.radial import BridgingSwitch as BridgingSwitchDP
 from deepmd.dpmodel.descriptor.dpa4_nn.radial import (
     C3CutoffEnvelope as C3CutoffEnvelopeDP,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.radial import InnerClamp as InnerClampDP
+from deepmd.dpmodel.nn.expert_linear import (
+    MAP_EXPERT_ATTRS,
+)
 from deepmd.pt_expt.common import (
+    promote_trainable_tree,
     register_dpmodel_mapping,
     torch_module,
 )
 from deepmd.pt_expt.descriptor.base_descriptor import (
     BaseDescriptor,
 )
+from deepmd.pt_expt.export.aoti import (
+    CUDAFreezeProfile,
+)
 from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
     use_amp_infer,
 )
-from deepmd.pt_expt.utils.update_sel import (
+from deepmd.pt_expt.neighbor.selection import (
     UpdateSel,
+)
+from deepmd.pt_expt.nn.expert_route import (  # noqa: F401
+    ConditionRouter,
+)
+from deepmd.pt_expt.runtime.precision import (
+    hvp_method,
+    resolve_amp_mode,
+    supports_block_kernels,
 )
 
 
@@ -46,32 +63,6 @@ register_dpmodel_mapping(SwiGLUDP, lambda v: SwiGLU())
 class C3CutoffEnvelope(C3CutoffEnvelopeDP):
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         return self.call(*args, **kwargs)
-
-
-@torch_module
-class InnerClamp(InnerClampDP):
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        return self.call(*args, **kwargs)
-
-
-# InnerClamp/BridgingSwitch are parameter-free (the two window fractions only,
-# no serialize()); rebuild fresh from the stored constructor arguments.
-register_dpmodel_mapping(
-    InnerClampDP,
-    lambda v: InnerClamp(v.f_inner, v.f_outer),
-)
-
-
-@torch_module
-class BridgingSwitch(BridgingSwitchDP):
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        return self.call(*args, **kwargs)
-
-
-register_dpmodel_mapping(
-    BridgingSwitchDP,
-    lambda v: BridgingSwitch(v.f_inner, v.f_outer),
-)
 
 
 # C3CutoffEnvelope carries only scalar configuration (cutoff radius and
@@ -103,7 +94,7 @@ register_dpmodel_mapping(GridProductDP, lambda v: GridProduct())
 # weights as non-trainable buffers (no autograd, invisible to the optimizer).
 # The table below lists, per dpmodel class name, the attributes that are
 # ``torch.nn.Parameter`` in the reference pt SeZM implementation
-# (deepmd/pt/model/descriptor/sezm_nn).  ``_promote_trainable_tree`` walks the
+# (deepmd/pt/model/descriptor/sezm_nn).  ``promote_trainable_tree`` walks the
 # fully-built module tree and re-registers those buffers as Parameters.
 #
 # Constant float buffers (e.g. ``balance_weight``, ``rotate_inv_rescale_full``,
@@ -111,6 +102,8 @@ register_dpmodel_mapping(GridProductDP, lambda v: GridProduct())
 # too.  Lists of weights (e.g. ``SO2Linear.weight_m``) are already converted
 # to trainable ``ParameterList`` by ``_try_convert_list``.
 # ---------------------------------------------------------------------------
+# Element increments and routed experts of an expert map.
+_EXPERT_ATTRS = MAP_EXPERT_ATTRS
 _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
     # dpa4_nn.norm
     "RMSNorm": ("adam_scale",),
@@ -121,8 +114,11 @@ _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
     "RadialBasis": ("adam_freqs",),
     # dpa4_nn.so3
     "SO3Linear": ("weight", "bias"),
+    "ExpertSO3Linear": ("weight", "bias", *_EXPERT_ATTRS),
     "FocusLinear": ("weight", "bias"),
+    "ExpertFocusLinear": ("weight", "bias", *_EXPERT_ATTRS),
     "ChannelLinear": ("weight", "bias"),
+    "ExpertChannelLinear": ("weight", "bias", *_EXPERT_ATTRS),
     # dpa4_nn.so2
     "SO2Linear": ("weight_m0", "bias0"),
     "DynamicRadialDegreeMixer": ("weight", "channel_basis"),
@@ -135,15 +131,10 @@ _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
     ),
     # dpa4_nn.embedding
     "SeZMTypeEmbedding": ("adam_type_embedding",),
-    # dpa4_nn.embedding (native spin): these are nn.Parameter in pt but land as
-    # numpy->buffer in dpmodel; mag_layer1/2 are NativeLayer and auto-promote,
-    # and _promote_trainable skips a missing buffer, so no-spin configs (where
-    # spin_scale is absent) stay safe.
-    "SpinEmbedding": ("adam_spin_vec_weight", "adam_spin_nbr_weight"),
-    "EnvironmentInitialEmbedding": ("spin_scale",),
+    "ElementPrior": ("adamw_element_prior",),
     # dpa4_nn.attn_res
     "DepthAttnRes": ("adamw_pseudo_query",),
-    # dpa4_nn.grid_net (residual_scale is None when disabled; _promote_trainable
+    # dpa4_nn.grid_net (residual_scale is None when disabled; promote_buffers
     # skips the missing buffer, so listing both concrete subclasses is safe)
     "S2GridNet": ("residual_scale",),
     "SO3GridNet": ("residual_scale",),
@@ -152,42 +143,13 @@ _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
     # than NativeLayer objects, so they need an explicit entry here.
     "FrameExpand": ("weight",),
     "FrameContract": ("weight",),
-    # descriptor-level FiLM strengths
-    "DescrptDPA4": ("film_scale_strength_log", "film_shift_strength_log"),
+    # descriptor-level FiLM strengths and the task embedding of the router
+    "DescrptDPA4": (
+        "film_scale_strength_log",
+        "film_shift_strength_log",
+        "adam_task_embedding",
+    ),
 }
-
-
-def _promote_trainable(module: torch.nn.Module, names: tuple[str, ...]) -> None:
-    """Re-register the given float buffers of *module* as Parameters."""
-    trainable = bool(getattr(module, "trainable", True))
-    for name in names:
-        buf = module._buffers.get(name)
-        if buf is None or not buf.is_floating_point():
-            continue
-        del module._buffers[name]
-        setattr(module, name, torch.nn.Parameter(buf, requires_grad=trainable))
-
-
-def _promote_trainable_tree(module: torch.nn.Module) -> torch.nn.Module:
-    """Promote trainable buffers to Parameters across the whole module tree.
-
-    Must run after the tree is fully built (post ``__init__`` /
-    ``deserialize``): dpmodel deserialize may assign numpy arrays onto nested
-    attributes, which ``dpmodel_setattr`` would re-register as buffers.
-    """
-    for sub in module.modules():
-        names = _TRAINABLE_ATTRS.get(type(sub).__name__)
-        if names is not None:
-            _promote_trainable(sub, names)
-    # Freeze every Parameter under a ``trainable=False`` module.  This covers
-    # parameters that exist regardless of the promotion table above, e.g. the
-    # ``SO2Linear.weight_m`` list, which ``_try_convert_list`` converts to a
-    # ParameterList with ``requires_grad=True`` unconditionally.
-    for sub in module.modules():
-        if getattr(sub, "trainable", True) is False:
-            for p in sub.parameters(recurse=True):
-                p.requires_grad_(False)
-    return module
 
 
 @BaseDescriptor.register("SeZM")
@@ -196,39 +158,150 @@ def _promote_trainable_tree(module: torch.nn.Module) -> torch.nn.Module:
 @BaseDescriptor.register("dpa4")
 @torch_module
 class DescrptDPA4(DescrptDPA4DP):
+    manages_amp: ClassVar[bool] = True
+    _kernel_policy = staticmethod(supports_block_kernels)
     _update_sel_cls = UpdateSel
 
-    #: The per-element length scales of the bridging window follow from
-    #: ``type_map``, which the constructor resolves on every load, so the
-    #: buffer they land in stays out of the state dict.
-    CONFIG_DERIVED_ARRAYS = ("contact_radius",)
+    def _use_fused_edge_geometry(self, edge_vec: torch.Tensor) -> bool:
+        """Select the eager tensor device or the pinned deployment target."""
+        if self._force_fused_geometry is None:
+            return edge_vec.is_cuda
+        return self._force_fused_geometry
+
+    def _prepare_canonical_csr(self, device: torch.device) -> None:
+        """Reuse the compact graph's rows for the bound inference operators."""
+        from deepmd.pt_expt.descriptor.dpa4_nn.edge_cache import (
+            canonical_slot_csr,
+        )
+
+        self._canonical_slot_csr = None
+        if (
+            device.type != "cuda"
+            or not self.supports_canonical_graph()
+            or self._variable_cutoffs
+            or self.exclude_types
+        ):
+            return
+        # The fused convolution consumes both endpoints. Separate operators
+        # gather by source in the rotation adjoint and reduce by destination
+        # in the embedding and attention. Their bindings depend on the layout
+        # as well as the independently selected CUDA and Triton levels.
+        source = False
+        destination = self.gie is not None and self.gie._cuda_scatter
+        for block in self.blocks:
+            conv = block.so2_conv
+            if conv._cuda_conv_fn is not None:
+                source = destination = True
+                break
+            if conv.triton_infer_level >= 1:
+                source |= (
+                    conv._triton_value_path is not None
+                    or conv._triton_rotate_mix is not None
+                )
+                destination |= conv._flash_atten_fn is not None
+        if source or destination:
+            self._canonical_slot_csr = partial(
+                canonical_slot_csr, source=source, destination=destination
+            )
+
+    @torch.autocast("cpu", enabled=False)
+    def prepare_cuda_freeze(self) -> CUDAFreezeProfile:
+        """Prepare immutable FFN, grid projection, element prior and SO(2) weights.
+
+        The composition of the FFN branch projections is exact for every
+        precision and frame order, so it precedes the float32 ``kmax = 0``
+        restriction of the remaining preparations.
+        """
+        from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
+            SeZMTypeEmbedding,
+        )
+        from deepmd.dpmodel.descriptor.dpa4_nn.ffn import (
+            EquivariantFFN,
+        )
+        from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
+            BaseGridNet,
+        )
+        from deepmd.pt_expt.descriptor.dpa4_nn.grid_net import (
+            prepare_sphere_grid,
+        )
+
+        for module in self.modules():
+            if isinstance(module, EquivariantFFN):
+                module.prepare_inference_weights()
+        # The element prior is a constant per type: composing it into the type
+        # tables once is exact and removes the projection from every step. The
+        # fold precedes the precision gate below, because it applies to every
+        # precision.
+        for module in self.modules():
+            if isinstance(module, SeZMTypeEmbedding):
+                module.fold_element_prior()
+        if (
+            self.kmax != 0
+            or get_xp_precision(torch, self.precision) != torch.float32
+            or self.use_amp_infer
+        ):
+            return CUDAFreezeProfile()
+        from deepmd.pt_expt.kernels.utils import (
+            triton_infer_level,
+        )
+
+        if self._cuda_infer_level >= 2 or triton_infer_level() >= 2:
+            for block in self.blocks:
+                convolution = block.so2_conv._cuda_conv_fn
+                if convolution is not None:
+                    convolution.prepare_inference_weights()
+        for module in self.modules():
+            if isinstance(module, BaseGridNet):
+                prepare_sphere_grid(module)
+
+        # The local m=0,+1,-1 stream contains (3L+1) channels per focus
+        # feature. At 2048 or more floats per edge, early realization reduces
+        # overlapping buffer lifetimes in the coordinate adjoint.
+        focus_width = self.focus_dim or self.channels
+        edge_width = (3 * self.lmax + 1) * self.n_focus * focus_width
+        return CUDAFreezeProfile(
+            sample_atoms=127,
+            realize_opcount_threshold=0 if edge_width >= 2048 else 30,
+            autotune_gemm=True,
+        )
 
     def adam_route_patterns(self) -> list[str]:
-        """
-        Name patterns, relative to the descriptor, of the tensors that take the
-        AdamW path under HybridMuon: the first layer of the radial embedding and
-        the radial projection of the environment seed, which read the radial
-        basis and whose rows for rarely visited separations receive almost no
-        gradient.
-        """
+        """Route sparse radial, spin, frame-condition and task projections to AdamW."""
+        charge_spin = (
+            ["charge_spin_embedding.mix_layer."] if self.add_chg_spin_ebd else []
+        )
         return [
             "radial_embedding.net.0.",
             "env_seed_embedding.rbf_proj_layer1.",
+            *charge_spin,
+            *(
+                ["env_seed_embedding.spin_output_proj."]
+                if self.use_spin is not None
+                else []
+            ),
+            *(
+                ["spin_embedding.mag_layer2.", "spin_embedding.pair_layer."]
+                if self.spin_embedding is not None
+                else []
+            ),
+            *super().adam_route_patterns(),
         ]
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        # The fused convolution paths consume only the three structural rows of
-        # each Wigner degree block.
+    def __init__(
+        self, ntypes: int, sel: list[int] | int = 256, *args: Any, **kwargs: Any
+    ) -> None:
+        super().__init__(ntypes, sel, *args, **kwargs)
+        # The fused inference paths of the value and attention streams consume
+        # only the three structural rows of each Wigner degree block, so a block
+        # that binds a packed-run provider never needs the dense pair and the
+        # descriptor skips building it.
         self._wigner_free_conv = bool(self.blocks) and all(
-            getattr(block.so2_conv, "_cuda_conv_fn", None) is not None
-            and not block.so2_conv._cuda_conv_fn._compete
+            getattr(block.so2_conv, "_inference_runs", None) is not None
             for block in self.blocks
         )
-        self._packed_wigner_train = bool(self.blocks) and all(
+        self._has_packed_training = bool(self.blocks) and all(
             getattr(block.so2_conv, "_cuda_value_train", None) is not None
-            and block.so2_conv._flash_atten_fn is not None
-            and block.so2_conv._flash_atten_trains
+            and block.so2_conv._flash_atten_train_fn is not None
             for block in self.blocks
         )
 
@@ -236,19 +309,15 @@ class DescrptDPA4(DescrptDPA4DP):
         # distance and are cheap enough that the compiler inlines them into
         # every consumer and re-evaluates them there. Behind an operator
         # boundary the chain runs once per step.
-        self._cuda_radial_fn = None
+        self._cuda_infer_level = cuda_infer_level()
+        self._force_fused_geometry: bool | None = None
+        self._bind_radial_kernel()
         self._cuda_wigner_fn = None
-        if cuda_infer_level() >= 1:
-            from deepmd.pt_expt.kernels.cuda.dpa4.edge_radial import (
-                make_cuda_edge_radial,
-            )
+        if self._cuda_infer_level >= 1:
             from deepmd.pt_expt.kernels.cuda.dpa4.wigner_dense import (
                 make_cuda_wigner_dense,
             )
 
-            self._cuda_radial_fn = make_cuda_edge_radial(
-                self.edge_envelope, self.radial_basis
-            )
             # The dense Wigner pair otherwise costs five full-size passes
             # over the (E, D, D) tensors; the fused build pays only the
             # output writes.
@@ -257,42 +326,69 @@ class DescrptDPA4(DescrptDPA4DP):
                 get_xp_precision(torch, self.compute_precision),
             )
 
-        # Persisted graph-routing knob (first-class training configuration):
-        # ``disable_graph_lower()`` used to flip only the plain dpmodel bool,
-        # which a Trainer checkpoint restart silently reset (the fresh model
-        # is rebuilt from config before ``load_state_dict``, and neither the
-        # state-dict keys nor ``_extra_state.model_params`` carried the
-        # choice) -- on a binding-sel system that switched the training
-        # equation and gradients without warning.  A persistent buffer rides
-        # every pt_expt state_dict, so save/restart round-trips it.
-        torch.nn.Module.register_buffer(
-            self,
-            "graph_lower_disabled",
-            torch.zeros((), dtype=torch.bool, device="cpu"),
-        )
-        # Persisted descriptor version, for the same reason: pt_expt rebuilds
-        # the module from config before loading, so without a buffer every
-        # checkpoint would come back claiming the semantics of the running
-        # code and silently skip ``_migrate_variables``.
+        # The checkpoint version determines the descriptor semantics when
+        # loading weights into a module constructed from the configuration.
         torch.nn.Module.register_buffer(
             self,
             "version_tensor",
             torch.tensor(self.version, dtype=torch.float64, device="cpu"),
         )
         self.use_amp_infer = use_amp_infer()
-        _promote_trainable_tree(self)
+        promote_trainable_tree(self, _TRAINABLE_ATTRS)
+
+    def _bind_radial_kernel(self) -> None:
+        """
+        Bind the fused radial operator to the current envelope and basis modules.
+
+        The operator reads the basis frequencies from the module it is bound to,
+        so it is bound again whenever loading variables replaces that module.
+        """
+        self._cuda_radial_fn = None
+        if self._cuda_infer_level >= 1:
+            from deepmd.pt_expt.kernels.cuda.dpa4.edge_radial import (
+                make_cuda_edge_radial,
+            )
+
+            self._cuda_radial_fn = make_cuda_edge_radial(
+                self.edge_envelope, self.radial_basis
+            )
+
+    def _load_variables(self, variables: dict[str, Any]) -> None:
+        """Load variables and bind the fused radial operator to the loaded basis."""
+        super()._load_variables(variables)
+        self._bind_radial_kernel()
+
+    def share_params(self, *args: Any, **kwargs: Any) -> None:
+        """Share the parameters of a base descriptor and bind the fused radial operator to the shared basis.
+
+        Merging the statistics writes the initial null masses of the shared
+        blocks, which are parameters, so the sharing runs without autograd.
+        """
+        with torch.no_grad():
+            super().share_params(*args, **kwargs)
+        self._bind_radial_kernel()
+
+    @property
+    def _packed_wigner_train(self) -> bool:
+        """Follow the device of the rotation table when a model moves between devices."""
+        return (
+            self._has_packed_training
+            and supports_block_kernels(self.training)
+            and self.blocks[0].so2_conv._cuda_run_coeff.is_cuda
+        )
 
     def _shared_wigner_runs(self, edge_cache: Any, lmax: int) -> torch.Tensor | None:
         """
         Zonal coupling taken from the packed runs the convolution already builds.
 
-        The fused convolution stages a packed block-diagonal Wigner run per
-        edge whose degree-``l`` ``m = 0`` row occupies entries ``l ** 2`` to
-        ``(l + 1) ** 2``. That is the same quantity as
-        ``Dt_full[:, row(l, m), col(l, 0)]``, so degrees ``1..lmax`` are one
-        contiguous slice and the rotation algebra runs once per step instead of
-        twice. The runs are cached on the edge cache, so whichever consumer
-        comes first pays for them.
+        The active provider -- the fused CUDA convolution, or the packed runs
+        the Triton value path reads instead of the dense pair -- stages a
+        packed block-diagonal Wigner run per edge whose degree-``l`` ``m = 0``
+        row occupies entries ``l ** 2`` to ``(l + 1) ** 2``. That is the same
+        quantity as ``Dt_full[:, row(l, m), col(l, 0)]``, so degrees ``1..lmax``
+        are one contiguous slice and the rotation algebra runs once per step
+        instead of twice. The runs are cached on the edge cache, so whichever
+        consumer comes first pays for them.
 
         Parameters
         ----------
@@ -312,11 +408,11 @@ class DescrptDPA4(DescrptDPA4DP):
         if self.training:
             if not self._packed_wigner_train:
                 return None
-            fused = self.blocks[0].so2_conv._cuda_value_train
+            fused = self.blocks[self._widest_block_index].so2_conv._cuda_value_train
         else:
-            if not self._wigner_free_conv:
+            if not self._wigner_free_conv or not supports_block_kernels(self.training):
                 return None
-            fused = self.blocks[0].so2_conv._cuda_conv_fn
+            fused = self.blocks[self._widest_block_index].so2_conv._inference_runs
         if fused is None or lmax > self.lmax:
             return None
         return fused.edge_runs(edge_cache)[:, 1 : (lmax + 1) ** 2]
@@ -329,7 +425,18 @@ class DescrptDPA4(DescrptDPA4DP):
         # The buffer carries the version of the restored variables, not the
         # version the fresh construction started from.
         obj.version_tensor.fill_(obj.version)
-        return _promote_trainable_tree(obj)
+        return promote_trainable_tree(obj, _TRAINABLE_ATTRS)
+
+    def compute_input_stats(self, merged: Any, path: Any | None = None) -> None:
+        """Measure the density statistics without recording an autograd graph."""
+        with torch.no_grad():
+            super().compute_input_stats(merged, path)
+
+    def _rotation_angles(self, edge_vec: torch.Tensor) -> torch.Tensor | None:
+        """Keep the local frame fixed across displaced force evaluations."""
+        if hvp_method() is not None:
+            return edge_vec.new_zeros(edge_vec.shape[0])
+        return None
 
     def _in_training_mode(self) -> bool:
         """Torch runtime hook for the training-only random local-Z roll.
@@ -337,65 +444,10 @@ class DescrptDPA4(DescrptDPA4DP):
         Overrides the dpmodel default (``False``) with the torch module's
         ``training`` flag, restoring pt's ``random_gamma=self.random_gamma
         and self.training`` semantics: train-mode forwards draw a fresh
-        gamma per call, eval/export forwards fix gamma (the export path
-        calls ``model.eval()`` before tracing).
+        gamma per call, eval/export forwards fix gamma (the export path calls
+        ``model.eval()`` before tracing).
         """
         return bool(self.training)
-
-    def _gate_partial_exchange(
-        self,
-        partials: torch.Tensor,
-        comm_dict: dict[str, torch.Tensor],
-    ) -> torch.Tensor:
-        """Reverse-accumulate ghost partials to owners, then broadcast back.
-
-        ``border_op_backward`` sums each ghost row into its owner across
-        ranks and zeroes the ghost rows; ``border_op`` refills them with the
-        completed owner values. Both ops carry autograd (the two are
-        transposes), so gate gradients cross ranks (issue #5906).
-
-        Parameters
-        ----------
-        partials
-            (n_nodes, 2) float tensor of [log_eta, zero_count] partials.
-        comm_dict
-            The border-exchange control tensors.
-
-        Returns
-        -------
-        torch.Tensor
-            The globally completed (n_nodes, 2) tensor.
-        """
-        # border_op exchanges rows by raw pointer arithmetic; a strided
-        # view would corrupt the exchange.
-        p = partials.contiguous()
-        comm_args = (
-            comm_dict["send_list"],
-            comm_dict["send_proc"],
-            comm_dict["recv_proc"],
-            comm_dict["send_num"],
-            comm_dict["recv_num"],
-        )
-        tail = (
-            comm_dict["communicator"],
-            comm_dict["nlocal"],
-            comm_dict["nghost"],
-        )
-        p = torch.ops.deepmd_export.border_op_backward(*comm_args, p, *tail)
-        p = torch.ops.deepmd_export.border_op(*comm_args, p, *tail)
-        return p
-
-    def disable_graph_lower(self) -> None:
-        """Persisted variant of the dpmodel escape hatch (see base class).
-
-        The buffer (and the routing bool) are PER-TASK state: multi-task
-        ``share_params`` shares network submodules, not this buffer, so
-        disabling the graph lower on one task branch does not propagate to
-        branches sharing the same descriptor weights -- each branch owns
-        its routing decision.
-        """
-        super().disable_graph_lower()
-        self.graph_lower_disabled.fill_(True)
 
     def _load_from_state_dict(
         self,
@@ -404,21 +456,8 @@ class DescrptDPA4(DescrptDPA4DP):
         *args: Any,
         **kwargs: Any,
     ) -> None:
-        # Back-compat: checkpoints written before the knob was persisted lack
-        # the buffer; default to the fresh module's value (graph enabled)
-        # instead of failing the strict load.
-        key = prefix + "graph_lower_disabled"
-        if key not in state_dict:
-            state_dict[key] = self.graph_lower_disabled.detach().clone()
-        else:
-            # Re-sync the dpmodel-side routing bool from the RESTORED value
-            # here, at load time, where the incoming tensor is real.  The
-            # routing predicate itself must stay a plain python bool:
-            # ``uses_graph_lower()`` runs inside traced forwards (the dense
-            # adapter gate), and reading the buffer there would emit a
-            # data-dependent ``bool(FakeTensor)`` guard that breaks
-            # torch.export (GuardOnDataDependentSymNode Eq(u0, 1)).
-            self._graph_lower_disabled = bool(state_dict[key])
+        # A legacy checkpoint's routing flag cannot override the full neighborhood.
+        state_dict.pop(prefix + "graph_lower_disabled", None)
 
         # Back-compat: checkpoints predating the version buffer were written
         # under version 1.1, the last one released before it existed.
@@ -426,47 +465,31 @@ class DescrptDPA4(DescrptDPA4DP):
         if version_key not in state_dict:
             state_dict[version_key] = self.version_tensor.new_tensor(1.1)
         state_dict[version_key] = self.version_tensor.new_tensor(
-            self._migrate_variables(
-                state_dict, float(state_dict[version_key].item()), prefix
-            )
+            self._migrate_version(float(state_dict[version_key].item()))
         )
 
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
         self.version = float(self.version_tensor.item())
 
+    def train(self, mode: bool = True) -> "DescrptDPA4":
+        """Invalidate folded evaluation weights when returning to training mode."""
+        if mode:
+            from deepmd.dpmodel.descriptor.dpa4_nn.ffn import (
+                EquivariantFFN,
+            )
+
+            for module in self.modules():
+                if isinstance(module, EquivariantFFN):
+                    module._clear_folded_weights()
+        return super().train(mode)
+
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         return self.call(*args, **kwargs)
 
     def _forward_blocks(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
-        """Run the interaction blocks under the pt_expt AMP policy.
-
-        This is the torch (pt_expt) implementation of the descriptor's
-        ``use_amp`` switch, mirroring the reference pt ``_compute_mode_ctx``:
-        bfloat16 autocast wraps only the interaction-block region, while the
-        geometry, edge cache, radial, env-seed, GIE and output FFN stages stay
-        in fp32 (or higher). The dpmodel base stores ``use_amp`` only as a
-        config flag and never autocasts (array-API has no autocast), so the
-        real automatic mixed precision lives here.
-
-        Training follows ``use_amp`` and evaluation follows ``DP_AMP_INFER``
-        (captured once at construction as ``use_amp_infer``). The two are
-        independent: mixed precision at inference is a throughput choice that
-        must not require a model to have been trained with it. ``x`` is the
-        node-feature tensor entering the blocks, and its device is the working
-        device.
-        """
-        enabled = self.use_amp if self.training else self.use_amp_infer
-        if enabled and x.device.type == "cuda":
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+        """Autocast interaction blocks while retaining geometry, seed and readout precision."""
+        dtype = resolve_amp_mode(self)
+        if dtype is not None and x.is_cuda:
+            with torch.autocast("cuda", dtype=dtype):
                 return super()._forward_blocks(x, *args, **kwargs)
         return super()._forward_blocks(x, *args, **kwargs)
-
-    def share_params(
-        self,
-        base_class: "DescrptDPA4",
-        shared_level: int,
-        model_prob: float = 1.0,
-        resume: bool = False,
-    ) -> None:
-        # Multi-task parameter sharing for DPA4 is out of scope for this PR.
-        raise NotImplementedError("share_params is not yet implemented for DescrptDPA4")

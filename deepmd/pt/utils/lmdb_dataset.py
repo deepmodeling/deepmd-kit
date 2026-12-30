@@ -18,25 +18,39 @@ from torch.utils.data import (
     Sampler,
 )
 
-from deepmd.dpmodel.utils.lmdb_data import (
-    LmdbBatchIterator,
-    LmdbBatchSampler,
-    LmdbDataReader,
-    LmdbDecodeConfig,
-    LmdbTestData,
+from deepmd.data.fields import (
+    DataRequirementItem,
+    require_scalar_find_flag,
+)
+from deepmd.data.lmdb.batch import (
     collate_lmdb_frames,
+)
+from deepmd.data.lmdb.fields import (
+    LmdbDecodeConfig,
+)
+from deepmd.data.lmdb.layout import (
+    resolve_per_atom_keys,
+)
+from deepmd.data.lmdb.prefetch import (
+    LmdbBatchIterator,
+)
+from deepmd.data.lmdb.reader import (
+    LmdbDataReader,
+)
+from deepmd.data.lmdb.sampling import (
+    LmdbBatchSampler,
     collect_lmdb_sampling_groups,
     compute_block_targets,
-    count_group_blocks,
+)
+from deepmd.data.lmdb.validation import (
+    LmdbTestData,
+    LmdbTestDataNlocView,
+)
+from deepmd.data.paths import (
     is_lmdb,
-    resolve_per_atom_keys,
-    system_block_lookup,
 )
 from deepmd.env import (
     get_lmdb_num_workers,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 log = logging.getLogger(__name__)
@@ -64,9 +78,8 @@ def _collate_lmdb_batch(
     via ``array_api_compat``).
 
     Frames of different atom counts are padded to the batch maximum; the
-    padded slots carry the phantom atom type. Frames need not agree on label
-    availability: a label only some of them carry is reported unavailable
-    for the whole batch.
+    padded slots carry the phantom atom type. Scalar loss weights require
+    uniform source availability within the batch.
 
     Parameters
     ----------
@@ -93,7 +106,16 @@ def _collate_lmdb_batch(
                 else:
                     tf[key] = torch.as_tensor(val)
             torch_frames.append(tf)
-        return collate_lmdb_frames(torch_frames, per_atom_keys)
+        collated = collate_lmdb_frames(torch_frames, per_atom_keys)
+        _check_label_flags(collated)
+        return collated
+
+
+def _check_label_flags(batch: dict[str, Any]) -> None:
+    """Reject mixed labels when scalar-only sampling cannot separate them."""
+    for key, value in batch.items():
+        if key.startswith("find_"):
+            require_scalar_find_flag(key, value)
 
 
 def _lmdb_batch_to_torch(
@@ -102,6 +124,7 @@ def _lmdb_batch_to_torch(
     pin_memory: bool,
 ) -> dict[str, Any]:
     """Convert a contiguous NumPy LMDB batch to CPU tensors."""
+    _check_label_flags(batch)
     converted: dict[str, Any] = {}
     with torch.device("cpu"):
         for key, value in batch.items():
@@ -208,6 +231,8 @@ class LmdbDataset(Dataset):
           are padded with phantom atoms.
     auto_prob_style : str, optional
         ``auto_prob`` string used to reweight the original systems.
+    seed : int, optional
+        Global seed for deterministic LMDB batch order across epochs.
     """
 
     def __init__(
@@ -216,8 +241,11 @@ class LmdbDataset(Dataset):
         type_map: list[str],
         batch_size: int | str = "auto",
         auto_prob_style: str | None = None,
+        seed: int | None = None,
     ) -> None:
         self._reader = LmdbDataReader(lmdb_path, type_map, batch_size)
+        # The PyTorch loss applies one scalar weight to each label per batch.
+        self._reader._use_scalar_groups(True)
         self._collate = functools.partial(
             _collate_lmdb_batch, config=self._reader.decode_config
         )
@@ -241,6 +269,7 @@ class LmdbDataset(Dataset):
         sampler = LmdbBatchSampler(
             self._reader,
             shuffle=True,
+            seed=seed,
             block_targets=self._block_targets,
         )
         self._batch_sampler = _LmdbBatchSamplerTorch(sampler)
@@ -347,14 +376,12 @@ class LmdbDataset(Dataset):
             reader = self._reader
             # Per-block summary: original vs target frames
             block_lines = []
-            total_original = 0
+            total_original = len(reader)
             total_target = 0
-            # Pre-compute block_total_actual for proportional scaling
-            block_total_actual: list[int] = []
+            assigned_systems: set[int] = set()
             for sys_ids, target in self._block_targets:
                 actual = sum(reader.system_nframes[s] for s in sys_ids)
-                block_total_actual.append(actual)
-                total_original += actual
+                assigned_systems.update(sys_ids)
                 total_target += target
                 # Compact range notation: sys[0-146] instead of sys[0,1,2,...,146]
                 if len(sys_ids) > 3:
@@ -367,42 +394,18 @@ class LmdbDataset(Dataset):
                     f"{actual}->{target} (x{ratio:.2f})"
                 )
 
-            # A whole nloc group's block membership resolves as one indexing
-            # operation, which a dataset of 10^8 frames needs it to be. The
-            # lookup is the one the sampler allocates its targets with, so
-            # both agree on which systems a block claims.
-            n_blocks = len(self._block_targets)
-            lookup = system_block_lookup(self._block_targets)
-
-            # Compute expanded nloc counts analytically (no actual expansion)
-            expanded_nloc_info = {}
-            for nloc, indices in sorted(reader.nloc_groups.items()):
-                if reader.frame_system_ids is None:
-                    expanded_nloc_info[nloc] = len(indices)
-                    continue
-                counts = count_group_blocks(
-                    indices, reader.frame_system_ids, lookup, n_blocks
-                )
-                expanded = len(indices) - int(counts.sum())
-                for blk_idx, (_, blk_target) in enumerate(self._block_targets):
-                    n_actual = int(counts[blk_idx])
-                    if n_actual == 0:
-                        continue
-                    bta = block_total_actual[blk_idx]
-                    if bta > 0:
-                        t = max(round(blk_target * n_actual / bta), n_actual)
-                    else:
-                        t = n_actual
-                    expanded += t
-                expanded_nloc_info[nloc] = expanded
-
-            total_expanded = sum(expanded_nloc_info.values())
+            # Systems outside explicit blocks retain their original frames.
+            total_target += sum(
+                count
+                for sid, count in enumerate(reader.system_nframes)
+                if sid not in assigned_systems
+            )
             n_groups = len(reader.nloc_groups)
-            ratio_all = total_expanded / total_original if total_original > 0 else 0
+            ratio_all = total_target / total_original if total_original > 0 else 0
 
             log.info(
                 f"LMDB {name} auto_prob: "
-                f"{total_original}->{total_expanded} frames (x{ratio_all:.2f}), "
+                f"{total_original}->{total_target} frames (x{ratio_all:.2f}), "
                 f"{n_groups} nloc groups, {len(self._block_targets)} blocks:"
             )
             for bl in block_lines:
@@ -436,6 +439,11 @@ class LmdbDataset(Dataset):
         return self._reader.batch_sizes
 
     # --- PyTorch-specific trainer compatibility ---
+
+    @property
+    def data_systems(self) -> list[LmdbTestDataNlocView]:
+        """Expose the reader's validation views for the selected fields."""
+        return self._reader.data_systems
 
     @property
     def systems(self) -> list:

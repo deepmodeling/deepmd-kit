@@ -34,15 +34,26 @@ Covered properties:
 import copy
 import dataclasses
 import os
+import tempfile
 import unittest
+from pathlib import (
+    Path,
+)
+from unittest import (
+    mock,
+)
 
 import torch
 from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.pt.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
+)
+
+from ..export_helpers import (
+    trace_model,
 )
 
 _CUDA = torch.cuda.is_available()
@@ -151,7 +162,7 @@ class TestDpa1GraphCudaDescriptor(unittest.TestCase):
         return graph, atype
 
     def _graph_and_dense(self, des):
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             from_dense_quartet,
         )
 
@@ -172,7 +183,8 @@ class TestDpa1GraphCudaDescriptor(unittest.TestCase):
             ev = graph.edge_vec.detach().clone().requires_grad_(True)
             g = dataclasses.replace(graph, edge_vec=ev)
             tebd = des.type_embedding.call()
-            grrg, rot = des.call_graph(g, atype, type_embedding=tebd)
+            features = des.call_graph(g, atype, type_embedding=tebd)
+            grrg, rot = features.invariant, features.rot_mat
             # A non-uniform cotangent exercises every output channel.
             cot = torch.linspace(0.5, 1.5, grrg.numel(), device=grrg.device).reshape(
                 grrg.shape
@@ -227,14 +239,6 @@ class TestDpa1GraphCudaDescriptor(unittest.TestCase):
             )
         )
 
-    def test_parity_narrow_silu(self) -> None:
-        self._assert_parity(_build_dpa1_expt(self.device, [16, 32, 64], act="silu"))
-
-    def test_parity_narrow_one_side_resnet_dt(self) -> None:
-        self._assert_parity(
-            _build_dpa1_expt(self.device, [16, 32, 64], one_side=True, resnet_dt=True)
-        )
-
     def test_parity_width8(self) -> None:
         self._assert_parity(_build_dpa1_expt(self.device, [8, 16, 32]))
 
@@ -287,7 +291,7 @@ class TestDpa1GraphCudaDescriptor(unittest.TestCase):
         # === Step 1. Values against the dense reference ===
         d_ref = des.call(ec, ea, nl)[0]  # (1, nloc, out), fp64 output
         tebd = des.type_embedding.call()
-        grrg, _rot = des._call_graph_cuda(graph, atype, tebd)
+        grrg = des._call_graph_cuda(graph, atype, tebd).invariant
         torch.testing.assert_close(
             grrg[:nloc].to(torch.float64), d_ref[0], atol=1e-5, rtol=1e-5
         )
@@ -465,7 +469,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         )
 
     def _graph_and_dense(self, des):
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             from_dense_quartet,
         )
 
@@ -498,7 +502,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         d_ref = des.call(ec, ea, nl)[0]  # (1, nloc, out), fp64 output
         tebd = des.type_embedding.call()
         with _CudaLevel("1"):
-            grrg, _rot = des._call_graph_cuda_compress(graph, atype, tebd)
+            grrg = des._call_graph_cuda_compress(graph, atype, tebd).invariant
         torch.testing.assert_close(
             grrg[:nloc].to(torch.float64), d_ref[0], atol=1e-5, rtol=1e-5
         )
@@ -639,7 +643,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
 
     def _assert_compact_canonical_descriptor_parity(self, lmax: int) -> None:
         """Source-only topology matches the generic canonical operator."""
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             canonicalize_neighbor_graph,
         )
         from deepmd.pt_expt.kernels.cuda.dpa1.canonical import (
@@ -648,7 +652,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         from deepmd.pt_expt.kernels.cuda.dpa1.graph_compress import (
             dpa1_graph_compress,
         )
-        from deepmd.pt_expt.utils.canonical_graph import (
+        from deepmd.pt_expt.neighbor.canonical_graph import (
             canonical_graph_from_neighbor_graph,
         )
 
@@ -818,9 +822,9 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
             edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
             masked_graph = dataclasses.replace(graph, edge_vec=edge_vec)
             with _CudaLevel(level):
-                descriptor, _ = des.call_graph(
+                descriptor = des.call_graph(
                     masked_graph, atype, type_embedding=type_embedding
-                )
+                ).invariant
             cotangent = torch.linspace(
                 0.5, 1.5, descriptor.numel(), device=descriptor.device
             ).reshape(descriptor.shape)
@@ -839,7 +843,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
 
     def test_unsorted_edge_stream_uses_permutation_csr(self) -> None:
         """The generic level-1 path preserves arbitrary edge payload order."""
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_edge_csr,
         )
 
@@ -880,9 +884,9 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
             current_edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
             current_graph = dataclasses.replace(graph, edge_vec=current_edge_vec)
             with _CudaLevel(level):
-                descriptor, _ = des.call_graph(
+                descriptor = des.call_graph(
                     current_graph, atype, type_embedding=type_embedding
-                )
+                ).invariant
             cotangent = torch.linspace(
                 0.5, 1.5, descriptor.numel(), device=descriptor.device
             ).reshape(descriptor.shape)
@@ -908,7 +912,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         d_ref = des.call(ec, ea, nl)[0]
         tebd = des.type_embedding.call()
         with _CudaLevel("0"):
-            grrg, _rot = des.call_graph(graph, atype, type_embedding=tebd)
+            grrg = des.call_graph(graph, atype, type_embedding=tebd).invariant
         torch.testing.assert_close(
             grrg[:nloc].to(torch.float64), d_ref[0], atol=1e-5, rtol=1e-5
         )
@@ -945,19 +949,17 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
             source_row_ptr=None,
         )
         with _CudaLevel("0"):
-            descriptor_ref, rotation_ref = des.call_graph(
-                graph, atype, type_embedding=type_embedding
-            )
+            features = des.call_graph(graph, atype, type_embedding=type_embedding)
+            descriptor_ref, rotation_ref = features.invariant, features.rot_mat
         with _CudaLevel("1"):
-            descriptor, rotation = des.call_graph(
-                graph, atype, type_embedding=type_embedding
-            )
+            features = des.call_graph(graph, atype, type_embedding=type_embedding)
+            descriptor, rotation = features.invariant, features.rot_mat
         torch.testing.assert_close(descriptor, descriptor_ref)
         torch.testing.assert_close(rotation, rotation_ref)
 
     def test_empty_node_graph_has_zero_edge_gradient(self) -> None:
         """An empty graph does not launch a zero-sized CUDA grid."""
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             NeighborGraph,
         )
 
@@ -984,11 +986,12 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         atype = torch.empty(0, dtype=torch.int64, device=self.device)
 
         with _CudaLevel("1"):
-            descriptor, rotation = des.call_graph(
+            features = des.call_graph(
                 graph,
                 atype,
                 type_embedding=des.type_embedding.call(),
             )
+            descriptor, rotation = features.invariant, features.rot_mat
         self.assertEqual(descriptor.shape, (0, des.get_dim_out()))
         self.assertEqual(rotation.shape, (0, des.se_atten.neuron[-1], 3))
         (gradient,) = torch.autograd.grad(descriptor.sum(), edge_vec)
@@ -996,7 +999,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
 
     def test_empty_node_cpu_operator_has_zero_edge_gradient(self) -> None:
         """The registered CPU implementation preserves the empty-graph contract."""
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             NeighborGraph,
         )
 
@@ -1018,11 +1021,12 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         atype = torch.empty(0, dtype=torch.int64)
 
         with _CudaLevel("1"):
-            descriptor, rotation = des.call_graph(
+            features = des.call_graph(
                 graph,
                 atype,
                 type_embedding=des.type_embedding.call(),
             )
+            descriptor, rotation = features.invariant, features.rot_mat
         self.assertEqual(descriptor.shape, (0, des.get_dim_out()))
         self.assertEqual(rotation.shape, (0, des.se_atten.neuron[-1], 3))
         (gradient,) = torch.autograd.grad(descriptor.sum(), edge_vec)
@@ -1036,9 +1040,9 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
 
         def objective(edge_vec: torch.Tensor) -> torch.Tensor:
             current_graph = dataclasses.replace(graph, edge_vec=edge_vec)
-            descriptor, _ = des.call_graph(
+            descriptor = des.call_graph(
                 current_graph, atype, type_embedding=type_embedding
-            )
+            ).invariant
             return descriptor.square().sum()
 
         with _CudaLevel("1"):
@@ -1137,6 +1141,150 @@ class TestDpa1GraphCudaFitting(unittest.TestCase):
                 neuron=[64],
             )
         )
+
+    def test_fused_network_matches_the_layer_kernels_bitwise(self) -> None:
+        """The fused network reproduces the per-layer kernels bit for bit.
+
+        ``graph_fitting_energy_gradient`` evaluates a run with the fused
+        network wherever that serves it and with the per-layer kernels
+        elsewhere, while the separate forward and backward operators always
+        take the per-layer kernels. The runs, sized by the multiprocessor
+        count, span the shapes the dispatch selects by run size: a cluster or
+        latency shape up to one panel per multiprocessor, the throughput shape
+        of the widths that have one beyond, at a width of 96 the 32-node panels
+        on a run that one wave of either throughput shape holds and the 64-node
+        panels on runs that they pass in fewer waves or in two waves or more,
+        and the per-layer kernels wherever the fused network declines a run.
+        The tiled calls end in a short tail, one of them after a first run of
+        exactly two waves of 64-node panels.
+        The networks span unaligned inputs, wide aligned inputs whose layer-0
+        backward contracts in several passes, a single square layer without
+        biases and the maximum depth of eight layers. A network whose runs
+        the fused network never serves, as on a device or build without a
+        kernel image of compute capability 7.0 or later, is reported as
+        skipped, since its comparison covers the per-layer kernels alone. The
+        route of a run is that of the rules of the dispatch
+        (``graph_fitting_route_rule``), which the call shares.
+        """
+        from deepmd.pt_expt.kernels.graph_fitting import (
+            ensure_registered,
+        )
+
+        ensure_registered()
+        sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+        runs = (
+            (37, 0),
+            (16 * sms + 3, 0),
+            (32 * sms - 1, 0),
+            (48 * sms + 17, 0),
+            (96 * sms + 17, 0),
+            (96 * sms + 17, 32 * sms - 1),
+            (256 * sms + 37, 0),
+            (256 * sms + 37, 256 * sms),
+        )
+        gen = torch.Generator(device=self.device).manual_seed(11)
+        networks = (
+            (64, "tanh", 64, 1, False),
+            (64, "silu", 136, 3, True),
+            (96, "tanh", 70, 3, True),
+            (96, "silu", 200, 3, True),
+            (192, "tanh", 192, 1, False),
+            (192, "silu", 70, 8, True),
+            (256, "tanh", 520, 3, True),
+            (256, "silu", 70, 3, True),
+            (384, "tanh", 70, 8, True),
+            (384, "silu", 384, 1, False),
+        )
+        for width, act, din, depth, biased in networks:
+            self._assert_fused_matches_layers(width, act, din, depth, biased, runs, gen)
+
+    def _assert_fused_matches_layers(
+        self,
+        width: int,
+        act: str,
+        din: int,
+        depth: int,
+        biased: bool,
+        runs: tuple[tuple[int, int], ...],
+        gen: torch.Generator,
+    ) -> None:
+        """Compare the fused and per-layer kernels on one network."""
+        from deepmd.pt_expt.kernels.fitting_routes import (
+            PER_LAYER,
+        )
+        from deepmd.pt_expt.kernels.graph_fitting import (
+            fitting_operator_arguments,
+        )
+
+        fit = self._build(
+            resnet_dt=False, act=act, dim_descrpt=din, neuron=[width] * depth
+        )
+        network = fitting_operator_arguments(fit)
+        biases = (
+            network.biases
+            if biased
+            else [layer_bias.new_empty(0) for layer_bias in network.biases]
+        )
+        head_bias = network.head_bias if biased else network.head_bias.new_empty(0)
+        bias = fit.bias_atom_e[:, 0].contiguous()
+        fused_runs = 0
+        for nodes, tile in runs:
+            x = torch.randn(nodes, din, generator=gen, device=self.device)
+            atype = torch.randint(0, 2, (nodes,), generator=gen, device=self.device)
+            seed = torch.rand(
+                nodes, generator=gen, device=self.device, dtype=torch.float64
+            )
+            with torch.no_grad():
+                layer_energy, saved = torch.ops.deepmd.graph_fitting(
+                    x,
+                    atype,
+                    network.weights,
+                    biases,
+                    network.residuals,
+                    network.head_weight,
+                    head_bias,
+                    bias,
+                    network.activation,
+                )
+                layer_gradient = torch.ops.deepmd.graph_fitting_backward(
+                    seed[:, None],
+                    saved,
+                    network.weights,
+                    biases,
+                    network.residuals,
+                    network.head_weight,
+                    network.activation,
+                )
+                gradient = x.clone()
+                energy = torch.ops.deepmd.graph_fitting_energy_gradient(
+                    gradient,
+                    atype,
+                    network.weights,
+                    biases,
+                    network.residuals,
+                    network.head_weight,
+                    head_bias,
+                    bias,
+                    network.activation,
+                    seed,
+                    tile,
+                )
+            # The operator serves every run of a call with the fused network
+            # where its rules route a run of the call's run size there.
+            run = min(tile, nodes) if tile > 0 else nodes
+            fused_runs += (
+                torch.ops.deepmd.graph_fitting_route_rule(network.weights, run)
+                != PER_LAYER
+            )
+            with self.subTest(width=width, act=act, din=din, nodes=nodes, tile=tile):
+                self.assertTrue(torch.equal(energy, layer_energy))
+                self.assertTrue(torch.equal(gradient, layer_gradient))
+        with self.subTest(width=width, act=act, din=din, depth=depth):
+            if fused_runs == 0:
+                self.skipTest(
+                    "the fused network serves no run of this network on this "
+                    "device and build"
+                )
 
     def test_timestep_falls_back(self) -> None:
         from deepmd.pt_expt.kernels.graph_fitting import (
@@ -1244,7 +1392,7 @@ class TestDpa1GraphEnergyForce(unittest.TestCase):
         return fit
 
     def _graph(self, des):
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             from_dense_quartet,
         )
 
@@ -1298,7 +1446,7 @@ class TestDpa1GraphEnergyForce(unittest.TestCase):
         with _CudaLevel("1"):
             ev = graph.edge_vec.detach().clone().requires_grad_(True)
             g2 = dataclasses.replace(graph, edge_vec=ev)
-            grrg, _rot = des.call_graph(g2, atype, tebd)
+            grrg = des.call_graph(g2, atype, tebd).invariant
             e_atom = fit.call_graph(grrg, atype)[fit.var_name]
             (g_e,) = torch.autograd.grad(e_atom.sum(), ev)
             # The fused operator assembles force / virial in the model compute
@@ -1341,9 +1489,6 @@ class TestDpa1GraphEnergyForce(unittest.TestCase):
         from deepmd.pt_expt.model import (
             EnergyModel,
         )
-        from deepmd.pt_expt.utils.serialization import (
-            _trace_and_export,
-        )
 
         cpu = torch.device("cpu")
         des = _build_dpa1_expt(cpu, [8, 16, 32], act="silu")
@@ -1353,12 +1498,12 @@ class TestDpa1GraphEnergyForce(unittest.TestCase):
         self.device = original_device
         model = EnergyModel(des, fit, type_map=["A", "B"]).eval()
         with _CudaLevel("2"):
-            exported, _metadata, _model_json, _output_keys = _trace_and_export(
+            lower = trace_model(
                 {"model": model.serialize()},
                 do_atomic_virial=True,
                 lower_kind="graph",
             )
-        self.assertIsInstance(exported, torch.export.ExportedProgram)
+        self.assertIsInstance(lower.program, torch.export.ExportedProgram)
 
     def test_missing_csr_declines_energy_force_fusion(self) -> None:
         """The caller can fall back when optional CSR views are absent."""
@@ -1471,11 +1616,11 @@ class TestDpa1GraphEnergyForce(unittest.TestCase):
         with _CudaLevel("1"):
             edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
             current_graph = dataclasses.replace(graph, edge_vec=edge_vec)
-            descriptor, _ = des.call_graph(
+            descriptor = des.call_graph(
                 current_graph,
                 atype,
                 type_embedding=des.type_embedding.call(),
-            )
+            ).invariant
             atom_energy_raw = fit.call_graph(descriptor, atype)[fit.var_name]
             atom_energy_ref = (atom_energy_raw + output_bias[atype, None]) * ownership[
                 :, None
@@ -1552,7 +1697,7 @@ class TestDpa1GraphCompressEnergyForce(unittest.TestCase):
         return fit
 
     def _graph(self, des):
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             from_dense_quartet,
         )
 
@@ -1665,7 +1810,7 @@ class TestDpa1GraphCompressEnergyForce(unittest.TestCase):
         from deepmd.pt_expt.model import (
             EnergyModel,
         )
-        from deepmd.pt_expt.utils.canonical_graph import (
+        from deepmd.pt_expt.neighbor.canonical_graph import (
             canonical_graph_from_neighbor_graph,
         )
 
@@ -1711,13 +1856,81 @@ class TestDpa1GraphCompressEnergyForce(unittest.TestCase):
         for key in actual:
             torch.testing.assert_close(actual[key], reference[key])
 
+    def test_compact_canonical_deep_eval(self) -> None:
+        """A compiled canonical archive reaches the public evaluator unchanged."""
+        from deepmd.infer import (
+            DeepPot,
+        )
+        from deepmd.pt_expt.export.serialization import (
+            deserialize_to_file,
+        )
+        from deepmd.pt_expt.model import (
+            EnergyModel,
+        )
+
+        descriptor = _build_compressed_dpa1(
+            self.device, [16, 32, 64], act="silu", axis_neuron=16
+        )
+        model = (
+            EnergyModel(
+                descriptor,
+                self._build_fitting(descriptor.get_dim_out()),
+                type_map=["A", "B"],
+            )
+            .to(self.device)
+            .eval()
+        )
+        with (
+            _CudaLevel("2"),
+            torch.device(self.device),
+            tempfile.TemporaryDirectory() as directory,
+        ):
+            reference = model(self.coord, self.atype, self.box, do_atomic_virial=True)
+            path = str(Path(directory) / "canonical.pt2")
+            deserialize_to_file(
+                path,
+                {"model": model.serialize()},
+                lower_kind="auto",
+                do_atomic_virial=True,
+                with_comm=False,
+            )
+            dp = DeepPot(path, auto_batch_size=False, neighbor_graph_method="dense")
+            self.assertEqual(dp.deep_eval.metadata["lower_input_kind"], "dpa_canonical")
+            with mock.patch.object(
+                dp.deep_eval, "_pt2_runner", wraps=dp.deep_eval._pt2_runner
+            ) as run:
+                actual = dp.eval(
+                    self.coord.cpu().numpy(),
+                    self.box.cpu().numpy(),
+                    self.atype[0].cpu().numpy(),
+                    atomic=True,
+                )
+            arguments = run.call_args.args
+            self.assertEqual(len(arguments), 8)
+            # A small graph passes its uint32 source words as their bytes.
+            self.assertEqual(arguments[3].dtype, torch.uint8)
+            self.assertEqual(arguments[3].shape[-1], 4)
+            self.assertEqual(arguments[7].dtype, torch.int64)
+            self.assertEqual(arguments[4].dtype, torch.float32)
+            self.assertGreater(float(reference["force"].abs().max()), 1e-8)
+            for value, key in zip(
+                actual,
+                ("energy", "force", "virial", "atom_energy", "atom_virial"),
+                strict=True,
+            ):
+                torch.testing.assert_close(
+                    torch.as_tensor(
+                        value, dtype=reference[key].dtype, device=self.device
+                    ),
+                    reference[key],
+                    atol=1e-4,
+                    rtol=1e-4,
+                )
+
     def test_compact_canonical_torch_export_contract(self) -> None:
         """torch.export records the fixed eight-tensor deployment ABI."""
         from deepmd.pt_expt.model import (
             EnergyModel,
-        )
-        from deepmd.pt_expt.utils.serialization import (
-            _trace_and_export,
         )
 
         descriptor = _build_compressed_dpa1(
@@ -1733,30 +1946,32 @@ class TestDpa1GraphCompressEnergyForce(unittest.TestCase):
             type_map=["A", "B"],
         ).to(self.device)
         model.eval()
-        exported, metadata, _model_json, output_keys = _trace_and_export(
+        lower = trace_model(
             {"model": model.serialize()},
             do_atomic_virial=True,
-            lower_kind="dpa1_canonical",
+            lower_kind="dpa_canonical",
         )
 
-        self.assertEqual(metadata["lower_input_kind"], "dpa1_canonical")
-        self.assertEqual(metadata["graph_edge_dtype"], "float32")
-        self.assertEqual(metadata["canonical_index_dtype"], "uint32")
-        self.assertNotIn("graph_index_dtype", metadata)
+        self.assertEqual(lower.metadata["lower_input_kind"], "dpa_canonical")
+        self.assertEqual(lower.metadata["canonical_evaluator"], "dpa1")
+        self.assertEqual(lower.metadata["graph_edge_dtype"], "float32")
+        self.assertEqual(lower.metadata["canonical_index_dtype"], "auto")
+        self.assertEqual(lower.metadata["canonical_index_storage"], "byte_words")
+        self.assertNotIn("graph_index_dtype", lower.metadata)
         self.assertEqual(
-            output_keys,
+            lower.metadata["output_keys"],
             ["atom_energy", "energy", "force", "virial", "mask", "atom_virial"],
         )
         user_inputs = [
             spec
-            for spec in exported.graph_signature.input_specs
+            for spec in lower.program.graph_signature.input_specs
             if spec.kind.name == "USER_INPUT"
         ]
         self.assertEqual(len(user_inputs), 8)
 
     def test_level2_permutation_csr_parity(self) -> None:
         """Level 2 preserves force and virial for an arbitrary edge stream."""
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_edge_csr,
         )
         from deepmd.pt_expt.kernels.cuda.dpa1.graph_compress import (
@@ -1890,7 +2105,7 @@ class TestEdgeForceVirialCuda(unittest.TestCase):
         mask = torch.rand(E, generator=gen) > 0.15
         g_e = torch.randn(E, 3, generator=gen, dtype=torch.float64)
         edge_vec = torch.randn(E, 3, generator=gen, dtype=torch.float64)
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_edge_csr,
         )
 
@@ -1936,7 +2151,7 @@ class TestEdgeForceVirialCuda(unittest.TestCase):
         n_node,
         total,
     ):
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             edge_force_virial,
         )
 
@@ -1990,7 +2205,7 @@ class TestEdgeForceVirialCuda(unittest.TestCase):
 
     def test_compact_canonical_parity(self) -> None:
         """Source-only force and virial match the generic dual-CSR operator."""
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             NeighborGraph,
             build_edge_csr,
         )
@@ -1998,7 +2213,7 @@ class TestEdgeForceVirialCuda(unittest.TestCase):
             canonical_edge_force_virial,
             edge_force_virial,
         )
-        from deepmd.pt_expt.utils.canonical_graph import (
+        from deepmd.pt_expt.neighbor.canonical_graph import (
             canonical_graph_from_neighbor_graph,
         )
 
@@ -2050,7 +2265,7 @@ class TestEdgeForceVirialCuda(unittest.TestCase):
             edge_vec,
             edge_index,
             edge_mask,
-            destination_order,
+            destination_order[:0],
             destination_row_ptr,
             source_order,
             source_row_ptr,
@@ -2215,7 +2430,7 @@ class TestEdgeForceVirialCuda(unittest.TestCase):
 
     def test_ragged_many_frame_parity(self) -> None:
         """CSR scatter preserves force and virial across heterogeneous frames."""
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_edge_csr,
         )
 

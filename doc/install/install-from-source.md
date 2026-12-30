@@ -21,6 +21,18 @@ deepmd_source_dir=`pwd`
 
 ## Install the Python interface
 
+### CUDA requirements for PyTorch
+
+The NVIDIA driver provides access to the GPU. PyTorch CUDA wheels supply runtime libraries. A successful `torch.cuda.is_available()` check does not verify that you can compile CUDA code.
+
+Install the matching CUDA toolkit for CUDA source builds and jobs that compile CUDA code with PyTorch Inductor or C++ extensions. Use `pip install -v` to see source build warnings. Set `CUDA_HOME` in each job before starting Python, including in batch scripts and containers. Check the compiler and the toolkit path PyTorch sees:
+
+```sh
+export CUDA_HOME=/path/to/cuda
+"$CUDA_HOME/bin/nvcc" --version
+python -c 'from torch.utils.cpp_extension import CUDA_HOME; print(CUDA_HOME)'
+```
+
 ### Install Backend's Python interface
 
 First, check the Python version on your machine.
@@ -68,11 +80,25 @@ One can also [build the TensorFlow Python interface from source](https://www.ten
 
 :::{tab-item} PyTorch {{ pytorch_icon }}
 
-To install PyTorch, run
+For an ordinary PyTorch build, install a release available for your platform:
 
 ```sh
 pip install torch
 ```
+
+For `torch.compile` on a supported platform, install PyTorch 2.11.x, 2.12.x or 2.13.x instead. These wheels are unavailable on Intel macOS:
+
+```sh
+pip install 'torch>=2.11,<2.14'
+```
+
+For either installation, point the build to the selected PyTorch:
+
+```sh
+export PYTORCH_ROOT="$(python -c 'import torch; print(torch.__path__[0])')"
+```
+
+Set `PYTORCH_ROOT` in the shell where you build DeePMD-kit so the isolated build can find the same PyTorch installation. If discovery finds an existing installation (including the user site when enabled), the build uses it even when `PYTORCH_VERSION` is set. Only when discovery finds no installation does `PYTORCH_VERSION` pin the fallback build dependency. In that case, use a package index that provides the matching CPU or CUDA wheel. To build in the active environment, install the project’s build requirements there first and run `python -m pip install --no-build-isolation .` from the source directory.
 
 Follow [PyTorch documentation](https://pytorch.org/get-started/locally/) to install PyTorch built against different CUDA versions or without CUDA.
 
@@ -156,11 +182,31 @@ Note that TensorFlow may have specific requirements for the compiler version to 
 
 Customized C++ OPs in the PyTorch backend are enabled by default when building the Python interface.
 Note that PyTorch may have specific requirements for the compiler version to support the C++ standard version and [`_GLIBCXX_USE_CXX11_ABI`](https://gcc.gnu.org/onlinedocs/libstdc++/manual/using_dual_abi.html) used by PyTorch.
+
+For a PyTorch-only CUDA build on Linux, install a CUDA toolkit matching the version reported by `torch.version.cuda`. The PyTorch wheel does not supply `nvcc`. From the source directory, set the toolkit path and check that the reported versions match before installing:
+
+```sh
+export CUDA_HOME=/path/to/cuda
+export CUDA_PATH="$CUDA_HOME"
+export CUDAToolkit_ROOT="$CUDA_HOME"
+export CUDACXX="$CUDA_HOME/bin/nvcc"
+export PATH="$CUDA_HOME/bin:$PATH"
+export PYTORCH_ROOT="$(python -c 'import torch; print(torch.__path__[0])')"
+nvcc --version
+python -c 'import torch; print(torch.version.cuda)'
+```
+
+Remove any conflicting CUDA paths (such as `-DCUDAToolkit_ROOT=...`) from `CMAKE_ARGS`. Once the versions match, install DeePMD-kit:
+
+```sh
+CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DCMAKE_CUDA_COMPILER=\"$CUDACXX\"" SKBUILD_BUILD_DIR="" \
+  DP_VARIANT=cuda DP_ENABLE_PYTORCH=1 DP_ENABLE_TENSORFLOW=0 python -m pip install -Cbuild-dir= .
+```
 :::
 
 ::::
 
-Execute
+If you installed the PyTorch CUDA build above, skip this step. For a default build, run:
 
 ```bash
 cd $deepmd_source_dir
@@ -180,7 +226,7 @@ Build CPU variant or GPU variant with CUDA or ROCM support.
 
 **Type**: Path; **Default**: Detected automatically
 
-The path to the CUDA toolkit directory. CUDA 9.0 or later is supported. NVCC is required.
+The path to the CUDA toolkit directory. CUDA 9.0 or later is supported, and CUDA 11.8 or later for the PyTorch backend. NVCC is required.
 :::
 
 :::{envvar} ROCM_ROOT
@@ -215,7 +261,7 @@ The path to the ROCM toolkit directory. If `ROCM_ROOT` is not set, it will look 
 
 **Type**: Path; **Default**: Detected automatically
 
-{{ pytorch_icon }} The path to PyTorch Python library. If not given, by default, the installer only finds PyTorch under the user site-package directory (`site.getusersitepackages()`) or the system site-package directory (`sysconfig.get_path("purelib")`) due to the limitation of [PEP-517](https://peps.python.org/pep-0517/). If not found, the latest PyTorch (or the environment variable `PYTORCH_VERSION` if given) from PyPI will be built against.
+{{ pytorch_icon }} The path to PyTorch Python library. If not given, by default, the installer searches the enabled user site-package directory (`site.getusersitepackages()`) or the system site-package directory (`sysconfig.get_path("purelib")`) due to the limitation of [PEP-517](https://peps.python.org/pep-0517/). If not found, the latest PyTorch (or the environment variable `PYTORCH_VERSION` if given) from PyPI will be built against.
 :::
 
 :::{envvar} DP_ENABLE_NATIVE_OPTIMIZATION
@@ -518,7 +564,7 @@ If `TRUE`, Build GPU support with CUDA toolkit.
 
 **Type**: `PATH`, **Default**: [Search automatically](https://cmake.org/cmake/help/latest/module/FindCUDAToolkit.html)
 
-The path to the CUDA toolkit directory. CUDA 9.0 or later is supported. NVCC is required.
+The path to the CUDA toolkit directory. CUDA 9.0 or later is supported, and CUDA 11.8 or later for the PyTorch backend. NVCC is required.
 See also [CMake documentation](https://cmake.org/cmake/help/latest/module/FindCUDAToolkit.html).
 :::
 
@@ -578,6 +624,16 @@ This helps CPU-only PyTorch builds use CUDA-enabled PyTorch wheels without requi
 {{ pytorch_icon }} If `TRUE`, also compile the float64 variants of the CUDA kernels that accelerate DPA4 training.
 Training runs these kernels in float32 or bfloat16 only; the float64 variants serve the numerical consistency tests of the fused operators and add substantial build time.
 When installing with `pip`, pass the option through {envvar}`CMAKE_ARGS`, for example `CMAKE_ARGS="-DDEEPMD_ENABLE_DPA4_FP64=ON"`.
+:::
+
+:::{cmake:variable} DEEPMD_ENABLE_DPA4_ALL_SHAPES
+
+**Type**: `BOOL` (`ON`/`OFF`), Default: `OFF`
+
+{{ pytorch_icon }} Enable extended CUDA kernel shapes for custom DPA4C models.
+The default build covers all official DPA4C presets.
+Enabling additional shapes increases build time and library size.
+When installing with `pip`, pass the option through {envvar}`CMAKE_ARGS`, for example `CMAKE_ARGS="-DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON"`.
 :::
 
 :::{cmake:variable} ENABLE_NATIVE_OPTIMIZATION

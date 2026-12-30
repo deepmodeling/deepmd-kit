@@ -10,7 +10,7 @@ from typing import (
 
 import torch
 
-from deepmd.utils.data import (
+from deepmd.data.fields import (
     DataRequirementItem,
 )
 from deepmd.utils.plugin import (

@@ -14,7 +14,6 @@ import paddle
 
 from deepmd.infer.deep_pot import DeepPot as DeepPotUni
 from deepmd.pd.entrypoints.main import (
-    freeze,
     get_trainer,
 )
 from deepmd.pd.infer.deep_eval import (
@@ -104,37 +103,10 @@ class TestDeepPot(unittest.TestCase):
         self.assertEqual(dp.get_dim_aparam(), 0)
         self.assertEqual(dp.deep_eval.model_type, DeepPot)
 
-    def test_uni(self) -> None:
-        dp = DeepPotUni("model.pd")
-        self.assertIsInstance(dp, DeepPot)
-        # its methods has been tested in test_dp_test
+        self.assertIsInstance(DeepPotUni(self.model), DeepPot)
 
-    def test_eval_typeebd(self) -> None:
-        dp = DeepPot(str(self.model))
         eval_typeebd = dp.eval_typeebd()
         self.assertEqual(
             eval_typeebd.shape, (len(self.config["model"]["type_map"]) + 1, 8)
         )
         np.testing.assert_allclose(eval_typeebd[-1], np.zeros_like(eval_typeebd[-1]))
-
-
-@unittest.skip(reason="Freezed model(.json) do not support getting attributes")
-class TestDeepPotFrozen(TestDeepPot):
-    def setUp(self) -> None:
-        super().setUp()
-        frozen_model = "frozen_model.json"
-        freeze(
-            model=self.model,
-            output=frozen_model,
-            head=None,
-            do_atomic_virial=True,
-        )
-        self.model = frozen_model
-
-    # Note: this can not actually disable cuda device to be used
-    # only can be used to test whether devices are mismatched
-    @unittest.skipIf(not paddle.device.is_compiled_with_cuda(), "CUDA not available")
-    @unittest.mock.patch("deepmd.pd.utils.env.DEVICE", paddle.CPUPlace())
-    @unittest.mock.patch("deepmd.pd.infer.deep_eval.DEVICE", paddle.CPUPlace())
-    def test_dp_test_cpu(self) -> None:
-        self.test_dp_test()

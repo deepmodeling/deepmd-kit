@@ -67,7 +67,13 @@ def _force_assembly_reference(
     ar = torch.arange(n_ext, device=g.device, dtype=dst_order.dtype)
     dst = torch.repeat_interleave(ar, dst_row_ptr[1:] - dst_row_ptr[:-1])
     src = torch.repeat_interleave(ar, src_row_ptr[1:] - src_row_ptr[:-1])
-    g_dst = g.index_select(0, dst_order)
+    # The CSR rows may exclude a suffix of padded edge slots.
+    g_dst = (
+        g[: dst.shape[0]]
+        if dst_order.numel() == 0
+        else g.index_select(0, dst_order[: dst.shape[0]])
+    )
+    src_order = src_order[: src.shape[0]]
     g_src = g.index_select(0, src_order)
     force = g.new_zeros((n_ext, 3))
     force.index_add_(0, dst, g_dst)
@@ -93,6 +99,7 @@ if FORCE_ASSEMBLY_TRITON_AVAILABLE:
         row_ptr_ptr,  # (N_ext + 1,) CSR offsets into ``order``
         f_ptr,  # (N_ext, 3)
         w_ptr,  # (N_ext, 9)
+        IDENTITY_ORDER: tl.constexpr,
         FORCE_SIGN: tl.constexpr,  # +1 for the dst pass, -1 for the src pass
         ACCUMULATE: tl.constexpr,  # add into the outputs instead of overwriting
         COMPUTE_VIRIAL: tl.constexpr,  # only the source owns atom virial
@@ -116,7 +123,7 @@ if FORCE_ASSEMBLY_TRITON_AVAILABLE:
         if COMPUTE_VIRIAL:
             acc_w = tl.zeros((16,), dtype=tl.float64)
         for i in range(beg, end):
-            e = tl.load(order_ptr + i).to(tl.int64)
+            e = i if IDENTITY_ORDER else tl.load(order_ptr + i).to(tl.int64)
             g_vec = tl.load(g_ptr + e * 3 + kf, mask=f_mask, other=0.0).to(tl.float64)
             acc_f += g_vec
             if COMPUTE_VIRIAL:
@@ -176,6 +183,7 @@ def _force_assembly_impl(
         dst_row_ptr,
         force,
         virial,
+        IDENTITY_ORDER=dst_order.numel() == 0,
         FORCE_SIGN=1,
         ACCUMULATE=False,
         COMPUTE_VIRIAL=False,
@@ -189,6 +197,7 @@ def _force_assembly_impl(
         src_row_ptr,
         force,
         virial,
+        IDENTITY_ORDER=False,
         FORCE_SIGN=-1,
         ACCUMULATE=True,
         COMPUTE_VIRIAL=True,
@@ -226,8 +235,8 @@ def edge_force_assembly(
     edge_vec : Tensor
         Per-edge displacement vectors with shape (E, 3).
     dst_order, src_order : Tensor
-        Edge ids sorted by destination / source extended index, each with
-        shape (E,) (from ``torch.argsort``).
+        Edge ids sorted by destination / source extended index. An empty
+        ``dst_order`` denotes destination-major edge storage.
     dst_row_ptr, src_row_ptr : Tensor
         CSR offsets into the respective order with shape (N_ext + 1,)
         (from ``torch.searchsorted`` on the sorted keys); the length carries

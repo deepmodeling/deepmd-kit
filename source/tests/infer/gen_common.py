@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Common utilities shared by model generation scripts (gen_*.py)."""
 
-import glob
 import json
 import os
-import sys
+import shutil
 import zipfile
+from pathlib import (
+    Path,
+)
 
 
 def derive_pair_exclude_pt2(src_pt2, dst_pt2, exclude_types):
@@ -28,9 +30,9 @@ def derive_pair_exclude_pt2(src_pt2, dst_pt2, exclude_types):
     #18/A4) applied at the C++ ingestion seam (from ``metadata.json``) and the
     Python DeepEval build seam (from the serialized ``model.json``); it is not
     baked into the exported graph, so the compiled AOTI artifact (including any
-    nested with-comm ``.pt2``) is byte-identical to the baseline. Only the two
-    JSON blobs that carry the list are patched -- both, so the C++ and Python
-    inference paths agree; patching one alone makes them disagree. This avoids
+    nested with-comm ``.pt2``) is byte-identical to the baseline. Patch metadata,
+    the serialized model, and the optional training config so C++, Python,
+    and subsequent backend conversions all see the same exclusion. This avoids
     a second inductor compile and is bit-identical to a full recompile.
     """
     with zipfile.ZipFile(src_pt2) as zin:
@@ -45,57 +47,103 @@ def derive_pair_exclude_pt2(src_pt2, dst_pt2, exclude_types):
                 mdl = json.loads(blob)
                 mdl["model"]["pair_exclude_types"] = exclude_types
                 blob = json.dumps(mdl).encode()
+            elif info.filename == "model/extra/model_def_script.json":
+                config = json.loads(blob)
+                config["pair_exclude_types"] = exclude_types
+                blob = json.dumps(config).encode()
             zout.writestr(info, blob)
 
 
-def ensure_inductor_compiler():
-    """Ensure torch._inductor can find a C++ compiler.
+def reuse_pt2(src_pt2, dst_pt2, model_data, *, lower_kind="nlist"):
+    """Reuse an explicitly selected fixture after checking its complete model.
 
-    Honours the ``CXX`` environment variable (standard CMake / CI convention).
-    Falls back to torch._inductor's built-in default if ``CXX`` is not set.
-    Also clears ``LD_PRELOAD`` so compiler subprocesses don't inherit the LSAN
-    runtime, which causes false leak reports and non-zero exit codes in g++.
+    The caller must name an archive generated earlier in this run. This is not
+    an existence-based cache: standalone generators still compile afresh.
+    Check weights, architecture, precision, lower ABI, and atomic-virial
+    support before copying, so later fixture changes cannot silently reuse an
+    incompatible model. Ignore provenance such as creation timestamps.
     """
+    import numpy as np
+
+    from deepmd.pt_expt.export.serialization import (
+        serialize_from_file,
+    )
+
+    source = serialize_from_file(src_pt2)
+
+    def equal(left, right):
+        if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
+            return (
+                isinstance(left, np.ndarray)
+                and isinstance(right, np.ndarray)
+                and left.dtype == right.dtype
+                and np.array_equal(left, right)
+            )
+        if isinstance(left, dict) and isinstance(right, dict):
+            return left.keys() == right.keys() and all(
+                equal(left[key], right[key]) for key in left
+            )
+        if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+            return len(left) == len(right) and all(
+                equal(a, b) for a, b in zip(left, right, strict=True)
+            )
+        return left == right
+
+    if source["lower_input_kind"] != lower_kind or not source["do_atomic_virial"]:
+        raise ValueError(f"Incompatible lower/atomic-virial contract in {src_pt2}")
+    if not equal(source["model"], model_data["model"]):
+        raise ValueError(f"Model architecture or weights differ from {src_pt2}")
+    shutil.copyfile(src_pt2, dst_pt2)
+
+
+def _standalone_op() -> Path | None:
+    """Select the active build directory or the only distinct local build."""
+    root = Path(__file__).resolve().parents[3]
+    library = Path("op/pt/libdeepmd_op_pt.so")
+    # The SDK uses a build directory at either source root. Python wheels
+    # use a separate build/{wheel_tag} directory for each interpreter ABI.
+    candidates = {
+        path.resolve()
+        for build in ("build*", "source/build*", "build/*")
+        for path in root.glob(f"{build}/{library}")
+        if path.is_file()
+    }
+    active = (Path.cwd() / library).resolve()
+    if active in candidates:
+        return active
+    if active.is_file():
+        raise RuntimeError(
+            f"The active PyTorch operator is outside this build: {active}"
+        )
+    if len(candidates) > 1:
+        raise RuntimeError(
+            "Multiple PyTorch operator libraries found. Run the generator from "
+            f"the intended build directory: {', '.join(map(str, sorted(candidates)))}"
+        )
+    return next(iter(candidates), None)
+
+
+def prepare_runtime() -> None:
+    """Bind operators before descriptor imports can install a border_op placeholder."""
+    import torch
+
+    from deepmd.pt_expt.runtime.cxx_op import (
+        ENABLE_CUSTOMIZED_OP,
+    )
+
+    # Standalone builds register enable_mpi even without MPI support.
+    if not ENABLE_CUSTOMIZED_OP and not hasattr(torch.ops.deepmd, "enable_mpi"):
+        library = _standalone_op()
+        if library is not None:
+            torch.ops.load_library(str(library))
+
+    # Compiler processes must not inherit the LeakSanitizer runtime.
+    os.environ.pop("LD_PRELOAD", None)
     cxx = os.environ.get("CXX")
     if cxx:
         import torch._inductor.config as inductor_config
 
         inductor_config.cpp.cxx = (cxx,)
-    os.environ.pop("LD_PRELOAD", None)
-
-
-def load_custom_ops():
-    """Load custom op library if not already registered.
-
-    Normally ``import deepmd.pt`` loads the library from SHARED_LIB_DIR
-    (via ``cxx_op.py``).  This function is a fallback for running gen
-    scripts in environments where the .so hasn't been installed there
-    (e.g. standalone development).  It searches build directories for
-    ``libdeepmd_op_pt.so`` and loads the first one found.
-
-    Must be called AFTER importing deepmd.pt to avoid double-registration.
-    """
-    import torch
-
-    if hasattr(torch.ops, "deepmd") and hasattr(torch.ops.deepmd, "border_op"):
-        return
-    # Search common build directory locations relative to this file
-    search_base = os.path.realpath(os.path.dirname(__file__))
-    candidates = glob.glob(
-        os.path.join(
-            search_base, "..", "..", "..", "build*", "op", "pt", "libdeepmd_op_pt.so"
-        )
-    ) + glob.glob(
-        os.path.join(
-            search_base, "..", "..", "build*", "op", "pt", "libdeepmd_op_pt.so"
-        )
-    )
-    for lib in candidates:
-        try:
-            torch.ops.load_library(lib)
-        except Exception as e:
-            print(f"NOTE: custom op library not loaded ({e})", file=sys.stderr)  # noqa: T201
-        break
 
 
 def print_cpp_values(label, ae, f, av):

@@ -13,21 +13,20 @@ from deepmd.pt.model.task.ener import (
 from deepmd.pt.model.task.fitting import (
     Fitting,
 )
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.env import (
-    DEFAULT_PRECISION,
-)
 from deepmd.pt.utils.utils import (
     to_numpy_array,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
+    DEFAULT_PRECISION,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
 )
 
 dtype = env.GLOBAL_PT_FLOAT_PRECISION
-device = env.DEVICE
 
 log = logging.getLogger(__name__)
 

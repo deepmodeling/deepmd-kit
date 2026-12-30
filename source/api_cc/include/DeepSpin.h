@@ -5,6 +5,7 @@
 #include <memory>
 
 #include "DeepBaseModel.h"
+#include "canonical_graph.h"
 #include "common.h"
 #include "neighbor_list.h"
 
@@ -290,18 +291,26 @@ class DeepSpinBackend : public DeepBaseModelBackend {
       double* d_atom_energy,
       double* d_force,
       double* d_force_mag,
+      double* d_virial,
       double* d_atom_virial,
       const std::int64_t* d_atype,
-      const std::uint32_t* d_source,
+      const void* d_source,
+      DP_CanonicalIndexWidth index_width,
       const float* d_edge_vec,
       const std::int64_t* d_destination_row_ptr,
       const std::int64_t* d_source_row_ptr,
-      const std::uint32_t* d_source_order,
+      const std::int64_t* d_source_order,
       const float* d_spin,
-      const int nloc,
-      const int nall_nodes,
-      const std::int64_t edge_storage);
+      void* world,
+      const DP_HaloExchange* halo,
+      const std::int64_t nloc,
+      const std::int64_t nall_nodes,
+      const std::int64_t edge_storage,
+      void* stream,
+      const DP_CanonicalStep* step = nullptr);
   virtual bool uses_canonical_graph_inference() const;
+  virtual bool canonical_graph_requires_source_csr() const;
+  virtual bool canonical_graph_requires_halo() const;
 
   /**
    * @brief Whether the backend serves the loaded artifact under the native
@@ -346,7 +355,8 @@ class DeepSpin : public DeepBaseModel {
   /**
    * @brief Evaluate the energy, force, magnetic force and virial by using this
    *DP with spin input.
-   * @param[out] ener The system energy.
+   * @param[out] ener System energy. A scalar requires exactly one frame.
+   * A vector receives one energy per frame.
    * @param[out] force The force on each atom.
    * @param[out] force_mag The magnetic force on each atom.
    * @param[out] virial The virial.
@@ -355,8 +365,8 @@ class DeepSpin : public DeepBaseModel {
    * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should
    *be of size nframes x natoms x 3.
    * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
+   * @param[in] box Cell vectors of size nframes x 9, or empty for a
+   * nonperiodic system.
    * @param[in] fparam The frame parameter. The array can be of size :
    * nframes x dim_fparam.
    * dim_fparam. Then all frames are assumed to be provided with the same
@@ -400,7 +410,8 @@ class DeepSpin : public DeepBaseModel {
   /**
    * @brief Evaluate the energy, force, magnetic force and virial by using this
    *DP with spin input.
-   * @param[out] ener The system energy.
+   * @param[out] ener System energy. A scalar requires exactly one frame.
+   * A vector receives one energy per frame.
    * @param[out] force The force on each atom.
    * @param[out] force_mag The magnetic force on each atom.
    * @param[out] virial The virial.
@@ -409,8 +420,8 @@ class DeepSpin : public DeepBaseModel {
    * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should
    *be of size nframes x natoms x 3.
    * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
+   * @param[in] box Cell vectors of size nframes x 9, or empty for a
+   * nonperiodic system.
    * @param[in] nghost The number of ghost atoms.
    * @param[in] inlist The input neighbour list.
    * @param[in] ago Update the internal neighbour list if ago is 0.
@@ -463,7 +474,8 @@ class DeepSpin : public DeepBaseModel {
   /**
    * @brief Evaluate the energy, force, magnetic force, virial, atomic energy,
    *and atomic virial by using this DP with spin input.
-   * @param[out] ener The system energy.
+   * @param[out] ener System energy. A scalar requires exactly one frame.
+   * A vector receives one energy per frame.
    * @param[out] force The force on each atom.
    * @param[out] force_mag The magnetic force on each atom.
    * @param[out] virial The virial.
@@ -474,8 +486,8 @@ class DeepSpin : public DeepBaseModel {
    * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should
    *be of size nframes x natoms x 3.
    * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
+   * @param[in] box Cell vectors of size nframes x 9, or empty for a
+   * nonperiodic system.
    * @param[in] fparam The frame parameter. The array can be of size :
    * nframes x dim_fparam.
    * dim_fparam. Then all frames are assumed to be provided with the same
@@ -523,7 +535,8 @@ class DeepSpin : public DeepBaseModel {
   /**
    * @brief Evaluate the energy, force, magnetic force, virial, atomic energy,
    *and atomic virial by using this DP with spin input.
-   * @param[out] ener The system energy.
+   * @param[out] ener System energy. A scalar requires exactly one frame.
+   * A vector receives one energy per frame.
    * @param[out] force The force on each atom.
    * @param[out] force_mag The magnetic force on each atom.
    * @param[out] virial The virial.
@@ -534,8 +547,8 @@ class DeepSpin : public DeepBaseModel {
    * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should
    *be of size nframes x natoms x 3.
    * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
+   * @param[in] box Cell vectors of size nframes x 9, or empty for a
+   * nonperiodic system.
    * @param[in] nghost The number of ghost atoms.
    * @param[in] lmp_list The input neighbour list.
    * @param[in] ago Update the internal neighbour list if ago is 0.
@@ -614,6 +627,21 @@ class DeepSpin : public DeepBaseModel {
   bool uses_canonical_graph_inference() const;
 
   /**
+   * @brief Whether every compact canonical evaluation reads the source CSR,
+   * rather than only an evaluation that requests the per-atom virial, as
+   * DeepPot::canonical_graph_requires_source_csr reports for a model without
+   * spin.
+   */
+  bool canonical_graph_requires_source_csr() const;
+
+  /**
+   * @brief Whether a compact canonical evaluation of a node set with halo
+   * nodes requires its halo exchange, as DeepPot::canonical_graph_requires_halo
+   * reports for a model without spin.
+   */
+  bool canonical_graph_requires_halo() const;
+
+  /**
    * @brief Whether the loaded artifact is served under the native spin
    * scheme rather than the virtual-atom scheme.
    */
@@ -634,33 +662,79 @@ class DeepSpin : public DeepBaseModel {
    * @param[out] d_force Per-node force, [nall_nodes * 3] row-major.
    * @param[out] d_force_mag Per-node magnetic force, [nall_nodes * 3]
    *row-major.
-   * @param[out] d_atom_virial Per-node virial, [nall_nodes * 9] row-major.
+   * @param[out] d_virial Virial of the graph, [9], or null when it is not
+   *requested.
+   * @param[out] d_atom_virial Per-node virial, [nall_nodes * 9] row-major, or
+   *null when the per-atom virial is not requested.
    * @param[in] d_atype Per-node atom types, [nall_nodes].
    * @param[in] d_source Source-node index per edge, [edge_storage].
    * @param[in] d_edge_vec Destination-major edge vectors, [edge_storage * 3].
    * @param[in] d_destination_row_ptr Destination CSR offsets, [nall_nodes + 1].
-   * @param[in] d_source_row_ptr Source CSR offsets, [nall_nodes + 1].
+   * @param[in] d_source_row_ptr Source CSR offsets, [nall_nodes + 1]. The
+   *source CSR is read only for the per-atom virial and may be null, together
+   *with ``d_source_order``, when ``d_atom_virial`` is null.
    * @param[in] d_source_order Source-grouped edge positions, [edge_storage].
    * @param[in] d_spin Per-node magnetic moment, [nall_nodes * 3] row-major;
    *ghost rows carry their owner's moment.
+   * @param[in] world Pointer to the MPI communicator of the caller (an
+   *``MPI_Comm``) when the system spans several ranks, or null on a single
+   *rank, with the semantics of DeepPot::compute_canonical_graph_gpu.
+   * @param[in] halo The halo exchange of the node set, or null for a node set
+   *without halo nodes, with the semantics of
+   *DeepPot::compute_canonical_graph_gpu; canonical_graph_requires_halo()
+   *reports whether the model reads it.
    * @param[in] nloc Number of local atoms.
    * @param[in] nall_nodes Graph node count (local + ghost).
    * @param[in] edge_storage Allocated edge capacity.
+   * @param[in] stream Accelerator stream (``cudaStream_t``) of the model
+   *device on which the inputs were produced and the outputs will be consumed,
+   *with the semantics of DeepPot::compute_canonical_graph_gpu.
    */
   void compute_canonical_graph_gpu(double* d_atom_energy,
                                    double* d_force,
                                    double* d_force_mag,
+                                   double* d_virial,
                                    double* d_atom_virial,
                                    const std::int64_t* d_atype,
-                                   const std::uint32_t* d_source,
+                                   const void* d_source,
+                                   DP_CanonicalIndexWidth index_width,
                                    const float* d_edge_vec,
                                    const std::int64_t* d_destination_row_ptr,
                                    const std::int64_t* d_source_row_ptr,
-                                   const std::uint32_t* d_source_order,
+                                   const std::int64_t* d_source_order,
                                    const float* d_spin,
-                                   const int nloc,
-                                   const int nall_nodes,
-                                   const std::int64_t edge_storage);
+                                   void* world,
+                                   const DP_HaloExchange* halo,
+                                   const std::int64_t nloc,
+                                   const std::int64_t nall_nodes,
+                                   const std::int64_t edge_storage,
+                                   void* stream = nullptr);
+
+  /**
+   * @brief Evaluate a canonical step with engine callbacks.
+   * @param[in] step The consumer receives the spatial force followed by the
+   * magnetic force on the bound stream.
+   */
+  void compute_canonical_graph_gpu(double* d_atom_energy,
+                                   double* d_force,
+                                   double* d_force_mag,
+                                   double* d_virial,
+                                   double* d_atom_virial,
+                                   const std::int64_t* d_atype,
+                                   const void* d_source,
+                                   DP_CanonicalIndexWidth index_width,
+                                   const float* d_edge_vec,
+                                   const std::int64_t* d_destination_row_ptr,
+                                   const std::int64_t* d_source_row_ptr,
+                                   const std::int64_t* d_source_order,
+                                   const float* d_spin,
+                                   void* world,
+                                   const DP_HaloExchange* halo,
+                                   const std::int64_t nloc,
+                                   const std::int64_t nall_nodes,
+                                   const std::int64_t edge_storage,
+                                   void* stream,
+                                   const DP_CanonicalStep* step);
 
  protected:
   std::shared_ptr<deepmd::DeepSpinBackend> dp;
@@ -720,30 +794,19 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
 
   /**
    * @brief Evaluate the energy, force and virial by using these DP spin models.
-   * @param[out] all_ener The system energies of all models.
+   * @param[out] all_ener One system energy per model for a single frame.
    * @param[out] all_force The forces on each atom of all models.
    * @param[out] all_force_mag The magnetic forces on each atom of all models.
    * @param[out] all_virial The virials of all models.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should
-   *be of size nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam. dim_aparam. Then all frames and atoms are provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin parameter. The array can be of size
-   *nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored default_chg_spin.
+   * @param[in] coord Atomic coordinates of size natoms x 3.
+   * @param[in] spin Atomic spins of size natoms x 3. Use a zero vector
+   * for each nonmagnetic atom.
+   * @param[in] atype Atom types of size natoms.
+   * @param[in] box Nine cell components, or empty for a nonperiodic system.
+   * @param[in] fparam Frame parameters of size dim_fparam.
+   * @param[in] aparam Atomic parameters of size natoms x dim_aparam.
+   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
+   * empty to use the stored default_chg_spin.
    **/
   template <typename VALUETYPE>
   void compute(std::vector<ENERGYTYPE>& all_ener,
@@ -761,32 +824,21 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
   /**
    * @brief Evaluate the energy, force, virial, atomic energy, and atomic virial
    *by using these DP spin models.
-   * @param[out] all_ener The system energies of all models.
+   * @param[out] all_ener One system energy per model for a single frame.
    * @param[out] all_force The forces on each atom of all models.
    * @param[out] all_force_mag The magnetic forces on each atom of all models.
    * @param[out] all_virial The virials of all models.
    * @param[out] all_atom_energy The atomic energies of all models.
    * @param[out] all_atom_virial The atomic virials of all models.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should
-   *be of size nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam. dim_aparam. Then all frames and atoms are provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin parameter. The array can be of size
-   *nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored default_chg_spin.
+   * @param[in] coord Atomic coordinates of size natoms x 3.
+   * @param[in] spin Atomic spins of size natoms x 3. Use a zero vector
+   * for each nonmagnetic atom.
+   * @param[in] atype Atom types of size natoms.
+   * @param[in] box Nine cell components, or empty for a nonperiodic system.
+   * @param[in] fparam Frame parameters of size dim_fparam.
+   * @param[in] aparam Atomic parameters of size natoms x dim_aparam.
+   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
+   * empty to use the stored default_chg_spin.
    **/
   template <typename VALUETYPE>
   void compute(std::vector<ENERGYTYPE>& all_ener,
@@ -806,33 +858,23 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
   /**
    * @brief Evaluate the energy, force, magnetic force and virial by using these
    *DP spin models.
-   * @param[out] all_ener The system energies of all models.
+   * @param[out] all_ener One system energy per model for a single frame.
    * @param[out] all_force The forces on each atom of all models.
    * @param[out] all_force_mag The magnetic forces on each atom of all models.
    * @param[out] all_virial The virials of all models.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should
-   *be of size nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
-   * @param[in] nghost The number of ghost atoms.
+   * @param[in] coord Atomic coordinates of size natoms x 3.
+   * @param[in] spin Atomic spins of size natoms x 3. Use a zero vector
+   * for each nonmagnetic atom.
+   * @param[in] atype Atom types of size natoms.
+   * @param[in] box Nine cell components, or empty for a nonperiodic system.
+   * @param[in] nghost Number of ghost atoms included in natoms.
    * @param[in] lmp_list The input neighbour list.
    * @param[in] ago Update the internal neighbour list if ago is 0.
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam. dim_aparam. Then all frames and atoms are provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin parameter. The array can be of size
-   *nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored default_chg_spin.
+   * @param[in] fparam Frame parameters of size dim_fparam.
+   * @param[in] aparam Atomic parameters of size nsites x dim_aparam.
+   * nsites is natoms if is_aparam_nall() is true and natoms - nghost otherwise.
+   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
+   * empty to use the stored default_chg_spin.
    **/
   template <typename VALUETYPE>
   void compute(std::vector<ENERGYTYPE>& all_ener,
@@ -853,35 +895,25 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
   /**
    * @brief Evaluate the energy, force, magnetic force, virial, atomic energy,
    *and atomic virial by using these DP spin models.
-   * @param[out] all_ener The system energies of all models.
+   * @param[out] all_ener One system energy per model for a single frame.
    * @param[out] all_force The forces on each atom of all models.
    * @param[out] all_force_mag The magnetic forces on each atom of all models.
    * @param[out] all_virial The virials of all models.
    * @param[out] all_atom_energy The atomic energies of all models.
    * @param[out] all_atom_virial The atomic virials of all models.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should
-   *be of size nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
-   * @param[in] nghost The number of ghost atoms.
+   * @param[in] coord Atomic coordinates of size natoms x 3.
+   * @param[in] spin Atomic spins of size natoms x 3. Use a zero vector
+   * for each nonmagnetic atom.
+   * @param[in] atype Atom types of size natoms.
+   * @param[in] box Nine cell components, or empty for a nonperiodic system.
+   * @param[in] nghost Number of ghost atoms included in natoms.
    * @param[in] lmp_list The input neighbour list.
    * @param[in] ago Update the internal neighbour list if ago is 0.
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam. dim_aparam. Then all frames and atoms are provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin parameter. The array can be of size
-   *nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored default_chg_spin.
+   * @param[in] fparam Frame parameters of size dim_fparam.
+   * @param[in] aparam Atomic parameters of size nsites x dim_aparam.
+   * nsites is natoms if is_aparam_nall() is true and natoms - nghost otherwise.
+   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
+   * empty to use the stored default_chg_spin.
    **/
   template <typename VALUETYPE>
   void compute(std::vector<ENERGYTYPE>& all_ener,

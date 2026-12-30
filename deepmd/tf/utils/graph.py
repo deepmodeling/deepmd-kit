@@ -41,6 +41,17 @@ def load_graph_def(model_file: str) -> tuple[tf.Graph, tf.GraphDef]:
     return graph, graph_def
 
 
+def is_compressed_model(graph: tf.Graph) -> bool:
+    """Return whether a frozen graph uses model compression."""
+    try:
+        return get_tensor_by_name_from_graph(graph, "model_type") == b"compressed_model"
+    except GraphWithoutTensorError:
+        # Custom freeze output lists can omit model_type.
+        return any(
+            op.type.startswith("TabulateFusion") for op in graph.get_operations()
+        )
+
+
 def get_tensor_by_name_from_graph(graph: tf.Graph, tensor_name: str) -> tf.Tensor:
     """Load tensor value from the given tf.Graph object.
 

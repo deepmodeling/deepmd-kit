@@ -55,7 +55,7 @@ def _jittered_model(seed: int):
 
 
 class TestDPA4NativeSpinModel:
-    def setup_method(self):
+    def setup_method(self) -> None:
         self.model = _jittered_model(seed=11)
         rng = np.random.default_rng(5)
         self.nf, self.nloc = 1, 6
@@ -64,26 +64,25 @@ class TestDPA4NativeSpinModel:
         self.spin = rng.normal(size=(self.nf, self.nloc, 3))
         self.box = 8.0 * np.eye(3, dtype=np.float64)[None]
 
-    def test_call_returns_energy_and_mask_mag(self):
+    def test_spin_outputs_and_registry_roundtrip(self) -> None:
         out = self.model.call(self.coord, self.atype, self.spin, box=self.box)
         assert out["energy"].shape == (self.nf, 1)
         assert out["atom_energy"].shape == (self.nf, self.nloc, 1)
-        np.testing.assert_array_equal(
-            out["mask_mag"][..., 0], self.atype == 0
-        )  # use_spin=[True, False]
+        np.testing.assert_array_equal(out["mask_mag"][..., 0], self.atype == 0)
+        out_def = self.model.translated_output_def()
+        assert {"mask_mag", "force_mag", "energy", "force"} <= set(out_def)
+        doubled = self.model.call(self.coord, self.atype, 2.0 * self.spin, box=self.box)
+        assert not np.allclose(out["energy"], doubled["energy"])
 
-    def test_spin_sensitivity(self):
-        out0 = self.model.call(self.coord, self.atype, self.spin, box=self.box)
-        out1 = self.model.call(self.coord, self.atype, 2.0 * self.spin, box=self.box)
-        assert not np.allclose(out0["energy"], out1["energy"])
-
-    def test_serialize_roundtrip(self):
         data = self.model.serialize()
+        assert type(self.model) is NativeSpinEnergyModel
         assert data["type"] == "native_spin"
-        model2 = BaseModel.deserialize(data)
-        out0 = self.model.call(self.coord, self.atype, self.spin, box=self.box)
-        out1 = model2.call(self.coord, self.atype, self.spin, box=self.box)
-        np.testing.assert_allclose(out0["energy"], out1["energy"], rtol=1e-12)
+        assert "spin" in data
+        assert "backbone_model" not in data
+        restored = BaseModel.deserialize(data)
+        assert type(restored) is NativeSpinEnergyModel
+        actual = restored.call(self.coord, self.atype, self.spin, box=self.box)
+        np.testing.assert_allclose(out["energy"], actual["energy"], rtol=1e-12)
 
     @pytest.mark.parametrize(
         "legacy_type",
@@ -113,9 +112,12 @@ class TestDPA4NativeSpinModel:
                 neighbor_graph_method="legacy",
             )
 
-    def test_output_bias_predictor_rejects_dense_spin_route(self):
-        self.model.atomic_model.descriptor.disable_graph_lower()
-        model_forward = self.model.atomic_model._get_forward_wrapper_func()
+    def test_output_bias_predictor_rejects_dense_spin_route(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        atomic = self.model.atomic_model
+        monkeypatch.setattr(atomic, "uses_graph_lower", lambda: False)
+        model_forward = atomic._get_forward_wrapper_func()
 
         with pytest.raises(NotImplementedError, match="NeighborGraph"):
             model_forward(
@@ -124,32 +126,6 @@ class TestDPA4NativeSpinModel:
                 self.box,
                 spin=self.spin,
             )
-
-    def test_deepspin_scheme_with_dpa4_raises(self):
-        cfg = {**NATIVE_SPIN_CONFIG, "spin": {"use_spin": [True, False]}}
-        with pytest.raises(NotImplementedError):
-            get_model(cfg)
-
-    def test_non_native_spin_descriptor_raises(self):
-        # The gate is the ``supports_native_spin()`` capability, not a
-        # descriptor-type list.
-        cfg = copy.deepcopy(NATIVE_SPIN_CONFIG)
-        cfg["descriptor"] = {
-            "type": "se_e2_a",
-            "rcut": 4.0,
-            "rcut_smth": 3.5,
-            "sel": [8, 8],
-        }
-        with pytest.raises(NotImplementedError, match="native spin"):
-            get_model(cfg)
-
-    def test_unrelated_construction_error_propagates(self):
-        # A bogus fitting kwarg must surface as the REAL TypeError, not be
-        # masked as a native-spin capability failure (review 3644847676).
-        cfg = copy.deepcopy(NATIVE_SPIN_CONFIG)
-        cfg["fitting_net"] = {**cfg["fitting_net"], "bogus_option": 1}
-        with pytest.raises(TypeError, match="bogus_option"):
-            get_model(cfg)
 
     def test_add_chg_spin_ebd_combined_builds_and_conditions(self):
         # Combined public configuration (review 3638047227): charge-spin
@@ -184,13 +160,6 @@ class TestDPA4NativeSpinModel:
         )
         assert not np.allclose(out_base["energy"], out_spin["energy"])
 
-    def test_translated_output_def_has_spin_keys(self):
-        out_def = self.model.translated_output_def()
-        assert "mask_mag" in out_def
-        assert "force_mag" in out_def
-        assert "energy" in out_def
-        assert "force" in out_def
-
 
 class TestNativeSpinConfigForms:
     """``spin.use_spin`` index/symbol forms and ``allow_missing_label``.
@@ -200,6 +169,32 @@ class TestNativeSpinConfigForms:
     ``type_map`` by ``normalize_spin_use_spin``); ``allow_missing_label``
     must be forwarded into the constructed :class:`Spin`.
     """
+
+    def test_deepspin_scheme_with_dpa4_raises(self):
+        cfg = {**NATIVE_SPIN_CONFIG, "spin": {"use_spin": [True, False]}}
+        with pytest.raises(NotImplementedError):
+            get_model(cfg)
+
+    def test_non_native_spin_descriptor_raises(self):
+        # The gate is the ``supports_native_spin()`` capability, not a
+        # descriptor-type list.
+        cfg = copy.deepcopy(NATIVE_SPIN_CONFIG)
+        cfg["descriptor"] = {
+            "type": "se_e2_a",
+            "rcut": 4.0,
+            "rcut_smth": 3.5,
+            "sel": [8, 8],
+        }
+        with pytest.raises(NotImplementedError, match="native spin"):
+            get_model(cfg)
+
+    def test_unrelated_construction_error_propagates(self):
+        # A bogus fitting kwarg must surface as the REAL TypeError, not be
+        # masked as a native-spin capability failure (review 3644847676).
+        cfg = copy.deepcopy(NATIVE_SPIN_CONFIG)
+        cfg["fitting_net"] = {**cfg["fitting_net"], "bogus_option": 1}
+        with pytest.raises(TypeError, match="bogus_option"):
+            get_model(cfg)
 
     @pytest.mark.parametrize(
         ("use_spin_form", "expected"),
@@ -236,36 +231,25 @@ class TestNativeSpinConfigForms:
         assert model.spin.allow_missing_label is False
 
 
-class TestNativeSpinModelRegistryDispatch:
-    """Wire-type + registry contract of ``make_native_spin_model`` classes.
+def test_spin_free_replica_shares_common_layers() -> None:
+    base = _jittered_model(seed=3)
+    config = copy.deepcopy(NATIVE_SPIN_CONFIG)
+    del config["spin"]
+    # Native spin implies parity, which a spin-free replica sets explicitly.
+    config["descriptor"]["parity"] = True
+    replica = get_model(config)
+    standalone = replica.atomic_model.descriptor.serialize()["@variables"]
+    descriptor = replica.atomic_model.descriptor
+    base_descriptor = base.atomic_model.descriptor
+    descriptor.share_params(base_descriptor, 0)
 
-    Review 3638137290 (PR #5884): dispatch goes through each backend's
-    plugin registry (backend-aware), not a hard-coded branch in
-    ``BaseBaseModel.deserialize``; the serialized shape is the make_model
-    FLAT dict + ``spin`` field, not the legacy nested wrapper shape.
-    """
-
-    def _inputs(self):
-        rng = np.random.default_rng(5)
-        coord = rng.uniform(0.5, 5.5, size=(1, 6, 3))
-        atype = np.array([[0, 0, 1, 0, 1, 1]], dtype=np.int64)
-        spin = rng.normal(size=(1, 6, 3))
-        box = 8.0 * np.eye(3, dtype=np.float64)[None]
-        return coord, atype, spin, box
-
-    def test_serialize_emits_native_spin_flat_shape(self):
-        model = get_model(copy.deepcopy(NATIVE_SPIN_CONFIG))
-        assert type(model) is NativeSpinEnergyModel
-        data = model.serialize()
-        assert data["type"] == "native_spin"
-        assert "spin" in data
-        assert "backbone_model" not in data  # make_model flat shape, not nested
-
-    def test_basemodel_deserialize_dispatches_via_registry(self):
-        model = get_model(copy.deepcopy(NATIVE_SPIN_CONFIG))
-        m2 = BaseModel.deserialize(model.serialize())
-        assert type(m2) is NativeSpinEnergyModel
-        coord, atype, spin, box = self._inputs()
-        e1 = model.call(coord, atype, spin, box=box)["energy"]
-        e2 = m2.call(coord, atype, spin, box=box)["energy"]
-        np.testing.assert_allclose(e1, e2, rtol=1e-12)
+    assert descriptor.spin_embedding is None
+    assert descriptor.env_seed_embedding is not base_descriptor.env_seed_embedding
+    assert (
+        descriptor.env_seed_embedding.g_layer1
+        is base_descriptor.env_seed_embedding.g_layer1
+    )
+    assert descriptor.blocks is base_descriptor.blocks
+    assert descriptor.serialize()["@variables"].keys() == standalone.keys()
+    with pytest.raises(ValueError, match="native-spin branch"):
+        base_descriptor.share_params(get_model(config).atomic_model.descriptor, 0)

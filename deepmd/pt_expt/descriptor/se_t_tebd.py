@@ -9,11 +9,11 @@ from deepmd.dpmodel.common import (
     cast_precision,
 )
 from deepmd.dpmodel.descriptor.se_t_tebd import DescrptSeTTebd as DescrptSeTTebdDP
-from deepmd.dpmodel.utils.env_mat_stat import (
-    merge_env_stat,
-)
-from deepmd.dpmodel.utils.type_embed import (
+from deepmd.dpmodel.nn.type_embed import (
     remap_atype_to_padding,
+)
+from deepmd.dpmodel.stats.env_mat import (
+    merge_env_stat,
 )
 from deepmd.pt_expt.common import (
     register_buffer_replacing_slot,
@@ -21,17 +21,16 @@ from deepmd.pt_expt.common import (
 )
 from deepmd.pt_expt.descriptor.base_descriptor import (
     BaseDescriptor,
+    TabulatedSE,
 )
-from deepmd.pt_expt.utils.update_sel import (
-    UpdateSel,
+from deepmd.pt_expt.kernels.tabulate_ops import (
+    host_table_info,
 )
 
 
 @BaseDescriptor.register("se_e3_tebd")
 @torch_module
-class DescrptSeTTebd(DescrptSeTTebdDP):
-    _update_sel_cls = UpdateSel
-
+class DescrptSeTTebd(TabulatedSE, DescrptSeTTebdDP):
     def share_params(
         self,
         base_class: "DescrptSeTTebd",
@@ -80,7 +79,7 @@ class DescrptSeTTebd(DescrptSeTTebdDP):
         check_frequency
             The overflow check frequency
         """
-        from deepmd.pt_expt.utils.tabulate import (
+        from deepmd.pt_expt.export.tabulate import (
             DPTabulate,
         )
 
@@ -89,96 +88,27 @@ class DescrptSeTTebd(DescrptSeTTebdDP):
         if self.se_ttebd.tebd_input_mode != "strip":
             raise RuntimeError("Cannot compress model when tebd_input_mode != 'strip'")
 
-        data = self.serialize()
-        self.table = DPTabulate(
+        table = DPTabulate(
             self,
-            data["neuron"],
-            exclude_types=data["exclude_types"],
-            activation_fn_name=data["activation_function"],
+            self.se_ttebd.neuron,
+            exclude_types=self.se_ttebd.exclude_types,
+            activation_fn_name=self.se_ttebd.activation_function,
         )
-        # SE_T scales strides by 10
-        stride_1_scaled = table_stride_1 * 10
-        stride_2_scaled = table_stride_2 * 10
-        self.table_config = [
+        self.compress_data, self.compress_info = table.build_parameters(
+            min_nbor_dist,
             table_extrapolate,
-            stride_1_scaled,
-            stride_2_scaled,
+            table_stride_1,
+            table_stride_2,
             check_frequency,
-        ]
-        self.lower, self.upper = self.table.build(
-            min_nbor_dist, table_extrapolate, stride_1_scaled, stride_2_scaled
+            dtype=self.se_ttebd.mean.dtype,
+            training=self.training,
         )
-
-        # Store geometric embedding compress data
-        self._store_compress_data()
-
-        # Precompute type embedding data
-        self._store_type_embd_data()
-
+        with torch.no_grad():
+            embd_tensor = self.se_ttebd.type_pair_embedding(self.type_embedding.call())
+            register_buffer_replacing_slot(self, "type_embd_data", embd_tensor)
         self.compress = True
 
-    def _store_compress_data(self) -> None:
-        """Store tabulated data as buffers for the compressed forward path."""
-        table_data = self.table.data
-        table_config = self.table_config
-        lower = self.lower
-        upper = self.upper
-        prec = self.se_ttebd.mean.dtype
-
-        net_key = "filter_net"
-        info = torch.as_tensor(
-            [
-                lower[net_key],
-                upper[net_key],
-                upper[net_key] * table_config[0],
-                table_config[1],
-                table_config[2],
-                table_config[3],
-            ],
-            dtype=prec,
-            device="cpu",
-        )
-        tensor_data = table_data[net_key].to(dtype=prec)
-        self.compress_data = torch.nn.ParameterList(
-            [torch.nn.Parameter(tensor_data, requires_grad=False)]
-        )
-        self.compress_info = torch.nn.ParameterList(
-            [torch.nn.Parameter(info, requires_grad=False)]
-        )
-
-    def _store_type_embd_data(self) -> None:
-        """Precompute type embedding pairs and store as a buffer."""
-        with torch.no_grad():
-            # type_embedding.call() returns (ntypes+1) x tebd_dim (with padding)
-            full_embd = self.type_embedding.call()
-            nt, t_dim = full_embd.shape
-            # Build all (i, j) type embedding pairs
-            type_embedding_i = full_embd.view(nt, 1, t_dim).expand(nt, nt, t_dim)
-            type_embedding_j = full_embd.view(1, nt, t_dim).expand(nt, nt, t_dim)
-            two_side = torch.cat([type_embedding_i, type_embedding_j], dim=-1).reshape(
-                -1, t_dim * 2
-            )
-            # Run through the strip embedding network
-            embd_tensor = self.se_ttebd.embeddings_strip[0].call(two_side).detach()
-            register_buffer_replacing_slot(self, "type_embd_data", embd_tensor)
-
     @cast_precision
-    def call(
-        self,
-        coord_ext: torch.Tensor,
-        atype_ext: torch.Tensor,
-        nlist: torch.Tensor,
-        mapping: torch.Tensor | None = None,
-        fparam: torch.Tensor | None = None,
-        comm_dict: dict | None = None,
-        charge_spin: torch.Tensor | None = None,
-    ) -> Any:
-        if not self.compress:
-            return DescrptSeTTebdDP.call.__wrapped__(
-                self, coord_ext, atype_ext, nlist, mapping
-            )
-        return self._call_compressed(coord_ext, atype_ext, nlist)
-
     def _call_compressed(
         self,
         coord_ext: torch.Tensor,
@@ -225,7 +155,7 @@ class DescrptSeTTebd(DescrptSeTTebdDP):
         ebd_env_ij = env_ij.view(-1, 1)
         gg_s = torch.ops.deepmd.tabulate_fusion_se_t_tebd(
             self.compress_data[0].contiguous(),
-            self.compress_info[0].cpu().contiguous(),
+            host_table_info(self.compress_info)[0],
             ebd_env_ij.contiguous(),
             env_ij.contiguous(),
             ng,
@@ -245,20 +175,15 @@ class DescrptSeTTebd(DescrptSeTTebdDP):
         nei_type = remap_atype_to_padding(
             nei_type.view(nfnl, nnei), ntypes_with_padding
         )
-        # nfnl x nnei x nnei
-        nei_type_i = nei_type.unsqueeze(2).expand(-1, -1, nnei)
-        nei_type_j = nei_type.unsqueeze(1).expand(-1, nnei, -1)
-        idx = (nei_type_i * ntypes_with_padding + nei_type_j).reshape(-1).to(torch.long)
-
-        # (nfnl x nnei x nnei) x ng
-        gg_t = self.type_embd_data[idx]
-        # nfnl x nnei x nnei x ng
-        gg_t = gg_t.view(nfnl, nnei, nnei, ng)
-        if self.se_ttebd.smooth:
-            gg_t = gg_t * sw.view(nfnl, nnei, 1, 1) * sw.view(nfnl, 1, nnei, 1)
-
-        # Combine geometric and type embeddings: gg_s * (1 + gg_t)
-        gg = gg_s * gg_t + gg_s
+        gg = self.se_ttebd._strip_embedding(
+            gg_s,
+            nei_type[:, :, None],
+            nei_type[:, None, :],
+            sw[:, :, None, :],
+            sw[:, None, :, :],
+            type_embedding,
+            self.type_embd_data,
+        )
 
         # Contract: nfnl x ng
         res_ij = torch.einsum("ijk,ijkm->im", env_ij, gg)

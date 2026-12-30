@@ -6,6 +6,9 @@ from typing import (
 import jax.experimental.jax2tf as jax2tf
 import tensorflow as tf
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     ModelOutputDef,
@@ -13,9 +16,6 @@ from deepmd.dpmodel.output_def import (
 )
 from deepmd.jax.env import (
     jnp,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 OUTPUT_DEFS = {
@@ -251,10 +251,6 @@ class TFModelWrapper(tf.Module):
         )
 
     def _output_var_def(self, name: str) -> OutputVariableDef:
-        if name in OUTPUT_DEFS:
-            return OUTPUT_DEFS[name]
-        # property models carry a user-defined output name (``var_name``) that
-        # is not in the fixed table; rebuild its def from the persisted metadata.
         if self._var_name is not None and name == self._var_name:
             return OutputVariableDef(
                 self._var_name,
@@ -264,6 +260,8 @@ class TFModelWrapper(tf.Module):
                 c_differentiable=False,
                 intensive=self._intensive,
             )
+        if name in OUTPUT_DEFS:
+            return OUTPUT_DEFS[name]
         raise KeyError(f"Unknown model output variable {name!r}")
 
     def call_lower(

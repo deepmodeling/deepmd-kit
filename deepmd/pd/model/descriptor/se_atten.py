@@ -7,8 +7,11 @@ import paddle
 import paddle.nn as nn
 import paddle.nn.functional as paddle_func
 
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
+)
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
 )
 from deepmd.pd.model.descriptor.descriptor import (
     DescriptorBlock,
@@ -36,9 +39,6 @@ from deepmd.pd.utils.env_mat_stat import (
 )
 from deepmd.pd.utils.exclude_mask import (
     PairExcludeMask,
-)
-from deepmd.utils.env_mat_stat import (
-    StatItem,
 )
 from deepmd.utils.path import (
     DPPath,

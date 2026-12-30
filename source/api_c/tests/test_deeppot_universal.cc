@@ -1,64 +1,41 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <gtest/gtest.h>
 
-#include <cmath>
 #include <cstdio>
-#include <exception>
 #include <string>
 #include <vector>
 
-#include "../../api_cc/tests/deeppot_universal_test_common.h"
 #include "c_api.h"
+#include "deeppot_universal_test_common.h"
 
 namespace {
 
 using namespace deepmd_test::universal;
 
-::testing::AssertionResult convert_pbtxt_model(const std::string& source,
-                                               const std::string& target) {
-  try {
-    DP_ConvertPbtxtToPb(source.c_str(), target.c_str());
-  } catch (const std::exception& e) {
-    return ::testing::AssertionFailure() << "pbtxt-to-pb conversion failed for "
-                                         << source << ": " << e.what();
-  } catch (...) {
-    return ::testing::AssertionFailure() << "pbtxt-to-pb conversion failed for "
-                                         << source << ": unknown exception";
-  }
-
-  if (!path_exists(target)) {
-    return ::testing::AssertionFailure()
-           << "pbtxt-to-pb conversion failed for " << source
-           << ": output was not created: " << target;
-  }
-  return ::testing::AssertionSuccess();
-}
-
-class UniversalDeepPotCTest : public ::testing::TestWithParam<ModelCase> {
+template <class Case>
+class DeepPotCTest : public ::testing::TestWithParam<Case> {
  protected:
   DP_DeepPot* dp = nullptr;
   std::string converted_model;
 
   void SetUp() override {
-    const auto& param = GetParam();
+    const auto& param = this->GetParam();
     if (!backend_enabled(param.backend)) {
       GTEST_SKIP() << backend_name(param.backend) << " support is not enabled.";
     }
-    ASSERT_TRUE(path_exists(param.model_path))
-        << "Model artifact is not available: " << param.model_path;
-
+    ASSERT_TRUE(path_exists(param.model_path)) << param.model_path;
     std::string model_path = param.model_path;
     if (param.convert_pbtxt) {
       converted_model = "deeppot_c_universal_" + param.name + ".pb";
-      ASSERT_TRUE(convert_pbtxt_model(param.model_path, converted_model));
+      DP_ConvertPbtxtToPb(model_path.c_str(), converted_model.c_str());
+      ASSERT_TRUE(path_exists(converted_model)) << converted_model;
       model_path = converted_model;
     }
     dp = DP_NewDeepPot(model_path.c_str());
     const char* error = DP_DeepPotCheckOK(dp);
-    const std::string error_message(error);
+    const std::string message(error);
     DP_DeleteChar(error);
-    ASSERT_TRUE(error_message.empty())
-        << "Model artifact cannot be loaded by this backend: " << error_message;
+    ASSERT_TRUE(message.empty()) << message;
   }
 
   void TearDown() override {
@@ -69,54 +46,57 @@ class UniversalDeepPotCTest : public ::testing::TestWithParam<ModelCase> {
   }
 };
 
-class FParamAParamDeepPotCTest
-    : public ::testing::TestWithParam<FParamAParamCase> {
- protected:
-  DP_DeepPot* dp = nullptr;
-  std::string converted_model;
-  deepmd_test::DeepPotRef loaded_ref;
-  const deepmd_test::DeepPotRef* ref = nullptr;
+using UniversalDeepPotCTest = DeepPotCTest<ModelCase>;
+using FParamAParamDeepPotCTest = DeepPotCTest<FParamAParamCase>;
 
-  void SetUp() override {
-    const auto& param = GetParam();
-    if (!backend_enabled(param.backend)) {
-      GTEST_SKIP() << backend_name(param.backend) << " support is not enabled.";
-    }
-    ASSERT_TRUE(path_exists(param.model_path))
-        << "Model artifact is not available: " << param.model_path;
-    if (param.builtin_ref != nullptr) {
-      ref = param.builtin_ref;
-    } else {
-      ASSERT_TRUE(path_exists(param.ref_path))
-          << "Reference artifact is not available: " << param.ref_path;
-      loaded_ref = load_fparam_ref(param.ref_path);
-      ref = &loaded_ref;
-    }
+template <typename T, typename Compute>
+void check_compute(DP_DeepPot* dp,
+                   const deepmd_test::DeepPotRef& ref,
+                   double tol,
+                   Compute compute,
+                   bool with_parameters) {
+  const auto& types = with_parameters ? deepmd_test::fparam_aparam_atype()
+                                      : deepmd_test::deeppot_atype();
+  const auto coord = cast_values<T>(deepmd_test::deeppot_coord());
+  const auto box = cast_values<T>(deepmd_test::deeppot_box());
+  const auto fparam = cast_values<T>(deepmd_test::fparam_value());
+  const auto aparam = cast_values<T>(deepmd_test::aparam_value());
+  const int n = static_cast<int>(types.size());
+  double energy = 0.0;
+  std::vector<T> force(n * 3), virial(9), sites(n), tensors(n * 9);
+  compute(dp, 1, n, coord.data(), types.data(), box.data(),
+          with_parameters ? fparam.data() : nullptr,
+          with_parameters ? aparam.data() : nullptr, &energy, force.data(),
+          virial.data(), sites.data(), tensors.data());
+  expect_atomic_reference(energy, force, virial, sites, tensors, ref, tol);
+}
 
-    std::string model_path = param.model_path;
-    if (param.convert_pbtxt) {
-      converted_model = "deeppot_c_fparam_aparam_" + param.name + ".pb";
-      ASSERT_TRUE(convert_pbtxt_model(param.model_path, converted_model));
-      model_path = converted_model;
+template <typename T, typename Compute>
+void check_legacy(DP_DeepPot* dp,
+                  const ModelCase& param,
+                  double tol,
+                  Compute compute) {
+  const auto& types = deepmd_test::deeppot_atype();
+  const auto coord = cast_values<T>(deepmd_test::deeppot_coord());
+  const auto box = cast_values<T>(deepmd_test::deeppot_box());
+  const int n = static_cast<int>(types.size());
+  for (const auto* ref : {param.ref, param.no_pbc_ref}) {
+    if (!ref) {
+      continue;
     }
-    dp = DP_NewDeepPot(model_path.c_str());
-    const char* error = DP_DeepPotCheckOK(dp);
-    const std::string error_message(error);
-    DP_DeleteChar(error);
-    ASSERT_TRUE(error_message.empty())
-        << "Model artifact cannot be loaded by this backend: " << error_message;
+    const bool periodic = ref == param.ref;
+    SCOPED_TRACE(periodic ? "periodic" : "nonperiodic");
+    double energy = 0.0;
+    std::vector<T> force(n * 3), virial(9), sites(n), tensors(n * 9);
+    compute(dp, n, coord.data(), types.data(), periodic ? box.data() : nullptr,
+            &energy, force.data(), virial.data(), sites.data(), tensors.data());
+    expect_atomic_reference(energy, force, virial, sites, tensors, *ref, tol);
   }
+}
 
-  void TearDown() override {
-    DP_DeleteDeepPot(dp);
-    if (!converted_model.empty()) {
-      remove(converted_model.c_str());
-    }
-  }
-};
-
-TEST_P(UniversalDeepPotCTest, Metadata) {
-  const auto& ref = *GetParam().ref;
+TEST_P(UniversalDeepPotCTest, Inference) {
+  const auto& param = GetParam();
+  const auto& ref = *param.ref;
 
   EXPECT_DOUBLE_EQ(DP_DeepPotGetCutoff(dp), ref.cutoff);
   EXPECT_EQ(DP_DeepPotGetNumbTypes(dp), ref.numb_types);
@@ -132,287 +112,23 @@ TEST_P(UniversalDeepPotCTest, Metadata) {
   const char* type_map = DP_DeepPotGetTypeMap(dp);
   EXPECT_STREQ(type_map, ref.type_map.c_str());
   DP_DeleteChar(type_map);
-}
 
-void check_compute_double(DP_DeepPot* dp,
-                          const deepmd_test::DeepPotRef& ref,
-                          const double tol) {
-  const int natoms = static_cast<int>(deepmd_test::deeppot_atype().size());
-  const std::vector<double>& coord = deepmd_test::deeppot_coord();
-  const std::vector<double>& box = deepmd_test::deeppot_box();
-  const std::vector<int>& atype = deepmd_test::deeppot_atype();
-  const std::vector<double> expected_virial = deepmd_test::total_virial(ref);
-
-  double energy = 0.0;
-  std::vector<double> force(natoms * 3);
-  std::vector<double> virial(9);
-  std::vector<double> atomic_energy(natoms);
-  std::vector<double> atomic_virial(natoms * 9);
-  DP_DeepPotCompute2(dp, 1, natoms, coord.data(), atype.data(), box.data(),
-                     nullptr, nullptr, &energy, force.data(), virial.data(),
-                     atomic_energy.data(), atomic_virial.data());
-
-  EXPECT_NEAR(energy, deepmd_test::total_energy(ref), tol);
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_NEAR(force[ii], ref.force[ii], tol);
-  }
-  for (size_t ii = 0; ii < 9; ++ii) {
-    EXPECT_NEAR(virial[ii], expected_virial[ii], tol);
-  }
-  for (int ii = 0; ii < natoms; ++ii) {
-    EXPECT_NEAR(atomic_energy[ii], ref.atomic_energy[ii], tol);
-  }
-  for (int ii = 0; ii < natoms * 9; ++ii) {
-    EXPECT_NEAR(atomic_virial[ii], ref.atomic_virial[ii], tol);
+  check_compute<double>(dp, ref, param.double_tol, DP_DeepPotCompute2, false);
+  check_legacy<double>(dp, param, param.double_tol, DP_DeepPotCompute);
+  if (param.supports_float) {
+    check_compute<float>(dp, ref, param.float_tol, DP_DeepPotComputef2, false);
+    check_legacy<float>(dp, param, param.float_tol, DP_DeepPotComputef);
   }
 }
 
-void check_compute_float(DP_DeepPot* dp,
-                         const deepmd_test::DeepPotRef& ref,
-                         const double tol) {
-  const int natoms = static_cast<int>(deepmd_test::deeppot_atype().size());
-  const std::vector<float> coord(deepmd_test::deeppot_coord().begin(),
-                                 deepmd_test::deeppot_coord().end());
-  const std::vector<float> box(deepmd_test::deeppot_box().begin(),
-                               deepmd_test::deeppot_box().end());
-  const std::vector<int>& atype = deepmd_test::deeppot_atype();
-  const std::vector<double> expected_virial = deepmd_test::total_virial(ref);
-
-  double energy = 0.0;
-  std::vector<float> force(natoms * 3);
-  std::vector<float> virial(9);
-  std::vector<float> atomic_energy(natoms);
-  std::vector<float> atomic_virial(natoms * 9);
-  DP_DeepPotComputef2(dp, 1, natoms, coord.data(), atype.data(), box.data(),
-                      nullptr, nullptr, &energy, force.data(), virial.data(),
-                      atomic_energy.data(), atomic_virial.data());
-
-  EXPECT_NEAR(energy, deepmd_test::total_energy(ref), tol);
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_NEAR(force[ii], ref.force[ii], tol);
-  }
-  for (size_t ii = 0; ii < 9; ++ii) {
-    EXPECT_NEAR(virial[ii], expected_virial[ii], tol);
-  }
-  for (int ii = 0; ii < natoms; ++ii) {
-    EXPECT_NEAR(atomic_energy[ii], ref.atomic_energy[ii], tol);
-  }
-  for (int ii = 0; ii < natoms * 9; ++ii) {
-    EXPECT_NEAR(atomic_virial[ii], ref.atomic_virial[ii], tol);
-  }
-}
-
-void check_compute_legacy_double(DP_DeepPot* dp,
-                                 const deepmd_test::DeepPotRef& ref,
-                                 const double* box,
-                                 const double tol) {
-  const int natoms = static_cast<int>(deepmd_test::deeppot_atype().size());
-  const std::vector<double>& coord = deepmd_test::deeppot_coord();
-  const std::vector<int>& atype = deepmd_test::deeppot_atype();
-  const std::vector<double> expected_virial = deepmd_test::total_virial(ref);
-
-  double energy = 0.0;
-  std::vector<double> force(natoms * 3);
-  std::vector<double> virial(9);
-  std::vector<double> atomic_energy(natoms);
-  std::vector<double> atomic_virial(natoms * 9);
-  DP_DeepPotCompute(dp, natoms, coord.data(), atype.data(), box, &energy,
-                    force.data(), virial.data(), atomic_energy.data(),
-                    atomic_virial.data());
-
-  EXPECT_NEAR(energy, deepmd_test::total_energy(ref), tol);
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_NEAR(force[ii], ref.force[ii], tol);
-  }
-  for (size_t ii = 0; ii < 9; ++ii) {
-    EXPECT_NEAR(virial[ii], expected_virial[ii], tol);
-  }
-  for (int ii = 0; ii < natoms; ++ii) {
-    EXPECT_NEAR(atomic_energy[ii], ref.atomic_energy[ii], tol);
-  }
-  for (int ii = 0; ii < natoms * 9; ++ii) {
-    EXPECT_NEAR(atomic_virial[ii], ref.atomic_virial[ii], tol);
-  }
-}
-
-void check_compute_legacy_float(DP_DeepPot* dp,
-                                const deepmd_test::DeepPotRef& ref,
-                                const float* box,
-                                const double tol) {
-  const int natoms = static_cast<int>(deepmd_test::deeppot_atype().size());
-  const std::vector<float> coord(deepmd_test::deeppot_coord().begin(),
-                                 deepmd_test::deeppot_coord().end());
-  const std::vector<int>& atype = deepmd_test::deeppot_atype();
-  const std::vector<double> expected_virial = deepmd_test::total_virial(ref);
-
-  double energy = 0.0;
-  std::vector<float> force(natoms * 3);
-  std::vector<float> virial(9);
-  std::vector<float> atomic_energy(natoms);
-  std::vector<float> atomic_virial(natoms * 9);
-  DP_DeepPotComputef(dp, natoms, coord.data(), atype.data(), box, &energy,
-                     force.data(), virial.data(), atomic_energy.data(),
-                     atomic_virial.data());
-
-  EXPECT_NEAR(energy, deepmd_test::total_energy(ref), tol);
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_NEAR(force[ii], ref.force[ii], tol);
-  }
-  for (size_t ii = 0; ii < 9; ++ii) {
-    EXPECT_NEAR(virial[ii], expected_virial[ii], tol);
-  }
-  for (int ii = 0; ii < natoms; ++ii) {
-    EXPECT_NEAR(atomic_energy[ii], ref.atomic_energy[ii], tol);
-  }
-  for (int ii = 0; ii < natoms * 9; ++ii) {
-    EXPECT_NEAR(atomic_virial[ii], ref.atomic_virial[ii], tol);
-  }
-}
-
-void check_fparam_compute_double(DP_DeepPot* dp,
-                                 const deepmd_test::DeepPotRef& ref,
-                                 const double tol) {
-  const int natoms =
-      static_cast<int>(deepmd_test::fparam_aparam_atype().size());
-  const std::vector<double>& coord = deepmd_test::deeppot_coord();
-  const std::vector<double>& box = deepmd_test::deeppot_box();
-  const std::vector<int>& atype = deepmd_test::fparam_aparam_atype();
-  const std::vector<double>& fparam = deepmd_test::fparam_value();
-  const std::vector<double>& aparam = deepmd_test::aparam_value();
-  const std::vector<double> expected_virial = deepmd_test::total_virial(ref);
-
-  double energy = 0.0;
-  std::vector<double> force(natoms * 3);
-  std::vector<double> virial(9);
-  std::vector<double> atomic_energy(natoms);
-  std::vector<double> atomic_virial(natoms * 9);
-  DP_DeepPotCompute2(dp, 1, natoms, coord.data(), atype.data(), box.data(),
-                     fparam.data(), aparam.data(), &energy, force.data(),
-                     virial.data(), atomic_energy.data(), atomic_virial.data());
-
-  EXPECT_NEAR(energy, deepmd_test::total_energy(ref), tol);
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_NEAR(force[ii], ref.force[ii], tol);
-  }
-  for (size_t ii = 0; ii < 9; ++ii) {
-    EXPECT_NEAR(virial[ii], expected_virial[ii], tol);
-  }
-  for (int ii = 0; ii < natoms; ++ii) {
-    EXPECT_NEAR(atomic_energy[ii], ref.atomic_energy[ii], tol);
-  }
-  for (int ii = 0; ii < natoms * 9; ++ii) {
-    EXPECT_NEAR(atomic_virial[ii], ref.atomic_virial[ii], tol);
-  }
-}
-
-void check_fparam_compute_float(DP_DeepPot* dp,
-                                const deepmd_test::DeepPotRef& ref,
-                                const double tol) {
-  const int natoms =
-      static_cast<int>(deepmd_test::fparam_aparam_atype().size());
-  const std::vector<float> coord(deepmd_test::deeppot_coord().begin(),
-                                 deepmd_test::deeppot_coord().end());
-  const std::vector<float> box(deepmd_test::deeppot_box().begin(),
-                               deepmd_test::deeppot_box().end());
-  const std::vector<int>& atype = deepmd_test::fparam_aparam_atype();
-  const std::vector<float> fparam(deepmd_test::fparam_value().begin(),
-                                  deepmd_test::fparam_value().end());
-  const std::vector<float> aparam(deepmd_test::aparam_value().begin(),
-                                  deepmd_test::aparam_value().end());
-  const std::vector<double> expected_virial = deepmd_test::total_virial(ref);
-
-  double energy = 0.0;
-  std::vector<float> force(natoms * 3);
-  std::vector<float> virial(9);
-  std::vector<float> atomic_energy(natoms);
-  std::vector<float> atomic_virial(natoms * 9);
-  DP_DeepPotComputef2(dp, 1, natoms, coord.data(), atype.data(), box.data(),
-                      fparam.data(), aparam.data(), &energy, force.data(),
-                      virial.data(), atomic_energy.data(),
-                      atomic_virial.data());
-
-  EXPECT_NEAR(energy, deepmd_test::total_energy(ref), tol);
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_NEAR(force[ii], ref.force[ii], tol);
-  }
-  for (size_t ii = 0; ii < 9; ++ii) {
-    EXPECT_NEAR(virial[ii], expected_virial[ii], tol);
-  }
-  for (int ii = 0; ii < natoms; ++ii) {
-    EXPECT_NEAR(atomic_energy[ii], ref.atomic_energy[ii], tol);
-  }
-  for (int ii = 0; ii < natoms * 9; ++ii) {
-    EXPECT_NEAR(atomic_virial[ii], ref.atomic_virial[ii], tol);
-  }
-}
-
-TEST_P(UniversalDeepPotCTest, ComputeDouble) {
-  check_compute_double(dp, *GetParam().ref, GetParam().double_tol);
-}
-
-TEST_P(UniversalDeepPotCTest, ComputeFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  check_compute_float(dp, *GetParam().ref, GetParam().float_tol);
-}
-
-TEST_P(UniversalDeepPotCTest, ComputeLegacyDouble) {
-  const std::vector<double>& box = deepmd_test::deeppot_box();
-  check_compute_legacy_double(dp, *GetParam().ref, box.data(),
-                              GetParam().double_tol);
-}
-
-TEST_P(UniversalDeepPotCTest, ComputeLegacyFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  const std::vector<double>& box_double = deepmd_test::deeppot_box();
-  const std::vector<float> box(box_double.begin(), box_double.end());
-  check_compute_legacy_float(dp, *GetParam().ref, box.data(),
-                             GetParam().float_tol);
-}
-
-TEST_P(UniversalDeepPotCTest, ComputeLegacyNoPbcDouble) {
-  if (GetParam().no_pbc_ref == nullptr) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " NoPBC reference is not available.";
-  }
-  check_compute_legacy_double(dp, *GetParam().no_pbc_ref, nullptr,
-                              GetParam().double_tol);
-}
-
-TEST_P(UniversalDeepPotCTest, ComputeLegacyNoPbcFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (GetParam().no_pbc_ref == nullptr) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " NoPBC reference is not available.";
-  }
-  check_compute_legacy_float(dp, *GetParam().no_pbc_ref, nullptr,
-                             GetParam().float_tol);
-}
-
-TEST_P(FParamAParamDeepPotCTest, Metadata) {
+TEST_P(FParamAParamDeepPotCTest, Inference) {
+  const auto& param = GetParam();
+  const auto ref = fparam_reference(param);
   EXPECT_EQ(DP_DeepPotGetDimFParam(dp), 1);
   EXPECT_EQ(DP_DeepPotGetDimAParam(dp), 1);
   EXPECT_FALSE(DP_DeepPotHasDefaultFParam(dp));
-}
-
-TEST_P(FParamAParamDeepPotCTest, ComputeDouble) {
-  check_fparam_compute_double(dp, *ref, GetParam().double_tol);
-}
-
-TEST_P(FParamAParamDeepPotCTest, ComputeFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  check_fparam_compute_float(dp, *ref, GetParam().float_tol);
+  check_compute<double>(dp, ref, param.double_tol, DP_DeepPotCompute2, true);
+  check_compute<float>(dp, ref, param.float_tol, DP_DeepPotComputef2, true);
 }
 
 INSTANTIATE_TEST_SUITE_P(

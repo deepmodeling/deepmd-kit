@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Native-spin SeZM energy model.
 
-Unlike the virtual-atom :class:`SeZMSpinModel`, the native scheme injects the
-per-atom spin vector directly into the descriptor as an equivariant feature
-(``l = 0`` magnitude and ``l = 1`` direction) and obtains the magnetic force as
-the negative spin gradient of the energy. No virtual atoms are created, so the
-neighbor list, type map and selection stay at their real-system sizes, and the
-analytical bridging potential needs no real/virtual masking.
+The native scheme conditions the descriptor on time-even contractions of
+atomic magnetic moments and obtains the magnetic force as the negative spin
+gradient of the energy. The neighbor list, type map and selection use the
+real-system sizes.
 """
 
 from copy import (
@@ -24,6 +22,9 @@ from einops import (
 from deepmd.dpmodel import (
     ModelOutputDef,
 )
+from deepmd.dpmodel.spin import (
+    Spin,
+)
 from deepmd.pt.model.atomic_model.sezm_atomic_model import (
     SeZMAtomicModel,
 )
@@ -33,11 +34,8 @@ from deepmd.pt.model.model.model import (
 from deepmd.pt.model.model.sezm_model import (
     SeZMModel,
 )
-from deepmd.pt.utils.utils import (
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
-)
-from deepmd.utils.spin import (
-    Spin,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -46,7 +44,7 @@ from deepmd.utils.version import (
 
 @BaseModel.register("sezm_native_spin")
 class SeZMNativeSpinModel(SeZMModel):
-    """SeZM energy model with native (virtual-atom-free) spin.
+    """SeZM energy model with native spin.
 
     The per-atom spin enters the descriptor through :class:`SpinEmbedding`, and
     the magnetic force is the negative spin gradient of the energy, produced by
@@ -148,292 +146,6 @@ class SeZMNativeSpinModel(SeZMModel):
         return model_predict
 
     # =========================================================================
-    # Export
-    # =========================================================================
-
-    def forward_common_lower_exportable(
-        self,
-        coord: torch.Tensor,
-        atype: torch.Tensor,
-        edge_index: torch.Tensor,
-        edge_vec: torch.Tensor,
-        edge_scatter_index: torch.Tensor,
-        edge_mask: torch.Tensor,
-        spin: torch.Tensor,
-        fparam: torch.Tensor | None = None,
-        aparam: torch.Tensor | None = None,
-        charge_spin: torch.Tensor | None = None,
-    ) -> torch.nn.Module:
-        """Trace the native-spin lower interface into an exportable FX graph.
-
-        The native scheme reuses the energy model's edge ABI (``coord``,
-        ``atype``, ``edge_index``, ``edge_vec``, ``edge_scatter_index``,
-        ``edge_mask``); the only addition is the per-local-atom ``spin`` leaf,
-        so ``make_fx`` unfolds the single
-        ``autograd.grad(energy, [edge_vec, spin])`` into the conservative force
-        and the magnetic force. The C++ backend builds the edge schema (exactly
-        like :class:`DeepPotPTExpt`) and feeds the owned-atom spins, so a spin
-        and a non-spin ``.pt2`` archive share one inference path.
-
-        Parameters
-        ----------
-        coord
-            Extended coordinates with shape ``(nf, nall, 3)``.
-        atype
-            Local atom types with shape ``(nf, nloc)``.
-        edge_index
-            Local-folded source/destination indices with shape ``(2, nedge)``.
-        edge_vec
-            Per-edge displacement with shape ``(nedge, 3)``.
-        edge_scatter_index
-            Extended source/destination indices for the force scatter with
-            shape ``(2, nedge)``.
-        edge_mask
-            Boolean per-edge validity mask with shape ``(nedge,)``.
-        spin
-            Per-local-atom spin vectors with shape ``(nf, nloc, 3)``.
-        fparam, aparam, charge_spin
-            Optional frame / atomic / charge-spin conditioning inputs.
-
-        Returns
-        -------
-        torch.nn.Module
-            The traced exportable lower graph.
-        """
-        if self.get_active_mode() == "dens":
-            raise NotImplementedError(
-                "SeZM export supports only the conservative `ener` path."
-            )
-        model = self
-
-        def lower_fn(
-            coord_: torch.Tensor,
-            atype_: torch.Tensor,
-            edge_index_: torch.Tensor,
-            edge_vec_: torch.Tensor,
-            edge_scatter_index_: torch.Tensor,
-            edge_mask_: torch.Tensor,
-            spin_: torch.Tensor,
-            fparam_: torch.Tensor | None,
-            aparam_: torch.Tensor | None,
-            charge_spin_: torch.Tensor | None,
-        ) -> dict[str, torch.Tensor]:
-            # Detach the leaves inside the traced closure so the exported graph
-            # owns its own force/magnetic-force autograd endpoints (edge_vec and
-            # spin) rather than capturing the upstream LAMMPS tensors.
-            coord_ = coord_.detach()
-            edge_vec_ = edge_vec_.detach()
-            model_ret = model.forward_common_lower(
-                coord_,
-                atype_,
-                edge_index_,
-                edge_vec_,
-                edge_scatter_index_,
-                edge_mask_,
-                fparam=fparam_,
-                aparam=aparam_,
-                charge_spin=charge_spin_,
-                spin=spin_,
-                use_compile=False,
-            )
-            return model._attach_spin_masks(
-                model_ret, atype=atype_, nall=coord_.shape[1]
-            )
-
-        if self.get_dim_chg_spin() > 0:
-            charge_spin = self.convert_charge_spin(
-                charge_spin,
-                nf=atype.shape[0],
-                dtype=coord.dtype,
-                device=coord.device,
-            )
-        return self.trace_lower_exportable(
-            lower_fn,
-            coord,
-            atype,
-            edge_index,
-            edge_vec,
-            edge_scatter_index,
-            edge_mask,
-            spin,
-            fparam,
-            aparam,
-            charge_spin,
-        )
-
-    def forward_common_lower_exportable_with_comm(
-        self,
-        coord: torch.Tensor,
-        atype: torch.Tensor,
-        extended_atype: torch.Tensor,
-        edge_index: torch.Tensor,
-        edge_vec: torch.Tensor,
-        edge_scatter_index: torch.Tensor,
-        edge_mask: torch.Tensor,
-        spin: torch.Tensor,
-        fparam: torch.Tensor | None,
-        aparam: torch.Tensor | None,
-        charge_spin: torch.Tensor | None,
-        send_list: torch.Tensor,
-        send_proc: torch.Tensor,
-        recv_proc: torch.Tensor,
-        send_num: torch.Tensor,
-        recv_num: torch.Tensor,
-        communicator: torch.Tensor,
-        nlocal: torch.Tensor,
-        nghost: torch.Tensor,
-    ) -> torch.nn.Module:
-        """Trace the native-spin parallel (with-comm) lower interface.
-
-        Mirrors :meth:`SeZMModel.forward_common_lower_exportable_with_comm` and
-        adds the extended (nall) per-atom spin leaf. On the parallel path the
-        spin is a per-extended-node feature -- the LAMMPS spin reverse/forward
-        comm supplies ghost spins -- so the magnetic force ``-dE/dspin`` is
-        itself extended (nall): its ghost rows are the cross-rank neighbour
-        contributions that ``border_op``'s exact-VJP backward routes correctly
-        and the LAMMPS spin reverse-comm folds onto owners. ``_attach_spin_masks``
-        is a no-op pad here (the force is already extended) and attaches the
-        extended ``mask_mag``.
-        """
-        if self.get_active_mode() == "dens":
-            raise NotImplementedError(
-                "SeZM export supports only the conservative `ener` path."
-            )
-        from deepmd.pt_expt.utils.comm import (
-            ensure_comm_registered,
-        )
-
-        ensure_comm_registered()
-        model = self
-
-        def fn(
-            coord_: torch.Tensor,
-            atype_: torch.Tensor,
-            extended_atype_: torch.Tensor,
-            edge_index_: torch.Tensor,
-            edge_vec_: torch.Tensor,
-            edge_scatter_index_: torch.Tensor,
-            edge_mask_: torch.Tensor,
-            spin_: torch.Tensor,
-            fparam_: torch.Tensor | None,
-            aparam_: torch.Tensor | None,
-            charge_spin_: torch.Tensor | None,
-            send_list_: torch.Tensor,
-            send_proc_: torch.Tensor,
-            recv_proc_: torch.Tensor,
-            send_num_: torch.Tensor,
-            recv_num_: torch.Tensor,
-            communicator_: torch.Tensor,
-            nlocal_: torch.Tensor,
-            nghost_: torch.Tensor,
-        ) -> dict[str, torch.Tensor]:
-            coord_ = coord_.detach()
-            edge_vec_ = edge_vec_.detach()
-            comm_dict = {
-                "send_list": send_list_,
-                "send_proc": send_proc_,
-                "recv_proc": recv_proc_,
-                "send_num": send_num_,
-                "recv_num": recv_num_,
-                "communicator": communicator_,
-                "nlocal": nlocal_,
-                "nghost": nghost_,
-            }
-            model_ret = model.forward_common_lower(
-                coord_,
-                atype_,
-                edge_index_,
-                edge_vec_,
-                edge_scatter_index_,
-                edge_mask_,
-                fparam=fparam_,
-                aparam=aparam_,
-                comm_dict=comm_dict,
-                extended_atype=extended_atype_,
-                charge_spin=charge_spin_,
-                spin=spin_,
-                use_compile=False,
-            )
-            return model._attach_spin_masks(
-                model_ret, atype=extended_atype_, nall=coord_.shape[1]
-            )
-
-        if self.get_dim_chg_spin() > 0:
-            charge_spin = self.convert_charge_spin(
-                charge_spin,
-                nf=atype.shape[0],
-                dtype=coord.dtype,
-                device=coord.device,
-            )
-        return self.trace_lower_exportable(
-            fn,
-            coord,
-            atype,
-            extended_atype,
-            edge_index,
-            edge_vec,
-            edge_scatter_index,
-            edge_mask,
-            spin,
-            fparam,
-            aparam,
-            charge_spin,
-            send_list,
-            send_proc,
-            recv_proc,
-            send_num,
-            recv_num,
-            communicator,
-            nlocal,
-            nghost,
-        )
-
-    def _attach_spin_masks(
-        self,
-        model_ret: dict[str, torch.Tensor],
-        *,
-        atype: torch.Tensor,
-        nall: int,
-    ) -> dict[str, torch.Tensor]:
-        """Express the magnetic force in the extended layout and attach ``mask_mag``.
-
-        Parameters
-        ----------
-        model_ret
-            Internal SeZM lower outputs; ``energy_derv_r_mag`` has the
-            per-local-atom shape ``(nf, nloc, 1, 3)``.
-        atype
-            Atom types aligned with the magnetic-force rows before optional
-            ghost padding, used to build ``mask_mag`` with a trailing singleton
-            axis. Negative phantom sentinels are allowed.
-        nall
-            Extended atom count the magnetic force is padded to.
-
-        Returns
-        -------
-        dict[str, torch.Tensor]
-            ``model_ret`` with ``energy_derv_r_mag`` padded to ``nall`` and a
-            ``mask_mag`` entry.
-
-        Notes
-        -----
-        The magnetic force is intrinsically per-local-atom (only owned spins
-        enter the descriptor); padding the ghost slots with zero lets it share
-        the extended reduce / fold-back contract that
-        ``communicate_extended_output`` and the LAMMPS C++ backend apply to the
-        conservative force, so the native and deepspin schemes share one
-        downstream path. The padding is unconditional (``nall - nloc`` is zero
-        for an isolated cluster) so the closure stays free of shape-dependent
-        branches under ``make_fx`` symbolic tracing.
-        """
-        derv_r_mag = model_ret["energy_derv_r_mag"]  # (nf, nloc, 1, 3)
-        nf, nloc = derv_r_mag.shape[:2]
-        ghost_pad = derv_r_mag.new_zeros(nf, nall - nloc, *derv_r_mag.shape[2:])
-        model_ret["energy_derv_r_mag"] = torch.cat([derv_r_mag, ghost_pad], dim=1)
-        model_ret["mask_mag"] = self._make_mask_mag(atype)
-        return model_ret
-
-    # =========================================================================
     # Mode Selection
     # =========================================================================
 
@@ -502,9 +214,11 @@ class SeZMNativeSpinModel(SeZMModel):
         """Deserialize a native-spin SeZM model."""
         data = data.copy()
         version = int(data.pop("@version", 1))
-        check_version_compatibility(version, 1, 1)
+        check_version_compatibility(version, 2, 1)
         data.pop("@class", None)
         data.pop("type", None)
         spin = Spin.deserialize(data.pop("spin"))
         atomic_model = SeZMAtomicModel.deserialize(data.pop("atomic_model"))
-        return cls(atomic_model_=atomic_model, spin=spin, **data)
+        model = cls(atomic_model_=atomic_model, spin=spin, **data)
+        model._restore_lora_trainability()
+        return model

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Virtual padding must not contribute to dp test force/Hessian metrics."""
+"""Per-frame atom selection and normalization in dp test."""
 
+from pathlib import (
+    Path,
+)
 from types import (
     SimpleNamespace,
 )
@@ -8,16 +11,103 @@ from types import (
 import numpy as np
 import pytest
 
-from deepmd.infer.model_test.base import (
-    ChunkContext,
+from deepmd.data.reader import (
+    DeepmdData,
 )
-from deepmd.infer.model_test.ener import (
-    EnerTester,
+from deepmd.dpmodel.model.model import (
+    get_model,
 )
-from deepmd.utils.weight_avg import (
+from deepmd.dpmodel.serialization import (
+    save_dp_model,
+)
+from deepmd.evaluation.metrics import (
+    compute_full_validation_energy_metrics,
+)
+from deepmd.evaluation.reduction import (
     merge_weighted_errors,
     weighted_average,
 )
+from deepmd.infer import (
+    DeepEval,
+)
+from deepmd.infer.model_test import (
+    ChunkContext,
+    EnerTester,
+    build_tester,
+)
+
+
+def test_mixed_dipole_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A batched tensor test follows each frame's selected atoms in input order."""
+    params = {
+        "type_map": ["H", "O"],
+        "atom_exclude_types": [1],
+        "descriptor": {
+            "type": "se_e2_a",
+            "sel": [4, 4],
+            "rcut": 3.0,
+            "rcut_smth": 2.0,
+            "neuron": [2, 4],
+            "axis_neuron": 2,
+            "seed": 1,
+        },
+        "fitting_net": {
+            "type": "dipole",
+            "neuron": [4],
+            "numb_aparam": 1,
+            "seed": 12,
+        },
+    }
+    path = tmp_path / "dipole.dp"
+    save_dp_model(str(path), {"model": get_model(params).serialize()})
+    dp = DeepEval(str(path), auto_batch_size=False)
+    types = np.array([[1, 1, -1], [0, 0, 1], [0, 1, 0], [1, 0, -1]])
+    coord = np.tile([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.1, 0.3]], (4, 1, 1))
+    aparam = np.arange(types.size).reshape(types.shape) / 10
+    atoms = np.stack(
+        [
+            dp.eval(c, None, t, aparam=a)[0]
+            for c, t, a in zip(coord, types, aparam, strict=True)
+        ]
+    )
+    assert np.any(atoms)
+    selected = types == 0
+    frame = np.where(selected[..., None], atoms, 0).sum(axis=1)
+    delta = np.arange(1.0, 5.0)[:, None]
+    atomic_labels = np.where(selected[..., None], atoms + delta[..., None], np.nan)
+    system = tmp_path / "data"
+    folder = system / "set.000"
+    folder.mkdir(parents=True)
+    (system / "type.raw").write_text("0\n0\n0\n")
+    (system / "nopbc").touch()
+    np.save(folder / "coord.npy", coord)
+    np.save(folder / "real_atom_types.npy", types)
+    np.save(folder / "aparam.npy", aparam)
+    np.save(folder / "atom_dipole.npy", atomic_labels)
+    np.save(folder / "dipole.npy", frame + delta)
+
+    for atomic in (False, True):
+        counts = selected.sum(axis=1) if atomic else np.ones(len(types), dtype=int)
+        expected_rmse = np.sqrt(np.average(delta[:, 0] ** 2, weights=counts))
+        for budget in (3, 100):
+            monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", str(budget))
+            data = DeepmdData(
+                str(system), type_map=dp.get_type_map(), shuffle_test=False
+            )
+            errors = build_tester(dp, atomic=atomic).run(
+                data, str(system), len(types), str(tmp_path / "detail")
+            )
+            np.testing.assert_allclose(
+                errors["rmse"], (expected_rmse, 3 * counts.sum())
+            )
+            rows = (tmp_path / "detail.out").read_text().splitlines()[1:]
+            for i, row in zip(np.flatnonzero(counts), rows, strict=True):
+                pred = atoms[i, selected[i]].ravel() if atomic else frame[i]
+                np.testing.assert_allclose(
+                    np.fromstring(row, sep=" "), np.r_[pred + delta[i], pred]
+                )
 
 
 class _Evaluator:
@@ -48,9 +138,9 @@ class _Evaluator:
         """Return controlled predictions in the energy-model output order."""
         nframes = len(coord)
         return (
-            np.zeros((nframes, 1)),
+            np.full((nframes, 1), 2.0),
             self.force,
-            np.zeros((nframes, 9)),
+            np.full((nframes, 9), 1.0),
             self.hessian,
         )
 
@@ -63,6 +153,7 @@ def _evaluate(
     find_force=1.0,
     mixed_type=True,
     zero_real_pref=False,
+    periodic=False,
 ):
     """Evaluate padding cases together and per frame for reduction checks."""
     types = np.asarray(types)
@@ -79,21 +170,21 @@ def _evaluate(
         atom_pref[valid] = 0.0
     labels = {
         "type": types,
-        "box": np.zeros((nframes, 9)),
+        "box": np.tile(np.eye(3).reshape(1, 9), (nframes, 1)),
         "coord": np.zeros((nframes, natoms * 3)),
-        "energy": np.zeros((nframes, 1)),
-        "virial": np.zeros((nframes, 9)),
+        "energy": np.full((nframes, 1), 6.0),
+        "virial": np.full((nframes, 9), 4.0),
         "force": np.zeros_like(force),
         "hessian": np.zeros((nframes, (natoms * 3) ** 2)),
         "atom_pref": atom_pref,
-        "find_energy": 0.0,
+        "find_energy": float(periodic),
         "find_force": find_force,
-        "find_virial": 0.0,
+        "find_virial": float(periodic),
         "find_atom_pref": 1.0,
     }
     context = ChunkContext("padding", detail_file, False, 0)
     tester = EnerTester(_Evaluator(force, hessian), atomic=False)
-    data = SimpleNamespace(mixed_type=mixed_type, pbc=False)
+    data = SimpleNamespace(mixed_type=mixed_type, pbc=periodic)
     errors = tester.evaluate_chunk(data, labels, context)
 
     chunks = []
@@ -178,9 +269,103 @@ def test_missing_force_labels_do_not_report_force():
     assert errors.keys() == {"mae_h", "rmse_h"}
 
 
-def test_padding_keeps_detail_file_layout(tmp_path):
-    """Detail files retain the padded force and Hessian row counts."""
-    detail = str(tmp_path / "details")
-    _evaluate([[0, -1], [-1, 0]], 10.0, detail_file=detail)
-    assert np.loadtxt(detail + ".f.out").shape == (4, 6)
-    assert np.loadtxt(detail + ".h.out").shape == (72, 2)
+def test_per_atom_metrics_match_details(tmp_path):
+    detail = str(tmp_path / "counts")
+    types = np.array([[0, -1], [0, 1], [-1, -1]])
+    validation = compute_full_validation_energy_metrics(
+        {"energy": np.full((3, 1), 2.0), "virial": np.ones((3, 9))},
+        {
+            "type": types,
+            "energy": np.full((3, 1), 6.0),
+            "virial": np.full((3, 9), 4.0),
+            "find_energy": 1.0,
+            "find_virial": 1.0,
+        },
+        2,
+        True,
+    )
+    errors, chunks, *_ = _evaluate(types, 10.0, detail_file=detail, periodic=True)
+    assert np.loadtxt(detail + ".f.out").shape == (6, 6)
+    assert np.loadtxt(detail + ".h.out").shape == (108, 2)
+    for key, ref, pred, size in [("e", 6, 2, 1), ("v", 4, 1, 9)]:
+        rows = np.loadtxt(f"{detail}.{key}_peratom.out")
+        expected = np.repeat(
+            [[ref, pred], [ref / 2, pred / 2], [np.nan, np.nan]], size, axis=1
+        )
+        np.testing.assert_allclose(rows, expected)
+        diff = rows[:2, 0] - rows[:2, size]
+        for metric in ("mae", "rmse"):
+            np.testing.assert_allclose(
+                validation[f"{metric}_{key}_per_atom"], errors[f"{metric}_{key}a"]
+            )
+        for result in (errors, merge_weighted_errors(chunks)):
+            np.testing.assert_allclose(
+                result[f"mae_{key}a"], (np.mean(abs(diff)), 2 * size)
+            )
+            np.testing.assert_allclose(
+                result[f"rmse_{key}a"], (np.sqrt(np.mean(diff**2)), 2 * size)
+            )
+            np.testing.assert_allclose(result[f"rmse_{key}"], (ref - pred, 3 * size))
+
+
+@pytest.mark.parametrize("metric", ["e", "v"])
+def test_resume_per_atom_ranking(tmp_path, metric):
+    from deepmd.dpmodel.train.validation import (
+        FullValidatorBase,
+    )
+
+    class Validator(FullValidatorBase):
+        def _predict_outputs(self, **inputs):
+            raise NotImplementedError
+
+        def evaluate_all_systems(self) -> dict[str, float]:
+            return {self.metric_key: score}
+
+    state = {
+        "full_validation_metric": f"{metric}:mae",
+        "full_validation_topk_records": [{"step": 1, "metric": 0.5}],
+    }
+    old = tmp_path / "best.ckpt-1.t-1.pt"
+    old.write_bytes(b"original")
+
+    def resume():
+        return Validator(
+            validating_params={
+                "validation_metric": f"{metric}:mae",
+                "full_validation": True,
+                "validation_freq": 1,
+                "full_val_start": 0.0,
+                "full_val_file": tmp_path / "val.log",
+            },
+            state_store=state,
+            num_steps=10,
+            rank=0,
+            restart_training=True,
+            checkpoint_dir=tmp_path,
+            best_checkpoint_suffix=".pt",
+        )
+
+    validator = resume()
+    scores = compute_full_validation_energy_metrics(
+        {"energy": np.ones((2, 1)), "virial": np.ones((2, 9))},
+        {
+            "type": np.array([[0, -1], [0, 1]]),
+            "energy": np.zeros((2, 1)),
+            "virial": np.zeros((2, 9)),
+            "find_energy": 1.0,
+            "find_virial": 1.0,
+        },
+        2,
+        True,
+    )
+    score = scores[f"mae_{metric}_per_atom"][0]
+    assert score == pytest.approx(0.75)
+    result = validator.run(
+        step_id=2,
+        display_step=2,
+        lr=1e-3,
+        save_checkpoint=lambda path, **kwargs: path.touch(),
+    )
+    assert result.saved_best_path == str(tmp_path / "best.ckpt.real_atoms-2.t-1.pt")
+    assert resume().topk_records[0].step == 2
+    assert old.read_bytes() == b"original"

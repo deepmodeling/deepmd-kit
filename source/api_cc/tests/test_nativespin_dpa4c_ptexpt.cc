@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Test C++ inference for the native-spin DPA4C archive, the family the
-// backend dispatch routes to NativeSpinPTExpt: it declares spin_scheme
-// "native" and, unlike DPA4's graph lower, ships no with-comm artifact (see
-// source/tests/infer/gen_dpa4c_spin.py and DeepPotPTExptPlugin.cc).
+// Test C++ inference for the native-spin DPA4C archive, which the backend
+// dispatch routes to NativeSpinPTExpt as it does every archive that declares
+// spin_scheme "native" (see source/tests/infer/gen_dpa4c_spin.py and
+// DeepPotPTExptPlugin.cc).
 //
 // The cases here pin how the standalone entry point divides its inputs among
 // frames, which is the whole of what distinguishes a multi-frame call from a
@@ -20,10 +20,6 @@
 #include "NativeSpinPTExpt.h"
 #include "expected_ref.h"
 #include "test_utils.h"
-
-// Spin models need a relaxed epsilon, as in the sibling DPA4 suites.
-#undef EPSILON
-#define EPSILON (std::is_same<VALUETYPE, double>::value ? 1e-10 : 1e-4)
 
 namespace {
 constexpr const char* kRefPath =
@@ -80,7 +76,6 @@ class TestInferNativeSpinDpa4cPtExpt : public ::testing::Test {
                       "source/tests/infer/gen_dpa4c_spin.py).";
     }
     dp.init(kModelPath);
-
     deepmd_test::ExpectedRef ref;
     ref.load(kRefPath);
     expected_f_frame0 = ref.template get<VALUETYPE>("frame0", "expected_f");
@@ -91,9 +86,7 @@ class TestInferNativeSpinDpa4cPtExpt : public ::testing::Test {
     expected_e_frame1 = total_energy(ref, "frame1");
     expected_e_other_state = total_energy(ref, "frame0_other_state");
     natoms = static_cast<int>(atype.size());
-  };
-
-  void TearDown() override {};
+  }
 
   /** @brief Lay two frames' worth of a per-frame input end to end. */
   template <typename T>
@@ -103,140 +96,84 @@ class TestInferNativeSpinDpa4cPtExpt : public ::testing::Test {
     both.insert(both.end(), second.begin(), second.end());
     return both;
   }
+
+  void type_map() {
+    std::string type_map;
+    dp.get_type_map(type_map);
+    EXPECT_EQ(type_map, "Ni O");
+  }
+
+  void check_frames() {
+    const auto coords = two(coord, coord_alt);
+    const auto spins = two(spin, spin);
+    const auto cells = two(box, box);
+    std::vector<double> energy, shared;
+    std::vector<VALUETYPE> force, magnetic, virial;
+    dp.compute(energy, force, magnetic, virial, coords, spins, atype, cells,
+               two(fparam, fparam), two(aparam, aparam),
+               two(charge_spin_default, charge_spin_default));
+    ASSERT_EQ(energy.size(), 2u);
+    ASSERT_EQ(force.size(), 2 * natoms * 3);
+    ASSERT_EQ(magnetic.size(), 2 * natoms * 3);
+    EXPECT_EQ(virial.size(), 18u);
+    EXPECT_LT(fabs(energy[0] - expected_e_frame0), EPSILON);
+    EXPECT_LT(fabs(energy[1] - expected_e_frame1), EPSILON);
+    for (int i = 0; i < natoms * 3; ++i) {
+      EXPECT_LT(fabs(force[i] - expected_f_frame0[i]), EPSILON);
+      EXPECT_LT(fabs(force[natoms * 3 + i] - expected_f_frame1[i]), EPSILON);
+      EXPECT_LT(fabs(magnetic[i] - expected_fm_frame0[i]), EPSILON);
+      EXPECT_LT(fabs(magnetic[natoms * 3 + i] - expected_fm_frame1[i]),
+                EPSILON);
+    }
+
+    // A single parameter block applies to both frames.
+    dp.compute(shared, force, magnetic, virial, coords, spins, atype, cells,
+               fparam, aparam, charge_spin_default);
+    ASSERT_EQ(shared.size(), 2u);
+    EXPECT_DOUBLE_EQ(shared[0], energy[0]);
+    EXPECT_DOUBLE_EQ(shared[1], energy[1]);
+
+    dp.compute(energy, force, magnetic, virial, two(coord, coord), spins, atype,
+               cells, two(fparam, fparam), two(aparam, aparam),
+               two(charge_spin_other, charge_spin_other));
+    ASSERT_EQ(energy.size(), 2u);
+    EXPECT_LT(fabs(energy[0] - expected_e_other_state), EPSILON);
+    EXPECT_LT(fabs(energy[1] - expected_e_other_state), EPSILON);
+  }
+
+  void check_charge_spin() {
+    double energy;
+    std::vector<VALUETYPE> force, magnetic, virial;
+    dp.compute(energy, force, magnetic, virial, coord, spin, atype, box, fparam,
+               aparam, charge_spin_default);
+    EXPECT_LT(fabs(energy - expected_e_frame0), EPSILON);
+    ASSERT_EQ(force.size(), natoms * 3);
+    ASSERT_EQ(magnetic.size(), natoms * 3);
+    for (int i = 0; i < natoms * 3; ++i) {
+      EXPECT_LT(fabs(force[i] - expected_f_frame0[i]), EPSILON);
+      EXPECT_LT(fabs(magnetic[i] - expected_fm_frame0[i]), EPSILON);
+    }
+
+    // An explicit condition applies only to this call. Installing it changes
+    // the fallback for every subsequent call that omits the condition.
+    ASSERT_GT(fabs(expected_e_other_state - expected_e_frame0), 1e-6);
+    dp.compute(energy, force, magnetic, virial, coord, spin, atype, box, fparam,
+               aparam, charge_spin_other);
+    EXPECT_LT(fabs(energy - expected_e_other_state), EPSILON);
+    dp.compute(energy, force, magnetic, virial, coord, spin, atype, box, fparam,
+               aparam);
+    EXPECT_LT(fabs(energy - expected_e_frame0), EPSILON);
+    dp.set_charge_spin(charge_spin_other);
+    dp.compute(energy, force, magnetic, virial, coord, spin, atype, box, fparam,
+               aparam);
+    EXPECT_LT(fabs(energy - expected_e_other_state), EPSILON);
+  }
 };
 
 TYPED_TEST_SUITE(TestInferNativeSpinDpa4cPtExpt, ValueTypes);
 
-TYPED_TEST(TestInferNativeSpinDpa4cPtExpt, type_map) {
-  std::string type_map;
-  this->dp.get_type_map(type_map);
-  EXPECT_EQ(type_map, "Ni O");
-}
-
-TYPED_TEST(TestInferNativeSpinDpa4cPtExpt, one_frame) {
-  using VALUETYPE = TypeParam;
-  double ener;
-  std::vector<VALUETYPE> force, force_mag, virial;
-  this->dp.compute(ener, force, force_mag, virial, this->coord, this->spin,
-                   this->atype, this->box, this->fparam, this->aparam,
-                   this->charge_spin_default);
-
-  EXPECT_EQ(force.size(), static_cast<std::size_t>(this->natoms * 3));
-  EXPECT_LT(fabs(ener - this->expected_e_frame0), EPSILON);
-  for (int ii = 0; ii < this->natoms * 3; ++ii) {
-    EXPECT_LT(fabs(force[ii] - this->expected_f_frame0[ii]), EPSILON);
-    EXPECT_LT(fabs(force_mag[ii] - this->expected_fm_frame0[ii]), EPSILON);
-  }
-}
-
-// Each frame carries its own cell and therefore its own ghost set, so a
-// multi-frame call has to answer for every frame rather than repeat the
-// first, which is what it did while the entry point read one frame.
-TYPED_TEST(TestInferNativeSpinDpa4cPtExpt, frames_are_answered_independently) {
-  using VALUETYPE = TypeParam;
-  const int natoms = this->natoms;
-  std::vector<double> ener;
-  std::vector<VALUETYPE> force, force_mag, virial;
-  this->dp.compute(
-      ener, force, force_mag, virial, this->two(this->coord, this->coord_alt),
-      this->two(this->spin, this->spin), this->atype,
-      this->two(this->box, this->box), this->two(this->fparam, this->fparam),
-      this->two(this->aparam, this->aparam),
-      this->two(this->charge_spin_default, this->charge_spin_default));
-
-  ASSERT_EQ(ener.size(), 2u);
-  EXPECT_EQ(force.size(), static_cast<std::size_t>(2 * natoms * 3));
-  EXPECT_EQ(force_mag.size(), static_cast<std::size_t>(2 * natoms * 3));
-  EXPECT_EQ(virial.size(), 18u);
-  EXPECT_LT(fabs(ener[0] - this->expected_e_frame0), EPSILON);
-  EXPECT_LT(fabs(ener[1] - this->expected_e_frame1), EPSILON);
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_LT(fabs(force[ii] - this->expected_f_frame0[ii]), EPSILON);
-    EXPECT_LT(fabs(force[natoms * 3 + ii] - this->expected_f_frame1[ii]),
-              EPSILON);
-    EXPECT_LT(fabs(force_mag[ii] - this->expected_fm_frame0[ii]), EPSILON);
-    EXPECT_LT(fabs(force_mag[natoms * 3 + ii] - this->expected_fm_frame1[ii]),
-              EPSILON);
-  }
-}
-
-// computew documents that a caller may pass one block of parameters for
-// every frame to reuse, alongside the per-frame form.
-TYPED_TEST(TestInferNativeSpinDpa4cPtExpt, parameters_may_be_shared_by_frames) {
-  using VALUETYPE = TypeParam;
-  std::vector<double> shared, per_frame;
-  std::vector<VALUETYPE> force, force_mag, virial;
-
-  this->dp.compute(shared, force, force_mag, virial,
-                   this->two(this->coord, this->coord_alt),
-                   this->two(this->spin, this->spin), this->atype,
-                   this->two(this->box, this->box), this->fparam, this->aparam,
-                   this->charge_spin_default);
-  this->dp.compute(
-      per_frame, force, force_mag, virial,
-      this->two(this->coord, this->coord_alt),
-      this->two(this->spin, this->spin), this->atype,
-      this->two(this->box, this->box), this->two(this->fparam, this->fparam),
-      this->two(this->aparam, this->aparam),
-      this->two(this->charge_spin_default, this->charge_spin_default));
-
-  ASSERT_EQ(shared.size(), 2u);
-  ASSERT_EQ(per_frame.size(), 2u);
-  EXPECT_DOUBLE_EQ(shared[0], per_frame[0]);
-  EXPECT_DOUBLE_EQ(shared[1], per_frame[1]);
-}
-
-// This archive keeps the condition in the argument list of its compiled
-// forward, so successive calls may each name their own state and neither
-// needs set_charge_spin.
-TYPED_TEST(TestInferNativeSpinDpa4cPtExpt, a_call_may_name_its_own_state) {
-  using VALUETYPE = TypeParam;
-  double served_default, served_other;
-  std::vector<VALUETYPE> force, force_mag, virial;
-
-  this->dp.compute(served_default, force, force_mag, virial, this->coord,
-                   this->spin, this->atype, this->box, this->fparam,
-                   this->aparam, this->charge_spin_default);
-  this->dp.compute(served_other, force, force_mag, virial, this->coord,
-                   this->spin, this->atype, this->box, this->fparam,
-                   this->aparam, this->charge_spin_other);
-
-  EXPECT_LT(fabs(served_default - this->expected_e_frame0), EPSILON);
-  EXPECT_LT(fabs(served_other - this->expected_e_other_state), EPSILON);
-  // Anti-vacuity: the states have to be telling the two results apart.
-  EXPECT_GT(fabs(this->expected_e_other_state - this->expected_e_frame0), 1e-6);
-}
-
-// A state that is not named per frame still reaches every frame, and the
-// state left over from an earlier call does not.
-TYPED_TEST(TestInferNativeSpinDpa4cPtExpt, a_named_state_reaches_every_frame) {
-  using VALUETYPE = TypeParam;
-  std::vector<double> ener;
-  std::vector<VALUETYPE> force, force_mag, virial;
-  this->dp.compute(
-      ener, force, force_mag, virial, this->two(this->coord, this->coord),
-      this->two(this->spin, this->spin), this->atype,
-      this->two(this->box, this->box), this->two(this->fparam, this->fparam),
-      this->two(this->aparam, this->aparam),
-      this->two(this->charge_spin_other, this->charge_spin_other));
-
-  ASSERT_EQ(ener.size(), 2u);
-  EXPECT_LT(fabs(ener[0] - this->expected_e_other_state), EPSILON);
-  EXPECT_LT(fabs(ener[1] - this->expected_e_other_state), EPSILON);
-}
-
-// Installing a state replaces what a call that names none is served.
-TYPED_TEST(TestInferNativeSpinDpa4cPtExpt, an_installed_state_is_the_fallback) {
-  using VALUETYPE = TypeParam;
-  double before, after;
-  std::vector<VALUETYPE> force, force_mag, virial;
-
-  this->dp.compute(before, force, force_mag, virial, this->coord, this->spin,
-                   this->atype, this->box, this->fparam, this->aparam);
-  this->dp.set_charge_spin(this->charge_spin_other);
-  this->dp.compute(after, force, force_mag, virial, this->coord, this->spin,
-                   this->atype, this->box, this->fparam, this->aparam);
-
-  EXPECT_LT(fabs(before - this->expected_e_frame0), EPSILON);
-  EXPECT_LT(fabs(after - this->expected_e_other_state), EPSILON);
+TYPED_TEST(TestInferNativeSpinDpa4cPtExpt, Inference) {
+  ASSERT_NO_FATAL_FAILURE(this->type_map());
+  ASSERT_NO_FATAL_FAILURE(this->check_frames());
+  ASSERT_NO_FATAL_FAILURE(this->check_charge_spin());
 }

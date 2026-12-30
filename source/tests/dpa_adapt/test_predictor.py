@@ -49,8 +49,6 @@ except Exception:
     # Inject before any dpa_adapt import so the lazy `import torch` lines inside
     # freeze() / DPAPredictor.__init__ pick up the mock.
     sys.modules.setdefault("torch", _mock_torch)
-else:
-    _torch_for_test.set_default_device(None)
 
 from dpa_adapt import (
     DPAFineTuner,
@@ -110,9 +108,12 @@ class TestPredictRoundtrip:
 
             pred = DPAPredictor(frozen)
             result = pred.predict(str(system))
+            single = DPAPredictor(frozen, n_committee=1).predict(str(system))
+            with pytest.raises(ValueError, match="Ridge regression"):
+                pred.predict(str(system), return_uncertainty=True)
 
-        assert hasattr(result, "predictions")
         assert result.predictions.shape == (4, 1)
+        np.testing.assert_allclose(single.predictions, result.predictions)
 
 
 class TestEvaluateReturnsMetrics:
@@ -145,10 +146,8 @@ class TestEvaluateReturnsMetrics:
         assert isinstance(result.rmse, float)
 
 
-class TestFreezeBundleHasModelBranch:
-    """freeze() bundle must include model_branch (guards the §1 bug fix)."""
-
-    def test_freeze_bundle_has_model_branch(self, tmp_path):
+class TestFreezeBundle:
+    def test_bundle_metadata(self, tmp_path: Path) -> None:
         system = tmp_path / "sys"
         system.mkdir()
         _make_npy_system(system, n_frames=3)
@@ -173,7 +172,7 @@ class TestFreezeBundleHasModelBranch:
 
         bundle = load_torch_file(frozen)
 
-        assert "model_branch" in bundle, "Bundle is missing 'model_branch' key"
+        assert bundle["format_version"] == 1
         assert bundle["model_branch"] == "Omat24"
 
 
@@ -340,90 +339,18 @@ class TestCommitteeFitPredict:
         ):
             pred = DPAPredictor(bundle_path, n_committee=5)
             pred.fit(str(system), target_key="energy")
+            assert isinstance(pred.uncertainty_threshold_, float)
+            assert pred.uncertainty_threshold_ > 0
+            default = pred.predict(str(system))
             result = pred.predict(str(system), return_uncertainty=True)
 
-        assert hasattr(result, "predictions")
-        assert hasattr(result, "uncertainty")
+        assert not isinstance(default, tuple)
+        assert not hasattr(default, "uncertainty")
+        np.testing.assert_allclose(default.predictions, result.predictions)
         assert result.predictions.shape == (20, 1)
         assert result.uncertainty.shape == (20, 1)
         assert np.all(result.uncertainty >= 0)
-        assert np.any(result.uncertainty > 0), (
-            "Committee std should be > 0 for some samples"
-        )
-
-
-class TestCommitteeThreshold:
-    """After fit, uncertainty_threshold_ is set."""
-
-    def test_committee_threshold_set(self, tmp_path):
-        system = tmp_path / "sys"
-        system.mkdir()
-        _make_npy_system(system, n_frames=20)
-        bundle_path = _make_mlp_bundle(tmp_path, n_frames=20)
-
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            pred = DPAPredictor(bundle_path, n_committee=5)
-            pred.fit(str(system), target_key="energy")
-
-        assert hasattr(pred, "uncertainty_threshold_")
-        assert isinstance(pred.uncertainty_threshold_, float)
-        assert pred.uncertainty_threshold_ > 0
-
-
-class TestCommitteeN1BackwardCompat:
-    """n_committee=1 must behave identically to the current single-estimator behaviour."""
-
-    def test_committee_n1_backward_compat(self, tmp_path):
-        system = tmp_path / "sys"
-        system.mkdir()
-        _make_npy_system(system, n_frames=4)
-
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor="linear")
-            ft.fit(str(system), target_key="energy")
-            frozen = ft.freeze(str(tmp_path / "model.pth"))
-
-            pred = DPAPredictor(frozen, n_committee=1)
-            result = pred.predict(str(system))
-
-        assert hasattr(result, "predictions")
-        assert result.predictions.shape == (4, 1)
-
-
-class TestReturnUncertaintyFalse:
-    """Default return_uncertainty=False returns DotDict (not a tuple)."""
-
-    def test_return_uncertainty_false(self, tmp_path):
-        system = tmp_path / "sys"
-        system.mkdir()
-        _make_npy_system(system, n_frames=20)
-        bundle_path = _make_mlp_bundle(tmp_path, n_frames=20)
-
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            pred = DPAPredictor(bundle_path, n_committee=5)
-            pred.fit(str(system), target_key="energy")
-            result = pred.predict(str(system))  # default return_uncertainty=False
-
-        assert not isinstance(result, tuple)
-        assert hasattr(result, "predictions")
-        assert not hasattr(result, "uncertainty"), (
-            "uncertainty should not be present when return_uncertainty=False"
-        )
+        assert np.any(result.uncertainty > 0)
 
 
 class TestRfUncertainty:
@@ -476,29 +403,6 @@ class TestRfUncertainty:
         assert np.any(result.uncertainty > 0), (
             "Multi-output RF tree-level std should be > 0 for some samples"
         )
-
-
-class TestRidgeUncertaintyRaises:
-    """Ridge cannot produce uncertainty — calling return_uncertainty=True must raise."""
-
-    def test_ridge_uncertainty_raises(self, tmp_path):
-        system = tmp_path / "sys"
-        system.mkdir()
-        _make_npy_system(system, n_frames=4)
-
-        with (
-            patch.object(
-                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
-            ),
-            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
-        ):
-            ft = DPAFineTuner(pretrained="fake.pt", predictor="linear")
-            ft.fit(str(system), target_key="energy")
-            frozen = ft.freeze(str(tmp_path / "model.pth"))
-
-            pred = DPAPredictor(frozen)
-            with pytest.raises(ValueError, match="Ridge regression"):
-                pred.predict(str(system), return_uncertainty=True)
 
 
 # ---------------------------------------------------------------------------

@@ -23,9 +23,28 @@ from deepmd.common import (
     expand_sys_str,
     j_loader,
 )
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.config.presets import (
+    expand_model_preset,
+)
+from deepmd.data.group import (
+    GroupedDataset,
+)
+from deepmd.data.paths import (
+    process_systems,
+)
+from deepmd.data.system import (
+    get_data,
+)
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
+)
 from deepmd.loggers.loggers import (
     set_log_handles,
 )
+from deepmd.loggers.summary import SummaryPrinter as BaseSummaryPrinter
 from deepmd.main import (
     parse_args,
 )
@@ -43,6 +62,7 @@ from deepmd.pd.train.wrapper import (
 )
 from deepmd.pd.utils.dataloader import (
     DpLoaderSet,
+    create_dataset,
 )
 from deepmd.pd.utils.env import (
     DEVICE,
@@ -63,20 +83,15 @@ from deepmd.pd.utils.utils import (
 from deepmd.utils.argcheck import (
     normalize,
 )
-from deepmd.utils.compat import (
-    update_deepmd_input,
+from deepmd.utils.bibliography import (
+    log_citations,
 )
-from deepmd.utils.data_system import (
-    get_data,
-    process_systems,
-)
-from deepmd.utils.model_preset import (
-    expand_model_preset,
+from deepmd.utils.citation import (
+    model_citation_keys,
 )
 from deepmd.utils.path import (
     DPPath,
 )
-from deepmd.utils.summary import SummaryPrinter as BaseSummaryPrinter
 
 log = logging.getLogger(__name__)
 
@@ -91,6 +106,7 @@ def get_trainer(
     shared_links: dict[str, Any] | None = None,
     finetune_links: dict[str, Any] | None = None,
 ) -> training.Trainer:
+    validate_training_backend(config.get("training", {}), "pd")
     multi_task = "model_dict" in config.get("model", {})
 
     # Initialize DDP
@@ -104,19 +120,11 @@ def get_trainer(
         data_dict_single: dict[str, Any],
         rank: int = 0,
         seed: int | None = None,
-    ) -> tuple[DpLoaderSet, DpLoaderSet | None, DPPath | None]:
+    ) -> tuple[
+        DpLoaderSet | GroupedDataset, DpLoaderSet | GroupedDataset | None, DPPath | None
+    ]:
         training_dataset_params = data_dict_single["training_data"]
         validation_dataset_params = data_dict_single.get("validation_data")
-        validation_systems = (
-            validation_dataset_params["systems"] if validation_dataset_params else None
-        )
-        training_systems = training_dataset_params["systems"]
-        trn_patterns = training_dataset_params.get("rglob_patterns", None)
-        training_systems = process_systems(training_systems, patterns=trn_patterns)
-        if validation_systems is not None:
-            val_patterns = validation_dataset_params.get("rglob_patterns", None)
-            validation_systems = process_systems(validation_systems, val_patterns)
-
         # stat files
         stat_file_path_single = data_dict_single.get("stat_file")
         if rank != 0:
@@ -134,18 +142,16 @@ def get_trainer(
         # avoid the same batch sequence among devices
         rank_seed = [rank, seed % (2**32)] if seed is not None else None
         validation_data_single = (
-            DpLoaderSet(
-                validation_systems,
-                validation_dataset_params["batch_size"],
+            create_dataset(
+                validation_dataset_params,
                 model_params_single["type_map"],
                 seed=rank_seed,
             )
-            if validation_systems
+            if validation_dataset_params is not None
             else None
         )
-        train_data_single = DpLoaderSet(
-            training_systems,
-            training_dataset_params["batch_size"],
+        train_data_single = create_dataset(
+            training_dataset_params,
             model_params_single["type_map"],
             seed=rank_seed,
         )
@@ -258,6 +264,7 @@ def train(
     if LOCAL_RANK == 0:
         SummaryPrinter()()
     config = j_loader(input_file)
+    validate_training_backend(config.get("training", {}), "pd")
     config["model"] = expand_model_preset(config["model"])
     # ensure suffix, as in the command line help, we say "path prefix of checkpoint files"
     if init_model is not None and not init_model.endswith(".pd"):
@@ -296,7 +303,7 @@ def train(
 
     # argcheck
     config = update_deepmd_input(config, warning=True, dump="input_v2_compat.json")
-    config = normalize(config, multi_task=multi_task)
+    config = normalize(config, multi_task=multi_task, backend="pd")
 
     # do neighbor stat
     min_nbor_dist = None
@@ -373,7 +380,8 @@ def freeze(
             "FLAGS_enable_pir_api": 1,
         }
     )
-    model = inference.Tester(model, head=head).model
+    tester = inference.Tester(model, head=head)
+    model = tester.model
     model.eval()
     from paddle.static import (
         InputSpec,
@@ -462,6 +470,7 @@ def freeze(
     log.info(
         f"Paddle inference model has been exported to: {output}.json and {output}.pdiparams"
     )
+    log_citations(model_citation_keys(tester.model_params))
 
 
 def change_bias(
@@ -552,7 +561,10 @@ def change_bias(
             nbatches,
         )
         updated_model = training.model_change_out_bias(
-            model_to_change, sampled_data, _bias_adjust_mode=bias_adjust_mode
+            model_to_change,
+            sampled_data,
+            _bias_adjust_mode=bias_adjust_mode,
+            preset_out_bias={},
         )
 
     if not multi_task:

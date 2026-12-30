@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Test LAMMPS with default_fparam (.pt2 AOTInductor backend)."""
+"""Frame and atom parameters for LAMMPS .pt2 models."""
 
-import os
+from collections.abc import (
+    Iterator,
+)
 from pathlib import (
     Path,
 )
@@ -11,45 +13,18 @@ import pytest
 from expected_ref import (
     read_expected_ref,
 )
-from lammps import (
-    PyLammps,
-)
+from lammps import lammps as Lammps
 from lammps_test_utils import (
-    make_atomic_lammps,
+    atomic_lammps_commands,
+    require_backend,
 )
 from write_lmp_data import (
     write_lmp_data,
 )
 
-pt2_file = (
-    Path(__file__).parent.parent.parent
-    / "tests"
-    / "infer"
-    / "fparam_aparam_default.pt2"
-)
-pt2_file_no_default = (
-    Path(__file__).parent.parent.parent / "tests" / "infer" / "fparam_aparam.pt2"
-)
-ref_file = (
-    Path(__file__).parent.parent.parent
-    / "tests"
-    / "infer"
-    / "fparam_aparam_default.expected"
-)
-data_file = Path(__file__).parent / "data.lmp"
-
-# Reference values written by source/tests/infer/gen_fparam_aparam.py for the
-# default-fparam case. The .pth and .pt2 produce identical values (verified by
-# the gen script's parity check).
-# Guarded with try/except because gen_fparam_aparam.py only runs when PyTorch
-# is built; matrices that disable PyTorch (e.g. paddle-only) skip the test in
-# setup_module but still load this file at pytest collection time.
-try:
-    _ref = read_expected_ref(ref_file)["default"]
-    expected_e = float(np.sum(_ref["expected_e"]))
-    expected_f = _ref["expected_f"].reshape(6, 3)
-except FileNotFoundError:
-    expected_e = expected_f = None
+infer = Path(__file__).parents[2] / "tests" / "infer"
+pt2_file = infer / "fparam_aparam_default.pt2"
+pt2_file_no_default = infer / "fparam_aparam.pt2"
 
 box = np.array([0, 13, 0, 13, 0, 13, 0, 0, 0])
 coord = np.array(
@@ -65,68 +40,74 @@ coord = np.array(
 type_OH = np.array([1, 1, 1, 1, 1, 1])
 
 
-def setup_module() -> None:
-    if os.environ.get("ENABLE_PYTORCH", "1") != "1":
-        pytest.skip(
-            "Skip test because PyTorch support is not enabled.",
-        )
-    write_lmp_data(box, coord, type_OH, data_file)
-
-
-def teardown_module() -> None:
-    if data_file.exists():
-        os.remove(data_file)
-
-
-def _lammps(data_file, units="metal") -> PyLammps:
-    return make_atomic_lammps(data_file, units, masses=(16,))
-
-
 @pytest.fixture
-def lammps():
-    lmp = _lammps(data_file=data_file)
-    yield lmp
-    lmp.close()
+def lmp(tmp_path: Path) -> Iterator[Lammps]:
+    require_backend("ENABLE_PYTORCH", "PyTorch")
+    data_file = tmp_path / "data.lmp"
+    write_lmp_data(box, coord, type_OH, data_file)
+    with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as instance:
+        instance.commands_list(atomic_lammps_commands(data_file, masses=(16,)))
+        yield instance
 
 
-def test_pair_deepmd_default_fparam(lammps) -> None:
-    """Test that .pt2 model with default_fparam works without providing fparam."""
-    lammps.pair_style(f"deepmd {pt2_file.resolve()} aparam 0.25852028")
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(6):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
-        )
-    lammps.run(1)
+@pytest.mark.parametrize(
+    ("model", "frame"),
+    [
+        (pt2_file, ""),
+        (pt2_file, "fparam 0.25852028"),
+        (pt2_file_no_default, "fparam 0.25852028"),
+    ],
+)
+def test_pair_deepmd_fparam_aparam(lmp: Lammps, model: Path, frame: str) -> None:
+    """Explicit and default frame parameters yield the same energy and forces."""
+    ref = read_expected_ref(pt2_file.with_suffix(".expected"))["default"]
+    lmp.command(f"pair_style deepmd {model.resolve()} {frame} aparam 0.25852028")
+    lmp.command("pair_coeff * *")
+    lmp.command("run 0")
+    assert lmp.get_thermo("pe") == pytest.approx(np.sum(ref["expected_e"]))
+    ids = lmp.numpy.extract_atom("id")[: len(coord)]
+    forces = lmp.numpy.extract_atom("f")[: len(coord)]
+    assert forces == pytest.approx(ref["expected_f"].reshape(-1, 3)[ids - 1])
+    lmp.command("run 1")
 
 
-def test_pair_deepmd_default_fparam_explicit(lammps) -> None:
-    """Test that explicit fparam still works with .pt2 default_fparam model."""
-    lammps.pair_style(
-        f"deepmd {pt2_file.resolve()} fparam 0.25852028 aparam 0.25852028"
+@pytest.mark.parametrize(
+    ("model", "frame"), [(pt2_file, ""), (pt2_file_no_default, "fparam 0.1")]
+)
+def test_ttm_periodic_cell(
+    lmp: Lammps, tmp_path: Path, model: Path, frame: str
+) -> None:
+    """An atom just below xlo samples the last x cell of a noncubic grid."""
+    if not lmp.has_style("fix", "ttm"):
+        pytest.skip("LAMMPS was built without fix ttm")
+    temperatures = tmp_path / "grid.dat"
+    temperatures.write_text("1 1 1 0.25\n2 1 1 0.5\n3 1 1 1.0\n")
+    pair = f"pair_style deepmd {model.resolve()} {frame}"
+    # Atom 3 moves from x = 0.25 to -0.05 before the next neighbor rebuild.
+    lmp.commands_list(
+        [
+            "change_box all ortho",
+            "unfix 1",
+            "group moving id 3",
+            "fix drift moving move linear -600 0 0 units box",
+            f"fix grid moving ttm 12345 1 1 1 0.01 0 0 3 1 1 infile {temperatures}",
+            f"{pair} ttm grid",
+            "pair_coeff * *",
+            "run 1",
+        ]
     )
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(6):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
-        )
-    lammps.run(1)
+    energy = lmp.get_thermo("pe")
+    assert lmp.numpy.extract_atom("x")[: len(coord), 0].min() == pytest.approx(-0.05)
 
-
-def test_pair_deepmd_fparam_aparam(lammps) -> None:
-    """Test .pt2 model without default_fparam (explicit fparam required)."""
-    lammps.pair_style(
-        f"deepmd {pt2_file_no_default.resolve()} fparam 0.25852028 aparam 0.25852028"
+    # The last cell has temperature one. Atoms outside the fix group receive zero.
+    # Keep fix ttm alive: it adds forces but no potential energy, and some
+    # LAMMPS versions leave its atom callbacks registered after unfix.
+    lmp.commands_list(
+        [
+            "compute tagged moving property/atom type",
+            f"{pair} aparam_from_compute tagged",
+            "pair_coeff * *",
+            "run 0",
+        ]
     )
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(6):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
-        )
-    lammps.run(1)
+    assert energy == pytest.approx(lmp.get_thermo("pe"), abs=1e-10)
