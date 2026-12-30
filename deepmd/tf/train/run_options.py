@@ -108,7 +108,7 @@ class RunOptions:
         index of the MPI task
     nodename: str
         name of the node
-    node_list_ : list[str]
+    nodelist: list[str]
         the list of nodes of the current mpirun
     my_device: str
         device type - gpu or cpu
@@ -118,7 +118,7 @@ class RunOptions:
     world_size: int
     my_rank: int
     nodename: str
-    nodelist: list[int]
+    nodelist: list[str]
     my_device: str
 
     _HVD: Optional["HVD"]
