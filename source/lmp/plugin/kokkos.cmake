@@ -68,3 +68,11 @@ if(TARGET ${LIB_DEEPMD})
       deepmd_lmp_objects PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../lib/include")
   endif()
 endif()
+
+deepmd_kokkos_host(deepmd_lmp_objects "${lmp_src}")
+if(DEEPMD_LAMMPS_RESIDENT)
+  add_executable(test_resident_leaders EXCLUDE_FROM_ALL
+                 ../tests/test_resident_leaders.cpp)
+  target_compile_features(test_resident_leaders PRIVATE cxx_std_20)
+  target_link_libraries(test_resident_leaders PRIVATE MPI::MPI_CXX)
+endif()

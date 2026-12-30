@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <vector>
@@ -61,6 +62,9 @@ void PairDeepMDKokkos<DeviceType>::retire_models() {
   this->packed_images = this->pair_stress = false;
 #if defined(KOKKOS_ENABLE_CUDA) && defined(DEEPMD_CANONICAL_BINDING)
   images = {};
+#endif
+#ifdef DEEPMD_LMP_RESIDENT
+  resident_enable(false);
 #endif
   slabs.reset();
   // A same-size explicit graph can require a different edge precision.
@@ -154,6 +158,13 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
   images.valid = false;
 #endif
 #endif
+#ifdef DEEPMD_LMP_RESIDENT
+  resident_enable(false);
+  if (!d_resident_thermo.is_allocated()) {
+    d_resident_thermo =
+        decltype(d_resident_thermo)("deepmd/kk:resident_thermo");
+  }
+#endif
 }
 
 template <class DeviceType>
@@ -162,8 +173,22 @@ double PairDeepMDKokkos<DeviceType>::memory_usage() {
 #if defined(KOKKOS_ENABLE_CUDA) && defined(DEEPMD_CANONICAL_BINDING)
   bytes += images.memory_usage();
 #endif
+#ifdef DEEPMD_LMP_RESIDENT
+  bytes += compact_view_bytes(d_resident_thermo);
+#endif
   return bytes;
 }
+
+#ifdef DEEPMD_LMP_RESIDENT
+template <class DeviceType>
+void* PairDeepMDKokkos<DeviceType>::extract(const char* name, int& dim) {
+  if (!std::strcmp(name, "resident_thermo")) {
+    dim = 1;
+    return d_resident_thermo.data();
+  }
+  return Base::extract(name, dim);
+}
+#endif
 
 template <class DeviceType>
 void PairDeepMDKokkos<DeviceType>::prepare_images(
@@ -232,6 +257,25 @@ void PairDeepMDKokkos<DeviceType>::evaluate_images(
                             this->cutoff * this->cutoff,
                             true,
                             &sink};
+#ifdef DEEPMD_LMP_RESIDENT
+  // A borrowed graph cannot resize its list on the next displacement.
+  if (borrow && edges.storage >= graph.nodes.candidates.total) {
+    edges.graphs = &graphs;
+    sink.buffers.thermo = d_resident_thermo.data();
+    sink.buffers.energy_scale = this->scale[1][1] * this->ener_unit_cvt_factor;
+#if defined(LMP_KOKKOS_NH_BOUNDARY) && LMP_KOKKOS_STEP_BATCH >= 2
+    // The direct short-range writer still has one force per physical image.
+    // The driver owns the entire force array and there are no extra terms.
+    // Capture the complete tally first, including after changing integrators.
+    if (had_full_graph && this->multi_rank && this->vflag_global &&
+        !this->eflag_global && !this->eflag_atom && !frame.per_atom &&
+        !frame.deviation && !frame.buffered() &&
+        sink.buffers.energy_scale != 0.0) {
+      sink.force_only = true;
+    }
+#endif
+  }
+#endif
   DP_CanonicalStep step{};
   graph.nodes.bind_types(step);
   step.context = this;
@@ -251,6 +295,17 @@ void PairDeepMDKokkos<DeviceType>::evaluate_images(
         in.row_ptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         frame.packed_owned, frame.rows, edges.storage, frame.stream, &step);
   } while (sink.buffers.overflow && images.retry());
+#if defined(DEEPMD_LMP_RESIDENT) && defined(LMP_KOKKOS_NH_BOUNDARY) && \
+    LMP_KOKKOS_STEP_BATCH >= 2
+  if (sink.force_only && !frame.force_only) {
+    auto x = this->atomKK->k_x.template view<DeviceType>();
+    deepmd_resident::image_tensor(
+        frame.stream, reinterpret_cast<const double*>(x.data()),
+        reinterpret_cast<const double*>(f.data()),
+        this->atom->nlocal + this->atom->nghost, this->d_graph_virial.data(),
+        sink.buffers.energy_scale);
+  }
+#endif
 }
 #endif
 
@@ -374,6 +429,16 @@ const double* PairDeepMDKokkos<DeviceType>::model_node_positions() {
 
 template <class DeviceType>
 void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
+#ifdef DEEPMD_LMP_RESIDENT
+  // Every native evaluation ends the previous borrow, including stress steps.
+  had_full_graph = graphs.full != nullptr;
+  graphs = {};
+  // A rebuild can skip image packing on a stress step or an empty rank.
+  // The next packed evaluation must drop any speculative inner list.
+  if (this->neighbor->ago == 0) {
+    images.valid = false;
+  }
+#endif
   this->compute_device(*this, *this->primary, eflag, vflag);
 }
 

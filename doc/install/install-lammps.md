@@ -140,6 +140,15 @@ exported by the LAMMPS build. This registers the GPU-resident pair styles
 `deepmd/kk` and `dpa4spin/kk`; the plugin and built-in integrations use the same
 C API device-graph interface.
 
+The experimental CUDA step driver is disabled by default. To build it for
+`deepmd/kk`, use a LAMMPS host with the Kokkos step driver v2 interface,
+MPI 3 or newer, `KOKKOS_PREC=double`, and `KOKKOS_LAYOUT=LEGACY`. Configure
+the DeePMD plugin with a C++20 compiler, CUDA-enabled Kokkos,
+`-DDEEPMD_LAMMPS_KOKKOS=ON -DDP_USING_C_API=OFF -DDEEPMD_LAMMPS_RESIDENT=ON`.
+The pair style and input commands stay the same. The driver uses MPI for
+halo transfers by default. To build with UCP support, also pass
+`-DDEEPMD_LAMMPS_UCP=ON` and make UCX 1.16 or newer available to pkg-config.
+
 If everything works fine, you will end up with an executable `${deepmd_root}/bin/lmp`.
 
 ```bash
