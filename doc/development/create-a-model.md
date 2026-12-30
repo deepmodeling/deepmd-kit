@@ -192,9 +192,9 @@ root="$PWD"
 work=$(mktemp -d)
 cd "$work"
 dp doc-train-input --out-type json_schema > train.schema.json
-suite="$root/tests/python/models/descriptors/dpa4c/test_dpa4c.py"
+suite="$root/tests/python/models/descriptors/dpa4c/test_training.py"
 python -m pytest -q -rs \
-    "${suite}::TestDPA4C::test_numpy_pytorch_parity_and_parameter_gradients" \
+    "${suite}::test_numpy_pytorch_parity_and_parameter_gradients" \
     "$root/tests/python/models/test_plugin.py"
 ```
 
