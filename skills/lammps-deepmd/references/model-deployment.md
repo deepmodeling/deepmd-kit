@@ -26,8 +26,14 @@ may use a different installation.
 
 **Native plugin.** Use a shared LAMMPS build with the `PLUGIN` package.
 Match the LAMMPS release and build configuration, including MPI, integer
-sizes, C++ ABI and Kokkos settings. On Linux with LAMMPS 24 March 2022
-or later, set `plugin_root` to the absolute installation prefix containing
+sizes, C++ ABI and Kokkos settings. First follow **Use an existing SDK** in
+`dp skills read deepmd-install references/native.md` to locate the model
+runtime, LibTorch and any GPU libraries in this job. Check that both
+`ldd` reports resolve all dependencies. A successful `plugin list` only
+confirms registration. The first model load exercises these libraries.
+
+On Linux with LAMMPS 24 March 2022 or later, set `plugin_root` to the
+absolute installation prefix containing
 `lib/libdeepmd_lmp.so`. Enable autoload in every job.
 
 ```sh

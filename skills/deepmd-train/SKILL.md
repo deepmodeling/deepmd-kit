@@ -49,14 +49,18 @@ run directory if you need the uninterrupted result.
 
 ```bash
 dp train quickstart/dpa4c.json --restart model.ckpt-1.pt
-dp show model.ckpt-2.pt descriptor type-map --json
+dp show model.ckpt-2.pt descriptor fitting-net type-map --json
 dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
 ```
 
 Check that the log loads step 1 and runs only batch 2. The two step 2
 rows in `lcurve.out` should agree on this CPU run. Expect `dpa4c`, the
-element order O, H and one tested frame. The root mean square errors (RMSE)
-are about 0.29 eV/atom for energy and 0.89 eV/Å for forces. The learning curve
+element order O, H and one tested frame. The training summary reports the
+interface precision for coordinates and forces. Use `dp show` to check the
+descriptor and fitting network precisions, both `float32` in this example.
+
+The root mean square errors (RMSE) are about 0.29 eV/atom for energy
+and 0.89 eV/Å for forces. The learning curve
 measures the batch before its update. The test uses the saved weights.
 This frame checks the workflow. Assess accuracy on independent systems.
 

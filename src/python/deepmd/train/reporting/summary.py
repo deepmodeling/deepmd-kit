@@ -18,7 +18,7 @@ from deepmd.citation import (
     bibliography,
 )
 from deepmd.dpmodel.precision import (
-    global_float_prec,
+    GLOBAL_NP_FLOAT_PRECISION,
 )
 from deepmd.execution.runtime.build import (
     GLOBAL_CONFIG,
@@ -83,7 +83,7 @@ def log_training_summary() -> None:
         "Source Branch": GLOBAL_CONFIG["git_branch"],
         "Source Commit": GLOBAL_CONFIG["git_hash"],
         "Source Commit at": GLOBAL_CONFIG["git_date"],
-        "Float Precision": global_float_prec.capitalize(),
+        "Interface Precision": GLOBAL_NP_FLOAT_PRECISION.__name__,
         "Build Variant": GLOBAL_CONFIG["dp_variant"].upper(),
         "PT Ver": f"v{torch.__version__}-g{torch.version.git_version[:11]}",
     }

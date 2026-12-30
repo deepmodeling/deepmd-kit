@@ -31,7 +31,6 @@ VALID_PRECISION = {"default", *_FLOAT_TYPES}
 _interface = os.environ.get("DP_INTERFACE_PREC", "high").lower()
 if _interface not in ("high", "", "low"):
     raise RuntimeError(f"DP_INTERFACE_PREC must be high or low, got {_interface!r}.")
-global_float_prec = "float" if _interface == "low" else "double"
 GLOBAL_NP_FLOAT_PRECISION = np.float32 if _interface == "low" else np.float64
 GLOBAL_ENER_FLOAT_PRECISION = np.float64
 
