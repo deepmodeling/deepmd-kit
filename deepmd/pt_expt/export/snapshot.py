@@ -19,6 +19,9 @@ from typing import (
 
 import torch
 
+from deepmd.backend.pt_expt import (
+    FITTING_PRODUCTS,
+)
 from deepmd.dpmodel.fitting.general_fitting import (
     GeneralFitting,
 )
@@ -479,7 +482,11 @@ class PreparedModel:
 
 
 def prepare_model(
-    snapshot: ExportSnapshot, *, do_atomic_virial: bool, with_comm: bool
+    snapshot: ExportSnapshot,
+    *,
+    do_atomic_virial: bool,
+    with_comm: bool,
+    fitting_precision: str = "auto",
 ) -> PreparedModel:
     """Prepare one host tracing copy, including target-specific launch choices."""
     from deepmd.pt_expt.execution.capabilities import (
@@ -496,6 +503,11 @@ def prepare_model(
     )
 
     model, route = snapshot.model, snapshot.route
+    if fitting_precision not in FITTING_PRODUCTS:
+        raise ValueError(f"Unknown fitting_precision {fitting_precision!r}")
+    requested = FITTING_PRODUCTS[fitting_precision]
+    products = 0
+    dpa4c_export = snapshot.aoti and route is not None and route.evaluator == "dpa4c"
     _reject_unmerged_experts(model)
     # The mesh evaluation of a periodic frame follows its cell, independently
     # of the reciprocal summation selected for training.
@@ -516,8 +528,17 @@ def prepare_model(
         profile = prepare_cuda_freeze(model, graph=snapshot.graph)
     set_dpa4_export_device(model, target)
     if route is not None:
+        if requested and dpa4c_export:
+            assert route.engine is not None
+            route = route.engine.prepare_split_fitting(route, requested)
+            if route.packed_weights is not None:
+                products = requested
         route = route.prepare_weights(snapshot=True)
         snapshot = dataclasses.replace(snapshot, route=route)
+    if fitting_precision != "auto" and (not dpa4c_export or products != requested):
+        raise ValueError(
+            f"{fitting_precision} requires a supported compressed CUDA DPA4C .pt2 export"
+        )
     run_autotune(model, target, route or snapshot.lower_kind)
     if route is None or route.engine is None:
         _prepare_dpa4_triton_value_path_weights(model, dpa4=snapshot.dpa4)
@@ -537,5 +558,13 @@ def prepare_model(
         with_comm=with_comm and snapshot.aoti,
     )
     metadata["do_atomic_virial"] = do_atomic_virial
+    if route is not None and route.evaluator == "dpa4c":
+        metadata.update(
+            fitting_precision=fitting_precision,
+            fitting_products=products,
+            fitting_readout_folded=bool(
+                products and route.packed_weights.readout is not None
+            ),
+        )
     fold = ChargeStateRebuild.for_model(snapshot, metadata) if snapshot.aoti else None
     return PreparedModel(snapshot, metadata, profile, tuple(units), fold)

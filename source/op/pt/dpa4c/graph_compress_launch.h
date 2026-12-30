@@ -15,6 +15,10 @@
 #include <cstdint>
 
 #include "graph/pair_potential.h"
+#include "readout_widths.h"
+#if defined(__CUDACC__) || defined(__MUSACC__)
+#include "device/mma_primitives.cuh"
+#endif
 
 namespace deepmd_dpa4c {
 
@@ -114,6 +118,12 @@ struct Arguments {
   const float* pair_mixing = nullptr;
   const float* type_embedding = nullptr;
   const float* readout_matrices = nullptr;
+  // Only a terminal fitting head can absorb the type embedding, the
+  // calibration and the degree alignments. Its readout has OutputType
+  // columns, scaled by gain. A null vector probe denotes the identity.
+  const float* readout_gain = nullptr;
+  const float* vector_probe = nullptr;
+  const float* tensor_probe = nullptr;
   const int* coupling_meta = nullptr;
   const int* coupling_entry = nullptr;
   const float* coupling_value = nullptr;
@@ -239,22 +249,6 @@ constexpr float kForceFixedLimit = 1073741824.0f;
 
 constexpr int aligned4(int count) { return (count + 3) / 4 * 4; }
 constexpr int aligned8(int count) { return (count + 7) / 8 * 8; }
-
-constexpr int triangular(int width) { return width * (width + 1) / 2; }
-
-constexpr int degree_one_width(int channels) {
-  int exponent = 0;
-  for (int value = channels; value > 1; value >>= 1) {
-    ++exponent;
-  }
-  const int width = 1 << ((exponent + 1) / 2);
-  return width < 4 ? 4 : width;
-}
-
-constexpr int degree_two_width(int channels) {
-  const int width = degree_one_width(channels) >> 1;
-  return width < 4 ? 4 : width;
-}
 
 // Functions on which the single-type and slotted scans expand the
 // scalar-only channels, the channels from ``C1`` on that feed degree zero

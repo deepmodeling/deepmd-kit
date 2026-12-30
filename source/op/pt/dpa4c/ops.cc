@@ -165,7 +165,8 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "int tile, Tensor pair_table, int[]? fitting_routes=None, "
       "Tensor? blocks=None, Tensor? halo_send=None, Tensor? halo_swaps=None, "
       "Tensor? communicator=None, float[]? block_rcut=None, "
-      "Tensor[]? split_tensors=None) "
+      "Tensor[]? split_tensors=None, int products=0, "
+      "Tensor? packed_weights=None, Tensor? folded_readout=None) "
       "-> (Tensor energy, Tensor atom_energy, Tensor force, Tensor virial, "
       "Tensor atom_virial, Tensor force_mag, Tensor mask)");
   const std::string inputs =

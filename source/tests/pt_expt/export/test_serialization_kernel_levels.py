@@ -12,6 +12,7 @@ from pathlib import (
 )
 from types import (
     ModuleType,
+    SimpleNamespace,
 )
 from unittest import (
     mock,
@@ -180,10 +181,17 @@ def test_communication_artifact_is_optional(
     prepare = snapshot.prepare_model
 
     def prepare_with_profile(
-        export: snapshot.ExportSnapshot, *, do_atomic_virial: bool, with_comm: bool
+        export: snapshot.ExportSnapshot,
+        *,
+        do_atomic_virial: bool,
+        with_comm: bool,
+        fitting_precision: str,
     ) -> snapshot.PreparedModel:
         prepared = prepare(
-            export, do_atomic_virial=do_atomic_virial, with_comm=with_comm
+            export,
+            do_atomic_virial=do_atomic_virial,
+            with_comm=with_comm,
+            fitting_precision=fitting_precision,
         )
         return dataclasses.replace(
             prepared, cuda_profile=aoti.CUDAFreezeProfile(sample_atoms=19)
@@ -260,6 +268,45 @@ def test_communication_artifact_is_optional(
         assert (
             "model/data/deepmd/forward_lower_with_comm.pt2" in archive.namelist()
         ) is (not single_process)
+
+
+@pytest.mark.parametrize(
+    ("machine", "capability", "cpp", "override", "expected"),
+    [
+        ("x86_64", "AVX512", {"march": None}, None, "x86-64-v3"),
+        ("AMD64", "AVX2", {"march": None}, None, "x86-64-v3"),
+        ("x86_64", "DEFAULT", {"march": None}, None, None),
+        ("aarch64", "NEON", {"march": None}, None, None),
+        ("x86_64", "AVX512", {}, None, None),
+        ("x86_64", "AVX512", {"march": "native"}, None, None),
+        ("x86_64", "AVX512", {"march": None}, "native", None),
+        ("x86_64", "AVX512", {"march": None}, "", None),
+    ],
+)
+def test_cuda_wrapper_target(
+    monkeypatch: pytest.MonkeyPatch,
+    machine: str,
+    capability: str,
+    cpp: dict,
+    override: str | None,
+    expected: str | None,
+) -> None:
+    """Only CUDA exports without a host target choose a portable wrapper."""
+    import torch._inductor
+
+    monkeypatch.setattr(aoti.platform, "machine", lambda: machine)
+    monkeypatch.setattr(torch.backends.cpu, "get_cpu_capability", lambda: capability)
+    config = SimpleNamespace(cpp=SimpleNamespace(simdlen=None, **cpp))
+    monkeypatch.setattr(torch._inductor, "config", config)
+    if override is None:
+        monkeypatch.delenv("TORCHINDUCTOR_CPP_MARCH", raising=False)
+    else:
+        monkeypatch.setenv("TORCHINDUCTOR_CPP_MARCH", override)
+    options = aoti.CUDAFreezeProfile().inductor_options()
+    assert options.get("cpp.march") == expected
+    assert options.get("cpp.simdlen") == (256 if expected else None)
+    assert vars(config.cpp) == {"simdlen": None, **cpp}
+    assert os.environ.get("TORCHINDUCTOR_CPP_MARCH") == override
 
 
 def test_hybrid_freeze_profile(monkeypatch: pytest.MonkeyPatch) -> None:

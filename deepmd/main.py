@@ -20,6 +20,9 @@ from typing import (
 from deepmd.backend.backend import (
     Backend,
 )
+from deepmd.backend.pt_expt import (
+    FITTING_PRODUCTS,
+)
 from deepmd.pretrained.registry import (
     available_model_names,
 )
@@ -737,6 +740,17 @@ def main_parser() -> argparse.ArgumentParser:
         "select the task with freeze --compress --task NAME.",
     )
 
+    for command in (parser_frz, parser_compress):
+        command.add_argument(
+            "--fitting-precision",
+            choices=tuple(FITTING_PRODUCTS),
+            default=argparse.SUPPRESS,
+            help="Explicit modes require a compressed CUDA DPA4C .pt2 model. "
+            "The default auto uses six split FP16 products with FP32 accumulation "
+            "on supported CUDA targets and FP32 otherwise. Use fp32 to disable "
+            "the split or fp16x3 or fp16x6 to require it.",
+        )
+
     # * print docs script **************************************************************
     parsers_doc = subparsers.add_parser(
         "doc-train-input",
@@ -1223,6 +1237,8 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     parser = main_parser()
     parsed_args = parser.parse_args(args=args)
     backend = BACKEND_TABLE[parsed_args.backend]
+    if hasattr(parsed_args, "fitting_precision") and backend != "pytorch-exportable":
+        parser.error(f"{parsed_args.command} --fitting-precision requires --pt-expt")
     if parsed_args.command == "freeze":
         if backend != "pytorch-exportable":
             for requested, option in (

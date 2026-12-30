@@ -15,6 +15,8 @@ from deepmd.backend.backend import (
     Backend,
 )
 
+FITTING_PRODUCTS = {"auto": 6, "fp32": 0, "fp16x6": 6, "fp16x3": 3}
+
 if TYPE_CHECKING:
     from argparse import (
         Namespace,

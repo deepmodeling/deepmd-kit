@@ -7,6 +7,24 @@
 
 namespace deepmd {
 
+// CUDA's portable by-value argument limit is 4 KiB. Larger records
+// require a CUDA 12.1 toolchain and driver support. Use the actual padded
+// struct size, accounting for arguments outside the layer table.
+template <template <int> class Record,
+          int Extra,
+          int Low = 0,
+          int High = 4096 / sizeof(void*)>
+constexpr int fitting_layer_capacity() {
+  constexpr int mid = (Low + High + 1) / 2;
+  if constexpr (Low == High) {
+    return Low;
+  } else if constexpr (sizeof(Record<mid>) + Extra <= 4096) {
+    return fitting_layer_capacity<Record, Extra, mid, High>();
+  } else {
+    return fitting_layer_capacity<Record, Extra, Low, mid - 1>();
+  }
+}
+
 /// Hidden layers the fused kernel carries.
 constexpr int kFusedLayers = 8;
 
@@ -29,14 +47,15 @@ struct FusedNetwork {
   float* d_x;                     //!< (nodes, din) input cotangent, possibly
                                   //!< in place of x, or nullptr for forward.
   long nodes;
+  long ntypes;
   int din;
   int din_stride;
   int n_layer;
 };
 
-// The two-layer gated network reads either an independent input and
-// output or one descriptor in place. A tiled forward needs two value/gate
-// sheets with 4 * nodes * width floats in total. A null d_x omits the
+// A gated network reads either an independent input and output or one
+// descriptor in place. A tiled forward needs one value/gate sheet per
+// layer, each holding 2 * nodes * width floats. A null d_x omits the
 // pullback, so no seed or packed transpose is needed.
 cudaError_t launch_swiglu(cudaStream_t stream,
                           const FusedNetwork& p,
