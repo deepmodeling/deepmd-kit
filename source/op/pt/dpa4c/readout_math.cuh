@@ -25,14 +25,23 @@ __device__ __forceinline__ float gram_entry(const float* row,
   return (i == j ? 1.f : kSqrtTwo) * value;
 }
 
-// Folding removes the alignment before the Gram product. Large raw moments
-// can overflow a float even when the scaled descriptor is representable.
+// Folding moves the gain after the contraction. The unscaled result can
+// overflow or lose significant bits before a representable scaled result.
 template <int Width>
 __device__ __forceinline__ float folded_gram(
     const float* row, int i, int j, bool tensor, float gain) {
   const float raw = gram_entry<Width>(row, i, j, tensor);
-  if (isfinite(raw)) {
+  if (isfinite(raw) && fabsf(raw) >= 0x1p-126f) {
     return raw * gain;
+  }
+  if (raw == 0.f) {
+    bool zero = true;
+    for (int d = 0; d < (tensor ? 5 : 3); ++d) {
+      zero &= row[Width * d + i] == 0.f || row[Width * d + j] == 0.f;
+    }
+    if (zero) {
+      return raw * gain;
+    }
   }
   double value = 0.;
   for (int d = 0; d < (tensor ? 5 : 3); ++d) {
