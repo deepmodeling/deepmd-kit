@@ -64,3 +64,13 @@ def test_charge_spin_before_batching(conditioned_model, method, batch_size) -> N
     assert not np.allclose(expected[0], expected[1])
     np.testing.assert_allclose(run(np.array([0.0, 1.0, 1.0, 2.0])), expected)
     np.testing.assert_allclose(run([0.0, 1.0]), run(None))
+    # Verify a non-default shared pair is repeated for every frame/batch
+    # rather than falling back to the fixture's default_chg_spin.
+    # Use float32-safe tolerances because model_dpa3 runs in float32 and
+    # batched rows in expected vs shared-pair evaluation can differ by ~1 ULP.
+    np.testing.assert_allclose(
+        run([1.0, 2.0]),
+        np.repeat(expected[1:2], 2, axis=0),
+        rtol=1e-5,
+        atol=1e-6,
+    )
