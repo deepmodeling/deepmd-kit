@@ -7,6 +7,8 @@ from __future__ import (
 
 import contextlib
 import logging
+import os
+import platform
 from dataclasses import (
     dataclass,
 )
@@ -42,9 +44,27 @@ class CUDAFreezeProfile:
     autotune_gemm: bool = False
 
     def inductor_options(self) -> dict[str, Any]:
+        from torch._inductor import (
+            config,
+        )
+        from torch.backends.cpu import (
+            get_cpu_capability,
+        )
+
         options: dict[str, Any] = {
             "realize_opcount_threshold": self.realize_opcount_threshold,
         }
+        # A CUDA archive still loads a native host wrapper. Inductor can
+        # select AVX-512 independently via -march=native and its CPU vector ISA.
+        if (
+            platform.machine().lower() in {"x86_64", "amd64"}
+            and "TORCHINDUCTOR_CPP_MARCH" not in os.environ
+            and getattr(config.cpp, "march", "") is None
+            and get_cpu_capability() in {"AVX2", "AVX512"}
+        ):
+            options["cpp.march"] = "x86-64-v3"
+            if config.cpp.simdlen is None:
+                options["cpp.simdlen"] = 256
         if self.autotune_gemm:
             options.update(
                 max_autotune_gemm=True,

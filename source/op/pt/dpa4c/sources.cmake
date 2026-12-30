@@ -106,7 +106,7 @@ function(_deepmd_dpa4c_cuda_sources)
   endforeach()
 
   list(APPEND _sources dpa4c/graph_compress.cu)
-  target_sources(deepmd_op_pt PRIVATE ${_sources})
+  target_sources(deepmd_op_pt PRIVATE ${_sources} dpa4c/fused_node/launch.cu)
   set_property(
     SOURCE ${_sources}
     APPEND
@@ -126,8 +126,9 @@ endif()
 set(_dpa4c_isa_sources
     dpa4c/graph_compress_cpu_scalar.cc dpa4c/graph_compress_cpu_avx2.cc
     dpa4c/graph_compress_cpu_avx512.cc)
-target_sources(deepmd_op_pt PRIVATE dpa4c/ops.cc dpa4c/graph_compress_cpu.cc
-                                    ${_dpa4c_isa_sources})
+target_sources(
+  deepmd_op_pt PRIVATE dpa4c/ops.cc dpa4c/fold_readout.cc
+                       dpa4c/graph_compress_cpu.cc ${_dpa4c_isa_sources})
 
 # Each CPUID dispatch unit must parse its headers at its own ISA level. The
 # target's native optimization flags and PCH may enable instructions that are

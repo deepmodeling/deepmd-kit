@@ -68,6 +68,11 @@ _GPU = pytest.mark.skipif(
     not torch.cuda.is_available() or not op_available(),
     reason="CUDA and the compiled DPA4C operator are required",
 )
+_SPLIT = (
+    (3, 6)
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 7
+    else ()
+)
 
 
 def _require_cuda_shape(descriptor: DescrptDPA4C) -> None:
@@ -2073,13 +2078,21 @@ def test_compact_inplace_backward_reuses_state(channels: int) -> None:
 
 @_GPU
 @pytest.mark.parametrize(
-    ("channels", "fitting_width", "fitting_depth"),
-    [(8, 32, 1), (8, 64, 2), (8, 192, 3), (128, 128, 1), (128, 256, 3)],
+    ("channels", "fitting_width", "fitting_depth", "resnet_dt"),
+    [
+        (8, 32, 1, False),
+        (8, 64, 2, False),
+        (8, 64, 2, True),
+        (8, 192, 3, False),
+        (128, 128, 1, False),
+        (128, 256, 3, False),
+    ],
 )
 def test_fused_energy_force_parity(
     channels: int,
     fitting_width: int,
     fitting_depth: int,
+    resnet_dt: bool,
 ) -> None:
     from deepmd.pt_expt.fitting.ener_fitting import (
         EnergyFittingNet,
@@ -2096,7 +2109,7 @@ def test_fused_energy_force_parity(
             ntypes=2,
             dim_descrpt=descriptor.get_dim_out(),
             neuron=[fitting_width] * fitting_depth,
-            resnet_dt=False,
+            resnet_dt=resnet_dt,
             activation_function="silu",
             precision="float32",
             mixed_types=True,
@@ -2185,12 +2198,7 @@ def test_torch_export(spin_mode: str | None) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_fused_energy_force_refuses_ineligible_fitting() -> None:
-    """The fused path must refuse a network the operator cannot represent.
-
-    A layer timestep has no representation in the fused fitting operator,
-    which would otherwise evaluate the network without it and return an
-    energy that no reference path produces.
-    """
+    """An FP32 fitting kernel cannot consume FP64 parameters."""
     from deepmd.pt_expt.fitting.ener_fitting import (
         EnergyFittingNet,
     )
@@ -2202,10 +2210,10 @@ def test_fused_energy_force_refuses_ineligible_fitting() -> None:
         EnergyFittingNet(
             ntypes=2,
             dim_descrpt=descriptor.get_dim_out(),
-            neuron=[64, 64],
-            resnet_dt=True,
+            neuron=[63, 63],
+            resnet_dt=False,
             activation_function="silu",
-            precision="float32",
+            precision="float64",
             mixed_types=True,
             seed=29,
         )
@@ -3928,9 +3936,9 @@ def test_a_fitting_route_table_routes_the_network() -> None:
 
 
 def _route_model(
-    compressed: bool = True, *, n_blocks: int = 1, resnet_dt: bool = False
+    compressed: bool = True, *, n_blocks: int = 1, width: int = 192
 ) -> Any:
-    """Return a DPA4C energy model whose fitting has a hidden width of 192."""
+    """Return a DPA4C energy model with a uniform hidden width."""
     from deepmd.pt_expt.model.get_model import (
         get_model,
     )
@@ -3951,10 +3959,10 @@ def _route_model(
                 },
                 "fitting_net": {
                     "type": "ener",
-                    "neuron": [192, 192, 192],
+                    "neuron": [width] * 3,
                     "activation_function": "silu",
                     "precision": "float32",
-                    "resnet_dt": resnet_dt,
+                    "resnet_dt": False,
                     "seed": 3,
                 },
             }
@@ -4046,6 +4054,7 @@ def _frozen_route_kernels(directory: str) -> dict[str, Any]:
             do_atomic_virial=True,
             lower_kind="dpa_canonical",
             with_comm=False,
+            fitting_precision="fp32",
         )
         runner = aoti_load_package(archive)
         results[name] = {
@@ -4084,6 +4093,29 @@ def test_the_measured_routes_reach_the_frozen_program(tmp_path: pathlib.Path) ->
 
 
 @_GPU
+@pytest.mark.parametrize("mode", ["fp32", "fp16x3", "fp16x6"])
+def test_explicit_fitting_precision_requires_compression(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from deepmd.pt_expt.runtime import (
+        env,
+    )
+
+    from ..export_helpers import (
+        trace_model,
+    )
+
+    monkeypatch.setattr(env, "DEVICE", torch.device("cuda"))
+    with pytest.raises(ValueError, match=rf"{mode} requires .*compressed"):
+        trace_model(
+            {"model": _route_model(compressed=False).serialize()},
+            lower_kind="auto",
+            aoti=True,
+            fitting_precision=mode,
+        )
+
+
+@_GPU
 def test_canonical_freeze_autotune_failure(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -4114,21 +4146,32 @@ def test_canonical_freeze_autotune_failure(
     _require_cuda_shape(model.get_descriptor())
     with caplog.at_level(logging.WARNING, logger="deepmd.pt_expt.kernels.autotune"):
         traced = trace_model(
-            {"model": model.serialize()}, lower_kind=CANONICAL_LOWER_KIND, aoti=True
+            {"model": model.serialize()},
+            lower_kind=CANONICAL_LOWER_KIND,
+            aoti=True,
+            fitting_precision="fp32",
         )
     tune.assert_called_once()
     assert "graph_fitting_routes" in caplog.text
     assert not fitting_routes._ROUTE_TABLES
     assert traced.metadata["canonical_evaluator"] == "dpa4c"
+    assert traced.metadata["fitting_products"] == 0
 
-    unsupported = _route_model(n_blocks=2, resnet_dt=True)
-    with pytest.raises(ValueError, match="compact canonical operators"):
-        trace_model(
-            {"model": unsupported.serialize()},
-            lower_kind=CANONICAL_LOWER_KIND,
-            aoti=True,
-        )
-    tune.assert_called_once()
+    automatic = trace_model(
+        {"model": model.serialize()}, lower_kind=CANONICAL_LOWER_KIND, aoti=True
+    )
+    assert automatic.metadata["fitting_precision"] == "auto"
+    assert automatic.metadata["fitting_products"] == (6 if _SPLIT else 0)
+
+    narrow = trace_model(
+        {"model": _route_model(width=191).serialize()},
+        lower_kind=CANONICAL_LOWER_KIND,
+        aoti=True,
+    )
+    assert narrow.metadata["fitting_products"] == (6 if _SPLIT else 0)
+    assert not narrow.metadata["fitting_readout_folded"]
+    if _SPLIT:
+        tune.assert_called_once()
 
 
 @_GPU

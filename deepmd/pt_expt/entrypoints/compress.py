@@ -34,6 +34,8 @@ def enable_compression(
     check_frequency: int = -1,
     training_script: str | None = None,
     recompute_min_nbor_dist: bool = False,
+    *,
+    fitting_precision: str = "auto",
 ) -> None:
     """Compress a .pte or .pt2 model by tabulating embedding nets.
 
@@ -58,6 +60,9 @@ def enable_compression(
         whose compression consumes the statistic; it is ignored, with a
         warning, for a model that tabulates over an analytically bounded
         domain.
+    fitting_precision : str, optional
+        Fitting arithmetic for compressed DPA4C exports, as in
+        :func:`deepmd.pt_expt.export.serialization.deserialize_to_file`.
     """
     keys = compress_file(
         input_file=_archive_path(input_file),
@@ -67,5 +72,6 @@ def enable_compression(
         check_frequency=check_frequency,
         training_script=training_script,
         recompute_min_nbor_dist=recompute_min_nbor_dist,
+        fitting_precision=fitting_precision,
     )
     log_citations(keys)
