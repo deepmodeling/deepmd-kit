@@ -14,20 +14,37 @@ the two norm regularisers (0.01 each). The regularisers are produced by the
 backbone, so the loss only weights them.
 """
 
+from typing import (
+    TYPE_CHECKING,
+)
+
 import array_api_compat
 
+from deepmd.config.loss import (
+    check_smooth_l1_beta,
+)
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_scatter_sum,
 )
 from deepmd.dpmodel.loss.loss import (
     Loss,
 )
-from deepmd.utils.data import (
-    DataRequirementItem,
+from deepmd.dpmodel.loss.reduction import (
+    masked_atom_mean,
+    smooth_l1_error,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
 )
+
+if TYPE_CHECKING:
+    from deepmd.dpmodel.loss.unimol_transform import (
+        UniMolFrameTransform,
+    )
 
 # Upstream normalises the distance target with these two constants
 # (unimol/losses/unimol.py:17-18). They are hard-coded there, not fitted.
@@ -35,28 +52,14 @@ DIST_MEAN = 6.312581655060595
 DIST_STD = 3.3899264663911888
 
 
-def _smooth_l1(pred: Array, label: Array, beta: float = 1.0) -> Array:
-    r"""Mean smooth L1, matching ``F.smooth_l1_loss(reduction="mean")``.
-
-    .. math::
-
-       \ell_\beta(e)=\begin{cases}
-       e^2/(2\beta),&|e|<\beta,\\
-       |e|-\beta/2,&|e|\ge\beta.
-       \end{cases}
-    """
+def _mean_smooth_l1(pred: Array, label: Array, beta: float) -> Array:
+    """Average the smooth L1 error over selected components."""
     xp = array_api_compat.array_namespace(pred)
-    diff = xp.abs(pred - label)
-    elementwise = xp.where(diff < beta, 0.5 * diff**2 / beta, diff - 0.5 * beta)
+    elementwise = smooth_l1_error(pred - label, beta)
     if 0 in elementwise.shape:
-        # The number of corrupted atoms is rounded stochastically, so a frame
-        # can draw none at all, and a batch of one such frame leaves nothing to
-        # average. Upstream returns NaN there, which would go on to poison every
-        # weight; zero is the only finite answer. Non-empty batches, which is
-        # every batch upstream ever trained on, are untouched.
-        return xp.zeros(
-            (), dtype=elementwise.dtype, device=array_api_compat.device(elementwise)
-        )
+        # A rank with no selected sites contributes zero to this active
+        # objective and still joins its gradient reduction.
+        return xp.sum(elementwise)
     return xp.mean(elementwise)
 
 
@@ -70,14 +73,9 @@ def _frame_scalar(value: Array, mask: Array | None) -> Array:
     xp = array_api_compat.array_namespace(value)
     if value.ndim <= 1:
         return xp.reshape(value, ())
-    per_atom = xp.reshape(value, value.shape[:2])
     if mask is None:
-        return xp.mean(per_atom)
-    weights = xp.astype(mask, per_atom.dtype)
-    total = xp.sum(weights)
-    # A frame of nothing but padding would divide zero by zero; the other two
-    # reductions in this file already refuse to, so this one does too.
-    return xp.sum(per_atom * weights) / xp.where(total > 0, total, xp.ones_like(total))
+        return xp.mean(value)
+    return masked_atom_mean(value, mask, ncomp=1)
 
 
 def _token_mask_from_atoms(mask: Array, ncol: int) -> Array:
@@ -99,16 +97,14 @@ def _clean_distances(coord_target: Array, mask: Array, ncol: int) -> Array:
     """
     xp = array_api_compat.array_namespace(coord_target)
     nf = coord_target.shape[0]
-    real = xp.astype(mask, coord_target.dtype)[..., None]
-    atoms = coord_target * real
+    real = xp.astype(mask, xp.bool, copy=False)[..., None]
+    atoms = xp.where(real, coord_target, 0.0)
+    # Rows retain the input atom order. Columns count only real atoms after
+    # BOS, so padding contributes zero to the preceding token and EOS stays zero.
+    columns = xp.cumulative_sum(xp.astype(real, xp.int64), axis=1)
     dev = array_api_compat.device(coord_target)
-    zero = xp.zeros((nf, 1, 3), dtype=coord_target.dtype, device=dev)
-    tokens = xp.concat([zero, atoms, zero], axis=1)
-    if tokens.shape[1] < ncol:
-        pad = xp.zeros(
-            (nf, ncol - tokens.shape[1], 3), dtype=coord_target.dtype, device=dev
-        )
-        tokens = xp.concat([tokens, pad], axis=1)
+    tokens = xp.zeros((nf, ncol, 3), dtype=coord_target.dtype, device=dev)
+    tokens = xp_scatter_sum(tokens, 1, xp.broadcast_to(columns, atoms.shape), atoms)
     diff = atoms[:, :, None, :] - tokens[:, None, :, :]
     return xp.sqrt(xp.sum(diff**2, axis=-1))
 
@@ -130,7 +126,7 @@ def _masked_nll(logits: Array, target: Array, pad_idx: int) -> Array:
     picked = xp.reshape(picked, (-1,))
     picked = xp.where(keep, picked, xp.zeros_like(picked))
     count = xp.astype(xp.sum(xp.astype(keep, logits.dtype)), logits.dtype)
-    # An empty selection would divide zero by zero; see :func:`_smooth_l1`.
+    # An empty selection contributes zero, as in the coordinate and distance terms.
     return -xp.sum(picked) / xp.where(count > 0, count, xp.ones_like(count))
 
 
@@ -159,8 +155,8 @@ class UniMolLoss(Loss):
     delta_pair_repr_norm_loss : float
         Weight of the pair-delta-norm regulariser.
     beta : float
-        The transition point of the smooth L1 used by the coordinate and
-        distance terms.
+        Finite, nonnegative smooth L1 transition point for the coordinate
+        and distance terms. Zero gives the absolute error.
     pad_idx : int
         Token id that marks padding, excluded from every term.
     """
@@ -182,6 +178,7 @@ class UniMolLoss(Loss):
         data_seed: int = 1,
         **kwargs: float,
     ) -> None:
+        check_smooth_l1_beta(beta)
         self.masked_token_loss = masked_token_loss
         self.masked_coord_loss = masked_coord_loss
         self.masked_dist_loss = masked_dist_loss
@@ -197,6 +194,18 @@ class UniMolLoss(Loss):
         self.noise_type = noise_type
         self.noise = noise
         self.data_seed = data_seed
+        if not self.training_metric_names:
+            raise ValueError(
+                "UniMol training requires at least one positive loss weight."
+            )
+
+    @property
+    def uses_all_heads(self) -> bool:
+        """Whether all three prediction heads participate in the loss."""
+        return (
+            min(self.masked_token_loss, self.masked_coord_loss, self.masked_dist_loss)
+            > 0
+        )
 
     def call(
         self,
@@ -212,6 +221,8 @@ class UniMolLoss(Loss):
         token_target = label_dict["unimol_token_target"]
         xp = array_api_compat.array_namespace(token_target)
         masked = token_target != self.pad_idx
+        if mask is not None:
+            masked = masked & xp.astype(mask, xp.bool, copy=False)
         more_loss = {}
         loss = None
 
@@ -235,7 +246,7 @@ class UniMolLoss(Loss):
             coord_pred = model_dict["coord_update"][masked]
             coord_label = label_dict["unimol_coord_target"][masked]
             add(
-                _smooth_l1(
+                _mean_smooth_l1(
                     xp.reshape(coord_pred, (-1, 3)),
                     xp.reshape(coord_label, (-1, 3)),
                     self.beta,
@@ -258,7 +269,9 @@ class UniMolLoss(Loss):
             pair_mask = masked[..., None] & xp.astype(token_mask, xp.bool)[:, None, :]
             dist_label = (dist_target[pair_mask] - DIST_MEAN) / DIST_STD
             add(
-                _smooth_l1(model_dict["pair_dist"][pair_mask], dist_label, self.beta),
+                _mean_smooth_l1(
+                    model_dict["pair_dist"][pair_mask], dist_label, self.beta
+                ),
                 self.masked_dist_loss,
                 "dist_loss",
             )
@@ -276,21 +289,19 @@ class UniMolLoss(Loss):
             )
         return loss, more_loss
 
-    def frame_transform(self, type_map: list[str], stream: str = "default"):  # noqa: ANN201
+    def frame_transform(
+        self, type_map: list[str], stream: str = "default"
+    ) -> "UniMolFrameTransform":
         """Build Uni-Mol's corruption, which also produces the labels.
 
-        ``stream`` has to differ per dataset. The draw sequence standing in for
-        the epoch is derived from ``(data_seed, stream)`` and then kept per
-        process, so two datasets handed the same label share one generator and a
-        validation pass advances the corruption training is about to see. A
-        fresh object per dataset is not enough on its own -- the label is what
-        separates them.
+        The stream identifies the task and split. The sampler identifies each
+        visit independently of the decoder that processes the frame.
         """
-        from deepmd.dpmodel.utils.unimol_transform import (
-            make_unimol_data_transform,
+        from deepmd.dpmodel.loss.unimol_transform import (
+            UniMolFrameTransform,
         )
 
-        return make_unimol_data_transform(
+        return UniMolFrameTransform(
             type_map,
             seed=self.data_seed,
             stream=stream,
@@ -299,6 +310,21 @@ class UniMolLoss(Loss):
             random_token_prob=self.random_token_prob,
             noise_type=self.noise_type,
             noise=self.noise,
+        )
+
+    @property
+    def training_metric_names(self) -> tuple[str, ...]:
+        """Return the enabled pretraining diagnostics in evaluation order."""
+        return tuple(
+            name
+            for name, weight in (
+                ("token_loss", self.masked_token_loss),
+                ("coord_loss", self.masked_coord_loss),
+                ("dist_loss", self.masked_dist_loss),
+                ("x_norm_loss", self.x_norm_loss),
+                ("delta_pair_norm_loss", self.delta_pair_repr_norm_loss),
+            )
+            if weight > 0
         )
 
     @property

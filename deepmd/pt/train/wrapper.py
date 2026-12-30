@@ -12,10 +12,10 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.utils.multi_task import (
+from deepmd.dpmodel.sharing import (
     sanitize_shared_links,
 )
-from deepmd.pt_expt.utils.contact_clamp import (
+from deepmd.pt_expt.neighbor.contact_clamp import (
     require_checkpoint_contact_records,
 )
 

@@ -7,7 +7,13 @@
 #include <limits>
 
 #include "atom.h"
+#ifdef LMP_KOKKOS
+#include "atom_kokkos.h"
+#include "atom_masks.h"
+#endif
+#include "citeme.h"
 #include "comm.h"
+#include "deepmd_citations.h"
 #include "neighbor.h"
 #include "update.h"
 #include "utils.h"
@@ -15,6 +21,16 @@
 using namespace LAMMPS_NS;
 
 namespace {
+// Unknown keys from a newer archive do not affect model compatibility.
+void cite(CiteMe* citeme, const std::string& key) {
+  for (const auto& entry : citations) {
+    if (key == entry.key) {
+      citeme->add(entry.text);
+      return;
+    }
+  }
+}
+
 // Width of a column of the output file.
 constexpr int kColumn = 18;
 
@@ -38,6 +54,14 @@ void reduce_deviation(const std::vector<double>& deviation,
   reduced[2] /= static_cast<double>(natoms);
 }
 }  // namespace
+
+void LAMMPS_NS::cite_model(CiteMe* citeme,
+                           const std::vector<std::string>& keys) {
+  cite(citeme, software_key);
+  for (const auto& key : keys) {
+    cite(citeme, key);
+  }
+}
 
 ModelDeviation::ModelDeviation(LAMMPS* lmp)
     : Pointers(lmp),
@@ -67,7 +91,6 @@ void ModelDeviation::reset() {
 int ModelDeviation::parse(int narg,
                           char** arg,
                           int iarg,
-                          double ener_unit_cvt_factor,
                           bool (*is_key)(const std::string&)) {
   const std::string word(arg[iarg]);
   if (word == "atomic") {
@@ -92,12 +115,10 @@ int ModelDeviation::parse(int narg,
     out_file = arg[iarg + 1];
   } else if (word == "relative") {
     out_rel = true;
-    eps =
-        utils::numeric(FLERR, arg[iarg + 1], false, lmp) / ener_unit_cvt_factor;
+    eps = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
   } else {
     out_rel_v = true;
-    eps_v =
-        utils::numeric(FLERR, arg[iarg + 1], false, lmp) / ener_unit_cvt_factor;
+    eps_v = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
   }
   return 2;
 }
@@ -111,6 +132,9 @@ void ModelDeviation::setup(int nmodels_,
   magnetic = magnetic_;
   ener_unit = ener_unit_cvt_factor;
   force_unit = force_unit_cvt_factor;
+  // The denominators use model units. Virial per atom has units of energy.
+  eps /= force_unit;
+  eps_v /= ener_unit;
   rows_.clear();
   virials.assign(9 * static_cast<std::size_t>(nmodels), 0.0);
   if (fp.is_open()) {
@@ -118,6 +142,12 @@ void ModelDeviation::setup(int nmodels_,
   }
   if (comm->me != 0 || nmodels < 2 || out_freq == 0) {
     return;
+  }
+  if (lmp->citeme) {
+    cite(lmp->citeme, "Zhang_PhysRevMater_2019_v3_p23804");
+    if (out_each || out_rel || out_rel_v) {
+      cite(lmp->citeme, "Zeng_EnergyFuels_2021_v35_p762");
+    }
   }
   if (append) {
     fp.open(out_file, std::ofstream::out | std::ofstream::app);
@@ -151,9 +181,8 @@ bool ModelDeviation::due() const {
 }
 
 int ModelDeviation::ensemble_ago() {
-  // The count of neighbor builds identifies the list in use within a run;
-  // unlike the step of the last build, it does not repeat after a reset of
-  // the step, and start_run() forgets it when a run restarts the count.
+  // The build counter, unlike the step of the last build, survives a
+  // timestep reset. A compact-list invalidation clears evaluated_builds.
   const int ago = evaluated_builds == neighbor->ncalls ? neighbor->ago : 0;
   evaluated_builds = neighbor->ncalls;
   return ago;
@@ -180,17 +209,13 @@ void ModelDeviation::store(int model,
   std::copy(virial.begin(), virial.begin() + 9, virials.begin() + 9 * model);
 }
 
-int ModelDeviation::pack_reverse(int n, int first, double* buf) const {
-  const auto begin = rows_.begin() + static_cast<std::size_t>(first) * width();
-  std::copy(begin, begin + static_cast<std::size_t>(n) * width(), buf);
-  return n * width();
-}
-
-void ModelDeviation::unpack_reverse(int n, const int* list, const double* buf) {
-  for (int ii = 0; ii < n; ++ii) {
-    double* row = rows_.data() + static_cast<std::size_t>(list[ii]) * width();
-    for (int kk = 0; kk < width(); ++kk) {
-      row[kk] += buf[ii * width() + kk];
+void ModelDeviation::driving_forces(std::vector<double>& force,
+                                    std::vector<double>& force_mag) const {
+  for (std::size_t i = 0; i < static_cast<std::size_t>(atom->nlocal); ++i) {
+    const double* row = rows_.data() + i * width();
+    std::copy_n(row, 3, force.data() + 3 * i);
+    if (magnetic) {
+      std::copy_n(row + 3, 3, force_mag.data() + 3 * i);
     }
   }
 }
@@ -288,6 +313,11 @@ void ModelDeviation::write() {
 
   // === Step 3. Force deviation of every atom, in tag order ===
   if (out_each) {
+#ifdef LMP_KOKKOS
+    if (atomKK) {
+      atomKK->sync(Host, TAG_MASK);
+    }
+#endif
     const int nprocs = comm->nprocs;
     std::vector<int> counts(nprocs), displacements(nprocs, 0);
     MPI_Gather(&nlocal, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, world);

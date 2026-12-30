@@ -25,6 +25,15 @@ from packaging.version import (
     Version,
 )
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.group import (
+    epoch_pass_length,
+)
+from deepmd.dpmodel.batch import (
+    normalize_training_batch,
+)
 from deepmd.dpmodel.loss.ener import (
     EnergyLoss,
 )
@@ -34,21 +43,14 @@ from deepmd.dpmodel.loss.ener_spin import (
 from deepmd.dpmodel.loss.property import (
     PropertyLoss,
 )
+from deepmd.dpmodel.neighbor.graph.graph import (
+    frame_id_from_n_node,
+)
 from deepmd.dpmodel.train.data import (
     next_training_batch,
 )
 from deepmd.dpmodel.train.sharding import (
     ShardingPolicy,
-)
-from deepmd.dpmodel.utils.batch import (
-    normalize_batch,
-)
-from deepmd.dpmodel.utils.dist_check import (
-    pair_margin_frame_mask,
-    select_frames,
-)
-from deepmd.dpmodel.utils.neighbor_graph.graph import (
-    frame_id_from_n_node,
 )
 from deepmd.jax.env import (
     OptState,
@@ -58,9 +60,6 @@ from deepmd.jax.env import (
 )
 from deepmd.jax.utils.graph_batch import (
     atomic_batch_keys,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 log = logging.getLogger(__name__)
@@ -168,11 +167,13 @@ class DistributedTraining:
             return self.replicated
         return NamedSharding(self.mesh, PartitionSpec(*([None] * axis), "data"))
 
+    def _device_groups(self, batches: int) -> int:
+        """Count updates with one batch per local device."""
+        return (batches + self.device_count - 1) // self.device_count
+
     def epoch_length(self, data: Any) -> int:
-        """Return updates per sampler pass at one original batch per device."""
-        return (
-            data.get_batch_pass_length() + self.device_count - 1
-        ) // self.device_count
+        """Return scheduled updates using nominal batches before copy expansion."""
+        return self._device_groups(epoch_pass_length(data))
 
     def get_batch_group(
         self, data: Any, *, task_key: str, filter_enabled: bool = False
@@ -213,24 +214,23 @@ class DistributedTraining:
                     data, filter_enabled=filter_enabled, task_key=task_key
                 ),
             )
-        attempts = max(self.epoch_length(data), 1) if filter_enabled else 1
+        attempts = (
+            max(self._device_groups(data.get_batch_pass_length()), 1)
+            if filter_enabled
+            else 1
+        )
         for _ in range(attempts):
-            raw_batches = tuple(data.get_batch() for _ in range(self.device_count))
-            batches = tuple(normalize_batch(batch) for batch in raw_batches)
-            masks = tuple(
-                pair_margin_frame_mask(
-                    batch, getattr(raw, "pair_filter_enabled", filter_enabled)
+            # Consume the entire group even if an earlier device has no
+            # accepted frames, keeping the next group on its sampler boundary.
+            batches = []
+            for _ in range(self.device_count):
+                batch = normalize_training_batch(
+                    data.get_batch(), filter_enabled=filter_enabled
                 )
-                for raw, batch in zip(raw_batches, batches, strict=True)
-            )
-            if any(mask is not None and not mask.any() for mask in masks):
-                continue
-            return tuple(
-                select_frames(batch, mask)
-                if mask is not None and not mask.all()
-                else batch
-                for batch, mask in zip(batches, masks, strict=True)
-            )
+                if batch is not None:
+                    batches.append(batch)
+            if len(batches) == self.device_count:
+                return tuple(batches)
         raise RuntimeError(
             f"No globally valid training batch group for task {task_key!r} was found "
             f"within {attempts} attempts. Every device batch must retain at least one "
@@ -359,7 +359,7 @@ class DistributedTraining:
         Notes
         -----
         ``data_group`` assigns every physical frame to its original input
-        batch. ``group_find_*`` retains each batch's label availability.
+        batch. Per-frame availability masks identify labels within each group.
         Padding frames have group ``-1``. Ungrouped batches retain the shared
         loss's ordinary global-array reduction, including validation batches.
         Diagnostic metrics come from logical device zero, matching PyTorch's
@@ -368,7 +368,7 @@ class DistributedTraining:
         if "data_group" not in label_dict:
             return loss(learning_rate, natoms, model_dict, label_dict, mae=mae)
         if not isinstance(loss, (EnergyLoss, EnergySpinLoss, PropertyLoss)) or (
-            isinstance(loss, EnergyLoss) and (loss.has_h or loss.has_gf)
+            isinstance(loss, EnergyLoss) and not loss.supports_ragged_batches
         ):
             raise NotImplementedError(
                 "Grouped JAX data-parallel losses support energy, native-spin "
@@ -386,11 +386,6 @@ class DistributedTraining:
             node_group = groups[frame_id]
         else:
             node_group = jnp.broadcast_to(groups[:, None], atom_mask.shape)
-        availability = {
-            key.removeprefix("group_"): value
-            for key, value in label_dict.items()
-            if key.startswith("group_find_")
-        }
 
         def local_loss(group: Any) -> tuple[Any, dict[str, Any]]:
             membership = node_group == group
@@ -403,9 +398,6 @@ class DistributedTraining:
                 )
             local_labels = dict(label_dict)
             local_labels["frame_mask"] = frame_mask & (groups == group)
-            local_labels.update(
-                {key: value[group] for key, value in availability.items()}
-            )
             return loss(learning_rate, natoms, local_model, local_labels, mae=mae)
 
         values, metrics = jax.vmap(local_loss)(
@@ -471,8 +463,6 @@ class DistributedTraining:
             for key, value in values.items():
                 if value is None:
                     result[key] = None
-                elif key.startswith("find_"):
-                    result[key] = bool(value)
                 else:
                     sharding = (
                         self.data_sharding(axes[key])
@@ -538,11 +528,7 @@ class DistributedTraining:
             input_axes[key] = axis
         label_axes = {}
         for key, value in labels.items():
-            if (
-                value is None
-                or key.startswith(("find_", "group_find_"))
-                or getattr(value, "ndim", 0) == 0
-            ):
+            if value is None or getattr(value, "ndim", 0) == 0:
                 continue
             capacity = node_capacity if key in atomic_keys else frame_capacity
             labels[key] = _pad_axis(
@@ -561,11 +547,7 @@ class DistributedTraining:
         input_axes, label_axes = {}, {}
         for values, axes in ((inputs, input_axes), (labels, label_axes)):
             for key, value in values.items():
-                if (
-                    value is None
-                    or key.startswith(("find_", "group_find_"))
-                    or getattr(value, "ndim", 0) == 0
-                ):
+                if value is None or getattr(value, "ndim", 0) == 0:
                     continue
                 if value.shape[0] != nframes:
                     continue

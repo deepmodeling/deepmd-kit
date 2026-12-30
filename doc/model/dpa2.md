@@ -91,31 +91,44 @@ Model compression is supported when {ref}`repinit/tebd_input_mode <model[standar
 - If `repinit/attn_layer` is not `0`, only the type embedding tables are compressed and the geometric attention layers remain as neural networks.
 
 An example is given in `examples/water/dpa2/input_torch_compressible.json`.
-The performance improvement will be limited if other parts are more expensive.
+For PyTorch Exportable, compression stores the tables in the model file.
+The exported DPA-2 program still evaluates the original network.
 
-## Graph-native inference route (pt_expt) {{ pytorch_icon }}
+## Neighbor selection in PyTorch Exportable {{ pytorch_icon }}
 
-In the pt_expt backend, a graph-eligible DPA-2 descriptor (`repinit/use_three_body` `false` -- the three-body sub-block is not graph-eligible -- and not compressed) can be frozen through a NeighborGraph-native inference path instead of the legacy dense neighbor-list path:
+For an uncompressed DPA-2 energy model without spin, PyTorch Exportable
+defaults to a graph for training, checkpoint inference and freezing when
+`repinit.use_three_body` is `false`, `repinit.tebd_input_mode` is
+`"concat"` or `"strip"`, and `set_davg_zero` is `true` in both `repinit`
+and `repformer`. The `input_torch_medium.json` example enables three-body
+interactions and uses a fixed-size neighbor list.
+
+The graph includes every neighbor inside each block's cutoff. The
+`repformer` block still uses `nsel` to normalize smooth attention as
+neighbors cross the cutoff. A fixed-size list keeps at most `nsel`
+neighbors per atom in each block. If either block exceeds its limit,
+truncation can change energies, forces and virials.
+
+When comparing the two formats, use the total virial. The per-atom
+contributions can differ even for identical neighborhoods.
+
+On CPU and CUDA, the default `--lower-kind auto` selects the graph when
+available. Without a filename extension, the command writes `model.pt2` for
+a graph and `model.pte` for a fixed-size list.
 
 ```bash
-dp --pt-expt freeze -o model.pt2 --lower-kind graph
+dp --pt-expt freeze -c model.ckpt.pt -o model
 ```
 
-As with DPA-1's graph path (see [Difference among different backends](train-se-atten.md#difference-among-different-backends)), the graph route considers all neighbors within the cutoff rather than a fixed, padded selection, so its numeric result can differ slightly (down to the AOTInductor floating-point noise floor at non-binding `sel`, larger if `sel` is binding) from the dense/`nlist` path.
+Use `--lower-kind graph` to require a graph or `--lower-kind nlist` to
+select a fixed-size list even when a graph is available. For example, to
+use a fixed-size list with LAMMPS, specify the `.pt2` extension.
 
-> [!NOTE]
-> **Default route change in pt_expt (eager & training).** For a graph-eligible DPA-2 descriptor, the pt_expt backend now defaults to the carry-all graph route not only for `--lower-kind graph` freezing but also in **eager inference/evaluation and in (compiled) training** (`neighbor_graph_method=None` resolves to the graph). This changes the numerical behavior of existing pt_expt configurations relative to the dense neighbor-list route (by the amounts described above — negligible at non-binding `sel`). The other backends (dpmodel/PyTorch-TorchScript/Paddle/TensorFlow/JAX) are unaffected: they keep the dense route as their only path.
->
-> To retain the legacy dense route on pt_expt:
->
-> - **Inference / evaluation:** pass `neighbor_graph_method="legacy"` to `forward_common` / `call_common` (forces the dense neighbor-list path).
-> - **Training:** call `model.atomic_model.descriptor.disable_graph_lower()` on the constructed model before training. This flips `uses_graph_lower()` to `False`, which both the eager forward and the compiled-training lower honor, so both run the dense route consistently (the same mechanism the spin model uses to stay on the dense path). A first-class training-config knob for this is planned as a follow-up.
+```bash
+dp --pt-expt freeze -c model.ckpt.pt -o model.pt2 --lower-kind nlist
+```
 
-> [!NOTE]
-> **Smoothness at the cutoff.** The graph route is exactly smooth at the cutoff, like the dense path. The non-attention channels (environment matrix, switch envelope, convolution, drrd/grrg, g1g1, symmetrization) are smooth by construction. The repformer *attention* channels (`update_g1_has_attn`, `update_g2_has_attn`) additionally use a fixed-phantom-count softmax: the dense smooth-attention denominator keeps exactly `sel − n_real` padding terms at $e^{-\mathrm{attnw\_shift}}$ (a geometry-independent count); the graph kernels reproduce this by excluding masked pairs from the softmax and adding $\max(\mathrm{sel} - n_\mathrm{real}, 0)$ phantom denominator terms per center. An edge entering the cutoff sphere does so at logit $-\mathrm{attnw\_shift}$ exactly while the phantom count drops by one, so the swap is value-preserving and the energy/force are continuous (verified at the float64 noise floor, $\lesssim 10^{-13}$). This also makes the carry-all graph attention agree with the dense attention term-for-term at non-binding `sel`. The only residual $e^{-20}$-scale discontinuity remains for a center with `sel` or more *real* neighbors within the block cutoff — a regime where the dense path itself suffers a far larger discontinuity from truncating a real neighbor, i.e. where `sel` is misconfigured.
-
-DPA-2's repformer block performs message passing (per-layer neighbor feature aggregation), so a graph-frozen `.pt2` archive additionally embeds a with-comm AOTInductor artifact. Multi-rank LAMMPS runs dispatch to this artifact and drive an MPI ghost-atom exchange (`border_op`) once per repformer layer, instead of folding ghosts onto local owners as the non-message-passing (e.g. DPA-1) graph path does. `.pt2` archives frozen with `--lower-kind graph` before this artifact was introduced do not carry it and must be re-frozen to support multi-rank inference.
-
-Per-atom virial on the graph route uses a different (but equally valid) decomposition than the dense path: each edge's full bond-virial contribution is assigned to its source (neighbor) atom, whereas the dense path's autograd-based per-atom decomposition distributes message-passing contributions across atoms differently. For non-message-passing descriptors the two conventions coincide; for DPA-2 they differ elementwise. Only the *total* virial (summed over all atoms) is convention-independent between the two paths; per-atom virial values from the graph and dense routes should not be compared directly.
-
-Multi-rank message-passing inference on the graph route requires every MPI rank to own or ghost at least one atom -- a rank with zero atoms in both categories raises an error rather than silently desynchronizing the collective per-layer ghost exchange. For a graph-eligible DPA-2 descriptor, `deepmd` freezes through the graph route only: `--lower-kind nlist` is overridden to `graph` for such models, so a dense artifact is not selectable for the same model. Pick a domain decomposition that keeps every rank non-empty, or configure the model so it is not graph-eligible if you need the dense route.
+For multi-rank LAMMPS, freeze to `.pt2` without `--single-rank` so the model
+can exchange atomic features between ranks. With graph input, choose a
+domain decomposition in which each rank has at least one owned or ghost
+atom.

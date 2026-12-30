@@ -6,7 +6,7 @@ import numpy as np
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.learning_rate import (
+from deepmd.dpmodel.train.learning_rate import (
     BaseLR,
     LearningRateCosine,
     LearningRateExp,

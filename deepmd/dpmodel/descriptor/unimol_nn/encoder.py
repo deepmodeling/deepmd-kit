@@ -35,11 +35,11 @@ import array_api_compat
 from deepmd.dpmodel.common import (
     NativeOP,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     LayerNorm,
     NativeLayer,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 

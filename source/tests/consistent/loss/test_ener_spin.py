@@ -30,13 +30,9 @@ from .common import (
 if INSTALLED_PT:
     from deepmd.pt.loss.ener_spin import EnergySpinLoss as EnerSpinLossPT
     from deepmd.pt.utils.utils import to_numpy_array as torch_to_numpy
-    from deepmd.pt.utils.utils import to_torch_tensor as numpy_to_torch
+    from deepmd.pt_expt.runtime.tensor import to_torch_tensor as numpy_to_torch
 else:
     EnerSpinLossPT = None
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.loss.ener_spin import EnergySpinLoss as EnerSpinLossPTExpt
-else:
-    EnerSpinLossPTExpt = None
 if INSTALLED_JAX:
     from deepmd.jax.env import (
         jnp,
@@ -85,7 +81,7 @@ class TestEnerSpin(CommonTest, LossTest, unittest.TestCase):
     dp_class = EnerSpinLossDP
     tf2_class = EnerSpinLossDP
     pt_class = EnerSpinLossPT
-    pt_expt_class = EnerSpinLossPTExpt
+    pt_expt_class = EnerSpinLossDP
     jax_class = EnerSpinLossDP
     array_api_strict_class = EnerSpinLossDP
     args = loss_ener_spin()

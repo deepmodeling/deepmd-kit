@@ -130,21 +130,13 @@ required: `channels` in `{8, 16, 32, 64, 128}`, `lmax` in
 
 ## Freeze, compress, and test
 
-Choose the inference policy before export. The three values below are captured
-in the archive rather than re-evaluated when LAMMPS loads it. For
-molecular-dynamics production, a conservative accelerated policy is:
+CUDA export automatically selects level 2 acceleration. Choose the inference
+precision before export. For molecular dynamics, use the following settings
+and validate any reduced-precision settings against the target system.
 
 ```bash
-export DP_CUDA_INFER=1
 export DP_TF32_INFER=0
 export DP_AMP_INFER=0
-```
-
-CUDA-host exports of DPA4C graph and canonical lowers select level 2, including
-when `DP_CUDA_INFER` is `0` or `1`. Validate more aggressive precision settings
-against the target system.
-
-```bash
 dp --pt-expt freeze -c model.ckpt.pt -o frozen_model --lower-kind graph
 dp --pt-expt compress -i frozen_model.pt2 -o compressed_model.pt2
 dp test -m compressed_model.pt2 -s /path/to/test_system -n 30

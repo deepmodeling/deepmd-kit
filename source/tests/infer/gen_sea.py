@@ -13,12 +13,13 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
 )
 
 
 def main():
+    prepare_runtime()
+
     import json
 
     import torch
@@ -26,13 +27,9 @@ def main():
     from deepmd.pt.model.model import (
         get_model,
     )
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file,
     )
-
-    # Load custom ops after deepmd.pt import to avoid double registration
-    load_custom_ops()
-    ensure_inductor_compiler()
 
     base_dir = os.path.dirname(__file__)
     pth_path = os.path.join(base_dir, "deeppot_sea.pth")
@@ -84,17 +81,13 @@ def _patch_no_atomic_virial(pt2_path: str) -> None:
     import json
     import zipfile
 
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.archive import (
         PT2_EXTRA_PREFIX,
     )
 
     metadata_name = PT2_EXTRA_PREFIX + "metadata.json"
     tmp_path = pt2_path + ".tmp"
-    # PyTorch .pt2 archives use ZIP_STORED (uncompressed) so that the C++
-    # reader (read_zip_entry in commonPTExpt.h) and torch's mmap-based
-    # tensor loader can read entries without decompression.  Preserve
-    # that on rewrite — using ZIP_DEFLATED would yield bytes the C++
-    # reader treats as raw, resulting in JSON parse errors.
+    # Keep mapped tensor records uncompressed.
     with zipfile.ZipFile(pt2_path, "r") as src:
         names = src.namelist()
         meta = json.loads(src.read(metadata_name).decode("utf-8"))

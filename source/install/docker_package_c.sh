@@ -7,7 +7,8 @@ PYTORCH_DEPENDENCY_GROUP=${PYTORCH_DEPENDENCY_GROUP:-pin_pytorch_cpu}
 PYTORCH_TORCH_BACKEND=${PYTORCH_TORCH_BACKEND:-cpu}
 TENSORFLOW_DEPENDENCY_GROUP=${TENSORFLOW_DEPENDENCY_GROUP:-pin_tensorflow_cpu}
 
-docker run --rm -v "${SCRIPT_PATH}/../..":/root/deepmd-kit -w /root/deepmd-kit \
+. "${SCRIPT_PATH}/build_parallel.sh"
+docker run --rm -e CMAKE_BUILD_PARALLEL_LEVEL -v "${SCRIPT_PATH}/../..":/root/deepmd-kit -w /root/deepmd-kit \
 	-e CIBUILDWHEEL="${CIBUILDWHEEL:-1}" \
 	-e ENABLE_PYTORCH="${ENABLE_PYTORCH:-FALSE}" \
 	-e MANYLINUX_CUDA_IMAGE="${MANYLINUX_CUDA_IMAGE}" \

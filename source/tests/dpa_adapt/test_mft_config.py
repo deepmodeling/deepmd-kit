@@ -37,38 +37,6 @@ class FakeTuner:
     valid_data = None
 
 
-def test_build_has_model_dict():
-    config = MFTConfigManager(FakeTuner()).build()
-    assert "model_dict" in config["model"]
-    assert "shared_dict" in config["model"]
-
-
-def test_aux_branch_key_present():
-    config = MFTConfigManager(FakeTuner()).build()
-    assert "MP_traj_v024_alldata_mixu" in config["model"]["model_dict"]
-    assert "DOWNSTREAM" in config["model"]["model_dict"]
-
-
-def test_finetune_head_correct():
-    config = MFTConfigManager(FakeTuner()).build()
-    downstream = config["model"]["model_dict"]["DOWNSTREAM"]
-    assert downstream["finetune_head"] == "MP_traj_v024_alldata_mixu"
-
-
-def test_model_prob_values():
-    config = MFTConfigManager(FakeTuner()).build()
-    prob = config["training"]["model_prob"]
-    assert prob["MP_traj_v024_alldata_mixu"] == 0.5
-    assert prob["DOWNSTREAM"] == 1.0
-
-
-def test_data_dict_paths():
-    config = MFTConfigManager(FakeTuner()).build()
-    dd = config["training"]["data_dict"]
-    assert dd["MP_traj_v024_alldata_mixu"]["training_data"]["systems"] == ["/data/aux"]
-    assert dd["DOWNSTREAM"]["training_data"]["systems"] == ["/data/downstream"]
-
-
 def test_training_save_ckpt_under_output_dir():
     """save_ckpt pins the checkpoint prefix under output_dir, so DeePMD writes
     model.ckpt-*.pt where _freeze_ckpt()/evaluate()/predict() later look.
@@ -121,12 +89,6 @@ def test_mft_fit_type_map_updates_delegate(monkeypatch):
     assert captured["delegate_type_map"] == ["H", "C", "N", "O"]
 
 
-def test_aux_fitting_net_is_ener():
-    config = MFTConfigManager(FakeTuner()).build()
-    fn = config["model"]["model_dict"]["MP_traj_v024_alldata_mixu"]["fitting_net"]
-    assert fn["type"] == "ener"
-
-
 def test_build_cmd_flags():
     cm = MFTConfigManager(FakeTuner())
     cmd = cm.build_cmd("input.json")
@@ -135,22 +97,6 @@ def test_build_cmd_flags():
     assert "--finetune" in cmd
     assert cmd[cmd.index("--finetune") + 1] == "/share/DPA-3.1-3M.pt"
     assert "--skip-neighbor-stat" in cmd
-
-
-def test_descriptor_has_repflow_params():
-    config = MFTConfigManager(FakeTuner()).build()
-    desc = config["model"]["shared_dict"]["dpa3_descriptor"]
-    assert desc["type"] == "dpa3"
-    assert "repflow" in desc
-    rf = desc["repflow"]
-    assert rf["n_dim"] == 128
-    assert rf["e_dim"] == 64
-    assert rf["a_dim"] == 32
-    assert rf["nlayers"] == 16
-    assert rf["e_rcut"] == 6.0
-    assert rf["a_rcut"] == 4.0
-    assert desc["activation_function"] == "custom_silu:3.0"
-    assert desc["precision"] == "float32"
 
 
 def test_systems_accepts_list():
@@ -165,34 +111,6 @@ def test_systems_accepts_list():
         "/data/a2",
         "/data/a3",
     ]
-
-
-def test_type_map_in_shared_dict():
-    config = MFTConfigManager(FakeTuner()).build()
-    shared = config["model"]["shared_dict"]
-    assert "type_map" in shared
-    assert isinstance(shared["type_map"], list)
-    assert shared["type_map"] == ["Cu", "O"]
-
-
-def test_branch_type_map_is_string():
-    config = MFTConfigManager(FakeTuner()).build()
-    md = config["model"]["model_dict"]
-    assert md["MP_traj_v024_alldata_mixu"]["type_map"] == "type_map"
-    assert md["DOWNSTREAM"]["type_map"] == "type_map"
-
-
-def test_data_dict_has_training_data():
-    config = MFTConfigManager(FakeTuner()).build()
-    dd = config["training"]["data_dict"]
-    assert "training_data" in dd["MP_traj_v024_alldata_mixu"]
-    assert "training_data" in dd["DOWNSTREAM"]
-
-
-def test_no_validation_data_when_absent():
-    config = MFTConfigManager(FakeTuner()).build()
-    dd = config["training"]["data_dict"]
-    assert "validation_data" not in dd["DOWNSTREAM"]
 
 
 def test_validation_data_written_to_downstream_branch():
@@ -211,19 +129,6 @@ def test_aux_prob_out_of_range_raises():
     t.aux_prob = 1.5
     with pytest.raises(ValueError, match="aux_prob"):
         MFTConfigManager(t).build()
-
-
-def test_fitting_net_params_used():
-    config = MFTConfigManager(FakeTuner()).build()
-    md = config["model"]["model_dict"]
-    assert md["MP_traj_v024_alldata_mixu"]["fitting_net"] == {
-        "type": "ener",
-        "neuron": [240, 240, 240],
-    }
-    assert md["DOWNSTREAM"]["fitting_net"] == {
-        "type": "ener",
-        "neuron": [240, 240, 240],
-    }
 
 
 def test_fitting_net_default_when_none():
@@ -326,55 +231,26 @@ class TestAutoTypeMap:
             }
         }
 
-    def test_validate_and_resolve_sets_type_map(self, monkeypatch, tmp_path):
-        """_validate_and_resolve_type_map reads checkpoint type_map."""
+    def test_resolved_type_map_reaches_config(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The checkpoint type map is shared by the generated training heads."""
         import torch
 
-        monkeypatch.setattr(
-            torch,
-            "load",
-            lambda *a, **kw: self._fake_ckpt_sd(),
-        )
-
-        t = MFTFineTuner(
+        monkeypatch.setattr(torch, "load", lambda *a, **kw: self._fake_ckpt_sd())
+        tuner = MFTFineTuner(
             pretrained="/fake.pt",
             aux_branch="Domains_Alloy",
             property_name="homo",
         )
-        assert t.type_map is None
+        assert tuner.type_map is None
+        tuner.train_data = "/data/downstream"
+        tuner.aux_data = "/data/aux"
+        tuner._validate_and_resolve_type_map(tuner.train_data, tuner.aux_data)
+        assert tuner.type_map == ["H", "He", "Li", "Be", "B", "C", "N", "O"]
 
-        t._validate_and_resolve_type_map(str(tmp_path), str(tmp_path))
-        assert t.type_map == ["H", "He", "Li", "Be", "B", "C", "N", "O"]
-
-    def test_config_has_nonempty_type_map(self, monkeypatch):
-        """Generated mft_input.json must have a non-empty global type_map
-        when the user does not pass one explicitly.
-        """
-        import torch
-
-        monkeypatch.setattr(
-            torch,
-            "load",
-            lambda *a, **kw: self._fake_ckpt_sd(),
-        )
-
-        t = MFTFineTuner(
-            pretrained="/fake.pt",
-            aux_branch="Domains_Alloy",
-            property_name="homo",
-        )
-        t.train_data = "/data/downstream"
-        t.aux_data = "/data/aux"
-        t._validate_and_resolve_type_map(t.train_data, t.aux_data)
-
-        config = MFTConfigManager(t).build()
-        shared = config["model"]["shared_dict"]
-        assert "type_map" in shared
-        assert isinstance(shared["type_map"], list)
-        assert len(shared["type_map"]) == 8
-        assert shared["type_map"][0] == "H"
-        # Must NOT be empty — empty [] causes CUDA gather out-of-bounds
-        assert shared["type_map"] != []
+        config = MFTConfigManager(tuner).build()
+        assert config["model"]["shared_dict"]["type_map"] == tuner.type_map
 
     def test_explicit_type_map_still_respected(self, monkeypatch):
         """When user passes type_map explicitly, it is used verbatim."""

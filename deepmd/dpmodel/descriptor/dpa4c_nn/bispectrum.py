@@ -17,7 +17,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils.lebedev import (
+from deepmd.dpmodel.math.lebedev import (
     load_lebedev_rule,
 )
 

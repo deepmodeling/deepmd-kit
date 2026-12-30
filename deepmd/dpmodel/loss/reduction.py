@@ -1,68 +1,32 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Shared masked reduction idioms for the loss modules.
+"""Label availability and reductions for frame, atom and pair objectives.
 
-These helpers factor out the reduction patterns every loss term needs once a
-per-atom mask marks which rows of a batch are real. They are written with
-``array_api_compat`` so both the dpmodel (numpy/jax/...) loss backend and the
-PyTorch loss backend can call them: the PyTorch backend passes torch tensors
-and ``array_api_compat`` dispatches to the torch namespace, preserving
-autograd.
+Optional labels carry a scalar availability flag for a homogeneous batch or
+a boolean vector for a mixed batch. A term requiring several labels uses
+their intersection, restricted to real frames. Each objective keeps its own
+count. Missing data is masked before nonlinear operations so placeholders
+cannot affect values or gradients.
 
-Reduction convention
---------------------
-A batch may hold frames of unequal atom count, padded to a common width. Each
-term must therefore decide how one frame's aggregate error weighs against
-another's, and the answer differs by term because frames do not carry equally
-many labels:
+* Frame labels (energy, virial, generalized force) have a fixed component
+  count. Each valid frame contributes one component mean.
+* Atomic labels (force, atomic energy, local spectra and tensors) are pooled
+  across frames. For ``d`` components per site and frame sums ``S_f``, the
+  denominator is ``d * sum_f(N_f)``. Averaging individual frame means would
+  instead overweight atoms in smaller frames. The conventions coincide when
+  all frame sizes agree.
+* A Cartesian Hessian labels pairs of atoms. Each matrix is normalized by
+  its own number of entries before averaging over frames, avoiding a
+  quadratic dependence of the frame weight on its size.
 
-- **Per-atom terms** (force, atomic energy, atomic prefactor force, dos,
-  tensor) carry a number of labels proportional to the frame's atom count.
-  :func:`masked_atom_mean` pools them: it divides the summed contribution of
-  the whole batch by the batch's total label count, so every real label counts
-  once and a frame's weight is proportional to its atom count.
-- **Frame-level terms** (energy, virial) carry a fixed number of labels per
-  frame. Pooling and averaging over frames coincide there, so
-  :func:`per_frame_component_mean` reduces per frame and leaves the frame axis
-  to the caller, which applies the extensive ``1 / natoms`` weighting.
-- **Pair terms** (Hessian) describe one response matrix per frame. Their
-  component count grows quadratically with atom count, so
-  :func:`masked_pair_mean` normalizes each matrix before averaging frames;
-  otherwise a large structure would dominate a batch quadratically.
-
-Pooling is what keeps a frame's weight independent of the company it keeps.
-The alternative -- averaging each frame's own per-label mean -- gives every
-frame the same weight whatever its size, which makes a label in a small frame
-count for more than one in a large frame, by the ratio of their atom counts.
-
-Writing ``S_f`` for the summed contribution of frame ``f``, ``k`` for the
-number of frames and ``d`` for the labels each of them carries, the two
-coincide whenever that count is common to the batch:
-
-    sum_f(S_f) / (k * d)  ==  (1 / k) * sum_f(S_f / d)
-
-so a batch of uniform atom count needs no special case anywhere in this
-module, and the choice between the two is unobservable there. They part
-company only where a batch holds frames of differing real atom count, which
-arises in exactly two places:
-
-- ``mix:N`` LMDB batching, which packs frames of differing atom count by
-  construction.
-- ``mixed_type`` npy data whose ``real_atom_types.npy`` spends a different
-  number of ``-1`` rows on different frames of one system. The format permits
-  this and the documentation describes it as the way to merge frames of
-  unequal atom count, but a system written by dpdata pads every frame equally
-  and is therefore unaffected.
-
-The TensorFlow backend reaches neither case: it drops ``real_natoms_vec``
-before the feed dict and normalizes by the padded width throughout.
-
-Each helper implements ONLY the masked branch. The unmasked branch of each
-caller is a plain mean over the whole batch, which pools by construction, so
-both branches express the same convention.
+The Array API implementation preserves device placement and differentiation.
 """
 
+from collections.abc import (
+    Mapping,
+)
 from typing import (
     Any,
+    cast,
 )
 
 import array_api_compat
@@ -70,24 +34,144 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
 )
+from deepmd.dpmodel.neighbor.graph.graph import (
+    frame_id_from_n_node,
+)
+from deepmd.dpmodel.neighbor.graph.segment import (
+    segment_sum,
+)
 
 
-def masked_frame_mean(elem: Array, frame_mask: Array | None = None) -> Array:
-    """Average frame contributions without counting static padding frames.
+def _as_mask(value: Array | float) -> Array | bool:
+    if isinstance(value, (int, float)) or (
+        array_api_compat.is_numpy_array(value) and value.ndim == 0
+    ):
+        return bool(value)
+    xp = array_api_compat.array_namespace(value)
+    return xp.astype(value, xp.bool, copy=False)
 
-    ``frame_mask`` has shape (nf,) and distinguishes physical frames from
-    graph-capacity padding. Every real frame has equal weight, independently
-    of its atom count. With no mask, the ordinary element mean is returned.
+
+def label_frames(labels: Mapping[str, Any], *keys: str) -> Array | bool:
+    """Intersect available labels and real frames for one loss term.
+
+    Homogeneous batches keep a scalar flag. A mixed field or a frame mask
+    produces a boolean array with shape (nf,). The intersection is taken
+    before reducing over frames, since dependent labels must occur together.
+    """
+    mask = labels.get("frame_mask")
+    if mask is not None:
+        mask = _as_mask(mask)
+    for key in keys:
+        found = _as_mask(labels.get("find_" + key, False))
+        mask = found if mask is None else mask & found
+    return True if mask is None else mask
+
+
+def has_labels(frames: Array | bool) -> Array | bool:
+    """Return a scalar availability flag on the original device."""
+    if getattr(frames, "ndim", 0) == 0:
+        return frames
+    return array_api_compat.array_namespace(frames).any(frames)
+
+
+def frame_atom_counts(
+    model: Mapping[str, Array], dtype: Any, frame_id: Array | None = None
+) -> Array | None:
+    """Count included sites per frame, or return None for a uniform dense batch."""
+    mask = model.get("mask")
+    n_node = model.get("n_node")
+    if mask is None:
+        if n_node is None:
+            return None
+        xp = array_api_compat.array_namespace(n_node)
+        return xp.astype(n_node, dtype, copy=False)
+    xp = array_api_compat.array_namespace(mask)
+    included = xp.astype(mask, dtype, copy=False)
+    if n_node is None:
+        return xp.sum(included, axis=-1)
+    if frame_id is None:
+        frame_id = frame_id_from_n_node(n_node, n_total=mask.shape[0])
+    return segment_sum(xp.reshape(included, (-1,)), frame_id, n_node.shape[0])
+
+
+def label_atoms(
+    frames: Array | bool,
+    mask: Array | None,
+    natoms: int,
+    frame_id: Array | None = None,
+) -> Array | bool:
+    """Map frame availability to the flat node axis and intersect site validity.
+
+    A rectangular frame occupies ``natoms`` consecutive rows. In a ragged
+    batch each row carries the index of its source frame in ``frame_id``.
+    Homogeneous labels require neither a gather nor an expanded frame mask.
+    """
+    nodes = frames
+    if getattr(frames, "ndim", 0):
+        xp = array_api_compat.array_namespace(frames)
+        if frame_id is None:
+            if mask is not None:
+                active = xp.reshape(_as_mask(mask), (frames.shape[0], -1))
+                return xp.reshape(active & frames[:, None], (-1,))
+            nodes = xp.reshape(
+                xp.broadcast_to(frames[:, None], (frames.shape[0], natoms)), (-1,)
+            )
+        else:
+            nodes = xp.take(frames, frame_id, axis=0)
+    if mask is None:
+        return nodes
+    xp = array_api_compat.array_namespace(mask)
+    active = xp.reshape(_as_mask(mask), (-1,))
+    return active if nodes is True else active & nodes
+
+
+def mask_rows(values: Array, mask: Array | bool | None, *, fill: float = 0.0) -> Array:
+    """Fill unobserved rows before nonlinear operations and differentiation.
+
+    A scalar mask applies to every row. Selecting the residual before squaring
+    prevents a nonfinite placeholder from entering the derivative of a square.
+    """
+    if mask is None or mask is True:
+        return values
+    xp = array_api_compat.array_namespace(values)
+    if mask is False:
+        mask = xp.zeros((), dtype=xp.bool, device=array_api_compat.device(values))
+    if mask.ndim:
+        mask = xp.reshape(mask, (-1,) + (1,) * (values.ndim - 1))
+    return xp.where(mask, values, fill)
+
+
+def observed_mean(elem: Array, rows: Array | bool | None) -> Array:
+    """Average errors whose missing rows are already zero.
+
+    ``elem`` has shape (N,) or (N, d). Nonlinear errors are evaluated on
+    selected residuals, so the mask is needed only for the denominator.
     """
     xp = array_api_compat.array_namespace(elem)
-    if frame_mask is None:
+    if not getattr(rows, "ndim", 0):
         return xp.mean(elem)
-    per_frame = xp.mean(xp.reshape(elem, (frame_mask.shape[0], -1)), axis=1)
-    mask = xp.astype(frame_mask, per_frame.dtype)
-    count = xp.sum(mask)
-    return xp.sum(xp.where(frame_mask, per_frame, xp.zeros_like(per_frame))) / xp.where(
-        count > 0, count, xp.ones_like(count)
-    )
+    # A single force batch can exceed the finite FP16 range in its
+    # component count alone. Accumulate the numerator at the same precision.
+    dtype = xp.float32 if xp.finfo(elem.dtype).bits < 32 else elem.dtype
+    # A single scalar has denominator one even for an empty selection.
+    if elem.shape == (1,):
+        return xp.reshape(xp.astype(elem, dtype, copy=False), ())
+    count = xp.sum(xp.astype(rows, dtype, copy=False))
+    if elem.ndim > 2:
+        elem = xp.reshape(elem, (elem.shape[0], -1))
+    if elem.ndim == 2:
+        count = count * elem.shape[1]
+    # Empty selections have a zero numerator. The denominator stays positive
+    # even in reverse-mode differentiation of an empty selection.
+    return xp.sum(elem, dtype=dtype) / xp.clip(count, 1.0, None)
+
+
+def masked_frame_mean(elem: Array, frame_mask: Array | bool | None = None) -> Array:
+    """Average over labeled frames, omitting graph-capacity padding."""
+    if frame_mask is None:
+        return array_api_compat.array_namespace(elem).mean(elem)
+    per_frame = per_frame_component_mean(elem) if elem.ndim > 1 else elem
+    return observed_mean(mask_rows(per_frame, frame_mask), frame_mask)
 
 
 def safe_vector_norm(value: Array, axis: int = -1) -> Array:
@@ -116,52 +200,45 @@ def absolute_error(value: Array) -> Array:
     )
 
 
-def masked_atom_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
-    """Idiom 1: mean of a per-atom contribution over the batch's real labels.
+def smooth_l1_error(residual: Array, beta: float) -> Array:
+    """Evaluate smooth L1 elementwise with a nonnegative transition point.
 
-    The contribution of every real atom is pooled across frames before the
-    division, so the reduction is a mean over labels rather than a mean over
-    frames of per-frame means. See the module docstring for why the per-atom
-    terms weigh frames by their label count, and for the identity that makes
-    this reduce to the per-frame mean on a uniform-atom-count batch.
-
-    Parameters
-    ----------
-    elem : Array
-        Non-negative per-element contribution of shape
-        ``[*node_shape, ncomp]`` (already squared or abs'd, and pre-multiplied
-        by any per-atom weight such as ``atom_pref``). NOT yet multiplied by
-        the mask. ``node_shape`` may be rectangular ``(nf, nloc)`` or a flat
-        ragged node axis ``(N,)``.
-    maskf : Array
-        Per-atom inclusion mask of shape ``node_shape`` (1.0 included,
-        0.0 excluded).
-    ncomp : int
-        Number of components per atom (force: 3, atom energy: 1,
-        dos: ``numb_dos``, tensor: ``tensor_size``).
-
-    Returns
-    -------
-    Array
-        ``sum(elem * mask) / (ncomp * sum(mask))`` over the whole batch.
-        A batch holding no real atom contributes a neutral ``0`` instead of
-        ``0/0 = NaN``.
+    At beta zero, the loss is the absolute error with zero subgradient at
+    an exact fit. Branching on the scalar beta keeps division by zero out
+    of the gradient graph even for an unselected quadratic branch.
     """
-    xp = array_api_compat.array_namespace(elem, maskf)
-    node_elem = xp.reshape(elem, (-1, ncomp))
-    node_mask = xp.reshape(maskf, (-1, 1))
-    total = xp.sum(node_elem * node_mask)
-    total_dof = xp.sum(node_mask) * ncomp
-    # A batch of nothing but padding has no label to average over, and the
-    # ratio would be 0/0 = NaN -- poisoning the whole batch loss and, under
-    # autograd, its gradient. The division still runs on a safe denominator so
-    # that the discarded branch stays differentiable.
-    has_dof = total_dof > 0
-    safe_dof = xp.where(has_dof, total_dof, xp.ones_like(total_dof))
-    return xp.where(has_dof, total / safe_dof, xp.zeros_like(total))
+    if beta == 0:
+        return absolute_error(residual)
+    xp = array_api_compat.array_namespace(residual)
+    magnitude = xp.abs(residual)
+    return xp.where(magnitude < beta, 0.5 * residual**2 / beta, magnitude - 0.5 * beta)
 
 
-def masked_pair_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
+def masked_atom_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
+    """Pool contributions over all real atomic components in the batch.
+
+    The unmasked ``elem`` has shape (*node_shape, ncomp), with one inclusion
+    flag per node. Both rectangular and flat ragged node axes are accepted.
+    """
+    xp = array_api_compat.array_namespace(elem)
+    values = xp.reshape(elem, (-1, ncomp))
+    rows = xp.reshape(_as_mask(maskf), (-1,))
+    return observed_mean(mask_rows(values, rows), rows)
+
+
+def mask_pairs(elem: Array, mask: Array, ncomp: int) -> Array:
+    """Exclude rows and columns belonging to absent sites of a pair matrix."""
+    xp = array_api_compat.array_namespace(elem)
+    nf, natoms = mask.shape
+    active = _as_mask(mask)
+    pairs = active[:, :, None, None, None] & active[:, None, None, :, None]
+    matrix = xp.reshape(elem, (nf, natoms, ncomp, natoms, ncomp))
+    return xp.reshape(xp.where(pairs, matrix, 0.0), elem.shape)
+
+
+def masked_pair_mean(
+    elem: Array, maskf: Array, ncomp: int, frame_mask: Array | None = None
+) -> Array:
     """Return a per-frame mean over valid atom-pair components.
 
     Parameters
@@ -175,6 +252,8 @@ def masked_pair_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
     ncomp : int
         Number of components per atom on each pair axis. A Cartesian Hessian
         uses three components on both axes.
+    frame_mask : Array, optional
+        Frames included in the average, with shape (nf,).
 
     Returns
     -------
@@ -184,24 +263,19 @@ def masked_pair_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
         frame contributes a neutral zero.
     """
     xp = array_api_compat.array_namespace(elem, maskf)
-    nf, nloc = maskf.shape
-    component_mask = xp.reshape(
-        xp.broadcast_to(maskf[:, :, None], (nf, nloc, ncomp)),
-        (nf, nloc * ncomp),
-    )
-    masked = elem * component_mask[:, :, None] * component_mask[:, None, :]
-    per_frame_sum = xp.sum(xp.reshape(masked, (nf, -1)), axis=-1)
-    per_frame_dof = xp.square(xp.sum(component_mask, axis=-1))
+    masked = mask_pairs(elem, maskf, ncomp)
+    per_frame_sum = xp.sum(masked, axis=(-1, -2))
+    per_frame_dof = xp.square(xp.sum(maskf, axis=-1) * ncomp)
     has_dof = per_frame_dof > 0
     safe_dof = xp.where(has_dof, per_frame_dof, xp.ones_like(per_frame_dof))
     per_frame = xp.where(
         has_dof, per_frame_sum / safe_dof, xp.zeros_like(per_frame_sum)
     )
-    return xp.mean(per_frame)
+    return masked_frame_mean(per_frame, frame_mask)
 
 
 def per_frame_component_mean(err: Array) -> Array:
-    """Idiom 2 primitive: per-frame mean over the flattened component axis.
+    """Compute the mean over the flattened component axis of each frame.
 
     Parameters
     ----------
@@ -221,7 +295,12 @@ def per_frame_component_mean(err: Array) -> Array:
     return xp.mean(xp.reshape(err, (nf, -1)), axis=-1)
 
 
-def masked_global_rmse(diff: Array, mask: Array | None, natoms: Any) -> Array:
+def masked_global_rmse(
+    diff: Array,
+    mask: Array | None,
+    natoms: Any,
+    frame_mask: Array | bool | None = None,
+) -> Array:
     """Display-only per-atom RMSE for extensive global labels.
 
     When ``mask`` is provided, each frame's mean squared error over components
@@ -242,6 +321,8 @@ def masked_global_rmse(diff: Array, mask: Array | None, natoms: Any) -> Array:
         Per-atom mask of shape ``[nf, nloc]``, or ``None`` when not mixed_type.
     natoms
         Fallback atom count used when ``mask`` is ``None``.
+    frame_mask : Array or bool, optional
+        Availability of global labels after removing padding frames.
 
     Returns
     -------
@@ -256,14 +337,82 @@ def masked_global_rmse(diff: Array, mask: Array | None, natoms: Any) -> Array:
     if xp.finfo(diff.dtype).bits < 32:
         diff = xp.astype(diff, xp.float32)
     if mask is None:
-        return xp.sqrt(xp.mean(xp.square(diff))) / natoms
+        return xp.sqrt(masked_frame_mean(xp.square(diff), frame_mask)) / natoms
     real_natoms = xp.sum(
         xp.astype(mask, diff.dtype, copy=False), axis=-1, keepdims=True
     )
     has_atoms = real_natoms > 0
     safe_natoms = xp.where(has_atoms, real_natoms, xp.ones_like(real_natoms))
-    diff = xp.where(has_atoms, diff, xp.zeros_like(diff)) / safe_natoms
-    per_frame_mse = xp.mean(xp.square(diff), axis=-1)
-    valid_frames = xp.sum(xp.astype(has_atoms, diff.dtype))
-    denominator = xp.where(valid_frames > 0, valid_frames, xp.ones_like(valid_frames))
-    return xp.sqrt(xp.sum(per_frame_mse) / denominator)
+    valid = xp.reshape(has_atoms, (-1,))
+    if frame_mask is not None:
+        valid = valid & frame_mask
+    scaled = mask_rows(diff, valid) / safe_natoms
+    return xp.sqrt(observed_mean(xp.square(scaled), valid))
+
+
+def tensor_mse(
+    prediction: Array,
+    target: Array,
+    ncomp: int,
+    natoms: int,
+    mask: Array | None,
+    frames: Array | bool,
+    *,
+    atomic: bool,
+    weights: Array | None = None,
+    cumulative: bool = False,
+) -> tuple[Array, Array]:
+    """Return the MSE objective and RMSE diagnostic for a tensor or spectrum.
+
+    Each atomic component carries one label. A global label contributes one
+    frame of components to the objective and is normalized per atom only for
+    the display metric. Cumulative spectra integrate along the bin axis.
+    """
+    xp = array_api_compat.array_namespace(prediction)
+    prediction = xp.reshape(prediction, (-1, ncomp))
+    target = xp.reshape(target, (-1, ncomp))
+    if cumulative:
+        prediction = xp.cumulative_sum(prediction, axis=-1)
+        target = xp.cumulative_sum(target, axis=-1)
+    if atomic:
+        nodes = label_atoms(frames, mask, natoms)
+        diff = mask_rows(prediction - target, nodes)
+        if weights is not None:
+            diff = diff * mask_rows(xp.reshape(weights, (-1, 1)), nodes)
+        mse = observed_mean(xp.square(diff), nodes)
+        return mse, xp.sqrt(mse)
+    diff = mask_rows(prediction - target, frames)
+    mse = observed_mean(xp.square(diff), frames)
+    return mse, masked_global_rmse(diff, mask, natoms, frames)
+
+
+def resolve_huber_deltas(
+    huber_delta: float | list[float],
+) -> tuple[float, float, float]:
+    """Resolve Huber delta config into energy, force, and virial deltas.
+
+    Parameters
+    ----------
+    huber_delta : float | list[float]
+        Shared delta or three deltas ordered as [energy, force, virial].
+
+    Returns
+    -------
+    tuple[float, float, float]
+        Deltas for energy, force, and virial.
+
+    Raises
+    ------
+    ValueError
+        If `huber_delta` is a list with a length other than 3.
+    """
+    if isinstance(huber_delta, list):
+        if len(huber_delta) != 3:
+            raise ValueError(
+                "huber_delta must be a float or a list of three values for energy, force and virial."
+            )
+        return cast(
+            "tuple[float, float, float]",
+            (huber_delta[0], huber_delta[1], huber_delta[2]),
+        )
+    return huber_delta, huber_delta, huber_delta

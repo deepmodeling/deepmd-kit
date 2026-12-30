@@ -58,6 +58,8 @@ model_devi = calc_model_devi(coord, cell, atype, graphs)
 Note that if the model inference or model deviation is performed cyclically, one should avoid calling the same model multiple times.
 Otherwise, TensorFlow or PyTorch will never release the memory, and this may lead to an out-of-memory (OOM) error.
 
+For batched molecular dynamics and relaxation with graph-native PyTorch Exportable models, see [nvalchemi](../third-party/nvalchemi.md).
+
 ## Choosing a neighbor search
 
 ### External neighbor list {{ tensorflow_icon }}
@@ -82,13 +84,13 @@ The `update` and `build` methods will be called by {class}`DeepPot <deepmd.infer
 
 ### PyTorch Exportable neighbor lists {{ pytorch_icon }}
 
-For a frozen `.pt2` or `.pte` model that takes a neighbor list, both
+For a `.pt`, `.pt2` or `.pte` model with a fixed-size neighbor list, both
 `DeepPot` and the ASE calculator accept `nlist_backend`. The default,
 `"auto"`, selects an available search for the input batch. For a single
 frame it tries Vesin, then NV, then the native search. For multiple frames it
 tries NV, then Vesin, then the native search. Virtual-atom spin models with
 the neighbor-list lower accept `"auto"` and `"native"` and use the native
-search for both. Native-spin edge-vector models can also use Vesin or NV.
+search for both.
 
 Without an optional search library,
 the native extended-coordinate search has quadratic cost in the number of
@@ -109,8 +111,20 @@ dp = DeepPot("model.pt2", nlist_backend="vesin")
 atoms.calc = DP(model="model.pt2", nlist_backend="vesin")
 ```
 
-Here `atoms` is an ASE `Atoms` object. For graph-form models, including
-compressed canonical DPA4C, choose the builder with
-`neighbor_graph_method` instead. Passing a non-default `nlist_backend`
-to these models raises `ValueError`. Edge-vector models accept either
-option to request Vesin or NV. Set only one of them.
+Here `atoms` is an ASE `Atoms` object.
+
+### PyTorch Exportable neighbor graphs {{ pytorch_icon }}
+
+For graph models, including DPA4/SeZM, DPA4.5 and DPA4C, use
+`neighbor_graph_method` with `DeepPot` or the [ASE calculator](../third-party/ase.md#choose-a-neighbor-search).
+Leave `nlist_backend` at its default and omit `neighbor_list`.
+
+```py
+dp = DeepPot("model.pt2", neighbor_graph_method="auto")
+```
+
+The choices are `"auto"`, `"vesin"`, `"nv"`, `"cell"`, `"ase"` and `"dense"`.
+Every method includes all neighbors within the cutoff. The `"dense"` search
+checks all pairs and can require substantial memory for large systems.
+It keeps the full graph even when a fixed-size neighbor list would omit
+neighbors.

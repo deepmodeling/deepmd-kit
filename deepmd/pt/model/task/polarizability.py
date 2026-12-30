@@ -6,6 +6,9 @@ from typing import (
 
 import torch
 
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+)
 from deepmd.dpmodel import (
     FittingOutputDef,
     OutputVariableDef,
@@ -13,17 +16,14 @@ from deepmd.dpmodel import (
 from deepmd.pt.model.task.fitting import (
     GeneralFitting,
 )
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.env import (
-    DEFAULT_PRECISION,
-)
 from deepmd.pt.utils.utils import (
     to_numpy_array,
 )
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
+    DEFAULT_PRECISION,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

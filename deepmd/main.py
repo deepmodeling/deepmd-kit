@@ -134,7 +134,7 @@ def main_parser() -> argparse.ArgumentParser:
     if default_backend not in BACKEND_TABLE.keys():
         raise ValueError(
             f"Unknown backend {default_backend}. "
-            "Please set DP_BACKEND to either tensorflow, pytorch, or paddle."
+            f"Set DP_BACKEND to one of: {', '.join(sorted(BACKEND_TABLE))}."
         )
 
     parser_backend = parser.add_mutually_exclusive_group()
@@ -186,6 +186,9 @@ def main_parser() -> argparse.ArgumentParser:
         help="set log file to log messages to disk, if not specified, the logs will "
         "only be output to console",
     )
+    parser_common = argparse.ArgumentParser(add_help=False, parents=[parser_log])
+    parser_common.set_defaults(_common=True)
+
     # * mpi logging parser *************************************************************
     parser_mpi_log = argparse.ArgumentParser(
         add_help=False, formatter_class=argparse.ArgumentDefaultsHelpFormatter
@@ -267,14 +270,14 @@ def main_parser() -> argparse.ArgumentParser:
         "--init-frz-model",
         type=str,
         default=None,
-        help="Initialize the training from the frozen model.",
+        help="Initialize training from a frozen model (TensorFlow, PyTorch, Paddle).",
     )
     parser_train_subgroup.add_argument(
         "-t",
         "--finetune",
         type=str,
         default=None,
-        help="Finetune the frozen pretrained model.",
+        help="Fine-tune a pretrained model.",
     )
     parser_train.add_argument(
         "--use-pretrain-script",
@@ -303,12 +306,12 @@ def main_parser() -> argparse.ArgumentParser:
         dest="model_branch",
         type=str,
         default="",
-        help="(Supported backend: PyTorch) Task (aliases: head, model branch) chosen for fine-tuning if multi-task. If not specified, it will re-init the fitting net.",
+        help="Task to select from a multi-task model when fine-tuning.",
     )
     parser_train.add_argument(
         "--force-load",
         action="store_true",
-        help="(Supported backend: PyTorch) Force load from ckpt, other missing tensors will init from scratch",
+        help="Load a checkpoint and initialize missing tensors from scratch (PyTorch, Paddle).",
     )
 
     # * freeze script ******************************************************************
@@ -338,7 +341,11 @@ def main_parser() -> argparse.ArgumentParser:
         "--output",
         type=str,
         default="frozen_model",
-        help="Filename (prefix) of the output model file. TensorFlow backend: suffix is .pb; TensorFlow2 backend: suffix is .savedmodeltf; PyTorch backend: suffix is .pth; Paddle backend: suffix is .json and .pdiparams",
+        help="Output model path or prefix. PyTorch Exportable defaults to .pt2 "
+        "for graphs and .pte for fixed-size neighbor lists on both CPU and CUDA. "
+        "PyTorch normally writes .pth and uses .pt2 for supported DPA4/SeZM "
+        "energy models. TensorFlow writes .pb, TensorFlow2 writes .savedmodeltf, "
+        "JAX defaults to .hlo, and Paddle writes .json and .pdiparams.",
     )
     parser_frz.add_argument(
         "-n",
@@ -361,7 +368,7 @@ def main_parser() -> argparse.ArgumentParser:
         dest="head",
         default=None,
         type=str,
-        help="(Supported backends: PyTorch, JAX) Task (aliases: head, model branch) to freeze if in multi-task mode.",
+        help="Task to freeze from a multi-task model.",
     )
     parser_frz.add_argument(
         "--hessian",
@@ -371,26 +378,20 @@ def main_parser() -> argparse.ArgumentParser:
     )
     parser_frz.add_argument(
         "--lower-kind",
-        default="auto",
+        default=argparse.SUPPRESS,
         type=str,
         choices=["auto", "nlist", "graph"],
-        help="(Supported backend: PyTorch Exportable) Lower-level export form of the "
-        "frozen model: 'auto' (default) selects the graph lower for a "
-        "graph-capable model (DPA1/DPA2/DPA4, and every DPA model in future) and "
-        "the dense neighbor-list lower otherwise; 'nlist' (dense neighbor-list "
-        "lower) or 'graph' (NeighborGraph edge-list lower, which selects the C++ "
-        "graph inference path) request one. The dense lower is deprecated for a "
-        "graph-capable model, so requesting 'nlist' for one logs a warning and "
-        "is overridden. On a CUDA device, the graph lower of a single-precision "
-        "DPA4 model takes the compact canonical schema that the LAMMPS Kokkos "
-        "pair styles evaluate.",
+        help="(Supported backend: PyTorch Exportable) Select the frozen model input. "
+        "The default 'auto' uses a graph when supported. 'graph' includes every "
+        "neighbor within the cutoff. 'nlist' limits the neighbor count and is "
+        "unavailable for DPA4/SeZM and DPA4C.",
     )
     parser_frz.add_argument(
         "--no-comm-artifact",
         "--single-rank",
         action="store_true",
-        help="(Supported backend: PyTorch Exportable) Skip compiling the MPI communication artifact "
-        "when freezing a .pt2 model for single-rank inference.",
+        help="(Supported backend: PyTorch Exportable) Omit the separate MPI "
+        "communication program for single-rank .pt2 inference.",
     )
     parser_frz.add_argument(
         "--compress",
@@ -403,7 +404,7 @@ def main_parser() -> argparse.ArgumentParser:
     # * test script ********************************************************************
     parser_tst = subparsers.add_parser(
         "test",
-        parents=[parser_log],
+        parents=[parser_common],
         help="test the model",
         formatter_class=RawTextArgumentDefaultsHelpFormatter,
         epilog=textwrap.dedent(
@@ -418,7 +419,8 @@ def main_parser() -> argparse.ArgumentParser:
         "--model",
         default="frozen_model",
         type=str,
-        help="Frozen model file (prefix) to import. TensorFlow backend: suffix is .pb; PyTorch backend: suffix is .pth.",
+        help="Model file or prefix. Use .pb for TensorFlow, .pth for TorchScript, "
+        ".pte or .pt2 for PyTorch Exportable, or .pt for either PyTorch checkpoint.",
     )
     parser_tst_subgroup = parser_tst.add_mutually_exclusive_group()
     parser_tst_subgroup.add_argument(
@@ -502,13 +504,13 @@ def main_parser() -> argparse.ArgumentParser:
         dest="head",
         default=None,
         type=str,
-        help="(Supported backend: PyTorch) Task (aliases: head, model branch) to test if in multi-task mode.",
+        help="Task to test from a multi-task checkpoint.",
     )
 
     # * eval_desc script ***************************************************************
     parser_eval_desc = subparsers.add_parser(
         "eval-desc",
-        parents=[parser_log],
+        parents=[parser_common],
         help="evaluate descriptors using the model",
         formatter_class=RawTextArgumentDefaultsHelpFormatter,
         epilog=textwrap.dedent(
@@ -523,7 +525,8 @@ def main_parser() -> argparse.ArgumentParser:
         "--model",
         default="frozen_model",
         type=str,
-        help="Frozen model file (prefix) to import. TensorFlow backend: suffix is .pb; PyTorch backend: suffix is .pth.",
+        help="Model file or prefix. Use .pb for TensorFlow, .pth for TorchScript, "
+        ".pte or .pt2 for PyTorch Exportable, or .pt for either PyTorch checkpoint.",
     )
     parser_eval_desc_subgroup = parser_eval_desc.add_mutually_exclusive_group()
     parser_eval_desc_subgroup.add_argument(
@@ -561,13 +564,13 @@ def main_parser() -> argparse.ArgumentParser:
         dest="head",
         default=None,
         type=str,
-        help="(Supported backend: PyTorch) Task (aliases: head, model branch) to use if in multi-task mode.",
+        help="Task to evaluate from a multi-task checkpoint.",
     )
 
     # * embedding script *************************************************************
     parser_embedding = subparsers.add_parser(
         "embed",
-        parents=[parser_log],
+        parents=[parser_common],
         help="evaluate model embeddings (descriptor, atomic feature, structural feature)",
         formatter_class=RawTextArgumentDefaultsHelpFormatter,
         epilog=textwrap.dedent(
@@ -582,10 +585,8 @@ def main_parser() -> argparse.ArgumentParser:
         "--model",
         default="model.ckpt.pt",
         type=str,
-        help="(Supported backend: PyTorch, PyTorch Exportable) Model to import: "
-        "a training checkpoint (suffix .pt), or a frozen model written by "
-        "`dp --pt freeze` (suffix .pth) or `dp --pt-expt freeze` (suffix .pt2 or "
-        ".pte).",
+        help="Load a PyTorch or PyTorch Exportable checkpoint (.pt) or a frozen "
+        "model (.pth, .pt2 or .pte).",
     )
     parser_embedding_subgroup = parser_embedding.add_mutually_exclusive_group()
     parser_embedding_subgroup.add_argument(
@@ -647,6 +648,7 @@ def main_parser() -> argparse.ArgumentParser:
             dp compress
             dp --tf compress -i frozen_model.pb -o compressed_model.pb
             dp --pt compress -i frozen_model.pth -o compressed_model.pth
+            dp --pt-expt compress -i frozen_model.pt2 -o compressed_model.pt2
             dp --dp compress -i frozen_model.dp -o compressed_model.dp
             dp --jax compress -i frozen_model.hlo -o compressed_model.hlo
         """
@@ -657,14 +659,18 @@ def main_parser() -> argparse.ArgumentParser:
         "--input",
         default="frozen_model",
         type=str,
-        help="The original frozen model or checkpoint, which will be compressed by the code. Filename (prefix) of the input model file. TensorFlow backend: suffix is .pb; TensorFlow2 backend: .tf2 checkpoint directory or checkpoint prefix; PyTorch backend: suffix is .pth; DPModel backend: suffix is .dp; JAX backend: suffix is .hlo or .jax",
+        help="Model to compress. Use .pte (default) or .pt2 for PyTorch Exportable, "
+        ".pth for PyTorch, .pb for TensorFlow, a .tf2 checkpoint directory or prefix "
+        "for TensorFlow2, .dp for DPModel, or .hlo or .jax for JAX.",
     )
     parser_compress.add_argument(
         "-o",
         "--output",
         default="frozen_model_compressed",
         type=str,
-        help="The compressed model. Filename (prefix) of the output model file. TensorFlow backend: suffix is .pb; TensorFlow2 backend: suffix is .savedmodeltf; PyTorch backend: suffix is .pth; DPModel backend: suffix is .dp; JAX backend: suffix is .hlo or .jax",
+        help="Compressed model path. Use .pte (default) or .pt2 for PyTorch Exportable, "
+        ".pth for PyTorch, .pb for TensorFlow, .savedmodeltf for TensorFlow2, "
+        ".dp for DPModel, or .hlo or .jax for JAX.",
     )
     parser_compress.add_argument(
         "-s",
@@ -727,13 +733,14 @@ def main_parser() -> argparse.ArgumentParser:
         dest="head",
         default=None,
         type=str,
-        help="Task (aliases: head, model branch) to compress if in multi-task mode.",
+        help="Task to compress from a multi-task model. For PyTorch Exportable, "
+        "select the task with freeze --compress --task NAME.",
     )
 
     # * print docs script **************************************************************
     parsers_doc = subparsers.add_parser(
         "doc-train-input",
-        parents=[parser_log],
+        parents=[parser_common],
         help="print the documentation (in rst format) of input training parameters.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -753,7 +760,7 @@ def main_parser() -> argparse.ArgumentParser:
     # * make model deviation ***********************************************************
     parser_model_devi = subparsers.add_parser(
         "model-devi",
-        parents=[parser_log],
+        parents=[parser_common],
         help="calculate model deviation",
         formatter_class=RawTextArgumentDefaultsHelpFormatter,
         epilog=textwrap.dedent(
@@ -769,7 +776,8 @@ def main_parser() -> argparse.ArgumentParser:
         default=["graph.000", "graph.001", "graph.002", "graph.003"],
         nargs="+",
         type=str,
-        help="Frozen models file (prefix) to import. TensorFlow backend: suffix is .pb; PyTorch backend: suffix is .pth.",
+        help="Model files or prefixes. Use .pb for TensorFlow, .pth for TorchScript, "
+        ".pte or .pt2 for PyTorch Exportable, or .pt for either PyTorch checkpoint.",
     )
     parser_model_devi.add_argument(
         "-s",
@@ -859,7 +867,7 @@ def main_parser() -> argparse.ArgumentParser:
     # neighbor_stat
     parser_neighbor_stat = subparsers.add_parser(
         "neighbor-stat",
-        parents=[parser_log],
+        parents=[parser_common],
         help="Calculate neighbor statistics",
         formatter_class=RawTextArgumentDefaultsHelpFormatter,
         epilog=textwrap.dedent(
@@ -1087,7 +1095,7 @@ def main_parser() -> argparse.ArgumentParser:
     # gui
     parser_gui = subparsers.add_parser(
         "gui",
-        parents=[parser_log],
+        parents=[parser_common],
         help="Serve DP-GUI.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -1110,7 +1118,7 @@ def main_parser() -> argparse.ArgumentParser:
     # convert_backend
     parser_convert_backend = subparsers.add_parser(
         "convert-backend",
-        parents=[parser_log],
+        parents=[parser_common],
         help="Convert model to another backend.",
         formatter_class=RawTextArgumentDefaultsHelpFormatter,
         epilog=textwrap.dedent(
@@ -1127,16 +1135,15 @@ def main_parser() -> argparse.ArgumentParser:
         "--atomic-virial",
         action="store_true",
         default=False,
-        help="Export .pt2/.pte models with per-atom virial correction. "
-        "This adds ~2.5x inference cost but is required for "
-        "LAMMPS compute/atom virial output. "
-        "Ignored (with a warning) for other output backends.",
+        help="Include the per-atom virial correction for a fixed-size neighbor "
+        "list in .pt2 or .pte output. Graph models include per-atom virials "
+        "automatically. Forces and the total virial do not require this option.",
     )
 
     # * show model ******************************************************************
     parser_show = subparsers.add_parser(
         "show",
-        parents=[parser_log],
+        parents=[parser_common],
         help="Show the information of a model",
         formatter_class=RawTextArgumentDefaultsHelpFormatter,
         epilog=textwrap.dedent(
@@ -1167,7 +1174,7 @@ def main_parser() -> argparse.ArgumentParser:
     # pretrained
     parser_pretrained = subparsers.add_parser(
         "pretrained",
-        parents=[parser_log],
+        parents=[parser_common],
         help="Manage builtin pretrained models",
         formatter_class=RawTextArgumentDefaultsHelpFormatter,
     )
@@ -1215,15 +1222,31 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     """
     parser = main_parser()
     parsed_args = parser.parse_args(args=args)
-    if (
-        parsed_args.command == "freeze"
-        and (parsed_args.compress or parsed_args.no_comm_artifact)
-        and BACKEND_TABLE[parsed_args.backend] != "pytorch-exportable"
-    ):
-        option = (
-            "--compress" if parsed_args.compress else "--single-rank/--no-comm-artifact"
-        )
-        parser.error(f"freeze {option} requires --pt-expt (PyTorch Exportable)")
+    backend = BACKEND_TABLE[parsed_args.backend]
+    if parsed_args.command == "freeze":
+        if backend != "pytorch-exportable":
+            for requested, option in (
+                (hasattr(parsed_args, "lower_kind"), "--lower-kind"),
+                (parsed_args.compress, "--compress"),
+                (parsed_args.no_comm_artifact, "--single-rank/--no-comm-artifact"),
+            ):
+                if requested:
+                    parser.error(
+                        f"freeze {option} requires --pt-expt (PyTorch Exportable)"
+                    )
+        if parsed_args.hessian and backend != "jax":
+            parser.error("freeze --hessian requires --jax")
+        if backend != "tensorflow" and (
+            parsed_args.node_names is not None or parsed_args.nvnmd_weight is not None
+        ):
+            parser.error("freeze --node-names and --nvnmd-weight require --tf")
+        parsed_args.lower_kind = getattr(parsed_args, "lower_kind", "auto")
+    elif parsed_args.command == "compress":
+        if parsed_args.recompute_min_nbor_dist and backend != "pytorch-exportable":
+            parser.error("compress --recompute-min-nbor-dist requires --pt-expt")
+    elif parsed_args.command == "train" and backend == "tensorflow":
+        if parsed_args.force_load:
+            parser.error("train --force-load requires --pt or --pd")
     if parsed_args.command is None:
         parser.print_help()
     elif parsed_args.command != "skills":
@@ -1252,38 +1275,11 @@ def main(args: list[str] | None = None) -> None:
         run_skills(args)
         return
 
-    if args.backend not in BACKEND_TABLE:
-        raise ValueError(f"Unknown backend {args.backend}")
-
-    if args.command in (
-        "test",
-        "eval-desc",
-        "embed",
-        "doc-train-input",
-        "model-devi",
-        "neighbor-stat",
-        "gui",
-        "convert-backend",
-        "show",
-        "pretrained",
-    ):
-        # common entrypoints
-        from deepmd.entrypoints.main import main as deepmd_main
-    elif args.command in (
-        "train",
-        "freeze",
-        "transfer",
-        "compress",
-        "convert-from",
-        "train-nvnmd",
-        "change-bias",
-        "moe-merge",
-    ):
-        deepmd_main = BACKENDS[args.backend]().entry_point_hook
-    elif args.command is None:
-        # help message has been printed in parse_args
+    if args.command is None:
         return
+    if vars(args).pop("_common", False):
+        from deepmd.entrypoints.main import main as deepmd_main
     else:
-        raise RuntimeError(f"unknown command {args.command}")
+        deepmd_main = BACKENDS[args.backend]().entry_point_hook
 
     deepmd_main(args)

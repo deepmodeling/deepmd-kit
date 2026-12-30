@@ -32,7 +32,7 @@ if INSTALLED_PT_EXPT:
 else:
     EnergyModelPTExpt = None
 if INSTALLED_JAX:
-    from deepmd.jax.model.ener_model import EnergyModel as EnergyModelJAX
+    from deepmd.jax.model import EnergyModel as EnergyModelJAX
     from deepmd.jax.model.model import get_model as get_model_jax
 else:
     EnergyModelJAX = None

@@ -6,7 +6,7 @@ import numpy as np
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     GraphLayout,
     NeighborGraph,
     build_edge_csr,
@@ -164,7 +164,7 @@ class TestBuildEdgeCSR(unittest.TestCase):
         )
 
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     node_ownership_mask,
     node_validity_mask,
 )
@@ -191,7 +191,7 @@ class TestNodeValidityMask(unittest.TestCase):
         )
 
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     pad_and_guard_edges,
 )
 
@@ -232,7 +232,7 @@ class TestPadAndGuardEdges(unittest.TestCase):
 
 class TestPublicExports(unittest.TestCase):
     def test_importable_from_utils(self) -> None:
-        from deepmd.dpmodel.utils import (
+        from deepmd.dpmodel.neighbor.graph import (
             GraphLayout,
             NeighborGraph,
             build_neighbor_graph,
@@ -250,7 +250,7 @@ class TestPublicExports(unittest.TestCase):
 
 
 def test_segment_max_trailing_dims():
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         segment_max,
     )
 
@@ -261,7 +261,7 @@ def test_segment_max_trailing_dims():
 
 
 def test_segment_softmax_trailing_dims_matches_columnwise():
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         segment_softmax,
     )
 
@@ -278,7 +278,7 @@ def test_segment_softmax_trailing_dims_matches_columnwise():
 def test_segment_softmax_trailing_dims_torch():
     import torch
 
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         segment_softmax,
     )
 

@@ -7,42 +7,45 @@ from __future__ import (
 
 import logging
 import time
+from copy import (
+    deepcopy,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
 )
 
-from deepmd.dpmodel.model.base_model import (
-    BaseModel,
+from deepmd.data.system import (
+    get_data,
 )
 from deepmd.dpmodel.train import (
     AbstractTrainEntrypoint,
     TrainEntrypointOptions,
     TrainingTaskConfig,
-    iter_training_task_configs,
     make_task_maps,
     print_data_summaries,
 )
-from deepmd.dpmodel.train.task_sampling import (
-    validate_task_sampling_backend,
+from deepmd.dpmodel.train.entrypoint import (
+    update_neighbor_stat,
 )
+from deepmd.loggers.summary import SummaryPrinter as BaseSummaryPrinter
 from deepmd.tf2.env import (
     tf,
 )
+from deepmd.tf2.model.base_model import (
+    BaseModel,
+)
 from deepmd.tf2.train.trainer import (
     DPTrainer,
+    validate_tf2_config,
 )
-from deepmd.tf2.utils.serialization import (
-    serialize_from_file,
+from deepmd.tf2.utils.checkpoint import (
+    CheckpointSource,
 )
 from deepmd.utils import random as dp_random
-from deepmd.utils.data_system import (
-    get_data,
-)
-from deepmd.utils.summary import SummaryPrinter as BaseSummaryPrinter
 
 if TYPE_CHECKING:
-    from deepmd.utils.stat_file import (
+    from deepmd.data.stat_file import (
         StatFileSpec,
     )
 
@@ -81,20 +84,24 @@ class SummaryPrinter(BaseSummaryPrinter):
 class TF2TrainEntrypoint(AbstractTrainEntrypoint):
     """TensorFlow 2 implementation of the common training entrypoint pipeline."""
 
+    backend = "tf2"
+
     def __init__(self) -> None:
         self.finetune_links: dict[str, Any] | None = None
         self.shared_links: dict[str, Any] | None = None
+        self.source: CheckpointSource | None = None
 
-    def validate_options(
-        self,
-        config: dict[str, Any],
-        options: TrainEntrypointOptions,
-    ) -> None:
-        validate_task_sampling_backend(config.get("training", {}), "tf2")
-        if options.init_frz_model:
-            raise NotImplementedError(
-                "TF2 training does not support init_frz_model yet."
-            )
+    def normalize_config(
+        self, config: dict[str, Any], *, multi_task: bool
+    ) -> dict[str, Any]:
+        config = super().normalize_config(config, multi_task=multi_task)
+        validate_tf2_config(
+            config,
+            restore=self.source is not None and self.finetune_links is None,
+            finetune_links=self.finetune_links,
+            shared_links=self.shared_links,
+        )
+        return config
 
     def preprocess_config(
         self,
@@ -104,6 +111,22 @@ class TF2TrainEntrypoint(AbstractTrainEntrypoint):
         """Apply TF2 fine-tuning and pretrained-script preprocessing."""
         self.finetune_links = None
         self.shared_links = None
+        source_path = next(
+            (
+                path
+                for path in (options.init_model, options.finetune, options.restart)
+                if path is not None
+            ),
+            None,
+        )
+        self.source = (
+            CheckpointSource.resolve(source_path) if source_path is not None else None
+        )
+        if self.source is not None and options.finetune is None:
+            self.shared_links = self.source.metadata.get("shared_links")
+            if options.use_pretrain_script:
+                config["model"] = deepcopy(self.source.model_def_script)
+                return config
         if self.is_multi_task(config):
             if "RANDOM" in config["model"]["model_dict"]:
                 raise ValueError("Model name can not be 'RANDOM' in multi-task mode!")
@@ -113,23 +136,21 @@ class TF2TrainEntrypoint(AbstractTrainEntrypoint):
                 )
 
                 config["model"], self.shared_links = preprocess_shared_params(
-                    config["model"]
+                    config["model"], saved_links=self.shared_links
                 )
+        if self.source is None:
+            return config
         if options.finetune is not None:
             from deepmd.tf2.utils.finetune import (
                 get_finetune_rules,
             )
 
             config["model"], self.finetune_links = get_finetune_rules(
-                options.finetune,
+                self.source,
                 config["model"],
                 model_branch=options.model_branch,
                 change_model_params=options.use_pretrain_script,
             )
-        elif options.init_model is not None and options.use_pretrain_script:
-            model_data = serialize_from_file(options.init_model)
-            config["model"] = model_data["model_def_script"]
-            self.shared_links = model_data.get("shared_links")
         return config
 
     def update_neighbor_stat(
@@ -139,10 +160,6 @@ class TF2TrainEntrypoint(AbstractTrainEntrypoint):
         *,
         multi_task: bool,
     ) -> tuple[dict[str, Any], float | dict[str, float | None] | None]:
-        log.info(
-            "Calculate neighbor statistics... "
-            "(add --skip-neighbor-stat to skip this step)"
-        )
         return update_sel(config, multi_task=multi_task)
 
     def print_summary(self) -> None:
@@ -189,9 +206,9 @@ class TF2TrainEntrypoint(AbstractTrainEntrypoint):
             train_data_map,
             stat_file_spec=stat_file_spec_map,
             validation_data=valid_data_map,
-            init_model=options.init_model,
-            restart_model=options.restart,
-            finetune_model=options.finetune,
+            init_model=self.source if options.init_model is not None else None,
+            restart_model=self.source if options.restart is not None else None,
+            finetune_model=self.source if options.finetune is not None else None,
             finetune_links=self.finetune_links,
             shared_links=self.shared_links,
             min_nbor_dist=neighbor_stat,
@@ -203,36 +220,9 @@ class TF2TrainEntrypoint(AbstractTrainEntrypoint):
         log.info("wall time: %.3f s", end_time - start_time)
 
 
-def train(
-    *,
-    INPUT: str,
-    init_model: str | None,
-    restart: str | None,
-    output: str,
-    init_frz_model: str | None,
-    mpi_log: str,
-    log_level: int,
-    log_path: str | None,
-    skip_neighbor_stat: bool = False,
-    finetune: str | None = None,
-    model_branch: str = "",
-    use_pretrain_script: bool = False,
-    **kwargs: Any,
-) -> None:
+def train(*, INPUT: str, **kwargs: Any) -> None:
     """Run DeePMD model training with TensorFlow 2 eager execution."""
-    TF2TrainEntrypoint().run(
-        TrainEntrypointOptions(
-            input_file=INPUT,
-            output=output,
-            init_model=init_model,
-            restart=restart,
-            init_frz_model=init_frz_model,
-            finetune=finetune,
-            model_branch=model_branch,
-            use_pretrain_script=use_pretrain_script,
-            skip_neighbor_stat=skip_neighbor_stat,
-        )
-    )
+    TF2TrainEntrypoint().run(TrainEntrypointOptions.from_cli(INPUT=INPUT, **kwargs))
 
 
 def update_sel(
@@ -241,27 +231,4 @@ def update_sel(
     multi_task: bool | None = None,
 ) -> tuple[dict[str, Any], float | dict[str, float | None] | None]:
     """Update descriptor selections from neighbor statistics when available."""
-    jdata_cpy = jdata.copy()
-    if multi_task is None:
-        multi_task = "model_dict" in jdata["model"]
-    min_nbor_dist: dict[str, float | None] = {}
-    for task_config in iter_training_task_configs(jdata):
-        type_map = task_config.model_params.get("type_map")
-        train_data = get_data(
-            task_config.training_data_params,
-            0,
-            type_map,
-            None,
-        )
-        updated_model, task_min_nbor_dist = BaseModel.update_sel(
-            train_data,
-            type_map,
-            dict(task_config.model_params),
-        )
-        min_nbor_dist[task_config.key] = task_min_nbor_dist
-        if multi_task:
-            jdata_cpy["model"]["model_dict"][task_config.key] = updated_model
-        else:
-            jdata_cpy["model"] = updated_model
-            return jdata_cpy, task_min_nbor_dist
-    return jdata_cpy, min_nbor_dist
+    return update_neighbor_stat(jdata, BaseModel.update_sel, multi_task=multi_task)

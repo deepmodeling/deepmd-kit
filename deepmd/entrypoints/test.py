@@ -16,10 +16,25 @@ from typing import (
 from deepmd.common import (
     j_loader,
 )
-from deepmd.dpmodel.utils.lmdb_data import (
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.data.config import (
+    data_group_configs,
+)
+from deepmd.data.lmdb.validation import (
     LmdbTestData,
     LmdbTestDataNlocView,
+)
+from deepmd.data.paths import (
     is_lmdb,
+    process_systems,
+)
+from deepmd.data.reader import (
+    DeepmdData,
+)
+from deepmd.evaluation.reduction import (
+    merge_weighted_errors,
 )
 from deepmd.infer.deep_eval import (
     DeepEval,
@@ -28,21 +43,6 @@ from deepmd.infer.model_test import (
     build_tester,
 )
 from deepmd.utils import random as dp_random
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.data import (
-    DeepmdData,
-)
-from deepmd.utils.data_config import (
-    data_group_configs,
-)
-from deepmd.utils.data_path import (
-    process_systems,
-)
-from deepmd.utils.weight_avg import (
-    merge_weighted_errors,
-)
 
 __all__ = ["test"]
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Tests for the frame-major grid/density branches in DeepmdData.
 
-These keys are loaded verbatim (no reshaping to natoms) and must carry a
+These keys are indexed by grid point rather than atom and must carry a
 leading frame dimension matching the set's frame count, so that shuffling
 never pairs a structure with another frame's grid or density label.
 """
@@ -11,12 +11,16 @@ import unittest
 from pathlib import (
     Path,
 )
+from unittest.mock import (
+    patch,
+)
 
 import numpy as np
 
-from deepmd.utils.data import (
+from deepmd.data.reader import (
     DeepmdData,
 )
+from deepmd.utils import random as dp_random
 
 NATOMS = 3
 NGRID = 5
@@ -135,6 +139,19 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
         frame = data.get_single_frame(0, 0)
         self.assertEqual(frame["find_density"], 0.0)
 
+        labelled = self.root / "set.001"
+        labelled.mkdir()
+        for name in ("coord", "box", "type", "grid"):
+            np.save(labelled / name, np.load(self.set_dir / f"{name}.npy"))
+        np.save(labelled / "density.npy", np.ones((NFRAMES, NGRID, 1)))
+        data = self.build_data(must=False)
+        data.shuffle_test = False
+        missing, present = data.iter_test(chunk_atoms=2 * NFRAMES * NGRID)
+        self.assertEqual(missing["find_density"], 0.0)
+        self.assertEqual(missing["density"].shape, (NFRAMES, 0, 1))
+        self.assertEqual(present["find_density"], 1.0)
+        self.assertEqual(present["density"].shape, (NFRAMES, NGRID, 1))
+
     def test_invalid_frame_major_layout(self) -> None:
         invalid = (
             ("wrong trailing width", (NFRAMES, NGRID, 4), "ndof"),
@@ -162,43 +179,24 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
     def test_ragged_mixed_batch_clear_error(self) -> None:
         # mixed batching across systems with different ngrid must fail with
         # a clear message instead of a raw numpy shape error
-        from deepmd.utils.data_system import (
+        from deepmd.data.system import (
             DeepmdDataSystem,
         )
 
-        class StubDS(DeepmdDataSystem):
-            """Test double: instantiated via __new__ to skip the heavy init."""
-
-            def get_ntypes(self) -> int:
-                return 2
-
-            def get_data_dict(self, idx: int) -> dict:
-                return {
-                    "density": {
-                        "atomic": False,
-                        "special_shape": "frame_major",
-                        "ndof": 1,
-                    }
-                }
-
-        batch_data = [
-            {
-                "type": np.zeros((1, 3), dtype=np.int32),
-                "natoms_vec": np.array([3, 3, 1, 1], dtype=np.int32),
-                "default_mesh": np.zeros(9),
-                "density": np.zeros((1, 5), dtype=np.float32),
-                "find_density": 1.0,
-            },
-            {
-                "type": np.zeros((1, 3), dtype=np.int32),
-                "natoms_vec": np.array([3, 3, 1, 1], dtype=np.int32),
-                "default_mesh": np.zeros(9),
-                "density": np.zeros((1, 6), dtype=np.float32),
-                "find_density": 1.0,
-            },
-        ]
-        with self.assertRaisesRegex(ValueError, "extent"):
-            StubDS.__new__(StubDS)._merge_batch_data(batch_data)
+        other = self.root / "other"
+        folder = other / "set.000"
+        folder.mkdir(parents=True)
+        np.savetxt(other / "type.raw", np.zeros(NATOMS), fmt="%d")
+        for key in ("coord.npy", "box.npy"):
+            np.save(folder / key, np.load(self.set_dir / key))
+        np.save(folder / "density.npy", np.zeros((NFRAMES, NGRID + 1, 1)))
+        data = DeepmdDataSystem([str(self.root), str(other)], "mixed:2", 1)
+        data.add("density", 1, special_shape="frame_major")
+        with (
+            patch.object(dp_random, "choice", side_effect=[0, 1]),
+            self.assertRaisesRegex(ValueError, "extent"),
+        ):
+            data.get_batch()
 
     def test_grid_density_extent_mismatch(self) -> None:
         # grid and density must carry the same number of points per frame
@@ -215,6 +213,30 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
         data = self.build_data()
         with self.assertRaisesRegex(ValueError, "extents"):
             data.get_item_torch(0)
+
+    def test_equivalent_grid_layouts_across_sets(self) -> None:
+        other = self.root / "set.001"
+        other.mkdir()
+        for key in ("coord", "box", "type", "density"):
+            np.save(other / key, np.load(self.set_dir / f"{key}.npy"))
+        grid = np.arange(2 * NFRAMES * NGRID * 3).reshape(2, NFRAMES, NGRID, 3)
+        for flat in (0, 1):
+            for index, directory in enumerate((self.set_dir, other)):
+                points = grid[index]
+                if index == flat:
+                    points = points.reshape(NFRAMES, -1)
+                np.save(directory / "grid.npy", points)
+            data = self.build_data()
+            data.shuffle_test = False
+            for index in (0, 1):
+                frame = data.get_item_torch(index * NFRAMES)
+                np.testing.assert_array_equal(frame["grid"], grid[index, 0])
+            for size in (NFRAMES, 2 * NFRAMES):
+                with self.subTest(flat=flat, size=size):
+                    chunks = list(data.iter_test(chunk_atoms=size * NGRID))
+                    self.assertEqual(len(chunks), 2 * NFRAMES // size)
+                    actual = np.concatenate([c["grid"] for c in chunks])
+                    np.testing.assert_array_equal(actual, grid.reshape(-1, NGRID, 3))
 
     def test_cross_set_extent_mismatch(self) -> None:
         # two sets of one system must agree on the frame-major extent;

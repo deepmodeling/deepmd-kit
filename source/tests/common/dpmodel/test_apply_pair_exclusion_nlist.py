@@ -7,10 +7,10 @@
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.utils.exclude_mask import (
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     apply_pair_exclusion_nlist,
     build_neighbor_list,
 )
@@ -213,7 +213,7 @@ def _local_system():
 
 def test_default_neighbor_list_pair_excl_equals_seam() -> None:
     """DefaultNeighborList(pair_excl=excl) nlist equals build-then-apply."""
-    from deepmd.dpmodel.utils.default_neighbor_list import (
+    from deepmd.dpmodel.neighbor.default import (
         DefaultNeighborList,
     )
 
@@ -245,7 +245,7 @@ def test_default_neighbor_list_pair_excl_equals_seam() -> None:
 def test_vesin_neighbor_list_pair_excl_equals_seam() -> None:
     """VesinNeighborList(pair_excl=excl) nlist equals build-then-apply."""
     torch = pytest.importorskip("torch")
-    from deepmd.pt_expt.utils.vesin_neighbor_list import (
+    from deepmd.pt_expt.neighbor.vesin_neighbor_list import (
         VesinNeighborList,
         is_vesin_torch_available,
     )
@@ -287,10 +287,10 @@ def test_nv_nlist_edges_pair_excl_raises():
     """
     import torch
 
-    from deepmd.dpmodel.utils.exclude_mask import (
+    from deepmd.dpmodel.neighbor.exclusions import (
         PairExcludeMask,
     )
-    from deepmd.pt.utils.nv_nlist import (
+    from deepmd.pt_expt.neighbor.nv_nlist import (
         NvNeighborList,
     )
 

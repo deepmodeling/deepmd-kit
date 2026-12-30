@@ -1,7 +1,7 @@
 # Descriptor DPA4 {{ pytorch_icon }} {{ jax_icon }}
 
 > [!NOTE]
-> Supported backends: PyTorch Exportable (`dp --pt-expt`, recommended), PyTorch (`dp --pt`) and JAX (`dp --jax`, training only).
+> Supported backends: PyTorch Exportable (`dp --pt-expt`, recommended), PyTorch (`dp --pt`) and JAX (`dp --jax`).
 
 DPA4 implements the SeZM (Smooth Equivariant Zone-bridging Model) architecture
 for interatomic potentials. It learns atomic environments from the positions
@@ -9,9 +9,9 @@ and types of neighboring atoms, then predicts the energy. Forces and virials
 are derivatives of that energy. Rotating the structure leaves the energy
 unchanged and rotates the forces with it.
 
-Choose DPA4 when accuracy matters most. It trains energy, property and spin
-models and exports them to `.pt2` for inference and molecular dynamics. For a
-faster model that also supports compression, see [DPA4C](dpa4c.md).
+Choose DPA4 when accuracy matters most. It supports energy, property and spin
+training. Export an energy model to `.pt2` for inference and molecular dynamics.
+For a faster model that also supports compression, see [DPA4C](dpa4c.md).
 
 This guide follows a first project: train a model from a preset, export it and
 run it. [Zone bridging](#zone-bridging), [spin](#spin) and a
@@ -51,11 +51,11 @@ standalone training files.
 
 ### Backends
 
-| Backend            | Command        | Use                                                                                                   |
-| ------------------ | -------------- | ----------------------------------------------------------------------------------------------------- |
-| PyTorch Exportable | `dp --pt-expt` | Recommended. Needed for MoE.                                                                          |
-| PyTorch            | `dp --pt`      | Property fitting, LoRA fine-tuning and direct-force denoising.                                        |
-| JAX                | `dp --jax`     | Training only, including property fitting and LoRA fine-tuning. Use PyTorch Exportable for inference. |
+| Backend            | Command        | Use                                                                                                    |
+| ------------------ | -------------- | ------------------------------------------------------------------------------------------------------ |
+| PyTorch Exportable | `dp --pt-expt` | Recommended. Needed for MoE.                                                                           |
+| PyTorch            | `dp --pt`      | Property fitting, LoRA fine-tuning and direct-force denoising.                                         |
+| JAX                | `dp --jax`     | Training, including property fitting and LoRA fine-tuning, and Python inference with `.jax` or `.hlo`. |
 
 ## Choosing a model
 
@@ -84,11 +84,13 @@ and the settings you want to change:
 }
 ```
 
-A preset specifies an architecture; it does not load pretrained weights.
-Settings written alongside the preset override it. `type_map` replaces the
-preset's full list of 118 elements; individual settings inside `descriptor`
-and `fitting_net` replace the corresponding preset values. The resolved
-configuration is written to `out.json`.
+A preset specifies the architecture. It does not load pretrained weights.
+An explicit `type_map` replaces the full list of 118 elements. Within
+`descriptor` or `fitting_net`, settings override individual keys, and each
+list replaces the entire preset list. Changing `descriptor.type` or
+`fitting_net.type` replaces that component's entire configuration. Omitted
+fields use the defaults of the selected type. An alias for the same type
+keeps the preset settings. The resolved configuration is written to `out.json`.
 
 Two families of presets are available. Sizes are listed from smaller to larger
 models; compare validation errors and runtime on your data when choosing one.
@@ -193,10 +195,10 @@ and their defaults. When `l_schedule` is set, as in the DPA4.5 presets, `lmax`
 and `n_blocks` are not used, and a `mixing_layers` list has one entry per
 block.
 
-You do not need to set `sel`: the neighbor search uses every atom within
-`rcut`, and `sel` only sets its initial capacity. The experimental `dens` mode
-is the exception. There `sel` limits the neighbor list; use `auto` or choose a
-value large enough for your data.
+For DPA4 and DPA4.5 energy models, leave `sel` at its default. The graph
+includes every neighbor within `rcut`. Changing `sel` has no effect on
+normalization, energies, forces or virials. Keep `--lower-kind auto` when
+freezing. These models do not support `--lower-kind nlist`.
 
 `so3_readout` controls how the final scalar descriptor uses angular information. `none` uses only the degree-zero channels. `glu` and `mlp` combine all degrees on the SO(3) grid before extracting the scalar, using a quadratic grid product or a pointwise polynomial MLP, respectively. Both grid modes use the final block’s degree. Their frame order is `readout_kmax` (default `kmax`, configurable on JAX and PyTorch Exportable only), capped at the readout degree.
 
@@ -258,7 +260,8 @@ backend than PyTorch Exportable:
   three properties from `band_prop.npy`; set `property_name`, `task_dim` and
   `intensive` to match your labels.
 - **Direct-force denoising** (experimental), with the PyTorch backend and
-  `loss.type: "dens"`. See
+  `loss.type: "dens"`. In this training mode, `sel` limits the neighbor list.
+  Use `auto` or choose a value that covers the maximum neighbor count. See
   [the denoising example](../../examples/water/dpa4/input_dens.json).
 
 ## Zone bridging
@@ -322,7 +325,8 @@ Recalibrate an existing model's energy bias with
 `dp change-bias --mode change`, which accounts for the model's complete energy,
 including the analytical term. See [changing the energy bias](change-bias.md).
 
-Bridging works with native spin and multi-rank LAMMPS.
+Use PyTorch Exportable to train and freeze a bridged model for LAMMPS.
+Bridging works with native spin and multi-rank runs.
 
 The shipped NLH coefficients are this project's refit of the
 [Nordlund, Hobler and Lehtola reference data](https://doi.org/10.5281/zenodo.14172633)
@@ -372,17 +376,25 @@ the PyTorch Exportable and PyTorch backends and the `ener_spin` loss; see
 `force_mag` data formats and loss weights. Spin training cannot be combined
 with `dens` mode.
 
-Add a `spin` section to the model and select the scheme according to how the
-training data were calculated:
+Choose `model.spin.scheme` based on whether spin–orbit coupling (SOC) was
+enabled in the DFT calculations that generated your training labels:
 
-| `spin.scheme`     | Use                                                                                                          |
-| ----------------- | ------------------------------------------------------------------------------------------------------------ |
-| `native:orbit`    | Data with spin–orbit coupling (SOC). The energy can depend on moment directions relative to the lattice.     |
-| `native:exchange` | Data without SOC. Rotating all moments together while holding the lattice fixed leaves the energy unchanged. |
-| `native`          | Shorthand for `native:orbit`.                                                                                |
+| DFT calculations | Recommended `model.spin.scheme` | Equivalent spellings     |
+| ---------------- | ------------------------------- | ------------------------ |
+| SOC enabled      | `native:soc`                    | `native`, `native:orbit` |
+| SOC not enabled  | `native:nonsoc`                 | `native:exchange`        |
+
+With `native:soc`, the energy can depend on the directions of the magnetic
+moments relative to the lattice. With `native:nonsoc`, rotating all moments
+together while holding the lattice fixed leaves the energy unchanged.
+
+The spellings in each row are interchangeable; none is deprecated. `native`
+remains shorthand for `native:soc`.
 
 Both schemes describe energies without an external magnetic field. Reversing
 all moments leaves the energy unchanged. No virtual atoms are added.
+
+For example, with SOC-enabled training data:
 
 ```json
 {
@@ -393,7 +405,7 @@ all moments leaves the energy unchanged. No virtual atoms are added.
       "O"
     ],
     "spin": {
-      "scheme": "native:orbit",
+      "scheme": "native:soc",
       "use_spin": [
         true,
         false
@@ -543,17 +555,29 @@ for a model that will always keep its element weights: without MAT,
 
 ### Freeze to `.pt2`
 
-Export with the backend used for training:
+For a PyTorch Exportable checkpoint, including a native-spin or bridged
+energy model, run
 
 ```bash
 dp --pt-expt freeze -c model.ckpt.pt -o frozen_model.pt2
 ```
 
-For a PyTorch checkpoint, use `dp --pt freeze` instead.
+For a single-precision DPA4/SeZM energy checkpoint trained with `dp --pt`
+without spin, zone bridging or a denoising head, run
 
-Either command produces a `.pt2` file for ASE or LAMMPS. For a multi-task model,
-add `--task BRANCH_NAME` (aliases: `--head`, `--model-branch`) to select a branch. No extra export option is needed
-for multi-rank LAMMPS. DPA4 does not support model compression.
+```bash
+dp --pt freeze -c model.ckpt.pt -o frozen_model.pt2
+```
+
+Both commands use PyTorch Exportable to write a `.pt2` file for ASE or
+LAMMPS. For a multi-task model, add `--task BRANCH_NAME` (aliases `--head`
+and `--model-branch`) to export one branch. After PyTorch LoRA fine-tuning,
+use a best checkpoint with the adapters merged into the weights.
+DPA4 does not support model compression.
+
+For repeated [ASE calculations](../third-party/ase.md#freeze-a-pytorch-checkpoint), use
+`DP(model="model.ckpt.pt", freeze=True)` to compile and load the model in
+one step. Select a multi-task branch with `head="BRANCH_NAME"`.
 
 Export on the device type that will run the model. For a CPU archive, hide
 GPUs during export:
@@ -564,10 +588,10 @@ CUDA_VISIBLE_DEVICES="" dp --pt-expt freeze -c model.ckpt.pt -o frozen_cpu.pt2
 
 ### Inference precision and performance
 
-GPU export defaults to `DP_TRITON_INFER=2`, with `DP_CUDA_INFER=2` for
-`dp --pt-expt freeze` and `DP_CUDA_INFER=1` for `dp --pt freeze`. These settings
-use optimized float32 operations. Keep `DP_TF32_INFER=0` and `DP_AMP_INFER=0`
-when force smoothness matters, including molecular dynamics:
+Both freeze commands default to `DP_TRITON_INFER=2` and `DP_CUDA_INFER=2`
+on CUDA. These settings use optimized float32 operations.
+Keep `DP_TF32_INFER=0` and `DP_AMP_INFER=0` when force smoothness matters,
+including molecular dynamics.
 
 ```bash
 DP_TF32_INFER=0 DP_AMP_INFER=0 dp --pt-expt freeze -c model.ckpt.pt -o frozen_model.pt2
@@ -616,14 +640,11 @@ pair_style dpa4spin frozen_spin_model.pt2
 pair_coeff * * Ni O
 ```
 
-The pair style passes the magnetic moment of each atom to the model, which
-uses only physical atoms. It runs on one MPI rank or several, in single or
-double precision, on a GPU or a CPU; see
-[its reference](../third-party/lammps-command.md#pair_style-dpa4spin). The
-`deepspin` pair style runs the same models. Use it for a model frozen with
-`dp --pt freeze`, or for a model with atomic parameters or with frame
-parameters that have no default; see
-[its reference](../third-party/lammps-command.md#pair_style-deepspin).
+The [`dpa4spin` pair style](../third-party/lammps-command.md#pair_style-dpa4spin)
+passes the magnetic moment of each physical atom to the model. It supports
+single and double precision on CPUs and GPUs with one or more MPI ranks.
+The [`deepspin` pair style](../third-party/lammps-command.md#pair_style-deepspin)
+also accepts these models.
 
 Several models on the `pair_style` line form an ensemble: the first one drives
 the dynamics, and the deviation among all of them is written every `out_freq`
@@ -632,18 +653,18 @@ steps, with every pair style of this section; see
 
 ### KOKKOS on a GPU
 
-A single-precision model frozen with `dp --pt-expt freeze` on a GPU keeps the
-neighbor list and every step on the GPU when LAMMPS runs with the KOKKOS
-package on its GPU backend:
+To keep the neighbor list on the GPU, freeze the model on CUDA and run
+LAMMPS with the KOKKOS package and its CUDA backend.
 
 ```bash
 lmp -k on g 1 -sf kk -in in.lammps
 ```
 
 `-sf kk` turns `pair_style deepmd` into `deepmd/kk` and, for a spin model,
-`pair_style dpa4spin` into `dpa4spin/kk`. Zone bridging and multi-rank runs
-work as with the host pair styles. A model frozen with `dp --pt freeze` runs
-with the host pair styles.
+`pair_style dpa4spin` into `dpa4spin/kk`. For
+[`dpa4spin/kk`](../third-party/lammps-command.md#pair_style-dpa4spin),
+use a single-precision model without frame or atomic parameters and keep
+`--lower-kind auto` when freezing.
 
 ### Multiple GPUs
 
@@ -653,12 +674,20 @@ Use one MPI rank per GPU and make all participating GPUs visible:
 CUDA_VISIBLE_DEVICES=0,1,2,3 mpirun -np 4 lmp -in in.lammps
 ```
 
-With KOKKOS, run `mpirun -np 4 lmp -k on g 4 -sf kk -in in.lammps` instead.
-Both PyTorch backends export models that support multi-rank LAMMPS, including
-native spin and zone bridging.
-Use CUDA-aware MPI for GPU communication and a nonzero neighbor skin, for
-example `neighbor 2.0 bin`. For PyTorch Exportable models, choose a domain
-decomposition in which every rank has at least one local or ghost atom.
+With KOKKOS, run `mpirun -np 4 lmp -k on g 4 -sf kk -in in.lammps` on one node.
+The number after `-k on g` is the number of GPUs per node.
+Keep the default communication settings when freezing a model for multiple
+MPI ranks. For native spin or zone bridging, train and freeze with
+`dp --pt-expt`. A DPA4 model with a [long-range module](long-range.md)
+requires a single MPI rank.
+
+Use CUDA-aware MPI and keep the default `comm_style brick`.
+For PyTorch Exportable message-passing models running with the host pair
+style, keep at least one local or ghost atom on each rank.
+Set `processors Px Py Pz` before `read_data` to keep each subdomain at least
+as wide as the model cutoff plus the neighbor skin when possible.
+With `units metal`, compare `neighbor 0.5 bin` and `neighbor 2.0 bin` to balance
+the number of ghost atoms against the frequency of neighbor list rebuilds.
 See [the MPI installation instructions](../install/install-lammps.md#mpi-for-runs-on-several-gpus).
 
 ## Embedding extraction
@@ -670,11 +699,9 @@ features, and their sum over each structure:
 dp embed -m model.ckpt.pt -s /path/to/system -o embedding.hdf5
 ```
 
-The command accepts a training checkpoint from either PyTorch backend or a `.pt2`
-exported with `dp --pt-expt freeze`. For a model exported with `dp --pt freeze`,
-use its training checkpoint instead. See
-[model embeddings](../inference/embedding.md) for the output format and Python
-interface.
+For models without spin, use the training checkpoint or a `.pt2` file from
+either freeze command. See [model embeddings](../inference/embedding.md) for
+the output format and Python interface.
 
 ## Citation
 

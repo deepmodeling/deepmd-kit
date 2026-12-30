@@ -21,7 +21,7 @@ def generator(monkeypatch):
 
 def test_dense_oracle_exports_only_the_required_capabilities(generator, monkeypatch):
     pytest.importorskip("torch")
-    from deepmd.pt_expt.utils import (
+    from deepmd.pt_expt.export import (
         serialization,
     )
 
@@ -44,8 +44,9 @@ def test_dense_oracle_exports_only_the_required_capabilities(generator, monkeypa
     assert data == {"model": {"weights": [1]}}
 
 
-@pytest.mark.parametrize("periodic", [False, True])
-@pytest.mark.parametrize("flat", [False, True])
+@pytest.mark.parametrize(
+    ("periodic", "flat"), [(False, False), (True, False), (True, True)]
+)
 def test_dense_oracle_retains_atomic_energy_and_total_virial(generator, periodic, flat):
     output = {
         "energy_redu": np.arange(2),
@@ -64,7 +65,7 @@ def test_dense_oracle_retains_atomic_energy_and_total_virial(generator, periodic
         else:
             np.testing.assert_array_equal(actual_box, box.reshape(2, 9))
         assert actual_types is types
-        assert atomic is False
+        assert atomic is True
         return output
 
     dp = SimpleNamespace(deep_eval=SimpleNamespace(eval=evaluate))

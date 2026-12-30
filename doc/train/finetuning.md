@@ -105,16 +105,21 @@ descriptor family and identical ordered `type_map` values. Set the target's
 even with `--use-pretrain-script`. The same rule applies to each selected branch
 in multi-task fine-tuning.
 
-For DPA4C with `dpa4_ener` or `sezm_ener` fitting, automatic hidden widths
-(an omitted `neuron` or zero entries) inherit the pretrained fitting widths.
-The resolved widths are stored in the target configuration so that checkpoint
-reconstruction uses the same architecture. Explicit widths are not rewritten
-and must remain compatible with weight transfer. `RANDOM` instead initializes
-the target fitting network and resolves its automatic widths from the target.
+For DPA4C with `dpa4_ener` or `sezm_ener`, automatic hidden widths
+(an omitted `neuron` or zero entries) inherit the pretrained widths.
+Explicit widths must match the pretrained network.
 
-The transfer retains pretrained geometric statistics and initializes new spin
-routes with a closed gate. DPA4C's per-type spin-reference magnitudes are measured
-from the fine-tuning data before adjusting the output bias.
+Adding spin channels widens the input to the first fitting layer. Transferring
+the fitting weights requires that this layer have no residual connection in
+either model. For a layer with residuals enabled, the output width must differ
+from both the input width and twice the input width, before and after widening.
+Otherwise, use `--task RANDOM` or set `"finetune_head": "RANDOM"` on the
+target branch to initialize a fresh fitting network.
+
+Fine-tuning preserves geometric statistics. DPA4C calibrates magnetic inputs
+from the fine-tuning data before adjusting each task's energy bias. Tasks that
+share a descriptor use a common calibration. When restarting, keep the same
+magnetic elements in `use_spin`.
 
 #### Fine-tuning from a multi-task pre-trained model
 

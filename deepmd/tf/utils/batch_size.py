@@ -5,16 +5,16 @@ from packaging.version import (
     Version,
 )
 
+from deepmd.infer.batch_size import AutoBatchSize as AutoBatchSizeBase
+from deepmd.infer.batch_size import (
+    log,
+)
 from deepmd.tf.env import (
     TF_VERSION,
     tf,
 )
 from deepmd.tf.utils.errors import (
     OutOfMemoryError,
-)
-from deepmd.utils.batch_size import AutoBatchSize as AutoBatchSizeBase
-from deepmd.utils.batch_size import (
-    log,
 )
 
 

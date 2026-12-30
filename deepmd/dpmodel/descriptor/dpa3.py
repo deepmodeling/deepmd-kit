@@ -5,6 +5,19 @@ from typing import (
 
 import array_api_compat
 
+from deepmd.config.charge_state import (
+    CHARGE_OFFSET,
+    CHARGE_TABLE_ROWS,
+    MULTIPLICITY_TABLE_ROWS,
+    validate_charge_state,
+)
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_pair_exclude_types,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel import (
     NativeOP,
 )
@@ -16,35 +29,23 @@ from deepmd.dpmodel.common import (
     cast_precision,
     to_numpy_array,
 )
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.neighbor.update_sel import (
+    UpdateSel,
+)
+from deepmd.dpmodel.nn.network import (
     NativeLayer,
     get_activation_fn,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
-from deepmd.dpmodel.utils.type_embed import (
+from deepmd.dpmodel.nn.type_embed import (
     TypeEmbedNet,
+    remap_type_rows,
     take_type_embedding,
-)
-from deepmd.dpmodel.utils.update_sel import (
-    UpdateSel,
-)
-from deepmd.utils.charge_state import (
-    CHARGE_OFFSET,
-    CHARGE_TABLE_ROWS,
-    MULTIPLICITY_TABLE_ROWS,
-    validate_charge_state,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
-)
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_pair_exclude_types,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -657,8 +658,8 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
             )
         repflow.ntypes = self.ntypes
         repflow.reinit_exclude(self.exclude_types)
-        repflow["davg"] = repflow["davg"][remap_index]
-        repflow["dstd"] = repflow["dstd"][remap_index]
+        repflow["davg"] = remap_type_rows(repflow["davg"], remap_index)
+        repflow["dstd"] = remap_type_rows(repflow["dstd"], remap_index)
 
     @property
     def dim_out(self) -> int:
@@ -759,22 +760,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
 
         if self.add_chg_spin_ebd:
             assert charge_spin is not None
-            assert self.chg_embedding is not None
-            assert self.spin_embedding is not None
-            chg_tebd = self.chg_embedding.call()
-            spin_tebd = self.spin_embedding.call()
-            charge = xp.astype(charge_spin[:, 0], xp.int64) + CHARGE_OFFSET
-            spin = xp.astype(charge_spin[:, 1], xp.int64)
-            chg_ebd = xp.reshape(
-                xp.take(chg_tebd, xp.reshape(charge, (-1,)), axis=0),
-                (nframes, self.tebd_dim),
-            )
-            spin_ebd = xp.reshape(
-                xp.take(spin_tebd, xp.reshape(spin, (-1,)), axis=0),
-                (nframes, self.tebd_dim),
-            )
-            cs_cat = xp.concat([chg_ebd, spin_ebd], axis=-1)
-            sys_cs_embd = self.cs_activation_fn(self.mix_cs_mlp.call(cs_cat))
+            sys_cs_embd = self._charge_spin_embedding(charge_spin)
             node_ebd_ext = node_ebd_ext + xp.expand_dims(sys_cs_embd, axis=1)
 
         node_ebd_inp = xp_take_first_n(node_ebd_ext, 1, nloc)
@@ -790,6 +776,27 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         if self.concat_output_tebd:
             node_ebd = xp.concat([node_ebd, node_ebd_inp], axis=-1)
         return node_ebd, rot_mat, edge_ebd, h2, sw
+
+    def _charge_spin_embedding(self, charge_spin: Array) -> Array:
+        """Project the per-frame charge and spin condition."""
+        xp = array_api_compat.array_namespace(charge_spin)
+        nframes = charge_spin.shape[0]
+        assert self.chg_embedding is not None
+        assert self.spin_embedding is not None
+        chg_tebd = self.chg_embedding.call()
+        spin_tebd = self.spin_embedding.call()
+        charge = xp.astype(charge_spin[:, 0], xp.int64) + CHARGE_OFFSET
+        spin = xp.astype(charge_spin[:, 1], xp.int64)
+        chg_ebd = xp.reshape(
+            xp.take(chg_tebd, xp.reshape(charge, (-1,)), axis=0),
+            (nframes, self.tebd_dim),
+        )
+        spin_ebd = xp.reshape(
+            xp.take(spin_tebd, xp.reshape(spin, (-1,)), axis=0),
+            (nframes, self.tebd_dim),
+        )
+        cs_cat = xp.concat([chg_ebd, spin_ebd], axis=-1)
+        return self.cs_activation_fn(self.mix_cs_mlp.call(cs_cat))
 
     def serialize(self) -> dict:
         repflows = self.repflows
@@ -878,7 +885,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         train_data: DeepmdDataSystem,
         type_map: list[str] | None,
         local_jdata: dict,
-    ) -> tuple[Array, Array]:
+    ) -> tuple[dict, float]:
         """Update the selection and perform neighbor statistics.
 
         Parameters
@@ -897,24 +904,15 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         float
             The minimum distance between two atoms
         """
-        local_jdata_cpy = local_jdata.copy()
+        updated = local_jdata.copy()
         update_sel = cls._update_sel_cls()
-        min_nbor_dist, repflow_e_sel = update_sel.update_one_sel(
-            train_data,
-            type_map,
-            local_jdata_cpy["repflow"]["e_rcut"],
-            local_jdata_cpy["repflow"]["e_sel"],
-            True,
-        )
-        local_jdata_cpy["repflow"]["e_sel"] = repflow_e_sel[0]
-
-        min_nbor_dist, repflow_a_sel = update_sel.update_one_sel(
-            train_data,
-            type_map,
-            local_jdata_cpy["repflow"]["a_rcut"],
-            local_jdata_cpy["repflow"]["a_sel"],
-            True,
-        )
-        local_jdata_cpy["repflow"]["a_sel"] = repflow_a_sel[0]
-
-        return local_jdata_cpy, min_nbor_dist
+        distances = []
+        updated["repflow"] = local_jdata["repflow"].copy()
+        options = updated["repflow"]
+        for cutoff, capacity in (("e_rcut", "e_sel"), ("a_rcut", "a_sel")):
+            distance, sel = update_sel.update_one_sel(
+                train_data, type_map, options[cutoff], options[capacity], True
+            )
+            options[capacity] = sel[0]
+            distances.append(distance)
+        return updated, min(distances)

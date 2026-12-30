@@ -2,13 +2,13 @@
 
 #include <string>
 
-const std::string global_install_prefix="@CMAKE_INSTALL_PREFIX@";
+const std::string global_install_prefix="@DEEPMD_RUNTIME_PREFIX@";
 const std::string global_git_summ="@GIT_SUMM@";
 const std::string global_git_hash="@GIT_HASH@";
 const std::string global_git_date="@GIT_DATE@";
 const std::string global_git_branch="@GIT_BRANCH@";
-const std::string global_tf_include_dir="@TensorFlow_INCLUDE_DIRS@";
-const std::string global_tf_lib="@TensorFlow_LIBRARY@";
-const std::string global_pt_lib="@TORCH_LIBRARIES@";
-const std::string global_pd_lib="@PADDLE_LIBRARIES@";
+const std::string global_tf_include_dir="@report_TensorFlow_INCLUDE_DIRS@";
+const std::string global_tf_lib="@report_TensorFlow_LIBRARY@";
+const std::string global_pt_lib="@report_TORCH_LIBRARIES@";
+const std::string global_pd_lib="@report_PADDLE_LIBRARIES@";
 const std::string global_model_version="@MODEL_VERSION@";

@@ -5,10 +5,10 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils.batch import (
+from deepmd.dpmodel.batch import (
     normalize_batch,
 )
-from deepmd.dpmodel.utils.stat import (
+from deepmd.dpmodel.stats.bias import (
     _restore_observed_type_from_file,
     _save_observed_type_to_file,
     collect_observed_types,

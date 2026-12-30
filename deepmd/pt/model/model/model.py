@@ -9,7 +9,10 @@ import torch
 from deepmd.dpmodel.model.base_model import (
     make_base_model,
 )
-from deepmd.pt.utils import (
+from deepmd.pt.model.atomic_model.dp_atomic_model import (
+    DPAtomicModel,
+)
+from deepmd.pt_expt.runtime import (
     env,
 )
 from deepmd.utils.path import (
@@ -35,6 +38,18 @@ class BaseModel(torch.nn.Module, make_base_model()):
             ``"nlist"`` for the standard PyTorch model contract. Models with
             a graph-native deployment ABI override this method.
         """
+        # The standard model truncates before forwarding to the descriptor.
+        # A linear composition can contain multiple learned atomic models.
+        if any(
+            isinstance(module, DPAtomicModel)
+            and module.descriptor.requires_full_neighbor_list()
+            for module in self.modules()
+        ):
+            raise ValueError(
+                "The standard PyTorch neighbor list truncates to sel, but the "
+                "descriptor requires all neighbors within the cutoff. Use a "
+                "DPA4/SeZM model with a graph lower for inference."
+            )
         return "nlist"
 
     def compute_or_load_stat(

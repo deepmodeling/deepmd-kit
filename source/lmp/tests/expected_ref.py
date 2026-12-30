@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Reader for sidecar reference files written by `gen_common.write_expected_ref`.
 
-Mirrors the C++ loader in ``source/api_cc/tests/expected_ref.h`` so that
+Mirrors the C++ loader in ``source/tests/infer/expected_ref.h`` so that
 LAMMPS Python tests and the C++ unit tests both consume the same on-disk
 reference data produced by ``source/tests/infer/gen_*.py``.
 """

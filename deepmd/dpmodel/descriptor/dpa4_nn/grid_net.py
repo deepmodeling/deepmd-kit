@@ -48,12 +48,12 @@ from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.expert_linear import (
+from deepmd.dpmodel.nn.expert_linear import (
     ExpertContainer,
     linear_with_experts,
     map_args,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (
@@ -78,8 +78,12 @@ from .so3 import (
     FocusLinear,
 )
 from .utils import (
-    layer_variables,
-    load_layer_variables,
+    kernels_enabled,
+)
+from .variables import (
+    collect_module_variables,
+    restore_module_variables,
+    variables_with_prefix,
 )
 
 if TYPE_CHECKING:
@@ -153,7 +157,7 @@ def _project_frames(
         Number of Wigner-D frames packed along the trailing axis.
     *expert_args
         The route of an expert map (see
-        :func:`~deepmd.dpmodel.utils.expert_linear.map_args`); none for a
+        :func:`~deepmd.dpmodel.nn.expert_linear.map_args`); none for a
         plain map.
 
     Returns
@@ -181,6 +185,14 @@ def _project_frames(
     )
 
 
+def _split_pair(pair: Any) -> tuple[Any, Any]:
+    """Split equal channel groups with a single backward concatenation."""
+    xp = array_api_compat.array_namespace(pair)
+    shape = (*pair.shape[:-1], 2, pair.shape[-1] // 2)
+    left, right = xp.unstack(xp.reshape(pair, shape), axis=-2)
+    return left, right
+
+
 def _project_pair_in_one_transform(
     left: Any,
     right: Any,
@@ -199,9 +211,7 @@ def _project_pair_in_one_transform(
         ),
         (n_batch, coeff_dim, n_focus, 2 * n_channels),
     )
-    pair_grid = to_grid(pair)
-    split = pair_grid.shape[-1] // 2
-    return pair_grid[..., :split], pair_grid[..., split:]
+    return _split_pair(to_grid(pair))
 
 
 def _project_pair(
@@ -415,12 +425,7 @@ class GridMLP(ExpertContainer, NativeOP):
         )
         return left, right
 
-    def _sub_layers(self) -> dict[str, NativeOP]:
-        return {
-            "left_proj": self.left_proj,
-            "right_proj": self.right_proj,
-            "out_proj": self.out_proj,
-        }
+    _VARIABLE_MODULES = ("left_proj", "right_proj", "out_proj")
 
     def _expert_members(self) -> list[str]:
         return ["left_proj", "right_proj", "out_proj"]
@@ -439,7 +444,7 @@ class GridMLP(ExpertContainer, NativeOP):
                 "trainable": self.trainable,
                 "seed": None,
             },
-            "@variables": layer_variables(self._sub_layers()),
+            "@variables": collect_module_variables(self, self._VARIABLE_MODULES),
         }
 
     @classmethod
@@ -457,7 +462,7 @@ class GridMLP(ExpertContainer, NativeOP):
         return obj
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        load_layer_variables(self, self._sub_layers(), variables)
+        restore_module_variables(self, variables, self._VARIABLE_MODULES)
 
 
 class GridBranch(ExpertContainer, NativeOP):
@@ -574,32 +579,93 @@ class GridBranch(ExpertContainer, NativeOP):
             Coefficient result. A direct scalar contraction has shape
             ``(N, 1, F, C)``; other paths retain ``n_frames * C`` channels.
         """
-        xp = array_api_compat.array_namespace(left)
         # === Step 1. Branch channel projections at coefficient resolution ===
+        left, right = self.project_operands(left, right, route)
+        return self.mix(
+            left,
+            right,
+            scalar_pair,
+            to_grid=to_grid,
+            from_grid=from_grid,
+            pair_grid=pair_grid,
+            project_pair=project_pair,
+            scalar_product=scalar_product,
+            route=route,
+        )
+
+    def project_operands(
+        self,
+        left: Any,
+        right: Any,
+        route: Any = None,
+    ) -> tuple[Any, Any]:
+        """
+        Apply the branch input projections to the two coefficient operands.
+
+        Both maps are channel-only and bias-free, so they commute with the
+        degree-wise input map that produces the operands; a frozen network can
+        compose them into that map (see
+        :meth:`~deepmd.dpmodel.descriptor.dpa4_nn.ffn.EquivariantFFN.prepare_inference_weights`).
+
+        Parameters
+        ----------
+        left, right : Array
+            Coefficient operands with shape ``(N, D, F, n_frames * C)``.
+        route : UnitRoute, optional
+            Route of the rows; required with ``experts``.
+
+        Returns
+        -------
+        tuple of Array
+            Projected operands, each with shape
+            ``(N, D, F, n_frames * n_branches * C)``.
+        """
         left = _project_frames(left, self.left_proj, self.n_frames, *map_args(route, 0))
         right = _project_frames(
             right, self.right_proj, self.n_frames, *map_args(route, 1)
         )
+        return left, right
 
+    def mix(
+        self,
+        left: Any,
+        right: Any,
+        scalar_pair: Any,
+        *,
+        to_grid: Callable[[Any], Any],
+        from_grid: Callable[[Any], Any],
+        pair_grid: Callable[[Any, Any], Any | None] | None = None,
+        project_pair: Callable[[Any, Any], tuple[Any, Any]] | None = None,
+        scalar_product: Callable[[Any, Any], Any] | None = None,
+        route: Any = None,
+    ) -> Any:
+        """
+        Combine projected operands into routed grid branches.
+
+        Parameters
+        ----------
+        left, right : Array
+            Projected operands with shape ``(N, D, F, n_frames * n_branches * C)``.
+        scalar_pair : Array
+            Invariant router source with shape ``(N, F, 2*C)``, built from the
+            operands before projection.
+        to_grid, from_grid, pair_grid, project_pair, scalar_product
+            See :meth:`call`.
+        route : UnitRoute, optional
+            Route of the rows; required with ``experts``.
+
+        Returns
+        -------
+        Array
+            Coefficient result, as returned by :meth:`call`.
+        """
+        xp = array_api_compat.array_namespace(left)
         # === Step 2. Quadratic branches on the grid, routed by scalars ===
         # A single branch makes the router softmax identically one, which
         # reduces the routed product to the plain grid product the fused
         # operator evaluates.
         if scalar_product is not None:
-            coeff = scalar_product(left, right)
-            n_batch, coeff_dim, n_focus, _ = coeff.shape
-            value = xp.reshape(
-                coeff,
-                (
-                    n_batch,
-                    coeff_dim,
-                    n_focus,
-                    self.n_branches,
-                    self.channels,
-                ),
-            )
-            router = self._branch_weights(scalar_pair, route)
-            coeff = xp.sum(value * router[:, None, :, :, None], axis=3)
+            coeff = self._mix_values(scalar_product(left, right), scalar_pair, route)
         else:
             coeff = (
                 pair_grid(left, right)
@@ -614,15 +680,8 @@ class GridBranch(ExpertContainer, NativeOP):
                 to_grid=to_grid,
                 project_pair=project_pair,
             )
-            value = left_grid * right_grid  # (N, G, F, N_branches * C)
-            n_batch, n_grid, n_focus, _ = value.shape
-            value = xp.reshape(
-                value, (n_batch, n_grid, n_focus, self.n_branches, self.channels)
-            )
-            router = self._branch_weights(scalar_pair, route)
-            out = xp.sum(value * router[:, None, :, :, None], axis=3)  # (N, G, F, C)
+            out = self._mix_values(left_grid * right_grid, scalar_pair, route)
             coeff = from_grid(out)
-
         elif scalar_product is None and self.n_branches > 1:
             n_batch, coeff_dim, n_focus, _ = coeff.shape
             value = xp.reshape(
@@ -648,19 +707,22 @@ class GridBranch(ExpertContainer, NativeOP):
             return self.out_proj(coeff, *out_args)
         return _project_frames(coeff, self.out_proj, self.n_frames, *out_args)
 
+    def _mix_values(self, value: Any, scalar_pair: Any, route: Any) -> Any:
+        """Combine branches at each grid point or scalar coefficient."""
+        if self.n_branches == 1:
+            return value
+        xp = array_api_compat.array_namespace(value)
+        branches = xp.reshape(
+            value, (*value.shape[:-1], self.n_branches, self.channels)
+        )
+        router = self._branch_weights(scalar_pair, route)
+        return xp.sum(branches * router[:, None, :, :, None], axis=3)
+
     def _branch_weights(self, scalar_pair: Any, route: Any) -> Any:
         """Softmax weights of the branches with shape (N, F, n_branches)."""
-        # The router of a single branch is a plain map.
-        router_args = map_args(route, 2) if self.n_branches > 1 else ()
-        return xp_softmax(self.router(scalar_pair, *router_args))
+        return xp_softmax(self.router(scalar_pair, *map_args(route, 2)))
 
-    def _sub_layers(self) -> dict[str, NativeOP]:
-        return {
-            "left_proj": self.left_proj,
-            "right_proj": self.right_proj,
-            "router": self.router,
-            "out_proj": self.out_proj,
-        }
+    _VARIABLE_MODULES = ("left_proj", "right_proj", "router", "out_proj")
 
     def _expert_members(self) -> list[str]:
         # The router of a single branch is frozen and stays a plain map.
@@ -681,7 +743,7 @@ class GridBranch(ExpertContainer, NativeOP):
                 "trainable": self.trainable,
                 "seed": None,
             },
-            "@variables": layer_variables(self._sub_layers()),
+            "@variables": collect_module_variables(self, self._VARIABLE_MODULES),
         }
 
     @classmethod
@@ -699,7 +761,7 @@ class GridBranch(ExpertContainer, NativeOP):
         return obj
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        load_layer_variables(self, self._sub_layers(), variables)
+        restore_module_variables(self, variables, self._VARIABLE_MODULES)
 
 
 class FrameContract(NativeOP):
@@ -892,7 +954,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
 
     With ``experts`` the scalar gate and the maps of the grid operation are
     expert maps (see
-    :class:`~deepmd.dpmodel.utils.expert_linear.ExpertWeights`), which the
+    :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`), which the
     route passed to :meth:`call` selects for every row.
     """
 
@@ -995,11 +1057,11 @@ class BaseGridNet(ExpertContainer, NativeOP):
         # projector fixes, so the choice is made once here rather than per call.
         # The array-API reference leaves the backend hooks unbound; ``pt_expt``
         # binds them at construction when an operator serves the slot count.
-        # The inference hook serves the compact ``(N, P, C)`` layout; the
-        # training hook differentiates the same expression inside the force
-        # graph on the frame-packed operands, with analytic first and second
-        # order.
+        # The inference hook packs coefficient operands for the CUDA product.
+        # The training hook differentiates the same expression inside the
+        # force graph with analytic first and second order.
         self._grid_pair_fn = None
+        self._full_grid_scalar = False
         self._grid_pair_train_fn = None
 
         self.scalar_act = SwiGLU()
@@ -1049,7 +1111,9 @@ class BaseGridNet(ExpertContainer, NativeOP):
                 (self.n_focus, self.output_channels), dtype=prec
             ) * float(residual_scale_init)
 
-    def _set_grid_projection(self) -> None:
+    def _set_grid_projection(
+        self, matrices: tuple[np.ndarray, np.ndarray] | None = None
+    ) -> None:
         """Build the quadratic projection plan from the projector buffers."""
         projector = self.projector
         # Closed grids intertwine inversion by a point permutation. Other
@@ -1071,8 +1135,12 @@ class BaseGridNet(ExpertContainer, NativeOP):
             mmax=projector.mmax,
             coefficient_layout=projector.coefficient_layout,
         )
-        to_grid = to_numpy_array(projector.to_grid_mat)
-        from_grid = to_numpy_array(projector.from_grid_mat)
+        if matrices is None:
+            matrices = (
+                to_numpy_array(projector.to_grid_mat),
+                to_numpy_array(projector.from_grid_mat),
+            )
+        to_grid, from_grid = matrices
         self._project_inversion = project_inversion
         slot_parity = np.repeat(degree_index % 2, projector.n_frames)
         even = np.flatnonzero(slot_parity == 0)
@@ -1135,13 +1203,67 @@ class BaseGridNet(ExpertContainer, NativeOP):
         The final SeZM readout consumes only ``l=0``. SO(3) Haar orthogonality
         reduces its quadratic grid projection to a weighted coefficient inner
         product. Other projectors restrict the inverse grid projection to the
-        scalar row. Accelerated inference keeps the full fused pair projection
-        because materializing a scalar-only fallback grid would be slower than
-        that fused operator.
+        scalar row. When the CUDA grid-pair operator is enabled, some SO(3)
+        layouts use the scalar row of the full grid projection instead. On
+        an underintegrated grid it need not equal the analytic inner product.
         """
-        if self._grid_pair_fn is not None and not getattr(self, "training", False):
+        if self._full_grid_scalar and not getattr(self, "training", False):
             return self._slice_scalar_layout(self.call(query, context, route))
         return self._forward(query, context, route, scalar_only=True)
+
+    def call_projected(
+        self,
+        left: Any,
+        right: Any,
+        scalar_pair: Any,
+        *,
+        scalar_only: bool = False,
+    ) -> Any:
+        """Apply a self-mode branch grid net to already projected operands.
+
+        A frozen :class:`~deepmd.dpmodel.descriptor.dpa4_nn.ffn.EquivariantFFN`
+        composes the branch input projections into its first SO(3) linear map.
+        The scalar pair stays the unprojected ``l = 0`` frame-zero slice of the
+        two operands, which feeds the SwiGLU scalar path, the scalar gate and
+        the branch router exactly as in :meth:`call`.
+
+        Parameters
+        ----------
+        left, right : Array
+            Projected operands with shape ``(N, D, F, n_frames * n_branches * C)``
+            in the ``ndfc`` layout.
+        scalar_pair : Array
+            Unprojected scalar pair with shape ``(N, F, 2*C)``.
+        scalar_only : bool
+            Return only the ``l = 0`` coefficient, as :meth:`call_scalar`.
+
+        Returns
+        -------
+        Array
+            Output with shape ``(N, D, F, n_frames * C)``, or ``(N, 1, F,
+            n_frames * C)`` when ``scalar_only``.
+        """
+        if self.mode != "self" or self.layout != "ndfc" or self.op_type != "branch":
+            raise ValueError(
+                "projected operands require a self-mode branch grid net in the "
+                f"ndfc layout, got mode={self.mode!r}, layout={self.layout!r}, "
+                f"op_type={self.op_type!r}"
+            )
+        xp = array_api_compat.array_namespace(left)
+        scalar_pair = xp.astype(scalar_pair, get_xp_precision(xp, self.precision))
+        if (
+            scalar_only
+            and self._full_grid_scalar
+            and not getattr(self, "training", False)
+        ):
+            out = self._apply_pair(
+                left, right, scalar_pair, None, scalar_only=False, projected=True
+            )
+            return xp.astype(out[:, 0:1, :, :], left.dtype)
+        out = self._apply_pair(
+            left, right, scalar_pair, None, scalar_only=scalar_only, projected=True
+        )
+        return xp.astype(out, left.dtype)
 
     def _forward(
         self,
@@ -1158,11 +1280,40 @@ class BaseGridNet(ExpertContainer, NativeOP):
         query_ndfc, shape_info = self._to_ndfc(query)
         left, right, scalar_pair = self._prepare_pair(query_ndfc, context)
 
-        # === Step 2. Select the static projection plan and apply the grid op ===
+        # === Step 2. Apply the grid operation and the scalar path ===
+        coeff_out = self._apply_pair(
+            left, right, scalar_pair, route, scalar_only=scalar_only, projected=False
+        )
+
+        # === Step 3. Restore the caller layout and dtype ===
+        return self._restore_layout(
+            xp.astype(coeff_out, input_dtype, copy=False),
+            shape_info,
+            scalar_only=scalar_only,
+        )
+
+    def _apply_pair(
+        self,
+        left: Any,
+        right: Any,
+        scalar_pair: Any,
+        route: Any,
+        *,
+        scalar_only: bool,
+        projected: bool,
+    ) -> Any:
+        """Apply the grid operation and scalar path to ``ndfc`` operands.
+
+        ``projected`` operands already carry the input projections of a branch
+        grid operation, which then only mixes them.
+        """
+        xp = array_api_compat.array_namespace(left)
+        # === Step 1. Select the static projection plan and apply the grid op ===
         direct_scalar = scalar_only and self._scalar_product_weight is not None
-        coeff_out = self.grid_op(
-            xp.astype(left, get_xp_precision(xp, self.precision)),
-            xp.astype(right, get_xp_precision(xp, self.precision)),
+        grid_op = self.grid_op.mix if projected else self.grid_op
+        coeff_out = grid_op(
+            xp.astype(left, get_xp_precision(xp, self.precision), copy=False),
+            xp.astype(right, get_xp_precision(xp, self.precision), copy=False),
             scalar_pair,
             to_grid=self._to_grid,
             project_pair=(
@@ -1188,7 +1339,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
         if scalar_only and self._project_inversion and not direct_scalar:
             coeff_out = coeff_out[:, :1]
 
-        # === Step 3. Apply scalar gating and contract Wigner-D frames ===
+        # === Step 2. Apply scalar gating and contract Wigner-D frames ===
         coeff_out = self._apply_scalar_path(
             coeff_out,
             scalar_pair,
@@ -1196,14 +1347,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
             compact_scalar=direct_scalar,
         )
         coeff_out = self._contract_frames(coeff_out, scalar_only=scalar_only)
-        coeff_out = self._apply_residual_scale(coeff_out)
-
-        # === Step 4. Restore the caller layout and dtype ===
-        return self._restore_layout(
-            xp.astype(coeff_out, input_dtype),
-            shape_info,
-            scalar_only=scalar_only,
-        )
+        return self._apply_residual_scale(coeff_out)
 
     def _prepare_pair(
         self,
@@ -1219,7 +1363,13 @@ class BaseGridNet(ExpertContainer, NativeOP):
         query: Any,
     ) -> tuple[Any, Any, Any]:
         left, right = self._split_self_query(query)
-        scalar_pair = self._make_scalar_pair(left, right)
+        if self.n_frames == 1:
+            xp = array_api_compat.array_namespace(query)
+            scalar_pair = xp.astype(
+                query[:, 0, ...], get_xp_precision(xp, self.precision), copy=False
+            )
+        else:
+            scalar_pair = self._make_scalar_pair(left, right)
         return left, right, scalar_pair
 
     def _prepare_cross_pair(
@@ -1358,11 +1508,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
 
     def _split_self_query(self, query: Any) -> tuple[Any, Any]:
         self._check_last_dim(query, self.query_channels, "query")
-        # torch.chunk(query, chunks=2, dim=-1) with an even channel count
-        return (
-            query[..., : self.expanded_channels],
-            query[..., self.expanded_channels :],
-        )
+        return _split_pair(query)
 
     def _make_scalar_pair(self, left: Any, right: Any) -> Any:
         xp = array_api_compat.array_namespace(left)
@@ -1414,15 +1560,17 @@ class BaseGridNet(ExpertContainer, NativeOP):
         """
         if self._project_inversion:
             return self._parity_pair_grid(left, right)
-        c_wide = left.shape[3] // self.n_frames
-        if c_wide % 32 != 0 or left.shape != right.shape:
-            return None
         if getattr(self, "training", False):
             # Training form: frame-packed operands ride through unreshaped,
             # with analytic first and second order behind the call; under
             # autocast it runs the same reduced-precision regime as the dense
             # einsum composition it replaces.
-            if self._grid_pair_train_fn is None:
+            if (
+                self._grid_pair_train_fn is None
+                or not kernels_enabled(self)
+                or left.shape != right.shape
+                or (left.shape[3] // self.n_frames) % 32 != 0
+            ):
                 return None
             return self._grid_pair_train_fn(
                 left,
@@ -1431,20 +1579,11 @@ class BaseGridNet(ExpertContainer, NativeOP):
                 self._from_grid_t,
                 self.n_frames,
             )
-        if self._grid_pair_fn is None or left.shape[2] != 1:
+        if self._grid_pair_fn is None or not kernels_enabled(self):
             return None
-        xp = array_api_compat.array_namespace(left, right)
-        if left.dtype != xp.float32 or right.dtype != xp.float32:
-            return None
-        n_batch, coeff_dim = left.shape[0], left.shape[1]
-        flat_p = coeff_dim * self.n_frames
-        out = self._grid_pair_fn(
-            xp.reshape(left, (n_batch, flat_p, c_wide)),
-            xp.reshape(right, (n_batch, flat_p, c_wide)),
-            self._to_grid_mat,
-            self._from_grid_t,
+        return self._grid_pair_fn(
+            left, right, self._to_grid_mat, self._from_grid_t, self.n_frames
         )
-        return xp.reshape(out, (n_batch, coeff_dim, 1, self.n_frames * c_wide))
 
     def _parity_pair_grid(self, left: Any, right: Any) -> Any:
         """Project even and odd quadratic fields with one quadrature.
@@ -1455,10 +1594,12 @@ class BaseGridNet(ExpertContainer, NativeOP):
         xp = array_api_compat.array_namespace(left, right)
         device = array_api_compat.device(left)
         channels = left.shape[-1] // self.n_frames
-        if channels % 32 == 0 and left.shape == right.shape:
+        if getattr(self, "training", False):
             if (
-                getattr(self, "training", False)
-                and self._grid_pair_train_fn is not None
+                self._grid_pair_train_fn is not None
+                and kernels_enabled(self)
+                and left.shape == right.shape
+                and channels % 32 == 0
             ):
                 return self._grid_pair_train_fn(
                     left,
@@ -1469,26 +1610,18 @@ class BaseGridNet(ExpertContainer, NativeOP):
                     self._grid_order,
                     self._grid_even_count,
                 )
-            if (
-                not getattr(self, "training", False)
-                and self._grid_pair_fn is not None
-                and left.shape[2] == 1
-                and left.dtype == xp.float32
-                and right.dtype == xp.float32
-            ):
-                n_batch, coeff_dim = left.shape[:2]
-                slots = coeff_dim * self.n_frames
-                out = self._grid_pair_fn(
-                    xp.reshape(left, (n_batch, slots, channels)),
-                    xp.reshape(right, (n_batch, slots, channels)),
-                    self._to_grid_mat,
-                    self._from_grid_t,
-                    self._grid_order,
-                    self._grid_even_count,
-                )
-                return xp.reshape(
-                    out, (n_batch, coeff_dim, 1, self.n_frames * channels)
-                )
+        elif self._grid_pair_fn is not None and kernels_enabled(self):
+            out = self._grid_pair_fn(
+                left,
+                right,
+                self._to_grid_mat,
+                self._from_grid_t,
+                self.n_frames,
+                self._grid_order,
+                self._grid_even_count,
+            )
+            if out is not None:
+                return out
 
         n_batch, coeff_dim, n_focus, wide = left.shape
         slots = coeff_dim * self.n_frames
@@ -1696,7 +1829,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
 
     def _variables(self) -> dict[str, Any]:
         """Collect weights keyed by the pt ``state_dict`` key names."""
-        variables = layer_variables({"scalar_gate": self.scalar_gate})
+        variables = collect_module_variables(self, ("scalar_gate",))
         if self.op_type in {"mlp", "branch"}:
             for key, value in self.grid_op.serialize()["@variables"].items():
                 variables[f"grid_op.{key}"] = value
@@ -1713,15 +1846,9 @@ class BaseGridNet(ExpertContainer, NativeOP):
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Load weights keyed by the pt ``state_dict`` key names."""
         prec = PRECISION_DICT[self.precision.lower()]
-        load_layer_variables(self, {"scalar_gate": self.scalar_gate}, variables)
+        restore_module_variables(self, variables, ("scalar_gate",))
         if self.op_type in {"mlp", "branch"}:
-            self.grid_op._load_variables(
-                {
-                    key[len("grid_op.") :]: value
-                    for key, value in variables.items()
-                    if key.startswith("grid_op.")
-                }
-            )
+            self.grid_op._load_variables(variables_with_prefix(variables, "grid_op."))
         if self.frame_expand is not None:
             self.frame_expand.weight = np.asarray(
                 variables["frame_expand.weight"], dtype=prec

@@ -5,22 +5,22 @@ from collections.abc import (
 
 import numpy as np
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.neighbor_stat import (
+from deepmd.dpmodel.neighbor.neighbor_stat import (
     NeighborStatOP,
 )
+from deepmd.dpmodel.neighbor.statistics import NeighborStat as BaseNeighborStat
 from deepmd.jax.common import (
     to_jax_array,
 )
 from deepmd.jax.utils.auto_batch_size import (
     AutoBatchSize,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
-)
-from deepmd.utils.neighbor_stat import NeighborStat as BaseNeighborStat
 
 
 class NeighborStat(BaseNeighborStat):

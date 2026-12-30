@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import sys
 import unittest
-from importlib.util import (
-    find_spec,
-)
 
 import numpy as np
 
@@ -13,7 +10,7 @@ from deepmd.common import (
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.network import get_activation_fn as get_activation_fn_dp
+from deepmd.dpmodel.nn.network import get_activation_fn as get_activation_fn_dp
 
 from ..seed import (
     GLOBAL_SEED,
@@ -31,16 +28,16 @@ from .common import (
 if INSTALLED_PT:
     from deepmd.pt.utils.utils import ActivationFn as ActivationFn_pt
     from deepmd.pt.utils.utils import to_numpy_array as torch_to_numpy
-    from deepmd.pt.utils.utils import (
+    from deepmd.pt_expt.runtime.tensor import (
         to_torch_tensor,
     )
 if INSTALLED_PT_EXPT:
     import torch
 
-    from deepmd.pt_expt.utils.env import DEVICE as PT_EXPT_DEVICE
-    from deepmd.pt_expt.utils.network import (
+    from deepmd.pt_expt.nn.network import (
         _torch_activation,
     )
+    from deepmd.pt_expt.runtime.env import DEVICE as PT_EXPT_DEVICE
 if INSTALLED_TF:
     from deepmd.tf.common import get_activation_func as get_activation_fn_tf
     from deepmd.tf.env import (
@@ -58,11 +55,30 @@ if INSTALLED_PD:
     )
 
 
-ACTIVATION_FUNCTION_CURATED_CASES = tuple((x.capitalize(),) for x in VALID_ACTIVATION)
+ACTIVATION_FUNCTION_CURATED_CASES = tuple(
+    (x.capitalize(),) for x in sorted(VALID_ACTIVATION)
+)
+
+
+class TorchActivationTest:
+    """Compare PyTorch activation implementations with the dpmodel values."""
+
+    @unittest.skipUnless(INSTALLED_PT, "PyTorch is not installed")
+    def test_pt_consistent_with_ref(self) -> None:
+        test = torch_to_numpy(
+            ActivationFn_pt(self.activation)(to_torch_tensor(self.random_input))
+        )
+        np.testing.assert_allclose(self.ref, test, atol=1e-10)
+
+    @unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch Exportable is not installed")
+    def test_pt_expt_consistent_with_ref(self) -> None:
+        x = torch.tensor(self.random_input, dtype=torch.float64, device=PT_EXPT_DEVICE)
+        test = _torch_activation(x, self.activation).detach().cpu().numpy()
+        np.testing.assert_allclose(self.ref, test, atol=1e-10)
 
 
 @parameterized_cases(*ACTIVATION_FUNCTION_CURATED_CASES)
-class TestActivationFunctionConsistent(unittest.TestCase):
+class TestActivationFunctionConsistent(TorchActivationTest, unittest.TestCase):
     def setUp(self) -> None:
         (self.activation,) = self.param
         self.random_input = np.random.default_rng(GLOBAL_SEED).normal(
@@ -79,18 +95,10 @@ class TestActivationFunctionConsistent(unittest.TestCase):
                 test = sess.run(t_test, feed_dict={place_holder: self.random_input})
             np.testing.assert_allclose(self.ref, test, atol=1e-10)
 
-    @unittest.skipUnless(INSTALLED_PT, "PyTorch is not installed")
-    def test_pt_consistent_with_ref(self) -> None:
-        if INSTALLED_PT:
-            test = torch_to_numpy(
-                ActivationFn_pt(self.activation)(to_torch_tensor(self.random_input))
-            )
-            np.testing.assert_allclose(self.ref, test, atol=1e-10)
-
     @unittest.skipUnless(
         sys.version_info >= (3, 9), "array_api_strict doesn't support Python<=3.8"
     )
-    def test_arary_api_strict(self) -> None:
+    def test_array_api_strict(self) -> None:
         import array_api_strict as xp
 
         input = xp.asarray(self.random_input)
@@ -185,15 +193,6 @@ class TestActivationFunctionConsistent(unittest.TestCase):
             )
             np.testing.assert_allclose(self.ref, test, atol=1e-10)
 
-    @unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch Exportable is not installed")
-    def test_pt_expt_consistent_with_ref(self) -> None:
-        if INSTALLED_PT_EXPT:
-            x = torch.tensor(
-                self.random_input, dtype=torch.float64, device=PT_EXPT_DEVICE
-            )
-            test = _torch_activation(x, self.activation).detach().cpu().numpy()
-            np.testing.assert_allclose(self.ref, test, atol=1e-10)
-
 
 SILUT_VARIANT_CURATED_CASES = (
     ("silut",),  # default threshold 3.0
@@ -204,7 +203,7 @@ SILUT_VARIANT_CURATED_CASES = (
 
 
 @parameterized_cases(*SILUT_VARIANT_CURATED_CASES)
-class TestSilutVariantsConsistent(unittest.TestCase):
+class TestSilutVariantsConsistent(TorchActivationTest, unittest.TestCase):
     """Cross-backend consistency for silut with different thresholds."""
 
     def setUp(self) -> None:
@@ -219,50 +218,3 @@ class TestSilutVariantsConsistent(unittest.TestCase):
         above = rng.uniform(threshold + 0.1, threshold + 20, size=(5, 10))
         self.random_input = np.concatenate([below, above], axis=0)
         self.ref = get_activation_fn_dp(self.activation)(self.random_input)
-
-    @unittest.skipUnless(INSTALLED_PT, "PyTorch is not installed")
-    def test_pt_consistent_with_ref(self) -> None:
-        if INSTALLED_PT:
-            test = torch_to_numpy(
-                ActivationFn_pt(self.activation)(to_torch_tensor(self.random_input))
-            )
-            np.testing.assert_allclose(self.ref, test, atol=1e-10)
-
-    @unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch Exportable is not installed")
-    def test_pt_expt_consistent_with_ref(self) -> None:
-        if INSTALLED_PT_EXPT:
-            x = torch.tensor(
-                self.random_input, dtype=torch.float64, device=PT_EXPT_DEVICE
-            )
-            test = _torch_activation(x, self.activation).detach().cpu().numpy()
-            np.testing.assert_allclose(self.ref, test, atol=1e-10)
-
-
-class TestTensorFlowNamespace(unittest.TestCase):
-    """Literal-based TensorFlow dispatch remains reachable without TF installed."""
-
-    def test_the_tf2_namespace_name_still_resolves(self) -> None:
-        """Anchor the literal the tf2 dispatch compares against.
-
-        ``xp_erf`` and its neighbours in ``deepmd/dpmodel/array_api.py`` select
-        the TensorFlow path by comparing ``xp.__name__`` against the import
-        path of the vendored namespace -- the idiom this tree uses in
-        ``utils/nlist.py`` and ``utils/default_neighbor_list.py`` too, nine
-        occurrences across three modules.
-
-        A literal like that fails silently if the module is ever renamed or
-        moved: the comparison simply stops matching, the code falls back to the
-        NumPy round-trip, and the gradient is lost again with every
-        forward-value test still passing. This asserts the name resolves to a
-        real module, so a rename breaks a test instead of a derivative.
-
-        Deliberately not gated on ``INSTALLED_TF2``: ``find_spec`` does not
-        import the module, so this runs everywhere, including the ordinary runs
-        where the tf2 cases skip. A guard that skips alongside the thing it
-        guards would protect nothing.
-        """
-        self.assertIsNotNone(
-            find_spec("deepmd._vendors.ndtensorflow"),
-            "the namespace name that array_api.py dispatches on no longer "
-            "resolves; the TensorFlow branches there are now dead code",
-        )

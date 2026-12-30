@@ -22,8 +22,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     print_cpp_spin_values,
 )
 
@@ -63,7 +62,7 @@ def _build_yaml(yaml_path: str, seed: int) -> None:
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-    from deepmd.dpmodel.utils.serialization import (
+    from deepmd.dpmodel.serialization import (
         save_dp_model,
     )
 
@@ -86,11 +85,11 @@ def _build_yaml(yaml_path: str, seed: int) -> None:
 
 
 def main():
+    prepare_runtime()
+
     from deepmd.entrypoints.convert_backend import (
         convert_backend,
     )
-
-    ensure_inductor_compiler()
 
     base_dir = os.path.dirname(__file__)
 
@@ -109,8 +108,6 @@ def main():
     # ---- 2. Convert .yaml -> .pt2 ----
     # Import deepmd.pt to register the backend
     import deepmd.pt  # noqa: F401
-
-    load_custom_ops()
 
     for idx, yaml_path in enumerate(yaml_paths):
         pt2_path = os.path.join(base_dir, f"deeppot_dpa_spin_md{idx}.pt2")

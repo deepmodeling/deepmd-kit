@@ -1,21 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Test the JAX ZBL model factory deep-copies input and injects type_map.
-
-The JAX (and TF2) ZBL factory used to mutate the caller's config in place (via
-``pop("type")``) and did not propagate ``type_map`` into the descriptor and
-fitting sub-configs, unlike the standard and dpmodel factories. This checks the
-factory leaves the input dict unchanged and that the constructed descriptor and
-fitting carry the model ``type_map``.
-"""
+"""Type-map propagation in the JAX ZBL model factory."""
 
 import os
-import unittest
 from copy import (
     deepcopy,
 )
 
 from deepmd.jax.model.model import (
-    get_zbl_model,
+    get_model,
 )
 
 TESTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -55,21 +47,12 @@ def _zbl_config() -> dict:
     }
 
 
-class TestJAXZBLModelFactory(unittest.TestCase):
-    def test_does_not_mutate_input(self) -> None:
-        data = _zbl_config()
-        orig = deepcopy(data)
-        get_zbl_model(data)
-        self.assertEqual(data, orig)
-
-    def test_injects_type_map_into_subconfigs(self) -> None:
-        data = _zbl_config()
-        model = get_zbl_model(data)
-        dp_atomic = model.atomic_model.models[0]
-        self.assertEqual(dp_atomic.descriptor.get_type_map(), data["type_map"])
-        self.assertEqual(dp_atomic.fitting_net.get_type_map(), data["type_map"])
-        self.assertEqual(model.atomic_model.smin_alpha, data["smin_alpha"])
-
-
-if __name__ == "__main__":
-    unittest.main()
+def test_zbl_factory_preserves_configuration() -> None:
+    config = _zbl_config()
+    original = deepcopy(config)
+    model = get_model(config)
+    assert config == original
+    dp_atomic = model.atomic_model.models[0]
+    assert dp_atomic.descriptor.get_type_map() == config["type_map"]
+    assert dp_atomic.fitting_net.get_type_map() == config["type_map"]
+    assert model.atomic_model.smin_alpha == config["smin_alpha"]

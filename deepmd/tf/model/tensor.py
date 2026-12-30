@@ -5,6 +5,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
@@ -16,9 +19,6 @@ from deepmd.tf.env import (
 )
 from deepmd.tf.utils.type_embed import (
     TypeEmbedNet,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 from deepmd.utils.path import (
     DPPath,

@@ -88,10 +88,10 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_matmul,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     Identity,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (
@@ -110,6 +110,10 @@ from .so3 import (
 from .utils import (
     get_promoted_dtype,
     safe_norm,
+)
+from .variables import (
+    collect_module_variables,
+    restore_module_variables,
 )
 
 if TYPE_CHECKING:
@@ -359,36 +363,15 @@ class _CartesianTensorProduct(NativeOP):
             h = h + xp.reshape(activation(xp.reshape(m, (n, d, f, cf))), (n, d, cw))
         return h
 
-    def _sub_modules(self) -> list[tuple[str, NativeOP]]:
-        """Sub-modules with their pt module names."""
-        subs: list[tuple[str, NativeOP]] = []
-        for i, linear in enumerate(self.linears):
-            subs.append((f"linears.{i}", linear))
-        for i, activation in enumerate(self.activations):
-            subs.append((f"activations.{i}", activation))
-        return subs
+    _VARIABLE_LISTS = ("linears", "activations")
 
     def _variables(self) -> dict[str, Any]:
         """Variables keyed by the pt ``state_dict`` key names."""
-        variables: dict[str, Any] = {}
-        for prefix, sub in self._sub_modules():
-            for key, value in sub.serialize().get("@variables", {}).items():
-                variables[f"{prefix}.{key}"] = value
-        return variables
+        return collect_module_variables(self, (), self._VARIABLE_LISTS)
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Load variables keyed by the pt ``state_dict`` key names."""
-        for attr, sub in self._sub_modules():
-            full = f"{attr}."
-            sv = {
-                key[len(full) :]: value
-                for key, value in variables.items()
-                if key.startswith(full)
-            }
-            data = sub.serialize()
-            data["@variables"] = sv
-            list_name, _, idx = attr.partition(".")
-            getattr(self, list_name)[int(idx)] = type(sub).deserialize(data)
+        restore_module_variables(self, variables, (), self._VARIABLE_LISTS)
 
 
 class EdgeCartesianTensorProduct(_CartesianTensorProduct):

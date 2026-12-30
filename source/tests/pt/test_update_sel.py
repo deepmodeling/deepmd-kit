@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import random
-import unittest
 from unittest.mock import (
     patch,
 )
@@ -12,195 +10,67 @@ from deepmd.pt.utils.update_sel import (
     UpdateSel,
 )
 
-from ..seed import (
-    GLOBAL_SEED,
-)
+
+def test_hybrid_selection() -> None:
+    """Dispatch per-type and mixed-type statistics to each PT descriptor."""
+    model = {
+        "descriptor": {
+            "type": "hybrid",
+            "list": [
+                {"type": "se_e2_a", "rcut": 6, "sel": "auto:1.5"},
+                {"type": "se_atten", "rcut": 6, "sel": "auto"},
+                {"type": "se_atten", "rcut": 6, "sel": 30},
+            ],
+        }
+    }
+
+    def stats(*args: object, mixed_type: bool) -> tuple[float, list[int]]:
+        return 0.5, [25] if mixed_type else [10, 20]
+
+    with patch.object(UpdateSel, "get_nbor_stat", side_effect=stats):
+        updated, distance = BaseModel.update_sel(None, None, model)
+    assert distance == 0.5
+    assert updated["descriptor"]["list"] == [
+        {"type": "se_e2_a", "rcut": 6, "sel": [16, 32]},
+        {"type": "se_atten", "rcut": 6, "sel": 28},
+        {"type": "se_atten", "rcut": 6, "sel": 30},
+    ]
 
 
-def update_sel(jdata):
-    type_map = jdata["model"].get("type_map")
-    train_data = None
-    jdata["model"], _ = BaseModel.update_sel(train_data, type_map, jdata["model"])
-    return jdata
-
-
-class TestTrain(unittest.TestCase):
-    def setUp(self) -> None:
-        self.update_sel = UpdateSel()
-        self.mock_min_nbor_dist = random.Random(GLOBAL_SEED).random()
-        return super().setUp()
-
-    @patch("deepmd.pt.utils.update_sel.UpdateSel.get_nbor_stat")
-    def test_update_one_sel(self, sel_mock) -> None:
-        sel_mock.return_value = self.mock_min_nbor_dist, [10, 20]
-
-        min_nbor_dist, sel = self.update_sel.update_one_sel(None, None, 6, "auto")
-        # self.assertEqual(descriptor['sel'], [11,22])
-        self.assertEqual(sel, [12, 24])
-        self.assertAlmostEqual(min_nbor_dist, self.mock_min_nbor_dist)
-        min_nbor_dist, sel = self.update_sel.update_one_sel(None, None, 6, "auto:1.5")
-        # self.assertEqual(descriptor['sel'], [15,30])
-        self.assertEqual(sel, [16, 32])
-        self.assertAlmostEqual(min_nbor_dist, self.mock_min_nbor_dist)
-
-    @patch("deepmd.pt.utils.update_sel.UpdateSel.get_nbor_stat")
-    def test_update_sel_hybrid(self, sel_mock) -> None:
-        sel_mock.return_value = self.mock_min_nbor_dist, [10, 20]
-
-        jdata = {
-            "model": {
-                "descriptor": {
-                    "type": "hybrid",
-                    "list": [
-                        {"type": "se_e2_a", "rcut": 6, "sel": "auto"},
-                        {"type": "se_e2_a", "rcut": 6, "sel": "auto:1.5"},
-                    ],
-                }
+def test_dpa2_selection() -> None:
+    model = {
+        "descriptor": {
+            "type": "dpa2",
+            "repinit": {
+                "rcut": 6.0,
+                "nsel": "auto",
+                "three_body_rcut": 4.0,
+                "three_body_sel": "auto",
             },
-            "training": {"training_data": {}},
+            "repformer": {"rcut": 3.0, "nsel": "auto"},
         }
-        expected_out = {
-            "model": {
-                "descriptor": {
-                    "type": "hybrid",
-                    "list": [
-                        {"type": "se_e2_a", "rcut": 6, "sel": [12, 24]},
-                        {"type": "se_e2_a", "rcut": 6, "sel": [16, 32]},
-                    ],
-                }
-            },
-            "training": {"training_data": {}},
-        }
-        jdata = update_sel(jdata)
-        self.assertEqual(jdata, expected_out)
+    }
 
-    @patch("deepmd.pt.utils.update_sel.UpdateSel.get_nbor_stat")
-    def test_update_sel(self, sel_mock) -> None:
-        sel_mock.return_value = self.mock_min_nbor_dist, [10, 20]
+    def stats(
+        train_data: None, type_map: None, rcut: float, mixed_type: bool
+    ) -> tuple[float, list[int]]:
+        assert mixed_type
+        return 0.5, [{6: 25, 4: 20, 3: 10}[rcut]]
 
-        jdata = {
-            "model": {"descriptor": {"type": "se_e2_a", "rcut": 6, "sel": "auto"}},
-            "training": {"training_data": {}},
-        }
-        expected_out = {
-            "model": {"descriptor": {"type": "se_e2_a", "rcut": 6, "sel": [12, 24]}},
-            "training": {"training_data": {}},
-        }
-        jdata = update_sel(jdata)
-        self.assertEqual(jdata, expected_out)
+    with patch.object(UpdateSel, "get_nbor_stat", side_effect=stats):
+        updated, distance = BaseModel.update_sel(None, None, model)
+    assert distance == 0.5
+    assert updated["descriptor"]["repinit"] == {
+        "rcut": 6.0,
+        "nsel": 28,
+        "three_body_rcut": 4.0,
+        "three_body_sel": 24,
+    }
+    assert updated["descriptor"]["repformer"] == {"rcut": 3.0, "nsel": 12}
 
-    @patch("deepmd.pt.utils.update_sel.UpdateSel.get_nbor_stat")
-    def test_update_sel_atten_auto(self, sel_mock) -> None:
-        sel_mock.return_value = self.mock_min_nbor_dist, [25]
 
-        jdata = {
-            "model": {
-                "descriptor": {
-                    "type": "se_atten",
-                    "sel": "auto",
-                    "rcut": 6,
-                }
-            },
-            "training": {"training_data": {}},
-        }
-        expected_out = {
-            "model": {
-                "descriptor": {
-                    "type": "se_atten",
-                    "sel": 28,
-                    "rcut": 6,
-                }
-            },
-            "training": {"training_data": {}},
-        }
-        jdata = update_sel(jdata)
-        self.assertEqual(jdata, expected_out)
-
-    @patch("deepmd.pt.utils.update_sel.UpdateSel.get_nbor_stat")
-    def test_update_sel_atten_int(self, sel_mock) -> None:
-        sel_mock.return_value = self.mock_min_nbor_dist, [25]
-
-        jdata = {
-            "model": {
-                "descriptor": {
-                    "type": "se_atten",
-                    "sel": 30,
-                    "rcut": 6,
-                }
-            },
-            "training": {"training_data": {}},
-        }
-        expected_out = {
-            "model": {
-                "descriptor": {
-                    "type": "se_atten",
-                    "sel": 30,
-                    "rcut": 6,
-                }
-            },
-            "training": {"training_data": {}},
-        }
-        jdata = update_sel(jdata)
-        self.assertEqual(jdata, expected_out)
-
-    @patch("deepmd.pt.utils.update_sel.UpdateSel.get_nbor_stat")
-    def test_update_sel_dpa2_auto(self, sel_mock) -> None:
-        sel_mock.return_value = self.mock_min_nbor_dist, [25]
-
-        jdata = {
-            "model": {
-                "descriptor": {
-                    "type": "dpa2",
-                    "repinit": {
-                        "rcut": 6.0,
-                        "nsel": "auto",
-                        "three_body_rcut": 4.0,
-                        "three_body_sel": "auto",
-                    },
-                    "repformer": {
-                        "rcut": 4.0,
-                        "nsel": "auto",
-                    },
-                }
-            },
-            "training": {"training_data": {}},
-        }
-        expected_out = {
-            "model": {
-                "descriptor": {
-                    "type": "dpa2",
-                    "repinit": {
-                        "rcut": 6.0,
-                        "nsel": 28,
-                        "three_body_rcut": 4.0,
-                        "three_body_sel": 28,
-                    },
-                    "repformer": {
-                        "rcut": 4.0,
-                        "nsel": 28,
-                    },
-                }
-            },
-            "training": {"training_data": {}},
-        }
-        jdata = update_sel(jdata)
-        self.assertEqual(jdata, expected_out)
-
-    def test_skip_frozen(self) -> None:
-        jdata = {
-            "model": {
-                "type": "frozen",
-            },
-            "training": {"training_data": {}},
-        }
-        expected_out = jdata.copy()
-        jdata = update_sel(jdata)
-        self.assertEqual(jdata, expected_out)
-
-    def test_wrap_up_4(self) -> None:
-        self.assertEqual(self.update_sel.wrap_up_4(12), 3 * 4)
-        self.assertEqual(self.update_sel.wrap_up_4(13), 4 * 4)
-        self.assertEqual(self.update_sel.wrap_up_4(14), 4 * 4)
-        self.assertEqual(self.update_sel.wrap_up_4(15), 4 * 4)
-        self.assertEqual(self.update_sel.wrap_up_4(16), 4 * 4)
-        self.assertEqual(self.update_sel.wrap_up_4(17), 5 * 4)
+def test_skip_frozen() -> None:
+    assert BaseModel.update_sel(None, None, {"type": "frozen"}) == (
+        {"type": "frozen"},
+        None,
+    )

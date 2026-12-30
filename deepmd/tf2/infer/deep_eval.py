@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import json
-from collections.abc import (
-    Callable,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -12,39 +9,26 @@ from typing import (
 import numpy as np
 import tensorflow as tf
 
+from deepmd.config.branches import (
+    resolve_checkpoint_head,
+)
+from deepmd.dpmodel.model.base_model import (
+    model_output_kind,
+)
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
-    OutputVariableCategory,
     OutputVariableDef,
 )
-from deepmd.dpmodel.utils.batch_size import (
-    AutoBatchSize,
-)
-from deepmd.env import (
-    GLOBAL_NP_FLOAT_PRECISION,
-)
-from deepmd.infer.deep_dipole import (
-    DeepDipole,
-)
-from deepmd.infer.deep_dos import (
-    DeepDOS,
-)
+from deepmd.infer.batch_size import AutoBatchSize as AutoBatchSizeBase
 from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
-    _standardize_fparam_aparam,
 )
-from deepmd.infer.deep_polar import (
-    DeepPolar,
+from deepmd.infer.model_type import (
+    evaluator_type,
 )
-from deepmd.infer.deep_pot import (
-    DeepPot,
-)
-from deepmd.infer.deep_property import (
-    DeepProperty,
-)
-from deepmd.infer.deep_wfc import (
-    DeepWFC,
+from deepmd.tf2.utils.auto_batch_size import (
+    AutoBatchSize,
 )
 
 if TYPE_CHECKING:
@@ -87,6 +71,11 @@ class TF2SavedModelWrapper(tf.Module):
         )
         self.sel = self.model.get_sel().numpy().tolist()
         self.model_def_script = self.model.get_model_def_script().numpy().decode()
+        self.numb_dos = (
+            int(self.model.get_numb_dos().numpy())
+            if hasattr(self.model, "get_numb_dos")
+            else 0
+        )
         self._has_default_fparam = (
             self.model.has_default_fparam().numpy().item()
             if hasattr(self.model, "has_default_fparam")
@@ -129,12 +118,22 @@ class TF2SavedModelWrapper(tf.Module):
         if box is None:
             box = np.empty((coord.shape[0], 0, 0), dtype=np.float64)
         if fparam is None:
-            fparam = np.empty((coord.shape[0], self.get_dim_fparam()), dtype=np.float64)
+            if self.has_default_fparam():
+                fparam = np.broadcast_to(
+                    self.get_default_fparam(), (coord.shape[0], self.dim_fparam)
+                )
+            elif self.dim_fparam:
+                raise ValueError(
+                    f"TF2 model requires fparam of width {self.dim_fparam}."
+                )
+            else:
+                fparam = np.empty((coord.shape[0], 0), dtype=np.float64)
         if aparam is None:
-            aparam = np.empty(
-                (coord.shape[0], coord.shape[1], self.get_dim_aparam()),
-                dtype=np.float64,
-            )
+            if self.dim_aparam:
+                raise ValueError(
+                    f"TF2 model requires aparam of width {self.dim_aparam}."
+                )
+            aparam = np.empty((coord.shape[0], coord.shape[1], 0), dtype=np.float64)
         ret = call(
             coord,
             atype,
@@ -203,12 +202,15 @@ class TF2SavedModelWrapper(tf.Module):
 class DeepEval(DeepEvalBackend):
     """TensorFlow 2 SavedModel backend implementation of DeepEval."""
 
+    _supports_late_output_def = True
+
     def __init__(
         self,
         model_file: str,
         output_def: ModelOutputDef,
         *args: Any,
-        auto_batch_size: bool | int | AutoBatchSize = True,
+        auto_batch_size: bool | int | AutoBatchSizeBase = True,
+        head: str | int | None = None,
         neighbor_list: Optional["ase.neighborlist.NewPrimitiveNeighborList"] = None,
         **kwargs: Any,
     ) -> None:
@@ -223,6 +225,7 @@ class DeepEval(DeepEvalBackend):
                 "neighbor_list; omit neighbor_list to use the SavedModel's "
                 "built-in neighbor-list builder"
             )
+        resolve_checkpoint_head(None, head)
         self.output_def = output_def
         self.model_path = model_file
         self.dp = TF2SavedModelWrapper(model_file)
@@ -232,7 +235,7 @@ class DeepEval(DeepEvalBackend):
             self.auto_batch_size = AutoBatchSize() if auto_batch_size else None
         elif isinstance(auto_batch_size, int):
             self.auto_batch_size = AutoBatchSize(auto_batch_size)
-        elif isinstance(auto_batch_size, AutoBatchSize):
+        elif isinstance(auto_batch_size, AutoBatchSizeBase):
             self.auto_batch_size = auto_batch_size
         else:
             raise TypeError("auto_batch_size should be bool, int, or AutoBatchSize")
@@ -257,27 +260,14 @@ class DeepEval(DeepEvalBackend):
 
     @property
     def model_type(self) -> type["DeepEvalWrapper"]:
-        model = self.get_model()
-        model_output_type = model.model_output_type()
-        if "energy" in model_output_type:
-            return DeepPot
-        if "dos" in model_output_type:
-            return DeepDOS
-        if "dipole" in model_output_type:
-            return DeepDipole
-        if "polar" in model_output_type or "polarizability" in model_output_type:
-            return DeepPolar
-        if "wfc" in model_output_type:
-            return DeepWFC
-        if self._get_property_var_name(model) in model_output_type:
-            return DeepProperty
-        raise RuntimeError("Unknown model type")
+        """The evaluator of the model type."""
+        return evaluator_type(model_output_kind(self.dp))
 
     def get_sel_type(self) -> list[int]:
         return self.dp.get_sel_type()
 
     def get_numb_dos(self) -> int:
-        return 0
+        return self.dp.numb_dos
 
     def get_has_efield(self) -> bool:
         return False
@@ -295,74 +285,21 @@ class DeepEval(DeepEvalBackend):
         aparam: np.ndarray | None = None,
         **kwargs: Any,
     ) -> dict[str, np.ndarray]:
-        atom_types = np.array(atom_types, dtype=np.int32)
-        coords = np.array(coords)
-        if cells is not None:
-            cells = np.array(cells)
-        natoms, numb_test = self._get_natoms_and_nframes(
-            coords, atom_types, len(atom_types.shape) > 1
-        )
-        fparam, aparam = _standardize_fparam_aparam(
-            fparam,
-            aparam,
-            numb_test,
-            natoms,
-            self.get_dim_fparam(),
-            self.get_dim_aparam(),
+        for name in ("charge_spin", "spin", "efield"):
+            if kwargs.get(name) is not None:
+                raise NotImplementedError(f"TF2 SavedModel does not accept {name}.")
+        if kwargs.get("hessian"):
+            raise NotImplementedError("TF2 SavedModel does not support the Hessian.")
+        coords, cells, atom_types, fparam, aparam, numb_test, natoms = (
+            self._batch_inputs(
+                coords, cells, atom_types, fparam, aparam, copy_shared=False
+            )
         )
         request_defs = self._get_request_defs(atomic)
         out = self._eval_func(self._eval_model, numb_test, natoms)(
             coords, cells, atom_types, fparam, aparam, request_defs
         )
-        # ``AutoBatchSize.execute_all`` unwraps a single-output result out of
-        # its tuple, which would make ``zip`` iterate over the array's frame
-        # axis. Re-wrap so the request-def names line up (a single request def
-        # arises for global-only DOS/property inference at atomic=False).
-        if not isinstance(out, tuple):
-            out = (out,)
-        return dict(zip([x.name for x in request_defs], out, strict=True))
-
-    def _get_request_defs(self, atomic: bool) -> list[OutputVariableDef]:
-        if atomic:
-            return list(self.output_def.var_defs.values())
-        return [
-            x
-            for x in self.output_def.var_defs.values()
-            if x.category
-            in (
-                OutputVariableCategory.REDU,
-                OutputVariableCategory.DERV_R,
-                OutputVariableCategory.DERV_C_REDU,
-            )
-        ]
-
-    def _eval_func(self, inner_func: Callable, numb_test: int, natoms: int) -> Callable:
-        if self.auto_batch_size is not None:
-
-            def eval_func(*args: Any, **kwargs: Any) -> Any:
-                return self.auto_batch_size.execute_all(
-                    inner_func, numb_test, natoms, *args, **kwargs
-                )
-
-        else:
-            eval_func = inner_func
-        return eval_func
-
-    def _get_natoms_and_nframes(
-        self,
-        coords: np.ndarray,
-        atom_types: np.ndarray,
-        mixed_type: bool = False,
-    ) -> tuple[int, int]:
-        if mixed_type:
-            natoms = len(atom_types[0])
-        else:
-            natoms = len(atom_types)
-        if natoms == 0:
-            assert coords.size == 0
-        else:
-            coords = np.reshape(np.array(coords), [-1, natoms * 3])
-        return natoms, coords.shape[0]
+        return self._named_outputs(request_defs, out)
 
     def _eval_model(
         self,
@@ -373,73 +310,19 @@ class DeepEval(DeepEvalBackend):
         aparam: np.ndarray | None,
         request_defs: list[OutputVariableDef],
     ) -> tuple[np.ndarray, ...]:
-        nframes = coords.shape[0]
-        if len(atom_types.shape) == 1:
-            natoms = len(atom_types)
-            atom_types = np.tile(atom_types, nframes).reshape(nframes, -1)
-        else:
-            natoms = len(atom_types[0])
-
-        coord_input = coords.reshape([-1, natoms, 3])
-        type_input = atom_types
-        box_input = cells.reshape([-1, 3, 3]) if cells is not None else None
-        if fparam is not None:
-            fparam_input = fparam.reshape(nframes, self.get_dim_fparam())
-        elif self.dp.has_default_fparam():
-            default_fparam = self.dp.get_default_fparam()
-            assert default_fparam is not None
-            fparam_input = np.tile(
-                np.array(default_fparam, dtype=GLOBAL_NP_FLOAT_PRECISION),
-                (nframes, 1),
-            )
-        else:
-            fparam_input = None
-        aparam_input = (
-            aparam.reshape(nframes, natoms, self.get_dim_aparam())
-            if aparam is not None
-            else None
-        )
-
-        do_atomic_virial = any(
-            x.category == OutputVariableCategory.DERV_C_REDU for x in request_defs
-        )
+        nframes, natoms = coords.shape[:2]
+        if atom_types.ndim == 1:
+            atom_types = np.broadcast_to(atom_types, (nframes, natoms))
         batch_output = self.dp(
-            coord_input,
-            type_input,
-            box=box_input,
-            fparam=fparam_input,
-            aparam=aparam_input,
-            do_atomic_virial=do_atomic_virial,
+            coords,
+            atom_types,
+            box=cells,
+            fparam=fparam,
+            aparam=aparam,
+            do_atomic_virial=self._needs_atomic_virial(request_defs),
         )
 
-        results = []
-        for odef in request_defs:
-            dp_name = odef.name
-            shape = self._get_output_shape(odef, nframes, natoms)
-            if dp_name in batch_output and batch_output[dp_name] is not None:
-                results.append(batch_output[dp_name].reshape(shape))
-            else:
-                results.append(
-                    np.full(np.abs(shape), np.nan, dtype=GLOBAL_NP_FLOAT_PRECISION)
-                )
-        return tuple(results)
-
-    def _get_output_shape(
-        self, odef: OutputVariableDef, nframes: int, natoms: int
-    ) -> list[int]:
-        if odef.category == OutputVariableCategory.DERV_C_REDU:
-            return [nframes, *odef.shape[:-1], 9]
-        if odef.category == OutputVariableCategory.REDU:
-            return [nframes, *odef.shape, 1]
-        if odef.category == OutputVariableCategory.DERV_C:
-            return [nframes, *odef.shape[:-1], natoms, 9]
-        if odef.category == OutputVariableCategory.DERV_R:
-            return [nframes, *odef.shape[:-1], natoms, 3]
-        if odef.category == OutputVariableCategory.OUT:
-            return [nframes, natoms, *odef.shape, 1]
-        if odef.category == OutputVariableCategory.DERV_R_DERV_R:
-            return [nframes, 3 * natoms, 3 * natoms]
-        raise RuntimeError("unknown category")
+        return self._collect_outputs(batch_output, request_defs, None, nframes, natoms)
 
     def get_model_def_script(self) -> dict:
         return json.loads(self.dp.get_model_def_script())

@@ -153,7 +153,7 @@ class TestDescrptSeR(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 ev.last_dim = 3
                 ev.load_or_compute_stats([])
             self.assertEqual(
-                "last_dim should be 1 for raial-only or 4 for full descriptor.",
+                "Expected 1 radial or 4 full components, got 3.",
                 str(cm.exception),
             )
 

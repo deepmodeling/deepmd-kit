@@ -15,6 +15,7 @@ from __future__ import (
 
 import math
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -32,11 +33,11 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     NativeLayer,
     get_activation_fn,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (
@@ -46,6 +47,11 @@ from deepmd.utils.version import (
 from .norm import (
     RMSNorm,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
 
 
 class RadialMLP(NativeOP):
@@ -153,14 +159,16 @@ class RadialMLP(NativeOP):
             x = layer(x)
         return x
 
+    def _parameter_slots(self) -> Iterator[tuple[str, NativeLayer | RMSNorm, str]]:
+        """Yield checkpoint names and their owning layer attributes."""
+        for index, layer in enumerate(self.net):
+            if isinstance(layer, NativeLayer):
+                yield f"{index}.matrix", layer, "w"
+            elif isinstance(layer, RMSNorm):
+                yield f"{index}.adam_scale", layer, "adam_scale"
+
     def serialize(self) -> dict[str, Any]:
         """Serialize the RadialMLP to a dict."""
-        variables: dict[str, np.ndarray] = {}
-        for idx, layer in enumerate(self.net):
-            if isinstance(layer, NativeLayer):
-                variables[f"{idx}.matrix"] = to_numpy_array(layer.w)
-            elif isinstance(layer, RMSNorm):
-                variables[f"{idx}.adam_scale"] = to_numpy_array(layer.adam_scale)
         return {
             "@class": "RadialMLP",
             "@version": 1,
@@ -169,7 +177,10 @@ class RadialMLP(NativeOP):
             "dtype": np.dtype(PRECISION_DICT[self.precision]).name,
             "trainable": self.trainable,
             "radial_norm": self.radial_norm,
-            "@variables": variables,
+            "@variables": {
+                key: to_numpy_array(getattr(layer, attr))
+                for key, layer, attr in self._parameter_slots()
+            },
         }
 
     @classmethod
@@ -185,13 +196,10 @@ class RadialMLP(NativeOP):
         data["precision"] = data.pop("dtype")
         obj = cls(**data)
         prec = PRECISION_DICT[obj.precision.lower()]
-        for key, value in variables.items():
-            idx, _, name = key.partition(".")
-            layer = obj.net[int(idx)]
-            if name == "matrix":
-                layer.w = np.asarray(value, dtype=prec)
-            else:
-                layer.adam_scale = np.asarray(value, dtype=prec)
+        for key, layer, attr in obj._parameter_slots():
+            if variables.get(key) is None:
+                raise ValueError(f"Missing RadialMLP parameter `{key}`.")
+            setattr(layer, attr, np.asarray(variables[key], dtype=prec))
         return obj
 
 

@@ -28,6 +28,9 @@ from .cartesian import (
     build_cartesian_basis,
     build_edge_cartesian_tensors,
 )
+from .charge_spin import (
+    ChargeSpinCondition,
+)
 from .edge_cache import (
     EdgeCache,
     build_edge_type_feat,
@@ -129,6 +132,7 @@ __all__ = [
     "BaseGridProjector",
     "C3CutoffEnvelope",
     "ChannelLinear",
+    "ChargeSpinCondition",
     "ChargeSpinEmbedding",
     "DepthAttnRes",
     "DynamicRadialDegreeMixer",

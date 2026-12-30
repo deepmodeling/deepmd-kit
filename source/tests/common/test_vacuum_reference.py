@@ -3,10 +3,10 @@ import unittest
 
 import numpy as np
 
-from deepmd.utils.preset_out_bias import (
+from deepmd.config.output_bias import (
     normalize_preset_out_bias,
 )
-from deepmd.utils.vacuum_reference import (
+from deepmd.dpmodel.elements.vacuum_reference import (
     reference_charge_spin,
     reference_spin,
     store_reference_charge_spin,

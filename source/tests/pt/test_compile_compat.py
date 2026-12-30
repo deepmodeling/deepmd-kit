@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """forbidden_dims_from_model accessor handling (CodeRabbit #5779)."""
 
+from itertools import (
+    count,
+)
+
 import pytest
 import torch
 
-from deepmd.pt.utils import (
-    compile_compat,
-)
-from deepmd.pt.utils.compile_compat import (
+from deepmd.pt_expt.execution import compat as compile_compat
+from deepmd.pt_expt.execution.compat import (
     build_inductor_compile_options,
     build_make_fx_decompositions,
     forbidden_dims_from_model,
@@ -68,6 +70,32 @@ def test_torch_211_inference_keeps_default_cpp_parallelism(monkeypatch) -> None:
     assert "cpp.simdlen" not in build_inductor_compile_options()
 
 
+@pytest.mark.skipif(
+    not (2, 10) <= compile_compat._torch_release() < (2, 13),
+    reason="regression in the PyTorch 2.10-2.12 AOTI wrapper",
+)
+def test_aoti_int_arrays_are_declared_in_each_output_buffer() -> None:
+    """A size used in two C++ scopes needs a declaration in both."""
+    from torch._inductor.codegen.cpp_wrapper_cpu import (
+        CppWrapperCpu,
+    )
+    from torch._inductor.utils import (
+        IndentedBuffer,
+    )
+
+    compile_compat.patch_aoti_int_array_cache()
+    wrapper = object.__new__(CppWrapperCpu)
+    wrapper.int_array_id = count()
+    wrapper.declared_int_array_vars = set()
+    wrapper.codegen_int_array_var_cache = {}
+    first, second = IndentedBuffer(), IndentedBuffer()
+    for buffer in (first, second):
+        write, write_again = buffer.writeline, buffer.writeline
+        name = wrapper.codegen_int_array_var("{2, 3}", write, True)
+        assert name in buffer.getvalue()
+        assert wrapper.codegen_int_array_var("{2, 3}", write_again, True) == name
+
+
 def test_inductor_kernels_write_separate_output_buffers() -> None:
     """Generated kernels write separate output buffers instead of an input."""
 
@@ -106,6 +134,43 @@ def test_inductor_kernels_write_separate_output_buffers() -> None:
 
     assert any("in_out_ptr" in code for code in in_place)
     assert not any("in_out_ptr" in code for code in separate)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or compile_compat._torch_release() != (2, 13),
+    reason="requires PyTorch 2.13 CUDA reduction codegen",
+)
+def test_triton_reduction_synchronizes_reloaded_output() -> None:
+    """A second loop must see the values stored by every warp of the first."""
+    from torch._inductor.utils import (
+        run_and_get_code,
+    )
+
+    def fn(
+        x: torch.Tensor, w: torch.Tensor, b: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        z = x * w + b
+        return z, z + (x * b).sum(-1, keepdim=True) * x
+
+    compile_compat.apply_global_compile_patches()
+    compiled = torch.compile(
+        fn, options=build_inductor_compile_options(), fullgraph=True
+    )
+    # Small integer inputs keep both the products and the reduction exact.
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    inputs = [
+        torch.randint(
+            -1, 2, (12000, 192), device="cuda", dtype=torch.float32, generator=generator
+        )
+        for _ in range(3)
+    ]
+    actual, sources = run_and_get_code(compiled, *inputs)
+    torch.testing.assert_close(actual, fn(*inputs), rtol=0, atol=0)
+    # Numerical parity alone depends on the runtime warp scheduling.
+    (kernel,) = [source for source in sources if "tl.load(out_ptr1 +" in source]
+    written = kernel.index("tl.store(out_ptr1 +")
+    read = kernel.index("tl.load(out_ptr1 +", written)
+    assert "tl.debug_barrier()" in kernel[written:read]
 
 
 def test_fusion_size_environment_is_shared(monkeypatch) -> None:

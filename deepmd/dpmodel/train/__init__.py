@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Backend-independent training abstractions."""
 
+from deepmd.data.progress import (
+    DATA_PROGRESS_CHECKPOINT_KEY,
+    collect_training_data_progress,
+    preserve_training_data_progress,
+    restore_training_data_progress,
+)
+
 from .checkpoint import (
     CheckpointStore,
     build_checkpoint_stores,
@@ -12,18 +19,13 @@ from .data import (
     make_task_maps,
     print_data_summaries,
 )
-from .data_progress import (
-    DATA_PROGRESS_CHECKPOINT_KEY,
-    collect_training_data_progress,
-    preserve_training_data_progress,
-    restore_training_data_progress,
-)
 from .entrypoint import (
     AbstractTrainEntrypoint,
     TrainEntrypointOptions,
 )
 from .metrics import (
     TrainingMetricAccumulator,
+    ValidationMetricAccumulator,
 )
 from .schedule import (
     StepSchedule,
@@ -68,6 +70,7 @@ __all__ = [
     "TrainingTaskCollection",
     "TrainingTaskConfig",
     "TrainingTimer",
+    "ValidationMetricAccumulator",
     "build_checkpoint_stores",
     "change_model_out_bias",
     "change_model_out_bias_by_task",

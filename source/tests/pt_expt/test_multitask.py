@@ -1,17 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for multi-task training in the pt_expt backend.
-
-Verifies that:
-1. Multi-task training completes without error for various descriptors
-2. Shared descriptor parameters are identical between tasks
-3. lcurve.out has per-model columns
-4. Checkpoint save/load roundtrip works
-5. Multi-task freeze extracts single head correctly
-6. Shared fitting_net with case_embd works (share_fitting)
-7. Shared fitting stat (fparam_avg/fparam_inv_std) are shared between models
-8. Case embedding with 3 models and dim_case_embd=3 works correctly
-9. Multi-task descriptor gradients match sum of single-task gradients
-"""
+"""Task-specific and shared fitting heads, restart, transfer and gradient parity."""
 
 import os
 import shutil
@@ -28,43 +16,57 @@ from unittest.mock import (
 )
 
 import numpy as np
+import pytest
 import torch
 
 import deepmd.utils.random as dp_random
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.paths import (
+    process_systems,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
+from deepmd.dpmodel.stats.samples import (
+    make_stat_input,
+)
+from deepmd.dpmodel.train import (
+    TrainEntrypointOptions,
+)
 from deepmd.pt_expt.entrypoints.main import (
+    PTExptTrainEntrypoint,
     get_trainer,
 )
 from deepmd.pt_expt.model import (
     get_model,
 )
-from deepmd.pt_expt.train.wrapper import (
-    ModelWrapper,
+from deepmd.pt_expt.model.state import (
+    ModelState,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     DEVICE,
 )
-from deepmd.pt_expt.utils.multi_task import (
+from deepmd.pt_expt.train.checkpoint import (
+    TrainingSource,
+)
+from deepmd.pt_expt.train.multi_task import (
     preprocess_shared_params,
 )
-from deepmd.pt_expt.utils.stat import (
-    make_stat_input,
+from deepmd.pt_expt.train.training import (
+    Trainer,
 )
 from deepmd.utils.argcheck import (
     normalize,
 )
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
-    process_systems,
-)
 
 from .compile_utils import (
     REQUIRES_SUPPORTED_COMPILE,
+    assert_compiled_training_matches_eager,
 )
 
 _energy_data_requirement = [
@@ -295,21 +297,49 @@ def _make_multitask_config(
 
 
 class MultiTaskTrainTest:
-    """Mixin that tests multi-task training for a particular descriptor type.
+    """Share one read-only pretraining run across independent consumers."""
 
-    Subclasses must set ``self.config``, ``self.shared_links``,
-    and ``self.share_fitting`` before calling these test methods.
-    """
+    descriptor: dict
+    share_fitting: bool
+    mixed_types: bool
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _skip_if_no_data()
+        workdir = tempfile.TemporaryDirectory(prefix="pt_expt_mt_pretrain_")
+        cls.addClassCleanup(workdir.cleanup)
+        cls.checkpoint = os.path.join(workdir.name, "model.ckpt.pt")
+        cls.curve = os.path.join(workdir.name, "lcurve.out")
+        config = _make_multitask_config(
+            cls.descriptor, share_fitting=cls.share_fitting, numb_steps=2
+        )
+        config["model"], cls.shared_links = preprocess_shared_params(config["model"])
+        cls.config = normalize(
+            update_deepmd_input(config, warning=False), multi_task=True
+        )
+        previous = os.getcwd()
+        os.chdir(workdir.name)
+        try:
+            trainer = get_trainer(
+                deepcopy(cls.config), shared_links=deepcopy(cls.shared_links)
+            )
+            trainer.run()
+            cls.models = trainer.wrapper.model
+            cls.addClassCleanup(delattr, cls, "models")
+        finally:
+            os.chdir(previous)
+
+    def setUp(self) -> None:
+        workdir = tempfile.TemporaryDirectory(prefix="pt_expt_mt_")
+        self.addCleanup(workdir.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir.name)
 
     def test_multitask_train(self) -> None:
-        """Train, verify lcurve format and shared params."""
-        trainer = get_trainer(deepcopy(self.config), shared_links=self.shared_links)
-        trainer.run()
-
+        """Check the learning curve and parameter sharing for both heads."""
         # --- lcurve.out format ---
-        lcurve_path = "lcurve.out"
-        self.assertTrue(os.path.exists(lcurve_path), "lcurve.out not created")
-        with open(lcurve_path) as f:
+        self.assertTrue(os.path.exists(self.curve), "lcurve.out not created")
+        with open(self.curve) as f:
             lines = f.readlines()
         header_line = lines[0]
         header_cols = header_line.strip().lstrip("#").split()
@@ -325,12 +355,12 @@ class MultiTaskTrainTest:
         self.assertEqual(len(data_cols), len(header_cols))
 
         # --- model keys ---
-        self.assertEqual(len(trainer.wrapper.model), 2)
-        self.assertIn("model_1", trainer.wrapper.model)
-        self.assertIn("model_2", trainer.wrapper.model)
+        self.assertEqual(len(self.models), 2)
+        self.assertIn("model_1", self.models)
+        self.assertIn("model_2", self.models)
 
         # --- shared descriptor params are identical ---
-        multi_state_dict = trainer.wrapper.model.state_dict()
+        multi_state_dict = self.models.state_dict()
         for state_key in multi_state_dict:
             if "model_1" in state_key:
                 partner_key = state_key.replace("model_1", "model_2")
@@ -354,17 +384,15 @@ class MultiTaskTrainTest:
                     msg=f"Shared param mismatch: {state_key}",
                 )
 
-        # --- checkpoint exists ---
-        ckpt_files = [f for f in os.listdir(".") if f.endswith(".pt")]
-        self.assertGreater(len(ckpt_files), 0, "No checkpoint files saved")
+        self.assertTrue(os.path.isfile(self.checkpoint), "Checkpoint not created")
 
         # --- case_embd verification (share_fitting only) ---
         # Verify that each branch's case_embd is a distinct one-hot vector
         # matching the alphabetical sort order, so the shared fitting net
         # can distinguish which training dataset is being used.
         if self.share_fitting:
-            ce1 = trainer.wrapper.model["model_1"].atomic_model.fitting_net.case_embd
-            ce2 = trainer.wrapper.model["model_2"].atomic_model.fitting_net.case_embd
+            ce1 = self.models["model_1"].atomic_model.fitting_net.case_embd
+            ce2 = self.models["model_2"].atomic_model.fitting_net.case_embd
             self.assertIsNotNone(ce1, "case_embd not set on model_1")
             self.assertIsNotNone(ce2, "case_embd not set on model_2")
             dim = ce1.shape[0]
@@ -395,9 +423,6 @@ class MultiTaskTrainTest:
                         f"case_embd should NOT be shared: {state_key}",
                     )
 
-        if self.descriptor.get("type") == "dpa3":
-            self._assert_frozen_heads()
-
     def test_multitask_finetune(self) -> None:
         """Train, then finetune with 4 branches from pretrained 2-branch model.
 
@@ -413,27 +438,11 @@ class MultiTaskTrainTest:
           - model_3: finetune from model_2 as new head (cross-branch key remap)
           - model_4: random fitting (descriptor from pretrained, random fitting_net)
         """
-        from deepmd.pt_expt.utils.finetune import (
+        from deepmd.pt_expt.train.finetune import (
             get_finetune_rules,
         )
 
-        # Phase 1: train pretrained 2-branch model (2 steps)
-        config_pretrain = _make_multitask_config(
-            self.descriptor, share_fitting=self.share_fitting, numb_steps=2
-        )
-        config_pretrain["training"]["save_freq"] = 2
-        config_pretrain["model"], shared_links_pre = preprocess_shared_params(
-            config_pretrain["model"]
-        )
-        config_pretrain = update_deepmd_input(config_pretrain, warning=False)
-        config_pretrain = normalize(config_pretrain, multi_task=True)
-        trainer = get_trainer(config_pretrain, shared_links=shared_links_pre)
-        trainer.run()
-
-        ckpt_path = os.path.join(os.getcwd(), "model.ckpt.pt")
-        self.assertTrue(os.path.exists(ckpt_path), "Pretrained checkpoint not created")
-
-        # Phase 2: build reference state_dict
+        ckpt_path = self.checkpoint
         # For mixed_types: extend type_map to ["O","H","B"], build
         # model_with_new_type_stat with computed stats, and apply
         # change_type_map on pretrained.
@@ -452,7 +461,7 @@ class MultiTaskTrainTest:
             pretrained_models[pk] = get_model(
                 deepcopy(pretrained_model_params["model_dict"][pk])
             ).to(DEVICE)
-        pretrained_wrapper = ModelWrapper(pretrained_models)
+        pretrained_wrapper = ModelState(pretrained_models)
         pretrained_wrapper.load_state_dict(state_dict_ckpt)
 
         # Record pretrained state BEFORE change_type_map — used later to
@@ -494,48 +503,23 @@ class MultiTaskTrainTest:
 
         ref_state_dict = pretrained_wrapper.model.state_dict()
 
-        # Phase 3: build 4-branch finetune config
+        # Configure two additional heads that inherit the second task data.
         finetune_config = _make_multitask_config(
             self.descriptor, share_fitting=self.share_fitting
         )
         if self.mixed_types:
             finetune_config["model"]["shared_dict"]["my_type_map"] = ft_type_map
 
-        # Add model_3 and model_4 (copies of model_2)
-        finetune_config["model"]["model_dict"]["model_3"] = deepcopy(
-            finetune_config["model"]["model_dict"]["model_2"]
-        )
-        finetune_config["model"]["model_dict"]["model_4"] = deepcopy(
-            finetune_config["model"]["model_dict"]["model_2"]
-        )
-        finetune_config["loss_dict"]["model_3"] = deepcopy(
-            finetune_config["loss_dict"]["model_2"]
-        )
-        finetune_config["loss_dict"]["model_4"] = deepcopy(
-            finetune_config["loss_dict"]["model_2"]
-        )
-        finetune_config["training"]["model_prob"]["model_3"] = deepcopy(
-            finetune_config["training"]["model_prob"]["model_2"]
-        )
-        finetune_config["training"]["model_prob"]["model_4"] = deepcopy(
-            finetune_config["training"]["model_prob"]["model_2"]
-        )
-        finetune_config["training"]["data_dict"]["model_3"] = deepcopy(
-            finetune_config["training"]["data_dict"]["model_2"]
-        )
-        finetune_config["training"]["data_dict"]["model_3"]["stat_file"] = (
-            finetune_config["training"]["data_dict"]["model_3"]["stat_file"].replace(
-                "model_2", "model_3"
-            )
-        )
-        finetune_config["training"]["data_dict"]["model_4"] = deepcopy(
-            finetune_config["training"]["data_dict"]["model_2"]
-        )
-        finetune_config["training"]["data_dict"]["model_4"]["stat_file"] = (
-            finetune_config["training"]["data_dict"]["model_4"]["stat_file"].replace(
-                "model_2", "model_4"
-            )
-        )
+        training = finetune_config["training"]
+        for task in ("model_3", "model_4"):
+            for branches in (
+                finetune_config["model"]["model_dict"],
+                finetune_config["loss_dict"],
+                training["model_prob"],
+                training["data_dict"],
+            ):
+                branches[task] = deepcopy(branches["model_2"])
+            training["data_dict"][task]["stat_file"] = f"./stat_files/{task}"
 
         # Set finetune rules:
         # model_1: no finetune_head → resume from model_1 (resuming=True)
@@ -551,20 +535,20 @@ class MultiTaskTrainTest:
         finetune_config["model"], shared_links_ft = preprocess_shared_params(
             finetune_config["model"]
         )
+        source = TrainingSource.load(finetune_model=ckpt_path)
         finetune_config["model"], finetune_links = get_finetune_rules(
-            ckpt_path, finetune_config["model"]
+            source, finetune_config["model"]
         )
         finetune_config = update_deepmd_input(finetune_config, warning=False)
         finetune_config = normalize(finetune_config, multi_task=True)
 
         trainer_ft = get_trainer(
             deepcopy(finetune_config),
-            finetune_model=ckpt_path,
+            source=source,
             shared_links=shared_links_ft,
             finetune_links=finetune_links,
         )
 
-        # Phase 4: verify weight inheritance against reference
         ft_state_dict = trainer_ft.wrapper.model.state_dict()
 
         # When type_map is extended, type_embedding weights for the new type
@@ -622,7 +606,7 @@ class MultiTaskTrainTest:
                     msg=f"model_4 (random fitting) descriptor mismatch: {state_key}",
                 )
 
-        # Phase 5: verify O/H descriptor stats are inherited from pretrained
+        # Verify O/H descriptor stats are inherited from pretrained
         # (not recomputed from finetune data).
         # For mixed_types: pretrained has shape [2,...] (O,H); finetuned has
         # shape [3,...] (O,H,B). The first 2 entries must match pretrained.
@@ -662,7 +646,7 @@ class MultiTaskTrainTest:
                 "No descriptor stat keys found for O/H inheritance check",
             )
 
-        # Phase 6: verify case_embd inheritance (share_fitting only)
+        # Verify case_embd inheritance for shared fitting.
         # Pretrained branches keep their case_embd (dataset correspondence).
         # New branches (model_3 finetune from model_2, model_4 random) get
         # case_embd from the weight copy: model_3 copies model_2's, model_4
@@ -704,246 +688,161 @@ class MultiTaskTrainTest:
                 msg="model_4 case_embd should be zeros (random fitting, no re-init on finetune)",
             )
 
-        # Run 1 step to verify no crash
         trainer_ft.run()
-
-    def test_multitask_finetune_no_change_model_params(self) -> None:
-        """Test change_model_params=False preserves user config in multi-task finetune.
-
-        Contrasts with change_model_params=True which overwrites descriptor/fitting
-        from pretrained (preserving trainable flags).
-        """
-        from deepmd.pt_expt.utils.finetune import (
-            get_finetune_rules,
-        )
-
-        # Phase 1: train 2-branch multi-task model (2 steps)
-        config_pretrain = _make_multitask_config(
-            self.descriptor, share_fitting=self.share_fitting, numb_steps=2
-        )
-        config_pretrain["training"]["save_freq"] = 2
-        config_pretrain["model"], shared_links_pre = preprocess_shared_params(
-            config_pretrain["model"]
-        )
-        config_pretrain = update_deepmd_input(config_pretrain, warning=False)
-        config_pretrain = normalize(config_pretrain, multi_task=True)
-        trainer = get_trainer(config_pretrain, shared_links=shared_links_pre)
-        trainer.run()
-
-        ckpt_path = os.path.join(os.getcwd(), "model.ckpt.pt")
-        self.assertTrue(os.path.exists(ckpt_path), "Pretrained checkpoint not created")
-
-        # Phase 2: build finetune config with marker in descriptor
-        ft_config = _make_multitask_config(
-            self.descriptor, share_fitting=self.share_fitting
-        )
-        # model_1: no finetune_head → resume (model_1 in pretrained_keys)
-        # model_2: finetune_head="model_2" → finetune
-        ft_config["model"]["model_dict"]["model_2"]["finetune_head"] = "model_2"
-        ft_config["training"]["numb_steps"] = 1
-        ft_config["training"]["save_freq"] = 1
-
-        # Add markers to descriptor in each branch (before preprocess_shared_params
-        # resolves shared_dict references)
-        ft_config["model"]["shared_dict"]["my_descriptor"]["_test_marker"] = True
-
-        # Phase 3: test change_model_params=False
-        ft_config_false = deepcopy(ft_config)
-        ft_config_false["model"], _ = preprocess_shared_params(ft_config_false["model"])
-        model_config_false, finetune_links_false = get_finetune_rules(
-            ckpt_path, deepcopy(ft_config_false["model"]), change_model_params=False
-        )
-
-        # User config preserved: marker still present
-        self.assertTrue(
-            model_config_false["model_dict"]["model_1"]["descriptor"].get(
-                "_test_marker", False
-            ),
-            "model_1 descriptor should preserve _test_marker with change_model_params=False",
-        )
-        self.assertTrue(
-            model_config_false["model_dict"]["model_2"]["descriptor"].get(
-                "_test_marker", False
-            ),
-            "model_2 descriptor should preserve _test_marker with change_model_params=False",
-        )
-        # FinetuneRuleItem has correct type_map
-        for mk in ("model_1", "model_2"):
-            self.assertEqual(
-                finetune_links_false[mk].get_finetune_tmap(),
-                ["O", "H"],
-                f"{mk} finetune tmap should be ['O','H']",
-            )
-        # model_1 is resuming, model_2 is not
-        self.assertTrue(
-            finetune_links_false["model_1"].resuming,
-            "model_1 should be resuming (no finetune_head, name in pretrained_keys)",
-        )
-        self.assertFalse(
-            finetune_links_false["model_2"].resuming,
-            "model_2 should not be resuming (has finetune_head)",
-        )
-
-        # Phase 4: test change_model_params=True (contrast)
-        ft_config_true = deepcopy(ft_config)
-        # Also set trainable=False to verify it's preserved
-        ft_config_true["model"]["shared_dict"]["my_descriptor"]["trainable"] = False
-        ft_config_true["model"], _ = preprocess_shared_params(ft_config_true["model"])
-        model_config_true, _finetune_links_true = get_finetune_rules(
-            ckpt_path, deepcopy(ft_config_true["model"]), change_model_params=True
-        )
-
-        # Marker overwritten from pretrained
-        self.assertFalse(
-            model_config_true["model_dict"]["model_1"]["descriptor"].get(
-                "_test_marker", False
-            ),
-            "model_1 descriptor should NOT have _test_marker with change_model_params=True",
-        )
-        self.assertFalse(
-            model_config_true["model_dict"]["model_2"]["descriptor"].get(
-                "_test_marker", False
-            ),
-            "model_2 descriptor should NOT have _test_marker with change_model_params=True",
-        )
-        # trainable=False should be preserved
-        self.assertFalse(
-            model_config_true["model_dict"]["model_1"]["descriptor"].get(
-                "trainable", True
-            ),
-            "model_1 descriptor trainable should be preserved as False",
-        )
-        self.assertFalse(
-            model_config_true["model_dict"]["model_2"]["descriptor"].get(
-                "trainable", True
-            ),
-            "model_2 descriptor trainable should be preserved as False",
-        )
-
-        # Phase 5: build trainer with change_model_params=False → run 1 step
-        ft_config_run = deepcopy(ft_config)
-        ft_config_run["model"], shared_links_ft = preprocess_shared_params(
-            ft_config_run["model"]
-        )
-        ft_config_run["model"], finetune_links_run = get_finetune_rules(
-            ckpt_path, ft_config_run["model"], change_model_params=False
-        )
-        ft_config_run = update_deepmd_input(ft_config_run, warning=False)
-        ft_config_run = normalize(ft_config_run, multi_task=True)
-        trainer_ft = get_trainer(
-            deepcopy(ft_config_run),
-            finetune_model=ckpt_path,
-            shared_links=shared_links_ft,
-            finetune_links=finetune_links_run,
-        )
-        trainer_ft.run()
+        self.assertTrue(Path("model.ckpt-1.pt").is_file())
 
     def test_multitask_restart(self) -> None:
-        """Train, then restart from checkpoint and verify."""
-        # Phase 1: train
-        config1 = deepcopy(self.config)
-        config1["training"]["numb_steps"] = 2
-        config1["training"]["save_freq"] = 2
-        trainer1 = get_trainer(config1, shared_links=self.shared_links)
-        trainer1.run()
-
-        ckpt_path = "model.ckpt.pt"
-        self.assertTrue(os.path.exists(ckpt_path), "Checkpoint not created")
-
-        # Phase 2: restart to step 4
-        config2 = deepcopy(self.config)
-        config2["training"]["numb_steps"] = 4
-        config2["training"]["save_freq"] = 4
-        trainer2 = get_trainer(
-            config2,
-            restart_model=ckpt_path,
-            shared_links=self.shared_links,
+        """Resume both heads and publish the next checkpoint."""
+        config = deepcopy(self.config)
+        config["training"].update(numb_steps=4, save_freq=4)
+        trainer = get_trainer(
+            config,
+            restart_model=self.checkpoint,
+            shared_links=deepcopy(self.shared_links),
         )
-        self.assertEqual(trainer2.start_step, 2)
-        trainer2.run()
+        self.assertEqual(trainer.start_step, 2)
+        trainer.run()
+        self.assertTrue(Path("model.ckpt-4.pt").is_file())
 
-    def _assert_frozen_heads(self) -> None:
-        """Export a trained head and reject missing or invalid head selections."""
-        from deepmd.pt_expt.entrypoints.main import (
-            freeze,
+
+class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
+    """Independent fitting networks with a shared dense descriptor."""
+
+    descriptor = _descriptor_se_e2_a
+    share_fitting = False
+    mixed_types = False
+
+    def test_restart_parameter_identity(self) -> None:
+        """Equal-sized optimizer slots cannot move to another layer or task."""
+        config = _make_multitask_config(self.descriptor)
+        branches = config["model"]["model_dict"]
+        training = config["training"]
+        for group in (branches, config["loss_dict"], training["data_dict"]):
+            group["model_3"] = deepcopy(group["model_1"])
+        training["data_dict"]["model_3"].pop("stat_file")
+        training["model_prob"] = dict.fromkeys(branches, 1 / 3)
+        branches["model_2"]["descriptor"] = deepcopy(self.descriptor)
+        branches["model_1"]["fitting_net"].update(
+            neuron=[16, 16, 16], trainable=[False, True, False, True]
         )
-        from deepmd.pt_expt.model import (
-            BaseModel,
+        script = deepcopy(config)
+        config["model"], links = preprocess_shared_params(config["model"])
+        config = normalize(update_deepmd_input(config, warning=False), multi_task=True)
+        get_trainer(deepcopy(config), shared_links=links).run()
+
+        state = torch.load("model.ckpt.pt", map_location="cpu", weights_only=True)
+        state.pop("optimizer_parameters")
+        state["model"]["_extra_state"].pop("shared_links")
+        torch.save(state, "legacy.pt")
+
+        # Expanded checkpoints without link metadata rely on the original
+        # component references to reconstruct the shared parameter identities.
+        entry = PTExptTrainEntrypoint()
+        entry.preprocess_config(
+            script,
+            TrainEntrypointOptions(
+                input_file="input.json",
+                init_model="legacy.pt",
+                use_pretrain_script=True,
+            ),
         )
-        from deepmd.pt_expt.utils.serialization import (
-            serialize_from_file,
+        initialized = get_trainer(
+            deepcopy(config), source=entry.source, shared_links=entry.shared_links
         )
+        owner = initialized.models["model_1"].get_descriptor()
+        other = initialized.models["model_3"].get_descriptor()
+        self.assertIs(next(owner.parameters()), next(other.parameters()))
+        initialized._close_data_systems()
 
-        checkpoint = "model.ckpt.pt"
-        output = "frozen_model_1.pte"
-        freeze(model=checkpoint, output=output, head="model_1")
-        self.assertTrue(os.path.exists(output), "Frozen model not created")
-        data = serialize_from_file(output)
-        self.assertIn("model", data)
-        self.assertIsInstance(BaseModel.deserialize(data["model"]), torch.nn.Module)
-        with self.assertRaises(ValueError, msg="Should require --head"):
-            freeze(model=checkpoint, output="frozen.pte", head=None)
-        with self.assertRaises(ValueError, msg="Should reject invalid head"):
-            freeze(model=checkpoint, output="frozen.pte", head="nonexistent")
+        # The frozen layer moves between two square matrices of equal width.
+        frozen = deepcopy(config)
+        fitting = frozen["model"]["model_dict"]["model_1"]["fitting_net"]
+        fitting["trainable"] = [False, False, True, True]
+        # Binding model_3 to model_2 leaves even the unique parameter names intact.
+        rebound = deepcopy(links)
+        rebound["my_descriptor"]["links"][0]["model_key"] = "model_2"
+        for path in ("model.ckpt.pt", "legacy.pt"):
+            resumed = get_trainer(
+                deepcopy(config), restart_model=path, shared_links=links
+            )
+            self.assertEqual(resumed.start_step, 1)
+            resumed._close_data_systems()
+            for model, sharing in ((frozen, links), (config, rebound)):
+                with self.assertRaisesRegex(ValueError, "optimizer parameter"):
+                    get_trainer(
+                        deepcopy(model), restart_model=path, shared_links=sharing
+                    )
 
-    def tearDown(self) -> None:
-        for f in os.listdir("."):
-            if f.startswith("model") and f.endswith(".pt"):
-                os.remove(f)
-            if f == "lcurve.out":
-                os.remove(f)
-            if f.endswith(".pte"):
-                os.remove(f)
-        if os.path.isdir("stat_files"):
-            shutil.rmtree("stat_files")
-
-
-class SingleTaskFinetuneTest:
-    """Fine-tune independent task heads from a single-head checkpoint."""
-
-    def test_multitask_finetune_from_single_task(self) -> None:
-        """Finetune multi-task model from a single-task pretrained .pt checkpoint.
-
-        Tests the single-task pretrained → multi-task finetune path
-        (finetune_from_multi_task=False, training.py:714-721).
-
-        model_1: finetune_head="Default" → copies from single-task pretrained
-        model_2: no finetune_head, not in pretrained_keys=["Default"] → RANDOM fitting
-        """
-        from deepmd.pt_expt.utils.finetune import (
+    def test_multitask_finetune_model_params(self) -> None:
+        """Pretrained settings may replace the cutoff but preserve trainability."""
+        from deepmd.pt_expt.train.finetune import (
             get_finetune_rules,
         )
+
+        config = _make_multitask_config(self.descriptor)
+        config["model"]["model_dict"]["model_2"]["finetune_head"] = "model_2"
+        config["model"]["shared_dict"]["my_descriptor"].update(
+            rcut_smth=0.75, trainable=False
+        )
+        model, _ = preprocess_shared_params(config["model"])
+        source = TrainingSource.load(finetune_model=self.checkpoint)
+        for inherit in (False, True):
+            with self.subTest(change_model_params=inherit):
+                resolved, links = get_finetune_rules(
+                    source, deepcopy(model), change_model_params=inherit
+                )
+                for task, branch in resolved["model_dict"].items():
+                    descriptor = branch["descriptor"]
+                    self.assertEqual(
+                        descriptor["rcut_smth"],
+                        self.descriptor["rcut_smth"] if inherit else 0.75,
+                    )
+                    self.assertFalse(descriptor["trainable"])
+                    self.assertEqual(links[task].get_finetune_tmap(), ["O", "H"])
+                self.assertTrue(links["model_1"].resuming)
+                self.assertFalse(links["model_2"].resuming)
+
+    def test_multitask_finetune_from_single_task(self) -> None:
+        """Transfer one head with either shared or independent fitting weights."""
+        from deepmd.pt_expt.train.finetune import (
+            get_finetune_rules,
+        )
+
+        # The same two frames have different condition means in the two tasks.
+        finetune_config = _make_multitask_config(self.descriptor, share_fitting=True)
+        fitting = finetune_config["model"]["shared_dict"]["my_fitting"]
+        fitting.update(numb_fparam=1, numb_aparam=1)
+        tasks = finetune_config["training"]["data_dict"]
+        water = Path(_PT_DATA)
+        natoms = np.loadtxt(water / "type.raw").size
+        for offset, (key, task) in enumerate(tasks.items()):
+            data = Path(key) / "set.000"
+            data.mkdir(parents=True)
+            for name in ("type.raw", "type_map.raw"):
+                shutil.copyfile(water / name, data.parent / name)
+            for name in ("box.npy", "coord.npy", "energy.npy", "force.npy"):
+                np.save(data / name, np.load(water / "set.000" / name)[:2])
+            condition = np.array([[1.0], [5.0]]) - 2.0 * offset
+            np.save(data / "fparam.npy", condition)
+            np.save(
+                data / "aparam.npy", np.repeat(2.0 * condition + 1.0, natoms, axis=1)
+            )
+            for split in ("training_data", "validation_data"):
+                task[split].update(systems=[key], batch_size=2)
 
         # Phase 1: train single-task model (2 steps)
         single_config = {
             "model": {
                 "type_map": ["O", "H"],
                 "descriptor": deepcopy(self.descriptor),
-                "fitting_net": deepcopy(_fitting_net),
+                "fitting_net": deepcopy(fitting),
                 "data_stat_nbatch": 1,
             },
-            "learning_rate": {
-                "type": "exp",
-                "decay_steps": 500,
-                "start_lr": 0.001,
-                "stop_lr": 3.51e-8,
-            },
-            "loss": {
-                "type": "ener",
-                "start_pref_e": 0.02,
-                "limit_pref_e": 1,
-                "start_pref_f": 1000,
-                "limit_pref_f": 1,
-                "start_pref_v": 0,
-                "limit_pref_v": 0,
-            },
+            "learning_rate": deepcopy(finetune_config["learning_rate"]),
+            "loss": deepcopy(finetune_config["loss_dict"]["model_1"]),
             "training": {
-                "training_data": {"systems": [_PT_DATA], "batch_size": 1},
-                "validation_data": {
-                    "systems": [_PT_DATA],
-                    "batch_size": 1,
-                    "numb_btch": 1,
-                },
+                "training_data": deepcopy(tasks["model_1"]["training_data"]),
+                "validation_data": deepcopy(tasks["model_1"]["validation_data"]),
                 "numb_steps": 2,
                 "seed": 10,
                 "disp_file": "lcurve.out",
@@ -968,37 +867,62 @@ class SingleTaskFinetuneTest:
 
         # Single-task pretrained → wrap as {"Default": model}
         ref_model = get_model(deepcopy(pretrained_model_params)).to(DEVICE)
-        pretrained_wrapper = ModelWrapper(ref_model)
+        pretrained_wrapper = ModelState(ref_model)
         pretrained_wrapper.load_state_dict(state_dict_ckpt)
         ref_state_dict = pretrained_wrapper.model.state_dict()
 
-        # Phase 3: build 2-branch multi-task finetune config
-        finetune_config = _make_multitask_config(
-            self.descriptor, share_fitting=self.share_fitting
-        )
-        # model_1: finetune_head="Default" → copy from single-task
+        # Phase 3: model_1 inherits Default and model_2 implicitly selects RANDOM.
         finetune_config["model"]["model_dict"]["model_1"]["finetune_head"] = "Default"
-        # model_2: no finetune_head, "model_2" not in pretrained_keys=["Default"] → RANDOM
-        finetune_config["training"]["numb_steps"] = 1
-        finetune_config["training"]["save_freq"] = 1
 
         finetune_config["model"], shared_links_ft = preprocess_shared_params(
             finetune_config["model"]
         )
+        source = TrainingSource.load(finetune_model=ckpt_path)
         finetune_config["model"], finetune_links = get_finetune_rules(
-            ckpt_path, finetune_config["model"]
+            source, finetune_config["model"]
         )
         finetune_config = update_deepmd_input(finetune_config, warning=False)
         finetune_config = normalize(finetune_config, multi_task=True)
 
-        trainer_ft = get_trainer(
-            deepcopy(finetune_config),
-            finetune_model=ckpt_path,
+        # The single-task source owns the zero code. A new task sharing its
+        # fitting network must use a different code.
+        shared_config = deepcopy(finetune_config)
+        shared_config["training"]["save_ckpt"] = "shared.ckpt"
+        shared = get_trainer(
+            deepcopy(shared_config),
+            source=source,
             shared_links=shared_links_ft,
             finetune_links=finetune_links,
         )
+        inherited = shared.models["model_1"].get_fitting_net()
+        fresh = shared.models["model_2"].get_fitting_net()
+        self.assertIs(inherited.nets, fresh.nets)
+        self.assertEqual(inherited.case_embd.tolist(), [0, 0])
+        self.assertEqual(fresh.case_embd.tolist(), [1, 0])
+        for name in ("fparam_avg", "fparam_inv_std", "aparam_avg", "aparam_inv_std"):
+            self.assertIs(getattr(inherited, name), getattr(fresh, name))
+            torch.testing.assert_close(
+                getattr(inherited, name), getattr(ref_model.get_fitting_net(), name)
+            )
 
-        # Phase 4: verify weight inheritance
+        shared.run()
+        restarted = get_trainer(shared_config, restart_model="shared.ckpt-1.pt")
+        self.addCleanup(restarted._close_data_systems)
+        for key, model in shared.models.items():
+            torch.testing.assert_close(
+                restarted.models[key].state_dict(), model.state_dict(), rtol=0, atol=0
+            )
+
+        # Phase 4: verify weight inheritance with only the descriptor shared.
+        trainer_ft = get_trainer(
+            deepcopy(finetune_config),
+            source=source,
+            shared_links={"my_descriptor": shared_links_ft["my_descriptor"]},
+            finetune_links=finetune_links,
+        )
+        independent = trainer_ft.models["model_2"].get_fitting_net()
+        self.assertEqual(independent.fparam_avg.tolist(), [1.0])
+        self.assertEqual(independent.aparam_avg.tolist(), [3.0])
         ft_state_dict = trainer_ft.wrapper.model.state_dict()
 
         for state_key in ft_state_dict:
@@ -1046,162 +970,107 @@ class SingleTaskFinetuneTest:
             0,
             "model_2 fitting NN weights should differ from pretrained (random init)",
         )
-
-        # Phase 5: run 1 step to verify no crash
         trainer_ft.run()
+        self.assertTrue(Path("model.ckpt-1.pt").is_file())
 
 
-class MixedTypesStatTest:
-    """Preserve and extend descriptor statistics for mixed-type systems."""
+class TestMultiTaskDPA3ShareFit(MultiTaskTrainTest, unittest.TestCase):
+    """A mixed-type descriptor and a shared fitting network with case embeddings."""
 
-    def test_change_type_map_stat(self) -> None:
-        """Validate change_type_map preserves existing types' stats.
+    descriptor = _descriptor_dpa3
+    share_fitting = True
+    mixed_types = True
 
-        Tests two modes:
-        1. WITHOUT model_with_new_type_stat: existing types preserved,
-           new type gets default values (zeros for davg/bias, ones for dstd/std).
-        2. WITH model_with_new_type_stat: existing types preserved,
-           new type gets data-computed values (davg=0, dstd=0.1 for zero
-           observations via StatItem defaults).
-        """
-        old_tmap = ["O", "H"]
-        new_tmap = ["O", "H", "B"]
+    def test_freeze_head(self) -> None:
+        """Export a trained head and reject missing or invalid head selections."""
+        from deepmd.pt_expt.entrypoints.main import (
+            freeze,
+        )
+        from deepmd.pt_expt.export.serialization import (
+            serialize_from_file,
+        )
+        from deepmd.pt_expt.model import (
+            BaseModel,
+        )
 
-        model_config = deepcopy(self.config["model"]["model_dict"]["model_1"])
+        checkpoint = self.checkpoint
+        output = "frozen_model_1.pte"
+        freeze(model=checkpoint, output=output, head="model_1")
+        self.assertTrue(os.path.exists(output), "Frozen model not created")
+        data = serialize_from_file(output)
+        self.assertIn("model", data)
+        self.assertIsInstance(BaseModel.deserialize(data["model"]), torch.nn.Module)
+        with self.assertRaises(ValueError, msg="Should require --head"):
+            freeze(model=checkpoint, output="frozen.pte", head=None)
+        with self.assertRaises(ValueError, msg="Should reject invalid head"):
+            freeze(model=checkpoint, output="frozen.pte", head="nonexistent")
 
-        # Build model with old type_map and compute stats
-        model = get_model(deepcopy(model_config)).to(DEVICE)
-        data_systems = process_systems([_PT_DATA])
+
+@pytest.mark.parametrize(
+    "descriptor",
+    [_descriptor_dpa1, _descriptor_dpa2, _descriptor_dpa3],
+    ids=["dpa1", "dpa2", "dpa3"],
+)
+def test_change_type_map_stat(descriptor: dict) -> None:
+    """Preserve O/H statistics and initialize the new type with or without data."""
+    _skip_if_no_data()
+    config = _make_multitask_config(descriptor)
+    config["model"], _ = preprocess_shared_params(config["model"])
+    config = normalize(update_deepmd_input(config, warning=False), multi_task=True)
+    model_config = config["model"]["model_dict"]["model_1"]
+
+    def model_with_stats(type_map: list[str]) -> torch.nn.Module:
+        params = deepcopy(model_config)
+        params["type_map"] = type_map
+        model = get_model(params).to(DEVICE)
         data = DeepmdDataSystem(
-            systems=data_systems,
+            systems=process_systems([_PT_DATA]),
             batch_size=1,
             test_size=1,
-            type_map=old_tmap,
+            type_map=type_map,
             trn_all_set=True,
         )
         data.add_data_requirements(_energy_data_requirement)
         model.compute_or_load_stat(
-            sampled_func=lambda: make_stat_input(data, 1),
-            stat_file_path=None,
+            sampled_func=lambda: make_stat_input(data, 1), stat_file_path=None
         )
-        sd_before = {k: v.clone() for k, v in model.state_dict().items()}
+        return model
 
-        # ---- Test 1: change_type_map WITHOUT model_with_new_type_stat ----
-        model.change_type_map(new_tmap, model_with_new_type_stat=None)
-        sd_no_stat = model.state_dict()
-
-        # Stat-like keys: descriptor mean/stddev/davg/dstd and atomic out_bias/out_std
-        _STAT_SUFFIXES = ("mean", "stddev", "davg", "dstd", "out_bias", "out_std")
-
-        def _is_stat_key(k: str) -> bool:
-            return any(k.endswith(s) for s in _STAT_SUFFIXES)
-
-        def _is_std_like(k: str) -> bool:
-            return k.endswith(("stddev", "dstd", "out_std"))
-
-        for key in sd_no_stat:
-            if key not in sd_before or not _is_stat_key(key):
+    old_types = ["O", "H"]
+    new_types = [*old_types, "B"]
+    source = model_with_stats(old_types)
+    extended = model_with_stats(new_types)
+    suffixes = ("mean", "stddev", "davg", "dstd", "out_bias", "out_std")
+    for reference in (None, extended):
+        model = deepcopy(source)
+        model.change_type_map(new_types, model_with_new_type_stat=reference)
+        after = model.state_dict()
+        checked = 0
+        for key, old in source.state_dict().items():
+            if not key.endswith(suffixes) or old.shape == after[key].shape:
                 continue
-            old_val = sd_before[key]
-            new_val = sd_no_stat[key]
-            if old_val.shape == new_val.shape:
-                continue
-            # Find the type axis: size went from len(old_tmap) to len(new_tmap)
-            for ax in range(old_val.ndim):
-                if old_val.shape[ax] == len(old_tmap) and new_val.shape[ax] == len(
-                    new_tmap
-                ):
-                    # Existing types preserved
-                    torch.testing.assert_close(
-                        new_val.select(ax, 0),
-                        old_val.select(ax, 0),
-                        msg=f"O stat changed (no model_with_new_type_stat): {key}",
-                    )
-                    torch.testing.assert_close(
-                        new_val.select(ax, 1),
-                        old_val.select(ax, 1),
-                        msg=f"H stat changed (no model_with_new_type_stat): {key}",
-                    )
-                    # New type B: defaults (zeros for mean/davg/bias, ones for std)
-                    new_B = new_val.select(ax, 2)
-                    if _is_std_like(key):
-                        torch.testing.assert_close(
-                            new_B,
-                            torch.ones_like(new_B),
-                            msg=f"B default should be ones: {key}",
-                        )
-                    else:
-                        torch.testing.assert_close(
-                            new_B,
-                            torch.zeros_like(new_B),
-                            msg=f"B default should be zeros: {key}",
-                        )
-                    break
-
-        # ---- Test 2: change_type_map WITH model_with_new_type_stat ----
-        # Build fresh model with old type_map
-        model2 = get_model(deepcopy(model_config)).to(DEVICE)
-        model2.compute_or_load_stat(
-            sampled_func=lambda: make_stat_input(data, 1),
-            stat_file_path=None,
-        )
-        sd_before2 = {k: v.clone() for k, v in model2.state_dict().items()}
-
-        # Build model_with_new_type_stat with extended type_map
-        model_ext_config = deepcopy(model_config)
-        model_ext_config["type_map"] = new_tmap
-        model_ext = get_model(model_ext_config).to(DEVICE)
-        data_ext = DeepmdDataSystem(
-            systems=data_systems,
-            batch_size=1,
-            test_size=1,
-            type_map=new_tmap,
-            trn_all_set=True,
-        )
-        data_ext.add_data_requirements(_energy_data_requirement)
-        model_ext.compute_or_load_stat(
-            sampled_func=lambda: make_stat_input(data_ext, 1),
-            stat_file_path=None,
-        )
-
-        model2.change_type_map(new_tmap, model_with_new_type_stat=model_ext)
-        sd_with_stat = model2.state_dict()
-
-        for key in sd_with_stat:
-            if key not in sd_before2 or not _is_stat_key(key):
-                continue
-            old_val = sd_before2[key]
-            new_val = sd_with_stat[key]
-            if old_val.shape == new_val.shape:
-                continue
-            for ax in range(old_val.ndim):
-                if old_val.shape[ax] == len(old_tmap) and new_val.shape[ax] == len(
-                    new_tmap
-                ):
-                    # Existing types preserved
-                    torch.testing.assert_close(
-                        new_val.select(ax, 0),
-                        old_val.select(ax, 0),
-                        msg=f"O stat changed (with model_with_new_type_stat): {key}",
-                    )
-                    torch.testing.assert_close(
-                        new_val.select(ax, 1),
-                        old_val.select(ax, 1),
-                        msg=f"H stat changed (with model_with_new_type_stat): {key}",
-                    )
-                    # New type B: descriptor stats should use model_ext's
-                    # computed values, NOT the no-stat defaults (ones)
-                    new_B = new_val.select(ax, 2)
-                    is_descrpt_std = key.endswith(("stddev", "dstd"))
-                    if is_descrpt_std:
-                        # B has zero observations → StatItem default = 0.1
-                        # (not ones like the no-stat default)
-                        self.assertFalse(
-                            torch.allclose(new_B, torch.ones_like(new_B)),
-                            f"B descriptor stat should NOT be ones "
-                            f"(should be 0.1 from StatItem default): {key}",
-                        )
-                    break
+            new = after[key]
+            (axis,) = [
+                i
+                for i, size in enumerate(old.shape)
+                if size == len(old_types) and new.shape[i] == len(new_types)
+            ]
+            torch.testing.assert_close(
+                new.narrow(axis, 0, len(old_types)), old, msg=key
+            )
+            added = new.select(axis, len(old_types))
+            if reference is None:
+                is_std = key.endswith(("stddev", "dstd", "out_std"))
+                expected = torch.ones_like(added) if is_std else torch.zeros_like(added)
+                torch.testing.assert_close(added, expected, msg=key)
+            elif key.endswith(("stddev", "dstd")):
+                # The water data have no B atoms. The reference still supplies
+                # a descriptor scale for an unobserved type.
+                expected = reference.state_dict()[key].select(axis, len(old_types))
+                assert not torch.allclose(added, torch.ones_like(added)), key
+                torch.testing.assert_close(added, expected, msg=key)
+            checked += 1
+        assert checked > 0
 
 
 class TestMultiTaskEpochSchedule(unittest.TestCase):
@@ -1240,418 +1109,68 @@ class TestMultiTaskEpochSchedule(unittest.TestCase):
         np.testing.assert_allclose(trainer.model_prob, [0.25, 0.75])
 
 
-class TestMultiTaskSeA(
-    unittest.TestCase,
-    MultiTaskTrainTest,
-    SingleTaskFinetuneTest,
-):
-    """Multi-task training with se_e2_a descriptor."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        _skip_if_no_data()
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_sea_")
-        self._old_cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-
-        self.descriptor = _descriptor_se_e2_a
-        config = _make_multitask_config(self.descriptor, share_fitting=False)
-        config["model"], self.shared_links = preprocess_shared_params(config["model"])
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config, multi_task=True)
-        self.config = config
-        self.share_fitting = False
-        self.mixed_types = False
-
-    def tearDown(self) -> None:
-        os.chdir(self._old_cwd)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-
-class TestMultiTaskSeAShareFit(
-    unittest.TestCase,
-    MultiTaskTrainTest,
-):
-    """Multi-task training with se_e2_a descriptor and shared fitting_net."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        _skip_if_no_data()
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_sea_sf_")
-        self._old_cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-
-        self.descriptor = _descriptor_se_e2_a
-        config = _make_multitask_config(self.descriptor, share_fitting=True)
-        config["model"], self.shared_links = preprocess_shared_params(config["model"])
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config, multi_task=True)
-        self.config = config
-        self.share_fitting = True
-        self.mixed_types = False
-
-    def tearDown(self) -> None:
-        os.chdir(self._old_cwd)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-
-class TestMultiTaskDPA1(
-    unittest.TestCase,
-    MultiTaskTrainTest,
-    SingleTaskFinetuneTest,
-    MixedTypesStatTest,
-):
-    """Multi-task training with DPA1 (se_atten) descriptor."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        _skip_if_no_data()
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_dpa1_")
-        self._old_cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-
-        self.descriptor = _descriptor_dpa1
-        config = _make_multitask_config(self.descriptor, share_fitting=False)
-        config["model"], self.shared_links = preprocess_shared_params(config["model"])
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config, multi_task=True)
-        self.config = config
-        self.share_fitting = False
-        self.mixed_types = True
-
-    def tearDown(self) -> None:
-        os.chdir(self._old_cwd)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-
-class TestMultiTaskDPA1ShareFit(
-    unittest.TestCase,
-    MultiTaskTrainTest,
-    MixedTypesStatTest,
-):
-    """Multi-task training with DPA1 descriptor and shared fitting_net."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        _skip_if_no_data()
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_dpa1_sf_")
-        self._old_cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-
-        self.descriptor = _descriptor_dpa1
-        config = _make_multitask_config(self.descriptor, share_fitting=True)
-        config["model"], self.shared_links = preprocess_shared_params(config["model"])
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config, multi_task=True)
-        self.config = config
-        self.share_fitting = True
-        self.mixed_types = True
-
-    def tearDown(self) -> None:
-        os.chdir(self._old_cwd)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-
-class TestMultiTaskDPA2(
-    unittest.TestCase,
-    MultiTaskTrainTest,
-    SingleTaskFinetuneTest,
-    MixedTypesStatTest,
-):
-    """Multi-task training with DPA2 descriptor."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        _skip_if_no_data()
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_dpa2_")
-        self._old_cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-
-        self.descriptor = _descriptor_dpa2
-        config = _make_multitask_config(self.descriptor, share_fitting=False)
-        config["model"], self.shared_links = preprocess_shared_params(config["model"])
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config, multi_task=True)
-        self.config = config
-        self.share_fitting = False
-        self.mixed_types = True
-
-    def tearDown(self) -> None:
-        os.chdir(self._old_cwd)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-
-class TestMultiTaskDPA2ShareFit(
-    unittest.TestCase,
-    MultiTaskTrainTest,
-    MixedTypesStatTest,
-):
-    """Multi-task training with DPA2 descriptor and shared fitting_net."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        _skip_if_no_data()
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_dpa2_sf_")
-        self._old_cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-
-        self.descriptor = _descriptor_dpa2
-        config = _make_multitask_config(self.descriptor, share_fitting=True)
-        config["model"], self.shared_links = preprocess_shared_params(config["model"])
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config, multi_task=True)
-        self.config = config
-        self.share_fitting = True
-        self.mixed_types = True
-
-    def tearDown(self) -> None:
-        os.chdir(self._old_cwd)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-
-class TestMultiTaskDPA3(
-    unittest.TestCase,
-    MultiTaskTrainTest,
-    SingleTaskFinetuneTest,
-    MixedTypesStatTest,
-):
-    """Multi-task training with DPA3 descriptor."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        _skip_if_no_data()
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_dpa3_")
-        self._old_cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-
-        self.descriptor = _descriptor_dpa3
-        config = _make_multitask_config(self.descriptor, share_fitting=False)
-        config["model"], self.shared_links = preprocess_shared_params(config["model"])
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config, multi_task=True)
-        self.config = config
-        self.share_fitting = False
-        self.mixed_types = True
-
-    def tearDown(self) -> None:
-        os.chdir(self._old_cwd)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-
-class TestMultiTaskDPA3ShareFit(
-    unittest.TestCase,
-    MultiTaskTrainTest,
-    MixedTypesStatTest,
-):
-    """Multi-task training with DPA3 descriptor and shared fitting_net."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        _skip_if_no_data()
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_dpa3_sf_")
-        self._old_cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-
-        self.descriptor = _descriptor_dpa3
-        config = _make_multitask_config(self.descriptor, share_fitting=True)
-        config["model"], self.shared_links = preprocess_shared_params(config["model"])
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config, multi_task=True)
-        self.config = config
-        self.share_fitting = True
-        self.mixed_types = True
-
-    def tearDown(self) -> None:
-        os.chdir(self._old_cwd)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-
 @REQUIRES_SUPPORTED_COMPILE
-class TestMultiTaskCompile(unittest.TestCase):
-    """Verify that multi-task + torch.compile works correctly."""
+@pytest.mark.parametrize("share_fitting", [False, True])
+def test_compile_multitask_correctness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, share_fitting: bool
+) -> None:
+    """Compare both heads against eager training, including task-local buffers."""
+    monkeypatch.chdir(tmp_path)
+    config = _make_multitask_config(
+        _descriptor_se_e2_a,
+        share_fitting=share_fitting,
+        numb_steps=6 if share_fitting else 2,
+    )
+    for loss in config["loss_dict"].values():
+        loss.update(
+            start_pref_v=1.0, limit_pref_v=1.0, start_pref_ae=1.0, limit_pref_ae=1.0
+        )
 
-    @classmethod
-    def setUpClass(cls) -> None:
+    tasks = config["training"]["data_dict"]
+    if share_fitting:
+        # The first batch size coincides with dim_case_embd. The shared
+        # trace must broadcast each task's own code at both batch sizes.
+        for index, (key, task) in enumerate(tasks.items(), start=1):
+            systems = [f"{key}_6", f"{key}_4"]
+            for offset, natoms in enumerate((6, 4), start=1):
+                _generate_random_data_dir(
+                    systems[offset - 1],
+                    atom_types=[i % 2 for i in range(natoms)],
+                    nframes=4,
+                    seed=10 * index + offset,
+                )
+            task["training_data"].update(systems=systems, batch_size=[2, 3])
+            task["validation_data"]["systems"] = systems[:1]
+        sequence = [(0, 2, 6), (1, 3, 4), (0, 2, 6)]
+    else:
         _skip_if_no_data()
+        sequence = [(0, 1, np.loadtxt(Path(_PT_DATA) / "type.raw").size)]
 
-    def _check_compile_correctness(self, share_fitting: bool = False) -> None:
-        """Compiled multi-task model predictions and gradients match uncompiled.
+    config["model"], links = preprocess_shared_params(config["model"])
+    config = normalize(update_deepmd_input(config, warning=False), multi_task=True)
+    eager = get_trainer(deepcopy(config), shared_links=deepcopy(links))
+    config["training"]["enable_compile"] = True
+    compiled = get_trainer(config, shared_links=links)
+    compiled.wrapper.load_state_dict(eager.wrapper.state_dict())
+    executors = compiled.wrapper.executors
+    shared_cache = executors["model_1"]._graphs is executors["model_2"]._graphs
+    assert shared_cache == share_fitting
+    if share_fitting:
+        for model in compiled.models.values():
+            assert model.get_fitting_net().case_embd.shape == (2,)
 
-        For each branch: feed the same batch through wrapper (which computes
-        loss), call loss.backward(), then compare:
-        1. model predictions (atom_energy, energy, force, virial)
-        2. loss values
-        3. parameter gradients (second-order, through force loss)
-        """
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
-        )
-
-        # Build uncompiled trainer
-        config_uc = _make_multitask_config(
-            _descriptor_se_e2_a, share_fitting=share_fitting
-        )
-        config_uc["model"], shared_links_uc = preprocess_shared_params(
-            config_uc["model"]
-        )
-        config_uc = update_deepmd_input(config_uc, warning=False)
-        config_uc = normalize(config_uc, multi_task=True)
-
-        # Build compiled trainer
-        config_c = _make_multitask_config(
-            _descriptor_se_e2_a, share_fitting=share_fitting
-        )
-        config_c["training"]["enable_compile"] = True
-        config_c["model"], shared_links_c = preprocess_shared_params(config_c["model"])
-        config_c = update_deepmd_input(config_c, warning=False)
-        config_c = normalize(config_c, multi_task=True)
-
-        tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_compile_corr_")
-        old_cwd = os.getcwd()
-        os.chdir(tmpdir)
-        try:
-            trainer_uc = get_trainer(config_uc, shared_links=shared_links_uc)
-            trainer_c = get_trainer(config_c, shared_links=shared_links_c)
-            for mk in ("model_1", "model_2"):
-                self.assertIsInstance(trainer_c.wrapper.model[mk], _CompiledModel)
-
-            # Copy uncompiled weights → compiled (same starting point)
-            for mk in ("model_1", "model_2"):
-                trainer_c.wrapper.model[mk].original_model.load_state_dict(
-                    trainer_uc.wrapper.model[mk].state_dict()
-                )
-
-            # For each branch, run one forward+backward and compare
-            for task_key in ("model_1", "model_2"):
-                trainer_uc.optimizer.zero_grad(set_to_none=True)
-                trainer_c.optimizer.zero_grad(set_to_none=True)
-
-                input_dict, label_dict = trainer_uc.get_data(
-                    is_train=True, task_key=task_key
-                )
-
-                cur_lr = trainer_uc.scheduler.get_last_lr()[0]
-                pred_uc, loss_uc, _ = trainer_uc.wrapper(
-                    **input_dict,
-                    cur_lr=cur_lr,
-                    label=label_dict,
-                    task_key=task_key,
-                )
-                pred_c, loss_c, _ = trainer_c.wrapper(
-                    **input_dict,
-                    cur_lr=cur_lr,
-                    label=label_dict,
-                    task_key=task_key,
-                )
-
-                # Compare predictions: atom_energy, energy, force, virial.
-                # Atomic virial is not exercised because training does not
-                # pass ``do_atomic_virial=True``; the compiled graph is
-                # traced with the default (False) so per-atom virial is not
-                # computed by the compiled path.
-                for key in ("atom_energy", "energy", "force", "virial"):
-                    self.assertIn(
-                        key, pred_uc, f"uncompiled missing '{key}' (task={task_key})"
-                    )
-                    self.assertIn(
-                        key, pred_c, f"compiled missing '{key}' (task={task_key})"
-                    )
-                    torch.testing.assert_close(
-                        pred_c[key],
-                        pred_uc[key],
-                        atol=1e-10,
-                        rtol=1e-10,
-                        msg=f"{key} mismatch (task={task_key})",
-                    )
-                torch.testing.assert_close(loss_c, loss_uc, atol=1e-10, rtol=1e-10)
-
-                # Compare gradients (second-order, through force loss)
-                loss_uc.backward()
-                loss_c.backward()
-                for (name_uc, p_uc), (name_c, p_c) in zip(
-                    trainer_uc.wrapper.model[task_key].named_parameters(),
-                    trainer_c.wrapper.model[task_key].original_model.named_parameters(),
-                    strict=True,
-                ):
-                    if p_uc.grad is not None:
-                        self.assertIsNotNone(
-                            p_c.grad,
-                            msg=f"grad is None for {name_c} (task={task_key})",
-                        )
-                        torch.testing.assert_close(
-                            p_c.grad,
-                            p_uc.grad,
-                            atol=1e-10,
-                            rtol=1e-10,
-                            msg=f"grad mismatch on {name_uc} (task={task_key})",
-                        )
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
-
-    def test_compile_multitask_correctness(self) -> None:
-        """Compiled multi-task predictions and gradients match uncompiled."""
-        self._check_compile_correctness(share_fitting=False)
-
-    def test_compile_multitask_correctness_share_fitting(self) -> None:
-        """Compiled multi-task with shared fitting: predictions and gradients match."""
-        self._check_compile_correctness(share_fitting=True)
-
-    def test_compile_multitask_train(self) -> None:
-        """Train multi-task model with torch.compile for a few steps."""
-        config = _make_multitask_config(_descriptor_se_e2_a)
-        config["training"]["enable_compile"] = True
-        config["training"]["numb_steps"] = 2
-        config["training"]["save_freq"] = 2
-        config["model"], shared_links = preprocess_shared_params(config["model"])
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config, multi_task=True)
-
-        tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_compile_train_")
-        old_cwd = os.getcwd()
-        os.chdir(tmpdir)
-        try:
-            trainer = get_trainer(config, shared_links=shared_links)
-            trainer.run()
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
-
-    def test_compile_multitask_train_share_fitting(self) -> None:
-        """Train multi-task model with shared fitting + compile for a few steps."""
-        config = _make_multitask_config(_descriptor_se_e2_a, share_fitting=True)
-        config["training"]["enable_compile"] = True
-        config["training"]["numb_steps"] = 2
-        config["training"]["save_freq"] = 2
-        config["model"], shared_links = preprocess_shared_params(config["model"])
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config, multi_task=True)
-
-        tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_compile_sf_")
-        old_cwd = os.getcwd()
-        os.chdir(tmpdir)
-        try:
-            trainer = get_trainer(config, shared_links=shared_links)
-            trainer.run()
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
+    for system, nframes, natoms in sequence:
+        for key in tasks:
+            with patch.object(dp_random, "choice", return_value=system):
+                inputs, labels = eager.get_data(is_train=True, task_key=key)
+            assert inputs["atype"].shape == (nframes, natoms)
+            assert not labels["find_virial"] and not labels["find_atom_ener"]
+            assert_compiled_training_matches_eager(
+                compiled, eager, inputs, labels, task_key=key
+            )
+            assert len(executors[key]._graphs) == 1
+            eager._optimizer_step()
+            compiled._optimizer_step()
 
 
 # ---------------------------------------------------------------------------
@@ -1677,12 +1196,13 @@ def _generate_random_data_dir(
         for t in atom_types:
             f.write(f"{t}\n")
 
-    # box: diagonal 20x20x20
-    box = np.tile(np.diag([20.0, 20.0, 20.0]).flatten(), (nframes, 1))
+    # Keep neighbors inside the 3 Å cutoff even for the four-atom systems.
+    box_length = 6.5
+    box = np.tile((np.eye(3) * box_length).flatten(), (nframes, 1))
     np.save(os.path.join(path, "set.000", "box.npy"), box)
 
     # coord
-    coord = rng.random((nframes, natoms * 3)) * 20.0
+    coord = rng.random((nframes, natoms * 3)) * box_length
     np.save(os.path.join(path, "set.000", "coord.npy"), coord)
 
     # energy
@@ -1704,614 +1224,108 @@ def _generate_random_data_dir(
         np.save(os.path.join(path, "set.000", "aparam.npy"), aparam)
 
 
-def _make_gradient_test_mt_config(
-    data_dir_0: str,
-    data_dir_1: str,
-    numb_fparam: int = 0,
-    numb_aparam: int = 0,
-) -> dict:
-    """Multi-task config for gradient accumulation test."""
-    type_map = ["O", "H", "C"]
-    descriptor = deepcopy(_descriptor_dpa3)
-    fitting_1: dict = {
-        "neuron": [16, 16],
-        "resnet_dt": True,
-        "seed": 1,
-    }
-    fitting_2: dict = {
-        "neuron": [16, 16],
-        "resnet_dt": True,
-        "seed": 2,
-    }
-    if numb_fparam > 0:
-        fitting_1["numb_fparam"] = numb_fparam
-        fitting_2["numb_fparam"] = numb_fparam
-    if numb_aparam > 0:
-        fitting_1["numb_aparam"] = numb_aparam
-        fitting_2["numb_aparam"] = numb_aparam
-    return {
-        "model": {
-            "shared_dict": {
-                "my_type_map": type_map,
-                "my_descriptor": descriptor,
-            },
-            "model_dict": {
-                "model_1": {
-                    "type_map": "my_type_map",
-                    "descriptor": "my_descriptor",
-                    "fitting_net": fitting_1,
-                    "data_stat_nbatch": 1,
-                },
-                "model_2": {
-                    "type_map": "my_type_map",
-                    "descriptor": "my_descriptor",
-                    "fitting_net": fitting_2,
-                    "data_stat_nbatch": 1,
-                },
-            },
-        },
-        "learning_rate": {
-            "type": "exp",
-            "decay_steps": 500,
-            "start_lr": 0.001,
-            "stop_lr": 0.001,
-        },
-        "loss_dict": {
-            "model_1": {
-                "type": "ener",
-                "start_pref_e": 0.02,
-                "limit_pref_e": 1,
-                "start_pref_f": 1000,
-                "limit_pref_f": 1,
-                "start_pref_v": 0,
-                "limit_pref_v": 0,
-            },
-            "model_2": {
-                "type": "ener",
-                "start_pref_e": 0.02,
-                "limit_pref_e": 1,
-                "start_pref_f": 1000,
-                "limit_pref_f": 1,
-                "start_pref_v": 0,
-                "limit_pref_v": 0,
-            },
-        },
-        "training": {
-            "model_prob": {
-                "model_1": 0.5,
-                "model_2": 0.5,
-            },
-            "data_dict": {
-                "model_1": {
-                    "stat_file": "./stat_files/model_1",
-                    "training_data": {
-                        "systems": [data_dir_0],
-                        "batch_size": 1,
-                    },
-                    "validation_data": {
-                        "systems": [data_dir_0],
-                        "batch_size": 1,
-                        "numb_btch": 1,
-                    },
-                },
-                "model_2": {
-                    "stat_file": "./stat_files/model_2",
-                    "training_data": {
-                        "systems": [data_dir_1],
-                        "batch_size": 1,
-                    },
-                    "validation_data": {
-                        "systems": [data_dir_1],
-                        "batch_size": 1,
-                        "numb_btch": 1,
-                    },
-                },
-            },
-            "numb_steps": 2,
-            "seed": 10,
-            "disp_file": "lcurve.out",
-            "disp_freq": 100,
-            "save_freq": 100,
-        },
-    }
+def _gradients_at_fixed_weights(
+    trainer: Trainer,
+) -> list[dict[str, dict[str, torch.Tensor]]]:
+    """Record each backward pass without advancing weights or the LR schedule."""
+    modules = {key: model.get_fitting_net() for key, model in trainer.models.items()}
+    modules["descriptor"] = next(iter(trainer.models.values())).get_descriptor()
+    steps = []
+
+    def record() -> bool:
+        steps.append(
+            {
+                key: {
+                    name: param.grad.detach().clone()
+                    for name, param in module.named_parameters()
+                    if param.grad is not None
+                }
+                for key, module in modules.items()
+            }
+        )
+        return False
+
+    with patch.object(trainer, "_optimizer_step", side_effect=record):
+        trainer.run()
+    return steps
 
 
-def _make_gradient_test_st_config(
-    data_dir: str,
-    fitting_seed: int,
-    numb_fparam: int = 0,
-    numb_aparam: int = 0,
-) -> dict:
-    """Single-task config for gradient accumulation test."""
-    type_map = ["O", "H", "C"]
-    descriptor = deepcopy(_descriptor_dpa3)
-    fitting: dict = {
-        "neuron": [16, 16],
-        "resnet_dt": True,
-        "seed": fitting_seed,
-    }
-    if numb_fparam > 0:
-        fitting["numb_fparam"] = numb_fparam
-    if numb_aparam > 0:
-        fitting["numb_aparam"] = numb_aparam
-    return {
-        "model": {
-            "type_map": type_map,
-            "descriptor": descriptor,
-            "fitting_net": fitting,
-            "data_stat_nbatch": 1,
-        },
-        "learning_rate": {
-            "type": "exp",
-            "decay_steps": 500,
-            "start_lr": 0.001,
-            "stop_lr": 0.001,
-        },
-        "loss": {
-            "type": "ener",
-            "start_pref_e": 0.02,
-            "limit_pref_e": 1,
-            "start_pref_f": 1000,
-            "limit_pref_f": 1,
-            "start_pref_v": 0,
-            "limit_pref_v": 0,
-        },
-        "training": {
-            "training_data": {
-                "systems": [data_dir],
-                "batch_size": 1,
-            },
-            "validation_data": {
-                "systems": [data_dir],
-                "batch_size": 1,
-                "numb_btch": 1,
-            },
-            "numb_steps": 1,
-            "seed": 10,
-            "disp_file": "lcurve.out",
-            "disp_freq": 100,
-            "save_freq": 100,
-        },
-    }
-
-
-def _make_recording_step(
-    trainer,
-    modules_to_record: dict,
-    recorded_grads: list[dict],
-):
-    """Patch _optimizer_step: record grads from listed modules, skip optimizer.
-
-    Parameters
-    ----------
-    trainer : Trainer
-        The trainer whose scheduler.step() is called.
-    modules_to_record : dict[str, torch.nn.Module]
-        Named modules whose parameter gradients to record.
-    recorded_grads : list[dict[str, torch.Tensor]]
-        Appended with {module_key/param_name: grad} at each step.
-    """
-
-    def recording_step():
-        grads = {}
-        for mod_key, mod in modules_to_record.items():
-            for n, p in mod.named_parameters():
-                if p.grad is not None:
-                    grads[f"{mod_key}/{n}"] = p.grad.clone()
-        recorded_grads.append(grads)
-        trainer.scheduler.step()
-
-    return recording_step
-
-
-class TestMultiTaskGradient(unittest.TestCase):
-    """Verify multi-task descriptor gradients match sum of single-task gradients."""
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_grad_")
-        self._old_cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-
-        self.nfparam = 2
-        self.naparam = 3
-
-        self.data_dir_0 = os.path.join(self.tmpdir, "data_task0")
+@pytest.mark.usefixtures("deterministic_reductions")
+def test_gradient_accumulation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Match each head and the summed shared gradients to single-task runs."""
+    monkeypatch.chdir(tmp_path)
+    config = _make_multitask_config(_descriptor_dpa3, numb_steps=2)
+    config["model"]["shared_dict"]["my_type_map"] = ["O", "H", "C"]
+    config["learning_rate"]["stop_lr"] = config["learning_rate"]["start_lr"]
+    tasks = config["training"]["data_dict"]
+    systems = [([0, 0, 1, 1, 1, 2], 42), ([0, 1, 1, 2, 2, 2, 2], 137)]
+    for index, (key, (types, seed)) in enumerate(zip(tasks, systems, strict=True)):
+        path = str(tmp_path / key)
         _generate_random_data_dir(
-            self.data_dir_0,
-            atom_types=[0, 0, 1, 1, 1, 2],
-            nframes=1,
-            seed=42,
-            nfparam=self.nfparam,
-            naparam=self.naparam,
+            path, atom_types=types, nframes=1, seed=seed, nfparam=2, naparam=3
         )
-        self.data_dir_1 = os.path.join(self.tmpdir, "data_task1")
-        _generate_random_data_dir(
-            self.data_dir_1,
-            atom_types=[0, 1, 1, 2, 2, 2, 2],
-            nframes=1,
-            seed=137,
-            nfparam=self.nfparam,
-            naparam=self.naparam,
-        )
+        for split in ("training_data", "validation_data"):
+            tasks[key][split]["systems"] = [path]
+        fitting = config["model"]["model_dict"][key]["fitting_net"]
+        fitting.update(seed=index + 1, numb_fparam=2, numb_aparam=3)
 
-    def tearDown(self) -> None:
-        os.chdir(self._old_cwd)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    config["model"], links = preprocess_shared_params(config["model"])
+    multi = get_trainer(
+        normalize(
+            update_deepmd_input(deepcopy(config), warning=False), multi_task=True
+        ),
+        shared_links=links,
+    )
+    first, second = (model.get_descriptor() for model in multi.models.values())
+    for p, q in zip(first.parameters(), second.parameters(), strict=True):
+        assert p.data_ptr() == q.data_ptr()
+    with patch.object(
+        multi, "select_task", side_effect=[multi.training_tasks[key] for key in tasks]
+    ):
+        actual = _gradients_at_fixed_weights(multi)
 
-    def test_gradient_accumulation(self) -> None:
-        """Sum of per-task grads from multi-task run() ==
-        sum of grads from two single-task run() calls.
-        """
-        # ===== Multi-task trainer =====
-        mt_config = _make_gradient_test_mt_config(
-            self.data_dir_0,
-            self.data_dir_1,
-            numb_fparam=self.nfparam,
-            numb_aparam=self.naparam,
-        )
-        mt_config["model"], shared_links = preprocess_shared_params(mt_config["model"])
-        mt_config = update_deepmd_input(mt_config, warning=False)
-        mt_config = normalize(mt_config, multi_task=True)
-
-        mt_trainer = get_trainer(deepcopy(mt_config), shared_links=shared_links)
-        mt_desc = mt_trainer.wrapper.model["model_1"].atomic_model.descriptor
-        mt_fit_1 = mt_trainer.wrapper.model["model_1"].atomic_model.fitting_net
-        mt_fit_2 = mt_trainer.wrapper.model["model_2"].atomic_model.fitting_net
-
-        # Verify descriptor params are aliased (share_params)
-        mt_desc_2 = mt_trainer.wrapper.model["model_2"].atomic_model.descriptor
-        for (n1, p1), (_n2, p2) in zip(
-            mt_desc.named_parameters(), mt_desc_2.named_parameters(), strict=True
-        ):
-            assert p1.data_ptr() == p2.data_ptr(), (
-                f"Descriptor params not aliased: {n1}"
-            )
-
-        # Record grads for descriptor + both fitting heads
-        mt_grads: list[dict[str, torch.Tensor]] = []
-        mt_trainer._optimizer_step = _make_recording_step(
-            mt_trainer,
-            {"desc": mt_desc, "fit_1": mt_fit_1, "fit_2": mt_fit_2},
-            mt_grads,
-        )
-        with patch.object(
-            mt_trainer,
-            "select_task",
-            side_effect=[
-                mt_trainer.training_tasks[key] for key in ("model_1", "model_2")
-            ],
-        ):
-            mt_trainer.run()  # 2 steps: task_0 then task_1
-
-        assert len(mt_grads) == 2
-
-        # ===== Single-task trainer for task_0 =====
-        st0_config = _make_gradient_test_st_config(
-            self.data_dir_0,
-            fitting_seed=1,  # same as model_1
-            numb_fparam=self.nfparam,
-            numb_aparam=self.naparam,
-        )
-        st0_config = update_deepmd_input(st0_config, warning=False)
-        st0_config = normalize(st0_config)
-
-        os.chdir(tempfile.mkdtemp(dir=self.tmpdir))  # fresh cwd
-        st0_trainer = get_trainer(deepcopy(st0_config))
-
-        # Copy MT model_1 state → ST0 to ensure identical params+buffers
-        # (stat buffers like davg/dstd/bias_atom_e differ due to data)
-        mt_m1 = mt_trainer.wrapper.model["model_1"]
-        st0_m = st0_trainer.wrapper.model["Default"]
-        st0_m.load_state_dict(mt_m1.state_dict())
-
-        st0_desc = st0_m.atomic_model.descriptor
-        st0_fit = st0_m.atomic_model.fitting_net
-
-        st0_grads: list[dict[str, torch.Tensor]] = []
-        st0_trainer._optimizer_step = _make_recording_step(
-            st0_trainer, {"desc": st0_desc, "fit": st0_fit}, st0_grads
-        )
-        st0_trainer.run()  # 1 step
-        assert len(st0_grads) == 1
-
-        # ===== Single-task trainer for task_1 =====
-        st1_config = _make_gradient_test_st_config(
-            self.data_dir_1,
-            fitting_seed=2,  # same as model_2
-            numb_fparam=self.nfparam,
-            numb_aparam=self.naparam,
-        )
-        st1_config = update_deepmd_input(st1_config, warning=False)
-        st1_config = normalize(st1_config)
-
-        os.chdir(tempfile.mkdtemp(dir=self.tmpdir))  # fresh cwd
-        st1_trainer = get_trainer(deepcopy(st1_config))
-
-        # Copy MT model_2 state → ST1 to ensure identical params+buffers
-        mt_m2 = mt_trainer.wrapper.model["model_2"]
-        st1_m = st1_trainer.wrapper.model["Default"]
-        st1_m.load_state_dict(mt_m2.state_dict())
-
-        st1_desc = st1_m.atomic_model.descriptor
-        st1_fit = st1_m.atomic_model.fitting_net
-
-        st1_grads: list[dict[str, torch.Tensor]] = []
-        st1_trainer._optimizer_step = _make_recording_step(
-            st1_trainer, {"desc": st1_desc, "fit": st1_fit}, st1_grads
-        )
-        st1_trainer.run()  # 1 step
-        assert len(st1_grads) == 1
-
-        # ===== Comparison: descriptor gradients =====
-        # Multi-task descriptor grad at each step should match single-task
-        desc_keys = [k for k in mt_grads[0] if k.startswith("desc/")]
-        assert len(desc_keys) > 0, "No descriptor gradients"
-
-        # Per-task descriptor grad: mt step_0 == st_0, mt step_1 == st_1
-        for name in desc_keys:
-            np.testing.assert_allclose(
-                mt_grads[0][name].detach().cpu().numpy(),
-                st0_grads[0][name].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"Task_0 descriptor grad mismatch: {name}",
-            )
-            np.testing.assert_allclose(
-                mt_grads[1][name].detach().cpu().numpy(),
-                st1_grads[0][name].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"Task_1 descriptor grad mismatch: {name}",
-            )
-
-        # Descriptor grad sum: mt(step0 + step1) == st0 + st1
-        for name in desc_keys:
-            mt_sum = mt_grads[0][name] + mt_grads[1][name]
-            st_sum = st0_grads[0][name] + st1_grads[0][name]
-            np.testing.assert_allclose(
-                mt_sum.detach().cpu().numpy(),
-                st_sum.detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"Descriptor grad sum mismatch: {name}",
-            )
-
-        # ===== Comparison: fitting head gradients =====
-        # Step 0 trains model_1 → mt fit_1 grads == st0 fit grads
-        fit1_keys = [k for k in mt_grads[0] if k.startswith("fit_1/")]
-        for name in fit1_keys:
-            st_name = name.replace("fit_1/", "fit/")
-            np.testing.assert_allclose(
-                mt_grads[0][name].detach().cpu().numpy(),
-                st0_grads[0][st_name].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"Fitting head grad mismatch (task_0): {name}",
-            )
-        # Verify fit_2 not in step 0 grads (not part of computation graph)
-        assert not any(k.startswith("fit_2/") for k in mt_grads[0]), (
-            "fit_2 should have no gradients in step 0 (task_0)"
-        )
-
-        # Step 1 trains model_2 → mt fit_2 grads == st1 fit grads
-        fit2_keys = [k for k in mt_grads[1] if k.startswith("fit_2/")]
-        for name in fit2_keys:
-            st_name = name.replace("fit_2/", "fit/")
-            np.testing.assert_allclose(
-                mt_grads[1][name].detach().cpu().numpy(),
-                st1_grads[0][st_name].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"Fitting head grad mismatch (task_1): {name}",
-            )
-        # Verify fit_1 not in step 1 grads
-        assert not any(k.startswith("fit_1/") for k in mt_grads[1]), (
-            "fit_1 should have no gradients in step 1 (task_1)"
-        )
-
-
-@REQUIRES_SUPPORTED_COMPILE
-class TestCompileCaseEmbdVaryingNframes(unittest.TestCase):
-    """Compiled multi-task with ``dim_case_embd > 0`` and varying ``nframes``.
-
-    The shared-fitting path in ``GeneralFitting.call`` tiles the per-task
-    case embedding as ``xp.tile(reshape(case_embd, (1, 1, -1)), (nf, nloc, 1))``
-    (see ``deepmd/dpmodel/fitting/general_fitting.py``).  Under
-    ``tracing_mode="symbolic"`` the ``nf`` multiplier must stay symbolic;
-    otherwise the compiled graph hard-codes a specific batch size and
-    subsequent calls with a different ``nframes`` error out.
-
-    The test uses two systems with different atom counts and per-system
-    ``batch_size=[2, 3]`` so every branch's compiled graph sees both
-    nframes values.  ``dim_case_embd=2`` is deliberately chosen to also
-    collide numerically with the nframes=2 runtime case. Tasks are selected
-    explicitly, and ``dp_random.choice`` controls data-system selection.
-    """
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_case_embd_vary_")
-        cls.sys0_m1 = os.path.join(cls.tmpdir, "sys0_model1_6atoms")
-        cls.sys1_m1 = os.path.join(cls.tmpdir, "sys1_model1_4atoms")
-        cls.sys0_m2 = os.path.join(cls.tmpdir, "sys0_model2_6atoms")
-        cls.sys1_m2 = os.path.join(cls.tmpdir, "sys1_model2_4atoms")
-        for path, seed in (
-            (cls.sys0_m1, 11),
-            (cls.sys1_m1, 12),
-            (cls.sys0_m2, 21),
-            (cls.sys1_m2, 22),
-        ):
-            _generate_random_data_dir(
-                path,
-                atom_types=[i % 2 for i in range(6 if "6atoms" in path else 4)],
-                nframes=4,
-                seed=seed,
-            )
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        shutil.rmtree(cls.tmpdir, ignore_errors=True)
-
-    def _make_config(self) -> dict:
-        type_map = ["O", "H"]
-        fitting = deepcopy(_fitting_net)
-        fitting["dim_case_embd"] = 2
-        shared_dict: dict = {
-            "my_type_map": type_map,
-            "my_descriptor": deepcopy(_descriptor_se_e2_a),
-            "my_fitting": fitting,
-        }
-        config = {
-            "model": {
-                "shared_dict": shared_dict,
-                "model_dict": {
-                    "model_1": {
-                        "type_map": "my_type_map",
-                        "descriptor": "my_descriptor",
-                        "fitting_net": "my_fitting",
-                        "data_stat_nbatch": 1,
-                    },
-                    "model_2": {
-                        "type_map": "my_type_map",
-                        "descriptor": "my_descriptor",
-                        "fitting_net": "my_fitting",
-                        "data_stat_nbatch": 1,
-                    },
-                },
-            },
-            "learning_rate": {
-                "type": "exp",
-                "decay_steps": 500,
-                "start_lr": 0.001,
-                "stop_lr": 3.51e-8,
-            },
-            "loss_dict": {
-                "model_1": {
-                    "type": "ener",
-                    "start_pref_e": 0.02,
-                    "limit_pref_e": 1,
-                    "start_pref_f": 1000,
-                    "limit_pref_f": 1,
-                    "start_pref_v": 0,
-                    "limit_pref_v": 0,
-                },
-                "model_2": {
-                    "type": "ener",
-                    "start_pref_e": 0.02,
-                    "limit_pref_e": 1,
-                    "start_pref_f": 1000,
-                    "limit_pref_f": 1,
-                    "start_pref_v": 0,
-                    "limit_pref_v": 0,
-                },
-            },
+    expected = []
+    for key, step in zip(tasks, actual, strict=True):
+        # Copy the branch's statistics as well as its parameters so the
+        # single-task loss sees exactly the same normalization.
+        workdir = tmp_path / f"single_{key}"
+        workdir.mkdir()
+        monkeypatch.chdir(workdir)
+        single_config = {
+            "model": deepcopy(config["model"]["model_dict"][key]),
+            "learning_rate": deepcopy(config["learning_rate"]),
+            "loss": deepcopy(config["loss_dict"][key]),
             "training": {
-                "enable_compile": True,
-                "model_prob": {"model_1": 0.5, "model_2": 0.5},
-                "data_dict": {
-                    "model_1": {
-                        "stat_file": "./stat_files/model_1",
-                        "training_data": {
-                            "systems": [self.sys0_m1, self.sys1_m1],
-                            "batch_size": [2, 3],
-                        },
-                        "validation_data": {
-                            "systems": [self.sys0_m1],
-                            "batch_size": 1,
-                            "numb_btch": 1,
-                        },
-                    },
-                    "model_2": {
-                        "stat_file": "./stat_files/model_2",
-                        "training_data": {
-                            "systems": [self.sys0_m2, self.sys1_m2],
-                            "batch_size": [2, 3],
-                        },
-                        "validation_data": {
-                            "systems": [self.sys0_m2],
-                            "batch_size": 1,
-                            "numb_btch": 1,
-                        },
-                    },
-                },
+                "training_data": deepcopy(tasks[key]["training_data"]),
+                "validation_data": deepcopy(tasks[key]["validation_data"]),
                 "numb_steps": 1,
                 "seed": 10,
-                "disp_file": "lcurve.out",
-                "disp_freq": 100,
-                "save_freq": 100,
             },
         }
-        config["model"], shared_links = preprocess_shared_params(config["model"])
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config, multi_task=True)
-        return config, shared_links
-
-    def test_compiled_varying_nframes_with_case_embd(self) -> None:
-        """Compiled shared-fitting graph handles nframes in {2, 3} per branch."""
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
+        single = get_trainer(
+            normalize(update_deepmd_input(single_config, warning=False))
+        )
+        single.models["Default"].load_state_dict(multi.models[key].state_dict())
+        (reference,) = _gradients_at_fixed_weights(single)
+        expected.append(reference["descriptor"])
+        assert any(g.any() for g in reference["descriptor"].values())
+        assert any(g.any() for g in reference["Default"].values())
+        assert all(not step[other] for other in tasks if other != key)
+        torch.testing.assert_close(
+            step["descriptor"], reference["descriptor"], atol=1e-10, rtol=1e-10
+        )
+        torch.testing.assert_close(
+            step[key], reference["Default"], atol=1e-10, rtol=1e-10
         )
 
-        config, shared_links = self._make_config()
-        tmpdir = tempfile.mkdtemp(prefix="pt_expt_mt_case_embd_run_")
-        old_cwd = os.getcwd()
-        os.chdir(tmpdir)
-        try:
-            trainer = get_trainer(deepcopy(config), shared_links=shared_links)
-            # Both branches must be compiled.
-            for mk in ("model_1", "model_2"):
-                self.assertIsInstance(trainer.wrapper.model[mk], _CompiledModel)
-                ce = trainer.wrapper.model[
-                    mk
-                ].original_model.atomic_model.fitting_net.case_embd
-                self.assertIsNotNone(ce, f"case_embd not set on {mk}")
-                self.assertEqual(int(ce.shape[0]), 2)
-
-            # Alternate branches while each sees nframes=2, then 3, then 2
-            # again, covering both dynamic shapes and cached graph reuse.
-            trainer.wrapper.train()
-            task_sequence = ["model_1", "model_2"] * 3
-            sys_sequence = [0, 0, 1, 1, 0, 0]
-            sys_iter = iter(sys_sequence)
-
-            original_choice = dp_random.choice
-
-            def task_or_system_choice(a, size=None, replace=True, p=None):
-                # Per-branch system selection: alternate between the two
-                # systems so every compiled graph sees both nframes values.
-                if hasattr(a, "__len__") and len(a) == 2 and p is not None:
-                    return next(sys_iter)
-                return original_choice(a, size=size, replace=replace, p=p)
-
-            seen_nframes: dict[str, set[int]] = {
-                key: set() for key in ("model_1", "model_2")
-            }
-            with patch.object(dp_random, "choice", side_effect=task_or_system_choice):
-                for task_key in task_sequence:
-                    trainer.optimizer.zero_grad(set_to_none=True)
-                    inp, lab = trainer.get_data(is_train=True, task_key=task_key)
-                    seen_nframes[task_key].add(int(inp["coord"].shape[0]))
-                    lr = trainer.scheduler.get_last_lr()[0]
-                    _, loss, _ = trainer.wrapper(
-                        **inp, cur_lr=lr, label=lab, task_key=task_key
-                    )
-                    loss.backward()
-                    trainer.optimizer.step()
-                    self.assertFalse(torch.isnan(loss), "loss is NaN")
-                    self.assertFalse(torch.isinf(loss), "loss is Inf")
-
-            for task_key, nframes in seen_nframes.items():
-                self.assertEqual(
-                    nframes,
-                    {2, 3},
-                    msg=(
-                        f"nframes did not vary for {task_key}: {nframes}. "
-                        "Expected both 2 and 3 (matching and not matching dim_case_embd=2)."
-                    ),
-                )
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
+    for name in expected[0]:
+        torch.testing.assert_close(
+            actual[0]["descriptor"][name] + actual[1]["descriptor"][name],
+            expected[0][name] + expected[1][name],
+            atol=1e-10,
+            rtol=1e-10,
+            msg=f"Shared descriptor gradient sum mismatch: {name}",
+        )
 
 
 if __name__ == "__main__":

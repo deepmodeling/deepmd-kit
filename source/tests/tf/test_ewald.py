@@ -54,7 +54,7 @@ class TestEwaldRecp(tf.test.TestCase):
             # charge
             dcharge = rng.random([self.natoms])
             dcharge -= np.average(dcharge)
-            assert np.abs(np.sum(self.dcharge) - 0) < 1e-12
+            assert np.abs(np.sum(dcharge)) < 1e-12
             self.dcharge.append(dcharge)
         self.dbox = np.array(self.dbox).reshape([self.nframes, 9])
         self.rcoord = np.array(self.rcoord).reshape([self.nframes, 3 * self.natoms])
@@ -67,9 +67,7 @@ class TestEwaldRecp(tf.test.TestCase):
         self.nloc = tf.placeholder(tf.int32, [1], name="t_nloc")
 
     def test_py_interface(self) -> None:
-        hh = 1e-4
         places = 4
-        sess = self.cached_session().__enter__()
         t_energy, t_force, t_virial = op_module.ewald_recp(
             self.coord,
             self.charge,
@@ -78,20 +76,21 @@ class TestEwaldRecp(tf.test.TestCase):
             ewald_h=self.ewald_h,
             ewald_beta=self.ewald_beta,
         )
-        [e, f, v] = sess.run(
-            [t_energy, t_force, t_virial],
-            feed_dict={
-                self.coord: self.dcoord.reshape([-1]),
-                self.charge: self.dcharge.reshape([-1]),
-                self.box: self.dbox.reshape([-1]),
-                self.nloc: [self.natoms],
-            },
-        )
-        er = EwaldRecp(self.ewald_h, self.ewald_beta)
-        e1, f1, v1 = er.eval(self.dcoord, self.dcharge, self.dbox)
+        with self.cached_session() as sess:
+            [e, f, v] = sess.run(
+                [t_energy, t_force, t_virial],
+                feed_dict={
+                    self.coord: self.dcoord.reshape([-1]),
+                    self.charge: self.dcharge.reshape([-1]),
+                    self.box: self.dbox.reshape([-1]),
+                    self.nloc: [self.natoms],
+                },
+            )
+        with EwaldRecp(self.ewald_h, self.ewald_beta) as er:
+            e1, f1, v1 = er.eval(self.dcoord, self.dcharge, self.dbox)
         np.testing.assert_almost_equal(e, e1, places, err_msg="energy failed")
         np.testing.assert_almost_equal(f, f1, places, err_msg="force component failed")
-        np.testing.assert_almost_equal(v, v, places, err_msg="virial component failed")
+        np.testing.assert_almost_equal(v, v1, places, err_msg="virial component failed")
 
     def test_force(self) -> None:
         hh = 1e-4

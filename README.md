@@ -256,7 +256,7 @@ without directly linking every framework.
 - Read the [full web documentation][documentation].
 - Follow hands-on material in the [DeepModeling tutorials][tutorials].
 - Browse [examples](./examples) for training, inference, and integrations.
-- Ask questions or report problems in [GitHub Issues](https://github.com/deepmodeling/deepmd-kit/issues).
+- Ask questions in [GitHub Discussions](https://github.com/deepmodeling/deepmd-kit/discussions/new?category=q-a) or [report an issue](https://github.com/deepmodeling/deepmd-kit/issues/new/choose).
 - Join development through the [contributing guide](./CONTRIBUTING.md).
 
 ## Citation

@@ -183,19 +183,7 @@ class TestDeepDipoleNoPBC(unittest.TestCase):
         np.testing.assert_almost_equal(dd.ravel(), self.expected_d, default_places)
 
 
-@unittest.skipIf(
-    parse_version(tf.__version__) < parse_version("1.15"),
-    f"The current tf version {tf.__version__} is too low to run the new testing model.",
-)
-class TestDeepDipoleNewPBC(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        convert_pbtxt_to_pb(
-            str(infer_path / os.path.join("deepdipole_new.pbtxt")),
-            "deepdipole_new.pb",
-        )
-        cls.dp = DeepDipole("deepdipole_new.pb")
-
+class _DeepDipoleSingleFrame:
     def setUp(self) -> None:
         self.coords = np.array(
             [
@@ -491,19 +479,6 @@ class TestDeepDipoleNewPBC(unittest.TestCase):
         # check values
         np.testing.assert_almost_equal(at.ravel(), self.expected_t, default_places)
 
-    def test_2frame_old_atm(self) -> None:
-        coords2 = np.concatenate((self.coords, self.coords))
-        box2 = np.concatenate((self.box, self.box))
-        at = self.dp.eval(coords2, box2, self.atype)[:, self.sel_mask]
-        # check shape of the returns
-        nframes = 2
-        natoms = len(self.atype)
-        nsel = 2
-        self.assertEqual(at.shape, (nframes, nsel, self.nout))
-        # check values
-        expected_d = np.concatenate((self.expected_t, self.expected_t))
-        np.testing.assert_almost_equal(at.ravel(), expected_d, default_places)
-
     def test_1frame_full(self) -> None:
         gt, ff, vv = self.dp.eval_full(self.coords, self.box, self.atype, atomic=False)
         # check shape of the returns
@@ -622,7 +597,7 @@ class TestDeepDipoleNewPBC(unittest.TestCase):
         import shutil
         import tempfile
 
-        from deepmd.utils.data import (
+        from deepmd.data.reader import (
             DeepmdData,
         )
 
@@ -713,6 +688,33 @@ class TestDeepDipoleNewPBC(unittest.TestCase):
         np.testing.assert_allclose(
             num_v.reshape([-1]), self.expected_gv.reshape([-1]), atol=1e-5
         )
+
+
+@unittest.skipIf(
+    parse_version(tf.__version__) < parse_version("1.15"),
+    f"The current tf version {tf.__version__} is too low to run the new testing model.",
+)
+class TestDeepDipoleNewPBC(_DeepDipoleSingleFrame, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        convert_pbtxt_to_pb(
+            str(infer_path / os.path.join("deepdipole_new.pbtxt")),
+            "deepdipole_new.pb",
+        )
+        cls.dp = DeepDipole("deepdipole_new.pb")
+
+    def test_2frame_old_atm(self) -> None:
+        coords2 = np.concatenate((self.coords, self.coords))
+        box2 = np.concatenate((self.box, self.box))
+        at = self.dp.eval(coords2, box2, self.atype)[:, self.sel_mask]
+        # check shape of the returns
+        nframes = 2
+        natoms = len(self.atype)
+        nsel = 2
+        self.assertEqual(at.shape, (nframes, nsel, self.nout))
+        # check values
+        expected_d = np.concatenate((self.expected_t, self.expected_t))
+        np.testing.assert_almost_equal(at.ravel(), expected_d, default_places)
 
     def test_2frame_full_atm(self) -> None:
         coords2 = np.concatenate((self.coords, self.coords))
@@ -1144,7 +1146,7 @@ class TestDeepDipoleFakePBC(unittest.TestCase):
     parse_version(tf.__version__) < parse_version("1.15"),
     f"The current tf version {tf.__version__} is too low to run the new testing model.",
 )
-class TestDeepDipoleNewPBCNeighborList(TestDeepDipoleNewPBC):
+class TestDeepDipoleNewPBCNeighborList(_DeepDipoleSingleFrame, unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         convert_pbtxt_to_pb(
@@ -1157,14 +1159,6 @@ class TestDeepDipoleNewPBCNeighborList(TestDeepDipoleNewPBC):
                 cutoffs=6, bothways=True
             ),
         )
-
-    @unittest.skip("multiple frames not supported")
-    def test_2frame_full_atm(self) -> None:
-        pass
-
-    @unittest.skip("multiple frames not supported")
-    def test_2frame_old_atm(self) -> None:
-        pass
 
     def test_nopbc_matches_native_neighbor_building(self) -> None:
         """ASE and native tensor inference must agree for an open system."""

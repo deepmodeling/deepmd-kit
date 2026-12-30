@@ -32,6 +32,23 @@ def _torch_kernel(kernel_dp: type) -> type:
         def forward(self, r_sq: torch.Tensor) -> torch.Tensor:
             return self.call(r_sq)
 
+        def pair_coefficients(
+            self, r_sq: torch.Tensor, src: torch.Tensor, n: int
+        ) -> dict[str, torch.Tensor]:
+            coefficients = self.coefficients(r_sq)
+            # A graph traced for a symbolic pair count plans the reduction of the
+            # coefficient gradients over the pairs before it sees a batch. In
+            # training the coefficients therefore reach the pairs through the node
+            # axis, which turns that reduction into a scatter over the pairs and a
+            # sum over the nodes, parallel in the pair count of every batch. A
+            # concrete pair count is reduced directly.
+            if not (self.training and isinstance(r_sq.shape[0], torch.SymInt)):
+                return coefficients
+            return {
+                name: value.expand(n, *value.shape)[src]
+                for name, value in coefficients.items()
+            }
+
         def __setattr__(self, name: str, value: Any) -> None:
             if name in self.PARAMETER_NAMES and "_parameters" in self.__dict__:
                 if not isinstance(value, torch.nn.Parameter):

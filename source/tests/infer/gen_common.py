@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Common utilities shared by model generation scripts (gen_*.py)."""
 
-import glob
 import json
 import os
 import shutil
-import sys
 import zipfile
+from pathlib import (
+    Path,
+)
 
 
 def derive_pair_exclude_pt2(src_pt2, dst_pt2, exclude_types):
@@ -64,7 +65,7 @@ def reuse_pt2(src_pt2, dst_pt2, model_data, *, lower_kind="nlist"):
     """
     import numpy as np
 
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         serialize_from_file,
     )
 
@@ -95,54 +96,54 @@ def reuse_pt2(src_pt2, dst_pt2, model_data, *, lower_kind="nlist"):
     shutil.copyfile(src_pt2, dst_pt2)
 
 
-def ensure_inductor_compiler():
-    """Ensure torch._inductor can find a C++ compiler.
+def _standalone_op() -> Path | None:
+    """Select the active build directory or the only distinct local build."""
+    root = Path(__file__).resolve().parents[3]
+    library = Path("op/pt/libdeepmd_op_pt.so")
+    # The SDK uses a build directory at either source root. Python wheels
+    # use a separate build/{wheel_tag} directory for each interpreter ABI.
+    candidates = {
+        path.resolve()
+        for build in ("build*", "source/build*", "build/*")
+        for path in root.glob(f"{build}/{library}")
+        if path.is_file()
+    }
+    active = (Path.cwd() / library).resolve()
+    if active in candidates:
+        return active
+    if active.is_file():
+        raise RuntimeError(
+            f"The active PyTorch operator is outside this build: {active}"
+        )
+    if len(candidates) > 1:
+        raise RuntimeError(
+            "Multiple PyTorch operator libraries found. Run the generator from "
+            f"the intended build directory: {', '.join(map(str, sorted(candidates)))}"
+        )
+    return next(iter(candidates), None)
 
-    Honours the ``CXX`` environment variable (standard CMake / CI convention).
-    Falls back to torch._inductor's built-in default if ``CXX`` is not set.
-    Also clears ``LD_PRELOAD`` so compiler subprocesses don't inherit the LSAN
-    runtime, which causes false leak reports and non-zero exit codes in g++.
-    """
+
+def prepare_runtime() -> None:
+    """Bind operators before descriptor imports can install a border_op placeholder."""
+    import torch
+
+    from deepmd.pt_expt.runtime.cxx_op import (
+        ENABLE_CUSTOMIZED_OP,
+    )
+
+    # Standalone builds register enable_mpi even without MPI support.
+    if not ENABLE_CUSTOMIZED_OP and not hasattr(torch.ops.deepmd, "enable_mpi"):
+        library = _standalone_op()
+        if library is not None:
+            torch.ops.load_library(str(library))
+
+    # Compiler processes must not inherit the LeakSanitizer runtime.
+    os.environ.pop("LD_PRELOAD", None)
     cxx = os.environ.get("CXX")
     if cxx:
         import torch._inductor.config as inductor_config
 
         inductor_config.cpp.cxx = (cxx,)
-    os.environ.pop("LD_PRELOAD", None)
-
-
-def load_custom_ops():
-    """Load custom op library if not already registered.
-
-    Normally ``import deepmd.pt`` loads the library from SHARED_LIB_DIR
-    (via ``cxx_op.py``).  This function is a fallback for running gen
-    scripts in environments where the .so hasn't been installed there
-    (e.g. standalone development).  It searches build directories for
-    ``libdeepmd_op_pt.so`` and loads the first one found.
-
-    Must be called AFTER importing deepmd.pt to avoid double-registration.
-    """
-    import torch
-
-    if hasattr(torch.ops, "deepmd") and hasattr(torch.ops.deepmd, "border_op"):
-        return
-    # Search common build directory locations relative to this file
-    search_base = os.path.realpath(os.path.dirname(__file__))
-    candidates = glob.glob(
-        os.path.join(
-            search_base, "..", "..", "..", "build*", "op", "pt", "libdeepmd_op_pt.so"
-        )
-    ) + glob.glob(
-        os.path.join(
-            search_base, "..", "..", "build*", "op", "pt", "libdeepmd_op_pt.so"
-        )
-    )
-    for lib in candidates:
-        try:
-            torch.ops.load_library(lib)
-        except Exception as e:
-            print(f"NOTE: custom op library not loaded ({e})", file=sys.stderr)  # noqa: T201
-        break
 
 
 def print_cpp_values(label, ae, f, av):

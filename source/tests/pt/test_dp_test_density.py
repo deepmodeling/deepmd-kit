@@ -17,6 +17,13 @@ from unittest.mock import (
 import numpy as np
 import torch
 
+from deepmd.data.reader import (
+    DeepmdData,
+)
+from deepmd.data.stat_file import (
+    StatFileSpec,
+    open_stat_file,
+)
 from deepmd.entrypoints.test import test as dp_test
 from deepmd.infer.deep_density import (
     DeepDensity,
@@ -57,15 +64,8 @@ from deepmd.pt.model.task.density import (
 from deepmd.utils.argcheck import (
     normalize,
 )
-from deepmd.utils.data import (
-    DeepmdData,
-)
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.stat_file import (
-    StatFileSpec,
-    open_stat_file,
 )
 
 model_density = {
@@ -292,7 +292,9 @@ class TestDPTestDensity(unittest.TestCase):
         set_dir = self.system / "set.000"
         coord = np.load(set_dir / "coord.npy")[:1]
         box = np.load(set_dir / "box.npy")[:1]
-        grid = np.load(set_dir / "grid.npy")[0]  # (ngrid, 3): no frame dim
+        grid = np.load(set_dir / "grid.npy")[
+            0, ::-1
+        ]  # Reversed grid without a frame axis.
         atype = np.loadtxt(self.system / "type.raw", dtype=int)
         out = dp.eval(coord, box, atype, grid=grid)
         self.assertEqual(out.shape, (1, self.ngrid))

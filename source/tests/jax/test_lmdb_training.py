@@ -10,6 +10,9 @@ import msgpack
 import numpy as np
 import pytest
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.dpmodel.train import (
     TrainEntrypointOptions,
 )
@@ -23,9 +26,6 @@ from deepmd.jax.env import (
 )
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
 )
 
 from ..common.dpmodel.test_lmdb_data import (
@@ -119,7 +119,8 @@ def test_lmdb_epoch_statistics_and_full_validation(
     assert int(np.atleast_2d(curve)[-1, 0]) == expected_steps
     assert np.isfinite(np.atleast_2d(curve)).all()
     assert (tmp_path / "stats.h5").exists()
-    assert (tmp_path / "model.jax").exists()
+    assert (tmp_path / "checkpoint").read_text() == "model.jax"
+    assert (tmp_path / "model.jax").samefile(tmp_path / f"model-{expected_steps}.jax")
     assert "step" in (tmp_path / "validation.log").read_text().lower()
 
 
@@ -138,7 +139,7 @@ def test_lmdb_restart_continues_the_data_stream(
     path = tmp_path / "data.lmdb"
     _write_lmdb(path)
 
-    def run(name: str, steps: int, restart: str | None = None) -> DPTrainer:
+    def run(name: str, restart: str | None = None) -> DPTrainer:
         config = {
             "model": {**model_config(), "data_stat_nbatch": 1},
             "learning_rate": {
@@ -156,9 +157,9 @@ def test_lmdb_restart_continues_the_data_stream(
             },
             "optimizer": {"type": "Adam"},
             "training": {
-                "numb_steps": steps,
+                "numb_steps": 3,
                 "disp_freq": 1,
-                "save_freq": 1,
+                "save_freq": 2,
                 "save_ckpt": str(tmp_path / name / "model"),
                 "disp_file": str(tmp_path / name / "lcurve.out"),
             },
@@ -172,9 +173,8 @@ def test_lmdb_restart_continues_the_data_stream(
         data.close()
         return trainer
 
-    continuous = run("continuous", 3)
-    run("resumed", 2)
-    resumed = run("resumed", 3, restart=str(tmp_path / "resumed" / "model.jax"))
+    continuous = run("continuous")
+    resumed = run("resumed", restart=str(tmp_path / "continuous" / "model-2.jax"))
     assert resumed.start_step == 2
     expected = jax.tree.leaves(nnx.state(continuous.models, nnx.Param))
     actual = jax.tree.leaves(nnx.state(resumed.models, nnx.Param))

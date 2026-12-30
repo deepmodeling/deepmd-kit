@@ -5,6 +5,9 @@ from pathlib import (
 
 import numpy as np
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.tf.descriptor import (
     DescrptSeA,
 )
@@ -16,9 +19,6 @@ from deepmd.tf.fit import (
 )
 from deepmd.tf.model import (
     PolarModel,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 from .common import (

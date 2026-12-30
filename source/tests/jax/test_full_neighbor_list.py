@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Full-neighbor capacity selection must preserve excluded-list holes."""
+"""Complete JAX neighborhoods for direct calls and exported models."""
 
 from pathlib import (
     Path,
 )
 
 import numpy as np
+import pytest
 import torch
 
-from deepmd.dpmodel.utils.exclude_mask import (
+from deepmd.dpmodel.neighbor.default import (
+    DefaultNeighborList,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
 )
 from deepmd.infer import (
@@ -19,6 +23,9 @@ from deepmd.infer import (
 )
 from deepmd.jax.env import (
     jnp,
+)
+from deepmd.jax.model.base_model import (
+    BaseModel,
 )
 from deepmd.jax.utils.neighbor_list import (
     FullNeighborList,
@@ -37,6 +44,28 @@ def _geometry() -> tuple[np.ndarray, np.ndarray]:
     coord = np.zeros((1, 5, 3))
     coord[0, :, 0] = [0.0, 0.3, 0.4, 0.5, 0.9]
     return coord, np.array([[0, 1, 1, 1, 0]], dtype=np.int32)
+
+
+def test_external_builder_must_retain_all_neighbors() -> None:
+    """The fixed-capacity adapter covers all four neighbors even at sel=1."""
+    reference = _reference(model_config())
+    data = reference.serialize()
+    data["atomic_model"]["descriptor"]["config"]["sel"] = [1]
+    model = BaseModel.deserialize(data)
+    assert model.get_sel() == [1]
+    coord, atype = _geometry()
+    expected = reference(torch.tensor(coord), torch.tensor(atype))
+    assert expected["force"].abs().max() > 1e-6
+    inputs = jnp.asarray(coord), jnp.asarray(atype)
+    actual = model(*inputs, neighbor_list=FullNeighborList())
+    for key in ("energy", "force", "virial"):
+        np.testing.assert_allclose(
+            actual[key], expected[key].detach().numpy(), rtol=2e-9, atol=2e-10
+        )
+    with pytest.raises(ValueError, match="FullNeighborList"):
+        model(*inputs, neighbor_list=DefaultNeighborList())
+    with pytest.raises(NotImplementedError, match="legacy"):
+        model.call_common(*inputs, neighbor_graph_method="legacy")
 
 
 def test_capacity_compacts_exclusion_holes() -> None:

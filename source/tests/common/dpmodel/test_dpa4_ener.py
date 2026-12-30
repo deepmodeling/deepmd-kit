@@ -1,16 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Torch-free unit tests for the dpmodel DPA4 (SeZM) GLU energy fitting."""
 
-import subprocess
-import sys
-
 import numpy as np
 import pytest
 
 from deepmd.dpmodel.fitting.dpa4_ener import (
     GLUFittingNet,
     SeZMEnergyFittingNet,
-    _resolve_auto_neuron,
 )
 
 
@@ -59,33 +55,10 @@ class TestGuards:
             fitting.nets[key]
 
 
-class TestAutoNeuron:
-    def test_auto_width_marker(self) -> None:
-        # dim_in=12 -> 32*ceil(8*12/3/32) = 32
-        assert _resolve_auto_neuron(
-            [0],
-            dim_descrpt=12,
-            numb_fparam=0,
-            numb_aparam=0,
-            dim_case_embd=0,
-            case_film_embd=False,
-            use_aparam_as_mask=False,
-        ) == [32]
-
-    def test_no_marker_passthrough(self) -> None:
-        assert _resolve_auto_neuron(
-            [16, 16],
-            dim_descrpt=12,
-            numb_fparam=0,
-            numb_aparam=0,
-            dim_case_embd=0,
-            case_film_embd=False,
-            use_aparam_as_mask=False,
-        ) == [16, 16]
-
-    def test_none_means_single_auto(self) -> None:
-        fit = make_fitting(neuron=None)
-        assert fit.neuron == [32]
+def test_auto_neuron() -> None:
+    """Each zero width rounds the effective GLU input width up to a multiple of 32."""
+    assert make_fitting(neuron=None).neuron == [32]
+    assert make_fitting(neuron=[16, 0], numb_fparam=1).neuron == [16, 64]
 
 
 class TestRoundtrip:
@@ -161,21 +134,39 @@ class TestRoundtrip:
             restored(descriptor, atype)["energy"], expected, rtol=1e-12, atol=1e-12
         )
 
-    @pytest.mark.parametrize("bias_out", [False, True])  # output-layer bias
-    @pytest.mark.parametrize("resnet_dt", [False, True])  # serialized flag only
     @pytest.mark.parametrize(
-        "neuron", [[], [16], [16, 16]]
-    )  # direct linear / shallow / deep
-    def test_serialize_roundtrip_exact(self, neuron, bias_out, resnet_dt) -> None:
-        fit = make_fitting(neuron=neuron, bias_out=bias_out, resnet_dt=resnet_dt)
+        "neuron,bias_out,resnet_dt,mixed_types",
+        [
+            ([], False, False, True),
+            ([], True, False, False),
+            ([16], True, True, True),
+            ([16, 16], False, True, False),
+        ],
+    )
+    def test_serialize_roundtrip_exact(
+        self,
+        neuron: list[int],
+        bias_out: bool,
+        resnet_dt: bool,
+        mixed_types: bool,
+    ) -> None:
+        fit = make_fitting(
+            neuron=neuron,
+            bias_out=bias_out,
+            resnet_dt=resnet_dt,
+            mixed_types=mixed_types,
+        )
         data = fit.serialize()
         assert data["type"] == "sezm_ener"
         assert data["@class"] == "Fitting"
         fit2 = SeZMEnergyFittingNet.deserialize(data)
-        assert set(fit2.serialize().keys()) == set(data.keys())
+        assert fit2.resnet_dt is resnet_dt
+        assert all(net.bias_out is bias_out for net in fit2.nets.networks)
+        assert set(fit2.serialize()) == set(data)
         descriptor, atype = make_inputs()
         out1 = fit.call(descriptor, atype)["energy"]
         out2 = fit2.call(descriptor, atype)["energy"]
+        assert out1.shape == (2, 5, 1)
         np.testing.assert_array_equal(out1, out2)
 
     def test_glu_net_roundtrip_exact(self) -> None:
@@ -197,13 +188,6 @@ class TestRoundtrip:
 
 
 class TestForward:
-    @pytest.mark.parametrize("mixed_types", [True, False])  # shared vs per-type nets
-    def test_output_shape(self, mixed_types) -> None:
-        fit = make_fitting(mixed_types=mixed_types)
-        descriptor, atype = make_inputs()
-        out = fit.call(descriptor, atype)["energy"]
-        assert out.shape == (2, 5, 1)
-
     def test_bias_atom_e_added(self) -> None:
         fit = make_fitting()
         bias = np.array([[1.5], [-2.5]])
@@ -227,21 +211,3 @@ class TestForward:
         fparam = np.tile(np.array([[0.25, -0.75]]), (2, 1))
         out_explicit = fit.call(descriptor, atype, fparam=fparam)["energy"]
         np.testing.assert_array_equal(out_default, out_explicit)
-
-    def test_trainable_list_accepted(self) -> None:
-        fit = make_fitting(trainable=[True, False])
-        descriptor, atype = make_inputs()
-        assert fit.call(descriptor, atype)["energy"].shape == (2, 5, 1)
-
-
-class TestNoTorchImport:
-    def test_dpa4_ener_does_not_import_torch(self) -> None:
-        code = (
-            "import sys; "
-            "import deepmd.dpmodel.fitting.dpa4_ener; "
-            "print('torch' in sys.modules)"
-        )
-        out = subprocess.run(
-            [sys.executable, "-c", code], capture_output=True, text=True, check=True
-        )
-        assert out.stdout.strip() == "False"

@@ -16,10 +16,10 @@ from deepmd.dpmodel import (
 from deepmd.pt.model.task.fitting import (
     GeneralFitting,
 )
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     DEFAULT_PRECISION,
 )
 from deepmd.utils.path import (

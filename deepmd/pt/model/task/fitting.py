@@ -17,11 +17,21 @@ from typing_extensions import (
     Self,
 )
 
-from deepmd.dpmodel.utils.expert_route import (
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_atom_exclude_types,
+)
+from deepmd.data.stat_file import (
+    load_required_items,
+)
+from deepmd.dpmodel.nn.expert_route import (
     reject_moe,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
+)
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
 )
 from deepmd.pt.model.network.mlp import (
     FittingNet,
@@ -30,36 +40,27 @@ from deepmd.pt.model.network.mlp import (
 from deepmd.pt.model.task.base_fitting import (
     BaseFitting,
 )
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.env import (
-    DEFAULT_PRECISION,
-    PRECISION_DICT,
-)
 from deepmd.pt.utils.exclude_mask import (
     AtomExcludeMask,
 )
 from deepmd.pt.utils.utils import (
     to_numpy_array,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
+    DEFAULT_PRECISION,
+    PRECISION_DICT,
+)
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
-)
-from deepmd.utils.env_mat_stat import (
-    StatItem,
-)
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_atom_exclude_types,
 )
 from deepmd.utils.path import (
     DPPath,
 )
-from deepmd.utils.stat_file import (
-    load_required_items,
-)
 
 dtype = env.GLOBAL_PT_FLOAT_PRECISION
-device = env.DEVICE
 
 log = logging.getLogger(__name__)
 
@@ -479,7 +480,7 @@ class GeneralFitting(Fitting):
         if bias_atom_e is None:
             bias_atom_e = np.zeros([self.ntypes, net_dim_out], dtype=np.float64)
         bias_atom_e = torch.tensor(
-            bias_atom_e, dtype=env.GLOBAL_PT_FLOAT_PRECISION, device=device
+            bias_atom_e, dtype=env.GLOBAL_PT_FLOAT_PRECISION, device=env.DEVICE
         )
         bias_atom_e = bias_atom_e.view([self.ntypes, net_dim_out])
         if not self.mixed_types:
@@ -491,22 +492,22 @@ class GeneralFitting(Fitting):
         if self.numb_fparam > 0:
             self.register_buffer(
                 "fparam_avg",
-                torch.zeros(self.numb_fparam, dtype=self.prec, device=device),
+                torch.zeros(self.numb_fparam, dtype=self.prec, device=env.DEVICE),
             )
             self.register_buffer(
                 "fparam_inv_std",
-                torch.ones(self.numb_fparam, dtype=self.prec, device=device),
+                torch.ones(self.numb_fparam, dtype=self.prec, device=env.DEVICE),
             )
         else:
             self.fparam_avg, self.fparam_inv_std = None, None
         if self.numb_aparam > 0:
             self.register_buffer(
                 "aparam_avg",
-                torch.zeros(self.numb_aparam, dtype=self.prec, device=device),
+                torch.zeros(self.numb_aparam, dtype=self.prec, device=env.DEVICE),
             )
             self.register_buffer(
                 "aparam_inv_std",
-                torch.ones(self.numb_aparam, dtype=self.prec, device=device),
+                torch.ones(self.numb_aparam, dtype=self.prec, device=env.DEVICE),
             )
         else:
             self.aparam_avg, self.aparam_inv_std = None, None
@@ -514,8 +515,8 @@ class GeneralFitting(Fitting):
         if self.dim_case_embd > 0:
             self.register_buffer(
                 "case_embd",
-                torch.zeros(self.dim_case_embd, dtype=self.prec, device=device),
-                # torch.eye(self.dim_case_embd, dtype=self.prec, device=device)[0],
+                torch.zeros(self.dim_case_embd, dtype=self.prec, device=env.DEVICE),
+                # torch.eye(self.dim_case_embd, dtype=self.prec, device=env.DEVICE)[0],
             )
         else:
             self.case_embd = None
@@ -528,7 +529,7 @@ class GeneralFitting(Fitting):
             self.register_buffer(
                 "default_fparam_tensor",
                 torch.tensor(
-                    np.array(self.default_fparam), dtype=self.prec, device=device
+                    np.array(self.default_fparam), dtype=self.prec, device=env.DEVICE
                 ),
             )
         else:
@@ -693,9 +694,9 @@ class GeneralFitting(Fitting):
         Set the case embedding of this fitting net by the given case_idx,
         typically concatenated with the output of the descriptor and fed into the fitting net.
         """
-        self.case_embd = torch.eye(self.dim_case_embd, dtype=self.prec, device=device)[
-            case_idx
-        ]
+        self.case_embd = torch.eye(
+            self.dim_case_embd, dtype=self.prec, device=env.DEVICE
+        )[case_idx]
 
     def __setitem__(self, key: str, value: torch.Tensor) -> None:
         if key in ["bias_atom_e"]:

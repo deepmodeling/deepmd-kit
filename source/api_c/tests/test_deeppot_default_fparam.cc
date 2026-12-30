@@ -95,6 +95,7 @@ TYPED_TEST(TestInferDeepPotDefaultFParam, attrs) {
   EXPECT_EQ(dp.dim_fparam(), 1);
   EXPECT_EQ(dp.dim_aparam(), 1);
   EXPECT_TRUE(dp.has_default_fparam());
+  EXPECT_TRUE(dp.get_citation_keys().empty());
 }
 
 TYPED_TEST(TestInferDeepPotDefaultFParam, cpu_build_nlist_empty_fparam) {

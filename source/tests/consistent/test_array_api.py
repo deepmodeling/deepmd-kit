@@ -34,7 +34,7 @@ from .common import (
 if INSTALLED_PT:
     import torch
 
-    from deepmd.pt_expt.utils.env import (
+    from deepmd.pt_expt.runtime.env import (
         DEVICE,
     )
 
@@ -123,7 +123,7 @@ class TestXpMaximumAtConsistent(unittest.TestCase):
     """Test maximum-at identities that differ between backend primitives."""
 
     @unittest.skipUnless(INSTALLED_TF2, "TensorFlow is not installed")
-    def test_tf_preserves_all_negative_infinity_segment(self) -> None:
+    def test_tf2_preserves_all_negative_infinity_segment(self) -> None:
         x = tnp.asarray(np.full(2, -np.inf, dtype=np.float64))
         indices = tnp.asarray(np.array([0, 0], dtype=np.int64))
         values = tnp.asarray(np.array([-np.inf, -np.inf], dtype=np.float64))

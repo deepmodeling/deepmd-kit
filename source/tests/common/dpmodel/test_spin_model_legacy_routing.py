@@ -27,7 +27,7 @@ import numpy as np
 import pytest
 
 from deepmd.dpmodel.model.model import (
-    get_spin_model,
+    get_model,
 )
 
 
@@ -47,7 +47,7 @@ def _spin_dpa1_config() -> dict:
             # Small sel: with 8 real + 8 virtual = 16 atoms in a 6 Å box,
             # sel=8 is well below the average neighbor count → sel-binding.
             "sel": 8,
-            "ntypes": 4,  # expanded to 4 by get_spin_model (2 real + 2 virtual)
+            "ntypes": 4,  # expanded to 4 by get_model (2 real + 2 virtual)
             "attn_layer": 0,
             "axis_neuron": 2,
             "neuron": [4, 8],
@@ -90,7 +90,7 @@ def test_spin_model_backbone_routes_legacy() -> None:
     spin = np.zeros_like(coord)
     spin[:, :4, 2] = 1.0  # spin-z on Fe atoms only
 
-    model = get_spin_model(_spin_dpa1_config())
+    model = get_model(_spin_dpa1_config())
     backbone = model.backbone_model
 
     # --- Get doubled inputs via the model's own transform ---
@@ -154,7 +154,7 @@ def test_spin_backbone_descriptor_graph_lower_disabled() -> None:
     trip (the flag is NOT part of the serialized schema, so it must be
     re-derived on deserialization).
     """
-    model = get_spin_model(_spin_dpa1_config())
+    model = get_model(_spin_dpa1_config())
     descriptor = model.backbone_model.get_dp_atomic_model().descriptor
     # dpa1 with attn_layer=0 concat tebd would otherwise be graph-eligible.
     assert descriptor._graph_lower_disabled is True
@@ -179,7 +179,7 @@ def test_spin_model_call_common_deterministic() -> None:
     spin = np.zeros_like(coord)
     spin[:, :4, 2] = 1.0
 
-    model = get_spin_model(_spin_dpa1_config())
+    model = get_model(_spin_dpa1_config())
 
     ret1 = model.call_common(coord, atype, spin, box)
     ret2 = model.call_common(coord, atype, spin, box)

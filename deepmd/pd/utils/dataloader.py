@@ -38,6 +38,29 @@ from paddle.io.dataloader.collate import (
     default_collate_fn,
 )
 
+from deepmd.data.config import (
+    DataConfig,
+    data_group_configs,
+    resolve_data_groups,
+)
+from deepmd.data.fields import (
+    DataRequirementItem,
+    batch_find_flag,
+    require_scalar_find_flag,
+)
+from deepmd.data.group import (
+    GroupedDataset,
+    GroupedTrainingDataLoader,
+    TrainingDataLoader,
+)
+from deepmd.data.sampling import (
+    data_child_seeds,
+    global_batch_counts,
+    system_probabilities,
+)
+from deepmd.data.system import (
+    print_summary,
+)
 from deepmd.pd.utils import (
     env,
 )
@@ -49,27 +72,6 @@ from deepmd.pd.utils.utils import (
     to_numpy_array,
 )
 from deepmd.utils import random as dp_random
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.data_config import (
-    DataConfig,
-    data_group_configs,
-    resolve_data_groups,
-)
-from deepmd.utils.data_group import (
-    GroupedDataset,
-    GroupedTrainingDataLoader,
-    TrainingDataLoader,
-)
-from deepmd.utils.data_sampling import (
-    data_child_seeds,
-    global_batch_counts,
-    system_probabilities,
-)
-from deepmd.utils.data_system import (
-    print_summary,
-)
 
 log = logging.getLogger(__name__)
 # paddle.multiprocessing.set_sharing_strategy("file_system")
@@ -403,8 +405,10 @@ def collate_batch(batch: list[dict]) -> dict:
     example = batch[0]
     result = {}
     for key in example.keys():
-        if "find_" in key:
-            result[key] = batch[0][key]
+        if key.startswith("find_"):
+            result[key] = require_scalar_find_flag(
+                key, batch_find_flag([frame[key] for frame in batch])
+            )
         else:
             if batch[0][key] is None:
                 result[key] = None

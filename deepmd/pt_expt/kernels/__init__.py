@@ -28,3 +28,5 @@ Operators that exist for one device only stay in that device's package:
 
 :mod:`.utils` resolves which of them may run.
 """
+
+import deepmd.pt_expt.runtime.cxx_op  # noqa: F401

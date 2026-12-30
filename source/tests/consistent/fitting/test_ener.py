@@ -33,14 +33,14 @@ if INSTALLED_PT:
     import torch
 
     from deepmd.pt.model.task.ener import EnergyFittingNet as EnerFittingPT
-    from deepmd.pt.utils.env import DEVICE as PT_DEVICE
+    from deepmd.pt_expt.runtime.env import DEVICE as PT_DEVICE
 else:
     EnerFittingPT = object
 if INSTALLED_PT_EXPT:
     from deepmd.pt_expt.fitting.ener_fitting import (
         EnergyFittingNet as EnerFittingPTExpt,
     )
-    from deepmd.pt_expt.utils.env import DEVICE as PT_EXPT_DEVICE
+    from deepmd.pt_expt.runtime.env import DEVICE as PT_EXPT_DEVICE
 else:
     EnerFittingPTExpt = None
 if INSTALLED_TF:

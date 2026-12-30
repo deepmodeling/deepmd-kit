@@ -55,6 +55,7 @@
 #include <map>
 #include <mutex>
 #include <tuple>
+#include <type_traits>
 
 #include "charge_sum.h"
 #include "frame_sums.cuh"
@@ -91,10 +92,8 @@ using deepmd::long_range::kSog;
 
 // Sums of one node: the potential of every channel, the force direction and
 // the six independent components of the virial.
-template <int kChannels>
-constexpr int sum_width() {
-  return kChannels + 3 + 6;
-}
+constexpr int kForce = 3;
+constexpr int kStress = kForce + 6;
 
 // Running sum with Kahan compensation.
 struct CompensatedSum {
@@ -109,7 +108,7 @@ struct CompensatedSum {
   }
 };
 
-// Writes the double-float positions relative to the first node of each
+// Writes the double-float positions relative to the first active node of each
 // frame, scaled by alpha for the erf kernel, the frame of every node, and the
 // charges of the pairs: the raw charges of the charged nodes, shifted in the
 // constrained channel, and zero for every other node. ``alpha`` is a device
@@ -119,6 +118,7 @@ __global__ void prepare_nodes(const double* __restrict__ coord,
                               const float* __restrict__ charge,
                               const bool* __restrict__ node_mask,
                               const int64_t* __restrict__ frame_ptr,
+                              const int64_t* __restrict__ origin,
                               int frame_count,
                               int node_count,
                               int channels,
@@ -135,9 +135,10 @@ __global__ void prepare_nodes(const double* __restrict__ coord,
   }
   const double scale = alpha == nullptr ? 1.0 : *alpha;
   const int f = frame_of(frame_ptr, frame_count, node);
+  const bool charged = f >= 0 && node_mask[node];
   double3 offset = make_double3(0.0, 0.0, 0.0);
-  if (f >= 0) {
-    const int64_t first = frame_ptr[f];
+  if (charged) {
+    const int64_t first = origin[f];
     offset.x = scale * (coord[3 * node + 0] - coord[3 * first + 0]);
     offset.y = scale * (coord[3 * node + 1] - coord[3 * first + 1]);
     offset.z = scale * (coord[3 * node + 2] - coord[3 * first + 2]);
@@ -150,7 +151,6 @@ __global__ void prepare_nodes(const double* __restrict__ coord,
                            __double2float_rn(offset.y - hy),
                            __double2float_rn(offset.z - hz), 0.f);
   frame[node] = f;
-  const bool charged = f >= 0 && node_mask[node];
   const double shift = charged && frame_stat != nullptr
                            ? frame_stat[f * kStatWidth + kStatShift]
                            : 0.0;
@@ -340,7 +340,7 @@ struct OwnNode {
 
 // Adds the unscaled potential, force direction and virial that the partners
 // of one staged tile give the node to ``sum``.
-template <int kKernel, int kChannels, int kExclusion, int kTile>
+template <int kKernel, int kChannels, int kExclusion, int kTile, int kTerms>
 __device__ __forceinline__ void accumulate_tile(
     const float4* __restrict__ tile_head,
     const float4* __restrict__ tile_tail,
@@ -349,7 +349,7 @@ __device__ __forceinline__ void accumulate_tile(
     int gaussian_count,
     int start,
     const OwnNode<kChannels>& own,
-    float (&sum)[sum_width<kChannels>()]) {
+    float (&sum)[kChannels + kTerms]) {
 #pragma unroll 4
   for (int base = 0; base < kTile; base += kBatch) {
     float dx[kBatch];
@@ -408,19 +408,25 @@ __device__ __forceinline__ void accumulate_tile(
         sum[c] = fmaf(other_charge, value[b], sum[c]);
         product = fmaf(own.charge[c], other_charge, product);
       }
-      const float strength = product * slope[b];
-      const float sx = strength * dx[b];
-      const float sy = strength * dy[b];
-      const float sz = strength * dz[b];
-      sum[kChannels + 0] += sx;
-      sum[kChannels + 1] += sy;
-      sum[kChannels + 2] += sz;
-      sum[kChannels + 3] = fmaf(sx, dx[b], sum[kChannels + 3]);
-      sum[kChannels + 4] = fmaf(sy, dy[b], sum[kChannels + 4]);
-      sum[kChannels + 5] = fmaf(sz, dz[b], sum[kChannels + 5]);
-      sum[kChannels + 6] = fmaf(sx, dy[b], sum[kChannels + 6]);
-      sum[kChannels + 7] = fmaf(sx, dz[b], sum[kChannels + 7]);
-      sum[kChannels + 8] = fmaf(sy, dz[b], sum[kChannels + 8]);
+      if constexpr (kTerms >= kForce) {
+        const float strength = product * slope[b];
+        // A virial consumes each pair force twice. Round the product also
+        // on the force-only path so its addition cannot contract to an FMA.
+        const float sx = __fmul_rn(strength, dx[b]);
+        const float sy = __fmul_rn(strength, dy[b]);
+        const float sz = __fmul_rn(strength, dz[b]);
+        sum[kChannels + 0] += sx;
+        sum[kChannels + 1] += sy;
+        sum[kChannels + 2] += sz;
+        if constexpr (kTerms == kStress) {
+          sum[kChannels + 3] = fmaf(sx, dx[b], sum[kChannels + 3]);
+          sum[kChannels + 4] = fmaf(sy, dy[b], sum[kChannels + 4]);
+          sum[kChannels + 5] = fmaf(sz, dz[b], sum[kChannels + 5]);
+          sum[kChannels + 6] = fmaf(sx, dy[b], sum[kChannels + 6]);
+          sum[kChannels + 7] = fmaf(sx, dz[b], sum[kChannels + 7]);
+          sum[kChannels + 8] = fmaf(sy, dz[b], sum[kChannels + 8]);
+        }
+      }
     }
   }
 }
@@ -432,7 +438,7 @@ __device__ __forceinline__ void accumulate_tile(
 // blockIdx.y of gridDim.y equal parts of the partner range of the block or,
 // with ``chunk_tiles`` > 0, its chunk_tiles tiles from tile blockIdx.y *
 // chunk_tiles of the range.
-template <int kKernel, int kChannels, int kTile>
+template <int kKernel, int kChannels, int kTile, int kTerms>
 __global__ void __launch_bounds__(kTile)
     direct_sum_kernel(const float4* __restrict__ head,
                       const float4* __restrict__ tail,
@@ -445,7 +451,7 @@ __global__ void __launch_bounds__(kTile)
                       int gaussian_count,
                       int chunk_tiles,
                       float* __restrict__ partial) {
-  constexpr int kWidth = sum_width<kChannels>();
+  constexpr int kWidth = kChannels + kTerms;
   __shared__ float4 tile_head[kTile];
   __shared__ float4 tile_tail[kTile];
   __shared__ float tile_charge[kTile * kChannels];
@@ -538,15 +544,15 @@ __global__ void __launch_bounds__(kTile)
     // nodes hold a node itself, so the tests are confined to them and to the
     // blocks that span frames; the choice is uniform over the block.
     if (!single_frame) {
-      accumulate_tile<kKernel, kChannels, kExcludeOutsideFrame, kTile>(
+      accumulate_tile<kKernel, kChannels, kExcludeOutsideFrame, kTile, kTerms>(
           tile_head, tile_tail, tile_charge, gaussians, gaussian_count, start,
           own, sum);
     } else if (start < first + kTile && first < start + kTile) {
-      accumulate_tile<kKernel, kChannels, kExcludeSelf, kTile>(
+      accumulate_tile<kKernel, kChannels, kExcludeSelf, kTile, kTerms>(
           tile_head, tile_tail, tile_charge, gaussians, gaussian_count, start,
           own, sum);
     } else {
-      accumulate_tile<kKernel, kChannels, kNoExclusion, kTile>(
+      accumulate_tile<kKernel, kChannels, kNoExclusion, kTile, kTerms>(
           tile_head, tile_tail, tile_charge, gaussians, gaussian_count, start,
           own, sum);
     }
@@ -573,7 +579,7 @@ __global__ void __launch_bounds__(kTile)
 // the force or the per-node virial of the owner. With positions scaled by
 // alpha, K(r) = alpha f(x), K'(r) / r = alpha^3 f'(x) / x and d = d' / alpha,
 // so the potential carries alpha, the force alpha^2 and the virial alpha.
-template <int kChannels>
+template <int kChannels, int kTerms>
 __global__ void reduce_chunks(const float* __restrict__ partial,
                               int owner_count,
                               int chunk_count,
@@ -581,8 +587,8 @@ __global__ void reduce_chunks(const float* __restrict__ partial,
                               const double* __restrict__ alpha,
                               float* __restrict__ potential,
                               float* __restrict__ force,
-                              float* __restrict__ atom_virial) {
-  constexpr int kWidth = sum_width<kChannels>();
+                              float* __restrict__ moments) {
+  constexpr int kWidth = kChannels + kTerms;
   const int64_t index =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (index >= static_cast<int64_t>(kWidth) * owner_count) {
@@ -599,73 +605,76 @@ __global__ void reduce_chunks(const float* __restrict__ partial,
   if (component < kChannels) {
     potential[node * kChannels + component] =
         static_cast<float>(prefactor * unit * value);
-  } else if (component < kChannels + 3) {
+  } else if (component < kChannels + kForce) {
     force[node * 3 + component - kChannels] =
         static_cast<float>(-prefactor * unit * unit * value);
-  } else {
+  } else if constexpr (kTerms == kStress) {
     // Each pair term is split half to each of its two nodes. The six sums
     // are xx, yy, zz, xy, xz, yz.
-    constexpr int kRow[6] = {0, 1, 2, 0, 0, 1};
-    constexpr int kColumn[6] = {0, 1, 2, 1, 2, 2};
-    const int pair = component - kChannels - 3;
-    const float entry = static_cast<float>(-0.5 * prefactor * unit * value);
-    float* out = atom_virial + static_cast<int64_t>(node) * 9;
-    out[3 * kRow[pair] + kColumn[pair]] = entry;
-    out[3 * kColumn[pair] + kRow[pair]] = entry;
+    const int pair = component - kChannels - kForce;
+    moments[static_cast<int64_t>(node) * 6 + pair] =
+        static_cast<float>(-0.5 * prefactor * unit * value);
   }
 }
 
-// Sums, over one slice of one frame, the per-node virial and, with a
-// constraint, the potential of the charged nodes in the constrained channel.
-template <bool kConstrained>
+// Expand (xx, yy, zz, xy, xz, yz) in row-major order.
+__device__ __forceinline__ int symmetric_entry(int index) {
+  constexpr int entries[9] = {0, 3, 4, 3, 1, 5, 4, 5, 2};
+  return entries[index];
+}
+
+// A constrained charge response needs the owner potential even when no
+// virial is requested. The last component then carries the potential alone.
+template <bool kStressRequested>
 __global__ void __launch_bounds__(kFrameThreads)
-    virial_slices(const float* __restrict__ atom_virial,
-                  const float* __restrict__ potential,
-                  const bool* __restrict__ node_mask,
-                  const int64_t* __restrict__ frame_ptr,
-                  int channels,
-                  int channel,
-                  double* __restrict__ slice_sum) {
-  constexpr int kComponents = kConstrained ? 10 : 9;
+    owner_slices(const float* __restrict__ moments,
+                 const float* __restrict__ potential,
+                 const bool* __restrict__ node_mask,
+                 const int64_t* __restrict__ frame_ptr,
+                 int channels,
+                 int channel,
+                 double* __restrict__ slice_sum) {
+  constexpr int kComponents = kStressRequested ? 7 : 1;
   const NodeRange slice = slice_of_frame(frame_ptr);
   double value[kComponents] = {};
   for (int64_t node = slice.begin + threadIdx.x; node < slice.end;
        node += kFrameThreads) {
+    if constexpr (kStressRequested) {
 #pragma unroll
-    for (int k = 0; k < 9; ++k) {
-      value[k] += atom_virial[node * 9 + k];
-    }
-    if constexpr (kConstrained) {
-      if (node_mask[node]) {
-        value[9] += potential[node * channels + channel];
+      for (int k = 0; k < 6; ++k) {
+        value[k] += moments[node * 6 + k];
       }
+    }
+    if (channel >= 0 && node_mask[node]) {
+      value[kComponents - 1] += potential[node * channels + channel];
     }
   }
   write_slice_sum<kComponents>(value, slice_sum);
 }
 
-// Adds the slice sums of virial_slices into the virial of every frame and,
-// with a constraint, the potential summed over its charged nodes.
-template <bool kConstrained>
-__global__ void virial_total(const double* __restrict__ slice_sum,
+__global__ void owner_totals(const double* __restrict__ slice_sum,
                              int slice_count,
-                             float* __restrict__ virial,
+                             double* __restrict__ virial,
                              double* __restrict__ frame_stat) {
-  constexpr int kComponents = kConstrained ? 10 : 9;
-  if (threadIdx.x >= kComponents) {
+  const bool stress = virial != nullptr;
+  const int components = stress ? 7 : 1;
+  const int index = threadIdx.x;
+  if (index >= (stress ? 10 : 1)) {
     return;
   }
+  const int entry = index ? symmetric_entry(index - 1) : components - 1;
   double value = 0.0;
   for (int slice = 0; slice < slice_count; ++slice) {
     value +=
-        slice_sum[(static_cast<int64_t>(blockIdx.x) * slice_count + slice) *
-                      kComponents +
-                  threadIdx.x];
+        slice_sum[(int64_t{blockIdx.x} * slice_count + slice) * components +
+                  entry];
   }
-  if (threadIdx.x < 9) {
-    virial[blockIdx.x * 9 + threadIdx.x] = static_cast<float>(value);
+  if (!index) {
+    if (frame_stat) {
+      frame_stat[blockIdx.x * kStatWidth + kStatPotential] = value;
+    }
   } else {
-    frame_stat[blockIdx.x * kStatWidth + kStatPotential] = value;
+    virial[blockIdx.x * 9 + index - 1] = value;
   }
 }
 
@@ -683,14 +692,16 @@ __global__ void project_charges(const float* __restrict__ potential,
                                 int channels,
                                 int channel,
                                 double* __restrict__ atom_energy,
-                                float* __restrict__ charge_gradient) {
+                                float* __restrict__ charge_gradient,
+                                const float* __restrict__ moments,
+                                float* __restrict__ atom_virial) {
   const int node = blockIdx.x * blockDim.x + threadIdx.x;
   if (node >= owner_count) {
     return;
   }
   const int f = frame[node];
   const bool charged = f >= 0 && node_mask[node];
-  const double mean = charged && frame_stat != nullptr
+  const double mean = charged && frame_stat && charge_gradient
                           ? frame_stat[f * kStatWidth + kStatPotential] /
                                 frame_stat[f * kStatWidth + kStatCount]
                           : 0.0;
@@ -699,11 +710,19 @@ __global__ void project_charges(const float* __restrict__ potential,
     const int64_t index = static_cast<int64_t>(node) * channels + c;
     const double phi = potential[index];
     energy += static_cast<double>(pair_charge[index]) * phi;
-    const double gradient = charged ? phi : 0.0;
-    charge_gradient[index] =
-        static_cast<float>(c == channel ? gradient - mean : gradient);
+    if (charge_gradient) {
+      const double gradient = charged ? phi : 0.0;
+      charge_gradient[index] =
+          static_cast<float>(c == channel ? gradient - mean : gradient);
+    }
   }
   atom_energy[node] = 0.5 * energy;
+  if (atom_virial) {
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+      atom_virial[node * 9 + k] = moments[node * 6 + symmetric_entry(k)];
+    }
+  }
 }
 
 // The staged partners, one row per node, and the sums of the owners.
@@ -718,7 +737,7 @@ struct DirectSumBuffers {
   int gaussian_count;
   float* potential;
   float* force;
-  float* atom_virial;
+  float* moments;
 };
 
 // The launch of the pair kernel: whether it takes narrow tiles, and its
@@ -782,35 +801,37 @@ int resident_blocks_per_multiprocessor() {
   }
   int value = 0;
   C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-      &value, direct_sum_kernel<kKernel, kChannels, kWideTile>, kWideTile, 0));
+      &value, direct_sum_kernel<kKernel, kChannels, kWideTile, kStress>,
+      kWideTile, 0));
   return blocks.emplace(device, std::max(1, value)).first->second;
 }
 
-template <int kKernel, int kChannels, int kTile>
+template <int kKernel, int kChannels, int kTile, int kTerms>
 void launch_tiles(const DirectSumBuffers& buffers,
                   int owner_begin,
                   int owner_count,
                   const PairLaunch& pair,
                   double prefactor,
                   cudaStream_t stream) {
-  constexpr int kWidth = sum_width<kChannels>();
+  constexpr int kWidth = kChannels + kTerms;
   auto partial = torch::empty(
       {static_cast<int64_t>(pair.chunk_count) * owner_count * kWidth},
       torch::TensorOptions()
           .dtype(torch::kFloat32)
           .device(torch::kCUDA, c10::cuda::current_device()));
   const dim3 grid((owner_count + kTile - 1) / kTile, pair.chunk_count);
-  direct_sum_kernel<kKernel, kChannels, kTile><<<grid, kTile, 0, stream>>>(
-      buffers.head, buffers.tail, buffers.charge, buffers.frame,
-      buffers.frame_ptr, owner_begin, owner_count, buffers.coefficient,
-      buffers.gaussian_count, pair.chunk_tiles, partial.data_ptr<float>());
+  direct_sum_kernel<kKernel, kChannels, kTile, kTerms>
+      <<<grid, kTile, 0, stream>>>(
+          buffers.head, buffers.tail, buffers.charge, buffers.frame,
+          buffers.frame_ptr, owner_begin, owner_count, buffers.coefficient,
+          buffers.gaussian_count, pair.chunk_tiles, partial.data_ptr<float>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   const int64_t reduce_threads = static_cast<int64_t>(kWidth) * owner_count;
-  reduce_chunks<kChannels>
+  reduce_chunks<kChannels, kTerms>
       <<<static_cast<unsigned>((reduce_threads + 255) / 256), 256, 0, stream>>>(
           partial.data_ptr<float>(), owner_count, pair.chunk_count, prefactor,
           kKernel == kLes ? buffers.coefficient : nullptr, buffers.potential,
-          buffers.force, buffers.atom_virial);
+          buffers.force, buffers.moments);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -820,15 +841,27 @@ void launch(const DirectSumBuffers& buffers,
             int owner_count,
             double prefactor,
             cudaStream_t stream) {
+  // Use one chunk partition for every output request. Changing the order
+  // of the compensated sums would also change energies and forces.
   const PairLaunch pair =
       pair_launch(owner_count, buffers.node_count,
                   resident_blocks_per_multiprocessor<kKernel, kChannels>());
-  if (pair.narrow) {
-    launch_tiles<kKernel, kChannels, kNarrowTile>(
-        buffers, owner_begin, owner_count, pair, prefactor, stream);
+  const auto submit = [&](auto terms) {
+    constexpr int kTerms = decltype(terms)::value;
+    if (pair.narrow) {
+      launch_tiles<kKernel, kChannels, kNarrowTile, kTerms>(
+          buffers, owner_begin, owner_count, pair, prefactor, stream);
+    } else {
+      launch_tiles<kKernel, kChannels, kWideTile, kTerms>(
+          buffers, owner_begin, owner_count, pair, prefactor, stream);
+    }
+  };
+  if (buffers.moments) {
+    submit(std::integral_constant<int, kStress>{});
+  } else if (buffers.force) {
+    submit(std::integral_constant<int, kForce>{});
   } else {
-    launch_tiles<kKernel, kChannels, kWideTile>(
-        buffers, owner_begin, owner_count, pair, prefactor, stream);
+    submit(std::integral_constant<int, 0>{});
   }
 }
 
@@ -895,32 +928,37 @@ ChargeSumOutputs direct_sum(const torch::Tensor& coord,
                             double prefactor,
                             int owner_begin,
                             int owner_count,
-                            const torch::Tensor* communicator) {
+                            const torch::Tensor* communicator,
+                            LocalNodeExtent::Tally tally,
+                            CanonicalWorkspace* storage) {
   TORCH_CHECK(coord.size(0) < std::numeric_limits<int>::max() / kThreads,
               "latent_charge_sum: too many nodes");
   const int node_count = static_cast<int>(coord.size(0));
   const int frame_count = static_cast<int>(n_node_per_frame.size(0));
   const int64_t channels = charge.size(1);
-  const auto float_options = charge.options();
   const auto double_options = coord.options();
   const bool every_node = owner_begin == 0 && owner_count == node_count;
   const bool constrained = channel >= 0;
   const int constrained_channel = static_cast<int>(channel);
-  // The kernels write every entry of the outputs.
-  auto atom_energy = torch::empty({owner_count, 1}, double_options);
-  auto charge_gradient = torch::empty({owner_count, channels}, float_options);
-  auto force = torch::empty({owner_count, 3}, float_options);
-  auto atom_virial = torch::empty({owner_count, 9}, float_options);
-  auto virial = torch::empty({frame_count, 9}, float_options);
+  const bool forces = LocalNodeExtent::forces(tally);
+  const bool stress = LocalNodeExtent::stress(tally);
+  const bool atomic = tally == LocalNodeExtent::Tally::Atomic;
+  auto [atom_energy, charge_gradient, force, atom_virial, virial] =
+      charge_outputs(charge, owner_count, frame_count, tally);
 
   const auto counts = n_node_per_frame.to(torch::kInt64).contiguous();
   const int slice_count = frame_slices(node_count, frame_count);
   const int owner_slice_count = frame_slices(owner_count, frame_count);
-  const int components = constrained ? 10 : 9;
+  // Every rank contributes the potential to the constrained response,
+  // including ranks that need only their local energy.
+  const bool response = constrained && (forces || communicator);
+  const int components = stress ? 7 : (response ? 1 : 0);
   Workspace workspace;
   const int64_t frame_ptr_at = workspace.reserve<int64_t>(frame_count + 1);
-  const int64_t head_at = workspace.reserve<float4>(node_count);
-  const int64_t tail_at = workspace.reserve<float4>(node_count);
+  const int64_t origin_at = workspace.reserve<int64_t>(frame_count);
+  // The two float4 position arrays expire before the chunk reduction.
+  // Their storage fits the six symmetric moments of every owner.
+  const int64_t head_at = workspace.reserve<float4>(2 * int64_t{node_count});
   const int64_t frame_at = workspace.reserve<int>(node_count);
   const int64_t pair_charge_at =
       workspace.reserve<float>(int64_t{node_count} * channels);
@@ -932,10 +970,12 @@ ChargeSumOutputs direct_sum(const torch::Tensor& coord,
       workspace.reserve<double>(int64_t{frame_count} * slice_count * 2);
   const int64_t slice_virial_at = workspace.reserve<double>(
       int64_t{frame_count} * owner_slice_count * components);
-  workspace.allocate(coord.device());
+  workspace.allocate(coord.device(), storage);
   auto* frame_ptr = workspace.at<int64_t>(frame_ptr_at);
+  auto* origin = workspace.at<int64_t>(origin_at);
   auto* head = workspace.at<float4>(head_at);
-  auto* tail = workspace.at<float4>(tail_at);
+  auto* tail = head + node_count;
+  auto* moments = stress ? workspace.at<float>(head_at) : nullptr;
   auto* frame = workspace.at<int>(frame_at);
   auto* pair_charge = workspace.at<float>(pair_charge_at);
   auto* potential = workspace.at<float>(potential_at);
@@ -945,8 +985,9 @@ ChargeSumOutputs direct_sum(const torch::Tensor& coord,
   auto* slice_virial = workspace.at<double>(slice_virial_at);
 
   const auto stream = at::cuda::getCurrentCUDAStream();
-  frame_offsets<<<1, kOffsetThreads, 0, stream>>>(counts.data_ptr<int64_t>(),
-                                                  frame_count, frame_ptr);
+  frame_offsets<<<1, kOffsetThreads, 0, stream>>>(
+      counts.data_ptr<int64_t>(), frame_count, frame_ptr,
+      node_mask.data_ptr<bool>(), origin);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   if (constrained) {
     charge_slices<<<dim3(frame_count, slice_count), kFrameThreads, 0, stream>>>(
@@ -964,8 +1005,8 @@ ChargeSumOutputs direct_sum(const torch::Tensor& coord,
       kernel == kLes ? coefficient.data_ptr<double>() : nullptr;
   prepare_nodes<<<(node_count + kThreads - 1) / kThreads, kThreads, 0,
                   stream>>>(coord.data_ptr<double>(), charge.data_ptr<float>(),
-                            node_mask.data_ptr<bool>(), frame_ptr, frame_count,
-                            node_count, static_cast<int>(channels),
+                            node_mask.data_ptr<bool>(), frame_ptr, origin,
+                            frame_count, node_count, static_cast<int>(channels),
                             constrained_channel, alpha, frame_stat, head, tail,
                             frame, pair_charge);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -980,8 +1021,8 @@ ChargeSumOutputs direct_sum(const torch::Tensor& coord,
                                    coefficient.data_ptr<double>(),
                                    static_cast<int>(coefficient.numel() / 2),
                                    potential,
-                                   force.data_ptr<float>(),
-                                   atom_virial.data_ptr<float>()};
+                                   forces ? force.data_ptr<float>() : nullptr,
+                                   moments};
     if (kernel == kLes) {
       dispatch_channels<kLes>(static_cast<int>(channels), buffers, owner_begin,
                               owner_count, prefactor, stream.stream());
@@ -990,28 +1031,23 @@ ChargeSumOutputs direct_sum(const torch::Tensor& coord,
                               owner_count, prefactor, stream.stream());
     }
   }
-  torch::Tensor owner_frame_storage;
-  const int64_t* owner_frame_ptr =
-      owner_frame_offsets(every_node, frame_ptr, owner_count, counts.options(),
-                          owner_frame_storage);
   const bool* owner_mask = node_mask.data_ptr<bool>() + owner_begin;
-  const dim3 owner_slice_grid(frame_count, owner_slice_count);
-  if (constrained) {
-    virial_slices<true><<<owner_slice_grid, kFrameThreads, 0, stream>>>(
-        atom_virial.data_ptr<float>(), potential, owner_mask, owner_frame_ptr,
+  if (components) {
+    torch::Tensor owner_frame_storage;
+    const int64_t* owner_frame_ptr =
+        owner_frame_offsets(every_node, frame_ptr, owner_count,
+                            counts.options(), owner_frame_storage);
+    const dim3 owner_slice_grid(frame_count, owner_slice_count);
+    const auto sum_slices = stress ? owner_slices<true> : owner_slices<false>;
+    sum_slices<<<owner_slice_grid, kFrameThreads, 0, stream>>>(
+        moments, potential, owner_mask, owner_frame_ptr,
         static_cast<int>(channels), constrained_channel, slice_virial);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    virial_total<true><<<frame_count, 32, 0, stream>>>(
-        slice_virial, owner_slice_count, virial.data_ptr<float>(), frame_stat);
-  } else {
-    virial_slices<false><<<owner_slice_grid, kFrameThreads, 0, stream>>>(
-        atom_virial.data_ptr<float>(), potential, owner_mask, owner_frame_ptr,
-        static_cast<int>(channels), constrained_channel, slice_virial);
+    owner_totals<<<frame_count, 32, 0, stream>>>(
+        slice_virial, owner_slice_count,
+        stress ? virial.data_ptr<double>() : nullptr, frame_stat);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    virial_total<false><<<frame_count, 32, 0, stream>>>(
-        slice_virial, owner_slice_count, virial.data_ptr<float>(), nullptr);
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
   if (constrained && communicator != nullptr) {
     // The mean potential of the constraint runs over the charged nodes of
     // every domain.
@@ -1027,7 +1063,9 @@ ChargeSumOutputs direct_sum(const torch::Tensor& coord,
         potential, pair_charge + int64_t{owner_begin} * channels, owner_mask,
         frame + owner_begin, frame_stat, owner_count,
         static_cast<int>(channels), constrained_channel,
-        atom_energy.data_ptr<double>(), charge_gradient.data_ptr<float>());
+        atom_energy.data_ptr<double>(),
+        forces ? charge_gradient.data_ptr<float>() : nullptr, moments,
+        atomic ? atom_virial.data_ptr<float>() : nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return {atom_energy, charge_gradient, force, atom_virial, virial};

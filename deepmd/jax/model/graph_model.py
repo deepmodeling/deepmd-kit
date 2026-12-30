@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Differentiation of fixed-capacity, frame-segmented neighbor graphs."""
 
+import dataclasses
 import math
 
 from deepmd.dpmodel.model.edge_transform_output import (
-    node_ownership_mask,
+    fit_output_to_model_output_graph,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     edge_force_virial,
-    frame_id_from_n_node,
     graph_from_dense_quartet,
-    segment_sum,
+)
+from deepmd.dpmodel.output_def import (
+    get_reduce_name,
 )
 from deepmd.jax.env import (
     jax,
@@ -36,6 +38,7 @@ def forward_common_atomic_graph(
     charge_spin: jnp.ndarray | None = None,
     spin: jnp.ndarray | None = None,
     topologies: dict | None = None,
+    n_global: jnp.ndarray | None = None,
 ) -> dict[str, jnp.ndarray]:
     """Differentiate atomic outputs with respect to edge and spin vectors.
 
@@ -76,6 +79,8 @@ def forward_common_atomic_graph(
         Per-node native spin vectors with shape (N, 3).
     topologies : dict, optional
         Additional topology inputs; unsupported by this backend.
+    n_global : jnp.ndarray, optional
+        Whole-frame model atom counts for intensive quantities.
 
     Returns
     -------
@@ -94,6 +99,7 @@ def forward_common_atomic_graph(
     graph = NeighborGraph(
         n_node=n_node,
         n_local=n_local,
+        n_global=n_global,
         edge_index=edge_index,
         edge_vec=edge_vec,
         edge_mask=edge_mask,
@@ -131,14 +137,7 @@ def _evaluate_graph(
     endpoint maps share the same differentiable edge vectors.
     """
     n_node, n_local = graph.n_node, graph.n_local
-    edge_vec, edge_index, edge_mask = graph.edge_vec, graph.edge_index, graph.edge_mask
-    n_total = atype.shape[0]
-    frame_id = frame_id_from_n_node(n_node, n_total=n_total)
-    owned = (
-        node_ownership_mask(n_node, n_local, n_total)
-        if n_local is not None
-        else jnp.ones(n_total, dtype=bool)
-    )
+    edge_vec, edge_mask = graph.edge_vec, graph.edge_mask
     output_def = model.atomic_output_def()
     if any(definition.r_hessian for definition in output_def.get_data().values()):
         raise NotImplementedError(
@@ -146,50 +145,43 @@ def _evaluate_graph(
             "models. Apply JAX higher-order differentiation to the energy or "
             "force function instead."
         )
-    result = {}
-    for key, definition in output_def.get_data().items():
-        if not definition.reducible:
-            continue
+    derivatives = tuple(
+        key
+        for key, definition in output_def.get_data().items()
+        if definition.reducible and definition.r_differentiable
+    )
 
-        def evaluate(
-            vectors: jnp.ndarray,
-            spins: jnp.ndarray | None,
-        ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
-            graph = NeighborGraph(
-                n_node=n_node,
-                n_local=n_local,
-                edge_index=edge_index,
-                edge_vec=vectors,
-                edge_mask=edge_mask,
-            )
-            atomic = model.atomic_model.forward_common_atomic_graph(
-                graph,
-                atype,
-                fparam=fparam,
-                aparam=aparam,
-                charge_spin=charge_spin,
-                spin=spins,
-            )
-            values = atomic[key].astype(jnp.float64)
-            values = values * owned.reshape((n_total,) + (1,) * (values.ndim - 1))
-            reduced = segment_sum(values, frame_id, n_node.shape[0])
-            if definition.intensive:
-                counts = segment_sum(atomic["mask"] * owned, frame_id, n_node.shape[0])
-                # Padding frames contain no atoms and retain their zero output.
-                counts = jnp.maximum(counts, 1)
-                reduced = reduced / counts.reshape((-1,) + (1,) * (values.ndim - 1))
-            atomic[f"{key}_redu"] = reduced
-            return jnp.sum(reduced, axis=0), atomic
+    def evaluate(
+        vectors: jnp.ndarray,
+        spins: jnp.ndarray | None,
+    ) -> tuple[dict[str, jnp.ndarray], dict[str, jnp.ndarray]]:
+        atomic = model.atomic_model.forward_common_atomic_graph(
+            dataclasses.replace(graph, edge_vec=vectors),
+            atype,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+            spin=spins,
+        )
+        outputs = fit_output_to_model_output_graph(
+            atomic, output_def, graph, mask=atomic.get("mask"), n_local=n_local
+        )
+        totals = {
+            key: jnp.sum(outputs[get_reduce_name(key)], axis=0) for key in derivatives
+        }
+        return totals, {
+            key: value for key, value in outputs.items() if value is not None
+        }
 
-        if not definition.r_differentiable:
-            _, atomic = evaluate(edge_vec, spin)
-            result.update(atomic)
-            continue
+    if derivatives:
         argnums = (0, 1) if spin is not None else 0
-        gradients, atomic = jax.jacrev(evaluate, argnums=argnums, has_aux=True)(
+        jacobian, result = jax.jacrev(evaluate, argnums=argnums, has_aux=True)(
             edge_vec, spin
         )
-        result.update(atomic)
+    else:
+        jacobian, result = evaluate(edge_vec, spin)
+    for key, gradients in jacobian.items():
+        definition = output_def[key]
         if spin is not None:
             gradients, magnetic = gradients
             result[f"{key}_derv_r_mag"] = -jnp.moveaxis(magnetic, -2, 0)

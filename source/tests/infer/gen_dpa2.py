@@ -17,22 +17,17 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     write_expected_ref,
 )
 
 
 def _eval_nlist_reference(dp, coord, box, atype):
-    """Read atomic energy, force and total virial without requesting atomic virial."""
-    # DeepPot's tuple API couples atomic energy to atomic virial. Its backend
-    # result already includes atomic energy when atomic=False, so retain the
-    # independent per-atom energy check without exporting three unused
-    # atomic-virial backward passes.
+    """Read site energies from an archive exported without atomic virials."""
     natoms = len(atype)
     coord = np.asarray(coord).reshape(-1, natoms, 3)
     box = None if box is None else np.asarray(box).reshape(-1, 9)
-    output = dp.deep_eval.eval(coord, box, atype, atomic=False)
+    output = dp.deep_eval.eval(coord, box, atype, atomic=True)
     return (
         output["energy_redu"].reshape(-1, 1),
         output["energy_derv_r"].reshape(-1, natoms, 3),
@@ -43,7 +38,7 @@ def _eval_nlist_reference(dp, coord, box, atype):
 
 def _export_nlist_reference(path, data):
     """Export the single-rank oracle without unused per-atom virial backward passes."""
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file,
     )
 
@@ -60,11 +55,11 @@ def _export_nlist_reference(path, data):
 
 
 def main():
+    prepare_runtime()
+
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-
-    ensure_inductor_compiler()
 
     # ---- 1. DPA2 model config with type_one_side=True, use_three_body=True ----
     config = {
@@ -133,12 +128,9 @@ def main():
     from deepmd.pt.utils.serialization import (
         deserialize_to_file as pt_deserialize_to_file,
     )
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
-
-    # Load custom ops after deepmd.pt import to avoid double registration
-    load_custom_ops()
 
     base_dir = os.path.dirname(__file__)
 

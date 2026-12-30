@@ -18,11 +18,11 @@ from deepmd.pd.utils import (
 
 device = env.DEVICE
 
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.nn.network import (
     NativeLayer,
 )
-from deepmd.dpmodel.utils import NetworkCollection as DPNetworkCollection
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.nn.network import NetworkCollection as DPNetworkCollection
+from deepmd.dpmodel.nn.network import (
     make_embedding_network,
     make_fitting_network,
     make_multilayer_network,

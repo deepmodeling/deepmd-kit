@@ -19,10 +19,10 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     NativeLayer,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (
@@ -176,6 +176,25 @@ class SwiGLUMLP(NativeOP):
         """
         return self.layers[0](inputs)
 
+    def call_hidden_from_affine(self, pre_activation: Any) -> Any:
+        """Complete all hidden layers from the first hidden affine pre-activation.
+
+        Parameters
+        ----------
+        pre_activation
+            Pre-activation with shape ``(..., 2 * mlp_layers[1])``, as
+            returned by :meth:`call_hidden_affine`.
+
+        Returns
+        -------
+        Any
+            Final activated latent state with shape ``(..., mlp_layers[-2])``.
+        """
+        output = self.activation(pre_activation)
+        for layer in self.layers[1:-1]:
+            output = self.activation(layer(output))
+        return output
+
     def call_from_hidden_affine(self, pre_activation: Any) -> Any:
         """Complete the MLP from the first hidden affine pre-activation.
 
@@ -193,10 +212,7 @@ class SwiGLUMLP(NativeOP):
         Any
             Output with shape ``(..., mlp_layers[-1])``.
         """
-        output = self.activation(pre_activation)
-        for layer in self.layers[1:-1]:
-            output = self.activation(layer(output))
-        return self.call_output(output)
+        return self.call_output(self.call_hidden_from_affine(pre_activation))
 
     def call_output(self, hidden: Any) -> Any:
         """Apply the final scaled linear projection to a latent state.
@@ -214,6 +230,10 @@ class SwiGLUMLP(NativeOP):
         """
         return self.layers[-1](hidden) * self.output_scale
 
+    def _parameter_slots(self) -> dict[str, NativeLayer]:
+        """Map checkpoint matrix names to the configured linear layers."""
+        return {f"{index}.matrix": layer for index, layer in enumerate(self.layers)}
+
     def serialize(self) -> dict[str, Any]:
         """Serialize the MLP configuration and linear weights."""
         return {
@@ -224,8 +244,8 @@ class SwiGLUMLP(NativeOP):
             "precision": np.dtype(PRECISION_DICT[self.precision]).name,
             "trainable": self.trainable,
             "@variables": {
-                f"{index}.matrix": to_numpy_array(layer.w)
-                for index, layer in enumerate(self.layers)
+                key: to_numpy_array(layer.w)
+                for key, layer in self._parameter_slots().items()
             },
         }
 
@@ -238,10 +258,20 @@ class SwiGLUMLP(NativeOP):
             raise ValueError("Invalid serialized class for SwiGLUMLP")
         variables = data.pop("@variables")
         obj = cls(**data)
+        layers = obj._parameter_slots()
+        if variables.keys() != layers.keys():
+            raise ValueError(
+                "Invalid parameters for SwiGLUMLP: "
+                f"missing {sorted(layers.keys() - variables.keys())}, "
+                f"unexpected {sorted(variables.keys() - layers.keys())}."
+            )
         dtype = PRECISION_DICT[obj.precision]
-        for key, value in variables.items():
-            index, _, name = key.partition(".")
-            if name != "matrix":
-                raise ValueError(f"Invalid SwiGLUMLP variable {key!r}")
-            obj.layers[int(index)].w = np.asarray(value, dtype=dtype)
+        for key, layer in layers.items():
+            matrix = np.asarray(variables[key], dtype=dtype)
+            if matrix.shape != layer.w.shape:
+                raise ValueError(
+                    f"Invalid shape for SwiGLUMLP.{key}: "
+                    f"expected {layer.w.shape}, got {matrix.shape}."
+                )
+            layer.w = matrix
         return obj

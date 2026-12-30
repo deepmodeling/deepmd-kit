@@ -314,9 +314,16 @@ def test_multiblock_halo_survives_neighbor_rebuild(
 
 def test_kokkos_overlay_accumulates(samples):
     host, single, parallel = samples
-    for result in (single, parallel):
-        overlay = result["overlay"]
+    # The centroid tally leaves ghost forces for reverse communication.
+    # Both substyles must contribute exactly once to each force field.
+    for result, name in (
+        (single, "overlay"),
+        (parallel, "overlay"),
+        (parallel, "overlay_newton"),
+    ):
+        overlay = result[name]
         assert overlay["pair_style"] == "hybrid/overlay/kk"
+        assert overlay["newton_pair"] == int(name == "overlay_newton")
         assert overlay["run_style_active"] == 1
         for key in ("snapshots", "virial_snapshots"):
             for snapshot in overlay[key]:

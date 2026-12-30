@@ -17,6 +17,11 @@ from deepmd.dpmodel.loss.ener import (
 from deepmd.dpmodel.loss.ener_spin import (
     EnergySpinLoss,
 )
+from deepmd.evaluation.metrics import (
+    compute_energy_type_metrics,
+    compute_full_validation_energy_metrics,
+    compute_full_validation_spin_metrics,
+)
 from deepmd.infer.model_test.base import (
     ChunkContext,
 )
@@ -25,11 +30,6 @@ from deepmd.infer.model_test.ener import (
 )
 from deepmd.main import (
     parse_args,
-)
-from deepmd.utils.eval_metrics import (
-    compute_energy_type_metrics,
-    compute_full_validation_energy_metrics,
-    compute_full_validation_spin_metrics,
 )
 
 

@@ -110,6 +110,7 @@ from .tile_config_data import (
 
 __all__ = [
     "GATE_BMM_MIN_FOCUS_DIM",
+    "ROTATE_MIX_BWD_BLOCK_MAX_RANK",
     "TILE_CONFIG_FAMILIES",
     "flash_bwd_block_config",
     "flash_bwd_edge_config",
@@ -131,6 +132,11 @@ __all__ = [
 # Per-focus channel width at or above which the gate sigmoid projection and
 # the gate-logit contraction are delegated to cuBLAS batched matmuls.
 GATE_BMM_MIN_FOCUS_DIM = 96
+
+# Highest mixer rank the shape-keyed ``rotate_mix_bwd_block`` entries cover.
+# The sweep of that family ran at rank one and re-judged the recorded entries
+# at rank two; a wider mixer is looked up under its own rank-bearing key.
+ROTATE_MIX_BWD_BLOCK_MAX_RANK = 2
 
 TILE_CONFIG_FAMILIES = (
     "gate",
@@ -157,43 +163,46 @@ _STACK_FP32_DEFAULT = (_STACK_GEMM_DEFAULT,) * 3
 
 # Runtime registrations, highest lookup precedence.  Populated by the freeze
 # auto-tuner and by manual sweep runs in the same process.
-_RUNTIME: dict[str, dict[tuple[int, int], tuple | None]] = {
+_RUNTIME: dict[str, dict[tuple[int, ...], tuple | None]] = {
     family: {} for family in TILE_CONFIG_FAMILIES
 }
 
 
+def _names_model(device_name: str, model_name: str) -> bool:
+    """Whether a GPU name is ``model_name`` exactly or extends it by a token."""
+    return device_name == model_name or device_name.startswith(f"{model_name} ")
+
+
 def _match_builtin_tables(
     device_name: str,
-) -> dict[str, dict[tuple[int, int], tuple | None]]:
+) -> dict[str, dict[tuple[int, ...], tuple | None]]:
     """Return the exact or longest whole-token-prefix table for a GPU name."""
-    if device_name in BUILTIN_TILE_CONFIGS:
-        return BUILTIN_TILE_CONFIGS[device_name]
-    prefixes = [
+    matches = [
         model_name
         for model_name in BUILTIN_TILE_CONFIGS
-        if device_name.startswith(f"{model_name} ")
+        if _names_model(device_name, model_name)
     ]
-    if not prefixes:
+    if not matches:
         return {}
-    return BUILTIN_TILE_CONFIGS[max(prefixes, key=len)]
+    return BUILTIN_TILE_CONFIGS[max(matches, key=len)]
 
 
 @functools.cache
 def _builtin_tables_for_device(
     device_index: int,
-) -> dict[str, dict[tuple[int, int], tuple | None]]:
+) -> dict[str, dict[tuple[int, ...], tuple | None]]:
     """Resolve and cache the built-in tables for one CUDA device index."""
     return _match_builtin_tables(torch.cuda.get_device_name(device_index))
 
 
-def _builtin_tables() -> dict[str, dict[tuple[int, int], tuple | None]]:
+def _builtin_tables() -> dict[str, dict[tuple[int, ...], tuple | None]]:
     """Return the built-in tables of the running GPU (empty when untuned)."""
     if not torch.cuda.is_available():
         return {}
     return _builtin_tables_for_device(torch.cuda.current_device())
 
 
-def _lookup(family: str, key: tuple[int, int]) -> tuple | None:
+def _lookup(family: str, key: tuple[int, ...]) -> tuple | None:
     """Resolve ``key`` through the runtime and built-in layers.
 
     A ``None`` result folds together an explicit ``None`` entry (the sweep
@@ -206,7 +215,7 @@ def _lookup(family: str, key: tuple[int, int]) -> tuple | None:
     return _builtin_tables().get(family, {}).get(key)
 
 
-def _runtime_tile_configs(family: str) -> dict[tuple[int, int], tuple | None]:
+def _runtime_tile_configs(family: str) -> dict[tuple[int, ...], tuple | None]:
     """Return the mutable runtime table of ``family``.
 
     Internal accessor for the sweep (which must restore pre-sweep entries
@@ -222,7 +231,7 @@ def _runtime_tile_configs(family: str) -> dict[tuple[int, int], tuple | None]:
 
 
 def register_tile_configs(
-    family: str, entries: dict[tuple[int, int], tuple | None]
+    family: str, entries: dict[tuple[int, ...], tuple | None]
 ) -> None:
     """Register swept launch configurations for the current process.
 
@@ -235,7 +244,7 @@ def register_tile_configs(
     ----------
     family : str
         One of :data:`TILE_CONFIG_FAMILIES`.
-    entries : dict[tuple[int, int], tuple or None]
+    entries : dict[tuple[int, ...], tuple or None]
         Shape keys mapped to the winning configuration, or to ``None`` to
         record that the sweep ran and the family default is the measured
         optimum for that key.
@@ -253,7 +262,7 @@ def register_tile_configs(
     _RUNTIME[family].update(entries)
 
 
-def has_tile_config(family: str, key: tuple[int, int]) -> bool:
+def has_tile_config(family: str, key: tuple[int, ...]) -> bool:
     """Return whether ``key`` has been swept on this GPU.
 
     An explicit ``None`` entry counts as swept because it records a measured
@@ -451,7 +460,9 @@ def flash_bwd_edge_config(c_wide: int, lmax: int) -> tuple[int, int] | None:
     return _lookup("flash_bwd_edge", (c_wide, lmax))
 
 
-def rotate_mix_bwd_block_config(c_wide: int, lmax: int) -> tuple[int, int, int] | None:
+def rotate_mix_bwd_block_config(
+    c_wide: int, lmax: int, rank: int | None = None
+) -> tuple[int, int, int] | None:
     """Return the edge-block rotate+mix backward config, or ``None``.
 
     Parameters
@@ -460,6 +471,13 @@ def rotate_mix_bwd_block_config(c_wide: int, lmax: int) -> tuple[int, int, int] 
         Full hidden width ``n_focus * focus_dim``.
     lmax : int
         Maximum spherical harmonic degree.
+    rank : int or None
+        Channel-basis rank of the mixer that reaches the key. Entries of the
+        shape key ``(c_wide, lmax)`` were swept at every rank up to
+        :data:`ROTATE_MIX_BWD_BLOCK_MAX_RANK`; a wider mixer changes both the
+        reduction count of a slot and the register footprint of a program, so
+        it is looked up under its own ``(c_wide, lmax, rank)`` key instead and
+        keeps the per-edge kernel when that key is absent.
 
     Returns
     -------
@@ -467,7 +485,12 @@ def rotate_mix_bwd_block_config(c_wide: int, lmax: int) -> tuple[int, int, int] 
         ``(BLOCK_E, num_warps, num_stages)`` when the edge-block schedule won
         the sweep for this key; ``None`` keeps the per-edge kernel.
     """
-    return _lookup("rotate_mix_bwd_block", (c_wide, lmax))
+    key = (
+        (c_wide, lmax)
+        if rank is None or int(rank) <= ROTATE_MIX_BWD_BLOCK_MAX_RANK
+        else (c_wide, lmax, int(rank))
+    )
+    return _lookup("rotate_mix_bwd_block", key)
 
 
 def stack_fp32_configs(

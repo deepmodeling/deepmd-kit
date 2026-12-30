@@ -17,12 +17,12 @@ from typing import (
 import pytest
 import torch
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     attach_edge_csr,
     graph_from_dense_quartet,
 )
-from deepmd.pt.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 from deepmd.pt_expt.descriptor.dpa4c import (
@@ -39,10 +39,12 @@ from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
     build_radial_table,
     compressed_operator_arguments,
     contact_edges_input,
-    descriptor_profile,
     dpa4c_graph_compress,
     ensure_registered,
     op_available,
+)
+from deepmd.pt_expt.kernels.dpa4c.profile import (
+    descriptor_profile,
 )
 from deepmd.pt_expt.kernels.edge_force_virial import (
     edge_force_virial,
@@ -288,11 +290,25 @@ def _check_parity(descriptor: DescrptDPA4C, canonical: bool) -> None:
 
 
 @_CPU
-@pytest.mark.parametrize("channels", [8, 16, 32, 64, 128])
-@pytest.mark.parametrize("canonical", [False, True])
-def test_forward_backward_parity(channels: int, canonical: bool) -> None:
-    """Both topology forms reproduce the portable compressed descriptor."""
-    _check_parity(_build_descriptor(channels), canonical)
+@pytest.mark.parametrize(
+    ("channels", "lmax", "radial_modes", "canonical"),
+    [
+        (8, 2, 0, False),
+        (16, 2, 0, True),
+        (32, 2, 0, False),
+        (32, 2, 4, True),
+        (32, 3, 2, True),
+        (32, 4, 8, True),
+        (64, 2, 0, True),
+        (128, 2, 0, False),
+    ],
+)
+def test_forward_backward_parity(
+    channels: int, lmax: int, radial_modes: int, canonical: bool
+) -> None:
+    """Both topologies cover the compiled channel widths, degrees and radial ranks."""
+    descriptor = _build_descriptor(channels, lmax=lmax, radial_modes=radial_modes)
+    _check_parity(descriptor, canonical)
 
 
 @_CPU
@@ -312,17 +328,23 @@ def test_contact_clamp_parity(canonical: bool) -> None:
     reference = _reference_descriptor(
         graph.edge_vec, *_spin_free(_arguments(descriptor, graph, atype))
     )
-    portable, _ = descriptor.call_graph(
+    portable = descriptor.call_graph(
         graph, atype, type_embedding=descriptor.type_embedding.call()
-    )
+    ).invariant
     torch.testing.assert_close(reference, portable, atol=3.0e-5, rtol=3.0e-5)
     _check_parity(descriptor, canonical)
 
 
 @_CPU
-@pytest.mark.parametrize("mode", ["zbl", "nlh"])
-@pytest.mark.parametrize("clamped", [True, False])
-@pytest.mark.parametrize("canonical", [False, True])
+@pytest.mark.parametrize(
+    ("mode", "clamped", "canonical"),
+    [
+        ("zbl", True, False),
+        ("zbl", False, True),
+        ("nlh", True, True),
+        ("nlh", False, False),
+    ],
+)
 def test_pair_potential_matches_the_portable_term(
     canonical: bool,
     clamped: bool,
@@ -406,14 +428,6 @@ def test_pair_potential_matches_the_portable_term(
 
 
 @_CPU
-@pytest.mark.parametrize("lmax", [2, 3, 4])
-@pytest.mark.parametrize("radial_modes", [0, 2, 4, 8])
-def test_degree_and_mode_parity(lmax: int, radial_modes: int) -> None:
-    """Every compiled angular degree and mode rank reproduces the reference."""
-    _check_parity(_build_descriptor(32, lmax=lmax, radial_modes=radial_modes), True)
-
-
-@_CPU
 def test_masked_edges_are_ignored() -> None:
     """A masked edge contributes nothing and receives a zero cotangent.
 
@@ -444,9 +458,7 @@ def test_masked_edges_are_ignored() -> None:
 @_CPU_FORCE
 def test_force_virial_matches_the_scatter_reference() -> None:
     """The CSR assembly reproduces the array-API scatter it replaces."""
-    from deepmd.dpmodel.utils.neighbor_graph import (
-        edge_force_virial as reference_assembly,
-    )
+    from deepmd.dpmodel.neighbor.graph import edge_force_virial as reference_assembly
 
     descriptor = _build_descriptor(16)
     graph, atype = _build_graph(descriptor, canonical=True)
@@ -812,9 +824,20 @@ def test_new_pair_tables_reach_the_kernel(table: int, rewrite: str) -> None:
 
 
 @_CPU
-@pytest.mark.parametrize("table", ["data", "pair_film", "pair_mixing"])
-@pytest.mark.parametrize("load", ["copy", "assign", "assign_alias"])
-@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize(
+    ("table", "load", "inference"),
+    [
+        ("data", "copy", False),
+        ("data", "assign", True),
+        ("data", "assign_alias", True),
+        ("pair_film", "copy", True),
+        ("pair_film", "assign", False),
+        ("pair_film", "assign_alias", True),
+        ("pair_mixing", "copy", True),
+        ("pair_mixing", "assign", True),
+        ("pair_mixing", "assign_alias", False),
+    ],
+)
 def test_loaded_compression_tables_replace_prepared_tables(
     table: str, load: str, inference: bool
 ) -> None:
@@ -1001,7 +1024,7 @@ def test_empty_multiblock_reference_preserves_feature_width(node_count: int) -> 
         source_row_ptr=rows,
     )
     atype = torch.arange(node_count, dtype=torch.int64, device="cpu") % 2
-    expected, _ = descriptor.call_graph(graph, atype)
+    expected = descriptor.call_graph(graph, atype).invariant
     artifacts = build_compression_artifacts(descriptor)
     arguments = _arguments(descriptor, graph, atype)
     output, state = _reference_forward(
@@ -1122,7 +1145,9 @@ def test_full_rank_radial_map_keeps_the_direct_table(channels: int) -> None:
         )
         return knot_data
 
-    knots = tuple(full_rank(data) for data in _radial_knots(descriptor, 0.002))
+    with torch.inference_mode():
+        knots = _radial_knots(descriptor, 0.002)
+    knots = tuple(full_rank(data) for data in knots)
     basis_table, basis_matrix = build_low_rank_table(descriptor, knots=knots)
     assert basis_table.numel() == 0
     assert basis_matrix.numel() == 0

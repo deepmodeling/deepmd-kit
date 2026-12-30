@@ -3,7 +3,7 @@
 
 import unittest
 
-from deepmd.dpmodel.train.data_progress import (
+from deepmd.data.progress import (
     collect_training_data_progress,
     preserve_training_data_progress,
     restore_training_data_progress,

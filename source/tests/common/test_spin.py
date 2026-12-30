@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 import pytest
 
-from deepmd.utils.spin import (
+from deepmd.dpmodel.spin import (
     Spin,
     env_protection_descriptors,
     normalize_spin_use_spin,
@@ -80,6 +80,19 @@ class NormalizeUseSpinTest(unittest.TestCase):
     def test_unknown_symbol_raises(self) -> None:
         with self.assertRaisesRegex(ValueError, "absent from type_map"):
             normalize_spin_use_spin(["Fe"], self.type_map)
+
+    def test_invalid_masks(self) -> None:
+        for entries in (
+            [-1],
+            [3],
+            [True, False],
+            [1, False],
+            [True, 0, True],
+            ["Ni", 1],
+            [0.5],
+        ):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                normalize_spin_use_spin(entries, self.type_map)
 
     def test_pure_no_input_mutation(self) -> None:
         use_spin = ["Ni"]
@@ -252,6 +265,8 @@ class SpinTest(unittest.TestCase):
     "scheme,mode",
     [
         ("deepspin", None),
+        ("native:soc", "orbit"),
+        ("native:nonsoc", "exchange"),
         ("native", "orbit"),
         ("native:orbit", "orbit"),
         ("native:exchange", "exchange"),

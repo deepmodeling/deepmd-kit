@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Tests for the shared dpmodel-driven model factory dispatch."""
 
+import copy
 import unittest
 
 from deepmd.dpmodel.model.model_factory import (
     BackendModelFactory,
-    get_model,
-    get_standard_model,
-    get_zbl_model,
 )
 
 
@@ -15,14 +13,6 @@ class _RegisteredModel:
     @classmethod
     def get_model(cls, data: dict) -> tuple[str, dict]:
         return "registered", data
-
-
-class _BaseModel:
-    @classmethod
-    def get_class_by_type(cls, model_type: str) -> type[_RegisteredModel]:
-        if model_type != "registered":
-            raise KeyError(model_type)
-        return _RegisteredModel
 
 
 class _Descriptor:
@@ -36,6 +26,9 @@ class _Descriptor:
         return True
 
     def get_dim_emb(self) -> int:
+        return 13
+
+    def get_rotation_dim(self) -> int:
         return 7
 
     def get_dim_out(self) -> int:
@@ -74,12 +67,14 @@ class _StandardModel:
         self.kwargs = kwargs
 
 
-class _StandardModelBase:
+class _ModelBase:
     @classmethod
-    def get_class_by_type(cls, model_type: str) -> type[_StandardModel]:
-        if model_type != "dipole":
-            raise KeyError(model_type)
-        return _StandardModel
+    def get_class_by_type(cls, model_type: str) -> type:
+        return cls.get_plugins()[model_type]
+
+    @classmethod
+    def get_plugins(cls) -> dict[str, type]:
+        return {"dipole": _StandardModel, "registered": _RegisteredModel}
 
 
 class _AtomicModel:
@@ -106,179 +101,35 @@ class _ZBLModel:
         self.kwargs = kwargs
 
 
-def _factory(name: str):
-    def factory(data: dict) -> tuple[str, dict]:
-        return name, data
-
-    return factory
-
-
 class TestModelFactory(unittest.TestCase):
-    """Verify common routing and backend extension points."""
+    """Verify constructor injection and backend support through get_model."""
 
-    def test_composition_classes_are_required(self) -> None:
-        params = {
-            "descriptor_base": _DescriptorBase,
-            "fitting_base": _FittingBase,
-            "model_base": _BaseModel,
-            "backend_name": "test",
-            "atomic_model": _AtomicModel,
-            "pairtab_model": _PairTabModel,
-            "zbl_model": _ZBLModel,
-            "linear_atomic_model": _AtomicModel,
-            "inner_potential_model": _AtomicModel,
-        }
-        for name in (
-            "atomic_model",
-            "pairtab_model",
-            "zbl_model",
-            "linear_atomic_model",
-            "inner_potential_model",
-        ):
-            with self.subTest(name=name), self.assertRaisesRegex(TypeError, name):
-                BackendModelFactory(**{k: v for k, v in params.items() if k != name})
-
-    def test_injected_bridging_classes(self):
-        class Linear(_StandardModel):
-            pass
-
-        class Inner(_StandardModel):
-            pass
-
-        factory = BackendModelFactory(
-            descriptor_base=_DescriptorBase,
-            fitting_base=_FittingBase,
-            model_base=_BaseModel,
-            backend_name="test",
-            atomic_model=_AtomicModel,
-            pairtab_model=_PairTabModel,
-            zbl_model=_ZBLModel,
-            linear_atomic_model=Linear,
-            inner_potential_model=Inner,
-        )
-        descriptor = _Descriptor()
-        descriptor.precision = "float64"
-        learned = _AtomicModel(descriptor, None)
-        composed = factory.get_linear_atomic_model(
-            {
-                "type_map": ["H"],
-                "weights": "sum",
-                "models": [
-                    {"descriptor": {"type": "dpa4"}},
-                    {"type": "inner_potential"},
-                ],
-            },
-            descriptor_child_builder=lambda _: learned,
-        )
-        self.assertIsInstance(composed, Linear)
-        first, second = composed.kwargs["models"]
-        self.assertIs(first, learned)
-        self.assertIsInstance(second, Inner)
-
-    def test_standard_routes(self) -> None:
-        standard = _factory("standard")
-        spin = _factory("spin")
-        native_spin = _factory("native_spin")
-        zbl = _factory("zbl")
-
-        self.assertEqual(
-            get_model(
-                {},
-                base_model=_BaseModel,
-                standard_model_factory=standard,
-                spin_model_factory=spin,
-                native_spin_model_factory=native_spin,
-                zbl_model_factory=zbl,
-            )[0],
-            "standard",
-        )
-        self.assertEqual(
-            get_model(
-                {"spin": {}, "use_srtab": "table"},
-                base_model=_BaseModel,
-                standard_model_factory=standard,
-                spin_model_factory=spin,
-                native_spin_model_factory=native_spin,
-                zbl_model_factory=zbl,
-            )[0],
-            "spin",
-        )
-        self.assertEqual(
-            get_model(
-                {
-                    "spin": {"scheme": "native"},
-                    "use_srtab": "table",
-                },
-                base_model=_BaseModel,
-                standard_model_factory=standard,
-                spin_model_factory=spin,
-                native_spin_model_factory=native_spin,
-                zbl_model_factory=zbl,
-            )[0],
-            "native_spin",
-        )
-        self.assertEqual(
-            get_model(
-                {"use_srtab": "table"},
-                base_model=_BaseModel,
-                standard_model_factory=standard,
-                spin_model_factory=spin,
-                native_spin_model_factory=native_spin,
-                zbl_model_factory=zbl,
-            )[0],
-            "zbl",
-        )
-
-    def test_unsupported_standard_variant(self) -> None:
-        with self.assertRaisesRegex(
-            NotImplementedError, "Spin model is not implemented yet"
-        ):
-            get_model(
-                {"spin": {}},
-                base_model=_BaseModel,
-                standard_model_factory=_factory("standard"),
-            )
-
-    def test_unsupported_zbl_variant(self) -> None:
-        with self.assertRaisesRegex(
-            NotImplementedError, "ZBL model is not implemented yet"
-        ):
-            get_model(
-                {"use_srtab": "table"},
-                base_model=_BaseModel,
-                standard_model_factory=_factory("standard"),
-            )
-
-    def test_unsupported_native_spin_variant(self) -> None:
-        with self.assertRaisesRegex(
-            NotImplementedError, "Native spin model is not implemented yet"
-        ):
-            get_model(
-                {"spin": {"scheme": "native"}},
-                base_model=_BaseModel,
-                standard_model_factory=_factory("standard"),
-                spin_model_factory=_factory("spin"),
-            )
-
-    def test_explicit_factory_precedes_registry(self) -> None:
-        result = get_model(
-            {"type": "custom"},
-            base_model=_BaseModel,
-            standard_model_factory=_factory("standard"),
-            model_factories={"custom": _factory("custom")},
-        )
-        self.assertEqual(result[0], "custom")
+    factory = BackendModelFactory(
+        descriptor_base=_DescriptorBase,
+        fitting_base=_FittingBase,
+        model_base=_ModelBase,
+        backend_name="test",
+        atomic_model=_AtomicModel,
+        pairtab_model=_PairTabModel,
+        zbl_model=_ZBLModel,
+    )
 
     def test_registry_fallback(self) -> None:
         data = {"type": "registered"}
-        self.assertEqual(
-            get_model(
-                data,
-                base_model=_BaseModel,
-                standard_model_factory=_factory("standard"),
-            ),
-            ("registered", data),
-        )
+        self.assertEqual(self.factory.get_model(data), ("registered", data))
+
+    def test_unsupported_variants(self) -> None:
+        for data, reason in (
+            ({"spin": {}}, "Spin"),
+            ({"spin": {"scheme": "native"}}, "Native spin"),
+            ({"long_range": {"type": "latent_charge"}}, "long-range"),
+            ({"type": "linear_ener"}, "linear_ener"),
+        ):
+            with (
+                self.subTest(data=data),
+                self.assertRaisesRegex(NotImplementedError, reason),
+            ):
+                self.factory.get_model(data)
 
     def test_standard_construction_is_shared_and_non_mutating(self) -> None:
         data = {
@@ -289,22 +140,8 @@ class TestModelFactory(unittest.TestCase):
             "pair_exclude_types": [[0, 1]],
             "preset_out_bias": {"dipole": {"H": [0.0, 1.0, 2.0]}},
         }
-        expected = {
-            "type_map": ["O", "H"],
-            "descriptor": {"type": "descriptor", "custom": 3},
-            "fitting_net": {"type": "dipole", "custom": 5},
-            "atom_exclude_types": [1],
-            "pair_exclude_types": [[0, 1]],
-            "preset_out_bias": {"dipole": {"H": [0.0, 1.0, 2.0]}},
-        }
-        model = get_standard_model(
-            data,
-            descriptor_base=_DescriptorBase,
-            fitting_base=_FittingBase,
-            model_base=_StandardModelBase,
-            backend_name="test",
-        )
-
+        expected = copy.deepcopy(data)
+        model = self.factory.get_model(data)
         self.assertEqual(data, expected)
         self.assertEqual(model.kwargs["descriptor"].kwargs["ntypes"], 2)
         self.assertEqual(model.kwargs["descriptor"].kwargs["type_map"], ["O", "H"])
@@ -320,23 +157,19 @@ class TestModelFactory(unittest.TestCase):
     def test_model_level_type_embedding_is_rejected(self) -> None:
         """Cover the shared validation used by every dpmodel-driven backend."""
         with self.assertRaisesRegex(ValueError, "type_embedding is not at the model"):
-            get_standard_model(
+            self.factory.get_model(
                 {
                     "type_map": ["O", "H"],
                     "type_embedding": {},
                     "descriptor": {"type": "descriptor"},
                     "fitting_net": {"type": "dipole"},
-                },
-                descriptor_base=_DescriptorBase,
-                fitting_base=_FittingBase,
-                model_base=_StandardModelBase,
-                backend_name="test",
+                }
             )
 
     def test_zbl_rejects_non_energy_fitting(self) -> None:
         """ZBL construction accepts only an energy fitting network."""
         with self.assertRaisesRegex(ValueError, "Unknown fitting type dipole"):
-            get_zbl_model(
+            self.factory.get_model(
                 {
                     "type_map": ["O", "H"],
                     "descriptor": {"type": "descriptor"},
@@ -344,18 +177,12 @@ class TestModelFactory(unittest.TestCase):
                     "use_srtab": "table",
                     "sw_rmin": 0.2,
                     "sw_rmax": 4.0,
-                },
-                descriptor_base=_DescriptorBase,
-                fitting_base=_FittingBase,
-                atomic_model=_AtomicModel,
-                pairtab_model=_PairTabModel,
-                zbl_model=_ZBLModel,
-                backend_name="test",
+                }
             )
 
     def test_zbl_forwards_nondefault_softmin_and_descriptor_cutoff(self) -> None:
         """Preserve configured softmin values and normalized descriptor geometry."""
-        model = get_zbl_model(
+        model = self.factory.get_model(
             {
                 "type_map": ["O", "H"],
                 "descriptor": {"type": "descriptor"},
@@ -365,13 +192,7 @@ class TestModelFactory(unittest.TestCase):
                 "sw_rmax": 4.0,
                 "smin_alpha": 0.37,
                 "preset_out_bias": {"energy": [None, 1.0]},
-            },
-            descriptor_base=_DescriptorBase,
-            fitting_base=_FittingBase,
-            atomic_model=_AtomicModel,
-            pairtab_model=_PairTabModel,
-            zbl_model=_ZBLModel,
-            backend_name="test",
+            }
         )
 
         self.assertEqual(model.kwargs["smin_alpha"], 0.37)

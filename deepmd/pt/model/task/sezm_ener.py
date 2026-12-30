@@ -16,7 +16,7 @@ import torch
 from deepmd.dpmodel.fitting.dpa4_ener import (
     _with_default_trainable,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.pt.model.network.mlp import (
@@ -30,13 +30,17 @@ from deepmd.pt.model.task.fitting import (
 from deepmd.pt.model.task.invar_fitting import (
     InvarFitting,
 )
-from deepmd.pt.utils.env import (
-    DEFAULT_PRECISION,
-    DEVICE,
-    PRECISION_DICT,
-)
 from deepmd.pt.utils.utils import (
     to_numpy_array,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
+    DEFAULT_PRECISION,
+    PRECISION_DICT,
+)
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 from deepmd.utils.version import (
@@ -116,7 +120,7 @@ class CaseFiLMConditioner(torch.nn.Module):
                         self.code_dim,
                         2 * target_dim,
                         dtype=self.prec,
-                        device=DEVICE,
+                        device=env.DEVICE,
                     )
                 )
                 for target_dim in self.target_dims
@@ -128,7 +132,7 @@ class CaseFiLMConditioner(torch.nn.Module):
                 (len(self.target_dims),),
                 strength_init,
                 dtype=self.prec,
-                device=DEVICE,
+                device=env.DEVICE,
             )
         )
         self.adam_case_film_shift_strength_log = torch.nn.Parameter(
@@ -136,7 +140,7 @@ class CaseFiLMConditioner(torch.nn.Module):
                 (len(self.target_dims),),
                 strength_init,
                 dtype=self.prec,
-                device=DEVICE,
+                device=env.DEVICE,
             )
         )
 

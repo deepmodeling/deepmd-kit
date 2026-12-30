@@ -279,7 +279,7 @@ class InvarFitting(GeneralFitting):
             ``middle_output`` key.
         condition
             Conditions of the frames of the atoms (see
-            :class:`~deepmd.dpmodel.utils.expert_route.ExpertCondition`),
+            :class:`~deepmd.dpmodel.nn.expert_route.ExpertCondition`),
             which an MoE fitting reads.
 
         """

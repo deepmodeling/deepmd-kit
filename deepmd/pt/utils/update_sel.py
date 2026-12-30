@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
+from deepmd.dpmodel.neighbor.selection import (
+    BaseUpdateSel,
+)
 from deepmd.pt.utils.neighbor_stat import (
     NeighborStat,
-)
-from deepmd.utils.update_sel import (
-    BaseUpdateSel,
 )
 
 

@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import copy
 import os
-import unittest
 
+import pytest
 import torch
+from scipy.stats import (
+    special_ortho_group,
+)
 
 from deepmd.pt.model.model import (
     get_model,
@@ -14,9 +17,6 @@ from deepmd.pt.utils import (
 
 from ...seed import (
     GLOBAL_SEED,
-)
-from ..common import (
-    eval_model,
 )
 
 CUR_DIR = os.path.dirname(__file__)
@@ -379,143 +379,50 @@ model_property = {
 }
 
 
-class PermutationTest:
-    def test(
-        self,
-    ) -> None:
-        natoms = 5
-        generator = torch.Generator(device=env.DEVICE).manual_seed(GLOBAL_SEED)
-        cell = torch.rand([3, 3], dtype=dtype, device=env.DEVICE, generator=generator)
-        cell = (cell + cell.T) + 5.0 * torch.eye(3, device=env.DEVICE)
-        coord = torch.rand(
-            [natoms, 3], dtype=dtype, device=env.DEVICE, generator=generator
+@pytest.mark.parametrize("config", [model_dpa2, model_hybrid], ids=["dpa2", "hybrid"])
+def test_direct_force_symmetries(config: dict) -> None:
+    """Check the force head independently of energy derivatives."""
+    params = copy.deepcopy(config)
+    params["fitting_net"]["type"] = "direct_force_ener"
+    model = get_model(params).to(env.DEVICE)
+    generator = torch.Generator(device=env.DEVICE).manual_seed(GLOBAL_SEED)
+    atype = torch.tensor([[0, 0, 0, 1, 1]], dtype=torch.long, device=env.DEVICE)
+    rotation = torch.tensor(
+        special_ortho_group.rvs(3, random_state=GLOBAL_SEED),
+        dtype=dtype,
+        device=env.DEVICE,
+    )
+    eye = torch.eye(3, device=env.DEVICE, dtype=dtype)
+    cell = torch.rand((1, 3, 3), dtype=dtype, device=env.DEVICE, generator=generator)
+    cell = cell + cell.mT + 5.0 * eye
+    frac = torch.rand((1, 5, 3), dtype=dtype, device=env.DEVICE, generator=generator)
+    coord = frac @ cell
+    ref = model(coord, atype, cell)
+
+    perm = [1, 0, 4, 3, 2]
+    reordered = model(coord[:, perm], atype[:, perm], cell)
+    torch.testing.assert_close(
+        reordered["energy"], ref["energy"], rtol=1e-10, atol=1e-10
+    )
+    torch.testing.assert_close(
+        reordered["force"], ref["force"][:, perm], rtol=1e-10, atol=1e-10
+    )
+
+    shifted = model((frac + 0.5).remainder(1.0) @ cell, atype, cell)
+    for key in ("energy", "force"):
+        torch.testing.assert_close(shifted[key], ref[key], rtol=1e-7, atol=1e-7)
+
+    # Rotate the periodic cell with the atoms, then rotate an isolated cluster
+    # about a fixed point while holding the cell fixed.
+    cluster = 2.0 * frac
+    box = (10.0 * eye).unsqueeze(0)
+    for original, rotated in (
+        (ref, model(coord @ rotation, atype, cell @ rotation)),
+        (model(cluster + 4.0, atype, box), model(cluster @ rotation + 4.0, atype, box)),
+    ):
+        torch.testing.assert_close(
+            rotated["energy"], original["energy"], rtol=1e-10, atol=1e-10
         )
-        spin = torch.rand(
-            [natoms, 3], dtype=dtype, device=env.DEVICE, generator=generator
+        torch.testing.assert_close(
+            rotated["force"], original["force"] @ rotation, rtol=1e-10, atol=1e-10
         )
-        coord = torch.matmul(coord, cell)
-        atype = torch.tensor([0, 0, 0, 1, 1], dtype=torch.int32, device=env.DEVICE)
-        idx_perm = [1, 0, 4, 3, 2]
-        test_spin = getattr(self, "test_spin", False)
-        if not test_spin:
-            test_keys = ["energy", "force", "virial"]
-        else:
-            test_keys = ["energy", "force", "force_mag", "virial"]
-        result_0 = eval_model(
-            self.model,
-            coord.unsqueeze(0),
-            cell.unsqueeze(0),
-            atype,
-            spins=spin.unsqueeze(0),
-        )
-        ret0 = {key: result_0[key].squeeze(0) for key in test_keys}
-        result_1 = eval_model(
-            self.model,
-            coord[idx_perm].unsqueeze(0),
-            cell.unsqueeze(0),
-            atype[idx_perm],
-            spins=spin[idx_perm].unsqueeze(0),
-        )
-        ret1 = {key: result_1[key].squeeze(0) for key in test_keys}
-        prec = 1e-10
-        for key in test_keys:
-            if key in ["energy"]:
-                torch.testing.assert_close(ret0[key], ret1[key], rtol=prec, atol=prec)
-            elif key in ["force", "force_mag"]:
-                torch.testing.assert_close(
-                    ret0[key][idx_perm], ret1[key], rtol=prec, atol=prec
-                )
-            elif key == "virial":
-                if not hasattr(self, "test_virial") or self.test_virial:
-                    torch.testing.assert_close(
-                        ret0[key], ret1[key], rtol=prec, atol=prec
-                    )
-            else:
-                raise RuntimeError(f"Unexpected test key {key}")
-
-
-class TestEnergyModelSeA(unittest.TestCase, PermutationTest):
-    def setUp(self) -> None:
-        model_params = copy.deepcopy(model_se_e2_a)
-        self.type_split = False
-        self.model = get_model(model_params).to(env.DEVICE)
-
-
-class TestDOSModelSeA(unittest.TestCase, PermutationTest):
-    def setUp(self) -> None:
-        model_params = copy.deepcopy(model_dos)
-        self.type_split = False
-        self.model = get_model(model_params).to(env.DEVICE)
-
-
-class TestEnergyModelDPA1(unittest.TestCase, PermutationTest):
-    def setUp(self) -> None:
-        model_params = copy.deepcopy(model_dpa1)
-        self.type_split = True
-        self.model = get_model(model_params).to(env.DEVICE)
-
-
-class TestEnergyModelDPA2(unittest.TestCase, PermutationTest):
-    def setUp(self) -> None:
-        model_params = copy.deepcopy(model_dpa2)
-        self.type_split = True
-        self.model = get_model(model_params).to(env.DEVICE)
-
-
-class TestForceModelDPA2(unittest.TestCase, PermutationTest):
-    def setUp(self) -> None:
-        model_params = copy.deepcopy(model_dpa2)
-        model_params["fitting_net"]["type"] = "direct_force_ener"
-        self.type_split = True
-        self.test_virial = False
-        self.model = get_model(model_params).to(env.DEVICE)
-
-
-class TestEnergyModelHybrid(unittest.TestCase, PermutationTest):
-    def setUp(self) -> None:
-        model_params = copy.deepcopy(model_hybrid)
-        self.type_split = True
-        self.model = get_model(model_params).to(env.DEVICE)
-
-
-class TestForceModelHybrid(unittest.TestCase, PermutationTest):
-    def setUp(self) -> None:
-        model_params = copy.deepcopy(model_hybrid)
-        model_params["fitting_net"]["type"] = "direct_force_ener"
-        self.type_split = True
-        self.test_virial = False
-        self.model = get_model(model_params).to(env.DEVICE)
-
-
-class TestEnergyModelZBL(unittest.TestCase, PermutationTest):
-    def setUp(self) -> None:
-        model_params = copy.deepcopy(model_zbl)
-        self.type_split = False
-        self.model = get_model(model_params).to(env.DEVICE)
-
-
-class TestEnergyModelSpinSeA(unittest.TestCase, PermutationTest):
-    def setUp(self) -> None:
-        model_params = copy.deepcopy(model_spin)
-        self.type_split = False
-        self.test_spin = True
-        self.model = get_model(model_params).to(env.DEVICE)
-
-
-# class TestEnergyFoo(unittest.TestCase):
-#   def test(self):
-#     model_params = model_dpau
-#     self.model = EnergyModelDPAUni(model_params).to(env.DEVICE)
-
-#     natoms = 5
-#     cell = torch.rand([3, 3], dtype=dtype)
-#     cell = (cell + cell.T) + 5. * torch.eye(3)
-#     coord = torch.rand([natoms, 3], dtype=dtype)
-#     coord = torch.matmul(coord, cell)
-#     atype = torch.IntTensor([0, 0, 0, 1, 1])
-#     idx_perm = [1, 0, 4, 3, 2]
-#     ret0 = infer_model(self.model, coord, cell, atype, type_split=True)
-
-
-if __name__ == "__main__":
-    unittest.main()

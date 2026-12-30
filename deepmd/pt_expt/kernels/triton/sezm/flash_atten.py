@@ -108,6 +108,10 @@ from .tile_configs import (
     flash_bwd_block_config,
     flash_bwd_edge_config,
 )
+from .wigner_packed import (
+    dense_transposed_to_packed,
+    packed_to_dense_transposed,
+)
 
 __all__ = [
     "FLASH_ATTEN_TRITON_AVAILABLE",
@@ -170,6 +174,8 @@ def flash_atten_aggregate_reference(
         ``C_wide = F * Cf``.
     """
     n_edge, n_focus, reduced_dim, focus_dim = x_local.shape
+    if wigner_dt.dim() == 2:
+        wigner_dt = packed_to_dense_transposed(wigner_dt, int(lmax))
     dim = (int(lmax) + 1) ** 2
     c_wide = n_focus * focus_dim
     head_dim = focus_dim // int(n_head)
@@ -209,6 +215,9 @@ def _flash_atten_backward_reference(
     Returns ``(grad_x_local, grad_wigner, grad_alpha)``.
     """
     n_edge, n_focus, reduced_dim, focus_dim = x_local.shape
+    packed = wigner_dt.dim() == 2
+    if packed:
+        wigner_dt = packed_to_dense_transposed(wigner_dt, int(lmax))
     dim = (int(lmax) + 1) ** 2
     c_wide = n_focus * focus_dim
     head_dim = focus_dim // int(n_head)
@@ -242,6 +251,8 @@ def _flash_atten_backward_reference(
     grad_block.index_copy_(2, coeff, grad_dt_from_m)
     grad_wigner = torch.zeros_like(wigner_dt)
     grad_wigner[:, :dim, :dim] = grad_block
+    if packed:
+        grad_wigner = dense_transposed_to_packed(grad_wigner, int(lmax))
     return grad_x_local.contiguous(), grad_wigner, grad_alpha
 
 
@@ -259,7 +270,14 @@ if FLASH_ATTEN_TRITON_AVAILABLE:
         column_stride,
         PACKED: tl.constexpr,
     ):
-        """Map a structural Wigner entry to dense or packed storage."""
+        """Map a structural Wigner entry to dense or packed storage.
+
+        The packing rule is documented in :mod:`.wigner_packed`. The copy in
+        :mod:`.so2_value_path` must stay identical: Triton resolves a kernel's
+        globals from its own module, and Inductor rebuilds that namespace when
+        it precompiles a kernel for a frozen archive, so neither module can
+        import the other's helper.
+        """
         if PACKED:
             return packed_index * column_stride
         return output_row * row_stride + input_row * column_stride

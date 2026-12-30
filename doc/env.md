@@ -34,11 +34,38 @@ See [How to control the parallelism of a job](./troubleshooting/howtoset_num_nod
 
 ## Python interface only
 
+:::{envvar} TORCH_CPP_LOG_LEVEL
+
+**Choices**: `INFO`, `WARNING`, `ERROR`, `FATAL`; **Default**: `ERROR`
+
+{{ pytorch_icon }} Minimum severity of PyTorch C++ log messages. DeePMD-kit sets
+this default before importing PyTorch, suppressing recoverable CUDA allocator
+retry warnings and other C++ INFO/WARNING messages. C++ errors, Python warnings,
+DeePMD-kit logs, and out-of-memory exceptions retain their usual behavior.
+An explicitly set value takes precedence. PyTorch reads this setting during
+initialization, so the default applies when DeePMD-kit is imported before PyTorch.
+:::
+
 :::{envvar} DP_INTERFACE_PREC
 
 **Choices**: `high`, `low`; **Default**: `high`
 
 Control high (double) or low (float) precision of training.
+:::
+
+:::{envvar} DP_CUDA_TRAIN
+
+**Choices**: `0`, `1`, `2`. **Default**: `0`
+
+{{ pytorch_icon }} Select CUDA training acceleration for `dp --pt-expt train`.
+
+- `0` disables CUDA training optimizations.
+- `1` enables individual CUDA operators.
+- `2` selects fused training when supported and otherwise uses individual operators.
+
+Unsupported model architectures automatically use individual operators or
+standard training. For mixed precision, set {ref}`training.enable_amp <training/enable_amp>`
+to `"bf16"` (compute capability 8.0 or higher) or `"fp16"` (7.0 or higher).
 :::
 
 :::{envvar} DP_AUTO_PARALLELIZATION
@@ -59,26 +86,28 @@ Control high (double) or low (float) precision of training.
 
 **Default**: `1024` on CPUs; automatically sized on GPUs
 
-Inference batch size, calculated by multiplying the number of frames with the number of atoms.
-Setting this variable disables automatic growth; out-of-memory errors can still
-reduce the batch size.
+The inference batch size is the number of frames times the number of atoms per
+frame. A positive value sets the initial atom budget and disables automatic
+growth. An out-of-memory error can still reduce the batch to as few as one frame.
 
-On GPUs, automatic sizing grows successful full batches exponentially and reuses
-that atom budget across systems. An out-of-memory error halves the actual
-attempted batch size and retries the same input. Growth beyond the failed size
-is retried after two successful full batches; repeated recovery probes
-increase the interval to four, then eight batches. This short, bounded delay
-favors recovering larger batches when subsequent input needs less memory, at
-the cost of occasional OOM retries even on a steady workload. Short final
-batches neither shrink the learned budget nor trigger growth.
+On GPUs, automatic sizing grows successful full batches when memory permits.
+After an out-of-memory error, inference retries the same input at a smaller
+batch size, preferring a size that has already succeeded. Repeated failures
+increase the interval between attempts to grow again. Short final batches
+do not trigger growth.
 
-This policy applies to both `dp test` and full validation, without profiling CUDA
-allocator state on successful inference. It does not search for an exact maximum
-or guarantee the throughput-optimal batch size. Explicitly setting a positive
-`DP_INFER_BATCH_SIZE` disables growth, including these recovery probes.
-Hook-based feature extraction that retries the whole input defers recovery
-probes until a complete evaluation succeeds, so a known OOM cannot cause an
-endless restart of that input.
+This setting applies to `dp test` and full validation. Feature extraction that
+retries an entire input defers recovery probes until the evaluation succeeds.
+:::
+
+:::{envvar} DP_TEST_CHUNK_ATOMS
+
+**Default**: `1000000`
+
+Set the host-side work budget per `dp test` chunk. Each frame counts by its
+largest field extent in atoms, grid points or Hessian entries. A Cartesian
+Hessian for `N` atoms counts as `(3N)²` entries. Each chunk holds at least
+one frame.
 :::
 
 :::{envvar} DP_NEIGHBOR_STAT_BATCH_SIZE

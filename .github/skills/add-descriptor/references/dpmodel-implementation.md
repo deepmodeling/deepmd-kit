@@ -51,13 +51,13 @@ def __getitem__(self, key):
 
 ## Key utilities
 
-| Utility             | Import from                         | Purpose                        |
-| ------------------- | ----------------------------------- | ------------------------------ |
-| `EnvMat`            | `deepmd.dpmodel.utils.env_mat`      | Environment matrix computation |
-| `EmbeddingNet`      | `deepmd.dpmodel.utils.network`      | Embedding neural network       |
-| `NetworkCollection` | `deepmd.dpmodel.utils.network`      | Manages type-indexed networks  |
-| `PairExcludeMask`   | `deepmd.dpmodel.utils.exclude_mask` | Type exclusion pairs           |
-| `EnvMatStatSe`      | `deepmd.dpmodel.utils.env_mat_stat` | Statistics computation         |
+| Utility             | Import from                          | Purpose                        |
+| ------------------- | ------------------------------------ | ------------------------------ |
+| `EnvMat`            | `deepmd.dpmodel.neighbor.env_mat`    | Environment matrix computation |
+| `EmbeddingNet`      | `deepmd.dpmodel.nn.network`          | Embedding neural network       |
+| `NetworkCollection` | `deepmd.dpmodel.nn.network`          | Manages type-indexed networks  |
+| `PairExcludeMask`   | `deepmd.dpmodel.neighbor.exclusions` | Type exclusion pairs           |
+| `EnvMatStatSe`      | `deepmd.dpmodel.stats.env_mat`       | Statistics computation         |
 
 ## Array API compatibility (CRITICAL)
 

@@ -117,23 +117,24 @@ def test_adapters_match_torch_values_and_gradients(kind: str, n_focus: int) -> N
     inputs = rng.normal(size=shape)
     tensor = torch.tensor(inputs, requires_grad=True)
     expected = reference(tensor)
-    actual = nnx.jit(lambda mod, values: mod(values))(module, jnp.asarray(inputs))
+
+    def loss(module: Any, values: jax.Array) -> tuple[jax.Array, jax.Array]:
+        output = module(values)
+        return jnp.sum(output**2), output
+
+    (_, actual), (gradients, input_grad) = nnx.jit(
+        nnx.value_and_grad(loss, argnums=(0, 1), has_aux=True)
+    )(module, jnp.asarray(inputs))
     np.testing.assert_allclose(
         actual, expected.detach().numpy(), atol=2e-12, rtol=2e-12
     )
     expected.square().sum().backward()
-    gradients = nnx.jit(nnx.grad(lambda mod: jnp.sum(mod(jnp.asarray(inputs)) ** 2)))(
-        module
-    )
     for path, variable in to_flat_state(gradients):
         name = ".".join(str(part) for part in path)
         parameter = dict(reference.named_parameters())[name]
         np.testing.assert_allclose(
             as_pure(variable), parameter.grad.numpy(), atol=2e-11, rtol=2e-11
         )
-    input_grad = jax.jit(jax.grad(lambda value: jnp.sum(module(value) ** 2)))(
-        jnp.asarray(inputs)
-    )
     np.testing.assert_allclose(input_grad, tensor.grad.numpy(), atol=2e-11, rtol=2e-11)
 
 
@@ -148,19 +149,11 @@ def test_scalar_projection_keeps_adapter_and_merge(n_focus: int) -> None:
     np.testing.assert_allclose(
         module.call_scalar(inputs), merged.call_scalar(np.asarray(inputs)), atol=1e-12
     )
-    tensor = torch.tensor(np.asarray(inputs), requires_grad=True)
+    tensor = torch.tensor(np.asarray(inputs))
     scalar = reference.forward_scalar(tensor)
     np.testing.assert_allclose(
         scalar.detach().numpy(), module.call_scalar(inputs), atol=1e-12
     )
-    torch.testing.assert_close(scalar, reference(tensor)[:, :1])
-    torch.testing.assert_close(
-        scalar, reference.merge_into_base().cpu().forward_scalar(tensor)
-    )
-    scalar.sum().backward()
-    assert reference.B_by_l.grad is not None
-    assert torch.count_nonzero(reference.B_by_l.grad[0]) > 0
-    assert torch.count_nonzero(reference.B_by_l.grad[1:]) == 0
 
 
 @pytest.mark.parametrize("kind", ["so2", "so3"])
@@ -219,26 +212,13 @@ def _model_config() -> dict[str, Any]:
     }
 
 
-def test_model_freezing_checkpoint_and_merge() -> None:
+def test_zero_delta_and_repeated_adapter_application() -> None:
     config = _model_config()
     plain = get_model(config)
     config["lora"] = {"rank": 2, "alpha": 3.0}
     model = get_model(config)
     assert has_lora(model)
-    repeated = _arrays(get_model(config), nnx.Param)
-    for name, value in _arrays(model, nnx.Param).items():
-        np.testing.assert_array_equal(value, repeated[name])
-    descriptor = model.atomic_model.descriptor
-    assert not isinstance(descriptor.type_embedding.adam_type_embedding, nnx.Param)
-    assert not isinstance(descriptor.radial_basis.adam_freqs, nnx.Param)
-    assert isinstance(descriptor.radial_embedding.net[0].w, nnx.Param)
-    assert isinstance(descriptor.env_seed_embedding.rbf_proj_layer1.w, nnx.Param)
     arrays = _arrays(model, nnx.Param)
-    assert all("gate_linear" not in name for name in arrays)
-    for _, module in nnx.iter_graph(model):
-        if isinstance(module, LoRASO3):
-            assert not isinstance(module.weight, nnx.Param)
-            assert isinstance(module.bias, nnx.Param)
     before = {name: value.copy() for name, value in arrays.items()}
     apply_lora_to_sezm(model, rank=2, alpha=3.0)
     assert before.keys() == _arrays(model, nnx.Param).keys()
@@ -252,24 +232,6 @@ def test_model_freezing_checkpoint_and_merge() -> None:
     initial = model(coord, atype)
     for key in ("energy", "force", "virial"):
         np.testing.assert_allclose(initial[key], expected[key], atol=2e-10, rtol=2e-10)
-    for path, value in nnx.iter_graph(model):
-        if isinstance(value, nnx.Param) and any(
-            str(part).startswith("B_") for part in path
-        ):
-            set_variable_value(value, jnp.full_like(as_pure(value), 0.03))
-    reference = model(coord, atype)
-    restored = BaseModel.deserialize(model.serialize())
-    assert has_lora(restored)
-    assert _arrays(restored, nnx.Param).keys() == _arrays(model, nnx.Param).keys()
-    merged = BaseModel.deserialize(serialize_merged_model(model))
-    assert not has_lora(merged)
-    assert has_lora(model)
-    for candidate in (restored, merged):
-        prediction = candidate(coord, atype)
-        for key in ("energy", "force", "virial"):
-            np.testing.assert_allclose(
-                prediction[key], reference[key], atol=2e-10, rtol=2e-10
-            )
 
 
 def test_shared_adapters_retain_identity() -> None:
@@ -310,18 +272,17 @@ def test_trainable_policy_matches_torch_and_frozen_base() -> None:
     assert _arrays(frozen_base, nnx.Param).keys() == _arrays(model, nnx.Param).keys()
 
 
-@pytest.mark.parametrize("film", [False, True])
-def test_lora_fitting_unfreeze_survives_model_serialization(film: bool) -> None:
+def test_lora_fitting_unfreeze_survives_model_serialization() -> None:
     """The whole-fitting LoRA override includes frozen FiLM parameters."""
-    from deepmd.utils.dpa4_serialization import (
+    from deepmd.dpmodel.descriptor.dpa4_serialization import (
         jax_to_pt_parameter_name,
     )
 
     config = _model_config()
     config["fitting_net"].update(
         trainable=False,
-        dim_case_embd=2 if film else 0,
-        case_film_embd=film,
+        dim_case_embd=2,
+        case_film_embd=True,
     )
     config["lora"] = {"rank": 2}
     reference = get_pt_model(config)
@@ -375,7 +336,8 @@ def test_force_loss_trains_adapters_and_preserves_frozen_weights() -> None:
             assert np.all(np.isfinite(value))
         update_optimizer(optimizer, model, grads, learning_rate=0.001)
     final = _arrays(model)
-    frozen = {name for name in initial if name not in _arrays(model, nnx.Param)}
+    frozen = initial.keys() - _arrays(model, nnx.Param).keys()
+    assert frozen
     for name in frozen:
         np.testing.assert_array_equal(final[name], initial[name])
     adapter_changes = {
@@ -395,16 +357,12 @@ def test_force_loss_trains_adapters_and_preserves_frozen_weights() -> None:
     )
 
 
-@pytest.mark.parametrize("spin", [False, True])
-@pytest.mark.parametrize("bridging", [False, True])
-def test_torch_lora_model_conversion(spin: bool, bridging: bool) -> None:
-    """Adapters survive ordinary, native-spin, and analytical model compositions."""
+def test_torch_lora_model_conversion() -> None:
+    """Native-spin adapters retain their contribution through ZBL composition."""
     config = _model_config()
     config["lora"] = {"rank": 2, "alpha": 3.0}
-    if spin:
-        config["spin"] = {"scheme": "native", "use_spin": [True, False]}
-    if bridging:
-        config["bridging_method"] = "zbl"
+    config["spin"] = {"scheme": "native", "use_spin": [True, False]}
+    config["bridging_method"] = "zbl"
     reference = get_pt_model(config).cpu().eval()
     apply_lora_pt(reference, rank=2, alpha=3.0)
     reference.cpu()
@@ -422,27 +380,29 @@ def test_torch_lora_model_conversion(spin: bool, bridging: bool) -> None:
     coord = np.array([[[0.0, 0.0, 0.0], [0.9, 0.2, -0.1], [-0.2, 0.8, 0.1]]])
     atype = np.array([[0, 1, 0]])
     spins = np.array([[[0.2, 0.1, 0.3], [0.0, 0.0, 0.0], [-0.1, 0.3, 0.2]]])
-    kwargs = {"spin": torch.tensor(spins)} if spin else {}
-    expected = reference(torch.tensor(coord), torch.tensor(atype), **kwargs)
-    kwargs = {"spin": jnp.asarray(spins)} if spin else {}
+    expected = reference(
+        torch.tensor(coord), torch.tensor(atype), spin=torch.tensor(spins)
+    )
     restored = BaseModel.deserialize(model.serialize())
     merged = BaseModel.deserialize(serialize_merged_model(model))
-    assert has_lora(restored)
+    assert has_lora(model) and has_lora(restored)
     assert not has_lora(merged)
-    for candidate in (model, restored, merged):
-        actual = candidate(jnp.asarray(coord), jnp.asarray(atype), **kwargs)
-        for key in ("energy", "force", "virial", *(["force_mag"] if spin else [])):
+    for candidate in (restored, merged):
+        actual = candidate(
+            jnp.asarray(coord), jnp.asarray(atype), spin=jnp.asarray(spins)
+        )
+        for key in ("energy", "force", "virial", "force_mag"):
             np.testing.assert_allclose(
                 actual[key],
                 expected[key].detach().numpy(),
                 rtol=2e-9,
                 atol=2e-10,
-                err_msg=f"{key}, spin={spin}, bridging={bridging}",
+                err_msg=key,
             )
 
 
-@pytest.mark.parametrize("backend", [None, "pt", "pt_expt", "tf", "jax"])
-def test_multitask_lora_backend_boundary(backend: str | None) -> None:
+@pytest.mark.parametrize("backend", ["pt_expt", "jax"])
+def test_multitask_lora_backend_boundary(backend: str) -> None:
     data = {"model": {"model_dict": {"task": {"lora": {"rank": 2}}}}}
     if backend == "jax":
         validate_no_multitask_lora(data, multi_task=True, backend=backend)

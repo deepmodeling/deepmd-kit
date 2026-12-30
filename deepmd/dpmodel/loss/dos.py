@@ -5,6 +5,9 @@ from typing import (
 
 import array_api_compat
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -12,11 +15,9 @@ from deepmd.dpmodel.loss.loss import (
     Loss,
 )
 from deepmd.dpmodel.loss.reduction import (
-    masked_atom_mean,
-    masked_global_rmse,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
+    has_labels,
+    label_frames,
+    tensor_mse,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -129,103 +130,40 @@ class DOSLoss(Loss):
         The cumulative terms use :math:`C_k=\sum_{q\le k}D_q`; local terms
         are averaged only over real atoms when a mask is present.
         """
-        # Get array namespace from any available tensor
-        first_key = next(iter(model_dict))
-        xp = array_api_compat.array_namespace(model_dict[first_key])
-
-        coef = learning_rate / self.starter_learning_rate
-        pref_dos = (
-            self.limit_pref_dos + (self.start_pref_dos - self.limit_pref_dos) * coef
-        )
-        pref_cdf = (
-            self.limit_pref_cdf + (self.start_pref_cdf - self.limit_pref_cdf) * coef
-        )
-        pref_ados = (
-            self.limit_pref_ados + (self.start_pref_ados - self.limit_pref_ados) * coef
-        )
-        pref_acdf = (
-            self.limit_pref_acdf + (self.start_pref_acdf - self.limit_pref_acdf) * coef
-        )
-
+        ratio = learning_rate / self.starter_learning_rate
         loss = 0
         more_loss = {}
-
-        if self.has_ados and "atom_dos" in model_dict and "atom_dos" in label_dict:
-            find_local = label_dict.get("find_atom_dos", 0.0)
-            pref_ados = pref_ados * find_local
-            local_pred = xp.reshape(model_dict["atom_dos"], (-1, natoms, self.numb_dos))
-            local_label = xp.reshape(
-                label_dict["atom_dos"], (-1, natoms, self.numb_dos)
+        for term, atomic, cumulative in (
+            ("ados", True, False),
+            ("acdf", True, True),
+            ("dos", False, False),
+            ("cdf", False, True),
+        ):
+            if not getattr(self, f"has_{term}"):
+                continue
+            key = "atom_dos" if atomic else "dos"
+            if key not in model_dict or key not in label_dict:
+                continue
+            frames = label_frames(label_dict, key)
+            mse, rmse = tensor_mse(
+                model_dict[key],
+                label_dict[key],
+                self.numb_dos,
+                natoms,
+                model_dict.get("mask"),
+                frames,
+                atomic=atomic,
+                cumulative=cumulative,
             )
-            diff3d = local_pred - local_label  # [nf, natoms, numb_dos]
-            if "mask" in model_dict:
-                # Idiom 1 (per-atom masked mean, ncomp=numb_dos).
-                maskf = xp.astype(model_dict["mask"], diff3d.dtype)  # [nf, natoms]
-                l2_local_loss_dos = masked_atom_mean(
-                    xp.square(diff3d), maskf, self.numb_dos
-                )
-            else:
-                l2_local_loss_dos = xp.mean(xp.square(diff3d))
-            loss += pref_ados * l2_local_loss_dos
-            more_loss["rmse_local_dos"] = self.display_if_exist(
-                xp.sqrt(l2_local_loss_dos), find_local
+            limit = getattr(self, f"limit_pref_{term}")
+            start = getattr(self, f"start_pref_{term}")
+            loss += (limit + (start - limit) * ratio) * mse
+            scope = "local" if atomic else "global"
+            metric = "cdf" if cumulative else "dos"
+            more_loss[f"rmse_{scope}_{metric}"] = self.display_if_exist(
+                rmse, has_labels(frames)
             )
-
-        if self.has_acdf and "atom_dos" in model_dict and "atom_dos" in label_dict:
-            find_local = label_dict.get("find_atom_dos", 0.0)
-            pref_acdf = pref_acdf * find_local
-            local_pred_cdf = xp.cumulative_sum(
-                xp.reshape(model_dict["atom_dos"], (-1, natoms, self.numb_dos)),
-                axis=-1,
-            )
-            local_label_cdf = xp.cumulative_sum(
-                xp.reshape(label_dict["atom_dos"], (-1, natoms, self.numb_dos)),
-                axis=-1,
-            )
-            diff3d = local_pred_cdf - local_label_cdf  # [nf, natoms, numb_dos]
-            if "mask" in model_dict:
-                # Idiom 1 (per-atom masked mean, ncomp=numb_dos).
-                maskf = xp.astype(model_dict["mask"], diff3d.dtype)  # [nf, natoms]
-                l2_local_loss_cdf = masked_atom_mean(
-                    xp.square(diff3d), maskf, self.numb_dos
-                )
-            else:
-                l2_local_loss_cdf = xp.mean(xp.square(diff3d))
-            loss += pref_acdf * l2_local_loss_cdf
-            more_loss["rmse_local_cdf"] = self.display_if_exist(
-                xp.sqrt(l2_local_loss_cdf), find_local
-            )
-
-        if self.has_dos and "dos" in model_dict and "dos" in label_dict:
-            find_global = label_dict.get("find_dos", 0.0)
-            pref_dos = pref_dos * find_global
-            global_pred = xp.reshape(model_dict["dos"], (-1, self.numb_dos))
-            global_label = xp.reshape(label_dict["dos"], (-1, self.numb_dos))
-            diff = global_pred - global_label
-            # idiom 3: global dos is already padding-invariant; plain mean suffices
-            l2_global_loss_dos = xp.mean(xp.square(diff))
-            loss += pref_dos * l2_global_loss_dos
-            more_loss["rmse_global_dos"] = self.display_if_exist(
-                masked_global_rmse(diff, model_dict.get("mask"), natoms), find_global
-            )
-
-        if self.has_cdf and "dos" in model_dict and "dos" in label_dict:
-            find_global = label_dict.get("find_dos", 0.0)
-            pref_cdf = pref_cdf * find_global
-            global_pred_cdf = xp.cumulative_sum(
-                xp.reshape(model_dict["dos"], (-1, self.numb_dos)), axis=-1
-            )
-            global_label_cdf = xp.cumulative_sum(
-                xp.reshape(label_dict["dos"], (-1, self.numb_dos)), axis=-1
-            )
-            diff = global_pred_cdf - global_label_cdf
-            # idiom 3: global cdf is already padding-invariant; plain mean suffices
-            l2_global_loss_cdf = xp.mean(xp.square(diff))
-            loss += pref_cdf * l2_global_loss_cdf
-            more_loss["rmse_global_cdf"] = self.display_if_exist(
-                masked_global_rmse(diff, model_dict.get("mask"), natoms), find_global
-            )
-
+        xp = array_api_compat.array_namespace(next(iter(model_dict.values())))
         more_loss["rmse"] = xp.sqrt(loss)
         return loss, more_loss
 
@@ -243,6 +181,15 @@ class DOSLoss(Loss):
             if enabled
         )
         return ("rmse", *names)
+
+    @property
+    def metric_labels(self) -> dict[str, tuple[str, ...]]:
+        """DOS and its cumulative distribution share the same labels."""
+        return {
+            name: ("atom_dos",) if name.startswith("rmse_local_") else ("dos",)
+            for name in self.training_metric_names
+            if name != "rmse"
+        }
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:

@@ -35,41 +35,27 @@ class DeepProperty(DeepEval):
         Keyword arguments.
     """
 
-    def output_def(self) -> ModelOutputDef:
-        """
-        Get the output definition of this model.
-        But in property_fitting, the output definition is not known until the model is loaded.
-        So we need to rewrite the output definition after the model is loaded.
-        See detail in change_output_def.
-        """
-        pass
+    def __init__(self, model_file: str, *args: Any, **kwargs: Any) -> None:
+        # The fitted quantity and its width become available at model load.
+        self._output_def = ModelOutputDef(FittingOutputDef([]))
+        super().__init__(model_file, *args, **kwargs)
+        field = OutputVariableDef(
+            self.get_var_name(),
+            shape=[self.get_task_dim()],
+            reducible=True,
+            intensive=self.get_intensive(),
+        )
+        self._output_def = ModelOutputDef(FittingOutputDef([field]))
+        self.deep_eval.output_def = self._output_def
+        self.deep_eval._OUTDEF_DP2BACKEND = {
+            source: target
+            for source, (target, _) in self._output_def.public_keys("property").items()
+        }
 
-    def change_output_def(self) -> None:
-        """
-        Change the output definition of this model.
-        In property_fitting, the output definition is known after the model is loaded.
-        We need to rewrite the output definition and related information.
-        """
-        self.output_def = ModelOutputDef(
-            FittingOutputDef(
-                [
-                    OutputVariableDef(
-                        self.get_var_name(),
-                        shape=[self.get_task_dim()],
-                        reducible=True,
-                        atomic=True,
-                        intensive=self.get_intensive(),
-                    ),
-                ]
-            )
-        )
-        self.deep_eval.output_def = self.output_def
-        self.deep_eval._OUTDEF_DP2BACKEND[self.get_var_name()] = (
-            f"atom_{self.get_var_name()}"
-        )
-        self.deep_eval._OUTDEF_DP2BACKEND[f"{self.get_var_name()}_redu"] = (
-            self.get_var_name()
-        )
+    @property
+    def output_def(self) -> ModelOutputDef:
+        """Output definitions for the selected property head."""
+        return self._output_def
 
     @property
     def task_dim(self) -> int:
@@ -115,7 +101,6 @@ class DeepProperty(DeepEval):
         property
             The properties of the system, in shape (nframes, num_tasks).
         """
-        self.change_output_def()
         (
             coords,
             cells,

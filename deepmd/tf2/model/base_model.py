@@ -7,6 +7,9 @@ from typing import (
 from deepmd.dpmodel.model.base_model import (
     make_base_model,
 )
+from deepmd.dpmodel.model.transform_output import (
+    reduce_dense_output,
+)
 from deepmd.dpmodel.output_def import (
     get_deriv_name,
     get_hessian_name,
@@ -33,21 +36,11 @@ def _collect_model_predict(
     for kk, vv in atomic_ret.items():
         model_predict[kk] = vv
         vdef = atomic_output_def[kk]
-        atom_axis = -(len(vdef.shape) + 1)
         if not vdef.reducible:
             continue
 
         kk_redu = get_reduce_name(kk)
-        if vdef.intensive:
-            mask = atomic_ret["mask"] if "mask" in atomic_ret else None
-            if mask is not None:
-                model_predict[kk_redu] = xp.sum(vv, axis=atom_axis) / xp.sum(
-                    mask, axis=-1, keepdims=True
-                )
-            else:
-                model_predict[kk_redu] = xp.mean(vv, axis=atom_axis)
-        else:
-            model_predict[kk_redu] = xp.sum(vv, axis=atom_axis)
+        model_predict[kk_redu] = reduce_dense_output(vv, vdef, atomic_ret.get("mask"))
 
         if vdef.r_differentiable:
             reduced_output_tensor = to_tf_tensor(model_predict[kk_redu])

@@ -5,17 +5,17 @@ from typing import (
 
 import torch
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.pt.loss.loss import (
     TaskLoss,
 )
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     GLOBAL_PT_FLOAT_PRECISION,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

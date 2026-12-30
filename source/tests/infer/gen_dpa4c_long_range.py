@@ -60,8 +60,7 @@ from dpa4_fixtures import (
     jitter_zero_arrays,
 )
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     write_expected_ref,
 )
 
@@ -241,7 +240,7 @@ def _write_mesh_ref(config: dict, ref_path: str) -> None:
     :data:`BOX` and without a cell (sections ``periodic`` and ``cluster``).
     It needs no archive, so it is written by every PyTorch release.
     """
-    from deepmd.dpmodel.utils.neighbor_graph.reciprocal_graph import (
+    from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
         build_mesh_grid,
         empty_mesh_grid,
     )
@@ -274,11 +273,11 @@ def _write_mesh_ref(config: dict, ref_path: str) -> None:
 
 def _export_compressed(pt2_path: str, config: dict) -> None:
     """Compress the fp32 model and export it for the CUDA device."""
+    from deepmd.pt_expt.export.serialization import (
+        deserialize_to_file,
+    )
     from deepmd.pt_expt.model.model import (
         BaseModel,
-    )
-    from deepmd.pt_expt.utils.serialization import (
-        deserialize_to_file,
     )
 
     model = BaseModel.deserialize(_model_dict(config))
@@ -297,7 +296,7 @@ def _export_compressed(pt2_path: str, config: dict) -> None:
 def _export_graph(
     stem: str, config: dict, periodic: bool, *, message_passing: bool = False
 ) -> None:
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file,
     )
 
@@ -315,15 +314,14 @@ def _export_graph(
 
 
 def main(*, compressed_only: bool = False) -> None:
-    from deepmd.pt_expt.utils.serialization import (
+    prepare_runtime()
+
+    from deepmd.pt_expt.execution.capabilities import (
         mesh_freeze_supported,
     )
 
     if compressed_only and os.environ.get("DP_VARIANT") != "cuda":
         raise ValueError("--compressed-only requires DP_VARIANT=cuda")
-
-    ensure_inductor_compiler()
-    load_custom_ops()
 
     directory = os.path.dirname(__file__)
     prefix = os.path.join(directory, "deeppot_dpa4c_long_range")
