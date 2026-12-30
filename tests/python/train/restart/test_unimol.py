@@ -11,6 +11,7 @@ from pathlib import (
 
 import lmdb
 import numpy as np
+import pytest
 import torch
 
 from deepmd.data.lmdb.unimol import (
@@ -121,6 +122,7 @@ def _run(trainer: Trainer) -> tuple[dict, dict, dict]:
     return first, validation, resumed
 
 
+@pytest.mark.usefixtures("deterministic_reductions")
 def test_restart_reproduces_masking_and_dropout(tmp_path: Path) -> None:
     """Display frequency must not change the next training mask or optimizer state."""
     config = _training_input(tmp_path)
