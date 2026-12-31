@@ -64,11 +64,7 @@ def compile_lower_package(
         exc,
     )
 
-    from deepmd.execution.programs.compat import (
-        aoti_runtime_diagnostics,
-    )
-
-    with torch.no_grad(), aoti_runtime_diagnostics():
+    with torch.no_grad():
         try:
             aoti_compile_and_package(
                 program, package_path=path, inductor_configs=options

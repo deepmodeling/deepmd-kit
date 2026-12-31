@@ -15,9 +15,35 @@ from deepmd.batch_size import AutoBatchSize as AutoBatchSizeBase
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.execution.runtime.errors import (
-    is_cuda_oom,
+
+_CUDA_ALLOCATION_ERRORS = (
+    "CUDA out of memory",
+    "CUDA driver error: out of memory",
+    "CUDA error: out of memory",
+    "CUBLAS_STATUS_ALLOC_FAILED",
+    "CUSOLVER_STATUS_ALLOC_FAILED",
 )
+
+
+def _is_cuda_oom(
+    error: BaseException | None, caller_error: BaseException | None = None
+) -> bool:
+    """Follow explicit causes and unsuppressed contexts within the call."""
+    seen: set[int] = set()
+    while isinstance(error, RuntimeError) and id(error) not in seen:
+        if isinstance(error, torch.cuda.OutOfMemoryError):
+            return True
+        message = str(error)
+        if any(marker in message for marker in _CUDA_ALLOCATION_ERRORS):
+            return True
+        seen.add(id(error))
+        if error.__cause__ is not None:
+            error = error.__cause__
+        elif error.__suppress_context__ or error.__context__ is caller_error:
+            break
+        else:
+            error = error.__context__
+    return False
 
 
 class AutoBatchSize(AutoBatchSizeBase):
@@ -63,7 +89,7 @@ class AutoBatchSize(AutoBatchSizeBase):
         self, error: Exception, caller_error: BaseException | None = None
     ) -> bool:
         """Clear cached CUDA allocations only after a confirmed allocation failure."""
-        if not is_cuda_oom(error, caller_error):
+        if not _is_cuda_oom(error, caller_error):
             return False
         torch.cuda.empty_cache()
         return True

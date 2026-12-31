@@ -14,9 +14,6 @@ from functools import (
     cache,
     wraps,
 )
-from pathlib import (
-    Path,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -41,92 +38,8 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from torch._inductor.codegen.cpp_wrapper_cpu import (
-        CppWrapperCpu,
-    )
 
 _CODEGEN_LOCK = threading.RLock()
-
-
-@contextmanager
-def aoti_runtime_diagnostics() -> Iterator[None]:
-    """Keep recoverable CUDA failures on the AOTI error channel.
-
-    AOTInductor inlines its dynamic interface in the generated wrapper.
-    The runner clears the full shim diagnostic before each run and raises
-    with that message or the container error. The interface also writes to
-    stderr before returning, even when the caller can recover. Customize
-    only that write on the exporting thread. Other templates stay intact.
-    """
-    from torch._inductor.codegen import (
-        cpp_wrapper_cpu,
-        cpp_wrapper_gpu,
-    )
-
-    from deepmd.execution.runtime.errors import (
-        CUDA_ALLOCATION_ERRORS,
-    )
-
-    source = Path(cpp_wrapper_cpu.__file__).with_name("aoti_runtime") / "interface.cpp"
-    if not source.is_file():
-        yield
-        return
-    interface = source.read_text(encoding="utf-8")
-    diagnostic = r"""std::cerr << "Error: " << e.what() << '\n';"""
-    if (
-        interface.count(diagnostic) != 1
-        or "AOTIRuntimeError AOTInductorGetLastError(" not in interface
-        or "g_aoti_last_error = e.what();" not in interface
-    ):
-        yield
-        return
-
-    markers = ", ".join(f'"{text}"' for text in CUDA_ALLOCATION_ERRORS)
-    helper = f"""
-#include <string_view>
-#include <torch/csrc/stable/c/shim.h>
-static bool deepmd_allocation_failure(std::string_view entry, std::string_view error) {{
-  if (entry != "AOTInductorModelContainerRun" &&
-      entry != "AOTInductorModelContainerRunSingleThreaded") {{
-    return false;
-  }}
-  if (const char* detail = torch_exception_get_what(); detail && *detail) {{
-    error = detail;
-  }}
-  for (auto message : {{{markers}}}) {{
-    if (error.find(message) != std::string_view::npos) return true;
-  }}
-  return false;
-}}
-"""
-    runtime = helper + interface.replace(
-        diagnostic, f"if (!deepmd_allocation_failure(__func__, e.what())) {diagnostic}"
-    )
-    thread = threading.get_ident()
-    wrapper = cpp_wrapper_gpu.CppWrapperGpu
-    with _CODEGEN_LOCK:
-        method = "_write_aoti_interface_header"
-        if method in vars(wrapper) or not hasattr(wrapper, method):
-            yield
-            return
-        emit = wrapper._write_aoti_interface_header
-
-        def write_interface(self: CppWrapperCpu) -> None:
-            if (
-                self.device == "cuda"
-                and threading.get_ident() == thread
-                and config.aot_inductor.dynamic_linkage
-            ):
-                # The companion JIT wrapper has no packaged constants.
-                self.header.splice_aot(runtime)
-            else:
-                emit(self)
-
-        wrapper._write_aoti_interface_header = write_interface
-        try:
-            yield
-        finally:
-            del wrapper._write_aoti_interface_header
 
 
 @contextmanager
