@@ -266,12 +266,12 @@ class TestDPModelCompression(unittest.TestCase):
         """Precomputed gates retain all three keys without a radial statistic."""
         model = self._attention_model(2)
         full = model.call_common(self.coord, self.atype, neighbor_graph_method="dense")
-        bounded = model.call(self.coord, self.atype)
-        self.assertFalse(np.allclose(full["energy_redu"], bounded["energy"]))
         record = {"model": model.serialize(), "lower_input_kind": "graph"}
-        live = deserialize_model({**record, "bounded_neighbors": False})
-        live.enable_compression()
-        direct = live.call(self.coord, self.atype)
+        bounded = deserialize_model({**record, "bounded_neighbors": True})
+        limited = bounded.call(self.coord, self.atype)
+        self.assertFalse(np.allclose(full["energy_redu"], limited["energy"]))
+        model.enable_compression()
+        direct = model.call(self.coord, self.atype)
         np.testing.assert_array_equal(direct["energy"], full["energy_redu"])
         with tempfile.TemporaryDirectory() as folder:
             source = str(Path(folder) / "model.dp")
