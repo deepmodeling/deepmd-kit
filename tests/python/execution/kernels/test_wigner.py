@@ -79,16 +79,14 @@ class TestWignerPacked:
         from deepmd.execution.kernels.dpa4.gpu.nv.triton.wigner_packed import (
             dense_to_packed,
             packed_to_dense,
-            packed_width,
         )
 
         dim = (lmax + 1) ** 2
-        assert packed_width(lmax) == 3 * dim - 2
         dense = torch.randn(
             n_edge, dim, dim, generator=torch.Generator().manual_seed(lmax)
         )
         runs = _pack_wigner_rows(dense, lmax)
-        assert runs.shape == (n_edge, packed_width(lmax))
+        assert runs.shape == (n_edge, 3 * dim - 2)
         assert torch.equal(dense_to_packed(dense, lmax), runs)
         assert torch.equal(dense_to_packed(dense.mT, lmax, transposed=True), runs)
 

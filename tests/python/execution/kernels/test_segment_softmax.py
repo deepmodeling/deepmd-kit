@@ -168,7 +168,8 @@ def _assert_normalization(case: _SegmentSoftmaxCase, alpha: torch.Tensor) -> Non
     assert torch.all(segment_mass < 1.0), "a segment consumed the null mass"
 
 
-def test_envelope_curvature_and_strided_gradients() -> None:
+@pytest.mark.parametrize("direction", [1.0, 1e-23])
+def test_envelope_curvature_and_strided_gradients(direction: float) -> None:
     """A positive edge retains curvature after its squared mass underflows."""
     device = torch.device("cuda")
     dst = torch.tensor([0, 1, 1, 1], device=device)
@@ -186,7 +187,7 @@ def test_envelope_curvature_and_strided_gradients() -> None:
         first = torch.autograd.grad(
             weight, inputs, cotangent.to(dtype), create_graph=True
         )
-        projection = (inputs[0], torch.ones_like(inputs[1]), inputs[2] + 1.0)
+        projection = (inputs[0], torch.full_like(inputs[1], direction), inputs[2] + 1.0)
         second = torch.autograd.grad(first, inputs, projection)
         return tuple(x.double() for x in (weight, *first, *second))
 
@@ -195,5 +196,6 @@ def test_envelope_curvature_and_strided_gradients() -> None:
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=1e-5)
     # For a single edge and equal logits, alpha = e**2 / (1 + e**2).
     assert actual[2][0].item() == pytest.approx(2 * env[0].item(), abs=0)
-    assert actual[5][0].item() == pytest.approx(2.0)
+    # The null-logit cotangent contributes even at a tiny envelope direction.
+    torch.testing.assert_close(actual[5][0], expected[5][0], atol=0, rtol=2e-6)
     assert actual[2][-1] == actual[5][-1] == 0

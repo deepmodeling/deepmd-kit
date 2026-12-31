@@ -16,18 +16,10 @@ band            packed index                dense entry ``(row, col)``
 ``m = +1``      ``2 D + l^2 - 2 + j``       ``(l^2 + l + 1, l^2 + j)``
 ==============  ==========================  =============================
 
-with ``0 <= j < 2 l + 1``. The entries are exactly the set
-:func:`deepmd.execution.kernels.dpa4.wigner_tables.wigner_entries` enumerates and
-``deepmd::dpa4_wigner_runs`` evaluates from the edge quaternions, so the packed
-tensor replaces the dense ``(E, D, D)`` pair wherever the dense blocks are
-skipped, and the two are the same data with every off-structural entry zero.
-
-The dense blocks stay the interface of the array-API reference and of the
-operators that read arbitrary Wigner entries (the dense rotation kernels, the
-Wigner monomial evaluator and the zonal coupling gather of the general
-initial embedding). The bridges below convert a packed run into those dense
-blocks and a dense gradient back into the run's gradient, which is what the
-eager fallbacks of the packed kernels use.
+with ``0 <= j < 2 l + 1``. The packed runs retain only the central rows
+of each degree block. The inverse uses the same entries as columns.
+Expansion fills the omitted rows or columns with zeros. Operators that
+require arbitrary entries use the full Wigner matrices.
 
 Each kernel module defines its own _rotation_entry_offset so Inductor
 can resolve it during archive precompilation. The two directions differ
@@ -50,23 +42,6 @@ from torch import (
 from deepmd.execution.kernels.dpa4.wigner_tables import (
     wigner_entries,
 )
-
-
-def packed_width(lmax: int) -> int:
-    """Number of packed entries of one edge, ``3 D - 2``.
-
-    Parameters
-    ----------
-    lmax : int
-        Maximum spherical-harmonic degree.
-
-    Returns
-    -------
-    int
-        Width of the packed run.
-    """
-    dim = (int(lmax) + 1) ** 2
-    return 3 * dim - 2
 
 
 def wigner_strides(wigner: Tensor) -> tuple[bool, int, int, int]:

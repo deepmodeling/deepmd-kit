@@ -74,39 +74,6 @@ def block_diag_gemm_reference(
     return torch.cat(blocks, dim=-1)
 
 
-def _block_diag_gemm_bwd_reference(
-    grad_out: Tensor, weight: Tensor, slices: list[tuple[int, int, int, int]]
-) -> Tensor:
-    """Eager backward: ``grad_x = grad_out @ W^T`` per diagonal block.
-
-    This operator handles the activation gradient. The parent backward
-    contracts the weight gradient separately when requested.
-
-    Parameters
-    ----------
-    grad_out : Tensor
-        Upstream gradient with shape ``(F, E, N)``.
-    weight : Tensor
-        Block-diagonal weight presented as ``(F, K, N)`` (a strided view).
-    slices : list of (int, int, int, int)
-        The ``(in0, in1, out0, out1)`` diagonal blocks in m-major order.
-
-    Returns
-    -------
-    Tensor
-        Activation gradient with shape ``(F, E, K)``.
-    """
-    n_focus, n_edge = grad_out.shape[0], grad_out.shape[1]
-    k_total = weight.shape[1]
-    grad_x = grad_out.new_zeros(n_focus, n_edge, k_total)
-    for in0, in1, out0, out1 in slices:
-        grad_x[:, :, in0:in1] = torch.bmm(
-            grad_out[:, :, out0:out1],
-            weight[:, in0:in1, out0:out1].transpose(1, 2),
-        )
-    return grad_x
-
-
 # ======================================================================
 # Triton kernels (one launch per diagonal block; the block dims KLEN / NLEN are
 # constexpr so the contraction loop is statically sized and fully pipelined)
@@ -238,8 +205,17 @@ def _forward_impl(x_flat: Tensor, weight: Tensor, slices_flat: list[int]) -> Ten
 
 
 def _backward_impl(grad_out: Tensor, weight: Tensor, slices_flat: list[int]) -> Tensor:
+    """The diagonal blocks cover the entire input axis without overlap."""
     slices = _unflatten_slices(slices_flat)
-    return _block_diag_gemm_bwd_reference(grad_out, weight, slices)
+    n_focus, n_edge = grad_out.shape[0], grad_out.shape[1]
+    k_total = weight.shape[1]
+    grad_x = grad_out.new_empty(n_focus, n_edge, k_total)
+    for in0, in1, out0, out1 in slices:
+        grad_x[:, :, in0:in1] = torch.bmm(
+            grad_out[:, :, out0:out1],
+            weight[:, in0:in1, out0:out1].transpose(1, 2),
+        )
+    return grad_x
 
 
 # ======================================================================
@@ -274,8 +250,7 @@ def block_diag_weight_grad(
     The weight gradient of the block-diagonal GEMM is the outer product
     ``x^T g`` restricted to the diagonal blocks; the structural zeros off the
     blocks stay zero. Each block is a single cuBLAS ``bmm`` over the edge axis,
-    which is the shape cuBLAS handles best (a tall-skinny reduction of ``E``
-    rows), so no Triton kernel is warranted here.
+    a reduction over ``E`` rows.
 
     The blocks tile the input axis contiguously, so the assembled gradient is a
     concatenation of zero-padded row bands rather than an in-place scatter, which
@@ -351,8 +326,16 @@ def _bd_gemm_bwd_backward(ctx, grad_grad_x):
     grad_out, weight = ctx.saved_tensors
     if grad_grad_x is None:
         return None, None, None
-    grad_grad_out = _bd_gemm_op(grad_grad_x, weight, ctx.slices_flat)
-    grad_weight = block_diag_weight_grad(grad_grad_x, grad_out, ctx.slices_flat)
+    grad_grad_out = (
+        _bd_gemm_op(grad_grad_x, weight, ctx.slices_flat)
+        if ctx.needs_input_grad[0]
+        else None
+    )
+    grad_weight = (
+        block_diag_weight_grad(grad_grad_x, grad_out, ctx.slices_flat)
+        if ctx.needs_input_grad[1]
+        else None
+    )
     return grad_grad_out, grad_weight, None
 
 
@@ -373,17 +356,14 @@ _bd_gemm_op.register_autocast("cuda", torch.bfloat16)
 # ======================================================================
 # Public API
 # ======================================================================
-def slices_supported(
-    slices: list[tuple[int, int, int, int]], block_n: int = _BN
-) -> bool:
-    """Check that each slice boundary is a multiple of block_n.
-
-    The default matches the column tile width of this kernel.
-    """
+def slices_supported(slices: list[tuple[int, int, int, int]]) -> bool:
+    """The reduction and output axes require complete K and N tiles."""
     return all(
-        edge % block_n == 0
+        in1 > in0
+        and (in1 - in0) % _BK == 0
+        and out1 > out0
+        and (out1 - out0) % _BN == 0
         for in0, in1, out0, out1 in slices
-        for edge in (in0, in1, out0, out1)
     )
 
 

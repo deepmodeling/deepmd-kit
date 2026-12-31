@@ -208,7 +208,8 @@ if TRITON_AVAILABLE:
         z_row = z_ptr + (layer * n_focus + fid) * n_edge * ROW + offs_m * ROW
         v_row = v_ptr + fid * n_edge * ROW + offs_m * ROW
         sig_row = sig_ptr + (fid * n_edge + offs_m) * LG
-        z_s = accs[0]
+        # The activation and its pullback use the same stored pre-activation.
+        z_s = accs[0].to(z_ptr.dtype.element_ty).to(tl.float32)
         u_s = tl.load(u_row[:, None] + nc[None, :], mask=cm, other=0.0)
         tl.store(z_row[:, None] + nc[None, :], z_s, mask=cm)
         tl.store(v_row[:, None] + nc[None, :], u_s + z_s * tl.sigmoid(z_s), mask=cm)
@@ -216,7 +217,7 @@ if TRITON_AVAILABLE:
         weight_gate_base = gw_ptr + (layer * n_focus + fid) * CF * LG
         wm = c_mask[:, None] & c_mask[None, :]
         for group in tl.static_range(L):
-            z_group = accs[group + 1]
+            z_group = accs[group + 1].to(z_ptr.dtype.element_ty).to(tl.float32)
             gw = tl.load(
                 weight_gate_base + nc[:, None] * LG + (group * CF + nc)[None, :],
                 mask=wm,
@@ -293,6 +294,7 @@ if TRITON_AVAILABLE:
             w_ptrs += BLOCK_K * M1
 
         if not FINAL:
+            acc = acc.to(z_ptr.dtype.element_ty).to(tl.float32)
             z_row = z_ptr + (layer * n_focus + fid) * n_edge * ROW + offs_m * ROW
             tl.store(
                 z_row[:, None] + (M0 + out_n)[None, :], acc, mask=mm & n_mask[None, :]

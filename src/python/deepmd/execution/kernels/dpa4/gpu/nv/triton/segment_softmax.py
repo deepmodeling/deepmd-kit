@@ -231,13 +231,13 @@ if TRITON_AVAILABLE:
 
     @triton.jit
     def _weight_over_env(alpha, env, logits_ptr, offset, log_z, mask):
-        """Evaluate alpha / env even if the forward weight underflows."""
+        """Recover the unsquared scale when the FP32 mass loses precision."""
         live = mask & (env[:, None] > 0.0)
-        tiny = live & (alpha == 0.0)
+        tiny = live & (alpha < 2.0**-126)
         logits = tl.load(logits_ptr + offset, mask=tiny, other=0.0)
-        recovered = tl.exp(logits - log_z[None, :]) * env[:, None]
+        scale = tl.exp(logits - log_z[None, :])
         ratio = alpha / tl.where(live, env[:, None], 1.0)
-        return tl.where(tiny, recovered, ratio)
+        return tl.where(tiny, scale * env[:, None], ratio), tiny, scale
 
     @triton.jit
     def _seg_softmax_bwd_kernel(
@@ -300,7 +300,7 @@ if TRITON_AVAILABLE:
             glogit = alpha * (galpha - s_vec[None, :])
             tl.store(glogit_ptr + edge[:, None] * C + nc[None, :], glogit, mask=em)
             env = tl.load(env_ptr + edge, mask=e_mask, other=1.0)
-            ratio = _weight_over_env(
+            ratio, _, _ = _weight_over_env(
                 alpha, env, logits_ptr, edge[:, None] * C + nc[None, :], log_z, em
             )
             genv = 2.0 * tl.sum(ratio * (galpha - s_vec[None, :]), axis=1)
@@ -356,7 +356,7 @@ if TRITON_AVAILABLE:
             h = tl.load(h_ptr + edge[:, None] * C + nc[None, :], mask=em, other=0.0)
             env = tl.load(env_ptr + edge, mask=e_mask, other=1.0)
             henv = tl.load(henv_ptr + edge, mask=e_mask, other=0.0)
-            ratio = _weight_over_env(
+            ratio, _, _ = _weight_over_env(
                 alpha, env, logits_ptr, edge[:, None] * C + nc[None, :], log_z, em
             )
             weighted_h = alpha * h + 2.0 * henv[:, None] * ratio
@@ -389,7 +389,7 @@ if TRITON_AVAILABLE:
             h_raw = tl.load(h_ptr + edge[:, None] * C + nc[None, :], mask=em, other=0.0)
             env = tl.load(env_ptr + edge, mask=e_mask, other=1.0)
             henv = tl.load(henv_ptr + edge, mask=e_mask, other=0.0)
-            ratio = _weight_over_env(
+            ratio, tiny, scale = _weight_over_env(
                 alpha, env, logits_ptr, edge[:, None] * C + nc[None, :], log_z, em
             )
             weighted_env = henv[:, None] * ratio
@@ -402,10 +402,12 @@ if TRITON_AVAILABLE:
             dlogit = alpha * q + 2.0 * weighted_env * residual
             tl.store(dlogit_ptr + edge[:, None] * C + nc[None, :], dlogit, mask=em)
 
-            # Combining the two curvature terms leaves one factor of
-            # h_env * alpha / env**2. Never square a small envelope.
+            # In the cutoff tail, h_env * (alpha / env) can underflow before
+            # division. The recovered scale is already alpha / env**2.
             env_safe = tl.where(env > 0.0, env, 1.0)
-            curvature = weighted_env / env_safe[:, None]
+            curvature = tl.where(
+                tiny, henv[:, None] * scale, weighted_env / env_safe[:, None]
+            )
             denv = 2.0 * tl.sum(ratio * q + curvature * residual, axis=1)
             tl.store(denv_ptr + edge, denv, mask=e_mask)
 

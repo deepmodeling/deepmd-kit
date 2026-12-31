@@ -188,14 +188,21 @@ the DPA4C rule. Bounded-neighborhood `.pt2` exports default to level `1`.
 
 For GPU inference, `0` disables Triton operators, `1` allows general
 kernels and `2` adds shape-specific kernels. Level `3` also permits
-compensated float16 matrix products for supported shapes. Eager
-inference defaults to `0`.
+compensated float16 matrix products on supported DPA4 shapes with
+float32 activations and weights. Eager inference defaults to `0`.
 :::
 
 For DPA4 eager inference, `DP_CUTE_INFER=1` selects CuTe and
 `DP_CUTILE_INFER=1` selects cuTile. Both are off by default. Select
 at most one of Triton, CuTe and cuTile. To change where cuTile stores
 generated kernels, set `DP_CUTILE_CACHE_DIR` to a writable directory.
+
+Compensated products require each operand to fit the float16 range
+(absolute value at most 65,504). Triton level `3` divides activations
+and their gradients by 16 before conversion and leaves weights unscaled.
+cuTile uses unscaled operands. Check energies, forces and virials on
+representative structures against Triton level `2` before deployment.
+Use level `2` if the range is uncertain or the results are nonfinite.
 
 :::{envvar} DP_FUSION_SIZE
 

@@ -429,6 +429,40 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
             actual, (dense_output, dense_gradient), rtol=2e-4, atol=2e-5
         )
 
+    @pytest.mark.skipif(not TRITON_AVAILABLE, reason="Requires Triton")
+    @pytest.mark.parametrize("amp", [False, True])
+    def test_compensated_stack_precision(
+        self, monkeypatch: pytest.MonkeyPatch, amp: bool
+    ) -> None:
+        """The compensated stack consumes FP32 activations, including wide gates."""
+        from unittest.mock import (
+            Mock,
+        )
+
+        from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+            so2_stack_fp16x3,
+        )
+        from deepmd.execution.kernels.dpa4.gpu.nv.triton.tile_configs import (
+            stack_fp16x3_configs,
+        )
+
+        if stack_fp16x3_configs(96, 6, device=self.device) is None:
+            pytest.skip("No validated wide fp16x3 schedule on this device")
+        monkeypatch.setenv("DP_AMP_INFER", str(int(amp)))
+        monkeypatch.setenv("DP_TRITON_INFER", "2")
+        descriptor = kernel_descriptor(
+            self.nt, self.sel_mix, self.rcut, channels=96, lmax=6, n_blocks=1
+        )
+        data = jitter_zero_arrays(descriptor.serialize(), np.random.default_rng(71))
+        expected = self._step(DescrptDPA4.deserialize(data).to(self.device).eval())
+
+        stack = Mock(wraps=so2_stack_fp16x3.mixing_stack_fp16x3)
+        monkeypatch.setattr(so2_stack_fp16x3, "mixing_stack_fp16x3", stack)
+        monkeypatch.setenv("DP_TRITON_INFER", "3")
+        actual = self._step(DescrptDPA4.deserialize(data).to(self.device).eval())
+        assert stack.called is (not amp)
+        torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-5)
+
     @pytest.mark.parametrize(
         ("backend", "env_exp"),
         [("triton", None), ("cuda", None), ("cuda", 5), ("cutile", 5)],

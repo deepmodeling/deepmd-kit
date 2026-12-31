@@ -387,8 +387,8 @@ def _second_order_impl(
 ) -> tuple[Tensor, Tensor]:
     n_edge = q.shape[0]
     n_mono = len(exponents) // 4
-    grad_grad_out = torch.empty_like(grad_out)
-    grad_q = torch.zeros_like(q)
+    grad_grad_out = grad_out.new_empty((n_edge, n_mono))
+    grad_q = q.new_zeros((n_edge, 4))
     if has_no_edges(n_edge):
         return grad_grad_out, grad_q
     exponent_table = torch.tensor(exponents, dtype=torch.int32, device=q.device)

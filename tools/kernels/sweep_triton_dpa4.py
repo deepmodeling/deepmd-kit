@@ -115,7 +115,7 @@ def sweep_gated_second_order(
 
     device = torch.device(device)
     if n_edge is None:
-        n_edge = saturating_edges(cf)
+        n_edge = saturating_edges(n_focus * cf, lmax, device)
     row = (3 * lmax + 1) * cf
     gate_width = lmax * cf
     fold_logit = cf >= GATE_BMM_MIN_FOCUS_DIM
@@ -134,6 +134,8 @@ def sweep_gated_second_order(
         (n_focus, n_edge, gate_width), device=device, dtype=torch.float32
     )
 
+    grad_logit = torch.empty_like(out_logit) if not fold_logit else grad.new_empty(0)
+
     def launch(bm: int, warps: int, stages: int) -> None:
         _second_order_kernel[(triton.cdiv(n_edge, bm), n_focus)](
             hz,
@@ -145,6 +147,7 @@ def sweep_gated_second_order(
             out_grad,
             out_z,
             out_logit,
+            grad_logit,
             residual,
             n_edge,
             L=lmax,

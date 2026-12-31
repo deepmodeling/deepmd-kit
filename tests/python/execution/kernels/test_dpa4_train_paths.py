@@ -217,6 +217,31 @@ def test_gated_activation_selects_the_active_mode(
     torch.testing.assert_close(actual, reference, atol=2e-6, rtol=2e-5)
 
 
+@requires_cuda
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Requires Triton")
+def test_bfloat16_gate_mixed_derivative() -> None:
+    """The scalar gradient of sigmoid(x * w) depends on w through both factors."""
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.gated_activation import (
+        fused_gated_activation,
+    )
+
+    width = 8
+    z = torch.zeros(1, 1, 4 * width, device="cuda", dtype=torch.bfloat16)
+    z[0, 0, 0], z[0, 0, 1] = 1.0, 8.0
+    z[0, 0, width : width + 2] = 1.0
+    z.requires_grad_()
+    weight = torch.eye(width, device=z.device, dtype=z.dtype)[None].requires_grad_()
+    out = fused_gated_activation(z, weight, weight.mT.contiguous(), 1, width)
+    (grad,) = torch.autograd.grad(
+        out[0, 0, width : width + 2].sum(), z, create_graph=True
+    )
+    (mixed,) = torch.autograd.grad(grad[0, 0, :2].sum(), weight)
+    x = z[0, 0, :2].double()
+    sig = x.sigmoid()
+    expected = sig * (1 - sig) * (1 + x * (1 - 2 * sig))
+    torch.testing.assert_close(mixed[0].diagonal()[:2], expected.to(z.dtype))
+
+
 def test_cuda_train_gate_binds_the_value_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

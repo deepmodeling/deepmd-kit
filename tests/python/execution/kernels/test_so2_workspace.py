@@ -71,6 +71,31 @@ def _inputs(
     )
 
 
+@requires_triton
+def test_bfloat16_fused_gate_uses_saved_scalars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Equal rounded scalars cancel in the gate projection and its adjoint."""
+    monkeypatch.setattr(so2_stack, "stack_m0_gate_config", lambda *args: (16, 32, 4, 1))
+    u = torch.zeros(1, 4, 128, device="cuda", dtype=torch.bfloat16)
+    u[..., 0], u[..., 1], u[..., 32] = 128.0, 1.0, 1.0
+    u.requires_grad_()
+    w0 = u.new_zeros(2, 1, 64, 64)
+    # The two scalar outputs 128.5 and 128 both round to 128 in bfloat16.
+    w0[0, 0, 0, :2] = 1.0
+    w0[0, 0, 1, 0] = 0.5
+    w0[0, 0, 32, 32] = 1.0
+    gate = u.new_zeros(1, 1, 32, 32)
+    gate[0, 0, 0, 0], gate[0, 0, 1, 0] = 8.0, -8.0
+    out, *_ = so2_stack._mixing_stack_op(
+        u, u.new_ones(4, 1), w0, torch.zeros_like(w0), gate, 1, 32, False
+    )
+    (grad,) = torch.autograd.grad(out[..., 32].sum(), u)
+    # The identity residual adds one to the gate sigmoid(0).
+    assert torch.all(out[..., 32] == 1.5)
+    assert torch.all(grad[..., 32] == 1.5)
+
+
 @pytest.mark.parametrize(
     "lmax,focus,width,edges,gates,apply_alpha",
     [

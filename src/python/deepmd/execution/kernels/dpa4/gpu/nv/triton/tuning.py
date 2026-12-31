@@ -158,32 +158,23 @@ _STACK_WIN_SPEEDUP = 1.01
 _DEFAULT_EDGES = 650000
 
 
-def saturating_edges(width: int) -> int:
-    """Choose a synthetic edge count for the active GPU.
+def saturating_edges(
+    width: int, lmax: int, device: torch.device, *, n_layers: int = 1
+) -> int:
+    """Limit the synthetic workload by channel width and available memory.
 
-    Scale the 650000-edge reference workload inversely with channel width
-    above 64 channels. The fp16x3 ranking buffers, fp64 reference and
-    autograd graphs cost about 160 KB per edge at width 64. The allocation
-    estimate targets one third of device memory, with a 20000-edge floor
-    on the cap to limit launch overhead. A smaller workload can change
-    both timing and the set of edge counts covered by validation.
+    The wide dimension includes all focuses. The stack retains one row
+    per gated layer as well as inputs, outputs, cotangents and workspaces.
+    Allow for double-precision reference rows and temporary reductions,
+    using at most one third of available memory for the estimate.
     """
     edges = _DEFAULT_EDGES * 64 // max(width, 64)
-    if torch.cuda.is_available():
-        total = torch.cuda.get_device_properties(
-            torch.cuda.current_device()
-        ).total_memory
-        bytes_per_edge = 160000 * max(width, 64) // 64
-        cap = max(int(total / 3) // bytes_per_edge, 20000)
-        if cap < min(edges, 100000):
-            log.info(
-                "Sweep edge count capped at %d by the device memory budget "
-                "(device total %.1f GiB). Timings may include launch overhead.",
-                cap,
-                total / 2**30,
-            )
-        edges = min(edges, cap)
-    return edges
+    free, total = torch.cuda.mem_get_info(device)
+    cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    available = min(total, free + cached)
+    row = width * (3 * lmax + 1)
+    bytes_per_edge = max(160000 * max(width, 64) // 64, 4 * row * (16 + 2 * n_layers))
+    return max(1, min(edges, available // (3 * bytes_per_edge)))
 
 
 # Entries returned by one sweep group: family name -> {shape key: entry}.
@@ -358,7 +349,7 @@ def sweep_pointwise(
 
     device = torch.device(device)
     if n_edge is None:
-        n_edge = saturating_edges(cf)
+        n_edge = saturating_edges(n_focus * cf, lmax, device)
 
     def sweep(family: str) -> tuple[int, ...]:
         launch, _, _ = _pointwise_probe(family, cf, lmax, n_focus, n_edge, device)
@@ -430,16 +421,17 @@ def sweep_point_recompute(
 
     device = torch.device(device)
     if n_edge is None:
-        n_edge = saturating_edges(cf)
+        n_edge = saturating_edges(n_focus * cf, lmax, device)
     row = (3 * lmax + 1) * cf
     gate_width = lmax * cf
     use_bmm = cf >= GATE_BMM_MIN_FOCUS_DIM
 
-    z_all = torch.randn(1, n_focus, n_edge, row, device=device)
-    gw_all = torch.randn(1, n_focus, cf, gate_width, device=device) * 0.05
+    randn = partial(torch.randn, device=device, dtype=torch.float32)
+    z_all = randn(1, n_focus, n_edge, row)
+    gw_all = randn(1, n_focus, cf, gate_width) * 0.05
     gwt_all = gw_all.transpose(2, 3).contiguous()
     sig = torch.empty(n_focus, n_edge, gate_width, device=device, dtype=torch.float32)
-    grad = torch.randn(n_focus, n_edge, row, device=device)
+    grad = randn(n_focus, n_edge, row)
     gz = torch.empty_like(grad)
     glogit = torch.empty_like(sig) if use_bmm else sig
 
@@ -475,8 +467,10 @@ def sweep_point_recompute(
     for config in itertools.product(*POINTWISE_AXES):
         bm, warps, stages = config
         try:
+            gz.fill_(torch.nan)
+            if use_bmm:
+                glogit.fill_(torch.nan)
             launch_point(config, fused=True)
-            torch.cuda.synchronize()
             errors = [relative_peak_error(gz, gz_reference)]
             if glogit_reference is not None:
                 errors.append(relative_peak_error(glogit, glogit_reference))
@@ -552,15 +546,16 @@ def sweep_rotate_fwd(
     device = torch.device(device)
     c_wide = n_focus * cf
     if n_edge is None:
-        n_edge = saturating_edges(c_wide)
+        n_edge = saturating_edges(c_wide, lmax, device)
     row = (3 * lmax + 1) * cf
     n_nodes = max(n_edge // 128, 1)
 
-    x = torch.randn(n_nodes, (lmax + 1) ** 2, c_wide, device=device)
+    randn = partial(torch.randn, device=device, dtype=torch.float32)
+    x = randn(n_nodes, (lmax + 1) ** 2, c_wide)
     src = torch.randint(0, n_nodes, (n_edge,), device=device)
     wigner = block_diagonal_wigner(n_edge, lmax, device)
-    kc = torch.randn(n_edge, compact_degree_kernel_size(lmax, 1), device=device)
-    cb = torch.randn(1, c_wide, device=device)
+    kc = randn(n_edge, compact_degree_kernel_size(lmax, 1))
+    cb = randn(1, c_wide)
     u = torch.empty(n_focus, n_edge, row, device=device, dtype=torch.float32)
 
     def launch(warps: int, stages: int) -> None:
@@ -689,22 +684,23 @@ def sweep_rotate_bwd(
     device = torch.device(device)
     c_wide = n_focus * cf
     if n_edge is None:
-        n_edge = saturating_edges(c_wide)
+        n_edge = saturating_edges(c_wide, lmax, device)
     dim = (lmax + 1) ** 2
     row = (3 * lmax + 1) * cf
     n_nodes = max(n_edge // 128, 1)
 
-    grad_u = torch.randn(n_focus, n_edge, row, device=device)
-    x = torch.randn(n_nodes, dim, c_wide, device=device)
+    randn = partial(torch.randn, device=device, dtype=torch.float32)
+    grad_u = randn(n_focus, n_edge, row)
+    x = randn(n_nodes, dim, c_wide)
     src = torch.randint(0, n_nodes, (n_edge,), device=device)
     wigner = block_diagonal_wigner(n_edge, lmax, device)
     if rank == 0:
-        kc = torch.randn(n_edge, lmax + 1, c_wide, device=device)
-        cb = torch.randn(1, c_wide, device=device)
+        kc = randn(n_edge, lmax + 1, c_wide)
+        cb = randn(1, c_wide)
     else:
         width = compact_degree_kernel_size(lmax, 1) * rank
-        kc = torch.randn(n_edge, width, device=device)
-        cb = torch.randn(rank, c_wide, device=device)
+        kc = randn(n_edge, width)
+        cb = randn(rank, c_wide)
 
     family = "rotate_mix_bwd_block"
     key = rotate_mix_bwd_block_key(c_wide, lmax, rank)
@@ -744,6 +740,7 @@ def sweep_flash_bwd(
     *,
     n_focus: int = 2,
     n_head: int = 1,
+    packed: bool = False,
     n_edge: int | None = None,
     device: torch.device | str = "cuda",
 ) -> SweepResult:
@@ -754,6 +751,7 @@ def sweep_flash_bwd(
     as ``flash_bwd_edge`` so AOT freeze does not tune on its tiny trace sample.
     ``n_head`` only specializes the kernel binary through a ``constexpr``; the
     winning schedule is shared across head counts of the same width.
+    Packed Wigner rows use only the per-edge schedule.
     """
     import triton
 
@@ -764,14 +762,19 @@ def sweep_flash_bwd(
     device = torch.device(device)
     c_wide = n_focus * cf
     if n_edge is None:
-        n_edge = saturating_edges(c_wide)
+        n_edge = saturating_edges(c_wide, lmax, device)
     dim = (lmax + 1) ** 2
     reduced_dim = 3 * lmax + 1
     n_nodes = max(n_edge // 128, 1)
 
-    grad_pre_gate = torch.randn(n_nodes, dim, c_wide, device=device)
-    x_local = torch.randn(n_edge, n_focus, reduced_dim, cf, device=device)
-    wigner_dt = block_diagonal_wigner(n_edge, lmax, device)
+    randn = partial(torch.randn, device=device, dtype=torch.float32)
+    grad_pre_gate = randn(n_nodes, dim, c_wide)
+    x_local = randn(n_edge, n_focus, reduced_dim, cf)
+    wigner_dt = (
+        randn(n_edge, 3 * dim - 2)
+        if packed
+        else block_diagonal_wigner(n_edge, lmax, device)
+    )
     rescale = torch.rand(dim, device=device, dtype=torch.float32) + 0.5
     alpha = torch.rand(n_edge, n_focus, n_head, device=device, dtype=torch.float32)
     dst = torch.randint(0, n_nodes, (n_edge,), device=device)
@@ -817,16 +820,18 @@ def sweep_flash_bwd(
         f"BEST flash_bwd_edge[{(c_wide, lmax)}] = {edge_winner}  # {base_ms:.3f} ms"
     )
 
-    best = _best_edge_block(
-        lambda cfg: partial(launch, block_cfg=cfg), reference, _EDGE_BLOCK_CANDIDATES
-    )
     key = (c_wide, lmax)
-    return {
-        "flash_bwd_edge": {key: edge_winner},
-        "flash_bwd_block": {
+    result: SweepResult = {"flash_bwd_edge": {key: edge_winner}}
+    if not packed:
+        best = _best_edge_block(
+            lambda cfg: partial(launch, block_cfg=cfg),
+            reference,
+            _EDGE_BLOCK_CANDIDATES,
+        )
+        result["flash_bwd_block"] = {
             key: _win_list_entry("flash_bwd_block", key, best, base_ms)
-        },
-    }
+        }
+    return result
 
 
 # ======================================================================
@@ -923,20 +928,21 @@ def sweep_fp32(
             f"the fused mixing stack needs at least 2 layers, got n_layers={n_layers}"
         )
     if n_edge is None:
-        n_edge = saturating_edges(cf)
+        n_edge = saturating_edges(n_focus * cf, lmax, device, n_layers=n_layers)
     n_gated = n_layers - 1
     m0 = (lmax + 1) * cf
     m1 = (1 if parity else 2) * lmax * cf
     row = (3 * lmax + 1) * cf
     gate_width = lmax * cf
 
-    u0 = torch.randn(n_focus, n_edge, row, device=device)
+    randn = partial(torch.randn, device=device, dtype=torch.float32)
+    u0 = randn(n_focus, n_edge, row)
     alpha = torch.rand(n_edge, n_focus, device=device, dtype=torch.float32) + 0.1
-    w0_all = torch.randn(n_layers, n_focus, m0, m0, device=device) * 0.2
-    w1_all = torch.randn(n_layers, n_focus, m1, m1, device=device) * 0.2
+    w0_all = randn(n_layers, n_focus, m0, m0) * 0.2
+    w1_all = randn(n_layers, n_focus, m1, m1) * 0.2
     w0t_all = w0_all.transpose(2, 3).contiguous()
     w1t_all = w1_all.transpose(2, 3).contiguous()
-    gw_all = torch.randn(n_gated, n_focus, cf, gate_width, device=device) * 0.3
+    gw_all = randn(n_gated, n_focus, cf, gate_width) * 0.3
     gwt_all = gw_all.transpose(2, 3).contiguous()
     z_all = torch.empty(
         n_gated, n_focus, n_edge, row, device=device, dtype=torch.float32
@@ -944,7 +950,7 @@ def sweep_fp32(
     focus_out = torch.empty_like(u0)
     edge_out = torch.empty(n_edge, n_focus, row, device=device, dtype=torch.float32)
     sig = torch.rand(n_focus, n_edge, gate_width, device=device, dtype=torch.float32)
-    grad_edge = torch.randn(n_edge, n_focus, row, device=device)
+    grad_edge = randn(n_edge, n_focus, row)
     grad_focus = torch.randn_like(u0)
     residual = torch.randn_like(u0)
     grad_u = torch.empty_like(u0)
@@ -1022,15 +1028,13 @@ def sweep_fp32(
     alpha_check = alpha[:n_check].contiguous()
     grad_check = grad_edge[:n_check].contiguous()
 
-    def evaluate() -> tuple[torch.Tensor, ...]:
-        x, z, u = _mixing_stack_op(
-            u_check, alpha_check, w0_all, w1_all, gw_all, lmax, cf, True
+    def evaluate(compete: bool) -> tuple[torch.Tensor, ...]:
+        saved = _mixing_stack_op(
+            u_check, alpha_check, w0_all, w1_all, gw_all, lmax, cf, compete
         )
-        gu, ga, *_ = _mixing_stack_bwd_op(
+        gu, ga = _mixing_stack_bwd_op(
             grad_check,
-            x,
-            z,
-            u,
+            *saved,
             alpha_check,
             w0t_all,
             w1t_all,
@@ -1038,25 +1042,25 @@ def sweep_fp32(
             gwt_all,
             lmax,
             cf,
-            True,
+            compete,
         )
-        return x, z, gu, ga
+        return (*saved, gu, ga) if compete else (*saved, gu)
 
     with _TABLES.trial(family, key, device) as install:
-        install(_STACK_FP32_DEFAULT)
-        reference = evaluate()
-        install(configs)
-        outputs = evaluate()
-    errors = tuple(
-        relative_peak_error(actual, expected)
-        for actual, expected in zip(outputs, reference, strict=True)
-    )
-    if not all(error <= 5e-6 for error in errors):
-        raise RuntimeError(
-            f"IEEE-fp32 stack config validation failed for key {key}: "
-            f"relative errors {errors}"
-        )
-    log.debug(f"BEST {family}[{key}] = {configs}  # errors {errors}")
+        for compete in (False, True):
+            install(_STACK_FP32_DEFAULT)
+            reference = evaluate(compete)
+            install(configs)
+            errors = tuple(
+                relative_peak_error(actual, expected)
+                for actual, expected in zip(evaluate(compete), reference, strict=True)
+            )
+            if not all(error <= 5e-6 for error in errors):
+                raise RuntimeError(
+                    f"IEEE-fp32 stack config validation failed for {key}, "
+                    f"compete={compete}: relative errors {errors}"
+                )
+    log.debug("BEST %s[%s] = %s", family, key, configs)
     return {family: {key: configs}}
 
 
@@ -1066,6 +1070,7 @@ def sweep_m0_gate(
     *,
     n_focus: int = 2,
     n_edge: int | None = None,
+    parity: bool = False,
     device: torch.device | str = "cuda",
 ) -> SweepResult:
     """Sweep the fused fp32 m0-GEMM and forward-gate schedule.
@@ -1080,6 +1085,8 @@ def sweep_m0_gate(
         Focus count of the synthetic tensors.
     n_edge : int or None
         Edge count; ``None`` selects a width-scaled saturating count.
+    parity : bool
+        Select the FP32 baseline for the convolution's weight layout.
     device : torch.device or str
         CUDA device used for the sweep.
 
@@ -1100,18 +1107,19 @@ def sweep_m0_gate(
 
     device = torch.device(device)
     if n_edge is None:
-        n_edge = saturating_edges(cf)
+        n_edge = saturating_edges(n_focus * cf, lmax, device)
     row = (3 * lmax + 1) * cf
     m0 = (lmax + 1) * cf
     gate_width = lmax * cf
 
-    u = torch.randn(n_focus, n_edge, row, device=device)
-    w0 = torch.randn(1, n_focus, m0, m0, device=device) * 0.2
-    gw = torch.randn(1, n_focus, cf, gate_width, device=device) * 0.05
+    randn = partial(torch.randn, device=device, dtype=torch.float32)
+    u = randn(n_focus, n_edge, row)
+    w0 = randn(1, n_focus, m0, m0) * 0.2
+    gw = randn(1, n_focus, cf, gate_width) * 0.05
     z = torch.empty(1, n_focus, n_edge, row, device=device, dtype=torch.float32)
     v = torch.empty_like(u)
     sig = torch.empty(n_focus, n_edge, gate_width, device=device, dtype=torch.float32)
-    m0_cfg = stack_fp32_configs(cf, lmax)[0]
+    m0_cfg = stack_fp32_configs(cf, lmax, parity)[0]
     gate_cfg = gate_config(cf, lmax)
 
     def launch_separate() -> None:
@@ -1120,7 +1128,8 @@ def sweep_m0_gate(
 
     launch_separate()
     torch.cuda.synchronize()
-    references = (z[0, :, :, :m0].clone(), v[:, :, :m0].clone(), sig.clone())
+    outputs = (z[0, :, :, :m0], v[:, :, :m0], sig)
+    references = tuple(value.clone() for value in outputs)
     separate_ms = statistics.median(benchmark_launch(launch_separate) for _ in range(3))
 
     block_k = 32 if m0 % 32 == 0 else 16
@@ -1130,8 +1139,9 @@ def sweep_m0_gate(
 
         launch = partial(_launch_m0_gate, u, w0, gw, v, z, sig, 0, lmax, cf, config)
         try:
+            for value in outputs:
+                value.fill_(torch.nan)
             launch()
-            outputs = (z[0, :, :, :m0], v[:, :, :m0], sig)
             if not launch_matches(outputs, references):
                 continue
             elapsed = statistics.median(benchmark_launch(launch) for _ in range(3))
@@ -1191,7 +1201,7 @@ def sweep_fp16x3(
 
     device = torch.device(device)
     if n_edge is None:
-        n_edge = saturating_edges(cf)
+        n_edge = saturating_edges(n_focus * cf, lmax, device, n_layers=n_layers)
     if n_layers < 2:
         raise ValueError(
             f"the fused mixing stack needs at least 2 layers, got n_layers={n_layers}"
@@ -1200,16 +1210,17 @@ def sweep_fp16x3(
     half = lmax * cf
     row = (3 * lmax + 1) * cf
 
-    u0 = torch.randn(n_focus, n_edge, row, device=device)
+    randn = partial(torch.randn, device=device, dtype=torch.float32)
+    u0 = randn(n_focus, n_edge, row)
     alpha = torch.rand(n_edge, n_focus, device=device, dtype=torch.float32) + 0.1
-    w0_all = torch.randn(n_layers, n_focus, m0, m0, device=device) * 0.2
-    block_u = torch.randn(n_layers, n_focus, half, half, device=device) * 0.2
+    w0_all = randn(n_layers, n_focus, m0, m0) * 0.2
+    block_u = randn(n_layers, n_focus, half, half) * 0.2
     if parity:
         # Reflection-preserving weights keep a single W_u block that both signs
         # of the |m| = 1 pair share.
         w1_all = block_u.contiguous()
     else:
-        block_v = torch.randn(n_layers, n_focus, half, half, device=device) * 0.2
+        block_v = randn(n_layers, n_focus, half, half) * 0.2
         # The |m| = 1 weight carries the [[U, V], [-V, U]] complex structure of
         # SO2Linear so the synthetic stack matches the production operator.
         w1_all = torch.cat(
@@ -1219,136 +1230,131 @@ def sweep_fp16x3(
             ],
             dim=2,
         ).contiguous()
-    gw_all = torch.randn(n_layers - 1, n_focus, cf, half, device=device) * 0.3
-    w0 = _split_fp16(w0_all)
-    w1 = _split_fp16(w1_all)
+    gw_all = randn(n_layers - 1, n_focus, cf, half) * 0.3
     w0t = w0_all.transpose(2, 3).contiguous()
     w1t = w1_all.transpose(2, 3).contiguous()
     gwt_all = gw_all.transpose(2, 3).contiguous()
-    w0t_split = _split_fp16(w0t)
-    w1t_split = _split_fp16(w1t)
-    z_all = torch.empty(
-        n_layers - 1, n_focus, n_edge, row, device=device, dtype=torch.float32
-    )
-    out = torch.empty_like(u0)
-    sig = torch.full((n_focus, n_edge, half), 0.5, device=device, dtype=torch.float32)
-    gz = torch.randn(n_focus, n_edge, row, device=device)
-    g_res = torch.randn(n_focus, n_edge, row, device=device)
-    gu = torch.empty_like(u0)
-
-    # Standalone rankings measure a gated layer without focus competition.
-    forward_m0 = partial(_launch_m0, u0, w0, alpha, z_all, 0, lmax, cf)
-    forward_m1 = partial(_launch_m1, u0, w1, sig, alpha, out, z_all, 0, lmax, cf)
-    backward_m0 = partial(
-        _launch_bwd, gz, g_res, w0t_split, alpha, gu, 0, lmax, cf, is_m1=False
-    )
-    backward_m1 = partial(
-        _launch_bwd, gz, g_res, w1t_split, alpha, gu, 0, lmax, cf, is_m1=True
-    )
-    launchers = (forward_m0, forward_m1, backward_m0, backward_m1)
     names = ("forward m0", "forward |m|=1", "backward m0", "backward |m|=1")
 
-    # === Step 1. Rank every candidate per kernel by standalone time ===
-    ranked: list[list[tuple[float, GemmConfig]]] = []
-    for launch in launchers:
-        results = []
-        for cfg in _FP16X3_GEMM_CANDIDATES:
-            try:
-                run = partial(launch, cfg, final=False, apply_alpha=False)
-                ms = benchmark_launch(run, iters=10)
-            except triton.runtime.errors.OutOfResources:
-                continue
-            results.append((ms, cfg))
-        results.sort()
-        ranked.append(results)
-
-    # === Step 2. Check the stack and both differentiable inputs against fp64 ===
-    # Launch keys are shared by blocks with and without focus competition.
-    # Exercise the competition derivative even for a single-focus workload.
-    n_check = min(_FP16X3_CHECK_EDGES, n_edge)
-    u0_ref = u0[:, :n_check].double().requires_grad_(True)
-    alpha_ref = alpha[:n_check].double().requires_grad_(True)
-    x_ref, _, _ = _mixing_stack_reference(
-        u0_ref,
-        alpha_ref,
-        w0_all.double(),
-        w1_all.double(),
-        gw_all.double(),
-        lmax,
-        cf,
-        True,
-    )
-    truth_x = x_ref.detach().float()
-    grad_seed = torch.randn(n_check, n_focus, row, device=device)
-    gu_ref, ga_ref = torch.autograd.grad(x_ref, [u0_ref, alpha_ref], grad_seed.double())
-    gu_ref, ga_ref = gu_ref.float(), ga_ref.float()
-    grad_pad = torch.zeros(n_edge, n_focus, row, device=device, dtype=torch.float32)
-    grad_pad[:n_check] = grad_seed
-
-    # Pre-built inputs for the cross-edge-count finiteness check (see
-    # ``_FP16X3_FINITE_EDGES``).  Weights are edge-count independent, so only
-    # the activation and the backward seed are rebuilt per count; counts at or
-    # above the main sweep count are covered by the full-size run.
-    finite_edges = [m for m in _FP16X3_FINITE_EDGES if m < n_edge]
-    finite_inputs = [
-        (
-            torch.randn(n_focus, m, row, device=device),
-            torch.rand(m, n_focus, device=device, dtype=torch.float32) + 0.1,
-            torch.randn(m, n_focus, row, device=device),
+    def rank_kernels() -> list[list[tuple[float, GemmConfig]]]:
+        """Release standalone workspaces before validating complete stacks."""
+        w0 = _split_fp16(w0_all)
+        w1 = _split_fp16(w1_all)
+        w0t_split = _split_fp16(w0t)
+        w1t_split = _split_fp16(w1t)
+        z_all = torch.empty(
+            n_layers - 1, n_focus, n_edge, row, device=device, dtype=torch.float32
         )
-        for m in finite_edges
-    ]
+        out = torch.empty_like(u0)
+        sig = torch.full(
+            (n_focus, n_edge, half), 0.5, device=device, dtype=torch.float32
+        )
+        gz = randn(n_focus, n_edge, row)
+        g_res = randn(n_focus, n_edge, row)
+        gu = torch.empty_like(u0)
 
+        # Standalone rankings measure a gated layer without focus competition.
+        forward_m0 = partial(_launch_m0, u0, w0, alpha, z_all, 0, lmax, cf)
+        forward_m1 = partial(_launch_m1, u0, w1, sig, alpha, out, z_all, 0, lmax, cf)
+        backward_m0 = partial(
+            _launch_bwd, gz, g_res, w0t_split, alpha, gu, 0, lmax, cf, is_m1=False
+        )
+        backward_m1 = partial(
+            _launch_bwd, gz, g_res, w1t_split, alpha, gu, 0, lmax, cf, is_m1=True
+        )
+        launchers = (forward_m0, forward_m1, backward_m0, backward_m1)
+
+        ranked = []
+        for launch in launchers:
+            results = []
+            for cfg in _FP16X3_GEMM_CANDIDATES:
+                try:
+                    run = partial(launch, cfg, final=False, apply_alpha=False)
+                    ms = benchmark_launch(run, iters=10)
+                except triton.runtime.errors.OutOfResources:
+                    continue
+                results.append((ms, cfg))
+            results.sort()
+            ranked.append(results)
+        return ranked
+
+    ranked = rank_kernels()
+    grad = randn(n_edge, n_focus, row)
+    n_check = min(_FP16X3_CHECK_EDGES, n_edge)
     fp32 = (_mixing_stack_op, _mixing_stack_bwd_op)
     fp16x3 = (_mixing_stack_fp16x3_op, _mixing_stack_fp16x3_bwd_op)
 
     def evaluate(
-        operators: tuple[Callable, Callable],
-        features: torch.Tensor,
-        weights: torch.Tensor,
-        seed: torch.Tensor,
+        operators: tuple[Callable, Callable], compete: bool, edges: int
     ) -> tuple[torch.Tensor, ...]:
-        # A CUDA autograd worker has a different context from the tuning
-        # thread. Dispatch both operators here so they see the same trial.
+        # Both operators execute on the tuning thread to see the same trial.
         forward, backward = operators
-        saved = forward(features, weights, w0_all, w1_all, gw_all, lmax, cf, True)
+        features = u0[:, :edges].contiguous()
+        weights = alpha[:edges]
+        saved = forward(features, weights, w0_all, w1_all, gw_all, lmax, cf, compete)
         gu, ga = backward(
-            seed, *saved, weights, w0t, w1t, gw_all, gwt_all, lmax, cf, True
+            grad[:edges], *saved, weights, w0t, w1t, gw_all, gwt_all, lmax, cf, compete
         )
-        return saved[0], saved[1], gu, ga
+        return (*saved[:2], gu, ga) if compete else (*saved[:2], gu)
 
-    def errors(outputs: tuple[torch.Tensor, ...]) -> tuple[float, float, float]:
-        y, _, gu, ga = outputs
-        return (
-            relative_peak_error(y[:n_check], truth_x),
-            relative_peak_error(gu[:, :n_check], gu_ref),
-            relative_peak_error(ga[:n_check], ga_ref),
+    def reference(compete: bool) -> tuple[torch.Tensor, ...]:
+        features = u0[:, :n_check].double().requires_grad_()
+        weights = alpha[:n_check].double().requires_grad_(compete)
+        x, *_ = _mixing_stack_reference(
+            features,
+            weights,
+            w0_all.double(),
+            w1_all.double(),
+            gw_all.double(),
+            lmax,
+            cf,
+            compete,
+        )
+        inputs = (features, weights) if compete else (features,)
+        gradients = torch.autograd.grad(x, inputs, grad[:n_check].double())
+        return (x.detach().float(), *(value.float() for value in gradients))
+
+    def errors(
+        outputs: tuple[torch.Tensor, ...], expected: tuple[torch.Tensor, ...]
+    ) -> tuple[float, ...]:
+        x, _, gu, *ga = outputs
+        values = (x[:n_check], gu[:, :n_check], *(value[:n_check] for value in ga))
+        return tuple(
+            relative_peak_error(actual, target)
+            for actual, target in zip(values, expected, strict=True)
         )
 
-    fp32_errors = errors(evaluate(fp32, u0, alpha, grad_pad))
-    tolerances = tuple(
-        max(_FP16X3_TOL_FACTOR * err, floor)
-        for err, floor in zip(fp32_errors, (2e-6, 8e-6, 8e-6), strict=True)
-    )
-    log.debug(
-        "FP32 errors (output, features, alpha) %s, tolerances %s",
-        fp32_errors,
-        tolerances,
-    )
+    # A launch key covers both final-layer binaries. The competition gradient
+    # is uninitialized when no competition weight participates in the result.
+    truth = {compete: reference(compete) for compete in (False, True)}
+    tolerances = {}
+    for compete, expected in truth.items():
+        baseline = errors(evaluate(fp32, compete, n_edge), expected)
+        floors = (2e-6, 8e-6, 8e-6) if compete else (2e-6, 8e-6)
+        tolerances[compete] = tuple(
+            max(_FP16X3_TOL_FACTOR * err, floor)
+            for err, floor in zip(baseline, floors, strict=True)
+        )
+
+    # A partial tile checks masked loads and stores even for short sweeps.
+    counts = [m for m in (129, *_FP16X3_FINITE_EDGES) if m < n_edge]
+    if not counts and n_edge % 32 == 0:
+        counts.append(n_edge - 1)
 
     def validate() -> bool:
-        outputs = evaluate(fp16x3, u0, alpha, grad_pad)
-        if not all(torch.isfinite(value).all() for value in outputs):
-            return False
-        if not all(
-            err < tol for err, tol in zip(errors(outputs), tolerances, strict=True)
-        ):
-            return False
-        del outputs
-        for inputs in finite_inputs:
-            outputs = evaluate(fp16x3, *inputs)
-            if not all(torch.isfinite(value).all() for value in outputs):
-                return False
+        for compete, expected in truth.items():
+            for edges in (n_edge, *counts):
+                outputs = evaluate(fp16x3, compete, edges)
+                if not all(torch.isfinite(value).all() for value in outputs):
+                    return False
+                if edges == n_edge and not all(
+                    err < tol
+                    for err, tol in zip(
+                        errors(outputs, expected), tolerances[compete], strict=True
+                    )
+                ):
+                    return False
+                del outputs
         return True
 
     key = (cf, lmax)
@@ -1356,7 +1362,7 @@ def sweep_fp16x3(
 
     def conclude() -> tuple | None:
         """Validate candidates through the temporary launch table."""
-        # === Step 3. Find a pin combination that validates as a whole ===
+        # A validated schedule holds the other kernels fixed during selection.
         pin = None
         for candidate in _FP16X3_PIN_CANDIDATES:
             install((candidate,) * 4)
@@ -1371,7 +1377,6 @@ def sweep_fp16x3(
             return None
         log.debug(f"[pin combination: {pin}]")
 
-        # === Step 4. Validate one kernel at a time with its peers pinned ===
         chosen: list[GemmConfig] = []
         for slot, ranking in enumerate(ranked):
             for rank, (ms, cfg) in enumerate(ranking):
@@ -1386,7 +1391,7 @@ def sweep_fp16x3(
                 log.debug(f"BEST {family}[{key}]: no valid {names[slot]} candidate")
                 return None
 
-        # === Step 5. Validate the combination or recheck the pin ===
+        # Validate the combination before accepting individual winners.
         combined = tuple(chosen)
         install(combined)
         if validate():
@@ -1397,43 +1402,16 @@ def sweep_fp16x3(
         return pinned if validate() else None
 
     def wins_against_fp32() -> bool:
-        """Compare mixing-stack forward and backward time with fp32."""
-        grad_speed = torch.randn(n_edge, n_focus, row, device=device)
-        timers = {}
-        for name, (forward, backward) in (("fp32", fp32), ("fp16x3", fp16x3)):
-            run = partial(
-                forward, u0, alpha, w0_all, w1_all, gw_all, lmax, cf, apply_alpha
-            )
-            timers[f"{name} forward"] = run
-            timers[f"{name} backward"] = partial(
-                backward,
-                grad_speed,
-                *run(),
-                alpha,
-                w0t,
-                w1t,
-                gw_all,
-                gwt_all,
-                lmax,
-                cf,
-                apply_alpha,
-            )
-        times = {
-            name: statistics.median(benchmark_launch(fn, iters=10) for _ in range(3))
-            for name, fn in timers.items()
-        }
-        fp32_ms = times["fp32 forward"] + times["fp32 backward"]
-        fp16_ms = times["fp16x3 forward"] + times["fp16x3 backward"]
-        speedup = fp32_ms / fp16_ms
-        verdict = "RECORD" if speedup >= _STACK_WIN_SPEEDUP else "keep the fp32 stack"
-        log.debug(
-            f"[mixing-stack forward and backward: fp16x3 {fp16_ms:.3f} ms vs fp32 "
-            f"{fp32_ms:.3f} ms ({speedup:.3f}x) -> {verdict}; "
-            f"forward {times['fp16x3 forward']:.3f}/{times['fp32 forward']:.3f} "
-            f"ms, backward {times['fp16x3 backward']:.3f}/"
-            f"{times['fp32 backward']:.3f} ms]"
-        )
-        return speedup >= _STACK_WIN_SPEEDUP
+        """Compare full forward and backward passes with one live stack at a time."""
+
+        def measure(operators: tuple[Callable, Callable]) -> float:
+            run = partial(evaluate, operators, apply_alpha, n_edge)
+            return statistics.median(benchmark_launch(run, iters=10) for _ in range(3))
+
+        fp32_ms = measure(fp32)
+        fp16_ms = measure(fp16x3)
+        log.debug("Mixing stack fp16x3 %.3f ms, fp32 %.3f ms", fp16_ms, fp32_ms)
+        return fp32_ms / fp16_ms >= _STACK_WIN_SPEEDUP
 
     with _TABLES.trial(family, key, device) as install:
         conclusion = conclude()
@@ -1451,9 +1429,10 @@ class SweepShape(NamedTuple):
     n_focus: int = 2
     n_head: int = 1
     parity: bool = False
-    rank: int = 1
+    rank: int | None = 1
     mixing_layers: int = 3
     focus_compete: bool = True
+    packed: bool = False
 
 
 @dataclass(frozen=True)
@@ -1480,6 +1459,7 @@ class _SweepSpec:
             family
             for family in self.families
             if not (family == "recompute" and shape.focus_dim >= GATE_BMM_MIN_FOCUS_DIM)
+            and not (family == "flash_bwd_block" and shape.packed)
             and not has_tile_config(family, key)
         )
 
@@ -1512,8 +1492,10 @@ def _inference_sweep(
     spec = _SWEEP_SPECS[group]
     if group == "pointwise":
         return partial(spec.sweep, families=missing)
+    if group == "m0_gate":
+        return partial(spec.sweep, parity=shape.parity)
     if group == "flash_bwd":
-        return partial(spec.sweep, n_head=shape.n_head)
+        return partial(spec.sweep, n_head=shape.n_head, packed=shape.packed)
     if group == "rotate_bwd":
         return partial(spec.sweep, rank=shape.rank)
     if spec.parity is not None:
@@ -1584,11 +1566,15 @@ def collect_model_sweep_specs(
     *,
     active_only: bool = False,
 ) -> list[SweepShape]:
-    """Collect full value-path shape specs including mixer rank and depth.
+    """Collect distinct layouts in model order.
 
-    Preserve model order and skip duplicate shapes. With ``active_only``,
-    include only convolutions bound to a Triton inference value path.
+    Explicit sweeps use complete value paths. During freeze a missing
+    rotation has no mixer rank, while a missing stack or flash reduction
+    has zero layers or heads. Rank zero denotes degree-wise scaling.
     """
+    from deepmd.dpmodel.descriptor.dpa4 import (
+        DescrptDPA4,
+    )
     from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
         SO2Convolution,
     )
@@ -1596,27 +1582,40 @@ def collect_model_sweep_specs(
         value_path_supported,
     )
 
+    packed = set()
+    if active_only:
+        for module in model.modules():
+            if isinstance(module, DescrptDPA4) and not module._build_full_wigner():
+                packed.update(block.so2_conv for block in module.blocks)
+
     specs: list[SweepShape] = []
     for conv in model.modules():
         if not isinstance(conv, SO2Convolution):
             continue
         if active_only:
-            if conv._triton_value_path is None or conv._cuda_conv_fn is not None:
+            if conv._cuda_conv_fn is not None or not conv.use_triton_infer:
                 continue
-        elif not value_path_supported(conv):
-            continue
-        n_head = conv.n_atten_head if not active_only or conv._flash_atten_fn else 0
+            stack = conv._triton_value_path is not None
+            rotation = stack or conv._triton_rotate_mix is not None
+            flash = conv._flash_atten_fn is not None
+            if not (rotation or flash):
+                continue
+        else:
+            if not value_path_supported(conv):
+                continue
+            stack = rotation = flash = True
         mixer = conv.radial_degree_mixer
         rank = int(mixer.rank) if mixer is not None else 0
         spec = SweepShape(
             conv.so2_focus_dim,
             conv.lmax,
             conv.n_focus,
-            n_head,
+            conv.n_atten_head if flash else 0,
             bool(conv.parity),
-            rank,
-            int(conv.mixing_layers),
+            rank if rotation else None,
+            int(conv.mixing_layers) if stack else 0,
             bool(conv.focus_compete),
+            conv in packed,
         )
         if spec not in specs:
             specs.append(spec)
@@ -1630,6 +1629,10 @@ def _missing_sweeps(
     pending = []
     for group, spec in _SWEEP_SPECS.items():
         if level < spec.min_level or (group == "flash_bwd" and not shape.n_head):
+            continue
+        if group.startswith("rotate_") and shape.rank is None:
+            continue
+        if spec.key_kind == "focus" and not shape.mixing_layers:
             continue
         if spec.parity is not None and spec.parity != shape.parity:
             continue
@@ -1662,7 +1665,7 @@ def tune_missing_configs(
                 continue
             log.info(
                 "Tuning DPA4 Triton kernels on %s for focus_dim=%d, lmax=%d, "
-                "n_focus=%d, rank=%d. Selected groups: %s. "
+                "n_focus=%d, rank=%s. Selected groups: %s. "
                 "Kernel compilation may take several minutes.",
                 torch.cuda.get_device_name(device),
                 shape.focus_dim,

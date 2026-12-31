@@ -105,13 +105,12 @@ if TRITON_AVAILABLE:
         wh_ptr,  # (NL, F, M0, M0) fp16 weight head
         wl_ptr,  # (NL, F, M0, M0) fp16 weight tail (pre-scaled by 2^11)
         alpha_ptr,  # (E, F) competition weight (identity epilogue only)
-        v_ptr,  # z_all stack (EPILOGUE 0) or the final output (EPILOGUE 1)
+        v_ptr,  # saved pre-activations or edge-major output
         n_edge,
         layer,
         L: tl.constexpr,
         CF: tl.constexpr,
-        EPILOGUE: tl.constexpr,  # 0: store raw z; 1: residual (+ alpha) output
-        V_EDGE_MAJOR: tl.constexpr,  # v is (E, F, ROW); else focus-major
+        FINAL: tl.constexpr,
         APPLY_ALPHA: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
@@ -119,7 +118,7 @@ if TRITON_AVAILABLE:
     ):
         """``m = 0`` block GEMM ``z = u[:, :M0] @ W0`` (fp16x3 inner product).
 
-        Output strides are derived in-kernel from the layout flag on int64
+        Output strides follow the layer layout and use int64
         offsets: a host-side ``n_edge * ROW`` scalar argument would be
         specialized to int32 by the first (small) compilation and overflow
         on systems beyond ~2^31 / ROW edges.
@@ -158,7 +157,7 @@ if TRITON_AVAILABLE:
             w_off += BLOCK_K * M0
         acc = acc * 16.0 + acc2 * 0.0078125  # 2^4 head, 2^4 * 2^-11 tail unscale
 
-        if EPILOGUE == 1:
+        if FINAL:
             u_t = tl.load(
                 u_row[:, None] + offs_n[None, :], mask=mm & n_mask[None, :], other=0.0
             )
@@ -168,10 +167,7 @@ if TRITON_AVAILABLE:
                     alpha_ptr + offs_m * n_focus + fid, mask=m_mask, other=0.0
                 )
                 acc = acc * alpha[:, None]
-            if V_EDGE_MAJOR:
-                v_row = v_ptr + fid * ROW + offs_m * (n_focus * ROW)
-            else:
-                v_row = v_ptr + fid * n_edge * ROW + offs_m * ROW
+            v_row = v_ptr + fid * ROW + offs_m * (n_focus * ROW)
             tl.store(v_row[:, None] + offs_n[None, :], acc, mask=mm & n_mask[None, :])
         else:
             z_row = v_ptr + (layer * n_focus + fid) * n_edge * ROW + offs_m * ROW
@@ -182,7 +178,7 @@ if TRITON_AVAILABLE:
         u_ptr,
         wh_ptr,  # (NL, F, M1, M1) fp16 weight head
         wl_ptr,  # (NL, F, M1, M1) fp16 weight tail (pre-scaled by 2^11)
-        sig_ptr,  # (F, E, L*CF) gate sigmoids (HAS_GATE)
+        sig_ptr,  # (F, E, L*CF) gate sigmoids for the hidden layers
         alpha_ptr,
         v_ptr,
         z_ptr,
@@ -190,10 +186,8 @@ if TRITON_AVAILABLE:
         layer,
         L: tl.constexpr,
         CF: tl.constexpr,
-        HAS_GATE: tl.constexpr,
-        V_EDGE_MAJOR: tl.constexpr,  # v is (E, F, ROW); else focus-major
+        FINAL: tl.constexpr,
         APPLY_ALPHA: tl.constexpr,
-        SAVE_Z: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
@@ -239,12 +233,11 @@ if TRITON_AVAILABLE:
             w_off += BLOCK_K * M1
         acc = acc * 16.0 + acc2 * 0.0078125  # 2^4 head, 2^4 * 2^-11 tail unscale
 
-        if SAVE_Z:
+        if not FINAL:
             z_row = z_ptr + (layer * n_focus + fid) * n_edge * ROW + offs_m * ROW
             tl.store(
                 z_row[:, None] + (M0 + out_n)[None, :], acc, mask=mm & n_mask[None, :]
             )
-        if HAS_GATE:
             # Both |m| = 1 stripes of degree group g share gate group g.
             sig_cols = ((out_n // CF) % L) * CF + (out_n % CF)
             sig = tl.load(
@@ -262,7 +255,7 @@ if TRITON_AVAILABLE:
         if APPLY_ALPHA:
             alpha = tl.load(alpha_ptr + offs_m * n_focus + fid, mask=m_mask, other=0.0)
             acc = acc * alpha[:, None]
-        if V_EDGE_MAJOR:
+        if FINAL:
             v_row = v_ptr + fid * ROW + offs_m * (n_focus * ROW)
         else:
             v_row = v_ptr + fid * n_edge * ROW + offs_m * ROW
@@ -270,8 +263,8 @@ if TRITON_AVAILABLE:
 
     @triton.jit
     def _stack_fp16x3_bwd_kernel(
-        gz_ptr,  # (F, E, ROW), or the raw upstream gradient when FOLD_ALPHA
-        res_ptr,  # (F, E, ROW) residual gradient source; unread if FOLD_ALPHA
+        gz_ptr,  # (F, E, ROW), or the raw upstream gradient when FINAL
+        res_ptr,  # (F, E, ROW) residual gradient source; unread if FINAL
         wh_ptr,  # (NL, F, MB, MB) fp16 transposed weight head of this block
         wl_ptr,  # (NL, F, MB, MB) fp16 transposed weight tail (2^11-scaled)
         alpha_ptr,
@@ -281,9 +274,8 @@ if TRITON_AVAILABLE:
         L: tl.constexpr,
         CF: tl.constexpr,
         IS_M1: tl.constexpr,  # 0: m = 0 block (offset 0), 1: |m| = 1 block
-        G_EDGE_MAJOR: tl.constexpr,  # gz is (E, F, ROW); else focus-major
+        FINAL: tl.constexpr,
         FOLD_ALPHA: tl.constexpr,  # gz = g * alpha on the fly; residual == gz
-        RES_IS_GZ: tl.constexpr,  # residual equals gz (final layer, no alpha)
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
@@ -316,7 +308,7 @@ if TRITON_AVAILABLE:
         offs_n = (pid_n % NT_HALF) * BLOCK_N + tl.arange(0, BLOCK_N)
         n_mask = offs_n < MB
 
-        if G_EDGE_MAJOR:
+        if FINAL:
             gz_row = gz_ptr + fid * ROW + offs_m * (n_focus * ROW)
         else:
             gz_row = gz_ptr + fid * n_edge * ROW + offs_m * ROW
@@ -343,20 +335,12 @@ if TRITON_AVAILABLE:
         acc = acc * 16.0 + acc2 * 0.0078125  # 2^4 head, 2^4 * 2^-11 tail unscale
 
         col0 = OFF + sign * MB + offs_n
+        res_row = gz_row if FINAL else res_ptr + fid * n_edge * ROW + offs_m * ROW
+        res = tl.load(
+            res_row[:, None] + col0[None, :], mask=mm & n_mask[None, :], other=0.0
+        )
         if FOLD_ALPHA:
-            res = tl.load(
-                gz_row[:, None] + col0[None, :], mask=mm & n_mask[None, :], other=0.0
-            )
             res = res * alpha[:, None]
-        elif RES_IS_GZ:
-            res = tl.load(
-                gz_row[:, None] + col0[None, :], mask=mm & n_mask[None, :], other=0.0
-            )
-        else:
-            res_row = res_ptr + fid * n_edge * ROW + offs_m * ROW
-            res = tl.load(
-                res_row[:, None] + col0[None, :], mask=mm & n_mask[None, :], other=0.0
-            )
         tl.store(gu_row[:, None] + col0[None, :], acc + res, mask=mm & n_mask[None, :])
 
 
@@ -412,8 +396,7 @@ def _launch_m0(
         layer,
         L=lmax,
         CF=focus_dim,
-        EPILOGUE=int(final),
-        V_EDGE_MAJOR=final,
+        FINAL=final,
         APPLY_ALPHA=apply_alpha,
         BLOCK_M=bm,
         BLOCK_N=bn,
@@ -455,9 +438,7 @@ def _launch_m1(
         L=lmax,
         CF=focus_dim,
         PARITY=parity,
-        HAS_GATE=not final,
-        V_EDGE_MAJOR=final,
-        SAVE_Z=not final,
+        FINAL=final,
         APPLY_ALPHA=apply_alpha,
         BLOCK_M=bm,
         BLOCK_N=bn,
@@ -499,8 +480,7 @@ def _launch_bwd(
         CF=focus_dim,
         IS_M1=is_m1,
         PARITY=parity,
-        G_EDGE_MAJOR=final,
-        RES_IS_GZ=final,
+        FINAL=final,
         FOLD_ALPHA=apply_alpha,
         BLOCK_M=bm,
         BLOCK_N=bn,
@@ -699,13 +679,14 @@ def _mixing_stack_fp16x3_bwd_impl(
             n_focus=n_focus,
             use_bmm=use_bmm,
             schedule=point_schedule,
+            store_logit=use_bmm,
         )
         if use_bmm:
             # Gate-logit contraction back to the scalar rows via cuBLAS.
             gz[:, :, :focus_dim] += torch.bmm(glogit, gwt_all[layer])
-        g_next = torch.empty((n_focus, n_edge, row), device=device, dtype=dtype)
-        launch_bwd_gemms(gz, g_cur, g_next, layer, final=False)
-        g_cur = g_next
+        # Each output tile reads only its own residual from g_cur. All
+        # cross-channel products read the separate pointwise gradient gz.
+        launch_bwd_gemms(gz, g_cur, g_cur, layer, final=False)
     return g_cur, grad_alpha
 
 

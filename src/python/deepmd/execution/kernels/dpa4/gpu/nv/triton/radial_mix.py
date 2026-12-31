@@ -45,6 +45,7 @@ from . import (
 )
 from .second_order import (
     accumulate,
+    bilinear_second_order,
 )
 
 __all__ = [
@@ -120,7 +121,7 @@ def radial_mix_backward_reference(
         Gradients ``(grad_compact, grad_x_local)``, matching ``compact`` and
         ``x_local`` in shape respectively.
     """
-    n_edge, reduced_dim, channels = x_local.shape
+    n_edge, _, channels = x_local.shape
     grad_x_local = x_local.new_zeros(x_local.shape)
     grad_compact = compact.new_zeros(compact.shape)
     for coeff0, comp0, num_l in compact_degree_kernel_blocks(int(lmax), 1):
@@ -395,8 +396,7 @@ if TRITON_AVAILABLE:
 
         Computes ``grad_K_r[o,i] = sum_c cb[r,c] x[i,c] grad_out[o,c]``. The
         ``m = -1`` and ``m = +1`` blocks (``SHARED``) write the same ``compact``
-        slots; their contributions are summed in registers and stored once, which
-        removes the atomic add and the zero-initialization the original required.
+        slots. Their contributions are summed in registers and stored once.
         """
         for o in tl.static_range(0, NUM_L):
             go_vec = tl.load(
@@ -579,14 +579,16 @@ if TRITON_AVAILABLE:
 
 
 # ======================================================================
-# Triton launch wrappers
+# Operator implementations
 # ======================================================================
-def _launch_forward(
-    x_local: Tensor, compact: Tensor, channel_basis: Tensor, lmax: int
+def _forward_impl(
+    compact: Tensor, x_local: Tensor, channel_basis: Tensor, lmax: int
 ) -> Tensor:
-    n_edge, reduced_dim, channels = x_local.shape
+    if not supports_tensor(x_local):
+        return radial_mix_reference(compact, x_local, channel_basis, lmax)
+    n_edge, _, channels = x_local.shape
     rank = int(compact.shape[-1])
-    out = torch.empty_like(x_local)
+    out = x_local.new_empty(x_local.shape)
     if has_no_edges(n_edge):
         return out
     wrap_triton(_radial_mix_fwd_kernel)[(n_edge,)](
@@ -613,19 +615,23 @@ def _launch_forward(
     return out
 
 
-def _launch_backward(
+def _backward_impl(
     grad_out: Tensor,
-    x_local: Tensor,
     compact: Tensor,
+    x_local: Tensor,
     channel_basis: Tensor,
     lmax: int,
 ) -> tuple[Tensor, Tensor]:
-    n_edge, reduced_dim, channels = x_local.shape
+    if not supports_tensor(x_local):
+        return radial_mix_backward_reference(
+            grad_out, compact, x_local, channel_basis, lmax
+        )
+    n_edge, _, channels = x_local.shape
     rank = int(compact.shape[-1])
-    # Every output element is written exactly once (input rows are disjoint and
-    # the shared m=+-1 kernel slots are summed in-register), so no zero-init.
-    grad_x = torch.empty_like(x_local)
-    grad_compact = torch.empty_like(compact)
+    # Input rows are disjoint. Both signed orders share one register sum
+    # per coefficient, so each output element has a unique writer.
+    grad_x = x_local.new_empty(x_local.shape)
+    grad_compact = compact.new_empty(compact.shape)
     if has_no_edges(n_edge):
         return grad_compact, grad_x
     wrap_triton(_radial_mix_bwd_kernel)[(n_edge,)](
@@ -658,42 +664,6 @@ def _launch_backward(
         BLOCK_C=tile_width(channels),
     )
     return grad_compact, grad_x
-
-
-# ======================================================================
-# Dispatch helpers (triton on CUDA float, eager otherwise)
-# ======================================================================
-def _forward_impl(
-    compact: Tensor, x_local: Tensor, channel_basis: Tensor, lmax: int
-) -> Tensor:
-    if not supports_tensor(x_local):
-        return radial_mix_reference(compact, x_local, channel_basis, lmax)
-    return _launch_forward(
-        x_local.contiguous(),
-        compact.contiguous(),
-        channel_basis.contiguous(),
-        int(lmax),
-    )
-
-
-def _backward_impl(
-    grad_out: Tensor,
-    compact: Tensor,
-    x_local: Tensor,
-    channel_basis: Tensor,
-    lmax: int,
-) -> tuple[Tensor, Tensor]:
-    if not supports_tensor(x_local):
-        return radial_mix_backward_reference(
-            grad_out, compact, x_local, channel_basis, lmax
-        )
-    return _launch_backward(
-        grad_out,
-        x_local.contiguous(),
-        compact.contiguous(),
-        channel_basis.contiguous(),
-        int(lmax),
-    )
 
 
 # ======================================================================
@@ -804,39 +774,27 @@ def _radial_mix_bwd_backward(ctx, grad_grad_compact, grad_grad_x):
     """
     grad_out, compact, x_local, channel_basis = ctx.saved_tensors
     lmax = ctx.lmax
-    h_compact, h_x = grad_grad_compact, grad_grad_x
-    if h_compact is None and h_x is None:
-        return None, None, None, None, None
+    grad_grad_out, grad_compact, grad_x = bilinear_second_order(
+        lambda k, x: _radial_mix_op(k, x, channel_basis, lmax),
+        lambda k, x: _radial_mix_bwd_op(grad_out, k, x, channel_basis, lmax),
+        compact,
+        x_local,
+        grad_grad_compact,
+        grad_grad_x,
+        ctx.needs_input_grad[0],
+    )
 
-    grad_grad_out: Tensor | None = None
-    grad_compact: Tensor | None = None
-    grad_x: Tensor | None = None
-    grad_basis: Tensor | None = None
-    needs_grad_out = ctx.needs_input_grad[0]
-    wants_basis = ctx.needs_input_grad[3]
-
-    if h_compact is not None:
-        if needs_grad_out:
-            grad_grad_out = _radial_mix_op(h_compact, x_local, channel_basis, lmax)
-        _, grad_x = _radial_mix_bwd_op(
-            grad_out, h_compact, x_local, channel_basis, lmax
-        )
-        if wants_basis:
-            grad_basis = channel_basis_grad(grad_out, h_compact, x_local, lmax)
-    if h_x is not None:
-        if needs_grad_out:
-            grad_grad_out = accumulate(
-                grad_grad_out, _radial_mix_op(compact, h_x, channel_basis, lmax)
-            )
-        grad_compact, _ = _radial_mix_bwd_op(
-            grad_out, compact, h_x, channel_basis, lmax
-        )
-        if wants_basis:
+    # The basis sees two independent substitutions, never their cross term.
+    grad_basis = None
+    if ctx.needs_input_grad[3]:
+        if grad_grad_compact is not None:
+            grad_basis = channel_basis_grad(grad_out, grad_grad_compact, x_local, lmax)
+        if grad_grad_x is not None:
             grad_basis = accumulate(
-                grad_basis, channel_basis_grad(grad_out, compact, h_x, lmax)
+                grad_basis, channel_basis_grad(grad_out, compact, grad_grad_x, lmax)
             )
-    if grad_basis is not None:
-        grad_basis = grad_basis.to(channel_basis.dtype)
+        if grad_basis is not None:
+            grad_basis = grad_basis.to(channel_basis.dtype)
     return grad_grad_out, grad_compact, grad_x, grad_basis, None
 
 

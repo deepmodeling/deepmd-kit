@@ -54,7 +54,7 @@ Differentiating the first order at incoming cotangents :math:`h_z` (of
 
 With the effective logit cotangent
 :math:`\tilde h_q = h_q + h_{z,s} G` (the second term present only when the
-contraction was folded in) and :math:`w_g = \tilde h_{q,g}\,\sigma'(q)_g`,
+kernel projects the logit gradient) and :math:`w_g = \tilde h_{q,g}\,\sigma'(q)_g`,
 
 .. math::
 
@@ -74,9 +74,8 @@ with the logit term collecting both routes through the gate,
       + \tilde h_{q,g}\,\Sigma_g\,\sigma''(q)_g .
 
 The gate projection's gradient, :math:`s^{\mathsf T}(\partial S/\partial q)`
-plus :math:`h_{z,s}^{\mathsf T}\bar q` when the contraction was folded in,
-reduces over all edges via a batched matrix product. Wide projections
-use the ATen expression for the second derivative.
+plus :math:`h_{z,s}^{\mathsf T}\bar q` when the kernel projects the logit gradient,
+reduces over all edges via a batched matrix product.
 """
 
 from __future__ import (
@@ -241,6 +240,7 @@ if TRITON_AVAILABLE:
         dg_ptr,  # (F, E, ROW) gradient w.r.t. the output cotangent
         dz_ptr,  # (F, E, ROW) gradient w.r.t. the pre-activation
         dq_ptr,  # (F, E, L*CF) gradient w.r.t. the gate logit
+        gq_ptr,  # (F, E, L*CF) first derivative for the gate weight contraction
         hp_ptr,  # (F, E, ROW) running head added onto dg, read when HAS_ADD
         n_edge,
         L: tl.constexpr,
@@ -384,6 +384,11 @@ if TRITON_AVAILABLE:
             tl.store(dz_row[:, None] + (rn + nc)[None, :], weighted * g_rn, mask=cm)
             tl.store(dz_row[:, None] + (rp + nc)[None, :], weighted * g_rp, mask=cm)
             tl.store(dq_row[:, None] + (g * CF + nc)[None, :], d_q, mask=cm)
+            if not FOLD_LOGIT and HAS_HZ:
+                gq_row = gq_ptr + (fid * n_edge + offs_m) * LG
+                tl.store(
+                    gq_row[:, None] + (g * CF + nc)[None, :], sum_gz * d_sig, mask=cm
+                )
 
             gwt_g = tl.load(
                 gwt_ptr + fid * LG * CF + (g * CF + nc)[:, None] * CF + nc[None, :],
@@ -472,6 +477,11 @@ def gated_activation_second_order(
         (n_focus, n_edge, gate_width), device=z.device, dtype=torch.float32
     )
     empty = torch.empty(0, device=z.device, dtype=z.dtype)
+    grad_logit = (
+        z.new_empty(grad_wrt_logit.shape)
+        if not fold_logit and grad_grad_z is not None
+        else None
+    )
     block_m, warps, stages = gated_second_order_config(focus_dim, lmax)
     wrap_triton(_second_order_kernel)[(triton.cdiv(n_edge, block_m), n_focus)](
         grad_grad_z if grad_grad_z is not None else empty,
@@ -483,6 +493,7 @@ def gated_activation_second_order(
         grad_wrt_grad,
         grad_wrt_z,
         grad_wrt_logit,
+        grad_logit if grad_logit is not None else empty,
         add_to if add_to is not None else empty,
         n_edge,
         L=lmax,
@@ -499,17 +510,9 @@ def gated_activation_second_order(
     grad_wrt_gw = torch.bmm(
         z[:, :, :focus_dim].transpose(1, 2), grad_wrt_logit.to(z.dtype)
     )
-    if not fold_logit and grad_grad_z is not None:
-        # When the scalar contraction is folded in, the scalar cotangent also
-        # reaches the gate weight through the first-order gate-logit gradient.
-        m0 = (lmax + 1) * focus_dim
-        sig = torch.sigmoid(torch.bmm(z[:, :, :focus_dim], gw))
-        grad_sig = grad[:, :, focus_dim:m0] * z[:, :, focus_dim:m0] + (
-            grad[:, :, m0:] * z[:, :, m0:]
-        ).view(n_focus, n_edge, 2, lmax * focus_dim).sum(2)
+    if grad_logit is not None:
         grad_wrt_gw = grad_wrt_gw + torch.bmm(
-            grad_grad_z[:, :, :focus_dim].transpose(1, 2),
-            grad_sig * sig * (1.0 - sig),
+            grad_grad_z[:, :, :focus_dim].transpose(1, 2), grad_logit
         )
     return grad_wrt_grad, grad_wrt_z, grad_wrt_gw
 
@@ -1189,7 +1192,10 @@ def _(grad, z, gw, gwt, lmax, focus_dim):
     n_focus, n_edge, row = grad.shape
     return (
         torch.empty_like(grad),
-        grad.new_empty((n_focus, n_edge, lmax * focus_dim), dtype=torch.float32),
+        grad.new_empty(
+            (n_focus, n_edge, lmax * focus_dim),
+            dtype=torch.float32 if supports_tensor(grad) else grad.dtype,
+        ),
     )
 
 
@@ -1220,6 +1226,7 @@ _gated_act_op.register_autograd(
 
 def _gated_act_bwd_setup_context(ctx, inputs, output):
     grad, z, gw, gwt, lmax, focus_dim = inputs
+    ctx.set_materialize_grads(False)
     ctx.save_for_backward(grad, z, gw, gwt)
     ctx.lmax = lmax
     ctx.focus_dim = focus_dim

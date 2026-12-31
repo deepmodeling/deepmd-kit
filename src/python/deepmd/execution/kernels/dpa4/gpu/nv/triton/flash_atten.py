@@ -270,7 +270,7 @@ if TRITON_AVAILABLE:
         DIM: tl.constexpr = (LMAX + 1) * (LMAX + 1)
 
         node = tl.program_id(0).to(tl.int64)
-        chan = tl.arange(0, BLOCK_C)
+        chan = tl.arange(0, BLOCK_C).to(tl.int64)
         cmask = chan < C_wide
         beg = tl.load(row_ptr_ptr + node).to(tl.int64)
         end = tl.load(row_ptr_ptr + node + 1).to(tl.int64)
@@ -400,7 +400,7 @@ if TRITON_AVAILABLE:
 
         edge = tl.program_id(0).to(tl.int64)
         n = tl.load(dst_ptr + edge).to(tl.int64)
-        chan = tl.arange(0, BLOCK_C)
+        chan = tl.arange(0, BLOCK_C).to(tl.int64)
         cmask = chan < C_wide
         fv = chan // CF
         cfv = chan % CF
@@ -570,7 +570,7 @@ if TRITON_AVAILABLE:
         offs_e = (pid * BLOCK_E + tl.arange(0, BLOCK_E)).to(tl.int64)
         e_mask = offs_e < n_edge
         eq = tl.where(e_mask, offs_e, 0)
-        chan = tl.arange(0, CP)
+        chan = tl.arange(0, CP).to(tl.int64)
         if PADDED:
             c_mask = chan < CW
             em = e_mask[:, None] & c_mask[None, :]
@@ -729,7 +729,7 @@ if TRITON_AVAILABLE:
         DIM: tl.constexpr = (LMAX + 1) * (LMAX + 1)
 
         node = tl.program_id(0).to(tl.int64)
-        chan = tl.arange(0, BLOCK_C)
+        chan = tl.arange(0, BLOCK_C).to(tl.int64)
         cmask = chan < C_wide
         beg = tl.load(row_ptr_ptr + node).to(tl.int64)
         end = tl.load(row_ptr_ptr + node + 1).to(tl.int64)
@@ -915,7 +915,7 @@ if TRITON_AVAILABLE:
 
         edge = tl.program_id(0).to(tl.int64)
         n = tl.load(dst_ptr + edge).to(tl.int64)
-        chan = tl.arange(0, BLOCK_C)
+        chan = tl.arange(0, BLOCK_C).to(tl.int64)
         cmask = chan < C_wide
         fv = chan // CF
         cfv = chan % CF
@@ -1080,9 +1080,9 @@ def _launch_forward(
     packed, dt_se, dt_sr, dt_sk = wigner_strides(wigner_dt)
     # The segment reduction accumulates in float32 registers regardless of
     # the input precision and writes each output row exactly once.
-    out = torch.empty(n_nodes, dim, c_wide, dtype=torch.float32, device=x_local.device)
+    out = x_local.new_empty((n_nodes, dim, c_wide))
     if has_no_edges(n_edge):
-        return out.zero_().to(x_local.dtype)
+        return out.zero_()
     wrap_triton(_flash_fwd_kernel)[(n_nodes,)](
         x_local,
         wigner_dt,
@@ -1111,7 +1111,14 @@ def _launch_forward(
         BLOCK_C=tile_width(c_wide),
         PACKED=packed,
     )
-    return out.to(x_local.dtype)
+    return out
+
+
+def _wigner_gradient(wigner: Tensor) -> Tensor:
+    """All packed slots are written. Dense off-band entries contribute zero."""
+    if wigner.ndim == 2:
+        return wigner.new_empty(wigner.shape)
+    return wigner.new_zeros(wigner.shape)
 
 
 def _launch_backward(
@@ -1131,7 +1138,7 @@ def _launch_backward(
     n_edge, n_focus, _reduced_dim, focus_dim = x_local.shape
     c_wide = n_focus * focus_dim
     grad_x_local = torch.empty_like(x_local)
-    grad_wigner = torch.zeros_like(wigner_dt, memory_format=torch.contiguous_format)
+    grad_wigner = _wigner_gradient(wigner_dt)
     grad_alpha = torch.empty_like(alpha)
     packed, dt_se, dt_sr, dt_sk = wigner_strides(wigner_dt)
     _, gdt_se, gdt_sr, gdt_sk = wigner_strides(grad_wigner)
@@ -1509,9 +1516,7 @@ def _second_order_edge_impl(
     n_focus, focus_dim = x_local.shape[1], x_local.shape[3]
     c_wide = n_focus * focus_dim
     d_x = torch.empty_like(x_local)
-    # The kernel writes only the structural non-zeros (three columns per
-    # degree block), so the Wigner gradient must start from zeros.
-    d_dt = torch.zeros_like(wigner_dt, memory_format=torch.contiguous_format)
+    d_dt = _wigner_gradient(wigner_dt)
     d_alpha = alpha.new_empty(alpha.shape)
     packed, dt_se, dt_sr, dt_sk = wigner_strides(wigner_dt)
     h_packed, hdt_se, hdt_sr, hdt_sk = wigner_strides(h_wigner)

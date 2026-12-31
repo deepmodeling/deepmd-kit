@@ -746,7 +746,9 @@ if TRITON_AVAILABLE:
         edge = tl.program_id(0).to(tl.int64)
         chan = tl.arange(0, BLOCK_C)
         cmask = chan < channels
-        xl_co = (chan // FOCUS_DIM) * xl_sf + (chan % FOCUS_DIM) * xl_sc
+        focus = (chan // FOCUS_DIM).to(tl.int64)
+        within = (chan % FOCUS_DIM).to(tl.int64)
+        xl_co = focus * xl_sf + within * xl_sc
         for l in tl.static_range(0, LMAX + 1):
             base = l * l
             r0 = base + l
@@ -819,8 +821,10 @@ if TRITON_AVAILABLE:
         edge = tl.program_id(0).to(tl.int64)
         chan = tl.arange(0, BLOCK_C)
         cmask = chan < channels
-        xl_co = (chan // FOCUS_DIM) * xl_sf + (chan % FOCUS_DIM) * xl_sc
-        gxl_co = (chan // FOCUS_DIM) * gxl_sf + (chan % FOCUS_DIM) * gxl_sc
+        focus = (chan // FOCUS_DIM).to(tl.int64)
+        within = (chan % FOCUS_DIM).to(tl.int64)
+        xl_co = focus * xl_sf + within * xl_sc
+        gxl_co = focus * gxl_sf + within * gxl_sc
         for l in tl.static_range(0, LMAX + 1):
             base = l * l
             r0 = base + l
@@ -955,12 +959,12 @@ def _launch_rotate_to_local_bwd(
     n_edge = src.shape[0]
     reduced_dim = int(coeff_index.shape[0])
     channels = int(x.shape[2])
-    grad_x = torch.zeros_like(x)
+    grad_x = torch.zeros_like(x, dtype=torch.float32)
     grad_wigner = torch.zeros_like(wigner)
     if has_no_edges(n_edge):
-        return grad_x, grad_wigner
+        return grad_x.to(x.dtype), grad_wigner
 
-    # --- grad_x: per-edge GEMM atomically scattered into grad_x by src ---
+    # All incident edges accumulate in FP32 before conversion to the feature dtype.
     wrap_triton(_to_local_bwd_dx_kernel)[_grid_over_rows(n_edge, dim_full)](
         grad_out,
         src,
@@ -982,7 +986,7 @@ def _launch_rotate_to_local_bwd(
         BLOCK_N=tile_width(channels),
     )
 
-    # --- grad_wigner: per-edge GEMM written into rows ``coeff_index`` ---
+    # Each edge owns the selected rows of its Wigner gradient.
     wrap_triton(_to_local_bwd_dw_kernel)[_grid_over_rows(n_edge, reduced_dim)](
         grad_out,
         x,
@@ -1003,7 +1007,7 @@ def _launch_rotate_to_local_bwd(
         grad_wigner.stride(2),
         BLOCK_N=tile_width(dim_full),
     )
-    return grad_x, grad_wigner
+    return grad_x.to(x.dtype), grad_wigner
 
 
 def _launch_rotate_back_fwd(
@@ -1137,10 +1141,10 @@ def _launch_bd_to_local_bwd(
 ) -> tuple[Tensor, Tensor]:
     n_edge = src.shape[0]
     channels = int(x.shape[2])
-    grad_x = torch.zeros_like(x)
+    grad_x = torch.zeros_like(x, dtype=torch.float32)
     grad_wigner = torch.zeros_like(wigner)
     if has_no_edges(n_edge):
-        return grad_x, grad_wigner
+        return grad_x.to(x.dtype), grad_wigner
     wrap_triton(_bd_to_local_bwd_kernel)[(n_edge,)](
         grad_out,
         x,
@@ -1167,7 +1171,7 @@ def _launch_bd_to_local_bwd(
         LMAX=lmax,
         BLOCK_C=tile_width(channels),
     )
-    return grad_x, grad_wigner
+    return grad_x.to(x.dtype), grad_wigner
 
 
 def _launch_bd_back_so2_fwd(x_local_4d: Tensor, wigner: Tensor, lmax: int) -> Tensor:
@@ -1275,7 +1279,7 @@ def _rotate_to_local_bwd_impl(
             grad_out, x, src, wigner, coeff_index, dim_full
         )
     return _launch_rotate_to_local_bwd(
-        grad_out.contiguous(),
+        grad_out,
         x,
         src.contiguous(),
         wigner,
@@ -1307,7 +1311,7 @@ def _rotate_back_bwd_impl(
     if not supports_tensor(x_local):
         return _rotate_back_bwd_eager(grad_out, x_local, wigner, coeff_index, dim_full)
     return _launch_rotate_back_bwd(
-        grad_out.contiguous(),
+        grad_out,
         x_local,
         wigner,
         coeff_index.contiguous(),
@@ -1333,9 +1337,7 @@ def _block_rotate_to_local_bwd_impl(
         return _rotate_to_local_bwd_eager(
             grad_out, x, src, wigner, coeff, (int(lmax) + 1) ** 2
         )
-    return _launch_bd_to_local_bwd(
-        grad_out.contiguous(), x, src.contiguous(), wigner, int(lmax)
-    )
+    return _launch_bd_to_local_bwd(grad_out, x, src.contiguous(), wigner, int(lmax))
 
 
 _rotate_to_local_op = torch.library.triton_op(
@@ -1391,6 +1393,7 @@ def _rotate_to_local_backward(ctx, grad_out):
 
 def _rotate_to_local_bwd_setup_context(ctx, inputs, output):
     grad_out, x, src, wigner, coeff_index, dim_full = inputs
+    ctx.set_materialize_grads(False)
     ctx.save_for_backward(grad_out, x, src, wigner, coeff_index)
     ctx.dim_full = dim_full
 
@@ -1429,6 +1432,7 @@ def _rotate_back_backward(ctx, grad_out):
 
 def _rotate_back_bwd_setup_context(ctx, inputs, output):
     grad_out, x_local, wigner, coeff_index, dim_full = inputs
+    ctx.set_materialize_grads(False)
     ctx.save_for_backward(grad_out, x_local, wigner, coeff_index)
     ctx.dim_full = dim_full
 
@@ -1497,6 +1501,7 @@ def _block_to_local_backward(ctx, grad_out):
 
 def _block_to_local_bwd_setup_context(ctx, inputs, output):
     grad_out, x, src, wigner, lmax = inputs
+    ctx.set_materialize_grads(False)
     ctx.save_for_backward(grad_out, x, src, wigner)
     ctx.lmax = lmax
 
@@ -1595,11 +1600,12 @@ def _block_rotate_back_so2_bwd_impl(
         grad_x_std, grad_wigner = _rotate_back_bwd_eager(
             grad_out, x_std, wigner, coeff, (int(lmax) + 1) ** 2
         )
-        grad_x_local = grad_x_std.reshape(
-            n_edge, reduced_dim, n_focus, focus_dim
-        ).transpose(1, 2)
+        grad_x_local = torch.empty_like(x_local_4d)
+        grad_x_local.transpose(1, 2).copy_(
+            grad_x_std.reshape(n_edge, reduced_dim, n_focus, focus_dim)
+        )
         return grad_x_local, grad_wigner
-    return _launch_bd_back_so2_bwd(grad_out.contiguous(), x_local_4d, wigner, int(lmax))
+    return _launch_bd_back_so2_bwd(grad_out, x_local_4d, wigner, int(lmax))
 
 
 _block_back_so2_op = torch.library.triton_op(
@@ -1638,6 +1644,7 @@ def _block_back_so2_backward(ctx, grad_out):
 
 def _block_back_so2_bwd_setup_context(ctx, inputs, output):
     grad_out, x_local_4d, wigner, lmax = inputs
+    ctx.set_materialize_grads(False)
     ctx.save_for_backward(grad_out, x_local_4d, wigner)
     ctx.lmax = lmax
 

@@ -147,13 +147,15 @@ def test_admitted_launch_preserves_runtime_arguments_and_reuses_selection(
     for n_node in (2, 3):
         value = torch.empty(49, n_node, 2, 192, device="cpu").permute(1, 0, 2, 3)
         strides = value.stride()
-        assert grid_pair_module._launch(
-            kernel, value, 587, 3, False, (value, *strides), 1, op="fwd"
+        table = value.new_empty(587, 147)
+        (out,) = grid_pair_module._grid_product(
+            "fwd", kernel, (value, value), 1, table, table, 3, None, 0
         )
         grid, args, kwargs = launches[-1]
         assert grid == (2 * n_node, 2)
         assert args[0] is value
-        assert args[1:] == strides
+        assert args[5] is out
+        assert args[6:] == (*strides, *strides, *out.stride())
         assert kwargs == {
             key: val for key, val in probes[0][1].items() if key != "grid"
         }
@@ -172,11 +174,14 @@ def test_launch_rejection_is_cached_and_reported() -> None:
             raise grid_pair_module.triton.runtime.errors.OutOfResources(2, 1, "test")
 
     kernel = Kernel()
-    value = torch.empty(2, 49, 2, 192, device="cpu")
+    value = torch.ones(2, 49, 2, 192, device="cpu")
+    table = value.new_zeros(587, 147)
+    table[:147].fill_diagonal_(1)
     for _ in range(2):
-        assert not grid_pair_module._launch(
-            kernel, value, 587, 3, False, (value,), 1, op="fwd"
+        (out,) = grid_pair_module._grid_product(
+            "fwd", kernel, (value, value), 1, table, table, 3, None, 0
         )
+        torch.testing.assert_close(out, value)
     assert len(attempts) == len(set(attempts)) == 8
 
 

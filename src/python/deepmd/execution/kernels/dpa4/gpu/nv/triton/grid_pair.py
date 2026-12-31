@@ -1088,54 +1088,6 @@ def _select_launch_config(
     return None
 
 
-def _launch(
-    kernel: JITFunction,
-    value: Tensor,
-    n_grid: int,
-    n_frames: int,
-    packed: bool,
-    args: tuple[Tensor | int | torch.SymInt, ...],
-    n_acc: int,
-    even_count: int = 0,
-    *,
-    op: str,
-) -> bool:
-    """Record or execute a launch whose tile has passed device validation."""
-    n_grid = guard_int(n_grid)
-    n_frames = guard_int(n_frames)
-    coeff_dim, n_focus, packed_channels = (guard_int(size) for size in value.shape[1:])
-    n_pair = value.shape[0] * n_focus
-    p_dim = coeff_dim * n_frames
-    c_per = packed_channels // n_frames
-    shape_key = (
-        op,
-        p_dim,
-        c_per,
-        n_focus,
-        n_frames,
-        packed,
-        n_grid,
-        value.dtype,
-    )
-    signature = tuple(arg.dtype if isinstance(arg, Tensor) else 2 for arg in args)
-    config = _select_launch_config(
-        kernel, value.device, shape_key, signature, n_acc, even_count
-    )
-    if config is None:
-        return False
-    c_blk = config[0]
-    grid = (n_pair, (c_per + c_blk - 1) // c_blk)
-    wrap_triton(kernel)[grid](
-        *args, **_launch_kwargs(shape_key, config, even_count, value.device)
-    )
-    return True
-
-
-def _strides(*values: Tensor) -> _Shape:
-    """Flatten logical NDFC strides into runtime kernel arguments."""
-    return tuple(stride for value in values for stride in value.stride())
-
-
 def _kernel_layout(
     values: tuple[Tensor, ...],
     n_frames: int,
@@ -1286,29 +1238,50 @@ def _grid_product(
     tg = to_grid.contiguous()
     fg = from_grid.contiguous()
     inputs, kernel_frames, shape = _kernel_layout(values, n_frames)
-    outputs = tuple(
-        torch.empty_like(value, memory_format=torch.contiguous_format)
-        for value in inputs[-n_outputs:]
-    )
-    args = (
-        *inputs,
-        tg,
-        fg,
-        parity_order if parity_order is not None else tg,
-        *outputs,
-        *_strides(*inputs, *outputs),
-    )
-    if _launch(
-        kernel,
-        inputs[-2],
-        int(tg.shape[0]),
+    value = inputs[-2]
+    coeff_dim, n_focus, channels = (guard_int(size) for size in value.shape[1:])
+    kernel_frames = guard_int(kernel_frames)
+    c_per = channels // kernel_frames
+    shape_key = (
+        op,
+        coeff_dim * kernel_frames,
+        c_per,
+        n_focus,
         kernel_frames,
         shape is not None,
-        args,
-        n_outputs,
-        even_count,
-        op=op,
-    ):
+        guard_int(tg.shape[0]),
+        value.dtype,
+    )
+
+    def arguments(
+        outputs: tuple[Tensor, ...],
+    ) -> tuple[Tensor | int | torch.SymInt, ...]:
+        strides = tuple(
+            stride for operand in (*inputs, *outputs) for stride in operand.stride()
+        )
+        order = parity_order if parity_order is not None else tg
+        return (*inputs, tg, fg, order, *outputs, *strides)
+
+    # The output operands mirror the last inputs in rank and dtype. Warmup
+    # uses placeholder strides and needs no output storage.
+    prototypes = inputs[-n_outputs:]
+    signature = tuple(
+        arg.dtype if isinstance(arg, Tensor) else 2 for arg in arguments(prototypes)
+    )
+    config = _select_launch_config(
+        kernel, value.device, shape_key, signature, n_outputs, even_count
+    )
+    if config is not None:
+        outputs = tuple(
+            torch.empty_like(operand, memory_format=torch.contiguous_format)
+            for operand in prototypes
+        )
+        c_blk = config[0]
+        grid = (value.shape[0] * n_focus, (c_per + c_blk - 1) // c_blk)
+        wrap_triton(kernel)[grid](
+            *arguments(outputs),
+            **_launch_kwargs(shape_key, config, even_count, value.device),
+        )
         return tuple(_restore_layout(out, shape, n_frames) for out in outputs)
 
     if shape is None:
@@ -1548,7 +1521,7 @@ def grid_pair_train(
         Frame count ``K`` packed along the trailing operand axis.
     parity_order : torch.Tensor, optional
         Permutation of coefficient slots with the even-degree slots first.
-        Selects inversion projection on the original quadrature.
+        Supply together with ``even_count`` for inversion projection.
     even_count : int, default=0
         Number of even-degree slots in ``parity_order``.
 
@@ -1557,6 +1530,17 @@ def grid_pair_train(
     torch.Tensor
         Coefficient result with shape (N, D, F, K * C).
     """
+    if parity_order is None:
+        if even_count != 0:
+            raise ValueError("A nonzero even_count requires a parity_order")
+    else:
+        slots = to_grid.shape[1]
+        if parity_order.shape != (slots,) or not 0 < even_count < slots:
+            raise ValueError(
+                f"Expected {slots} parity slots split into even and odd groups, "
+                f"got shape {parity_order.shape} and even_count={even_count}"
+            )
+        parity_order = parity_order.contiguous()
     return _train_op(
         left, right, to_grid, from_grid, int(n_frames), parity_order, int(even_count)
     )

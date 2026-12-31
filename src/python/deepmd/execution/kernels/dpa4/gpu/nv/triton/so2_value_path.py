@@ -45,10 +45,6 @@ from .tile_configs import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import (
-        Callable,
-    )
-
     from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
         EdgeCache,
     )
@@ -86,8 +82,8 @@ class _TritonRotateMix:
         x : Tensor
             Node features with shape (N, D, C_wide).
         edge_cache : EdgeCache
-            Precomputed edge cache (provides the edge endpoints, the Wigner
-            ``D_full``, the endpoint CSR views and, for a two-source block,
+            Precomputed edge cache (provides the edge endpoints, the dense or packed
+            Wigner rows, the endpoint CSR views and, for a two-source block,
             ``destination_message``).
         radial_feat : Tensor
             Per-edge radial features with shape (E, lmax+1, C).
@@ -149,21 +145,14 @@ class _TritonSO2ValuePath:
     assemble the same layouts from the live parameters.
 
     At ``DP_TRITON_INFER >= 3`` the mixing stack runs through the fp16x3
-    tensor-core operator when the ``(focus_dim, lmax)`` key of the weight
-    layout (plain or parity) carries a validated configuration (see
-    :mod:`.so2_stack_fp16x3`). Packing the weights resolves the choice
-    against the tuned target device before tracing.
+    operator for FP32 activations and a validated weight layout on the
+    target device. Weight preparation checks the range of both weight
+    blocks before tracing. AMP activations use the ordinary stack.
     """
 
     def __init__(self, conv: SO2Convolution) -> None:
         self._conv = conv
         self._bind_stack()
-
-    @property
-    def _stack_op(self) -> Callable[..., tuple[Tensor, ...]]:
-        # The process owns the Torch dispatcher. Descriptor snapshots only
-        # carry the optional Python function selected by the tuned layout.
-        return self._fp16x3 or _mixing_stack_op
 
     def _bind_stack(self) -> None:
         conv = self._conv
@@ -190,6 +179,11 @@ class _TritonSO2ValuePath:
         self._bind_stack()
         with torch.no_grad():
             weights = mixing_weights(self._conv, differentiable=False)
+            if self._fp16x3 is not None:
+                # Only the two SO(2) matrices use unscaled float16 heads.
+                peak = torch.maximum(weights[0].abs().amax(), weights[1].abs().amax())
+                if peak > torch.finfo(torch.float16).max:
+                    self._fp16x3 = None
         for name, weight in zip(_PACKED_WEIGHT_BUFFER_NAMES, weights, strict=True):
             self._conv._register_inference_buffer(name, weight)
 
@@ -215,8 +209,8 @@ class _TritonSO2ValuePath:
         x : Tensor
             Node features with shape (N, D, C_wide).
         edge_cache : EdgeCache
-            Precomputed edge cache (provides the edge endpoints, the Wigner
-            ``D_full`` and, for a two-source block, ``destination_message``).
+            Precomputed edge cache (provides the edge endpoints, the dense or packed
+            Wigner rows and, for a two-source block, ``destination_message``).
         radial_feat : Tensor
             Per-edge radial features with shape (E, lmax+1, C).
 
@@ -254,7 +248,14 @@ class _TritonSO2ValuePath:
             )
 
         # === Step 4. Fused mixing stack (identity layer stores edge-major) ===
-        stack_output = self._stack_op(
+        # AMP casts the rotation result before it reaches the stack. Only FP32
+        # activations and weights support the compensated half-precision split.
+        stack = (
+            self._fp16x3
+            if self._fp16x3 is not None and u0.dtype == torch.float32
+            else _mixing_stack_op
+        )
+        stack_output = stack(
             u0,
             alpha,
             w0_all,

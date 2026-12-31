@@ -100,7 +100,9 @@ def test_endpoint_sum_matches_one_sided_operator(amp: bool) -> None:
             strict=True,
         )
     )
-    assert set(observed) - set(expected) == {"d/d x_dst", "d2/d x_dst"}
+    expected["d/d x_dst"] = expected["d/d x"]
+    expected["d2/d x_dst"] = expected["d2/d x"]
+    assert observed.keys() == expected.keys()
     for name, value in expected.items():
         torch.testing.assert_close(observed[name], value, atol=0.0, rtol=0.0, msg=name)
 
@@ -432,6 +434,34 @@ def test_dual_rotate_mix_is_one_launch_per_direction(
 
 
 @requires_triton
+@pytest.mark.parametrize("block", [False, True])
+def test_repeated_source_rotation_gradient(block: bool) -> None:
+    """Identity rotations preserve the edge count in both derivative orders."""
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_rotation import (
+        rotate_to_local_block,
+        rotate_to_local_dense,
+    )
+
+    edges = 512
+    x = torch.ones(1, 4, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    src = torch.zeros(edges, device=x.device, dtype=torch.long)
+    rotation = torch.eye(4, device=x.device, dtype=x.dtype).repeat(edges, 1, 1)
+    rotation.requires_grad_()
+    if block:
+        out = rotate_to_local_block(x, src, rotation, 1)
+    else:
+        rows = torch.arange(4, device=x.device)
+        out = rotate_to_local_dense(x, src, rotation, rows, 4)
+    first, matrix_grad = torch.autograd.grad(
+        out.sum(), (x, rotation), create_graph=True
+    )
+    (second,) = torch.autograd.grad(matrix_grad, x, rotation.detach())
+    expected = torch.full_like(x, edges)
+    torch.testing.assert_close(first, expected, atol=0, rtol=0)
+    torch.testing.assert_close(second, expected, atol=0, rtol=0)
+
+
+@requires_triton
 def test_one_sided_rotate_mix_repeated_sources() -> None:
     """Repeated sources contribute to one node through both derivative orders."""
     from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_rotate_mix import (
@@ -476,7 +506,9 @@ def test_radial_mix_strided_adjoint() -> None:
         first = torch.autograd.grad(
             value, (kernel, x, basis), cotangent, create_graph=True
         )
-        second = torch.autograd.grad(first[0].sum(), (x, basis, cotangent))
+        second = torch.autograd.grad(
+            first[0].sum() + first[1].sum(), (kernel, x, basis, cotangent)
+        )
         results.append((value, *first, *second))
     torch.testing.assert_close(*results, atol=2e-5, rtol=2e-5)
 

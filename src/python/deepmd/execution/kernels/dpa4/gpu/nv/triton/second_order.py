@@ -72,15 +72,14 @@ from typing import (
     TYPE_CHECKING,
 )
 
-import torch
-from torch import (
-    Tensor,
-)
-
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterator,
+    )
+
+    from torch import (
+        Tensor,
     )
 
 
@@ -120,8 +119,9 @@ def bilinear_second_order(
 
     The single backward call is exact because the ``lhs`` component of ``B``
     depends only on ``rhs`` and vice versa, so substituting both cotangents at
-    once cannot mix them. A single missing operand is replaced by zero.
-    If both are missing, no backward call is needed.
+    once cannot mix them. A missing cotangent leaves the corresponding
+    operand unchanged. Its only contribution would be to the opposite
+    gradient, which remains disconnected.
 
     Parameters
     ----------
@@ -159,10 +159,14 @@ def bilinear_second_order(
             grad_grad_out = accumulate(grad_grad_out, forward(lhs, grad_rhs))
 
     out_lhs, out_rhs = backward(
-        grad_lhs if grad_lhs is not None else torch.zeros_like(lhs),
-        grad_rhs if grad_rhs is not None else torch.zeros_like(rhs),
+        grad_lhs if grad_lhs is not None else lhs,
+        grad_rhs if grad_rhs is not None else rhs,
     )
-    return grad_grad_out, out_lhs, out_rhs
+    return (
+        grad_grad_out,
+        out_lhs if grad_rhs is not None else None,
+        out_rhs if grad_lhs is not None else None,
+    )
 
 
 def accumulate(total: Tensor | None, term: Tensor | None) -> Tensor | None:

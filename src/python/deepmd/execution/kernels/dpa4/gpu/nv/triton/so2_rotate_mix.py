@@ -25,6 +25,9 @@ from torch.library import (
     wrap_triton,
 )
 
+from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
+    expand_degree_axis,
+)
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     compact_degree_kernel_size,
     destination_operand,
@@ -113,12 +116,7 @@ def _rotate_mix_reference(
         # kc holds per-degree radial features (E, lmax+1, C_wide); each reduced
         # row is multiplied by the feature of its degree.
         rad = kc.view(n_edge, n_deg, c_wide)
-        degree = torch.tensor(
-            list(range(n_deg)) + 2 * list(range(1, n_deg)),
-            device=x.device,
-            dtype=torch.long,
-        )
-        y = x_local * rad.index_select(1, degree)
+        y = x_local * expand_degree_axis(rad, lmax, 1, axis=1)
     else:
         y = radial_mix_reference(
             kc.view(n_edge, compact_degree_kernel_size(lmax, 1), rank),
@@ -172,12 +170,7 @@ def _rotate_mix_backward_reference(
     )
     if rank == 0:
         rad = kc.view(n_edge, n_deg, c_wide)
-        degree = torch.tensor(
-            list(range(n_deg)) + 2 * list(range(1, n_deg)),
-            device=x.device,
-            dtype=torch.long,
-        )
-        g_local = g_y * rad.index_select(1, degree)
+        g_local = g_y * expand_degree_axis(rad, lmax, 1, axis=1)
         prod = g_y * x_local
         grad_kc = prod[:, :n_deg].clone()
         grad_kc[:, 1:] += prod[:, n_deg : n_deg + lmax]
@@ -746,12 +739,12 @@ if TRITON_AVAILABLE:
             cbs = ()
             for r in tl.static_range(RANK):
                 cbs = cbs + (
-                    tl.load(cb_ptr + r * CW + chan, mask=(chan < CW), other=0.0)[
-                        None, :
-                    ],
+                    tl.load(cb_ptr + r * CW + chan, mask=(chan < CW), other=0.0).to(
+                        tl.float32
+                    )[None, :],
                 )
         for r in tl.static_range(RED):
-            gval = tl.load(f_off + r * CF, mask=em, other=0.0)
+            gval = tl.load(f_off + r * CF, mask=em, other=0.0).to(tl.float32)
             if RANK == 1:
                 gval = gval * cbv
             gy = gy + (gval,)
@@ -767,13 +760,13 @@ if TRITON_AVAILABLE:
                     x_base + (base + j) * x_sd + chan_c[None, :],
                     mask=em,
                     other=0.0,
-                )
+                ).to(tl.float32)
                 if HAS_DST:
                     xv += tl.load(
                         xd_base + (base + j) * xd_sd + chan_c[None, :],
                         mask=em,
                         other=0.0,
-                    )
+                    ).to(tl.float32)
                 xrows = xrows + (xv,)
             xl0 = tl.zeros((BLOCK_E, BC), dtype=tl.float32)
             xlm = tl.zeros((BLOCK_E, BC), dtype=tl.float32)
@@ -1071,17 +1064,21 @@ def _projection_width(kc: Tensor, cb: Tensor, lmax: int, rank: int, c_wide: int)
     return width
 
 
-def _launch_rotate_mix(
+def _rotate_mix_impl(
     x: Tensor,
     src: Tensor,
-    x_dst: Tensor | None,
-    dst: Tensor | None,
+    src_order: Tensor,
+    src_rowptr: Tensor,
     wigner: Tensor,
     kc: Tensor,
     cb: Tensor,
     lmax: int,
     n_focus: int,
     rank: int,
+    x_dst: Tensor | None = None,
+    dst: Tensor | None = None,
+    dst_order: Tensor | None = None,
+    dst_rowptr: Tensor | None = None,
 ) -> Tensor:
     """Rotate and degree-mix every edge message in one launch, (F, E, ROW).
 
@@ -1089,6 +1086,8 @@ def _launch_rotate_mix(
     two-source block; the kernel adds the two gathered rows in registers
     before the rotation.
     """
+    # The backward reduces the gathered message over each active endpoint.
+    del src_order, src_rowptr, dst_order, dst_rowptr
     if not supports_tensor(x):
         operand, index = _rotate_mix_edge_reference(x, src, x_dst, dst)
         return _rotate_mix_reference(
@@ -1138,18 +1137,22 @@ def _launch_rotate_mix(
     return u
 
 
-def _launch_rotate_mix_bwd(
+def _rotate_mix_bwd_impl(
     grad_u: Tensor,
     x: Tensor,
     src: Tensor,
-    x_dst: Tensor | None,
-    dst: Tensor | None,
+    src_order: Tensor,
+    src_rowptr: Tensor,
     wigner: Tensor,
     kc: Tensor,
     cb: Tensor,
     lmax: int,
     n_focus: int,
     rank: int,
+    x_dst: Tensor | None = None,
+    dst: Tensor | None = None,
+    dst_order: Tensor | None = None,
+    dst_rowptr: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """One-launch backward: per-edge message gradient, Wigner and kernel grads.
 
@@ -1157,6 +1160,8 @@ def _launch_rotate_mix_bwd(
     reduces them onto the source nodes and, for a two-source block, onto the
     destination nodes as well.
     """
+    # Force training applies the endpoint reductions again at second order.
+    del src_order, src_rowptr, dst_order, dst_rowptr
     if not supports_tensor(x):
         operand, index = _rotate_mix_edge_reference(x, src, x_dst, dst)
         return _rotate_mix_backward_reference(
@@ -1230,51 +1235,6 @@ def _launch_rotate_mix_bwd(
         **extra,
     )
     return grad_x_edge, grad_wigner, grad_kc
-
-
-def _rotate_mix_impl(
-    x: Tensor,
-    src: Tensor,
-    src_order: Tensor,
-    src_rowptr: Tensor,
-    wigner: Tensor,
-    kc: Tensor,
-    cb: Tensor,
-    lmax: int,
-    n_focus: int,
-    rank: int,
-    x_dst: Tensor | None = None,
-    dst: Tensor | None = None,
-    dst_order: Tensor | None = None,
-    dst_rowptr: Tensor | None = None,
-) -> Tensor:
-    # The backward reduces the gathered message over each active endpoint.
-    del src_order, src_rowptr, dst_order, dst_rowptr
-    return _launch_rotate_mix(x, src, x_dst, dst, wigner, kc, cb, lmax, n_focus, rank)
-
-
-def _rotate_mix_bwd_impl(
-    grad_u: Tensor,
-    x: Tensor,
-    src: Tensor,
-    src_order: Tensor,
-    src_rowptr: Tensor,
-    wigner: Tensor,
-    kc: Tensor,
-    cb: Tensor,
-    lmax: int,
-    n_focus: int,
-    rank: int,
-    x_dst: Tensor | None = None,
-    dst: Tensor | None = None,
-    dst_order: Tensor | None = None,
-    dst_rowptr: Tensor | None = None,
-) -> tuple[Tensor, Tensor, Tensor]:
-    # Force training applies the endpoint reductions again at second order.
-    del src_order, src_rowptr, dst_order, dst_rowptr
-    return _launch_rotate_mix_bwd(
-        grad_u, x, src, x_dst, dst, wigner, kc, cb, lmax, n_focus, rank
-    )
 
 
 _rotate_mix_op = torch.library.triton_op(
