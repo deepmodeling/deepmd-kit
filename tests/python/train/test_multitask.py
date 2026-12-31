@@ -142,13 +142,21 @@ class MultiTaskTrainTest:
     share_fitting: bool
 
     @classmethod
+    def _training_input(cls, numb_steps: int) -> dict:
+        config = _make_multitask_config(
+            cls.descriptor, share_fitting=cls.share_fitting, numb_steps=numb_steps
+        )
+        if cls.share_fitting:
+            # Two pretrained cases and one independent random readout.
+            config["model"]["shared_dict"]["my_fitting"]["dim_case_embd"] = 3
+        return config
+
+    @classmethod
     def setUpClass(cls) -> None:
         workdir = tempfile.TemporaryDirectory(prefix="dp_mt_pretrain_")
         cls.addClassCleanup(workdir.cleanup)
         cls.checkpoint = os.path.join(workdir.name, "model.ckpt.pt")
-        config = _make_multitask_config(
-            cls.descriptor, share_fitting=cls.share_fitting, numb_steps=2
-        )
+        config = cls._training_input(2)
         previous = os.getcwd()
         os.chdir(workdir.name)
         try:
@@ -186,7 +194,7 @@ class MultiTaskTrainTest:
         if self.share_fitting:
             for index, model in enumerate((first, second)):
                 code = model.get_fitting_net().case_embd
-                expected = torch.eye(2, dtype=code.dtype, device=code.device)[index]
+                expected = torch.eye(3, dtype=code.dtype, device=code.device)[index]
                 torch.testing.assert_close(code, expected)
         resumed.run()
         assert Path("model.ckpt-3.pt").is_file()
@@ -208,9 +216,7 @@ class MultiTaskTrainTest:
 
     def test_multitask_finetune(self) -> None:
         """Resume, refit, rename and initialize heads from the same checkpoint."""
-        config = _make_multitask_config(
-            self.descriptor, share_fitting=self.share_fitting
-        )
+        config = self._training_input(1)
         if self.descriptor["type"] == "dpa3":
             config["model"]["shared_dict"]["my_type_map"] = ["O", "H", "B"]
         training = config["training"]
@@ -254,7 +260,7 @@ class MultiTaskTrainTest:
                 trainer.tasks[f"model_{index}"].model.get_fitting_net().case_embd
                 for index in range(1, 5)
             ]
-            expected = codes[0].new_tensor([[1, 0], [0, 1], [0, 1], [0, 0]])
+            expected = codes[0].new_tensor([[1, 0, 0], [0, 1, 0], [0, 1, 0], [0, 0, 1]])
             torch.testing.assert_close(torch.stack(codes), expected)
         trainer.run()
         assert Path("model.ckpt-1.pt").is_file()
