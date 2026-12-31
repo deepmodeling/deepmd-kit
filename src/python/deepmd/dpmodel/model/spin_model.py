@@ -164,7 +164,8 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         real = atype >= 0
         indices = xp.reshape(xp.where(real, atype, 0), (-1,))
         scale = xp.reshape(xp_take_rows(values, indices), atype.shape)
-        return spin * xp.where(real, scale, xp.zeros_like(scale))[..., None]
+        moving = real & (scale != 0)
+        return xp.where(moving[..., None], spin, xp.zeros_like(spin)) * scale[..., None]
 
     def _site_index(
         self,

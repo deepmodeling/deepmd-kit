@@ -131,7 +131,10 @@ class PairExcludeMask(NativeOP):
         like: Array | None = None,
     ) -> None:
         """Rebuild both type axes without replacing the exclusion module."""
-        ordered = tuple((i, j) for i, j in exclude_types)
+        ordered = tuple(
+            pair.copy() if isinstance(pair, list) else tuple(pair)
+            for pair in exclude_types
+        )
         # Only real types can be excluded. The final row and column of
         # the stored table represent the padding type of vacant slots.
         table = np.ones((ntypes + 1, ntypes + 1), dtype=np.int32)
@@ -145,8 +148,13 @@ class PairExcludeMask(NativeOP):
 
     @property
     def ordered_pairs(self) -> list[tuple[int, int]]:
-        """Return the configured exclusions in input order for serialization."""
-        return list(self._ordered_pairs)
+        """Return immutable pair keys in the declared order and orientation."""
+        return [(i, j) for i, j in self._ordered_pairs]
+
+    @property
+    def input_pairs(self) -> list[tuple[int, int]]:
+        """Copy each pair in its original list or tuple representation."""
+        return [pair[:] for pair in self._ordered_pairs]
 
     @property
     def table(self) -> Array:

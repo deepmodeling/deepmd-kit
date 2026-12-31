@@ -29,6 +29,7 @@ from deepmd.config.compat import (
 )
 from deepmd.config.model import (
     fitting_output_kind,
+    resolve_spin_protection,
 )
 from deepmd.config.multi_task import (
     split_shared_reference,
@@ -313,4 +314,11 @@ def apply_pt_checkpoint_defaults(
     transfers weights and only needs the default for an unrecorded mode.
     """
     _property_defaults(model_params, checkpoint_model_params, restart=restart)
+    if restart:
+        branches = model_params.get("model_dict", {DEFAULT_TASK_KEY: model_params})
+        saved = checkpoint_model_params.get(
+            "model_dict", {DEFAULT_TASK_KEY: checkpoint_model_params}
+        )
+        for key, branch in branches.items():
+            resolve_spin_protection(branch, saved.get(key))
     return model_params

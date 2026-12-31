@@ -596,8 +596,9 @@ class DescrptDPA4C(BaseDescriptor):
             # Number of atoms the measured mass averages; it weights the
             # masses of replicas merged by ``share_params``.
             self.envelope_count = 0.0
-        self.exclude_types = [] if exclude_types is None else list(exclude_types)
-        self.emask = self._pair_exclude_mask_cls(self.ntypes, self.exclude_types)
+        self.emask = self._pair_exclude_mask_cls(
+            self.ntypes, () if exclude_types is None else exclude_types
+        )
 
     def _degree_floor(self) -> Any:
         """Floor of the two neighborhood normalizers.
@@ -2554,10 +2555,14 @@ class DescrptDPA4C(BaseDescriptor):
         """
         return "float32" if self.compress and self.precision == "float32" else "float64"
 
+    @property
+    def exclude_types(self) -> list[tuple[int, int]]:
+        """Return the descriptor exclusions in the order of the input."""
+        return self.emask.input_pairs
+
     def reinit_exclude(
         self,
         exclude_types: list[tuple[int, int]] | None = None,
     ) -> None:
         """Rebuild the symmetric type-pair exclusion mask."""
-        self.exclude_types = [] if exclude_types is None else list(exclude_types)
-        self.emask.reinit(self.ntypes, self.exclude_types)
+        self.emask.reinit(self.ntypes, () if exclude_types is None else exclude_types)

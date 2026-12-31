@@ -153,9 +153,19 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         """Return the total neighbor capacity."""
         return self.get_nsel()
 
+    @property
+    def atom_exclude_types(self) -> list[int]:
+        """Return the excluded atom types in the order of the input."""
+        return [] if self.atom_excl is None else self.atom_excl.get_exclude_types()
+
+    @property
+    def pair_exclude_types(self) -> list[tuple[int, int]]:
+        """Return the excluded atom-type pairs in the order of the input."""
+        return [] if self.pair_excl is None else self.pair_excl.input_pairs
+
     def get_pair_exclude_types(self) -> list[tuple[int, int]]:
         """Return the excluded atom-type pairs."""
-        return [pair[:] for pair in self.pair_exclude_types]
+        return self.pair_exclude_types
 
     @abstractmethod
     def get_dim_fparam(self) -> int:
@@ -167,9 +177,10 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
 
     def get_sel_type(self) -> list[int]:
         """Return the contributing atom types, or an empty list for all types."""
-        if not self.atom_exclude_types:
+        excluded = set(self.atom_exclude_types)
+        if not excluded:
             return []
-        return [i for i in range(self.get_ntypes()) if i not in self.atom_exclude_types]
+        return [i for i in range(self.get_ntypes()) if i not in excluded]
 
     def contributing_types(self) -> set[int] | None:
         """Keep the all-types shorthand distinct from an empty contribution.
@@ -567,8 +578,6 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         self,
         exclude_types: list[int] | None = None,
     ) -> None:
-        exclude_types = list(exclude_types or ())
-        self.atom_exclude_types = exclude_types
         if not exclude_types:
             self.atom_excl = None
         elif getattr(self, "atom_excl", None) is None:
@@ -582,8 +591,6 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         self,
         exclude_types: list[tuple[int, int]] | None = None,
     ) -> None:
-        exclude_types = [pair[:] for pair in exclude_types or ()]
-        self.pair_exclude_types = exclude_types
         if not exclude_types:
             self.pair_excl = None
         elif getattr(self, "pair_excl", None) is None:
@@ -1343,7 +1350,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
     def serialize(self) -> dict:
         return {
             "type_map": list(self.type_map),
-            "atom_exclude_types": self.atom_exclude_types.copy(),
+            "atom_exclude_types": self.atom_exclude_types,
             "pair_exclude_types": self.get_pair_exclude_types(),
             "rcond": self.rcond,
             "preset_out_bias": copy.deepcopy(self.preset_out_bias),

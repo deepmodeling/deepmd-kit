@@ -232,6 +232,11 @@ def test_pretrained_element_subset(preset: str, pair_prior: bool) -> None:
     expected["contact_clamp.contacts"] = clamp.contacts[padded][:, padded]
 
     restored = type(model).deserialize(model.serialize()).cpu().eval()
+    # A loaded mask determines both type selection and the next portable record.
+    saved = restored.state_dict()
+    restored.atomic_model.reinit_pair_exclude([(1, 2)])
+    restored.get_descriptor().reinit_exclude([])
+    restored.load_state_dict(saved)
     restored.change_type_map(["Ac", "H", "La"])
     assert restored.atomic_model.pair_exclude_types == [(2, 1)]
     target = restored.get_descriptor()

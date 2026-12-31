@@ -78,17 +78,14 @@ class NativeSpinModelBase(MagneticEnergyOutput):
         request: frozenset[str] | None = None,
     ) -> dict[str, Array | None]:
         """Supply the activity mask for the requested native-spin outputs."""
-        mask = (
-            self.magnetic_mask(atype)
-            if request is None or "mask_mag" in request
-            else None
-        )
+        if request is None or "mask_mag" in request:
+            model_ret["mask_mag"] = self.magnetic_mask(atype)
         return translate_output(
             self.model_output_def(),
             model_ret,
             self.output_kind,
             do_atomic_virial=do_atomic_virial,
-            mask_mag=mask,
+            keep_missing_derivatives=True,
             request=request,
         )
 

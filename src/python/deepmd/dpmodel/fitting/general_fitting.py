@@ -269,8 +269,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         self.prec = PRECISION_DICT[self.precision.lower()]
         self.use_aparam_as_mask = use_aparam_as_mask
         self.mixed_types = mixed_types
-        self.exclude_types = list(exclude_types)
-        self.emask = self._atom_exclude_mask_cls(self.ntypes, self.exclude_types)
+        self.emask = self._atom_exclude_mask_cls(self.ntypes, exclude_types)
         self.remove_vaccum_contribution = remove_vaccum_contribution
         self.vacuum_ref = vacuum_ref
         self._init_moe(moe, charge_spin=False)
@@ -625,7 +624,8 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         to the result of the model.
         If returning an empty list, all atom types are selected.
         """
-        return [ii for ii in range(self.ntypes) if ii not in self.exclude_types]
+        excluded = set(self.exclude_types)
+        return [ii for ii in range(self.ntypes) if ii not in excluded]
 
     def get_type_map(self) -> list[str]:
         """Return the element names in type order."""
@@ -683,10 +683,14 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             raise KeyError(key)
         return getattr(self, key)
 
+    @property
+    def exclude_types(self) -> list[int]:
+        """Return the atom types excluded from this fitting."""
+        return self.emask.get_exclude_types()
+
     def reinit_exclude(self, exclude_types: list[int] | None = None) -> None:
         """Rebuild the type mask from an independent copy of the exclusions."""
-        self.exclude_types = list(exclude_types or ())
-        self.emask.reinit(self.ntypes, self.exclude_types)
+        self.emask.reinit(self.ntypes, exclude_types or ())
 
     def serialize(self) -> dict:
         """Serialize the fitting to dict."""
@@ -709,7 +713,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             "activation_function": self.activation_function,
             "precision": self.precision,
             "mixed_types": self.mixed_types,
-            "exclude_types": self.exclude_types.copy(),
+            "exclude_types": self.exclude_types,
             "vacuum_ref": self.vacuum_ref,
             "nets": self.nets.serialize(),
             "@variables": {

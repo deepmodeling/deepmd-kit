@@ -27,11 +27,11 @@ from deepmd.config.model import (
     FITTING_FIELD_ALIASES,
     canonical_fields,
     descriptor_leaves,
-    env_protection_descriptors,
     fitting_output_kind,
     model_components,
     owns_vacuum_reference,
     protect_grid_centers,
+    resolve_spin_protection,
     validate_linear_model,
     validate_srtab,
 )
@@ -395,7 +395,7 @@ class ModelFactory:
         # Each leaf owns its input statistics. SE-A allocates neighbor slots
         # per type, including one virtual type for each physical type.
         for leaf in descriptor_leaves(data["descriptor"]):
-            leaf["exclude_types"] = pairs
+            leaf["exclude_types"] = [*pairs, *leaf.get("exclude_types", ())]
             if isinstance(leaf.get("sel"), list):
                 leaf["sel"] = virtual_neighbor_slots(
                     leaf["type"], leaf["sel"], spin.ntypes_real
@@ -403,8 +403,7 @@ class ModelFactory:
         data["atom_exclude_types"] = spin.get_atom_exclude_types(
             exclude_types=data.get("atom_exclude_types")
         )
-        for descriptor in env_protection_descriptors(data["descriptor"]):
-            descriptor.setdefault("env_protection", 1e-6)
+        resolve_spin_protection(data)
         backbone = self._standard_model(data)
         return self.model_base.get_class_by_type("spin_ener")(
             backbone_model=backbone, spin=spin

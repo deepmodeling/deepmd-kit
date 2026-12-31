@@ -1008,8 +1008,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             )
 
         # === Excluded type pairs ===
-        self.exclude_types = [] if exclude_types is None else list(exclude_types)
-        self.emask = self._pair_exclude_mask_cls(self.ntypes, self.exclude_types)
+        self.emask = self._pair_exclude_mask_cls(
+            self.ntypes, () if exclude_types is None else exclude_types
+        )
 
         # === Type embedding ===
         self.type_embedding = self._type_tables.SeZMTypeEmbedding(
@@ -1511,8 +1512,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         in block precision.
         """
         # === Step 1. Select descriptor edges ===
-        if self.exclude_types:
-            graph = apply_pair_exclusion(graph, atype_flat, self.emask)
+        graph = apply_pair_exclusion(graph, atype_flat, self.emask)
         edge_index = graph.edge_index
         edge_vec = graph.edge_vec
         edge_mask = graph.edge_mask
@@ -2396,12 +2396,16 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         if self.spin_embedding is not None:
             self.spin_embedding.remap_types(selection)
 
+    @property
+    def exclude_types(self) -> list[tuple[int, int]]:
+        """Return the descriptor exclusions in the order of the input."""
+        return self.emask.input_pairs
+
     def reinit_exclude(
         self, exclude_types: list[tuple[int, int]] | None = None
     ) -> None:
         """Rebuild both pair axes on the descriptor's current device."""
-        self.exclude_types = [] if exclude_types is None else list(exclude_types)
-        self.emask.reinit(self.ntypes, self.exclude_types)
+        self.emask.reinit(self.ntypes, () if exclude_types is None else exclude_types)
 
     def set_stat_mean_and_stddev(self, mean: Array, stddev: Array) -> None:
         """Set the mean and stddev buffers of the portable record."""

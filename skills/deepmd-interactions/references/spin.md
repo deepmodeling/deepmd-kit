@@ -196,8 +196,9 @@ the virtual-site derivative.
 
 The model places a virtual site at `r + virtual_scale × S`. The scale
 in Å/μB may be a scalar, one value per type, or one per magnetic type
-in type-map order. Supply only physical atoms. A positive
-`env_protection` regularizes close approaches to the parent site.
+in type-map order. Supply only physical atoms. Keep `env_protection`
+positive (default 1e-6 Å) so that a zero moment can place a virtual site
+on its parent without a division by zero.
 SE-A duplicates its per-type neighbor limits for virtual types.
 For mixed-type descriptors allow for the extra neighbors in `sel`.
 Choose capacities from representative structures and moment magnitudes,

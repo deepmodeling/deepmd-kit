@@ -58,6 +58,12 @@ def test_padding_cannot_be_an_excluded_type() -> None:
     assert atoms.type_mask.tolist() == [0, 1]
     assert pairs.table.tolist() == [[1, 0, 1], [0, 1, 1], [1, 1, 1]]
 
+    for row, col in ((0, 1), (2, 2)):
+        table = pairs.table.clone()
+        table[row, col] = 1 - table[row, col]
+        with pytest.raises(ValueError, match="type_mask"):
+            pairs.load_state_dict({"type_mask": table.flatten()})
+
 
 class TestAtomExcludeMask(unittest.TestCase):
     def test_exclusion_mask(self) -> None:
@@ -123,7 +129,8 @@ class TestPairExcludeMask(unittest.TestCase, TestCaseSingleFrameWithNlist):
 
 
 def test_build_edge_exclude_mask_with_numpy_inputs() -> None:
-    des = PairExcludeMask(2, exclude_types=[[0, 1]])
+    des = PairExcludeMask(2)
+    des.load_state_dict(PairExcludeMask(2, [[1, 0]]).state_dict())
     edge_index = np.array([[0, 1, 2, 3], [1, 0, 3, 2]], dtype=np.int64)
     atype = np.array([0, 1, 0, 0], dtype=np.int32)
 

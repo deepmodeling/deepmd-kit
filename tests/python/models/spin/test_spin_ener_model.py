@@ -19,6 +19,9 @@ from deepmd.execution.bindings.models import (
     BaseModel,
     SpinModel,
 )
+from deepmd.execution.checkpoint import (
+    apply_pt_checkpoint_defaults,
+)
 from deepmd.execution.geometry.spin import (
     build_spin_graph,
 )
@@ -39,6 +42,9 @@ from ....cases.models.virtual_spin import (
 )
 from ....cases.seed import (
     GLOBAL_SEED,
+)
+from ....cases.training.config import (
+    normalize_model,
 )
 from ...export.export_helpers import (
     check_graph_export,
@@ -110,7 +116,12 @@ def test_output_shapes_and_reload() -> None:
 def test_mixed_size_padding_mask_is_public() -> None:
     """Padded atoms have false masks and zero energy and forces."""
     coord, atype, spin, box = _padded_frames(scale=8.0)
-    result = _make_model()(coord, atype, spin, box)
+    spin[:, 0] = 0.0
+    reference = _make_model()(coord, atype, spin, box)
+    spin[atype < 0] = torch.nan
+    model = get_model(normalize_model(SPIN_DATA)).to(env.DEVICE).eval()
+    result = model(coord, atype, spin, box)
+    torch.testing.assert_close(result, reference, rtol=1e-10, atol=1e-10)
     torch.testing.assert_close(result["mask"].bool(), atype >= 0)
     for key in ("mask_mag", "atom_energy", "force", "force_mag"):
         assert not result[key][atype < 0].count_nonzero()
@@ -174,13 +185,13 @@ def test_signed_spin_image_derivatives() -> None:
             torch.testing.assert_close(folded, expected)
 
 
-@pytest.mark.usefixtures("eager_backend")
-def test_executor_virtual_neighbors() -> None:
+@pytest.mark.parametrize("slots", [1, 2])
+def test_executor_virtual_neighbors(slots: int, eager_backend: Mock) -> None:
     """Real-center distances cannot bound the displaced sites' selection."""
     config = copy.deepcopy(SPIN_DATA)
     config["type_map"] = ["O"]
     config["spin"]["use_spin"] = [True]
-    config["descriptor"]["sel"] = [1]
+    config["descriptor"]["sel"] = [slots]
     model = SpinModel.deserialize(get_model_dp(config).serialize())
     model = model.to(env.DEVICE).train()
     # The opposing site crosses the cutoff in frame one. The farthest
@@ -194,10 +205,22 @@ def test_executor_virtual_neighbors() -> None:
     spin[:2, :, 0] = coord.new_tensor([[1.0, -1.0, 1.0], [1.0, 1.0, -1.0]])
     spin[2, :, 1] = 1.0
     atype = torch.zeros(coord.shape[:2], dtype=torch.int64, device=env.DEVICE)
+    frames = slice(1, None) if slots == 1 else slice(1)
+    coord, atype, spin = coord[frames], atype[frames], spin[frames]
     actual = forward_graph(
         model, coord, atype, spin=spin, executor=ModelExecutor(model)
     )
+    eager_backend.assert_called_once()
     expected = model(coord, atype, spin)
+    if slots == 2:
+        # Reverse the distant moment to move the second virtual neighbor
+        # outside the cutoff without changing the real atom positions.
+        outside = spin.clone()
+        outside[:, 1] *= -1
+        control = model(coord, atype, outside)
+        assert not torch.allclose(
+            expected["atom_energy"][0, 0], control["atom_energy"][0, 0]
+        )
     reference = get_model_dp(config)(
         coord.cpu().numpy(), atype.cpu().numpy(), spin.cpu().numpy()
     )
@@ -404,6 +427,7 @@ def test_spin_hybrid_routes_explicit_env_protection(
     descriptor = {
         "type": "se_e2_a",
         "sel": [4] if child_protection is None else [4, 4],
+        "seed": 1,
         "rcut": 6.0,
         "rcut_smth": 5.5,
         "neuron": [4, 8],
@@ -417,9 +441,9 @@ def test_spin_hybrid_routes_explicit_env_protection(
         "descriptor": {
             "type": "hybrid",
             "env_protection": 0.03,
-            "list": [descriptor],
+            "list": [descriptor, {**descriptor, "exclude_types": [[0, 0]]}],
         },
-        "fitting_net": {"type": "ener", "neuron": [8]},
+        "fitting_net": {"type": "ener", "neuron": [8], "seed": 3},
         "spin": {"use_spin": [True], "virtual_scale": [0.2]},
         "pair_exclude_types": [[0, 1]],
     }
@@ -429,5 +453,36 @@ def test_spin_hybrid_routes_explicit_env_protection(
     hybrid = model.get_descriptor()
     assert hybrid.get_env_protection() == expected
     assert hybrid.get_sel() == [4, 4]
-    assert set(map(tuple, hybrid.descrpt_list[0].exclude_types)) == {(0, 1)}
+    assert hybrid.descrpt_list[0].exclude_types == [(0, 1)]
+    assert hybrid.descrpt_list[1].exclude_types == [(0, 1), (0, 0)]
     assert config == original
+
+    # The archived mask also determines the exclusions after a portable
+    # round trip, even if the input declared a different local exclusion.
+    del original["descriptor"]["list"][1]["exclude_types"]
+    unmasked = get_model(original).to(env.DEVICE).eval()
+    model = model.to(env.DEVICE).eval()
+    target_config = copy.deepcopy(config)
+    target_config["atom_exclude_types"] = [0]
+    target_config["descriptor"].pop("env_protection")
+    for leaf in target_config["descriptor"]["list"]:
+        leaf.pop("env_protection", None)
+    apply_pt_checkpoint_defaults(target_config, config, restart=True)
+    target = get_model(target_config).to(env.DEVICE).eval()
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=dtype, device=env.DEVICE
+    )
+    inputs = (
+        coord,
+        torch.zeros_like(coord[..., 0], dtype=torch.long),
+        torch.ones_like(coord),
+    )
+    assert not torch.allclose(model(*inputs)["energy"], unmasked(*inputs)["energy"])
+    for source in (unmasked, model):
+        target.load_state_dict(source.state_dict())
+        assert (
+            target.get_fitting_net().exclude_types
+            == source.get_fitting_net().exclude_types
+        )
+        restored = BaseModel.deserialize(target.serialize()).to(env.DEVICE).eval()
+        torch.testing.assert_close(restored(*inputs), source(*inputs))

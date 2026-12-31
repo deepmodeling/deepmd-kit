@@ -44,9 +44,11 @@ magnetic moments. Rebuild the virtual sites after each strain.
 
 SE-A duplicates the per-type [neighbor limits](../selection/neighbors.md) for the virtual
 types. Mixed-type descriptors keep the specified capacity, so allow for
-the extra neighbors. A small moment puts the virtual site close to its
-parent. A positive `env_protection` regularizes the inverse distance in
-the environment matrix.
+the extra neighbors. A zero moment puts the virtual site on its parent.
+DeepSpin adds `env_protection` to the radial denominator, with a default
+of 1e-6 Å. An explicit zero disables this protection and can give nonfinite
+predictions for coincident sites. Restart retains the recorded value when
+the input omits it.
 
 **Native spin.** [DPA4 and DPA4.5](../representations/dpa4.md#spin) and
 [DPA4C](../representations/dpa4c.md#native-spin) use real atoms and their moment vectors

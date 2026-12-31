@@ -82,22 +82,19 @@ def test_spin_expansion_preserves_virtual_types(model: SpinModel, strict: bool) 
 
 
 def test_spin_predictions_ignore_padding(model: SpinModel) -> None:
-    coord = np.arange(9, dtype=np.float64).reshape(1, 3, 3)
+    coord = np.array([[[0.0, 0.0, 0.0], [0.7, 0.3, 0.0], [7.0, 0.0, 0.0]]])
     atype = np.array([[0, -1, 2]], dtype=np.int32)
     spin = np.ones_like(coord)
-    prediction = model(coord, atype, spin, box=None)
+    box = 8.0 * np.eye(3)[None]
+    physical = [0, 2]
+    reference = model(coord[:, physical], atype[:, physical], spin[:, physical], box)
+    spin[:, 1] = np.nan
+    prediction = model(coord, atype, spin, box)
     np.testing.assert_array_equal(prediction["atom_energy"][:, 1], 0.0)
     np.testing.assert_array_equal(prediction["mask_mag"][:, 1], False)
-
-    changed_coord = coord.copy()
-    changed_spin = spin.copy()
-    changed_coord[:, 1] += 100.0
-    changed_spin[:, 1] += 100.0
-    changed_prediction = model(changed_coord, atype, changed_spin, box=None)
-    np.testing.assert_allclose(changed_prediction["energy"], prediction["energy"])
+    np.testing.assert_allclose(prediction["energy"], reference["energy"])
     np.testing.assert_allclose(
-        changed_prediction["atom_energy"][:, [0, 2]],
-        prediction["atom_energy"][:, [0, 2]],
+        prediction["atom_energy"][:, physical], reference["atom_energy"]
     )
 
 
@@ -202,8 +199,10 @@ def test_external_sites_preserve_ownership_and_padding(model: SpinModel) -> None
         assert not np.isin(graph.edge_index, [1, 3, 5, 7]).any()
         src, dst = graph.edge_index
         assert np.count_nonzero((dst == 0) & (src == 2)) == 1
-        for real, virtual in ((1, 3), (3, 7)):
-            np.testing.assert_array_equal(graph.selection.centers[virtual], coord[real])
+        centers = graph.selection.centers
+        np.testing.assert_array_equal(
+            centers[[3, 7]], coord[[1, 3]].astype(centers.dtype)
+        )
         return model.call_lower_graph(
             sites,
             graph.n_node,

@@ -3,6 +3,10 @@
 
 from collections.abc import (
     Iterator,
+    Mapping,
+)
+from copy import (
+    deepcopy,
 )
 from typing import (
     Any,
@@ -12,6 +16,10 @@ from deepmd.components import (
     DPA4_DESCRIPTOR_TYPES,
     DPA4_ENERGY_FITTINGS,
     DPA4_TYPES,
+)
+from deepmd.dpmodel.spin import (
+    DEFAULT_SPIN_SCHEME,
+    parse_spin_scheme,
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
@@ -147,6 +155,34 @@ def env_protection_descriptors(
         if inherited_protection is not None:
             descriptor.setdefault("env_protection", inherited_protection)
         yield descriptor
+
+
+def resolve_spin_protection(
+    model: Mapping[str, Any], recorded: Mapping[str, Any] | None = None
+) -> None:
+    """Resolve the distance offset before generic descriptor defaults are applied.
+
+    A zero moment places a magnetic site on its parent. Restart preserves
+    each leaf's recorded offset, including an explicit zero.
+    """
+    spin = model.get("spin")
+    descriptor = model.get("descriptor")
+    if (
+        not isinstance(spin, Mapping)
+        or parse_spin_scheme(spin.get("scheme", DEFAULT_SPIN_SCHEME)) is not None
+        or not isinstance(descriptor, dict)
+        or "type" not in descriptor
+    ):
+        return
+    archived = recorded.get("descriptor") if recorded else None
+    saved = (
+        env_protection_descriptors(deepcopy(archived))
+        if isinstance(archived, dict) and "type" in archived
+        else iter(())
+    )
+    for leaf in env_protection_descriptors(descriptor):
+        prior = next(saved, {})
+        leaf.setdefault("env_protection", prior.get("env_protection", 1e-6))
 
 
 def protect_grid_centers(descriptor: dict[str, Any]) -> None:

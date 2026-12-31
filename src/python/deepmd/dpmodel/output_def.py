@@ -470,7 +470,7 @@ def translate_output(
     output_kind: str,
     *,
     do_atomic_virial: bool = False,
-    mask_mag: Any | None = None,
+    keep_missing_derivatives: bool = False,
     request: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Expose the requested outputs on the current node layout.
@@ -485,10 +485,8 @@ def translate_output(
         Physical model category, independent of user-defined names.
     do_atomic_virial
         Whether to include the site contributions to the virial.
-    mask_mag
-        Native-spin activity mask on local atoms. Virtual-spin models
-        supply their mask in model_ret. Energy-only native spin exposes
-        unavailable derivatives as None.
+    keep_missing_derivatives
+        Preserve unavailable derivatives as None for native-spin reference outputs.
     request
         Public local names, or None for all available outputs.
         Partial results include mask and n_node when available.
@@ -503,10 +501,8 @@ def translate_output(
         if field.category == OutputVariableCategory.DERV_C and not do_atomic_virial:
             continue
         value = model_ret.get(source)
-        if source == "mask_mag" and mask_mag is not None:
-            value = mask_mag
         if value is None:
-            if mask_mag is not None and check_deriv(field):
+            if keep_missing_derivatives and check_deriv(field):
                 result[target] = None
             continue
         # The fitting axis precedes one Cartesian axis for first

@@ -78,7 +78,10 @@ def environment(field: Callable[..., Argument]) -> list[Argument]:
         field(
             "env_protection",
             float,
-            doc="Distance in Å added to the radial denominator to avoid division by zero.",
+            doc=(
+                "Distance in Å added to the radial denominator to avoid division by "
+                "zero. DeepSpin uses 1e-6 Å when the field is omitted."
+            ),
         ),
     ]
 

@@ -178,23 +178,36 @@ def test_native_scheme_builds_and_serializes_mode(
     }
     if descriptor == "dpa4":
         config["descriptor"].update(sel=8, n_blocks=1, mmax=1, random_gamma=False)
+    config["fitting_net"]["seed"] = 3
     model = factory(config)
-    assert model.atomic_model.descriptor.spin_mode == expected
-    model.change_type_map(["C", "Fe"])
-    restored = type(model).deserialize(model.serialize())
-    assert restored.atomic_model.descriptor.spin_mode == expected
-    with pytest.raises(ValueError, match="Cs"):
-        model.change_type_map(["Fe", "C", "Cs"])
+    record = jitter_zero_arrays(model.serialize(), np.random.default_rng(11))
+    model = type(model).deserialize(record)
     coord, atype, spin, _ = four_atom_spin_inputs()
     if backend == "torch":
+        model.to(env.DEVICE).eval()
         coord, atype, spin = (
             torch.as_tensor(value, device=env.DEVICE) for value in (coord, atype, spin)
         )
-    energies = []
+    before = model(coord, atype, spin)
+    unpolarized = model(coord, atype, 0 * spin)
+    assert abs((before["energy"] - unpolarized["energy"]).item()) > 1e-10
+    if backend == "dpmodel":
+        forces = model(coord, atype, spin, request=frozenset({"force", "force_mag"}))
+        assert forces["force"] is forces["force_mag"] is None
+        assert "mask_mag" not in forces
+    assert model.atomic_model.descriptor.spin_mode == expected
+    model.change_type_map(["C", "Fe"])
+    restored = type(model).deserialize(model.serialize())
+    if backend == "torch":
+        restored.to(env.DEVICE).eval()
+    assert restored.atomic_model.descriptor.spin_mode == expected
+    with pytest.raises(ValueError, match="Cs"):
+        model.change_type_map(["Fe", "C", "Cs"])
     for current in (model, restored):
         assert current.get_type_map() == ["C", "Fe"]
         assert current.ntypes_real == 2
         output = current(coord, 1 - atype, spin)
         assert output["mask_mag"].tolist() == (atype == 0)[..., None].tolist()
-        energies.append(output["energy"])
-    torch.testing.assert_close(energies[0], energies[1])
+        torch.testing.assert_close(output["energy"], before["energy"])
+        if backend == "torch":
+            torch.testing.assert_close(output["force_mag"], before["force_mag"])

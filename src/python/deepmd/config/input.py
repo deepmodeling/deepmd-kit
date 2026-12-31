@@ -66,6 +66,9 @@ from deepmd.config.compat import (
 from deepmd.config.learning_rate import (
     training_stop_lr,
 )
+from deepmd.config.model import (
+    resolve_spin_protection,
+)
 from deepmd.config.precision import (
     AmpSchedule,
 )
@@ -241,11 +244,14 @@ def normalize(
     data = _copy_input(data)
     model = data.get("model")
     if isinstance(model, dict):
-        if multi_task and isinstance(model.get("model_dict"), dict):
-            for task in model["model_dict"].values():
-                resolve_task_options(task)
-        else:
-            resolve_task_options(model)
+        branches = (
+            model["model_dict"].values()
+            if multi_task and isinstance(model.get("model_dict"), dict)
+            else (model,)
+        )
+        for task in branches:
+            resolve_task_options(task)
+            resolve_spin_protection(task)
     data = base.normalize_value(data, inplace=True, trim_pattern="_*")
     model = data.get("model")
     tasks = model.get("model_dict", {}) if isinstance(model, Mapping) else {}
