@@ -9,6 +9,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -165,14 +166,84 @@ inline DP_CanonicalSlab read_canonical_slab(const JsonValue& metadata) {
   return {static_cast<int>(hops), nodes, fixed};
 }
 
+// The ordered output names belong to the primary program. Communication
+// and memory-saving variants have the same physical results.
+inline std::vector<std::string> read_output_keys(const JsonValue& metadata) {
+  auto keys = metadata.at("output_keys").get<std::vector<std::string>>();
+  if (keys.empty()) {
+    throw deepmd_exception("Expected nonempty .pt2 output_keys.");
+  }
+  std::unordered_set<std::string> names;
+  for (const auto& key : keys) {
+    if (key.empty() || !names.insert(key).second) {
+      throw deepmd_exception(
+          "Expected nonempty, unique names in .pt2 output_keys.");
+    }
+  }
+  return keys;
+}
+
+// The graph prefix and the charge rebuild use device-resident inputs.
+// Optional slots and host communication controls follow the graph prefix.
+inline void check_program_layout(const JsonValue& metadata,
+                                 const std::string& key) {
+  const auto& layout = metadata.at(key);
+  const auto& inputs = layout.at("inputs");
+  const auto& outputs = layout.at("outputs");
+  const bool rebuild = key == "charge_state_layout";
+  const auto& names =
+      metadata.at(rebuild ? "charge_state_constants" : "output_keys");
+  const auto& device = metadata.at("program_layout").at("device");
+  if (layout.at("device") != device) {
+    throw deepmd_exception("Inconsistent device in .pt2 " + key + ".");
+  }
+  if (!outputs.is_array() || !names.is_array() ||
+      outputs.size() != names.size()) {
+    throw deepmd_exception("Incorrect output count in .pt2 " + key + ".");
+  }
+  if (!inputs.is_array() ||
+      (rebuild ? inputs.size() != 1 : inputs.size() < 5)) {
+    throw deepmd_exception("Incorrect input count in .pt2 " + key + ".");
+  }
+  const auto require = [&](std::size_t i, const char* name,
+                           const std::string& dtype) {
+    const auto& input = inputs[i];
+    const auto& tensor = input.at("tensor");
+    if (input.at("name") != name || !tensor.is_object() ||
+        tensor.at("device") != device || tensor.at("dtype") != dtype) {
+      throw deepmd_exception("Expected " + dtype + " " + name + " on " +
+                             device.dump() + " in .pt2 " + key + ".");
+    }
+  };
+  if (rebuild) {
+    require(0, "charge_spin", "float32");
+    return;
+  }
+  require(0, "atype", "int64");
+  require(1, "n_node", "int64");
+  require(2, "n_local", "int64");
+  if (metadata.at("lower_input_kind") == kCanonicalLowerKind) {
+    require(3, "source", "uint8");
+  } else {
+    require(3, "edge_index", "int64");
+  }
+  require(4, "edge_vec",
+          metadata.at("graph_edge_dtype").get_ref<const std::string&>());
+  for (const auto& input : inputs) {
+    if (!input.is_object() || !input.at("name").is_string() ||
+        input.at("name") == "") {
+      throw deepmd_exception("Invalid input slot in .pt2 " + key + ".");
+    }
+  }
+}
+
 // Optional fields use the end position as a sentinel. Each requested
 // field must have exactly one source in the program's positional results.
 inline std::size_t output_slot(const std::vector<std::string>& keys,
                                const std::string& name,
                                bool required = true) {
   const auto found = std::find(keys.begin(), keys.end(), name);
-  if ((found != keys.end()) != required ||
-      (required && std::find(found + 1, keys.end(), name) != keys.end())) {
+  if ((found != keys.end()) != required) {
     throw deepmd_exception("Expected " + std::string(required ? "one" : "no") +
                            " output named '" + name + "' in output_keys.");
   }
@@ -230,6 +301,11 @@ struct ProgramMetadata {
     source_csr = read_flag(metadata, "canonical_requires_source_csr");
     reciprocal = read_flag(metadata, "canonical_requires_reciprocal");
     long_range = read_flag(metadata, "canonical_has_long_range");
+    if (long_range != (metadata.contains("topologies") &&
+                       !metadata.at("topologies").empty())) {
+      throw deepmd_exception(
+          "Canonical long-range and topology declarations disagree.");
+    }
     replicated_domain = read_flag(metadata, "graph_replicated_domain");
     if (replicated_domain) {
       if (long_range || !source_csr || !main_halo ||

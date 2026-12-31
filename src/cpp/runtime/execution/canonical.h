@@ -33,8 +33,6 @@ struct CanonicalInputs {
   const HaloTensors* exchange;
   at::Tensor spin, coord, cell;
 
-  using Loader = torch::inductor::AOTIModelPackageLoader;
-
   EnergyOutputs evaluate(EnergySession& model,
                          LocalNodeExtent::Tally tally) const {
     const auto nodes = graph.atype.size(0);
@@ -71,7 +69,7 @@ struct CanonicalInputs {
     inputs.evaluate(model, tally);
   }
 
-  std::vector<at::Tensor> run(Loader& program,
+  std::vector<at::Tensor> run(Program& program,
                               bool reads_halo,
                               const GlobalAtomCount* count) const {
     std::vector<at::Tensor> inputs = {

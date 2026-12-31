@@ -2,7 +2,6 @@
 #pragma once
 
 #include <c10/core/DeviceGuard.h>
-#include <torch/csrc/inductor/aoti_package/model_package_loader.h>
 #include <torch/torch.h>
 
 #include <iostream>
@@ -29,25 +28,31 @@ auto translate_error(Evaluate&& evaluate) {
   }
 }
 
-// The reader lives only while the selected runtime binds the archive.
-// AOTInductor owns each extracted program after construction.
 class ModelPackage {
  private:
-  using Loader = torch::inductor::AOTIModelPackageLoader;
-  const PackageFile file_;
   torch::Device device_{torch::kCPU};
   c10::OptionalDeviceGuard guard_;
 
  public:
-  ArchiveReader archive;
-  const JsonValue metadata;
+  const std::shared_ptr<PackageArchive> source;
+  const JsonValue& metadata;
   const ProgramMetadata program;
+  const std::vector<std::string> output_keys;
 
   ModelPackage(const std::string& model, int rank)
-      : file_(model),
-        archive(file_.path()),
-        metadata(read_metadata(archive)),
-        program(metadata) {
+      : source(std::make_shared<PackageArchive>(model)),
+        metadata(source->metadata),
+        program(metadata),
+        output_keys(read_output_keys(metadata)) {
+    check_program_layout(metadata, kPrimaryProgram.layout);
+    if (metadata.contains("canonical_checkpoint")) {
+      check_program_layout(metadata, kCheckpointProgram.layout);
+      nested_program_size(source->reader, kCheckpointProgram.entry);
+    }
+    if (metadata.contains("charge_state_constants")) {
+      check_program_layout(metadata, kChargeProgram.layout);
+    }
+
     // AOTInductor resolves custom operators when loading the program.
     load_op_library();
     if (program.cuda) {
@@ -74,20 +79,6 @@ class ModelPackage {
   }
 
   const torch::Device& device() const { return device_; }
-
-  // CUDA graph capture requires an event-free runner. Its owner serializes
-  // all evaluations of the program, including replays.
-  std::unique_ptr<Loader> load_program(bool single_threaded) const {
-    auto loader = std::make_unique<Loader>(file_.path(), "model",
-                                           single_threaded, 1, device_.index());
-    const auto target = loader->get_metadata().at("AOTI_DEVICE_KEY");
-    if (target != (program.cuda ? "cuda" : "cpu")) {
-      throw deepmd_exception(
-          "The .pt2 program_layout.device does not match the compiled target " +
-          target + ".");
-    }
-    return loader;
-  }
 
   // Virtual sites occupy a second type block. Device and host assembly use
   // the same table, with a final sentinel row and column for padding.

@@ -10,28 +10,25 @@ namespace deepmd::runtime {
 
 class CanonicalPlanner {
  public:
-  using Loader = torch::inductor::AOTIModelPackageLoader;
-
-  CanonicalPlanner(ArchiveReader& archive, const JsonValue& metadata)
+  CanonicalPlanner(std::shared_ptr<PackageArchive> source,
+                   const JsonValue& metadata)
       : plan_([&](const char* key) { return metadata.at(key).get<double>(); }),
-        file_(std::in_place, archive, "forward_lower_checkpointed.pt2") {}
+        source_(std::move(source)) {}
 
   bool matches(std::int64_t nodes, std::int64_t edges) const {
     return nodes == nodes_ && edges == edges_;
   }
 
-  Loader& select(Loader& standard,
-                 int device,
-                 std::int64_t nodes,
-                 std::int64_t edges) {
+  Program& select(Program& standard,
+                  const torch::Device& device,
+                  std::int64_t nodes,
+                  std::int64_t edges) {
 #ifdef DEEPMD_TORCH_HAS_CUDA
     if (!matches(nodes, edges)) {
-      const bool use = plan_.use_checkpoint(device, nodes, edges);
-      if (use && file_) {
-        loader_ =
-            std::make_unique<Loader>(file_->path(), "model", true, 1,
-                                     static_cast<c10::DeviceIndex>(device));
-        file_.reset();
+      const bool use = plan_.use_checkpoint(device.index(), nodes, edges);
+      if (use && source_) {
+        loader_ = bind_program(*source_, kCheckpointProgram, device, true);
+        source_.reset();
       }
       checkpointed_ = use;
       nodes_ = nodes;
@@ -49,8 +46,8 @@ class CanonicalPlanner {
   const GraphMemoryPlan plan_;
   std::int64_t nodes_ = -1, edges_ = -1;
   bool checkpointed_ = false;
-  std::optional<PackageFile> file_;
-  std::unique_ptr<Loader> loader_;
+  std::shared_ptr<PackageArchive> source_;
+  std::unique_ptr<Program> loader_;
 };
 
 EnergySession::EnergySession(ModelPackage& package)
@@ -105,7 +102,7 @@ EnergySession::EnergySession(ModelPackage& package)
       }
     }
   }
-  const auto keys = metadata.at("output_keys").get<std::vector<std::string>>();
+  const auto& keys = package.output_keys;
   slots = {
       keys.size(),
       output_slot(keys, "energy"),
@@ -114,48 +111,39 @@ EnergySession::EnergySession(ModelPackage& package)
       output_slot(keys, "virial"),
       output_slot(keys, "atom_virial", program.do_atomic_virial),
       output_slot(keys, "force_mag", program.spin_scheme != SpinScheme::None)};
-  const c10::DeviceGuard guard(device);
-  loader = package.load_program(program.spin_scheme != SpinScheme::Virtual);
+  loader = bind_program(*package.source, kPrimaryProgram, device,
+                        program.spin_scheme != SpinScheme::Virtual);
   pair_exclude_host = package.load_pair_exclusions(pair_exclude_table);
 
-  // A failed extraction leaves the single-rank program available. A
-  // distributed call requires every rank to use the communication program.
   if (program.has_comm_artifact) {
-    try {
-      const PackageFile file(package.archive, "forward_lower_with_comm.pt2");
-      with_comm_loader = std::make_unique<Loader>(file.path(), "model", false,
-                                                  1, device.index());
-    } catch (const c10::Error& error) {
-      communication_error = error.what_without_backtrace();
-    } catch (const std::exception& error) {
-      communication_error = error.what();
-    }
-    if (!with_comm_loader) {
-      std::cerr << "Failed to load the communication program ("
-                << communication_error
-                << "). Only single-rank inference is available." << std::endl;
-    }
+    pending_comm = package.source;
   }
 #ifdef DEEPMD_TORCH_HAS_CUDA
   if (program.canonical && device.is_cuda() &&
       metadata.contains("canonical_checkpoint")) {
     planner = std::make_unique<CanonicalPlanner>(
-        package.archive, metadata.at("canonical_checkpoint"));
+        package.source, metadata.at("canonical_checkpoint"));
   }
 #endif
   if (program.neutral_requires_count.has_value()) {
     global_count = std::make_unique<GlobalAtomCount>(
         device, *program.neutral_requires_count);
   }
-  fold = ChargeStateFold::load(package.archive, metadata,
-                               program.has_comm_artifact, device);
-  if (fold) {
+  if (metadata.contains("charge_state_constants")) {
+    if (program.has_comm_artifact) {
+      throw deepmd_exception(
+          "A charge-state fold cannot update a separate communication "
+          "program. Freeze without the separate program or without folding.");
+    }
     if (!metadata.contains("default_chg_spin") ||
         metadata.at("default_chg_spin").empty()) {
       throw deepmd_exception(
           "A charge-state fold requires a nonempty default_chg_spin.");
     }
     condition_width = static_cast<int>(metadata.at("default_chg_spin").size());
+    fold = std::make_unique<ChargeStateFold>(
+        metadata.at("charge_state_constants").get<std::vector<std::string>>(),
+        bind_program(*package.source, kChargeProgram, device, false));
   }
   default_chg_spin = read_default_chg_spin(metadata, condition_width);
   condition_ranges = read_chg_spin_table_ranges(metadata, condition_width);
@@ -270,8 +258,7 @@ void EnergySession::set_condition(const std::vector<double>& condition) {
   default_chg_spin.swap(next);
 }
 
-EnergySession::Loader& EnergySession::select(std::int64_t nodes,
-                                             std::int64_t edges) {
+Program& EnergySession::select(std::int64_t nodes, std::int64_t edges) {
   if (!planner) {
     return *loader;
   }
@@ -279,7 +266,7 @@ EnergySession::Loader& EnergySession::select(std::int64_t nodes,
   if (execution && !planner->matches(nodes, edges)) {
     execution->invalidate();
   }
-  return planner->select(*loader, device.index(), nodes, edges);
+  return planner->select(*loader, device, nodes, edges);
 }
 
 // A rank without ghosts can still send features. Select the same program
@@ -315,17 +302,34 @@ bool EnergySession::device_exchange(const InputNlist* list,
   return true;
 }
 
-void EnergySession::check_exchange(const InputNlist& list) const {
+void EnergySession::check_exchange(const InputNlist& list) {
   if (!program.has_comm_artifact) {
     throw deepmd_exception(
         "This model has no multi-rank communication program. Run on one rank "
         "or, if the model supports MPI exchange, freeze it without "
         "--single-rank or --no-comm-artifact.");
   }
-  if (!with_comm_loader) {
-    throw deepmd_exception(
-        "The packaged communication program failed to load: " +
-        communication_error);
+  // The first distributed request binds its program under the session lock
+  // before any rank can enter an exchange. A local request never extracts it.
+  if (pending_comm) {
+    const auto failure = [](const char* reason) {
+      return deepmd_exception(
+          std::string("The packaged communication program failed to load: ") +
+          reason);
+    };
+    try {
+      check_program_layout(pending_comm->metadata,
+                           kCommunicationProgram.layout);
+      with_comm_loader =
+          bind_program(*pending_comm, kCommunicationProgram, device, false);
+      pending_comm.reset();
+    } catch (const c10::Error& error) {
+      throw failure(error.what_without_backtrace());
+    } catch (const deepmd_exception&) {
+      throw;
+    } catch (const std::exception& error) {
+      throw failure(error.what());
+    }
   }
   check_feature_exchange(list);
 }

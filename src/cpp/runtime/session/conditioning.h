@@ -4,7 +4,6 @@
 #include <c10/core/DeviceGuard.h>
 #include <c10/core/StreamGuard.h>
 #include <c10/core/impl/VirtualGuardImpl.h>
-#include <torch/csrc/inductor/aoti_package/model_package_loader.h>
 #include <torch/torch.h>
 
 #include <algorithm>
@@ -18,7 +17,7 @@
 #include <vector>
 
 #include "errors.h"
-#include "session/archive.h"
+#include "session/aoti.h"
 #include "session/layout.h"
 
 namespace deepmd::runtime {
@@ -218,40 +217,9 @@ inline void check_charge_spin_domain(
 // share this update. The primary program can still exchange halo features.
 class ChargeStateFold {
  public:
-  /**
-   * @brief Load the rebuild an archive declares, if it declares one.
-   *
-   * The constant-name field is the archive's claim that the rebuild ships
-   * with it, so an archive that declares the names and cannot supply the
-   * rebuild is malformed and fails here rather than degrading silently.
-   *
-   * @param[in] archive Open .pt2 archive.
-   * @param[in] metadata Parsed archive metadata.
-   * @param[in] with_comm Whether the package includes a second lower.
-   * @param[in] device Device of the inference program.
-   * @return The fold, or ``nullptr`` when the archive declares none.
-   **/
-  static std::unique_ptr<ChargeStateFold> load(ArchiveReader& archive,
-                                               const JsonValue& metadata,
-                                               bool with_comm,
-                                               const torch::Device& device) {
-    if (!metadata.contains("charge_state_constants")) {
-      return nullptr;
-    }
-    if (with_comm) {
-      throw deepmd::deepmd_exception(
-          "A charge-state fold cannot update a separate communication "
-          "program. Freeze without the separate program or without folding.");
-    }
-    const c10::DeviceGuard guard(device);
-    std::unique_ptr<ChargeStateFold> fold(new ChargeStateFold());
-    fold->constants_ =
-        metadata.at("charge_state_constants").get<std::vector<std::string>>();
-    const PackageFile file(archive, "charge_state.pt2");
-    fold->loader_ = std::make_unique<torch::inductor::AOTIModelPackageLoader>(
-        file.path(), "model", false, 1, device.index());
-    return fold;
-  }
+  ChargeStateFold(std::vector<std::string> constants,
+                  std::unique_ptr<Program> loader)
+      : constants_(std::move(constants)), loader_(std::move(loader)) {}
 
   /**
    * @brief Rebuild the tables for a condition and write them over the
@@ -263,7 +231,7 @@ class ChargeStateFold {
    **/
   void apply(const std::vector<double>& charge_spin,
              const torch::Device& device,
-             torch::inductor::AOTIModelPackageLoader& target) const {
+             Program& target) const {
     // AOTInductor copies updated device constants with cudaMemcpy on the
     // legacy default stream. Run the rebuild on that stream and synchronize it
     // before the temporary tables are released or another stream reads the
@@ -306,10 +274,8 @@ class ChargeStateFold {
   }
 
  private:
-  ChargeStateFold() = default;
-
   std::vector<std::string> constants_;
-  std::unique_ptr<torch::inductor::AOTIModelPackageLoader> loader_;
+  std::unique_ptr<Program> loader_;
 };
 
 }  // namespace deepmd::runtime

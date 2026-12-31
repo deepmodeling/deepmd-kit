@@ -12,6 +12,7 @@
 #include "graph/ranked.h"
 #include "host/batch.h"
 #include "host/frame.h"
+#include "session/aoti.h"
 #include "session/package.h"
 
 namespace deepmd::runtime {
@@ -30,11 +31,11 @@ struct TensorOutputSlots {
 
 // Fitting metadata declares the tensor axes and its derivatives. The exported
 // program determines the order of the corresponding tensors in the result.
-TensorOutputSlots bind_tensor_outputs(const JsonValue& metadata,
+TensorOutputSlots bind_tensor_outputs(const ModelPackage& package,
                                       const std::string& kind,
                                       bool atomic_virial) {
   const JsonValue* readout = nullptr;
-  for (const auto& field : metadata.at("fitting_output_defs")) {
+  for (const auto& field : package.metadata.at("fitting_output_defs")) {
     if (read_flag(field, "reducible")) {
       if (readout) {
         throw deepmd_exception("DeepTensor requires one reduced tensor.");
@@ -55,7 +56,7 @@ TensorOutputSlots bind_tensor_outputs(const JsonValue& metadata,
   }
   slots.width = rank == 1 ? 3 : 9;
 
-  const auto keys = metadata.at("output_keys").get<std::vector<std::string>>();
+  const auto& keys = package.output_keys;
   slots.count = keys.size();
   const bool virial = read_flag(*readout, "c_differentiable");
   slots.atomic = output_slot(keys, kind);
@@ -137,7 +138,7 @@ class TensorModel final : public DeepTensorBackend {
       throw deepmd_exception(
           "DeepTensor requires an unconditioned atomic neighbor graph.");
     }
-    slots_ = bind_tensor_outputs(metadata, kind, program_.do_atomic_virial);
+    slots_ = bind_tensor_outputs(package, kind, program_.do_atomic_virial);
     cutoff = program_.rcut;
     width = slots_.width;
     type_map = program_.type_map;
@@ -145,7 +146,7 @@ class TensorModel final : public DeepTensorBackend {
     types.resize(program_.ntypes);
     std::iota(types.begin(), types.end(), 0);
     host_exclusions_ = package.load_pair_exclusions(exclusions_);
-    loader_ = package.load_program(/*single_threaded=*/false);
+    loader_ = bind_program(*package.source, kPrimaryProgram, device_, false);
   }
 
   void evaluate(detail::TensorOutputs<double> output,
@@ -289,7 +290,7 @@ class TensorModel final : public DeepTensorBackend {
 
   const ProgramMetadata program_;
   torch::Device device_;
-  std::unique_ptr<torch::inductor::AOTIModelPackageLoader> loader_;
+  std::unique_ptr<Program> loader_;
   std::vector<int> host_exclusions_;
   at::Tensor exclusions_;
   TensorOutputSlots slots_;

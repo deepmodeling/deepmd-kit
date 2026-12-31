@@ -22,8 +22,6 @@ class CanonicalPlanner;
 // One model owns its programs, mutable conditions and replay resources.
 // Host evaluation and device submission both serialize on this session.
 struct EnergySession {
-  using Loader = torch::inductor::AOTIModelPackageLoader;
-
   explicit EnergySession(ModelPackage& package);
   ~EnergySession();
 
@@ -42,12 +40,12 @@ struct EnergySession {
   // graph and any long-range topologies. Both programs read counts last.
   bool host_exchange(const InputNlist& list) const;
   bool device_exchange(const InputNlist* list, bool extended) const;
-  void check_exchange(const InputNlist& list) const;
+  void check_exchange(const InputNlist& list);
   EnergyOutputs run_graph(std::vector<at::Tensor>& inputs,
                           const std::vector<at::Tensor>& comm = {}) const;
 
   EnergyOutputs read_outputs(std::vector<at::Tensor> values) const;
-  Loader& select(std::int64_t nodes, std::int64_t edges);
+  Program& select(std::int64_t nodes, std::int64_t edges);
 
   // A canonical program keeps the default condition at a stable address.
   // A per-call override never mutates that storage.
@@ -91,14 +89,14 @@ struct EnergySession {
     std::size_t count, energy, atom_energy, force, virial, atom_virial,
         force_mag;
   } slots;
-  std::unique_ptr<Loader> loader;
-  std::unique_ptr<Loader> with_comm_loader;
+  std::unique_ptr<Program> loader;
+  std::unique_ptr<Program> with_comm_loader;
   std::vector<double> default_chg_spin;
   std::vector<std::pair<double, double>> condition_ranges;
   std::unique_ptr<ChargeStateFold> fold;
   std::unique_ptr<CanonicalPlanner> planner;
 
-  std::string communication_error;
+  std::shared_ptr<PackageArchive> pending_comm;
   void wait();
 
  public:

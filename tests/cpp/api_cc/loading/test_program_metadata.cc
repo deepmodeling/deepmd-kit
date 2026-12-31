@@ -77,6 +77,26 @@ TEST(TestMetadata, program_inputs_require_explicit_fields) {
     EXPECT_THROW(ProgramMetadata{missing}, deepmd::deepmd_exception);
   }
   expect_invalid(metadata, {{"program_layout", {{"device", "other"}}}});
+  auto bindings = metadata;
+  bindings["output_keys"] = {"energy", "force"};
+  auto& layout = bindings["program_layout"];
+  layout["outputs"] =
+      JsonValue::array({JsonValue::object(), JsonValue::object()});
+  for (const auto* name :
+       {"atype", "n_node", "n_local", "edge_index", "edge_vec"}) {
+    auto dtype = std::string(name) == "edge_vec" ? "float32" : "int64";
+    layout["inputs"].push_back(
+        {{"name", name}, {"tensor", {{"dtype", dtype}, {"device", "cpu"}}}});
+  }
+  using deepmd::runtime::check_program_layout;
+  check_program_layout(bindings, "program_layout");
+  bindings["comm_layout"] = layout;
+  bindings["comm_layout"]["device"] = "cuda";
+  EXPECT_THROW(check_program_layout(bindings, "comm_layout"),
+               deepmd::deepmd_exception);
+  layout["inputs"][2]["name"] = "n_node";
+  EXPECT_THROW(check_program_layout(bindings, "program_layout"),
+               deepmd::deepmd_exception);
   expect_invalid(metadata, {{"bounded_neighbors", false}});
   expect_invalid(metadata, {{"rcut", -0.5}});
   expect_invalid(metadata, {{"do_atomic_virial", 0}});
@@ -113,18 +133,18 @@ TEST_F(FileSample, package_retains_program_after_replacement) {
     caffe2::serialize::PyTorchStreamWriter writer(path);
     writer.writeRecord("extra/metadata.json", record.data(), record.size(),
                        true);
-    writer.writeRecord("data/deepmd/charge_state.pt2", bytes.data(),
+    writer.writeRecord(deepmd::runtime::kChargeProgram.entry, bytes.data(),
                        bytes.size());
   }
-  const PackageFile package(path);
-  ArchiveReader reader(package.path());
-  EXPECT_EQ(deepmd::runtime::read_metadata(reader),
-            deepmd_test::bounded_program_metadata());
+  deepmd::runtime::PackageArchive package(path);
+  EXPECT_EQ(package.metadata, deepmd_test::bounded_program_metadata());
   // The compiled loader reopens the archive after reading the metadata.
   ASSERT_TRUE(std::filesystem::remove(path));
   ASSERT_NO_FATAL_FAILURE(write("another package"));
-  ArchiveReader reopened(package.path());
-  const PackageFile nested(reopened, "charge_state.pt2");
+  ArchiveReader reopened(package.file.path());
+  EXPECT_EQ(deepmd::runtime::read_metadata(reopened), package.metadata);
+  const PackageFile nested(package.reader,
+                           deepmd::runtime::kChargeProgram.entry);
   std::string contents;
   deepmd::read_file_to_string(nested.path(), contents);
   EXPECT_EQ(contents, bytes);
