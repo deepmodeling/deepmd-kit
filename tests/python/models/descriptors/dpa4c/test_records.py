@@ -26,6 +26,8 @@ pytestmark = pytest.mark.cpu_ci
     ("config", "error", "field"),
     [
         ({"rcut": 0.0}, ValueError, "rcut"),
+        ({"precision": "float16", "density_floor": 1e-8}, ValueError, "density_floor"),
+        ({"periodic_prior": [[1.0], [np.nan]]}, ValueError, "periodic_prior"),
         ({"ntypes": 0}, ValueError, "ntypes"),
         ({"type_map": ["O", "H"]}, ValueError, "type_map"),
         ({"n_radial": 0}, ValueError, "n_radial"),
@@ -125,6 +127,11 @@ def test_record_dimensions_and_required_weights() -> None:
     del data["radial_embedding"]["@variables"]["0.matrix"]
     with pytest.raises(ValueError, match=r"0\.matrix"):
         DescrptDPA4C.deserialize(data)
+
+    magnetic = DescrptDPA4C(**CONFIG, use_spin=[True, False]).serialize()
+    magnetic["spin_channels"]["use_spin"] = [False, True]
+    with pytest.raises(ValueError, match="use_spin"):
+        DescrptDPA4C.deserialize(magnetic)
 
     default_data = DescrptDPA4C(rcut=3.0, ntypes=1).serialize()
     assert default_data["channels"] == 32

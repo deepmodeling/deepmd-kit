@@ -50,28 +50,6 @@ class FittingModule(Module):
                 self.default_fparam, self.default_fparam_tensor
             )
 
-
-class InvariantFittingModule(FittingModule):
-    """Share a compatible invariant network and its input statistics across tasks."""
-
-    def input_projection(self, index: int) -> NativeLayer:
-        """Return the affine map that reads the descriptor and its conditions."""
-        return self.nets[index].layers[0]
-
-    def input_weights(self, index: int) -> dict[str, torch.Tensor]:
-        """Matrices with the fitting input on the penultimate axis."""
-        layer = self.input_projection(index)
-        weights = {"w": layer.w}
-        if self.has_experts():
-            # A fitting with experts owns one mixed-type network. Its first
-            # task increment acts on the same features as the shared map.
-            weights["task_weight"] = self.task_weight[0]
-            if layer.element_weight is not None:
-                weights["element_weight"] = layer.element_weight
-            if layer.expert_weight is not None:
-                weights["expert_weight"] = layer.expert_weight
-        return weights
-
     def _check_shared_fitting(self, base: Any) -> None:
         """Check the input partition and the realized network before any mutation."""
         if type(self) is not type(base):
@@ -142,7 +120,7 @@ class InvariantFittingModule(FittingModule):
         and expert increments. A restart reuses the merged statistics.
         """
         if shared_level != 0:
-            raise NotImplementedError("Invariant fitting supports only shared_level=0.")
+            raise NotImplementedError("Fitting networks support only shared_level=0.")
         self._check_shared_fitting(base_class)
         if (
             not resume
@@ -159,6 +137,28 @@ class InvariantFittingModule(FittingModule):
             share_parameters(self.expert_router, base_class.expert_router)
         for name in ("fparam", "aparam"):
             self._share_input_stats(base_class, name, model_prob, resume)
+
+
+class InvariantFittingModule(FittingModule):
+    """Expose the descriptor input axes for invariant-head transfer."""
+
+    def input_projection(self, index: int) -> NativeLayer:
+        """Return the affine map that reads the descriptor and its conditions."""
+        return self.nets[index].layers[0]
+
+    def input_weights(self, index: int) -> dict[str, torch.Tensor]:
+        """Matrices with the fitting input on the penultimate axis."""
+        layer = self.input_projection(index)
+        weights = {"w": layer.w}
+        if self.has_experts():
+            # A fitting with experts owns one mixed-type network. Its first
+            # task increment acts on the same features as the shared map.
+            weights["task_weight"] = self.task_weight[0]
+            if layer.element_weight is not None:
+                weights["element_weight"] = layer.element_weight
+            if layer.expert_weight is not None:
+                weights["expert_weight"] = layer.expert_weight
+        return weights
 
 
 class InvarFitting(InvariantFittingModule, InvarFittingDP):

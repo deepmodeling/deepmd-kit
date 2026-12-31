@@ -393,12 +393,16 @@ def test_linear_child_vacuum_reference() -> None:
 
     # Dropping the only assigned element leaves the subtraction active.
     model = reference_model(child)
+    x = np.zeros((1, 1, 3))
+    oxygen = model.get_type_map().index("O")
+    reference = model(x, np.array([[oxygen]]))["energy"]
+    bias = model.get_out_bias()[0, oxygen, 0]
+    np.testing.assert_allclose(reference, bias, atol=1e-12)
     model.change_type_map(["O"])
-    x, atype = np.zeros((1, 1, 3)), np.array([[0]])
-    restored = type(model).deserialize(model.serialize())
-    np.testing.assert_allclose(
-        restored(x, atype)["energy"], model(x, atype)["energy"], atol=1e-12
-    )
+    for candidate in (model, type(model).deserialize(model.serialize())):
+        np.testing.assert_allclose(
+            candidate(x, np.array([[0]]))["energy"], reference, atol=1e-12
+        )
 
 
 def test_standard_dpa4_default_ener_in_compositions() -> None:

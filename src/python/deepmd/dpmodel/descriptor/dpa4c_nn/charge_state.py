@@ -58,6 +58,9 @@ from ..type_tables import (
     frame_embedding_tables,
     zero_projection,
 )
+from .utils import (
+    deserialize_projection,
+)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import (
@@ -78,12 +81,9 @@ class ChargeStateEmbedding(NativeOP):
            [\,E^{Q}_{Q_f}\Vert E^{M}_{M_f}\,]W_{\rm in}
          \bigr)W_{\rm out}.
 
-    Charge and multiplicity share one nonlinear pathway rather than
-    contributing two additive embeddings. They are not independent degrees of
-    freedom: the number of unpaired electrons has the parity of the electron
-    count, so changing the charge by one flips it, and the structural
-    response to a spin-state change depends on the oxidation state it happens
-    in. An additive decomposition can represent neither coupling.
+    The joint nonlinear projection lets each output depend on interactions
+    between charge and multiplicity before conditioning the pair and node
+    features.
 
     The output projection is zero initialized, so an untrained descriptor is
     independent of the condition for every value of it. This keeps the fixed
@@ -232,5 +232,7 @@ class ChargeStateEmbedding(NativeOP):
         obj = cls(**data)
         obj.charge_embedding = cls._type_embedding_cls.deserialize(charge_embedding)
         obj.spin_embedding = cls._type_embedding_cls.deserialize(spin_embedding)
-        obj.network = cls._mlp_cls.deserialize(network)
+        obj.network = deserialize_projection(
+            obj.network, network, "ChargeStateEmbedding"
+        )
         return obj

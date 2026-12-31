@@ -174,6 +174,11 @@ def _checkpoint_definition(data: dict, state: dict[str, Any], prefix: str) -> di
         # The DPA4 energy network stores its output projection separately
         # from its hidden layers. An implicit fitting must match that layout.
         fitting = config.get("fitting_net", {})
+        if fitting.get("type") == "unimol_pretrain" or (
+            fitting.get("type") == "polar" and not fitting.get("shift_diag", True)
+        ):
+            # These heads ignored assigned offsets in checkpoint inputs.
+            config = {**config, "preset_out_bias": None}
         if (
             "type" not in fitting
             and config["descriptor"].get("type") in DPA4_TYPES

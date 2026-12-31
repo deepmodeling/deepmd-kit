@@ -6,6 +6,7 @@ from typing import (
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_matmul,
 )
 from deepmd.dpmodel.fitting.base_fitting import (
     BaseFitting,
@@ -41,13 +42,8 @@ class DipoleFitting(GeneralFitting):
     where :math:`\mathbf{M}^i \in \mathbb{R}^{1 \times m_1}` is the output of the fitting
     network for atom :math:`i`, :math:`\mathbf{R}^i \in \mathbb{R}^{m_1 \times 3}` is
     the rotation matrix from the descriptor, and :math:`m_1` is the embedding width
-    (the dimension of the rotation matrix). The fitting network is:
-
-    .. math::
-        \mathbf{M}^i = \mathcal{L}^{(n)} \circ \mathcal{L}^{(n-1)} \circ \cdots \circ \mathcal{L}^{(0)}(\mathcal{D}^i),
-
-    where :math:`\mathcal{D}^i` is the descriptor and each layer :math:`\mathcal{L}^{(k)}`
-    is a fully connected layer with an activation function.
+    (the number of rows in the rotation matrix). The linear output layer
+    predicts the coefficient of each basis vector.
 
     The common network options follow :class:`GeneralFitting`.
     ``embedding_width`` counts the basis vectors. The output definition
@@ -58,7 +54,6 @@ class DipoleFitting(GeneralFitting):
     output_kind: ClassVar[str] = "dipole"
     requires_rotation: ClassVar[bool] = True
     # A constant vector offset would break rotational equivariance.
-    allows_preset_bias = False
     calibrate_output = None
 
     def __init__(
@@ -180,5 +175,5 @@ class DipoleFitting(GeneralFitting):
         )
         # Project each local row vector onto the three Cartesian components.
         coefficients = results[self.var_name]
-        results[self.var_name] = (coefficients[..., None, :] @ gr)[..., 0, :]
+        results[self.var_name] = xp_matmul(coefficients[..., None, :], gr)[..., 0, :]
         return results

@@ -729,9 +729,12 @@ def charge_state_artifacts(
         If a charge-conditioned descriptor is given no condition.
     """
     device = descriptor.stddev.device
+    # Without a charge shift this tensor becomes the snapshot table
+    # directly and must own its storage independently of the live weights.
     type_embedding = descriptor.type_embedding().to(
         device=device,
         dtype=torch.float32,
+        copy=descriptor.charge_spin_embedding is None,
     )
     pair_hidden_bias, type_shift = None, None
     if descriptor.charge_spin_embedding is not None:

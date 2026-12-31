@@ -154,6 +154,7 @@ class TestRoundtrip:
         assert data["@class"] == "Fitting"
         fit2 = SeZMEnergyFittingNet.deserialize(data)
         assert fit2.resnet_dt is resnet_dt
+        assert fit2.bias_out is bias_out
         assert all(net.bias_out is bias_out for net in fit2.nets.networks)
         assert set(fit2.serialize()) == set(data)
         descriptor, atype = fitting_inputs()
@@ -162,32 +163,39 @@ class TestRoundtrip:
         assert out1.shape == (2, 5, 1)
         np.testing.assert_array_equal(out1, out2)
 
-    def test_glu_net_roundtrip_exact(self) -> None:
-        net = GLUFittingNet(8, 1, [16], precision="float64", bias_out=True, seed=3)
-        net2 = GLUFittingNet.deserialize(net.serialize())
-        x = np.random.default_rng(1).normal(size=(4, 8))
-        np.testing.assert_array_equal(net.call(x), net2.call(x))
-        assert set(net.serialize()["@variables"]) == {
+        flat = fit.call_graph(descriptor.reshape(-1, DIM_DESCRPT), atype.ravel())[
+            "energy"
+        ]
+        np.testing.assert_allclose(flat, out1.reshape(-1, 1), rtol=1e-12, atol=1e-14)
+
+    @pytest.mark.parametrize("bias_out", [False, True])
+    def test_glu_net_roundtrip_exact(self, bias_out: bool) -> None:
+        net = GLUFittingNet(8, 1, [16], precision="float64", bias_out=bias_out, seed=3)
+        record = net.serialize()
+        expected = {
             "hidden_layers.0.linear.matrix",
             "hidden_layers.0.linear.bias",
             "output_layer.matrix",
-            "output_layer.bias",
         }
-
-    def test_glu_net_no_bias_out_keys(self) -> None:
-        net = GLUFittingNet(8, 1, [16], precision="float64", bias_out=False, seed=3)
-        assert "output_layer.bias" not in net.serialize()["@variables"]
+        if bias_out:
+            expected.add("output_layer.bias")
+        assert set(record["@variables"]) == expected
+        restored = GLUFittingNet.deserialize(record)
+        x = np.random.default_rng(1).normal(size=(4, 8))
+        np.testing.assert_array_equal(net(x), restored(x))
 
 
 class TestForward:
-    def test_call_graph_matches_dense(self) -> None:
-        """The flat GLU readout preserves atom order to float64 precision."""
-        fitting = make_fitting(neuron=[24, 24])
+    def test_zero_film_is_an_identity_in_bfloat16(self) -> None:
+        fitting = make_fitting(
+            precision="bfloat16", dim_case_embd=2, case_film_embd=True
+        )
+        fitting.set_case_embd(1)
         descriptor, atype = fitting_inputs()
-        dense = fitting(descriptor, atype)["energy"]
-        rows = descriptor.reshape(-1, DIM_DESCRPT)
-        flat = fitting.call_graph(rows, atype.ravel())["energy"]
-        np.testing.assert_allclose(flat, dense.reshape(-1, 1), rtol=1e-12, atol=1e-14)
+        expected = fitting(descriptor, atype)["energy"]
+        fitting.fold_case_embedding()
+        actual = fitting(descriptor, atype)["energy"]
+        np.testing.assert_array_equal(actual, expected, strict=True)
 
     def test_bias_atom_e_added(self) -> None:
         fit = make_fitting()

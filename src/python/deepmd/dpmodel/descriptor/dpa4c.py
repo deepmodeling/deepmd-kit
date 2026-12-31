@@ -50,6 +50,9 @@ from deepmd.dpmodel.charge_state import (
     canonicalize_charge_spin,
     validate_charge_state,
 )
+from deepmd.dpmodel.math.cartesian_harmonics import (
+    build_angular_basis,
+)
 from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
 )
@@ -75,13 +78,15 @@ from deepmd.dpmodel.precision import (
     get_promoted_dtype,
     get_xp_precision,
     precision_name,
-    safe_cast_array,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.sharing import (
     merge_statistic,
+)
+from deepmd.dpmodel.stats.envelope import (
+    checked_envelope_mass,
 )
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
@@ -101,8 +106,10 @@ from .dpa4_nn.mlp import (
     SwiGLUMLP,
 )
 from .dpa4c_nn import (
-    build_angular_basis,
     derive_spin_channels,
+)
+from .dpa4c_nn.calibration import (
+    output_calibration,
 )
 from .dpa4c_nn.pair_film import (
     PairHeads,
@@ -151,7 +158,8 @@ class DescrptDPA4C(BaseDescriptor):
 
     The floor :math:`\delta` is :math:`1/4` when ``density_floor`` is zero.
     Otherwise it is ``density_floor`` times the measured mean of
-    :math:`d^{(0)}_i` over the sampled atoms.
+    :math:`d^{(0)}_i` over the sampled atoms. The reference mass uses
+    unclamped pair distances at initialization.
 
     Degree :math:`\ell` reads the leading :math:`C_\ell` channels of the one
     shared radial map, so the tabulated edge width equals :math:`C_0`. The
@@ -591,7 +599,12 @@ class DescrptDPA4C(BaseDescriptor):
             set_buffer(
                 self,
                 "envelope_mass",
-                np.ones(1, dtype=PRECISION_DICT[self.precision]),
+                checked_envelope_mass(
+                    np.ones(1, dtype=np.float64),
+                    self.density_floor,
+                    dtype=PRECISION_DICT[self.precision],
+                    size=1,
+                ),
             )
             # Number of atoms the measured mass averages; it weights the
             # masses of replicas merged by ``share_params``.
@@ -866,11 +879,11 @@ class DescrptDPA4C(BaseDescriptor):
         )
         envelope = xp.reshape(envelope, (nf, nloc, nnei, 1))
         return (
-            safe_cast_array(descriptor, self.precision, "global"),
+            xp.astype(descriptor, get_xp_precision(xp, "global"), copy=False),
             None,
             None,
             None,
-            safe_cast_array(envelope, self.precision, "global"),
+            xp.astype(envelope, get_xp_precision(xp, "global"), copy=False),
         )
 
     def _evaluate_graph(
@@ -1369,8 +1382,7 @@ class DescrptDPA4C(BaseDescriptor):
         spin_onsite
             Node-local on-site spin payload with shape
             ``(N, spin.node_width)``, or ``None``. It is appended after the
-            division so that the invariants it enters carry exactly one
-            neighborhood normalizer, contributed by its neighbour partner.
+            division. Only neighbor factors in a contraction are normalized.
         dst
             Destination node indices with shape ``(E,)``.
         n_total
@@ -1711,12 +1723,18 @@ class DescrptDPA4C(BaseDescriptor):
 
     def bind_calibration_parameters(self, source: DescrptDPA4C) -> None:
         """Use the same learned layers to measure each task's outputs."""
-        for name in (*self._MODULES, "attentions", "spin"):
-            if name == "pair_film":
-                for field in ("network", *self.pair_film.parameter_names):
-                    setattr(self.pair_film, field, getattr(source.pair_film, field))
-            else:
+        # Modules with element-indexed state retain their own row order.
+        for name in (*self._MODULES, "attentions"):
+            if name not in ("type_embedding", "pair_film"):
                 setattr(self, name, getattr(source, name))
+        self.type_embedding.adam_type_embedding = (
+            source.type_embedding.adam_type_embedding
+        )
+        for field in ("network", *self.pair_film.parameter_names):
+            setattr(self.pair_film, field, getattr(source.pair_film, field))
+        if self.spin is not None:
+            for field in self.spin.parameter_names:
+                setattr(self.spin, field, getattr(source.spin, field))
 
     def structure_signature(self) -> dict[str, Any]:
         """Return the settings that determine the meaning of shared weights.
@@ -1932,105 +1950,19 @@ class DescrptDPA4C(BaseDescriptor):
         device = array_api_compat.device(self.stddev)
         dtype = self.stddev.dtype
         total_dim = self.get_dim_out()
-        readout_dim = self._geo_total_dim
-        spin_block = self.spin_output_slice()
-        mass_start = readout_dim if self.spin is None else spin_block.stop
-        mass_slice = slice(mass_start, mass_start + 2)
-        type_slice = slice(mass_slice.stop, total_dim)
-
-        square_sum = np.zeros(total_dim, dtype=np.float64)
-        mass_mean = np.zeros(2, dtype=np.float64)
-        mass_m2 = np.zeros(2, dtype=np.float64)
-        # Geometric features count every sampled atom. Each spin feature
-        # counts only the nodes on which its value is nonzero.
-        active_count = np.zeros(total_dim, dtype=np.float64)
-
         frames = (
-            frame for system in sampled for frame in self._calibration_frames(system)
+            self._evaluate_calibration_frame(frame, xp, dtype, device, total_dim)
+            for system in sampled
+            for frame in self._calibration_frames(system)
         )
-        for frame in frames:
-            output_np = self._evaluate_calibration_frame(
-                frame, xp, dtype, device, total_dim
-            )
-            square_sum += np.sum(np.square(output_np, dtype=np.float64), axis=0)
-            # Merge centered sums of squares. Small variations in the two
-            # positive divisors can be far below their absolute offsets.
-            masses = output_np[:, mass_slice].astype(np.float64, copy=False)
-            count = active_count[mass_start]
-            n = masses.shape[0]
-            center = masses.mean(axis=0)
-            delta = center - mass_mean
-            mass_mean += delta * (n / (count + n))
-            mass_m2 += np.square(masses - center).sum(axis=0)
-            mass_m2 += np.square(delta) * (count * n / (count + n))
-            active_count += n
-            if self.spin is not None:
-                active_count[spin_block] += (
-                    np.count_nonzero(output_np[:, spin_block], axis=0)
-                    - output_np.shape[0]
-                )
-
-        if not np.any(active_count > 0.0):
-            return
-        # A coordinate that never activates carries no information to
-        # precondition. That is the normal state of every spin coordinate on a
-        # demagnetized calibration corpus, which is exactly the corpus used to
-        # pretrain a model that is later fine-tuned on magnetic data, so it
-        # takes the identity preconditioner rather than an error.
-        measured = active_count > 0.0
-        feature_rms = np.ones(total_dim, dtype=np.float64)
-        feature_rms[measured] = np.sqrt(
-            square_sum[measured] / active_count[measured],
+        calibration = output_calibration(
+            frames,
+            self.spin_output_slice(),
+            to_numpy_array(self.type_embedding())[: self.ntypes],
+            self._STAT_EPS,
         )
-        geometric = np.zeros(total_dim, dtype=bool)
-        geometric[:readout_dim] = True
-        geometric[mass_slice] = True
-        is_type = np.zeros(total_dim, dtype=bool)
-        is_type[type_slice] = True
-        finite_positive = np.isfinite(feature_rms) & (feature_rms > 0.0)
-        invalid = (
-            measured
-            & ~is_type
-            & (~np.isfinite(feature_rms) | (geometric & ~finite_positive))
-        )
-        if np.any(invalid):
-            raise ValueError(
-                "DPA4C output calibration requires finite measured feature "
-                "RMS values and strictly positive geometric RMS values, got "
-                "invalid output indices "
-                f"{np.array2string(np.flatnonzero(invalid), threshold=16)}"
-            )
-        type_table = to_numpy_array(self.type_embedding())[: self.ntypes]
-        target_rms = float(np.sqrt(np.mean(np.square(type_table, dtype=np.float64))))
-        if not math.isfinite(target_rms) or target_rms <= 0.0:
-            raise ValueError(
-                f"DPA4C type embedding has a degenerate calibration RMS {target_rms}"
-            )
-        # Geometric polynomial families span different degrees and therefore
-        # have no common absolute RMS threshold. Every positive finite
-        # geometric coordinate is calibrated. Weak spin coordinates retain
-        # the identity scale because their sampled magnitude can reflect the
-        # magnetic population rather than geometric degeneracy. The complete
-        # preconditioner is validated in storage precision below.
-        conditioned = measured & finite_positive & ~is_type
-        conditioned &= geometric | (feature_rms > self._STAT_EPS)
-        output_stddev = np.ones(total_dim, dtype=np.float64)
-        output_stddev[conditioned] = feature_rms[conditioned] / target_rms
-        output_mean = np.zeros(total_dim, dtype=np.float64)
-
-        # The positive divisors can have a large offset relative to their
-        # variation. Center them before scaling so the fitting network sees
-        # changes in local coordination on the same scale as the invariants.
-        mass_stddev = np.sqrt(mass_m2 / active_count[mass_start])
-        if np.any(mass_stddev <= self._STAT_EPS):
-            raise ValueError(
-                "DPA4C neighborhood masses are constant over the calibration "
-                f"sample, got standard deviations {mass_stddev.tolist()}"
-            )
-        output_mean[mass_slice] = mass_mean
-        output_stddev[mass_slice] = mass_stddev / target_rms
-
-        self.set_stat_mean_and_stddev(output_mean, output_stddev)
+        if calibration is not None:
+            self.set_stat_mean_and_stddev(*calibration)
 
     def _evaluate_calibration_frame(
         self,
@@ -2322,6 +2254,14 @@ class DescrptDPA4C(BaseDescriptor):
             elif module is not None:
                 setattr(obj, name, type(module).deserialize(record))
         obj.pair_film.check_type_count(obj.ntypes)
+        if obj.spin is not None and (
+            obj.spin.use_spin != obj.use_spin
+            or obj.spin.spin_mode != obj.spin_mode
+            or obj.spin.degree_channels != obj.degree_channels
+        ):
+            raise ValueError(
+                "DPA4C spin_channels must match use_spin, spin_mode and degree_channels."
+            )
         if len(attentions) != len(obj.attentions):
             raise ValueError(
                 f"Serialized descriptor holds {len(attentions)} further "
@@ -2339,8 +2279,11 @@ class DescrptDPA4C(BaseDescriptor):
             set_buffer(
                 obj,
                 "envelope_mass",
-                np.asarray(
-                    variables["envelope_mass"], dtype=PRECISION_DICT[obj.precision]
+                checked_envelope_mass(
+                    variables["envelope_mass"],
+                    obj.density_floor,
+                    dtype=PRECISION_DICT[obj.precision],
+                    size=1,
                 ),
             )
         if compression is not None:
@@ -2412,22 +2355,11 @@ class DescrptDPA4C(BaseDescriptor):
         """Return the ordered atom-type names."""
         return self.type_map
 
-    @property
-    def _geo_total_dim(self) -> int:
-        """Return the width of the geometric invariants."""
-        return self.readout.get_dim_out()
-
-    @property
-    def base_dim(self) -> int:
-        """Return the spin-free base descriptor width."""
-        return self._geo_total_dim + 2 + self.channels
-
     def spin_output_slice(self) -> slice:
         """Return the contiguous slice of the descriptor occupied by spin features."""
-        if self.spin is None:
-            return slice(0, 0)
-        start = self._geo_total_dim
-        return slice(start, start + self.spin.get_dim_out())
+        start = self.readout.get_dim_out()
+        width = self.spin.get_dim_out() if self.spin is not None else 0
+        return slice(start, start + width)
 
     def get_dim_out(self) -> int:
         r"""Return the complete invariant descriptor width ``D``.
@@ -2462,8 +2394,7 @@ class DescrptDPA4C(BaseDescriptor):
         int
             Width of the invariant descriptor consumed by the fitting network.
         """
-        spin_dim = 0 if self.spin is None else self.spin.get_dim_out()
-        return self.base_dim + spin_dim
+        return self.spin_output_slice().stop + 2 + self.channels
 
     def get_dim_emb(self) -> int:
         """Return zero because fitting receives no equivariant channels."""

@@ -252,9 +252,10 @@ _ERF_OVER_X_SERIES = tuple(
 class LESKernel(BaseInteractionKernel):
     r"""Latent Ewald summation kernel :math:`K(r) = \mathrm{erf}(\alpha r) / r`.
 
-    The kernel is the interaction of two Gaussian charge clouds of width
-    :math:`1/(\sqrt{2}\alpha)`: it reaches :math:`1/r` beyond a few
-    :math:`1/\alpha` and stays finite, :math:`2\alpha/\sqrt{\pi}`, at contact.
+    Each Gaussian charge cloud has Cartesian standard deviation
+    :math:`1/(2\alpha)`. Their convolution has standard deviation
+    :math:`1/(\sqrt{2}\alpha)`. The interaction approaches :math:`1/r`
+    at large distances and tends to :math:`2\alpha/\sqrt{\pi}` at contact.
 
     Parameters
     ----------
@@ -339,9 +340,6 @@ class LESKernel(BaseInteractionKernel):
 
     def kspace(self, k_sq: Array) -> Array:
         xp = array_api_compat.array_namespace(k_sq)
-        # erf(alpha r)/r is the interaction of two Gaussian charge clouds of
-        # width 1/(sqrt(2) alpha); its transform is the damped Coulomb
-        # 4 pi exp(-k^2 / 4 alpha^2) / k^2.
         alpha = self._row_values(self.coefficients(k_sq)["alpha"], k_sq)
         return 4.0 * np.pi * xp.exp(-k_sq / (4.0 * alpha * alpha)) / k_sq
 

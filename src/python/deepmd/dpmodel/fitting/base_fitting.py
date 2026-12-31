@@ -66,7 +66,7 @@ class BaseFitting(NativeOP, AtomicComponent, registry="fitting"):
     @property
     def allows_preset_bias(self) -> bool:
         """Whether the fitted output can carry an assigned bias."""
-        return self.uses_output_statistics
+        return self.uses_output_statistics and self.calibrate_output is not None
 
     def needs_vacuum_descriptor(self) -> bool:
         """Whether the head needs a descriptor for each isolated reference atom."""
@@ -118,6 +118,11 @@ class BaseFitting(NativeOP, AtomicComponent, registry="fitting"):
     @abstractmethod
     def get_type_map(self) -> list[str]:
         """Return the element names in type order."""
+
+    def validate_type_map(self, type_map: list[str]) -> None:
+        """Check element requirements before remapping any part of a model."""
+        if not type_map:
+            raise ValueError("A fitting requires at least one type.")
 
     @abstractmethod
     def change_type_map(

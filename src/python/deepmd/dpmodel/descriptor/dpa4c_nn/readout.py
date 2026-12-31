@@ -29,6 +29,9 @@ from deepmd.dpmodel.binding import (
     module_list,
     set_buffer,
 )
+from deepmd.dpmodel.math.cartesian_harmonics import (
+    packed_l2_to_stf,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -48,7 +51,6 @@ from .bispectrum import (
 from .geometry import (
     degree_offsets,
     derive_degree_channels,
-    packed_l2_to_stf,
     validate_degree_channels,
 )
 from .utils import (
@@ -215,12 +217,7 @@ class InvariantReadout(NativeOP):
             blocks[degree] = projection(blocks[degree])
         return blocks
 
-    def call(
-        self,
-        moments: Any,
-        *,
-        aligned: list[Any] | None = None,
-    ) -> Any:
+    def call(self, moments: Any) -> Any:
         """Build invariant features from flat degree-wise moments.
 
         The output concatenates the scalar moments, the exact aligned Grams in
@@ -232,9 +229,6 @@ class InvariantReadout(NativeOP):
         moments
             Flat moment tensor with shape ``(N, S)``, where
             ``S = sum((2 * l + 1) * degree_channels[l])``.
-        aligned
-            Optional blocks from :meth:`aligned_blocks` computed with the same
-            moments and channel-alignment weights.
 
         Returns
         -------
@@ -242,8 +236,7 @@ class InvariantReadout(NativeOP):
             Invariant features with shape ``(N, get_dim_out())``.
         """
         xp = array_api_compat.array_namespace(moments)
-        if aligned is None:
-            aligned = self.aligned_blocks(moments)
+        aligned = self.aligned_blocks(moments)
         projected = [
             block if projection is None else projection(block)
             for projection, block in zip(

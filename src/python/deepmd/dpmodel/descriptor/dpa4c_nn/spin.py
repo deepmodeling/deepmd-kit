@@ -404,10 +404,8 @@ class SpinChannels(SpinLayout, NativeOP):
         )
 
         # === On-site weights ===
-        # One channel each, so a per-type scalar. The invariants they enter
-        # are linear in this weight, and the fitting network already receives
-        # the centre type embedding, so additional on-site channels would only
-        # rescale the same quantities.
+        # Each on-site weight enters cross terms linearly. The vector
+        # self-contraction also contributes its square.
         rng = np.random.default_rng(child_seed(seed, 0))
         set_parameter(
             self,
@@ -577,8 +575,9 @@ class SpinChannels(SpinLayout, NativeOP):
         :math:`\mu_{a}B_2(\hat{\mathbf s}_i)`. Both are polynomial in the
         spin, hence smooth at :math:`\hat{\mathbf s}=0`, and both are node
         local: they are written after the destination reduction and carry no
-        neighbourhood normalizer, so the invariants they enter contain exactly
-        one factor of :math:`n^{(+)}` from their neighbour partner.
+        neighbourhood normalizer. A cross term includes the normalizer of
+        its neighbour factor. The vector self-contraction is unnormalized,
+        and the quadrupole self-contraction is omitted.
 
         Parameters
         ----------

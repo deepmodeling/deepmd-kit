@@ -9,6 +9,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.neighbor.graph.csr import (
+    attach_edge_csr,
+)
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
@@ -51,7 +54,7 @@ def test_compression_rejects_excluded_pairs() -> None:
 
 def test_compression_round_trip_preserves_frozen_descriptor() -> None:
     """A frozen descriptor retains its compression tables and predictions."""
-    frozen = tensor_descriptor(precision="float32", trainable=False).eval()
+    frozen = tensor_descriptor(precision="float32", trainable=False)
     assert not tuple(frozen.radial_embedding.parameters())
     cluster = tensor_cluster()
     reference = evaluate(frozen, *cluster)
@@ -62,7 +65,11 @@ def test_compression_round_trip_preserves_frozen_descriptor() -> None:
         name: table.copy() for name, table in record["compress"]["@variables"].items()
     }
     assert expected
-    restored = DescrptDPA4C.deserialize(record).to(env.DEVICE).eval()
+    restored = DescrptDPA4C.deserialize(record).to(env.DEVICE)
+    for snapshot in (frozen, restored):
+        assert not snapshot.training
+        with pytest.raises(RuntimeError, match="training"):
+            snapshot.train()
     actual = restored.serialize()["compress"]["@variables"]
     assert actual.keys() == expected.keys()
     for name, table in expected.items():
@@ -100,7 +107,8 @@ def test_compressed_fallback_keeps_the_applied_charge_state() -> None:
     # A tensor snapshot must also restore the condition used by untabulated
     # vector features when the same module has evaluated a different state.
     snapshot = deepcopy(descriptor.state_dict())
-    descriptor.apply_charge_state([0.0, 1.0])
+    with torch.inference_mode():
+        descriptor.apply_charge_state([0.0, 1.0])
     descriptor.load_state_dict(snapshot)
     graph, types = build_graph(reference, *cluster)
     vectors = descriptor.call_graph(graph, types, return_l1=True)
@@ -131,6 +139,27 @@ def test_compressed_fallback_keeps_the_applied_charge_state() -> None:
         torch.testing.assert_close(actual, expected, rtol=1.3e-6, atol=1e-5)
 
 
+def test_explicit_embedding_overrides_frozen_tables() -> None:
+    descriptor = (
+        tensor_descriptor(
+            precision="float32", add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0]
+        )
+        .eval()
+        .requires_grad_(False)
+    )
+    graph, types = build_graph(descriptor, *tensor_cluster())
+    graph = attach_edge_csr(graph, len(types))
+    embedding = descriptor.type_embedding().detach().clone()
+    embedding[0] += 1.0
+    expected = descriptor.call_graph(graph, types, type_embedding=embedding).invariant
+    descriptor.enable_compression(0.5)
+    for vectors in (False, True):
+        actual = descriptor.call_graph(
+            graph, types, type_embedding=embedding, return_l1=vectors
+        )
+        torch.testing.assert_close(actual.invariant, expected)
+
+
 def test_compression_packs_further_blocks() -> None:
     """A descriptor with further blocks compresses, one record per block."""
     descriptor = DescrptDPA4C(
@@ -139,8 +168,21 @@ def test_compression_packs_further_blocks() -> None:
     ).to(env.DEVICE)
     assert mega_eligible(descriptor)
     assert compression_ineligibility_reason(descriptor) is None
-    descriptor.enable_compression(0.5)
+    training = tensor_descriptor(
+        precision="float32", rcut=[3.0, 2.5], n_blocks=2, channels=8
+    )
+    descriptor.share_params(training, 0)
+    with torch.inference_mode():
+        descriptor.enable_compression(0.5)
     assert descriptor.compress_blocks.shape[0] == 1
+    assert not any(p.requires_grad for p in descriptor.parameters())
+    weight = training.type_embedding.adam_type_embedding
+    assert weight.requires_grad
+    original = weight.detach().clone()
+    with torch.no_grad():
+        weight.add_(1.0)
+    torch.testing.assert_close(descriptor.type_embedding.adam_type_embedding, original)
+    torch.testing.assert_close(descriptor.compress_type_embedding, original)
 
 
 def test_compression_covers_the_spin_families() -> None:

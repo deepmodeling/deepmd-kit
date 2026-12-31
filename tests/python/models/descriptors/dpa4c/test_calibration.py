@@ -209,7 +209,11 @@ def test_calibrated_floor_uses_mean_squared_envelope_mass() -> None:
     np.testing.assert_allclose(descriptor.envelope_mass, [mean_mass], rtol=1e-12)
     assert descriptor._degree_floor() == pytest.approx(8.0 * mean_mass)
 
-    restored = DescrptDPA4C.deserialize(descriptor.serialize())
+    record = descriptor.serialize()
+    restored = DescrptDPA4C.deserialize(record)
+    record["@variables"]["envelope_mass"] = np.zeros(1)
+    with pytest.raises(ValueError, match="envelope_mass"):
+        DescrptDPA4C.deserialize(record)
     assert restored.density_floor == 8.0
     np.testing.assert_array_equal(restored.envelope_mass, descriptor.envelope_mass)
     assert restored._degree_floor() == pytest.approx(descriptor._degree_floor())

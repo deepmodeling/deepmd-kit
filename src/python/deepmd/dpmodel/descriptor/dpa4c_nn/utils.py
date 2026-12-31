@@ -16,7 +16,6 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
-    xp_sigmoid,
 )
 
 from ..dpa4_nn.mlp import (
@@ -26,9 +25,6 @@ from ..dpa4_nn.mlp import (
 if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import (
         Array,
-    )
-    from deepmd.dpmodel.nn.network import (
-        NativeLayer,
     )
 
 
@@ -102,51 +98,6 @@ def soft_saturate(value: Any, knee: float) -> Any:
     )
 
 
-def tanh_cap(value: Array, cap: float) -> Array:
-    """Apply smooth hyperbolic-tangent cap ``cap * tanh(value / cap)``."""
-    xp = array_api_compat.array_namespace(value)
-    return cap * xp.tanh(value * (1.0 / cap))
-
-
-def silu(value: Array) -> Array:
-    """Evaluate the SiLU activation ``x * sigmoid(x)`` in the input's Array API namespace."""
-    return value * xp_sigmoid(value)
-
-
-def septic_step(t: Array, xp: Any) -> Array:
-    """Evaluate the gradient-safe C^3 septic step ``t^4 (35 - 84t + 70t^2 - 20t^3)`` on ``[0, 1]``."""
-    high = t >= 1.0
-    interior = (t > 0.0) & (t < 1.0)
-    s = xp.where(interior, t, xp.zeros_like(t))
-    s2 = s * s
-    val = (s2 * s2) * (35.0 + s * (-84.0 + s * (70.0 - 20.0 * s)))
-    return xp.where(interior, val, xp.where(high, xp.ones_like(t), xp.zeros_like(t)))
-
-
-def hill6(x: Array, scale: float, *, complement: bool = False) -> Array:
-    """Evaluate the Hill-6 gate or its complement without subtractive cancellation.
-
-    For ``u = x / scale``, the gate and its complement have numerators
-    ``u^6`` and ``1`` over the common denominator ``1 + u^6``.
-    """
-    u = x * (1.0 / scale)
-    u2 = u * u
-    u6 = u2 * u2 * u2
-    return (1.0 if complement else u6) / (1.0 + u6)
-
-
-def rms_norm(value: Array, eps: float = 1.0e-6) -> Array:
-    """Apply root-mean-square normalization along the trailing axis."""
-    xp = array_api_compat.array_namespace(value)
-    return value / xp.sqrt(xp.mean(value * value, axis=-1, keepdims=True) + eps)
-
-
-def unit_rms_norm(value: Array) -> Array:
-    """Normalize along the trailing axis with a unit floor ``1 / sqrt(1 + mean(x^2))``."""
-    xp = array_api_compat.array_namespace(value)
-    return value / xp.sqrt(1.0 + xp.mean(value * value, axis=-1, keepdims=True))
-
-
 def orthonormal_columns(
     rows: int,
     cols: int,
@@ -194,52 +145,6 @@ def orthonormal_columns(
     if scale != 1.0:
         mat = mat * scale
     return np.ascontiguousarray(mat, dtype=dtype)
-
-
-def rescale_weight(layer: NativeLayer, scale: float) -> None:
-    """Scale the initial weight on its device, retaining its storage precision."""
-    weight = layer.w
-    xp = array_api_compat.array_namespace(weight)
-    # NumPy rounds a scalar to the weight dtype before multiplication.
-    # An explicit factor preserves that rounding on half-precision devices.
-    factor = xp.asarray(
-        scale, dtype=weight.dtype, device=array_api_compat.device(weight)
-    )
-    layer.set_weight("w", weight * factor)
-
-
-def init_swiglu_unit_var(mlp: SwiGLUMLP, *, out_scale: float = 0.7) -> SwiGLUMLP:
-    """Rescale bias-free :class:`SwiGLUMLP` weights to preserve O(1) output variance.
-
-    A multi-layer bias-free SwiGLU with Glorot weights contracts activation RMS
-    through consecutive multiplicative ``SiLU(u) * v`` gates. Rescaling the
-    layer weights keeps step-0 radial features O(1) and full rank before
-    descriptor output statistics are measured.
-
-    Parameters
-    ----------
-    mlp
-        Bias-free :class:`SwiGLUMLP` whose weights are rescaled in place.
-    out_scale
-        Relative standard-deviation multiplier for the output projection.
-
-    Returns
-    -------
-    SwiGLUMLP
-        The same ``mlp`` instance with rescaled layer weights.
-    """
-    n_layers = len(mlp.layers)
-    for idx, layer in enumerate(mlp.layers):
-        d_in, d_out = layer.w.shape
-        cur_std = 1.0 / math.sqrt(d_in + d_out)
-        if idx == 0:
-            target_std = math.sqrt(6.0 / d_in)
-        elif idx < n_layers - 1:
-            target_std = math.sqrt(3.0 / d_in)
-        else:
-            target_std = out_scale * math.sqrt(1.0 / d_in)
-        rescale_weight(layer, target_std / cur_std)
-    return mlp
 
 
 def half_gram_layout(

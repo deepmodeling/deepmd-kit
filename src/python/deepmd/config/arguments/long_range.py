@@ -5,6 +5,9 @@ from dargs import (
     Argument,
 )
 
+from deepmd.dpmodel.fitting.invar_fitting import (
+    valid_output_width,
+)
 from deepmd.dpmodel.long_range.kernel import (
     LESKernel,
     SOGKernel,
@@ -247,7 +250,15 @@ def long_range_latent_charge() -> list[Argument]:
         "set."
     )
     return [
-        Argument("channels", int, optional=True, default=1, doc=doc_channels),
+        Argument(
+            "channels",
+            int,
+            optional=True,
+            default=1,
+            extra_check=valid_output_width,
+            extra_check_errmsg="must be a positive integer",
+            doc=doc_channels,
+        ),
         Argument(
             "charge_net",
             dict,

@@ -91,10 +91,6 @@ def test_tensor_construction(tensor_config: dict, kind: str) -> None:
             {"use_srtab": "table"},
             "use_srtab requires fitting_net.type='ener', got 'dipole'",
         ),
-        (
-            {"preset_out_bias": {"dipole": {"H": [0.0, 1.0, 2.0]}}},
-            "Dipole models do not apply an output bias",
-        ),
     ],
 )
 def test_invalid_dipole_options(
@@ -102,3 +98,23 @@ def test_invalid_dipole_options(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         get_model({**tensor_config, **options})
+
+
+@pytest.mark.parametrize("kind", ["dipole", "polar"])
+def test_uncalibrated_outputs_reject_assigned_bias(
+    tensor_config: dict, kind: str
+) -> None:
+    fitting = tensor_config["fitting_net"]
+    fitting["type"] = kind
+    if kind == "polar":
+        fitting["shift_diag"] = False
+        preset = {"polarizability": {"O": np.eye(3).tolist()}}
+    else:
+        preset = {"dipole": {"O": [1.0, 2.0, 3.0]}}
+    with pytest.raises(ValueError, match="do not apply an output bias"):
+        get_model({**tensor_config, "preset_out_bias": preset})
+    model = get_model(tensor_config)
+    before = model.get_out_bias().copy()
+    with pytest.raises(ValueError, match="do not apply an output bias"):
+        model.change_out_bias([], preset_out_bias=preset)
+    np.testing.assert_array_equal(model.get_out_bias(), before)

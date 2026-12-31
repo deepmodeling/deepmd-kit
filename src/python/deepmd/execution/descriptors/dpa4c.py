@@ -216,7 +216,7 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         return_l1: bool = False,
     ) -> GraphFeatures:
         """Dispatch scalar compression when it supplies all requested features."""
-        if not return_l1:
+        if not return_l1 and type_embedding is None:
             compressed = self._try_call_compressed_graph(graph, atype, spin)
             if compressed is not None:
                 return GraphFeatures(compressed)
@@ -361,6 +361,7 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
     # === Compressed-inference artifacts ===
 
     @classmethod
+    @torch.inference_mode(False)
     def deserialize(cls, data: dict) -> "DescrptDPA4C":
         """Restore the descriptor and apply its autocast policy to the radial layers."""
         obj = super().deserialize(data)
@@ -381,20 +382,11 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         self,
         artifacts: Mapping[str, torch.Tensor | np.ndarray],
     ) -> None:
-        """Store immutable compressed-inference artifacts as module buffers.
+        """Bind the snapshot and derive operator constants from its tables.
 
-        The metadata block keeps ``float64`` so that the radial table stride
-        and the cutoff survive without rounding, and the angular coupling
-        layout keeps ``int32``; every other artifact is the ``float32`` the
-        kernel consumes.
-
-        The operator scalars are that metadata followed by the inner fraction of
-        the contact clamp, which is zero for a descriptor without one. The data
-        edges of the clamp join the artifacts as one ``float32`` entry per
-        ordered type pair, empty without a clamp, so that an operator call hands
-        the kernels a frozen table instead of recasting one. They are runtime
-        state of the descriptor rather than weights of the snapshot, so the
-        buffer they land in stays out of the state dict.
+        Table metadata retains the cutoff and stride in double precision.
+        Operator scalars and contact edges are reconstructed on load and
+        omitted from the state dictionary.
         """
         device = self.stddev.device
         for name in self._COMPRESSION_BUFFER_NAMES:
@@ -410,6 +402,7 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
             set_buffer(self, f"compress_{name}", value.contiguous())
         self._cache_compression_tables()
         self.compress = True
+        self.eval().requires_grad_(False)
         if self.charge_spin_embedding is not None:
             self.register_state_dict_post_hook(self._save_charge_state)
 
@@ -447,6 +440,7 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         artifacts = charge_state_artifacts(self, charge_spin)
         return tuple(artifacts[name] for name in CHARGE_STATE_ARTIFACTS)
 
+    @torch.inference_mode(False)
     @torch.no_grad()
     def apply_charge_state(self, charge_spin: Any) -> None:
         """Rebuild the four charge-dependent tables when the frame condition changes.
@@ -489,6 +483,8 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
             set_buffer(self, f"compress_{name}", value)
         self.default_chg_spin = state
 
+    @torch.inference_mode(False)
+    @torch.no_grad()
     def set_stat_mean_and_stddev(self, mean: Any, stddev: Any) -> None:
         """Update output calibration and its compressed snapshot."""
         super().set_stat_mean_and_stddev(mean, stddev)
@@ -511,15 +507,7 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         return super().train(mode)
 
     def compression_needs_min_nbor_dist(self) -> bool:
-        """Return whether compression consumes the minimum neighbor distance.
-
-        Returns
-        -------
-        bool
-            Always ``False``. The radial table spans ``[0, rcut]``, a domain
-            fixed by the cutoff rather than by the training data, so the
-            caller can skip the neighbor-statistics pass.
-        """
+        """The radial table spans the full interval from zero to the cutoff."""
         return False
 
     def auto_compression_ineligibility_reason(self) -> str | None:
@@ -554,6 +542,8 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         if reason is not None:
             raise ValueError(reason)
 
+    @torch.inference_mode(False)
+    @torch.no_grad()
     def enable_compression(
         self,
         min_nbor_dist: float,
@@ -562,44 +552,30 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         table_stride_2: float = 0.002,
         check_frequency: int = -1,
     ) -> None:
-        """Build the compressed DPA4C tables for the current weights.
+        """Tabulate the radial basis from zero to the cutoff.
 
-        A charge-conditioned descriptor folds ``default_chg_spin`` into the
-        frozen type and ordered pair tables. The snapshot therefore evaluates
-        that one charge state at no runtime cost, and moves to another through
-        :meth:`apply_charge_state` rather than through a second compression.
-
-        Parameters
-        ----------
-        min_nbor_dist
-            Minimum neighbor distance accepted by the common compression ABI.
-            DPA4C tabulates the finite DPA4 radial basis from zero to ``rcut``
-            and therefore does not use this value.
-        table_extrapolate
-            Common compression parameter; unused because the C³ radial map is
-            exactly zero beyond ``rcut``.
-        table_stride_1
-            Uniform radial spline spacing in Å.
-        table_stride_2
-            Common two-region table spacing; unused by the uniform DPA4C table.
-        check_frequency
-            Common overflow-check setting; unused because the radial domain is
-            bounded analytically.
-
-        Raises
-        ------
-        ValueError
-            If compression is already enabled, the descriptor excludes type
-            pairs, the model lacks a supported float32 layout, or
-            ``table_stride_1`` is nonpositive. A charge-conditioned model
-            also requires a valid ``default_chg_spin``.
+        The uniform spline spacing is ``table_stride_1`` in Å. A
+        charge-conditioned descriptor requires ``default_chg_spin``. The
+        snapshot folds this state into its type and pair tables. Use
+        :meth:`apply_charge_state` to select a different condition.
         """
         del min_nbor_dist, table_extrapolate, table_stride_2, check_frequency
         from deepmd.execution.kernels.dpa4c.tables import (
             build_compression_artifacts,
         )
 
-        self._set_compression(build_compression_artifacts(self, table_stride_1))
+        artifacts = build_compression_artifacts(self, table_stride_1)
+        # A training task or optimizer can still own the original weights.
+        # Untabulated features and charge updates must read the same frozen
+        # parameters as the tables, without freezing another task's weights.
+        for module in self.modules():
+            for name, parameter in module.named_parameters(recurse=False):
+                if parameter.requires_grad:
+                    frozen = torch.nn.Parameter(
+                        parameter.detach().clone(), requires_grad=False
+                    )
+                    module.register_parameter(name, frozen)
+        self._set_compression(artifacts)
 
     def fused_energy_force_graph(
         self,

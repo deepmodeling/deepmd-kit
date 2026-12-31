@@ -101,7 +101,17 @@ def test_fitting_roundtrip_and_gradient(
     traced = make_fx(evaluate, tracing_mode="symbolic", _allow_non_fake_inputs=True)(
         *inputs
     )
-    changed = descriptor, atype, gr, sample(*fparam.shape), sample(*aparam.shape)
-    conditioned = evaluate(*changed)
-    assert not torch.equal(conditioned[0], eager[0])
-    torch.testing.assert_close(traced(*changed), conditioned, rtol=1e-10, atol=1e-10)
+    frame = fparam.clone()
+    frame[0] += 1.0
+    site = aparam.clone()
+    site[1, 2] += 1.0
+    for fp, ap, affected in ((frame, aparam, 0), (fparam, site, (1, 2))):
+        changed = descriptor, atype, gr, fp, ap
+        conditioned = evaluate(*changed)
+        expected = torch.zeros_like(atype, dtype=torch.bool)
+        expected[affected] = True
+        observed = (conditioned[0] != eager[0]).flatten(2).any(dim=2)
+        torch.testing.assert_close(observed, expected)
+        torch.testing.assert_close(
+            traced(*changed), conditioned, rtol=1e-10, atol=1e-10
+        )

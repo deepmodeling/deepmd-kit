@@ -133,9 +133,14 @@ def test_shared_replica_retains_the_task_prior() -> None:
     base = DescrptDPA4C(**SHARED_CONFIG, periodic_prior=prior)
     replica = DescrptDPA4C(**{**SHARED_CONFIG, "seed": 1}, periodic_prior=-prior)
     reference = evaluate(DescrptDPA4C(**SHARED_CONFIG, periodic_prior=-prior))
-    assert not np.allclose(evaluate(base), reference)
+    original = evaluate(base)
+    assert not np.allclose(original, reference)
     replica.share_params(base, 0)
     np.testing.assert_array_equal(evaluate(replica), reference)
+    replica.change_type_map(["H", "O"])
+    np.testing.assert_array_equal(evaluate(replica, COORD, 1 - ATYPE), reference)
+    replica.change_type_map(["H"])
+    np.testing.assert_array_equal(evaluate(base), original)
 
 
 def test_sharing_keeps_the_branch_local_exclusion_mask() -> None:

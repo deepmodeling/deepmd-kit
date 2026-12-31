@@ -205,7 +205,16 @@ def xp_complex_from_parts(real: Array, imag: Array) -> Array:
 def xp_matmul(left: Array, right: Array) -> Array:
     """Multiply two arrays in their common namespace."""
     xp = array_api_compat.array_namespace(left, right)
-    return xp.matmul(left, right)
+    result = xp.matmul(left, right)
+    # NumPy promotes two bfloat16 operands to float32. Keep the projection
+    # in the declared feature precision without overriding device autocast.
+    if (
+        result.dtype != left.dtype
+        and left.dtype == right.dtype
+        and array_api_compat.is_numpy_array(result)
+    ):
+        return xp.astype(result, left.dtype)
+    return result
 
 
 def xp_einsum(subscripts: str, *operands: Array) -> Array:

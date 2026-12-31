@@ -230,6 +230,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         moe: dict[str, Any] | None = None,
         *,
         network_records: dict | None = None,
+        bias_out: bool = True,
     ) -> None:
         if tot_ener_zero:
             raise NotImplementedError("tot_ener_zero is not implemented")
@@ -329,14 +330,19 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             case_film_embd=bool(self._case_args()),
         )
         self.nets = (
-            self._make_networks(in_dim, net_dim_out, seed)
+            self._make_networks(in_dim, net_dim_out, seed, bias_out=bias_out)
             if network_records is None
             else self._network_collection.deserialize(network_records)
         )
         self._init_experts(seed)
 
     def _make_networks(
-        self, in_dim: int, net_dim_out: int, seed: int | list[int] | None
+        self,
+        in_dim: int,
+        net_dim_out: int,
+        seed: int | list[int] | None,
+        *,
+        bias_out: bool,
     ) -> NetworkCollection:
         """Build the readout networks for the conditioned input width."""
         network_type = (
@@ -356,7 +362,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
                     self.activation_function,
                     self.resnet_dt,
                     self.precision,
-                    bias_out=True,
+                    bias_out=bias_out,
                     seed=child_seed(seed, ii),
                     trainable=self.trainable,
                     **net_kwargs,
@@ -571,6 +577,16 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         embedding[case_idx] = 1
         self["case_embd"] = embedding
 
+    def validate_type_map(self, type_map: list[str]) -> None:
+        """Require named rows and one element-independent network."""
+        super().validate_type_map(type_map)
+        if not self.type_map:
+            raise ValueError("Changing fitting types requires the source type_map.")
+        if not self.mixed_types:
+            raise ValueError(
+                "A per-element fitting network cannot change its type map."
+            )
+
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
     ) -> None:
@@ -579,14 +595,11 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         New bias rows start at zero. The reference model supplies descriptor
         statistics only and does not determine any fitting rows.
         """
-        assert self.type_map is not None, (
-            "'type_map' must be defined when performing type changing!"
-        )
-        assert self.mixed_types, "Only models in mixed types can perform type changing!"
+        self.validate_type_map(type_map)
         remap_index, has_new_type = get_index_between_two_maps(self.type_map, type_map)
         self.remap_element_slots(type_map)
         self.type_map = list(type_map)
-        self.ntypes = len(type_map)
+        self.ntypes = self.nets.ntypes = len(type_map)
         self.reinit_exclude(map_atom_exclude_types(self.exclude_types, remap_index))
         # The prescribed values follow the types. The zero-descriptor
         # reference belongs to the shared network and survives a subset.

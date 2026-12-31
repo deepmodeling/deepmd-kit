@@ -436,8 +436,11 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
         self.validate_type_map(self.type_map)
         super().init_out_stat()
 
-    def validate_type_map(self, type_map: list[str]) -> None:
+    def validate_type_map(
+        self, type_map: list[str], model_with_new_type_stat: Any | None = None
+    ) -> None:
         """Require the neighbor cutoff to contain every requested interaction."""
+        super().validate_type_map(type_map)
         check_end_inside_cutoff(type_map, self.potential.truncation, self.rcut)
 
     def change_type_map(
@@ -450,8 +453,8 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
         type_map : list[str]
             The new element symbols.
         model_with_new_type_stat : optional
-            Model with statistics for the new types (unused: an analytical
-            term has no fitted statistics).
+            Optional source of output statistics for unseen elements. Pair
+            coefficients depend only on elements and potential settings.
         """
         self.validate_type_map(type_map)
         self.potential.change_type_map(type_map)

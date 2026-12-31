@@ -605,10 +605,11 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         outputs = self.fitting_output_def()
         return FittingOutputDef([*outputs.values(), do_mask(outputs)["mask"]])
 
-    def validate_type_map(self, type_map: list[str]) -> None:
+    def validate_type_map(
+        self, type_map: list[str], model_with_new_type_stat: Any | None = None
+    ) -> None:
         """Check the target element set before a composition modifies any child."""
-        if not type_map:
-            raise ValueError("An atomic model requires at least one type.")
+        type_indices(self.type_map, type_map)
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None

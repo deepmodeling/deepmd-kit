@@ -150,7 +150,9 @@ class PairTabAtomicModel(BaseAtomicModel):
         """Pair energies are independent of the selected neighbors' order."""
         return False
 
-    def validate_type_map(self, type_map: list[str]) -> None:
+    def validate_type_map(
+        self, type_map: list[str], model_with_new_type_stat: Any | None = None
+    ) -> None:
         """The composition maps its type IDs to the fixed table columns."""
         missing = sorted(set(type_map).difference(self.type_map))
         if missing:

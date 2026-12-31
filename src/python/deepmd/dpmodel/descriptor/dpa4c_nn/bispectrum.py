@@ -18,13 +18,12 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.math.lebedev import (
-    load_lebedev_rule,
-)
-
-from .geometry import (
+from deepmd.dpmodel.math.cartesian_harmonics import (
     MAX_ANGULAR_DEGREE,
     build_angular_basis,
+)
+from deepmd.dpmodel.math.lebedev import (
+    load_lebedev_rule,
 )
 
 if TYPE_CHECKING:

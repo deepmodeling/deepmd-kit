@@ -60,11 +60,14 @@ def _energy_model(
     descriptor_pairs: tuple[tuple[int, int], ...] = (),
     rcut: float = 3.0,
     seed: int = 1,
+    sel: int = 4,
+    dim_case_embd: int = 0,
+    mixed_types: bool = True,
 ) -> DPAtomicModel:
     descriptor = DescrptDPA1(
         rcut,
         0.5,
-        4,
+        sel,
         len(type_map),
         type_map=type_map,
         attn_layer=0,
@@ -77,7 +80,8 @@ def _energy_model(
         descriptor.get_dim_out(),
         1,
         type_map=type_map,
-        mixed_types=True,
+        mixed_types=mixed_types,
+        dim_case_embd=dim_case_embd,
         seed=seed + 1,
     )
     return DPAtomicModel(
@@ -136,6 +140,20 @@ def test_switched_energies_and_reload(tmp_path: Path) -> None:
     )
 
 
+def test_select_case_with_a_fixed_table(tmp_path: Path) -> None:
+    path = tmp_path / "pairs.txt"
+    np.savetxt(path, TABLE)
+    types = ["O", "H"]
+    pair = PairTabAtomicModel(str(path), rcut=0.02, sel=2, type_map=types)
+    learned = _energy_model(types, dim_case_embd=2)
+    model = LinearEnergyAtomicModel([learned, pair], type_map=types, weights="sum")
+    model.set_case_embd(1)
+    np.testing.assert_array_equal(learned.fitting_net.case_embd, [0, 1])
+    with pytest.raises(ValueError, match="case index"):
+        model.set_case_embd(2)
+    np.testing.assert_array_equal(learned.fitting_net.case_embd, [0, 1])
+
+
 class TestLinearWeights(unittest.TestCase, TestCaseSingleFrameWithNlist):
     def setUp(self) -> None:
         TestCaseSingleFrameWithNlist.setUp(self)
@@ -157,6 +175,11 @@ class TestLinearWeights(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 seed=seed,
             )
             models.append(DPAtomicModel(ds, ft, type_map=type_map))
+        for invalid in (False, np.nan, np.inf):
+            with self.assertRaisesRegex(ValueError, "weight at index 1"):
+                LinearEnergyAtomicModel(
+                    models, type_map=type_map, weights=[1.0, invalid]
+                )
         first, second = [model.forward_atomic(*inputs)["energy"] for model in models]
         for weights, expected in (
             ("mean", (first + second) / 2),
@@ -330,6 +353,27 @@ class TestChangeTypeMap(unittest.TestCase):
             model.change_type_map(["O", "Ni", "Cs"])
         self.assertEqual(model.get_type_map(), types)
         np.testing.assert_array_equal(model(x, atype)["energy"], before)
+
+    def test_rejected_transfer_preserves_predictions(self) -> None:
+        types = ["O", "H"]
+        target = ["H", "O", "C"]
+        source = LinearEnergyModel(
+            models=[_energy_model(target), _energy_model(target, sel=5)],
+            type_map=target,
+            weights="sum",
+        )
+        coord = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]])
+        atype = np.array([[0, 1, 1]])
+        for mixed, message in ((True, "statistics"), (False, "per-element")):
+            parts = [_energy_model(types), _energy_model(types, mixed_types=mixed)]
+            model = LinearEnergyModel(models=parts, type_map=types, weights="sum")
+            before = model(coord, atype)["energy"]
+            with self.assertRaisesRegex(ValueError, message):
+                model.change_type_map(target, source if mixed else None)
+            for child in parts:
+                self.assertEqual(child.descriptor.get_type_map(), types)
+                self.assertEqual(child.fitting_net.get_type_map(), types)
+            np.testing.assert_array_equal(model(coord, atype)["energy"], before)
 
     def test_rebuilds_submodel_type_mappings(self) -> None:
         """Runtime type IDs must follow the submodels after a map change."""

@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from numbers import (
+    Integral,
+)
 from typing import (
     Any,
     ClassVar,
@@ -24,38 +27,14 @@ from .general_fitting import (
 )
 
 
+def valid_output_width(width: object) -> bool:
+    """Readout components occupy a nonempty output axis."""
+    return isinstance(width, Integral) and not isinstance(width, bool) and width > 0
+
+
 @GeneralFitting.register("invar")
 class InvarFitting(GeneralFitting):
     r"""Predict energy or other rotationally invariant quantities.
-
-    The potential energy :math:`E` is a fitting network function of the descriptor :math:`\mathcal{D}`:
-
-    .. math::
-        E(\mathcal{D}) = \mathcal{L}^{(n)} \circ \mathcal{L}^{(n-1)}
-        \circ \cdots \circ \mathcal{L}^{(1)} \circ \mathcal{L}^{(0)}
-
-    The first :math:`n` hidden layers :math:`\mathcal{L}^{(0)}, \cdots, \mathcal{L}^{(n-1)}` are given by
-
-    .. math::
-        \mathbf{y}=\mathcal{L}(\mathbf{x};\mathbf{w},\mathbf{b})=
-            \boldsymbol{\phi}(\mathbf{x}^T\mathbf{w}+\mathbf{b})
-
-    where :math:`\mathbf{x} \in \mathbb{R}^{N_1}` is the input vector and :math:`\mathbf{y} \in \mathbb{R}^{N_2}`
-    is the output vector. :math:`\mathbf{w} \in \mathbb{R}^{N_1 \times N_2}` and
-    :math:`\mathbf{b} \in \mathbb{R}^{N_2}` are weights and biases, respectively,
-    both of which are trainable if `trainable[i]` is `True`. :math:`\boldsymbol{\phi}`
-    is the activation function.
-
-    The output layer :math:`\mathcal{L}^{(n)}` is given by
-
-    .. math::
-        \mathbf{y}=\mathcal{L}^{(n)}(\mathbf{x};\mathbf{w},\mathbf{b})=
-            \mathbf{x}^T\mathbf{w}+\mathbf{b}
-
-    where :math:`\mathbf{x} \in \mathbb{R}^{N_{n-1}}` is the input vector and :math:`\mathbf{y} \in \mathbb{R}`
-    is the output scalar. :math:`\mathbf{w} \in \mathbb{R}^{N_{n-1}}` and
-    :math:`\mathbf{b} \in \mathbb{R}` are weights and bias, respectively,
-    both of which are trainable if `trainable[n]` is `True`.
 
     The descriptor width, hidden layers and optional conditioning inputs
     follow :class:`GeneralFitting`. Each atom predicts ``dim_out`` components
@@ -100,7 +79,12 @@ class InvarFitting(GeneralFitting):
         moe: dict[str, Any] | None = None,
         *,
         network_records: dict | None = None,
+        bias_out: bool = True,
     ) -> None:
+        if not valid_output_width(dim_out):
+            raise ValueError(
+                f"{var_name} output width must be a positive integer, got {dim_out!r}."
+            )
         self.dim_out = dim_out
         self.atom_ener = None if atom_ener is None else list(atom_ener)
         prescribed = [value is not None for value in atom_ener or ()]
@@ -144,6 +128,7 @@ class InvarFitting(GeneralFitting):
             seed=seed,
             default_fparam=default_fparam,
             network_records=network_records,
+            bias_out=bias_out,
             moe=moe,
         )
 

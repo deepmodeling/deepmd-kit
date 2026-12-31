@@ -26,6 +26,9 @@ from deepmd.dpmodel.fitting import (
     SeZMEnergyFittingNet,
     UniMolPretrainFitting,
 )
+from deepmd.dpmodel.fitting.invar_fitting import (
+    valid_output_width,
+)
 
 from .common import (
     ACTIVATION_CHOICES,
@@ -271,7 +274,13 @@ def fitting_dos() -> list[Argument]:
         field("trainable", [list[bool], bool], doc=_TRAINABLE),
         field("rcond", [float, None], doc=_RCOND),
         _seed(),
-        field("numb_dos", int, doc="Number of points on the density-of-states grid."),
+        field(
+            "numb_dos",
+            int,
+            extra_check=valid_output_width,
+            extra_check_errmsg="must be a positive integer",
+            doc="Number of points on the density-of-states grid.",
+        ),
     ]
 
 
@@ -304,7 +313,13 @@ def fitting_property() -> list[Argument]:
         field("resnet_dt", bool, doc=_RESNET_DT),
         _precision(),
         _seed(),
-        field("task_dim", int, doc="Number of output components per property."),
+        field(
+            "task_dim",
+            int,
+            extra_check=valid_output_width,
+            extra_check_errmsg="must be a positive integer",
+            doc="Number of output components per property.",
+        ),
         field(
             "intensive",
             bool,

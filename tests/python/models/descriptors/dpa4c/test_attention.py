@@ -17,6 +17,8 @@ from deepmd.dpmodel.descriptor.dpa4c import (
 )
 from deepmd.dpmodel.descriptor.dpa4c_nn import (
     BlockAttention,
+)
+from deepmd.dpmodel.math.cartesian_harmonics import (
     build_angular_basis,
 )
 

@@ -124,6 +124,9 @@ class BaseLongRange(NativeOP, PluginVariant, PluginRegistry, registry="long rang
     ) -> None:
         """Compute the input statistics of the networks of the module."""
 
+    def validate_type_map(self, type_map: list[str]) -> None:
+        """Check the element requirements of type-dependent readouts."""
+
     def change_type_map(self, type_map: list[str]) -> None:
         """Remap the type-dependent state of the module to a new type map."""
 

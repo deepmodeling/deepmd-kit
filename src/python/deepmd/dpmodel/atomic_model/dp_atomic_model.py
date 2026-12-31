@@ -25,11 +25,7 @@ from deepmd.data.paths import (
 from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
-    xp_add_at,
-    xp_asarray_nodetach,
-    xp_hint_dynamic_size,
     xp_take_first_n,
-    xp_take_rows,
     xp_uniform,
 )
 from deepmd.dpmodel.atomic_model.geometry import (
@@ -75,6 +71,7 @@ from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
     PRECISION_DICT,
     get_xp_precision,
+    numpy_dtype,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -88,6 +85,11 @@ from deepmd.dpmodel.stats.samples import (
 
 from .base_atomic_model import (
     BaseAtomicModel,
+)
+from .vacuum import (
+    check_folded_reference,
+    frame_reference_indices,
+    reference_rows,
 )
 
 
@@ -154,6 +156,15 @@ class DPAtomicModel(BaseAtomicModel):
                 f"Descriptor type_map {descriptor_types} must match the atomic "
                 f"model type_map {type_map}."
             )
+        fitting_types = fitting.get_type_map()
+        if fitting_types and fitting_types != type_map:
+            raise ValueError(
+                f"Fitting type_map {fitting_types} must match the atomic "
+                f"model type_map {type_map}."
+            )
+        ntypes = getattr(fitting, "ntypes", len(type_map))
+        if ntypes != len(type_map):
+            raise ValueError(f"Expected {len(type_map)} fitting types, got {ntypes}.")
         super().__init__(type_map, **kwargs)
         set_module(self, "descriptor", descriptor)
         set_module(self, "fitting_net", fitting)
@@ -165,13 +176,6 @@ class DPAtomicModel(BaseAtomicModel):
         set_module(self, "long_range", long_range)
         self.uses_output_scale = fitting.uses_output_scale
         super().init_out_stat(uses_output_statistics=fitting.uses_output_statistics)
-        if not fitting.allows_preset_bias and any(
-            preset_assigns(self.preset_out_bias, key) for key in self.bias_keys
-        ):
-            raise ValueError(
-                f"{fitting.output_kind.capitalize()} models do not apply an output bias "
-                "and cannot use assigned preset_out_bias values."
-            )
         # A portable fitting records the effective subtraction even if a
         # subset of the elements retains none of the original assignments.
         if recorded_vacuum_ref is not None:
@@ -181,6 +185,19 @@ class DPAtomicModel(BaseAtomicModel):
         if self.long_range is not None:
             self._check_long_range()
         self.init_vacuum_conditions()
+
+    def _check_output_bias(
+        self, preset: dict | None, distinguish_types: bool | None = None
+    ) -> None:
+        super()._check_output_bias(preset, distinguish_types)
+        fitting = self.fitting_net
+        if not fitting.allows_preset_bias and any(
+            preset_assigns(preset, key) for key in self.bias_keys
+        ):
+            raise ValueError(
+                f"{fitting.output_kind.capitalize()} models do not apply an output bias "
+                "and cannot use assigned preset_out_bias values."
+            )
 
     def _check_experts(self) -> None:
         """Validate what an MoE descriptor requires of the model."""
@@ -569,15 +586,7 @@ class DPAtomicModel(BaseAtomicModel):
             self.long_range.set_case_embd(case_idx)
 
     def mixed_types(self) -> bool:
-        """If true, the model
-        1. assumes total number of atoms aligned across frames;
-        2. uses a neighbor list that does not distinguish different atomic types.
-
-        If false, the model
-        1. assumes total number of atoms of each atom type aligned across frames;
-        2. uses a neighbor list that distinguishes different atomic types.
-
-        """
+        """Whether all neighbor types share a single capacity."""
         return self.descriptor.mixed_types()
 
     def has_message_passing(self) -> bool:
@@ -731,29 +740,6 @@ class DPAtomicModel(BaseAtomicModel):
                 )
         return mask
 
-    def _reference_rows(
-        self, table: Array, atype: Array, reference_index: Array | None = None
-    ) -> Array:
-        """Gather a per-type or frame-specific reference for each physical node.
-
-        A final zero row represents invalid types. It also keeps row zero
-        addressable when the graph has no counted atoms and the expert
-        reference table has no rows.
-        """
-        xp = array_api_compat.array_namespace(atype)
-        device = array_api_compat.device(atype)
-        table = xp_asarray_nodetach(xp, table, device=device)
-        if reference_index is None:
-            valid = (atype >= 0) & (atype < self.get_ntypes())
-            reference_index = xp.where(
-                valid, atype, xp.full_like(atype, self.get_ntypes())
-            )
-        zero = xp.zeros((1, table.shape[1]), dtype=table.dtype, device=device)
-        return xp_take_rows(
-            xp.concat((table, zero), axis=0),
-            xp.astype(reference_index, xp.int64, copy=False),
-        )
-
     def _apply_additive_energy(
         self,
         ret: dict[str, Array],
@@ -900,12 +886,10 @@ class DPAtomicModel(BaseAtomicModel):
         # the atomic model's final mask.
         if self.atom_excl is not None:
             total *= to_numpy_array(self.atom_excl(atype))
-        expected = orig_bias * active
-        residual = float(np.max(np.abs(total - expected)))
-        # vac_desc and bias sit in GLOBAL_NP_FLOAT_PRECISION (float64) even when
-        # fitting/descriptor internals run in narrower precision (e.g. float32).
+        # The descriptor and fitting can compute at lower precision than
+        # the arrays used to exchange their inputs and outputs.
         dtypes = {
-            np.dtype(to_numpy_array(arr).dtype)
+            numpy_dtype(arr)
             for arr in (vac_desc, bias, fit_out, vac_site_e, vac_onsite)
             if arr is not None
         }
@@ -913,23 +897,12 @@ class DPAtomicModel(BaseAtomicModel):
             prec = getattr(module, "precision", None)
             if isinstance(prec, str) and prec.lower() in PRECISION_DICT:
                 dtypes.add(np.dtype(PRECISION_DICT[prec.lower()]))
-        scale = max(
-            1.0,
-            float(np.max(np.abs(expected))),
-            float(np.max(np.abs(to_numpy_array(bias) * active))),
-            float(np.max(np.abs(total))),
+        check_folded_reference(
+            orig_bias * active,
+            total,
+            to_numpy_array(bias) * active,
+            min(dtype.itemsize for dtype in dtypes),
         )
-        if any(dt.itemsize < 4 for dt in dtypes):
-            tol = 1e-2 * scale
-        elif np.dtype(np.float32) in dtypes:
-            tol = max(1e-4, 1e-5 * scale)
-        else:
-            tol = 1e-9 * scale
-        if not np.isfinite(residual) or not np.isfinite(tol) or residual > tol:
-            raise ValueError(
-                "Vacuum reference fold left a non-zero additive energy residual "
-                f"at isolated reference atoms: max|res|={residual:.3e} > tol={tol:.1e}"
-            )
 
     def fold_vacuum_reference(self) -> None:
         """Fold the vacuum reference so deployment carries no isolated reference atoms.
@@ -1235,7 +1208,7 @@ class DPAtomicModel(BaseAtomicModel):
                             energy.dtype, array_api_compat.device(energy), xp=xp
                         )
                     if table is not None:
-                        reference = self._reference_rows(table, types)
+                        reference = reference_rows(table, types)
                 self._apply_additive_energy(ret, energy, types, reference)
         if self.long_range is not None:
             assert long_range_topologies is not None
@@ -1326,7 +1299,7 @@ class DPAtomicModel(BaseAtomicModel):
             if features.site_energy is not None:
                 site = features.site_energy[reference_start:]
             if reference_index is not None:
-                descriptor = self._reference_rows(descriptor, atype, reference_index)
+                descriptor = reference_rows(descriptor, atype, reference_index)
                 descriptor = descriptor[:, None, :]
             features = GraphFeatures(
                 *(
@@ -1339,7 +1312,7 @@ class DPAtomicModel(BaseAtomicModel):
 
         site_ref = None
         if self._has_energy_output and self.fitting_net.vacuum_ref and site is not None:
-            site_ref = self._reference_rows(site, atype, reference_index)
+            site_ref = reference_rows(site, atype, reference_index)
         return features, descriptor, site_ref
 
     def expert_condition(
@@ -1426,26 +1399,9 @@ class DPAtomicModel(BaseAtomicModel):
         """
         xp = array_api_compat.array_namespace(atype, graph.edge_vec)
         ntypes = self.get_ntypes()
-        node_type = xp.maximum(atype, xp.zeros_like(atype))
-        # Enumerate occupied (frame, type) pairs in ascending order. The
-        # prefix sum gives each node its row in the compact reference table.
-        node_key = condition.node_frame * ntypes + node_type
-        counted = xp.ones_like(node_type) if node_mask is None else node_mask
-        counts = xp_add_at(
-            xp.zeros(
-                (graph.n_node.shape[0] * ntypes,),
-                dtype=xp.int64,
-                device=array_api_compat.device(atype),
-            ),
-            node_key,
-            xp.astype(counted, xp.int64),
+        keys, reference_index = frame_reference_indices(
+            atype, condition.node_frame, node_mask, graph.n_node.shape[0], ntypes
         )
-        present = counts > 0
-        keys = xp.nonzero(present)[0]
-        xp_hint_dynamic_size(keys)
-        rank = xp.cumulative_sum(xp.astype(present, xp.int64)) - 1
-        index = xp.take(rank, node_key, axis=0)
-        reference_index = xp.maximum(index, xp.zeros_like(index))
         graph, atype, charge_spin, spin = self.append_vacuum_frames(
             graph, atype, condition.charge_spin, spin, reference_type=keys % ntypes
         )
@@ -1591,14 +1547,24 @@ class DPAtomicModel(BaseAtomicModel):
         self.fitting_net.reinit_exclude(exclude_types)
         super().reinit_atom_exclude(exclude_types)
 
-    def validate_type_map(self, type_map: list[str]) -> None:
-        """Check the descriptor's element constraints before changing a composition."""
-        self.descriptor.validate_type_map(type_map)
+    def validate_type_map(
+        self, type_map: list[str], model_with_new_type_stat: Any | None = None
+    ) -> None:
+        """Check every consumer of the element numbering before reordering rows."""
+        super().validate_type_map(type_map)
+        source = model_with_new_type_stat
+        self.descriptor.validate_type_map(
+            type_map, None if source is None else source.descriptor
+        )
+        self.fitting_net.validate_type_map(type_map)
+        if self.long_range is not None:
+            self.long_range.validate_type_map(type_map)
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
     ) -> None:
         """Reorder model components, using reference statistics for the descriptor."""
+        self.validate_type_map(type_map, model_with_new_type_stat)
         self.descriptor.change_type_map(
             type_map=type_map,
             model_with_new_type_stat=model_with_new_type_stat.descriptor
@@ -1673,6 +1639,10 @@ class DPAtomicModel(BaseAtomicModel):
         data["descriptor"] = cls.base_descriptor_cls.deserialize(data["descriptor"])
         if isinstance(data["fitting"], dict):
             data["fitting"] = cls.base_fitting_cls.deserialize(data["fitting"])
+        if not data["fitting"].allows_preset_bias:
+            # Raw outputs have no calibration offset. Historical records
+            # may carry inactive assignments alongside the learned weights.
+            data.pop("preset_out_bias", None)
         data["recorded_vacuum_ref"] = data["fitting"].vacuum_ref
         long_range = data.pop("long_range", None)
         if long_range is not None:

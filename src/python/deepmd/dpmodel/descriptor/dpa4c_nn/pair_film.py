@@ -45,6 +45,9 @@ from deepmd.dpmodel.serialization import (
 from ..dpa4_nn.mlp import (
     SwiGLUMLP,
 )
+from .utils import (
+    deserialize_projection,
+)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.descriptor.type_tables import (
@@ -60,14 +63,6 @@ class PairHeads(NamedTuple):
     mixing: Any | None
     spin_scale: Any | None
     spin_shift: Any | None
-
-
-class PairConditioning(NamedTuple):
-    """Shared pair heads and the independent magnetic projections."""
-
-    heads: PairHeads
-    spin_mixing: Any | None
-    soc: Any | None
 
 
 class OrderedPairFiLM(NativeOP):
@@ -133,7 +128,7 @@ class OrderedPairFiLM(NativeOP):
     n_layers
         Number of hidden layers in the shared encoder.
     periodic_prior
-        Optional fixed attributes for each type, including the zero padding row.
+        Optional fixed attributes for each type, including the padding row.
     precision
         Parameter precision.
     trainable
@@ -203,10 +198,15 @@ class OrderedPairFiLM(NativeOP):
         if periodic_prior is None:
             self.periodic_prior = None
         else:
-            prior_arr = np.asarray(periodic_prior, dtype=precision_dtype)
+            with np.errstate(over="ignore", invalid="ignore"):
+                prior_arr = np.asarray(periodic_prior, dtype=precision_dtype)
             if prior_arr.ndim != 2 or prior_arr.shape[1] <= 0:
                 raise ValueError(
                     f"`periodic_prior` must have shape (T+1, P), got {prior_arr.shape}"
+                )
+            if not np.isfinite(prior_arr).all():
+                raise ValueError(
+                    f"`periodic_prior` must be finite in {self.precision}, including padding."
                 )
             set_buffer(self, "periodic_prior", prior_arr)
         # Only the input projection reads the optional table. All hidden
@@ -396,32 +396,6 @@ class OrderedPairFiLM(NativeOP):
             spin_shift,
         )
 
-    def conditioning(
-        self,
-        pre_activation: Any,
-        base_shift: Any,
-        *,
-        include_soc: bool = False,
-    ) -> PairConditioning:
-        """Project the pair heads and independent magnetic terms from one state."""
-        hidden = self.network.call_hidden_from_affine(pre_activation)
-        heads = self._project_heads(hidden, base_shift)
-        spin_mixing = None
-        if self.adamw_spin_head is not None and self.radial_modes:
-            xp = array_api_compat.array_namespace(hidden)
-            projection = self.adamw_spin_head[:, 2 * self.spin_channels :]
-            logits = (hidden @ projection) * self._OUTPUT_SCALE
-            spin_mixing = xp.reshape(
-                xp.tanh(logits),
-                (*logits.shape[:-1], self.spin_channels, self.radial_modes),
-            )
-        soc = (
-            hidden @ self.adamw_soc_pair_film
-            if include_soc and self.adamw_soc_pair_film is not None
-            else None
-        )
-        return PairConditioning(heads, spin_mixing, soc)
-
     def heads(self, pre_activation: Any, base_shift: Any) -> PairHeads:
         """Finish the conditioning tables from a hidden pre-activation.
 
@@ -559,13 +533,6 @@ class OrderedPairFiLM(NativeOP):
         variables = data.pop("@variables").copy()
         periodic_prior = variables.pop("periodic_prior", None)
         obj = cls(**data, periodic_prior=periodic_prior)
-        expected = obj.network.mlp_layers[0]
-        if network["mlp_layers"][0] != expected:
-            raise ValueError(
-                f"OrderedPairFiLM expects {expected} inputs for {obj.channels} "
-                f"channels and {obj.prior_dim} prior columns per type, "
-                f"got {network['mlp_layers'][0]}."
-            )
         restore_parameters(obj, variables)
-        obj.network = cls._mlp_cls.deserialize(network)
+        obj.network = deserialize_projection(obj.network, network, "OrderedPairFiLM")
         return obj

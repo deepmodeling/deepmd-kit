@@ -12,9 +12,11 @@ from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
 from deepmd.dpmodel.descriptor.dpa4c_nn import (
-    build_angular_basis,
     build_bispectrum_layout,
     enumerate_degree_triples,
+)
+from deepmd.dpmodel.math.cartesian_harmonics import (
+    build_angular_basis,
     packed_l2_to_stf,
 )
 from deepmd.dpmodel.math.lebedev import (

@@ -354,8 +354,6 @@ class BlockAttention(NativeOP):
         block_envelope: Any,
         src: Any,
         dst: Any,
-        *,
-        dst_hidden: Any | None = None,
     ) -> tuple[Any, Any]:
         """Evaluate the rescaled amplitudes and the transported moments.
 
@@ -376,9 +374,6 @@ class BlockAttention(NativeOP):
             C³ envelope at the cutoff of this block with shape ``(E,)``.
         src, dst
             Source and destination node of every edge with shape ``(E,)``.
-        dst_hidden
-            Optional center contribution with shape ``(N, C_0)`` added to the
-            source hidden state. DPA4C and its compressed form omit this term.
 
         Returns
         -------
@@ -403,8 +398,6 @@ class BlockAttention(NativeOP):
         )
         state = xp.take(sources[:, key_end:state_end], src, axis=0)
         hidden = xp.take(sources[:, state_end:], src, axis=0)
-        if dst_hidden is not None:
-            hidden = hidden + xp.take(dst_hidden, dst, axis=0)
         saturated = soft_saturate(amplitude, self.AMPLITUDE_KNEE)
 
         # === Step 1. Fields of the neighbor along the reversed bond ===

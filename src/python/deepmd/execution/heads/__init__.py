@@ -48,7 +48,7 @@ class PropertyFittingNet(InvariantFittingModule, dp.PropertyFittingNet):
     """Read scalar or vector properties from invariant features."""
 
 
-class DOSFittingNet(FittingModule, dp.DOSFittingNet):
+class DOSFittingNet(InvariantFittingModule, dp.DOSFittingNet):
     """Predict the density of states on a fixed energy grid."""
 
     def _save_to_state_dict(

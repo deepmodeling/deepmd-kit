@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import math
 from collections.abc import (
     Callable,
     Iterator,
@@ -59,6 +60,9 @@ from deepmd.dpmodel.neighbor.nlist import (
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_SMIN_ALPHA,
 )
+from deepmd.dpmodel.precision import (
+    coordinate_dtype,
+)
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
@@ -96,11 +100,16 @@ def resolve_linear_weights(weights: str | list[float], count: int) -> list[float
             return [1.0] * count
         if weights == "mean":
             return [1.0 / count] * count
-    elif (
-        isinstance(weights, list)
-        and len(weights) == count
-        and all(isinstance(value, Real) for value in weights)
-    ):
+    elif isinstance(weights, list) and len(weights) == count:
+        for index, value in enumerate(weights):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, Real)
+                or not math.isfinite(value)
+            ):
+                raise ValueError(
+                    f"Expected a finite numeric weight at index {index}, got {value!r}."
+                )
         return [float(value) for value in weights]
     raise ValueError(
         "Expected weights='sum', 'mean' or one numeric weight per "
@@ -113,7 +122,11 @@ def learned_atomic_models(atomic_model: BaseAtomicModel | None) -> list[DPAtomic
     if isinstance(atomic_model, DPAtomicModel):
         return [atomic_model]
     if isinstance(atomic_model, LinearEnergyAtomicModel):
-        return [child for _, child in atomic_model.learned_children()]
+        return [
+            learned
+            for term in atomic_model.models
+            for learned in learned_atomic_models(term)
+        ]
     return []
 
 
@@ -379,16 +392,27 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         for model in self.models:
             model.fold_vacuum_reference()
 
-    def validate_type_map(self, type_map: list[str]) -> None:
+    def validate_type_map(
+        self, type_map: list[str], model_with_new_type_stat: Any | None = None
+    ) -> None:
         """Require every term to cover the requested elements before remapping."""
-        for model in self.models:
-            model.validate_type_map(type_map)
+        super().validate_type_map(type_map)
+        source = model_with_new_type_stat
+        if source is not None and len(source.models) != len(self.models):
+            raise ValueError(
+                f"Expected {len(self.models)} sources of component statistics, "
+                f"got {len(source.models)}."
+            )
+        for index, model in enumerate(self.models):
+            model.validate_type_map(
+                type_map, None if source is None else source.models[index]
+            )
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
     ) -> None:
         """Remap learned rows while retaining the column order of fixed pair tables."""
-        self.validate_type_map(type_map)
+        self.validate_type_map(type_map, model_with_new_type_stat)
         for index, model in enumerate(self.models):
             if isinstance(model, PairTabAtomicModel):
                 continue
@@ -409,9 +433,20 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         return [max(self.get_model_nsels())]
 
     def set_case_embd(self, case_idx: int) -> None:
-        """Select the same case embedding for every component."""
-        for model in self.models:
-            model.set_case_embd(case_idx)
+        """Select a common task on every conditioned learned term."""
+        heads = [
+            term
+            for term in learned_atomic_models(self)
+            if term.fitting_net.dim_case_embd
+        ]
+        for term in heads:
+            width = term.fitting_net.dim_case_embd
+            if not 0 <= case_idx < width:
+                raise ValueError(
+                    f"Expected a case index in [0, {width}), got {case_idx}."
+                )
+        for term in heads:
+            term.set_case_embd(case_idx)
 
     def get_model_nsels(self) -> list[int]:
         """Return total neighbor capacities in model order."""
@@ -620,9 +655,9 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         xp = array_api_compat.array_namespace(coordinates)
         device = array_api_compat.device(coordinates)
         shape = (1,) * coordinates.ndim
+        dtype = coordinate_dtype(xp, coordinates.dtype)
         return [
-            xp.full(shape, weight, dtype=coordinates.dtype, device=device)
-            for weight in weights
+            xp.full(shape, weight, dtype=dtype, device=device) for weight in weights
         ]
 
     def _graph_weights(self, inputs: list[tuple[NeighborGraph, Array]]) -> list[Array]:
@@ -1049,10 +1084,6 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
     def _child_arguments(models: list[BaseAtomicModel]) -> dict[str, Any]:
         learned, table = models
         return {"dp_model": learned, "zbl_model": table}
-
-    def set_case_embd(self, case_idx: int) -> None:
-        """Select the case embedding of the learned term."""
-        self.models[0].set_case_embd(case_idx)
 
     @staticmethod
     def _resolve_weights(weights: str | list[float], count: int) -> None:

@@ -662,6 +662,10 @@ class LatentChargeLongRange(BaseLongRange):
         """Whether the fixed integer grid has its bounds."""
         return bool(np.any(to_numpy_array(self.k_grid_bounds)))
 
+    def validate_type_map(self, type_map: list[str]) -> None:
+        """Check that the charge head can follow the element selection."""
+        self.charge_net.validate_type_map(type_map)
+
     def change_type_map(self, type_map: list[str]) -> None:
         self.charge_net.change_type_map(type_map=type_map)
 

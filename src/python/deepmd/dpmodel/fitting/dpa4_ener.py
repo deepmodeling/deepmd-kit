@@ -273,7 +273,6 @@ class GLUFittingNet(ExpertContainer, NativeOP):
         self.activation_function = activation_function
         self.resnet_dt = bool(resnet_dt)
         self.precision = precision
-        self.bias_out = bool(bias_out)
         self.descriptor_dim = (
             self.in_dim if descriptor_dim is None else int(descriptor_dim)
         )
@@ -349,8 +348,13 @@ class GLUFittingNet(ExpertContainer, NativeOP):
             len(self.neuron) + int(self.case_film_embd),
             dim_in,
             self.out_dim,
-            self.bias_out,
+            bool(bias_out),
         )
+
+    @property
+    def bias_out(self) -> bool:
+        """Whether the output projection includes a bias."""
+        return self.output_layer.b is not None
 
     def _expert_members(self) -> list[str]:
         return ["hidden_layers", "output_layer"]
@@ -548,7 +552,6 @@ class SeZMNetworkCollection(NetworkCollection):
                     layer.set_weight("b", bias)
                 net.case_film = None
                 net.case_film_embd = False
-                net.bias_out = True
             else:
                 layer = layers[0]
                 weight = to_numpy_array(layer.w)
@@ -561,8 +564,6 @@ class SeZMNetworkCollection(NetworkCollection):
                 layer.set_weight("w", weight[:kept].copy())
                 layer.set_weight("b", bias + case @ weight[kept:])
                 net.in_dim = kept
-                if not net.hidden_layers:
-                    net.bias_out = True
             net.dim_case_embd = 0
 
 
@@ -650,7 +651,6 @@ class SeZMEnergyFittingNet(InvarFitting):
             case_film_embd=case_film_embd,
             use_aparam_as_mask=bool(kwargs.get("use_aparam_as_mask", False)),
         )
-        self.bias_out = bool(bias_out)
         self.case_film_embd = bool(case_film_embd and dim_case_embd > 0)
         super().__init__(
             "energy",
@@ -669,11 +669,17 @@ class SeZMEnergyFittingNet(InvarFitting):
             seed=seed,
             type_map=type_map,
             default_fparam=default_fparam,
+            bias_out=bias_out,
             **kwargs,
         )
 
     def _make_networks(
-        self, in_dim: int, net_dim_out: int, seed: int | list[int] | None
+        self,
+        in_dim: int,
+        net_dim_out: int,
+        seed: int | list[int] | None,
+        *,
+        bias_out: bool,
     ) -> SeZMNetworkCollection:
         net_cls = self._network_collection.NETWORK_TYPE_MAP["sezm_fitting_network"]
         return self._network_collection(
@@ -688,7 +694,7 @@ class SeZMEnergyFittingNet(InvarFitting):
                     activation_function=self.activation_function,
                     resnet_dt=self.resnet_dt,
                     precision=self.precision,
-                    bias_out=self.bias_out,
+                    bias_out=bias_out,
                     seed=child_seed(seed, idx),
                     trainable=self.trainable,
                     descriptor_dim=self.dim_descrpt,
@@ -700,6 +706,11 @@ class SeZMEnergyFittingNet(InvarFitting):
             ],
         )
 
+    @property
+    def bias_out(self) -> bool:
+        """Whether every output projection includes a bias."""
+        return all(net.bias_out for net in self.nets.networks)
+
     def _case_args(self) -> tuple[Array, ...]:
         return (self.case_embd,) if self.case_film_embd else ()
 
@@ -708,8 +719,6 @@ class SeZMEnergyFittingNet(InvarFitting):
         if not self.dim_case_embd:
             return
         self.nets.fold_case_embedding(self.case_embd)
-        n_networks = self.ntypes if not self.mixed_types else 1
-        self.bias_out = all(self.nets[index].bias_out for index in range(n_networks))
         self.case_film_embd = False
         self.dim_case_embd = 0
         set_buffer(self, "case_embd", None)

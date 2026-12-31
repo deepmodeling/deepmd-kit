@@ -9,6 +9,7 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_matmul,
 )
 from deepmd.dpmodel.binding import (
     set_buffer,
@@ -164,6 +165,11 @@ class PolarFitting(GeneralFitting):
             network_records=network_records,
         )
 
+    @property
+    def allows_preset_bias(self) -> bool:
+        """Only a shifted diagonal reads an assigned isotropic bias."""
+        return self.shift_diag
+
     def _net_out_dim(self) -> int:
         """Return the network width before projection."""
         return (
@@ -258,8 +264,8 @@ class PolarFitting(GeneralFitting):
                 out, (*atype.shape, self.embedding_width, self.embedding_width)
             )
             out = (out + xp.matrix_transpose(out)) / 2
-            out = out @ gr
-        out = xp.matrix_transpose(gr) @ out
+            out = xp_matmul(out, gr)
+        out = xp_matmul(xp.matrix_transpose(gr), out)
         if self.shift_diag:
             constant_matrix = xp.asarray(
                 self.constant_matrix,
