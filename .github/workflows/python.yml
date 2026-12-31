@@ -15,6 +15,8 @@ jobs:
   build:
     name: Build ${{ inputs.device }} wheel and collect tests
     runs-on: &runner ${{ fromJSON(inputs.device == 'cuda' && '["self-hosted","gpu","linux-x64"]' || '["ubuntu-22.04"]') }}
+    permissions:
+      contents: read
     outputs:
       groups: ${{ steps.collect.outputs.groups }}
       python: ${{ steps.setup.outputs.python }}
@@ -23,6 +25,7 @@ jobs:
         with:
           # The source distribution uses the release version from Git tags.
           fetch-depth: ${{ inputs.device == 'cpu' && '0' || '1' }}
+          persist-credentials: false
       - id: setup
         uses: ./.github/actions/setup-tests
         with:
@@ -51,11 +54,11 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
-        if: always() && inputs.device == 'cuda'
+        if: ${{ !cancelled() && inputs.device == 'cuda' }}
         with:
           name: neighbor-search-${{ env.SUITE }}
           path: build/reports/neighbor-search.xml
-          if-no-files-found: error
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'ignore' }}
       - uses: actions/cache/restore@v6.1.0
         with:
           path: build/reports/durations.json
@@ -89,6 +92,8 @@ jobs:
     name: ${{ inputs.device }} shard ${{ matrix.group }}
     needs: build
     runs-on: *runner
+    permissions:
+      contents: read
     timeout-minutes: 480
     strategy:
       fail-fast: false
@@ -96,6 +101,8 @@ jobs:
         group: ${{ fromJSON(needs.build.outputs.groups) }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-tests
         with:
           python: ${{ needs.build.outputs.python }}
@@ -114,24 +121,24 @@ jobs:
       - name: Run assigned shard
         run: tools/ci/python_tests.sh run ${{ matrix.group }}
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: ${{ !cancelled() }}
         with:
           name: results-${{ env.SUITE }}-${{ matrix.group }}
           path: |
             build/reports/shard-*
             build/reports/.coverage.*
           include-hidden-files: true
-          if-no-files-found: error
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'ignore' }}
 
   reports:
     name: ${{ inputs.device }} results
     needs: [build, shard]
     runs-on: ubuntu-22.04
-    permissions:
-      contents: read
-      id-token: write
+    # Inherit caller permissions so only CPU callers grant id-token: write for Codecov OIDC.
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ needs.build.outputs.python }}

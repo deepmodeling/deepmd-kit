@@ -21,11 +21,11 @@ jobs:
       CUDA_VISIBLE_DEVICES: ${{ inputs.device == 'cuda' && '0' || '' }}
       CXXFLAGS: ${{ matrix.variant == 'lsan' && '-fsanitize=leak' || '' }}
       TORCHINDUCTOR_CACHE_DIR: ${{ github.workspace }}/build/torchinductor
-    permissions:
-      contents: read
-      id-token: write
+    # Inherit caller permissions so only CPU callers grant id-token: write for Codecov OIDC.
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-tests
         id: setup
         with:
@@ -136,7 +136,7 @@ jobs:
         with:
           use_oidc: true
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: ${{ !cancelled() }}
         with:
           name: native-${{ inputs.device }}-${{ matrix.variant }}
           path: |
@@ -144,4 +144,4 @@ jobs:
             build/reports/
             build/native/.ninja_log
           include-hidden-files: true
-          if-no-files-found: error
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'ignore' }}

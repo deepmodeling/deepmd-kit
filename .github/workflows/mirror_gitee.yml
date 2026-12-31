@@ -33,6 +33,7 @@ jobs:
        !startsWith(github.event.ref, 'gh-readonly-queue/'))
     # This is a Docker action; ubuntu-slim does not provide a Docker daemon.
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - uses: wearerequired/git-mirror-action@v1
         env:

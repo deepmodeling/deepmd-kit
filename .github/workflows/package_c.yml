@@ -27,6 +27,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Package C library
         env:
           DP_VARIANT: cuda
@@ -69,6 +70,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - id: versions
         run: cat tools/build/versions.env >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v7

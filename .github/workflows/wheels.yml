@@ -28,6 +28,7 @@ jobs:
         with:
           # https://github.com/pypa/setuptools_scm/issues/480
           fetch-depth: 0
+          persist-credentials: false
       - id: versions
         shell: bash
         run: |

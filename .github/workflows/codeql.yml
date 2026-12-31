@@ -31,6 +31,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - id: versions
         run: cat tools/build/versions.env >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v7

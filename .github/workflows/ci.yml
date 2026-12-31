@@ -17,6 +17,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions: {}
+
 jobs:
   plan:
     name: Select checks
@@ -87,7 +89,8 @@ jobs:
     name: CUDA
     needs: plan
     if: needs.plan.outputs.cuda == 'true'
-    permissions: *tests
+    permissions:
+      contents: read
     uses: ./.github/workflows/cuda.yml
 
   validation:
@@ -142,6 +145,8 @@ jobs:
           swap-storage: true
           docker-images: true
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - id: versions
         run: |
           . tools/build/versions.env

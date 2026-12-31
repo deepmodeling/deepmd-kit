@@ -17,6 +17,7 @@ jobs:
       DP_VARIANT: ${{ matrix.variant }}
       LAMMPS_SOURCE_DIR: build/lammps
     strategy:
+      fail-fast: false
       matrix:
         include:
           - variant: cpu
@@ -28,6 +29,8 @@ jobs:
             name: ROCm
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - id: versions
         run: cat tools/build/versions.env >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v7

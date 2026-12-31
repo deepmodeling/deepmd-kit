@@ -6,7 +6,6 @@ name: Remove the CUDA request label
 jobs:
   remove_label:
     permissions:
-      contents: read
       pull-requests: write
     # so one can re-trigger the workflow without manually removing the label
     runs-on: ubuntu-slim
