@@ -11,9 +11,7 @@ from typing import (
 )
 
 import dpdata
-from dpdata.utils import (
-    sort_atom_names,
-)
+import numpy as np
 
 if TYPE_CHECKING:
     from pathlib import (
@@ -75,8 +73,13 @@ class DPDriver(dpdata.driver.Driver):
         ------
         ValueError
             If the system supplies frame-dependent types or physical conditions
-            that the geometry-only driver cannot represent.
+            that the geometry-only driver cannot represent, or an atom type
+            cannot be mapped to the model.
         """
+        from deepmd.data.fields import (
+            type_remap,
+        )
+
         for name in _UNSUPPORTED_INPUTS:
             if data.get(name) is not None:
                 raise ValueError(
@@ -84,11 +87,28 @@ class DPDriver(dpdata.driver.Driver):
                     f"Use DeepPot.predict for systems with {name}."
                 )
         nframes, natoms = data["coords"].shape[:2]
-        model_types = sort_atom_names(data.copy(), type_map=self.dp.get_type_map())
+        names = data["atom_names"]
+        types = np.asarray(data["atom_types"])
+        if (
+            types.shape != (natoms,)
+            or types.dtype.kind not in "iu"
+            or (types.size and (types.min() < 0 or types.max() >= len(names)))
+        ):
+            raise ValueError(
+                f"Expected {natoms} fixed atom type indices in [0, {len(names)})."
+            )
+        # A system can list unused elements. Only occupied types need model rows.
+        remap = type_remap(names, self.dp.get_type_map())
+        if remap is not None:
+            indices = remap[types]
+            if indices.size and indices.min() < 0:
+                missing = names[types[indices.argmin()]]
+                raise ValueError(f"Atom type {missing!r} is absent from the model.")
+            types = indices
         outputs = self.dp.predict(
             coords=data["coords"],
             cells=None if data.get("nopbc", False) else data["cells"],
-            atom_types=model_types["atom_types"],
+            atom_types=types,
             output=_REQUIRED_OUTPUTS,
         )
         return {

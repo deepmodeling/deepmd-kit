@@ -154,10 +154,9 @@ def standardize_fparam_aparam(
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Normalize documented parameter shorthand to frame-major arrays.
 
-    This normalization must happen before automatic batching. In particular,
-    an ``(natoms, dim_aparam)`` shared atomic parameter has an atom axis first;
-    a batcher would otherwise mistake that axis for frames and slice it.
-    Read-only broadcast views defer any storage copies to the current batch.
+    Bind explicit axes before automatic batching. A flat vector can omit
+    all axes. A matrix of atomic parameters can group values by frame
+    or by atom. Read-only broadcast views defer copies to the current batch.
 
     Parameters
     ----------
@@ -198,36 +197,49 @@ def standardize_fparam_aparam(
         if dim_fparam <= 0:
             raise ValueError("This model does not accept frame parameters.")
         fparam = np.asarray(fparam)
-        if fparam.size == nframes * dim_fparam:
-            fparam = fparam.reshape(nframes, dim_fparam)
-        elif fparam.size == dim_fparam:
-            fparam = np.broadcast_to(
-                fparam.reshape(1, dim_fparam), (nframes, dim_fparam)
-            )
-        else:
-            raise RuntimeError(
-                f"Expected {dim_fparam} shared fparam values or "
-                f"{nframes * dim_fparam} frame values, got shape {fparam.shape}."
-            )
-    if aparam is not None:
-        if dim_aparam <= 0:
-            raise ValueError("This model does not accept atomic parameters.")
-        aparam = np.asarray(aparam)
-        if aparam.size == nframes * natoms * dim_aparam:
-            aparam = aparam.reshape(nframes, natoms, dim_aparam)
-        elif aparam.size == natoms * dim_aparam:
-            aparam = np.broadcast_to(
-                aparam.reshape(1, natoms, dim_aparam), (nframes, natoms, dim_aparam)
-            )
-        elif aparam.size == dim_aparam:
-            aparam = np.broadcast_to(
-                aparam.reshape(1, 1, dim_aparam), (nframes, natoms, dim_aparam)
-            )
-        else:
-            raise RuntimeError(
-                f"Expected {dim_aparam} shared aparam values, "
-                f"{natoms * dim_aparam} values shared across frames or "
-                f"{nframes * natoms * dim_aparam} frame values, "
-                f"got shape {aparam.shape}."
-            )
+        frame_shape = (nframes, dim_fparam)
+        if fparam.shape != frame_shape:
+            if fparam.ndim <= 1 and fparam.size == nframes * dim_fparam:
+                fparam = fparam.reshape(frame_shape)
+            elif fparam.shape == (1, dim_fparam) or (
+                fparam.ndim <= 1 and fparam.size == dim_fparam
+            ):
+                fparam = np.broadcast_to(fparam, frame_shape)
+            else:
+                raise RuntimeError(
+                    f"Expected {dim_fparam} shared fparam values or frame "
+                    f"parameters with shape {frame_shape}, got shape {fparam.shape}."
+                )
+    if aparam is None:
+        return fparam, None
+    if dim_aparam <= 0:
+        raise ValueError("This model does not accept atomic parameters.")
+    aparam = np.asarray(aparam)
+    atom_shape = (nframes, natoms, dim_aparam)
+    if aparam.shape == atom_shape:
+        return fparam, aparam
+    per_frame = natoms * dim_aparam
+    if aparam.shape in (
+        (nframes, per_frame),
+        (nframes * natoms, dim_aparam),
+        (nframes * per_frame,),
+    ):
+        aparam = aparam.reshape(atom_shape)
+    elif aparam.shape in (
+        (1, natoms, dim_aparam),
+        (natoms, dim_aparam),
+        (1, per_frame),
+        (per_frame,),
+    ):
+        aparam = np.broadcast_to(aparam.reshape(natoms, dim_aparam), atom_shape)
+    elif aparam.shape in ((1, dim_aparam), (1, 1, dim_aparam)) or (
+        aparam.ndim <= 1 and aparam.size == dim_aparam
+    ):
+        aparam = np.broadcast_to(aparam, atom_shape)
+    else:
+        raise RuntimeError(
+            f"Expected {dim_aparam} shared aparam values, per-atom values "
+            f"with shape {(natoms, dim_aparam)} or per-frame values "
+            f"with shape {atom_shape}, got shape {aparam.shape}."
+        )
     return fparam, aparam

@@ -9,6 +9,9 @@ import os
 from collections import (
     OrderedDict,
 )
+from contextlib import (
+    ExitStack,
+)
 from numbers import (
     Integral,
 )
@@ -138,6 +141,25 @@ def _field(batch: Batch, name: str, length: int) -> torch.Tensor | None:
     return None if value is None else _prefix(value, length)
 
 
+def _parameter_rows(
+    value: Sequence[float] | torch.Tensor,
+    key: str,
+    width: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Keep the component axis intact when interpreting packed inputs."""
+    tensor = torch.as_tensor(value, dtype=torch.float64, device=device)
+    if (
+        not width
+        or tensor.numel() % width
+        or (tensor.ndim > 1 and tensor.shape[-1] != width)
+    ):
+        raise ValueError(
+            f"{key} needs {width} values per entry, got shape {tuple(tensor.shape)}"
+        )
+    return tensor.reshape(-1, width)
+
+
 def _type_table(
     names: list[str], mapping: dict[int, int] | None, device: torch.device
 ) -> torch.Tensor:
@@ -224,74 +246,76 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         super().__init__()
         if not np.isfinite(neighbor_skin) or neighbor_skin < 0:
             raise ValueError("neighbor_skin must be finite and non-negative")
-        self.adapter = GraphAdapter(
-            os.fspath(model) if isinstance(model, os.PathLike) else model,
-            device=resolve_device(device) if device is not None else None,
-            head=head,
-            freeze=freeze,
-        )
-        self.rcut = self.adapter.cutoff
-        self.register_buffer(
-            "_lut",
-            _type_table(
-                self.adapter.type_map, atomic_number_to_type, self.adapter.device
-            ),
-            persistent=False,
-        )
-        self.fparam_key = fparam_key
-        self.aparam_key = aparam_key
-        if default_fparam is None:
-            default_fparam = self.adapter.default_fparam
-        for name, value in (
-            ("_default_fparam", default_fparam),
-            ("_default_aparam", default_aparam),
-        ):
-            tensor = (
-                None
-                if value is None
-                else torch.as_tensor(value, device=self.device, dtype=torch.float64)
+        with ExitStack() as startup:
+            self.adapter = GraphAdapter(
+                os.fspath(model) if isinstance(model, os.PathLike) else model,
+                device=resolve_device(device) if device is not None else None,
+                startup=startup,
+                head=head,
+                freeze=freeze,
             )
-            self.register_buffer(name, tensor, persistent=False)
-        self._default_state = self.adapter.charge_default
-        if default_charge_spin is not None:
-            if not self.adapter.condition_width:
-                raise ValueError("This model has no charge/spin conditioning.")
-            self._default_state = tuple(validate_charge_state(default_charge_spin))
-        self._clear_metadata()
-        outputs = {
-            name
-            for name, field in _OUTPUT_FIELDS.items()
-            if self.adapter.has_spin or field not in {"force_mag", "mask_mag"}
-        }
-        required = {"magnetic_moments"} if self.adapter.has_spin else set()
-        active = outputs.copy()
-        if not compute_stress:
-            active.remove("stress")
-        self.model_config = ModelConfig(
-            outputs=frozenset(outputs),
-            active_outputs=active,
-            autograd_outputs=frozenset(),
-            required_inputs=frozenset(required),
-            optional_inputs=frozenset(
-                {
-                    "cell",
-                    "pbc",
-                    "neighbor_matrix_shifts",
-                    "charge",
-                    "spin",
-                    fparam_key,
-                    aparam_key,
-                }
-            ),
-            supports_pbc=True,
-            neighbor_config=NeighborConfig(
-                cutoff=self.rcut,
-                format=NeighborListFormat.MATRIX,
-                half_list=False,
-                skin=neighbor_skin,
-            ),
-        )
-        self.eval()
+            self.rcut = self.adapter.cutoff
+            self.register_buffer(
+                "_lut",
+                _type_table(
+                    self.adapter.type_map, atomic_number_to_type, self.adapter.device
+                ),
+                persistent=False,
+            )
+            self.fparam_key = fparam_key
+            self.aparam_key = aparam_key
+            if default_fparam is None:
+                default_fparam = self.adapter.default_fparam
+            for name, value, width in (
+                ("_default_fparam", default_fparam, self.adapter.dim_fparam),
+                ("_default_aparam", default_aparam, self.adapter.dim_aparam),
+            ):
+                tensor = (
+                    None
+                    if value is None
+                    else _parameter_rows(value, name, width, self.device)
+                )
+                self.register_buffer(name, tensor, persistent=False)
+            self._default_state = self.adapter.charge_default
+            if default_charge_spin is not None:
+                if not self.adapter.condition_width:
+                    raise ValueError("This model has no charge/spin conditioning.")
+                self._default_state = tuple(validate_charge_state(default_charge_spin))
+            self._clear_metadata()
+            outputs = {
+                name
+                for name, field in _OUTPUT_FIELDS.items()
+                if self.adapter.has_spin or field not in {"force_mag", "mask_mag"}
+            }
+            required = {"magnetic_moments"} if self.adapter.has_spin else set()
+            active = outputs.copy()
+            if not compute_stress:
+                active.remove("stress")
+            self.model_config = ModelConfig(
+                outputs=frozenset(outputs),
+                active_outputs=active,
+                autograd_outputs=frozenset(),
+                required_inputs=frozenset(required),
+                optional_inputs=frozenset(
+                    {
+                        "cell",
+                        "pbc",
+                        "neighbor_matrix_shifts",
+                        "charge",
+                        "spin",
+                        fparam_key,
+                        aparam_key,
+                    }
+                ),
+                supports_pbc=True,
+                neighbor_config=NeighborConfig(
+                    cutoff=self.rcut,
+                    format=NeighborListFormat.MATRIX,
+                    half_list=False,
+                    skin=neighbor_skin,
+                ),
+            )
+            self.eval()
 
     @classmethod
     def from_checkpoint(cls, model_file: str | os.PathLike[str], **kwargs: Any) -> Self:
@@ -400,19 +424,24 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         width: int,
         length: int,
     ) -> torch.Tensor | None:
-        value = _field(batch, key, length)
-        if value is None:
-            value = default
-        if value is None:
-            if width:
-                raise ValueError(f"{key} is required by this model")
+        value = getattr(batch, key, None)
+        if value is not None:
+            # A vector may contain a flattened batch or a shared row. Only
+            # tensors with an entry axis have unused capacity on that axis.
+            if value.ndim > 1 or (value.ndim == 1 and width == 1):
+                value = _prefix(value, length)
+            rows = _parameter_rows(value, key, width, self.device)
+        elif default is not None:
+            rows = default.double()
+        elif width:
+            raise ValueError(f"{key} is required by this model")
+        else:
             return None
-        t = torch.as_tensor(value, dtype=torch.float64, device=self.device)
-        if not width or t.numel() not in (width, length * width):
+        if rows.shape[0] not in (1, length):
             raise ValueError(
                 f"{key} needs {width} values per entry for {length} entries"
             )
-        return t.reshape(-1, width).expand(length, width).contiguous()
+        return rows.expand(length, width).contiguous()
 
     def adapt_input(self, data: AtomicData | Batch, **kwargs: Any) -> GraphBatch:
         """Translate the toolkit's MATRIX layout without rebuilding neighbors."""

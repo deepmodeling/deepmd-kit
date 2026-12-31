@@ -100,8 +100,14 @@ def test_batch_views_and_parameter_order(
     fparam = np.stack((_FPARAM, -_FPARAM))
     aparam = np.stack((site, site + 0.35))
     with DeepEval(path, auto_batch_size=False) as full:
-        for invalid in ("fparam", "aparam"):
-            data = {"fparam": fparam, "aparam": aparam, invalid: np.zeros(3)}
+        # A wrong channel width can have the same size as a valid shared input.
+        for invalid, values in (
+            ("fparam", fparam[:, :1]),
+            ("aparam", aparam[:, :, :1]),
+            ("aparam", aparam[:, :, 0]),
+            ("aparam", aparam.swapaxes(0, 1)),
+        ):
+            data = {"fparam": fparam, "aparam": aparam, invalid: values}
             with pytest.raises(
                 RuntimeError, match=rf"shared {invalid} values.*got shape"
             ):
@@ -127,7 +133,11 @@ def test_batch_views_and_parameter_order(
                     split.session, "_eval_model", wraps=split.session._eval_model
                 ) as evaluate,
             ):
-                actual = split.predict(*inputs, fparam=fp, aparam=ap)
+                actual = split.predict(
+                    *inputs,
+                    fparam=fp.ravel(),
+                    aparam=ap.reshape(2, -1) if ap.ndim == 3 else ap,
+                )
             assert actual.keys() == expected.keys() == {"energy", "force", "virial"}
             assert not np.allclose(actual["energy"][0], actual["energy"][1])
             for name in actual:

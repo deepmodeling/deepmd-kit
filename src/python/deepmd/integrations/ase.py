@@ -48,7 +48,7 @@ from deepmd.integrations import (
     check_type_index,
 )
 from deepmd.integrations.single_domain import (
-    load_single_model,
+    open_single_model,
 )
 
 if TYPE_CHECKING:
@@ -172,7 +172,7 @@ class DP(Calculator):
                 f"neighbor_skin must be finite and non-negative, got {neighbor_skin}"
             )
         if isinstance(model, (str, Path)):
-            self.dp, archive = load_single_model(
+            with open_single_model(
                 str(model),
                 partial(
                     DeepPot,
@@ -187,9 +187,10 @@ class DP(Calculator):
                 interface="ASE",
                 hint="DP(..., freeze=True)",
                 logger=log,
-            )
-            if archive is not None:
-                weakref.finalize(self.dp.session, archive.directory.cleanup)
+            ) as (potential, archive):
+                self._bind(potential, type_dict)
+                if archive is not None:
+                    weakref.finalize(self.dp.session, archive.directory.cleanup)
         elif isinstance(model, DeepPot):
             if (
                 head is not None
@@ -203,11 +204,14 @@ class DP(Calculator):
                     "Pass a model path to configure the head, freezing or neighbor "
                     "search. An existing DeepPot retains its own settings."
                 )
-            self.dp = model
+            self._bind(model, type_dict)
         else:
             raise TypeError(
                 f"Expected a model path or DeepPot, got {type(model).__name__}."
             )
+
+    def _bind(self, potential: DeepPot, type_dict: dict[str, int] | None) -> None:
+        self.dp = potential
         available = self.dp.available_outputs
         self.implemented_properties = [
             prop for prop, key in _PROPERTY_OUTPUTS.items() if key in available
@@ -218,9 +222,15 @@ class DP(Calculator):
             for key in ("energy", "force", "force_mag", "mask_mag")
             if key in available
         )
-        self.type_dict = type_dict or {
-            name: i for i, name in enumerate(self.dp.get_type_map())
-        }
+        if type_dict:
+            ntypes = potential.get_ntypes()
+            for index in type_dict.values():
+                check_type_index(index, ntypes)
+            self.type_dict = type_dict
+        else:
+            self.type_dict = {
+                name: i for i, name in enumerate(potential.get_type_map())
+            }
         self.ignored_changes = {"initial_charges"}
         if not self.dp.has_spin:
             self.ignored_changes.add("initial_magmoms")

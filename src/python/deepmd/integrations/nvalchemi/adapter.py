@@ -6,6 +6,9 @@ from __future__ import (
 )
 
 import logging
+from contextlib import (
+    ExitStack,
+)
 from functools import (
     partial,
 )
@@ -55,7 +58,7 @@ from deepmd.infer.session.torch import (
     InferenceSession,
 )
 from deepmd.integrations.single_domain import (
-    load_single_model,
+    open_single_model,
 )
 from deepmd.pretrained import (
     is_portable_model,
@@ -81,30 +84,34 @@ def _load(
     *,
     device: torch.device | None,
 ) -> DeepPot:
-    potential = (
-        source
-        if isinstance(source, DeepPot)
-        else DeepPot(source, auto_batch_size=False, head=head, device=device)
-    )
-    model = potential.session
-    if not isinstance(model, InferenceSession):
-        raise ValueError(
-            "nvalchemi requires a PyTorch predictor. Pass the portable "
-            "model path to load its weights on the requested device."
-        )
-    if device is not None and device != model.device:
-        raise ValueError(f"The potential targets {model.device}, requested {device}.")
-    if model.metadata["bounded_neighbors"]:
-        raise NotImplementedError(
-            "nvalchemi requires a full neighborhood. "
-            "Use ASE or LAMMPS for models with bounded neighborhoods."
-        )
-    require_nv_available(model.device, "DeePMDModelWrapper")
-    if not has_op("nv_matrix_to_canonical_into", model.device):
-        raise RuntimeError(
-            f"Operator deepmd::nv_matrix_to_canonical_into is unavailable for {model.device}."
-        )
-    return potential
+    with ExitStack() as cleanup:
+        if isinstance(source, DeepPot):
+            potential = source
+        else:
+            potential = DeepPot(source, auto_batch_size=False, head=head, device=device)
+            cleanup.callback(potential.close)
+        model = potential.session
+        if not isinstance(model, InferenceSession):
+            raise ValueError(
+                "nvalchemi requires a PyTorch predictor. Pass the portable "
+                "model path to load its weights on the requested device."
+            )
+        if device is not None and device != model.device:
+            raise ValueError(
+                f"The potential targets {model.device}, requested {device}."
+            )
+        if model.metadata["bounded_neighbors"]:
+            raise NotImplementedError(
+                "nvalchemi requires a full neighborhood. "
+                "Use ASE or LAMMPS for models with bounded neighborhoods."
+            )
+        require_nv_available(model.device, "DeePMDModelWrapper")
+        if not has_op("nv_matrix_to_canonical_into", model.device):
+            raise RuntimeError(
+                f"Operator deepmd::nv_matrix_to_canonical_into is unavailable for {model.device}."
+            )
+        cleanup.pop_all()
+        return potential
 
 
 class _Group:
@@ -221,6 +228,7 @@ class GraphAdapter:
         self,
         model: str | BaseModel | DeepPot,
         *,
+        startup: ExitStack,
         device: torch.device | None,
         head: str | Literal[0] | None,
         freeze: bool,
@@ -259,30 +267,43 @@ class GraphAdapter:
             )
             if movable:
                 self._archive = TemporaryDirectory(prefix=".dp-nvalchemi-")
+                startup.push(self._cleanup_on_failure)
                 private = Path(self._archive.name) / Path(model).name
                 copyfile(model, private)
                 source = str(private)
-        self._open(source, device, head=head, freeze=freeze, source_path=source_path)
+        self._open(
+            source, device, startup, head=head, freeze=freeze, source_path=source_path
+        )
+
+    def _cleanup_on_failure(
+        self, exc_type: object, exc_value: object, traceback: object
+    ) -> None:
+        if exc_type is not None and self._archive is not None:
+            self._archive.cleanup()
+            self._archive = None
 
     def _open(
         self,
         source: str | BaseModel | dict,
         device: torch.device | None,
+        startup: ExitStack,
         *,
         head: str | Literal[0] | None = None,
         freeze: bool,
         source_path: Path | None = None,
     ) -> None:
-        potential, archive = load_single_model(
-            source,
-            partial(_load, device=device),
-            head=head,
-            freeze=freeze,
-            interface="nvalchemi",
-            hint="DeePMDModelWrapper(..., freeze=True)",
-            logger=log,
-            source_path=source_path,
-            report_citations=self._evaluator is None,
+        potential, archive = startup.enter_context(
+            open_single_model(
+                source,
+                partial(_load, device=device),
+                head=head,
+                freeze=freeze,
+                interface="nvalchemi",
+                hint="DeePMDModelWrapper(..., freeze=True)",
+                logger=log,
+                source_path=source_path,
+                report_citations=self._evaluator is None,
+            )
         )
         self._bind(potential)
         if archive is not None:
@@ -351,7 +372,8 @@ class GraphAdapter:
                 )
             # Compression can specialize the weights for one device type.
             # Re-export from the selected head for the target device.
-            self._open(self._record, device, freeze=True)
+            with ExitStack() as startup:
+                self._open(self._record, device, startup, freeze=True)
         else:
             self._bind(_load(current.model_path, device=device))
         current.close()

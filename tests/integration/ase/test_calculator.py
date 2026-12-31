@@ -107,6 +107,7 @@ def file_freezer(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
             has_spin=False,
             available_outputs=frozenset({"energy", "force", "virial"}),
             get_type_map=mock.Mock(return_value=["O", "H"]),
+            get_ntypes=mock.Mock(return_value=2),
         )
 
     def export(output: str, record: dict, *, compress: bool) -> list[str]:
@@ -151,7 +152,7 @@ def test_concurrent_automatic_freeze_loads_each_head(
     assert not private.parent.exists()
 
 
-@pytest.mark.parametrize("stage", ["export", "load", "publish"])
+@pytest.mark.parametrize("stage", ["export", "load", "bind", "publish"])
 def test_failed_automatic_freeze_preserves_published_artifact(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -177,13 +178,22 @@ def test_failed_automatic_freeze_preserves_published_artifact(
         file_freezer.side_effect = fail_export
     elif stage == "load":
         monkeypatch.setattr(calculator_module, "DeepPot", fail_load)
-    else:
+    elif stage == "publish":
         monkeypatch.setattr(
             Path, "replace", mock.Mock(side_effect=RuntimeError("publish failed"))
         )
     caplog.set_level(logging.INFO, logger="deepmd.citation")
-    with pytest.raises(RuntimeError, match=f"{stage} failed"):
-        DP(tmp_path / "model.pt", freeze=True)
+    failure = (
+        pytest.raises(ValueError, match="type index")
+        if stage == "bind"
+        else pytest.raises(RuntimeError, match=f"{stage} failed")
+    )
+    with failure:
+        DP(
+            tmp_path / "model.pt",
+            freeze=True,
+            type_dict={"O": 2} if stage == "bind" else None,
+        )
     assert "Please cite" not in caplog.text
     assert output.read_text() == "original"
     assert list(tmp_path.iterdir()) == [output]

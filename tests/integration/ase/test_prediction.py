@@ -115,7 +115,7 @@ def test_predict_reference_systems(key: str) -> None:
 
 
 def test_dpdata_frame_conditions() -> None:
-    """Identical geometry does not imply identical electronic states or types."""
+    """Only the occupied, fixed species participate in the model lookup."""
     case = get_cases()["se_e2_a"]
     system, types = _dpdata_system(case, case.results[0])
     pair = system + system
@@ -129,6 +129,22 @@ def test_dpdata_frame_conditions() -> None:
                 pair.predict(potential, driver="dp")
             np.testing.assert_array_equal(pair["atom_types"], types)
             np.testing.assert_array_equal(pair.data.pop(field), values)
+
+        hydrogen = system.remove_atom_names("O")
+        natoms = hydrogen.get_natoms()
+        expected = potential.predict(
+            hydrogen["coords"], hydrogen["cells"], [1] * natoms, output="energy"
+        )
+        labels = hydrogen.predict(potential, driver="dp")
+        for data in (hydrogen, labels):
+            assert data["atom_names"] == ["H"]
+            assert data["atom_numbs"] == [natoms]
+            np.testing.assert_array_equal(data["atom_types"], 0)
+        np.testing.assert_allclose(labels["energies"], expected["energy"].ravel())
+
+        hydrogen["atom_names"][0] = "C"
+        with pytest.raises(ValueError, match="Atom type 'C'"):
+            hydrogen.predict(potential, driver="dp")
 
 
 def test_reference_capabilities() -> None:

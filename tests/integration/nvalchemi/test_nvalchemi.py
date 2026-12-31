@@ -59,6 +59,9 @@ from deepmd.dpmodel.serialization import (
 from deepmd.execution.bindings.factory import (
     get_model,
 )
+from deepmd.execution.bindings.records import (
+    serialize_model,
+)
 from deepmd.execution.graph import (
     GraphInputs,
 )
@@ -240,11 +243,8 @@ def test_live_models(tmp_path: Path) -> None:
     config = copy.deepcopy(SMALL_DPA1_CONFIG)
     config["pair_exclude_types"] = [[1, 1]]
     model = get_model(copy.deepcopy(config)).eval()
-    data = {
-        "model": model.serialize(),
-        "model_def_script": config,
-        "min_nbor_dist": 0.695,
-    }
+    data = serialize_model(model, config)
+    data["min_nbor_dist"] = 0.695
     portable = tmp_path / "graph.dp"
     save_dp_model(str(portable), data)
     pte = tmp_path / "model.pte"
@@ -730,6 +730,10 @@ def test_parameters_and_species(tmp_path: Path) -> None:
         fparam_key="state",
         aparam_key="site",
     ) as model:
+        pair = _batch(model, 1, 1)
+        pair.state = pair.positions.new_tensor([[1.0], [2.0]])
+        with pytest.raises(ValueError, match="state"):
+            model.adapt_input(pair)
         b = _batch(model, 4)
         e = model(b)["energy"]
         b.state = b.positions.new_tensor([[3.0, 4.0]])

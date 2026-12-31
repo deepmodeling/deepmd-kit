@@ -7,6 +7,7 @@ from __future__ import (
 
 from contextlib import (
     ExitStack,
+    contextmanager,
 )
 from dataclasses import (
     dataclass,
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
     import logging
     from collections.abc import (
         Callable,
+        Iterator,
     )
 
     from deepmd.infer import (
@@ -74,31 +76,19 @@ def _freeze(output: str, record: dict[str, Any], *, compress: bool) -> list[str]
     )
 
 
-def load_single_model(
-    source: Any,
-    loader: Callable[..., DeepPot],
-    *,
-    head: str | Literal[0] | None,
+def _export_input(
+    potential: DeepPot,
     freeze: bool,
     interface: str,
     hint: str,
     logger: logging.Logger,
-    source_path: Path | None = None,
-    report_citations: bool = True,
-) -> tuple[DeepPot, SingleDomainArchive | None]:
-    """Load a potential and optionally publish its single-domain export.
-
-    The first load selects the head and determines export eligibility. Each
-    caller owns its private archive for the duration of its use, independent
-    of later replacements of the published copy. A portable source can supply
-    its original path alongside the live weights.
-    """
-    potential = loader(source, head=head)
+) -> tuple[dict[str, Any], bool] | None:
+    """Snapshot eligible weights and choose compression on the target device."""
     path = potential.model_path
     if path is not None and not path.endswith(".pt"):
-        return potential, None
+        return None
     if (path is None and not freeze) or potential.metadata["bounded_neighbors"]:
-        return potential, None
+        return None
 
     from deepmd.execution.programs.contract import (
         model_exports_graph_lower,
@@ -106,7 +96,7 @@ def load_single_model(
 
     model = potential.session.feature_model("single-domain export")
     if not model_exports_graph_lower(model):
-        return potential, None
+        return None
     if not freeze:
         logger.warning(
             "Direct checkpoint inference skips export but can be slower on "
@@ -114,7 +104,7 @@ def load_single_model(
             interface,
             hint,
         )
-        return potential, None
+        return None
 
     from deepmd.execution.kernels.dispatch import (
         kernel_target,
@@ -126,19 +116,56 @@ def load_single_model(
     device = potential.session.device
     with kernel_target(device):
         compress = can_auto_compress(model)
-    record = potential.session.eager_record()
-    potential.close()
-    del model, potential
+    return potential.session.eager_record(), compress
 
-    if path is not None:
-        source_path = Path(path).resolve()
-    suffix = interface.lower()
-    published = None
-    if source_path is not None:
-        published = source_path.with_name(f"{source_path.stem}-{suffix}_single.pt2")
-        logger.info("Freezing %s model %s to %s", interface, source_path, published)
 
+@contextmanager
+def open_single_model(
+    source: Any,
+    loader: Callable[..., DeepPot],
+    *,
+    head: str | Literal[0] | None,
+    freeze: bool,
+    interface: str,
+    hint: str,
+    logger: logging.Logger,
+    source_path: Path | None = None,
+    report_citations: bool = True,
+) -> Iterator[tuple[DeepPot, SingleDomainArchive | None]]:
+    """Publish a single-domain export only after the client accepts it.
+
+    The first load selects the head and determines export eligibility. Each
+    caller owns its private archive for the duration of its use, independent
+    of later replacements of the published copy. A portable source can supply
+    its original path alongside the live weights.
+    """
     with ExitStack() as cleanup:
+        potential = loader(source, head=head)
+        cleanup.callback(potential.close)
+        selected = _export_input(potential, freeze, interface, hint, logger)
+        if selected is None:
+            yield potential, None
+            cleanup.pop_all()
+            return
+
+        from deepmd.execution.kernels.dispatch import (
+            kernel_target,
+        )
+
+        record, compress = selected
+        device = potential.session.device
+        path = potential.model_path
+        cleanup.close()
+        del potential
+
+        if path is not None:
+            source_path = Path(path).resolve()
+        suffix = interface.lower()
+        published = None
+        if source_path is not None:
+            published = source_path.with_name(f"{source_path.stem}-{suffix}_single.pt2")
+            logger.info("Freezing %s model %s to %s", interface, source_path, published)
+
         directory = TemporaryDirectory(
             prefix=f".dp-{suffix}-", dir=published.parent if published else None
         )
@@ -148,6 +175,7 @@ def load_single_model(
             keys = _freeze(str(private), record, compress=compress)
         frozen = loader(str(private))
         cleanup.callback(frozen.close)
+        yield frozen, SingleDomainArchive(directory, record)
         if published is not None:
             # Separate inodes isolate readers from later writes to the public copy.
             publication = Path(directory.name) / "publish.pt2"
@@ -156,4 +184,3 @@ def load_single_model(
         if report_citations:
             log_citations(keys)
         cleanup.pop_all()
-        return frozen, SingleDomainArchive(directory, record)
