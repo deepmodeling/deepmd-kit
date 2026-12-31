@@ -7,8 +7,10 @@
 #include "selection.h"
 
 TEST(TestSelectMap, type_selection) {
-  deepmd_test::check_selection<double>(deepmd::hpp::select_by_type<double>);
-  deepmd_test::check_selection<float>(deepmd::hpp::select_by_type<float>);
+  deepmd_test::check_selection<double, deepmd::hpp::deepmd_exception>(
+      deepmd::hpp::select_by_type<double>);
+  deepmd_test::check_selection<float, deepmd::hpp::deepmd_exception>(
+      deepmd::hpp::select_by_type<float>);
 }
 
 TEST(TestSelectMapLayout, checks_local_prefix_and_empty_selection) {
@@ -21,6 +23,8 @@ TEST(TestSelectMapLayout, checks_local_prefix_and_empty_selection) {
   deepmd::hpp::select_map(out, values, {-1, -1}, 2);
   EXPECT_TRUE(out.empty());
   EXPECT_THROW(deepmd::hpp::select_map(out, values, {0}, 2),
+               deepmd::hpp::deepmd_exception);
+  EXPECT_THROW(deepmd::hpp::select_map(out, values, {0, 0}, 2),
                deepmd::hpp::deepmd_exception);
   EXPECT_THROW(deepmd::hpp::select_map(out, values, {0, 2}, 2),
                deepmd::hpp::deepmd_exception);

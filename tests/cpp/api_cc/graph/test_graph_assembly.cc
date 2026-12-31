@@ -26,8 +26,10 @@ TEST(GraphAssembly, each_pack_owns_its_cpu_offsets) {
     auto second = build(4.e-6);
     EXPECT_TRUE(torch::equal(second.destination_row_ptr, empty));
     EXPECT_TRUE(torch::equal(first.destination_row_ptr, both));
-    EXPECT_TRUE(torch::equal(first.source_row_ptr, both));
-    EXPECT_TRUE(torch::equal(second.source_row_ptr, empty));
+    if (with_source) {
+      EXPECT_TRUE(torch::equal(first.source_row_ptr, both));
+      EXPECT_TRUE(torch::equal(second.source_row_ptr, empty));
+    }
   }
 }
 
@@ -164,8 +166,10 @@ TEST_P(TestEdgeTensorPack, CanonicalizeGraphPayloadIsStableWithinDestination) {
     EXPECT_EQ(index.device(), graph.edge_index.device());
     EXPECT_EQ(index.device().type(), GetParam());
   }
-  EXPECT_TRUE(torch::equal(graph.edge_index.select(0, 0).cpu(),
-                           torch::tensor({1, 0, 2, 0}, torch::kInt64)));
+  EXPECT_TRUE(graph.edge_index.cpu().equal(
+      torch::tensor({{1, 0, 2, 0}, {0, 0, 1, 0}}, torch::kInt64)));
+  EXPECT_TRUE(graph.source_order.cpu().equal(
+      torch::tensor({1, 0, 2, 3}, torch::kInt64)));
   EXPECT_TRUE(graph.edge_mask.cpu().equal(
       torch::tensor({true, true, true, false}, torch::kBool)));
   EXPECT_TRUE(graph.edge_vec.cpu().equal(

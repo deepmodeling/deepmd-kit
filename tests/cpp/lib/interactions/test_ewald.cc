@@ -3,20 +3,19 @@
 
 #include <cmath>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "components.h"
+#include "energy_derivatives.h"
 #include "errors.h"
 #include "ewald.h"
+#include "periodic_neighbors.h"
 
 TEST(TestEwald, cpu) {
-  std::vector<double> coord = {12.83, 2.56, 2.18, 12.09, 2.87, 2.74,
-                               00.25, 3.32, 1.68, 3.36,  3.00, 1.81,
-                               3.51,  2.51, 2.60, 4.27,  3.22, 1.56};
-  std::vector<double> charge = {
-      -2, 1, 1, -2, 1, 1,
-  };
-  std::vector<double> boxt = {13., 0., 0., 0., 13., 0., 0., 0., 13.};
+  const auto& coord = deepmd_test::deeppot_coord();
+  const auto& boxt = deepmd_test::deeppot_box();
+  const std::vector<double> charge = {-2, 1, 1, -2, 1, 1};
   deepmd::EwaldParameters<double> eparam;
   double expected_e = 4.7215808340392229e+00;
   std::vector<double> expected_f = {
@@ -35,11 +34,43 @@ TEST(TestEwald, cpu) {
   double ener;
   std::vector<double> force, virial;
   deepmd::Region<double> region;
-  init_region_cpu(region, &boxt[0]);
+  init_region_cpu(region, boxt.data());
   ewald_recp(ener, force, virial, coord, charge, region, eparam);
   EXPECT_LT(fabs(ener - expected_e), 1e-10);
   deepmd_test::expect_components(force, expected_f, 1e-10, 3);
   deepmd_test::expect_components(virial, expected_v, 1e-10, 9);
+}
+
+template <class T>
+class TestEwaldDerivatives : public ::testing::Test {};
+
+using EwaldTypes = testing::Types<double, float>;
+TYPED_TEST_SUITE(TestEwaldDerivatives, EwaldTypes);
+
+TYPED_TEST(TestEwaldDerivatives, force_and_virial_match_energy_derivatives) {
+  using T = TypeParam;
+  using namespace deepmd_test;
+  const std::vector<T> coord(deeppot_coord().begin(), deeppot_coord().end());
+  const std::vector<T> charge = {-2, 1, 1, -2, 1, 1};
+  std::vector<T> box(deeppot_box().begin(), deeppot_box().end());
+  deepmd::EwaldParameters<T> parameters;
+  parameters.beta = 0.4;
+  const auto evaluate = [&](const auto& xyz, const auto& cell, auto& force,
+                            auto& virial) {
+    deepmd::Region<T> region;
+    init_region_cpu(region, cell.data());
+    T energy;
+    ewald_recp(energy, force, virial, xyz, charge, region, parameters);
+    return energy;
+  };
+  check_derivatives(coord, box, evaluate);
+  const std::pair<int, double> strains[] = {{1, -0.2}, {2, 0.5},  {4, 0.2},
+                                            {3, -0.3}, {6, -0.7}, {7, 0.6}};
+  for (const auto& [component, change] : strains) {
+    SCOPED_TRACE(component);
+    box[component] += change;
+    check_derivatives(coord, box, evaluate);
+  }
 }
 
 TEST(TestEwald, validates_inputs_and_grid_overflow) {

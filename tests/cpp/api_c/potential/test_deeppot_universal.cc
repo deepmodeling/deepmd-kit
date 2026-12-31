@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -40,12 +41,15 @@ void check_compute(DP_DeepPot* dp,
   const auto fparam = cast_values<T>(deepmd_test::fparam_value());
   const auto aparam = cast_values<T>(deepmd_test::aparam_value());
   const int n = static_cast<int>(types.size());
-  double energy = 0.0;
-  std::vector<T> force(n * 3), virial(9), sites(n), tensors(n * 9);
+  const T nan = std::numeric_limits<T>::quiet_NaN();
+  double energy = nan;
+  std::vector<T> force(n * 3, nan), virial(9, nan), sites(n, nan),
+      tensors(n * 9, nan);
   compute(dp, 1, n, coord.data(), types.data(), box.data(),
           with_parameters ? fparam.data() : nullptr,
           with_parameters ? aparam.data() : nullptr, &energy, force.data(),
           virial.data(), sites.data(), tensors.data());
+  ASSERT_EQ(read_string(DP_DeepPotCheckOK(dp)), "");
   expect_atomic_reference(energy, force, virial, sites, tensors, ref, tol);
 }
 
@@ -59,10 +63,13 @@ void check_legacy(DP_DeepPot* dp, double tol, Compute compute) {
     const auto& ref = periodic ? deepmd_test::sea_deeppot_ref()
                                : deepmd_test::sea_deeppot_no_pbc_ref();
     SCOPED_TRACE(periodic ? "periodic" : "nonperiodic");
-    double energy = 0.0;
-    std::vector<T> force(n * 3), virial(9), sites(n), tensors(n * 9);
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    double energy = nan;
+    std::vector<T> force(n * 3, nan), virial(9, nan), sites(n, nan),
+        tensors(n * 9, nan);
     compute(dp, n, coord.data(), types.data(), periodic ? box.data() : nullptr,
             &energy, force.data(), virial.data(), sites.data(), tensors.data());
+    ASSERT_EQ(read_string(DP_DeepPotCheckOK(dp)), "");
     expect_atomic_reference(energy, force, virial, sites, tensors, ref, tol);
   }
 }
@@ -89,7 +96,6 @@ TEST_F(DeepPotCTest, Inference) {
   check_legacy<double>(dp, 1e-10, DP_DeepPotCompute);
   check_compute<float>(dp, ref, 1e-4, DP_DeepPotComputef2, false);
   check_legacy<float>(dp, 1e-4, DP_DeepPotComputef);
-  check_status();
 
   // An empty domain has no coordinates to distinguish one frame from two.
   DP_Nlist* empty = DP_NewNlist(0, nullptr, nullptr, nullptr);
@@ -109,7 +115,8 @@ TEST_F(DeepPotCTest, AtomicEnergiesWithoutAtomicVirials) {
       load(DP_TEST_MODELS "/deeppot_sea_no_atomic_virial.pt2"));
   const auto& ref = deepmd_test::sea_deeppot_ref();
   const auto& types = deepmd_test::deeppot_atype();
-  std::vector<double> sites(types.size());
+  std::vector<double> sites(types.size(),
+                            std::numeric_limits<double>::quiet_NaN());
   DP_DeepPotCompute2(dp, 1, types.size(), deepmd_test::deeppot_coord().data(),
                      types.data(), deepmd_test::deeppot_box().data(), nullptr,
                      nullptr, nullptr, nullptr, nullptr, sites.data(), nullptr);
@@ -129,7 +136,6 @@ TEST_F(DeepPotCTest, FrameAndAtomParameters) {
   EXPECT_FALSE(DP_DeepPotHasDefaultFParam(dp));
   check_compute<double>(dp, ref, 1e-7, DP_DeepPotCompute2, true);
   check_compute<float>(dp, ref, 1e-4, DP_DeepPotComputef2, true);
-  check_status();
 }
 
 }  // namespace

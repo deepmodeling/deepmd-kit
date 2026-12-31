@@ -2,7 +2,6 @@
 #include "common.h"
 
 #include <algorithm>
-#include <cstring>
 #include <fstream>
 #include <limits>
 #include <string>
@@ -18,7 +17,12 @@ void select_atoms(std::vector<int>& fwd_map,
                   const std::vector<int>& types,
                   int nghost,
                   Select select) {
-  const int nall = types.size();
+  if (types.size() > std::numeric_limits<int>::max() || nghost < 0 ||
+      static_cast<std::size_t>(nghost) > types.size()) {
+    throw deepmd::deepmd_exception(
+        "Expected 0 <= nghost <= natoms <= INT_MAX.");
+  }
+  const int nall = static_cast<int>(types.size());
   const int nloc = nall - nghost;
   nghost_real = 0;
   fwd_map.resize(nall);
@@ -34,6 +38,13 @@ void select_atoms(std::vector<int>& fwd_map,
     } else {
       fwd_map[i] = -1;
     }
+  }
+}
+
+void check_rows(const deepmd::NeighborListData& data) {
+  if (data.ilist.size() != data.jlist.size() ||
+      data.ilist.size() > std::numeric_limits<int>::max()) {
+    throw deepmd::deepmd_exception("Expected one neighbor row per center.");
   }
 }
 
@@ -178,6 +189,8 @@ void deepmd::select_real_atoms_coord(std::vector<VALUETYPE>& dcoord,
     aparam.resize(frames * selected_sites * daparam);
     select_map<VALUETYPE>(aparam, aparam_, fwd_map, daparam, nframes,
                           selected_sites, input_sites);
+  } else {
+    aparam.clear();
   }
 }
 
@@ -260,21 +273,27 @@ void deepmd::remap_comm_sendlist(std::vector<std::vector<int>>& new_sendlist,
 
 void deepmd::NeighborListData::copy_from_nlist(const InputNlist& inlist,
                                                const int natoms) {
-  int inum = natoms >= 0 ? natoms : inlist.inum;
-  ilist.resize(inum);
-  jlist.resize(inum);
-  // An empty domain or row may have a null source pointer.
-  if (inum > 0) {
-    memcpy(ilist.data(), inlist.ilist, inum * sizeof(int));
+  const int rows = natoms == -1 ? inlist.inum : natoms;
+  if (rows < 0 || rows > inlist.inum) {
+    throw deepmd_exception("Neighbor row count exceeds the input list.");
   }
-  for (int ii = 0; ii < inum; ++ii) {
-    int jnum = inlist.numneigh[ii];
-    jlist[ii].resize(jnum);
-    if (jnum > 0) {
-      memcpy(jlist[ii].data(), inlist.firstneigh[ii], jnum * sizeof(int));
-      for (int jj = 0; jj < jnum; ++jj) {
-        jlist[ii][jj] &= inlist.mask;
-      }
+  if (rows && (!inlist.ilist || !inlist.numneigh || !inlist.firstneigh)) {
+    throw deepmd_exception("A nonempty neighbor list requires row arrays.");
+  }
+  for (int i = 0; i < rows; ++i) {
+    const int count = inlist.numneigh[i];
+    if (count < 0 || (count && !inlist.firstneigh[i])) {
+      throw deepmd_exception("Invalid neighbor row " + std::to_string(i) + ".");
+    }
+  }
+  ilist.resize(rows);
+  jlist.resize(rows);
+  for (int i = 0; i < rows; ++i) {
+    ilist[i] = inlist.ilist[i];
+    auto& row = jlist[i];
+    row.resize(inlist.numneigh[i]);
+    for (std::size_t k = 0; k < row.size(); ++k) {
+      row[k] = inlist.firstneigh[i][k] & inlist.mask;
     }
   }
 }
@@ -301,6 +320,7 @@ void deepmd::NeighborListData::shuffle(const std::vector<int>& fwd_map) {
 
 void deepmd::NeighborListData::shuffle_exclude_empty(
     const std::vector<int>& fwd_map) {
+  check_rows(*this);
   shuffle(fwd_map);
   // Compact centers and rows together, even when a retained row becomes empty.
   std::size_t kept = 0;
@@ -332,13 +352,18 @@ void deepmd::NeighborListData::padding() {
 }
 
 void deepmd::NeighborListData::make_inlist(InputNlist& inlist) {
-  int nloc = ilist.size();
+  check_rows(*this);
+  const int nloc = static_cast<int>(ilist.size());
   numneigh.resize(nloc);
   firstneigh.resize(nloc);
   for (int ii = 0; ii < nloc; ++ii) {
-    numneigh[ii] = jlist[ii].size();
+    if (jlist[ii].size() > std::numeric_limits<int>::max()) {
+      throw deepmd_exception("Neighbor count exceeds INT_MAX.");
+    }
+    numneigh[ii] = static_cast<int>(jlist[ii].size());
     firstneigh[ii] = jlist[ii].data();
   }
+  inlist.mask = ~0;
   inlist.inum = nloc;
   inlist.ilist = ilist.data();
   inlist.numneigh = numneigh.data();

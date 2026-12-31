@@ -459,7 +459,8 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
             const std::vector<std::string>& file_contents =
                 std::vector<std::string>());
 
-  /// Number of charge and spin values per frame, or zero if unconditioned.
+  /// Condition width of the first member, or zero for an empty ensemble.
+  /// An explicit condition must be valid for every member.
   int dim_chg_spin() const {
     return dpbases.empty() ? 0 : member(0).dim_chg_spin();
   }

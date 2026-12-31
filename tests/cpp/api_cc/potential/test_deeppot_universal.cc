@@ -14,6 +14,27 @@ namespace {
 
 using namespace deepmd_test::universal;
 
+template <typename T>
+void check_finite_difference(
+    deepmd::DeepPot& dp,
+    double tolerance = deepmd_test::derivative_tolerance<T>) {
+  Frame<T> frame;
+  const auto evaluate = [&](const auto& xyz, const auto& cell, auto& force,
+                            auto& virial) {
+    double energy;
+    dp.compute(energy, force, virial, xyz, frame.types, cell);
+    return energy;
+  };
+  deepmd_test::check_derivatives(frame.coord, frame.box, evaluate, tolerance);
+  frame.box[1] -= 0.4;
+  frame.box[2] += 0.5;
+  frame.box[4] += 0.2;
+  frame.box[3] -= 0.3;
+  frame.box[6] -= 0.7;
+  frame.box[7] += 0.6;
+  deepmd_test::check_derivatives(frame.coord, frame.box, evaluate, tolerance);
+}
+
 template <typename ValueType>
 void check_lmp_nlist_skin_below_model_width(deepmd::DeepPot& dp,
                                             const deepmd_test::DeepPotRef& ref,
@@ -83,6 +104,8 @@ TEST(UniversalDeepPotTest, Inference) {
   EXPECT_FALSE(dp.uses_canonical_graph_inference());
   check_sea<double, deepmd::InputNlist>(dp, 1e-10);
   check_sea<float, deepmd::InputNlist>(dp, 1e-4);
+  check_finite_difference<double>(dp);
+  check_finite_difference<float>(dp);
   for (bool mapping : {false, true}) {
     check_lmp_nlist_skin_below_model_width<double>(dp, ref, 1e-10, mapping);
     check_lmp_nlist_skin_below_model_width<float>(dp, ref, 1e-4, mapping);

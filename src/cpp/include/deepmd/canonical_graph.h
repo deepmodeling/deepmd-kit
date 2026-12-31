@@ -94,26 +94,20 @@ typedef enum DP_CanonicalIndexWidth {
 } DP_CanonicalIndexWidth;
 
 /**
- * @brief Halo exchange of the node set of one domain of a decomposed system,
- * the forward communication of a LAMMPS brick decomposition in model-node
- * space.
+ * @brief Forward exchanges for one domain, in model-node order.
  *
- * The node set holds the ``nloc`` owned nodes first, then the halo nodes,
- * images of atoms that the swaps deliver. Swap ``s`` sends ``sendnum[s]``
- * nodes to rank ``sendproc[s]`` and receives ``recvnum[s]`` nodes from rank
- * ``recvproc[s]`` into the consecutive halo nodes from ``firstrecv[s]``; the
- * first swap receives into node ``nloc``, every further swap into the node
- * after those of the swap before it, and together they fill every halo node.
- * A swap whose two ranks are the caller's copies its nodes. The swaps run in
- * order, so a swap may send halo nodes that an earlier swap received. The
- * arrays of the swaps reside in host memory and the send list on the model
- * device.
+ * Store the nloc owned nodes first. Each swap receives a consecutive block
+ * starting immediately after the preceding block. Together they fill the
+ * halo from nloc onward. A swap may forward nodes from earlier swaps.
+ * A swap with the caller as both peers copies the nodes locally.
+ * Swap arrays reside on the host and the send list on the model device.
  *
- * A single-device step for a model admitting replicated domains may instead
- * provide an explicitly empty exchange for a complete replica domain. The first
- * nloc nodes own the energies. Additional rows cover the entire message
- * dependency closure, including the initial embedding. The caller sets the
- * frame atom count and accumulates force and atomic virial from every replica.
+ * A single-device potential step with nloc > 0 and a model supporting
+ * replicated domains can use a complete replica. Supply a DP_CanonicalStep,
+ * a NULL communicator and a pointer to a zero-initialized DP_HaloExchange.
+ * Only the first nloc nodes own energies. Include every node needed by all
+ * message layers and the initial embedding. Set the frame atom count and
+ * accumulate force and atomic virial contributions from every replica.
  */
 typedef struct DP_HaloExchange {
   /** Number of swaps. */

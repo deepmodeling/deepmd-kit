@@ -70,6 +70,14 @@ TEST(DeepPotHpp, validates_frames_before_inference) {
                deepmd_exception);
 }
 
+TEST(DeepPotHpp, frame_conditions) {
+  DeepPot dp(DP_TEST_MODELS "/chg_spin.pt2");
+  deepmd_test::ExpectedRef file;
+  file.load(DP_TEST_MODELS "/chg_spin.expected");
+  deepmd_test::multiframe::check_conditions<float, float, deepmd_exception>(
+      dp, file);
+}
+
 TEST(DeepPotHpp, frame_and_site_parameters) {
   DeepPot dp(DP_TEST_MODELS "/fparam_aparam.pt2");
   check_fparam<double, InputNlist>(dp, 1e-10);

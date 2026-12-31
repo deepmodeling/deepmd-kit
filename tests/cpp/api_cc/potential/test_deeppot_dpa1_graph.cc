@@ -271,48 +271,47 @@ TYPED_TEST(TestInferDpa1Graph, external_selection_reuse) {
     rows.make_inlist(list);
     check(std::vector<int>(4, -1), 0);
     check(second, 1);
+
+    // Mask 3 retains a reciprocal pair. Mask 1 redirects both edges to
+    // excluded atoms, leaving two isolated sites at the same positions.
+    rows.jlist = {{}, {}, {3}, {2}};
+    rows.make_inlist(list);
+    coord[9] = 20.5;
+    const auto evaluate = [&](int mask, int age) {
+      list.mask = mask;
+      model->compute(energy, force, virial, coord, {-1, -1, 0, 1}, box, 0, list,
+                     age);
+      return energy;
+    };
+    const double isolated = evaluate(1, 0);
+    const double paired = evaluate(3, 0);
+    ASSERT_GT(std::abs(paired - isolated), 2 * deepmd_test::epsilon<TypeParam>);
+    EXPECT_NEAR(evaluate(1, 1), isolated, deepmd_test::epsilon<TypeParam>);
+    EXPECT_NEAR(evaluate(3, 1), paired, deepmd_test::epsilon<TypeParam>);
   }
 }
 
 // A tiny system with no in-cutoff neighbors retains only two masked guards.
 TYPED_TEST(TestInferDpa1Graph, cpu_build_nlist_tiny_no_edges) {
-  using VALUETYPE = TypeParam;
-  deepmd::DeepPot& dp = this->dp;
-  deepmd::DeepPot& dp_ref = this->dp_ref;
-
-  // Two atoms ~33 apart in a 40-box: no neighbor within rcut=6 and no periodic
-  // image either, so the graph sees zero real edges (only the 2 dummy edges).
-  std::vector<VALUETYPE> coord_t = {1.0, 1.0, 1.0, 20.0, 20.0, 20.0};
-  std::vector<int> atype_t = {0, 1};
-  std::vector<VALUETYPE> box_t = {40., 0., 0., 0., 40., 0., 0., 0., 40.};
-  int natoms_t = atype_t.size();
-
-  double ener_g, ener_r;
-  std::vector<VALUETYPE> force_g, virial_g, force_r, virial_r;
-  ASSERT_NO_THROW(
-      dp.compute(ener_g, force_g, virial_g, coord_t, atype_t, box_t));
-  dp_ref.compute(ener_r, force_r, virial_r, coord_t, atype_t, box_t);
-
-  ASSERT_EQ(force_g.size(), static_cast<size_t>(natoms_t * 3));
-  ASSERT_EQ(virial_g.size(), 9u);
-  ASSERT_EQ(force_r.size(), force_g.size());
-  ASSERT_EQ(virial_r.size(), virial_g.size());
-
-  EXPECT_TRUE(std::isfinite(ener_g));
-  // No interactions: force and virial must vanish.
-  for (int ii = 0; ii < natoms_t * 3; ++ii) {
-    EXPECT_TRUE(std::isfinite(force_g[ii]));
-    EXPECT_LT(fabs(force_g[ii]), deepmd_test::epsilon<TypeParam>);
-  }
-  for (int ii = 0; ii < 9; ++ii) {
-    EXPECT_TRUE(std::isfinite(virial_g[ii]));
-    EXPECT_LT(fabs(virial_g[ii]), deepmd_test::epsilon<TypeParam>);
-  }
-  // Isolated atoms have the same energy in both programs.
-  EXPECT_LT(fabs(ener_g - ener_r), deepmd_test::epsilon<TypeParam>);
-  for (int ii = 0; ii < natoms_t * 3; ++ii) {
-    EXPECT_LT(fabs(force_g[ii] - force_r[ii]), deepmd_test::epsilon<TypeParam>);
-  }
+  const std::vector<TypeParam> coord = {1, 1, 1, 20, 20, 20};
+  const std::vector<int> types = {0, 1};
+  const std::vector<TypeParam> box = {40, 0, 0, 0, 40, 0, 0, 0, 40};
+  const auto evaluate = [&](deepmd::DeepPot& model) {
+    double energy;
+    std::vector<TypeParam> force, virial;
+    model.compute(energy, force, virial, coord, types, box);
+    EXPECT_EQ(force.size(), coord.size());
+    EXPECT_EQ(virial.size(), 9u);
+    EXPECT_TRUE(std::isfinite(energy));
+    for (const auto* values : {&force, &virial}) {
+      for (const auto value : *values) {
+        EXPECT_NEAR(value, 0., deepmd_test::epsilon<TypeParam>);
+      }
+    }
+    return energy;
+  };
+  EXPECT_NEAR(evaluate(this->dp), evaluate(this->dp_ref),
+              deepmd_test::epsilon<TypeParam>);
 }
 
 TEST(TestInferDpa1GraphDeviceEdges, validates_extents_and_buffers) {

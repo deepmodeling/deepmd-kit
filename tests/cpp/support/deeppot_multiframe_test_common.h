@@ -45,6 +45,29 @@ struct Results {
   }
 };
 
+template <typename T, typename State, typename Error, typename Model>
+void check_conditions(Model& dp, const ExpectedRef& file) {
+  const universal::Frame<T> frame;
+  const auto xyz = join(frame.coord, frame.coord);
+  const auto box = join(frame.box, frame.box);
+  const auto first = universal::read_reference(file, "explicit");
+  const auto second = universal::read_reference(file, "default");
+  Results<T> out;
+  dp.compute(out.energy, out.force, out.virial, xyz, frame.types, box, {}, {},
+             std::vector<State>{1, 2});
+  out.check(first, first, false);
+  dp.compute(out.energy, out.force, out.virial, out.atom_energy,
+             out.atom_virial, xyz, frame.types, box, {}, {},
+             std::vector<State>{1, 2, 0, 1});
+  out.check(first, second, true);
+  dp.compute(out.energy, out.force, out.virial, xyz, frame.types, box);
+  out.check(second, second, false);
+  EXPECT_THROW(
+      dp.compute(out.energy, out.force, out.virial, frame.coord, frame.types,
+                 frame.box, {}, {}, std::vector<State>{1, 2, 3}),
+      Error);
+}
+
 // The first frame uses the independent model reference. Keeping the geometry
 // fixed isolates the two parameter strides in the single-frame comparison.
 template <typename T>

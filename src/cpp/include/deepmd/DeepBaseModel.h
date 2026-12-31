@@ -172,9 +172,11 @@ class DeepBaseModel {
  * zero or nine cell values. Each member returns an energy, 3N force
  * components and nine virial components, with optional per-atom fields.
  * Input type indices must have the same meaning in every member. Metadata
- * describes the first member except for the maximum cutoff. Explicit inputs
- * must match every member's widths and ghost layout. Omit a required frame
- * parameter only if every member that needs it provides its own default.
+ * describes the first member. The cutoff is the maximum across members,
+ * and a potential ensemble reports long range if any member uses it.
+ * Explicit inputs must match every member's widths and ghost layout.
+ * Omit a frame parameter only if every member that needs it provides
+ * its own default.
  * set_charge_spin() validates the condition against every member before
  * applying it. An unsupported condition leaves all members unchanged.
  *
@@ -256,13 +258,20 @@ class DeepBaseModelDevi {
     }
   }
 
-  const DeepBaseModel& first() const {
-    require_members();
-    if (!dpbases.front()) {
+  template <class Member>
+  Member& checked_member(std::size_t index) const {
+    if (index >= dpbases.size() || !dpbases[index]) {
       throw deepmd_exception(
           "Initialize the ensemble with at least one model first.");
     }
-    return *dpbases.front();
+    if (auto* model = dynamic_cast<Member*>(dpbases[index].get())) {
+      return *model;
+    }
+    throw deepmd_exception("The assigned model has a different type.");
+  }
+
+  const DeepBaseModel& first() const {
+    return checked_member<DeepBaseModel>(0);
   }
 
   template <class Model>
@@ -290,6 +299,7 @@ class DeepBaseModelDevi {
   // Validate every proposed row before replacing any member's constants.
   template <class Backend>
   void set_member_conditions(const std::vector<double>& condition) {
+    require_members();
     for (const auto& model : dpbases) {
       model->typed_backend<Backend>().check_charge_spin(condition);
     }

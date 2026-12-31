@@ -182,12 +182,10 @@ void check_pair(Potential (&members)[2],
 }
 
 template <typename T, typename Potential, typename Ensemble>
-void check_spin_pair(Potential (&members)[2],
-                     Ensemble& ensemble,
-                     double tolerance) {
+void check_spin_pair(Potential (&members)[2], Ensemble& ensemble) {
   const auto frame = virtual_frame<T>();
   PairOutput<T> output;
-  output.template check<true>(members, ensemble, tolerance, frame.coord,
+  output.template check<true>(members, ensemble, epsilon<T>, frame.coord,
                               frame.spin, frame.types, frame.box);
 }
 
@@ -196,13 +194,13 @@ inline constexpr const char* spin_models[] = {
     DP_TEST_MODELS "/deeppot_dpa_spin_md1.pt2"};
 
 template <typename Potential, typename Ensemble>
-void check_spin_ensemble(double double_tolerance, double float_tolerance) {
+void check_spin_ensemble() {
   const std::vector<std::string> paths = {spin_models[0], spin_models[1]};
   Potential members[2] = {Potential(paths[0]), Potential(paths[1])};
   Ensemble ensemble(paths);
   check_members(members, ensemble);
-  check_spin_pair<double>(members, ensemble, double_tolerance);
-  check_spin_pair<float>(members, ensemble, float_tolerance);
+  check_spin_pair<double>(members, ensemble);
+  check_spin_pair<float>(members, ensemble);
 }
 
 }  // namespace deepmd_test

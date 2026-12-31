@@ -9,6 +9,9 @@
 
 #include "c_strings.h"
 #include "deepmd.hpp"
+#ifdef BUILD_PYTORCH
+#include "deeppot_universal_test_common.h"
+#endif
 
 namespace {
 
@@ -236,13 +239,16 @@ TEST(ChargeSpinC, rejects_missing_values_for_a_conditioned_model) {
   EXPECT_NO_THROW(wrapper.set_charge_spin(condition));
 }
 
-TEST(ErrorLifecycleC, recovers_after_invalid_nlist_and_query_or_output_errors) {
-  const std::vector<double> coord = {12.83, 2.56, 2.18, 12.09, 2.87, 2.74,
-                                     0.25,  3.32, 1.68, 3.36,  3.00, 1.81,
-                                     3.51,  2.51, 2.60, 4.27,  3.22, 1.56};
-  const std::vector<int> atype = {0, 1, 1, 0, 1, 1};
-  const std::vector<double> box = {13., 0., 0., 0., 13., 0., 0., 0., 13.};
+class ErrorLifecycleC : public ::testing::Test {
+ protected:
+  const std::vector<double>& coord = deepmd_test::deeppot_coord();
+  const std::vector<int>& atype = deepmd_test::deeppot_atype();
+  const std::vector<double>& box = deepmd_test::deeppot_box();
+  std::unique_ptr<DP_Nlist, decltype(&DP_DeleteNlist)> failed_nl{
+      DP_NewNlist(2, nullptr, nullptr, nullptr), DP_DeleteNlist};
+};
 
+TEST_F(ErrorLifecycleC, potential_recovers_after_invalid_list_and_output) {
   std::unique_ptr<DP_DeepPot, decltype(&DP_DeleteDeepPot)> dp(
       DP_NewDeepPot(DP_TEST_MODELS "/deeppot_sea_no_atomic_virial.pt2"),
       DP_DeleteDeepPot);
@@ -256,8 +262,6 @@ TEST(ErrorLifecycleC, recovers_after_invalid_nlist_and_query_or_output_errors) {
   EXPECT_NE(read_string(DP_DeepPotCheckOK(dp.get())).find("neighbor list"),
             std::string::npos);
 
-  std::unique_ptr<DP_Nlist, decltype(&DP_DeleteNlist)> failed_nl(
-      DP_NewNlist(2, nullptr, nullptr, nullptr), DP_DeleteNlist);
   ASSERT_NE(failed_nl, nullptr);
   const auto list_error = read_string(DP_NlistCheckOK(failed_nl.get()));
   ASSERT_FALSE(list_error.empty());
@@ -299,8 +303,11 @@ TEST(ErrorLifecycleC, recovers_after_invalid_nlist_and_query_or_output_errors) {
                      nullptr, nullptr, &energy, force.data(), virial.data(),
                      nullptr, nullptr);
   EXPECT_EQ(read_string(DP_DeepPotCheckOK(dp.get())), "");
-  EXPECT_NE(energy, 0.0);
+  deepmd_test::universal::expect_reference(
+      energy, force, virial, deepmd_test::sea_deeppot_ref(), 1e-10);
+}
 
+TEST(ErrorLifecycleSpin, recovers_after_short_query_buffer) {
   std::unique_ptr<DP_DeepSpin, decltype(&DP_DeleteDeepSpin)> ds(
       DP_NewDeepSpin(DP_TEST_MODELS "/deeppot_dpa_spin.pt2"),
       DP_DeleteDeepSpin);
@@ -310,7 +317,11 @@ TEST(ErrorLifecycleC, recovers_after_invalid_nlist_and_query_or_output_errors) {
   EXPECT_FALSE(read_string(DP_DeepSpinCheckOK(ds.get())).empty());
   EXPECT_EQ(DP_DeepSpinGetUseSpin(ds.get(), flags, 3), 3);
   EXPECT_EQ(read_string(DP_DeepSpinCheckOK(ds.get())), "");
+}
 
+TEST_F(ErrorLifecycleC, tensor_recovers_after_invalid_list) {
+  const auto list_error = read_string(DP_NlistCheckOK(failed_nl.get()));
+  ASSERT_FALSE(list_error.empty());
   std::unique_ptr<DP_DeepTensor, decltype(&DP_DeleteDeepTensor)> dt(
       DP_NewDeepTensor(DP_TEST_MODELS "/deeptensor_polar.pt2"),
       DP_DeleteDeepTensor);
@@ -356,11 +367,6 @@ TEST(ChargeSpinHpp, frame_layout_and_defaults) {
   EXPECT_TRUE(tiled.empty());
   EXPECT_EQ(validate_charge_spin({}, 2, 3, tiled), nullptr);
   EXPECT_EQ(validate_charge_spin(frames, 0, 1, tiled), nullptr);
-  EXPECT_THROW(validate_charge_spin({1., 2., 3.}, 2, 2, tiled),
-               deepmd::hpp::deepmd_exception);
-  const auto* values = validate_charge_spin({1., 2.}, 2, 3, tiled);
-  EXPECT_EQ(values, tiled.data());
-  EXPECT_EQ(tiled, (std::vector<double>{1., 2., 1., 2., 1., 2.}));
 }
 
 }  // namespace

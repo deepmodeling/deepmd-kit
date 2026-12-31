@@ -9,7 +9,7 @@ namespace deepmd_test {
 
 // Atoms 3 through 5 are ghosts. Each species has local and ghost members.
 // Reuse both vectors to expose stale indices after a shorter selection.
-template <class T, class Select>
+template <class T, class Error, class Select>
 void check_selection(Select select) {
   const std::vector<int> types = {0, 1, 1, 0, 1, 1};
   const std::vector<T> coord(3 * types.size());
@@ -24,6 +24,14 @@ void check_selection(Select select) {
   EXPECT_EQ(forward, (std::vector<int>{0, -1, -1, 1, -1, -1}));
   EXPECT_EQ(backward, (std::vector<int>{0, 3}));
   EXPECT_EQ(ghosts, 1);
+
+  for (const int invalid : {-1, 7}) {
+    EXPECT_THROW(select(forward, backward, ghosts, coord, types, invalid, {1}),
+                 Error);
+    EXPECT_EQ(forward, (std::vector<int>{0, -1, -1, 1, -1, -1}));
+    EXPECT_EQ(backward, (std::vector<int>{0, 3}));
+    EXPECT_EQ(ghosts, 1);
+  }
 }
 
 }  // namespace deepmd_test

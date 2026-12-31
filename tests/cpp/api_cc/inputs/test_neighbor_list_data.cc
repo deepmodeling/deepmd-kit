@@ -39,11 +39,24 @@ TEST(TestNeighborListData, RoundTripWithEmptyRows) {
     }
     ASSERT_NO_FATAL_FAILURE(check(src));
     NeighborListData data;
+    data.copy_from_nlist(src, 2);
+    EXPECT_EQ(data.jlist, (Rows{input[0], input[1]}));
+    EXPECT_THROW(data.copy_from_nlist(src, 5), deepmd_exception);
     data.copy_from_nlist(src);
     EXPECT_EQ(data.jlist, input);
     InputNlist out;
     data.make_inlist(out);
     check(out);
+    src.mask = 3;
+    data.copy_from_nlist(src);
+    data.padding();
+    data.make_inlist(src);
+    for (int i = 0; i < src.inum; ++i) {
+      for (int j = 0; j < src.numneigh[i]; ++j) {
+        const int expected = j < input[i].size() ? input[i][j] & 3 : -1;
+        EXPECT_EQ(src.firstneigh[i][j] & src.mask, expected);
+      }
+    }
   }
 }
 
@@ -59,6 +72,9 @@ TEST(TestNeighborListData, CopyFromNlistInumZero) {
   ASSERT_NO_THROW(data.copy_from_nlist(src));
   EXPECT_TRUE(data.ilist.empty());
   EXPECT_TRUE(data.jlist.empty());
+  data.ilist = {0};
+  EXPECT_THROW(data.make_inlist(src), deepmd_exception);
+  EXPECT_THROW(data.shuffle_exclude_empty({0}), deepmd_exception);
 }
 
 }  // namespace deepmd

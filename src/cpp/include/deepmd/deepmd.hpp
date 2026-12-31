@@ -14,7 +14,8 @@
  * Copies of potential, spin and ensemble models share the C handle,
  * its current condition and its error status. DeepTensor is move-only.
  * A successful operation on an initialized handle clears the diagnostic
- * from a failed operation.
+ * from a failed operation. Serialize each host call across all copies
+ * and views of a handle. Use separate handles for concurrent host calls.
  */
 
 #pragma once
@@ -333,7 +334,9 @@ inline const FPTYPE* validate_charge_spin(
 
 /**
  * @brief A neighbor list borrowing its arrays and communication buffers.
- * Keep them at stable addresses throughout use. See DP_Nlist.
+ * Keep them at stable addresses throughout use. Rebuild the handle to
+ * change the row count or array addresses. Assigning fields on the view
+ * does not update the C handle. See DP_Nlist.
  **/
 struct InputNlist {
   InputNlist() : InputNlist(0, nullptr, nullptr, nullptr) {}
@@ -447,6 +450,21 @@ void inline convert_nlist(InputNlist& to_nlist,
 
 namespace detail {
 
+inline const char* status(DP_DeepBaseModel* model) {
+  return DP_DeepBaseModelCheckOK(model);
+}
+
+inline const char* status(DP_DeepBaseModelDevi* models) {
+  return DP_DeepBaseModelDeviCheckOK(models);
+}
+
+template <class Base, class Result>
+Result query(Base* model, Result (*read)(Base*)) {
+  const auto result = read(model);
+  check_status(status(model));
+  return result;
+}
+
 struct ParameterLayout {
   int frame = 0;
   int atom = 0;
@@ -457,15 +475,15 @@ struct ParameterLayout {
 
   ParameterLayout() = default;
   explicit ParameterLayout(DP_DeepBaseModel* model)
-      : frame(DP_DeepBaseModelGetDimFParam(model)),
-        atom(DP_DeepBaseModelGetDimAParam(model)),
-        all_atoms(DP_DeepBaseModelIsAParamNAll(model)),
-        default_frame(DP_DeepBaseModelHasDefaultFParam(model)) {}
+      : frame(query(model, DP_DeepBaseModelGetDimFParam)),
+        atom(query(model, DP_DeepBaseModelGetDimAParam)),
+        all_atoms(query(model, DP_DeepBaseModelIsAParamNAll)),
+        default_frame(query(model, DP_DeepBaseModelHasDefaultFParam)) {}
   explicit ParameterLayout(DP_DeepBaseModelDevi* models)
-      : frame(DP_DeepBaseModelDeviGetDimFParam(models)),
-        atom(DP_DeepBaseModelDeviGetDimAParam(models)),
-        all_atoms(DP_DeepBaseModelDeviIsAParamNAll(models)),
-        default_frame(DP_DeepBaseModelDeviHasDefaultFParam(models)) {}
+      : frame(query(models, DP_DeepBaseModelDeviGetDimFParam)),
+        atom(query(models, DP_DeepBaseModelDeviGetDimAParam)),
+        all_atoms(query(models, DP_DeepBaseModelDeviIsAParamNAll)),
+        default_frame(query(models, DP_DeepBaseModelDeviHasDefaultFParam)) {}
 };
 
 template <class T>
@@ -605,12 +623,16 @@ class DeepBaseModel : protected detail::ModelParameters<DP_DeepBaseModel> {
   virtual ~DeepBaseModel() = default;
 
   /// Cutoff radius in angstroms.
-  double cutoff() const { return DP_DeepBaseModelGetCutoff(base()); }
+  double cutoff() const {
+    return detail::query(base(), DP_DeepBaseModelGetCutoff);
+  }
   /// Number of atom types.
-  int numb_types() const { return DP_DeepBaseModelGetNumbTypes(base()); }
+  int numb_types() const {
+    return detail::query(base(), DP_DeepBaseModelGetNumbTypes);
+  }
   /// Number of magnetic atom types.
   int numb_types_spin() const {
-    return DP_DeepBaseModelGetNumbTypesSpin(base());
+    return detail::query(base(), DP_DeepBaseModelGetNumbTypesSpin);
   }
   /// Space-separated type names in model order.
   void get_type_map(std::string& type_map) {
@@ -629,6 +651,7 @@ class DeepBaseModel : protected detail::ModelParameters<DP_DeepBaseModel> {
                DP_DeepBaseModelGetCitationKey(base(), keys.size())) {
       keys.emplace_back(key);
     }
+    detail::check_status(DP_DeepBaseModelCheckOK(base()));
     return keys;
   }
 
@@ -657,9 +680,10 @@ class DeepBaseModel : protected detail::ModelParameters<DP_DeepBaseModel> {
     return layout.default_frame;
   }
 
-  /** Whether the current condition requires global normalization. */
+  /// Install the condition before this query. A per-call condition does not
+  /// change the result. If required, set the global count on every rank.
   bool requires_global_natoms() const {
-    return DP_DeepBaseModelRequiresGlobalNatoms(base());
+    return detail::query(base(), DP_DeepBaseModelRequiresGlobalNatoms);
   }
 
   /// Set the global number of physical model atoms. A nonpositive value
@@ -1301,9 +1325,10 @@ class DeepSpin : public DeepBaseModel {
  * returns an energy, 3N force components and nine virial components, with
  * optional per-atom fields. Ensembles return atomic energies and atomic
  * virials together. Use the C API to request these fields independently.
- * The first member supplies type and parameter metadata. Explicit parameters
- * must match every member's width and ghost layout. Each member using a
- * default must supply its own.
+ * Each type index used in the input must name the same element in every
+ * member. The first member supplies type and parameter metadata. Explicit
+ * parameters must match every member's width and ghost layout. Each member
+ * using a default must supply its own.
  *
  * For distributed evaluations requiring global normalization, evaluate each
  * model individually and set its global count of mapped physical atoms.
@@ -1317,14 +1342,19 @@ class DeepBaseModelDevi
   virtual ~DeepBaseModelDevi() = default;
 
   /// Largest member cutoff in angstroms.
-  double cutoff() const { return DP_DeepBaseModelDeviGetCutoff(base()); }
+  double cutoff() const {
+    return detail::query(base(), DP_DeepBaseModelDeviGetCutoff);
+  }
   /// Number of atom types.
-  int numb_types() const { return DP_DeepBaseModelDeviGetNumbTypes(base()); }
+  int numb_types() const {
+    return detail::query(base(), DP_DeepBaseModelDeviGetNumbTypes);
+  }
   /// Number of magnetic atom types.
   int numb_types_spin() const {
-    return DP_DeepBaseModelDeviGetNumbTypesSpin(base());
+    return detail::query(base(), DP_DeepBaseModelDeviGetNumbTypesSpin);
   }
-  /// Number of charge and spin values per frame, or zero if unconditioned.
+  /// Condition width of the first member. Omit charge_spin if any member
+  /// is unconditioned.
   int dim_chg_spin() const {
     base();
     return layout.condition;
@@ -1827,6 +1857,9 @@ void select_by_type(std::vector<int>& fwd_map,
                     const std::vector<int>& sel_type_) {
   const int natoms = detail::checked_count(datype_.size(), "Atom count");
   const int nsel_type = detail::checked_count(sel_type_.size(), "Type count");
+  if (nghost < 0 || nghost > natoms) {
+    throw deepmd_exception("Expected 0 <= nghost <= natoms.");
+  }
   fwd_map.resize(natoms);
   bkw_map.resize(natoms);
   int nreal;
@@ -1836,7 +1869,8 @@ void select_by_type(std::vector<int>& fwd_map,
 }
 
 /// Copy stride integers per selected atom. Local inputs can use the prefix
-/// of a map including ghosts. Both vectors must be std::vector<int>.
+/// of a map including ghosts. The nonnegative indices in this prefix must
+/// enumerate the selected rows exactly once, starting at zero.
 template <typename VT>
 void select_map(std::vector<VT>& out,
                 const std::vector<VT>& in,
@@ -1853,16 +1887,18 @@ void select_map(std::vector<VT>& out,
   if (fwd_map.size() < static_cast<size_t>(nall1)) {
     throw deepmd_exception("Forward map is shorter than the atom count.");
   }
-  int nall2 = 0;
-  int max_index = -1;
-  for (int ii = 0; ii < nall1; ++ii) {
-    if (fwd_map[ii] >= 0) {
-      ++nall2;
-      max_index = std::max(max_index, fwd_map[ii]);
+  const int nall2 = std::count_if(fwd_map.begin(), fwd_map.begin() + nall1,
+                                  [](int index) { return index >= 0; });
+  std::vector<bool> selected(nall2);
+  for (int i = 0; i < nall1; ++i) {
+    const int index = fwd_map[i];
+    if (index >= 0) {
+      if (index >= nall2 || selected[index]) {
+        throw deepmd_exception(
+            "Expected distinct, contiguous destination indices.");
+      }
+      selected[index] = true;
     }
-  }
-  if (max_index >= nall2) {
-    throw deepmd_exception("Forward map index is outside the selected atoms.");
   }
   out.resize(static_cast<size_t>(nall2) * stride);
   DP_SelectMapInt(in.data(), fwd_map.data(), stride, nall1, nall2, out.data());

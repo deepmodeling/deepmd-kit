@@ -15,7 +15,8 @@ namespace deepmd {
 
 typedef double ENERGYTYPE;
 
-/// Owned neighbor rows. Row r contains center ilist[r] and neighbors jlist[r].
+/// Owned neighbor rows. Center ilist[r] has decoded indices jlist[r].
+/// Padding entries are -1 and require no additional index masking.
 struct NeighborListData {
   std::vector<int> ilist;
   std::vector<std::vector<int>> jlist;
@@ -113,7 +114,9 @@ void select_real_atoms_coord(std::vector<VALUETYPE>& dcoord,
  * Each row contains stride components. Negative entries skip the row.
  * For multiple frames, pass both atom counts per frame, output first and
  * input second. The vector overload maps the rows present in the input.
- * The iterator overload maps the entire index range in each frame.
+ * Preallocate the output for every destination row. Skipped rows retain
+ * their values. The iterator overload maps the entire index range in each
+ * frame and requires valid source and destination ranges.
  */
 template <typename VT>
 void select_map(std::vector<VT>& out,
@@ -138,7 +141,9 @@ void select_map(typename std::vector<VT>::iterator out,
  * @brief Gather input row map[i] into output row i, skipping negative entries.
  *
  * Copy stride components per row. The vector overload visits the rows in
- * the output. The iterator overload visits every entry in the map.
+ * the preallocated output. Skipped rows retain their values. The iterator
+ * overload visits every entry and requires valid source and destination
+ * ranges.
  */
 template <typename VT>
 void select_map_inv(std::vector<VT>& out,

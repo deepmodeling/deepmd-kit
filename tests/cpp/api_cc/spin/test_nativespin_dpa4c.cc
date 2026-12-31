@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Distinct geometries test frame order. At fixed geometry only the charge
-// and multiplicity distinguish the two rows of a per-frame condition.
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -77,6 +75,16 @@ class TestInferNativeSpinDpa4c : public ::testing::Test {
     EXPECT_DOUBLE_EQ(shared[1], repeated[1]);
     batch(frame.coord, join(fparam, fparam), join(aparam, aparam),
           join(state, other), changed);
+    for (const bool atomic : {false, true}) {
+      SCOPED_TRACE(atomic ? "aparam" : "fparam");
+      auto fp = fparam, ap = aparam;
+      (atomic ? ap : fp).at(0) += 1;
+      SpinOutput<T> ref;
+      dp.compute(ref.energy, ref.force, ref.magnetic, ref.virial, frame.coord,
+                 frame.spin, frame.types, frame.box, fp, ap, state);
+      ASSERT_GT(std::abs(ref.energy - first.energy), 2 * epsilon<T>);
+      batch(frame.coord, join(fparam, fp), join(aparam, ap), state, ref);
+    }
   }
 
   void check_charge_spin() {

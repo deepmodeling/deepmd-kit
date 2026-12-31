@@ -27,6 +27,8 @@ extern "C" {
  * prior recoverable error, including retries with valid inputs or
  * supported outputs. The GetBase functions borrow a view of a concrete
  * handle and share its status. Delete only the original handle.
+ * Serialize each call and its status check across all views of a handle.
+ * Use separate handles for concurrent host calls.
  *
  * @par Loading models
  * Pass paths to .pt2 files. Models run on the target they were compiled for.
@@ -73,7 +75,8 @@ extern "C" {
 /**
  * @brief Borrowed neighbor list and optional communication plan.
  * Keep the index arrays, neighbor rows, owner map and communication
- * buffers valid at stable addresses while using the list.
+ * buffers valid at stable addresses while using the list. Rebuild the
+ * handle to change the row count or the addresses passed at construction.
  */
 typedef struct DP_Nlist DP_Nlist;
 
@@ -482,6 +485,12 @@ extern void DP_DeepPotComputeMixedTypef(DP_DeepPot* dp,
  * Bounded or distributed graphs may retain image rows. Return their force,
  * magnetic force and atomic virial contributions to the owners.
  *
+ * For a distributed frame, install the condition with SetChargeSpin before
+ * querying DP_DeepBaseModelRequiresGlobalNatoms on the GetBase view.
+ * A per-call condition does not change the query. If required, pass the
+ * total number of mapped physical atoms to DP_DeepBaseModelSetGlobalNatoms
+ * on every rank. Pass zero to restore per-frame counting for complete frames.
+ *
  * @see DP_DeepPotIsAParamNAll
  * @see DP_DeepSpinIsAParamNAll
  * @{
@@ -649,10 +658,12 @@ extern void DP_DeepSpinComputeNListf2(DP_DeepSpin* dp,
  * Set nframes = 1. Each member evaluates the same frame. For N atoms,
  * supply 3N coordinates and a cell of nine values or NULL. Provide
  * 3N moments for spin models. Type indices must have the same meaning
- * for every member. Metadata describes the first model, except that
- * the cutoff is the maximum. Explicit parameters must match every
- * member's widths and ghost layout. Omit a required frame parameter
- * only when each member that needs it provides its own default.
+ * for every member. The first member supplies type and parameter metadata.
+ * The cutoff is the maximum. A potential ensemble reports long range if
+ * any member uses it. Explicit parameters must match every member's widths
+ * and ghost layout. Omit charge_spin if any member is unconditioned.
+ * Omit a frame parameter only when each member that needs it provides
+ * its own default.
  *
  * Outputs are in model order, with one contiguous block per member.
  * Each block has one energy, 3N forces and nine virial components,
@@ -2025,6 +2036,8 @@ const char* DP_ReadFileToChar2(const char* c_model, int* size);
 
 /**
  * @brief Select atom types in input order, including ghosts.
+ * Invalid counts or missing input arrays yield zero counts. The mappings
+ * are then unspecified.
  * @param[in] natoms The number of atoms.
  * @param[in] atype The atom types of all atoms.
  * @param[in] nghost The number of ghost atoms.
@@ -2048,7 +2061,8 @@ void DP_SelectByType(const int natoms,
 
 /**
  * @brief Copy stride integers from input row i to output row fwd_map[i].
- * Skip negative indices.
+ * Skip negative indices. Unassigned rows are zero. When several input rows
+ * select the same destination, the last row wins.
  * @param[in] in The input vector.
  * @param[in] fwd_map Output row index for each input row.
  * @param[in] stride Number of integers per row.

@@ -6,12 +6,12 @@ deepmd_add_api_test(
   inputs/test_select_map.cc
   inputs/test_select_real_atoms_sendlist.cc
   loading/test_deepmd_exception.cc
-  loading/test_read_file_to_string.cc
-  outputs/test_ewald.cc)
+  loading/test_read_file_to_string.cc)
 
 if(TARGET deepmd_runtime)
   target_compile_definitions(
     runUnitTests_cc PRIVATE $<$<BOOL:${DEEPMD_TEST_LSAN}>:DP_TEST_LSAN>)
-  target_include_directories(runUnitTests_cc
-                             PRIVATE "${DEEPMD_CPP_SOURCE_DIR}/ops/torch")
+  target_include_directories(
+    runUnitTests_cc PRIVATE "${DEEPMD_CPP_SOURCE_DIR}/ops/torch"
+                            "${DEEPMD_CPP_SOURCE_DIR}/ops/torch/workspace")
 endif()

@@ -10,8 +10,9 @@ add_library(
   model/TensorModel.cc model/VirtualSpinModel.cc session/energy.cc)
 # ATen parallelizes host graph assembly through OpenMP.
 deepmd_target_defaults(deepmd_runtime OPENMP MPI)
-target_include_directories(deepmd_runtime
-                           PRIVATE . "${DEEPMD_CPP_SOURCE_DIR}/api/cc")
+target_include_directories(
+  deepmd_runtime PRIVATE . "${DEEPMD_CPP_SOURCE_DIR}/api/cc"
+                         "${DEEPMD_CPP_SOURCE_DIR}/ops/torch/workspace")
 target_link_libraries(deepmd_runtime PRIVATE ${LIB_DEEPMD_CC} deepmd_json
                                              ${TORCH_LIBRARIES})
 set_target_properties(deepmd_runtime PROPERTIES BUILD_RPATH

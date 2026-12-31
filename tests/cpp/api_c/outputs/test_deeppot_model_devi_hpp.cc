@@ -39,7 +39,7 @@ TEST(DeepPotModelDeviHpp, frame_and_atom_parameters) {
 
 TEST(DeepSpinModelDeviHpp, model_order_and_atomic_virials) {
   deepmd_test::check_spin_ensemble<deepmd::hpp::DeepSpin,
-                                   deepmd::hpp::DeepSpinModelDevi>(1e-10, 1e-4);
+                                   deepmd::hpp::DeepSpinModelDevi>();
 }
 
 }  // namespace

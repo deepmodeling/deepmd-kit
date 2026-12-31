@@ -9,8 +9,10 @@
 #include "test_utils.h"
 
 TEST(TestSelectMap, type_selection) {
-  deepmd_test::check_selection<double>(deepmd::select_by_type<double>);
-  deepmd_test::check_selection<float>(deepmd::select_by_type<float>);
+  deepmd_test::check_selection<double, deepmd::deepmd_exception>(
+      deepmd::select_by_type<double>);
+  deepmd_test::check_selection<float, deepmd::deepmd_exception>(
+      deepmd::select_by_type<float>);
 }
 
 TEST(TestSelectMap, integer_rows) {
@@ -18,6 +20,20 @@ TEST(TestSelectMap, integer_rows) {
   std::vector<int> selected(2);
   deepmd::select_map(selected, values, {1, -1, 0, -1}, 1);
   EXPECT_EQ(selected, (std::vector<int>{3, 1}));
+
+  const std::vector<int> map{1, 0, -1};
+  deepmd::select_map(selected, values, {0, -1, 1}, 1, 2, 1, 2);
+  EXPECT_EQ(selected, (std::vector<int>{1, 3}));
+  EXPECT_THROW(deepmd::select_map(selected, values, map, 0),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::select_map(selected, values, map, 3),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::select_map(selected, values, map, 1),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::select_map(selected, values, map, 1, 2, 1, 2),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::select_map_inv(selected, values, {0, 4}, 1),
+               deepmd::deepmd_exception);
 
   const std::vector<int> types = {2, 0, 1, 0};
   deepmd::AtomMap grouping(types.begin(), types.end());
@@ -78,5 +94,10 @@ TYPED_TEST(TestSelectCoordinates,
     EXPECT_EQ(count, 3);
     EXPECT_EQ(local, 2);
     EXPECT_EQ(nimages, 1);
+    deepmd::select_real_atoms_coord(positions, selected, parameters, nimages,
+                                    forward, backward, count, local, coord,
+                                    types, {}, ghosts, ntypes, frames, 0, nall,
+                                    include_ghosts);
+    EXPECT_TRUE(parameters.empty());
   }
 }

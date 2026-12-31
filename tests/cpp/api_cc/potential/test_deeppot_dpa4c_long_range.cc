@@ -68,20 +68,45 @@ TEST(TestInferDeepPotDpa4cLongRange, isolated_cluster) {
   file.load(kRefPath);
   check_cluster_model<double>(model, file);
   check_cluster_model<float>(model, file);
-  double value = 0.0;
-  int index = 0;
-  expect_error(
-      [&] {
-        model.compute_edges_gpu(&value, &value, nullptr, nullptr, &index,
-                                nullptr, nullptr, 1, 0);
-      },
-      "d_coord");
-  expect_error(
-      [&] {
-        model.compute_edges_gpu(&value, &value, nullptr, &value, &index,
-                                nullptr, nullptr, 1, 0);
-      },
-      "CUDA device");
+  const universal::Frame<double> frame;
+  const int atoms = static_cast<int>(frame.types.size());
+  const auto rows = nopbc_nlist(frame.coord, model.cutoff());
+  std::vector<int> sources, destinations;
+  for (int center = 0; center < atoms; ++center) {
+    sources.insert(sources.end(), rows[center].begin(), rows[center].end());
+    destinations.insert(destinations.end(), rows[center].size(), center);
+  }
+  const bool gpu = model.supports_device_edge_inference();
+  const auto device = gpu ? torch::kCUDA : torch::kCPU;
+  const auto coord =
+      torch::tensor(frame.coord, torch::kDouble).view({atoms, 3}).to(device);
+  const auto types = torch::tensor(frame.types, torch::kInt).to(device);
+  const auto edges = torch::stack({torch::tensor(sources, torch::kInt),
+                                   torch::tensor(destinations, torch::kInt)})
+                         .to(device);
+  const auto vectors =
+      coord.index_select(0, edges[0]) - coord.index_select(0, edges[1]);
+  auto energy = torch::empty({atoms}, coord.options());
+  auto force = torch::empty_like(coord);
+  const auto run = [&](const double* positions) {
+    model.compute_edges_gpu(energy.data_ptr<double>(), force.data_ptr<double>(),
+                            nullptr, positions, types.data_ptr<int>(),
+                            edges.data_ptr<int>(), vectors.data_ptr<double>(),
+                            atoms, edges.size(1));
+  };
+  expect_error([&] { run(nullptr); }, "d_coord");
+  if (!gpu) {
+    expect_error([&] { run(coord.data_ptr<double>()); }, "CUDA device");
+    return;
+  }
+  run(coord.data_ptr<double>());
+  const auto ref = read_reference(file, "default");
+  EXPECT_TRUE(torch::allclose(energy.cpu(),
+                              torch::tensor(ref.atomic_energy, torch::kDouble),
+                              0., tolerance<double>));
+  EXPECT_TRUE(torch::allclose(force.cpu().flatten(),
+                              torch::tensor(ref.force, torch::kDouble), 0.,
+                              tolerance<double>));
 }
 
 // The finite DPA4 graph exercises message passing without a mesh archive.

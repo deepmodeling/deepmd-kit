@@ -95,10 +95,10 @@ TEST(TestNeighborList, RankedPeriodicImages) {
   const auto expected =
       torch::tensor({{1, 1, 0, 0, 0, 1}, {0, 0, 0, 1, 1, 1}}, torch::kInt64);
   EXPECT_TRUE(graph.edge_index.equal(expected));
-  const auto distance = torch::tensor(
-      {period - 1., 1., period, period - 1., 1., period}, torch::kFloat64);
-  EXPECT_TRUE(
-      graph.displacements.select(1, 0).abs().allclose(distance, 0., 1.e-15));
+  // The last slot selects the negative translation of the center itself.
+  const auto dx = torch::tensor(
+      {1. - period, 1., -period, period - 1., -1., -period}, torch::kFloat64);
+  EXPECT_TRUE(graph.displacements.select(1, 0).allclose(dx, 0., 1.e-15));
 }
 
 TEST(TestNeighborList, RankedCoordinates) {

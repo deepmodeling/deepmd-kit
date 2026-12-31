@@ -419,14 +419,7 @@ DeepSpinModelDevi::DeepSpinModelDevi(
 DeepSpinModelDevi::~DeepSpinModelDevi() = default;
 
 DeepSpin& DeepSpinModelDevi::member(std::size_t index) const {
-  if (index >= dpbases.size() || !dpbases[index]) {
-    throw deepmd_exception(
-        "Initialize the ensemble with at least one model first.");
-  }
-  if (auto* typed = dynamic_cast<DeepSpin*>(dpbases[index].get())) {
-    return *typed;
-  }
-  throw deepmd_exception("The assigned model has a different type.");
+  return checked_member<DeepSpin>(index);
 }
 
 void DeepSpinModelDevi::init(const std::vector<std::string>& models,

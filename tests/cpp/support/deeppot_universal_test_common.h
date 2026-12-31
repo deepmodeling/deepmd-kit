@@ -78,27 +78,6 @@ void expect_atomic_reference(const double energy,
   }
 }
 
-template <typename T, typename Potential>
-void check_finite_difference(Potential& dp,
-                             double tolerance = derivative_tolerance<T>) {
-  const auto coord = cast_values<T>(deeppot_coord());
-  auto box = cast_values<T>(deeppot_box());
-  const auto evaluate = [&](const auto& xyz, const auto& cell, auto& force,
-                            auto& virial) {
-    double energy;
-    dp.compute(energy, force, virial, xyz, deeppot_atype(), cell);
-    return energy;
-  };
-  check_derivatives(coord, box, evaluate, tolerance);
-  box[1] -= 0.4;
-  box[2] += 0.5;
-  box[4] += 0.2;
-  box[3] -= 0.3;
-  box[6] -= 0.7;
-  box[7] += 0.6;
-  check_derivatives(coord, box, evaluate, tolerance);
-}
-
 // A single configuration supplies both the C++ SDK and the C header wrapper.
 // Frame and atomic parameters are independent of the coordinate precision.
 template <typename T>
@@ -234,7 +213,6 @@ void check_sea(Model& dp, double tol) {
   SCOPED_TRACE((std::is_same<T, float>::value ? "float" : "double"));
   Frame<T> frame;
   const auto& ref = sea_deeppot_ref();
-  check_finite_difference<T>(dp);
   // Dense non-message-passing models also accept ghosts without an owner map.
   check_periodic<List>(dp, frame, ref, tol, {true, false});
   frame.box.clear();

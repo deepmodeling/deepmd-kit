@@ -113,23 +113,9 @@ TYPED_TEST(TestInferDeepPotChgSpin, explicit_and_default_inputs) {
 }
 
 TYPED_TEST(TestInferDeepPotChgSpin, frame_states) {
-  using deepmd_test::multiframe::join;
-  Frame<TypeParam> frame;
-  const auto xyz = join(frame.coord, frame.coord);
-  const auto box = join(frame.box, frame.box);
-  const auto first = read_reference(this->refs, "explicit");
-  const auto second = read_reference(this->refs, "default");
-  deepmd_test::multiframe::Results<TypeParam> out;
-  this->dp.compute(out.energy, out.force, out.virial, xyz, frame.types, box, {},
-                   {}, {1.0, 2.0});
-  out.check(first, first, false);
-  this->dp.compute(out.energy, out.force, out.virial, out.atom_energy,
-                   out.atom_virial, xyz, frame.types, box, {}, {},
-                   {1.0, 2.0, 0.0, 1.0});
-  out.check(first, second, true);
-  EXPECT_THROW(this->dp.compute(out.energy, out.force, out.virial, frame.coord,
-                                frame.types, frame.box, {}, {}, {1, 2, 3}),
-               deepmd::deepmd_exception);
+  deepmd_test::multiframe::check_conditions<TypeParam, double,
+                                            deepmd::deepmd_exception>(
+      this->dp, this->refs);
 }
 
 TYPED_TEST(TestInferDeepPotChgSpin, installed_state) {

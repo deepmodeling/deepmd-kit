@@ -63,7 +63,7 @@ struct DP_DeepSpinModelDevi final : DP_DeepBaseModelDevi {
 };
 
 struct DP_DeepTensor {
-  std::unique_ptr<deepmd::DeepTensor> model;
+  deepmd::DeepTensor model;
   bool ready = false;
   std::string exception;
 };
@@ -181,8 +181,7 @@ void validate_nlist_comm(int nswap,
   }
 }
 
-const deepmd::InputNlist& require_nlist(const DP_Nlist* nlist,
-                                        bool check_rows = true) {
+const deepmd::InputNlist& require_nlist(const DP_Nlist* nlist) {
   if (!nlist) {
     throw deepmd::deepmd_exception("Provide an external neighbor list.");
   }
@@ -192,32 +191,9 @@ const deepmd::InputNlist& require_nlist(const DP_Nlist* nlist,
     }
     throw deepmd::deepmd_exception("Invalid external neighbor list.");
   }
-  const auto& nl = nlist->nl;
-  if (check_rows) {
-    for (int row = 0; row < nl.inum; ++row) {
-      const int count = nl.numneigh[row];
-      if (count < 0) {
-        throw deepmd::deepmd_exception("Neighbor count must be nonnegative.");
-      }
-      if (count > 0 && !nl.firstneigh[row]) {
-        throw deepmd::deepmd_exception(
-            "A nonempty neighbor row requires a non-null neighbor array.");
-      }
-    }
-  }
-  for (int swap = 0; swap < nl.nswap; ++swap) {
-    const int sent = nl.sendnum[swap];
-    const int received = nl.recvnum[swap];
-    if (sent < 0 || received < 0) {
-      throw deepmd::deepmd_exception(
-          "Communication swap counts must be nonnegative.");
-    }
-    if (sent > 0 && !nl.sendlist[swap]) {
-      throw deepmd::deepmd_exception(
-          "A nonempty communication swap requires a non-null sendlist row.");
-    }
-  }
-  return nl;
+  // The runtime validates borrowed rows and swaps when it consumes them.
+  // A rank-local exception here would bypass collective domain validation.
+  return nlist->nl;
 }
 
 // The .pt2 runtime loads a file by path. Validate the declared length before
@@ -422,23 +398,30 @@ struct FrameInputs {
       throw deepmd::deepmd_exception(
           "Model-deviation C APIs support exactly one frame.");
     }
-    if (layout == FrameLayout::ExternalList && nframes != 1) {
+    const bool external = layout == FrameLayout::ExternalList;
+    if (external && nframes != 1) {
       throw deepmd::deepmd_exception(
           "An external neighbor list requires exactly one frame.");
     }
-    if (nframes <= 0 || natoms < 0 || nghost < 0 || nghost > natoms) {
-      throw deepmd::deepmd_exception(
-          "Expected nframes > 0 and 0 <= nghost <= natoms.");
+    if (nframes <= 0 || natoms < 0) {
+      throw deepmd::deepmd_exception("Expected nframes > 0 and natoms >= 0.");
+    }
+    // The external call passes nghost unchanged to collective validation.
+    // A malformed partition has no safe extent for the local arrays.
+    if (nghost < 0 || nghost > natoms) {
+      return;
     }
     const auto frames = static_cast<std::size_t>(nframes);
     const auto rows = frames * natoms;
-    if (rows && (!positions || !atype)) {
+    // A missing external column stays empty for collective size validation.
+    // Without both columns, a nonempty domain would look empty.
+    if (rows && (external ? !positions && !atype : !positions || !atype)) {
       throw deepmd::deepmd_exception(
           "Each atom requires coordinates and a type.");
     }
     constexpr bool magnetic = std::is_same<Model, DP_DeepSpin>::value ||
                               std::is_same<Model, DP_DeepSpinModelDevi>::value;
-    if (magnetic && rows && !moments) {
+    if (magnetic && !external && rows && !moments) {
       throw deepmd::deepmd_exception("Each atom requires a spin.");
     }
     coord = input_values(positions, rows * 3);
@@ -702,16 +685,21 @@ std::vector<double> copy_optional_host_values(const double* values,
   return input_values(values, static_cast<std::size_t>(size));
 }
 
-template <class Model>
-void set_charge_spin(Model& model, const double* values, int count) {
-  const int width = model.dim_chg_spin();
-  if (count != width) {
-    throw deepmd::deepmd_exception(
-        "the charge/spin condition carries " + std::to_string(count) +
-        " values but the model expects " + std::to_string(width));
+template <class Handle>
+void set_charge_spin(Handle* handle, const double* values, int count) {
+  if (!handle || !handle->ready) {
+    return;
   }
-  model.set_charge_spin(
-      copy_optional_host_values(values, count, "charge_spin"));
+  invoke(handle, [&] {
+    const int width = handle->dp.dim_chg_spin();
+    if (count != width) {
+      throw deepmd::deepmd_exception(
+          "The charge/spin condition carries " + std::to_string(count) +
+          " values but the model expects " + std::to_string(width) + ".");
+    }
+    handle->dp.set_charge_spin(
+        copy_optional_host_values(values, count, "charge_spin"));
+  });
 }
 
 template <typename EDGE_TYPE>
@@ -737,7 +725,7 @@ void compute_edges(DP_DeepPot* dp,
     const auto aparam_values =
         copy_optional_host_values(aparam, aparam_size, "aparam");
     const deepmd::InputNlist* communication =
-        comm_nlist ? &require_nlist(comm_nlist, /*check_rows=*/false) : nullptr;
+        comm_nlist ? &require_nlist(comm_nlist) : nullptr;
     dp->dp.compute_edges_gpu(d_atom_energy, d_force, d_atom_virial, d_coord,
                              d_atype, d_edge_index, d_edge_vec, nloc, nedge,
                              fparam_values, aparam_values, nall_nodes,
@@ -766,7 +754,7 @@ void compute_tensor(DP_DeepTensor* dt,
   if (size) {
     *size = 0;
   }
-  if (!dt || !dt->model) {
+  if (!dt || !dt->ready) {
     return;
   }
   invoke(dt, [&] {
@@ -778,7 +766,7 @@ void compute_tensor(DP_DeepTensor* dt,
     }
     const deepmd::InputNlist* nl =
         external_list ? &require_nlist(list) : nullptr;
-    const int width = dt->model->output_dim();
+    const int width = dt->model.output_dim();
     if (width <= 0 || natoms > std::numeric_limits<int>::max() / width) {
       throw deepmd::deepmd_exception("Atomic tensor size exceeds int range.");
     }
@@ -790,7 +778,7 @@ void compute_tensor(DP_DeepTensor* dt,
         global_tensor ? &g : nullptr, force ? &f : nullptr,
         virial ? &v : nullptr, atomic ? &a : nullptr,
         atom_virial ? &av : nullptr};
-    dt->model->evaluate(out, xyz, types, box, nghost, nl);
+    dt->model.evaluate(out, xyz, types, box, nghost, nl);
     if (atomic) {
       *atomic = new T[a.size()];
       copy_result(*atomic, a);
@@ -2058,7 +2046,7 @@ int DP_DeepPotGetDimChgSpin(DP_DeepPot* dp) {
 void DP_DeepPotSetChargeSpin(DP_DeepPot* dp,
                              const double* charge_spin,
                              const int numb_chg_spin) {
-  invoke(dp, [&] { set_charge_spin(dp->dp, charge_spin, numb_chg_spin); });
+  set_charge_spin(dp, charge_spin, numb_chg_spin);
 }
 
 int DP_DeepSpinGetDimChgSpin(DP_DeepSpin* dp) {
@@ -2068,7 +2056,7 @@ int DP_DeepSpinGetDimChgSpin(DP_DeepSpin* dp) {
 void DP_DeepSpinSetChargeSpin(DP_DeepSpin* dp,
                               const double* charge_spin,
                               const int numb_chg_spin) {
-  invoke(dp, [&] { set_charge_spin(dp->dp, charge_spin, numb_chg_spin); });
+  set_charge_spin(dp, charge_spin, numb_chg_spin);
 }
 
 bool DP_DeepPotIsAParamNAll(DP_DeepPot* dp) {
@@ -2114,7 +2102,7 @@ bool DP_DeepPotModelDeviHasLongRange(DP_DeepPotModelDevi* dp) {
 void DP_DeepPotModelDeviSetChargeSpin(DP_DeepPotModelDevi* dp,
                                       const double* charge_spin,
                                       const int numb_chg_spin) {
-  invoke(dp, [&] { set_charge_spin(dp->dp, charge_spin, numb_chg_spin); });
+  set_charge_spin(dp, charge_spin, numb_chg_spin);
 }
 
 bool DP_DeepPotModelDeviIsAParamNAll(DP_DeepPotModelDevi* dp) {
@@ -2214,7 +2202,7 @@ int DP_DeepSpinModelDeviGetDimChgSpin(DP_DeepSpinModelDevi* dp) {
 void DP_DeepSpinModelDeviSetChargeSpin(DP_DeepSpinModelDevi* dp,
                                        const double* charge_spin,
                                        const int numb_chg_spin) {
-  invoke(dp, [&] { set_charge_spin(dp->dp, charge_spin, numb_chg_spin); });
+  set_charge_spin(dp, charge_spin, numb_chg_spin);
 }
 
 bool DP_DeepSpinModelDeviIsAParamNAll(DP_DeepSpinModelDevi* dp) {
@@ -2241,7 +2229,7 @@ DP_DeepTensor* DP_NewDeepTensorWithParam(const char* model,
       throw deepmd::deepmd_exception(
           "Expected a .pt2 model path and an empty reserved argument.");
     }
-    handle.model.reset(new deepmd::DeepTensor(model, gpu_rank));
+    handle.model.init(model, gpu_rank);
   });
 }
 
@@ -2252,35 +2240,34 @@ const char* DP_DeepTensorCheckOK(DP_DeepTensor* dt) { return check_status(dt); }
 const char* DP_DeepTensorGetTypeMap(DP_DeepTensor* dt) {
   return query<const char*>(dt, nullptr, [&] {
     std::string names;
-    if (dt->model) {
-      dt->model->get_type_map(names);
+    if (dt->ready) {
+      dt->model.get_type_map(names);
     }
     return copy_type_map(names);
   });
 }
 
 double DP_DeepTensorGetCutoff(DP_DeepTensor* dt) {
-  return query(dt, 0.0, [&] { return dt->model ? dt->model->cutoff() : 0.0; });
+  return query(dt, 0.0, [&] { return dt->ready ? dt->model.cutoff() : 0.0; });
 }
 
 int DP_DeepTensorGetNumbTypes(DP_DeepTensor* dt) {
-  return query(dt, 0, [&] { return dt->model ? dt->model->numb_types() : 0; });
+  return query(dt, 0, [&] { return dt->ready ? dt->model.numb_types() : 0; });
 }
 
 int DP_DeepTensorGetOutputDim(DP_DeepTensor* dt) {
-  return query(dt, 0, [&] { return dt->model ? dt->model->output_dim() : 0; });
+  return query(dt, 0, [&] { return dt->ready ? dt->model.output_dim() : 0; });
 }
 
 int DP_DeepTensorGetNumbSelTypes(DP_DeepTensor* dt) {
   return query(dt, 0, [&] {
-    return dt->model ? static_cast<int>(dt->model->sel_types().size()) : 0;
+    return dt->ready ? static_cast<int>(dt->model.sel_types().size()) : 0;
   });
 }
 
 int* DP_DeepTensorGetSelTypes(DP_DeepTensor* dt) {
   return query<int*>(dt, nullptr, [&] {
-    return dt->model ? const_cast<int*>(dt->model->sel_types().data())
-                     : nullptr;
+    return dt->ready ? const_cast<int*>(dt->model.sel_types().data()) : nullptr;
   });
 }
 

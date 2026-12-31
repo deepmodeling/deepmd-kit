@@ -24,6 +24,18 @@ constexpr const char* kPotCorrupt =
     DP_TEST_MODELS "/deeppot_dpa3_mpi_corrupt_with_comm.pt2";
 constexpr const char* kSpinCorrupt =
     DP_TEST_MODELS "/deeppot_dpa3_spin_mpi_corrupt_with_comm.pt2";
+
+template <class Evaluate>
+void check_exchange_failure(deepmd::InputNlist& list, Evaluate evaluate) {
+  const auto reference = evaluate();
+  ASSERT_FALSE(reference.force.empty());
+  ASSERT_EQ(reference.virial.size(), 9u);
+  list.nprocs = 2;
+  deepmd_test::expect_error(evaluate, "failed to load");
+  deepmd_test::expect_error(evaluate, "failed to load");
+  list.nprocs = 1;
+  evaluate().check(reference);
+}
 }  // namespace
 
 // The local-mapping model cannot exchange features across domains. A rank
@@ -75,17 +87,12 @@ TEST(TestPotentialModelCommunication, corrupt_exchange_program) {
   PeriodicNeighbors<double> input(model.cutoff());
   NeighborRows rows(std::move(input.neighbors));
   auto list = rows.view(input.mapping.data());
-  double energy;
-  std::vector<double> force, virial;
-  const auto evaluate = [&] {
-    model.compute(energy, force, virial, input.coord, input.types,
+  check_exchange_failure(list, [&] {
+    SpinOutput<double> out;
+    model.compute(out.energy, out.force, out.virial, input.coord, input.types,
                   deeppot_box(), input.nall - input.nloc, list, 0);
-  };
-  ASSERT_NO_THROW(evaluate());
-  EXPECT_EQ(force.size(), input.coord.size());
-  EXPECT_EQ(virial.size(), 9u);
-  list.nprocs = 2;
-  deepmd_test::expect_error(evaluate, "failed to load");
+    return out;
+  });
 }
 
 TEST(TestVirtualSpinModelCommunication, corrupt_exchange_program) {
@@ -95,15 +102,12 @@ TEST(TestVirtualSpinModelCommunication, corrupt_exchange_program) {
   const std::vector<double> aparam(frame.types.size(), 1.);
   NeighborRows rows(full_neighbors(frame.types.size()));
   auto list = rows.view();
-  double energy;
-  std::vector<double> force, magnetic, virial;
-  const auto evaluate = [&] {
-    model.compute(energy, force, magnetic, virial, frame.coord, frame.spin,
-                  frame.types, {}, 0, list, 0, {}, aparam);
-  };
-  ASSERT_NO_THROW(evaluate());
-  list.nprocs = 2;
-  deepmd_test::expect_error(evaluate, "failed to load");
+  check_exchange_failure(list, [&] {
+    SpinOutput<double> out;
+    model.compute(out.energy, out.force, out.magnetic, out.virial, frame.coord,
+                  frame.spin, frame.types, {}, 0, list, 0, {}, aparam);
+    return out;
+  });
 }
 
 TEST(TestPotentialModelCommunication,

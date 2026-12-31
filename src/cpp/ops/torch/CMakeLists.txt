@@ -9,8 +9,9 @@ add_library(deepmd_op_pt MODULE tabulation/ops.cc
                                 workspace/cpu/allocator_policy.cc)
 deepmd_target_defaults(deepmd_op_pt OPENMP MPI)
 target_include_directories(
-  deepmd_op_pt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
-                       "${DEEPMD_CPP_SOURCE_DIR}/ops/core")
+  deepmd_op_pt
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/workspace"
+          "${DEEPMD_CPP_SOURCE_DIR}/ops/core")
 target_link_libraries(deepmd_op_pt PRIVATE ${TORCH_LIBRARIES} ${LIB_DEEPMD})
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

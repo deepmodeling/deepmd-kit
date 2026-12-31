@@ -95,8 +95,8 @@ TEST(DeepPotModelDevi, frame_and_atom_parameters) {
 }
 
 TEST(DeepSpinModelDevi, model_order_and_atomic_virials) {
-  deepmd_test::check_spin_ensemble<deepmd::DeepSpin, deepmd::DeepSpinModelDevi>(
-      1e-6, 1e-1);
+  deepmd_test::check_spin_ensemble<deepmd::DeepSpin,
+                                   deepmd::DeepSpinModelDevi>();
 }
 
 TEST(DeepPotModelDevi, base_assignment_tracks_members_and_rejects_mismatch) {
@@ -126,6 +126,9 @@ TEST(DeepPotModelDevi, base_assignment_tracks_members_and_rejects_mismatch) {
 
   deepmd::DeepPotModelDevi empty;
   static_cast<deepmd::DeepBaseModelDevi&>(target) = empty;
+  EXPECT_THROW(target.set_charge_spin({1., 2.}), deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::DeepSpinModelDevi().set_charge_spin({1., 2.}),
+               deepmd::deepmd_exception);
   EXPECT_EQ(target.dim_chg_spin(), 0);
   EXPECT_FALSE(target.has_long_range());
   EXPECT_THROW(target.compute(ener, force, virial, frame.coord, frame.types,
