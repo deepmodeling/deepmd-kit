@@ -46,11 +46,11 @@ MAE and RMSE have the units of the labels. R² measures the fraction of
 variance explained and can be negative. This small split checks the
 workflow only.
 
-The `.pth` bundle stores the fitted scikit-learn estimator and a reference
-to its source checkpoint. Keep the source weights unchanged. This bundle
-resolves `adapt-source-2.pt` relative to the working directory. Run
-predictions from the same directory, or pass an absolute checkpoint path
-when fitting. Load only trusted bundles, since deserialization can execute
+The `.pth` bundle stores the estimator, the resolved absolute path of the
+source checkpoint and its SHA-256 digest. Keep that checkpoint in place.
+If you fit using a symlink, the predictor keeps using the original target
+when the link moves. Older bundles without a digest cannot verify the
+weights. Load only trusted bundles, since deserialization can execute
 Python code.
 
 Evaluate the forest in Python. The separate `mean+std` extraction doubles
@@ -97,8 +97,9 @@ this estimate.
 descriptor fixed. Choose `finetune` to update both. Supply separate
 validation systems and use a fresh `output_dir` for each experiment. These
 two strategies reuse a matching numbered checkpoint when its step reaches
-or exceeds `max_steps`. Check the source task, property, element order and
-dataset before reusing a directory. A larger step limit starts a fresh
+or exceeds `max_steps`. Reuse requires the same model, source task,
+training and validation paths, loss and learning schedule. Keep the
+contents of these datasets unchanged. A larger step limit starts a fresh
 fit from the source.
 
 ```python
@@ -172,12 +173,13 @@ Energy evaluation compares total energies in eV.
 
 ## Check generalization across systems
 
-Keep related structures in the same fold. Assign each system to one
-group, including when input globs overlap. For a hierarchy such as
+Keep related structures in the same fold. Use nonoverlapping globs.
+Repeated systems stay in one fold but count once per occurrence.
+For a hierarchy such as
 `data/CH4/run_1` and `data/CH4/run_2`, the default `formula` grouping uses
 the parent directory name. For independent molecules in a flat directory,
 select `system` or pass `group_by=None` to `cross_validate`. Here the three
-molecules excluded from source training form independent groups.
+molecules excluded from source training form separate groups.
 
 ```sh
 dpa-adapt cv --pretrained adapt-source-2.pt --predictor rf \
@@ -185,7 +187,10 @@ dpa-adapt cv --pretrained adapt-source-2.pt --predictor rf \
 ```
 
 Cross-validation fits a fresh scikit-learn regressor per fold and keeps
-each group in one fold. The CLI defaults to `--granularity composition`.
+each group in one fold. Without a split manifest, folds follow sorted
+group names. The seed controls the regressor.
+
+The CLI defaults to `--granularity composition`.
 It averages features and scalar labels over the frames of each group
 before fitting and scoring. Python's `cross_validate` defaults to
 `granularity="frame"` and fits and scores individual frames. Choose the

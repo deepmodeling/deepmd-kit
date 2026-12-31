@@ -134,6 +134,7 @@ class FittedRegressor:
         with ExitStack() as cleanup:
             cleanup.callback(extractor.close)
             values, width = regression_targets(systems, target_key, labels)
+            extractor.bind_checkpoint()
             features = regression_features(
                 extractor.extract(systems), systems, fparam_dim
             )
@@ -171,13 +172,16 @@ class FittedRegressor:
                 "The predictor bundle has no pooling method. "
                 "Save the fitted model again with freeze()."
             )
+        extractor = DescriptorExtractor(
+            bundle["pretrained"],
+            bundle.get("model_branch"),
+            bundle["pooling"],
+            bundle["type_map"],
+        )
+        if digest := bundle.get("checkpoint_digest"):
+            extractor.bind_checkpoint(digest)
         return cls(
-            DescriptorExtractor(
-                bundle["pretrained"],
-                bundle.get("model_branch"),
-                bundle["pooling"],
-                bundle["type_map"],
-            ),
+            extractor,
             bundle["predictor"],
             bundle["target_key"],
             bundle["task_dim"],
@@ -190,25 +194,31 @@ class FittedRegressor:
         """Persist the fitted feature layout together with the estimator."""
         import torch
 
+        from deepmd.dpmodel.serialization import (
+            staged_model_path,
+        )
+
         validate_predictor_path(path)
+        if self.extractor.checkpoint_digest is not None:
+            self.extractor.bind_checkpoint(self.extractor.checkpoint_digest)
         check_output_paths([path], [self.extractor.pretrained])
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "format_version": 1,
-                "pretrained": self.extractor.pretrained,
-                "model_branch": self.extractor.model_branch,
-                "pooling": self.extractor.pooling,
-                "type_map": self.extractor.type_map,
-                "predictor": self.predictor,
-                "target_key": self.target_key,
-                "task_dim": self.task_dim,
-                "predictor_type": self.predictor_type,
-                "condition_manager": self.condition_manager,
-                "fparam_dim": self.fparam_dim,
-            },
-            path,
-        )
+        bundle = {
+            "format_version": 1,
+            "pretrained": self.extractor.pretrained,
+            "checkpoint_digest": self.extractor.checkpoint_digest,
+            "model_branch": self.extractor.model_branch,
+            "pooling": self.extractor.pooling,
+            "type_map": self.extractor.type_map,
+            "predictor": self.predictor,
+            "target_key": self.target_key,
+            "task_dim": self.task_dim,
+            "predictor_type": self.predictor_type,
+            "condition_manager": self.condition_manager,
+            "fparam_dim": self.fparam_dim,
+        }
+        with staged_model_path(path) as staged:
+            torch.save(bundle, staged)
         logging.getLogger(__name__).info("Saved predictor bundle to %s.", path)
         return path
 

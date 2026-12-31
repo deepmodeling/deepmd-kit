@@ -7,6 +7,7 @@ from __future__ import (
 
 import copy
 import json
+import tempfile
 from dataclasses import (
     dataclass,
 )
@@ -38,6 +39,7 @@ from deepmd.dpmodel.elements.type_map import (
 )
 from deepmd.files import (
     check_output_paths,
+    publish_dataset,
 )
 from deepmd.pretrained import (
     resolve_model_path,
@@ -264,7 +266,7 @@ def train_model(
         for name, group in _SYSTEM_MANIFESTS.items():
             records[directory / name] = "\n".join(training[group]["systems"]) + "\n"
 
-    # These records are written before the training workflow checks its own outputs.
+    # Reserve the provenance files before any training output is written.
     store = checkpoint_store(str(directory))
     check_checkpoint_conflicts(list(records), [store])
     protected = [store.alias, directory / "checkpoint", Path(training["disp_file"])]
@@ -281,11 +283,18 @@ def train_model(
         records, chain(protected, system_files(systems, outputs=records))
     )
     directory.mkdir(parents=True, exist_ok=True)
-    for path, text in records.items():
-        path.write_text(text)
-    train_from_config(
-        config,
-        source,
-        preserve_descriptor_task=preserve_descriptor_task,
-        input_file=str(input_path),
-    )
+    with tempfile.TemporaryDirectory(dir=directory) as workspace:
+        staged = {}
+        for path, text in records.items():
+            if path.exists() and not path.is_file():
+                raise ValueError(f"Expected a file destination for {path}.")
+            target = Path(workspace) / path.name
+            target.write_text(text)
+            staged[path] = target
+        train_from_config(
+            config,
+            source,
+            preserve_descriptor_task=preserve_descriptor_task,
+            input_file=str(input_path),
+        )
+        publish_dataset(staged, directory)

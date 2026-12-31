@@ -25,6 +25,8 @@ from dpa_adapt.data.smiles import (
     is_molecular_table,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def test_csv_headers(tmp_path: Path) -> None:
     table = tmp_path / "data.csv"

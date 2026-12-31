@@ -21,6 +21,8 @@ from .systems import (
     write_system,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def test_structure_only_no_issues(tmp_path: Path) -> None:
     (system,) = load_data(write_system(tmp_path / "sys"))
@@ -29,9 +31,19 @@ def test_structure_only_no_issues(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("key", "value"), [("forces", np.inf), ("cells", np.nan)])
 def test_non_finite_values(tmp_path: Path, key: str, value: float) -> None:
-    (system,) = load_data(write_system(tmp_path / "sys"))
-    system.data[key] = np.full((3, 2 if key == "forces" else 3, 3), value)
-    (issue,) = check_data(system)
+    from shutil import (
+        copytree,
+    )
+
+    name, width = ("force", 6) if key == "forces" else ("box", 9)
+    path = write_system(tmp_path / "sys")
+    second = copytree(path / "set.000", path / "set.001")
+    np.save(
+        path / "set.000" / f"{name}.npy", np.tile(np.eye(3).ravel()[:width], (3, 1))
+    )
+    np.save(second / f"{name}.npy", np.full((3, width), value))
+    (issue,) = check_data(load_data(path))
+    assert issue.set_dir == "set.001"
     assert issue.severity == "error"
     assert issue.file == key
     assert "non-finite" in issue.description
@@ -58,6 +70,10 @@ def test_mixed_energy_counts(tmp_path: Path) -> None:
     assert empty.severity == "error" and "no real atoms" in empty.description
     assert warning.severity == "warning" and "frame 1" in warning.description
     assert "1500.0 eV/atom" in warning.description
+    for types in ([[0, -2]], [[2, 0]], [[0.5, 1]], [[1]]):
+        system.data["real_atom_types"] = np.tile(types, (3, 1))
+        (invalid,) = check_data(system)
+        assert invalid.severity == "error" and "real_atom_types" in invalid.description
 
 
 def test_box_det_tolerance(tmp_path: Path) -> None:

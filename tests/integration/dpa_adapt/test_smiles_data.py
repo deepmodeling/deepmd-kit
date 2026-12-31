@@ -21,6 +21,8 @@ from dpa_adapt.data.smiles import (
     records_from_direct_data,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def test_records_from_direct_data() -> None:
     records, rows = records_from_direct_data(
@@ -33,6 +35,10 @@ def test_records_from_direct_data() -> None:
     assert records[0][0] == ["O", "H", "H"]
     assert records[0][2] == 1.5
     assert rows == [{"sample_id": 0, "target": 1.5}]
+    with pytest.raises(ValueError, match="finite coordinates at row 0"):
+        records_from_direct_data(
+            {"atoms": [["C"]], "coordinates": [[[np.nan, 0.0, 0.0]]], "target": [0]}
+        )
     with pytest.raises(ValueError, match="finite target at row 0"):
         records_from_direct_data(
             {"atoms": [["C"]], "coordinates": [np.zeros((1, 3))], "target": [np.inf]}

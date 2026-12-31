@@ -5,9 +5,13 @@ from __future__ import (
     annotations,
 )
 
+import hashlib
 import logging
 from contextlib import (
     closing,
+)
+from pathlib import (
+    Path,
 )
 from typing import (
     TYPE_CHECKING,
@@ -37,14 +41,11 @@ from dpa_adapt.data.loader import (
     system_inputs,
 )
 from dpa_adapt.data.type_map import (
+    data_type_map,
     remap_atom_types,
 )
 
 if TYPE_CHECKING:
-    from pathlib import (
-        Path,
-    )
-
     import dpdata
 
     from deepmd.infer import (
@@ -74,6 +75,26 @@ class DescriptorExtractor:
         self.type_map = list(type_map) if type_map is not None else None
         self._model: DeepEval | None = None
         self._key: str | None = None
+        self.checkpoint_digest: str | None = None
+
+    def bind_checkpoint(self, expected: str | None = None) -> str:
+        """Pin a fitted predictor to its resolved backbone and verify its contents."""
+        if self.checkpoint_digest is None:
+            self.pretrained = str(Path(self.pretrained).resolve(strict=True))
+        key = descriptor_key(
+            self.pretrained, self.model_branch, self.pooling, self.type_map
+        )
+        if self.checkpoint_digest is not None and self._key == key:
+            return key
+        with open(self.pretrained, "rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if expected is not None and digest != expected:
+            raise DPADataError(
+                f"Checkpoint {self.pretrained} differs from the predictor's fitted backbone."
+            )
+        self.checkpoint_digest = digest
+        self._key = key
+        return key
 
     def close(self) -> None:
         if self._model is not None:
@@ -89,7 +110,9 @@ class DescriptorExtractor:
             self._model = DeepEval(self.pretrained, head=self.model_branch)
         model = self._model
         coords, boxes, local = system_inputs(system)
-        types = remap_atom_types(local, system, model.get_type_map(), self.type_map)
+        types = remap_atom_types(
+            local, data_type_map(system), model.get_type_map(), self.type_map
+        )
         features = []
         for frames, conditions in _descriptor_conditions(system, model):
             species = types[frames] if types.ndim == 2 else types
@@ -105,10 +128,13 @@ class DescriptorExtractor:
                 valid = np.broadcast_to(species >= 0, descriptor.shape[:2])
                 if not valid.any(axis=1).all():
                     raise DPADataError("Each frame must contain a real atom.")
-                for row, mask in zip(descriptor, valid, strict=True):
-                    features.append(self._pool(row[None, mask]))
+                features.extend(
+                    self._pool(row[None, mask])
+                    for row, mask in zip(descriptor, valid, strict=True)
+                )
             else:
                 features.append(self._pool(descriptor))
+            del descriptor
         return features[0] if len(features) == 1 else np.concatenate(features)
 
     def _pool(self, descriptor: np.ndarray) -> np.ndarray:
@@ -130,6 +156,8 @@ class DescriptorExtractor:
         return np.concatenate(parts, axis=-1)
 
     def _cache_key(self) -> str:
+        if self.checkpoint_digest is not None:
+            return self.bind_checkpoint(self.checkpoint_digest)
         key = descriptor_key(
             self.pretrained, self.model_branch, self.pooling, self.type_map
         )
@@ -177,6 +205,8 @@ class DescriptorExtractor:
             try:
                 key = self._cache_key()
             except OSError as exc:
+                if self.checkpoint_digest is not None:
+                    raise
                 _LOG.debug("Cannot identify the descriptor checkpoint: %s", exc)
         features = [
             self._cached(system, descriptor_path(system, key))

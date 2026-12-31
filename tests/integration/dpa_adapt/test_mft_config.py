@@ -269,6 +269,10 @@ def test_auxiliary_potential(
         assert aux_references() == [None, 0.5]
         tuner.fitting_net_params["atom_ener"] = [None, 0.0]
         assert aux_references() == [None, 0.0]
+        tuner.fitting_net_params = None
+        refs = tuner.fitting_net_params.pop("atom_ener")
+        tuner.fitting_net_params.setdefault("atom_ener", refs)
+        assert aux_references() == [None, 0.0]
         tuner.type_map = ["H"]
         tuner.fitting_net_params = None
         with pytest.raises(ValueError, match=r"atom_ener.*zero descriptor"):
@@ -318,7 +322,10 @@ def test_explicit_fitting_net_params_skip_checkpoint() -> None:
 
 def test_read_auxiliary_fitting_net(pretrained: str) -> None:
     tuner = MFTFineTuner(pretrained, aux_branch="source", property_name="gap")
-    assert tuner.fitting_net_params["neuron"] == [16, 16]
+    first = MFTFineTuner(pretrained, aux_branch="first", property_name="gap")
+    for key in ("numb_fparam", "numb_aparam"):
+        assert first.fitting_net_params[key] == 1
+        assert tuner.fitting_net_params.get(key, 0) == 0
 
     invalid = MFTFineTuner(pretrained, aux_branch="missing", property_name="gap")
     with pytest.raises(ValueError, match=r"missing.*first.*selected"):

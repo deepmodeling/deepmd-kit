@@ -9,6 +9,7 @@ import glob as _glob
 import json
 import logging
 import os
+import shutil
 import tempfile
 from itertools import (
     chain,
@@ -37,6 +38,8 @@ from dpa_adapt.data.errors import (
     DPADataError,
 )
 from dpa_adapt.data.loader import (
+    _frame_column,
+    _npy_types,
     _set_nframes,
     read_system,
 )
@@ -44,6 +47,9 @@ from dpa_adapt.data.smiles import (
     _molecular_rows,
     is_molecular_table,
     smiles_to_npy,
+)
+from dpa_adapt.data.type_map import (
+    remap_atom_types,
 )
 from dpa_adapt.data.validate import (
     check_data,
@@ -112,7 +118,8 @@ def convert(
     without SMILES, set ``fmt="smiles"`` and ``mol_dir`` to use existing
     structures. The result includes the training and validation systems.
 
-    Other inputs are read with dpdata. For a glob, mirror the input tree
+    A DeePMD NPY system retains its sets and array columns. Other structure
+    formats are read with dpdata. For a glob, mirror the input tree
     under ``output_dir`` and record each match in ``manifest.json``. Files
     in one directory must have distinct stems because both ``a.xyz`` and
     ``a.sdf`` map to ``a/``. The returned dictionary identifies the method
@@ -318,8 +325,9 @@ def _structure_entries(stage: Path, output: Path) -> dict[Path, Path | None]:
         ):
             raise FileExistsError(f"Refusing to replace a non-system set at {path}.")
         entries[path] = None
-    if (output / "nopbc").is_file():
-        entries[output / "nopbc"] = None
+    for name in ("nopbc", "type_map.raw"):
+        if (output / name).is_file():
+            entries[output / name] = None
     for path in stage.iterdir():
         target = output / path.name
         if target.exists() and target.is_dir() != path.is_dir():
@@ -358,6 +366,44 @@ def _check_structure_outputs(
         )
 
 
+def _copy_npy(source: Path, stage: Path, type_map: list[str] | None) -> None:
+    """Preserve set boundaries, array precision, conditions and arbitrary labels."""
+    names, static = _npy_types(source)
+    stage.mkdir()
+    if (source / "nopbc").is_file():
+        shutil.copyfile(source / "nopbc", stage / "nopbc")
+    if type_map is None:
+        shutil.copyfile(source / "type.raw", stage / "type.raw")
+        if names:
+            shutil.copyfile(source / "type_map.raw", stage / "type_map.raw")
+    else:
+        if (
+            not type_map
+            or len(set(type_map)) != len(type_map)
+            or any(name.split() != [name] for name in type_map)
+        ):
+            raise DPADataError(f"Expected distinct element names, got {type_map}.")
+        (stage / "type_map.raw").write_text("\n".join(type_map) + "\n")
+        types = remap_atom_types(static, names, type_map)
+        np.savetxt(stage / "type.raw", types, fmt="%d")
+    folders = sorted(source.glob("set.*"))
+    if not folders:
+        raise DPADataError(f"No set.* directories in {source}.")
+    for folder in folders:
+        output = stage / folder.name
+        output.mkdir()
+        count = _set_nframes(folder)
+        if count is None:
+            raise DPADataError(f"Missing coordinates in {folder}.")
+        for path in folder.glob("*.npy"):
+            values = _frame_column(path, count)
+            if path.name == "real_atom_types.npy" and type_map is not None:
+                types = remap_atom_types(values, names, type_map)
+                np.save(output / path.name, types)
+            else:
+                shutil.copyfile(path, output / path.name)
+
+
 def _write_structure(
     source: Path,
     stage: Path,
@@ -367,8 +413,13 @@ def _write_structure(
     strict: bool,
 ) -> None:
     """Validate the complete on-disk system before changing any output."""
-    system = read_system(str(source), fmt, type_map)
-    system.to("deepmd/npy", str(stage))
+    if fmt.lower() in {"deepmd/npy", "deepmd/comp"} or (
+        fmt == "auto" and (source / "type.raw").is_file() and any(source.glob("set.*"))
+    ):
+        _copy_npy(source, stage, type_map)
+    else:
+        system = read_system(str(source), fmt, type_map)
+        system.to("deepmd/npy", str(stage))
     if validate:
         loaded = read_system(str(stage), "deepmd/npy")
         for issue in check_data(loaded, strict=strict):
@@ -520,5 +571,12 @@ def attach_labels(
     ]
     inputs = system_files(map(str, sys_dirs))
     check_output_paths(paths, (path for path in inputs if path.name != f"{key}.npy"))
-    for path, array in zip(paths, arrays, strict=True):
-        np.save(path, array)
+    with tempfile.TemporaryDirectory(dir=data) as tmp:
+        entries = {}
+        for index, (path, array) in enumerate(zip(paths, arrays, strict=True)):
+            if path.exists() and not path.is_file():
+                raise ValueError(f"Label destination must be a file: {path}.")
+            staged = Path(tmp) / f"{index}.npy"
+            np.save(staged, array)
+            entries[path] = staged
+        publish_dataset(entries, data)

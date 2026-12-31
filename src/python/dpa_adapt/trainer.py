@@ -32,7 +32,6 @@ from dpa_adapt.evaluation import (
     NeuralTask,
 )
 from dpa_adapt.training import (
-    TRAINING_INPUT,
     TrainingSchedule,
     adaptation_inputs,
     checkpoint_store,
@@ -119,16 +118,30 @@ def _check_checkpoint(path: Path, step: int, config: dict) -> None:
             f"Checkpoint {path} does not match step {step}, the requested "
             "property head or the element order. Choose a fresh output_dir."
         )
-    input_path = path.parent / TRAINING_INPUT
-    if input_path.is_file():
-        previous = json.loads(input_path.read_text())
-        if previous.get("model") != expected or any(
-            previous.get("training", {}).get(group) != config["training"][group]
-            for group in ("training_data", "validation_data")
-        ):
-            raise ValueError(
-                f"Model or dataset differs from {input_path}. Choose a fresh output_dir."
-            )
+    if (
+        model.get("info", {}).get("adaptation_run")
+        != expected["info"]["adaptation_run"]
+    ):
+        raise ValueError(
+            f"Checkpoint {path} does not identify the same model, data, loss and "
+            "learning schedule. Choose a fresh output_dir."
+        )
+
+
+def _run_identity(config: dict) -> str:
+    """Bind checkpoint reuse to the training inputs independently of output cadence."""
+    training = {
+        key: value
+        for key, value in config["training"].items()
+        if key not in {"numb_steps", "disp_freq", "save_freq", "disp_file", "save_ckpt"}
+    }
+    for group in ("training_data", "validation_data"):
+        training[group] = {
+            **training[group],
+            "systems": [os.path.realpath(path) for path in training[group]["systems"]],
+        }
+    request = {**config, "training": training}
+    return hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
 
 
 class DPATrainer(TrainingSchedule):
@@ -331,6 +344,8 @@ class DPATrainer(TrainingSchedule):
                     "revision": hashlib.sha256(revision).hexdigest(),
                 }
             }
+        run = _run_identity(config)
+        config["model"].setdefault("info", {})["adaptation_run"] = run
         latest, step = checkpoint_store(self.output_dir).latest()
         if latest is not None and step >= self.max_steps:
             _check_checkpoint(latest, step, config)

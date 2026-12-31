@@ -12,6 +12,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.fields import (
+    validate_atom_types,
+)
 from deepmd.dpmodel.elements.type_map import (
     type_indices,
 )
@@ -60,6 +63,24 @@ def data_type_map(system: dpdata.System) -> list[str]:
     return [] if all(str(name).startswith("Type_") for name in names) else names
 
 
+def system_types(system: dpdata.System) -> np.ndarray:
+    """Validate both type axes before using the species for selection or counting."""
+    data = system.data
+    frames, atoms, _ = data["coords"].shape
+
+    def checked(key: str, shape: tuple[int, ...], names: list[str]) -> np.ndarray:
+        types = np.asarray(data.get(key))
+        if types.shape != shape:
+            raise ValueError(f"{key} has shape {types.shape}, expected {shape}.")
+        validate_atom_types(types, key, len(names) if names else None, dtype=np.int64)
+        return types.astype(np.int64, copy=False)
+
+    static = checked("atom_types", (atoms,), data.get("atom_names", []))
+    if "real_atom_types" in data:
+        return checked("real_atom_types", (frames, atoms), data_type_map(system))
+    return static
+
+
 def _element_indices(
     checkpoint: list[str],
     names: list[str],
@@ -70,35 +91,32 @@ def _element_indices(
     missing = [name for name, i in zip(names, indices, strict=True) if i < 0]
     if missing:
         raise error(
-            f"Element(s) in {label} not supported by this checkpoint: {missing}. "
-            f"Checkpoint type_map: {checkpoint}."
+            f"Element(s) in {label} not supported by the target type map "
+            f"{checkpoint}: {missing}."
         )
     return indices
 
 
 def remap_atom_types(
     atom_types: np.ndarray,
-    system: dpdata.System,
+    names: list[str],
     checkpoint: list[str],
     type_map: list[str] | None = None,
 ) -> np.ndarray:
     """Map the system's species into checkpoint order, preserving atom order."""
     if not checkpoint:
         return atom_types
-    names = data_type_map(system)
     indices = []
     if type_map:
         indices = _element_indices(checkpoint, type_map, "type_map", DPADataError)
     if names:
         indices = _element_indices(checkpoint, names, "atom_names", DPADataError)
     size = len(indices or checkpoint)
-    if atom_types.size and int(atom_types.max()) >= size:
-        raise DPADataError(
-            f"Atom type index {int(atom_types.max())} is out of range for "
-            f"a type map of size {size}. Check type_map and atom_types."
-        )
-    if np.any(atom_types < -1):
-        raise DPADataError("Only -1 may denote a virtual atom in mixed-type data.")
+    try:
+        validate_atom_types(atom_types, "Atom types", size, dtype=np.int64)
+    except ValueError as exc:
+        raise DPADataError(f"Atom type index out of range or invalid. {exc}") from exc
+    atom_types = atom_types.astype(np.int64, copy=False)
     if not indices:
         return atom_types
     # A final sentinel preserves virtual atoms under NumPy's negative indexing.

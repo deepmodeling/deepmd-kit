@@ -269,8 +269,9 @@ class DPAFineTuner:
             Required for ``frozen_head`` and ``finetune``, optional for joint
             training, and ignored by ``frozen_sklearn``.
         type_map : list[str], optional
-            Element symbols.  Auto-inferred from the checkpoint and data
-            ``type_map.raw`` when not provided.
+            Neural training uses the selected task's element order by default.
+            Fixed descriptors use the system's element names when supplied
+            and this order for unnamed types.
         target_key : str or list[str], optional
             (frozen_sklearn) Label key, e.g. ``"energy"``.
         labels : np.ndarray, optional

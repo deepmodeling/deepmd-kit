@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Descriptor identity, invalidation and reuse across adaptation workflows."""
 
-import hashlib
-import json
 import os
 import subprocess
 import sys
@@ -21,12 +19,12 @@ from dpa_adapt import (
     DPAPredictor,
     extract_descriptors,
 )
+from dpa_adapt.data import (
+    DPADataError,
+)
 from dpa_adapt.data.desc_cache import (
-    _cache_dir,
-    _system_fingerprint,
     descriptor_key,
     descriptor_path,
-    save_descriptors,
 )
 from dpa_adapt.data.loader import (
     load_data,
@@ -38,6 +36,8 @@ from dpa_adapt.descriptors import (
 from .systems import (
     write_system,
 )
+
+pytestmark = pytest.mark.cpu_ci
 
 
 @pytest.mark.parametrize(
@@ -113,7 +113,7 @@ def test_shared_cache(
     second.data["coords"][0, 1, 0] += 0.5
     updated = cache_descriptors([first, second], source)
     assert updated[0] == paths[0] and updated[1] != paths[1]
-    assert updated[1].is_file()
+    assert not np.array_equal(np.load(updated[1]), expected[2:])
     descriptor_session.assert_called_once()
     descriptor_session.return_value.eval_descriptor.assert_called_once()
 
@@ -124,41 +124,33 @@ def test_shared_cache(
     np.testing.assert_array_equal(np.load(repaired[0]), expected[:2])
     descriptor_session.return_value.eval_descriptor.assert_called_once()
 
+    checkpoint.write_bytes(b"replacement")
+    with pytest.raises(DPADataError, match="backbone"):
+        tuner.predict([first])
+    with pytest.raises(DPADataError, match="backbone"):
+        DPAPredictor(bundle)
+
 
 def test_descriptor_cache_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, descriptor_session: Mock
 ) -> None:
-    """A v1 descriptor with the correct shape must not supply a current row."""
+    """The feature layout identifies the cached descriptor version."""
+    from dpa_adapt.data import (
+        desc_cache,
+    )
+
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     (system,) = load_data(write_system(tmp_path / "sys"))
     checkpoint = tmp_path / "source.pt"
     checkpoint.touch()
     source = str(checkpoint)
-    stale = np.full((3, 8), -1.0)
-
-    # Populate the exact legacy v1 layout and key format on disk.
-    resolved = checkpoint.resolve()
-    stat = resolved.stat()
-    revision = (
-        stat.st_dev,
-        stat.st_ino,
-        stat.st_size,
-        stat.st_mtime_ns,
-        stat.st_ctime_ns,
-    )
-    v1_key = json.dumps((str(resolved), revision, None, "descriptor", "mean", ()))
-    v1_fp = hashlib.sha1(
-        f"{_system_fingerprint(system)}|{v1_key}".encode()
-    ).hexdigest()[:16]
-    v1_path = _cache_dir() / "per_system" / f"{v1_fp}.npy"
-    save_descriptors(v1_path, stale)
-
-    fresh = extract_descriptors(system, source)
+    original = cache_descriptors([system], source)
+    assert cache_descriptors([system], source) == original
     descriptor_session.assert_called_once()
-    assert np.all(fresh != stale)
     descriptor_session.reset_mock()
-    np.testing.assert_array_equal(extract_descriptors(system, source), fresh)
-    descriptor_session.assert_not_called()
+    monkeypatch.setattr(desc_cache, "CACHE_VERSION", desc_cache.CACHE_VERSION + 1)
+    assert cache_descriptors([system], source) != original
+    descriptor_session.assert_called_once()
 
 
 def test_cache_modules_do_not_import_torch() -> None:

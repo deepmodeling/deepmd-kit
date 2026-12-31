@@ -1,9 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Tests for type_map validation and local→global atom-type remapping."""
 
+from pathlib import (
+    Path,
+)
+
 import numpy as np
 import pytest
 
+from dpa_adapt.data import (
+    convert,
+)
 from dpa_adapt.data.errors import (
     DPADataError,
 )
@@ -13,62 +20,56 @@ from dpa_adapt.data.loader import (
 from dpa_adapt.data.type_map import (
     data_type_map,
     remap_atom_types,
+    system_types,
+)
+
+from .systems import (
+    write_system,
 )
 
 PERIODIC_PREFIX_9 = ["H", "He", "Li", "Be", "B", "C", "N", "O", "F"]
 
 
-def _make_system(tmp_path, name, type_indices, type_map):
-    """Create a minimal deepmd/npy system and load it via dpdata."""
-    root = tmp_path / name
-    root.mkdir(parents=True, exist_ok=True)
-    n_atoms = len(type_indices)
-    (root / "type.raw").write_text("\n".join(str(i) for i in type_indices) + "\n")
-    if type_map is not None:
-        (root / "type_map.raw").write_text("\n".join(type_map) + "\n")
-    sd = root / "set.000"
-    sd.mkdir(exist_ok=True)
-    np.save(sd / "coord.npy", np.zeros((1, n_atoms * 3)))
-    np.save(sd / "box.npy", np.eye(3).reshape(1, 9))
-    return load_data(str(root))[0]
+pytestmark = pytest.mark.cpu_ci
 
 
-@pytest.mark.parametrize(
-    ("names", "atoms", "expected"),
-    [
-        (["H", "C", "N", "O", "F"], [0, 1, 2, 3, 4], [0, 5, 6, 7, 8]),
-        (["O", "H"], [0, 1, 0], [7, 0, 7]),
-    ],
-)
-def test_remap_by_element(tmp_path, names, atoms, expected):
-    system = _make_system(tmp_path, "system", atoms, names)
-    assert data_type_map(system) == names
-    actual = remap_atom_types(
-        np.array(atoms), system, PERIODIC_PREFIX_9, ["H", "C", "N", "O", "F"]
-    )
-    np.testing.assert_array_equal(actual, expected)
+def test_named_and_unnamed_species(tmp_path: Path) -> None:
+    root = write_system(tmp_path / "system", elements=("O", "H"))
+    (system,) = load_data(root)
+    names = data_type_map(system)
+    types = np.array([0, 1, -1])
+    assert names == ["O", "H"]
+    actual = remap_atom_types(types, names, PERIODIC_PREFIX_9, ["C", "F"])
+    np.testing.assert_array_equal(actual, [7, 0, -1])
 
-
-def test_no_type_map(tmp_path):
-    system = _make_system(tmp_path, "system", [0, 1], None)
-    assert data_type_map(system) == []
-    types = np.array([0, 1])
+    (root / "type.raw").write_text("0\n-1\n")
+    output = tmp_path / "reordered"
+    convert(str(root), str(output), fmt="deepmd/npy", type_map=["H", "O"], strict=True)
+    np.testing.assert_array_equal(np.loadtxt(output / "type.raw"), [1, -1])
+    (padded,) = load_data(output)
     np.testing.assert_array_equal(
-        remap_atom_types(types, system, PERIODIC_PREFIX_9), types
+        system_types(padded), np.tile([1, -1], (len(padded), 1))
+    )
+
+    (root / "type_map.raw").unlink()
+    (system,) = load_data(root)
+    names = data_type_map(system)
+    assert names == []
+    np.testing.assert_array_equal(
+        remap_atom_types(types, names, PERIODIC_PREFIX_9), types
     )
     np.testing.assert_array_equal(
-        remap_atom_types(types, system, PERIODIC_PREFIX_9, ["C", "F"]), [5, 8]
+        remap_atom_types(types, names, PERIODIC_PREFIX_9, ["C", "F"]), [5, 8, -1]
     )
     with pytest.raises(DPADataError, match="out of range"):
-        remap_atom_types(np.array([0, 42]), system, PERIODIC_PREFIX_9)
+        remap_atom_types(np.array([0, 42]), names, PERIODIC_PREFIX_9)
 
 
 @pytest.mark.parametrize(
     ("names", "supplied"), [(["H", "Xx"], None), (["H", "O"], ["H", "C", "Xx"])]
 )
-def test_unsupported_element(tmp_path, names, supplied):
-    system = _make_system(tmp_path, "system", [0, 1], names)
+def test_unsupported_element(names: list[str], supplied: list[str] | None) -> None:
     atoms = np.array([0, 1])
     with pytest.raises(DPADataError, match=r"not supported.*Xx"):
-        remap_atom_types(atoms, system, PERIODIC_PREFIX_9, supplied)
-    np.testing.assert_array_equal(remap_atom_types(atoms, system, [], supplied), atoms)
+        remap_atom_types(atoms, names, PERIODIC_PREFIX_9, supplied)
+    np.testing.assert_array_equal(remap_atom_types(atoms, names, [], supplied), atoms)

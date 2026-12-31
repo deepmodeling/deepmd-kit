@@ -29,6 +29,7 @@ from deepmd.evaluation.metrics import (
 )
 from dpa_adapt.data.loader import (
     _get_source,
+    frame_parameters,
     load_labels,
 )
 from dpa_adapt.evaluation import (
@@ -140,12 +141,26 @@ def _fold_reader(
     """Pool compositions once or read frame descriptors on demand."""
     from dpa_adapt.descriptors import (
         cache_descriptors,
-        regression_features,
     )
 
+    targets = []
     for index, system in enumerate(systems):
         if not len(system):
             raise ValueError(f"System {_get_source(system) or index} has no frames.")
+        labels = load_labels([system], label_key)
+        if labels.ndim != 1:
+            raise ValueError(
+                f"Cross-validation requires one scalar per frame for {label_key!r}, got {labels.shape}."
+            )
+        labels = labels.astype(np.float64, copy=False)
+        invalid = ~np.isfinite(labels)
+        if invalid.any():
+            raise ValueError(
+                f"Non-finite {label_key!r} in {_get_source(system) or index} "
+                f"at frame {invalid.argmax()}."
+            )
+        targets.append(labels)
+
     paths = cache_descriptors(
         systems,
         pretrained=model.pretrained,
@@ -153,37 +168,52 @@ def _fold_reader(
         pooling=model.pooling,
         type_map=model.type_map,
     )
+    context = (
+        [frame_parameters([s], model.fparam_dim) for s in systems]
+        if model.fparam_dim
+        else []
+    )
 
-    def read(index: int) -> tuple[np.ndarray, np.ndarray]:
-        batch = [systems[index]]
-        desc = regression_features(np.load(paths[index]), batch, model.fparam_dim)
-        labels = load_labels(batch, label_key)
-        if labels.shape not in ((len(desc),), (len(desc), 1)):
+    def features(index: int) -> np.ndarray:
+        x = np.load(paths[index], mmap_mode="r")
+        if x.ndim != 2 or len(x) != len(targets[index]):
             raise ValueError(
-                f"Cross-validation requires one scalar per frame for {label_key!r}, got {labels.shape}."
+                f"Expected one descriptor per frame in {paths[index]}, got {x.shape}."
             )
-        return desc, labels.ravel().astype(np.float64, copy=False)
+        return np.column_stack((x, context[index])) if context else x
 
     pooled = {}
     if granularity == "composition":
         for group, indices in _group_indices(groups).items():
-            features, target, count = 0, 0, 0
+            total, target, count = 0, 0, 0
             for index in indices:
-                x, y = read(index)
-                features = features + x.sum(axis=0, keepdims=True)
-                target += y.sum()
-                count += len(x)
-            pooled[group] = (features / count, np.array([target / count]))
+                total = total + features(index).sum(axis=0)
+                target += targets[index].sum()
+                count += len(targets[index])
+            pooled[group] = (total / count, target / count)
 
     def assemble(selected: set[str]) -> tuple[np.ndarray, np.ndarray]:
         if granularity == "composition":
-            rows = [pooled[group] for group in sorted(selected)]
-        else:
-            rows = [
-                read(index) for index, group in enumerate(groups) if group in selected
-            ]
-        x, y = zip(*rows, strict=True)
-        return np.concatenate(x), np.concatenate(y)
+            x, y = zip(*(pooled[group] for group in sorted(selected)), strict=True)
+            return np.stack(x), np.asarray(y)
+
+        indices = [i for i, group in enumerate(groups) if group in selected]
+        labels = np.concatenate([targets[i] for i in indices])
+        # Map one system at a time. All descriptors use the same checkpoint
+        # and pooling, but frame conditions can have different precisions.
+        start = 0
+        for index in indices:
+            rows = features(index)
+            if not start:
+                matrix = np.empty(
+                    (len(labels), rows.shape[1]), dtype=np.result_type(rows, *context)
+                )
+            stop = start + len(rows)
+            if rows.shape[1] != matrix.shape[1]:
+                raise ValueError(f"Inconsistent feature width in {paths[index]}.")
+            np.copyto(matrix[start:stop], rows, casting="safe")
+            start = stop
+        return matrix, labels
 
     return assemble
 
@@ -436,6 +466,8 @@ def cross_validate(
         ("rmse", test_rmse_list),
         ("r2", test_r2_list),
     ]:
+        if name != "r2" and not np.isfinite(lst).all():
+            raise ValueError(f"Non-finite {name} in cross-validation.")
         vals = [v for v in lst if not np.isnan(v)]
         if vals:
             agg[f"{name}_mean"] = float(np.mean(vals))

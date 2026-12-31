@@ -28,6 +28,8 @@ from .systems import (
     write_system,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def _make_manifest(
     tmp_path: Path, parts: list[list[str]], test: tuple[str, ...] = ()
@@ -317,3 +319,15 @@ def test_half_precision_labels(fold_model: DPAFineTuner) -> None:
     read = _fold_reader(systems, ["A", "B"], "energy", "composition", fold_model)
     _, targets = read({"A"})
     np.testing.assert_array_equal(targets, [-1064])
+
+
+def test_holdout_labels(fold_model: DPAFineTuner) -> None:
+    systems = [
+        _FeatureSystem(features=np.ones((4, 2)), data={"energies": np.full(4, 5.0)})
+        for _ in range(2)
+    ]
+    constant = cross_validate(fold_model, systems, group_by=["A", "B"], cv="holdout")
+    assert constant["test_mae"] == [0.0] and "r2" not in constant["aggregate"]
+    systems[0].data["energies"][3] = np.nan
+    with pytest.raises(ValueError, match=r"Non-finite 'energy'.*frame 3"):
+        cross_validate(fold_model, systems, group_by=["A", "B"], cv="holdout")

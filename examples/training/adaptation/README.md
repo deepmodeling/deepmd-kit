@@ -37,9 +37,9 @@ dpa-adapt evaluate --model adapt-gap.pth --data 'datasets/qm9/gap/test/*'
 <!-- /adapt-fit -->
 
 The regressor uses the mean descriptor of each molecule. The bundle
-`adapt-gap.pth` stores the path `adapt-source-2.pt`. Run `predict` and
-`evaluate` from the directory containing that unchanged checkpoint, or
-pass an absolute checkpoint path to `fit`.
+`adapt-gap.pth` records the absolute path and SHA-256 digest of
+`adapt-source-2.pt`. Keep that checkpoint unchanged at its original path
+for `predict` and `evaluate`.
 
 The prediction array has shape `(3, 1)` in sorted test directory order.
 The evaluation reports MAE and RMSE in eV and dimensionless R² for those

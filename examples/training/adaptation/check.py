@@ -18,6 +18,7 @@ def main() -> None:
     labels = np.stack([np.load(path / "set.000/gap.npy") for path in systems])
     predictions = np.load("adapt-gaps.npy")
     assert predictions.shape == labels.shape == (3, 1)
+    assert np.isfinite(predictions).all() and np.isfinite(labels).all()
     with DPAPredictor("adapt-gap.pth") as model:
         individual = np.concatenate(
             [model.predict(path).predictions for path in systems]
@@ -32,7 +33,8 @@ def main() -> None:
 
     source = extract_descriptors(systems, "adapt-source-2.pt", cache=False)
     frozen = extract_descriptors(systems, "adapt-head/model.ckpt-2.pt", cache=False)
-    assert source.shape == (3, 70)
+    assert source.shape == frozen.shape == (3, 70)
+    assert np.isfinite(source).all() and np.isfinite(frozen).all()
     np.testing.assert_allclose(frozen, source, rtol=1e-6, atol=1e-7)
     print(f"Checked {len(labels)} gaps and {source.shape[1]} descriptor components.")
 

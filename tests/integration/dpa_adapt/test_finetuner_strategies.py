@@ -51,7 +51,36 @@ def test_train_selected_descriptor(
         batch_size=1,
         output_dir=str(output),
     )
-    checkpoint = tuner.fit(systems_npy, valid_data=systems_npy)
+    if strategy == "finetune":
+        import torch
+        from torch.optim.optimizer import (
+            register_optimizer_step_pre_hook,
+        )
+
+        with DeepEval(pretrained, head="selected") as source:
+            descriptor = source.get_model().get_descriptor()
+            initial = descriptor.repflows.edge_embd.w.detach().clone()
+        gradients = []
+
+        def verify_transfer(
+            optimizer: torch.optim.Optimizer, args: tuple, kwargs: dict
+        ) -> None:
+            if gradients:
+                return
+            (weight,) = (
+                p
+                for group in optimizer.param_groups
+                for p in group["params"]
+                if p.shape == initial.shape and torch.equal(p, initial)
+            )
+            assert weight.grad is not None
+            gradients.append(weight.grad.abs().max().item())
+
+        with register_optimizer_step_pre_hook(verify_transfer):
+            checkpoint = tuner.fit(systems_npy, valid_data=systems_npy)
+        assert gradients[0] > 0
+    else:
+        checkpoint = tuner.fit(systems_npy, valid_data=systems_npy)
     assert checkpoint == str(output / "model.ckpt-2.pt")
     config = json.loads((output / "input.json").read_text())
     expected_map = ["O", "H"] if strategy == "frozen_head" else ["H", "O"]
@@ -88,10 +117,11 @@ def test_train_selected_descriptor(
             [expected_map.index(t) for t in species],
             fparam=np.zeros((1, 1)) if width else None,
         )
-    if strategy == "frozen_head":
-        np.testing.assert_allclose(after, before, rtol=1e-10, atol=1e-12)
-    else:
-        assert not np.array_equal(after, before)
+        if strategy == "frozen_head":
+            np.testing.assert_allclose(after, before, rtol=1e-10, atol=1e-12)
+        else:
+            updated = fitted.get_model().get_descriptor().repflows.edge_embd.w
+            assert (initial - updated).abs().max() > 1e-8
 
     result = tuner.evaluate(systems_npy)
     np.testing.assert_allclose(result.labels[:, 0], [3.0, 3.4, 3.6])

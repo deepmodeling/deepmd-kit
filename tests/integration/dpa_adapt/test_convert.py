@@ -14,11 +14,18 @@ from dpa_adapt.data import (
     DPADataError,
     attach_labels,
     convert,
+    load_data,
+)
+from dpa_adapt.data.loader import (
+    load_labels,
 )
 
 from .systems import (
     write_system,
 )
+
+pytestmark = pytest.mark.cpu_ci
+
 
 _POSCAR = """\
 Cu O test
@@ -160,6 +167,18 @@ def test_convert_glob_precedes_log_creation(tmp_path: Path) -> None:
     manifest = json.loads((out / "manifest.json").read_text())
     assert [entry["input"] for entry in manifest["converted"]] == [str(source)]
     assert not manifest["skipped"]
+    with pytest.raises(SystemExit) as result:
+        main(
+            [
+                "data",
+                "validate",
+                "--data",
+                str(out / "input*"),
+                "--log-path",
+                str(out / "input.log"),
+            ]
+        )
+    assert result.value.code == 0
 
 
 def test_convert_glob_bad_structure(
@@ -206,6 +225,27 @@ def test_conversion_validation(
     with pytest.raises(DPADataError, match="non-finite"):
         convert(str(source), str(strict), strict=True, overwrite=True)
     np.testing.assert_array_equal(np.load(strict / "set.000/energy.npy"), np.arange(3))
+
+
+def test_npy_column_alignment(tmp_path: Path) -> None:
+    from shutil import (
+        copytree,
+    )
+
+    source = write_system(tmp_path / "source", nframes=2, gap=np.arange(2))
+    first = source / "set.000"
+    second = copytree(first, source / "set.001")
+    np.save(first / "fparam.npy", np.ones((2, 1)))
+    target = tmp_path / "target"
+    convert(str(source), str(target), fmt="deepmd/npy", strict=True)
+    for column in source.glob("set.*/*.npy"):
+        assert column.read_bytes() == (target / column.relative_to(source)).read_bytes()
+    assert not (target / "set.001/fparam.npy").exists()
+    np.save(first / "gap.npy", np.arange(1))
+    np.save(second / "gap.npy", np.arange(3))
+    with pytest.raises(DPADataError, match=r"set\.000.*gap\.npy"):
+        convert(str(source), str(target), fmt="deepmd/npy", strict=True, overwrite=True)
+    np.testing.assert_array_equal(np.load(target / "set.000/gap.npy"), np.arange(2))
 
 
 @pytest.mark.parametrize(
@@ -257,6 +297,14 @@ def test_replacing_one_label_preserves_others(tmp_path: Path) -> None:
     attach_labels(root, "bandgap", np.array([4.0, 5.0, 6.0]))
     attach_labels(root, "energy", np.array([9.0, 8.0, 7.0]))
     np.testing.assert_array_equal(np.load(root / "set.000/energy.npy"), [9, 8, 7])
+    outside = tmp_path / "other.npy"
+    np.save(outside, np.arange(5))
+    (coord.parent / "energies.npy").hardlink_to(outside)
+    attach_labels(root, "energies", np.arange(3))
+    np.testing.assert_array_equal(np.load(outside), np.arange(5))
+    np.testing.assert_array_equal(
+        load_labels(load_data(root), "energies"), np.arange(3)
+    )
     np.testing.assert_array_equal(np.load(root / "set.000/bandgap.npy"), [4, 5, 6])
 
 

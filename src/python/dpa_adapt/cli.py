@@ -48,6 +48,8 @@ if TYPE_CHECKING:
         Sequence,
     )
 
+    import numpy as np
+
 _LOG = logging.getLogger("dpa_adapt")
 
 
@@ -105,6 +107,9 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
         if args.log_path:
             args.conversion.check_log(args.log_path)
         return
+    if args.command == "fit":
+        for key in ("train_data", "valid_data", "aux_data"):
+            setattr(args, key, _maybe_split_list(getattr(args, key)))
     if not outputs:
         return
 
@@ -114,16 +119,10 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
     from deepmd.pretrained import (
         resolve_model_path,
     )
+    from dpa_adapt.data.loader import (
+        resolve_system_paths,
+    )
 
-    if args.command == "data" and args.data_command == "attach-labels":
-        sources.append(args.values)
-        patterns = [args.data, str(Path(args.data) / "*")]
-    elif args.command == "fit":
-        patterns = _maybe_split_list(
-            [*args.train_data, *(args.valid_data or []), *(args.aux_data or [])]
-        )
-    else:
-        patterns = args.data
     if hasattr(args, "pretrained"):
         if args.command == "fit" and args.strategy != "frozen_sklearn":
             from dpa_adapt.training import (
@@ -138,7 +137,22 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
         else:
             args.pretrained = resolve_model_path(args.pretrained)
         sources.append(args.pretrained)
-    systems = (path for pattern in patterns for path in glob.iglob(pattern))
+    if args.command == "data" and args.data_command == "attach-labels":
+        sources.append(args.values)
+        systems = [args.data, *glob.glob(str(Path(args.data) / "*"))]
+    else:
+        systems = []
+        keys = (
+            ("train_data", "valid_data", "aux_data")
+            if args.command == "fit"
+            else ("data",)
+        )
+        for key in keys:
+            patterns = getattr(args, key)
+            if patterns is not None:
+                paths = resolve_system_paths(patterns, key)
+                setattr(args, key, paths)
+                systems.extend(map(str, paths))
     check_output_paths(outputs, chain(sources, system_files(systems, outputs=outputs)))
 
 
@@ -187,8 +201,6 @@ def _cmd_fit(args: argparse.Namespace) -> int:
         DPAFineTuner,
     )
 
-    train = _maybe_split_list(args.train_data) or []
-    valid = _maybe_split_list(args.valid_data) if args.valid_data else None
     type_map = _maybe_split_list(
         args.type_map if args.type_map is not None else args.mft_type_map
     )
@@ -227,13 +239,12 @@ def _cmd_fit(args: argparse.Namespace) -> int:
         downstream_batch_size=args.downstream_batch_size,
         fparam_dim=args.fparam_dim,
     )
-    aux_data = _maybe_split_list(args.aux_data) if args.aux_data else None
     with model:
         artifact = model.fit(
-            train_data=train,
-            valid_data=valid,
+            train_data=args.train_data,
+            valid_data=args.valid_data,
             target_key=keys[0] if len(keys) == 1 else keys,
-            aux_data=aux_data,
+            aux_data=args.aux_data,
         )
         if args.strategy == "frozen_sklearn":
             model.freeze(args.output)
@@ -287,9 +298,19 @@ def _cmd_cv(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_extract_descriptors(args: argparse.Namespace) -> int:
+def _write_array(path: str, values: np.ndarray) -> None:
+    """Publish prediction arrays independently of earlier output links."""
     import numpy as np
 
+    from deepmd.dpmodel.serialization import (
+        staged_model_path,
+    )
+
+    with staged_model_path(path) as staged:
+        np.save(staged, values)
+
+
+def _cmd_extract_descriptors(args: argparse.Namespace) -> int:
     from dpa_adapt import (
         extract_descriptors,
     )
@@ -302,20 +323,18 @@ def _cmd_extract_descriptors(args: argparse.Namespace) -> int:
         cache=not args.no_cache,
         type_map=_maybe_split_list(args.type_map),
     )
-    np.save(args.output, features)
+    _write_array(args.output, features)
     _LOG.info("Descriptors shape=%s → %s", features.shape, args.output)
     return 0
 
 
 def _cmd_predict(args: argparse.Namespace) -> int:
-    import numpy as np
-
     from dpa_adapt.data.loader import (
         load_data,
     )
 
     result = args.bundle.predict(load_data(args.data))
-    np.save(args.output, result.predictions)
+    _write_array(args.output, result.predictions)
     _LOG.info("Predictions shape=%s → %s", result.predictions.shape, args.output)
     return 0
 

@@ -21,38 +21,67 @@ class ConditionManager:
         self._scalers = None
         self._keys = None
 
+    @staticmethod
+    def _columns(
+        conditions: dict[str, np.ndarray], keys: list[str]
+    ) -> dict[str, np.ndarray]:
+        """Preserve the frame axis and the fitted order of scalar inputs."""
+        if not keys:
+            raise DPAConditionError("At least one condition is required.")
+        columns = {}
+        frames = None
+        for key in keys:
+            if key not in conditions:
+                raise DPAConditionError(
+                    f"Condition key {key!r} is missing from transform()."
+                )
+            values = np.asarray(conditions[key])
+            if (
+                values.ndim not in (1, 2)
+                or not values.size
+                or (values.ndim == 2 and values.shape[1] != 1)
+                or (frames is not None and len(values) != frames)
+            ):
+                raise DPAConditionError(
+                    f"Expected {key!r} as one scalar per frame with "
+                    f"{frames or 'a common number of'} rows, got {values.shape}."
+                )
+            frames = len(values)
+            columns[key] = values.reshape(frames, 1)
+        return columns
+
     def fit(self, conditions: dict[str, np.ndarray]) -> None:
         from sklearn.preprocessing import (
             StandardScaler,
         )
 
-        self._scalers = {}
-        self._keys = sorted(conditions.keys())
-        for key in self._keys:
-            scaler = StandardScaler()
-            scaler.fit(np.asarray(conditions[key]).reshape(-1, 1))
-            self._scalers[key] = scaler
+        keys = sorted(conditions)
+        self._scalers = {
+            key: StandardScaler().fit(values)
+            for key, values in self._columns(conditions, keys).items()
+        }
+        self._keys = keys
 
     def transform(self, conditions: dict[str, np.ndarray]) -> np.ndarray:
         if self._scalers is None:
             raise DPAConditionError("ConditionManager.transform() called before fit().")
-        parts = []
-        for key in self._keys:
-            if key not in conditions:
-                raise DPAConditionError(
-                    f"Condition key {key!r} was present at fit time "
-                    f"but is missing from transform()."
-                )
-            x = self._scalers[key].transform(np.asarray(conditions[key]).reshape(-1, 1))
-            parts.append(x)
-        return np.hstack(parts)
+        return np.hstack(
+            [
+                self._scalers[key].transform(values)
+                for key, values in self._columns(conditions, self._keys).items()
+            ]
+        )
 
     def fit_transform(self, conditions: dict[str, np.ndarray]) -> np.ndarray:
         self.fit(conditions)
         return self.transform(conditions)
 
     def save(self, path: str) -> None:
-        with open(path, "wb") as f:
+        from deepmd.dpmodel.serialization import (
+            staged_model_path,
+        )
+
+        with staged_model_path(path) as staged, open(staged, "wb") as f:
             pickle.dump({"scalers": self._scalers, "keys": self._keys}, f)
 
     @classmethod

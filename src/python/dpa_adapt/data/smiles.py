@@ -276,31 +276,30 @@ def smiles_to_3d_coords(
         params.useRandomCoords = True
         status = AllChem.EmbedMolecule(mol, params)
     if status != 0:
-        status = AllChem.EmbedMolecule(
-            mol,
-            randomSeed=int(random_seed),
-            useRandomCoords=True,
-            maxAttempts=2000,
-            ignoreSmoothingFailures=True,
-            enforceChirality=False,
-        )
+        params.maxIterations = 2000
+        params.ignoreSmoothingFailures = True
+        status = AllChem.EmbedMolecule(mol, params)
     if status != 0:
         raise ValueError(f"RDKit failed to embed 3D coordinates for SMILES: {smiles!r}")
     try:
         use_mmff = AllChem.MMFFHasAllMoleculeParams(mol)
         if use_mmff:
-            AllChem.MMFFOptimizeMolecule(mol, maxIters=500)
+            status = AllChem.MMFFOptimizeMolecule(mol, maxIters=500)
+            use_mmff = status >= 0
     except (RuntimeError, ValueError):
         use_mmff = False
     if not use_mmff:
         try:
-            AllChem.UFFOptimizeMolecule(mol, maxIters=500)
-        except (RuntimeError, ValueError) as exc:
-            warnings.warn(
-                f"Using the unoptimized conformer for {smiles!r}: {exc}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+            status = AllChem.UFFOptimizeMolecule(mol, maxIters=500)
+        except (RuntimeError, ValueError):
+            status = -1
+    if status:
+        reason = "did not converge" if status > 0 else "was unavailable"
+        warnings.warn(
+            f"Using the generated conformer for {smiles!r}. Optimization {reason}.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     return _conformer_coords(mol, f"SMILES {smiles!r}")
 
@@ -359,12 +358,27 @@ def _molecular_rows(
             yield index, row, source, target
 
 
+def _checked_coordinates(
+    symbols: list[str], coords: np.ndarray, index: int
+) -> np.ndarray:
+    """Require one finite Cartesian triple per atom at the storage precision."""
+    if not symbols or coords.shape != (len(symbols), 3):
+        raise ValueError(
+            f"Invalid atom count or coords shape at row {index}: {coords.shape}"
+        )
+    if not np.isfinite(coords).all():
+        raise ValueError(f"Expected finite coordinates at row {index}.")
+    return coords
+
+
 def _row_coordinates(
     source: str | Path, seed: int, index: int
 ) -> tuple[list[str], np.ndarray]:
     if isinstance(source, Path):
-        return read_structure_coords(source.resolve(strict=True))
-    return smiles_to_3d_coords(source, random_seed=seed + index)
+        symbols, coords = read_structure_coords(source.resolve(strict=True))
+    else:
+        symbols, coords = smiles_to_3d_coords(source, random_seed=seed + index)
+    return symbols, _checked_coordinates(symbols, coords, index)
 
 
 @dataclass
@@ -579,8 +593,6 @@ def smiles_to_npy(
     systems: list[dpdata.System] = []
     for symbols, coords, property_value, row_idx in records:
         natoms = len(symbols)
-        if coords.shape != (natoms, 3):
-            raise ValueError(f"coords shape mismatch for row {row_idx}: {coords.shape}")
         atom_types = np.array([type_index[s] for s in symbols], dtype=np.int32)
         frame_data = {
             "orig": np.array([0, 0, 0], dtype=np.int32),
@@ -593,7 +605,7 @@ def smiles_to_npy(
                 [[[100.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 0.0, 100.0]]]
             ),
             "nopbc": True,
-            "coords": coords[np.newaxis, :, :].astype(np.float32),
+            "coords": coords[np.newaxis, :, :],
             "_target": np.array([[property_value]], dtype=np.float64),
             "_row": np.array([[row_idx]], dtype=np.int64),
         }
@@ -658,9 +670,11 @@ def records_from_direct_data(
         value = float(target)
         if not np.isfinite(value):
             raise ValueError(f"Expected a finite target at row {idx}, got {target!r}.")
-        records.append(
-            (list(symbols), np.asarray(coords, dtype=np.float32), value, idx)
+        symbols = list(symbols)
+        coords = _checked_coordinates(
+            symbols, np.asarray(coords, dtype=np.float32), idx
         )
+        records.append((symbols, coords, value, idx))
         rows.append({"sample_id": idx, "target": value})
     return records, rows
 
@@ -706,8 +720,11 @@ def predict_records_from_data(
     if atoms_raw is None or coords_raw is None:
         raise ValueError("Prediction data requires atoms and coordinates")
     atoms = [list(symbols) for symbols in atoms_raw]
-    coords = [np.asarray(coord, dtype=np.float32) for coord in coords_raw]
-    if len(atoms) != len(coords):
+    if len(atoms) != len(coords_raw):
         raise ValueError("atoms and coordinates must have the same length")
+    coords = [
+        _checked_coordinates(symbols, np.asarray(coord, dtype=np.float32), index)
+        for index, (symbols, coord) in enumerate(zip(atoms, coords_raw, strict=True))
+    ]
     rows = [{"sample_id": idx} for idx in range(len(atoms))]
     return atoms, coords, rows

@@ -96,25 +96,14 @@ def test_descriptor_pooling_and_predictor(
         predicted.predictions, tuner.predictor.predict(expected).reshape(-1, 1)
     )
 
-    from deepmd.export.checkpoint import (
-        export_checkpoint,
-    )
 
-    pte_path = tmp_path / "exported.pte"
-    export_checkpoint(pretrained, output=str(pte_path), head="selected")
-    np.testing.assert_allclose(
-        extract_descriptors(systems_npy, str(pte_path), pooling=pooling),
-        expected,
-        rtol=1e-10,
-        atol=1e-12,
-    )
-    _check_training_sources(pretrained, systems_npy, pte_path)
-
-
-def _check_training_sources(
-    pretrained: str, systems_npy: list[str], pte_path: Path
+def test_training_source_resolution(
+    pretrained: str,
+    systems_npy: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Source inspection uses archive records without an executable program."""
+    """Only the selected task contributes to deployment and training records."""
     import json
 
     from deepmd.dpmodel.serialization import (
@@ -124,12 +113,28 @@ def _check_training_sources(
         read_archive,
         write_pt2_entries,
     )
+    from deepmd.export.checkpoint import (
+        export_checkpoint,
+    )
     from dpa_adapt.training import (
         load_pretrained,
         resolve_pretrained,
     )
 
-    tmp_path = pte_path.parent
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    pooling = "mean+std+max+min"
+    expected = extract_descriptors(
+        systems_npy, pretrained, model_branch="source", pooling=pooling
+    )
+    pte_path = tmp_path / "exported.pte"
+    export_checkpoint(pretrained, output=str(pte_path), head="selected")
+    np.testing.assert_allclose(
+        extract_descriptors(systems_npy, str(pte_path), pooling=pooling),
+        expected,
+        rtol=1e-10,
+        atol=1e-12,
+    )
+    # Training source inspection reads metadata without an executable program.
     records = read_archive(str(pte_path))
     pt2_path = tmp_path / "record.pt2"
     write_pt2_entries(
@@ -213,6 +218,7 @@ def test_conditioned_descriptor_cache(
         )
     assert not np.allclose(expected[0], changed[0])
 
+    monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "2")
     np.testing.assert_allclose(extract_descriptors(root, pretrained, "first"), expected)
     key = descriptor_key(pretrained, "first")
     np.testing.assert_allclose(np.load(descriptor_path(system, key)), expected)
@@ -238,6 +244,7 @@ def test_molecular_types(
     """Compare two equal-size molecules with different species to individual calls."""
     from dpa_adapt import (
         check_data,
+        convert,
         smiles_to_npy,
     )
     from dpa_adapt.data.loader import (
@@ -253,8 +260,17 @@ def test_molecular_types(
         output_dir=tmp_path / "data",
         property_name="gap",
     )
-    system = load_data(result.train_systems)[0]
-    rows = np.load(Path(result.train_systems[0]) / "set.000/stru_id.npy").ravel()
+    output = tmp_path / "reordered"
+    convert(
+        result.train_systems[0],
+        str(output),
+        fmt="deepmd/npy",
+        type_map=["O", "H"],
+        strict=True,
+    )
+    system = load_data(output)[0]
+    rows = np.load(output / "set.000/stru_id.npy").ravel()
+    assert system.data["atom_names"] == ["O", "H"]
     assert rows.size == 2
     np.testing.assert_array_equal(load_labels([system], "gap").ravel(), gaps[rows])
     with DeepEval(pretrained, head="selected") as model:

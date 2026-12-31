@@ -170,10 +170,18 @@ def test_trainer_evaluate_streams_without_concatenation(
     )
     ckpt = trainer.fit()
     original = Path(ckpt).read_bytes()
+    # Checkpoint identity is independent of the editable input script.
+    Path(ckpt).with_name("input.json").unlink()
     trainer.type_map = None
     trainer.init_branch = "first"
     assert trainer.fit() == ckpt
     assert trainer.type_map == ["O", "H"]
+    for field, value in (("learning_rate", 1e-6), ("loss_function", "smooth_mae")):
+        saved = getattr(trainer, field)
+        setattr(trainer, field, value)
+        with pytest.raises(ValueError, match="fresh output_dir"):
+            trainer.fit()
+        setattr(trainer, field, saved)
     trainer.init_branch = "second"
     with pytest.raises(ValueError, match="fresh output_dir"):
         trainer.fit()
@@ -197,6 +205,14 @@ def test_trainer_evaluate_streams_without_concatenation(
     np.testing.assert_array_equal(full.labels, expected_labels)
     assert full.predictions.shape == expected_labels.shape
 
+    evaluate_chunk = _ReadoutTester.evaluate_chunk
+
+    def check_summary(tester: _ReadoutTester, *args: object, **kwargs: object) -> dict:
+        totals = evaluate_chunk(tester, *args, **kwargs)
+        assert not tester.predictions and not tester.labels
+        return totals
+
+    monkeypatch.setattr(_ReadoutTester, "evaluate_chunk", check_summary)
     trainer_metrics = trainer.evaluate(order)
     streamed = task.evaluate(order, include_arrays=False)
 

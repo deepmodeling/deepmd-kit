@@ -14,7 +14,8 @@ Check the structures before fitting.
 dpa-adapt data validate --data 'datasets/qm9/gap/train/*' 'datasets/qm9/gap/test/*'
 ```
 
-Validation checks coordinates, cells and any loaded energies and forces.
+Validation checks coordinates, atom types, cells and available physical
+labels, including forces in systems without energies.
 It reports nonfinite values, inconsistent frame counts, singular periodic
 cells and unusually large energies or forces. `--strict` treats warnings
 as failures. Neither mode reads `gap.npy`. Check that file separately for
@@ -82,6 +83,11 @@ file and a `manifest.json` listing successful and skipped inputs. Files
 in one directory must have distinct stems. Use `--strict` to stop before
 publishing any system if a conversion or validation check fails.
 
+For a DeePMD system, pass the system directory with `--fmt deepmd/npy`.
+Conversion preserves set boundaries, frame order and all `.npy` columns.
+With `--type-map`, it maps both static and per-frame types by element name,
+preserving virtual sites. For unnamed systems supply the original order.
+
 Choose an empty destination for each system. For structure files,
 `--overwrite` replaces the sets, type files and boundary flag of each
 successfully converted system and the batch manifest. This discards labels
@@ -93,8 +99,11 @@ per row. The `--property-col` name must match exactly one header after
 trimming surrounding spaces and ignoring case. Supply one finite scalar
 per row in the desired units. The converter preserves its value. Set
 `--train-ratio` strictly between 0 and 1. RDKit generates the
-three-dimensional structures. Replace these illustrative labels in eV
-with measured or computed values before fitting.
+three-dimensional structures with the specified chirality constraints.
+Inspect optimization warnings. Unconverged conformers can still enter the
+split. Rows with nonfinite coordinates are reported as failures. Replace
+these illustrative labels in eV with measured or computed values before
+fitting.
 
 ```sh
 printf 'SMILES,gap\nCCO,1.5\nCN,2.0\n' > molecules.csv

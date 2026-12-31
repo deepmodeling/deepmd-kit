@@ -11,13 +11,14 @@ import pytest
 from dpa_adapt import (
     DPAFineTuner,
     DPAPredictor,
+    extract_descriptors,
 )
 
 from .systems import (
     write_system,
 )
 
-pytestmark = pytest.mark.usefixtures("descriptor_session")
+pytestmark = [pytest.mark.cpu_ci, pytest.mark.usefixtures("descriptor_session")]
 
 
 @pytest.fixture
@@ -82,13 +83,13 @@ def test_named_targets(kind: str, molecules: str, tmp_path: Path) -> None:
             assert metrics.r2[key] == pytest.approx(1 - mse / labels[:, index].var())
     if kind == "rf":
         forests = tuner.predictor[-1].estimators_
-        features = tuner.predictor[:-1].transform(_features())
+        features = tuner.predictor[:-1].transform(_features(molecules))
         _check_trees(predictor, molecules, forests, features)
 
 
-def _features() -> np.ndarray:
+def _features(molecules: str) -> np.ndarray:
     """Mean of the two atomic features from the deterministic descriptor session."""
-    return np.random.default_rng(0).random((50, 2, 8)).mean(axis=1)
+    return extract_descriptors(molecules, "fake.pt", pooling="mean")
 
 
 def _check_trees(
@@ -108,11 +109,13 @@ def test_tree_disagreement(molecules: str, tmp_path: Path) -> None:
     tuner.fit(molecules, target_key="energy")
     predictor = DPAPredictor(tuner.freeze(str(tmp_path / "forest.pth")), n_committee=3)
     predictor.fit(molecules, target_key="energy")
-    means = np.stack([member.predict(_features()) for member in predictor.estimators_])
+    means = np.stack(
+        [member.predict(_features(molecules)) for member in predictor.estimators_]
+    )
     average = predictor.predict(molecules)
     assert "uncertainty" not in average
     np.testing.assert_allclose(average.predictions[:, 0], means.mean(axis=0))
-    features = tuner.predictor[:-1].transform(_features())
+    features = tuner.predictor[:-1].transform(_features(molecules))
     _check_trees(predictor, molecules, [tuner.predictor[-1]], features)
 
 
@@ -133,7 +136,12 @@ def test_committee_disagreement(molecules: str, tmp_path: Path) -> None:
         {
             "predictor": make_pipeline(
                 StandardScaler(),
-                MLPRegressor(hidden_layer_sizes=(10, 5), max_iter=300, random_state=42),
+                MLPRegressor(
+                    hidden_layer_sizes=(10, 5),
+                    solver="lbfgs",
+                    max_iter=500,
+                    random_state=42,
+                ),
             ),
             "target_key": "energy",
             "type_map": ["Cu", "O"],
@@ -146,10 +154,12 @@ def test_committee_disagreement(molecules: str, tmp_path: Path) -> None:
     predictor = DPAPredictor(str(path), n_committee=5)
     predictor.fit(molecules, target_key="energy")
     members = np.stack(
-        [member.predict(_features()) for member in predictor.estimators_]
+        [member.predict(_features(molecules)) for member in predictor.estimators_]
     )
     result = predictor.predict(molecules, return_uncertainty=True)
     np.testing.assert_allclose(result.predictions[:, 0], members.mean(axis=0))
+    assert members.shape == (5, 50)
     spread = members.std(axis=0)
+    assert np.max(spread) > 1e-4
     np.testing.assert_allclose(result.uncertainty[:, 0], spread)
     assert predictor.uncertainty_threshold_ == pytest.approx(np.percentile(spread, 95))

@@ -15,11 +15,16 @@ from dpa_adapt import (
     DPAPredictor,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def test_training_scale(tmp_path: Path) -> None:
     context = ConditionManager()
     with pytest.raises(DPAConditionError, match="before fit"):
         context.transform({"T": np.array([1.0])})
+    for invalid in ({}, {"T": np.ones((2, 2))}, {"T": np.ones(2), "P": np.ones(3)}):
+        with pytest.raises(DPAConditionError):
+            context.fit(invalid)
     values = np.array([[3.0, 300.0], [1.0, 400.0], [2.0, 500.0]])
     scaled = context.fit_transform({"T": values[:, 1], "P": values[:, 0]})
     expected = (values - values.mean(axis=0)) / values.std(axis=0)

@@ -7,6 +7,9 @@ from __future__ import (
 
 import copy
 import os
+from collections.abc import (
+    MutableMapping,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -57,7 +60,7 @@ from dpa_adapt.training import (
 
 if TYPE_CHECKING:
     from collections.abc import (
-        Iterable,
+        Iterator,
         Mapping,
     )
 
@@ -72,7 +75,7 @@ _ENER_LOSS = {
 }
 
 
-class _InheritedFitting(dict):
+class _InheritedFitting(MutableMapping[str, Any]):
     """An editable view that distinguishes replacement from nested mutation.
 
     Assigning a whole field makes it explicit even if its value equals the
@@ -81,22 +84,26 @@ class _InheritedFitting(dict):
     """
 
     def __init__(self, source: dict) -> None:
-        super().__init__(copy.deepcopy(source))
+        self._settings = copy.deepcopy(source)
         self._inherited = source.copy()
+
+    def __len__(self) -> int:
+        return len(self._settings)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._settings)
+
+    def __getitem__(self, key: str) -> Any:
+        return self._settings[key]
 
     def __setitem__(self, key: str, value: Any) -> None:
         self._inherited.pop(key, None)
-        super().__setitem__(key, value)
+        self._settings[key] = value
 
-    def update(
-        self,
-        other: Mapping | Iterable[tuple[str, Any]] = (),
-        **kwargs: Any,
-    ) -> None:
-        for key, value in dict(other, **kwargs).items():
-            self[key] = value
+    def __delitem__(self, key: str) -> None:
+        del self._settings[key]
 
-    def __ior__(self, other: Mapping | Iterable[tuple[str, Any]]) -> Self:
+    def __ior__(self, other: Mapping) -> Self:
         self.update(other)
         return self
 
@@ -242,7 +249,7 @@ class MFTFineTuner(TrainingSchedule):
         self.pretrained = os.fspath(pretrained)
         self.aux_branch = aux_branch
         self.aux_prob = aux_prob
-        self._fitting_net_params = fitting_net_params
+        self._fitting_net_params: MutableMapping[str, Any] | None = fitting_net_params
         self.downstream_task_type = downstream_task_type
         self.property_name = property_name
         self.task_dim = task_dim
@@ -257,7 +264,7 @@ class MFTFineTuner(TrainingSchedule):
         self.valid_data = None
 
     @property
-    def fitting_net_params(self) -> dict:
+    def fitting_net_params(self) -> MutableMapping[str, Any]:
         """Return explicit settings or an isolated editable view of the source head."""
         if self._fitting_net_params is None:
             _, params, _ = load_pretrained(
@@ -267,7 +274,7 @@ class MFTFineTuner(TrainingSchedule):
         return self._fitting_net_params
 
     @fitting_net_params.setter
-    def fitting_net_params(self, value: dict | None) -> None:
+    def fitting_net_params(self, value: MutableMapping[str, Any] | None) -> None:
         self._fitting_net_params = value
 
     def fitting_net_overrides(self, source: dict) -> dict:

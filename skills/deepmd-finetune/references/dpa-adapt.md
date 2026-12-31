@@ -24,8 +24,8 @@ a neural target. Match the order used by the data.
 For ordinary energy and force fine-tuning use `dp train --finetune`.
 Regressing a scalar energy from pooled features does not provide a force
 field. Only load trusted predictor bundles, since loading a serialized
-estimator can execute Python code. Preserve the referenced source
-checkpoint at the same path.
+estimator can execute Python code. The bundle records the resolved
+absolute path and digest of the source checkpoint. Keep that file in place.
 
 ## Fit and check a regressor offline
 
@@ -168,8 +168,9 @@ defines the group. `frame` scores individual frames. `composition` averages
 features and scalar labels within each group. The CLI defaults to
 `composition`. Python's `cross_validate` defaults to `frame`. Set
 granularity explicitly when comparing scores.
-Check the reported independent group count before interpreting fold
-scores. Keep each system in one group and hold out the test systems.
+Check the reported group count before interpreting fold scores.
+Use nonoverlapping globs. Repeated systems stay in one fold but count
+once per occurrence. Hold out the test systems.
 
 ## Evaluate the selected checkpoint
 

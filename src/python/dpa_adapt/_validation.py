@@ -14,7 +14,7 @@ STRATEGIES = ("frozen_sklearn", "frozen_head", "finetune", "mft")
 REGRESSORS = ("rf", "linear", "ridge", "mlp")
 POOLING_METHODS = ("mean", "sum", "mean+std", "mean+std+max+min")
 _STRUCTURE_FIELDS = frozenset(
-    {"coord", "box", "type", "type_map", "real_atom_types", "stru_id"}
+    {"coord", "box", "type_map", "real_atom_types", "stru_id"}
 )
 
 

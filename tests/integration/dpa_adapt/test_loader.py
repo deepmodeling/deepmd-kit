@@ -27,6 +27,8 @@ from .systems import (
     write_system,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def test_frame_and_label_order(tmp_path: Path) -> None:
     root = tmp_path / "sys"
@@ -111,11 +113,19 @@ def test_standard_energy_matches_each_set(tmp_path: Path, fmt: str | None) -> No
     for key in ("energy", "energies"):
         np.testing.assert_array_equal(load_labels(systems, key), [0, 1, 2, 0, 1, 2])
 
-    # The total length still matches the six coordinate frames.
-    np.save(first / "energy.npy", np.ones((2, 1)))
-    np.save(second / "energy.npy", np.ones((4, 1)))
-    with pytest.raises(DPADataError, match=r"energy\.npy"):
-        load_data(root, fmt=fmt)
+    # Each column still contains six rows in total.
+    for name, width in (
+        ("energy", 1),
+        ("force", 6),
+        ("real_atom_types", 2),
+        ("box", 9),
+    ):
+        np.save(first / f"{name}.npy", np.ones((2, width)))
+        np.save(second / f"{name}.npy", np.ones((4, width)))
+        with pytest.raises(DPADataError, match=rf"set\.000/{name}\.npy"):
+            load_data(root, fmt=fmt)
+        for folder in (first, second):
+            np.save(folder / f"{name}.npy", np.ones((3, width)))
 
 
 @pytest.mark.parametrize("key", ["energy", "bandgap"])
@@ -143,13 +153,13 @@ def test_scalar_label_shapes_compatible_across_sets_and_systems(
     """Scalar labels stored as (N,) and (N, 1) concatenate across sets and systems."""
     a = write_system(
         tmp_path / "a",
-        energy=np.arange(3, dtype=float),
+        energy=np.arange(3, dtype=float) + 10,
         gap=np.arange(3, dtype=float),
         vec=np.arange(6, dtype=float).reshape(3, 2),
     )
     b = write_system(
         tmp_path / "b",
-        energy=np.arange(3, 6, dtype=float),
+        energy=np.arange(3, 6, dtype=float) + 10,
         gap=np.arange(3, 6, dtype=float).reshape(3, 1),
         vec=np.arange(6, 12, dtype=float).reshape(3, 2),
     )
@@ -164,7 +174,9 @@ def test_scalar_label_shapes_compatible_across_sets_and_systems(
         np.testing.assert_array_equal(values, expected)
         np.testing.assert_array_equal(load_labels(systems, "gap"), expected)
         stacked = load_labels(systems, ["gap", "energy"])
-        np.testing.assert_array_equal(stacked, np.column_stack((expected, expected)))
+        np.testing.assert_array_equal(
+            stacked, np.column_stack((expected, expected + 10))
+        )
 
     # Multi-column labels keep their 2-D shape across systems.
     systems = load_dataset([a, b], label_key="vec")
@@ -189,5 +201,5 @@ def test_scalar_label_shapes_compatible_across_sets_and_systems(
 
     # Genuine width mismatches between scalar and multi-column labels still fail.
     np.save(a / "set.001" / "gap.npy", np.zeros((3, 2)))
-    with pytest.raises(ValueError, match="same number of dimensions"):
+    with pytest.raises(DPADataError, match=r"widths.*gap"):
         load_labels(mixed, "gap")

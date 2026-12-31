@@ -19,10 +19,16 @@ import numpy as np
 from dpdata.data_type import (
     DataError,
 )
+from dpdata.system import (
+    load_format,
+)
 
 from deepmd.data.array.columns import (
     SetColumns,
     frame_count,
+)
+from deepmd.data.fields import (
+    validate_atom_types,
 )
 from deepmd.data.paths import (
     DPPath,
@@ -33,11 +39,15 @@ from dpa_adapt.conditions import (
 from dpa_adapt.data.errors import (
     DPADataError,
 )
+from dpa_adapt.data.type_map import (
+    system_types,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
         Collection,
         Iterator,
+        Sequence,
     )
 
     from deepmd.infer import (
@@ -52,6 +62,7 @@ BOX_DET_TOLERANCE = 1e-10
 _LABEL_KEY_ALIASES = {
     "energy": "energies",
     "force": "forces",
+    "virial": "virials",
 }
 
 
@@ -94,21 +105,31 @@ def _check_frame_parameters(
         raise error(f"{source} has {shape[0]} rows for {count} frames.")
 
 
-def expand_systems(spec: str | list[str], label: str) -> list[str]:
-    """Expand training and evaluation globs in order, keeping the first match."""
-    patterns = [spec] if isinstance(spec, str) else spec
+def resolve_system_paths(patterns: Sequence[str | Path], label: str) -> list[Path]:
+    """Expand string globs once, retaining literal paths and repeated matches."""
     systems = []
     for pattern in patterns:
+        if isinstance(pattern, Path):
+            systems.append(pattern)
+            continue
         matches = sorted(_glob.glob(pattern))
         if not matches:
             raise ValueError(f"{label} pattern {pattern!r} resolved to 0 systems.")
-        systems.extend(matches)
+        systems.extend(map(Path, matches))
     if not systems:
         raise ValueError(f"{label} resolved to 0 systems.")
-    return list(dict.fromkeys(systems))
+    return systems
 
 
-def training_systems(spec: str | list[str], label: str, fparam_dim: int) -> list[str]:
+def expand_systems(spec: str | Sequence[str | Path], label: str) -> list[str]:
+    """Neural training and evaluation keep only the first occurrence."""
+    paths = resolve_system_paths([spec] if isinstance(spec, str) else spec, label)
+    return list(dict.fromkeys(map(str, paths)))
+
+
+def training_systems(
+    spec: str | Sequence[str | Path], label: str, fparam_dim: int
+) -> list[str]:
     """Check neural training inputs using the per-set array headers."""
     systems = expand_systems(spec, label)
     if not fparam_dim:
@@ -198,12 +219,17 @@ def _descriptor_conditions(
     system: dpdata.System, model: DeepEval
 ) -> Iterator[tuple[slice, dict[str, np.ndarray]]]:
     """Read only the selected head's inputs and preserve the per-frame layout."""
+    from deepmd.data.sampling import (
+        frames_per_test_chunk,
+        test_chunk_atoms,
+    )
     from deepmd.evaluation.inputs import (
         condition_batches,
         model_conditions,
     )
 
     natoms = len(system.data["atom_types"])
+    stride = frames_per_test_chunk(test_chunk_atoms(), natoms, has_hessian=False)
     # Embedding extraction accepts frame, atom and charge conditions.
     # Spin inputs belong to prediction and are outside the descriptor API.
     widths = {
@@ -229,7 +255,26 @@ def _descriptor_conditions(
         for span, chunk in condition_batches(
             conditions, count, uniform_charge_spin=model.requires_uniform_charge_spin
         ):
-            yield slice(frames.start + span.start, frames.start + span.stop), chunk
+            for start in range(span.start, span.stop, stride):
+                stop = min(span.stop, start + stride)
+                yield (
+                    slice(frames.start + start, frames.start + stop),
+                    {
+                        key: value[start - span.start : stop - span.start]
+                        for key, value in chunk.items()
+                    },
+                )
+
+
+def _frame_column(path: Path, count: int) -> np.ndarray:
+    """Check frame indices before reading or copying a set column."""
+    values = np.load(path, mmap_mode="r")
+    flat = count == 1 and path.stem in {"coord", "box"}
+    if not flat and values.shape[:1] != (count,):
+        raise DPADataError(
+            f"{path} must match the {count} coordinate frames, got shape {values.shape}"
+        )
+    return values
 
 
 def _find_label_npys(source: str | Path, key: str) -> list[Path]:
@@ -248,13 +293,79 @@ def _find_label_npys(source: str | Path, key: str) -> list[Path]:
             continue
         if count is None or not path.is_file():
             raise DPADataError(f"{path.parent} requires both coord.npy and {path.name}")
-        shape = np.load(path, mmap_mode="r").shape
-        if not shape or shape[0] != count:
-            raise DPADataError(
-                f"{path} must match the {count} coordinate frames, got shape {shape}"
-            )
+        _frame_column(path, count)
         labels.append(path)
     return labels
+
+
+def _npy_types(path: Path) -> tuple[list[str], np.ndarray]:
+    """Read the local element order without allowing dpdata to renumber types."""
+    name_file = path / "type_map.raw"
+    names = name_file.read_text().split() if name_file.is_file() else []
+    if name_file.is_file() and (not names or len(set(names)) != len(names)):
+        raise DPADataError(f"Expected distinct element names in {name_file}.")
+    types = np.loadtxt(path / "type.raw", ndmin=1)
+    if types.ndim != 1 or not types.size:
+        raise DPADataError(f"Expected one type per atom in {path / 'type.raw'}.")
+    validate_atom_types(
+        types, str(path / "type.raw"), len(names) or None, dtype=np.int64
+    )
+    return names, types
+
+
+def _read_npy(path: Path) -> dpdata.System:
+    """Validate set axes before dpdata concatenates each field independently."""
+    names, types = _npy_types(path)
+    atoms = len(types)
+    widths = {
+        "coord": 3 * atoms,
+        "box": 9,
+        "real_atom_types": atoms,
+        "force": 3 * atoms,
+        "energy": 1,
+        "virial": 9,
+        "atom_pref": atoms,
+        "spin": 3 * atoms,
+        "force_mag": 3 * atoms,
+    }
+    # Conditions can default per set. Only concatenate complete physical fields.
+    folders = sorted(p for p in path.glob("set.*") if p.is_dir())
+    required = {"coord"}
+    if not (path / "nopbc").is_file():
+        required.add("box")
+    required.update(
+        key for key in widths if any((p / f"{key}.npy").is_file() for p in folders)
+    )
+    for folder in folders:
+        count = frame_count(DPPath(str(folder)))
+        for key in required:
+            file = folder / f"{key}.npy"
+            values = _frame_column(file, count)
+            if values.size != count * widths[key]:
+                raise DPADataError(
+                    f"{file} must match the {count} coordinate frames "
+                    f"with {widths[key]} values each, got {values.shape}."
+                )
+            if key == "real_atom_types":
+                validate_atom_types(
+                    values, str(file), len(names) or None, dtype=np.int64
+                )
+    # The labeled decoder returns every available physical column. Energy is
+    # mandatory only when constructing dpdata's LabeledSystem container.
+    data = load_format("deepmd/npy").from_labeled_system(str(path))
+    if np.any(types < 0):
+        # dpdata counts every static slot. Represent vacancies on its mixed
+        # axis and use a complete placeholder population for the static axis.
+        if not data["atom_names"]:
+            raise DPADataError(f"System {path} has no real atoms.")
+        data.setdefault(
+            "real_atom_types",
+            np.broadcast_to(data["atom_types"], data["coords"].shape[:2]),
+        )
+        data["atom_types"] = np.zeros_like(data["atom_types"])
+        data["atom_numbs"] = [atoms] + [0] * (len(data["atom_names"]) - 1)
+    reader = dpdata.LabeledSystem if "energies" in data else dpdata.System
+    return reader(data=data)
 
 
 def read_system(
@@ -263,17 +374,15 @@ def read_system(
     """Read structures and available labels without retrying a malformed label."""
     try:
         if fmt in {"deepmd/npy", "deepmd/comp"}:
-            reader = (
-                dpdata.LabeledSystem
-                if _find_label_npys(path, "energy")
-                else dpdata.System
-            )
-            return reader(path, fmt=fmt, type_map=type_map)
-        try:
-            return dpdata.LabeledSystem(path, fmt=fmt, type_map=type_map)
-        except NotImplementedError:
-            # Structure-only formats such as POSCAR do not implement labeled reads.
-            return dpdata.System(path, fmt=fmt, type_map=type_map)
+            system = _read_npy(Path(path))
+        else:
+            try:
+                system = dpdata.LabeledSystem(path, fmt=fmt, type_map=type_map)
+            except NotImplementedError:
+                # Structure-only formats such as POSCAR do not implement labeled reads.
+                system = dpdata.System(path, fmt=fmt, type_map=type_map)
+        setattr(system, _SOURCE_ATTR, str(Path(path).resolve()))
+        return system
     except (DataError, OSError, ValueError, IndexError, KeyError, RuntimeError) as exc:
         raise DPADataError(
             f"Failed to load {path!r} via dpdata (fmt={fmt!r}): {exc}"
@@ -345,19 +454,29 @@ def load_data(
     if not Path(path).exists():
         raise DPADataError(f"Path does not exist: {path!r}")
 
-    system = read_system(path, load_fmt)
-    setattr(system, _SOURCE_ATTR, str(Path(path).resolve()))
-    return [system]
+    return [read_system(path, load_fmt)]
 
 
 def _label_source(system: dpdata.System, key: str) -> np.ndarray | list[Path] | None:
-    """Prefer a loaded label, otherwise locate its validated per-set arrays."""
-    field = _LABEL_KEY_ALIASES.get(key, key)
-    if field in system.data:
-        return np.asarray(system.data[field])
+    """Resolve explicit file names before aliases and exclude structural metadata."""
     source = _get_source(system)
-    if source:
-        return _find_label_npys(source, key) or None
+    if source and key not in _LABEL_KEY_ALIASES:
+        paths = _find_label_npys(source, key)
+        if paths:
+            return paths
+    field = _LABEL_KEY_ALIASES.get(key, key)
+    if field in system.data and field not in {
+        "orig",
+        "atom_types",
+        "atom_names",
+        "atom_numbs",
+        "coords",
+        "cells",
+        "real_atom_types",
+        "real_atom_names",
+        "nopbc",
+    }:
+        return np.asarray(system.data[field])
     return None
 
 
@@ -415,6 +534,8 @@ def load_labels(
                 labels.append(_normalize_label(source))
             else:
                 labels.extend(_normalize_label(np.load(path)) for path in source)
+        if any(row.shape[1:] != labels[0].shape[1:] for row in labels):
+            raise DPADataError(f"Inconsistent label widths for {key!r} across sets.")
         column = np.concatenate(labels)
         if isinstance(target_key, list) and column.ndim != 1:
             raise DPADataError(
@@ -469,5 +590,4 @@ def system_inputs(
                 f"{_get_source(system) or 'the supplied system'}. "
                 "Mark isolated systems with nopbc."
             )
-    types = np.asarray(data.get("real_atom_types", data["atom_types"]))
-    return coords, boxes, types
+    return coords, boxes, system_types(system)
