@@ -85,21 +85,13 @@ EnergySession::EnergySession(ModelPackage& package)
           "default_fparam length does not match dim_fparam.");
     }
   }
-  if (program.long_range) {
-    for (const auto& name : metadata.at("topologies")) {
-      if (name == "pme_mesh") {
-        mesh_spacing = metadata.at("topology_params")
-                           .at("pme_mesh")
-                           .at("spacing")
-                           .get<double>();
-        if (!std::isfinite(*mesh_spacing) || *mesh_spacing <= 0) {
-          throw deepmd_exception(
-              "PME mesh spacing must be finite and positive.");
-        }
-      } else if (name != "all_pairs") {
-        throw deepmd_exception("Unknown topology " + name.dump() +
-                               " in the .pt2 metadata.");
-      }
+  if (program.long_range && metadata.at("topologies").size() == 2) {
+    mesh_spacing = metadata.at("topology_params")
+                       .at("pme_mesh")
+                       .at("spacing")
+                       .get<double>();
+    if (!std::isfinite(*mesh_spacing) || *mesh_spacing <= 0) {
+      throw deepmd_exception("PME mesh spacing must be finite and positive.");
     }
   }
   const auto& keys = package.output_keys;
@@ -130,16 +122,6 @@ EnergySession::EnergySession(ModelPackage& package)
         device, *program.neutral_requires_count);
   }
   if (metadata.contains("charge_state_constants")) {
-    if (program.has_comm_artifact) {
-      throw deepmd_exception(
-          "A charge-state fold cannot update a separate communication "
-          "program. Freeze without the separate program or without folding.");
-    }
-    if (!metadata.contains("default_chg_spin") ||
-        metadata.at("default_chg_spin").empty()) {
-      throw deepmd_exception(
-          "A charge-state fold requires a nonempty default_chg_spin.");
-    }
     condition_width = static_cast<int>(metadata.at("default_chg_spin").size());
     fold = std::make_unique<ChargeStateFold>(
         metadata.at("charge_state_constants").get<std::vector<std::string>>(),
@@ -318,7 +300,7 @@ void EnergySession::check_exchange(const InputNlist& list) {
           reason);
     };
     try {
-      check_program_layout(pending_comm->metadata,
+      program.check_layout(pending_comm->metadata,
                            kCommunicationProgram.layout);
       with_comm_loader =
           bind_program(*pending_comm, kCommunicationProgram, device, false);

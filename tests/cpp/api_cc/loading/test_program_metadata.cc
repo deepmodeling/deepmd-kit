@@ -77,26 +77,6 @@ TEST(TestMetadata, program_inputs_require_explicit_fields) {
     EXPECT_THROW(ProgramMetadata{missing}, deepmd::deepmd_exception);
   }
   expect_invalid(metadata, {{"program_layout", {{"device", "other"}}}});
-  auto bindings = metadata;
-  bindings["output_keys"] = {"energy", "force"};
-  auto& layout = bindings["program_layout"];
-  layout["outputs"] =
-      JsonValue::array({JsonValue::object(), JsonValue::object()});
-  for (const auto* name :
-       {"atype", "n_node", "n_local", "edge_index", "edge_vec"}) {
-    auto dtype = std::string(name) == "edge_vec" ? "float32" : "int64";
-    layout["inputs"].push_back(
-        {{"name", name}, {"tensor", {{"dtype", dtype}, {"device", "cpu"}}}});
-  }
-  using deepmd::runtime::check_program_layout;
-  check_program_layout(bindings, "program_layout");
-  bindings["comm_layout"] = layout;
-  bindings["comm_layout"]["device"] = "cuda";
-  EXPECT_THROW(check_program_layout(bindings, "comm_layout"),
-               deepmd::deepmd_exception);
-  layout["inputs"][2]["name"] = "n_node";
-  EXPECT_THROW(check_program_layout(bindings, "program_layout"),
-               deepmd::deepmd_exception);
   expect_invalid(metadata, {{"bounded_neighbors", false}});
   expect_invalid(metadata, {{"rcut", -0.5}});
   expect_invalid(metadata, {{"do_atomic_virial", 0}});
@@ -106,10 +86,40 @@ TEST(TestMetadata, program_inputs_require_explicit_fields) {
   expect_invalid(metadata, {{"lower_input_kind", "nlist"}});
 }
 
+TEST(TestMetadata, program_slots_match_graph_inputs) {
+  deepmd::runtime::PackageArchive package(DP_TEST_MODELS
+                                          "/deeppot_dpa3_mpi.pt2");
+  auto record = package.metadata;
+  const ProgramMetadata model(record);
+  model.check_layout(record, "program_layout");
+  model.check_layout(record, "comm_layout");
+  auto& main = record.at("program_layout").at("inputs");
+  auto& comm = record.at("comm_layout").at("inputs");
+  std::swap(main[6], main[8]);
+  EXPECT_THROW(model.check_layout(record, "program_layout"),
+               deepmd::deepmd_exception);
+  std::swap(main[6], main[8]);
+  ASSERT_EQ(main.back().at("name"), "owner_index");
+  main.back()["tensor"] = nullptr;
+  EXPECT_THROW(model.check_layout(record, "program_layout"),
+               deepmd::deepmd_exception);
+  std::swap(comm[comm.size() - 2], comm.back());
+  EXPECT_THROW(model.check_layout(record, "comm_layout"),
+               deepmd::deepmd_exception);
+
+  deepmd::runtime::PackageArchive params(DP_TEST_MODELS "/fparam_aparam.pt2");
+  auto wrong = params.metadata;
+  wrong["dim_aparam"] = 4;
+  EXPECT_THROW(ProgramMetadata(wrong).check_layout(wrong, "program_layout"),
+               deepmd::deepmd_exception);
+}
+
 TEST(TestMetadata, spin_sites_are_independent_of_input_layout) {
   using deepmd::runtime::SpinScheme;
   auto spin = deepmd_test::bounded_program_metadata();
   spin["is_spin"] = true;
+  spin["use_spin"] = {true, false};
+  spin["ntypes_spin"] = 1;
   spin["graph_reads_sources"] = true;
   spin["spin_scheme"] = "native";
   const auto native = spin;
@@ -125,6 +135,9 @@ TEST(TestMetadata, spin_sites_are_independent_of_input_layout) {
   expect_invalid(sites, {{"graph_reads_displacements", false}});
   expect_invalid(sites, {{"virtual_scale", {0.314}}});
   expect_invalid(sites, {{"virtual_scale", nullptr}});
+  expect_invalid(sites, {{"ntypes_spin", 2}});
+  expect_invalid(sites, {{"use_spin", {true, 0}}});
+  expect_invalid(sites, {{"virtual_scale", {0.314, 0.314}}});
 }
 
 TEST_F(FileSample, package_retains_program_after_replacement) {

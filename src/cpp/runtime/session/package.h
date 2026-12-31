@@ -44,13 +44,13 @@ class ModelPackage {
         metadata(source->metadata),
         program(metadata),
         output_keys(read_output_keys(metadata)) {
-    check_program_layout(metadata, kPrimaryProgram.layout);
+    program.check_layout(metadata, kPrimaryProgram.layout);
     if (metadata.contains("canonical_checkpoint")) {
-      check_program_layout(metadata, kCheckpointProgram.layout);
+      program.check_layout(metadata, kCheckpointProgram.layout);
       nested_program_size(source->reader, kCheckpointProgram.entry);
     }
     if (metadata.contains("charge_state_constants")) {
-      check_program_layout(metadata, kChargeProgram.layout);
+      program.check_layout(metadata, kChargeProgram.layout);
     }
 
     // AOTInductor resolves custom operators when loading the program.

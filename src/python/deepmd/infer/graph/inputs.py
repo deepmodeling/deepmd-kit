@@ -41,6 +41,9 @@ from deepmd.execution.graph import (
 from deepmd.execution.programs.contract import (
     CanonicalInputs,
 )
+from deepmd.execution.programs.layout import (
+    graph_tail,
+)
 from deepmd.execution.runtime import (
     torch,
 )
@@ -268,14 +271,7 @@ class InputBuilder:
                 grid=grid,
                 positions=device_coords,
             )
-            tail = self._graph_tail(
-                batch.atype,
-                batch.counts,
-                device_coords,
-                cells,
-                None,
-                atom_types=atom_types,
-            )
+            owners = None
             if self.metadata.get("graph_reads_owner"):
                 # The owner map indexes physical rows. A virtual pair shares
                 # one owner, while every query center has its own row.
@@ -284,7 +280,15 @@ class InputBuilder:
                     owners = torch.arange(
                         batch.atype.numel(), dtype=torch.int64, device=self.device
                     )
-                tail = (owners, *tail)
+            tail = self._graph_tail(
+                batch.atype,
+                batch.counts,
+                device_coords,
+                cells,
+                None,
+                atom_types=atom_types,
+                owner_index=owners,
+            )
             return graph_inputs(inputs, tail, eager=self.eager), batch
 
         nframes = coords.shape[0]
@@ -472,6 +476,7 @@ class InputBuilder:
         session: GraphSession | None,
         *,
         atom_types: np.ndarray | None,
+        owner_index: torch.Tensor | None = None,
         domain: Domain | None = None,
     ) -> tuple:
         """Preserve named topologies until the ordinary program needs flat inputs."""
@@ -484,18 +489,16 @@ class InputBuilder:
                 positions.reshape(-1, 3), boxes, atype, counts, session
             )
         if self.eager:
-            return topologies, n_global, domain
-        tail = []
-        halo = self.metadata.get("graph_main_halo")
-        if halo:
-            tail.append(self._border.communicator)
-        if topologies:
-            tail.extend(flatten_topologies(topologies))
-        if halo:
-            tail.extend((self._border.send_nodes, self._border.swaps))
-        if n_global is not None:
-            tail.append(n_global)
-        return tuple(tail)
+            tail = (topologies, n_global, domain)
+            return tail if owner_index is None else (owner_index, *tail)
+        halo = self._border if self.metadata.get("graph_main_halo") else None
+        return graph_tail(
+            owner_index=owner_index,
+            communicator=halo.communicator if halo else None,
+            topologies=flatten_topologies(topologies) if topologies else (),
+            halo=(halo.send_nodes, halo.swaps) if halo else (),
+            n_global=n_global,
+        )
 
     def _long_range_inputs(
         self,

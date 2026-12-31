@@ -202,7 +202,9 @@ def test_compressed_charge_state_constants(monkeypatch: pytest.MonkeyPatch) -> N
         aoti=True,
     )
     assert lower.metadata["graph_edge_dtype"] == "float32"
-    assert any(lower.metadata["charge_state_constants"])
+    pair_film, mixing, spin, embedding = lower.metadata["charge_state_constants"]
+    assert pair_film and embedding and pair_film != embedding
+    assert mixing == spin == ""
 
 
 def test_charge_state_with_comm_is_rejected_before_compilation(

@@ -157,7 +157,7 @@ def test_requires_artifact_metadata(
         InferenceSession(str(model_file))
 
 
-def test_mesh_graph_signature_preserves_static_inputs() -> None:
+def test_mesh_graph_signature_preserves_static_inputs(tmp_path: Path) -> None:
     """The conditional mesh graph keeps the source CSR and optional parameter slots."""
     from ..support.long_range import (
         _periodic_model,
@@ -181,6 +181,12 @@ def test_mesh_graph_signature_preserves_static_inputs() -> None:
     ]
     assert lower.metadata["topologies"] == ["all_pairs", "pme_mesh"]
     assert lower.metadata["graph_source_csr"] is True
+    path = tmp_path / "reordered.pt2"
+    _write_archive(
+        path, {}, {**lower.metadata, "topologies": ["pme_mesh", "all_pairs"]}
+    )
+    with pytest.raises(ValueError, match="topology order"):
+        read_archive(str(path), for_inference=True)
 
 
 @pytest.mark.parametrize(
@@ -247,7 +253,11 @@ def test_dpa4_cuda_export_layout(
     ids=["mixed", "per_species"],
 )
 def test_virtual_spin_metadata(
-    source: dict, scale: float | list[float], expected: list[float], limit: int
+    tmp_path: Path,
+    source: dict,
+    scale: float | list[float],
+    expected: list[float],
+    limit: int,
 ) -> None:
     """Selection includes virtual sites. Their scales vanish on nonmagnetic species."""
     config = copy.deepcopy(source)
@@ -262,6 +272,17 @@ def test_virtual_spin_metadata(
     assert meta["type_map"] == source["type_map"]
     assert meta["use_spin"] == [x != 0 for x in expected]
     assert meta["virtual_scale"] == expected
+    path = tmp_path / "spin.pt2"
+    meta["do_atomic_virial"] = True
+    for invalid in (
+        scale,
+        expected[:-1],
+        [False] * len(expected),
+        [float("nan"), *expected[1:]],
+    ):
+        _write_archive(path, {}, {**meta, "virtual_scale": invalid})
+        with pytest.raises(ValueError, match="virtual_scale"):
+            read_archive(str(path))
 
 
 def test_deserialize_rejects_unknown_lower_kind(tmp_path: Path) -> None:
@@ -274,10 +295,11 @@ def test_deserialize_rejects_unknown_lower_kind(tmp_path: Path) -> None:
         )
 
 
-def test_graph_trace_with_small_sel() -> None:
+def test_graph_trace_with_small_sel(tmp_path: Path) -> None:
     """Trace storage follows the real edge count even when it exceeds sel."""
     cfg = copy.deepcopy(DPA1_CONFIG)
     cfg["descriptor"]["sel"] = 2
+    cfg["fitting_net"]["numb_aparam"] = 2
     data = model_record(cfg)
     # Both portable records describe the same weights. Only the source
     # neighborhood determines whether the nearest two neighbors suffice.
@@ -303,6 +325,12 @@ def test_graph_trace_with_small_sel() -> None:
     assert lower.metadata["graph_source_csr"] is True
     assert lower.metadata["full_neighbor_list"] is False
     assert "edge_capacity" not in lower.metadata
+
+    path = tmp_path / "graph.pt2"
+    for width in (0, 4):
+        _write_archive(path, {}, {**lower.metadata, "dim_aparam": width})
+        with pytest.raises(ValueError, match="aparam"):
+            read_archive(str(path), for_inference=True)
 
 
 @pytest.mark.parametrize(

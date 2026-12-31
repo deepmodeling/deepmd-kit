@@ -46,12 +46,11 @@ _HOST = torch.device("cpu")
 class _Argument:
     value: torch.Tensor | None
     axes: dict[int, Any] | None
-    host: bool
 
 
 @dataclasses.dataclass
 class TraceInputs:
-    """Ordered lower arguments and their symbolic shapes and placement.
+    """Ordered lower arguments and their symbolic shapes.
 
     Optional slots of the ordinary ABI retain None. The compact
     ABI omits unused fields. Topologies occupy one run of flat inputs.
@@ -69,10 +68,8 @@ class TraceInputs:
         name: str,
         value: torch.Tensor | None,
         axes: dict[int, Any] | None = None,
-        *,
-        host: bool = False,
     ) -> None:
-        self.fields[name] = _Argument(value, axes if value is not None else None, host)
+        self.fields[name] = _Argument(value, axes if value is not None else None)
 
     @property
     def args(self) -> tuple[torch.Tensor | None, ...]:
@@ -138,14 +135,14 @@ class TraceInputs:
         counts[:1] = nghost
         start = len(self.fields)
         swaps = {0: torch.export.Dim("nswap", min=0)}
-        self.add("send_list", addresses, swaps, host=True)
-        self.add("send_proc", torch.zeros_like(counts), swaps, host=True)
-        self.add("recv_proc", torch.zeros_like(counts), swaps, host=True)
-        self.add("send_num", counts, swaps, host=True)
-        self.add("recv_num", counts.clone(), swaps, host=True)
-        self.add("communicator", addresses.new_zeros(1), host=True)
-        self.add("nlocal", counts.new_tensor(nloc), host=True)
-        self.add("nghost", counts.new_tensor(nghost), host=True)
+        self.add("send_list", addresses, swaps)
+        self.add("send_proc", torch.zeros_like(counts), swaps)
+        self.add("recv_proc", torch.zeros_like(counts), swaps)
+        self.add("send_num", counts, swaps)
+        self.add("recv_num", counts.clone(), swaps)
+        self.add("communicator", addresses.new_zeros(1))
+        self.add("nlocal", counts.new_tensor(nloc))
+        self.add("nghost", counts.new_tensor(nghost))
         self.exchange_names = tuple(self.fields)[start:]
 
 
@@ -233,12 +230,7 @@ def graph_inputs(
             **(border or {}),
         )
         for name, value in compact.named_tensors():
-            inputs.add(
-                name,
-                value,
-                axes[name],
-                host=name in ("communicator", "box", "halo_swaps"),
-            )
+            inputs.add(name, value, axes[name])
         return inputs
 
     axes.update(
@@ -262,12 +254,12 @@ def graph_inputs(
     if owner_index is not None:
         inputs.add("owner_index", owner_index, {0: atoms})
     if border is not None:
-        inputs.add("communicator", border["communicator"], host=True)
+        inputs.add("communicator", border["communicator"])
     if topologies:
         inputs.add_topologies(topologies, frames, nodes)
     if border is not None:
         inputs.add("halo_send", border["halo_send"], axes["halo_send"])
-        inputs.add("halo_swaps", border["halo_swaps"], axes["halo_swaps"], host=True)
+        inputs.add("halo_swaps", border["halo_swaps"], axes["halo_swaps"])
     if nswap is not None:
         owned = int(graph.n_local[0]) // sites
         inputs.add_communication(owned, data.atype.numel() // sites - owned, nswap)

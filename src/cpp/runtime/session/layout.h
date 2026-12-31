@@ -4,6 +4,7 @@
 #include <c10/core/ScalarType.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <json.hpp>
 #include <limits>
@@ -112,9 +113,10 @@ inline SpinScheme read_spin_scheme(const JsonValue& metadata,
   const auto scheme = metadata.find("spin_scheme");
   const auto scale = metadata.find("virtual_scale");
   if (!read_flag(metadata, "is_spin")) {
-    if (scheme != metadata.end() || scale != metadata.end()) {
+    if (scheme != metadata.end() || scale != metadata.end() ||
+        metadata.contains("use_spin") || metadata.contains("ntypes_spin")) {
       throw deepmd_exception(
-          "Only spin models can declare spin_scheme or virtual_scale.");
+          "Only spin models can declare magnetic atom types or virtual sites.");
     }
     return SpinScheme::None;
   }
@@ -122,6 +124,15 @@ inline SpinScheme read_spin_scheme(const JsonValue& metadata,
       (*scheme != "native" && *scheme != "deepspin")) {
     throw deepmd_exception(
         "A spin model must declare spin_scheme 'native' or 'deepspin'.");
+  }
+  const auto& flags = metadata.at("use_spin");
+  if (!flags.is_array() || flags.size() != static_cast<std::size_t>(ntypes) ||
+      !std::all_of(flags.begin(), flags.end(),
+                   [](const JsonValue& item) { return item.is_boolean(); }) ||
+      std::count(flags.begin(), flags.end(), true) !=
+          read_width(metadata, "ntypes_spin")) {
+    throw deepmd_exception(
+        "Spin type flags disagree with ntypes or ntypes_spin.");
   }
   if (*scheme == "native") {
     if (scale != metadata.end()) {
@@ -137,6 +148,13 @@ inline SpinScheme read_spin_scheme(const JsonValue& metadata,
         "DeepSpin requires one numeric virtual_scale per real atom type.");
   }
   virtual_scale = scale->get<std::vector<double>>();
+  for (int i = 0; i < ntypes; ++i) {
+    if (!std::isfinite(virtual_scale[i]) ||
+        (!flags[i].get<bool>() && virtual_scale[i] != 0)) {
+      throw deepmd_exception("Invalid virtual_scale for spin type " +
+                             std::to_string(i) + ".");
+    }
+  }
   return SpinScheme::Virtual;
 }
 
@@ -183,60 +201,6 @@ inline std::vector<std::string> read_output_keys(const JsonValue& metadata) {
   return keys;
 }
 
-// The graph prefix and the charge rebuild use device-resident inputs.
-// Optional slots and host communication controls follow the graph prefix.
-inline void check_program_layout(const JsonValue& metadata,
-                                 const std::string& key) {
-  const auto& layout = metadata.at(key);
-  const auto& inputs = layout.at("inputs");
-  const auto& outputs = layout.at("outputs");
-  const bool rebuild = key == "charge_state_layout";
-  const auto& names =
-      metadata.at(rebuild ? "charge_state_constants" : "output_keys");
-  const auto& device = metadata.at("program_layout").at("device");
-  if (layout.at("device") != device) {
-    throw deepmd_exception("Inconsistent device in .pt2 " + key + ".");
-  }
-  if (!outputs.is_array() || !names.is_array() ||
-      outputs.size() != names.size()) {
-    throw deepmd_exception("Incorrect output count in .pt2 " + key + ".");
-  }
-  if (!inputs.is_array() ||
-      (rebuild ? inputs.size() != 1 : inputs.size() < 5)) {
-    throw deepmd_exception("Incorrect input count in .pt2 " + key + ".");
-  }
-  const auto require = [&](std::size_t i, const char* name,
-                           const std::string& dtype) {
-    const auto& input = inputs[i];
-    const auto& tensor = input.at("tensor");
-    if (input.at("name") != name || !tensor.is_object() ||
-        tensor.at("device") != device || tensor.at("dtype") != dtype) {
-      throw deepmd_exception("Expected " + dtype + " " + name + " on " +
-                             device.dump() + " in .pt2 " + key + ".");
-    }
-  };
-  if (rebuild) {
-    require(0, "charge_spin", "float32");
-    return;
-  }
-  require(0, "atype", "int64");
-  require(1, "n_node", "int64");
-  require(2, "n_local", "int64");
-  if (metadata.at("lower_input_kind") == kCanonicalLowerKind) {
-    require(3, "source", "uint8");
-  } else {
-    require(3, "edge_index", "int64");
-  }
-  require(4, "edge_vec",
-          metadata.at("graph_edge_dtype").get_ref<const std::string&>());
-  for (const auto& input : inputs) {
-    if (!input.is_object() || !input.at("name").is_string() ||
-        input.at("name") == "") {
-      throw deepmd_exception("Invalid input slot in .pt2 " + key + ".");
-    }
-  }
-}
-
 // Optional fields use the end position as a sentinel. Each requested
 // field must have exactly one source in the program's positional results.
 inline std::size_t output_slot(const std::vector<std::string>& keys,
@@ -268,6 +232,12 @@ struct ProgramMetadata {
         edge_fp32(read_fp32(metadata, "graph_edge_dtype")),
         bounded(read_flag(metadata, "bounded_neighbors")),
         reads_owner(read_flag(metadata, "graph_reads_owner")) {
+    if (metadata.contains("virtual_site_wrap")) {
+      if (spin_scheme != SpinScheme::Virtual) {
+        throw deepmd_exception("Only DeepSpin can declare virtual_site_wrap.");
+      }
+      virtual_site_wrap = read_flag(metadata, "virtual_site_wrap");
+    }
     if (metadata.contains("graph_reads_n_global") &&
         read_flag(metadata, "graph_reads_n_global")) {
       neutral_requires_count =
@@ -284,8 +254,16 @@ struct ProgramMetadata {
       throw deepmd_exception(
           "Owner indices and virtual sites require a bounded neighborhood.");
     }
+    long_range = metadata.contains("topologies");
+    if (long_range) {
+      const auto& names = metadata.at("topologies");
+      if (names != JsonValue::array({"all_pairs"}) &&
+          names != JsonValue::array({"all_pairs", "pme_mesh"})) {
+        throw deepmd_exception(
+            "Expected all_pairs followed by an optional pme_mesh topology.");
+      }
+    }
     if (!canonical) {
-      long_range = metadata.contains("topologies");
       source_csr = read_flag(metadata, "graph_source_csr");
       if (bounded) {
         read_geometry(metadata);
@@ -300,9 +278,7 @@ struct ProgramMetadata {
     }
     source_csr = read_flag(metadata, "canonical_requires_source_csr");
     reciprocal = read_flag(metadata, "canonical_requires_reciprocal");
-    long_range = read_flag(metadata, "canonical_has_long_range");
-    if (long_range != (metadata.contains("topologies") &&
-                       !metadata.at("topologies").empty())) {
+    if (long_range != read_flag(metadata, "canonical_has_long_range")) {
       throw deepmd_exception(
           "Canonical long-range and topology declarations disagree.");
     }
@@ -317,6 +293,8 @@ struct ProgramMetadata {
       slab = read_canonical_slab(metadata);
     }
   }
+
+  void check_layout(const JsonValue& metadata, const std::string& key) const;
 
   bool needs_source_csr(bool atomic_virial) const {
     return source_csr || (canonical && atomic_virial);
@@ -333,6 +311,7 @@ struct ProgramMetadata {
   double rcut;
   std::vector<double> virtual_scale;
   SpinScheme spin_scheme;
+  bool virtual_site_wrap = false;
   bool has_message_passing;
   bool has_comm_artifact;
   bool do_atomic_virial;
@@ -390,6 +369,183 @@ struct ProgramMetadata {
     }
   }
 };
+
+// An inactive table contributes an empty tensor and has no constant to update.
+inline void check_charge_constants(const JsonValue& names,
+                                   const JsonValue& outputs) {
+  std::unordered_set<std::string> constants;
+  for (std::size_t i = 0; i < outputs.size(); ++i) {
+    const auto& name = names[i].get_ref<const std::string&>();
+    const auto& shape = outputs[i].at("shape");
+    const bool empty = std::find(shape.begin(), shape.end(), 0) != shape.end();
+    if (!shape.is_array() || name.empty() != empty ||
+        (!empty && !constants.insert(name).second)) {
+      throw deepmd_exception(
+          "Invalid or repeated charge_state_constants entry.");
+    }
+  }
+  if (constants.empty()) {
+    throw deepmd_exception("The charge rebuild has no active constants.");
+  }
+}
+
+// Graph assembly omits absent tensors at submission. Their explicit null
+// slots still belong to the positional signature of an ordinary program.
+inline void ProgramMetadata::check_layout(const JsonValue& metadata,
+                                          const std::string& key) const {
+  const auto& layout = metadata.at(key);
+  const auto& inputs = layout.at("inputs");
+  const auto& outputs = layout.at("outputs");
+  const bool rebuild = key == "charge_state_layout";
+  const auto& names =
+      metadata.at(rebuild ? "charge_state_constants" : "output_keys");
+  const char* target = cuda ? "cuda" : "cpu";
+  if (layout.at("device") != target) {
+    throw deepmd_exception("Inconsistent device in .pt2 " + key + ".");
+  }
+  if (!outputs.is_array() || !names.is_array() || names.empty() ||
+      outputs.size() != names.size()) {
+    throw deepmd_exception("Incorrect output count in .pt2 " + key + ".");
+  }
+  for (const auto& output : outputs) {
+    if (!output.is_object() || output.at("device") != target ||
+        !output.at("dtype").is_string()) {
+      throw deepmd_exception("Invalid output in .pt2 " + key + ".");
+    }
+  }
+
+  std::size_t position = 0;
+  const auto slot = [&](const std::string& name, const char* dtype,
+                        std::size_t width = 0, bool host = false) {
+    if (!inputs.is_array() || position >= inputs.size() ||
+        !inputs[position].is_object() || inputs[position].at("name") != name) {
+      throw deepmd_exception("Expected input " + name + " in .pt2 " + key +
+                             ".");
+    }
+    const auto& tensor = inputs[position++].at("tensor");
+    if (dtype ? !tensor.is_object() || tensor.at("dtype") != dtype ||
+                    tensor.at("device") != (host ? "cpu" : target)
+              : !tensor.is_null()) {
+      throw deepmd_exception("Incorrect tensor for " + name + " in .pt2 " +
+                             key + ".");
+    }
+    // Compiled kernels index parameters using their frozen row stride.
+    if (width != 0) {
+      const auto& shape = tensor.at("shape");
+      if (!shape.is_array() || shape.size() != 2 ||
+          !shape[1].is_number_integer() || shape[1] != width) {
+        throw deepmd_exception("Incorrect row width for " + name + " in .pt2 " +
+                               key + ".");
+      }
+    }
+  };
+  const auto host = [&](const char* name, const char* dtype) {
+    slot(name, dtype, 0, true);
+  };
+  if (rebuild) {
+    const auto& condition = metadata.at("default_chg_spin");
+    if (dim_chg_spin || !condition.is_array() || condition.empty() ||
+        has_comm_artifact || metadata.contains("canonical_checkpoint")) {
+      throw deepmd_exception(
+          "A folded charge state requires a default condition and a single "
+          "prediction program without a charge input.");
+    }
+    check_charge_constants(names, outputs);
+    slot("charge_spin", "float32", condition.size());
+  } else {
+    const char* edge = edge_fp32 ? "float32" : "float64";
+    const bool exchange = key == "comm_layout";
+    slot("atype", "int64");
+    slot("n_node", "int64");
+    slot("n_local", "int64");
+    slot(canonical ? "source" : "edge_index", canonical ? "uint8" : "int64");
+    slot("edge_vec", edge, 3);
+    if (canonical) {
+      slot("destination_row_ptr", "int64");
+      slot("source_row_ptr", "int64");
+      slot("source_order", "int64");
+      if (spin_scheme != SpinScheme::None) {
+        slot("spin", "float32", 3);
+      }
+      if (dim_chg_spin) {
+        slot("charge_spin", "float64", dim_chg_spin);
+      }
+      if (long_range) {
+        slot("coord", "float64");
+      }
+    } else {
+      const char* coord = coord_fp32 ? "float32" : "float64";
+      slot("edge_mask", "bool");
+      for (const auto* name : {"destination_order", "destination_row_ptr",
+                               "source_order", "source_row_ptr"}) {
+        slot(name, bounded ? nullptr : "int64");
+      }
+      if (spin_scheme != SpinScheme::None) {
+        slot("spin", coord, 3);
+      }
+      const auto parameter = [&](const char* name, int width) {
+        slot(name, width ? coord : nullptr, width);
+      };
+      parameter("fparam", read_width(metadata, "dim_fparam"));
+      parameter("aparam", read_width(metadata, "dim_aparam"));
+      parameter("charge_spin", dim_chg_spin);
+      if (selection_limit >= 0) {
+        slot("centers", coord);
+        slot("displacements", reads_displacements ? coord : nullptr);
+        slot("sources", reads_sources ? coord : nullptr);
+      }
+      if (molecular) {
+        slot("coord", coord);
+        slot("token_mask", "bool");
+      }
+      if (reads_owner && !exchange) {
+        slot("owner_index", "int64");
+      }
+    }
+    if (main_halo || (canonical && long_range)) {
+      host("communicator", "int64");
+    }
+    if (long_range && !exchange) {
+      if (canonical) {
+        host("box", "float64");
+      } else {
+        slot("all_pairs_index", "int64");
+        slot("all_pairs_vec", edge);
+        slot("all_pairs_mask", "bool");
+        if (metadata.at("topologies").size() == 2) {
+          slot("pme_mesh_box", edge);
+          slot("pme_mesh_volume", edge);
+          slot("pme_mesh_coord", edge);
+          slot("pme_mesh_strain", edge);
+          slot("pme_mesh_mask", "bool");
+          slot("pme_mesh_mode_1", edge);
+          slot("pme_mesh_mode_2", edge);
+          slot("pme_mesh_mode_3", edge);
+        }
+      }
+    }
+    if (main_halo) {
+      slot("halo_send", "int32");
+      host("halo_swaps", "int32");
+    }
+    if (exchange) {
+      host("send_list", "int64");
+      host("send_proc", "int32");
+      host("recv_proc", "int32");
+      host("send_num", "int32");
+      host("recv_num", "int32");
+      host("communicator", "int64");
+      host("nlocal", "int32");
+      host("nghost", "int32");
+    }
+    if (neutral_requires_count.has_value()) {
+      slot("n_global", "int64");
+    }
+  }
+  if (position != inputs.size()) {
+    throw deepmd_exception("Unexpected input in .pt2 " + key + ".");
+  }
+}
 
 inline std::vector<double> read_default_chg_spin(const JsonValue& metadata,
                                                  int width) {

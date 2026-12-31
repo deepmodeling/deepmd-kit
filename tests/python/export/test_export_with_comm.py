@@ -31,6 +31,9 @@ from deepmd.execution.geometry.batch import (
 from deepmd.execution.graph import (
     GraphInputs,
 )
+from deepmd.execution.programs.layout import (
+    graph_fields,
+)
 from deepmd.execution.programs.metadata import (
     Communication,
     communication,
@@ -272,7 +275,7 @@ def test_graph_with_comm_n_local_is_separate_device_input() -> None:
     assert all(t.device.type == "cpu" for t in args[-8:])
     loaded = lower.program.module()
     assert lower.input_names == (
-        *GraphInputs.program_fields(magnetic=False),
+        *graph_fields(magnetic=False),
         "send_list",
         "send_proc",
         "recv_proc",
@@ -333,7 +336,7 @@ def test_native_spin_graph_lower_takes_border_plan(
     assert lower.metadata["has_message_passing"] is reads_border
     assert lower.metadata["spin_scheme"] == "native"
     assert "virtual_scale" not in lower.metadata
-    expected = GraphInputs.program_fields(magnetic=True)
+    expected = graph_fields(magnetic=True)
     if reads_border:
         expected += ("communicator", "halo_send", "halo_swaps")
     assert lower.input_names == expected

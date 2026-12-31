@@ -20,6 +20,10 @@ from deepmd.execution.programs.archive import (
     place_program,
     symbolic_shapes,
 )
+from deepmd.execution.programs.layout import (
+    HOST_INPUTS,
+    check_layout,
+)
 from deepmd.execution.runtime import (
     torch,
 )
@@ -206,20 +210,13 @@ def trace_lower(
     if not isinstance(outputs, dict) or not all(isinstance(k, str) for k in outputs):
         raise TypeError("The exported model must return a dictionary with string keys")
     metadata["output_keys"] = list(outputs)
-    host = {signature[name] for name, field in inputs.fields.items() if field.host}
+    host = {node for name, node in signature.items() if name in HOST_INPUTS}
     source = {signature["source_order"], signature["source_row_ptr"]}
     metadata["graph_source_csr"] = any(
         node.users
         for node in program.graph.nodes
         if node.op == "placeholder" and node.name in source
     )
-    if metadata["graph_main_halo"] != ("halo_send" in signature):
-        raise ValueError("Graph program and metadata disagree on halo inputs")
-    if snapshot.route is not None and metadata["canonical_has_long_range"] != (
-        "coord" in signature
-    ):
-        raise ValueError("Canonical program and metadata disagree on field inputs")
-
     if prepared.charge_state is not None:
         metadata["charge_state_constants"] = prepared.charge_state.constants(program)
     if host and not snapshot.package:
@@ -227,4 +224,5 @@ def trace_lower(
     if snapshot.target_device.type != "cpu":
         program = place_program(program, snapshot.target_device, host)
     metadata["program_layout"] = program_layout(program, tuple(signature))
+    check_layout(metadata, "program_layout", label, exchange=with_comm)
     return TracedLower(program, metadata)

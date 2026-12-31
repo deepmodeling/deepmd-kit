@@ -6,6 +6,7 @@ from __future__ import (
 )
 
 import logging
+import re
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -18,6 +19,9 @@ from deepmd.execution.programs.archive import (
     CHECKPOINT_PROGRAM,
     COMM_PROGRAM,
     symbolic_shapes,
+)
+from deepmd.execution.programs.layout import (
+    check_layout,
 )
 from deepmd.export.aoti import (
     compile_lower_package,
@@ -108,30 +112,46 @@ def _halo_schedule(program: torch.export.ExportedProgram) -> list[str]:
     ]
 
 
-def _tensor_signature(
-    slot: dict[str, Any] | None, *, single_frame: bool = False
-) -> tuple | None:
-    """Compare tensor slots without depending on a trace's symbol names."""
-    if slot is None:
-        return None
-    shape = [n if isinstance(n, int) else None for n in slot["shape"]]
-    # A separate exchange program serves one frame, with a dynamic atom count.
-    if single_frame and shape and shape[0] == 1:
-        shape[0] = None
-    return slot["device"], slot["dtype"], tuple(shape)
+def _signature(lower: TracedLower, *, single_frame: bool = False) -> tuple:
+    """Compare related axes across a program independently of FX symbol names.
 
+    The communication variant has its own inputs and fixes the frame count
+    to one. Both variants use the same node axis for physical outputs.
+    Recomputation also reuses the original input storage and strides.
+    """
+    layout = lower.metadata["program_layout"]
+    symbols: dict[str, str] = {}
 
-def _inputs(lower: TracedLower) -> list[tuple]:
-    fields = lower.metadata["program_layout"]["inputs"]
-    return [(field["name"], _tensor_signature(field["tensor"])) for field in fields]
+    def axis(n: int | str) -> str:
+        return re.sub(
+            r"\b[su]\d+\b",
+            lambda m: symbols.setdefault(m[0], f"dim{len(symbols)}"),
+            str(n),
+        )
 
+    def tensor(slot: dict[str, Any] | None, *, strides: bool) -> tuple | None:
+        if slot is None:
+            return None
+        shape = tuple(map(axis, slot["shape"]))
+        stride = tuple(map(axis, slot["stride"])) if strides else ()
+        return slot["device"], slot["dtype"], shape, stride
 
-def _outputs(lower: TracedLower, *, single_frame: bool = False) -> list[tuple]:
-    slots = lower.metadata["program_layout"]["outputs"]
-    return [
-        (name, _tensor_signature(slot, single_frame=single_frame))
-        for name, slot in zip(lower.metadata["output_keys"], slots, strict=True)
+    inputs = []
+    for field in layout["inputs"]:
+        name, slot = field["name"], field["tensor"]
+        if single_frame:
+            if name not in ("atype", "n_node"):
+                continue
+            if name == "n_node":
+                symbols[str(slot["shape"][0])] = "1"
+        inputs.append((name, tensor(slot, strides=not single_frame)))
+    outputs = [
+        (name, tensor(slot, strides=False))
+        for name, slot in zip(
+            lower.metadata["output_keys"], layout["outputs"], strict=True
+        )
     ]
+    return inputs, outputs
 
 
 def _compile_checkpoint(
@@ -142,11 +162,9 @@ def _compile_checkpoint(
 ) -> Path | None:
     """Package activation recomputation only when it reduces the workspace."""
     checkpoint = trace_lower(prepared, checkpointed=True)
-    if (
-        _inputs(checkpoint) != _inputs(lower)
-        or _outputs(checkpoint) != _outputs(lower)
-        or _halo_schedule(checkpoint.program) != _halo_schedule(lower.program)
-    ):
+    if _signature(checkpoint) != _signature(lower) or _halo_schedule(
+        checkpoint.program
+    ) != _halo_schedule(lower.program):
         raise RuntimeError(
             "activation recomputation changed the canonical inputs, outputs "
             "or halo exchange schedule"
@@ -164,7 +182,7 @@ def _compile_checkpoint(
         device=lower.metadata["program_layout"]["device"],
     )
     standard_node, standard_edge = _canonical_workspace(destination, lower)
-    checkpoint_node, checkpoint_edge = _canonical_workspace(path, lower)
+    checkpoint_node, checkpoint_edge = _canonical_workspace(path, checkpoint)
     if checkpoint_node >= standard_node and checkpoint_edge >= standard_edge:
         return None
     lower.metadata["checkpoint_layout"] = checkpoint.metadata["program_layout"]
@@ -222,7 +240,9 @@ def generate_programs(
 
         if metadata["has_comm_artifact"]:
             comm = trace_lower(prepared, with_comm=True)
-            if _outputs(comm, single_frame=True) != _outputs(lower, single_frame=True):
+            if _signature(comm, single_frame=True) != _signature(
+                lower, single_frame=True
+            ):
                 raise RuntimeError(
                     "The distributed lower changed the model output schema."
                 )
@@ -239,6 +259,7 @@ def generate_programs(
         log.info("Preparing charge-state updates for inference...")
         state = prepared.charge_state.export(snapshot.target_device)
         metadata["charge_state_layout"] = program_layout(state, ("charge_spin",))
+        check_layout(metadata, "charge_state_layout", str(destination))
         path = destination.with_name(CHARGE_STATE_PROGRAM)
         compile_lower_package(state, str(path), options, device=device)
         programs[CHARGE_STATE_PROGRAM] = path

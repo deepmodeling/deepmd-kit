@@ -22,9 +22,6 @@ from deepmd.execution.bindings.records import (
 from deepmd.execution.bindings.state import (
     ModelState,
 )
-from deepmd.execution.graph import (
-    GraphInputs,
-)
 from deepmd.execution.kernels import long_range as long_range_kernels
 from deepmd.execution.kernels.dpa4c import canonical as dpa4c_canonical
 from deepmd.execution.programs.archive import (
@@ -36,6 +33,9 @@ from deepmd.execution.programs.contract import (
     CanonicalStatus,
     ReadoutMode,
     resolve_canonical_lower,
+)
+from deepmd.execution.programs.layout import (
+    graph_fields,
 )
 from deepmd.execution.runtime import (
     env,
@@ -129,7 +129,7 @@ def test_frozen_model_matches_direct_forward(
         field["name"] for field in dp.session.metadata["program_layout"]["inputs"]
     ]
     assert fields == [
-        *GraphInputs.program_fields(magnetic=False),
+        *graph_fields(magnetic=False),
         "all_pairs_index",
         "all_pairs_vec",
         "all_pairs_mask",

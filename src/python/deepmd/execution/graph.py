@@ -33,6 +33,10 @@ from deepmd.execution.geometry.batch import (
     BatchGraph,
     build_batch_graph,
 )
+from deepmd.execution.programs.layout import (
+    SELECTION_FIELDS,
+    graph_fields,
+)
 from deepmd.execution.programs.training import (
     TrainingCall,
     TrainingPlan,
@@ -89,22 +93,6 @@ def frame_parameters(
     return fparam, charge_spin
 
 
-# Only compiled and exported programs require a positional tensor signature.
-_GEOMETRY = (
-    "n_node",
-    "n_local",
-    "edge_index",
-    "edge_vec",
-    "edge_mask",
-    "destination_order",
-    "destination_row_ptr",
-    "source_order",
-    "source_row_ptr",
-)
-_CONDITIONS = ("fparam", "aparam", "charge_spin")
-_SELECTION = ("centers", "displacements", "sources")
-
-
 class GraphInputs(NamedTuple):
     """Physical graph and conditions on its frame and atom axes."""
 
@@ -126,27 +114,12 @@ class GraphInputs(NamedTuple):
             return torch.float64
         return None
 
-    @staticmethod
-    def program_fields(
-        *, magnetic: bool, ranked: bool = False, molecular: bool = False
-    ) -> tuple[str, ...]:
-        """Name the arguments in the tensor order of a compiled program."""
-        fields = ("atype", *_GEOMETRY)
-        if magnetic:
-            fields += ("spin",)
-        fields += _CONDITIONS
-        if ranked:
-            fields += _SELECTION
-        if molecular:
-            fields += ("coord", "token_mask")
-        return fields
-
     def named_tensors(
         self, *, magnetic: bool = True
     ) -> Iterator[tuple[str, torch.Tensor | None]]:
         """Read each program slot from its owner, including absent conditions."""
         graph = self.graph
-        fields = self.program_fields(
+        fields = graph_fields(
             magnetic=magnetic,
             ranked=graph.selection is not None,
             molecular=graph.coord is not None,
@@ -154,7 +127,7 @@ class GraphInputs(NamedTuple):
         for name in fields:
             if name in self._fields:
                 yield name, getattr(self, name)
-            elif name in _SELECTION:
+            elif name in SELECTION_FIELDS:
                 yield name, getattr(graph.selection, name)
             else:
                 yield name, getattr(graph, name)
@@ -175,7 +148,7 @@ class GraphInputs(NamedTuple):
         destination_sorted: bool = False,
     ) -> "GraphInputs":
         """Reconstruct the physical graph at the boundary of a tensor program."""
-        fields = cls.program_fields(
+        fields = graph_fields(
             magnetic=magnetic, ranked=limit is not None, molecular=molecular
         )
         named = dict(zip(fields, args, strict=True))
@@ -183,7 +156,7 @@ class GraphInputs(NamedTuple):
             named["selection"] = NeighborSelection(
                 limit,
                 preserve_holes=preserve_holes,
-                **{name: named.pop(name) for name in _SELECTION},
+                **{name: named.pop(name) for name in SELECTION_FIELDS},
             )
         inputs = {name: named.pop(name) for name in cls._fields if name in named}
         graph = NeighborGraph(**named, destination_sorted=destination_sorted)

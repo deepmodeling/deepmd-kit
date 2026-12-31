@@ -32,7 +32,9 @@ from deepmd.export import (
 )
 
 
-@pytest.mark.parametrize("mode", ["local", "distributed", "failed_comm"])
+@pytest.mark.parametrize(
+    "mode", ["local", "distributed", "failed_comm", "device", "outputs", "axis"]
+)
 def test_communication_artifact_is_optional(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -66,16 +68,27 @@ def test_communication_artifact_is_optional(
         prepared: snapshot.PreparedModel, *, with_comm: bool = False
     ) -> tracing.TracedLower:
         program = mock.sentinel.communication if with_comm else mock.sentinel.main
+        frames = 1 if with_comm else "s14"
+        nodes = "s30" if with_comm else "s31"
         metadata = {
             **prepared.metadata,
             "output_keys": ["energy"],
             "program_layout": {
                 "device": "cpu",
+                "inputs": [
+                    {
+                        "name": name,
+                        "tensor": {"device": "cpu", "dtype": "int64", "shape": [size]},
+                    }
+                    for name, size in (("atype", nodes), ("n_node", frames))
+                ],
                 "outputs": [
                     {
                         "device": "cpu",
-                        "dtype": "float64",
-                        "shape": [1 if with_comm else "frames", 1],
+                        "dtype": "float32"
+                        if with_comm and mode == "outputs"
+                        else "float64",
+                        "shape": [nodes if with_comm and mode == "axis" else frames, 1],
                     }
                 ],
             },
@@ -101,11 +114,17 @@ def test_communication_artifact_is_optional(
     monkeypatch.setattr(
         torch._C._aoti.AOTIModelPackageLoader,
         "load_metadata_from_package",
-        lambda path, name: {"AOTI_DEVICE_KEY": "cpu"},
+        lambda path, name: {"AOTI_DEVICE_KEY": "cuda" if mode == "device" else "cpu"},
     )
+    errors = {
+        "failed_comm": "communication compilation failed",
+        "device": "graph targets cpu",
+        "outputs": "output schema",
+        "axis": "output schema",
+    }
     outcome = (
-        pytest.raises(RuntimeError, match="communication compilation failed")
-        if mode == "failed_comm"
+        pytest.raises(RuntimeError, match=errors[mode])
+        if mode in errors
         else contextlib.nullcontext()
     )
     training = {"optimizer": object(), "ema": object()}
@@ -120,20 +139,18 @@ def test_communication_artifact_is_optional(
     assert data["training"] is training
     descriptor = data["model"]["descriptor"]["type"]
     assert any(
-        str(output) in message
-        and f"descriptors {descriptor}" in message
-        and "graph layout graph" in message
+        str(output) in message and f"descriptors {descriptor}" in message
         for message in caplog.messages
     )
     programs = [mock.sentinel.main]
-    if not single_process:
+    if mode in ("failed_comm", "distributed"):
         programs.append(mock.sentinel.communication)
     assert [call.args[0] for call in compiler.call_args_list] == programs
     for call in compiler.call_args_list:
         options = call.kwargs["inductor_configs"]
         assert options["realize_opcount_threshold"] == 0
         assert not options.get("max_autotune_gemm")
-    if mode == "failed_comm":
+    if mode in errors:
         assert output.read_bytes() == original
         assert list(tmp_path.iterdir()) == [output]
         return

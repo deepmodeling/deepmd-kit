@@ -37,6 +37,7 @@ from typing import (
 import numpy as np
 
 from deepmd.dpmodel.neighbor.graph import (
+    ALL_PAIRS,
     PME_MESH,
 )
 from deepmd.dpmodel.output_def import (
@@ -53,6 +54,9 @@ from deepmd.dpmodel.serialization import (
     read_saved_min_nbor_dist,
     record_to_array,
     traverse_model_dict,
+)
+from deepmd.execution.programs.layout import (
+    check_layout,
 )
 
 if TYPE_CHECKING:
@@ -245,6 +249,60 @@ def decode_model_record(
     return record
 
 
+def _check_spin(metadata: Mapping[str, Any], label: str) -> None:
+    """Validate the per-type flags and the displacements used by the graph."""
+    magnetic = metadata.get("is_spin", False)
+    if not isinstance(magnetic, bool):
+        raise ValueError(f"{label}: expected a boolean is_spin")
+    if "virtual_site_wrap" in metadata and (
+        metadata.get("spin_scheme") != "deepspin"
+        or not isinstance(metadata["virtual_site_wrap"], bool)
+    ):
+        raise ValueError(f"{label}: virtual_site_wrap must be a DeepSpin boolean")
+    if not magnetic:
+        if {
+            "spin_scheme",
+            "virtual_scale",
+            "use_spin",
+            "ntypes_spin",
+        } & metadata.keys():
+            raise ValueError(f"{label}: spin inputs require is_spin")
+        return
+    scheme = metadata.get("spin_scheme")
+    if scheme not in ("native", "deepspin"):
+        raise ValueError(f"{label}: invalid spin_scheme {scheme!r}")
+    if (scheme == "deepspin") != ("virtual_scale" in metadata):
+        raise ValueError(f"{label}: virtual_scale is required only for deepspin")
+    flags = metadata.get("use_spin")
+    count = metadata.get("ntypes_spin")
+    names = metadata.get("type_map")
+    if (
+        not isinstance(flags, list)
+        or not isinstance(names, list)
+        or len(flags) != len(names)
+        or len(flags) != metadata.get("ntypes")
+        or not all(isinstance(x, bool) for x in flags)
+        or type(count) is not int
+        or count != sum(flags)
+    ):
+        raise ValueError(f"{label}: use_spin disagrees with ntypes or ntypes_spin")
+    if scheme == "deepspin":
+        scales = metadata["virtual_scale"]
+        if (
+            not isinstance(scales, list)
+            or len(scales) != len(flags)
+            or any(
+                type(scale) not in (int, float)
+                or not math.isfinite(scale)
+                or (not enabled and scale != 0)
+                for scale, enabled in zip(scales, flags, strict=True)
+            )
+        ):
+            raise ValueError(
+                f"{label}: invalid virtual_scale for the declared spin types"
+            )
+
+
 def _deployment_metadata(raw: str | bytes, model_file: str) -> dict[str, Any]:
     """Check the executable graph interface independently of portable weights."""
     suffix = Path(model_file).suffix
@@ -272,12 +330,7 @@ def _deployment_metadata(raw: str | bytes, model_file: str) -> dict[str, Any]:
             raise ValueError(
                 f"{label}: expected a boolean {key}, got {metadata.get(key)!r}"
             )
-    if metadata.get("is_spin"):
-        scheme = metadata.get("spin_scheme")
-        if scheme not in ("native", "deepspin"):
-            raise ValueError(f"{label}: invalid spin_scheme {scheme!r}")
-        if (scheme == "deepspin") != ("virtual_scale" in metadata):
-            raise ValueError(f"{label}: virtual_scale is required only for deepspin")
+    _check_spin(metadata, label)
     if metadata.get("graph_main_halo") and metadata.get("has_comm_artifact"):
         raise ValueError(f"{label}: conflicting primary and separate halo programs")
     pme_mesh_spacing(metadata, label=label)
@@ -285,7 +338,47 @@ def _deployment_metadata(raw: str | bytes, model_file: str) -> dict[str, Any]:
 
 
 def _check_program_inputs(metadata: Mapping[str, Any], model_file: str) -> None:
-    """Check the compact graph layout only when loading an executable."""
+    """Check the graph declarations required to bind an executable."""
+    flags = ["is_spin", "graph_reads_owner", "graph_main_halo", "has_comm_artifact"]
+    if metadata["lower_input_kind"] == "graph":
+        flags.append("graph_source_csr")
+    if metadata["bounded_neighbors"]:
+        flags.append("graph_reads_coord")
+    if "graph_reads_n_global" in metadata:
+        flags.append("graph_reads_n_global")
+        if metadata["graph_reads_n_global"]:
+            flags.append("graph_neutral_requires_n_global")
+    for field in flags:
+        if not isinstance(metadata.get(field), bool):
+            raise ValueError(
+                f"Invalid graph in {model_file!r}: expected a boolean {field}."
+            )
+    for field in ("dim_fparam", "dim_aparam", "dim_chg_spin"):
+        value = metadata.get(field)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"Invalid {field} in {model_file!r}.")
+    if metadata["bounded_neighbors"]:
+        if metadata.get("graph_coord_dtype") not in ("float32", "float64"):
+            raise ValueError(f"Invalid graph_coord_dtype in {model_file!r}.")
+        if metadata["graph_source_csr"] or metadata["graph_main_halo"]:
+            raise ValueError(
+                f"Unexpected CSR or halo in bounded graph in {model_file!r}."
+            )
+        if metadata.get("spin_scheme") == "deepspin" and not metadata.get(
+            "graph_reads_displacements"
+        ):
+            raise ValueError(
+                f"DeepSpin requires strain displacements in {model_file!r}."
+            )
+    elif (
+        metadata["graph_reads_owner"]
+        or metadata.get("spin_scheme") == "deepspin"
+        or "graph_selection_limit" in metadata
+        or metadata.get("graph_reads_coord")
+    ):
+        raise ValueError(
+            f"Unexpected bounded inputs in a full graph in {model_file!r}."
+        )
     if metadata["lower_input_kind"] != CANONICAL_LOWER_KIND:
         return
     for field, expected in (
@@ -306,7 +399,6 @@ def _check_program_inputs(metadata: Mapping[str, Any], model_file: str) -> None:
         "canonical_requires_source_csr",
         "canonical_requires_reciprocal",
         "graph_replicated_domain",
-        "graph_main_halo",
     ):
         if not isinstance(metadata.get(field), bool):
             raise ValueError(
@@ -423,50 +515,19 @@ def _check_programs(metadata: Mapping[str, Any], label: str) -> None:
         "default"
     }:
         raise ValueError(f"Invalid graph_edge_dtype in {label!r}.")
-    compact = metadata["lower_input_kind"] == CANONICAL_LOWER_KIND
-    graph = (
-        ("atype", "int64"),
-        ("n_node", "int64"),
-        ("n_local", "int64"),
-        ("source", "uint8") if compact else ("edge_index", "int64"),
-        ("edge_vec", edge_dtype),
-    )
-
-    def check(name: str, required: tuple[tuple[str, str], ...], count: int) -> None:
-        layout = metadata.get(name)
-        if not isinstance(layout, dict) or layout.get("device") != device:
-            raise ValueError(f"Expected {name}.device={device!r} in {label!r}.")
-        fields = layout.get("inputs")
-        if (
-            not isinstance(fields, list)
-            or len(fields) < len(required)
-            or (name == "charge_state_layout" and len(fields) != 1)
-            or not all(
-                isinstance(x, dict) and isinstance(x.get("name"), str) for x in fields
-            )
-        ):
-            raise ValueError(f"Invalid {name}.inputs in {label!r}.")
-        for slot, (key, dtype) in zip(fields, required, strict=False):
-            tensor = slot.get("tensor")
-            if (
-                slot["name"] != key
-                or not isinstance(tensor, dict)
-                or tensor.get("dtype") != dtype
-                or tensor.get("device") != device
-            ):
-                raise ValueError(
-                    f"Invalid {name}.inputs in {label!r}: expected {key} "
-                    f"with dtype {dtype} on {device}."
-                )
-        outputs = layout.get("outputs")
-        if not isinstance(outputs, list) or len(outputs) != count:
-            raise ValueError(f"Expected {count} {name}.outputs in {label!r}.")
-
-    check("program_layout", graph, len(keys))
+    # Periodic deployment binds PME after the isolated-frame pair list.
+    # A compact graph receives one cell regardless of the topology names.
+    if "topologies" in metadata and metadata["topologies"] not in (
+        [ALL_PAIRS],
+        [ALL_PAIRS, PME_MESH],
+    ):
+        raise ValueError(f"Invalid .pt2 topology order in {label!r}.")
+    check_layout(metadata, "program_layout", label)
     if metadata.get("canonical_checkpoint"):
-        check("checkpoint_layout", graph, len(keys))
+        check_layout(metadata, "checkpoint_layout", label)
     if "charge_state_constants" in metadata:
-        if not metadata.get("default_chg_spin"):
+        default = metadata.get("default_chg_spin")
+        if not isinstance(default, list) or not default or metadata["dim_chg_spin"]:
             raise ValueError(
                 f"Invalid .pt2 file '{label}': a charge-state fold "
                 "requires default_chg_spin to define the charge-state width"
@@ -478,7 +539,11 @@ def _check_programs(metadata: Mapping[str, Any], label: str) -> None:
             or not all(isinstance(name, str) for name in constants)
         ):
             raise ValueError(f"Invalid charge_state_constants in {label!r}.")
-        check("charge_state_layout", (("charge_spin", "float32"),), len(constants))
+        if metadata.get("canonical_checkpoint") or metadata.get("has_comm_artifact"):
+            raise ValueError(
+                f"Charge updates require a single prediction program in {label!r}."
+            )
+        check_layout(metadata, "charge_state_layout", label)
 
 
 def read_archive(
