@@ -548,7 +548,7 @@ class Trainer:
             outputs.append(Path(bindings.output))
         if self.display_in_training:
             outputs.append(Path(self.disp_file))
-        outputs.extend(log_destinations(self.world_size))
+        outputs.extend(log_destinations())
         validators = [
             validator
             for validator in (self.full_validator, self.ema_full_validator)

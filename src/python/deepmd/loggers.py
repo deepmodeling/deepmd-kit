@@ -278,7 +278,11 @@ class _PendingFileLog(logging.Handler):
     """Reserve a log until data-dependent outputs have been validated."""
 
     def __init__(
-        self, path: Path, config: _LogHandlerConfig, mpi_log: str | None
+        self,
+        path: Path,
+        config: _LogHandlerConfig,
+        mpi_log: str | None,
+        world_size: int,
     ) -> None:
         super().__init__(config.level)
         # FileHandler collapses ".." lexically. Resolve the directory first
@@ -286,6 +290,7 @@ class _PendingFileLog(logging.Handler):
         self.path = path.parent.resolve() / path.name
         self.config = config
         self.mpi_log = mpi_log
+        self.world_size = world_size
         self.setFormatter(_MPI_FILE if mpi_log == "collect" else _FILE)
         self.records: tempfile.SpooledTemporaryFile[str] | None = None
 
@@ -303,12 +308,12 @@ class _PendingFileLog(logging.Handler):
             return path.with_name(f"{path.stem}.rank{rank}{path.suffix}")
         return path
 
-    def destinations(self, world_size: int) -> list[Path]:
+    def destinations(self) -> list[Path]:
         """Check all ranks together before any rank opens its file."""
-        if world_size > 1 and (
+        if self.world_size > 1 and (
             self.config.context is not None or self.mpi_log == "workers"
         ):
-            return [self.destination(rank) for rank in range(world_size)]
+            return [self.destination(rank) for rank in range(self.world_size)]
         return [self.destination()]
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -345,7 +350,7 @@ class _PendingFileLog(logging.Handler):
         return handler
 
 
-def log_destinations(world_size: int) -> list[Path]:
+def log_destinations() -> list[Path]:
     """List the log files reserved by the running workflow."""
     paths = [
         Path(config.filename)
@@ -354,7 +359,7 @@ def log_destinations(world_size: int) -> list[Path]:
     ]
     for handler in logging.getLogger("deepmd").handlers:
         if isinstance(handler, _PendingFileLog):
-            paths.extend(handler.destinations(world_size))
+            paths.extend(handler.destinations())
     return paths
 
 
@@ -401,7 +406,8 @@ def set_log_handles(
     Raises
     ------
     RuntimeError
-        If MPI logging is requested without ``mpi4py``.
+        If MPI logging is requested without ``mpi4py`` or the MPI file
+        owners differ from the launcher ranks.
 
     Notes
     -----
@@ -427,6 +433,15 @@ def set_log_handles(
         except ImportError as e:
             raise RuntimeError("MPI logging requires mpi4py.") from e
         rank = MPI.COMM_WORLD.Get_rank()
+        if log_path is not None:
+            size = MPI.COMM_WORLD.Get_size()
+            owner = int(os.environ.get("RANK", rank))
+            workers = int(os.environ.get("WORLD_SIZE", size))
+            if (rank, size) != (owner, workers):
+                raise RuntimeError(
+                    f"MPI rank {rank} of {size} cannot own the log for launcher "
+                    f"rank {owner} of {workers}. Omit --mpi-log under torchrun."
+                )
     elif "RANK" in os.environ:
         context = _DistributedLogContext.from_environment()
 
@@ -438,13 +453,13 @@ def set_log_handles(
     )
     handlers = [config.create_handler()]
     if log_path is not None:
-        file = _PendingFileLog(log_path, config, mpi_log)
         world_size = 1
         if mpi_log == "workers":
-            world_size = MPI.COMM_WORLD.Get_size()
+            world_size = size
         elif context is not None:
             world_size = int(os.environ.get("WORLD_SIZE", "1"))
-        destinations = file.destinations(world_size)
+        file = _PendingFileLog(log_path, config, mpi_log, world_size)
+        destinations = file.destinations()
         check_output_paths(destinations, protected_paths)
         for destination in destinations:
             if destination.is_dir():

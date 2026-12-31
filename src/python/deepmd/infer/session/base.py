@@ -27,6 +27,9 @@ from deepmd.dpmodel.output_def import (
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
+from deepmd.files import (
+    InputFile,
+)
 from deepmd.infer.frames import (
     InputVersions,
     standard_grid,
@@ -164,6 +167,7 @@ class ModelEvaluator(ModelInfo, ABC):
     """Evaluate a loaded model with frame-major inputs and named outputs."""
 
     model_path: str | None
+    source_file: InputFile | None
     auto_batch_size: AutoBatchSize | None
 
     head: str | None
@@ -176,6 +180,7 @@ class ModelEvaluator(ModelInfo, ABC):
         hessian: bool = False,
     ) -> None:
         """Validate the head's neighbor input and prepare its public readouts."""
+        self.source_file = InputFile(self.model_path) if self.model_path else None
         if neighbor_list is not None:
             if not self.metadata["bounded_neighbors"]:
                 raise ValueError(

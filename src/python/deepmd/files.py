@@ -18,6 +18,9 @@ from contextlib import (
 from pathlib import (
     Path,
 )
+from typing import (
+    BinaryIO,
+)
 
 type FileIdentity = tuple[int, int] | Path
 
@@ -32,8 +35,16 @@ def file_identity(path: str | Path) -> FileIdentity:
     return info.st_dev, info.st_ino
 
 
+class InputFile:
+    """Preserve a loaded input across directory changes and file replacement."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path).resolve()
+        self.identity = file_identity(self.path)
+
+
 def check_output_paths(
-    outputs: Iterable[str | Path], inputs: Iterable[str | Path]
+    outputs: Iterable[str | Path], inputs: Iterable[str | Path | InputFile]
 ) -> None:
     """Reject outputs that alias another output or an input of this operation.
 
@@ -49,11 +60,40 @@ def check_output_paths(
             )
         targets[identity] = output
     for source in inputs:
-        identity = file_identity(source)
+        if isinstance(source, InputFile):
+            # A hard link can retain the original object after a rename.
+            identity = source.identity
+            source = source.path
+            if identity not in targets:
+                identity = file_identity(source)
+        else:
+            identity = file_identity(source)
         if identity in targets:
             raise ValueError(
                 f"Output {targets[identity]!r} conflicts with input {source!r}."
             )
+
+
+@contextmanager
+def append_file(path: Path) -> Iterator[BinaryIO]:
+    """Append to a single-writer file, rolling back write and close failures."""
+    if not path.exists():
+        with tempfile.TemporaryDirectory(dir=path.parent.resolve()) as directory:
+            staged = Path(directory) / path.name
+            with staged.open("wb") as stream:
+                yield stream
+            staged.replace(path)
+        return
+    if not path.is_file():
+        raise ValueError(f"Expected a regular output file, got {path}.")
+    with ExitStack() as handles, ExitStack() as rollback:
+        with path.open("ab") as stream:
+            # The name can refer to a different file by the time close fails.
+            descriptor = os.dup(stream.fileno())
+            handles.callback(os.close, descriptor)
+            rollback.callback(os.ftruncate, descriptor, os.fstat(descriptor).st_size)
+            yield stream
+        rollback.pop_all()
 
 
 def check_directory_inputs(

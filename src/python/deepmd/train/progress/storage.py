@@ -44,10 +44,12 @@ from uuid import (
 )
 
 from deepmd.files import (
+    append_file,
     check_output_paths,
 )
 from deepmd.loggers import (
     is_node_main_process,
+    log_destinations,
 )
 from deepmd.pretrained import (
     MODEL_SUFFIXES,
@@ -511,17 +513,11 @@ def checkpoint_files(
 
 def write_validation_log(path: Path, text: str, *, append: bool) -> None:
     """Preserve prior rows if writing or closing a validation log fails."""
-    with _checkpoint_transaction() as transaction:
-        if append and path.is_file():
-            with path.open("a") as stream:
-                # Rollback must truncate the same file even if the log is
-                # rotated between the write and a delayed close error.
-                descriptor = os.dup(stream.fileno())
-                transaction.workspace.callback(os.close, descriptor)
-                size = os.fstat(descriptor).st_size
-                transaction.rollback.callback(os.ftruncate, descriptor, size)
-                stream.write(text)
-        else:
+    if append and path.is_file():
+        with append_file(path) as stream:
+            stream.write(text.encode())
+    else:
+        with _checkpoint_transaction() as transaction:
             transaction.stage(path).write_text(text)
             transaction.publish()
 
@@ -533,7 +529,7 @@ def check_checkpoint_output(source: str, output: str) -> None:
             f"Expected a .pt checkpoint output, got {output!r}. "
             "Run dp freeze to create a deployment model."
         )
-    check_output_paths([output], [source])
+    check_output_paths([output, *log_destinations()], [source])
 
 
 def publish_checkpoint(staged: Path, destination: Path) -> None:

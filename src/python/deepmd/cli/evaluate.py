@@ -9,9 +9,6 @@ import logging
 from contextlib import (
     ExitStack,
 )
-from itertools import (
-    chain,
-)
 from pathlib import (
     Path,
 )
@@ -19,13 +16,8 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from deepmd.pretrained import (
-    resolve_model_path,
-)
-
 from .arguments import (
     command,
-    configure_logging,
     data_options,
     deferred_logging,
     system_option,
@@ -128,8 +120,10 @@ def _test(args: argparse.Namespace) -> None:
     from deepmd.evaluation.dataset import (
         DetailFiles,
     )
+    from deepmd.files import (
+        check_output_paths,
+    )
 
-    source = resolve_model_path(args.model) if args.log_path else args.model
     model_head: CheckpointHead = args.head
     if args.train_json is not None or args.valid_json is not None:
         training = args.train_json is not None
@@ -145,8 +139,9 @@ def _test(args: argparse.Namespace) -> None:
         systems = _systems(args.system, args.datafile, formats=("deepmd", "lmdb"))
     config = args.train_json or args.valid_json
     manifests = [Path(path) for path in (config, args.datafile) if path is not None]
-    files = chain([source], manifests, system_files(systems))
-    with deferred_logging(args, files) as logs:
+    with deferred_logging(args, manifests) as logs:
+        if logs:
+            check_output_paths(logs, system_files(systems, outputs=logs))
         if config is not None:
             log.info(
                 "Reading system paths from %s without training batch-size filters.",
@@ -160,7 +155,7 @@ def _test(args: argparse.Namespace) -> None:
             else None
         )
         evaluate_dataset(
-            source,
+            args.model,
             systems,
             head=model_head,
             atomic=args.atomic,
@@ -172,9 +167,6 @@ def _test(args: argparse.Namespace) -> None:
 
 
 def _deviation(args: argparse.Namespace) -> None:
-    from deepmd.data.paths import (
-        system_files,
-    )
     from deepmd.evaluation.model_devi import (
         make_model_devi,
     )
@@ -183,14 +175,8 @@ def _deviation(args: argparse.Namespace) -> None:
     )
 
     systems = _systems(args.system)
-    sources = (
-        [resolve_model_path(path) for path in args.models]
-        if args.log_path
-        else args.models
-    )
-    configure_logging(args, chain([args.output], sources, system_files(systems)))
-    with ExitStack() as stack:
-        models = [stack.enter_context(DeepPot(path)) for path in sources]
+    with deferred_logging(args, ()), ExitStack() as stack:
+        models = [stack.enter_context(DeepPot(path)) for path in args.models]
         make_model_devi(
             models=models,
             systems=systems,
@@ -204,11 +190,7 @@ def _deviation(args: argparse.Namespace) -> None:
 
 
 def _features(args: argparse.Namespace) -> None:
-    from deepmd.data.paths import (
-        system_files,
-    )
     from deepmd.evaluation.features import (
-        descriptor_files,
         write_descriptors,
         write_embeddings,
     )
@@ -217,18 +199,11 @@ def _features(args: argparse.Namespace) -> None:
     )
 
     systems = _systems(args.system, args.datafile)
-    source = resolve_model_path(args.model) if args.log_path else args.model
-    descriptors = args.command == "eval-desc"
-    targets = (
-        descriptor_files(systems, args.output)
-        if descriptors and args.log_path
-        else [args.output]
-    )
-    configure_logging(
-        args, chain([source, args.datafile], targets, system_files(systems))
-    )
-    write = write_descriptors if descriptors else write_embeddings
-    with DeepEval(source, head=args.head) as model:
+    write = write_descriptors if args.command == "eval-desc" else write_embeddings
+    with (
+        deferred_logging(args, [args.datafile]),
+        DeepEval(args.model, head=args.head) as model,
+    ):
         write(
             model,
             systems=systems,
@@ -239,22 +214,17 @@ def _features(args: argparse.Namespace) -> None:
 
 
 def _neighbors(args: argparse.Namespace) -> None:
-    from deepmd.data.paths import (
-        system_files,
-    )
-
     from .neighbor_stat import (
         neighbor_stat,
     )
 
-    systems = _systems(args.system, formats=("deepmd", "lmdb")) if args.log_path else ()
-    configure_logging(args, system_files(systems))
-    neighbor_stat(
-        system=args.system,
-        rcut=args.rcut,
-        type_map=args.type_map,
-        mixed_type=args.mixed_type,
-    )
+    with deferred_logging(args, ()):
+        neighbor_stat(
+            system=args.system,
+            rcut=args.rcut,
+            type_map=args.type_map,
+            mixed_type=args.mixed_type,
+        )
 
 
 def add_commands(commands: argparse._SubParsersAction) -> None:
@@ -392,7 +362,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--frequency",
         type=int,
         default=1,
-        help="Simulation steps between saved frames. Defaults to %(default)s.",
+        help="Positive number of simulation steps between saved frames. Defaults to %(default)s.",
     )
     devi.add_argument(
         "--real_error",
@@ -405,13 +375,13 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     devi.add_argument(
         "--relative",
         type=float,
-        help="Divide force deviations by the force norm plus this value in eV/Å.",
+        help="Divide force deviations by the force norm plus this finite positive level in eV/Å.",
     )
     devi.add_argument(
         "--relative_v",
         type=float,
         help="Divide virial deviations by the per-atom virial norm plus this "
-        "value in eV.",
+        "finite positive level in eV per atom.",
     )
 
     stat = command(
@@ -427,7 +397,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--rcut",
         type=float,
         required=True,
-        help="Neighbor cutoff in Å. Reported minimum distances are capped at 10 Å.",
+        help="Positive finite cutoff in Å. Reported minimum distances are capped at 10 Å.",
     )
     stat.add_argument(
         "-t", "--type-map", nargs="+", help="Element names in counting order."

@@ -51,12 +51,12 @@ def test_log_levels() -> None:
     assert args.mpi_log == "workers"
 
 
+@pytest.mark.usefixtures("isolated_logging")
 def test_log_must_not_modify_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A model prefix and the rank's actual log can identify the same inode."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("RANK", raising=False)
     source = Path("weights.pt")
     original = b"checkpoint"
     source.write_bytes(original)

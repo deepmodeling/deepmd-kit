@@ -13,6 +13,7 @@ from deepmd.cli.main import (
 )
 from deepmd.evaluation.model_devi import (
     calc_model_devi,
+    calc_model_devi_f,
     calc_model_devi_v,
 )
 from deepmd.execution.bindings.factory import (
@@ -48,6 +49,20 @@ def test_relative_virial() -> None:
                 relative=0.5,
             )
             np.testing.assert_allclose(np.column_stack(actual), expected[:count])
+
+
+def test_force_spread_at_single_precision() -> None:
+    """A repeated model has no spread and a pair differs by half its separation."""
+    force = np.zeros((3, 1, 1, 3), dtype=np.float32)
+    force[..., 0] = 1.7
+    assert calc_model_devi_f(force)[0].item() == 0.0
+    force[0, ..., 0] = 1
+    force[1, ..., 0] = np.nextafter(np.float32(1), np.float32(2))
+    expected = np.finfo(np.float32).eps / 2
+    assert calc_model_devi_f(force[:2])[0].item() == expected
+    for level in (-1, 0, np.inf, np.nan):
+        with pytest.raises(ValueError, match="relative"):
+            calc_model_devi_f(force, relative=level)
 
 
 def test_real_error_mixed_frames(tmp_path: Path) -> None:
@@ -146,7 +161,9 @@ def test_real_error_mixed_frames(tmp_path: Path) -> None:
     np.testing.assert_allclose(np.loadtxt(output), expected, rtol=1e-6)
 
 
-def test_ensemble_conditions_and_reference_axes(tmp_path: Path) -> None:
+def test_ensemble_conditions_and_reference_axes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A flat force table retains its frame axis, including one-atom frames."""
     model, params = _build_graph_dpa1_model_and_params()
     plain = tmp_path / "plain.pt"
@@ -156,13 +173,20 @@ def test_ensemble_conditions_and_reference_axes(tmp_path: Path) -> None:
     _save_pt_checkpoint(get_model(params), params, conditioned)
     coord = np.zeros((2, 1, 3))
     reference = {"force": np.array([[1.0, 0, 0], [2.0, 0, 0]])}
-    with DeepPot(plain) as first, DeepPot(conditioned) as second:
+    monkeypatch.chdir(tmp_path)
+    with DeepPot(plain.name) as first, DeepPot(conditioned) as second:
+        monkeypatch.chdir(tmp_path.parent)
         alias = tmp_path / "output"
         alias.hardlink_to(plain)
         previous = plain.read_bytes()
-        with pytest.raises(ValueError, match="conflicts with input"):
-            calc_model_devi(coord, None, [0], [first], fname=str(alias))
-        assert plain.read_bytes() == previous
+        plain.unlink()
+        plain.write_bytes(previous)
+        for output in (plain, alias):
+            with pytest.raises(ValueError, match="conflicts with input"):
+                calc_model_devi(coord, None, [0], [first], fname=str(output))
+        with pytest.raises(ValueError, match="frequency"):
+            calc_model_devi(coord, None, [0], [first], frequency=0)
+        assert alias.read_bytes() == plain.read_bytes() == previous
         result = calc_model_devi(
             coord, None, [0], [first], real_data=reference, atomic=True
         )

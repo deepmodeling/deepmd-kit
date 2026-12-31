@@ -179,14 +179,6 @@ def _scan_availability_index(
         Compact signature IDs aligned with domain positions.
     """
     report_progress = is_node_main_process()
-    if report_progress:
-        log.info(
-            "LMDB label-availability scan started: dataset=%s, frames=%d, labels=%s",
-            dataset,
-            frame_count,
-            [name for name in key_bits if not name.startswith("find_")],
-        )
-
     signature_ids = np.empty(frame_count, dtype=np.uint8)
     signature_map: dict[int, int] = {}
     next_log = time.monotonic() + _AVAILABILITY_LOG_SECONDS if report_progress else 0.0
@@ -216,15 +208,6 @@ def _scan_availability_index(
                 )
                 next_log = now + _AVAILABILITY_LOG_SECONDS
 
-    if report_progress:
-        log.info(
-            "LMDB label-availability scan completed: dataset=%s, frames=%d, "
-            "groups=%d, index_dtype=%s",
-            dataset,
-            frame_count,
-            len(signature_map),
-            signature_ids.dtype,
-        )
     return _AvailabilityIndex(signature_ids, len(signature_map))
 
 
@@ -270,26 +253,46 @@ def _scan_exact_availability(
     retained = (
         range(reader.nframes) if reader._keys_are_identity else reader._retained_keys
     )
+    path = reader.lmdb_path
+    report_progress = is_node_main_process()
+    if report_progress:
+        log.info(
+            "LMDB label-availability scan started: dataset=%s, frames=%d, labels=%s",
+            path,
+            len(retained),
+            [name for name in key_bits if not name.startswith("find_")],
+        )
     with reader.sequential_transaction() as transaction:
         if transaction is not None:
-            return _scan_selection(
-                transaction, retained, key_bits, reader.lmdb_path, reader.frame_format
+            index = _scan_selection(
+                transaction, retained, key_bits, path, reader.frame_format
             )
-    if is_node_main_process():
+        else:
+            if report_progress:
+                log.info(
+                    "LMDB label-availability scan uses an isolated sequential "
+                    "reader because the random-read environment is shared: %s",
+                    path,
+                )
+            with _create_lmdb_executor(1) as executor:
+                index = executor.submit(
+                    _scan_lmdb_path_sequential,
+                    path,
+                    retained,
+                    key_bits,
+                    reader.frame_format,
+                    WorkerLogConfig.capture(),
+                ).result()
+    if report_progress:
         log.info(
-            "LMDB label-availability scan uses an isolated sequential "
-            "reader because the random-read environment is shared: %s",
-            reader.lmdb_path,
+            "LMDB label-availability scan completed: dataset=%s, frames=%d, "
+            "groups=%d, index_dtype=%s",
+            path,
+            len(retained),
+            index.signature_count,
+            index.ids.dtype,
         )
-    with _create_lmdb_executor(1) as executor:
-        return executor.submit(
-            _scan_lmdb_path_sequential,
-            reader.lmdb_path,
-            retained,
-            key_bits,
-            reader.frame_format,
-            WorkerLogConfig.capture(),
-        ).result()
+    return index
 
 
 def _scalar_group_index(

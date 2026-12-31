@@ -104,7 +104,7 @@ def compress_file(
     )
     portable = is_portable_model(source)
     output = with_default_suffix(output, ".dp" if portable else Path(source).suffix)
-    check_output_paths([output, *log_destinations(1)], [source])
+    check_output_paths([output, *log_destinations()], [source])
     if portable:
         _check_tabulation(output, training_script, stride)
         if not is_portable_model(output):
@@ -369,5 +369,6 @@ def _measure_min_nbor_dist(
         )
     model = expand_model_preset(config.get("model", {}))
     data = get_neighbor_stat_data(training["training_data"], model.get("type_map"))
-    check_output_paths([output, *log_destinations(1)], system_files(data.system_dirs))
+    outputs = [output, *log_destinations()]
+    check_output_paths(outputs, system_files(data.system_dirs, outputs=outputs))
     return float(statistics.minimum_distance(data))

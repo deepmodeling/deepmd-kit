@@ -97,7 +97,7 @@ def deferred_logging(
 
     with ExitStack() as startup:
         configure_logging(args, paths, startup=startup)
-        yield log_destinations(1)
+        yield log_destinations()
         activate_file_logging()
 
 

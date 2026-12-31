@@ -6,8 +6,8 @@ import logging
 import os
 import pickle
 import sys
-from collections.abc import (
-    Iterator,
+from contextlib import (
+    ExitStack,
 )
 from pathlib import (
     Path,
@@ -20,6 +20,7 @@ import pytest
 
 from deepmd.loggers import (
     WorkerLogConfig,
+    activate_file_logging,
     is_node_main_process,
     set_log_handles,
 )
@@ -31,20 +32,6 @@ from deepmd.train.reporting.summary import (
 )
 
 _LOGGER = "deepmd.train.reporting.summary"
-
-
-@pytest.fixture
-def isolated_logging(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Keep CLI logging configuration local to each test."""
-    logger = logging.getLogger("deepmd")
-    monkeypatch.setattr(logger, "handlers", [])
-    monkeypatch.setattr(logger, "level", logger.level)
-    monkeypatch.setattr(logger, "propagate", logger.propagate)
-    for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE"):
-        monkeypatch.delenv(name, raising=False)
-    yield
-    for handler in logger.handlers:
-        handler.close()
 
 
 def _configure_rank(monkeypatch: pytest.MonkeyPatch, rank: int) -> None:
@@ -164,12 +151,13 @@ def test_rank_files_retain_records_filtered_from_the_console(
     assert not log_path.exists()
 
 
-@pytest.mark.parametrize("external_logging", [False, True])
+@pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.usefixtures("isolated_logging")
 def test_lmdb_scan_worker_inherits_the_rank_file(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    external_logging: bool,
+    deferred: bool,
+    request: pytest.FixtureRequest,
 ) -> None:
     import lmdb
     import msgpack
@@ -189,16 +177,18 @@ def test_lmdb_scan_worker_inherits_the_rank_file(
     )
 
     _configure_rank(monkeypatch, 2)
-    set_log_handles(logging.INFO, tmp_path / "train.log")
-    if external_logging:
-        # Logging integrations can keep terminal streams in their formatters.
-        logger = logging.getLogger("deepmd")
-        formatter = logging.Formatter("%(message)s")
-        formatter.stream = sys.__stderr__
-        logger.handlers[0].setFormatter(formatter)
-        external_handler = logging.StreamHandler()
-        external_handler.setFormatter(formatter)
-        logger.addHandler(external_handler)
+    startup = ExitStack() if deferred else None
+    if startup is not None:
+        request.addfinalizer(startup.close)
+    set_log_handles(logging.INFO, tmp_path / "train.log", startup=startup)
+    # Logging integrations can keep terminal streams in their formatters.
+    logger = logging.getLogger("deepmd")
+    formatter = logging.Formatter("%(message)s")
+    formatter.stream = sys.__stderr__
+    logger.handlers[0].setFormatter(formatter)
+    external_handler = logging.StreamHandler()
+    external_handler.setFormatter(formatter)
+    logger.addHandler(external_handler)
     # Worker logging retains its configured owner when the environment differs.
     _configure_rank(monkeypatch, 1)
     path = _create_lmdb(str(tmp_path / "frames.lmdb"), nframes=2)
@@ -222,9 +212,13 @@ def test_lmdb_scan_worker_inherits_the_rank_file(
         shared_reader.close()
 
     assert sorted(indices.tolist() for _, indices in groups) == [[0], [1]]
-    content = (tmp_path / "train.rank2.log").read_text()
-    assert "label-availability scan started" in content
-    assert "label-availability scan completed" in content
+    destination = tmp_path / "train.rank2.log"
+    if deferred:
+        assert not destination.exists()
+        activate_file_logging()
+    content = destination.read_text()
+    assert content.count("label-availability scan started") == 1
+    assert content.count("label-availability scan completed") == 1
     assert "SpawnProcess" not in content
 
 
@@ -304,10 +298,17 @@ def test_explicit_mpi_logging_keeps_its_console_policy(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     mpi_log: str,
+    tmp_path: Path,
 ) -> None:
     _configure_rank(monkeypatch, 3)
-    mpi = SimpleNamespace(COMM_WORLD=SimpleNamespace(Get_rank=lambda: 1))
+    mpi = SimpleNamespace(
+        COMM_WORLD=SimpleNamespace(Get_rank=lambda: 0, Get_size=lambda: 1)
+    )
     monkeypatch.setitem(sys.modules, "mpi4py", SimpleNamespace(MPI=mpi))
+    with pytest.raises(RuntimeError, match="--mpi-log"):
+        set_log_handles(logging.INFO, tmp_path / "train.log", mpi_log=mpi_log)
+    assert not list(tmp_path.iterdir())
+    mpi.COMM_WORLD.Get_rank = lambda: 1
     set_log_handles(logging.INFO, mpi_log=mpi_log)
     config = pickle.loads(pickle.dumps(WorkerLogConfig.capture()))
     monkeypatch.delitem(sys.modules, "mpi4py")

@@ -182,6 +182,21 @@ class TestChangeBias(unittest.TestCase):
                 output_path,
             ]
         )
+        previous = Path(output_path).read_bytes()
+        for value in ("nan", "inf", "1e999"):
+            with self.assertRaisesRegex(ValueError, "finite energy biases"):
+                main(
+                    [
+                        "change-bias",
+                        self.model_path,
+                        "-b",
+                        value,
+                        "0",
+                        "-o",
+                        output_path,
+                    ]
+                )
+            self.assertEqual(Path(output_path).read_bytes(), previous)
         updated_model = _load_model(output_path)
         updated_bias = to_numpy_array(updated_model.get_out_bias())
         expected_bias = np.array(user_bias).reshape(updated_bias.shape)

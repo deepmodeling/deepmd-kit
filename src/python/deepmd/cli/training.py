@@ -2,20 +2,13 @@
 """Commands for training and editing checkpoints."""
 
 import argparse
-from itertools import (
-    chain,
-)
 
 from deepmd.config.branches import (
     RANDOM_HEAD_DOC,
 )
-from deepmd.pretrained import (
-    resolve_model_path,
-)
 
 from .arguments import (
     command,
-    configure_logging,
     data_options,
     deferred_logging,
     task_option,
@@ -23,18 +16,11 @@ from .arguments import (
 
 
 def _train(args: argparse.Namespace) -> None:
-    from deepmd.train.progress.checkpoint import (
-        FINETUNE_SUFFIXES,
-    )
     from deepmd.train.workflow import (
         train,
     )
 
-    source = args.init_model or args.restart or args.finetune
-    if source is not None and args.log_path:
-        suffixes = FINETUNE_SUFFIXES if args.finetune is not None else (".pt",)
-        source = resolve_model_path(source, suffixes=suffixes)
-    with deferred_logging(args, [args.INPUT, source, args.output]):
+    with deferred_logging(args, [args.INPUT, args.output]):
         train(
             args.INPUT,
             init_model=args.init_model,
@@ -48,37 +34,21 @@ def _train(args: argparse.Namespace) -> None:
 
 
 def _change_bias(args: argparse.Namespace) -> None:
-    from deepmd.data.paths import (
-        process_systems,
-        read_system_list,
-        system_files,
-    )
     from deepmd.train.prepare.bias import (
-        bias_output_path,
         change_bias,
     )
 
-    source, output = args.INPUT, args.output
-    systems = []
-    if args.log_path:
-        source = resolve_model_path(source, suffixes=(".pt",))
-        output = bias_output_path(source, output)
-        if args.bias_value is None:
-            paths = read_system_list(args.datafile) if args.datafile else args.system
-            systems = process_systems(paths, formats=("deepmd",))
-    configure_logging(
-        args, chain([source, output, args.datafile], system_files(systems))
-    )
-    change_bias(
-        source,
-        mode=args.mode,
-        bias_value=args.bias_value,
-        datafile=args.datafile,
-        system=args.system,
-        numb_batch=args.numb_batch,
-        model_branch=args.model_branch,
-        output=output,
-    )
+    with deferred_logging(args, [args.datafile]):
+        change_bias(
+            args.INPUT,
+            mode=args.mode,
+            bias_value=args.bias_value,
+            datafile=args.datafile,
+            system=args.system,
+            numb_batch=args.numb_batch,
+            model_branch=args.model_branch,
+            output=args.output,
+        )
 
 
 def _merge(args: argparse.Namespace) -> None:
@@ -86,17 +56,14 @@ def _merge(args: argparse.Namespace) -> None:
         moe_merge,
     )
 
-    source = args.INPUT
-    if args.log_path:
-        source = resolve_model_path(source, suffixes=(".pt",))
-    configure_logging(args, [source, args.output])
-    moe_merge(
-        source,
-        args.output,
-        elements=args.elements,
-        charge_spin=args.charge_spin,
-        head=args.head,
-    )
+    with deferred_logging(args, ()):
+        moe_merge(
+            args.INPUT,
+            args.output,
+            elements=args.elements,
+            charge_spin=args.charge_spin,
+            head=args.head,
+        )
 
 
 def add_commands(commands: argparse._SubParsersAction) -> None:

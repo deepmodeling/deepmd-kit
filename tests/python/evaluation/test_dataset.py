@@ -197,8 +197,9 @@ def test_open_reader(multi_pt: Path, pair: str) -> None:
             evaluate_dataset(model, reversed_types)
 
 
+@pytest.mark.usefixtures("isolated_logging")
 def test_details_preserve_source_columns(
-    multi_pt: Path, pair: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    multi_pt: Path, pair: str, tmp_path: Path
 ) -> None:
     source = Path(pair) / "set.000" / "energy.npy"
     original = source.read_bytes()
@@ -208,7 +209,19 @@ def test_details_preserve_source_columns(
     ):
         evaluate_dataset(multi_pt, pair, head="water", detail_file=tmp_path / "detail")
     assert source.read_bytes() == original
-    monkeypatch.delenv("RANK", raising=False)
+    (Path(pair) / "set.000" / "force.npy").symlink_to(Path(pair) / "values")
+    for missing in (
+        "set.000/virial.npy",
+        "set.001/log",
+        "set.002",
+        "data.mdb",
+        "values",
+    ):
+        target = Path(pair) / missing
+        with pytest.raises(ValueError, match="conflicts with input"):
+            main(["neighbor-stat", "-s", pair, "-r", "3", "-l", str(target)])
+        assert not target.exists()
+    assert not (Path(pair) / "set.001").exists()
     manifest = tmp_path / "report.e.out"
     manifest.write_text(f"{pair}\n")
     command = [

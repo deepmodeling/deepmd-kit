@@ -53,6 +53,12 @@ from deepmd.execution.checkpoint import (
     project_checkpoint_state,
     read_checkpoint,
 )
+from deepmd.files import (
+    check_output_paths,
+)
+from deepmd.loggers import (
+    log_destinations,
+)
 from deepmd.pretrained import (
     resolve_model_path,
 )
@@ -386,7 +392,10 @@ class TrainingSource:
             )
         mode, path = requests[0]
         suffixes = FINETUNE_SUFFIXES if mode == "finetune" else (".pt",)
-        return cls.from_path(resolve_model_path(path, suffixes=suffixes), mode=mode)
+        source = resolve_model_path(path, suffixes=suffixes)
+        if logs := log_destinations():
+            check_output_paths(logs, [source])
+        return cls.from_path(source, mode=mode)
 
     @classmethod
     def from_path(cls, path: str, *, mode: TrainingMode) -> TrainingSource:

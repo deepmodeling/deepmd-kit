@@ -15,6 +15,12 @@ from typing import (
     Any,
 )
 
+from deepmd.files import (
+    check_output_paths,
+)
+from deepmd.loggers import (
+    log_destinations,
+)
 from deepmd.pretrained import (
     is_portable_model,
     resolve_model_path,
@@ -51,6 +57,8 @@ def open_session(
     """Resolve a model name or path and load only the required execution engine."""
     if isinstance(model, (str, PathLike)):
         model = resolve_model_path(fspath(model))
+        if logs := log_destinations():
+            check_output_paths(logs, [model])
     if _is_numpy_model(model):
         from deepmd.infer.session.reference import (
             ReferenceSession,

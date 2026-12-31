@@ -243,6 +243,8 @@ class NeighborStatOP(NativeOP):
         rcut: float,
         mixed_types: bool,
     ) -> None:
+        if not math.isfinite(rcut) or rcut <= 0:
+            raise ValueError(f"rcut must be finite and positive in Å, got {rcut}.")
         self.rcut = rcut
         self.ntypes = ntypes
         self.mixed_types = mixed_types

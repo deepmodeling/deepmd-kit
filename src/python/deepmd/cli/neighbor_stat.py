@@ -8,8 +8,17 @@ from importlib.util import (
 
 import numpy as np
 
+from deepmd.data.paths import (
+    system_files,
+)
 from deepmd.data.sources import (
     get_neighbor_stat_data,
+)
+from deepmd.files import (
+    check_output_paths,
+)
+from deepmd.loggers import (
+    log_destinations,
 )
 
 log = logging.getLogger(__name__)
@@ -52,6 +61,8 @@ def neighbor_stat(
         )
 
     data = get_neighbor_stat_data({"systems": system, "batch_size": 1}, type_map)
+    if logs := log_destinations():
+        check_output_paths(logs, system_files(data.system_dirs, outputs=logs))
     if type_map is None:
         log.info("Type map: %s", data.get_type_map())
     return NeighborStat.measure(data, type_map, rcut, mixed_type)

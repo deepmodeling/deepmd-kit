@@ -6,9 +6,6 @@ from __future__ import (
 )
 
 import logging
-from itertools import (
-    chain,
-)
 from pathlib import (
     Path,
 )
@@ -21,9 +18,6 @@ import numpy as np
 
 from deepmd.data.array.reader import (
     DeepmdData,
-)
-from deepmd.data.paths import (
-    system_files,
 )
 from deepmd.evaluation.dataset import (
     staged_results,
@@ -42,6 +36,9 @@ if TYPE_CHECKING:
         Sequence,
     )
 
+    from deepmd.files import (
+        InputFile,
+    )
     from deepmd.infer import (
         DeepEval,
     )
@@ -64,9 +61,9 @@ def write_descriptors(
     """
     targets = descriptor_files(systems, output)
     inputs = _feature_inputs(model, systems, datafile)
-    with staged_results(Path(output), inputs, targets) as directory:
+    with staged_results(Path(output), inputs, targets, systems=systems) as directory:
         for target, path in targets.items():
-            np.save(directory / target.name, _descriptors(model, path, dtype))
+            _write_descriptors(directory / target.name, model, path, dtype)
     for target, path in targets.items():
         log.info("Saved descriptors for %s to %s", path, target)
 
@@ -89,7 +86,7 @@ def write_embeddings(
     target = Path(output)
     inputs = _feature_inputs(model, systems, datafile)
     with (
-        staged_results(target.parent, inputs, [target]) as directory,
+        staged_results(target.parent, inputs, [target], systems=systems) as directory,
         h5py.File(directory / target.name, "w") as h5file,
     ):
         h5file.attrs["type_map"] = np.array(
@@ -107,14 +104,15 @@ def _feature_inputs(
     model: DeepEval,
     systems: Sequence[str],
     datafile: str | None,
-) -> Iterable[str | Path]:
+) -> Iterable[str | InputFile]:
     """Identify every source that the feature files must preserve."""
     if model.has_spin:
         raise NotImplementedError(
             "Feature extraction is not supported for spin models."
         )
-    sources = (p for p in (model.model_path, datafile) if p is not None)
-    return chain(sources, system_files(systems))
+    if not systems:
+        raise ValueError("At least one system is required for feature extraction.")
+    return (p for p in (model.session.source_file, datafile) if p is not None)
 
 
 def descriptor_files(systems: Sequence[str], output: str) -> dict[Path, str]:
@@ -162,19 +160,31 @@ def _feature_batches[Features](
         )
 
 
-def _descriptors(model: DeepEval, path: str, dtype: str) -> np.ndarray:
-    """Assemble batches in frame order, reusing a single complete result."""
-    start = 0
-    for total, _, values in _feature_batches(model, path, model.eval_descriptor, dtype):
-        if len(values) == total:
-            return values
-        if start == 0:
-            descriptors = np.empty((total, *values.shape[1:]), dtype=values.dtype)
-        descriptors[start : start + len(values)] = values
-        start += len(values)
-    if start == 0:
-        raise RuntimeError(f"No frames to evaluate in {path}")
-    return descriptors
+def _write_descriptors(target: Path, model: DeepEval, path: str, dtype: str) -> None:
+    """Write C-order frames in one pass without assembling the full trajectory."""
+    written = 0
+    with target.open("wb") as stream:
+        for total, _, values in _feature_batches(
+            model, path, model.eval_descriptor, dtype
+        ):
+            if written == 0:
+                shape = values.shape[1:]
+                precision = values.dtype
+                header = {
+                    "descr": np.lib.format.dtype_to_descr(precision),
+                    "fortran_order": False,
+                    "shape": (total, *shape),
+                }
+                np.lib.format.write_array_header_1_0(stream, header)
+            elif values.shape[1:] != shape or values.dtype != precision:
+                raise ValueError(f"Inconsistent descriptor columns in {path!r}.")
+            values.tofile(stream)
+            written += len(values)
+            del values
+        if written != total:
+            raise ValueError(
+                f"Expected {total} descriptor frames in {path!r}, got {written}."
+            )
 
 
 def _write_embeddings(

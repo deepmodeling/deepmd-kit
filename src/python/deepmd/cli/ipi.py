@@ -2,7 +2,6 @@
 """Use dp_ipi inside the Python package."""
 
 import os
-import subprocess
 import sys
 from typing import (
     NoReturn,
@@ -14,6 +13,6 @@ from deepmd.integrations.runtime import (
 
 
 def dp_ipi() -> NoReturn:
-    """Run the installed i-PI driver and forward its exit status."""
+    """Run the installed i-PI driver in this process."""
     executable = os.path.join(get_op_dir(), "dp_ipi")
-    raise SystemExit(subprocess.call([executable, *sys.argv[1:]], close_fds=False))
+    os.execv(executable, [executable, *sys.argv[1:]])

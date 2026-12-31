@@ -91,6 +91,7 @@ def build_tester(
         "conditions": model_conditions(model),
         "atomic": atomic,
         "model": model.model_path,
+        "source_file": model.session.source_file,
         "head": model.head,
         "uniform_charge_spin": model.requires_uniform_charge_spin,
         "output_kind": kind,

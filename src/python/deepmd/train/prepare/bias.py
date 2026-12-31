@@ -38,6 +38,9 @@ from deepmd.dpmodel.serialization import (
 from deepmd.files import (
     check_output_paths,
 )
+from deepmd.loggers import (
+    log_destinations,
+)
 from deepmd.pretrained import (
     resolve_model_path,
 )
@@ -267,13 +270,18 @@ def change_bias(
                 "The checkpoint lacks an independent energy bias for this task."
             )
         stored = bias[row, : len(type_map), 0]
+        values = stored.new_tensor(bias_value)
+        if not torch.isfinite(values).all():
+            raise ValueError(
+                f"Expected finite energy biases in eV for {type_map}, got {bias_value}."
+            )
         log.info(
             "Change output bias of %s from %s to %s.",
             type_map,
             to_numpy_array(stored).copy(),
             bias_value,
         )
-        stored.copy_(stored.new_tensor(bias_value))
+        stored.copy_(values)
     else:
         if datafile is not None:
             check_output_paths([output_path], [datafile])
@@ -281,7 +289,7 @@ def change_bias(
         data_systems = process_systems(paths, formats=("deepmd",))
         if not data_systems:
             raise ValueError(f"No NumPy or HDF5 systems found for {paths!r}.")
-        outputs = [output_path]
+        outputs = [output_path, *log_destinations()]
         check_output_paths(outputs, system_files(data_systems, outputs=outputs))
         data = DeepmdDataSystem(systems=data_systems, batch_size=1, type_map=type_map)
         data.add_data_requirements(_bias_labels(model_to_change.atomic_model))

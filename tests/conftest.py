@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import logging
 from pathlib import (
     Path,
 )
@@ -42,6 +43,23 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
                 f"{item.nodeid}: MPI cases belong in tests/integration/mpi "
                 "and require mpi plus mpi_cpu or mpi_cuda"
             )
+
+
+@pytest.fixture
+def isolated_logging(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Restore package handlers, propagation and cached child log levels."""
+    logger = logging.getLogger("deepmd")
+    level = logger.level
+    monkeypatch.setattr(logger, "handlers", [])
+    monkeypatch.setattr(logger, "propagate", logger.propagate)
+    for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE"):
+        monkeypatch.delenv(name, raising=False)
+    try:
+        yield
+    finally:
+        logger.setLevel(level)
+        for handler in logger.handlers:
+            handler.close()
 
 
 @pytest.fixture

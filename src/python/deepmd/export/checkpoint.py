@@ -71,7 +71,7 @@ def export_checkpoint(
     """
     checkpoint = _resolve_checkpoint(model)
     output = resolve_export_path(output)
-    check_output_paths([output, *log_destinations(1)], [checkpoint])
+    check_output_paths([output, *log_destinations()], [checkpoint])
     module, params = serialization.restore_export_head(checkpoint, head)
 
     if compress:

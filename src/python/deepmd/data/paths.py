@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import os
 from abc import (
     ABC,
     abstractmethod,
@@ -250,17 +251,21 @@ class DPH5Path(DPPath):
         if not isinstance(group, h5py.Group):
             return []
         keys: list[str] = []
-        group.visit(lambda key: keys.append(self._connect_path(key)))
+        group.visit(keys.append)
         return keys
 
     def _matching(self, keys: list[str], pattern: str) -> list[DPPath]:
-        return [
-            self._at(name)
-            for name in globfilter(keys, self._connect_path(pattern), flags=GLOBSTAR)
-        ]
+        return [self / name for name in globfilter(keys, pattern, flags=GLOBSTAR)]
 
     def glob(self, pattern: str) -> list[DPPath]:
-        return self._matching(self._descendants(), pattern)
+        if "/" in pattern or "**" in pattern:
+            return self._matching(self._descendants(), pattern)
+        group = self.root.get(self._name)
+        return (
+            self._matching(list(group), pattern)
+            if isinstance(group, h5py.Group)
+            else []
+        )
 
     def is_file(self) -> bool:
         return isinstance(self.root.get(self._name), h5py.Dataset)
@@ -319,24 +324,57 @@ def is_lmdb(systems: str) -> bool:
     return systems.endswith(".lmdb") or Path(systems, "data.mdb").is_file()
 
 
+_SYSTEM_MARKERS = ("type.raw", "type_map.raw", "nopbc", "data.mdb")
+
+
+def _array_inputs(
+    path: Path, columns: dict[Path, list[Path]], *, include_regular: bool
+) -> Iterator[Path]:
+    """Find aliases, including dangling links to a proposed output."""
+    for name in _SYSTEM_MARKERS:
+        marker = path / name
+        if include_regular or marker.is_symlink():
+            yield marker
+    for directory in path.glob("set.*"):
+        if columns:
+            # A set can link to a directory with an unrelated name.
+            yield from columns.get(directory.resolve(), ())
+        if not directory.is_dir():
+            continue
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.endswith(".npy") and (
+                    include_regular or entry.is_symlink()
+                ):
+                    yield Path(entry.path)
+
+
 def system_files(
     systems: Iterable[str], *, outputs: Iterable[str | Path] | None = None
 ) -> Iterator[Path]:
     """Yield files protected from writes for the selected dataset paths.
 
-    HDF5 groups share the entire container. For array directories, creating
-    a missing marker such as ``nopbc`` also changes the input. If every output
-    is new and outside the data file naming scheme, a per-column scan is
-    unnecessary. Existing outputs may be targets of links from any column.
+    HDF5 groups share the entire container. Creating a marker, a set or an
+    array column also changes the input. Only existing outputs can be hard
+    links, so new destinations need no per-column metadata lookups.
     """
-    markers = ("type.raw", "type_map.raw", "nopbc")
-    scan_arrays = outputs is None or any(
-        target.name in markers
-        or target.suffix == ".npy"
-        or target.exists()
-        or target.is_symlink()
-        for target in map(Path, outputs)
-    )
+    include_regular = outputs is None
+    columns: dict[Path, list[Path]] = {}
+    new_sets: dict[Path, list[Path]] = {}
+    if outputs is not None:
+        for target in map(Path, outputs):
+            if target.exists():
+                include_regular = True
+                continue
+            resolved = target.resolve()
+            if resolved.name in _SYSTEM_MARKERS:
+                include_regular = True
+            # Creating any descendant of an absent set makes it visible to readers.
+            for part in (resolved, *resolved.parents):
+                if part.name.startswith("set.") and not part.exists():
+                    new_sets.setdefault(part.parent, []).append(resolved)
+            if resolved.suffix == ".npy":
+                columns.setdefault(resolved.parent, []).append(resolved)
     for system in dict.fromkeys(map(str, systems)):
         path = Path(system)
         if not path.is_dir():
@@ -344,10 +382,10 @@ def system_files(
         elif is_lmdb(system):
             yield path / "data.mdb"
             yield path / "lock.mdb"
-        elif scan_arrays:
-            for marker in markers:
-                yield path / marker
-            yield from path.glob("set.*/*.npy")
+        else:
+            if new_sets:
+                yield from new_sets.get(path.resolve(), ())
+            yield from _array_inputs(path, columns, include_regular=include_regular)
 
 
 def _inside_lmdb(path: Path, root: Path) -> bool:

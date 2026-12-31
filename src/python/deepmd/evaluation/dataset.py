@@ -59,8 +59,13 @@ from deepmd.evaluation.reduction import (
     WeightedMetrics,
 )
 from deepmd.files import (
+    InputFile,
+    append_file,
     check_output_paths,
     publish_dataset,
+)
+from deepmd.loggers import (
+    log_destinations,
 )
 
 if TYPE_CHECKING:
@@ -104,9 +109,10 @@ REFERENCE_UNITS = "Errors use the units of the reference labels."
 @contextmanager
 def staged_results(
     directory: Path,
-    inputs: Iterable[str | Path],
+    inputs: Iterable[str | Path | InputFile],
     targets: Iterable[Path] | None = None,
     *,
+    systems: Iterable[str] = (),
     append: bool = False,
 ) -> Iterator[Path]:
     """Publish result files only after every system has been evaluated.
@@ -116,7 +122,12 @@ def staged_results(
     of destinations before replacing any file or appending the new rows.
     """
     if targets is not None:
-        check_output_paths(targets, inputs)
+        outputs = [*targets, *log_destinations()]
+        check_output_paths(
+            outputs, chain(inputs, system_files(systems, outputs=outputs))
+        )
+    elif not directory.exists():
+        check_output_paths([directory], system_files(systems, outputs=[directory]))
     directory.mkdir(parents=True, exist_ok=True)
     # Resolve directory links before tempfile normalizes the path.
     directory = directory.resolve()
@@ -127,7 +138,9 @@ def staged_results(
         if not files:
             return
         if targets is None:
-            check_output_paths(files, inputs)
+            check_output_paths(
+                files, chain(inputs, system_files(systems, outputs=files))
+            )
         for target in files:
             if target.exists() and not target.is_file():
                 raise ValueError(f"Expected a regular output file, got {target}.")
@@ -136,7 +149,7 @@ def staged_results(
             return
         target, path = files.popitem()
         if append and target.exists():
-            with path.open("rb") as source, target.open("ab") as output:
+            with path.open("rb") as source, append_file(target) as output:
                 copyfileobj(source, output)
         else:
             path.replace(target)
@@ -181,12 +194,12 @@ class DetailFiles:
 
     @contextmanager
     def stage(
-        self, model: str | None, systems: Iterable[EvaluationSource]
+        self, model: str | InputFile | None, systems: Iterable[EvaluationSource]
     ) -> Iterator[Path]:
         """Reserve the model, data and log paths for the full evaluation."""
         if not self.prefix.name:
             raise ValueError("Expected a detail filename prefix.")
-        paths = (
+        paths = tuple(
             path
             for source in systems
             for path in (
@@ -195,8 +208,8 @@ class DetailFiles:
                 else source.system_dirs
             )
         )
-        inputs = chain(self.reserved, (model,) if model else (), system_files(paths))
-        with staged_results(self.prefix.parent, inputs) as directory:
+        inputs = chain(self.reserved, (model,) if model else ())
+        with staged_results(self.prefix.parent, inputs, systems=paths) as directory:
             yield directory / self.prefix.name
 
 
@@ -271,6 +284,7 @@ class ModelTester(ABC):
     has_hessian: bool = False
     uniform_charge_spin: bool = False
     model: str | None = None
+    source_file: InputFile | None = None
     head: str | None = None
     output_kind: str | None = None
     readout: str | None = None
@@ -341,8 +355,6 @@ class ModelTester(ABC):
             context.frame_offset += len(chunk["type"])
             del chunk
 
-        if not context.frame_offset:
-            raise RuntimeError(f"No test frames found in system {system}.")
         log.info("Evaluated %d frames in %s.", context.frame_offset, system)
         errors = self._build_metrics(metrics.result(), include_per_system=True)
         self.log_errors(errors)
@@ -375,14 +387,12 @@ class ModelTester(ABC):
             if not isinstance(detail_file, DetailFiles):
                 detail_file = DetailFiles(Path(detail_file))
             items = tuple(items)
-            outputs = detail_file.stage(self.model, items)
+            outputs = detail_file.stage(self.source_file or self.model, items)
         else:
             outputs = nullcontext()
         sources: list[SourceEvaluation] = []
-        count = 0
         with outputs as prefix:
             for system in items:
-                count += 1
                 target = fspath(system) if isinstance(system, PathLike) else system
                 for reader, label in iter_test_systems(
                     target,
@@ -392,10 +402,14 @@ class ModelTester(ABC):
                 ):
                     context = ChunkContext(label, prefix, detail_group=len(sources))
                     sources.append(self._run_source(reader, context, limit, totals))
+            if not sources:
+                raise ValueError("At least one system is required for evaluation.")
             metrics = self._build_metrics(totals.result(), include_per_system=False)
         if self.report:
             log.info(
-                "Weighted errors across %d system%s", count, "" if count == 1 else "s"
+                "Weighted errors across %d system%s",
+                len(sources),
+                "" if len(sources) == 1 else "s",
             )
             self.log_errors(metrics)
         return DatasetEvaluation(

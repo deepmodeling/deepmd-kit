@@ -120,13 +120,19 @@ def evaluation_batches(
     **selection: Any,
 ) -> Iterator[dict[str, Any]]:
     """Apply model constraints to the reader's ordered, memory-bounded chunks."""
+    empty = True
     for batch in data.iter_test(chunk_atoms=test_chunk_atoms(), **selection):
+        if len(batch["type"]) == 0:
+            continue
+        empty = False
         for _, chunk in condition_batches(
             batch, len(batch["type"]), uniform_charge_spin=uniform_charge_spin
         ):
             yield chunk
             del chunk
         del batch
+    if empty:
+        raise RuntimeError(f"No test frames found in system {data.source_name}.")
 
 
 def evaluate_batch[Result](

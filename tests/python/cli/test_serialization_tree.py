@@ -18,6 +18,7 @@ from deepmd.dpmodel.serialization import (
 )
 
 
+@pytest.mark.usefixtures("isolated_logging")
 def test_serialization_tree(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     layer = {
         "activation_function": "tanh",

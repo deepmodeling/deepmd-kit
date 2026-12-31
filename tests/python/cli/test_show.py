@@ -3,7 +3,6 @@
 
 import copy
 import json
-import logging
 from pathlib import (
     Path,
 )
@@ -114,18 +113,17 @@ def test_single_task_show_attributes(
         show(INPUT=path, ATTRIBUTES=["model-branch"])
 
 
+@pytest.mark.usefixtures("isolated_logging")
 def test_show_json_uses_recorded_task(
     tmp_path: Path,
     inspection_models: tuple[dict, dict],
     capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The CLI resolves aliases and reports the selected weights in JSON."""
     models, params = inspection_models
     path = str(tmp_path / "multi.pt")
     _save_pt_checkpoint(models, params, path, compiled=True)
 
-    monkeypatch.setattr(logging.getLogger("deepmd"), "handlers", [])
     main(["show", path, "--json"])
     assert json.loads(capsys.readouterr().out) == {
         "multitask": True,
