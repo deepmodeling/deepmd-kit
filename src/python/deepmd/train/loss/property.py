@@ -182,6 +182,9 @@ class PropertyLoss(Loss):
         label = mask_rows(
             xp.reshape(work_precision(label_dict[var_name]), pred.shape), frame_mask
         )
+        # Subtract before dividing to preserve exact fits when prediction
+        # and label have different precision.
+        residual = label - pred
         if not self.intensive:
             scale = (
                 natoms
@@ -190,12 +193,9 @@ class PropertyLoss(Loss):
                     xp.clip(counts, 1.0, None), (-1,) + (1,) * (pred.ndim - 1)
                 )
             )
-            pred = pred / scale
-            label = label / scale
-
-        # A common output bias cancels. Taking the difference first also
-        # preserves small residuals when the offset is large.
-        residual = label - pred
+            residual = residual / scale
+            if self._uses_mape:
+                label = label / scale
         diff = residual
         if self.out_std is not None:
             diff = diff / xp.asarray(self.out_std, dtype=diff.dtype, device=dev)

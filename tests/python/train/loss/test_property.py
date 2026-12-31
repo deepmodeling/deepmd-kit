@@ -49,6 +49,16 @@ def test_property_scale() -> None:
         PopulationLoss(metric=["rmse_f"])
 
 
+def test_extensive_property_at_exact_fit() -> None:
+    """Per-atom normalization preserves a zero mixed-precision residual."""
+    pred = torch.ones((1, 1), dtype=torch.float32, device=DEVICE, requires_grad=True)
+    target = pred.detach().double()
+    loss = PropertyLoss(1, "gap", loss_func="mae")
+    value, metrics = loss(1.0, 3, {"gap": pred}, {"gap": target})
+    (gradient,) = torch.autograd.grad(value, pred)
+    assert value.item() == metrics["mae"].item() == gradient.item() == 0.0
+
+
 def test_property_mape_denominator() -> None:
     """The offset applies to observed targets after per-atom normalization."""
     batch = {
