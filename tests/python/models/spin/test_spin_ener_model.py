@@ -411,12 +411,14 @@ def test_executor_padded_spin_batch(eager_backend: Mock) -> None:
 def test_graph_export() -> None:
     """A periodic site graph preserves Cartesian and magnetic derivatives."""
     coord, atype, spin, box = _periodic_frame()
+    # Edge vectors retain descriptor precision. The cell and spin input
+    # use the interface precision of the exported virtual sites.
     check_graph_export(
         _make_model(),
         coord,
         atype,
-        box,
-        spin=spin,
+        box.to(env.GLOBAL_PT_FLOAT_PRECISION),
+        spin=spin.to(env.GLOBAL_PT_FLOAT_PRECISION),
         output_keys=("energy", "force", "force_mag", "virial", "mask_mag"),
     )
 

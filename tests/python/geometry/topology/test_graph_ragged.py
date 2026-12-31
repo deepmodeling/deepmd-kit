@@ -71,7 +71,7 @@ class TestGraphRagged:
         self.device = env.DEVICE
         self.coord = torch.tensor(
             [[0, 0, 0], [0.9, 0, 0], [0, 0.75, 0], [1, 0, 0], [1, 0.5, 1]],
-            dtype=torch.float64,
+            dtype=env.GLOBAL_PT_FLOAT_PRECISION,
             device=self.device,
         )
         self.atype = torch.tensor([0, 1, 0, 1, 0], device=self.device)
@@ -87,23 +87,22 @@ class TestGraphRagged:
     @torch.no_grad()
     def test_frame_outputs_match_independent_calls(self) -> None:
         """A ragged graph preserves per-frame energies, forces and virials."""
-        ret = self.model.forward_common_lower_graph(
-            GraphInputs(self.graph, self.atype), do_atomic_virial=True
+        ret = GraphInputs(self.graph, self.atype).evaluate(
+            self.model, {}, input_precision=self.coord.dtype, do_atomic_virial=True
         )
         assert all(not value.requires_grad for value in ret.values())
         frames = [
-            self.model.call_common(
+            self.model(
                 self.coord[None, atoms],
                 self.atype[None, atoms],
-                neighbor_graph_method="dense",
                 do_atomic_virial=True,
             )
             for atoms in (slice(0, 3), slice(3, 5))
         ]
-        for key in ("energy", "energy_derv_r", "energy_derv_c"):
+        for key in ("atom_energy", "force", "atom_virial"):
             expected = torch.cat([frame[key][0] for frame in frames])
             torch.testing.assert_close(ret[key], expected, rtol=1e-12, atol=1e-12)
-        for key in ("energy_redu", "energy_derv_c_redu"):
+        for key in ("energy", "virial"):
             expected = torch.cat([frame[key] for frame in frames])
             torch.testing.assert_close(ret[key], expected, rtol=1e-12, atol=1e-12)
 
@@ -118,14 +117,9 @@ class TestGraphRagged:
             ret["energy"][[2, 4]],
             torch.zeros_like(ret["energy"][[2, 4]]),
         )
-        torch.testing.assert_close(
-            ret["energy_redu"][0],
-            ret["energy"][:2].sum(dim=0),
-        )
-        torch.testing.assert_close(
-            ret["energy_redu"][1],
-            ret["energy"][3:4].sum(dim=0),
-        )
+        owned = ret["energy"].to(env.GLOBAL_PT_ENER_FLOAT_PRECISION)
+        expected = torch.stack((owned[:2].sum(0), owned[3]))
+        torch.testing.assert_close(ret["energy_redu"], expected, rtol=0, atol=0)
         torch.testing.assert_close(
             ret["mask"],
             torch.tensor([1, 1, 0, 1, 0], dtype=torch.int32, device=self.device),
