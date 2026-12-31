@@ -500,12 +500,38 @@ class TestChangeBiasMultiTask(unittest.TestCase):
         output_path = os.path.join(self.tmpdir, "model_data_bias.pt")
         calibration = Path(self.tmpdir) / "calibration"
         shutil.copytree(self.data_file, calibration)
-        np.save(calibration / "set.000" / "fparam.npy", [[2.0], [6.0]])
+        data = calibration / "set.000"
+        fparam = np.array([[2.0], [6.0]])
+        np.save(data / "fparam.npy", fparam)
+        types = np.loadtxt(calibration / "type.raw", dtype=int)
+        labels = np.load(data / "energy.npy").reshape(-1, 1)
+        with DeepPot(self.model_path, head="model_2") as potential:
+            energies = potential.eval(
+                np.load(data / "coord.npy"),
+                np.load(data / "box.npy"),
+                types,
+                fparam=fparam,
+            )[0]
+
+        # Both frames have the same composition. The minimum-norm solution
+        # lies along its count vector and reproduces the mean target.
+        counts = np.bincount(types)
+        direction = counts / (counts @ counts)
+        bias_key = "model.model_2.atomic_model.out_bias"
+        original = to_numpy_array(self.state[bias_key]).ravel()
         args = ["change-bias", self.model_path, "--model-branch", "model_2"]
-        for mode in ("change", "set"):
+        for mode, expected in (
+            ("change", original + direction * np.mean(labels - energies)),
+            ("set", direction * labels.mean(dtype=np.float64)),
+        ):
             main([*args, "-s", str(calibration), "-m", mode, "-o", output_path])
             changed = self._changed(output_path)
-            self.assertIn("model.model_2.atomic_model.out_bias", changed)
+            np.testing.assert_allclose(
+                to_numpy_array(changed[bias_key]).ravel(),
+                expected,
+                rtol=1e-10,
+                atol=1e-10,
+            )
             for key in changed:
                 self.assertTrue(key.startswith("model.model_2.atomic_model.out_"), key)
 

@@ -18,6 +18,9 @@ from deepmd.data.stat_file import (
     StatFileSpec,
     open_stat_file,
 )
+from deepmd.dpmodel.precision import (
+    GLOBAL_NP_FLOAT_PRECISION,
+)
 from deepmd.dpmodel.stats.bias import (
     compute_output_stats,
 )
@@ -72,8 +75,12 @@ def test_output_statistics(
         expected_std = np.full_like(expected, residual.std())
     else:
         rows = [sample["atom_energy"][sample["atype"] == i] for i in range(2)]
-        expected = np.array([row.mean(axis=0) for row in rows])
-        expected_std = np.array([row.std(axis=0) for row in rows])
+        expected = np.array(
+            [row.mean(axis=0) for row in rows], dtype=GLOBAL_NP_FLOAT_PRECISION
+        )
+        expected_std = np.array(
+            [row.std(axis=0) for row in rows], dtype=GLOBAL_NP_FLOAT_PRECISION
+        )
 
     bias, std = compute_output_stats([sample], 2, ["energy"])
     np.testing.assert_array_equal(sample[counts_key], counts)
@@ -201,7 +208,8 @@ def test_output_stats_cache_depends_on_model_predictions(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize("intensive", [True, False])
-def test_no_retained_frames(intensive: bool) -> None:
+@pytest.mark.parametrize("per_type", [True, False])
+def test_no_retained_frames(intensive: bool, per_type: bool) -> None:
     sample = _sample(True)
     with pytest.raises(RuntimeError, match="no retained frames"):
         compute_output_stats(
@@ -209,7 +217,7 @@ def test_no_retained_frames(intensive: bool) -> None:
             2,
             ["energy"],
             intensive=intensive,
-            stats_distinguish_types=False,
+            stats_distinguish_types=per_type,
             atom_exclude_types=[0, 1],
         )
 

@@ -1,10 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Normalization of frame and atomic inputs across systems and tasks."""
 
+from pathlib import (
+    Path,
+)
+
 import numpy as np
 import pytest
 import torch
 
+from deepmd.data.paths import (
+    DPPath,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -59,7 +66,7 @@ def _check_statistics(
 @pytest.mark.parametrize(
     "cls", [ArrayFitting, EnergyFittingNet], ids=["numpy", "torch"]
 )
-def test_common_input_sample(cls: type) -> None:
+def test_common_input_sample(cls: type, tmp_path: Path) -> None:
     """Both normalizations consume one draw and update existing buffers in place."""
     fitting = cls(2, 8, neuron=[8], numb_fparam=3, numb_aparam=3, seed=1)
     data = _samples(1)
@@ -68,6 +75,9 @@ def test_common_input_sample(cls: type) -> None:
     data[1]["fparam"][:, 0, 0] = [10000, 10001]
     data[0]["fparam"][:, 0, 0] = 10000
     data[0]["aparam"][0, 0] = 0
+    for system in data:
+        system["aparam"][:, ::2, 0] = 1e8 - 0.125
+        system["aparam"][:, 1::2, 0] = 1e8 + 0.125
     real_atoms = [system["aparam"].reshape(-1, 3) for system in data]
     data[0]["aparam"] = np.pad(
         data[0]["aparam"], ((0, 0), (0, 1), (0, 0)), constant_values=np.nan
@@ -85,13 +95,20 @@ def test_common_input_sample(cls: type) -> None:
         name: getattr(fitting, name)
         for name in ("fparam_avg", "fparam_inv_std", "aparam_avg", "aparam_inv_std")
     }
-    fitting.compute_input_stats(sample)
+    fitting.compute_input_stats(sample, stat_file_path=DPPath(str(tmp_path), "a"))
     assert calls == 1
     for name, buffer in buffers.items():
         assert getattr(fitting, name) is buffer
     frames = [system["fparam"].reshape(-1, 3) for system in data]
     _check_statistics(fitting, "fparam", frames, [1.0, 1.0])
     _check_statistics(fitting, "aparam", real_atoms, [1.0, 1.0])
+    restored = cls(2, 8, neuron=[8], numb_fparam=3, numb_aparam=3, seed=1)
+    restored.compute_input_stats(sample, stat_file_path=DPPath(str(tmp_path), "r"))
+    assert calls == 1
+    for name, buffer in buffers.items():
+        np.testing.assert_array_equal(
+            to_numpy_array(getattr(restored, name)), to_numpy_array(buffer)
+        )
 
 
 def test_padding_does_not_overflow_half_precision_gradients() -> None:
@@ -127,6 +144,9 @@ def test_shared_normalization(resume: bool) -> None:
     base = EnergyFittingNet(2, 8, **options, seed=1).to(env.DEVICE)
     link = EnergyFittingNet(2, 8, **options, seed=2).to(env.DEVICE)
     data = [_samples(1), _samples(2)[:1]]
+    for index, task in enumerate(data):
+        for system in task:
+            system["fparam"][:, 0, 1] = 1e8 + 0.25 * index
     base.compute_input_stats(data[0])
     link.compute_input_stats(data[1])
     before = {name: value.clone() for name, value in base.named_buffers()}

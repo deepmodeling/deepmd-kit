@@ -14,18 +14,12 @@ Each distance row includes columns for both virtual tokens. The loss masks
 unused columns in the fixed output width of ``max_atoms + 2``.
 """
 
-from collections.abc import (
-    Callable,
-)
 from typing import (
     ClassVar,
 )
 
 import array_api_compat
 
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -50,9 +44,6 @@ from deepmd.dpmodel.precision import (
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
-)
-from deepmd.dpmodel.stats import (
-    DEFAULT_STAT_PROTECT,
 )
 
 
@@ -187,15 +178,6 @@ class UniMolPretrainFitting(BaseFitting):
         del model_with_new_type_stat
         self.type_map = list(type_map)
         self.ntypes = len(type_map)
-
-    def compute_input_stats(
-        self,
-        merged: Callable[[], list[dict]] | list[dict],
-        stat_file_path: DPPath | None = None,
-        *,
-        protection: float = DEFAULT_STAT_PROTECT,
-    ) -> None:
-        """The heads read learned features without dataset normalization."""
 
     def set_case_embd(self, case_idx: int) -> None:
         """Case embeddings are a multi-task feature this fitting does not use."""

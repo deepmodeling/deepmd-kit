@@ -8,11 +8,13 @@ from collections.abc import (
 from typing import (
     Any,
     ClassVar,
-    NoReturn,
 )
 
 from deepmd.components import (
     FITTING_TYPE_ALIASES,
+)
+from deepmd.data.paths import (
+    DPPath,
 )
 from deepmd.dpmodel.array_api import (
     Array,
@@ -26,6 +28,9 @@ from deepmd.dpmodel.elements.output_bias import (
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
+)
+from deepmd.dpmodel.stats import (
+    DEFAULT_STAT_PROTECT,
 )
 
 
@@ -95,9 +100,13 @@ class BaseFitting(NativeOP, AtomicComponent, registry="fitting"):
         """Whether to estimate output statistics separately for each type."""
         return True
 
-    def compute_output_stats(self, merged: Any) -> NoReturn:
-        """Optional plugin hook. Built-in models fit statistics on the atomic model."""
-        raise NotImplementedError
+    def compute_input_stats(
+        self,
+        merged: Callable[[], list[dict]] | list[dict],
+        protection: float = DEFAULT_STAT_PROTECT,
+        stat_file_path: DPPath | None = None,
+    ) -> None:
+        """Calibrate inputs for heads that normalize dataset conditions."""
 
     def reinit_exclude(self, exclude_types: list[int] | None = None) -> None:
         """Reject excluded types unless the head implements an exclusion mask."""

@@ -16,22 +16,16 @@ from deepmd.dpmodel.precision import (
 )
 
 
-def output_scale(std: np.ndarray, bias: np.ndarray) -> np.ndarray:
-    """Keep a trainable unit scale for constant or exactly fitted components.
-
-    A least-squares fit can leave a few rounding units of residual even
-    for an exactly representable target. Only the calibrated model needs
-    a positive multiplier. The measured deviations remain in the cache.
-    """
+def output_scale(std: np.ndarray) -> np.ndarray:
+    """Keep a trainable unit scale for constant or exactly fitted components."""
     if not np.all(np.isfinite(std)) or np.any(std < 0):
         raise ValueError("Output standard deviations must be finite and nonnegative.")
-    # A frame residual has one scale per component, including the rows
-    # of elements absent from the fit. Atomic scales refer to their own row.
-    offsets = np.abs(bias)
-    shared = np.all(std == std[:1], axis=0)
-    reference = np.where(shared, offsets.max(axis=0, initial=0), offsets)
-    tolerance = 8 * np.spacing(reference)
-    return np.where(std <= tolerance, np.ones_like(std), std)
+    return np.where(std == 0, np.ones_like(std), std)
+
+
+def _sample_std(values: np.ndarray) -> np.ndarray:
+    """An exactly constant column has zero deviation even if its mean rounds."""
+    return np.where(np.ptp(values, axis=0) == 0, 0.0, values.std(axis=0))
 
 
 def resolve_stat_exclusions(
@@ -74,11 +68,8 @@ def sampled_redu_stats(
     sampled: list[dict],
     keys: Sequence[str],
     indices: dict[str, list[int]],
-    intensive: bool,
     type_mask: np.ndarray | None,
     predictions: dict[str, np.ndarray] | None,
-    *,
-    distinguish_types: bool = True,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Align sampled counts and residual labels after atom exclusions."""
     counts, labels = {}, {}
@@ -90,12 +81,8 @@ def sampled_redu_stats(
         values = np.concatenate([to_numpy_array(sampled[i][key]) for i in systems])
         if predictions is not None:
             values = values - predictions[key].reshape(values.shape)
-        if intensive or not distinguish_types:
-            atoms, rows = retained_stat_frames(atoms, type_mask)
-            values = values[rows]
-        elif type_mask is not None:
-            atoms *= type_mask
-        counts[key], labels[key] = atoms, values
+        counts[key], rows = retained_stat_frames(atoms, type_mask)
+        labels[key] = values[rows]
     return counts, labels
 
 
@@ -151,19 +138,29 @@ def compute_stats_from_redu(
     if intensive:
         counts = counts / counts.sum(axis=1, keepdims=True)
 
+    design, target = counts, labels
     if assigned_bias is not None:
         # Subtract the fixed contributions before fitting the free coefficients.
         assigned = np.asarray(assigned_bias).reshape(ntypes, labels.shape[1])
         fixed = ~np.isnan(assigned).any(axis=1)
         fixed_bias = assigned[fixed]
-        labels -= np.einsum("ij,jk->ik", counts[:, fixed], fixed_bias)
+        labels = labels - counts[:, fixed] @ fixed_bias
+        counts = counts.copy()
         counts[:, fixed] = 0
 
-    bias, _, _, _ = np.linalg.lstsq(counts, labels, rcond=rcond)
-    residual = labels - np.einsum("ij,jk->ik", counts, bias)
+    bias, _, rank, _ = np.linalg.lstsq(counts, labels, rcond=rcond)
     if assigned_bias is not None:
         bias[fixed] = fixed_bias
-    scale = residual.std(axis=0).reshape(output_shape)
+    residual = target - design @ bias
+    # The least-squares solve couples all frames. Bound roundoff for each
+    # output over the complete system, including cancellation between terms
+    # of opposite signs. The rank counts independent fitted contributions.
+    magnitude = np.linalg.norm(target, axis=0) + np.linalg.norm(
+        design @ np.abs(bias), axis=0
+    )
+    tolerance = 8 * max(1, rank) * np.finfo(bias.dtype).eps * magnitude
+    exact = np.linalg.norm(residual, axis=0) <= tolerance
+    scale = np.where(exact, 0.0, residual.std(axis=0)).reshape(output_shape)
     return bias.reshape(ntypes, *output_shape), scale
 
 
@@ -198,7 +195,7 @@ def compute_stats_from_atomic(
         values = output[atype == type_i]
         if values.size:
             bias[type_i] = values.mean(axis=0)
-            std[type_i] = values.std(axis=0)
+            std[type_i] = _sample_std(values)
     return bias, std
 
 
@@ -239,7 +236,7 @@ def compute_stats_do_not_distinguish_types(
         values = values / counts.sum(axis=1, keepdims=True)
     mean = values.mean(axis=0).reshape(output_shape)
     bias = np.repeat(mean[None], ntypes, axis=0)
-    scale = values.std(axis=0).reshape(output_shape)
+    scale = _sample_std(values).reshape(output_shape)
     return bias, broadcast_output_scale(scale, bias)
 
 

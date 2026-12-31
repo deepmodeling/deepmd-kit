@@ -53,7 +53,7 @@ class BaseAtomicModel(Module, dp.BaseAtomicModel, registry=dp.BaseAtomicModel):
         )
 
         forward = super()._get_forward_wrapper_func(atomic_forward=atomic_forward)
-        return batch_stat_forward(forward)
+        return batch_stat_forward(forward, self.out_bias.device)
 
 
 class DPAtomicModel(BaseAtomicModel, dp.DPAtomicModel):

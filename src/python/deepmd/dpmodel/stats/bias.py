@@ -113,7 +113,7 @@ def _compute_model_predict(
 
 
 def _output_samples(
-    samples: list[dict], keys: list[str]
+    samples: list[dict], keys: list[str], labels: frozenset[str] | None
 ) -> tuple[list[dict], dict[str, list[int]], dict[str, list[int]]]:
     """Index labeled rows once, preserving the sample of every covered output."""
     rows = []
@@ -124,10 +124,12 @@ def _output_samples(
         index = len(rows)
         labeled = False
         for key in fields:
-            if row.get("find_atom_" + key):
+            if (labels is None or "atom_" + key in labels) and row.get(
+                "find_atom_" + key
+            ):
                 atomic[key].append(index)
                 labeled = True
-            if row.get("find_" + key):
+            if (labels is None or key in labels) and row.get("find_" + key):
                 reduced[key].append(index)
                 labeled = True
         if labeled:
@@ -145,6 +147,33 @@ def _output_samples(
                 f"No available labels for output {key!r} in the statistics sample"
             )
     return rows, atomic, reduced
+
+
+def _fit_settings(
+    key: str,
+    labels: frozenset[str] | None,
+    retained: np.ndarray,
+    preset: np.ndarray | None,
+    distinguish_types: bool,
+    intensive: bool,
+    rcond: float | None,
+) -> dict[str, np.ndarray]:
+    """Identify a fit without sampling data or inspecting unrelated task labels."""
+    sources = [] if labels is None else [key in labels, "atom_" + key in labels]
+    threshold = (
+        rcond if distinguish_types and (labels is None or key in labels) else None
+    )
+    return {
+        "preset_bias": np.empty(0, dtype=np.float64)
+        if preset is None or np.isnan(preset).all()
+        else np.asarray(preset, dtype=np.float64).reshape(len(retained), -1),
+        "output_type_mask": retained,
+        "output_fitting_mode": np.array([distinguish_types, intensive]),
+        "output_label_sources": np.array(sources, dtype=bool),
+        "output_rcond": np.array(
+            [] if threshold is None else [threshold], dtype=np.float64
+        ),
+    }
 
 
 def compute_output_stats(
@@ -179,7 +208,7 @@ def compute_output_stats(
         Output names to calibrate.
     stat_file_path
         Cache for absolute statistics. Reuse requires matching constraints,
-        retained types and fitting mode.
+        retained types, label sources, fitting mode and rank cutoff.
     rcond
         Relative cutoff for small singular values in the least-squares fit.
     preset_bias
@@ -223,28 +252,31 @@ def compute_output_stats(
     if model_forward is not None:
         stat_file_path = None
     if stat_file_path is not None:
-        bias, std = load_output_stats(
-            stat_file_path,
-            keys,
-            assigned_bias,
-            type_mask=retained,
-            stats_distinguish_types=stats_distinguish_types,
-            intensive=intensive,
-        )
-        if bias is not None and std is not None:
-            # Undeclared outputs can be absent when no training label exists.
-            if labels is None or bias.keys() >= set(keys):
-                return bias, std
+        settings = {
+            key: _fit_settings(
+                key,
+                labels,
+                retained,
+                assigned_bias[key],
+                stats_distinguish_types,
+                intensive,
+                rcond,
+            )
+            for key in keys
+        }
+        cached = load_output_stats(stat_file_path, settings)
+        # Undeclared outputs can be absent when no training label exists.
+        if cached is not None and (labels is None or cached[0].keys() >= set(keys)):
+            return cached
 
     sampled = merged() if callable(merged) else merged
-    requested_keys = keys
     if labels is None:
         keys = [
             key
             for key in keys
             if any(key in row or "atom_" + key in row for row in sampled)
         ]
-    sampled, atomic_rows, frame_rows = _output_samples(sampled, keys)
+    sampled, atomic_rows, frame_rows = _output_samples(sampled, keys, labels)
     model_pred = None
     reduced_pred = None
     if model_forward is not None:
@@ -269,16 +301,7 @@ def compute_output_stats(
     )
 
     if stat_file_path is not None:
-        save_output_stats(
-            stat_file_path,
-            requested_keys,
-            bias,
-            std,
-            assigned_bias,
-            type_mask=retained,
-            stats_distinguish_types=stats_distinguish_types,
-            intensive=intensive,
-        )
+        save_output_stats(stat_file_path, settings, bias, std)
     return bias, std
 
 
@@ -299,10 +322,8 @@ def _compute_output_stats_global(
         sampled,
         keys,
         frame_rows,
-        intensive,
         None if retained.all() else retained,
         model_pred,
-        distinguish_types=distinguish_types,
     )
     bias = {}
     std = {}

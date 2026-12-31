@@ -32,6 +32,19 @@ def test_per_type_regression() -> None:
     np.testing.assert_allclose(std, (labels - counts @ bias).std(axis=0), rtol=1e-12)
 
 
+def test_frame_sum_roundoff() -> None:
+    """A consistent frame fit has unit training scale in any sample order."""
+    counts = np.array([[1, 3], [3, 4], [5, 5], [5, 5]])
+    values = counts @ np.array([[-6.0, -6.0], [0.0, 0.0]])
+    # Opposite perturbations to identical compositions leave the exact
+    # least-squares coefficients invariant.
+    values[2:, 1] += np.array([1e-11, -1e-11])
+    for order in (slice(None), slice(None, None, -1)):
+        _, std = compute_stats_from_redu(values[order], counts[order])
+        assert std[0] == 0
+        np.testing.assert_allclose(std[1], 1e-11 / np.sqrt(2), rtol=1e-3)
+
+
 def test_element_independent_statistics() -> None:
     counts = np.array([[1, 0], [1, 1], [0, 4]])
     labels = np.array([[1.0, 2.0], [4.0, 8.0], [8.0, 8.0]])
@@ -63,10 +76,8 @@ def test_sampled_fit_excludes_empty_rows() -> None:
         data,
         ["energy"],
         {"energy": [0]},
-        False,
         np.array([1, 0]),
         None,
-        distinguish_types=False,
     )
     np.testing.assert_array_equal(counts["energy"], [[1, 0], [2, 0]])
     np.testing.assert_array_equal(labels["energy"], [[3.0], [4.0]])

@@ -270,6 +270,10 @@ def test_mixed_labels_and_preset_override() -> None:
     adjusted = {"foo": [10.0, 9.0], "bar": tensor}
     model.change_out_bias([data], preset_out_bias=adjusted)
     before = _predict(model)
+    np.testing.assert_allclose(
+        before["foo"], initial["foo"] + np.array([10, 9])[types, None]
+    )
+    np.testing.assert_array_equal(before["bar"], fitted["bar"])
     seen = []
 
     def predict(*args: object, **kwargs: object) -> dict[str, np.ndarray]:
@@ -288,7 +292,11 @@ def test_mixed_labels_and_preset_override() -> None:
         rtol=1e-12,
         atol=1e-12,
     )
-    assert not np.allclose(adjusted_output["bar"], fitted["bar"])
+    np.testing.assert_allclose(
+        adjusted_output["bar"].reshape(2, 3, 1, 2).sum(axis=1),
+        data["bar"],
+        atol=1e-12,
+    )
     model.change_out_bias([data])
     restored = _predict(model)
     for key in ("foo", "bar"):

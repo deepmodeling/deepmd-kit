@@ -2,9 +2,6 @@
 """Descriptor normalization from bounded neighborhoods."""
 
 import logging
-from collections import (
-    defaultdict,
-)
 from collections.abc import (
     Callable,
     Sequence,
@@ -25,6 +22,8 @@ from deepmd.data.stat_file import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
+    to_numpy_array,
+    xp_add_at,
     xp_take_rows,
 )
 from deepmd.dpmodel.math.safe_gradient import (
@@ -127,14 +126,36 @@ def merge_env_stat(
     merged.apply(shared=True)
 
 
-def _slot_moments(values: Array, nslots: int) -> StatItem:
-    """Count vacant and excluded slots as implicit zero rows."""
-    xp = array_api_compat.array_namespace(values)
-    return StatItem(
-        number=nslots * values.shape[1],
-        sum=float(xp.sum(values)),
-        squared_sum=float(xp.sum(xp.square(values))),
+def _slot_moments(atype: Array, types: Array, env: Array, ntypes: int) -> np.ndarray:
+    """Count centers and pool occupied rows without materializing vacant slots.
+
+    Negative padding types map to a discarded row. The center counts include
+    isolated atoms, whereas the moment sums only depend on occupied edges.
+    """
+    if array_api_compat.is_numpy_array(atype):
+        centers = np.bincount(atype[atype >= 0], minlength=ntypes)
+        components = np.asarray(env, dtype=np.float64).T
+        moment_rows = [
+            np.bincount(types, weights=values, minlength=ntypes)
+            for rows in (components, np.square(components))
+            for values in rows
+        ]
+        return np.stack((centers, *moment_rows), axis=1)
+    xp = array_api_compat.array_namespace(atype)
+    device = array_api_compat.device(atype)
+    centers = xp_add_at(
+        xp.zeros((ntypes + 1,), dtype=xp.float64, device=device),
+        xp.where(atype < 0, ntypes, atype),
+        xp.ones_like(atype, dtype=xp.float64),
     )
+    values = xp.astype(env, xp.float64, copy=False)
+    rows = xp.concat((values, xp.square(values)), axis=1)
+    moments = xp_add_at(
+        xp.zeros((ntypes, rows.shape[1]), dtype=rows.dtype, device=device),
+        types,
+        rows,
+    )
+    return to_numpy_array(xp.concat((centers[:-1, None], moments), axis=1))
 
 
 class EnvMatStat:
@@ -235,10 +256,11 @@ class EnvMatStat:
         center_type: int | None = None,
     ) -> dict[str, StatItem]:
         """Pool sampled moments over all systems by center type."""
-        moments: dict[str, StatItem] = defaultdict(StatItem)
+        if not data:
+            raise ValueError("Environment statistics require at least one sample.")
         nsel = self.descriptor.get_nsel()
         ntypes = self.descriptor.get_ntypes()
-        centers = range(ntypes) if center_type is None else (center_type,)
+        totals = np.zeros((ntypes, 1 + 2 * self.last_dim), dtype=np.float64)
         for system in data:
             # Both exclusions zero the raw samples after distance selection.
             # For a given center they exclude an entire neighbor species, so
@@ -250,19 +272,19 @@ class EnvMatStat:
                     ntypes, [*pair_excl.get_exclude_types(), *excluded]
                 )
             graph, atype = self._sample_graph(system, pair_excl)
-            xp = array_api_compat.array_namespace(atype)
             types, env = self._sample_env_mat(graph, atype)
-            # Each center, including an isolated site, contributes its full
-            # quota. Negative padding types contribute neither rows nor counts.
-            for type_i in centers:
-                ncenters = int(xp.sum(xp.astype(atype == type_i, xp.int64)))
-                rows = xp_take_rows(env, xp.nonzero(types == type_i)[0])
-                nslots = ncenters * nsel
-                moments[f"r_{type_i}"] += _slot_moments(rows[:, :1], nslots)
-                if self.last_dim == 4:
-                    moments[f"a_{type_i}"] += _slot_moments(rows[:, 1:], nslots)
-        if not moments:
-            raise ValueError("Environment statistics require at least one sample.")
+            totals += _slot_moments(atype, types, env, ntypes)
+
+        moments = {}
+        sums, squares = np.split(totals[:, 1:], 2, axis=1)
+        centers = range(ntypes) if center_type is None else (center_type,)
+        for i in centers:
+            nslots = totals[i, 0] * nsel
+            moments[f"r_{i}"] = StatItem(nslots, sums[i, 0], squares[i, 0])
+            if self.last_dim == 4:
+                moments[f"a_{i}"] = StatItem(
+                    3 * nslots, sums[i, 1:].sum(), squares[i, 1:].sum()
+                )
         return moments
 
     def _keys(self, center_type: int | None = None) -> list[str]:

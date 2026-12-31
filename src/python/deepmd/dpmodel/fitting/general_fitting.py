@@ -15,10 +15,6 @@ import numpy as np
 from deepmd.data.paths import (
     DPPath,
 )
-from deepmd.data.stat_file import (
-    load_required_items,
-    save_items,
-)
 from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
@@ -57,7 +53,9 @@ from deepmd.dpmodel.precision import (
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
-    StatItem,
+)
+from deepmd.dpmodel.stats.parameters import (
+    parameter_moments,
 )
 
 from .base_fitting import (
@@ -504,84 +502,20 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         protection
             Lower bound on each parameter's standard deviation.
         stat_file_path
-            Optional cache of counts, sums and sums of squares by component.
+            Optional cache of per-component counts, means and centered square sums.
         """
-        self._param_stats: dict[str, list[StatItem]] = {}
-        for name, width in (("fparam", self.numb_fparam), ("aparam", self.numb_aparam)):
-            if not width:
-                continue
-            key = f"{name}_moments"
-            cached = load_required_items(stat_file_path, [key])
-            if cached is None:
-                if callable(merged):
-                    merged = merged()
-                moments = self._parameter_moments(merged, name, width)
-                save_items(stat_file_path, {key: moments})
-            else:
-                moments = cached[key]
-                if moments.shape != (width, 3):
-                    raise ValueError(
-                        f"Invalid {name} statistics shape {moments.shape}, "
-                        f"expected ({width}, 3)."
-                    )
-            stats = [StatItem(*row) for row in moments]
-            self._set_input_stats(name, stats, protection)
+        widths = {"fparam": self.numb_fparam, "aparam": self.numb_aparam}
+        self._param_stats = parameter_moments(merged, widths, stat_file_path)
+        self._stat_protection = protection
+        for name, moments in self._param_stats.items():
+            self._set_input_stats(name, moments)
 
-    @staticmethod
-    def _parameter_moments(samples: list[dict], name: str, width: int) -> np.ndarray:
-        """Count one row per frame for fparam and one per occupied site for aparam."""
-        if not samples:
-            raise ValueError(f"{name} statistics require at least one sample.")
-        sums = []
-        for index, sample in enumerate(samples):
-            if f"find_{name}" not in sample:
-                raise ValueError(
-                    f"numb_{name} > 0 but {name} is not acquired for system {index}."
-                )
-            if not sample[f"find_{name}"]:
-                raise ValueError(
-                    f"numb_{name} > 0 but no {name} data is provided for system {index}."
-                )
-            xp = array_api_compat.array_namespace(sample[name])
-            rows = xp.reshape(sample[name], (-1, width))
-            if name == "aparam" and "atype" in sample:
-                occupied = sample.get("aparam_mask")
-                if occupied is None:
-                    occupied = sample["atype"] >= 0
-                # Preserve the site axis. Compacting a GPU array by
-                # a Boolean index would require reading its length on the host.
-                rows = xp.where(xp.reshape(occupied, (rows.shape[0], 1)), rows, 0.0)
-                count = xp.broadcast_to(
-                    xp.sum(xp.astype(occupied, xp.float64)), (width,)
-                )
-            else:
-                count = xp.full(
-                    (width,),
-                    rows.shape[0],
-                    dtype=xp.float64,
-                    device=array_api_compat.device(rows),
-                )
-            # Square in double precision to retain small variations around
-            # a large mean even for single-precision training inputs.
-            rows = xp.astype(rows, xp.float64, copy=False)
-            sums.append(
-                xp.stack(
-                    (count, xp.sum(rows, axis=0), xp.sum(rows * rows, axis=0)), axis=1
-                )
-            )
-        # Reduce each system locally so the temporary storage for atomic
-        # parameters does not scale with the combined atom count.
-        return to_numpy_array(xp.sum(xp.stack(sums), axis=0))
-
-    def _set_input_stats(
-        self, name: str, stats: list[StatItem], protection: float
-    ) -> None:
+    def _set_input_stats(self, name: str, moments: np.ndarray) -> None:
         """Store normalization constants in the input buffers' precision."""
-        self._param_stats[name] = stats
-        avg = np.array([s.compute_avg() for s in stats], dtype=np.float64)
-        std = np.array(
-            [s.compute_std(protection=protection) for s in stats], dtype=np.float64
-        )
+        self._param_stats[name] = moments
+        count, avg, squared = moments.T
+        std = np.sqrt(squared / np.where(count > 0, count, 1))
+        std = np.where(count > 0, np.maximum(std, self._stat_protection), 0.1)
         for key, value in ((f"{name}_avg", avg), (f"{name}_inv_std", 1.0 / std)):
             current = self[key]
             xp = array_api_compat.array_namespace(current)
@@ -589,8 +523,8 @@ class GeneralFitting(ExpertComponent, BaseFitting):
                 value, dtype=current.dtype, device=array_api_compat.device(current)
             )
 
-    def get_param_stats(self) -> dict[str, list[StatItem]]:
-        """Get the stored fparam/aparam statistics (populated by compute_input_stats)."""
+    def get_param_stats(self) -> dict[str, np.ndarray]:
+        """Get the weighted moments for sharing input normalization across tasks."""
         return getattr(self, "_param_stats", {})
 
     @abstractmethod

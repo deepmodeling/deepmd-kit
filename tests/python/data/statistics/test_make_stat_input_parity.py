@@ -35,8 +35,14 @@ from deepmd.data.samples import (
     make_stat_input,
     make_stat_sampler,
 )
+from deepmd.dpmodel.precision import (
+    GLOBAL_NP_FLOAT_PRECISION,
+)
 from deepmd.dpmodel.stats.bias import (
     compute_output_stats,
+)
+from deepmd.dpmodel.stats.samples import (
+    StatSampler,
 )
 
 from ....cases.data.columns import (
@@ -138,7 +144,10 @@ def test_spin() -> None:
     np.testing.assert_array_equal(samples[1]["atype"], types)
     for key in ("box", "coord", "energy", "force", "spin"):
         expected = np.load(single / "set.000" / f"{key}.npy").reshape(1, -1)
-        np.testing.assert_array_equal(samples[1][key], expected)
+        dtype = np.float64 if key == "energy" else GLOBAL_NP_FLOAT_PRECISION
+        np.testing.assert_array_equal(
+            samples[1][key], expected.astype(dtype), strict=True
+        )
 
 
 @pytest.fixture
@@ -202,17 +211,51 @@ def _datasets(
     return group
 
 
-def test_force_only_sample(
+def test_cached_energy_label_sources(
     tmp_path: Path, sparse_sources: tuple[str, str, str]
 ) -> None:
+    """The same dataset supports distinct frame and atomic calibrations."""
     force = DataRequirementItem("force", 3, atomic=True)
-    cache = DPPath(str(tmp_path), "r")
-    with closing(_datasets(sparse_sources, [force])) as group:
-        for data in (*group.children, group):
-            # A force-only task uses neither stored energies nor a cached shift.
-            sampler = make_stat_sampler(data, 10, labels=[force])
-            assert all("energy" not in row for row in sampler())
-            assert compute_output_stats(sampler, 2, "energy", cache) == ({}, {})
+    energy = DataRequirementItem("energy", 1)
+    atomic = DataRequirementItem("atom_ener", 1, atomic=True)
+    for fields, expected, scale in (
+        ([force, energy], [2, 2], 4),
+        ([force, atomic], [4, 0], 2),
+        ([force], [], None),
+    ):
+        with closing(_datasets(sparse_sources, fields)) as group:
+            for i, data in enumerate((*group.children, group)):
+                target = tmp_path / f"cache-{i}"
+                target.mkdir(exist_ok=True)
+                sampler = make_stat_sampler(data, 10, labels=fields)
+                if not expected:
+                    assert all("energy" not in row for row in sampler())
+                    assert compute_output_stats(
+                        sampler, 2, "energy", DPPath(target, "r")
+                    ) == ({}, {})
+                    continue
+                if atomic in fields:
+                    with pytest.raises(ValueError, match="label sources"):
+                        compute_output_stats(
+                            sampler,
+                            2,
+                            "energy",
+                            DPPath(target, "r"),
+                            atom_exclude_types=[],
+                        )
+                bias, std = compute_output_stats(
+                    sampler, 2, "energy", DPPath(target, "a")
+                )
+                np.testing.assert_allclose(bias["energy"][:, 0], expected)
+                np.testing.assert_allclose(std["energy"], scale)
+                cached = StatSampler(
+                    lambda: pytest.fail("A matching cache must not sample."),
+                    label_keys=sampler.label_keys,
+                )
+                restored, _ = compute_output_stats(
+                    cached, 2, "energy", DPPath(target, "r"), atom_exclude_types=[]
+                )
+                np.testing.assert_array_equal(restored["energy"], bias["energy"])
 
 
 def test_sparse_sample_weights_and_training_progress(

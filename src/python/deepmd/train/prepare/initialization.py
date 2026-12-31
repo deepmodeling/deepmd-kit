@@ -18,7 +18,6 @@ from typing import (
     Any,
 )
 
-import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -53,9 +52,6 @@ from deepmd.dpmodel.model.expert_merge import (
 )
 from deepmd.dpmodel.model.native_spin_model import (
     NativeSpinModelBase,
-)
-from deepmd.dpmodel.stats import (
-    DEFAULT_STAT_PROTECT,
 )
 from deepmd.dpmodel.stats.bias import (
     collect_observed_types,
@@ -351,7 +347,6 @@ def _merge_and_calibrate(
 
 def _share_statistics(
     wrapper: ModelWrapper,
-    configs: Mapping[str, TrainingTaskConfig],
     shared_links: dict[str, Any] | None,
     rules: Mapping[str, FinetuneRuleItem] | None,
     *,
@@ -363,21 +358,11 @@ def _share_statistics(
     """Merge sampled moments and report whether this rank bound every group."""
     options = {}
     bound = False
-    if shared_links is not None:
-        protection = {
-            key: config.model_params.get("data_stat_protect", DEFAULT_STAT_PROTECT)
-            for key, config in configs.items()
-        }
-        first = next(iter(protection.values()))
-        if not np.allclose(list(protection.values()), first):
-            raise ValueError(
-                f"All tasks must use the same data_stat_protect. Got {protection}."
-            )
+    if shared_links:
         options = {
             "model_key_prob_map": {
                 key: task.probability for key, task in wrapper.tasks.items()
             },
-            "data_stat_protect": first,
         }
         if changed:
             if rules is None:
@@ -428,7 +413,6 @@ def bind_parameters(
     """Bind shared tensors after calibration and before optimizer role selection."""
     options, bound = _share_statistics(
         wrapper,
-        configs,
         shared_links,
         rules,
         changed=changed,
@@ -467,7 +451,7 @@ def bind_parameters(
                 for owner in fresh.long_range:
                     broadcast_model_stat(owner.long_range)
 
-    if shared_links is not None and not bound:
+    if shared_links and not bound:
         wrapper.share_params(shared_links, resume=True, owners=owners, **options)
     # Sharing can replace the descriptor. Check the modules that actually
     # participate in the task's derivative graph.

@@ -153,6 +153,16 @@ def test_statistics_file_records_measurement(tmp_path: Path) -> None:
     )
     np.testing.assert_array_equal(recorded, first)
     assert recorded_count == count
+    (entry,) = path.glob("dpa4_envelope_mass_*")
+    for invalid in ([3, 0.125], [3, np.nan, 1], [0.5, 1, 1], [3, 0, 1]):
+        entry.save_numpy(np.asarray(invalid))
+        with pytest.raises(ValueError, match="Invalid envelope statistics"):
+            load_or_measure_envelope_mass(
+                unreachable, DPPath(str(tmp_path), "r"), **options
+            )
+        repaired, samples = load_or_measure_envelope_mass(lambda: data, path, **options)
+        np.testing.assert_array_equal(repaired, first)
+        assert samples == count
     options["radii"] = [3.5, 4.0]
     with pytest.raises(FileNotFoundError, match="dpa4_envelope_mass_"):
         load_or_measure_envelope_mass(

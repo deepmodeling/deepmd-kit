@@ -30,9 +30,6 @@ from deepmd.dpmodel.nn.network import (
 from deepmd.dpmodel.sharing import (
     get_atomic_model_attr,
 )
-from deepmd.dpmodel.stats import (
-    DEFAULT_STAT_PROTECT,
-)
 from deepmd.execution.bindings.module import (
     Module,
 )
@@ -199,7 +196,6 @@ def _bind_group(
     models: torch.nn.ModuleDict,
     links: list[dict[str, Any]],
     probabilities: dict[str, float],
-    protection: float,
     resume: bool,
     owner_key: str | None = None,
 ) -> str | None:
@@ -210,7 +206,6 @@ def _bind_group(
     kind, base = _shared_component(models[key], owner["shared_type"])
     if base is None:
         return None
-    options = {} if kind == "descriptor" else {"protection": protection}
     scale = float(probabilities[key])
     for link in peers:
         target = link["model_key"]
@@ -232,7 +227,7 @@ def _bind_group(
         # Only full sharing contributes statistics. A group with no sampled
         # tasks averages its observations with equal weights.
         ratio, scale = _stat_ratio(scale, float(probabilities[target]), level=level)
-        component.share_params(base, level, model_prob=ratio, resume=resume, **options)
+        component.share_params(base, level, model_prob=ratio, resume=resume)
         log.info(
             "Shared parameters of %s.%s and %s.%s.",
             key,
@@ -345,7 +340,6 @@ class ModelState(torch.nn.Module):
         self,
         shared_links: dict[str, Any],
         model_key_prob_map: dict[str, float],
-        data_stat_protect: float = DEFAULT_STAT_PROTECT,
         resume: bool = False,
         *,
         owners: Mapping[str, str] | None = None,
@@ -358,8 +352,6 @@ class ModelState(torch.nn.Module):
             Sharing rules from ``preprocess_shared_params``.
         model_key_prob_map : dict
             Probability map for each model key (for fitting_net stat weighting).
-        data_stat_protect : float
-            Protection value for standard deviation computation.
         resume : bool
             Whether resuming from checkpoint.
         owners : Mapping[str, str] or None, optional
@@ -378,7 +370,6 @@ class ModelState(torch.nn.Module):
                 self.model,
                 links,
                 model_key_prob_map,
-                data_stat_protect,
                 resume,
                 owner_key=None if owners is None else owners.get(name),
             )

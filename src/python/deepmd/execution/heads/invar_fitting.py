@@ -9,11 +9,8 @@ from deepmd.dpmodel.fitting.general_fitting import (
     resolve_default_fparam,
 )
 from deepmd.dpmodel.fitting.invar_fitting import InvarFitting as InvarFittingDP
-from deepmd.dpmodel.sharing import (
-    merge_statistic,
-)
-from deepmd.dpmodel.stats import (
-    DEFAULT_STAT_PROTECT,
+from deepmd.dpmodel.stats.parameters import (
+    merge_parameter_moments,
 )
 from deepmd.execution.bindings.module import (
     Module,
@@ -116,7 +113,6 @@ class InvariantFittingModule(FittingModule):
         base: Any,
         name: str,
         model_prob: float | None,
-        protection: float,
         resume: bool,
     ) -> None:
         """Merge one family of input statistics and bind its shared buffers."""
@@ -127,14 +123,9 @@ class InvariantFittingModule(FittingModule):
         if not resume:
             base_stats = base.get_param_stats().get(name)
             local_stats = self.get_param_stats().get(name)
-            if base_stats and local_stats:
-                merged = [
-                    merge_statistic(global_stat, local_stat, model_prob)
-                    for global_stat, local_stat in zip(
-                        base_stats, local_stats, strict=True
-                    )
-                ]
-                base._set_input_stats(name, merged, protection)
+            if base_stats is not None and local_stats is not None:
+                merged = merge_parameter_moments(base_stats, local_stats, model_prob)
+                base._set_input_stats(name, merged)
         setattr(self, f"{name}_avg", avg)
         setattr(self, f"{name}_inv_std", inv_std)
 
@@ -143,7 +134,6 @@ class InvariantFittingModule(FittingModule):
         base_class: Any,
         shared_level: int,
         model_prob: float | None = 1.0,
-        protection: float = DEFAULT_STAT_PROTECT,
         resume: bool = False,
     ) -> None:
         """Share fitting maps, the expert router and input statistics.
@@ -154,11 +144,21 @@ class InvariantFittingModule(FittingModule):
         if shared_level != 0:
             raise NotImplementedError("Invariant fitting supports only shared_level=0.")
         self._check_shared_fitting(base_class)
+        if (
+            not resume
+            and self.get_param_stats()
+            and base_class.get_param_stats()
+            and self._stat_protection != base_class._stat_protection
+        ):
+            raise ValueError(
+                "Shared input statistics require the same data_stat_protect, "
+                f"got {base_class._stat_protection} and {self._stat_protection}."
+            )
         share_parameters(self.nets, base_class.nets)
         if self.has_expert_router():
             share_parameters(self.expert_router, base_class.expert_router)
         for name in ("fparam", "aparam"):
-            self._share_input_stats(base_class, name, model_prob, protection, resume)
+            self._share_input_stats(base_class, name, model_prob, resume)
 
 
 class InvarFitting(InvariantFittingModule, InvarFittingDP):

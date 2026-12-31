@@ -46,6 +46,7 @@ StatFileMode = Literal["read", "update"]
 
 _HDF5_SUFFIXES = {".h5", ".hdf5"}
 _PAIR_TRANSACTION_MARKER = "__deepmd_output_stat_transaction__"
+_INPUT_TRANSACTION_MARKER = "__deepmd_input_stat_transaction__"
 
 
 @dataclass(frozen=True)
@@ -229,6 +230,17 @@ def load_required_items(
     """
     if path is None:
         return None
+    if len(names) > 1 and (path / _INPUT_TRANSACTION_MARKER).is_file():
+        if path.mode == "r":
+            raise FileNotFoundError(
+                f"Read-only statistics cache {path} contains an incomplete "
+                "input-statistics transaction."
+            )
+        return None
+    return _load_arrays(path, names)
+
+
+def _load_arrays(path: DPPath, names: Sequence[str]) -> dict[str, np.ndarray] | None:
     missing = [name for name in names if not (path / name).is_file()]
     if missing:
         if path.mode == "r":
@@ -245,9 +257,25 @@ def save_items(path: DPPath | None, items: Mapping[str, np.ndarray]) -> None:
     """Persist named arrays when a statistics cache is configured."""
     if path is None:
         return
+    if path.mode == "r":
+        raise ValueError("Cannot write to a read-only statistics cache.")
+    if len(items) > 1:
+        _replace_items(
+            path, list(items), list(items.items()), _INPUT_TRANSACTION_MARKER
+        )
+        return
     path.mkdir(parents=True, exist_ok=True)
     for name, values in items.items():
-        (path / name).save_numpy(values)
+        item = path / name
+        if isinstance(item, DPOSPath):
+            from deepmd.dpmodel.serialization import (
+                staged_model_path,
+            )
+
+            with staged_model_path(str(item)) as staged:
+                DPOSPath(staged, mode="a").save_numpy(values)
+        else:
+            item.save_numpy(values)
 
 
 def load_observed_types(path: DPPath | None) -> list[str] | None:
@@ -312,181 +340,69 @@ def load_paired_items(
             pair for pair in pairs if any((path / name).is_file() for name in pair)
         ]
     names = [name for pair in pairs for name in pair]
-    return load_required_items(path, names) if names else None
-
-
-def _output_stat_preset(assigned_bias: np.ndarray | None) -> np.ndarray:
-    """Canonical per-type constraints with an empty array for no assignment."""
-    if assigned_bias is None or np.isnan(assigned_bias).all():
-        return np.empty(0, dtype=np.float64)
-    values = np.asarray(assigned_bias, dtype=np.float64)
-    return values.reshape(values.shape[0], -1)
+    return _load_arrays(path, names) if names else None
 
 
 def load_output_stats(
-    path: DPPath | None,
-    keys: Sequence[str],
-    assigned_bias: Mapping[str, np.ndarray | None],
-    *,
-    type_mask: np.ndarray,
-    stats_distinguish_types: bool = True,
-    intensive: bool = False,
-) -> tuple[dict[str, np.ndarray] | None, dict[str, np.ndarray] | None]:
-    """Load output statistics computed with the same preset constraints.
-
-    A changed constraint requires refitting the whole output because both the
-    unassigned types and the residual deviation depend on the assigned values.
-    Every cached output must match the retained type mask, fitting mode and
-    preset record. An empty preset denotes an unconstrained fit.
-
-    Parameters
-    ----------
-    path
-        Statistics-cache root, or None when caching is disabled.
-    keys
-        Requested output names.
-    assigned_bias
-        Per-output constraints with shape (ntypes, ...), NaN for unassigned
-        types, or None for an unconstrained output.
-    intensive
-        Whether the fitted output is a mean over retained atoms.
-    stats_distinguish_types
-        Whether to fit separate statistics for each atom type.
-    type_mask
-        Retained atom types for fitted outputs, including all types when unmasked.
-
-    Returns
-    -------
-    tuple[dict[str, numpy.ndarray] or None, dict[str, numpy.ndarray] or None]
-        Bias and standard deviation, or (None, None) when recomputation is needed.
-
-    Raises
-    ------
-    FileNotFoundError
-        If a read-only cache is incomplete or lacks preset records.
-    ValueError
-        If the cached constraints, type mask or fitting mode do not match
-        the requested fit in read-only mode.
-    """
-    pairs = [(f"bias_atom_{key}", f"std_atom_{key}") for key in keys]
+    path: DPPath,
+    settings: Mapping[str, Mapping[str, np.ndarray]],
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]] | None:
+    """Reuse complete output pairs fitted under the requested settings."""
+    pairs = [(f"bias_atom_{key}", f"std_atom_{key}") for key in settings]
     items = load_paired_items(path, pairs)
-    if items is None or path is None:
-        return None, None
-    cached_keys = [key for key in keys if f"bias_atom_{key}" in items]
-    presets = load_required_items(path, [f"preset_bias_{key}" for key in cached_keys])
-    if presets is None:
-        return None, None
-    policies = {
-        "type_mask": type_mask,
-        "fitting_mode": np.array([stats_distinguish_types, intensive]),
-    }
-    for key in cached_keys:
-        for field, expected in policies.items():
-            record = path / f"output_{field}_{key}"
-            if record.is_file() and np.array_equal(record.load_numpy(), expected):
+    if items is None:
+        return None
+    bias, std = {}, {}
+    for key, policy in settings.items():
+        if f"bias_atom_{key}" not in items:
+            continue
+        names = [f"{field}_{key}" for field in policy]
+        stored = _load_arrays(path, names)
+        if stored is None:
+            return None
+        for name, (field, expected) in zip(names, policy.items(), strict=True):
+            if np.array_equal(stored[name], expected, equal_nan=True):
                 continue
             if path.mode == "r":
+                label = field.removeprefix("output_").replace("_", " ")
                 raise ValueError(
-                    f"The cached {field.replace('_', ' ')} for {key!r} in {path} "
-                    "is missing or differs from the requested value. "
-                    "Set stat_file_mode='update' to recompute it."
+                    f"Read-only statistics cache {path} has different {label} "
+                    f"for output {key!r}. Set stat_file_mode='update' to recompute it."
                 )
-            return None, None
-        if not np.array_equal(
-            presets[f"preset_bias_{key}"],
-            _output_stat_preset(assigned_bias[key]),
-            equal_nan=True,
-        ):
-            if path.mode == "r":
-                raise ValueError(
-                    f"Read-only statistics cache {path} has different preset "
-                    f"constraints for output {key!r}. Set stat_file_mode='update' "
-                    "to recompute it."
-                )
-            return None, None
-    return (
-        {key: items[f"bias_atom_{key}"] for key in cached_keys},
-        {key: items[f"std_atom_{key}"] for key in cached_keys},
-    )
+            return None
+        bias[key] = items[f"bias_atom_{key}"]
+        std[key] = items[f"std_atom_{key}"]
+    return bias, std
 
 
 def save_output_stats(
     path: DPPath,
-    keys: Sequence[str],
+    settings: Mapping[str, Mapping[str, np.ndarray]],
     bias: Mapping[str, np.ndarray],
     std: Mapping[str, np.ndarray],
-    assigned_bias: Mapping[str, np.ndarray | None],
-    *,
-    type_mask: np.ndarray,
-    stats_distinguish_types: bool = True,
-    intensive: bool = False,
 ) -> None:
-    """Replace output statistics and their preset records in one transaction.
-
-    Parameters
-    ----------
-    path
-        Writable statistics-cache root.
-    keys
-        Requested output names, including outputs without available labels.
-    bias
-        Computed per-type biases for the outputs with available labels.
-    std
-        Standard deviations for the same outputs as bias.
-    assigned_bias
-        Per-output constraints with shape (ntypes, ...), NaN for unassigned
-        types, or None for an unconstrained output.
-    intensive
-        Whether the fitted output is a mean over retained atoms.
-    stats_distinguish_types
-        Whether to fit separate statistics for each atom type.
-    type_mask
-        Retained atom types for fitted outputs.
-
-    Raises
-    ------
-    ValueError
-        If keys are duplicated, bias and std have different or unrequested
-        outputs, or the cache is read-only.
-    """
-    if (
-        len(keys) != len(set(keys))
-        or set(bias) != set(std)
-        or not set(bias) <= set(keys)
-    ):
-        raise ValueError(
-            "Output statistics require unique requested keys and matching "
-            "bias/std outputs drawn from those keys."
+    """Publish fitted outputs and their settings, retiring any absent pairs."""
+    if bias.keys() != std.keys() or not bias.keys() <= settings.keys():
+        raise ValueError("Output statistics require matching bias and scale keys.")
+    names = []
+    items = []
+    for key, policy in settings.items():
+        names.extend(
+            f"{field}_{key}"
+            for field in ("bias_atom", "std_atom", "output_stat_full_scan", *policy)
         )
-    prefixes = (
-        "bias_atom",
-        "std_atom",
-        "preset_bias",
-        "output_stat_full_scan",
-        "output_type_mask",
-        "output_fitting_mode",
-    )
-    names = [f"{prefix}_{key}" for prefix in prefixes for key in keys]
-    items = {
-        **{f"output_type_mask_{key}": type_mask for key in bias},
-        **{
-            f"output_fitting_mode_{key}": np.array([stats_distinguish_types, intensive])
-            for key in bias
-        },
-        **{f"bias_atom_{key}": value for key, value in bias.items()},
-        **{f"std_atom_{key}": value for key, value in std.items()},
-        **{
-            f"preset_bias_{key}": _output_stat_preset(assigned_bias[key])
-            for key in bias
-        },
-    }
-    _replace_items(path, names, list(items.items()))
+        if key in bias:
+            items.append((f"bias_atom_{key}", bias[key]))
+            items.append((f"std_atom_{key}", std[key]))
+            items.extend((f"{field}_{key}", value) for field, value in policy.items())
+    _replace_items(path, names, items, _PAIR_TRANSACTION_MARKER)
 
 
 def _replace_items(
     path: DPPath,
     requested_names: Sequence[str],
     ordered_items: Sequence[tuple[str, np.ndarray]],
+    marker_key: str,
 ) -> None:
     """Replace validated datasets using the cache's recoverable transaction."""
     if path.mode == "r":
@@ -498,6 +414,7 @@ def _replace_items(
             path._connect_path,
             requested_names,
             ordered_items,
+            marker_key,
         )
         return
     if isinstance(path, DPOSPath):
@@ -505,6 +422,7 @@ def _replace_items(
             path,
             requested_names,
             ordered_items,
+            marker_key,
         )
         return
     raise TypeError(f"Unsupported statistics-cache path type: {type(path).__name__}.")
@@ -515,9 +433,10 @@ def _replace_h5_items(
     connect_path: Callable[[str], str],
     requested_names: Sequence[str],
     ordered_items: Sequence[tuple[str, np.ndarray]],
+    marker_key: str,
 ) -> None:
     """Replace HDF5 datasets while retaining an interruption marker."""
-    marker_name = connect_path(_PAIR_TRANSACTION_MARKER)
+    marker_name = connect_path(marker_key)
     if marker_name not in file:
         file.create_dataset(marker_name, data=np.array([1], dtype=np.uint8))
     file.flush()
@@ -538,9 +457,10 @@ def _replace_os_items(
     path: DPOSPath,
     requested_names: Sequence[str],
     ordered_items: Sequence[tuple[str, np.ndarray]],
+    marker_key: str,
 ) -> None:
     """Replace directory datasets while retaining an interruption marker."""
-    marker = path / _PAIR_TRANSACTION_MARKER
+    marker = path / marker_key
     assert isinstance(marker, DPOSPath)
     if marker.is_dir():
         raise ValueError(f"Statistics transaction marker {marker} is a directory.")

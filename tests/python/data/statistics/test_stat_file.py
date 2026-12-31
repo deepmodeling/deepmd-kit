@@ -336,27 +336,41 @@ def test_interrupted_output_write_requires_recovery(
             np.testing.assert_array_equal(result["energy"], reference["energy"])
 
 
-def test_cache_key_includes_fitting_mode_and_exclusions(tmp_path: Path) -> None:
-    target = str(tmp_path / "outputs.hdf5")
-    sampled = energy_stat_sample()
+@pytest.mark.parametrize("filename", ["stats", "stats.hdf5"])
+def test_output_cache_fit_settings(tmp_path: Path, filename: str) -> None:
+    """A rank cutoff of 0.3 retains only the common-composition mode."""
+    target = str(tmp_path / filename)
+    sampled = [
+        {
+            "natoms": np.array([[5, 5, 3, 2], [5, 5, 2, 3]]),
+            "energy": np.array([[7.0], [8.0]]),
+            "find_energy": True,
+        }
+    ]
     with open_stat_file(StatFileSpec(target)) as path:
         bias, _ = compute_output_stats(sampled, 2, "energy", path)
-        np.testing.assert_array_equal(bias["energy"], [[1], [2]])
-    for excluded, reason, expected in (
-        ([], "fitting mode", [[2], [4]]),
-        ([1], "type mask", [[2], [0]]),
+        np.testing.assert_allclose(bias["energy"], [[1], [2]])
+    for intensive, excluded, cutoff, reason, expected in (
+        (False, [], 0.3, "rcond", [[1.5], [1.5]]),
+        (False, [], None, "rcond", [[1], [2]]),
+        (True, [], None, "fitting mode", [[5], [10]]),
+        (True, [1], None, "type mask", [[7.5], [0]]),
     ):
-        options = {"intensive": True, "atom_exclude_types": excluded}
+        options = {
+            "intensive": intensive,
+            "atom_exclude_types": excluded,
+            "rcond": cutoff,
+        }
         cached = Mock(side_effect=AssertionError("Unexpected sampling"))
         with open_stat_file(StatFileSpec(target, "read")) as path:
             with pytest.raises(ValueError, match=reason):
                 compute_output_stats(cached, 2, "energy", path, **options)
         with open_stat_file(StatFileSpec(target)) as path:
             bias, _ = compute_output_stats(sampled, 2, "energy", path, **options)
-            np.testing.assert_array_equal(bias["energy"], expected)
+            np.testing.assert_allclose(bias["energy"], expected)
         with open_stat_file(StatFileSpec(target, "read")) as path:
             bias, _ = compute_output_stats(cached, 2, "energy", path, **options)
-            np.testing.assert_array_equal(bias["energy"], expected)
+            np.testing.assert_allclose(bias["energy"], expected)
 
 
 def test_read_mode_rejects_entirely_missing_output_pair(tmp_path: Path) -> None:

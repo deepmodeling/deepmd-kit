@@ -10,9 +10,6 @@ from deepmd.dpmodel.long_range import BaseLongRange as BaseLongRangeDP
 from deepmd.dpmodel.long_range.latent_charge import (
     LatentChargeLongRange as LatentChargeLongRangeDP,
 )
-from deepmd.dpmodel.stats import (
-    DEFAULT_STAT_PROTECT,
-)
 from deepmd.execution.bindings.module import (
     Module,
     cached_inference_weights,
@@ -115,7 +112,6 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
         base_class: "LatentChargeLongRange",
         shared_level: int,
         model_prob: float | None = 1.0,
-        protection: float = DEFAULT_STAT_PROTECT,
         resume: bool = False,
     ) -> None:
         """Share the charge readout and kernel while keeping task conditions and grids."""
@@ -125,7 +121,6 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
             base_class.charge_net,
             shared_level,
             model_prob=model_prob,
-            protection=protection,
             resume=resume,
         )
         share_parameters(self.kernel, base_class.kernel)

@@ -6,9 +6,6 @@ from __future__ import (
 )
 
 import logging
-from copy import (
-    deepcopy,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -87,7 +84,6 @@ def change_model_out_bias(
         )
 
         recompute_input_stats = isinstance(model, DPModelBase)
-    old_bias = deepcopy(model.get_out_bias())
     preset_kwargs = (
         {"preset_out_bias": preset_out_bias} if preset_out_bias is not None else {}
     )
@@ -96,17 +92,11 @@ def change_model_out_bias(
         bias_adjust_mode=bias_adjust_mode,
         **preset_kwargs,
     )
-    new_bias = deepcopy(model.get_out_bias())
 
     if recompute_input_stats and bias_adjust_mode == "set-by-statistic":
         model.compute_fitting_input_stats(sample_func)
 
-    model_type_map = model.get_type_map()
-    log.info(
-        f"Change output bias of {model_type_map!s} "
-        f"from {to_numpy_array(old_bias).reshape(-1)[: len(model_type_map)]!s} "
-        f"to {to_numpy_array(new_bias).reshape(-1)[: len(model_type_map)]!s}."
-    )
+    log.info("Calibrated output biases for %s.", model.atomic_model.bias_keys)
     return model
 
 

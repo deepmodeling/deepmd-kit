@@ -337,6 +337,11 @@ class Trainer:
             with validation_policy(policy):
                 self.tasks = build_tasks(config, configs, bindings, readers=readers)
             self._initialize(bindings, configs, compile_infer=policy.compiled_infer)
+            for task in self.tasks.values():
+                if self.change_bias_after_training:
+                    resources.callback(task.sample.clear)
+                else:
+                    task.sample.clear()
             self._readers = resources.pop_all()
 
     def _configure_run(self) -> None:

@@ -998,10 +998,15 @@ def test_task_statistics_and_case_codes(
         )
         arrays.append(rows)
         expected = np.stack(
-            [np.full(rows.shape[1], len(rows)), rows.sum(0), (rows**2).sum(0)], axis=1
+            [
+                np.full(rows.shape[1], len(rows)),
+                rows.mean(axis=0),
+                ((rows - rows.mean(axis=0)) ** 2).sum(axis=0),
+            ],
+            axis=1,
         )
         np.testing.assert_almost_equal(
-            np.load(f"stats/{key}/O H/fparam_moments"), expected
+            np.load(f"stats/{key}/O H/fparam_centered_moments"), expected
         )
         heads.append(trainer.tasks[key].model.atomic_model.fitting_net)
 

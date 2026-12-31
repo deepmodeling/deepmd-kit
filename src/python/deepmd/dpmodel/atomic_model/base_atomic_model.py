@@ -1230,10 +1230,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             scales = (
                 None
                 if change
-                else {
-                    key: output_scale(out_std[key], bias)
-                    for key, bias in out_bias.items()
-                }
+                else {key: output_scale(std) for key, std in out_std.items()}
             )
         self._store_out_stat(out_bias, scales, add=change)
 

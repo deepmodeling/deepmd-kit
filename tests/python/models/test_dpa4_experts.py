@@ -346,6 +346,7 @@ def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -
     params.pop("preset_out_bias")
     model = trained_like(get_model(params).to(DEVICE)).eval()
     energy = model(COORD, ATYPE, BOX)["energy"].detach().cpu().numpy()
+    energy += np.array([[0.5], [-1.25]])
     sample = [
         {
             "coord": COORD[frame : frame + 1].cpu().numpy(),
@@ -357,11 +358,16 @@ def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -
         }
         for frame in range(2)
     ]
-    bias = model.get_out_bias().detach().clone()
     model.train()
+    model.get_descriptor().eval()
+    modes = [module.training for module in model.modules()]
+    with pytest.raises(RuntimeError, match="bias_adjust_mode"):
+        model.change_out_bias(sample, bias_adjust_mode="invalid")
+    assert [module.training for module in model.modules()] == modes
     model.change_out_bias(lambda: sample, bias_adjust_mode="change-by-statistic")
-    # Labelled with its own energies, the model keeps its bias.
-    torch.testing.assert_close(model.get_out_bias(), bias, atol=1e-8, rtol=0)
+    assert [module.training for module in model.modules()] == modes
+    calibrated = model.eval()(COORD, ATYPE, BOX)["energy"].detach().cpu().numpy()
+    np.testing.assert_allclose(calibrated, energy, atol=1e-8, rtol=0)
 
 
 def test_merge_entry_point(tmp_path: Path) -> None:

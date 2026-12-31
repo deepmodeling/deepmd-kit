@@ -56,6 +56,10 @@ class StatSampler:
         self.query_type = query_type
         self.after_merge = after_merge
 
+    def clear(self) -> None:
+        """Release the calibration sample and any unconsumed supplemental rows."""
+        self._read.cache_clear()
+
     def __call__(self) -> list[dict]:
         """Return the same sample for all consumers of this sampler."""
         return self._read()

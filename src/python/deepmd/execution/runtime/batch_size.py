@@ -69,7 +69,7 @@ class AutoBatchSize(AutoBatchSizeBase):
         return True
 
 
-def batch_stat_forward(forward: Callable) -> Callable:
+def batch_stat_forward(forward: Callable, device: torch.device) -> Callable:
     """Predict output statistics in bounded, gradient-free inference batches.
 
     The controller uses ``DP_INFER_BATCH_SIZE`` as an initial atom budget
@@ -83,13 +83,15 @@ def batch_stat_forward(forward: Callable) -> Callable:
         A forward of the atomic model, taking per-frame ``coord`` and
         ``atype`` with shape (nframes, ...) and arrays of batch-leading shape
         after them, and returning a dict of batch-leading arrays.
+    device
+        Device holding the model's output statistics.
 
     Returns
     -------
     Callable
         The same call, evaluated batch by batch.
     """
-    batch_size = AutoBatchSize()
+    batch_size = AutoBatchSize(device=device)
 
     @wraps(forward)
     @torch.no_grad()

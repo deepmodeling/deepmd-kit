@@ -566,7 +566,7 @@ class ModelStatTest:
                     lambda data=data: [data], stat_file_path=path
                 )
                 computed[name] = model.serialize()
-                restored = type(model).deserialize(self._initial)
+                restored = type(model).deserialize(deepcopy(self._initial))
                 restored.compute_or_load_stat(_no_sampling, stat_file_path=path)
                 self._check_variables(computed[name], restored.serialize())
 

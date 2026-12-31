@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Centered input moments for conditioning fitting networks."""
+
+from collections.abc import (
+    Callable,
+)
+
+import array_api_compat
+import numpy as np
+
+from deepmd.data.paths import (
+    DPPath,
+)
+from deepmd.data.stat_file import (
+    load_required_items,
+    save_items,
+)
+from deepmd.dpmodel.array_api import (
+    to_numpy_array,
+)
+
+
+def _merge_moments(groups: np.ndarray) -> np.ndarray:
+    """Pool counts, means and centered square sums along the group axis.
+
+    For each component, the contribution of a group to the pooled sum of
+    squares is its internal variation plus the displacement of its mean
+    from the common mean, weighted by the number of observations.
+    """
+    counts, means, deviations = groups.transpose(2, 0, 1)
+    total = counts.sum(axis=0)
+    mean = (counts * means).sum(axis=0) / np.where(total > 0, total, 1)
+    centered = (deviations + counts * np.square(means - mean)).sum(axis=0)
+    return np.stack((total, mean, centered), axis=1)
+
+
+def merge_parameter_moments(
+    base: np.ndarray, local: np.ndarray, model_prob: float | None
+) -> np.ndarray:
+    """Weight observations relative to the first sampled task.
+
+    A task replacing a zero-probability owner sets the reference weight.
+    The observation count and the centered square sum scale together.
+    """
+    if model_prob is None:
+        return local
+    weighted = local * np.array([model_prob, 1.0, model_prob])
+    return _merge_moments(np.stack((base, weighted)))
+
+
+def _measure(samples: list[dict], name: str, width: int) -> np.ndarray:
+    """Count one row per frame for fparam and one per occupied site for aparam."""
+    if not samples:
+        raise ValueError(f"{name} statistics require at least one sample.")
+    groups = []
+    for index, sample in enumerate(samples):
+        if f"find_{name}" not in sample:
+            raise ValueError(
+                f"numb_{name} > 0 but {name} is not acquired for system {index}."
+            )
+        if not sample[f"find_{name}"]:
+            raise ValueError(
+                f"numb_{name} > 0 but no {name} data is provided for system {index}."
+            )
+        xp = array_api_compat.array_namespace(sample[name])
+        values = xp.reshape(sample[name], (-1, width))
+        values = xp.astype(values, xp.float64, copy=False)
+        occupied = None
+        if name == "aparam" and "atype" in sample:
+            mask = sample.get("aparam_mask")
+            if mask is None:
+                mask = sample["atype"] >= 0
+            # Preserve the site axis to avoid synchronizing a device count.
+            occupied = xp.reshape(mask, (values.shape[0], 1))
+            values = xp.where(occupied, values, 0.0)
+            count = xp.broadcast_to(xp.sum(xp.astype(mask, xp.float64)), (width,))
+        else:
+            count = xp.full(
+                (width,),
+                values.shape[0],
+                dtype=xp.float64,
+                device=array_api_compat.device(values),
+            )
+        mean = xp.sum(values, axis=0) / xp.where(count > 0, count, 1.0)
+        centered = values - mean
+        if occupied is not None:
+            centered = xp.where(occupied, centered, 0.0)
+        groups.append(xp.stack((count, mean, xp.sum(centered**2, axis=0)), axis=1))
+    # Only the small per-system summaries cross the device boundary.
+    return _merge_moments(to_numpy_array(xp.stack(groups)))
+
+
+def parameter_moments(
+    merged: Callable[[], list[dict]] | list[dict],
+    widths: dict[str, int],
+    path: DPPath | None,
+) -> dict[str, np.ndarray]:
+    """Load or measure each input family from one common sample."""
+    keys = {name: f"{name}_centered_moments" for name, width in widths.items() if width}
+    if not keys:
+        return {}
+    cached = load_required_items(path, list(keys.values()))
+    if cached is not None:
+        for name, key in keys.items():
+            values = cached[key]
+            if (
+                values.shape == (widths[name], 3)
+                and np.isfinite(values).all()
+                and (values[:, ::2] >= 0).all()
+            ):
+                continue
+            if path.mode == "r":
+                raise ValueError(
+                    f"Invalid {name} statistics at {path / key}. Expected "
+                    f"{widths[name]} finite rows of count, mean and centered square sum."
+                )
+            break
+        else:
+            return {name: cached[key] for name, key in keys.items()}
+
+    samples = merged() if callable(merged) else merged
+    stats = {name: _measure(samples, name, widths[name]) for name in keys}
+    save_items(path, {key: stats[name] for name, key in keys.items()})
+    return stats

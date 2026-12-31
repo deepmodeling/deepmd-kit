@@ -353,12 +353,16 @@ class TorchModel(GraphModel, AtomicModelBinding):
         weights of an MoE model. The statistics are those of the model in
         evaluation mode, whatever the mode it is called in.
         """
-        training = self.training
+        modes = [(module, module.training) for module in self.modules()]
         self.eval()
         try:
             super().change_out_bias(*args, **kwargs)
         finally:
-            self.train(training)
+            # Recursive train() would overwrite a child's independent mode.
+            for module, training in modes:
+                module.training = training
+                if training and isinstance(module, Module):
+                    module._clear_inference_weights()
 
     def call_common(
         self,

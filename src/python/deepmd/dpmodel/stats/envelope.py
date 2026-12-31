@@ -211,7 +211,7 @@ def mean_envelope_mass(
             "Check the atom types in the sampled frames."
         )
     mass = mass_sum / atom_count
-    failed = ~(mass > 0.0)
+    failed = ~_finite_positive(mass)
     if failed.any():
         raise ValueError(
             f"Mean envelope mass must be positive at cutoffs "
@@ -219,6 +219,10 @@ def mean_envelope_mass(
             "Check neighbor distances and excluded type pairs."
         )
     return mass, atom_count
+
+
+def _finite_positive(values: np.ndarray) -> np.ndarray:
+    return np.isfinite(values) & (values > 0.0)
 
 
 def _mass_key(
@@ -265,30 +269,41 @@ def load_or_measure_envelope_mass(
     int
         Number of atoms averaged.
     """
-    items = None
     if path is not None:
         pairs = sorted({(min(i, j), max(i, j)) for i, j in exclude_types})
         key = _mass_key(radii, exponent, pairs)
-        # Earlier files kept duplicate pairs and their supplied orientation.
+        # Equivalent exclusion lists share the canonical key. A record
+        # keyed by the exact supplied list is valid for that same list.
         original = sorted((i, j) for i, j in exclude_types)
+        source = key
         if original != pairs and not (path / key).is_file():
             alternate = _mass_key(radii, exponent, original)
             if (path / alternate).is_file():
-                key = alternate
-        items = load_required_items(path, [key])
-    if items is not None:
-        stored = items[key]
-        mass, count = stored[1:], int(stored[0])
-    else:
-        mass, count = mean_envelope_mass(
-            merged() if callable(merged) else merged,
-            radii,
-            exponent=exponent,
-            ntypes=ntypes,
-            exclude_types=exclude_types,
-        )
-        if path is not None:
-            save_items(path, {key: np.concatenate(([count], mass))})
+                source = alternate
+        items = load_required_items(path, [source])
+        if items is not None:
+            stored = items[source]
+            if (
+                stored.shape == (1 + len(radii),)
+                and stored.dtype.kind in "fiu"
+                and _finite_positive(stored).all()
+                and float(stored[0]).is_integer()
+            ):
+                return stored[1:], int(stored[0])
+            if path.mode == "r":
+                raise ValueError(
+                    f"Invalid envelope statistics {path / source}: expected a positive "
+                    f"atom count and {len(radii)} finite positive masses."
+                )
+    mass, count = mean_envelope_mass(
+        merged() if callable(merged) else merged,
+        radii,
+        exponent=exponent,
+        ntypes=ntypes,
+        exclude_types=exclude_types,
+    )
+    if path is not None:
+        save_items(path, {key: np.concatenate(([count], mass))})
     log.info(
         "Mean envelope mass of %d training atoms at cutoffs %s Å: %s",
         count,
