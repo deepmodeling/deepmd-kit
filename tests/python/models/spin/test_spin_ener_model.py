@@ -173,7 +173,9 @@ def test_signed_spin_image_derivatives() -> None:
         batch.graph, batch.atype, n_local=batch.graph.n_local, spin=moments
     )
     for atomic in (False, True):
-        result = inputs.evaluate(model, {}, do_atomic_virial=atomic)
+        result = inputs.evaluate(
+            model, {}, do_atomic_virial=atomic, input_precision=images.dtype
+        )
         torch.testing.assert_close(result["virial"], reference["virial"])
         torch.testing.assert_close(result["mask_mag"][:2], reference["mask_mag"][0])
         fields = ("force", "force_mag")
@@ -272,7 +274,7 @@ def test_mapped_site_ties() -> None:
         )
         return GraphInputs.from_graph(
             batch.graph, batch.atype, n_local=None, spin=spin
-        ).evaluate(model, {})
+        ).evaluate(model, {}, input_precision=images.dtype)
 
     result = evaluate(torch.ones_like(src, dtype=torch.bool))
     assert result["mask_mag"].all()

@@ -380,7 +380,7 @@ def test_vacuum_descriptor_matches_reference_graph() -> None:
 
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.1, 0.2, -0.1], [-0.4, 0.9, 0.3]]],
-        dtype=torch.float64,
+        dtype=env.GLOBAL_PT_FLOAT_PRECISION,
         device=env.DEVICE,
     )
     atype = torch.tensor([[0, 1, 1]], dtype=torch.long, device=env.DEVICE)
