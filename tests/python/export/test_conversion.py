@@ -89,7 +89,7 @@ def test_checkpoint_export_through_portable_record(tmp_path: Path) -> None:
     assert outputs["force"]["shape"] == [*inputs["atype"]["shape"], 3]
     assert outputs["force"]["dtype"] == "float64"
 
-    eager = DeepPot(str(source))
+    eager = DeepPot(model)
     deployed = DeepPot(str(target))
     coords = np.array([[0.0, 0.0, 0.0], [0.8, 0.1, 0.3]])
     for frame in (coords, np.asfortranarray(coords)):
@@ -158,9 +158,13 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     ).reshape(coord.shape)
 
     potential = DeepPot(str(converted_model), auto_batch_size=False)
-    energy, force, _ = potential.eval(coord, None, atype)
+    energy, force, virial = potential.eval(coord, None, atype)
     np.testing.assert_allclose(energy, expected_energy, rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(force, expected_force, rtol=1e-10, atol=1e-10)
+    expected_virial = expected_force.transpose(0, 2, 1) @ coord
+    np.testing.assert_allclose(
+        virial, expected_virial.reshape(len(coord), 9), rtol=1e-10, atol=1e-10
+    )
 
 
 def test_dpa4_through_dp_preserves_graph(tmp_path: Path) -> None:
@@ -226,6 +230,14 @@ def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
     }
     config["descriptor"]["sel"] = 1
     model = get_model(config).eval()
+    if descriptor == "dpa4":
+        from ..support.torch_module import (
+            message_sensitive_descriptor,
+        )
+
+        model.atomic_model.descriptor = message_sensitive_descriptor(
+            model.get_descriptor()
+        )
     source_model = tmp_path / "property.dp"
     converted_model = tmp_path / "property.pte"
     save_dp_model(str(source_model), {"model": model.serialize()})
@@ -242,6 +254,9 @@ def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
     if bounded:
         model.get_descriptor().disable_graph_lower()
     expected = model.cpu()(torch.from_numpy(coord), torch.from_numpy(atype))
+    isolated = model(torch.from_numpy(coord * 20), torch.from_numpy(atype))
+    for name in ("property", "atom_property"):
+        assert not torch.allclose(expected[name], isolated[name])
     for item in (str(source_model), source, str(converted_model)):
         with DeepProperty(item) as evaluator:
             actual = evaluator.eval(coord, None, atype[0], atomic=True)

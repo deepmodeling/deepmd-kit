@@ -40,9 +40,6 @@ from deepmd.execution.programs.executor import (
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.execution.runtime.cxx_op import (
-    ENABLE_CUSTOMIZED_OP,
-)
 from deepmd.export.graph import (
     trace_graph,
 )
@@ -288,15 +285,16 @@ class TestDpa2GraphLower:
         inputs = graph_from_sample(sample)
         traced = trace_graph(model, sample, do_atomic_virial=True)
         baseline = traced(*sample.args)
-        inputs.fparam.fill_(1.0)
+        inputs.fparam[1] = inputs.fparam.new_tensor([0.5, -1.0])
         out = traced(*sample.args)
         ref = inputs.evaluate(model, {}, do_atomic_virial=True)
         torch.testing.assert_close(out, ref, rtol=1e-12, atol=1e-12)
-        assert not torch.allclose(out["energy"], baseline["energy"])
+        torch.testing.assert_close(out["energy"][0], baseline["energy"][0])
+        assert not torch.allclose(out["energy"][1], baseline["energy"][1])
 
     @pytest.mark.parametrize("numb_fparam", [0, 2])
     def test_compiled_graph(self, numb_fparam: int) -> None:
-        """Compiling with the actual inputs preserves ownership and frame parameters."""
+        """The compiled graph uses the frame parameters supplied at each call."""
         model = (
             self._make_model(repinit_nsel=10, repformer_nsel=6, numb_fparam=numb_fparam)
             .to("cpu")
@@ -315,9 +313,10 @@ class TestDpa2GraphLower:
         out = inputs.evaluate(model, {}, executor=executor)
         if numb_fparam:
             baseline = out["energy"]
-            inputs.fparam.fill_(1.0)
+            inputs.fparam[1, 0] = 0.5
             out = inputs.evaluate(model, {}, executor=executor)
-            assert not torch.allclose(out["energy"], baseline)
+            torch.testing.assert_close(out["energy"][::2], baseline[::2])
+            assert not torch.allclose(out["energy"][1], baseline[1])
         assert len(executor._graphs) == 1
         ref = inputs.evaluate(model, {})
         torch.testing.assert_close(out, ref, rtol=1e-10, atol=1e-10)
@@ -403,9 +402,6 @@ class TestDpa2GraphLower:
                 16,
                 True,
                 id="identity-compressed",
-                marks=pytest.mark.skipif(
-                    not ENABLE_CUSTOMIZED_OP, reason="Custom OP library not built"
-                ),
             ),
         ],
     )

@@ -3,6 +3,7 @@
 
 import importlib
 import os
+import time
 from collections.abc import (
     Callable,
 )
@@ -34,6 +35,7 @@ def _launch_worker(
     timeout: int | None,
     args: tuple[Any, ...],
 ) -> None:
+    os.environ["DEVICE"] = device
     os.environ["LOCAL_RANK"] = str(rank)
     os.environ["LOCAL_WORLD_SIZE"] = "2"
     if device == "cuda":
@@ -86,8 +88,12 @@ def spawn_two_ranks(
         return
     try:
         # The outer deadline also bounds failures outside process-group calls.
-        if not context.join(timeout=90) and not context.join(timeout=30):
-            raise TimeoutError("Checkpoint workers did not finish within 120 seconds")
+        deadline = time.monotonic() + 120
+        while not context.join(timeout=max(0, deadline - time.monotonic())):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    "Checkpoint workers did not finish within 120 seconds"
+                )
     finally:
         for process in context.processes:
             if process.is_alive():

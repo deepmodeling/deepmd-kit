@@ -45,7 +45,9 @@ def bounded_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
     root = tmp_path_factory.mktemp("bounded")
     config = _make_config(str(root / "data_0"), str(root / "data_3"), numb_steps=1)
-    config["model"] = {**model_se_e2_a, "data_stat_nbatch": 1}
+    config["model"] = deepcopy(model_se_e2_a)
+    config["model"]["data_stat_nbatch"] = 1
+    config["model"]["descriptor"]["sel"][1] = 1
     _create_small_system(str(root / "data_0"), nframes=2)
     valid = root / "data_3"
     _create_small_system(str(valid), natoms_o=1, natoms_h=2, nframes=3)
@@ -100,6 +102,16 @@ def test_freeze_bounded(
             assert metadata["lower_input_kind"] == "graph"
             assert metadata["bounded_neighbors"] is True
             assert metadata["graph_selection_limit"] == sum(params["descriptor"]["sel"])
+
+        # The O center has one H slot. Moving the farther H out of range must
+        # preserve its site energy, while moving the nearer H must change it.
+        cluster = np.array([[[0, 0, 0], [2.2, 0.4, 0.1], [1.1, 0, 0.2]]] * 3)
+        cluster[1, 1, 0] = 6.0
+        cluster[2, 2, 0] = 1.5
+        for model in (eager, pte, pt2):
+            energy = model.eval(cluster, None, [0, 1, 1], atomic=True)[3][:, 0, 0]
+            np.testing.assert_allclose(energy[0], energy[1], rtol=0, atol=1e-10)
+            assert abs(energy[0] - energy[2]) > 1e-8
 
         types = [0, 1, 2]
         for coords, cell in (

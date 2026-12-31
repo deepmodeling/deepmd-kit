@@ -50,8 +50,10 @@ def _model(variant: str, config: dict | None = None) -> torch.nn.Module:
     config = copy.deepcopy(_CONFIG if config is None else config)
     if variant == "spin":
         config["spin"] = {"scheme": "native", "use_spin": [True, True, False]}
-    if variant == "zbl":
+    elif variant == "zbl":
         config["bridging_method"] = "zbl"
+    elif variant != "plain":
+        raise ValueError(f"Unknown canonical model variant {variant!r}")
     model = get_model(config).to(env.DEVICE).eval()
     resample_zero_parameters(
         model, seed=11, scale=0.1, sample_dtype=torch.float64, scale_after_cast=True

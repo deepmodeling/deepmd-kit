@@ -485,7 +485,7 @@ def test_standard_dpa4_default_ener_in_compositions() -> None:
             get_model(copy.deepcopy(invalid))
 
     # Non-property, non-energy heads and non-DPA4 property bridges remain rejected.
-    with pytest.raises(ValueError, match="energy fitting"):
+    with pytest.raises(ValueError, match="energy or property fitting"):
         get_model(
             {**copy.deepcopy(shorthand), "fitting_net": {"type": "dos", "numb_dos": 2}}
         )

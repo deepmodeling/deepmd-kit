@@ -162,7 +162,5 @@ def _check_publication(trainer: Trainer, path: Path, boundary: str) -> None:
 )
 def test_rank_local_failure_precedes_zero_checkpoint_collectives(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DEVICE", "cpu")
     spawn_two_ranks(_distributed_checkpoint_worker, tmp_path, timeout=20)

@@ -63,6 +63,9 @@ from ...cases.models.bounded_descriptors import (
 from ...cases.seed import (
     GLOBAL_SEED,
 )
+from ..support.energy import (
+    _assert_spin_outputs,
+)
 
 
 def _se_a_model() -> EnergyModel:
@@ -382,10 +385,30 @@ def test_compressed_spin_snapshot(tmp_path: Path) -> None:
         SPIN_DATA,
     )
 
-    model = SpinModel.deserialize(get_model_dp(SPIN_DATA).serialize())
+    model = (
+        SpinModel.deserialize(get_model_dp(SPIN_DATA).serialize()).to(env.DEVICE).eval()
+    )
+    coord = torch.tensor(
+        [[[0, 0, 0], [1.9, 0.2, 0], [0.6, 1.8, 0.3]]],
+        dtype=torch.float64,
+        device=env.DEVICE,
+    )
+    atype = torch.tensor([[0, 1, 0]], device=env.DEVICE)
+    spin = coord.new_tensor([[[0.1, 0.2, 2], [0, 0, 0], [2, 0.2, 0]]])
+    reference = model(coord, atype, spin, do_atomic_virial=True)
+    assert reference["force_mag"].abs().max() > 1e-8
     path = str(tmp_path / "spin.pte")
     compress_model(model, path, min_nbor_dist=0.5)
     archive = serialize_from_file(path)
     assert archive["lower_input_kind"] == "graph"
     assert archive["bounded_neighbors"] is True
     assert archive["model"]["backbone_model"]["descriptor"]["compress"]
+    with DeepPot(path) as frozen:
+        outputs = frozen.eval(
+            coord.cpu().numpy(),
+            None,
+            atype[0].cpu().numpy(),
+            spin=spin.cpu().numpy(),
+            atomic=True,
+        )
+    _assert_spin_outputs(outputs, reference, tol=1e-8)

@@ -69,6 +69,7 @@ from ..support.dpa4c_graph import (
 )
 from ..support.energy import (
     _assert_energy_outputs,
+    _assert_spin_outputs,
 )
 
 
@@ -740,8 +741,8 @@ def _spin_eager_reference(
     atype: list[int],
     spin: np.ndarray,
     box: np.ndarray,
-) -> dict[str, np.ndarray]:
-    """Run the source model in eager mode and return numpy outputs."""
+) -> dict[str, torch.Tensor]:
+    """Evaluate all seven energy and spin outputs on the source model."""
     natoms = len(atype)
     coord_t = torch.tensor(
         coord.reshape(1, natoms, 3), dtype=torch.float64, device=DEVICE
@@ -751,8 +752,7 @@ def _spin_eager_reference(
         spin.reshape(1, natoms, 3), dtype=torch.float64, device=DEVICE
     )
     box_t = torch.tensor(box.reshape(1, 9), dtype=torch.float64, device=DEVICE)
-    ref = model(coord_t, atype_t, spin_t, box_t)
-    return {k: v.detach().cpu().numpy() for k, v in ref.items()}
+    return model(coord_t, atype_t, spin_t, box_t, do_atomic_virial=True)
 
 
 class TestTorchLoadPtNativeSpinDPA4(unittest.TestCase):
@@ -793,11 +793,21 @@ class TestTorchLoadPtNativeSpinDPA4(unittest.TestCase):
         inputs = (self.COORD, self.BOX, self.ATYPE)
         ordinary = dp.eval(*inputs, spin=self.SPIN, atomic=True)
         *outputs, hessian = dp.eval(*inputs, spin=self.SPIN, atomic=True, hessian=True)
-        for actual, expected in zip(outputs, ordinary, strict=True):
-            np.testing.assert_allclose(actual, expected, atol=1e-9, equal_nan=False)
+        _assert_spin_outputs(ordinary, self.ref)
+        _assert_spin_outputs(tuple(outputs), self.ref)
         width = np.size(self.COORD)
         self.assertEqual(hessian.shape, (1, width, width))
-        self.assertGreater(np.linalg.norm(hessian), 0)
+
+        step = 1e-5
+        delta = np.zeros_like(self.COORD)
+        delta.flat[0] = step
+        forces = [
+            dp.eval(self.COORD + offset, self.BOX, self.ATYPE, spin=self.SPIN)[1]
+            for offset in (-delta, delta)
+        ]
+        column = (forces[0] - forces[1]).reshape(1, width) / (2 * step)
+        self.assertGreater(np.linalg.norm(column), 1e-8)
+        np.testing.assert_allclose(hessian[:, :, 0], column, rtol=1e-5, atol=1e-8)
 
     def test_spin_checkpoint_matches_eager(self) -> None:
         dp = DeepPot(
@@ -809,32 +819,8 @@ class TestTorchLoadPtNativeSpinDPA4(unittest.TestCase):
         self.assertEqual(dp.metadata["lower_input_kind"], "graph")
         self.assertEqual(dp.session.graph.inputs.search.builder(1), "dense")
 
-        energy, force, virial, force_mag, mask_mag = dp.eval(
-            self.COORD,
-            self.BOX,
-            self.ATYPE,
-            atomic=False,
-            spin=self.SPIN,
-        )
-        for name, actual in (
-            ("energy", energy),
-            ("force", force),
-            ("virial", virial),
-            ("force_mag", force_mag),
-        ):
-            np.testing.assert_allclose(
-                actual.reshape(-1),
-                self.ref[name].reshape(-1),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=name,
-            )
-        np.testing.assert_array_equal(
-            mask_mag.reshape(-1),
-            self.ref["mask_mag"].reshape(-1),
-        )
-
-        first = (energy, force, virial, force_mag, mask_mag)
+        first = dp.eval(self.COORD, self.BOX, self.ATYPE, spin=self.SPIN)
+        _assert_spin_outputs(first, self.ref, atomic=False)
         types = np.asarray(self.ATYPE).reshape(-1)
         order = np.roll(np.arange(types.size), 1)
         coords = np.asarray(self.COORD).reshape(-1, 3)
@@ -905,23 +891,7 @@ class TestTorchLoadPtSpinMultiTask(unittest.TestCase):
                 ref = _spin_eager_reference(
                     source, self.COORD, self.ATYPE, self.SPIN, self.BOX
                 )
-                energy, force, virial, _, _, magnetic, mask = dp.eval(
-                    *inputs, atomic=True, spin=self.SPIN
-                )
-                for name, value in (
-                    ("energy", energy),
-                    ("force", force),
-                    ("virial", virial),
-                    ("force_mag", magnetic),
-                ):
-                    np.testing.assert_allclose(
-                        value.ravel(),
-                        ref[name].ravel(),
-                        rtol=1e-10,
-                        atol=1e-10,
-                        err_msg=f"{head} {name}",
-                    )
-                np.testing.assert_array_equal(mask.ravel(), ref["mask_mag"].ravel())
+                _assert_spin_outputs(dp.eval(*inputs, atomic=True, spin=self.SPIN), ref)
                 energies[head] = dp.eval(*inputs, atomic=False, spin=self.SPIN)[0]
         self.assertFalse(np.allclose(energies["head_a"], energies["head_b"]))
 

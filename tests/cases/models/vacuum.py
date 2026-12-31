@@ -74,7 +74,7 @@ def make_model(
             precision=precision,
             seed=3,
         )
-    else:
+    elif kind in ("dpa4", "dpa4c"):
         cls = DescrptDPA4 if kind == "dpa4" else DescrptDPA4C
         kwargs = {
             "ntypes": 2,
@@ -96,6 +96,8 @@ def make_model(
         )
         if kind == "dpa4c" and spin:
             descriptor.spin.spin_gate[...] = 1.0
+    else:
+        raise ValueError(f"Unknown vacuum descriptor {kind!r}")
     fitting = InvarFitting(
         "energy",
         2,

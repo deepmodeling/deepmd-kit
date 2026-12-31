@@ -84,7 +84,14 @@ def test_halved_grid_matches_full_projection() -> None:
     reference = deepcopy(grid).eval()
     grid = grid.eval()
     prepare_sphere_grid(grid)
-    x = torch.randn(5, (degree + 1) ** 2, 1, grid.query_channels, device="cpu")
+    x = torch.randn(
+        5,
+        (degree + 1) ** 2,
+        1,
+        grid.query_channels,
+        device="cpu",
+        generator=torch.Generator(device="cpu").manual_seed(13),
+    )
     torch.testing.assert_close(grid(x), reference(x), rtol=2e-5, atol=2e-6)
 
 
@@ -101,6 +108,7 @@ def test_halved_grid_fused_matches_full(
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     grid = _grid(degree, channels=64, seed=23)
     reference = deepcopy(grid).to(env.DEVICE).eval()
+    reference._grid_pair_fn = None
     prepare_sphere_grid(grid)
     grid = grid.to(env.DEVICE).eval()
     assert grid._grid_size == points
@@ -140,7 +148,14 @@ def test_grid_dispatch_on_cpu_trace(monkeypatch: pytest.MonkeyPatch) -> None:
         seed=11,
     )
     grid = grid.cpu().eval()
-    x = torch.randn(3, 9, 1, grid.query_channels, device="cpu")
+    x = torch.randn(
+        3,
+        9,
+        1,
+        grid.query_channels,
+        device="cpu",
+        generator=torch.Generator(device="cpu").manual_seed(11),
+    )
     dense = deepcopy(grid)
     dense._grid_pair_fn = None
     reference = dense(x)

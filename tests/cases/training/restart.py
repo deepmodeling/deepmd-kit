@@ -2,6 +2,7 @@
 """Small systems and batch records for local and distributed continuation tests."""
 
 from collections.abc import (
+    Callable,
     Iterator,
 )
 from copy import (
@@ -9,6 +10,9 @@ from copy import (
 )
 from pathlib import (
     Path,
+)
+from unittest.mock import (
+    patch,
 )
 
 import numpy as np
@@ -161,55 +165,48 @@ def _config(
     return resolve_training(config)[0]
 
 
-def _record_training(trainer: Trainer, *, data_rng_draws: int = 0) -> list:
-    """Record real optimizer inputs, excluding diagnostic reads of the data."""
+def _record_training(
+    trainer: Trainer,
+    *,
+    data_rng_draws: int = 0,
+    snapshot: Callable[[Trainer, TrainStepResult], dict] | None = None,
+) -> list:
+    """Record optimizer batches and optional updates, excluding diagnostic reads."""
     records = []
     get_data = trainer.get_data
     train_step = trainer.train_step
-    in_train_step = False
 
     def record_data(is_train: bool = True, task_key: str = "Default") -> Batch:
         batch = get_data(is_train=is_train, task_key=task_key)
-        if is_train and in_train_step:
-            inputs, labels = batch
+        if is_train:
             if data_rng_draws:
                 dp_random.random(data_rng_draws)
-            records.append(
-                (
-                    task_key,
-                    {
-                        key: value.detach().cpu().clone()
-                        for key, value in (
-                            inputs | {"hvp_probe": labels.get("hvp_probe")}
-                        ).items()
-                        if torch.is_tensor(value)
-                    },
-                    labels["energy"].detach().cpu().clone(),
-                )
+            fields = tuple(
+                {
+                    key: value.detach().to("cpu", copy=True)
+                    if torch.is_tensor(value)
+                    else value
+                    for key, value in group.items()
+                }
+                for group in batch
             )
+            records.append((task_key, fields))
         return batch
 
     def record_step(task: TrainingTask, step: int) -> TrainStepResult:
-        nonlocal in_train_step
-        in_train_step = True
-        try:
-            return train_step(task, step)
-        finally:
-            in_train_step = False
+        with patch.object(trainer, "get_data", record_data):
+            result = train_step(task, step)
+        if snapshot is not None:
+            records[-1] += (snapshot(trainer, result),)
+        return result
 
-    trainer.get_data = record_data
-    trainer.train_step = record_step
-    trainer.run()
+    with patch.object(trainer, "train_step", record_step):
+        trainer.run()
     return records
 
 
 def _assert_records_equal(expected: list, actual: list) -> None:
-    assert len(expected) == len(actual)
-    for (task, inputs, energy), (other_task, other_inputs, other_energy) in zip(
-        expected, actual, strict=True
-    ):
-        assert task == other_task
-        assert inputs.keys() == other_inputs.keys()
-        for key, value in inputs.items():
-            torch.testing.assert_close(value, other_inputs[key], rtol=0, atol=0)
-        torch.testing.assert_close(energy, other_energy, rtol=0, atol=0)
+    assert expected and len(expected) == len(actual)
+    for left, right in zip(expected, actual, strict=True):
+        assert left[0] == right[0]
+        torch.testing.assert_close(left[1:], right[1:], rtol=0, atol=0)

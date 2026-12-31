@@ -94,7 +94,12 @@ def test_has_op_checks_device_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
         cxx_op,
     )
 
-    assert cxx_op.has_op("ragged_nv_prep_and_count", "cpu") is False
+    with torch.library._scoped_library("device_probe", "DEF") as library:
+        library.define("square(Tensor x) -> Tensor")
+        library.impl("square", torch.square, "CPU")
+        assert cxx_op.has_op("square", "cpu", namespace="device_probe")
+        assert not cxx_op.has_op("square", "cuda", namespace="device_probe")
+    assert not cxx_op.has_op("square", "cpu", namespace="device_probe")
     assert cxx_op.has_op("neighbor_search", "mps") is False
     monkeypatch.setattr(
         torch.ops.deepmd, "fake_py_fallback", lambda: None, raising=False

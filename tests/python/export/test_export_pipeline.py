@@ -137,13 +137,22 @@ class TestExportPipeline:
             coord, atype, box = sample_geometry(
                 model, nframes=nframes, nloc=nloc, dtype=torch.float64, device=DEVICE
             )
-            frame = coord.new_zeros((nframes, dim_fparam)) if dim_fparam else None
+            frame = None
+            if dim_fparam:
+                frame = (
+                    torch.arange(
+                        nframes * dim_fparam, device=coord.device, dtype=coord.dtype
+                    ).reshape(nframes, dim_fparam)
+                    / dim_fparam
+                )
             inputs = check_graph_program(
                 model, loaded, metadata, coord, atype, box, fparam=frame
             )
             if nloc == 1:
                 assert inputs.named()["edge_vec"].shape == (0, 3)
-            if frame is not None:
+            if frame is not None and nframes == 3:
                 energy = loaded(*inputs.args)["energy"]
-                frame.fill_(1.0)
-                assert not torch.allclose(energy, loaded(*inputs.args)["energy"])
+                frame[1, 0] += 0.5
+                changed = loaded(*inputs.args)["energy"]
+                assert not torch.allclose(energy[1], changed[1])
+                torch.testing.assert_close(energy[::2], changed[::2])

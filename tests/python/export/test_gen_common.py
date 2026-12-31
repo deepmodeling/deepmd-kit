@@ -85,6 +85,7 @@ def _fixture_archive(
 def test_baseline_rejects_changed_model(tmp_path: Path, change: str) -> None:
     src = tmp_path / "source.pt2"
     expected = _fixture_archive(src)
+    check_baseline(src, expected, bounded_neighbors=True)
     model = expected["model"]
     if change == "weights":
         model["@variables"]["weights"][0] += 0.1

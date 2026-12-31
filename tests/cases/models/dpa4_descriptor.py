@@ -20,8 +20,7 @@ def preset_descriptor_options(preset: str, **overrides: object) -> dict:
         "use_element_prior",
     ):
         options.pop(key, None)
-    options.update(basis_type="gaussian/fix", n_radial=8, **overrides)
-    return options
+    return {**options, "basis_type": "gaussian/fix", "n_radial": 8, **overrides}
 
 
 def descriptor_cluster(

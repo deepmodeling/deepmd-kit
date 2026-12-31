@@ -241,15 +241,8 @@ def test_periodic_frozen_model_matches_mesh_evaluation(
     actual = dp.eval(
         cluster.cpu().numpy(), None, cluster_type.cpu().numpy(), mixed_type=True
     )
-    np.testing.assert_allclose(
-        actual[0], expected["energy"].detach().cpu().numpy(), rtol=1e-10, atol=1e-10
-    )
-    np.testing.assert_allclose(
-        reloaded(cluster, cluster_type)["energy"].detach().cpu().numpy(),
-        expected["energy"].detach().cpu().numpy(),
-        rtol=1e-10,
-        atol=1e-10,
-    )
+    _assert_energy_outputs(actual, expected, atomic=False)
+    _assert_energy_outputs(actual, reloaded(cluster, cluster_type), atomic=False)
     # Explicit extraction and fine-tuning still observe the source training grid.
     recorded = serialize_from_file(str(frozen))
     assert "topologies" not in recorded

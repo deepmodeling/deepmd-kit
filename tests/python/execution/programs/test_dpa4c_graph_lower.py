@@ -8,6 +8,7 @@ from typing import (
     Any,
 )
 from unittest.mock import (
+    Mock,
     patch,
 )
 
@@ -19,7 +20,6 @@ from deepmd.execution.bindings.factory import (
     get_model,
 )
 from deepmd.execution.graph import (
-    GraphInputs,
     forward_graph,
 )
 from deepmd.execution.kernels.dpa4c import (
@@ -80,7 +80,13 @@ def test_ragged_padded_and_single_frames_agree() -> None:
 
     coord, atype, box, counts = _padded_batch()
     real = atype >= 0
-    padded = model(coord, atype, box=box.flatten(1))
+    with patch.object(
+        model, "forward_common_lower_graph", wraps=model.forward_common_lower_graph
+    ) as lower:
+        padded = model(coord, atype, box=box.flatten(1))
+    lower.assert_called_once()
+    assert lower.call_args.args[0].atype.shape == (int(counts.sum()),)
+    assert padded["force"].shape == coord.shape
     ragged = model.forward_ragged(coord[real], atype[real], counts, box)
     torch.testing.assert_close(ragged["energy"], padded["energy"])
     torch.testing.assert_close(ragged["force"], padded["force"][real])
@@ -96,36 +102,9 @@ def test_ragged_padded_and_single_frames_agree() -> None:
         )
 
 
-def test_padding_never_reaches_the_network() -> None:
-    """Only real nodes reach the descriptor and fitting network."""
-    model = get_model(_config()).to(env.DEVICE).eval()
-
-    seen: list[int] = []
-    lower = model.forward_common_lower_graph
-
-    def spy(inputs: GraphInputs, **kwargs: object) -> dict[str, torch.Tensor]:
-        seen.append(inputs.atype.shape[0])
-        return lower(inputs, **kwargs)
-
-    model.forward_common_lower_graph = spy
-
-    coord, atype, box, counts = _padded_batch()
-    out = model(coord, atype, box=box.flatten(1))
-    assert seen == [int(counts.sum())]
-    assert out["force"].shape == coord.shape
-
-
 @pytest.mark.parametrize("vacuum_ref", [False, True])  # isolated-atom reference
 def test_compiled_lower_accepts_a_compacted_node_axis(vacuum_ref: bool) -> None:
-    """The compiled artifact must not carry ``N == nframes * nloc`` as a guard.
-
-    Its trace is taken on a uniform system, where the flat node axis happens to
-    be the product of the frame count and the atom count. Dropping the padding
-    breaks that relation, so this exercises the compiled lower on a batch where
-    it no longer holds, and holds the result against the eager graph path,
-    which takes the same compaction. Both public layouts preserve force-loss
-    gradients, including the isolated-atom reference when it is enabled.
-    """
+    """One rectangular trace serves different node counts and force-loss gradients."""
     from deepmd.execution.programs.executor import (
         ModelExecutor,
     )
@@ -143,6 +122,16 @@ def test_compiled_lower_accepts_a_compacted_node_axis(vacuum_ref: bool) -> None:
     compiled = ModelExecutor(model)
 
     coord, atype, box, counts = _padded_batch()
+    # The first three atoms exist in every frame. This trace sees nine
+    # real nodes; the padded and ragged calls below each contain fourteen.
+    uniform = forward_graph(model, coord[:, :3], atype[:, :3], box, executor=compiled)
+    reference = model(coord[:, :3], atype[:, :3], box)
+    for name in ("energy", "force", "virial"):
+        torch.testing.assert_close(uniform[name], reference[name])
+
+    (key,) = compiled._graphs
+    program = Mock(wraps=compiled._graphs[key])
+    compiled._graphs[key] = program
     got = forward_graph(model, coord, atype, box, executor=compiled)
     expected = model(coord, atype, box)
     real = atype >= 0
@@ -151,6 +140,7 @@ def test_compiled_lower_accepts_a_compacted_node_axis(vacuum_ref: bool) -> None:
     ragged = forward_graph(
         model, coord[real], atype[real], n_node=counts, box=box, executor=compiled
     )
+    assert program.call_count == 2
     parameters = tuple(p for p in model.parameters() if p.requires_grad)
 
     def gradients(result: dict[str, torch.Tensor]) -> tuple[torch.Tensor | None, ...]:

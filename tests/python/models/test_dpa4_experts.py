@@ -97,6 +97,9 @@ from ...cases.models.dpa4 import (
 from ...cases.training.config import (
     minimal_input,
 )
+from ..support.energy import (
+    _assert_energy_outputs,
+)
 
 EXPERTS = {"n_experts": 3}
 # Every training frame uses the weights of its elements.
@@ -306,8 +309,6 @@ def test_merge_aware_training_acts_in_training_only(
     moe = {"n_experts": 2, "mat_prob": 0.5}
     model = trained_like(get_model(model_params(moe, moe)).to(DEVICE)).eval()
     full = model(COORD, ATYPE, BOX)["energy"].detach()
-    repeated = model(COORD, ATYPE, BOX)["energy"].detach()
-    torch.testing.assert_close(repeated, full, rtol=0, atol=1e-12)
 
     merged = BaseModelDP.deserialize(model.serialize())
     merge_experts(merged, ExpertScenario())
@@ -315,11 +316,11 @@ def test_merge_aware_training_acts_in_training_only(
     plain = dropped(COORD, ATYPE, BOX)["energy"].detach()
     assert torch.all((plain - full).abs() > 1e-8)
 
-    draws = COORD.new_tensor([0.25, 0.75])
+    draws = iter(((0.25, 0.75), (0.75, 0.25)))
 
     def sample(like: torch.Tensor, nframes: int) -> torch.Tensor:
-        assert nframes == draws.numel()
-        return draws.to(like)
+        assert nframes == 2 and model.training
+        return like.new_tensor(next(draws))
 
     monkeypatch.setattr(
         "deepmd.dpmodel.atomic_model.dp_atomic_model.xp_uniform", sample
@@ -331,7 +332,11 @@ def test_merge_aware_training_acts_in_training_only(
     ):
         actual = model(COORD, ATYPE, BOX)["energy"]
         torch.testing.assert_close(actual, expected, rtol=0, atol=1e-8)
-        draws = draws.flip(0)
+    assert next(draws, None) is None
+    model.eval()
+    torch.testing.assert_close(
+        model(COORD, ATYPE, BOX)["energy"], full, rtol=0, atol=1e-12
+    )
 
 
 def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -371,7 +376,7 @@ def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_merge_entry_point(tmp_path: Path) -> None:
-    """All, selected and no elements retain the specified electronic state."""
+    """Merging preserves the selected state or the model default if omitted."""
     params = model_params(EXPERTS, EXPERTS)
     model = trained_like(get_model(copy.deepcopy(params)).to(DEVICE).eval())
     checkpoint = tmp_path / "moe.pt"
@@ -408,13 +413,17 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     assert_same_output(
         merged(COORD, atype, BOX), model(COORD, atype, BOX, charge_spin=state_cs)
     )
-    _check_merged_freeze(tmp_path / "ho.pt", merged)
+    _check_merged_freeze(tmp_path / "ho.pt", merged, suffix=".pt2")
 
     # Dropping every element increment yields a model with no expert parameters.
     main(["moe-merge", str(checkpoint), "-o", str(tmp_path / "plain.pt")])
     merged, merged_params = load_checkpoint(tmp_path / "plain.pt")
     assert "moe" not in merged_params["descriptor"]
     assert "moe" not in merged_params["fitting_net"]
+    assert (
+        merged_params["descriptor"]["default_chg_spin"]
+        == params["descriptor"]["default_chg_spin"]
+    )
     assert not expert_parameters(merged)
     _check_merged_freeze(tmp_path / "plain.pt", merged)
     plain = model_params()
@@ -426,26 +435,22 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     }
 
 
-def _check_merged_freeze(merged_file: Path, merged: BaseModel) -> None:
+def _check_merged_freeze(
+    merged_file: Path, merged: BaseModel, *, suffix: str = ".pte"
+) -> None:
     """Deployment retains a vacuum reference with or without element experts."""
     assert merged.atomic_model.fitting_net.needs_vacuum_descriptor()
     expected = merged(COORD, ATYPE, BOX)
-    frozen_file = merged_file.with_suffix(".pte")
-    export_checkpoint(str(merged_file), str(frozen_file))
+    frozen_file = merged_file.with_suffix(suffix)
+    export_checkpoint(str(merged_file), str(frozen_file), with_comm=False)
     with DeepPot(str(frozen_file)) as potential:
-        for frame in range(COORD.shape[0]):
-            result = potential.eval(
-                COORD[frame : frame + 1].cpu().numpy(),
-                BOX[frame : frame + 1].cpu().numpy(),
-                ATYPE[frame].cpu().numpy(),
-            )
-            for key, value in zip(("energy", "force", "virial"), result, strict=True):
-                np.testing.assert_allclose(
-                    value.ravel(),
-                    expected[key][frame].detach().cpu().numpy().ravel(),
-                    atol=1e-9,
-                    err_msg=key,
-                )
+        result = potential.eval(
+            COORD.cpu().numpy(),
+            BOX.cpu().numpy(),
+            ATYPE.cpu().numpy(),
+            mixed_type=True,
+        )
+    _assert_energy_outputs(result, expected, atomic=False, tol=1e-9)
 
 
 def _hybrid_tasks() -> tuple[dict[str, BaseModel], dict]:
@@ -670,17 +675,21 @@ def test_task_increments_take_the_adam_path() -> None:
 def test_growing_experts_preserves_energy_and_force(source: dict | None) -> None:
     """Only the extra expert increments start at zero during weight transfer."""
     original = trained_like(get_model(model_params(source, source)).to(DEVICE)).eval()
+    with torch.no_grad():
+        original.atomic_model.fitting_net.nets[()].output_layer.w.add_(0.25)
     state = original.state_dict()
+    expected = original(COORD, ATYPE, BOX)
     target = get_model(model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
+    assert not torch.allclose(target(COORD, ATYPE, BOX)["energy"], expected["energy"])
     with pytest.raises(RuntimeError, match="Missing key"):
-        target.load_state_dict(state)
+        copy.deepcopy(target).load_state_dict(state)
     missing, unexpected = target.load_state_dict(state, strict=False)
     assert missing
     check_expert_state(missing, unexpected)
     for name, parameter in target.named_parameters():
         if name in missing and ".expert_router." not in name:
             assert not torch.count_nonzero(parameter), name
-    assert_same_output(target(COORD, ATYPE, BOX), original(COORD, ATYPE, BOX))
+    assert_same_output(target(COORD, ATYPE, BOX), expected)
 
     if source is None:
         with pytest.raises(ValueError, match="entries absent from the target model"):

@@ -49,7 +49,7 @@ def _halo_prediction(rank: int) -> None:
     config = deepcopy(_CONFIG)
     for block in ("descriptor", "fitting_net"):
         config[block]["precision"] = "float64"
-    with DeePMDModelWrapper(_model("base", config), compute_stress=True) as model:
+    with DeePMDModelWrapper(_model("plain", config), compute_stress=True) as model:
         domain = DomainConfig(
             mesh=mesh,
             cutoff=model.rcut,

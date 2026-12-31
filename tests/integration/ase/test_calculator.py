@@ -3,7 +3,6 @@
 
 import copy
 import gc
-import inspect
 import json
 import logging
 import os
@@ -39,9 +38,6 @@ from deepmd.execution.bindings.state import (
 )
 from deepmd.execution.runtime import (
     env,
-)
-from deepmd.export import (
-    serialization,
 )
 from deepmd.infer import (
     DeepPot,
@@ -503,7 +499,6 @@ def test_freeze_uses_one_snapshot(
     tmp_path: Path, head: str | None, expected: str | None
 ) -> None:
     """Alias resolution, bias and task identity survive replacement of the source."""
-    from deepmd.execution.bindings import factory as model_module
     from deepmd.execution.bindings.records import (
         deserialize_export_model,
     )
@@ -548,26 +543,17 @@ def test_freeze_uses_one_snapshot(
 
     with (
         mock.patch("torch.load", side_effect=read_once) as read,
-        mock.patch.object(model_module, "get_model", wraps=get_model) as build,
         mock.patch.object(
-            serialization,
-            "deserialize_to_file",
+            single_domain,
+            "_freeze",
             side_effect=RuntimeError("stop before tracing"),
         ) as export,
         pytest.raises(RuntimeError, match="stop before tracing"),
     ):
         DP(checkpoint, head=head, freeze=True)
     read.assert_called_once()
-    build.assert_called_once()
     export.assert_called_once()
-    bound = inspect.signature(serialization.deserialize_to_file).bind(
-        *export.call_args.args, **export.call_args.kwargs
-    )
-    bound.apply_defaults()
-    assert bound.arguments["with_comm"] is False
-    assert bound.arguments["do_atomic_virial"] is True
-    assert bound.arguments["lower_kind"] in (None, "auto")
-    record = bound.arguments["data"]
+    record = export.call_args.args[1]
     assert record["model_def_script"] == params
     assert record["lower_input_kind"] == "graph"
     model = deserialize_export_model(record)

@@ -1003,17 +1003,7 @@ class TestDeepEvalEnerChgSpinPt2(unittest.TestCase):
 
 
 def _charge_state_model(resnet_dt: bool) -> torch.nn.Module:
-    """Build a small charge-conditioned DPA4C energy model on the backend device.
-
-    Nonzero conditioning weights make the electronic state observable.
-
-    Parameters
-    ----------
-    resnet_dt
-        Whether the hidden layers of the fitting network carry a timestep. A
-        compressed model with one is frozen to the graph lower, and one
-        without it to the compact canonical lower on CUDA.
-    """
+    """Build a DPA4C model with nonzero electronic conditioning weights."""
     from deepmd.execution.bindings.factory import get_model as torch_get_model
 
     model = torch_get_model(
@@ -1132,7 +1122,7 @@ def _check_canonical_charge_inputs(
         ("vesin", is_vesin_torch_available(DEVICE)),
     ):
         if not available:
-            pytest.skip(f"{method} is unavailable on {DEVICE}")
+            continue
         with (
             DeepPot(path, auto_batch_size=False, neighbor_graph_method=method) as dp,
             mock.patch.object(
@@ -1170,12 +1160,14 @@ def test_compressed_charge_state(
         pytest.skip("The compact CUDA operator is required")
 
     default, other = [0.0, 1.0], [2.0, 3.0]
-    inputs = _five_atoms()
+    # The nearest pair is 2.70 Å apart, inside the 4 Å cutoff for every weight seed.
+    inputs = _five_atoms(seed=42)
     model = _charge_state_model(resnet_dt=route == "graph")
     with DeepPot(model) as source:
         uncompressed = source.get_model()
         baseline = _charge_outputs(source, inputs, default)
         changed = _charge_outputs(source, inputs, other)
+    assert np.max(np.abs(changed["force"])) > 1e-8
     for name in ("energy", "descriptor", "fitting"):
         assert np.max(np.abs(baseline[name] - changed[name])) > 1e-6, name
     assert np.max(np.abs(baseline["energy"] - changed["energy"])) > 1e-4

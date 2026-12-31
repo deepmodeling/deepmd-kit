@@ -5,6 +5,7 @@ EXCHANGE_CONFIG = {
     "type_map": ["O", "H"],
     "descriptor": {
         "type": "dpa3",
+        "seed": 1,
         "repflow": {
             "n_dim": 8,
             "e_dim": 6,

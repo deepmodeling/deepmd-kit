@@ -18,6 +18,7 @@ def energy_model_params() -> dict[str, Any]:
             "neuron": [4, 8],
             "axis_neuron": 4,
             "precision": "float64",
+            "seed": 1,
         },
         "fitting_net": {
             "type": "ener",
@@ -25,5 +26,6 @@ def energy_model_params() -> dict[str, Any]:
             "numb_fparam": 1,
             "numb_aparam": 1,
             "precision": "float64",
+            "seed": 1,
         },
     }

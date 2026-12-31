@@ -35,9 +35,6 @@ from deepmd.execution.programs.executor import (
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.execution.runtime.cxx_op import (
-    ENABLE_CUSTOMIZED_OP,
-)
 from deepmd.train.loss import (
     EnergyLoss,
 )
@@ -171,7 +168,6 @@ def test_se_r_compiled_force_training() -> None:
     assert [key.path for key in executor._graphs] == ["neighbor-graph"]
 
 
-@pytest.mark.skipif(not ENABLE_CUSTOMIZED_OP, reason="Custom OP library not built")
 def test_compressed_vacancy_statistics() -> None:
     """Equal first and last vacancies do not imply a constant suffix."""
     descriptor = DescrptSeA(
@@ -190,7 +186,6 @@ def test_compressed_vacancy_statistics() -> None:
         torch.testing.assert_close(actual[key], expected[key], rtol=1e-12, atol=1e-12)
 
 
-@pytest.mark.skipif(not ENABLE_CUSTOMIZED_OP, reason="Custom OP library not built")
 @pytest.mark.parametrize(("descriptor_cls", "options"), _COMPRESSIBLE_SE)
 def test_se_compressed_graph_energy(
     descriptor_cls: type[torch.nn.Module], options: dict

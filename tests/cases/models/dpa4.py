@@ -123,26 +123,41 @@ def native_spin_config() -> dict:
     }
 
 
-def jitter_zero_arrays(node: Any, rng: np.random.Generator) -> Any:
-    """Return a parameter tree with seeded noise in every zero floating array.
+# DPA4 and DPA4C use flat and nested parameter records, respectively.
+_RESPONSE_PARAMETERS = {
+    "w",
+    "matrix",
+    "weight",
+    "bias",
+    "spin_gate",
+    "adam_field_gain",
+    "adamw_element_prior",
+}
 
-    The residual projections of a fresh descriptor start at zero. Its initial
-    readout can depend only on element type, making changes in geometry and
-    excluded pairs undetectable. A depth-first traversal gives the same draws
-    for identical seeds without mutating the source record.
+
+def jitter_zero_arrays(node: Any, rng: np.random.Generator) -> Any:
+    """Activate zero-initialized DPA4 projections, normalization shifts and gates.
+
+    A fresh residual network can predict solely from atom types. Sampling
+    named parameters leaves calibration statistics and output biases intact.
     """
-    if isinstance(node, dict):
-        return {key: jitter_zero_arrays(value, rng) for key, value in node.items()}
     if isinstance(node, list):
         return [jitter_zero_arrays(value, rng) for value in node]
-    if (
-        isinstance(node, np.ndarray)
-        and node.dtype.kind == "f"
-        and node.size > 0
-        and np.all(node == 0.0)
-    ):
-        return rng.normal(0.0, 0.05, size=node.shape).astype(node.dtype)
-    return node
+    if not isinstance(node, dict):
+        return node
+    result = {key: jitter_zero_arrays(value, rng) for key, value in node.items()}
+    variables = result.get("@variables", {})
+    for name, value in variables.items():
+        if (
+            name.rpartition(".")[2] in _RESPONSE_PARAMETERS
+            and isinstance(value, np.ndarray)
+            and value.size
+            and not value.any()
+        ):
+            variables[name] = rng.normal(0.0, 0.05, size=value.shape).astype(
+                value.dtype
+            )
+    return result
 
 
 def single_block_config(**model_overrides: Any) -> dict:

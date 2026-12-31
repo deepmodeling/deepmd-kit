@@ -63,7 +63,10 @@ def test_ase_socket(tmp_path: Path, use_unix: bool) -> None:
         unixsocket=f"dpmd_ase_{os.getpid()}" if use_unix else None,
         timeout=30,
     ) as calc:
-        water = Atoms("OHHOHH", cell=cell, calculator=calc)
+        water = Atoms("OHHOHH", cell=cell, pbc=True, calculator=calc)
+        virial = reference["expected_v"].reshape(-1, 3, 3).sum(axis=0)
+        stress = -(virial + virial.T) / (2 * water.get_volume())
+        assert np.linalg.norm(stress) > 1e-9
         shifts = np.array([3, -3, 3])[:, None] * cell
         for coords in (COORD, COORD + np.vstack((shifts, -shifts))):
             water.positions = coords
@@ -72,6 +75,9 @@ def test_ase_socket(tmp_path: Path, use_unix: bool) -> None:
             )
             np.testing.assert_almost_equal(
                 water.get_forces(), reference["expected_f"].reshape(-1, 3), decimal=6
+            )
+            np.testing.assert_allclose(
+                water.get_stress(voigt=False), stress, rtol=1e-6, atol=1e-10
             )
         calc.server.protocol.end()
         assert calc.server.proc.wait(timeout=30) == 0

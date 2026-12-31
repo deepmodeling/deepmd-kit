@@ -26,6 +26,10 @@ from deepmd.train.batches import (
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
+from deepmd.train.run import (
+    Trainer,
+    TrainStepResult,
+)
 from deepmd.train.tasks import (
     training_readers,
 )
@@ -73,6 +77,33 @@ def _check_task_draws(config: dict, sampling: str) -> None:
         trainer.close()
 
 
+def _snapshot_update(trainer: Trainer, result: TrainStepResult) -> dict:
+    """Match each rank's gradients and optimizer slots by model parameter name."""
+    assert result.step_applied
+    model = trainer._unwrapped
+    parameters = dict(model.named_parameters())
+    return {
+        "learning_rate": result.learning_rate,
+        "weights": {
+            name: value.detach().clone()
+            for name, value in (parameters | dict(model.named_buffers())).items()
+        },
+        "gradients": {
+            name: value.grad.detach().clone()
+            for name, value in parameters.items()
+            if value.grad is not None
+        },
+        "optimizer": {
+            name: deepcopy(trainer.optimizer.state[value])
+            for name, value in parameters.items()
+            if value in trainer.optimizer.state
+        },
+        "ema": trainer.model_ema.state_dict()
+        if trainer.model_ema is not None
+        else None,
+    }
+
+
 def _ddp_restart_worker(
     rank: int,
     mode: str,
@@ -105,7 +136,10 @@ def _ddp_restart_worker(
     with patch.object(
         trainer, "save_checkpoint", wraps=trainer.save_checkpoint
     ) as save:
-        expected = _record_training(trainer, data_rng_draws=rank + 1)
+        expected = _record_training(
+            trainer, data_rng_draws=rank + 1, snapshot=_snapshot_update
+        )
+    assert len(expected) == config["training"]["numb_steps"]
     if mode == "directory":
         # Both ranks contribute a cursor to the periodic and final saves,
         # then again after the chief calibrates and broadcasts the bias.
@@ -127,7 +161,9 @@ def _ddp_restart_worker(
         deepcopy(config),
         TrainingBindings(source=TrainingSource.load(restart_model="model.ckpt-5.pt")),
     )
-    actual = _record_training(restarted, data_rng_draws=rank + 1)
+    actual = _record_training(
+        restarted, data_rng_draws=rank + 1, snapshot=_snapshot_update
+    )
     _assert_records_equal(expected[5:], actual)
     assert torch.equal(torch.rand(8), expected_draw)
 
@@ -163,7 +199,6 @@ def test_two_rank_restart_preserves_each_rank(
     seed: int | None,
 ) -> None:
     """Chief-only statistics/display do not desynchronize saved rank cursors."""
-    monkeypatch.setenv("DEVICE", "cpu")
     monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
     if mode == "directory":
         _write_directory(tmp_path / "data")
@@ -172,7 +207,7 @@ def test_two_rank_restart_preserves_each_rank(
     spawn_two_ranks(_ddp_restart_worker, tmp_path, mode, sampling, seed)
 
 
-def _ddp_event_worker(rank: int) -> None:
+def _ddp_event_worker(rank: int) -> dict[int, float]:
     root = Path.cwd()
     config = _config(root / "data", mode="directory", multitask=False)
     config["training"].update(
@@ -187,21 +222,25 @@ def _ddp_event_worker(rank: int) -> None:
             batch.labels["find_force"] = False
         return batch
 
-    trainer.get_data = read
+    local_force = {}
     write_event = trainer.tensorboard.write_train
 
     def record(task_key: str, step: int, metrics: dict, lr: float) -> None:
+        assert ("rmse_f" in metrics) == (rank == 0)
+        if rank == 0:
+            local_force[step] = metrics["rmse_f"]
         write_event(task_key, step, {**metrics, "probe": 2.0 + 2 * rank}, lr)
 
-    trainer.tensorboard.write_train = record
-    trainer.run()
+    with (
+        patch.object(trainer, "get_data", read),
+        patch.object(trainer.tensorboard, "write_train", record),
+    ):
+        trainer.run()
+    return local_force
 
 
-def test_tensorboard_chief_owns_event_stream(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_tensorboard_chief_owns_event_stream(tmp_path: Path) -> None:
     acc = pytest.importorskip("tensorboard.backend.event_processing.event_accumulator")
-    monkeypatch.setenv("DEVICE", "cpu")
     _write_directory(tmp_path / "data")
     spawn_two_ranks(_ddp_event_worker, tmp_path)
     files = list((tmp_path / "events").glob("events.out.tfevents.*"))
@@ -209,8 +248,12 @@ def test_tensorboard_chief_owns_event_stream(
     log = acc.EventAccumulator(str(files[0])).Reload()
     assert [e.step for e in log.Scalars("train/learning_rate")] == [1, 2]
     forces = log.Scalars("Default/train/rmse_f")
-    assert len(forces) == 2 and all(
-        np.isfinite(e.value) and e.value > 0 for e in forces
+    reference = torch.load(tmp_path / "0.pt", weights_only=True)
+    assert [e.step for e in forces] == [1, 2]
+    assert all(np.isfinite(value) and value > 0 for value in reference.values())
+    np.testing.assert_array_equal(
+        [e.value for e in forces],
+        np.array([reference[1], reference[2]], dtype=np.float32),
     )
     assert [(e.step, e.value) for e in log.Scalars("Default/train/probe")] == [
         (1, 3.0),

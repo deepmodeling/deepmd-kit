@@ -1101,26 +1101,16 @@ def _worker_experts_gradients(rank: int, data: tuple[str, str]) -> dict:
     config["model"]["type_map"] = ["O", "H", "B", "C"]
     trainer = _trainer(config)
     inputs, labels = trainer.get_data(is_train=True)
-    # Only rank zero sees H. Neither rank sees B or C.
-    if rank == 1:
-        inputs["atype"] = torch.zeros_like(inputs["atype"])
-    parameters = [p for p in trainer.wrapper.parameters() if p.requires_grad]
+    parameters = {
+        name: parameter
+        for name, parameter in trainer.wrapper.named_parameters()
+        if parameter.requires_grad
+    }
 
     def loss(module: torch.nn.Module) -> torch.Tensor:
         torch.manual_seed(rank)
         value, _, _ = module(**inputs, cur_lr=1e-3, label=labels, task_key="Default")
         return value
-
-    expected = []
-    gradients = torch.autograd.grad(
-        loss(trainer._unwrapped), parameters, allow_unused=True
-    )
-    for parameter, gradient in zip(parameters, gradients, strict=True):
-        whole = torch.zeros_like(parameter, memory_format=torch.contiguous_format)
-        if gradient is not None:
-            whole.copy_(gradient)
-        dist.all_reduce(whole)
-        expected.append(whole / dist.get_world_size())
 
     reduced = 0
     all_reduce = dist.all_reduce
@@ -1130,23 +1120,47 @@ def _worker_experts_gradients(rank: int, data: tuple[str, str]) -> dict:
         reduced += tensor.numel()
         return all_reduce(tensor, *args, **kwargs)
 
-    trainer._element_rows.observe(inputs["atype"])
-    with patch.object(dist, "all_reduce", counting_all_reduce):
-        loss(trainer.wrapper).backward()
-    errors = [
-        float((parameter.grad - whole).abs().max() / whole.abs().max())
-        for parameter, whole in zip(parameters, expected, strict=True)
-        if bool(whole.any())
-    ]
+    counts = []
+    # Only rank zero sees H on the first step. Both ranks lose it on the second.
+    for step in range(2):
+        if rank == 1 or step == 1:
+            inputs["atype"] = torch.zeros_like(inputs["atype"])
+        trainer.optimizer.zero_grad(set_to_none=True)
+        gradients = torch.autograd.grad(
+            loss(trainer._unwrapped), parameters.values(), allow_unused=True
+        )
+        active = torch.tensor([g is not None for g in gradients], device=DEVICE)
+        dist.all_reduce(active, op=dist.ReduceOp.MAX)
+        reduced = 0
+        trainer._element_rows.observe(inputs["atype"])
+        with patch.object(dist, "all_reduce", counting_all_reduce):
+            loss(trainer.wrapper).backward()
+        counts.append(reduced)
+        for (name, parameter), gradient, used in zip(
+            parameters.items(), gradients, active.tolist(), strict=True
+        ):
+            if not used:
+                assert parameter.grad is None, name
+                continue
+            whole = torch.zeros_like(parameter, memory_format=torch.contiguous_format)
+            if gradient is not None:
+                whole.copy_(gradient)
+            dist.all_reduce(whole)
+            whole.div_(dist.get_world_size())
+            assert parameter.grad is not None, name
+            # GPU accumulation order can change small nonzero entries. Unused
+            # rows must be exactly zero, including H after its last active step.
+            error = (parameter.grad - whole).abs()
+            tolerance = torch.where(whole == 0, 0.0, 1e-4 * whole.abs().max())
+            assert torch.all(error <= tolerance), name
     return {
-        "error": max(errors),
-        "reduced": reduced,
-        "whole": sum(parameter.numel() for parameter in parameters),
+        "reduced": counts,
+        "whole": sum(parameter.numel() for parameter in parameters.values()),
     }
 
 
 def test_element_rows_reduce_to_the_whole_average(data: tuple[str, str]) -> None:
     """Reducing rows of the present elements agrees with full all-reduce."""
     for result in run_two_ranks(_worker_experts_gradients, data):
-        assert result["error"] < 1e-4
-        assert 0 < result["reduced"] < result["whole"]
+        both, oxygen = result["reduced"]
+        assert 0 < oxygen < both < result["whole"]

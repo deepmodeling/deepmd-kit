@@ -10,10 +10,6 @@ from typing import (
 
 import numpy as np
 
-from .dpa4 import (
-    jitter_zero_arrays,
-)
-
 if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
@@ -107,10 +103,16 @@ def native_spin_config() -> dict:
 
 
 def native_spin_weights(config: dict) -> dict:
-    """Activate the residual and spin projections before freezing or compression."""
+    """Activate magnetic coupling and the optional charge-state projection."""
     from deepmd.config.factory import (
         get_model,
     )
 
     model = get_model(copy.deepcopy(config))
-    return jitter_zero_arrays(model.serialize(), np.random.default_rng(20260817))
+    descriptor = model.get_descriptor()
+    descriptor.spin.spin_gate[...] = 1.0
+    if descriptor.charge_spin_embedding is not None:
+        weight = descriptor.charge_spin_embedding.network.layers[-1].w
+        rng = np.random.default_rng(20260817)
+        weight[...] = rng.normal(scale=weight.shape[0] ** -0.5, size=weight.shape)
+    return model.serialize()

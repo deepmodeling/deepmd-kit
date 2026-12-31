@@ -71,6 +71,9 @@ from ..support.dpa4_parity import (
     check_inversion,
     perturb_parameters,
 )
+from ..support.energy import (
+    _assert_spin_outputs,
+)
 from .export_helpers import (
     graph_example,
     graph_from_sample,
@@ -444,10 +447,9 @@ def test_dpa4_freeze_to_pt2(tmp_path: Path) -> None:
         )
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_dpa4_nlist_deserialize_rejected(tmp_path: Path, native: bool) -> None:
-    """Selection by neighbor count would truncate both DPA4 neighborhoods."""
-    model = build_response_model() if native else get_model(dpa4_model_config())
+def test_dpa4_nlist_deserialize_rejected(tmp_path: Path) -> None:
+    """Neighbor-count selection would truncate the native-spin neighborhood."""
+    model = build_response_model()
     output = tmp_path / "nlist.pte"
     with pytest.raises(ValueError, match="requires all neighbors within the cutoff"):
         deserialize_to_file(
@@ -467,15 +469,22 @@ def test_dpa4_freeze_lower_selection(tmp_path: Path, bridging: str) -> None:
     torch.save({"model": wrapper.state_dict()}, ckpt)
 
     output = tmp_path / "frozen"
-    with mock.patch("deepmd.export.serialization.deserialize_to_file") as export:
+    with (
+        mock.patch(
+            "deepmd.export.package.generate_programs",
+            side_effect=RuntimeError("stop before tracing"),
+        ) as generate,
+        pytest.raises(RuntimeError, match="stop before tracing"),
+    ):
         export_checkpoint(model=str(ckpt), output=str(output))
-    export.assert_called_once()
-    args, kwargs = export.call_args
-    assert args[0] == str(output.with_suffix(".pt2"))
-    assert kwargs["lower_kind"] == "auto"
-
+    prepared = generate.call_args.args[1]
+    assert prepared.snapshot.package
+    assert prepared.metadata["lower_input_kind"] == "graph"
+    assert prepared.metadata["full_neighbor_list"] is True
+    assert prepared.metadata["bounded_neighbors"] is False
     with pytest.raises(ValueError, match="requires all neighbors within the cutoff"):
         export_checkpoint(model=str(ckpt), output=str(output), lower_kind="nlist")
+    assert not output.with_suffix(".pt2").exists()
 
 
 def _nio_reference(
@@ -490,23 +499,7 @@ def _nio_reference(
     )
 
 
-def _check_spin_outputs(actual: tuple, expected: dict[str, torch.Tensor]) -> None:
-    for key, values in zip(
-        ("energy", "force", "virial", "force_mag"), actual, strict=True
-    ):
-        np.testing.assert_allclose(
-            values.reshape(-1),
-            expected[key].detach().numpy().reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
-            err_msg=key,
-        )
-
-
-@pytest.mark.skipif(
-    os.environ.get("CI") == "true" and os.environ.get("DP_TEST_SPIN_EXPORT") != "1",
-    reason="Set DP_TEST_SPIN_EXPORT=1 to run the native-spin AOTInductor check in CI.",
-)
+@pytest.mark.cpu_ci
 def test_deep_eval_graph_spin_parity(tmp_path: Path) -> None:
     """The graph archive exposes eager energies, forces, virials and spin masks."""
     from deepmd.infer import (
@@ -543,7 +536,7 @@ def test_deep_eval_graph_spin_parity(tmp_path: Path) -> None:
 
     dp = DeepPot(str(model_file), auto_batch_size=False)
     assert dp.has_spin
-    e, f, v, fm, mm = dp.eval(
+    first = dp.eval(
         nio.COORDS,
         nio.CELL,
         nio.ATYPES,
@@ -551,14 +544,8 @@ def test_deep_eval_graph_spin_parity(tmp_path: Path) -> None:
         spin=nio.SPINS,
     )
 
-    # Public DeepPot contract: mask_mag marks spin-active atoms
-    # (use_spin=[True, False] x atypes [0,0,0,1,1,1]).
-    np.testing.assert_array_equal(
-        mm.reshape(-1).astype(bool),
-        np.array([True, True, True, False, False, False]),
-        err_msg="mask_mag",
-    )
-    _check_spin_outputs((e, f, v, fm), ref)
+    _assert_spin_outputs(first, ref, atomic=False)
+    np.testing.assert_array_equal(first[-1][0, :, 0], [True] * 3 + [False] * 3)
 
     # Distinct geometries and spins expose cross-frame indexing errors.
     coords = np.concatenate([nio.COORDS, nio.COORDS * 1.06])
@@ -573,9 +560,7 @@ def test_deep_eval_graph_spin_parity(tmp_path: Path) -> None:
     assert counts[0] != counts[1]
     batch = dp.eval(coords, cells, nio.ATYPES, spin=spins)
     second = dp.eval(coords[1:], cells[1:], nio.ATYPES, spin=spins[1:])
-    for actual, first_frame, second_frame in zip(
-        batch, (e, f, v, fm, mm), second, strict=True
-    ):
+    for actual, first_frame, second_frame in zip(batch, first, second, strict=True):
         expected = np.concatenate([first_frame, second_frame])
         assert np.isfinite(actual).all()
         np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-10)
@@ -605,24 +590,11 @@ def test_native_spin_chg_spin_graph_freeze(tmp_path: Path) -> None:
 
     dp = DeepPot(str(model_file))
     assert dp.has_spin
-    cs1 = np.array([[1.0, 2.0]])
-    e1, f1, v1, fm1, _mm1 = dp.eval(
-        nio.COORDS,
-        nio.CELL,
-        nio.ATYPES,
-        atomic=False,
-        spin=nio.SPINS,
-        charge_spin=cs1,
-    )
-    e0, _f0, _v0, _fm0, _mm0 = dp.eval(
-        nio.COORDS,
-        nio.CELL,
-        nio.ATYPES,
-        atomic=False,
-        spin=nio.SPINS,
-        charge_spin=np.array([[0.0, 0.0]]),
-    )
-    de = float(np.abs(np.asarray(e1) - np.asarray(e0)).max())
-    assert de > 1e-10, f"charge_spin slot dead through the artifact: {de:.3e}"
-
-    _check_spin_outputs((e1, f1, v1, fm1), _nio_reference(model, cs1))
+    energies = []
+    for state in (np.array([[1.0, 2.0]]), np.array([[0.0, 0.0]])):
+        outputs = dp.eval(
+            nio.COORDS, nio.CELL, nio.ATYPES, spin=nio.SPINS, charge_spin=state
+        )
+        _assert_spin_outputs(outputs, _nio_reference(model, state), atomic=False)
+        energies.append(outputs[0])
+    assert np.max(np.abs(energies[0] - energies[1])) > 1e-10

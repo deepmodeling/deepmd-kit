@@ -6,6 +6,7 @@ DPA2_CONFIG = {
     "type_map": ["O", "H"],
     "descriptor": {
         "type": "dpa2",
+        "seed": 1,
         "repinit": {
             "rcut": 4.0,
             "rcut_smth": 0.5,
@@ -28,6 +29,7 @@ DPA2_CONFIG = {
 
 descriptor_dpa3 = {
     "type": "dpa3",
+    "seed": 1,
     "repflow": {
         "n_dim": 8,
         "e_dim": 5,

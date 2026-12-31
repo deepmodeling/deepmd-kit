@@ -31,7 +31,6 @@ from deepmd.execution.neighbor.canonical_graph import (
     canonical_index_words,
 )
 from deepmd.execution.neighbor.vesin.search import (
-    VesinNeighborSearch,
     is_vesin_torch_available,
 )
 from deepmd.execution.programs.contract import (
@@ -249,21 +248,30 @@ def test_live_canonical_weights(
         DeepPot(record, neighbor_graph_method="vesin", neighbor_skin=0.5) as live,
     ):
         assert live.metadata["canonical_evaluator"] == "dpa4c"
-        expected = frozen.predict(coord, None, atype, atomic=True, spin=moments)
-        for _ in range(5):
-            result = live.predict(coord, None, atype, atomic=True, spin=moments)
-        for name, value in expected.items():
-            np.testing.assert_allclose(result[name], value, atol=1e-6, rtol=1e-5)
+        shifted = coord.copy()
+        shifted[0, 0, 0] += 0.05
+        geometries = (coord, shifted)
+        references = [
+            frozen.predict(frame, None, atype, atomic=True, spin=moments)
+            for frame in geometries
+        ]
+        assert not np.allclose(references[0]["force"], references[1]["force"])
+        for index in (0, 1, 0, 1, 0):
+            result = live.predict(
+                geometries[index], None, atype, atomic=True, spin=moments
+            )
+            for name, value in references[index].items():
+                np.testing.assert_allclose(result[name], value, atol=1e-6, rtol=1e-5)
 
         model = live.get_model()
         atomic = copy.deepcopy(model.atomic_model)
         atomic.fitting_net.bias_atom_e = atomic.fitting_net.bias_atom_e + 0.5
         model.atomic_model = atomic
         updated = live.predict(coord, None, atype, atomic=True, spin=moments)
-        np.testing.assert_allclose(
-            updated["energy"], result["energy"] + 0.5 * atype.size
-        )
-        np.testing.assert_allclose(updated["force"], result["force"])
+        offsets = {"energy": 0.5 * atype.size, "atom_energy": 0.5}
+        for name, value in references[0].items():
+            expected = value + offsets[name] if name in offsets else value
+            np.testing.assert_allclose(updated[name], expected, atol=1e-6, rtol=1e-5)
 
 
 @_GPU
@@ -285,13 +293,10 @@ def test_gpu_frozen_request_sequence(
     evaluator = dp.session
     assert evaluator.has_spin is native_spin
     assert isinstance(evaluator.graph.runner, BoxedGraph)
-    evaluator.graph.inputs.search._vesin_search = VesinNeighborSearch(
-        skin=1.0, sorted=True
-    )
     # Force the complete source transpose as a numerical control for frame requests.
     evaluator.metadata["canonical_requires_source_csr"] = requires_source_csr
 
-    coord, atype, spin, _ = four_atom_spin_inputs()
+    coord, atype, spin, neighbors = four_atom_spin_inputs()
     coord = np.repeat(coord, nframes, axis=0)
     spin = np.repeat(spin, nframes, axis=0)
     if nframes == 2:
@@ -359,8 +364,23 @@ def test_gpu_frozen_request_sequence(
     )
     # Vesin emits both orientations of each image pair.
     assert not reciprocal_checks
+    # The 20 Å box excludes all periodic images of the four-atom cluster.
+    expected = neighbors + np.arange(nframes)[:, None, None] * natoms
     for inputs in packed:
         assert all(value.is_cuda for value in inputs.tensor_args())
+        np.testing.assert_array_equal(
+            inputs.destination_row_ptr.cpu().numpy(),
+            np.arange(nframes * natoms + 1) * 3,
+        )
+        source = canonical_index_words(inputs.source)[: expected.size].cpu().numpy()
+        source = source.reshape(expected.shape)
+        np.testing.assert_array_equal(np.sort(source, axis=-1), expected)
+        vectors = coord.reshape(-1, 3)[source] - coord[:, :, None, :]
+        np.testing.assert_allclose(
+            inputs.edge_vec[: expected.size].cpu().numpy(),
+            vectors.reshape(-1, 3),
+            atol=1e-6,
+        )
 
     for result, atomic, reference in zip(
         results, (False, True, False), references, strict=True

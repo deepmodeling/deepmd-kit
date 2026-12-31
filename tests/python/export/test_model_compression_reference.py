@@ -17,9 +17,6 @@ from deepmd.config.factory import (
 from deepmd.dpmodel.descriptor.dpa1 import (
     DescrptDPA1,
 )
-from deepmd.dpmodel.descriptor.se import (
-    se_graph_sum,
-)
 from deepmd.dpmodel.descriptor.se_e2_a import (
     DescrptSeA,
 )
@@ -141,10 +138,11 @@ class TestDPModelCompression(unittest.TestCase):
         for compressed in (False, True):
             if compressed:
                 descriptor.enable_compression(1.0)
-            rows = se_graph_sum(descriptor, graph, types, radial_only=False)
-            actual = descriptor._contract(rows, self.atype.shape)
-            for value, reference in zip(actual, expected[:2], strict=True):
-                np.testing.assert_allclose(value, reference, rtol=0.0, atol=1e-10)
+            result = descriptor.call_graph(graph, types)
+            for value, reference in zip(
+                (result.invariant, result.rot_mat), expected[:2], strict=True
+            ):
+                np.testing.assert_allclose(value, reference[0], rtol=0.0, atol=1e-10)
 
     def test_se_r_compression_with_excluded_species(self) -> None:
         """Tables cover normalized vacant slots and zero-valued excluded pairs."""
@@ -166,12 +164,9 @@ class TestDPModelCompression(unittest.TestCase):
                 descriptor.enable_compression(1.0)
                 actual = descriptor.call(self.coord, self.atype, nlist)[0]
                 np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-10)
-                rows = se_graph_sum(descriptor, graph, types, radial_only=True)
+                graph_value = descriptor.call_graph(graph, types).invariant
                 np.testing.assert_allclose(
-                    rows.reshape(expected.shape) * descriptor._rescale,
-                    expected,
-                    rtol=0.0,
-                    atol=1e-10,
+                    graph_value, expected[0], rtol=0.0, atol=1e-10
                 )
 
     def test_dpmodel_compress_entrypoint(self) -> None:
