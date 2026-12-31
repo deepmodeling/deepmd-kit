@@ -113,6 +113,22 @@ __device__ __forceinline__ void accumulate_force(unsigned long long* words,
   }
 }
 
+/// Scatter the opposite endpoint's force and return the row's share.
+/// A periodic image of the same node has no position derivative. Its raw
+/// gradient still enters the virial and nonfinite values invalidate the frame.
+__device__ __forceinline__ float accumulate_pair_force(
+    unsigned long long* force,
+    long row,
+    long other,
+    int component,
+    float value) {
+  if (row == other && isfinite(value)) {
+    return 0.0f;
+  }
+  accumulate_force(force + other * kForceWords, component, -value);
+  return value;
+}
+
 /// Component ``component`` of a Cartesian vector held in registers, chosen by
 /// selects rather than by a runtime index, which would move the vector to
 /// local memory.
@@ -705,22 +721,20 @@ __device__ __forceinline__ float probe_value(const float* probes,
 // through the same transverse projection, which is what makes one edge produce
 // one coordinate gradient rather than one per family.
 __device__ __forceinline__ void basis_vjp(const EdgeGeometry& geometry,
+                                          float eps,
                                           const float (&d_basis)[9],
                                           const float (&direction_gradient)[3],
                                           float radial_gradient,
                                           float (&output)[3]) {
-  float low[3];
-  geometry.harmonics().low_gradient(d_basis + 1, low);
-  const float dux = direction_gradient[0] + low[0];
-  const float duy = direction_gradient[1] + low[1];
-  const float duz = direction_gradient[2] + low[2];
-  const float dot = geometry.ux * dux + geometry.uy * duy + geometry.uz * duz;
-  output[0] = (dux - geometry.ux * dot) * geometry.inverse_radius +
-              radial_gradient * geometry.ux;
-  output[1] = (duy - geometry.uy * dot) * geometry.inverse_radius +
-              radial_gradient * geometry.uy;
-  output[2] = (duz - geometry.uz * dot) * geometry.inverse_radius +
-              radial_gradient * geometry.uz;
+  const auto direction = geometry.harmonics();
+  float du[3];
+  direction.low_gradient(d_basis + 1, du);
+#pragma unroll
+  for (int component = 0; component < 3; ++component) {
+    du[component] += direction_gradient[component];
+  }
+  direction.edge_gradient(du, radial_gradient, geometry.inverse_radius, eps,
+                          output);
 }
 
 struct NeighborSpin {

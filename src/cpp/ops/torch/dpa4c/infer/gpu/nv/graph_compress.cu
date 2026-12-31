@@ -527,12 +527,12 @@ descriptor_backward(const char* op,
                               edge_vec.options().dtype(torch::kFloat64))
                : torch::empty({0}, edge_vec.options().dtype(torch::kFloat64));
   if (node_count == 0) {
+    auto edge_gradient = torch::zeros(edge_vec.sizes(), edge_vec.options());
     if (has_spin) {
-      return {torch::zeros_like(edge_vec),
-              torch::empty({node_count, 3}, float_options),
+      return {edge_gradient, torch::empty({node_count, 3}, float_options),
               torch::zeros(edge_vec.sizes(), float_options), pair_energy};
     }
-    return {torch::zeros_like(edge_vec), absent(), absent(), pair_energy};
+    return {edge_gradient, absent(), absent(), pair_energy};
   }
   auto descriptor_gradient_float =
       descriptor_gradient.to(torch::kFloat32).contiguous();
@@ -544,12 +544,12 @@ descriptor_backward(const char* op,
             {node_count, widths.output_width}));
     descriptor_gradient_float = padded;
   }
-  auto edge_gradient = torch::empty_like(edge_vec_float);
+  auto edge_gradient = torch::empty(edge_vec.sizes(), float_options);
   auto moment_gradient = reuse_state ? state : torch::empty_like(state);
   auto spin_gradient =
       has_spin ? torch::empty({node_count, 3}, float_options) : absent();
   auto edge_spin_gradient =
-      has_spin ? torch::empty_like(edge_vec_float) : absent();
+      has_spin ? torch::empty(edge_vec.sizes(), float_options) : absent();
   const auto stream = at::cuda::getCurrentCUDAStream();
   auto pair_seed_c = has_pair ? pair_seed.contiguous() : torch::Tensor();
   arguments.descriptor_gradient = descriptor_gradient_float.data_ptr<float>();
@@ -837,30 +837,41 @@ struct EvaluationWords {
 // mask of the nodes that carry the charges of a long-range module, and
 // cleared fixed-point force totals. The frame of a node comes from
 // ``frame_row_ptr`` when the batch holds several frames and is frame zero
-// otherwise; nodes past the last frame are padding, which no frame owns.
+// otherwise. Virtual and out-of-frame rows carry no type or moment. Halo
+// rows retain both, since they can contribute to a neighbor's features.
 __global__ void energy_force_prologue_kernel(
     long node_count,
     long frame_count,
+    const long* __restrict__ n_node,
     const long* __restrict__ n_local,
     const long* __restrict__ frame_row_ptr,
     const long* __restrict__ atype,
     long type_count,
     long* __restrict__ node_type,
+    const float* __restrict__ spin,
+    float* __restrict__ node_spin,
     double* __restrict__ seed,
     int* __restrict__ mask,
     bool* __restrict__ charged,
     unsigned long long* __restrict__ force,
     unsigned long long* __restrict__ spin_force,
     EvaluationWords* __restrict__ words) {
-  const long first = atype[0] < 0 ? 0 : atype[0];
+  const long end = frame_count > 1 ? frame_row_ptr[frame_count] : n_node[0];
+  const long first = end > 0 && atype[0] >= 0 ? atype[0] : 0;
   bool same = true;
   unsigned present[kTypeWords] = {};
   for (long node = blockIdx.x * static_cast<long>(blockDim.x) + threadIdx.x;
        node < node_count; node += static_cast<long>(blockDim.x) * gridDim.x) {
-    const long raw = atype[node];
+    const long raw = node < end ? atype[node] : -1;
     CUDA_KERNEL_ASSERT(raw < type_count);
-    const long type = raw < 0 ? 0 : raw;
-    node_type[node] = type;
+    node_type[node] = raw < 0 ? 0 : raw;
+    if (spin) {
+#pragma unroll
+      for (int component = 0; component < 3; ++component) {
+        const long entry = node * 3 + component;
+        node_spin[entry] = raw < 0 ? 0.0f : spin[entry];
+      }
+    }
     same &= deepmd::scan_node_type(raw, first, present);
     const auto span =
         deepmd::resolve_node_frame_span(node, frame_count, frame_row_ptr);
@@ -957,7 +968,7 @@ FurtherBlocks further_blocks(
                 ": block records must have ", widths.record, " columns, got ",
                 further.records.sizes());
   }
-  further.cutoffs = block_rcut.value_or(std::vector<double>(count, rcut));
+  further.cutoffs = block_rcut ? *block_rcut : std::vector<double>(count, rcut);
   TORCH_CHECK(static_cast<long>(further.cutoffs.size()) == count, op,
               ": block_rcut must hold the cutoff of every further block, one "
               "per record of blocks; got ",
@@ -1202,12 +1213,16 @@ EnergyOutputs evaluate_energy_force(
   }
   const torch::Tensor frame_row_ptr =
       frame_count > 1 ? counts_to_offsets(n_node) : torch::Tensor();
+  const auto node_spin =
+      has_spin ? torch::empty_like(payload.spin) : torch::Tensor();
   if (node_count) {
     energy_force_prologue_kernel<<<blocks_of_epilogue, kEpilogueThreads, 0,
                                    stream>>>(
-        node_count, frame_count, n_local.data_ptr<long>(),
+        node_count, frame_count, n_node.data_ptr<long>(),
+        n_local.data_ptr<long>(),
         frame_count > 1 ? frame_row_ptr.data_ptr<long>() : nullptr,
         atype.data_ptr<long>(), type_count, node_type.data_ptr<long>(),
+        base.spin, has_spin ? node_spin.data_ptr<float>() : nullptr,
         seed.data_ptr<double>(), mask.data_ptr<int>(),
         charge ? charged.data_ptr<bool>() : nullptr,
         reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
@@ -1216,6 +1231,9 @@ EnergyOutputs evaluate_energy_force(
                  : nullptr,
         evaluation_words);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (has_spin) {
+      base.spin = node_spin.data_ptr<float>();
+    }
   }
   const auto wt = take_transposed_weights(ws, bs.size());
   const FittingLayerPlan plan =

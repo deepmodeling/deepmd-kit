@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Feature exchange, ghost forces, exclusions and empty domains."""
 
+from collections.abc import (
+    Callable,
+)
 from pathlib import (
     Path,
 )
@@ -128,11 +131,28 @@ def test_dpa1_pair_exclusion(water_data: dict[str, Path]) -> None:
 
 
 def test_dpa3_pair_exclusion(
-    water_data: dict[str, Path], two_rank_result: dict
+    water_data: dict[str, Path],
+    two_rank_result: dict,
+    reference_eval: Callable[..., tuple[np.ndarray, ...]],
 ) -> None:
-    """Excluding O-H pairs must change the distributed fixed-weight result."""
+    """With no O-H edges, oxygen and hydrogen form independent graphs."""
     result = _compare_domains(water_data["metal"], "dpa3_pairexcl_mpi", virial_rtol=0)
-    assert abs(result["pe"] - two_rank_result["pe"]) > 1e-6
+    coord, types, box = water.water_inputs()
+    energy = 0.0
+    forces = np.empty_like(coord[0])
+    virial = np.zeros(9)
+    for element in (0, 1):
+        selected = types[0] == element
+        e, f, v = reference_eval(DPA3, coord[:, selected], box, types[0, selected])
+        energy += e.item()
+        forces[selected] = f[0]
+        virial += v.reshape(9)
+    assert abs(energy - two_rank_result["pe"]) > 1e-6
+    assert result["pe"] == pytest.approx(energy, rel=0, abs=1e-8)
+    np.testing.assert_allclose(result["forces"], forces, rtol=0, atol=1e-8)
+    np.testing.assert_allclose(
+        result["virials"].sum(axis=0), virial[list(CENTROID_ORDER)], rtol=0, atol=1e-8
+    )
 
 
 @pytest.mark.parametrize("stem", ["dpa1_graph", "dpa2_graph", "dpa2_graph_aparam"])

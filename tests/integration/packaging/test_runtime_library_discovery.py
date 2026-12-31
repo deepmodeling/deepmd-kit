@@ -8,6 +8,7 @@ from collections.abc import (
 )
 from pathlib import (
     Path,
+    PurePosixPath,
 )
 from types import (
     SimpleNamespace,
@@ -15,6 +16,9 @@ from types import (
 
 import pytest
 
+from deepmd import (
+    build_info,
+)
 from deepmd.integrations import (
     lammps,
     runtime,
@@ -34,9 +38,12 @@ def library_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Pat
     monkeypatch.setenv(runtime.preload_env, "/existing/preload")
     monkeypatch.setitem(runtime.GLOBAL_CONFIG, "dp_variant", "cpu")
     monkeypatch.setitem(runtime.GLOBAL_CONFIG, "lammps_version", "20250722")
+    monkeypatch.setitem(runtime.GLOBAL_CONFIG, "cibuildwheel", "0")
     runtime.get_op_dir.cache_clear()
+    build_info.load_mpi_library.cache_clear()
     yield tmp_path
     runtime.get_op_dir.cache_clear()
+    build_info.load_mpi_library.cache_clear()
 
 
 def test_no_lammps_plugin(monkeypatch: pytest.MonkeyPatch, library_dir: Path) -> None:
@@ -137,3 +144,48 @@ def test_namespace_libraries(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     assert runtime._library_paths("nvidia.cu13.lib", "*.so.*") == list(
         map(str, libraries)
     )
+
+
+def test_repaired_wheel_mpi_runtime(
+    monkeypatch: pytest.MonkeyPatch, library_dir: Path
+) -> None:
+    """Prefer a loaded ABI and expose a wheel-only MPI directory to i-PI."""
+    system = platform.system()
+    name = "libmpi.so.12" if system == "Linux" else "libmpi.12.dylib"
+    mpi = library_dir.parent / "mpich"
+    mpi.mkdir()
+    (mpi / name).touch()
+    (library_dir / f"libdeepmd_runtime{runtime.library_suffix}").touch()
+    monkeypatch.setitem(build_info.GLOBAL_CONFIG, "cibuildwheel", "1")
+    monkeypatch.setattr(runtime, "_torch_runtime", lambda: (None, None))
+    loaded = []
+
+    def load(path: str, mode: int) -> None:
+        assert mode == build_info.RTLD_GLOBAL
+        loaded.append(path)
+        if path == name and len(loaded) > 1:
+            raise OSError(name)
+
+    class Entry(PurePosixPath):
+        def locate(self) -> Path:
+            return library_dir / self
+
+    monkeypatch.setattr(build_info, "CDLL", load)
+    monkeypatch.setattr(
+        build_info.metadata, "files", lambda package: [Entry("../mpich") / name]
+    )
+    assert build_info.load_mpi_library(system) is None
+    assert loaded == [name]
+    build_info.load_mpi_library.cache_clear()
+    assert build_info.load_mpi_library(system) == mpi
+    assert runtime.get_op_dir() == str(library_dir)
+    assert loaded == [name, name, str(mpi / name)]
+    assert os.environ[runtime.lib_env].split(os.pathsep) == [
+        str(library_dir),
+        str(mpi),
+        "/existing/lib",
+    ]
+    build_info.load_mpi_library.cache_clear()
+    monkeypatch.setattr(build_info.metadata, "files", lambda package: [])
+    with pytest.raises(RuntimeError, match="mpich"):
+        build_info.load_mpi_library(system)

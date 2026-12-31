@@ -92,23 +92,24 @@ void PairDPA4SpinKokkos<DeviceType>::evaluate_model(
     deepmd_compat::DeepSpin& model,
     const ModelKokkosStep& frame,
     const float* moment,
-    double* atomic_virial,
     const DP_CanonicalStep* step) {
   const auto& graph = this->compact_graph;
+  const auto& outputs = frame.outputs;
   const auto [halo, source_row_ptr, source_order] =
-      frame.partition.for_model(model, graph, atomic_virial != nullptr);
+      frame.partition.for_model(model, graph, outputs.atomic_virial);
   DP_CanonicalStep mapping{};
   if (!step) {
     graph.nodes.bind_types(mapping);
   }
   model.compute_canonical_graph_gpu(
-      frame.energy ? this->d_atom_energy.data() : nullptr,
+      outputs.energy ? this->d_atom_energy.data() : nullptr,
       step ? nullptr : this->d_out_force.data(),
       step ? nullptr : this->d_out_force_mag.data(),
-      frame.global_virial ? this->d_graph_virial.data() : nullptr,
-      atomic_virial, graph.d_model_type.data(), graph.d_source.data(),
-      DP_CANONICAL_INDEX32, graph.d_edge_vec.data(),
-      graph.d_destination_row_ptr.data(), source_row_ptr, source_order, moment,
+      outputs.global_virial ? this->d_graph_virial.data() : nullptr,
+      outputs.atomic_virial ? this->d_atom_virial.data() : nullptr,
+      graph.d_model_type.data(), graph.d_source.data(), DP_CANONICAL_INDEX32,
+      graph.d_edge_vec.data(), graph.d_destination_row_ptr.data(),
+      source_row_ptr, source_order, moment,
       halo ? static_cast<void*>(&this->world) : nullptr, halo,
       graph.nodes.owned, frame.rows, graph.edge_storage, frame.stream,
       step ? step : &mapping);

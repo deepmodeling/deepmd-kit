@@ -10,6 +10,10 @@
 
 namespace deepmd {
 
+// Section offsets start at zero and are nondecreasing. A center with a
+// negative physical type produces an all-padding row. Skip padding and
+// negative neighbor types before assigning slots.
+
 /// Format one frame in center order. CPU selection ranks squared distances
 /// from single-precision positions. The nloc and nall arguments are unused.
 template <typename FPTYPE>

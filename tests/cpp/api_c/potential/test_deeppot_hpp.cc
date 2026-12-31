@@ -44,6 +44,12 @@ TEST(DeepPotHpp, validates_frames_before_inference) {
   EXPECT_THROW(dp.compute_mixed_type(energy, force, virial, 2, coord,
                                      {0, 1, 0, 1, 0}, {}),
                deepmd_exception);
+  EXPECT_THROW(dp.compute(energy, force, force, coord, types, {}),
+               deepmd_exception);
+  auto input = coord;
+  EXPECT_THROW(dp.compute(energy, force, input, input, types, {}),
+               deepmd_exception);
+  EXPECT_EQ(input, coord);
   EXPECT_TRUE(energy.empty());
   EXPECT_TRUE(force.empty());
 
@@ -75,6 +81,8 @@ TEST(DeepPotHpp, frame_conditions) {
   deepmd_test::ExpectedRef file;
   file.load(DP_TEST_MODELS "/chg_spin.expected");
   deepmd_test::multiframe::check_conditions<float, float, deepmd_exception>(
+      dp, file);
+  deepmd_test::multiframe::check_conditions<double, double, deepmd_exception>(
       dp, file);
 }
 

@@ -11,7 +11,6 @@
 #include <torch/torch.h>
 
 #include <algorithm>
-#include <array>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -58,23 +57,15 @@ Layout make_layout(const GeometryLayout& geometry,
 }
 
 /// Reorder each packed spline row into blocks of six coefficient vectors,
-/// followed by the shared modes. Split the ordered scale and shift planes.
-PreparedTables prepare_tables(const float* table,
-                              const float* pair_film,
-                              const float* pair_mixing,
-                              const Layout& layout) {
-  PreparedTables prepared;
+/// followed by the shared modes.
+AlignedFloats prepare_spline(const float* table, const Layout& layout) {
   const int width = layout.table_width;
   const int block = layout.block;
-  const int padded = layout.padded_channels;
-  const int64_t pairs =
-      static_cast<int64_t>(layout.type_count) * layout.type_count;
-
-  prepared.spline.assign(
+  AlignedFloats spline(
       static_cast<size_t>(layout.spline_count) * layout.spline_stride, 0.0f);
   for (int64_t interval = 0; interval < layout.spline_count; ++interval) {
     const float* source = table + interval * 6 * width;
-    float* target = prepared.spline.data() + interval * layout.spline_stride;
+    float* target = spline.data() + interval * layout.spline_stride;
     for (int channel = 0; channel < layout.channels; ++channel) {
       const int group = channel / block;
       const int lane = channel % block;
@@ -96,10 +87,18 @@ PreparedTables prepare_tables(const float* table,
     }
   }
 
-  prepared.film.assign(static_cast<size_t>(pairs) * 2 * padded, 0.0f);
+  return spline;
+}
+
+/// Split the ordered scale and shift planes.
+AlignedFloats prepare_film(const float* pair_film, const Layout& layout) {
+  const int padded = layout.padded_channels;
+  const int64_t pairs =
+      static_cast<int64_t>(layout.type_count) * layout.type_count;
+  AlignedFloats film(static_cast<size_t>(pairs) * 2 * padded, 0.0f);
   for (int64_t pair = 0; pair < pairs; ++pair) {
     const float* source = pair_film + pair * layout.channels * 2;
-    float* scale = prepared.film.data() + pair * 2 * padded;
+    float* scale = film.data() + pair * 2 * padded;
     float* shift = scale + padded;
     for (int channel = 0; channel < layout.channels; ++channel) {
       scale[channel] = source[2 * channel];
@@ -107,21 +106,26 @@ PreparedTables prepare_tables(const float* table,
     }
   }
 
-  if (layout.modes > 0) {
-    prepared.mixing.assign(static_cast<size_t>(pairs) * layout.modes * padded,
-                           0.0f);
-    for (int64_t pair = 0; pair < pairs; ++pair) {
-      const float* source = pair_mixing + pair * layout.channels * layout.modes;
-      float* target = prepared.mixing.data() + pair * layout.modes * padded;
-      for (int channel = 0; channel < layout.channels; ++channel) {
-        for (int mode = 0; mode < layout.modes; ++mode) {
-          target[mode * padded + channel] =
-              source[channel * layout.modes + mode];
-        }
+  return film;
+}
+
+/// Transpose the ordered mode weights to contiguous channel rows.
+AlignedFloats prepare_mixing(const float* pair_mixing, const Layout& layout) {
+  const int padded = layout.padded_channels;
+  const int64_t pairs =
+      static_cast<int64_t>(layout.type_count) * layout.type_count;
+  AlignedFloats mixing(static_cast<size_t>(pairs) * layout.modes * padded,
+                       0.0f);
+  for (int64_t pair = 0; pair < pairs; ++pair) {
+    const float* source = pair_mixing + pair * layout.channels * layout.modes;
+    float* target = mixing.data() + pair * layout.modes * padded;
+    for (int channel = 0; channel < layout.channels; ++channel) {
+      for (int mode = 0; mode < layout.modes; ++mode) {
+        target[mode * padded + channel] = source[channel * layout.modes + mode];
       }
     }
   }
-  return prepared;
+  return mixing;
 }
 
 /// Resolve the kernels of the running CPU.
@@ -139,65 +143,80 @@ Kernels resolve_kernels(int lmax, bool has_modes, bool bridged) {
   return scalar::kernels(lmax, has_modes, bridged);
 }
 
-/// A prepared table is bound to the source storage, view address, mutation
-/// version and packing dimensions. Inference tensors have no version counter
-/// and represent immutable snapshots replaced by rebinding storage.
-/// Strong tensor references keep the identities alive. Each scan retains
-/// shared ownership of its tables across concurrent cache eviction.
+using PackedTable = std::shared_ptr<const AlignedFloats>;
+
+struct PreparedTables {
+  PackedTable spline;
+  PackedTable film;
+  PackedTable mixing;
+};
+
+/// A change of charge state replaces the ordered pair tables but leaves
+/// the radial coefficients intact. Each table therefore tracks its own
+/// storage, view, mutation version and packing dimensions. Inference tensors
+/// have no version counter and represent immutable snapshots.
 class TableCache {
  public:
-  std::shared_ptr<const PreparedTables> get(const torch::Tensor& table,
-                                            const torch::Tensor& pair_film,
-                                            const torch::Tensor& pair_mixing,
-                                            const Layout& layout) {
-    const bool has_modes = layout.modes != 0;
-    const Key key{identify(table),
-                  identify(pair_film),
-                  has_modes ? identify(pair_mixing) : Identity{},
-                  layout.block,
-                  layout.spline_count,
-                  layout.channels,
-                  layout.modes,
-                  layout.type_count};
+  PreparedTables get(const torch::Tensor& table,
+                     const torch::Tensor& pair_film,
+                     const torch::Tensor& pair_mixing,
+                     const Layout& layout) {
     std::lock_guard<std::mutex> guard(mutex_);
-    for (const Entry& entry : entries_) {
-      if (entry.key == key) {
-        return entry.tables;
-      }
-    }
-    Entry entry{
-        key, {table, pair_film, has_modes ? pair_mixing : torch::Tensor{}}, {}};
-    entry.tables = std::make_shared<const PreparedTables>(prepare_tables(
-        table.const_data_ptr<float>(), pair_film.const_data_ptr<float>(),
-        layout.modes > 0 ? pair_mixing.const_data_ptr<float>() : nullptr,
-        layout));
-    // Bound the number of models retained in a long-running process.
-    if (entries_.size() >= kCapacity) {
-      entries_.erase(entries_.begin());
-    }
-    entries_.push_back(std::move(entry));
-    return entries_.back().tables;
+    return {pack(splines_, table, layout, prepare_spline),
+            pack(films_, pair_film, layout, prepare_film),
+            pack(mixing_, pair_mixing, layout, prepare_mixing)};
   }
 
  private:
-  static constexpr size_t kCapacity = 8;
-
-  using Identity = std::tuple<const void*, const void*, int64_t>;
-  using Key = std::tuple<Identity, Identity, Identity, int, int, int, int, int>;
-
-  static Identity identify(const torch::Tensor& tensor) {
-    return {tensor.storage().unsafeGetStorageImpl(), tensor.const_data_ptr(),
-            tensor.is_inference() ? -1 : tensor._version()};
-  }
-
+  // A weak reference preserves the storage identity without retaining the
+  // caller's data. Scans own their packed copies across concurrent eviction.
   struct Entry {
-    Key key;
-    std::array<torch::Tensor, 3> retained;
-    std::shared_ptr<const PreparedTables> tables;
+    c10::weak_intrusive_ptr<c10::StorageImpl> storage;
+    int64_t version;
+    std::tuple<const float*, int64_t, int, int, int> view;
+    PackedTable packed;
   };
 
+  static PackedTable pack(std::vector<Entry>& cache,
+                          const torch::Tensor& tensor,
+                          const Layout& layout,
+                          AlignedFloats (*prepare)(const float*,
+                                                   const Layout&)) {
+    constexpr size_t kCapacity = 8;
+    auto storage = tensor.storage().getWeakStorageImpl();
+    const int64_t version = tensor.is_inference() ? -1 : tensor._version();
+    cache.erase(std::remove_if(cache.begin(), cache.end(),
+                               [&](const Entry& entry) {
+                                 return entry.storage.expired() ||
+                                        (entry.storage == storage &&
+                                         entry.version != version);
+                               }),
+                cache.end());
+    if (tensor.numel() == 0) {
+      return nullptr;
+    }
+    // The validated element count fixes the number of intervals or ordered
+    // pairs once the channel and mode widths are known.
+    const auto* data = tensor.const_data_ptr<float>();
+    const auto view = std::make_tuple(data, tensor.numel(), layout.block,
+                                      layout.channels, layout.modes);
+    for (const Entry& entry : cache) {
+      if (entry.storage == storage && entry.view == view) {
+        return entry.packed;
+      }
+    }
+    auto packed = std::make_shared<const AlignedFloats>(prepare(data, layout));
+    if (cache.size() >= kCapacity) {
+      cache.erase(cache.begin());
+    }
+    cache.push_back({std::move(storage), version, view, packed});
+    return packed;
+  }
+
   std::mutex mutex_;
-  std::vector<Entry> entries_;
+  std::vector<Entry> splines_;
+  std::vector<Entry> films_;
+  std::vector<Entry> mixing_;
 };
 
 TableCache& table_cache() {
@@ -206,13 +225,13 @@ TableCache& table_cache() {
 }
 
 /// Own every contiguous buffer borrowed by the scan, including copies made
-/// for strided model tensors. The cache owns the source tables separately.
+/// for strided model tensors and the packed tables selected for this scan.
 struct Inputs {
   torch::Tensor edge_vec;
   Payload model;
   Layout layout;
   Kernels kernels;
-  std::shared_ptr<const PreparedTables> tables;
+  PreparedTables tables;
 
   Arguments arguments() const {
     Arguments args{};
@@ -227,7 +246,9 @@ struct Inputs {
     }
     args.row_ptr = model.destination_row_ptr.const_data_ptr<int64_t>();
     args.atype = model.atype.const_data_ptr<int64_t>();
-    args.tables = tables.get();
+    args.spline = tables.spline->data();
+    args.film = tables.film->data();
+    args.mixing = tables.mixing ? tables.mixing->data() : nullptr;
     args.type_embedding = model.type_embedding.const_data_ptr<float>();
     args.readout = model.readout_matrices.const_data_ptr<float>();
     args.coupling_meta = model.coupling_meta.const_data_ptr<int32_t>();
@@ -313,13 +334,14 @@ Inputs build_inputs(const char* op,
           kernels, std::move(tables)};
 }
 
-/// Run one scan over the whole node axis with a balanced edge partition.
+/// The forward evaluates a readout even on isolated nodes. The backward
+/// emits only edge derivatives and skips empty rows.
 void run_scan(ScanFunction scan,
               const Arguments& arguments,
-              const Layout& layout) {
+              const Layout& layout,
+              int64_t row_cost) {
   const int64_t nodes = arguments.node_count;
   const int threads = std::min<int64_t>(nodes, at::get_num_threads());
-  // Isolated atoms still require the invariant readout.
   if (threads <= 1 || arguments.row_ptr[nodes] == 0) {
     at::parallel_for(0, nodes, 1, [&](int64_t begin, int64_t end) {
       scan(arguments, layout, begin, end);
@@ -327,7 +349,7 @@ void run_scan(ScanFunction scan,
     return;
   }
   const auto ranges =
-      deepmd_cpu::balanced_ranges(arguments.row_ptr, nodes, threads);
+      deepmd_cpu::balanced_ranges(arguments.row_ptr, nodes, threads, row_cost);
   at::parallel_for(0, static_cast<int64_t>(ranges.size()), 1,
                    [&](int64_t begin, int64_t end) {
                      for (int64_t part = begin; part < end; ++part) {
@@ -416,7 +438,10 @@ std::tuple<torch::Tensor, torch::Tensor> forward(
       torch::zeros({arguments.node_count, layout.state_stride}, options);
   arguments.descriptor = descriptor.data_ptr<float>();
   arguments.state_out = state.data_ptr<float>();
-  run_scan(inputs.kernels.forward, arguments, layout);
+  // The fixed normalization and invariant readout cost roughly a dozen
+  // edge evaluations per row, including rows with no neighbors.
+  constexpr int64_t kReadoutCost = 12;
+  run_scan(inputs.kernels.forward, arguments, layout, kReadoutCost);
   return {descriptor, state};
 }
 
@@ -563,7 +588,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> backward(
       });
     }
   }
-  run_scan(inputs.kernels.backward, arguments, layout);
+  if (covered > 0) {
+    run_scan(inputs.kernels.backward, arguments, layout, 0);
+  }
   return {edge_gradient.to(edge_vec.scalar_type()), absent, absent.clone(),
           pair_energy};
 }

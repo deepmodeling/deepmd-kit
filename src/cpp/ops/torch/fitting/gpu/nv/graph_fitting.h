@@ -58,6 +58,8 @@ struct FittingParameters {
   const float* b_head = nullptr;
   FittingBias bias_atom_e{};
   c10::SmallVector<Layer, kFusedLayers> layers;
+  // A contiguous slice of a parameter bucket can start between float4s.
+  std::vector<torch::Tensor> aligned_copies;
 };
 
 }  // namespace deepmd

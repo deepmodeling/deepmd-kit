@@ -131,6 +131,7 @@ TEST_F(DeepPotCTest, FrameAndAtomParameters) {
   ASSERT_NO_FATAL_FAILURE(load(DP_TEST_MODELS "/fparam_aparam.pt2"));
   const auto ref = fparam_reference();
   EXPECT_EQ(DP_DeepPotGetDimFParam(dp), 1);
+  EXPECT_FALSE(DP_DeepPotUsesFP32FParam(dp));
   EXPECT_EQ(DP_DeepPotGetDimAParam(dp), 1);
   EXPECT_FALSE(DP_DeepPotIsAParamNAll(dp));
   EXPECT_FALSE(DP_DeepPotHasDefaultFParam(dp));

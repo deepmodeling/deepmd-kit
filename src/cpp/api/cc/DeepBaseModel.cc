@@ -3,6 +3,7 @@
 
 #include <numeric>
 
+#include "DomainFailure.h"
 #include "ensemble_statistics.h"
 
 using namespace deepmd;
@@ -67,6 +68,11 @@ DeepBaseModelDevi& DeepBaseModelDevi::operator=(const DeepBaseModelDevi&) =
     default;
 
 DeepBaseModelDevi::~DeepBaseModelDevi() = default;
+
+void DeepBaseModelDevi::reject_input(const InputNlist& list,
+                                     std::size_t submitted) const {
+  detail::DomainFailure{list, false}.report(*this, submitted);
+}
 
 template <typename VALUETYPE>
 void DeepBaseModelDevi::compute_avg(VALUETYPE& dener,

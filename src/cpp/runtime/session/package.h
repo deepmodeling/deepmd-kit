@@ -4,6 +4,7 @@
 #include <c10/core/DeviceGuard.h>
 #include <torch/torch.h>
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -78,10 +79,13 @@ class ModelPackage {
   // Virtual sites occupy a second type block. Device and host assembly use
   // the same table, with a final sentinel row and column for padding.
   std::vector<int> load_pair_keep_table(at::Tensor& table) const {
-    const auto pairs = metadata.value("pair_exclude_types",
-                                      std::vector<std::pair<int, int>>{});
     const int blocks = program.spin_scheme == SpinScheme::Virtual ? 2 : 1;
-    auto host = buildPairExcludeTable(blocks * program.ntypes, pairs);
+    if (program.ntypes > std::numeric_limits<int>::max() / blocks) {
+      throw deepmd_exception("Virtual site types exceed the int index range.");
+    }
+    const int ntypes = blocks * program.ntypes;
+    auto host =
+        buildPairExcludeTable(ntypes, read_pair_exclusions(metadata, ntypes));
     if (!host.empty()) {
       table = torch::tensor(host, torch::kInt32).to(device_);
     }

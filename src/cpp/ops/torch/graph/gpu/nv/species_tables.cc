@@ -5,10 +5,10 @@
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAGuard.h>
 
-#include <algorithm>
-#include <functional>
 #include <limits>
 #include <utility>
+
+#include "../../node_type_summary.h"
 
 namespace deepmd {
 namespace {
@@ -60,11 +60,8 @@ SpeciesTables::SpeciesTables(const std::vector<Index>& types,
                              Index real_types,
                              at::Device device)
     : size_(types.size()), real_types_(real_types), device_(device) {
-  const auto invalid = std::adjacent_find(types.begin(), types.end(),
-                                          std::greater_equal<Index>());
   TORCH_CHECK(real_types < std::numeric_limits<Index>::max() &&
-                  types.front() >= 0 && types.back() < real_types &&
-                  invalid == types.end(),
+                  valid_mapped_types(types.data(), size_, real_types),
               "Expected sorted, unique model types in [0, ", real_types, ")");
   if (size_ == real_types) {
     return;

@@ -164,50 +164,58 @@ inline cudaError_t configure_kernel_smem(
   return status;
 }
 
-/// Configure dynamic shared memory (if supported by device opt-in limit) and
-/// return cached active blocks per SM (0 if dynamic SMEM exceeds device limit
-/// or cannot be configured).
-template <typename KernelT>
-inline int configure_kernel_smem_and_occupancy(KernelT kernel,
-                                               int threads,
-                                               size_t dynamic_smem_bytes) {
-  static std::mutex mutex;
-  static std::map<std::tuple<int, const void*, int, size_t>, int> cache;
-  int dev = 0;
-  workspace::check_cuda(cudaGetDevice(&dev));
-  const void* kptr = reinterpret_cast<const void*>(kernel);
-  const auto key = std::make_tuple(dev, kptr, threads, dynamic_smem_bytes);
-  const std::lock_guard<std::mutex> lock(mutex);
-  const auto it = cache.find(key);
-  if (it != cache.end()) {
-    return it->second;
-  }
+// A zero result indicates an unsupported launch configuration.
+inline int query_resident_blocks(const void* kptr,
+                                 int threads,
+                                 size_t dynamic_smem_bytes) {
   const DeviceCaps& caps = current_device_caps();
   cudaFuncAttributes attrs{};
   if (!cuda_query_supported(cudaFuncGetAttributes(&attrs, kptr))) {
-    cache.emplace(key, 0);
     return 0;
   }
   if (attrs.sharedSizeBytes + dynamic_smem_bytes >
       static_cast<size_t>(caps.max_smem_optin)) {
-    cache.emplace(key, 0);
     return 0;
   }
   if (dynamic_smem_bytes > 0 &&
       attrs.sharedSizeBytes + dynamic_smem_bytes > 49152 &&
       !cuda_query_supported(configure_kernel_smem(
           kptr, dynamic_smem_bytes, cudaSharedmemCarveoutMaxShared))) {
-    cache.emplace(key, 0);
     return 0;
   }
   int active_blocks = 0;
   if (!cuda_query_supported(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
           &active_blocks, kptr, threads, dynamic_smem_bytes))) {
-    cache.emplace(key, 0);
     return 0;
   }
-  cache.emplace(key, active_blocks);
-  return active_blocks;
+  return caps.sm_count * active_blocks;
+}
+
+// Device-wide block capacity for one wave. Preserve zero occupancy so that
+// each launcher can reject an unavailable kernel before computing its grid.
+template <typename Kernel>
+inline int resident_blocks(Kernel kernel,
+                           int threads,
+                           size_t dynamic_smem_bytes) {
+  using Key = std::tuple<int, const void*, int, size_t>;
+  static std::mutex mutex;
+  static std::map<Key, int> cache;
+  thread_local std::map<Key, int> local;
+  int device = 0;
+  workspace::check_cuda(cudaGetDevice(&device));
+  const void* kptr = reinterpret_cast<const void*>(kernel);
+  const Key key{device, kptr, threads, dynamic_smem_bytes};
+  if (const auto hit = local.find(key); hit != local.end()) {
+    return hit->second;
+  }
+  const std::lock_guard<std::mutex> lock(mutex);
+  auto it = cache.find(key);
+  if (it == cache.end()) {
+    const int blocks = query_resident_blocks(kptr, threads, dynamic_smem_bytes);
+    it = cache.emplace(key, blocks).first;
+  }
+  local.emplace(*it);
+  return it->second;
 }
 
 inline double fp32_ridge() { return current_device_caps().fp32_ridge; }

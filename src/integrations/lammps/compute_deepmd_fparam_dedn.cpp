@@ -8,10 +8,8 @@
 
 #include "error.h"
 #include "force.h"
-#include "input.h"
 #include "pair_deepmd.h"
 #include "update.h"
-#include "variable.h"
 
 using namespace LAMMPS_NS;
 
@@ -48,13 +46,13 @@ ComputeDeepmdFparamDedn::ComputeDeepmdFparamDedn(LAMMPS* lmp,
       invalid_source();
     }
   }
+  using Kind = ParameterReference::Kind;
   if (token[0] == 'v') {
-    source = source_id;
+    source = ParameterReference{Kind::Variable, source_id};
   } else {
     if (token[0] == 'c' && source_id == id) {
       error->all(FLERR, "compute deepmd/fparam/dedn cannot reference itself.");
     }
-    using Kind = ParameterReference::Kind;
     source = ParameterReference{token[0] == 'c' ? Kind::Compute : Kind::Fix,
                                 source_id, column};
   }
@@ -87,25 +85,6 @@ void ComputeDeepmdFparamDedn::init() {
   }
 }
 
-double ComputeDeepmdFparamDedn::get_source_value() {
-  if (const auto* var = std::get_if<std::string>(&source)) {
-    const int ivar = input->variable->find(var->c_str());
-    if (ivar < 0) {
-      error->all(FLERR, "Variable source not found: " + *var);
-    }
-    if (!input->variable->equalstyle(ivar)) {
-      error->all(FLERR,
-                 "Variable source '" + *var +
-                     "' for compute deepmd/fparam/dedn must be an equal-style "
-                     "variable.");
-    }
-    return input->variable->compute_equal(ivar);
-  }
-  double value;
-  std::get<ParameterReference>(source).read_frame(lmp, &value, 1);
-  return value;
-}
-
 double ComputeDeepmdFparamDedn::compute_scalar() {
   if (!pair || pair != force->pair) {
     error->all(FLERR,
@@ -122,17 +101,7 @@ double ComputeDeepmdFparamDedn::compute_scalar() {
     ~Reset() { active = false; }
   } reset{evaluating};
   evaluating = true;
-  const double value = get_source_value();
-  const double upper = value + delta;
-  const double lower = value - delta;
-  const double width = upper - lower;
-  if (!(lower < value && value < upper && std::isfinite(width))) {
-    error->all(FLERR,
-               "compute deepmd/fparam/dedn requires distinct finite "
-               "perturbations on both sides of the source. Check the "
-               "source and adjust delta.");
-  }
-  double local = pair->fparam_energy_difference(upper, lower) / width;
+  double local = pair->fparam_derivative(source, delta);
   MPI_Allreduce(&local, &scalar, 1, MPI_DOUBLE, MPI_SUM, world);
   invoked_scalar = update->ntimestep;
   return scalar;

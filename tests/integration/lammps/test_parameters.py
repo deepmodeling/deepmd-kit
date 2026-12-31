@@ -198,6 +198,34 @@ def test_parameter_source_lookup(
     )
 
 
+@pytest.mark.parametrize(
+    ("integrator", "source"), [("verlet", "c_mean[1]"), ("respa 2 2", "v_source")]
+)
+def test_dedn_refreshes_compute(lmp: Lammps, integrator: str, source: str) -> None:
+    """A vector used only by dedn must follow the current step on extract."""
+    lmp.commands_list(
+        [
+            f"run_style {integrator}",
+            f"pair_style deepmd {pt2_file} fparam 0.5 aparam 0.25",
+            "pair_coeff * *",
+            "velocity all set 0.5 0 0 units box",
+            "compute mean all reduce ave vx vy",
+            "variable source equal c_mean[1]",
+            f"compute dedn all deepmd/fparam/dedn {source} 0.01",
+            "variable avg equal vcm(all,x)",
+            "compute explicit all deepmd/fparam/dedn v_avg 0.01",
+            "run 0",
+        ]
+    )
+    initial = lmp.extract_compute("dedn", 0, 0)
+    lmp.command("velocity all set 1.0 0 0 units box")
+    lmp.command("reset_timestep 1")
+    actual = lmp.extract_compute("dedn", 0, 0)
+    expected = lmp.extract_compute("explicit", 0, 0)
+    assert initial != pytest.approx(expected)
+    assert actual == pytest.approx(expected)
+
+
 def test_compute_sources_match_explicit_parameters(
     lmp: Lammps, reference_eval: Callable[..., tuple[np.ndarray, ...]]
 ) -> None:

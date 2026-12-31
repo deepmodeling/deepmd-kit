@@ -276,6 +276,12 @@ Tensor border_op(const Tensor& sendlist,
         prepare_host(plan, sendlist, sendproc, recvproc, sendnum, recvnum,
                      nlocal.item<Count>(), nghost.item<Count>(), rows.size(0),
                      Reverse);
+        // Ranks without transfers still join the vote and final barrier.
+        // A self swap has no packet capacity but does write ghost rows.
+        if (!plan.capacity() && plan.owned == plan.nodes) {
+          packed = rows.clone(at::MemoryFormat::Contiguous);
+          return;
+        }
         packed = rows.to(device, rows.scalar_type(), false, true,
                          at::MemoryFormat::Contiguous);
         if (rows.size(1)) {
@@ -411,18 +417,6 @@ c10::cuda::CUDAStream border_stream(const Tensor& swaps) {
 }
 #endif
 
-bool border_waits_on_host(const Tensor& swaps, const Tensor& communicator) {
-  if (auto* plan = prepared(swaps)) {
-#ifdef DEEPMD_HAS_NCCL
-    if (plan->use_nccl) {
-      return false;
-    }
-#endif
-    return plan->capacity() != 0;
-  }
-  return communicator_address(communicator, "border_exchange") != 0;
-}
-
 bool border_uses_nccl(const Tensor& swaps) {
 #ifdef DEEPMD_HAS_NCCL
   const auto* plan = prepared(swaps);
@@ -473,14 +467,6 @@ bool border_sum(const Tensor& swaps,
   }
 #endif
   return false;
-}
-
-void border_exchange(BorderRows<float> rows,
-                     const Tensor& send_nodes,
-                     const Tensor& swaps,
-                     const Tensor& communicator,
-                     bool reverse) {
-  execute(rows, send_nodes, swaps, communicator, reverse);
 }
 
 bool border_can_overlap(const Tensor& swaps) {
@@ -537,12 +523,21 @@ torch::Tensor border_exchange_op(const torch::Tensor& rows,
   return refreshed;
 }
 
+// The raw packet kernels bypass the dispatcher's in-place bookkeeping.
+// Mark each inference output before any reverse transfer can modify it.
+void mark_accumulation(const Tensor& rows) {
+  TORCH_CHECK(!at::GradMode::is_enabled() || !rows.requires_grad(),
+              "border_accumulate_ requires inference or detached inputs");
+  rows.unsafeGetTensorImpl()->bump_version();
+}
+
 /// Fold a physical quantity in place. The caller consumes only owned rows.
 void border_accumulate_op(const Tensor& rows,
                           const Tensor& send_nodes,
                           const Tensor& swaps,
                           const Tensor& communicator) {
   plan_rows(rows, send_nodes, swaps, communicator, "border_accumulate_");
+  mark_accumulation(rows);
   execute(rows, send_nodes, swaps, communicator, true);
 }
 
@@ -560,6 +555,8 @@ void border_accumulate_fields(const Tensor& force,
                   force.scalar_type() == at::kDouble &&
                   magnetic.scalar_type() == at::kDouble,
               "Expected two contiguous FP64 force fields with shape (N, 3)");
+  mark_accumulation(force);
+  mark_accumulation(magnetic);
   const BorderRows<double> rows{
       {{force.data_ptr<double>(), 3}, {magnetic.data_ptr<double>(), 3}}};
   execute(rows, send_nodes, swaps, communicator, true);

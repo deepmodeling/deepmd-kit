@@ -3,6 +3,8 @@
  * @file
  * @brief C++11 interface to libdeepmd_c.
  *
+ * Use this header with the matching libdeepmd_c. External neighbor lists
+ * require C API version 34 or later to report input errors to other ranks.
  * Call init before querying or evaluating a default-constructed model.
  * A failed initialization may be retried. Further calls after success
  * are ignored for potentials, spin models and ensembles. DeepTensor
@@ -16,6 +18,8 @@
  * A successful operation on an initialized handle clears the diagnostic
  * from a failed operation. Serialize each host call across all copies
  * and views of a handle. Use separate handles for concurrent host calls.
+ * Store each result in a distinct object, separate from all inputs. Keep
+ * scalar outputs outside the storage of vectors passed to the same call.
  */
 
 #pragma once
@@ -23,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -91,6 +96,19 @@ struct EnergyAPI<float> {
   static constexpr auto spins_list = DP_DeepSpinModelDeviComputeNListf3;
 };
 
+// Resizing one output must not invalidate a borrowed input or the address
+// of another output. Compare vector objects, including empty vectors.
+inline void check_outputs(std::initializer_list<const void*> outputs,
+                          std::initializer_list<const void*> inputs) {
+  for (auto it = outputs.begin(); it != outputs.end(); ++it) {
+    if (*it && (std::find(outputs.begin(), it, *it) != it ||
+                std::find(inputs.begin(), inputs.end(), *it) != inputs.end())) {
+      throw deepmd_exception(
+          "Use distinct output vectors and keep them separate from inputs.");
+    }
+  }
+}
+
 inline double* energy_pointer(std::vector<double>& vec, size_t nframes) {
   vec.resize(nframes);
   return vec.data();
@@ -129,19 +147,19 @@ struct EnergyOutputs {
   T* atomic_virial;
 
   template <class Energy>
-  EnergyOutputs(size_t frames,
-                size_t atoms,
-                Energy& e,
-                std::vector<T>& f,
-                std::vector<T>& v,
-                AtomicOutputs<T> atomic,
-                std::vector<T>* fm = nullptr)
-      : energy(energy_pointer(e, frames)),
-        force(output_buffer(&f, frames * atoms * 3, empty)),
-        magnetic(output_buffer(fm, frames * atoms * 3, empty)),
-        virial(output_buffer(&v, frames * 9, empty)),
-        atomic_energy(output_buffer(atomic.energy, frames * atoms, empty)),
-        atomic_virial(output_buffer(atomic.virial, frames * atoms * 9, empty)) {
+  void resize(size_t frames,
+              size_t atoms,
+              Energy& e,
+              std::vector<T>& f,
+              std::vector<T>& v,
+              AtomicOutputs<T> atomic,
+              std::vector<T>* fm = nullptr) {
+    energy = energy_pointer(e, frames);
+    force = output_buffer(&f, frames * atoms * 3, empty);
+    magnetic = output_buffer(fm, frames * atoms * 3, empty);
+    virial = output_buffer(&v, frames * 9, empty);
+    atomic_energy = output_buffer(atomic.energy, frames * atoms, empty);
+    atomic_virial = output_buffer(atomic.virial, frames * atoms * 9, empty);
   }
 };
 
@@ -152,18 +170,15 @@ struct EnsembleOutputs {
   std::vector<T> force, magnetic, virial, atomic_energy, atomic_virial;
   EnergyOutputs<T> buffers;
 
-  EnsembleOutputs(size_t models,
-                  size_t atoms,
-                  AtomicOutputs<std::vector<T>> atomic,
-                  bool spin)
-      : buffers(models,
-                atoms,
-                energy,
-                force,
-                virial,
-                {atomic.energy ? &atomic_energy : nullptr,
-                 atomic.virial ? &atomic_virial : nullptr},
-                spin ? &magnetic : nullptr) {}
+  void resize(size_t models,
+              size_t atoms,
+              AtomicOutputs<std::vector<T>> atomic,
+              bool spin) {
+    buffers.resize(models, atoms, energy, force, virial,
+                   {atomic.energy ? &atomic_energy : nullptr,
+                    atomic.virial ? &atomic_virial : nullptr},
+                   spin ? &magnetic : nullptr);
+  }
 
   // Each field is contiguous in the C API, with the model axis first.
   void split(Rows& rows, const std::vector<T>& flat) const {
@@ -412,7 +427,8 @@ struct InputNlist {
   int* numneigh;
   /// Neighbor indices per row.
   int** firstneigh;
-  /// Extract indices as firstneigh[row][k] & mask.
+  /// Skip entries equal to -1. Decode other entries as firstneigh[row][k] &
+  /// mask.
   void set_mask(int mask) { DP_NlistSetMask(nl, mask); }
   /// Borrow each input atom's local owner index, including ghost rows.
   void set_mapping(int* mapping) { DP_NlistSetMapping(nl, mapping); }
@@ -517,6 +533,12 @@ struct FrameParameters {
             charge_spin, layout.condition, frames, condition_storage)) {}
 };
 
+// An invalid vector cannot be presented as a complete array to the C API.
+// Report a rejected partition before peers enter the model exchange.
+extern "C" void deepmd_reject_domain(void* base,
+                                     int ensemble,
+                                     const DP_Nlist* list) noexcept;
+
 // Both the typed compute handle and its borrowed base view belong to this
 // state. Assignment through a base reference also transfers the input layout.
 template <class Base>
@@ -541,6 +563,40 @@ class ModelParameters {
       throw deepmd_exception("The assigned model has a different type.");
     }
     return static_cast<Handle*>(owner_.get());
+  }
+
+  // Only the local preparation phase can reject the partition here.
+  // The subsequent C call performs its own collective validation.
+  template <class T, class Resize>
+  FrameParameters<T> single_frame(const InputNlist* list,
+                                  int nghost,
+                                  size_t atoms,
+                                  const std::vector<T>& coord,
+                                  const std::vector<T>& box,
+                                  const std::vector<T>& fparam,
+                                  const std::vector<T>& aparam,
+                                  const std::vector<T>& charge_spin,
+                                  std::initializer_list<const void*> outputs,
+                                  Resize resize,
+                                  const std::vector<T>* spin = nullptr) const {
+    try {
+      single_frame_atoms(coord.size(), atoms, box.size(), nghost);
+      if (spin) {
+        checked_spin(*spin, coord.size());
+      }
+      check_outputs(outputs,
+                    {&coord, &box, &fparam, &aparam, &charge_spin, spin});
+      FrameParameters<T> params(layout, 1, atoms, nghost, fparam, aparam,
+                                charge_spin);
+      resize();
+      return params;
+    } catch (const std::exception&) {
+      if (list) {
+        deepmd_reject_domain(
+            base(), std::is_same<Base, DP_DeepBaseModelDevi>::value, list->nl);
+      }
+      throw;
+    }
   }
 
   bool initialized() const {
@@ -856,6 +912,15 @@ class DeepPot : public DeepBaseModel {
     return result;
   }
 
+  /// Return true if the compiled model receives frame parameters in FP32.
+  /// Models without frame parameters return false.
+  bool uses_fp32_fparam() const {
+    auto* dp = handle<DP_DeepPot>();
+    const bool result = DP_DeepPotUsesFP32FParam(dp);
+    detail::check_status(DP_DeepPotCheckOK(dp));
+    return result;
+  }
+
   /// Return true if ordinary GPU edge vectors must use FP32.
   bool uses_fp32_edge_vectors() const {
     auto* dp = handle<DP_DeepPot>();
@@ -918,8 +983,11 @@ class DeepPot : public DeepBaseModel {
     const int nframes = detail::frame_count(coord.size(), natoms, box.size());
     const detail::FrameParameters<VALUETYPE> params(
         layout, nframes, natoms, 0, fparam, aparam, charge_spin);
-    detail::EnergyOutputs<VALUETYPE> out(nframes, natoms, ener, force, virial,
-                                         atomic);
+    detail::check_outputs(
+        {&ener, &force, &virial, atomic.energy, atomic.virial},
+        {&coord, &box, &fparam, &aparam, &charge_spin});
+    detail::EnergyOutputs<VALUETYPE> out;
+    out.resize(nframes, natoms, ener, force, virial, atomic);
     detail::EnergyAPI<VALUETYPE>::potential(
         dp, nframes, natoms, coord.data(), atype.data(),
         box.empty() ? nullptr : box.data(), params.frame, params.atom,
@@ -980,12 +1048,12 @@ class DeepPot : public DeepBaseModel {
                const std::vector<VALUETYPE>& charge_spin = {}) {
     auto* dp = handle<DP_DeepPot>();
     constexpr int nframes = 1;
-    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
-                                                     box.size(), nghost);
-    const detail::FrameParameters<VALUETYPE> params(
-        layout, nframes, natoms, nghost, fparam, aparam, charge_spin);
-    detail::EnergyOutputs<VALUETYPE> out(nframes, natoms, ener, force, virial,
-                                         atomic);
+    const auto natoms = atype.size();
+    detail::EnergyOutputs<VALUETYPE> out;
+    const auto params = single_frame(
+        &lmp_list, nghost, natoms, coord, box, fparam, aparam, charge_spin,
+        {&ener, &force, &virial, atomic.energy, atomic.virial},
+        [&] { out.resize(nframes, natoms, ener, force, virial, atomic); });
     detail::EnergyAPI<VALUETYPE>::potential_list(
         dp, nframes, natoms, coord.data(), atype.data(),
         box.empty() ? nullptr : box.data(), nghost, lmp_list.nl, ago,
@@ -1042,8 +1110,11 @@ class DeepPot : public DeepBaseModel {
                                                    atype.size(), box.size());
     const detail::FrameParameters<VALUETYPE> params(layout, nframes, natoms, 0,
                                                     fparam, aparam);
-    detail::EnergyOutputs<VALUETYPE> out(nframes, natoms, ener, force, virial,
-                                         atomic);
+    detail::check_outputs(
+        {&ener, &force, &virial, atomic.energy, atomic.virial},
+        {&coord, &box, &fparam, &aparam});
+    detail::EnergyOutputs<VALUETYPE> out;
+    out.resize(nframes, natoms, ener, force, virial, atomic);
     detail::EnergyAPI<VALUETYPE>::mixed(
         dp, nframes, natoms, coord.data(), atype.data(),
         box.empty() ? nullptr : box.data(), params.frame, params.atom,
@@ -1232,8 +1303,11 @@ class DeepSpin : public DeepBaseModel {
     const auto* moments = detail::checked_spin(spin, coord.size());
     const detail::FrameParameters<VALUETYPE> params(
         layout, nframes, natoms, 0, fparam, aparam, charge_spin);
-    detail::EnergyOutputs<VALUETYPE> out(nframes, natoms, ener, force, virial,
-                                         atomic, &force_mag);
+    detail::check_outputs(
+        {&ener, &force, &virial, &force_mag, atomic.energy, atomic.virial},
+        {&coord, &box, &fparam, &aparam, &charge_spin, &spin});
+    detail::EnergyOutputs<VALUETYPE> out;
+    out.resize(nframes, natoms, ener, force, virial, atomic, &force_mag);
     detail::EnergyAPI<VALUETYPE>::spin(
         dp, nframes, natoms, coord.data(), moments, atype.data(),
         box.empty() ? nullptr : box.data(), params.frame, params.atom,
@@ -1302,15 +1376,17 @@ class DeepSpin : public DeepBaseModel {
                const std::vector<VALUETYPE>& charge_spin = {}) {
     auto* dp = handle<DP_DeepSpin>();
     constexpr int nframes = 1;
-    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
-                                                     box.size(), nghost);
-    const auto* moments = detail::checked_spin(spin, coord.size());
-    const detail::FrameParameters<VALUETYPE> params(
-        layout, nframes, natoms, nghost, fparam, aparam, charge_spin);
-    detail::EnergyOutputs<VALUETYPE> out(nframes, natoms, ener, force, virial,
-                                         atomic, &force_mag);
+    const auto natoms = atype.size();
+    detail::EnergyOutputs<VALUETYPE> out;
+    const auto params = single_frame(
+        &lmp_list, nghost, natoms, coord, box, fparam, aparam, charge_spin,
+        {&ener, &force, &virial, &force_mag, atomic.energy, atomic.virial},
+        [&] {
+          out.resize(nframes, natoms, ener, force, virial, atomic, &force_mag);
+        },
+        &spin);
     detail::EnergyAPI<VALUETYPE>::spin_list(
-        dp, nframes, natoms, coord.data(), moments, atype.data(),
+        dp, nframes, natoms, coord.data(), spin.data(), atype.data(),
         box.empty() ? nullptr : box.data(), nghost, lmp_list.nl, ago,
         params.frame, params.atom, params.condition, out.energy, out.force,
         out.magnetic, out.virial, out.atomic_energy, out.atomic_virial);
@@ -1540,12 +1616,13 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
                 const std::vector<T>& aparam,
                 const std::vector<T>& charge_spin) {
     auto* dp = handle<DP_DeepPotModelDevi>();
-    const auto atoms = detail::single_frame_atoms(coord.size(), types.size(),
-                                                  box.size(), nghost);
+    const auto atoms = types.size();
+    detail::EnsembleOutputs<T> result;
+    const auto params = single_frame(
+        list, nghost, atoms, coord, box, fparam, aparam, charge_spin,
+        {&energy, &force, &virial, atomic.energy, atomic.virial},
+        [&] { result.resize(numb_models, atoms, atomic, false); });
     const auto* cell = box.empty() ? nullptr : box.data();
-    const detail::FrameParameters<T> params(layout, 1, atoms, nghost, fparam,
-                                            aparam, charge_spin);
-    detail::EnsembleOutputs<T> result(numb_models, atoms, atomic, false);
     const auto& out = result.buffers;
     if (list) {
       detail::EnergyAPI<T>::potentials_list(
@@ -1690,25 +1767,25 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
                 const std::vector<T>& aparam,
                 const std::vector<T>& charge_spin) {
     auto* dp = handle<DP_DeepSpinModelDevi>();
-    const auto atoms = detail::single_frame_atoms(coord.size(), types.size(),
-                                                  box.size(), nghost);
+    const auto atoms = types.size();
+    detail::EnsembleOutputs<T> result;
+    const auto params = single_frame(
+        list, nghost, atoms, coord, box, fparam, aparam, charge_spin,
+        {&energy, &force, &virial, &magnetic, atomic.energy, atomic.virial},
+        [&] { result.resize(numb_models, atoms, atomic, true); }, &spin);
     const auto* cell = box.empty() ? nullptr : box.data();
-    const auto* moments = detail::checked_spin(spin, coord.size());
-    const detail::FrameParameters<T> params(layout, 1, atoms, nghost, fparam,
-                                            aparam, charge_spin);
-    detail::EnsembleOutputs<T> result(numb_models, atoms, atomic, true);
     const auto& out = result.buffers;
     if (list) {
       detail::EnergyAPI<T>::spins_list(
-          dp, 1, atoms, coord.data(), moments, types.data(), cell, nghost,
+          dp, 1, atoms, coord.data(), spin.data(), types.data(), cell, nghost,
           list->nl, ago, params.frame, params.atom, params.condition,
           out.energy, out.force, out.magnetic, out.virial, out.atomic_energy,
           out.atomic_virial);
     } else {
       detail::EnergyAPI<T>::spins(
-          dp, 1, atoms, coord.data(), moments, types.data(), cell, params.frame,
-          params.atom, params.condition, out.energy, out.force, out.magnetic,
-          out.virial, out.atomic_energy, out.atomic_virial);
+          dp, 1, atoms, coord.data(), spin.data(), types.data(), cell,
+          params.frame, params.atom, params.condition, out.energy, out.force,
+          out.magnetic, out.virial, out.atomic_energy, out.atomic_virial);
     }
     detail::check_status(DP_DeepSpinModelDeviCheckOK(dp));
     result.write(energy, force, virial, atomic, &magnetic);
@@ -1804,6 +1881,9 @@ class DeepTensor
     const auto count = detail::single_frame_atoms(coord.size(), atype.size(),
                                                   box.size(), nghost);
     T empty;
+    detail::check_outputs(
+        {out.global, out.force, out.virial, out.atomic, out.atom_virial},
+        {&coord, &box});
     const auto width = static_cast<size_t>(output_dim());
     T* global = detail::output_buffer(out.global, width, empty);
     T* force = detail::output_buffer(out.force, count * width * 3, empty);
@@ -1890,6 +1970,7 @@ void select_map(std::vector<VT>& out,
   const int nall2 = std::count_if(fwd_map.begin(), fwd_map.begin() + nall1,
                                   [](int index) { return index >= 0; });
   std::vector<bool> selected(nall2);
+  std::vector<VT> result(static_cast<size_t>(nall2) * stride);
   for (int i = 0; i < nall1; ++i) {
     const int index = fwd_map[i];
     if (index >= 0) {
@@ -1898,10 +1979,11 @@ void select_map(std::vector<VT>& out,
             "Expected distinct, contiguous destination indices.");
       }
       selected[index] = true;
+      std::copy_n(in.begin() + i * stride, stride,
+                  result.begin() + index * stride);
     }
   }
-  out.resize(static_cast<size_t>(nall2) * stride);
-  DP_SelectMapInt(in.data(), fwd_map.data(), stride, nall1, nall2, out.data());
+  out.swap(result);
 }
 
 }  // namespace hpp

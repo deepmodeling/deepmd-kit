@@ -41,7 +41,6 @@ class PairDPA4SpinKokkos
   void evaluate_model(deepmd_compat::DeepSpin& model,
                       const ModelKokkosStep& frame,
                       const float* moment,
-                      double* atomic_virial,
                       const DP_CanonicalStep* step);
   Kokkos::View<float*, DeviceType> d_moment;
 };

@@ -11,7 +11,11 @@ namespace deepmd_dpa4c {
 
 __device__ __forceinline__ float soft_saturate(float value, float knee) {
   const float ratio = value / knee;
-  return value * rsqrtf(1.0f + ratio * ratio);
+  const float inverse = rsqrtf(1.0f + ratio * ratio);
+  // When the square overflows for a finite input, the saturated value
+  // rounds to the signed knee and its cubic slope rounds to zero.
+  return inverse == 0.f && isfinite(value) ? copysignf(knee, value)
+                                           : value * inverse;
 }
 
 /// Derivative of `soft_saturate`, (1 + (x / k)^2)^(-3/2).

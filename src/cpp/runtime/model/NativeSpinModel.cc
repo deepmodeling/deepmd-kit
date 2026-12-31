@@ -19,7 +19,8 @@
 namespace deepmd::runtime {
 
 template <typename T>
-EnergyOutputs NativeSpinModel::run_graph_payload(
+Program& NativeSpinModel::prepare_graph_payload(
+    std::vector<at::Tensor>& inputs,
     const GraphTensorPack& graph,
     const std::int64_t node_count,
     const std::int64_t nloc,
@@ -31,7 +32,7 @@ EnergyOutputs NativeSpinModel::run_graph_payload(
     const HaloTensors* halo) {
   const torch::Device device = graph.atype.device();
   const auto condition = session_.condition_tensor(charge_spin);
-  auto inputs = graph_inputs(
+  inputs = graph_inputs(
       graph,
       {spin,
        make_fparam_tensor(fparam, session_.default_fparam, session_.dfparam,
@@ -44,13 +45,13 @@ EnergyOutputs NativeSpinModel::run_graph_payload(
     inputs.push_back(exchange.send_nodes);
     inputs.push_back(exchange.swaps);
   }
-  return session_.run_graph(inputs);
+  return session_.prepare_graph(inputs);
 }
 
 template <typename T>
-void NativeSpinModel::compute_external(FrameResults<T> output,
+void NativeSpinModel::prepare_external(ExternalDomain<T>& domain,
                                        const FrameInputs<T>& input,
-                                       ExternalDomain<T>& domain) {
+                                       bool atomic_virial) {
   const auto& program = session_.program;
   const auto& device = session_.device;
   auto& frame = domain.frame;
@@ -58,10 +59,10 @@ void NativeSpinModel::compute_external(FrameResults<T> output,
   // Only the geometry uses image rows on a single rank. Types and moments
   // follow the model node axis, which also includes ghosts across ranks.
   const std::int64_t node_count = domain.nodes;
-  auto moments = gather_rows(input.spin, frame.original, node_count, 3);
-  const auto spin_tensor = cartesian_tensor(
-      moments, device, program.canonical ? torch::kFloat32 : torch::kFloat64);
-  EnergyOutputs values;
+  domain.moments = gather_rows(input.spin, frame.original, node_count, 3);
+  const auto spin_tensor =
+      cartesian_tensor(domain.moments, device,
+                       program.canonical ? torch::kFloat32 : torch::kFloat64);
   if (domain.compact) {
     const auto condition = session_.condition_tensor(input.charge_spin);
     const CanonicalInputs inputs{*domain.compact,
@@ -71,19 +72,16 @@ void NativeSpinModel::compute_external(FrameResults<T> output,
                                  spin_tensor,
                                  {},
                                  {}};
-    values = inputs.evaluate(session_, host_tally(output.atomic.virial),
-                             domain.selected);
+    domain.inputs = inputs.pack(session_);
   } else {
     const HostGraph model{program, session_.pair_keep_host,
-                          program.needs_source_csr(output.atomic.virial)};
+                          program.needs_source_csr(atomic_virial)};
     const auto graph = model.assemble(topology_.host, frame.coord, frame.types,
                                       topology_.nodes, topology_.local);
-    values = run_graph_payload(graph, node_count, nloc, spin_tensor,
-                               input.fparam, frame.aparam, input.charge_spin,
-                               domain.world, domain.exchange.halo());
+    domain.selected = &prepare_graph_payload(
+        domain.inputs, graph, node_count, nloc, spin_tensor, input.fparam,
+        frame.aparam, input.charge_spin, domain.world, domain.exchange.halo());
   }
-
-  domain.copy(values, output);
 }
 
 template <typename T>
@@ -117,8 +115,11 @@ void NativeSpinModel::compute_frame(FrameResults<T> output,
                                  spin_tensor, {},        {}};
     values = inputs.evaluate(session_, host_tally(output.atomic.virial));
   } else {
-    values = run_graph_payload(frame.graph(model, device), nloc, nloc,
-                               spin_tensor, fparam, params, charge_spin);
+    std::vector<at::Tensor> inputs;
+    auto& prog =
+        prepare_graph_payload(inputs, frame.graph(model, device), nloc, nloc,
+                              spin_tensor, fparam, params, charge_spin);
+    values = session_.run_prepared(prog, inputs);
   }
 
   const FrameOutputs outputs{values, nloc, nloc};
@@ -152,7 +153,7 @@ void NativeSpinModel::compute_canonical_graph_gpu(
        d_spin},
       {d_atom_energy, d_force, d_virial, d_atom_virial, d_force_mag},
       {world, halo, stream, request}};
-  translate_error([&] { submit_canonical(session_, call); });
+  translate_error([&] { session_.submit_canonical(call); });
 }
 
 template class SpinModel<NativeSpinModel>;

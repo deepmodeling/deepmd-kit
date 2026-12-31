@@ -17,6 +17,7 @@ set_target_properties(
   ${LIB_DEEPMD_C}
   PROPERTIES IMPORTED_LINK_INTERFACE_LANGUAGES "C"
              IMPORTED_LOCATION "${_deepmd_c_library}"
+             INTERFACE_COMPILE_FEATURES "${DEEPMD_C_COMPILE_FEATURES}"
              INTERFACE_INCLUDE_DIRECTORIES
              "${DEEPMD_INCLUDE_C_DIR};${DEEPMD_INCLUDE_C_DIR}/deepmd")
 if(EXISTS "${DEEPMD_INCLUDE_C_DIR}/deepmd/canonical_binding.h"

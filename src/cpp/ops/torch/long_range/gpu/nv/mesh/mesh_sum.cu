@@ -706,7 +706,9 @@ FrequencyPartition partition_mesh(const MeshShape& mesh,
 // The fixed-point grid spans all frames. Transforms run one frame at a
 // time, sharing the largest spectrum and cuFFT workspace of the batch.
 struct ChargeMeshes {
-  std::vector<MeshTransform> frames;
+  // One transform per physical frame followed by any warm-up transform
+  // required for a prepared domain transpose.
+  std::vector<MeshTransform> transforms;
   FrequencyPartition partition{};
   int64_t points = 0;
   int mode_blocks = 0;
@@ -720,37 +722,38 @@ struct ChargeMeshes {
                int order,
                const StreamCapture& capture,
                cudaStream_t stream)
-      : frames(rows.n_node_per_frame.size(0)) {
+      : transforms(rows.n_node_per_frame.size(0)) {
     const int channels = static_cast<int>(rows.charge.size(1));
     const auto nodes = rows.coord.size(0);
     const auto* cells = box.data_ptr<double>();
-    const auto frame_count = frames.size();
+    const auto frame_count = transforms.size();
     for (size_t f = 0; f < frame_count; ++f) {
-      frames[f].shape = frame_mesh_size(cells + 9 * f, spacing);
+      transforms[f].shape = frame_mesh_size(cells + 9 * f, spacing);
     }
     if (rows.communicator) {
       // A distributed batch contains one frame. A prepared transport can
       // switch from MPI to graph capture after this eager evaluation.
-      partition = partition_mesh(frames[0].shape, nodes, *rows.communicator);
+      partition =
+          partition_mesh(transforms[0].shape, nodes, *rows.communicator);
       if (partition.axes && !has_domain_transpose(*rows.communicator)) {
-        frames.push_back({frames[0].shape, partition.axes});
+        transforms.push_back({transforms[0].shape, partition.axes});
         partition = {};
       }
-      frames[0].axes = partition.axes;
+      transforms[0].axes = partition.axes;
     }
-    prepare_mesh_plans(frames.data(), frames.size(), channels, order, capture,
-                       stream, CUFFT_R2C);
+    prepare_mesh_plans(transforms.data(), transforms.size(), channels, order,
+                       capture, stream, CUFFT_R2C);
     int64_t spectrum = 0;
     size_t work_bytes = 0;
     for (size_t f = 0; f < frame_count; ++f) {
-      frames[f].shape.offset = points;
-      const auto& grid = partition.local(frames[f].shape);
+      transforms[f].shape.offset = points;
+      const auto& grid = partition.local(transforms[f].shape);
       points += channels * mesh_points(grid);
       const int half = grid.n[2] / 2 + 1;
       spectrum =
           std::max(spectrum, int64_t{channels} * grid.n[0] * grid.n[1] * half);
       mode_blocks = std::max(mode_blocks, influence_blocks(grid));
-      work_bytes = std::max(work_bytes, frames[f].plan->work_bytes);
+      work_bytes = std::max(work_bytes, transforms[f].plan->work_bytes);
     }
 
     // After interpolation the real mesh receives the contributions of both
@@ -843,9 +846,9 @@ FieldResponse ChargeEvaluation::mesh_sum(const ChargeRows& rows) const {
       int64_t{frame_count} *
       frame_slices(capacity, frame_count, kFrameThreads) * kOwnerSums);
   if (auto* field = workspace.allocate(rows.coord.device(), storage)) {
-    field->plans.reserve(meshes.frames.size());
-    for (const auto& frame : meshes.frames) {
-      field->plans.push_back(frame.plan);
+    field->plans.reserve(meshes.transforms.size());
+    for (const auto& transform : meshes.transforms) {
+      field->plans.push_back(transform.plan);
     }
   }
   auto* frames_ptr = workspace.at<FrameMesh<float>>(frames_at);
@@ -866,7 +869,8 @@ FieldResponse ChargeEvaluation::mesh_sum(const ChargeRows& rows) const {
       device_cells(box, pinned ? nullptr : workspace.at<double>(cells_at));
   for (int f = 0; f < frame_count; ++f) {
     store_frame_mesh<<<1, kGeometryThreads, 0, stream>>>(
-        meshes.frames[f].shape, cell_data + 9 * f, prefactor, frames_ptr + f);
+        meshes.transforms[f].shape, cell_data + 9 * f, prefactor,
+        frames_ptr + f);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   C10_CUDA_CHECK(
@@ -903,8 +907,8 @@ FieldResponse ChargeEvaluation::mesh_sum(const ChargeRows& rows) const {
 
   // === Step 5. Influence function and potential meshes, frame by frame ===
   for (int f = 0; f < frame_count; ++f) {
-    const auto& grid = meshes.frames[f].shape;
-    const auto& plan = meshes.frames[f].plan;
+    const auto& grid = meshes.transforms[f].shape;
+    const auto& plan = meshes.transforms[f].plan;
     const int blocks = influence_blocks(partition.local(grid));
     plan->transform(stream, work, charge_mesh + grid.offset, spectrum);
     const auto apply = split    ? apply_influence<true, true>

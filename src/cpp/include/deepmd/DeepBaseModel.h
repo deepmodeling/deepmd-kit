@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -14,6 +15,10 @@
 #include "neighbor_list.h"
 
 namespace deepmd {
+
+namespace detail {
+struct DomainFailure;
+}
 
 /**
  * @brief Model state shared by the potential and spin runtimes.
@@ -64,6 +69,12 @@ class DeepBaseModelBackend {
 
   /** Set the global model-atom count for single-frame domain evaluations. */
   virtual void set_global_natoms(std::int64_t) {}
+
+  /// Invalidate missed neighbor updates and report whether the model votes.
+  virtual bool discard_input(const InputNlist&, bool) { return false; }
+
+  /// Reject the pending frame on all ranks participating in its exchange.
+  virtual void reject_input(const InputNlist&) const {}
 
  protected:
   std::vector<std::string> citation_keys_;
@@ -129,7 +140,14 @@ class DeepBaseModel {
   /// Return true if the model supplies default frame parameters.
   bool has_default_fparam() const;
 
-  /** Whether the current charge or multiplicity needs global normalization. */
+  /**
+   * Whether the current charge or multiplicity needs global normalization.
+   * For a distributed frame, install the condition with set_charge_spin()
+   * before this query. A per-call condition leaves the query unchanged.
+   * If required, pass the total number of mapped physical atoms to
+   * set_global_natoms() on every rank. Pass zero to resume per-frame
+   * counting for complete systems.
+   */
   bool requires_global_natoms() const;
 
   /** Set the number of physical model atoms across all domains. A nonpositive
@@ -137,6 +155,7 @@ class DeepBaseModel {
   void set_global_natoms(std::int64_t count);
 
  protected:
+  friend struct detail::DomainFailure;
   friend class DeepBaseModelDevi;
   DeepBaseModelBackend& backend() const;
 
@@ -251,6 +270,8 @@ class DeepBaseModelDevi {
   bool has_default_fparam() const { return first().has_default_fparam(); }
 
  protected:
+  friend struct detail::DomainFailure;
+
   void require_members() const {
     if (dpbases.empty()) {
       throw deepmd_exception(
@@ -308,6 +329,9 @@ class DeepBaseModelDevi {
     }
   }
 
+  // Report the active exception before any remaining member exchanges data.
+  void reject_input(const InputNlist& list, std::size_t submitted) const;
+
   // Each member owns one contiguous block in every requested field.
   template <typename T, typename Evaluate>
   void compute_models(std::vector<ENERGYTYPE>& energy,
@@ -315,25 +339,35 @@ class DeepBaseModelDevi {
                       std::vector<std::vector<T>>& virial,
                       AtomicOutputs<std::vector<T>> atomic,
                       Evaluate evaluate,
-                      std::vector<std::vector<T>>* magnetic = nullptr) {
+                      std::vector<std::vector<T>>* magnetic = nullptr,
+                      const InputNlist* list = nullptr) {
     require_members();
     const std::size_t count = dpbases.size();
-    energy.resize(count);
-    force.resize(count);
-    virial.resize(count);
-    if (magnetic) {
-      magnetic->resize(count);
-    }
-    if (atomic.energy) {
-      atomic.energy->resize(count);
-    }
-    if (atomic.virial) {
-      atomic.virial->resize(count);
-    }
-    for (std::size_t i = 0; i < count; ++i) {
-      evaluate(static_cast<unsigned>(i),
-               {atomic.energy ? &(*atomic.energy)[i] : nullptr,
-                atomic.virial ? &(*atomic.virial)[i] : nullptr});
+    std::size_t submitted = 0;
+    try {
+      energy.resize(count);
+      force.resize(count);
+      virial.resize(count);
+      if (magnetic) {
+        magnetic->resize(count);
+      }
+      if (atomic.energy) {
+        atomic.energy->resize(count);
+      }
+      if (atomic.virial) {
+        atomic.virial->resize(count);
+      }
+      while (submitted < count) {
+        const auto i = submitted++;
+        evaluate(static_cast<unsigned>(i),
+                 {atomic.energy ? &(*atomic.energy)[i] : nullptr,
+                  atomic.virial ? &(*atomic.virial)[i] : nullptr});
+      }
+    } catch (const std::exception&) {
+      if (list) {
+        reject_input(*list, submitted);
+      }
+      throw;
     }
   }
 

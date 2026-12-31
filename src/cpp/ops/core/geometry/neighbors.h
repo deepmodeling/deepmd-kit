@@ -29,12 +29,16 @@ void build_open_neighbors(std::vector<std::vector<int>>& neighbors,
 
 // Local atoms precede their explicit images. Each returned neighbor indexes
 // this extended coordinate array, before mapping images to their owners.
-void build_image_neighbors(std::vector<std::vector<int>>& neighbors,
-                           const std::vector<double>& coord,
-                           int nloc,
-                           double cutoff,
-                           const SimulationRegion<double>& region,
-                           const std::vector<int>& cells,
-                           const std::vector<int>& ghosts);
+// forward[k] is true for a lexicographically positive Cartesian translation
+// of the image at row nloc + k.
+void build_periodic_neighbors(std::vector<std::vector<int>>& neighbors,
+                              std::vector<double>& coord,
+                              std::vector<int>& types,
+                              std::vector<int>& mapping,
+                              std::vector<bool>& forward,
+                              const std::vector<double>& positions,
+                              const std::vector<int>& species,
+                              double cutoff,
+                              const SimulationRegion<double>& region);
 
 }  // namespace deepmd

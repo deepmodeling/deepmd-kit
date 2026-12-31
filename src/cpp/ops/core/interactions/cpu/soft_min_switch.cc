@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "errors.h"
 #include "switcher.h"
 #include "utilities.h"
 
@@ -31,6 +32,13 @@ void deepmd::soft_min_switch_cpu(FPTYPE* sw_value,
                                  const FPTYPE& alpha,
                                  const FPTYPE& rmin,
                                  const FPTYPE& rmax) {
+  if (!std::isfinite(alpha) || alpha <= 0 || !std::isfinite(rmin) ||
+      !std::isfinite(rmax) || rmin < 0 || rmin >= rmax) {
+    throw deepmd_exception(
+        "Expected finite alpha > 0 and 0 <= rmin < rmax, got alpha=" +
+        std::to_string(alpha) + ", rmin=" + std::to_string(rmin) +
+        ", rmax=" + std::to_string(rmax));
+  }
   if (nloc <= 0) {
     return;
   }

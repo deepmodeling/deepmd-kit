@@ -99,19 +99,6 @@ struct Layout : GeometryLayout {
   int mode_offset;      ///< First mode coefficient of each interval.
 };
 
-/// Radial table, ordered FiLM and mode caches in the layout the kernels read.
-///
-/// The spline interval is stored as `channel_blocks` groups of six
-/// coefficient vectors followed by the mode coefficients, so one interval is
-/// a single contiguous stream and one channel block is six aligned vector
-/// loads. The FiLM scale and shift planes are separated and padded to the
-/// block width for the same reason.
-struct PreparedTables {
-  AlignedFloats spline;  ///< `(spline_count, spline_stride)`.
-  AlignedFloats film;    ///< `(type_count^2, 2, padded_channels)`.
-  AlignedFloats mixing;  ///< `(type_count^2, modes, padded_channels)`.
-};
-
 /// Inputs and output buffers for one CPU descriptor scan.
 ///
 /// Destination-sorted rows address edges directly. Both direct and
@@ -124,7 +111,10 @@ struct Arguments {
   const int64_t* row_ptr;            ///< `(N + 1,)` destination CSR.
   const int64_t* atype;              ///< `(N,)` node types.
 
-  const PreparedTables* tables;   ///< Prepared radial and ordered caches.
+  const float* spline;  ///< (spline_count, spline_stride).
+  const float* film;    ///< (type_count^2, 2, padded_channels).
+  const float* mixing;  ///< (type_count^2, modes, padded_channels) or null.
+
   const float* type_embedding;    ///< `(T + 1, C_0)` centre type table.
   const float* readout;           ///< `(8, C_1, C_1)` packed projections.
   const int32_t* coupling_meta;   ///< `(M, 8)` sparse coupling records.

@@ -5,8 +5,7 @@
 // Every element of the packed block-diagonal Wigner matrix is a homogeneous
 // polynomial of degree ``2 l`` in the unit quaternion (the ``l = 0`` block is
 // the constant one, the ``l = 1`` block is the quadratic rotation matrix).
-// The Python side fits one sparse monomial table per degree against the
-// reference calculator and concatenates them element-major:
+// The Python side packs the reference monomial coefficients by element.
 //
 //   D[e, row[j], col[j]] = sum_{k in elem_ptr[j]..elem_ptr[j+1]}
 //                            coeff[k] * prod_i q[e, i] ^ exp(mono[k], i)

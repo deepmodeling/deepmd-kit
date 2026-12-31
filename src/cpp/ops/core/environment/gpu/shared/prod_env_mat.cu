@@ -48,7 +48,7 @@ __device__ inline void decoding_nbor_info(int& type,
   index = key & 0xFFFFFF;
 }
 
-enum RowError { InvalidKey = 1, InvalidCapacity = 2 };
+enum RowError { InvalidKey = 1, InvalidRow = 2, InvalidCapacity = 3 };
 
 template <typename T>
 struct Candidates {
@@ -82,16 +82,27 @@ __launch_bounds__(Threads) __global__
   const int center = input.ilist[row];
   const int_64 offset = int_64(frame) * input.nall;
   const int_64 output = int_64(frame) * input.nloc + center;
+  // Claim each output exactly once. Missing centers retain count -1 so
+  // downstream kernels cannot read uninitialized keys from malformed rows.
+  __shared__ int claimed;
+  if (threadIdx.x == 0) {
+    claimed = center >= 0 && center < input.nloc &&
+              atomicCAS(counts + output, -1, 0) == -1;
+    if (!claimed) {
+      atomicMax(input.error, int(InvalidRow));
+    }
+  }
+  __syncthreads();
+  if (!claimed) {
+    return;
+  }
   const T* origin = input.coord + 3 * (offset + center);
   const int* neighbors = input.firstneigh[row];
   const int size = input.numneigh[row];
   const bool overflow = size < 0 || size > Threads * Items;
   if (overflow || input.type[offset + center] < 0) {
-    if (threadIdx.x == 0) {
-      counts[output] = 0;
-      if (overflow) {
-        atomicMax(input.error, int(InvalidCapacity));
-      }
+    if (overflow && threadIdx.x == 0) {
+      atomicMax(input.error, int(InvalidCapacity));
     }
     return;
   }
@@ -104,7 +115,10 @@ __launch_bounds__(Threads) __global__
     if (column >= size) {
       continue;
     }
-    const int j = neighbors[column] & input.mask;
+    const int j = deepmd::InputNlist::decode(neighbors[column], input.mask);
+    if (j == -1) {
+      continue;
+    }
     if (j < 0 || j >= input.nall) {
       atomicMax(input.error, int(InvalidKey));
       continue;
@@ -129,7 +143,7 @@ __launch_bounds__(Threads) __global__
   }
   const int count = Reduce(storage.reduce).Sum(valid);
   if (threadIdx.x == 0) {
-    counts[output] = count;
+    atomicExch(counts + output, count);
   }
   __syncthreads();
   Sort(storage.sort).SortBlockedToStriped(keys);
@@ -288,12 +302,8 @@ void format_rows(int* nlist,
                  const float rcut,
                  const std::vector<int>& sec) {
   const auto sort = select_row_sort<FPTYPE>(max_nbor_size);
-  if (sec.empty() || sec.front() != 0 ||
-      !std::is_sorted(sec.begin(), sec.end())) {
-    throw deepmd_exception(
-        "Expected nondecreasing neighbor sections from zero.");
-  }
-  const int_64 nrows = int_64(nframes) * nloc;
+  const int_64 nrows =
+      environment::check_batch(gpu_inlist, nframes, nloc, nall, sec);
   const int nnei = sec.back();
   if (nrows == 0 || nnei == 0) {
     return;
@@ -305,6 +315,7 @@ void format_rows(int* nlist,
   int* starts = array_int + layout.starts;
   int* counts = array_int + layout.counts;
   uint_64* sorted = array_longlong;
+  DPErrcheck(gpuMemset(counts, -1, sizeof(int) * nrows));
   DPErrcheck(gpuMemset(nlist, -1, sizeof(int) * nrows * nnei));
   DPErrcheck(gpuMemcpy(sec_dev, sec.data(), sizeof(int) * sec.size(),
                        gpuMemcpyHostToDevice));
@@ -341,6 +352,10 @@ void format_rows(int* nlist,
     throw deepmd_exception_nlist_capacity(
         "A raw neighbor row exceeds the selected GPU sort capacity of " +
         std::to_string(max_nbor_size));
+  }
+  if (status == InvalidRow) {
+    throw deepmd_exception(
+        "Expected each local neighbor center once per frame.");
   }
   if (status == InvalidKey) {
     throw deepmd_exception(

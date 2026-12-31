@@ -93,6 +93,58 @@ cmake --build "$build" --target uninstall
 test -z "$(find "$other" ! -type d)"
 sha256sum --check --quiet "$work/original"
 
+# A DEEPMD_C_ROOT prefix using lib64 preserves its components without creating
+# a parallel lib directory, detects partial lib64 components and supports both
+# in-place and standalone client installations.
+sdk64="$work/native sdk64"
+cp -a "$sdk" "$sdk64"
+mv "$sdk64/lib" "$sdk64/lib64"
+find "$sdk64" -type f -exec sha256sum {} + >"$work/original64"
+build64=$work/build64
+cmake -S "$source_dir" -B "$build64" -DBUILD_PY_IF=OFF -DDEEPMD_C_ROOT="$sdk64" \
+	-DCMAKE_INSTALL_PREFIX="$work/default64" \
+	-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+	-DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$prefix/lib" \
+	-DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$prefix/bin"
+cmake --install "$build64" --prefix "$sdk64"
+test ! -e "$sdk64/lib"
+cmake --build "$build64" --target uninstall
+sha256sum --check --quiet "$work/original64"
+
+for file in "$sdk64/lib64/libdeepmd_ipi.so" "$sdk64/lib64/cmake/DeePMD/DeePMDConfig.cmake"; do
+	mv "$file" "$work/missing"
+	if cmake --install "$build64" --prefix "$sdk64" >"$work/conflict.log" 2>&1; then
+		exit 1
+	fi
+	grep -q "Incomplete" "$work/conflict.log"
+	test ! -e "$sdk64/lib"
+	mv "$work/missing" "$file"
+done
+sha256sum --check --quiet "$work/original64"
+
+# Adding a client beside a C-only lib64 prefix preserves its CMake exports.
+rm "$sdk64/bin/dp_ipi" "$sdk64/lib64/libdeepmd_ipi.so"
+find "$sdk64" -type f -exec sha256sum {} + >"$work/c_only64"
+cmake --install "$build64" --prefix "$sdk64"
+test -f "$sdk64/bin/dp_ipi"
+test -f "$sdk64/lib/libdeepmd_ipi.so"
+test ! -e "$sdk64/lib/cmake"
+cmake --install "$build64" --prefix "$sdk64"
+cmake --build "$build64" --target uninstall
+test ! -e "$sdk64/bin/dp_ipi"
+test ! -e "$sdk64/lib/libdeepmd_ipi.so"
+sha256sum --check --quiet "$work/c_only64"
+
+# A standalone client prefix still uses lib while targeting the lib64 library.
+standalone64="$work/standalone64"
+cmake --install "$build64" --prefix "$standalone64"
+test -f "$standalone64/bin/dp_ipi"
+test -f "$standalone64/lib/libdeepmd_ipi.so"
+grep -Fq "$sdk64/lib64/libdeepmd_c.so" "$standalone64/lib/cmake/DeePMD/DeePMDTargets.cmake"
+cmake --build "$build64" --target uninstall
+test -z "$(find "$standalone64" ! -type d)"
+sha256sum --check --quiet "$work/c_only64"
+
 # Reconfiguration changes the default component before the next installation.
 cmake -S "$source_dir" -B "$build" -UDEEPMD_C_ROOT -DPACKAGE_C=ON
 check_uninstall "$python"

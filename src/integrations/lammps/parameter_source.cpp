@@ -6,7 +6,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <utility>
 
 #include "atom.h"
 #ifdef LMP_KOKKOS
@@ -17,10 +16,12 @@
 #include "domain.h"
 #include "error.h"
 #include "fix.h"
+#include "input.h"
 #include "lammps.h"
 #include "modify.h"
 #include "pair_base.h"
 #include "update.h"
+#include "variable.h"
 #ifdef DEEPMD_LMP_TTM
 #include "fix_ttm_dp.h"
 #endif
@@ -41,11 +42,6 @@ int LAMMPS_NS::parameter_column(const std::string& token, long long upper) {
 
 // Inner rRESPA substeps can change positions without advancing ntimestep.
 static void prepare_parameter_computes(LAMMPS* lmp) {
-  if (lmp->update->whichflag == 2) {
-    lmp->error->all(
-        FLERR,
-        "Compute-derived model parameters are unsupported during minimization");
-  }
   if (strncmp(lmp->update->integrate_style, "respa", 5) == 0) {
     lmp->modify->clearstep_compute();
     return;
@@ -100,6 +96,21 @@ static void invoke_parameter_compute(LAMMPS* lmp,
 void ParameterReference::read_frame(LAMMPS* lmp,
                                     double* values,
                                     int width) const {
+  if (kind == Kind::Variable) {
+    auto* variable = lmp->input->variable;
+    const int index = variable->find(id.c_str());
+    if (index < 0) {
+      lmp->error->all(FLERR, "Variable source not found: " + id);
+    }
+    if (!variable->equalstyle(index)) {
+      lmp->error->all(
+          FLERR, "Variable source '" + id +
+                     "' for compute deepmd/fparam/dedn must be an equal-style "
+                     "variable.");
+    }
+    values[0] = variable->compute_equal(index);
+    return;
+  }
   const auto check_slice = [&](const string& source, int size) {
     if (column > size - width) {
       const auto count = [](int n) {
@@ -318,13 +329,23 @@ static void atomic_temperatures(LAMMPS* lmp,
 #endif
 
 StepParameters PairDeepBaseModel::step_parameters(
-    std::vector<double> frame_override) {
+    const ParameterReference* frame_override) {
   StepParameters params;
   const auto* local = std::get_if<ParameterReference>(&atom_source);
-  const auto* frame = std::get_if<ParameterReference>(&frame_source);
+  const auto* frame = frame_override
+                          ? frame_override
+                          : std::get_if<ParameterReference>(&frame_source);
   using Kind = ParameterReference::Kind;
-  if ((local && local->kind == Kind::Compute) ||
-      (frame_override.empty() && frame && frame->kind == Kind::Compute)) {
+  const bool uses_compute = (local && local->kind == Kind::Compute) ||
+                            (frame && frame->kind == Kind::Compute);
+  if (uses_compute && update->whichflag == 2) {
+    error->all(
+        FLERR,
+        "Compute-derived model parameters are unsupported during minimization");
+  }
+  // An equal-style variable can itself read a compute. Refresh its dependencies
+  // and those of the atomic parameters once for the entire pair of evaluations.
+  if (uses_compute || (frame && frame->kind == Kind::Variable)) {
     prepare_parameter_computes(lmp);
   }
   if (local) {
@@ -340,9 +361,7 @@ StepParameters PairDeepBaseModel::step_parameters(
     atomic_temperatures(lmp, ttm_grid(lmp, ttm->fix_id), params.atomic);
 #endif
   }
-  if (!frame_override.empty()) {
-    params.frame = std::move(frame_override);
-  } else if (frame) {
+  if (frame) {
     params.frame.resize(dim_fparam);
     frame->read_frame(lmp, params.frame.data(), dim_fparam);
   } else if (const auto* values = std::get_if<vector<double>>(&frame_source)) {

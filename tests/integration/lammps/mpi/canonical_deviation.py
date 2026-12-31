@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Compare single-model observables with an ensemble in metal units.
 
-The single point records the driving force and the extent of every domain.
+The single point records the driving observables and the extent of every domain.
 Trajectory runs measure deviation every step or every second step through
 migration, neighbor rebuilds and a timestep reset. Rank zero writes the
 deviations and, for the every-step run, the atomic ownership counts.
@@ -59,13 +59,13 @@ class _Session:
         self.runtime = runtime
 
     @contextmanager
-    def open(self, pair_style: str) -> Iterator[lammps]:
+    def open(self, pair_style: str, data: Path) -> Iterator[lammps]:
         """Open an instance whose pair style evaluates ``pair_style``."""
         with self.runtime.open() as lmp:
-            self._setup(lmp, pair_style)
+            self._setup(lmp, pair_style, data)
             yield lmp
 
-    def _setup(self, lmp: lammps, pair_style: str) -> None:
+    def _setup(self, lmp: lammps, pair_style: str, data: Path) -> None:
         """Read the system and define the pair style of an instance."""
         suffix = "/kk" if self.kokkos else ""
         atom_style = "spin" if self.magnetic else "atomic"
@@ -75,7 +75,7 @@ class _Session:
             f"processors {MPI.COMM_WORLD.size} 1 1",
             f"atom_style {atom_style}{suffix}",
             "atom_modify map yes",
-            f"read_data {self.args.data.resolve()}",
+            f"read_data {data.resolve()}",
             f"run_style verlet{suffix}",
             f"mass 1 {masses[0]}",
             f"mass 2 {masses[1]}",
@@ -91,8 +91,8 @@ class _Session:
             lmp.command("compute fmprop all property/atom fmx fmy fmz")
             lmp.command("compute moment all property/atom sp")
 
-    def _forces(self, lmp: lammps) -> dict:
-        result = {"force": gather(lmp, "f", 3).tolist()}
+    def _outputs(self, lmp: lammps) -> dict:
+        result = {"energy": lmp.get_thermo("pe"), "force": gather(lmp, "f", 3).tolist()}
         if self.magnetic:
             # The pair style stores |m|/hbar times -dE/dS, whereas the
             # deviation is that of -dE/dS, the output of the models.
@@ -103,13 +103,13 @@ class _Session:
             result["magnetic_force"] = gradient.tolist()
         return result
 
-    def single(self, model: Path) -> dict:
-        """Outputs of one model alone at step 0."""
-        with self.open(str(model.resolve())) as lmp:
+    def single(self, model: Path, data: Path) -> dict:
+        """Evaluate one model in a fresh instance at the given coordinates."""
+        with self.open(str(model.resolve()), data) as lmp:
             lmp.command("compute vatom all centroid/stress/atom NULL pair")
             lmp.command("run 0")
             return {
-                **self._forces(lmp),
+                **self._outputs(lmp),
                 "virial": centroid_virials(lmp, "c_vatom").sum(axis=0).tolist(),
             }
 
@@ -118,13 +118,21 @@ class _Session:
         models = " ".join(str(model.resolve()) for model in self.args.models)
         comm = MPI.COMM_WORLD
         pair_style = f"{models} out_file {out_file} out_freq {out_freq} atomic"
-        with self.open(pair_style) as lmp:
+        final_frame = (
+            out_file.with_suffix(".lmp")
+            if nsteps and out_freq == 1 and comm.size == 2
+            else None
+        )
+        with self.open(pair_style, self.args.data) as lmp:
             if nsteps > 0:
                 # The generic host fix marks every atom array as modified on
                 # the host, including magnetic forces. Kokkos NVE
                 # modifies only the positions and the velocities.
                 suffix = "/kk" if self.kokkos else ""
                 lmp.command(f"fix integrate all nve{suffix}")
+            else:
+                lmp.command("compute p all pressure NULL pair")
+                lmp.command("thermo_style custom step pe c_p[*]")
             result = {}
             if nsteps and out_freq == 1:
                 result["local_counts"] = [comm.allgather(lmp.extract_setting("nlocal"))]
@@ -132,7 +140,11 @@ class _Session:
             if not nsteps:
                 atoms = lmp.extract_setting("nlocal") + lmp.extract_setting("nghost")
                 result["atom_counts"] = comm.allgather(atoms)
-                result.update(self._forces(lmp))
+                result.update(self._outputs(lmp))
+                pressure = lmp.numpy.extract_compute("p", 0, 1)[:6]
+                result["virial"] = (
+                    pressure * lmp.get_thermo("vol") / lmp.extract_global("nktv2p")
+                ).tolist()
             else:
                 if out_freq == 1:
                     result["local_counts"].append(
@@ -145,6 +157,12 @@ class _Session:
                 lmp.command("group moved id 1")
                 lmp.command("displace_atoms moved move -1.0 2.0 -2.0 units box")
                 lmp.command("run 1")
+                if final_frame is not None:
+                    lmp.command(f"write_data {final_frame} nocoeff")
+        if final_frame is not None:
+            result["after_reset"] = [
+                self.single(model, final_frame) for model in self.args.models
+            ]
         # The pair style closes the deviation file with its instance.
         if comm.rank == 0:
             result["rows"] = np.atleast_2d(np.loadtxt(out_file)).tolist()
@@ -166,7 +184,7 @@ def main() -> None:
         session = _Session(args, runtime)
         # Every run writes a deviation row at step zero and needs a separate file.
         results = {
-            "single": [session.single(model) for model in args.models],
+            "single": [session.single(model, args.data) for model in args.models],
             "ensemble": session.ensemble(work / "md_single_point.out", 1, 0),
         }
         if not args.point:

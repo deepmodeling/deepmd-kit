@@ -138,7 +138,7 @@ void Program::stage(std::initializer_list<Var> outputs) {
     const auto& x = *op.output;
     const bool transient = x.storage == Storage::Temporary;
     const bool restore =
-        !value_only() && transient && x.adjoint != Adjoint::OutputOnly;
+        !value_only() && transient && x.stage_adjoint() != Adjoint::OutputOnly;
     const bool evaluate = primal || (dual && x.storage != Storage::Parameter);
     auto emit = [&](Pass direction) {
       Launch call = op.call;
@@ -422,8 +422,7 @@ void Program::allocate(WorkspaceArena& work,
   for (auto& v : slots_) {
     if (!value_only() &&
         (v.storage == Storage::Temporary || v.storage == Storage::Anchor) &&
-        v.crosses_stage && v.adjoint == Adjoint::Separate &&
-        (!v.geometric || pass == Pass::Forward)) {
+        v.crosses_stage && (!v.geometric || pass == Pass::Forward)) {
       v.g = allocate_field(work, v, true);
       if (dual) {
         v.h = allocate_field(work, v, true);
@@ -453,7 +452,8 @@ void Program::allocate(WorkspaceArena& work,
     // retired. Their space can hold the next stage's saved activations.
     for (size_t j = stage.begin; j < stage.end; ++j) {
       auto& v = slots_[j];
-      if (v.storage == Storage::Temporary && v.adjoint != Adjoint::OutputOnly &&
+      if (v.storage == Storage::Temporary &&
+          v.stage_adjoint() != Adjoint::OutputOnly &&
           (stage.retained || v.crosses_stage)) {
         v.v = allocate_field(work, v);
         if (dual) {
@@ -489,7 +489,7 @@ void Program::allocate_local(Stage& stage, WorkspaceArena& work) {
   for (size_t j = stage.begin; j < stage.end; ++j) {
     auto& v = slots_[j];
     if (v.storage == Storage::Temporary &&
-        (v.adjoint == Adjoint::OutputOnly ||
+        (v.stage_adjoint() == Adjoint::OutputOnly ||
          (!stage.retained && !v.crosses_stage))) {
       v.v = allocate_field(work, v);
       if (dual) {
@@ -510,7 +510,7 @@ void Program::allocate_local(Stage& stage, WorkspaceArena& work) {
       v.reconstruct = true;
       if (v.geometric && pass != Pass::Forward) {
         v.g = v.h = nullptr;
-      } else if (v.adjoint != Adjoint::Separate) {
+      } else if (v.stage_adjoint() != Adjoint::Separate) {
         v.g = v.v;
         v.h = v.d;
       } else if (!v.crosses_stage) {

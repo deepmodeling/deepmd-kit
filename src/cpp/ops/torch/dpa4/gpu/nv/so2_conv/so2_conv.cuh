@@ -237,16 +237,11 @@ DPA4_DEV void degree_mix(const float* xl, const DegreeMixer<L>& mix, float* y) {
 /// ``TM`` edges per warp and ``WARPS`` warps per block, so a chunk is
 /// ``BE = WARPS * TM`` edges. ``TM`` sets both the weight reuse of the block
 /// multiply, which issues one weight load per ``TM`` products, and the register
-/// footprint of the activation, which is ``TM * RB`` per thread. ``PK`` is the
-/// weight-panel depth: it divides 32 so a panel stays inside one column group
-/// of the activation, and it bounds the prefetch at ``PK * NMAX / NT``
-/// registers.
-/// ``OCC`` is the resident-block target handed to ``__launch_bounds__``, where
-/// one leaves the assembler free. The activation tile and the weight prefetch
-/// together reach the 255-register cap, which leaves a single wave of eight
-/// warps per multiprocessor and exposes every panel barrier; a target above one
-/// makes the assembler schedule inside a smaller budget, which it meets without
-/// spilling.
+/// footprint of the activation, which is ``TM * RB`` per thread. ``PK`` sets
+/// the reduction depth of each shared-memory panel. It divides 32 to keep the
+/// panel inside one column group of the activation. ``OCC`` specifies the
+/// target number of resident blocks for launch bounds. Register use and spills
+/// depend on the compiled kernel and device.
 template <int TM_, int WARPS_, int PK_, int OCC_>
 struct ConvTile {
   static constexpr int TM = TM_;
@@ -364,12 +359,14 @@ struct ConvEdgeIndices {
 template <int L, int CF, typename T>
 struct ConvSmem {
   using S = ConvShape<L, CF>;
-  // Two panels: the asynchronous copy of the next fills one buffer while
-  // the block computes from the other.
-  static constexpr int PANEL = 2 * T::PK * S::NMAX;
-  static constexpr int OUTER = T::WARPS * S::OUTER;
-  static constexpr int SCRATCH_A = PANEL > OUTER ? PANEL : OUTER;
-  static constexpr int SCRATCH = SCRATCH_A > T::NT ? SCRATCH_A : T::NT;
+  // The signed orders share a half-width matrix under parity, so the
+  // m = 0 projection is then the widest multiply. The next panel loads
+  // asynchronously while the block computes from the current panel.
+  static __host__ __device__ int scratch_size(bool backward, bool parity) {
+    const int panels = 2 * T::PK * (parity ? S::M0 : S::NMAX);
+    const int stage = backward ? T::WARPS * S::OUTER : T::NT;
+    return panels > stage ? panels : stage;
+  }
 
   float* scratch;
   float* astage;   // (WARPS, TM, 32) per-warp column-group broadcast stage
@@ -385,8 +382,8 @@ struct ConvSmem {
   struct Layout {
     int astage, wig, kc, alpha, rescale, softm, softd, softr, gwig;
 
-    __host__ __device__ Layout(int kc_len, bool parity)
-        : astage(SCRATCH),
+    __host__ __device__ Layout(int kc_len, bool backward, bool parity)
+        : astage(scratch_size(backward, parity)),
           wig(astage + T::BE * kWarp * (parity ? 2 : 1)),
           kc(wig + T::BE * S::NW),
           alpha(kc + T::BE * kc_len),
@@ -397,8 +394,8 @@ struct ConvSmem {
           gwig(softr + 1) {}
   };
 
-  DPA4_DEV void bind(float* base, int kc_len, bool parity) {
-    const Layout offsets(kc_len, parity);
+  DPA4_DEV void bind(float* base, int kc_len, bool backward, bool parity) {
+    const Layout offsets(kc_len, backward, parity);
     scratch = base;
     astage = base + offsets.astage;
     wig = base + offsets.wig;
@@ -413,7 +410,7 @@ struct ConvSmem {
 
   static int bytes(int kc_len, bool backward, bool parity) {
     const int end =
-        Layout(kc_len, parity).gwig + (backward ? T::BE * S::NW : 0);
+        Layout(kc_len, backward, parity).gwig + (backward ? T::BE * S::NW : 0);
     return end * sizeof(float);
   }
 };

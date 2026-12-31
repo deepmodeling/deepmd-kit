@@ -8,7 +8,9 @@
 namespace deepmd {
 
 // Each frame has nall input coordinates and types, including ghosts. Input
-// rows follow ilist within each frame. Output rows follow local atom order.
+// rows follow a permutation of local centers in ilist within each frame.
+// Output rows follow local atom order. Negative physical center types yield
+// only padding, with zero values, derivatives and displacements.
 // With R = nframes * nloc, K = sec.back() and C = 4 (angular) or 1 (radial),
 // allocate em[R,K,C], em_deriv[R,K,C,3], rij[R,K,3] and nlist[R,K]. The A
 // variant uses f_type for neighbor selection when supplied. Both variants

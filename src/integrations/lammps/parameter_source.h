@@ -8,10 +8,10 @@
 namespace LAMMPS_NS {
 class LAMMPS;
 
-// Compute and fix IDs are resolved at evaluation time. A frame reference
+// Resolve variables, computes and fixes at evaluation time. A frame reference
 // selects either a scalar or a contiguous slice of a global vector.
 struct ParameterReference {
-  enum class Kind { Compute, Fix };
+  enum class Kind { Compute, Fix, Variable };
   Kind kind;
   std::string id;
   int column = -1;

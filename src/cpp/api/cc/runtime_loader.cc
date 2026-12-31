@@ -201,7 +201,7 @@ void close_library(void* handle) {
 }
 
 const deepmd::Runtime* load_runtime() {
-  constexpr const char* entry_name = "deepmd_runtime_v5";
+  constexpr const char* entry_name = "deepmd_model_runtime_v1";
   const std::string name = DEEPMD_RUNTIME_LIBRARY;
   std::vector<std::string> candidates;
   if (const char* paths = std::getenv("DP_BACKEND_PLUGIN_PATH")) {
@@ -223,10 +223,10 @@ const deepmd::Runtime* load_runtime() {
       continue;
     }
 #if defined(_WIN32)
-    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v5)>(
+    const auto entry = reinterpret_cast<decltype(&deepmd_model_runtime_v1)>(
         GetProcAddress(reinterpret_cast<HMODULE>(handle), entry_name));
 #else
-    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v5)>(
+    const auto entry = reinterpret_cast<decltype(&deepmd_model_runtime_v1)>(
         dlsym(handle, entry_name));
 #endif
     if (entry) {

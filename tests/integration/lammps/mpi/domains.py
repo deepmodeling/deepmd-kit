@@ -107,9 +107,8 @@ def check_ghost_regrowth(lmp: lammps, shift: float) -> None:
     lmp.command("run 0")
     assert counts() == [(1, 1), (1, 1)]
     coord = np.array(lmp.gather_atoms("x", 1, 3))
-    force = np.array(lmp.gather_atoms("f", 1, 3))
-    energy = lmp.get_thermo("pe")
-    assert np.max(np.abs(force)) > 1e-5
+    initial = snapshot(lmp, virial=False)
+    assert np.max(np.abs(initial["forces"])) > 1e-5
     lmp.command("group right type 2")
     lmp.command(f"displace_atoms right move {shift} 0 0 units box")
     lmp.command(f"velocity right set {-shift / lmp.get_thermo('dt')} 0 0 units box")
@@ -118,21 +117,33 @@ def check_ghost_regrowth(lmp: lammps, shift: float) -> None:
     lmp.command("run 1 pre no post no")
     assert counts() == [(1, 1), (1, 1)]
     np.testing.assert_allclose(lmp.gather_atoms("x", 1, 3), coord, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(lmp.gather_atoms("f", 1, 3), force, rtol=1e-4, atol=1e-5)
-    np.testing.assert_allclose(lmp.get_thermo("pe"), energy, rtol=1e-5, atol=1e-5)
+    final = snapshot(lmp, virial=False)
+    np.testing.assert_allclose(final["forces"], initial["forces"], rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(final["pe"], initial["pe"], rtol=1e-5, atol=1e-5)
 
 
-def check_collective_retry(lmp: lammps) -> None:
-    """Compare a retried step with a rebuilt graph at identical positions."""
+def check_collective_reuse(lmp: lammps, retry_at: int | None) -> None:
+    """Compare a reused or retried step with a rebuild at the same positions."""
+    lmp.command("unfix 1")
+    if retry_at is not None:
+        lmp.commands_list(
+            [
+                "neighbor 1.0 bin",
+                "group left id 1:64",
+                "group right id 65:128",
+                # Hold both sheets still before and after the selected step.
+                "variable zero equal 0.0",
+                f"variable dl equal 0.3*(step>={retry_at})",
+                "variable dr equal -v_dl",
+                "fix l left move variable v_dl v_zero v_zero NULL NULL NULL units box",
+                "fix r right move variable v_dr v_zero v_zero NULL NULL NULL units box",
+            ]
+        )
+    else:
+        lmp.command("neighbor 5.0 bin")
     lmp.commands_list(
         [
-            "unfix 1",
-            "neighbor 1.0 bin",
             "neigh_modify every 128 delay 0 check no",
-            "group left id 1:64",
-            "group right id 65:128",
-            "fix l left move linear 600 0 0 units box",
-            "fix r right move linear -600 0 0 units box",
             "compute p all pressure NULL pair",
             "thermo_style custom step pe c_p[*]",
             "run 0",
@@ -148,10 +159,16 @@ def check_collective_retry(lmp: lammps) -> None:
         assert np.isfinite(fields["virial"]).all()
         return fields
 
-    retried = evaluate("run 1 pre no post no", 1)
+    steps = retry_at or 1
+    reused = [evaluate(f"run {steps} pre no post no", steps)]
+    if retry_at is not None:
+        reused.append(evaluate("run 12 pre no post no", steps + 12))
     rebuilt = evaluate("run 0", 0)
-    for field in rebuilt:
-        np.testing.assert_allclose(retried[field], rebuilt[field], rtol=1e-5, atol=1e-5)
+    for frame in reused:
+        for field in rebuilt:
+            np.testing.assert_allclose(
+                frame[field], rebuilt[field], rtol=1e-5, atol=1e-5
+            )
 
 
 def main() -> None:
@@ -161,7 +178,8 @@ def main() -> None:
     scenario = parser.add_mutually_exclusive_group(required=True)
     scenario.add_argument("--domain-rows", type=int, choices=(1, 2), metavar="EVERY")
     scenario.add_argument("--ghost-regrowth", type=float, metavar="SHIFT")
-    scenario.add_argument("--retry", action="store_true")
+    scenario.add_argument("--mixed", action="store_true")
+    scenario.add_argument("--retry-at", type=int, choices=(1, 12))
     args = parser.parse_args()
     assert comm.size == 2
     with graph_instance(kokkos=True) as lmp:
@@ -178,8 +196,8 @@ def main() -> None:
         lmp.command("pair_coeff * *")
         if args.domain_rows:
             check_domain_rows(lmp, args.model, args.domain_rows > 1)
-        elif args.retry:
-            check_collective_retry(lmp)
+        elif args.mixed or args.retry_at:
+            check_collective_reuse(lmp, args.retry_at)
         else:
             check_ghost_regrowth(lmp, args.ghost_regrowth)
     MPI.Finalize()

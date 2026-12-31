@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
 // Non-periodic charge pairs use linear storage and quadratic work. Each
-// thread sums a chunk of one owner's active partners, combining FP32 tile
-// sums with compensation. A fixed-order FP64 reduction combines the chunks.
+// thread sums one chunk of an owner's partners, retaining the roundoff
+// of each FP32 addition. A fixed-order FP64 reduction combines the chunks.
 // Distributed runs gather partners, share the constrained channel's mean
 // potential and retain each rank's share of the virial.
 //
@@ -32,35 +32,44 @@ namespace {
 // Threads per block of the per-node kernels.
 constexpr int kThreads = 128;
 // Nodes of a tile of the pair kernel: a block owns one tile of nodes and
-// walks the partners of its chunk in tiles of the same length. Every thread
-// sums the pairs of a tile in float32 and adds the tile sum to its
-// compensated sums.
+// walks the partners of its chunk in tiles of the same length.
 constexpr int kWideTile = 128;
 constexpr int kNarrowTile = 32;
 // Partners evaluated together, which share every coefficient load.
 constexpr int kBatch = 4;
 // Fills of the resident block slots of the device that one launch aims for.
 constexpr int kWaves = 8;
-constexpr int kWideChunkTiles = 2;
-// A partial narrow chunk has just one active tile. Its compensation is zero,
-// so appending a zero tile leaves the sum identical to a standalone frame.
-constexpr int kNarrowChunkTiles = 2;
+// Each partial retains both halves of a compensated sum. Grouping four
+// tiles per chunk bounds the partial storage to two bytes per component
+// and tile, apart from the last, possibly incomplete chunk.
+constexpr int kChunkTiles = 4;
 
 // Sums of one node: the potential of every channel, the force direction and
 // the six independent components of the virial.
 constexpr int kForce = 3;
 constexpr int kStress = kForce + 6;
 
-// Running sum with Kahan compensation.
+// TwoSum recovers the rounding error of a + b without assuming which
+// operand is larger. Both pair displacements and signed sums can suffer
+// cancellation as the frame origin and partner order change.
+__device__ __forceinline__ float2 two_sum(float a, float b) {
+  const float sum = a + b;
+  const float represented = sum - a;
+  return make_float2(sum, (a - (sum - represented)) + (b - represented));
+}
+
 struct CompensatedSum {
   float sum = 0.f;
-  float error = 0.f;
+  float correction = 0.f;
 
-  __device__ __forceinline__ void add(float value) {
-    const float corrected = value - error;
-    const float total = sum + corrected;
-    error = (total - sum) - corrected;
-    sum = total;
+  __device__ __forceinline__ void operator+=(float value) {
+    const auto parts = two_sum(sum, value);
+    sum = parts.x;
+    correction += parts.y;
+  }
+
+  __device__ __forceinline__ double value() const {
+    return static_cast<double>(sum) + correction;
   }
 };
 
@@ -272,6 +281,16 @@ struct OwnNode {
   float charge[kChannels];
 };
 
+// Subtracting the heads can itself lose a bit needed to round the final
+// displacement. Combine that error with the difference of the tails.
+__device__ __forceinline__ float displacement(float a,
+                                              float b,
+                                              float da,
+                                              float db) {
+  const auto diff = two_sum(a, -b);
+  return diff.x + (diff.y + (da - db));
+}
+
 // Adds the unscaled potential, force direction and virial that the partners
 // of one staged tile give the node to ``sum``.
 template <int kKernel, int kChannels, int kExclusion, int kTile, int kTerms>
@@ -283,8 +302,8 @@ __device__ __forceinline__ void accumulate_tile(
     int gaussian_count,
     int start,
     const OwnNode<kChannels>& own,
-    float (&sum)[kChannels + kTerms]) {
-#pragma unroll 4
+    CompensatedSum (&sum)[kChannels + kTerms]) {
+#pragma unroll 1
   for (int base = 0; base < kTile; base += kBatch) {
     float dx[kBatch];
     float dy[kBatch];
@@ -294,9 +313,9 @@ __device__ __forceinline__ void accumulate_tile(
     for (int b = 0; b < kBatch; ++b) {
       const float4 other_head = tile_head[base + b];
       const float4 other_tail = tile_tail[base + b];
-      dx[b] = (own.head.x - other_head.x) + (own.tail.x - other_tail.x);
-      dy[b] = (own.head.y - other_head.y) + (own.tail.y - other_tail.y);
-      dz[b] = (own.head.z - other_head.z) + (own.tail.z - other_tail.z);
+      dx[b] = displacement(own.head.x, other_head.x, own.tail.x, other_tail.x);
+      dy[b] = displacement(own.head.y, other_head.y, own.tail.y, other_tail.y);
+      dz[b] = displacement(own.head.z, other_head.z, own.tail.z, other_tail.z);
       r2[b] = fmaf(dx[b], dx[b], fmaf(dy[b], dy[b], dz[b] * dz[b]));
     }
     float value[kBatch];
@@ -331,7 +350,7 @@ __device__ __forceinline__ void accumulate_tile(
             kExclusion == kNoExclusion
                 ? tile_charge[(base + b) * kChannels + c]
                 : weight * tile_charge[(base + b) * kChannels + c];
-        sum[c] = fmaf(other_charge, value[b], sum[c]);
+        sum[c] += __fmul_rn(other_charge, value[b]);
         product = fmaf(own.charge[c], other_charge, product);
       }
       if constexpr (kTerms >= kForce) {
@@ -345,12 +364,12 @@ __device__ __forceinline__ void accumulate_tile(
         sum[kChannels + 1] += sy;
         sum[kChannels + 2] += sz;
         if constexpr (kTerms == kStress) {
-          sum[kChannels + 3] = fmaf(sx, dx[b], sum[kChannels + 3]);
-          sum[kChannels + 4] = fmaf(sy, dy[b], sum[kChannels + 4]);
-          sum[kChannels + 5] = fmaf(sz, dz[b], sum[kChannels + 5]);
-          sum[kChannels + 6] = fmaf(sx, dy[b], sum[kChannels + 6]);
-          sum[kChannels + 7] = fmaf(sx, dz[b], sum[kChannels + 7]);
-          sum[kChannels + 8] = fmaf(sy, dz[b], sum[kChannels + 8]);
+          sum[kChannels + 3] += __fmul_rn(sx, dx[b]);
+          sum[kChannels + 4] += __fmul_rn(sy, dy[b]);
+          sum[kChannels + 5] += __fmul_rn(sz, dz[b]);
+          sum[kChannels + 6] += __fmul_rn(sx, dy[b]);
+          sum[kChannels + 7] += __fmul_rn(sx, dz[b]);
+          sum[kChannels + 8] += __fmul_rn(sy, dz[b]);
         }
       }
     }
@@ -376,7 +395,7 @@ __global__ void __launch_bounds__(kTile)
                       const double* __restrict__ coefficient,
                       int gaussian_count,
                       int chunk_tiles,
-                      float* __restrict__ partial) {
+                      double* __restrict__ partial) {
   constexpr int kWidth = kChannels + kTerms;
   __shared__ float4 tile_head[kTile];
   __shared__ float4 tile_tail[kTile];
@@ -445,7 +464,7 @@ __global__ void __launch_bounds__(kTile)
     own.charge[c] = own_frame >= 0 ? charge[node * kChannels + c] : 0.f;
   }
 
-  CompensatedSum total[kWidth];
+  CompensatedSum sum[kWidth];
   for (int start = begin; start < end; start += kTile) {
     const int partner = start + threadIdx.x;
     const bool staged = partner < end;
@@ -461,11 +480,6 @@ __global__ void __launch_bounds__(kTile)
     }
     __syncthreads();
 
-    float sum[kWidth];
-#pragma unroll
-    for (int k = 0; k < kWidth; ++k) {
-      sum[k] = 0.f;
-    }
     // In a single-frame block only the tiles that overlap the block's own
     // nodes hold a node itself, so the tests are confined to them and to the
     // blocks that span frames; the choice is uniform over the block.
@@ -482,20 +496,16 @@ __global__ void __launch_bounds__(kTile)
           tile_head, tile_tail, tile_charge, gaussians, gaussian_count, start,
           own, sum);
     }
-#pragma unroll
-    for (int k = 0; k < kWidth; ++k) {
-      total[k].add(sum[k]);
-    }
     __syncthreads();
   }
 
   if (node < owner_end) {
-    float* out = partial +
-                 static_cast<int64_t>(blockIdx.y) * kWidth * owner_count +
-                 (node - owner_begin);
+    double* out = partial +
+                  static_cast<int64_t>(blockIdx.y) * kWidth * owner_count +
+                  (node - owner_begin);
 #pragma unroll
     for (int k = 0; k < kWidth; ++k) {
-      out[static_cast<int64_t>(k) * owner_count] = total[k].sum;
+      out[static_cast<int64_t>(k) * owner_count] = sum[k].value();
     }
   }
 }
@@ -506,7 +516,7 @@ __global__ void __launch_bounds__(kTile)
 // alpha, K(r) = alpha f(x), K'(r) / r = alpha^3 f'(x) / x and d = d' / alpha,
 // so the potential carries alpha, the force alpha^2 and the virial alpha.
 template <int kChannels, int kTerms>
-__global__ void reduce_chunks(const float* __restrict__ partial,
+__global__ void reduce_chunks(const double* __restrict__ partial,
                               int owner_count,
                               int chunk_count,
                               double prefactor,
@@ -677,10 +687,10 @@ struct PairLaunch {
 };
 
 // The wide-tile launch targets kWaves of resident blocks, subject to the
-// limit of one chunk per kWideChunkTiles partner tiles, rounded up. Each
+// limit of one chunk per kChunkTiles partner tiles, rounded up. Each
 // block processes a whole-tile partition of its frames' partner range.
-// When the wide blocks would fill less than a third of the resident
-// slots, narrow tiles in chunks of kNarrowChunkTiles expose more warps
+// When the wide blocks would fill less than a sixth of the resident
+// slots, narrow tiles in chunks of kChunkTiles expose more warps
 // to hide the latency of the pair loop.
 PairLaunch pair_launch(int owner_count,
                        int partner_count,
@@ -695,10 +705,9 @@ PairLaunch pair_launch(int owner_count,
   const int64_t wanted_blocks = kWaves * slots;
   const int wanted =
       static_cast<int>((wanted_blocks + owner_blocks - 1) / owner_blocks);
-  const int chunk_limit =
-      (partner_tiles + kWideChunkTiles - 1) / kWideChunkTiles;
+  const int chunk_limit = (partner_tiles + kChunkTiles - 1) / kChunkTiles;
   const int chunk_count = std::max(1, std::min(wanted, chunk_limit));
-  if (3 * int64_t{owner_blocks} * chunk_count >= slots) {
+  if (6 * int64_t{owner_blocks} * chunk_count >= slots) {
     // Size the workspace for a typical frame, retaining a wave of blocks
     // for a long frame mixed with short ones. Each block divides its actual
     // partner range evenly, independent of this estimate.
@@ -708,10 +717,8 @@ PairLaunch pair_launch(int owner_count,
     return {false, std::min(chunk_count, std::max(per_frame, wave)), 0};
   }
   const int narrow_tiles = (partner_count + kNarrowTile - 1) / kNarrowTile;
-  return {
-      true,
-      std::max(1, (narrow_tiles + kNarrowChunkTiles - 1) / kNarrowChunkTiles),
-      kNarrowChunkTiles};
+  return {true, std::max(1, (narrow_tiles + kChunkTiles - 1) / kChunkTiles),
+          kChunkTiles};
 }
 
 // The blocks of wide tiles that a multiprocessor of the current device keeps
@@ -745,19 +752,19 @@ void launch_tiles(const DirectSumBuffers& buffers,
   auto partial = torch::empty(
       {static_cast<int64_t>(pair.chunk_count) * owner_count * kWidth},
       torch::TensorOptions()
-          .dtype(torch::kFloat32)
+          .dtype(torch::kFloat64)
           .device(torch::kCUDA, c10::cuda::current_device()));
   const dim3 grid((owner_count + kTile - 1) / kTile, pair.chunk_count);
   direct_sum_kernel<kKernel, kChannels, kTile, kTerms>
       <<<grid, kTile, 0, stream>>>(
           buffers.head, buffers.tail, buffers.charge, buffers.frame,
           buffers.frame_ptr, owner_begin, owner_count, buffers.coefficient,
-          buffers.gaussian_count, pair.chunk_tiles, partial.data_ptr<float>());
+          buffers.gaussian_count, pair.chunk_tiles, partial.data_ptr<double>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   const int64_t reduce_threads = static_cast<int64_t>(kWidth) * owner_count;
   reduce_chunks<kChannels, kTerms>
       <<<static_cast<unsigned>((reduce_threads + 255) / 256), 256, 0, stream>>>(
-          partial.data_ptr<float>(), owner_count, pair.chunk_count, prefactor,
+          partial.data_ptr<double>(), owner_count, pair.chunk_count, prefactor,
           kKernel == kLes ? buffers.coefficient : nullptr, buffers.potential,
           buffers.force, buffers.moments);
   C10_CUDA_KERNEL_LAUNCH_CHECK();

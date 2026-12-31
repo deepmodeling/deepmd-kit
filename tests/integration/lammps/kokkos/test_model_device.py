@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from ..launch import (
+    read_force_dump,
     run_lmp,
 )
 from ..models import (
@@ -26,7 +27,9 @@ from ..models import (
         ("dpa4spin/kk", "deeppot_dpa4c_spin_lmp_kokkos.pt2"),
     ],
 )
-def test_explicit_cuda_device(tmp_path: Path, style: str, filename: str) -> None:
+def test_explicit_cuda_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, style: str, filename: str
+) -> None:
     import torch
 
     if torch.cuda.device_count() < 2:
@@ -51,6 +54,8 @@ def test_explicit_cuda_device(tmp_path: Path, style: str, filename: str) -> None
             'run 0\nprint "ENERGY $(pe:%.17g)"\n'
             f"write_dump all custom {dump} id fx fy fz modify sort id format float %.17g\n"
         )
+        prefix = tmp_path / f"step-{device}"
+        monkeypatch.setenv("DP_PROFILER", str(prefix))
         output = run_lmp(
             tmp_path,
             commands,
@@ -69,7 +74,12 @@ def test_explicit_cuda_device(tmp_path: Path, style: str, filename: str) -> None
                 "off",
             ],
         )
-        assert f"to gpu {device}" in output, output
+        # The host geometry and the model execution must use the same device.
+        (trace,) = tmp_path.glob(f"{prefix.name}.*.log")
+        assert trace.name.endswith(f".gpu{device}.log")
+        records = trace.read_text()
+        assert "event=geometry rank=0 " in records
+        assert "event=replay scope=local " in records
         energies.append(
             float(
                 next(
@@ -79,7 +89,8 @@ def test_explicit_cuda_device(tmp_path: Path, style: str, filename: str) -> None
                 )
             )
         )
-        forces.append(np.loadtxt(dump, skiprows=9)[:, 1:])
+        assert np.isfinite(energies[-1]), device
+        forces.append(read_force_dump(dump, 2))
     assert np.max(np.abs(forces[0])) > 0
     np.testing.assert_allclose(energies[1], energies[0], atol=1e-6, rtol=1e-5)
     np.testing.assert_allclose(forces[1], forces[0], atol=1e-5, rtol=1e-5)

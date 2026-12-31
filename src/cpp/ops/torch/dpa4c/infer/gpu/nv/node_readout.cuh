@@ -1026,6 +1026,11 @@ __global__ __launch_bounds__(
     args.moment_gradient[node * P::StateStride + P::MomentWidth + 1] =
         angular_mass_gradient;
   }
+  // Further blocks add key and carried gradients over the full aligned row.
+  for (int column = P::StateWidth + lane; active && column < P::StateStride;
+       column += P::NodeWidth) {
+    args.moment_gradient[state_offset + column] = 0.0f;
+  }
 }
 
 template <int Channels, int Lmax, int SpinMode>

@@ -36,6 +36,28 @@ struct Harmonics {
     du[2] = g[2] + sqrt_three * (g[4] * y + g[6] * x) + 2.0f * g[5] * z;
   }
 
+  /// Transform direction and radius derivatives into a Cartesian gradient.
+  /// For u = v / r, r² = v·v + eps², the angular term is (I - u uᵀ) du / r.
+  /// The double cross product keeps it transverse when du is nearly radial.
+  /// The remaining (eps / r)² du term accounts for the regularized length.
+  DPA4C_HARMONIC void edge_gradient(const float* du,
+                                    float radial,
+                                    float inverse_radius,
+                                    float eps,
+                                    float* output) const {
+    const float tx = y * du[2] - z * du[1];
+    const float ty = z * du[0] - x * du[2];
+    const float tz = x * du[1] - y * du[0];
+    const float ratio = eps * inverse_radius;
+    const float correction = ratio * ratio;
+    output[0] =
+        (ty * z - tz * y + correction * du[0]) * inverse_radius + radial * x;
+    output[1] =
+        (tz * x - tx * z + correction * du[1]) * inverse_radius + radial * y;
+    output[2] =
+        (tx * y - ty * x + correction * du[2]) * inverse_radius + radial * z;
+  }
+
   /// Degree three occupies indices 0 through 6, degree four 7 through 15.
   /// The scan selects each component at compile time.
   DPA4C_HARMONIC float high(int index) const {

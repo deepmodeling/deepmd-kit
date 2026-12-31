@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "dispatch/gpu/nv/hw_dispatch.cuh"
 #include "math_utils.cuh"
 #include "radial_mlp.h"
 
@@ -48,10 +49,10 @@ inline void launch(void (*kernel)(Pack, Index),
                    int count,
                    Index rows,
                    cudaStream_t stream) {
-  const int active = configure_kernel_smem_and_occupancy(kernel, threads, smem);
-  require(active > 0, "Insufficient shared memory for the radial MLP");
+  const int resident = resident_blocks(kernel, threads, smem);
+  require(resident > 0, "Insufficient shared memory for the radial MLP");
   const Index tiles = (rows + tile - 1) / tile;
-  const int blocks = math::persistent_grid_per_branch(active, tiles, count);
+  const int blocks = persistent_grid_per_branch(resident, tiles, count, 1);
   const dim3 grid(blocks, count);
   kernel<<<grid, threads, smem, stream>>>(pack, rows);
 }

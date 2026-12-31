@@ -15,10 +15,14 @@ from ...cases.data import (
 from ...cases.deployment.expected import (
     read_expected_ref,
 )
+from ...cases.deployment.generators.gen_common import (
+    derive_pair_exclude_pt2,
+)
 from . import (
     constants,
 )
 from .launch import (
+    read_force_dump,
     run_lmp,
 )
 from .models import (
@@ -106,6 +110,35 @@ def test_pair_deepmd_model_devi(
     assert read_deviation(output, units) == pytest.approx(expected)
 
 
+@pytest.mark.mpi
+def test_nonfinite_secondary_model(tmp_path: Path) -> None:
+    """A coincident pair reaches only the second model. The other rank is empty."""
+    model = MODEL_DIR / "deeppot_sea.pt2"
+    driver = tmp_path / "masked.pt2"
+    derive_pair_exclude_pt2(model, driver, [[0, 0]])
+    run_lmp(
+        tmp_path,
+        [
+            "units metal",
+            "atom_style atomic",
+            "boundary f f f",
+            "processors * 1 1",
+            "region box block 0 50 0 50 0 50",
+            "create_box 1 box",
+            "create_atoms 1 single 5 5 5",
+            "create_atoms 1 single 5 5 5",
+            "mass * 16",
+            f"pair_style deepmd {driver} {model} out_freq 1 atomic",
+            "pair_coeff * * O",
+            "run 0",
+        ],
+        ranks=2,
+        diagnostic="Non-finite force deviation at step 0",
+    )
+    report = (tmp_path / "model_devi.out").read_text().splitlines()
+    assert len(report) == 1 and report[0].startswith("#")
+
+
 @pytest.mark.parametrize("ranks", [1, pytest.param(2, marks=pytest.mark.mpi)])
 @pytest.mark.parametrize("pair_style", ["deepmd", "deepspin", "dpa4spin"])
 def test_membership_between_deviation_samples(
@@ -147,13 +180,13 @@ write_dump all custom rebuilt id fx fy fz modify sort id format float %.17g
     output = run_lmp(tmp_path, commands, ranks=ranks)
     energies = re.findall(r"^\s*2\s+([-+0-9.eE]+)\s+0\s*$", output, re.MULTILINE)
     assert len(energies) == 2, output
+    assert np.isfinite(np.asarray(energies, dtype=float)).all(), energies
     assert float(energies[0]) == pytest.approx(float(energies[1]), abs=1e-10, rel=0)
-    forces = np.loadtxt(tmp_path / "cached", skiprows=9)[:, 1:]
+    forces = read_force_dump(tmp_path / "cached", 4)
+    rebuilt = read_force_dump(tmp_path / "rebuilt", 4)
     assert np.linalg.norm(forces[2]) > 0
     np.testing.assert_array_equal(forces[3], 0)
-    np.testing.assert_allclose(
-        forces, np.loadtxt(tmp_path / "rebuilt", skiprows=9)[:, 1:], atol=1e-10, rtol=0
-    )
+    np.testing.assert_allclose(forces, rebuilt, atol=1e-10, rtol=0)
     deviation = np.loadtxt(tmp_path / "deviation")
     np.testing.assert_array_equal(deviation[:, 0], [0, 2, 2])
     np.testing.assert_allclose(deviation[:, 1:], 0.0, atol=1e-12)

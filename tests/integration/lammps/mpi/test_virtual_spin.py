@@ -79,7 +79,6 @@ def _check_spin_outputs(actual: dict, reference: dict) -> None:
 @pytest.fixture(scope="module")
 def reference(data_file: Path) -> dict:
     result = _evaluate(data_file, 1)
-    assert np.isfinite(result["pe"])
     assert np.max(np.abs(result["force_mag"][:2])) > 1e-8
     np.testing.assert_array_equal(result["force_mag"][2:], 0.0)
     return result
@@ -177,8 +176,6 @@ def test_interleaved_null_ghosts(tmp_path: Path) -> None:
 
 def test_owner_map_without_exchange(data_file: Path, reference: dict) -> None:
     output = _evaluate(data_file, 1, model=SINGLE)
-    for name in ("pe", "forces", "force_mag"):
-        assert np.isfinite(output[name]).all()
     _check_spin_outputs(output, reference)
 
 

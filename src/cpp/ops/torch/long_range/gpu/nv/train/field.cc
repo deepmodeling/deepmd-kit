@@ -25,22 +25,28 @@ void check_tensor(const at::Tensor& tensor,
               tensor.options());
 }
 
-namespace {
-
-class Combined final : public Field {
- public:
-  Combined(std::unique_ptr<Field> direct, std::unique_ptr<Field> reciprocal)
-      : direct_(std::move(direct)), reciprocal_(std::move(reciprocal)) {}
-
-  Jet apply(const Jet& x, const Jet* primal) override {
-    auto result = direct_->apply(x, primal);
-    result.add_(reciprocal_->apply(x, primal));
-    return result;
+void Jet::check(const at::Tensor& like,
+                at::IntArrayRef shape,
+                bool tangent,
+                const char* name) const {
+  check_tensor(v, like.device(), like.scalar_type(), shape, name);
+  TORCH_CHECK(d.defined() == tangent, "Expected ", name,
+              tangent ? " with a tangent plane" : " without a tangent plane");
+  if (tangent) {
+    check_tensor(d, like.device(), like.scalar_type(), shape, name);
   }
+}
 
- private:
-  std::unique_ptr<Field> direct_, reciprocal_;
-};
+void FieldBatch::check_sources(const Jet& x, const Jet* primal) const {
+  const auto rows = mask.numel();
+  const bool tangent = x.d.defined();
+  x.check(coefficient, {rows, 4}, tangent, "field input");
+  if (primal) {
+    primal->check(coefficient, {rows, 4}, tangent, "field primal");
+  }
+}
+
+namespace {
 
 void bind_geometry(FieldBatch& batch,
                    at::TensorList geometry,
@@ -126,7 +132,7 @@ std::unique_ptr<Field> prepare_field(FieldBatch& batch,
   if (!batch.pair_mask.numel()) {
     return lattice;
   }
-  return std::make_unique<Combined>(direct_field(batch), std::move(lattice));
+  return direct_field(batch, std::move(lattice));
 }
 
 }  // namespace deepmd::long_range::training

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -66,6 +67,12 @@ TYPED_TEST(TestReciprocalNlist, PeriodicImageMultiplicity) {
   const std::vector<TypeParam> transverse{0, 0, 0, 1e-7, 1, 0, 1e-7, -1, 0};
   EXPECT_NO_THROW(check_images({{1, 2}}, {0}, {0, 0, 0}, transverse));
   EXPECT_NO_THROW(check_images({{1, 1, 2, 2}}, {0}, {0, 0, 0}, transverse));
+  // The zero is within tolerance of both short images. The longer pair
+  // straddles them in sorted order, requiring a displacement match.
+  const std::vector<TypeParam> near_origin{
+      0, 0, 0, 0, 0, 0, 1e-6, 0, 0, -1e-6, 0, 0, 1e-7, 1, 0, 1.5e-6, -1, 0};
+  EXPECT_NO_THROW(
+      check_images({{1, 2, 3, 4, 5}}, {0}, {0, 0, 0, 0, 0, 0}, near_origin));
   EXPECT_THROW(check_images({{1, 1}}, {0}, {0, 0, 0}, self),
                deepmd::deepmd_exception);
 }
@@ -78,6 +85,58 @@ TYPED_TEST(TestReciprocalNlist, AmbiguousImagesRequireOneToOneMatching) {
   // reverse image fits the second forward image, so greedy matching fails.
   EXPECT_NO_THROW(
       check_images({{2, 3}, {4, 5}}, {0, 1}, {0, 1, 1, 1, 0, 0}, coord));
+}
+
+TEST(TestNeighborList, RoundedSelfImagesRetainTheirTranslations) {
+  // Near 2^22 the two sides of an FP32 center have different spacings.
+  // A sorted match can pass the displacement tolerance while duplicating
+  // an image. Keep the integer translations as an independent reference.
+  constexpr float origin = 0x1p22f;
+  std::vector<float> xyz(3, origin);
+  std::vector<std::array<int, 2>> shifts{{0, 0}};
+  std::vector<int> row;
+  for (int j = -2; j <= 2; ++j) {
+    for (int k = -1; k <= 1; ++k) {
+      const float x = 0.1875f * k, y = 0.75f * j - 0.5f * k, z = 1.25f * k;
+      if ((j || k) && x * x + y * y + z * z < 1.85f * 1.85f) {
+        xyz.insert(xyz.end(), {origin + x, origin + y, origin + z});
+        row.push_back(static_cast<int>(shifts.size()));
+        shifts.push_back({j, k});
+      }
+    }
+  }
+  const int ghosts = static_cast<int>(row.size());
+  std::vector<int> owners(ghosts + 1);
+  deepmd_test::NeighborRows neighbors({row});
+  const deepmd::runtime::ExternalFrame<float> frame(xyz, owners, {}, ghosts, 1,
+                                                    0);
+  const auto skin = frame.skin(neighbors.view(owners.data()), ghosts,
+                               deepmd::runtime::SourceRows::Folded, true);
+  ASSERT_EQ(skin.source_ext.size(), row.size());
+  ASSERT_EQ(skin.center_ext.size(), row.size());
+  for (int e = 0; e < ghosts; ++e) {
+    const auto& source = shifts[skin.source_ext[e]];
+    const auto& center = shifts[skin.center_ext[e]];
+    for (int axis : {0, 1}) {
+      EXPECT_EQ(source[axis] - center[axis], shifts[row[e]][axis]);
+    }
+  }
+}
+
+TEST(TestNeighborList, ReciprocalSelfImages) {
+  // At a power of two, adding the tilt rounds to the center in one
+  // direction only. Both images are one lattice period from their owner.
+  for (double x : {-1., 1.}) {
+    const std::vector<double> box{2 * x, 0, 0, -0x1.8p-54, 1, 0, 0, 0, 2};
+    const deepmd::runtime::StandaloneFrame frame(
+        std::vector<double>{x, 0.5, 0.5}, {0}, box, 1, 1.5, false);
+    const auto graph = deepmd::runtime::assemble_graph(
+        frame.skin(true), frame.coord.data(), nullptr, nullptr, 1, 1.5, false,
+        false, torch::kCPU);
+    EXPECT_EQ(graph.destination_row_ptr[-1].item<int64_t>(), 2);
+    EXPECT_EQ(graph.edge_vec.select(1, 1).abs().sum().item<double>(), 2.);
+    EXPECT_TRUE(graph.edge_vec[0].equal(-graph.edge_vec[1]));
+  }
 }
 
 TEST(TestNeighborList, RankedPeriodicImages) {
@@ -166,6 +225,12 @@ TEST(TestNeighborList, CellBoundaryPairs) {
       std::vector<double>{0., 0., 0., 1., 0., 0., 10000., 10000., 10000.},
       {0, 0, 0}, {}, 1, 6., true);
   EXPECT_EQ(sparse.neighbors, (Rows{{1}, {0}, {}}));
+
+  // The domain contains more than INT_MAX cutoff-sized bins.
+  const deepmd::runtime::StandaloneFrame vacuum(
+      std::vector<double>{0., 0., 0., 1., 0., 0.}, {0, 0},
+      {8400., 0., 0., 0., 8400., 0., 0., 0., 8400.}, 1, 6., true);
+  EXPECT_EQ(vacuum.neighbors, (Rows{{1}, {0}}));
 
   // Fractional projections can place a pair almost one cutoff apart
   // on opposite sides of two consecutive cell faces.

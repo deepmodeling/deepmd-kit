@@ -303,17 +303,19 @@ TEST_F(TestInferDeepPotDpa4cLongRangeDevice,
     Outputs held, same, strained;
   };
   const auto run = [&](bool hold) {
+    auto held = run_on(held_out, kBox, held_stream);
+    // Switching streams waits for held. Delay the read on the same stream
+    // as the subsequent cell change to isolate the shared cell's lifetime.
     if (hold) {
-      const c10::cuda::CUDAStreamGuard guard(held_stream);
+      const c10::cuda::CUDAStreamGuard guard(other);
       at::cuda::sleep(kHoldCycles);
     }
-    Snapshots snapshots{run_on(held_out, kBox, held_stream),
-                        run_on(same_out, kBox, other),
+    Snapshots snapshots{std::move(held), run_on(same_out, kBox, other),
                         run_on(strained_out, strained, other)};
     torch::cuda::synchronize();
     return snapshots;
   };
-  // Warm both streams before delaying the first evaluation. The cell may
+  // Warm both streams before delaying the second evaluation. The cell may
   // change only after the earlier submissions have finished reading it.
   run(false);
   const auto snapshots = run(true);

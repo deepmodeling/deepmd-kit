@@ -99,7 +99,7 @@ def test_pair_style_reload(lammps: Lammps, water_data: dict[str, Path]) -> None:
 
 
 def test_full_and_bounded_graph(lammps: Lammps, water_data: dict[str, Path]) -> None:
-    """Full and bounded DPA2 share energies and forces but apportion virials differently."""
+    """Compare full and bounded DPA2 energies and forces without neighbor truncation."""
     model = MODEL_DIR / "deeppot_dpa2_graph.pt2"
     reference = read_expected_ref(model.with_suffix(".expected"))["pbc"]
     data = water_data["metal"]

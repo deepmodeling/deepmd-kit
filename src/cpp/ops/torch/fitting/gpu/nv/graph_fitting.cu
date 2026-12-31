@@ -1998,22 +1998,23 @@ FittingParameters bind_parameters(const FittingLayerPlan& plan,
                                   int64_t act) {
   const c10::Device device(torch::kCUDA, c10::cuda::current_device());
   check_fitting_parameters(plan, ws, bs, resnets, w_head, device);
-  TORCH_CHECK(aligned_parameter(w_head),
-              "Fitting head weights must be 16-byte aligned");
-  FittingParameters params{plan, act, w_head.const_data_ptr<float>()};
+  FittingParameters params{plan, act, nullptr};
+  const auto bind = [&](const torch::Tensor& t) {
+    if (aligned_parameter(t)) {
+      return t.const_data_ptr<float>();
+    }
+    params.aligned_copies.push_back(t.clone());
+    return params.aligned_copies.back().const_data_ptr<float>();
+  };
+  params.w_head = bind(w_head);
   params.layers.reserve(ws.size());
   for (size_t l = 0; l < ws.size(); ++l) {
     const int din = ws[l].size(0);
     const int dout = ws[l].size(1);
-    TORCH_CHECK(
-        dout % 4 == 0 && aligned_parameter(ws[l]) && aligned_parameter(bs[l]),
-        "CUDA fitting layer ", l,
-        " requires a multiple of four columns and 16-byte aligned "
-        "weights and biases");
-    params.layers.push_back(
-        {ws[l].const_data_ptr<float>(),
-         bs[l].numel() ? bs[l].const_data_ptr<float>() : nullptr, din, dout,
-         resnets[l] && din == dout});
+    TORCH_CHECK(dout % 4 == 0, "CUDA fitting layer ", l,
+                " requires a multiple of four columns");
+    params.layers.push_back({bind(ws[l]), bs[l].numel() ? bind(bs[l]) : nullptr,
+                             din, dout, resnets[l] && din == dout});
   }
   return params;
 }
@@ -2029,6 +2030,36 @@ FittingParameters bind_parameters(const FittingNetwork& fitting) {
   params.bias_atom_e = {fitting.bias_atom_e.const_data_ptr<double>(),
                         fitting.bias_atom_e.numel()};
   return params;
+}
+
+// An intermediate activation and its cotangent share the same slot.
+// The final projection only writes partial head sums across column tiles.
+// A short tail may use a narrower tile than the full run.
+FittingScratch layer_scratch(const FittingParameters& params,
+                             long nodes,
+                             long tail,
+                             const torch::TensorOptions& options,
+                             bool forward = true) {
+  long sizes[2] = {};
+  if (nodes) {
+    const int last = params.plan.n_layer - 1;
+    for (int l = 0; l < last; ++l) {
+      auto& size = sizes[l & 1];
+      size = std::max(size, nodes * params.layers[l].dout);
+    }
+    if (forward) {
+      const int width = params.layers.back().dout;
+      for (long count : {nodes, tail}) {
+        if (count && column_tiles(count, width) > 1) {
+          auto& size = sizes[last & 1];
+          size = std::max(size, count * ceil_div(width, kHeadGroup));
+        }
+      }
+    }
+  }
+  // Intermediate sheets are vectorized. Partial sums need only scalar
+  // alignment but may precede a vectorized second slot.
+  return FittingScratch((sizes[0] + 3) / 4 * 4, sizes[1], options);
 }
 
 // Each run writes contiguous hidden sheets. The final layer uses its
@@ -2101,7 +2132,7 @@ void fitting_backward_range(cudaStream_t stream,
     p.pre = saved + plan.offset[l] * run_nodes;
     p.b = layer.bias;
     p.w = layer.weight;
-    p.out = l > 0 ? slot[(plan.n_layer - 1 - l) & 1] : d_x;
+    p.out = l > 0 ? slot[(l - 1) & 1] : d_x;
     p.below_pre = emit ? saved + plan.offset[l - 1] * run_nodes : nullptr;
     p.below_b = emit ? params.layers[l - 1].bias : nullptr;
     p.din = layer.din;
@@ -2335,6 +2366,10 @@ long fitting_sm_count() {
   return raw.sm_count;
 }
 
+constexpr long two_wide_waves(long resident_panels) {
+  return 2 * resident_panels * FusedShapes<96>::WidePanels::rows;
+}
+
 /// Up to one panel per SM, prefer the largest cluster that can keep all
 /// panels resident. Larger runs use throughput shapes. For width 96 the
 /// wider panels win once they fill two waves or require fewer waves.
@@ -2377,7 +2412,7 @@ int64_t default_fused_route(long width,
       const long narrow_wave =
           fused_capacity<NarrowPanels>(variant).resident * sms;
       if (wide_wave > 0 &&
-          (!narrow_wave || run_nodes >= 2 * wide_wave * WidePanels::rows ||
+          (!narrow_wave || run_nodes >= two_wide_waves(wide_wave) ||
            ceil_div(ceil_div(run_nodes, WidePanels::rows), wide_wave) <
                ceil_div(ceil_div(run_nodes, NarrowPanels::rows),
                         narrow_wave))) {
@@ -2407,8 +2442,8 @@ void with_fused_route(long width, long run_nodes, int64_t route, Fn&& launch) {
 }
 
 /// CTAs of the per-layer kernels of ``Tile`` that a multiprocessor of the
-/// current device keeps resident, the fewest over the forward and the backward
-/// kernels and both activations. Each device answers once.
+/// current device keeps resident, estimated from vectorized forward and
+/// chained backward kernels for both activations. Each device answers once.
 template <class Tile>
 int tile_resident() {
   static std::mutex mutex;
@@ -2531,16 +2566,18 @@ FittingRoute fitting_route(const FittingLayerPlan& plan,
                            const std::vector<torch::Tensor>& ws,
                            long run_nodes,
                            c10::ArrayRef<int64_t> table,
-                           FusedVariant variant) {
+                           FusedVariant variant,
+                           bool aligned_input = true) {
   const int64_t choice = table_choice(table, run_nodes);
   if (plan.gated()) {
-    if (supports_swiglu_rows(SwiGLUPanels{}, choice) ||
-        supports_swiglu_rows(SwiGLUTiles{}, choice)) {
+    const bool tiled = aligned_input && ws[0].size(0) % 4 == 0;
+    if (supports_swiglu_rows(SwiGLUPanels{}, choice)) {
       return {choice, choice};
     }
-    // A misaligned row falls back to a panel at launch.
-    return {kFittingRules, swiglu_rule(run_nodes, plan.hidden_width(),
-                                       ws[0].size(0) % 4 == 0)};
+    if (supports_swiglu_rows(SwiGLUTiles{}, choice)) {
+      return tiled ? FittingRoute{choice, choice} : FittingRoute{4, 4};
+    }
+    return {kFittingRules, swiglu_rule(run_nodes, plan.hidden_width(), tiled)};
   }
   if (choice == kFittingPerLayer || !fused_network_eligible(plan, ws)) {
     return {kFittingPerLayer, kFittingPerLayer};
@@ -2628,7 +2665,8 @@ FittingChunkPlan fitting_chunk_plan(const FittingNetwork& fitting,
                                     long nodes,
                                     long run,
                                     c10::ArrayRef<int64_t> table,
-                                    bool gradients) {
+                                    bool gradients,
+                                    bool aligned_input = true) {
   TORCH_CHECK(nodes >= 0 && run > 0,
               "Expected a nonnegative node count and a positive fitting run, ",
               "got ", nodes, " and ", run);
@@ -2639,7 +2677,7 @@ FittingChunkPlan fitting_chunk_plan(const FittingNetwork& fitting,
   const long tail = nodes % run;
   const auto choose = [&](long count) {
     return fitting_route(fitting.plan, fitting.ws, count, table,
-                         {fitting.act, gradients})
+                         {fitting.act, gradients}, aligned_input)
         .launch;
   };
   const auto full_route = choose(run);
@@ -2704,10 +2742,13 @@ FittingRuns::FittingRuns(cudaStream_t stream,
                          Derivative derivative)
     : parameters_(bind_parameters(fitting)),
       chunks_(chunks),
-      scratch_(fitting.plan.n_layer,
-               chunks.per_layer_nodes(),
-               fitting.plan.width_max,
-               f32) {
+      scratch_(layer_scratch(parameters_,
+                             chunks.per_layer_nodes(),
+                             chunks.tail_route == kFittingPerLayer &&
+                                     chunks.full_route == kFittingPerLayer
+                                 ? chunks.tail
+                                 : 0,
+                             f32)) {
   if (!chunks.nodes) {
     return;
   }
@@ -2846,7 +2887,7 @@ std::tuple<torch::Tensor, torch::Tensor> graph_fitting(
     launch_swiglu_panels(stream, p, width, swiglu_rule(nodes, width, false));
     FITTING_CHECK_LAUNCH("graph_fitting SwiGLU forward");
   } else {
-    FittingScratch scratch(plan.n_layer, nodes, plan.width_max, x.options());
+    auto scratch = layer_scratch(params, nodes, 0, x.options());
     fitting_forward_range(stream, params, x.const_data_ptr<float>(), x.size(1),
                           atype.const_data_ptr<long>(), nodes,
                           saved.data_ptr<float>(), scratch.slot,
@@ -2888,8 +2929,7 @@ torch::Tensor graph_fitting_backward(torch::Tensor d_e,
         launch_swiglu(stream, p, plan.hidden_width(), kFittingRules));
   } else {
     // The seed layer forms its cotangent while staging the activation.
-    FittingScratch scratch(plan.n_layer - 1, nodes, plan.width_max,
-                           saved.options());
+    auto scratch = layer_scratch(params, nodes, 0, saved.options(), false);
     fitting_backward_range(stream, params, seed.const_data_ptr<double>(),
                            saved.const_data_ptr<float>(), nodes, scratch.slot,
                            d_x.data_ptr<float>(), width);
@@ -2918,14 +2958,9 @@ torch::Tensor fitting_energy_gradient(torch::Tensor x,
   const c10::cuda::CUDAGuard device_guard(x.device());
   const long nodes = x.size(0);
   auto e = torch::empty({nodes, 1}, x.options().dtype(torch::kFloat64));
-  if (nodes == 0) {
-    return e;
-  }
   TORCH_CHECK(seed.numel() == nodes && seed.scalar_type() == torch::kFloat64 &&
                   seed.device() == x.device(),
               "Expected one fp64 seed per fitting node on ", x.device());
-  const auto seed_c = seed.contiguous();
-
   // An empty standalone transpose requests live weights. An explicit
   // transpose in a whole-model weight list must contain all its sheets.
   std::optional<torch::Tensor> wt;
@@ -2936,8 +2971,14 @@ torch::Tensor fitting_energy_gradient(torch::Tensor x,
                                w_head, b_head, bias_atom_e, act};
   const long run = tile > 0 ? std::min<long>(tile, nodes) : nodes;
   FittingChunkPlan chunks;
+  if (!nodes) {
+    bind_parameters(fitting);
+    return e;
+  }
+  const auto seed_c = seed.contiguous();
   if (plan.gated() || !routes.empty()) {
-    chunks = fitting_chunk_plan(fitting, nodes, run, routes, true);
+    chunks = fitting_chunk_plan(fitting, nodes, run, routes, true,
+                                aligned_parameter(x));
   } else {
     // A standalone elementwise network decides once whether to fuse.
     // The tail still chooses a kernel shape for its actual row count.
@@ -3061,18 +3102,9 @@ int64_t graph_fitting_route_resolve(std::vector<torch::Tensor> ws,
 
 /// Inclusive upper bounds of the run sizes sampled at freeze time. SwiGLU
 /// samples the panel and tile transitions and extends its final interval.
-/// For elementwise activations the bounds end at ``max_nodes``. Inside each
-/// band none of the routes that a measurement compares
-/// (visit_compared_shapes and the per-layer kernels) changes the number of
-/// waves of its grids on the device, and no rule changes the route of the
-/// network of hidden width ``width`` and input width ``din``: the cluster
-/// capacities and the serve gates of the latency shapes, the waves of the
-/// single-CTA shapes compared above one panel per multiprocessor, the waves of
-/// the per-layer tiles on every column count of the network and the switch
-/// between the two tiles, and the switch between the latency and the
-/// throughput shapes. A route keeps its waves inside such a band, but not the
-/// fill of its last wave, which the measurement samples at both ends of the
-/// band.
+/// For elementwise activations the bands separate rule changes and
+/// estimated wave boundaries up to max_nodes. The tuner samples both ends
+/// of each band to account for the fill of the final wave.
 std::vector<int64_t> graph_fitting_route_bands(int64_t device,
                                                int64_t width,
                                                int64_t din,
@@ -3114,9 +3146,11 @@ std::vector<int64_t> graph_fitting_route_bands(int64_t device,
   });
   visit_compared_shapes(width, false, [&](auto shape) {
     using S = decltype(shape);
-    const int64_t wave =
-        static_cast<int64_t>(fused_capacity<S>({act, true}).resident) * sms *
-        S::rows;
+    const int64_t panels = fused_capacity<S>({act, true}).resident * sms;
+    if constexpr (std::is_same_v<S, FusedShapes<96>::WidePanels>) {
+      add(two_wide_waves(panels) - 1);
+    }
+    const int64_t wave = panels * S::rows;
     for (int64_t nodes = wave; wave > 0 && nodes < max_nodes; nodes += wave) {
       if (nodes > latency_nodes) {
         add(nodes);

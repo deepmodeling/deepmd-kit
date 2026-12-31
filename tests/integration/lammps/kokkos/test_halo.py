@@ -88,7 +88,47 @@ def test_multiblock_halo_survives_neighbor_rebuild(
     )
 
 
-def test_collective_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _profile_events(directory: Path, event: str) -> list[dict[str, str]]:
+    return [
+        dict(field.split("=", 1) for field in line.split())
+        for trace in directory.glob("trace.*.log")
+        for line in trace.read_text().splitlines()
+        if line.startswith(f"event={event} ")
+    ]
+
+
+@pytest.mark.parametrize("wide", [False, True], ids=["ghost-only", "wide-row"])
+def test_mixed_halo_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wide: bool
+) -> None:
+    """The partition needs per-step checks if either rank counts its edges."""
+    model = MODEL_DIR / "deeppot_dpa4c_canonical_multiblock.pt2"
+    # A 4 Å cutoff and 5 Å skin put all 799 other lattice sites in a
+    # central row. The isolated pair straddles the partition at x = 32 Å.
+    if wide:
+        lattice = np.indices((10, 10, 8)).reshape(3, -1).T + 4
+        coord = np.vstack((lattice, [[31.4, 7, 7], [32.6, 7, 7]]))
+    else:
+        coord = np.array([[30, 7, 7], [31.4, 7, 7]])
+    data = tmp_path / "mixed.lmp"
+    write_lmp_data(
+        [0, 64, 0, 24, 0, 24, 0, 0, 0], coord, [1] * (len(coord) - 1) + [2], data
+    )
+    monkeypatch.setenv("DP_PROFILER", str(tmp_path / "trace"))
+    run_mpi("domains", 2, data, model, "--mixed", timeout=180)
+    geometry = _profile_events(tmp_path, "geometry")
+    fixed = {g["rank"]: int(g["fixed"]) for g in geometry}
+    assert fixed == {"0": int(not wide), "1": int(wide)}
+    assert all(g["fixed_plan"] == "0" for g in geometry)
+    if not wide:
+        assert any(g["owned"] == "0" and g["nodes"] == "2" for g in geometry)
+    assert not _profile_events(tmp_path, "retry")
+
+
+@pytest.mark.parametrize("retry_at", [1, 12])
+def test_collective_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_at: int
+) -> None:
     """Both ranks repeat the step when only the first outgrows its edge storage."""
     model = MODEL_DIR / "deeppot_dpa4c_canonical_multiblock.pt2"
     # Closing the gap from 4.25 to 3.65 Å adds 576 directed edges within
@@ -107,14 +147,16 @@ def test_collective_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
         data,
     )
     monkeypatch.setenv("DP_PROFILER", str(tmp_path / "trace"))
-    run_mpi("domains", 2, data, model, "--retry", timeout=180)
-    retries = [
-        line.split()[1]
-        for trace in tmp_path.glob("trace.*.log")
-        for line in trace.read_text().splitlines()
-        if line.startswith("event=retry ")
-    ]
-    assert sorted(retries) == ["rank=0", "rank=1"]
+    run_mpi("domains", 2, data, model, "--retry-at", str(retry_at), timeout=180)
+    retries = _profile_events(tmp_path, "retry")
+    assert sorted(r["rank"] for r in retries) == ["0", "1"]
+    geometry = _profile_events(tmp_path, "geometry")
+    assert geometry and all(g["fixed_plan"] == "1" for g in geometry)
+    # A device transport can capture before or after the overflow. Only
+    # the rejected attempt leaves the fixed layout for the repeated call.
+    for event in _profile_events(tmp_path, "replay"):
+        if event["scope"] == "halo" and event["state"] == "graph":
+            assert event["fixed"] == "1"
 
 
 @pytest.mark.parametrize("every", [1, 2])
@@ -161,3 +203,41 @@ def test_single_block_ghost_regrowth(tmp_path: Path) -> None:
         str(2 * rcut),
         timeout=180,
     )
+
+
+def test_untranslated_ghost_at_periodic_face(tmp_path: Path) -> None:
+    """Identical bonds across the y partition retain identical force and virial."""
+    # The first x lies inside the box, but subtracting the lower bound
+    # rounds it onto the upper face. An erroneous x image then changes
+    # one orientation of the bond by one float32 unit in the last place.
+    # Preserve the binary64 coordinates and the orthogonal box in the file.
+    a = np.nextafter(10.0, 0.0)
+    b = 7.5 - 2**-23 - 3 * 2**-50
+    data = tmp_path / "pairs.lmp"
+    data.write_text(
+        f"""Two equivalent pairs across the y partition
+
+4 atoms
+2 atom types
+-30 10 xlo xhi
+0 20 ylo yhi
+0 20 zlo zhi
+
+Atoms
+
+1 1 {a} 9.9 4
+2 2 {b} 10.1 4
+3 1 {a - 2} 9.9 14
+4 2 {b - 2} 10.1 14
+"""
+    )
+    result = run_pair(
+        data,
+        MODEL_DIR / "deeppot_dpa4c_canonical_multiblock.pt2",
+        processors="1 2 1",
+        args=["--kokkos"],
+    )
+    for field in ("forces", "virials"):
+        values = result[field]
+        assert np.max(np.abs(values)) > 0
+        np.testing.assert_array_equal(values[:2], values[2:])

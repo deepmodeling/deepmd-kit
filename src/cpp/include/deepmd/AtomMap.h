@@ -10,6 +10,7 @@ namespace deepmd {
  * forward groups the atoms and backward restores their original order.
  * Both operations copy stride components per atom. For multiple frames,
  * pass the full frame width nall in atoms, including any unpermuted suffix.
+ * Use non-overlapping input and output ranges.
  */
 class AtomMap {
  public:

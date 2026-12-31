@@ -1,10 +1,39 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <algorithm>
+#include <vector>
+
+#include "geometry/neighbors.h"
+#include "neighbor_list.h"
 #include "switcher.h"
 
 namespace deepmd {
 namespace environment {
+
+inline void check_sections(const std::vector<int>& sec) {
+  if (sec.empty() || sec.front() != 0 ||
+      !std::is_sorted(sec.begin(), sec.end())) {
+    throw deepmd_exception(
+        "Expected nondecreasing neighbor sections from zero.");
+  }
+}
+
+inline int check_batch(const InputNlist& list,
+                       int nframes,
+                       int nloc,
+                       int nall,
+                       const std::vector<int>& sec) {
+  check_sections(sec);
+  const int rows = neighbor_row_count(nframes, nloc);
+  if (nall < nloc || list.inum != rows ||
+      (rows && (!list.ilist || !list.numneigh || !list.firstneigh))) {
+    throw deepmd_exception(
+        "Expected one neighbor row per local atom in each frame and nall >= "
+        "nloc.");
+  }
+  return rows;
+}
 
 // A radial slot contains s(r)/r. An angular slot also contains s(r) d/r^2,
 // with d = x_neighbor - x_center. Each derivative is with respect to the

@@ -11,10 +11,11 @@ resident tile. Wide layouts use rotation kernels and strided cuBLASLt
 contractions. Both paths retain the inputs to the mixing projections and
 the final value before competition scaling for the corresponding derivatives.
 
-The first backward (``deepmd::sezm_so2_value_bwd``) recomputes the rotated
-input, differentiates the stack and the competition head and reduces node
-gradients over the endpoint CSR views. It skips weight contractions when
-parameter gradients are unnecessary. The second backward
+The first backward (``deepmd::sezm_so2_value_bwd``) differentiates the
+stack and competition head and reduces node gradients over the endpoint
+CSR views. It recomputes the rotated input for RMS normalization or weight
+contractions. The active autograd task determines which parameters need
+gradients. The second backward
 (``deepmd::sezm_so2_value_bwd2``) differentiates source and destination
 feature gradients, packed Wigner gradients and radial kernel gradients
 for force losses. The force loss may depend on these input gradients
@@ -203,6 +204,7 @@ def _bwd_fake(
     dst=None,
     dst_order=None,
     dst_rowptr=None,
+    with_basis=True,
 ):
     # Every output of the operator is a fresh contiguous allocation;
     # ``new_empty`` (never ``empty_like``) keeps the fake from inheriting
@@ -233,15 +235,15 @@ def _bwd_fake(
         x.new_empty(x.shape),
         runs.new_empty(runs.shape),
         kc.new_empty(kc.shape),
-        cb.new_empty(cb.shape) if rank > 0 else x.new_empty(0),
+        cb.new_empty(cb.shape) if rank > 0 and with_basis else x.new_empty(0),
         (
             w_fc.new_empty(w_fc.shape)
-            if (with_weights and w_fc is not None)
+            if (with_weights and apply_alpha and w_fc is not None)
             else x.new_empty(0)
         ),
         (
             fc_bias.new_empty(fc_bias.shape)
-            if (with_weights and fc_bias is not None)
+            if (with_weights and apply_alpha and fc_bias is not None)
             else x.new_empty(0)
         ),
         (w0_all.new_empty(w0_all.shape) if with_weights else x.new_empty(0)),
@@ -302,8 +304,16 @@ def _bwd2_fake(
         runs.new_empty(runs.shape),
         kc.new_empty(kc.shape),
         cb.new_empty(cb.shape) if rank > 0 else x.new_empty(0),
-        w_fc.new_empty(w_fc.shape) if w_fc is not None else x.new_empty(0),
-        (fc_bias.new_empty(fc_bias.shape) if fc_bias is not None else x.new_empty(0)),
+        (
+            w_fc.new_empty(w_fc.shape)
+            if apply_alpha and w_fc is not None
+            else x.new_empty(0)
+        ),
+        (
+            fc_bias.new_empty(fc_bias.shape)
+            if apply_alpha and fc_bias is not None
+            else x.new_empty(0)
+        ),
         (
             norm_scale.new_empty(norm_scale.shape)
             if (apply_alpha and norm_scale is not None)
@@ -447,6 +457,7 @@ def _value_train_bwd_setup_context(
         dst,
         dst_order,
         dst_rowptr,
+        _with_basis,
     ) = inputs
     kept = _ValueGradients(*output).saved_state() if keep_state else ()
     ctx.save_for_backward(
@@ -602,7 +613,7 @@ def _value_train_bwd_backward(
     # w_fc, fc_bias, norm_scale, w0_all, w1_all, gw_all, unscaled, z_all,
     # u_all, probability, h_z, h_unscaled, h_probability, lmax, n_focus, rank, apply_alpha,
     # softmax_tau, label_smoothing, norm_eps, keep_state, with_weights,
-    # x_dst, dst, dst_order, dst_rowptr.
+    # x_dst, dst, dst_order, dst_rowptr, with_basis.
     return (
         grad_grad_x_local,
         gx2,
@@ -635,6 +646,7 @@ def _value_train_bwd_backward(
         None,
         None,
         gxd2 if x_dst is not None else None,
+        None,
         None,
         None,
         None,
@@ -745,8 +757,11 @@ def _value_train_backward(
         row = (3 * ctx.lmax + 1) * (x.shape[2] // ctx.n_focus)
         grad_x_local = x.new_zeros((src.shape[0], ctx.n_focus, row))
     keep_state = torch.is_grad_enabled()
-    needs = ctx.needs_input_grad
-    with_weights = any(needs[i] for i in (7, 8, 9, 10, 11, 12))
+    # A geometry-only grad call prunes parameter edges even for trainable
+    # tensors. Resolve these flags while tracing each backward traversal.
+    with_basis, with_weights = torch.ops.deepmd.sezm_so2_value_grad_targets(
+        sum(t is not None for t in (w_fc, fc_bias, norm_scale))
+    )
     res = torch.ops.deepmd.sezm_so2_value_bwd(
         grad_x_local,
         x,
@@ -782,6 +797,7 @@ def _value_train_backward(
         dst,
         dst_order,
         dst_rowptr,
+        with_basis,
     )
     grads = _ValueGradients(*res)
     weighted_head = with_weights and apply_alpha
@@ -792,7 +808,7 @@ def _value_train_backward(
         None,
         grads.grad_runs,
         grads.grad_kc,
-        grads.grad_cb if rank > 0 else None,
+        grads.grad_cb if rank > 0 and with_basis else None,
         grads.grad_w_fc if weighted_head and w_fc is not None else None,
         grads.grad_bias if weighted_head and fc_bias is not None else None,
         grads.grad_scale if weighted_head and norm_scale is not None else None,

@@ -130,8 +130,8 @@ at::Tensor rotate_mix_fwd(const EdgeOperand& operand,
                           int64_t n_focus,
                           int64_t rank);
 
-// Paired forward for the second order: one traversal produces the rotated
-// input u0 and the upstream cotangent of the rotation backward,
+// The paired forward produces an optional RMS head of shape (E, F, Cf)
+// and the upstream cotangent of the rotation backward,
 // h_gu0 = M(kc) R(runs) h_e + M(kc) R(h_gruns) x +
 // M(h_gkc) R(runs) x, with
 // the node cotangent gathered onto edges in place.
@@ -144,11 +144,12 @@ std::tuple<at::Tensor, at::Tensor> rotate_mix_fwd_pair(
     const at::Tensor& cb,
     int64_t lmax,
     int64_t n_focus,
-    int64_t rank);
+    int64_t rank,
+    bool need_head);
 
 // First-order backward of the fused front end: per-edge node gradient (the
 // caller segment-sums it), packed-run gradient, degree-kernel gradient, and
-// channel-basis gradient (zero-shaped for the basis-free rank-0 form).
+// channel-basis gradient (empty if absent or not requested).
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd(
     const at::Tensor& grad_u,
     const EdgeOperand& operand,
@@ -157,7 +158,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd(
     const at::Tensor& cb,
     int64_t lmax,
     int64_t n_focus,
-    int64_t rank);
+    int64_t rank,
+    bool with_basis);
 
 // Rotation curvature for the second order: the three multilinear re-entries
 // of the rotation backward against the shared upstream, merged into one

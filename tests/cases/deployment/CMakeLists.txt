@@ -2,9 +2,12 @@
 # generated archive and its reference arrays belong to a single command.
 find_package(Python ${DEEPMD_PYTHON_VERSION} REQUIRED COMPONENTS Interpreter)
 set(model_env
-    "PYTHONOPTIMIZE=0" "DEEPMD_TEST_MODEL_DIR=${DEEPMD_TEST_MODEL_DIR}"
+    "PYTHONOPTIMIZE=0"
+    "DP_INTERFACE_PREC=high"
+    "DEEPMD_TEST_MODEL_DIR=${DEEPMD_TEST_MODEL_DIR}"
     "DEEPMD_TEST_OP_LIBRARY=$<TARGET_FILE:deepmd_op_pt>"
-    "DP_VARIANT=${DP_VARIANT}" "CXX=${CMAKE_CXX_COMPILER}")
+    "DP_VARIANT=${DP_VARIANT}"
+    "CXX=${CMAKE_CXX_COMPILER}")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND model_env --modify
        "LD_LIBRARY_PATH=path_list_prepend:$<TARGET_FILE_DIR:deepmd>")
@@ -56,6 +59,7 @@ file(
   "${package}/dpmodel/*.py"
   "${package}/execution/*.py"
   "${package}/export/*.py"
+  "${package}/files/*.py"
   "${package}/infer/*.py"
   "${package}/pretrained/*.py")
 list(
@@ -72,6 +76,9 @@ list(
   "${test_cases}/data/water.py"
   expected.py
   generators/gen_common.py)
+
+set(dpa4_quadrature "${package}/dpmodel/math/lebedev_rules.npz"
+                    "${package}/dpmodel/math/sphere_product_rules.npz")
 
 function(deepmd_test_model name)
   cmake_parse_arguments(PARSE_ARGV 1 model "" "SCRIPT"
@@ -217,6 +224,7 @@ else()
     cc
     kokkos
     INPUTS
+    ${dpa4_quadrature}
     "${test_cases}/data/nio.py"
     "${test_cases}/models/dpa4.py"
     PAIRS
@@ -315,6 +323,7 @@ deepmd_test_model(
   SUITES
   cc
   INPUTS
+  ${dpa4_quadrature}
   "${test_cases}/data/nio.py"
   generators/native_spin.py
   "${test_cases}/models/dpa4.py"
@@ -326,6 +335,7 @@ deepmd_test_model(
   SUITES
   cc
   INPUTS
+  ${dpa4_quadrature}
   "${test_cases}/data/nio.py"
   generators/native_spin.py
   "${test_cases}/models/dpa4.py"
@@ -336,6 +346,7 @@ deepmd_test_model(
   SUITES
   cc
   INPUTS
+  ${dpa4_quadrature}
   "${test_cases}/reference/zbl.py"
   "${test_cases}/data/nio.py"
   "${test_cases}/models/dpa4.py"
@@ -346,6 +357,7 @@ deepmd_test_model(
   SUITES
   cc
   INPUTS
+  ${dpa4_quadrature}
   generators/gen_dpa4_zbl.py
   "${test_cases}/data/nio.py"
   generators/native_spin.py
@@ -358,7 +370,7 @@ deepmd_test_model(
   SUITES
   lammps
   INPUTS
-  "${test_cases}/models/dpa4.py"
+  ${dpa4_quadrature}
   "${test_cases}/models/dpa4c.py"
   "${test_cases}/data/nio.py"
   generators/native_spin.py
@@ -371,6 +383,7 @@ deepmd_test_model(
   c
   cc
   INPUTS
+  ${dpa4_quadrature}
   "${test_cases}/models/dpa4.py"
   ARGS
   --task
@@ -392,6 +405,7 @@ if(DEEPMD_PT_CUDA)
     SCRIPT
     dpa4c_long_range
     INPUTS
+    ${dpa4_quadrature}
     "${test_cases}/models/dpa4.py"
     ARGS
     --task
@@ -407,6 +421,7 @@ if(DEEPMD_PT_CUDA)
     cc
     kokkos
     INPUTS
+    ${dpa4_quadrature}
     "${test_cases}/models/parameters.py"
     PAIRS
     deeppot_dpa4c_canonical
@@ -420,9 +435,9 @@ if(DEEPMD_PT_CUDA)
     SUITES
     cc
     INPUTS
+    ${dpa4_quadrature}
     "${test_cases}/data/nio.py"
     generators/native_spin.py
-    "${test_cases}/models/dpa4.py"
     "${test_cases}/models/dpa4c.py"
     PAIRS
     deeppot_dpa4c_spin_graph)
@@ -431,7 +446,7 @@ if(DEEPMD_PT_CUDA)
     SUITES
     kokkos
     INPUTS
-    "${test_cases}/models/dpa4.py"
+    ${dpa4_quadrature}
     "${test_cases}/models/dpa4c.py"
     OUTPUTS
     deeppot_dpa4c_spin_lmp_kokkos.pt2)

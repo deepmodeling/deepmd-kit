@@ -276,46 +276,26 @@ std::vector<bool> DeepSpin::get_use_spin() const {
   return model().get_use_spin();
 }
 
-void DeepSpinBackend::compute_canonical_graph_gpu(
-    double* d_atom_energy,
-    double* d_force,
-    double* d_force_mag,
-    double* d_virial,
-    double* d_atom_virial,
-    const std::int64_t* d_atype,
-    const void* d_source,
-    DP_CanonicalIndexWidth index_width,
-    const float* d_edge_vec,
-    const std::int64_t* d_destination_row_ptr,
-    const std::int64_t* d_source_row_ptr,
-    const std::int64_t* d_source_order,
-    const float* d_spin,
-    void* world,
-    const DP_HaloExchange* halo,
-    const std::int64_t nloc,
-    const std::int64_t nall_nodes,
-    const std::int64_t edge_storage,
-    void* stream,
-    const DP_CanonicalStep* step) {
-  (void)d_atom_energy;
-  (void)d_force;
-  (void)d_force_mag;
-  (void)d_virial;
-  (void)d_atom_virial;
-  (void)d_atype;
-  (void)d_source;
-  (void)d_edge_vec;
-  (void)d_destination_row_ptr;
-  (void)d_source_row_ptr;
-  (void)d_source_order;
-  (void)d_spin;
-  (void)world;
-  (void)halo;
-  (void)nloc;
-  (void)nall_nodes;
-  (void)edge_storage;
-  (void)stream;
-  (void)step;
+void DeepSpinBackend::compute_canonical_graph_gpu(double*,
+                                                  double*,
+                                                  double*,
+                                                  double*,
+                                                  double*,
+                                                  const std::int64_t*,
+                                                  const void*,
+                                                  DP_CanonicalIndexWidth,
+                                                  const float*,
+                                                  const std::int64_t*,
+                                                  const std::int64_t*,
+                                                  const std::int64_t*,
+                                                  const float*,
+                                                  void*,
+                                                  const DP_HaloExchange*,
+                                                  const std::int64_t,
+                                                  const std::int64_t,
+                                                  const std::int64_t,
+                                                  void*,
+                                                  const DP_CanonicalStep*) {
   throw deepmd::deepmd_exception(
       "Compact canonical spin inference requires a native-spin model.");
 }

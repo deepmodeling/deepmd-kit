@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from .launch import (
+    read_force_dump,
     run_lmp,
 )
 from .models import (
@@ -158,7 +159,7 @@ def test_host_parameter_sources(
     thermo = output.split("PotEng", 1)[1].split("Loop time", 1)[0]
     center_x, energy = map(float, thermo.splitlines()[-1].split()[-2:])
     assert center_x == pytest.approx(16.5 + 0.1 * steps)
-    forces = np.loadtxt(tmp_path / "forces", skiprows=9)[:, 1:]
+    forces = read_force_dump(tmp_path / "forces", 2)
     ref = reference_eval(
         _MODEL,
         np.array([[16.0 + 0.1 * steps, 6.0, 6.0, 17.0 + 0.1 * steps, 6.0, 6.0]]),
@@ -180,7 +181,7 @@ def test_host_parameter_sources(
             energy, abs=1e-9, rel=0
         )
         np.testing.assert_allclose(
-            np.loadtxt(tmp_path / "forces_mpi", skiprows=9)[:, 1:],
+            read_force_dump(tmp_path / "forces_mpi", 2),
             forces,
             atol=1e-9,
             rtol=0,
@@ -226,11 +227,7 @@ write_dump all custom static id fx fy fz modify sort id format float %.17g
         for line in output.splitlines()
         if len(line.split()) == 2 and line.split()[0] == "1"
     ]
-    assert len(energies) == 2
+    assert len(energies) == 2 and np.isfinite(energies).all(), energies
     np.testing.assert_allclose(energies[0], energies[1], atol=1e-9, rtol=0)
-    np.testing.assert_allclose(
-        np.loadtxt(tmp_path / "dynamic", skiprows=9),
-        np.loadtxt(tmp_path / "static", skiprows=9),
-        atol=1e-9,
-        rtol=0,
-    )
+    forces = [read_force_dump(tmp_path / name, 2) for name in ("dynamic", "static")]
+    np.testing.assert_allclose(*forces, atol=1e-9, rtol=0)

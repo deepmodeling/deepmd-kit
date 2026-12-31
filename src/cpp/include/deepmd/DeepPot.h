@@ -153,6 +153,8 @@ class DeepPotBackend : public DeepBaseModelBackend {
   virtual bool canonical_graph_requires_halo() const = 0;
   virtual bool has_long_range() const = 0;
   virtual DP_CanonicalSlab canonical_slab() const noexcept = 0;
+  /// Override when the model rounds frame parameters to single precision.
+  virtual bool uses_fp32_fparam() const { return false; }
 };
 
 /**
@@ -490,7 +492,8 @@ class DeepPot : public DeepBaseModel {
    * image in angstroms. Choose the overload with uses_fp32_edge_vectors().
    *
    * For a folded graph use nall_nodes = 0 or nloc. For an extended graph
-   * include ghosts in nall_nodes and return their forces to their owners.
+   * include ghosts in nall_nodes and return their forces and atomic virial
+   * contributions to their owners.
    * Distributed message passing requires a communication-capable model
    * and comm_nlist on all ranks, even those without ghosts. Long-range
    * models require a single rank, a complete nonperiodic frame, positions
@@ -545,6 +548,10 @@ class DeepPot : public DeepBaseModel {
   /// for canonical graphs, or compute_edges_gpu with the edge precision
   /// indicated by uses_fp32_edge_vectors().
   bool supports_device_edge_inference() const;
+
+  /// Return true if the compiled model receives frame parameters in FP32.
+  /// Models without frame parameters return false.
+  bool uses_fp32_fparam() const;
 
   /// Return true if ordinary device edge vectors must use FP32.
   bool uses_fp32_edge_vectors() const;
@@ -751,12 +758,17 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
                const std::vector<T>& fparam = {},
                const std::vector<T>& aparam = {},
                const std::vector<double>& charge_spin = {}) {
-    check_ensemble_box(box);
+    try {
+      check_ensemble_box(box);
+    } catch (const deepmd_exception&) {
+      reject_input(inlist, 0);
+      throw;
+    }
     const auto evaluate = [&](unsigned i, AtomicOutputs<T> outputs) {
       member(i).compute(ener[i], force[i], virial[i], outputs, coord, atype,
                         box, nghost, inlist, ago, fparam, aparam, charge_spin);
     };
-    compute_models(ener, force, virial, atomic, evaluate);
+    compute_models<T>(ener, force, virial, atomic, evaluate, nullptr, &inlist);
   }
 
  protected:

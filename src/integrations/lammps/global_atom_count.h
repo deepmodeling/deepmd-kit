@@ -17,11 +17,14 @@ class GlobalAtomCount {
   template <class Model, class Ensemble>
   void setup(const std::vector<int>& mapping,
              const Model& first,
-             const Ensemble& others) {
-    active_ = first.requires_global_natoms();
-    for (const auto& model : others) {
-      active_ = active_ || model.requires_global_natoms();
-    }
+             const Ensemble& others,
+             bool report) {
+    report_ = report;
+    active_ = first.requires_global_natoms() ||
+              (report_ &&
+               std::any_of(others.begin(), others.end(), [](const auto& model) {
+                 return model.requires_global_natoms();
+               }));
     filtered_ = std::find(mapping.begin(), mapping.end(), -1) != mapping.end();
     total_ = -1;
     global_ = -1;
@@ -57,8 +60,10 @@ class GlobalAtomCount {
       return;
     }
     first.set_global_natoms(global);
-    for (auto& model : others) {
-      model.set_global_natoms(global);
+    if (report_) {
+      for (auto& model : others) {
+        model.set_global_natoms(global);
+      }
     }
     global_ = global;
   }
@@ -66,6 +71,7 @@ class GlobalAtomCount {
  private:
   bigint total_ = -1;
   bigint global_ = -1;
+  bool report_ = false;
   bool active_ = false;
   bool filtered_ = false;
 };

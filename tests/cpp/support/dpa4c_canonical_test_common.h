@@ -774,6 +774,31 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_charge_state_reaches_the_replay) {
 
   this->check_replay("default state", 3);
 #ifdef DEEPMD_TORCH_HAS_CUDA
+  // Warm the caller's allocations without capturing a graph. Alternating
+  // tally requests changes the replay key but keeps the workspace live,
+  // so the pending call is eager and graph retirement cannot mask a missing
+  // wait for its completion.
+  const auto stream = c10::cuda::getStreamFromPool(false, 0);
+  this->run_device_entry(other, this->natoms, stream.stream());
+  this->run_device_entry(other, this->natoms, stream.stream(), true,
+                         {true, false});
+  stream.synchronize();
+  {
+    const c10::cuda::CUDAStreamGuard guard(stream);
+    at::cuda::sleep(kHoldCycles);
+    this->reset_outputs();
+  }
+  const auto events = observe_graph(
+      [&] { this->run_device_entry(other, this->natoms, stream.stream()); });
+  EXPECT_EQ(events.replays, 0);
+  EXPECT_FALSE(stream.query());
+  other.set_charge_spin({0., 1.});
+  EXPECT_TRUE(stream.query());
+  this->expect_agreement(this->read_back(), other_host, "pending evaluation");
+  this->reset_outputs();
+  this->run_device_entry(other, this->natoms, nullptr);
+  this->expect_agreement(this->read_back(), this->host, "restored state");
+
   // Updating the model may wait for its own evaluation. Device-wide
   // synchronization would invalidate a capture on an unrelated stream.
   CaptureElsewhere capture;
@@ -806,6 +831,12 @@ TYPED_TEST_P(TestInferDpa4cCanonicalHalo,
   this->use_graph(this->build_graph(this->system, false));
   ASSERT_GT(this->nodes(), this->natoms);
   const auto exchange = this->self_exchange();
+  // Generation zero disables caching. A collective plan still requires a
+  // communicator, including when all swaps are local.
+  auto collective = exchange.plan();
+  collective.collective = 1;
+  EXPECT_THROW(this->evaluate(true, {}, &collective),
+               typename TypeParam::Error);
   this->check_halo(exchange, 2);
 }
 

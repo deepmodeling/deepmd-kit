@@ -8,6 +8,8 @@
 #include <torch/library.h>
 #include <torch/types.h>
 
+#include <algorithm>
+
 #include "launch_check.h"
 #include "math/gpu/nv/reduction.cuh"
 
@@ -74,7 +76,10 @@ torch::Tensor build_runs(const torch::Tensor& quat,
                          const torch::Tensor& mono_exp,
                          cudaStream_t stream) {
   auto mono = monomial_matrix(quat, mono_exp, stream);  // (E, M)
-  return at::mm(mono, mono_coeff.t());                  // (E, NW)
+  // Explicit outputs keep both contractions in FP32 under autocast.
+  auto runs = at::empty({quat.size(0), mono_coeff.size(0)}, quat.options());
+  at::mm_out(runs, mono, mono_coeff.t());
+  return runs;
 }
 
 // Each warp consumes all four derivative rows of one edge. The monomial
@@ -111,8 +116,8 @@ __global__ void contract_monomials(const float* __restrict__ quat,
 /// Contract the packed-run cotangent onto the quaternions.
 ///
 /// The run is a polynomial in the quaternion, so the cotangent folds through
-/// the derivative tables: one product against the slot-major table and one
-/// reduction over the derivative basis. The extension of the fitted polynomial
+/// the derivative tables: a product against the slot-major table and a
+/// reduction over the derivative basis. The extension of the polynomial
 /// off the unit sphere is immaterial, because the quaternion normalization
 /// upstream projects the radial gradient component out.
 torch::Tensor contract_quat_grad(const torch::Tensor& quat,
@@ -123,12 +128,24 @@ torch::Tensor contract_quat_grad(const torch::Tensor& quat,
   const int64_t n_edge = quat.size(0);
   const int64_t n_dmono = dmono_coeff.size(2);
   auto grad = torch::empty_like(quat);
-  if (n_edge > 0) {
-    auto partial =
-        at::mm(g_runs, dmono_coeff.reshape({dmono_coeff.size(0), 4 * n_dmono}));
-    contract_monomials<<<(n_edge + 7) / 8, 256, 0, stream>>>(
-        quat.data_ptr<float>(), dmono_exp.data_ptr<signed char>(),
-        partial.data_ptr<float>(), grad.data_ptr<float>(), n_edge, n_dmono);
+  // Edges are independent. Keep at most 64 MiB of derivative rows in
+  // flight and reuse the same workspace in stream order, including replay.
+  constexpr int64_t capacity = (64 << 20) / sizeof(float);
+  const int64_t width = 4 * n_dmono;
+  if (width == 0) {
+    return grad.zero_();
+  }
+  const int64_t tile = std::min(n_edge, std::max<int64_t>(1, capacity / width));
+  auto partial = at::empty({tile, width}, quat.options());
+  const auto coeff = dmono_coeff.flatten(1);
+  for (int64_t first = 0; first < n_edge; first += tile) {
+    const int64_t count = std::min(tile, n_edge - first);
+    auto rows = partial.narrow(0, 0, count);
+    at::mm_out(rows, g_runs.narrow(0, first, count), coeff);
+    contract_monomials<<<(count + 7) / 8, 256, 0, stream>>>(
+        quat.data_ptr<float>() + first * 4, dmono_exp.data_ptr<signed char>(),
+        rows.data_ptr<float>(), grad.data_ptr<float>() + first * 4, count,
+        n_dmono);
     dpa4::check_launch("dpa4_wigner_runs_backward");
   }
   return grad;

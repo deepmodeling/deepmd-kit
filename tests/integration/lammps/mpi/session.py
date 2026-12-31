@@ -89,7 +89,11 @@ def check_partition(lmp: lammps, expected: str | None) -> None:
     ghosts = lmp.extract_setting("nghost")
     types = lmp.numpy.extract_atom("type")[:local]
     counts = comm.allgather((local, ghosts, np.count_nonzero(types != 3)))
-    if expected == "excluded":
+    if expected == "balanced":
+        assert all(n > 0 for n, _, _ in counts), counts
+    elif expected == "unowned":
+        assert any(n == 0 for n, _, _ in counts), counts
+    elif expected == "excluded":
         assert any(n > 0 and active == 0 for n, _, active in counts), counts
     else:
         assert any(

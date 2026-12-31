@@ -85,7 +85,6 @@ class CollectiveReplay {
     previous_.clear();
     if (phase_ == Phase::Captured) {
       phase_ = Phase::Retiring;
-      fixed_ = false;
     }
   }
 
@@ -95,6 +94,7 @@ class CollectiveReplay {
            const DP_CanonicalStep* step,
            const at::Tensor& swaps,
            bool replayable,
+           bool retained,
            bool fixed,
            CanonicalRetry* retry,
            Evaluate& evaluate) {
@@ -107,7 +107,7 @@ class CollectiveReplay {
     if (capture_epoch()) {
       const bool ready =
           phase_ == Phase::Captured && previous_ == key && replayable;
-      if (can_replay(ready, fixed)) {
+      if (can_replay(ready, retained)) {
         if (calibrated_) {
           // The caller checks the producer event while this work runs.
           graph_.replay();
@@ -148,12 +148,12 @@ class CollectiveReplay {
       return;
     }
     int vote[] = {previous_ == key,
-                  replayable && graph_.can_capture(step != nullptr), fixed};
-    MPI_Allreduce(MPI_IN_PLACE, vote, 3, MPI_INT, MPI_LAND, comm_);
+                  replayable && graph_.can_capture(step != nullptr)};
+    MPI_Allreduce(MPI_IN_PLACE, vote, 2, MPI_INT, MPI_LAND, comm_);
     if (canonical_profiling()) {
       canonical_profile(device)
           << "event=replay scope=halo state=vote same=" << vote[0]
-          << " replayable=" << vote[1] << " fixed=" << vote[2]
+          << " replayable=" << vote[1] << " fixed=" << fixed
           << " local_replayable=" << replayable << " warmup=" << calls_ << '\n';
     }
     if (!vote[1]) {
@@ -205,7 +205,6 @@ class CollectiveReplay {
       select(swaps, true, true);
     }
     phase_ = Phase::Captured;
-    fixed_ = vote[2];
     // Capture records work without executing it. Each accepted step
     // contributes exactly once, either in the warmup or in this replay.
     if (warm) {
@@ -213,7 +212,7 @@ class CollectiveReplay {
     }
     if (canonical_profiling()) {
       canonical_profile(device)
-          << "event=replay scope=halo state=graph fixed=" << fixed_
+          << "event=replay scope=halo state=graph fixed=" << fixed
           << " reused=" << warm << " mean_length=" << mean_length_
           << " break_even=" << break_even_
           << " capture_ms=" << 1000 * capture_seconds_ << '\n';
@@ -281,11 +280,10 @@ class CollectiveReplay {
     return vote != 0;
   }
 
-  bool can_replay(bool ready, bool fixed) {
-    // Entering the fixed state requires unanimity at capture. The first
-    // collective transition out of it restores voting for the whole graph.
-    if (!fixed_ || !fixed) {
-      fixed_ = false;
+  bool can_replay(bool ready, bool retained) {
+    // The preparation vote establishes a fixed layout for the following
+    // step. The transition itself must still check every retained graph.
+    if (!retained) {
       return agree(ready);
     }
     if (!ready) {
@@ -370,7 +368,6 @@ class CollectiveReplay {
   double capture_seconds_ = 0;
   bool calibrated_ = false;
   Phase phase_ = Phase::Warmup;
-  bool fixed_ = false;
 };
 #endif
 

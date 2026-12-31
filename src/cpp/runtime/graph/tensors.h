@@ -111,9 +111,11 @@ inline torch::Tensor apply_pair_mask(const torch::Tensor& edge_index,
   }
   const auto src = edge_index.index({0});  // (E,) neighbour
   const auto dst = edge_index.index({1});  // (E,) center
-  const auto src_t = atype.index_select(0, src);
-  const auto dst_t = atype.index_select(0, dst);
-  // type_ij = atype[dst] * (ntypes + 1) + atype[src]  (matches Python)
+  // Padding selects the table's last row or column. It is independent of
+  // the edge mask, including for masked slots that still index a node.
+  const auto types = at::where(atype < 0, ntypes, atype);
+  const auto src_t = types.index_select(0, src);
+  const auto dst_t = types.index_select(0, dst);
   const auto type_ij = dst_t * (ntypes + 1) + src_t;
   const auto keep = keep_table.index_select(0, type_ij).to(torch::kBool);
   return torch::logical_and(edge_mask, keep);

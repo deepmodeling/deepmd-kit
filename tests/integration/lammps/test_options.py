@@ -57,6 +57,82 @@ def test_deviation_preserves_model(tmp_path: Path) -> None:
     assert model.read_bytes() == original
 
 
+@pytest.mark.parametrize("compute_first", [False, True])
+def test_deviation_protects_tensor_model(
+    tmp_path: Path, water_data: dict[str, Path], compute_first: bool
+) -> None:
+    """The report and a tensor compute can name the same inode in either order."""
+    tensor = tmp_path / "tensor.pt2"
+    original = (MODEL_DIR / "deeptensor_dipole.pt2").read_bytes()
+    tensor.write_bytes(original)
+    output = tmp_path / "report.out"
+    output.hardlink_to(tensor)
+    model = MODELS["deepmd"]
+    commands = [
+        f"pair_style deepmd {model} {model} out_file {output}",
+        "pair_coeff * *",
+    ]
+    commands.insert(
+        0 if compute_first else 2, f"compute tensor all deeptensor/atom {tensor}"
+    )
+    run_lmp(
+        tmp_path,
+        [*atomic_lammps_commands(water_data["metal"]), *commands, "run 0"],
+        diagnostic=f"refers to input model {tensor}",
+    )
+    assert tensor.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["model", pytest.param("default", marks=pytest.mark.mpi), "distinct", "single"],
+)
+def test_hybrid_deviation_paths(tmp_path: Path, oxygen_data: Path, case: str) -> None:
+    """All substyles declare their inputs before any report can replace a file."""
+    model = MODELS["deepmd"]
+    other = tmp_path / "other.pt2"
+    original = model.read_bytes()
+    other.write_bytes(original)
+    first, second = f"deepmd {model} {model}", f"deepmd {other} {other}"
+    diagnostic = None
+    coefficients = ["pair_coeff * * deepmd 1 O", "pair_coeff * * deepmd 2 O"]
+    reports = ()
+    if case == "model":
+        (tmp_path / "report").hardlink_to(other)
+        first += " out_file report"
+        second += " out_freq 0"
+        diagnostic = f"refers to input model {other}"
+    elif case == "default":
+        diagnostic = "ERROR: Multiple model deviation reports refer to"
+    elif case == "single":
+        first += " out_file a.out"
+        second = "zero 6"
+        coefficients = ["pair_coeff * * deepmd O", "pair_coeff * * zero"]
+        reports = ("a.out",)
+    else:
+        first += " out_file a.out"
+        second += " out_file b.out"
+        reports = ("a.out", "b.out")
+    run_lmp(
+        tmp_path,
+        [
+            *atomic_lammps_commands(oxygen_data, masses=(16,)),
+            f"pair_style hybrid/scaled 0.5 {first} 0.5 {second}",
+            *coefficients,
+            "run 0",
+            "run 0",
+        ],
+        ranks=2 if case == "default" else 1,
+        diagnostic=diagnostic,
+    )
+    assert other.read_bytes() == original
+    assert not (tmp_path / "model_devi.out").exists()
+    for name in reports:
+        header, *rows = (tmp_path / name).read_text().splitlines()
+        assert header.startswith("#")
+        assert [row.split()[0] for row in rows] == ["0", "0"]
+
+
 @pytest.mark.parametrize(
     ("style", "options", "message"),
     [
@@ -279,16 +355,25 @@ def test_deeptensor_requires_neighbor_list(water_data: dict[str, Path]) -> None:
     )
 
 
-def test_relative_deviation_zero_denominator(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "mode", ["relative", pytest.param("relative_v", marks=pytest.mark.mpi)]
+)
+def test_relative_deviation_zero_denominator(tmp_path: Path, mode: str) -> None:
     model = MODELS["deepmd"]
-    _run_lammps(
-        "units metal",
-        "region box block 0 20 0 20 0 20",
-        "create_box 2 box",
-        "create_atoms 1 single 5 5 5",
-        "mass * 16",
-        f"pair_style deepmd {model} {model} relative 0 out_freq 1 out_file {tmp_path / 'md.out'}",
-        "pair_coeff * *",
-        "run 0",
+    run_lmp(
+        tmp_path,
+        [
+            "units metal",
+            "region box block 0 20 0 20 0 20",
+            "create_box 2 box",
+            "create_atoms 1 single 5 5 5",
+            "mass * 16",
+            f"pair_style deepmd {model} {model} {mode} 0 out_freq 1 atomic",
+            "pair_coeff * *",
+            "run 0",
+        ],
+        ranks=2 if mode == "relative_v" else 1,
         diagnostic="Zero denominator in relative model deviation.",
     )
+    (header,) = (tmp_path / "model_devi.out").read_text().splitlines()
+    assert header.startswith("#")

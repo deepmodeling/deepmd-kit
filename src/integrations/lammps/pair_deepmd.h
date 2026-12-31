@@ -15,7 +15,7 @@ class PairDeepMD : public PairModelHost<deepmd_compat::DeepPot> {
  public:
   PairDeepMD(class LAMMPS*);
   void init_style() override;
-  double fparam_energy_difference(double upper, double lower);
+  double fparam_derivative(const ParameterReference& source, double delta);
 };
 
 }  // namespace LAMMPS_NS

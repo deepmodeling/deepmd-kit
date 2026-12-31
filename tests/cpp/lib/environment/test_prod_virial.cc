@@ -167,6 +167,22 @@ TEST(TestProdVirialA, gpu) {
                       deepmd::prod_virial_grad_a_gpu<double>);
 }
 
+TEST(TestProdVirialR, wide_gpu_rows) {
+  const DeviceBuffer<double> grad(std::vector<double>(9, 1.));
+  for (int width : {65535, 65536}) {
+    std::vector<int> row(width, -1);
+    row.back() = 1;
+    const DeviceBuffer<int> neighbors(row);
+    const DeviceBuffer<double> values(std::vector<double>(3 * width, 1.));
+    DeviceBuffer<double> output(width);
+    deepmd::prod_virial_grad_r_gpu(output.data(), grad.data(), values.data(),
+                                   values.data(), neighbors.data(), 1, width);
+    const auto result = read_output(output, width);
+    EXPECT_EQ(result.front(), 0.);
+    EXPECT_EQ(result.back(), 9.);
+  }
+}
+
 TEST(TestProdVirialR, gpu) {
   check<DeviceBuffer>(Basis::Radial, deepmd::prod_virial_r_gpu<double>,
                       deepmd::prod_virial_grad_r_gpu<double>);

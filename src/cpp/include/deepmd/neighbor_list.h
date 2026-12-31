@@ -16,9 +16,10 @@ namespace deepmd {
  * @brief Neighbor rows and an optional halo exchange plan.
  *
  * For each row r, ilist[r] identifies the center and firstneigh[r] stores
- * numneigh[r] neighbors. Row numbers can differ from atom indices. Recover
- * an external neighbor index with firstneigh[r][k] & mask. Host constructors
- * borrow the arrays and communicator for the lifetime of the list.
+ * numneigh[r] entries, including padding. Row numbers can differ from atom
+ * indices. An entry of -1 denotes padding. Decode every other entry with
+ * entry & mask, including negative entries with high flag bits set.
+ * Host constructors borrow all arrays and the communicator.
  *
  * Distributed evaluations require finite coordinates for every retained
  * local and ghost site on every rank, including steps that reuse the list.
@@ -81,6 +82,13 @@ struct InputNlist {
         world(world),
         nprocs(nprocs_) {}
   ~InputNlist() {}
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+  __host__ __device__
+#endif
+      static int decode(int entry, int mask) {
+    return entry == -1 ? -1 : entry & mask;
+  }
 
   void set_mask(int mask_) { mask = mask_; }
   void set_mapping(int* mapping_) { mapping = mapping_; }
@@ -155,9 +163,9 @@ void use_nlist_map(int* nlist,
                    const int nloc,
                    const int nnei);
 
-// Provide mem_size >= nall and at least 2 * nframes * nloc * mem_size
-// device integers in nlist_data. The function returns 1 if mem_size < nall.
-// Read max_list_size on the host only on success.
+// Provide mem_size >= nall and one device integer in nlist_data when
+// nall and the row count are nonzero. The function returns 1 if mem_size
+// < nall. On success the device rows and host max_list_size are ready.
 template <typename FPTYPE>
 int build_nlist_gpu(InputNlist& nlist,
                     int* max_list_size,

@@ -109,13 +109,8 @@ constexpr int weight_chunks() {
          weight_chunk_rows<Columns>();
 }
 
-/// Whether the chunks of a streamed product of ``Columns`` columns move through
-/// the registers of the threads (panel_product), whose loads then hide behind
-/// the contraction of the chunk before. The chunks of 64 columns do. A chunk of
-/// 8 rows of 128 columns contracts too briefly to hide its load behind it and
-/// is copied asynchronously where the device copies asynchronously
-/// (kAsyncCopy); elsewhere a copy would load and store at once, and the
-/// registers carry the chunks of 128 columns as well.
+/// Stage 64-column chunks through registers. For 128 columns, use
+/// asynchronous copies on sm_80 and later and registers elsewhere.
 template <int Columns>
 constexpr bool stages_through_registers() {
   return Columns == 64 || (Columns == 128 && !kAsyncCopy);
@@ -127,13 +122,9 @@ constexpr bool stages_through_registers() {
 /// shared memory. Otherwise it is in global memory and streams through
 /// ``stage`` (weight_stage_floats) in chunks of weight_chunk_rows, which the
 /// threads of the block move cooperatively one chunk ahead of the rows the
-/// product reads, so that the latency of the moves hides behind the
-/// contraction; every thread of the block then takes part. A chunk moves
-/// through the registers of the threads where stages_through_registers holds,
-/// one vector each, loaded before the contraction of the chunk before and
-/// stored after it, so that the load hides behind that contraction and the
-/// contraction reads shared memory undisturbed by copies into it; any other
-/// chunk is copied with copy_async16.
+/// product reads. When stages_through_registers holds, each thread loads
+/// one vector before contracting the preceding chunk and stores it after
+/// the contraction. Other chunks use copy_async16.
 /// The chunks take the two buffers of the stage in turn from buffer ``First``
 /// on. The first chunk is already on its way when ``filled``, and the stage is
 /// otherwise free on entry; given ``next``, the weight of a streamed product of

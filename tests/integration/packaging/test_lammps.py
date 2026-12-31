@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Exercise the installed wheel's LAMMPS plugin with a frozen water model."""
+"""Exercise the installed wheel's LAMMPS plugin and i-PI client with water."""
 
+import json
 import os
 import subprocess
 import sys
@@ -69,9 +70,59 @@ def test_lammps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     np.testing.assert_array_equal(moved[:, :2], static[:, :2])
     assert not np.allclose(moved[:, 2:5], static[:, 2:5])
     cell = np.load(water / "datasets/water/tiny/set.000/box.npy")[:1]
+    types = moved[:, 1].astype(int) - 1
     with DeepPot(str(water / "model.pt2")) as model:
-        _, forces, _ = model.eval(moved[:, 2:5], cell, moved[:, 1].astype(int) - 1)
+        energy, forces, _ = model.eval(moved[:, 2:5], cell, types)
     assert np.max(np.abs(static[:, 5:] - forces[0])) > 1e-5
     np.testing.assert_allclose(
         moved[:, 5:], forces[0], rtol=0, atol=1e-5, equal_nan=False
     )
+
+    from ase import (
+        Atoms,
+    )
+    from ase.calculators.socketio import (
+        SocketIOCalculator,
+    )
+
+    # Exercise dp_ipi with the same frozen model in a fresh host process.
+    def launch_driver(
+        atoms: Atoms,
+        properties: list[str],
+        port: int | None,
+        unixsocket: str | None,
+    ) -> subprocess.Popen:
+        bound_port = calc.server.serversocket.getsockname()[1]
+        atoms.write(water / "moved.xyz", format="xyz")
+        config = {
+            "verbose": False,
+            "use_unix": False,
+            "port": bound_port,
+            "host": "127.0.0.1",
+            "graph_file": "model.pt2",
+            "coord_file": "moved.xyz",
+            "atom_type": {"O": 0, "H": 1},
+        }
+        (water / "ipi.json").write_text(json.dumps(config))
+        return subprocess.Popen(["dp_ipi", "ipi.json"], cwd=water)
+
+    with SocketIOCalculator(launch_client=launch_driver, port=0, timeout=30) as calc:
+        atoms = Atoms(
+            symbols=["O" if atom_type == 0 else "H" for atom_type in types],
+            positions=moved[:, 2:5],
+            cell=cell.reshape(3, 3),
+            pbc=True,
+            calculator=calc,
+        )
+        np.testing.assert_allclose(
+            atoms.get_potential_energy(),
+            energy.item(),
+            rtol=1e-6,
+            atol=1e-4,
+            equal_nan=False,
+        )
+        np.testing.assert_allclose(
+            atoms.get_forces(), forces[0], rtol=1e-6, atol=1e-5, equal_nan=False
+        )
+        calc.server.protocol.end()
+        assert calc.server.proc.wait(timeout=30) == 0

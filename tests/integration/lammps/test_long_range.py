@@ -228,6 +228,8 @@ def test_compressed_cell(
     if section == "explicit":
         args += ["--pair-extra", "charge_spin 1.0 2.0"]
     ranks = int(np.prod([int(size) for size in grid.split()]))
+    if grid == "1 1 4" and section != "periodic":
+        args += ["--partition", "empty"]
     if kokkos:
         args.append("--kokkos")
         if ranks > 1 and section == "periodic":
@@ -272,12 +274,15 @@ def test_compressed_domains(
 ) -> None:
     """Uneven slabs and a completely empty slab both match the same single rank."""
     data, reference = replicated_reference
+    args = ["--boundary", "f f f"]
+    if grid == "1 1 4":
+        args += ["--partition", "empty"]
     result = run_pair(
         data,
         COMPRESSED,
         nprocs=ranks,
         processors=grid,
-        args=["--boundary", "f f f"],
+        args=args,
     )
     assert result["pe"] == pytest.approx(reference["pe"], rel=1e-6)
     np.testing.assert_allclose(result["forces"], reference["forces"], rtol=0, atol=1e-5)

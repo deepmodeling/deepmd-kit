@@ -528,6 +528,25 @@ void PairDeepBaseModel::init_style() {
   neighbor->add_request(this, NeighConst::REQ_FULL);
 }
 
+void PairDeepBaseModel::setup() {
+  // Every substyle and compute has finished initialization before any
+  // deviation report can truncate a file.
+  if (model_deviation.enabled()) {
+    // The prefix matches deepmd, deepspin and dpa4spin with any suffix.
+    // With a unique match LAMMPS returns that style for every index.
+    vector<ModelDeviation*> group{&model_deviation};
+    if (force->pair != this && !force->pair_match("^d", 0)) {
+      for (int n = 1; auto* style = force->pair_match("^d", 0, n); ++n) {
+        auto* pair = dynamic_cast<PairDeepBaseModel*>(style);
+        if (pair && pair != this) {
+          group.push_back(&pair->model_deviation);
+        }
+      }
+    }
+    model_deviation.open_reports(group);
+  }
+}
+
 double PairDeepBaseModel::init_one(int i, int j) {
   if (setflag[i][j] == 0) {
     scale[i][j] = 1.0;

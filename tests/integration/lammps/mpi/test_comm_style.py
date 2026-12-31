@@ -10,6 +10,7 @@ import pytest
 
 from ..launch import (
     kokkos_options,
+    read_force_dump,
     run_lmp,
 )
 from ..models import (
@@ -115,7 +116,8 @@ run 0
             i for i, text in enumerate(lines) if text.split() == ["Step", "PotEng"]
         )
         energy = float(lines[line + 1].split()[1])
-        atoms = np.loadtxt(dump, skiprows=9)
-        np.testing.assert_array_equal(atoms[:, 0], [1, 2])
-        snapshots.append(np.r_[energy, atoms[:, 1:].ravel()])
+        assert np.isfinite(energy), comm
+        forces = read_force_dump(dump, 2, spin=spin)
+        assert np.any(forces[:, :3]), comm
+        snapshots.append(np.r_[energy, forces.ravel()])
     np.testing.assert_allclose(snapshots[1], snapshots[0], rtol=5e-4, atol=2e-7)

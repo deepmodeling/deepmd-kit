@@ -56,8 +56,7 @@ EnergySession::EnergySession(ModelPackage& package)
       device(package.device()),
       dfparam(read_width(package.metadata, "dim_fparam")),
       daparam(read_width(package.metadata, "dim_aparam")),
-      has_default_fparam(read_flag(package.metadata, "has_default_fparam")),
-      charge_spin_width(program.charge_spin_input_width) {
+      has_default_fparam(read_flag(package.metadata, "has_default_fparam")) {
   const auto& metadata = package.metadata;
   const auto kind = metadata.at("output_kind").get<std::string>();
   if (kind != "ener") {
@@ -104,6 +103,9 @@ EnergySession::EnergySession(ModelPackage& package)
       output_slot(keys, "virial"),
       output_slot(keys, "atom_virial", program.do_atomic_virial),
       output_slot(keys, "force_mag", program.spin_scheme != SpinScheme::None)};
+  current_charge_spin =
+      read_default_chg_spin(metadata, program.charge_spin_width);
+  check_charge_spin_domain(current_charge_spin);
   loader = bind_program(*package.source, kPrimaryProgram, device,
                         program.spin_scheme != SpinScheme::Virtual);
   pair_keep_host = package.load_pair_keep_table(pair_keep_table);
@@ -123,15 +125,10 @@ EnergySession::EnergySession(ModelPackage& package)
         device, *program.neutral_requires_count);
   }
   if (metadata.contains("charge_state_constants")) {
-    charge_spin_width =
-        static_cast<int>(metadata.at("default_chg_spin").size());
     fold = std::make_unique<ChargeStateFold>(
         metadata.at("charge_state_constants").get<std::vector<std::string>>(),
         bind_program(*package.source, kChargeProgram, device, false));
   }
-  current_charge_spin = read_default_chg_spin(metadata, charge_spin_width);
-  condition_ranges = read_chg_spin_table_ranges(metadata, charge_spin_width);
-  check_charge_spin_domain(current_charge_spin, condition_ranges);
   if (program.canonical && program.charge_spin_input_width &&
       !current_charge_spin.empty()) {
     canonical_charge_spin = condition_tensor({});
@@ -165,14 +162,14 @@ void EnergySession::wait() {
 void EnergySession::check_condition(const std::vector<double>& condition,
                                     int frames) const {
   if (condition.empty()) {
-    if (charge_spin_width && current_charge_spin.empty()) {
+    if (program.charge_spin_width && current_charge_spin.empty()) {
       throw deepmd_exception(
           "This model requires charge_spin. Provide a state for each frame "
           "or call set_charge_spin before inference.");
     }
     return;
   }
-  const auto width = static_cast<std::size_t>(charge_spin_width);
+  const auto width = static_cast<std::size_t>(program.charge_spin_width);
   const auto expected = width * frames;
   if (!width) {
     throw deepmd_exception(
@@ -188,7 +185,7 @@ void EnergySession::check_condition(const std::vector<double>& condition,
                            std::to_string(condition.size()) +
                            " values. Expected " + lengths);
   }
-  check_charge_spin_domain(condition, condition_ranges);
+  check_charge_spin_domain(condition);
   if (program.charge_spin_input_width) {
     return;
   }
@@ -206,17 +203,17 @@ void EnergySession::check_condition(const std::vector<double>& condition,
 
 void EnergySession::check_condition_update(
     const std::vector<double>& condition) const {
-  if (!charge_spin_width) {
+  if (!program.charge_spin_width) {
     throw deepmd_exception(
         "this model was not frozen with a charge/spin condition");
   }
-  if (condition.size() != static_cast<std::size_t>(charge_spin_width)) {
+  if (condition.size() != static_cast<std::size_t>(program.charge_spin_width)) {
     throw deepmd_exception("the charge/spin condition carries " +
                            std::to_string(condition.size()) +
                            " values but the model expects " +
-                           std::to_string(charge_spin_width));
+                           std::to_string(program.charge_spin_width));
   }
-  check_charge_spin_domain(condition, condition_ranges);
+  check_charge_spin_domain(condition);
 }
 
 void EnergySession::set_condition(const std::vector<double>& condition) {
@@ -256,35 +253,17 @@ Program& EnergySession::select(std::int64_t nodes, std::int64_t edge_storage) {
 
 // A rank without ghosts can still send features. Select the same program
 // on all ranks independently of the number of local swaps.
-bool EnergySession::host_exchange(const InputNlist& list) const {
-  if (list.nprocs <= 1) {
-    return false;
-  }
-  if (program.main_halo) {
-    check_feature_exchange(list);
-  }
-  if (program.long_range && !list.world) {
-    throw deepmd_exception(
-        "Multi-rank long-range inference requires InputNlist::world.");
-  }
-  return !program.canonical && !program.main_halo &&
+bool EnergySession::host_exchange(const InputNlist& list) const noexcept {
+  return list.nprocs > 1 && !program.canonical && !program.main_halo &&
          (program.has_comm_artifact || program.has_message_passing);
 }
 
 bool EnergySession::device_exchange(const InputNlist* list,
-                                    bool extended) const {
-  // An explicit list can request the packaged communication program even
-  // on one rank. Extended message-passing graphs require the list.
-  const bool required =
-      program.has_message_passing && (extended || (list && list->nprocs > 1));
-  if (!required && !(list && program.has_comm_artifact)) {
-    return false;
-  }
-  if (!list) {
-    throw deepmd_exception(
-        "Feature exchange for extended device nodes requires comm_nlist.");
-  }
-  return true;
+                                    bool extended) const noexcept {
+  return !program.canonical && !program.bounded &&
+         ((list && program.has_comm_artifact) ||
+          (program.has_message_passing &&
+           (extended || (list && list->nprocs > 1))));
 }
 
 void EnergySession::check_exchange(const InputNlist& list) {
@@ -319,19 +298,18 @@ void EnergySession::check_exchange(const InputNlist& list) {
   check_feature_exchange(list);
 }
 
-EnergyOutputs EnergySession::run_graph(
-    std::vector<at::Tensor>& inputs,
-    const std::vector<at::Tensor>& comm) const {
-  inputs.insert(inputs.end(), comm.begin(), comm.end());
-  if (global_count) {
-    global_count->append(inputs);
-  }
+EnergyOutputs EnergySession::run_prepared(Program& prog,
+                                          std::vector<at::Tensor>& inputs,
+                                          LocalNodeExtent::Tally tally) const {
   // A virtual-spin program consumes two sites per physical atom and
   // projects both responses onto the original atom before returning.
-  const auto nodes = inputs.front().size(0) /
-                     (program.spin_scheme == SpinScheme::Virtual ? 2 : 1);
-  return read_outputs((comm.empty() ? loader : with_comm_loader)->run(inputs),
-                      nodes);
+  const auto nodes =
+      inputs[0].size(0) / (program.spin_scheme == SpinScheme::Virtual ? 2 : 1);
+  std::optional<LocalNodeExtent> extent;
+  if (program.canonical) {
+    extent.emplace(inputs[2].data_ptr(), nodes, tally);
+  }
+  return read_outputs(prog.run(inputs), nodes);
 }
 
 EnergyOutputs EnergySession::read_outputs(std::vector<at::Tensor> values,

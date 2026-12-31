@@ -103,20 +103,20 @@ struct Transport {
 
 #ifdef DEEPMD_NCCL_REGISTRATION
   RegisteredPackets packets;
-  border_ipc::Links links;
+  std::optional<border_ipc::Links> links;
   std::optional<NetworkBranch> network;
 
   bool activate(Plan& plan);
-  void prepare_links(Plan& plan, bool fresh);
+  void prepare_links(Plan& plan);
   bool prepare_routes(Plan& plan);
 #endif
   ~Transport() {
     if (handle) {
 #ifdef DEEPMD_NCCL_REGISTRATION
       const CleanupDeviceGuard guard(device);
-      if (!links.peers.empty()) {
-        cudaStreamSynchronize(links.stream);
-        links.peers.clear();
+      if (links && !links->peers.empty()) {
+        cudaStreamSynchronize(links->stream);
+        links.reset();
       }
       if (packets.registration) {
         ncclCommDeregister(handle, packets.registration);
@@ -269,33 +269,32 @@ BorderActivation activate_transport(Plan& plan) {
   return warm ? BorderActivation::Warm : BorderActivation::Cold;
 }
 
-void reuse_transport(Plan& plan, const Plan* prior) {
-  std::unique_lock<std::mutex> prior_lock;
-  if (prior) {
-    prior_lock = std::unique_lock<std::mutex>(prior->pool.workspace->mutex);
+// Take a consistent snapshot inside the local preparation vote. A later
+// partition decision can discard it without allocating or touching the source.
+void stage_transport(Plan& plan, const Plan& prior) {
+  const std::lock_guard<std::mutex> lock(prior.pool.workspace->mutex);
+  if (!prior.transport) {
+    return;
   }
-  int reuse = prior && prior->transport;
 #ifdef DEEPMD_NCCL_REGISTRATION
-  if (reuse) {
-    const auto& packets = prior->transport->packets;
-    reuse = !packets.row_bytes ||
-            (plan.capacity() <= packets.bytes / packets.row_bytes &&
-             static_cast<Count>(plan.swaps.size()) <= packets.slots);
+  const auto& packets = prior.transport->packets;
+  if (packets.row_bytes &&
+      (plan.capacity() > packets.bytes / packets.row_bytes ||
+       static_cast<Count>(plan.swaps.size()) > packets.slots)) {
+    return;
   }
+  plan.warmup = prior.warmup;
 #endif
-  MPI_Allreduce(MPI_IN_PLACE, &reuse, 1, MPI_INT, MPI_MIN, plan.partition.comm);
-  if (reuse) {
-    plan.transport = prior->transport;
-#ifdef DEEPMD_NCCL_REGISTRATION
-    plan.warmup = prior->warmup;
-#endif
-  }
+  plan.transport = prior.transport;
 }
 
 #ifdef DEEPMD_NCCL_REGISTRATION
-void Transport::prepare_links(Plan& plan, bool fresh) {
+void Transport::prepare_links(Plan& plan) {
   const auto& partition = plan.partition;
-  if (fresh) {
+  if (!links) {
+    // A failed local allocation must leave every rank eligible to repeat
+    // discovery. An empty, completed set of links selects network traffic.
+    border_ipc::Links next;
     std::vector<border_ipc::Endpoint> hosts;
     prepare_collectively(partition, [&] {
       hosts.resize(plan.placement.local_ranks);
@@ -303,30 +302,31 @@ void Transport::prepare_links(Plan& plan, bool fresh) {
         for (const auto* side : {&swap.send, &swap.receive}) {
           if (!swap.self && side->peer >= 0 && side->peer < partition.size &&
               side->peer != partition.rank) {
-            links.peers.try_emplace(side->peer);
+            next.peers.try_emplace(side->peer);
           }
         }
       }
       if (packets.data) {
         auto* flags = static_cast<char*>(packets.data) + 2 * packets.bytes;
         auto stream = plan.channel->get();
-        links.stream = stream;
+        next.stream = stream;
         C10_CUDA_CHECK(
             cudaMemsetAsync(flags, 0, kSignalBytes * packets.slots, stream));
         stream.synchronize();
       }
     });
-    links.prepare(partition.comm, partition.rank, plan.device.index(),
-                  packets.data, packets.bytes, packets.extent, hosts);
+    next.prepare(partition.comm, partition.rank, plan.device.index(),
+                 packets.data, packets.bytes, packets.extent, hosts);
+    links.emplace(std::move(next));
   }
-  if (links.peers.empty()) {
+  if (links->peers.empty()) {
     return;
   }
   // Each side's receive offset belongs to the peer's group layout, which
   // can have different preceding messages even for a symmetric swap.
   auto attach = [&](Side& side) {
-    const auto peer = links.peers.find(side.peer);
-    if (side.count && peer != links.peers.end()) {
+    const auto peer = links->peers.find(side.peer);
+    if (side.count && peer != links->peers.end()) {
       side.peer_receive = peer->second.receive;
       side.peer_signals = peer->second.signals;
     }
@@ -428,17 +428,22 @@ bool Transport::activate(Plan& plan) {
       packets.registration = nullptr;
     }
   }
+  // The registered allocation belongs to the communicator. Preserve it
+  // across retries, but publish the plan's views and release its staging
+  // buffers only after every rank can use its routes.
   packets.row_bytes = row_bytes;
-  prepare_collectively(plan.partition, [&] {
-    pool.registration.bind(packets, plan.device, limit);
-    if (plan.staged) {
-      pool.storage.send.reset();
-      pool.storage.receive.reset();
-    }
-  });
-  prepare_links(plan, fresh);
+  prepare_links(plan);
+  PacketRegistration registration;
   bool warm = false;
-  prepare_collectively(plan.partition, [&] { warm = prepare_routes(plan); });
+  prepare_collectively(plan.partition, [&] {
+    registration.bind(packets, plan.device, limit);
+    warm = prepare_routes(plan);
+  });
+  pool.registration = std::move(registration);
+  if (plan.staged) {
+    pool.storage.send.reset();
+    pool.storage.receive.reset();
+  }
   if (canonical_profiling()) {
     auto log = canonical_profile(plan.device.index());
     log << "event=transport registered_bytes="
@@ -457,7 +462,7 @@ bool Transport::activate(Plan& plan) {
         direct += swap.outbound(reverse).pack_at_peer(stride);
       }
     }
-    log << " ipc_peers=" << links.peers.size() << " mixed_groups=" << mixed
+    log << " ipc_peers=" << links->peers.size() << " mixed_groups=" << mixed
         << " direct_packs=" << direct;
     log << '\n';
   }
@@ -512,7 +517,7 @@ void exchange_local(const Plan& plan,
                     bool reverse,
                     cudaStream_t stream) {
   const auto& api = border_ipc::driver();
-  const auto local = plan.transport->links.signals;
+  const auto local = plan.transport->links->signals;
   auto signal = [&](CUdeviceptr flag, unsigned value) {
     TORCH_CHECK(api.write(stream, flag, value, 0) == CUDA_SUCCESS,
                 "border_exchange: failed to signal a peer");

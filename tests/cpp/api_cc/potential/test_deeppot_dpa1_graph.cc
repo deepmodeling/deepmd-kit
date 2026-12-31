@@ -185,12 +185,16 @@ TYPED_TEST(TestInferDpa1Graph, multi_rank_graph_input) {
   using namespace deepmd_test;
   PeriodicNeighbors<TypeParam> input(this->dp.cutoff());
   NeighborRows rows(std::move(input.neighbors));
-  auto list = rows.view(input.mapping.data());
+  auto list = rows.view();
   list.nprocs = 2;
   double energy;
   std::vector<TypeParam> extended, force, virial;
   this->dp.compute(energy, extended, virial, input.coord, input.types,
                    this->frame.box, input.nall - input.nloc, list, 0);
+  ASSERT_GT(input.nall, input.nloc);
+  ASSERT_EQ(extended.size(), 3u * input.nall);
+  EXPECT_TRUE(std::any_of(extended.begin() + 3 * input.nloc, extended.end(),
+                          [](TypeParam value) { return value != 0; }));
   deepmd_test::fold_back(force, extended, input.mapping, input.nloc, input.nall,
                          3);
   ExpectedRef file;
@@ -289,6 +293,14 @@ TYPED_TEST(TestInferDpa1Graph, external_selection_reuse) {
     ASSERT_GT(std::abs(paired - isolated), 2 * deepmd_test::epsilon<TypeParam>);
     EXPECT_NEAR(evaluate(1, 1), isolated, deepmd_test::epsilon<TypeParam>);
     EXPECT_NEAR(evaluate(3, 1), paired, deepmd_test::epsilon<TypeParam>);
+
+    // Retire both edges even if the rebuilt list first arrives with a bad
+    // position. The retry preserves the mask, row count and selected atoms.
+    list.numneigh[2] = list.numneigh[3] = 0;
+    coord[9] = std::numeric_limits<TypeParam>::quiet_NaN();
+    EXPECT_THROW(evaluate(3, 0), deepmd::deepmd_exception);
+    coord[9] = 20.5;
+    EXPECT_NEAR(evaluate(3, 1), isolated, deepmd_test::epsilon<TypeParam>);
   }
 }
 

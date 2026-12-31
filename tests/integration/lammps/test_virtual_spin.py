@@ -32,6 +32,7 @@ from .pair import (
     CENTROID_ORDER,
     Lammps,
     deviation_row,
+    gather,
     spin_tallies,
 )
 from .systems import (
@@ -69,15 +70,23 @@ def lmp(reference: SpinReference, data_file: Path) -> Iterator[Lammps]:
                 "mass 2 16",
                 "timestep 0.0005",
                 "fix 1 all nve",
+                "compute fmprop all property/atom fmx fmy fmz",
             ]
         )
         yield instance
+
+
+def _precession(reference: SpinReference) -> np.ndarray:
+    """Convert the driving model's magnetic force to frequency in inverse ps."""
+    magnitude = np.linalg.norm(NIO_SPIN, axis=1, keepdims=True)
+    return reference.magnetic[0] * magnitude / constants.HBAR_METAL
 
 
 def _check_driving_model(lmp: Lammps, reference: SpinReference) -> None:
     assert lmp.get_thermo("pe") == pytest.approx(reference.energy)
     forces = np.array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3)
     assert forces == pytest.approx(reference.forces[0])
+    assert gather(lmp, "c_fmprop", 3) == pytest.approx(_precession(reference))
 
 
 @pytest.mark.parametrize("reference", [PERIODIC, CLUSTER], ids=["pbc", "nopbc"])
@@ -146,25 +155,26 @@ def test_pair_deepmd_model_devi(
 
 @pytest.mark.mpi
 @pytest.mark.parametrize(
-    ("reference", "balance"),
-    [(PERIODIC, True), (PERIODIC, False), (CLUSTER, False)],
+    ("reference", "partition"),
+    [(PERIODIC, "balanced"), (PERIODIC, "ghosts"), (CLUSTER, "empty")],
     ids=["periodic", "ghosts-only", "empty"],
 )
 def test_pair_deepmd_mpi(
-    reference: SpinReference, data_file: Path, tmp_path: Path, balance: bool
+    reference: SpinReference, data_file: Path, tmp_path: Path, partition: str
 ) -> None:
     output = tmp_path / "md.out"
-    args = ["--balance"] if balance else []
-    if reference is CLUSTER:
-        args.append("--nopbc")
-    pe = run_mpi_model_deviation(
+    fields = run_mpi_model_deviation(
         data_file,
         MODEL,
         SECOND_MODEL,
         output,
-        extra_args=["--spin", *args],
+        partition=partition,
+        boundary=reference.boundary,
+        spin=True,
     )
-    assert pe == pytest.approx(reference.energy)
+    assert fields["pe"] == pytest.approx(reference.energy)
+    assert fields["forces"] == pytest.approx(reference.forces[0])
+    assert fields["force_mag"] == pytest.approx(_precession(reference))
     _check_deviation(output, reference, "relative")
 
 
@@ -195,7 +205,7 @@ def test_precession_units(
                 "run 0",
             ]
         )
-        precession = np.array(lmp.gather("c_fmprop", 1, 3)).reshape(-1, 3)
-    magnitude = np.linalg.norm(NIO_SPIN, axis=1, keepdims=True)
-    expected = PERIODIC.magnetic[0] * magnitude / constants.HBAR_METAL
-    np.testing.assert_allclose(precession / frequency, expected, rtol=1e-10, atol=1e-9)
+        precession = gather(lmp, "c_fmprop", 3)
+    np.testing.assert_allclose(
+        precession / frequency, _precession(PERIODIC), rtol=1e-10, atol=1e-9
+    )

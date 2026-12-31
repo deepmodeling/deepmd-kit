@@ -85,19 +85,19 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> nodes(
   const Index n = types.numel(), nf = counts.numel();
   TORCH_CHECK(nf > 0 && ntypes > 0 &&
                   (references == 0 || references == ntypes) &&
-                  (!local || local->numel() == nf) &&
-                  (!state.numel() ||
-                   (state.numel() == 2 * nf &&
-                    (!references ||
-                     (reference && reference->numel() == 2 * references)))),
+                  (!local || local->numel() == nf),
               "Inconsistent CUDA training node or frame counts");
-  for (auto* t : {&types, &counts, &state}) {
-    check_tensor(*t, device);
-  }
+  check_tensor(types, device);
+  check_tensor(counts, device);
+  check_charge(state, device, nf);
   if (local) {
     check_tensor(*local, device);
   }
-  if (reference) {
+  if (references && state.numel()) {
+    TORCH_CHECK(reference, "Expected CUDA training reference charge and spin");
+    graph::check_tensor("CUDA training", "reference charge and spin",
+                        *reference, device, at::kFloat, {references, 2});
+  } else if (reference) {
     check_tensor(*reference, device);
   }
   const auto ptr = counts_to_offsets(counts);

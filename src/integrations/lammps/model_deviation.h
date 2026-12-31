@@ -29,6 +29,9 @@ class ModelDeviation : protected Pointers {
              const std::vector<std::string>& models,
              bool magnetic,
              bool append);
+  bool enabled() const { return nmodels > 1; }
+  void open_reports(const std::vector<ModelDeviation*>& group);
+  static std::string resolve_input_path(LAMMPS* lmp, const std::string& path);
   bool due() const;
   int width() const { return nmodels * model_width(); }
 
@@ -59,16 +62,21 @@ class ModelDeviation : protected Pointers {
 
  private:
   int model_width() const { return magnetic ? 6 : 3; }
-  std::vector<double> atom_deviation(int offset,
-                                     double level,
-                                     int& undefined) const;
+  std::array<double, 3> force_statistics(int offset,
+                                         double level,
+                                         int& undefined,
+                                         std::vector<double>* atomic) const;
   std::array<double, 3> virial_statistics(const std::vector<double>& values,
                                           double level,
                                           int& undefined) const;
   void write_atoms(std::vector<double>& local, double force_unit);
+  void check_paths(const std::vector<ModelDeviation*>& group) const;
+  void open_file();
   void finish_row();
 
   Options options;
+  std::vector<std::string> inputs;
+  bool append = false;
   int nmodels = 1;
   bool magnetic = false;
   std::vector<double> rows_;

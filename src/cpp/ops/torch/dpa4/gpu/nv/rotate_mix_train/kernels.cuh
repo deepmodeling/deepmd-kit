@@ -93,9 +93,8 @@ __global__ void rotate_mix_fwd_kernel(Rows x,
 }
 
 // ---------------------------------------------------------------------------
-// Paired forward for the second order: one traversal produces both the
-// rotated input u0 = M(kc) R(wig) x and the upstream cotangent of the
-// rotation backward,
+// The second-order traversal produces the optional scalar RMS input
+// and the upstream cotangent of the rotation backward,
 //
 //   h_gu0 = M(kc) R(wig) h_e + M(kc) R(h_gwig) x + M(h_gkc) R(wig) x,
 //
@@ -118,7 +117,7 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
     const scalar_t* __restrict__ kc,
     const scalar_t* __restrict__ h_gkc,
     const scalar_t* __restrict__ cb,
-    scalar_t* __restrict__ u0,
+    scalar_t* __restrict__ head,
     scalar_t* __restrict__ hgu0,
     int64_t n_edge,
     int cf,
@@ -144,7 +143,7 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
     cbv[t] = (acc_t)cb[t * (int64_t)c_wide + c];
   }
 
-  // === Rotated lanes: xl_x for u0 and the h_gkc term; xl_s for the summed
+  // === Rotated lanes: xl_x for the head and h_gkc; xl_s for the summed
   // kc-mixed cotangent terms (linearity of the mixer merges them) ===
   const scalar_t* db = wig + edge * NW;
   acc_t xl_x[RED];
@@ -180,17 +179,18 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
 
   const int f = c / cf;
   const int cfi = c % cf;
-  scalar_t* ub = u0 + (int64_t)f * n_edge * row_w + edge * row_w + cfi;
   scalar_t* hb = hgu0 + (int64_t)f * n_edge * row_w + edge * row_w + cfi;
 
   if (RANK == 0) {
     const scalar_t* rad = kc + edge * (int64_t)NS0 * c_wide + c;
+    if (head) {
+      head[edge * c_wide + c] = (scalar_t)(xl_x[0] * (acc_t)rad[0]);
+    }
     const scalar_t* hrad =
         h_gkc != nullptr ? h_gkc + edge * (int64_t)NS0 * c_wide + c : nullptr;
 #pragma unroll
     for (int o = 0; o < NS0; ++o) {
       const acc_t r = (acc_t)rad[o * (int64_t)c_wide];
-      ub[o * cf] = (scalar_t)(xl_x[o] * r);
       acc_t h = xl_s[o] * r;
       if (hrad != nullptr) {
         h += xl_x[o] * (acc_t)hrad[o * (int64_t)c_wide];
@@ -202,8 +202,6 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
       const acc_t r = (acc_t)rad[(o + 1) * (int64_t)c_wide];
       const acc_t hr =
           hrad != nullptr ? (acc_t)hrad[(o + 1) * (int64_t)c_wide] : acc_t(0);
-      ub[(NS0 + o) * cf] = (scalar_t)(xl_x[NS0 + o] * r);
-      ub[(NS0 + L + o) * cf] = (scalar_t)(xl_x[NS0 + L + o] * r);
       hb[(NS0 + o) * cf] = (scalar_t)(xl_s[NS0 + o] * r + xl_x[NS0 + o] * hr);
       hb[(NS0 + L + o) * cf] =
           (scalar_t)(xl_s[NS0 + L + o] * r + xl_x[NS0 + L + o] * hr);
@@ -213,14 +211,15 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
 
   constexpr int64_t columns = compact_columns(L, RANK);
   const scalar_t* kb = kc + edge * columns;
-  acc_t out_u[RED];
+  if (head) {
+    head[edge * c_wide + c] =
+        (scalar_t)mix_order_zero<L, RANK>(xl_x, kb, cbv, 0);
+  }
   acc_t out_h[RED];
 #pragma unroll
   for (int r = 0; r < RED; ++r) {
-    out_u[r] = acc_t(0);
     out_h[r] = acc_t(0);
   }
-  degree_mix_rows<true, scalar_t, L, RANK>(xl_x, kb, cbv, out_u, 1);
   degree_mix_rows<true, scalar_t, L, RANK>(xl_s, kb, cbv, out_h, 1);
   if (h_gkc != nullptr) {
     degree_mix_rows<true, scalar_t, L, RANK>(xl_x, h_gkc + edge * columns, cbv,
@@ -228,7 +227,6 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
   }
 #pragma unroll
   for (int r = 0; r < RED; ++r) {
-    ub[r * cf] = (scalar_t)out_u[r];
     hb[r * cf] = (scalar_t)out_h[r];
   }
 }
@@ -337,24 +335,24 @@ template <typename scalar_t,
           int MAX_THREADS,
           int MIN_BLOCKS,
           class Rows>
-__global__ __launch_bounds__(
-    MAX_THREADS,
-    MIN_BLOCKS) void rotate_mix_bwd2_kernel(const scalar_t* __restrict__ gu,
-                                            const scalar_t* __restrict__ head,
-                                            Rows x,
-                                            Rows h_gx,
-                                            const scalar_t* __restrict__ wig,
-                                            const scalar_t* __restrict__ h_gwig,
-                                            const scalar_t* __restrict__ kc,
-                                            const scalar_t* __restrict__ h_gkc,
-                                            const scalar_t* __restrict__ cb,
-                                            scalar_t* __restrict__ gxe,
-                                            scalar_t* __restrict__ gw,
-                                            scalar_t* __restrict__ gkc,
-                                            scalar_t* __restrict__ pcb,
-                                            int64_t n_edge,
-                                            int cf,
-                                            int c_wide) {
+__global__
+__launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_bwd2_kernel(
+    const scalar_t* __restrict__ gu,
+    const scalar_t* __restrict__ head,
+    Rows x,
+    Rows h_gx,
+    const scalar_t* __restrict__ wig,
+    const scalar_t* __restrict__ h_gwig,
+    const scalar_t* __restrict__ kc,
+    const scalar_t* __restrict__ h_gkc,
+    const scalar_t* __restrict__ cb,
+    scalar_t* __restrict__ gxe,
+    scalar_t* __restrict__ gw,
+    scalar_t* __restrict__ gkc,
+    typename acc_type<scalar_t>::type* __restrict__ pcb,
+    int64_t n_edge,
+    int cf,
+    int c_wide) {
   using acc_t = typename acc_type<scalar_t>::type;
   constexpr int NS0 = L + 1;
   constexpr int RED = 3 * L + 1;
@@ -591,10 +589,10 @@ __global__ __launch_bounds__(
     }
   }
   if (RANK > 0 && active) {
-    scalar_t* pcb_out = pcb + edge * (int64_t)RANK * c_wide + c;
+    acc_t* pcb_out = pcb + edge * (int64_t)RANK * c_wide + c;
 #pragma unroll
     for (int t = 0; t < RANK; ++t) {
-      pcb_out[t * (int64_t)c_wide] = (scalar_t)pcb_acc[t];
+      pcb_out[t * (int64_t)c_wide] = pcb_acc[t];
     }
   }
 
@@ -614,20 +612,20 @@ template <typename scalar_t,
           int MAX_THREADS,
           int MIN_BLOCKS,
           class Rows>
-__global__ __launch_bounds__(
-    MAX_THREADS,
-    MIN_BLOCKS) void rotate_mix_bwd_kernel(const scalar_t* __restrict__ gu,
-                                           Rows x,
-                                           const scalar_t* __restrict__ wig,
-                                           const scalar_t* __restrict__ kc,
-                                           const scalar_t* __restrict__ cb,
-                                           scalar_t* __restrict__ gxe,
-                                           scalar_t* __restrict__ gw,
-                                           scalar_t* __restrict__ gkc,
-                                           scalar_t* __restrict__ pcb,
-                                           int64_t n_edge,
-                                           int cf,
-                                           int c_wide) {
+__global__
+__launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_bwd_kernel(
+    const scalar_t* __restrict__ gu,
+    Rows x,
+    const scalar_t* __restrict__ wig,
+    const scalar_t* __restrict__ kc,
+    const scalar_t* __restrict__ cb,
+    scalar_t* __restrict__ gxe,
+    scalar_t* __restrict__ gw,
+    scalar_t* __restrict__ gkc,
+    typename acc_type<scalar_t>::type* __restrict__ pcb,
+    int64_t n_edge,
+    int cf,
+    int c_wide) {
   using acc_t = typename acc_type<scalar_t>::type;
   constexpr int NS0 = L + 1;
   constexpr int RED = 3 * L + 1;
@@ -749,7 +747,9 @@ __global__ __launch_bounds__(
         for (int t = 0; t < RANK; ++t) {
           const acc_t k = (acc_t)kb[column + t];
           keff += k * cbv[t];
-          raw0[t] += k * gy[o];
+          if (pcb) {
+            raw0[t] += k * gy[o];
+          }
         }
         g0 += keff * gy[o];
       }
@@ -773,8 +773,10 @@ __global__ __launch_bounds__(
           for (int t = 0; t < RANK; ++t) {
             const acc_t k = (acc_t)kb[column + t];
             keff += k * cbv[t];
-            rawm[t] += k * gy[NS0 + o];
-            rawp[t] += k * gy[NS0 + L + o];
+            if (pcb) {
+              rawm[t] += k * gy[NS0 + o];
+              rawp[t] += k * gy[NS0 + L + o];
+            }
           }
           gm += keff * gy[NS0 + o];
           gp += keff * gy[NS0 + L + o];
@@ -806,11 +808,11 @@ __global__ __launch_bounds__(
       }
     }
   }
-  if (RANK > 0 && active) {
-    scalar_t* pcb_out = pcb + edge * (int64_t)RANK * c_wide + c;
+  if (RANK > 0 && active && pcb) {
+    acc_t* pcb_out = pcb + edge * (int64_t)RANK * c_wide + c;
 #pragma unroll
     for (int t = 0; t < RANK; ++t) {
-      pcb_out[t * (int64_t)c_wide] = (scalar_t)pcb_acc[t];
+      pcb_out[t * (int64_t)c_wide] = pcb_acc[t];
     }
   }
 
@@ -895,7 +897,7 @@ void launch_rotate_mix_fwd_pair(RotationRows<scalar_t> x,
                                 const scalar_t* kc,
                                 const scalar_t* h_gkc,
                                 const scalar_t* cb,
-                                scalar_t* u0,
+                                scalar_t* head,
                                 scalar_t* hgu0,
                                 int64_t n_edge,
                                 int cf,
@@ -907,7 +909,7 @@ void launch_rotate_mix_fwd_pair(RotationRows<scalar_t> x,
     constexpr int blocks = rotation_blocks<L, lanes, true>();
     rotate_mix_fwd_pair_kernel<scalar_t, L, RANK, lanes, blocks>
         <<<n_edge, threads, 0, stream>>>(input, h, wig, h_gwig, kc, h_gkc, cb,
-                                         u0, hgu0, n_edge, cf, c_wide);
+                                         head, hgu0, n_edge, cf, c_wide);
   };
   dispatch_rows<L>(threads, launch, x, h_gx);
 }
@@ -921,7 +923,7 @@ void launch_rotate_mix_bwd(const scalar_t* gu,
                            scalar_t* gxe,
                            scalar_t* gw,
                            scalar_t* gkc,
-                           scalar_t* pcb,
+                           typename acc_type<scalar_t>::type* pcb,
                            int64_t n_edge,
                            int cf,
                            int c_wide,
@@ -950,7 +952,7 @@ void launch_rotate_mix_bwd2(const scalar_t* gu,
                             scalar_t* gxe,
                             scalar_t* gw,
                             scalar_t* gkc,
-                            scalar_t* pcb,
+                            typename acc_type<scalar_t>::type* pcb,
                             int64_t n_edge,
                             int cf,
                             int c_wide,

@@ -22,6 +22,12 @@ TEST(TestSelectMapLayout, checks_local_prefix_and_empty_selection) {
   EXPECT_EQ(out, (std::vector<int>{1, 2}));
   deepmd::hpp::select_map(out, values, {-1, -1}, 2);
   EXPECT_TRUE(out.empty());
+  auto inplace = values;
+  deepmd::hpp::select_map(inplace, inplace, {-1, 0}, 2);
+  EXPECT_EQ(inplace, (std::vector<int>{3, 4}));
+  std::vector<int> indices{1, -1, -1, 0};
+  deepmd::hpp::select_map(indices, values, indices, 1);
+  EXPECT_EQ(indices, (std::vector<int>{4, 1}));
   EXPECT_THROW(deepmd::hpp::select_map(out, values, {0}, 2),
                deepmd::hpp::deepmd_exception);
   EXPECT_THROW(deepmd::hpp::select_map(out, values, {0, 0}, 2),

@@ -76,24 +76,34 @@ def _run(
     return json.loads(output.read_text())
 
 
-def _check_single_point(result: dict, style: str) -> None:
-    """The deviation of the ensemble matches that of the models alone."""
-    single = result["single"]
+def _reference_row(single: list[dict], style: str) -> np.ndarray:
+    """Compute the expected deviations from the two isolated models."""
     magnetic = None
     if _STYLES[style] == "spin":
         magnetic = np.array([model["magnetic_force"] for model in single])
-    expected = deviation_row(
+    return deviation_row(
         np.array([model["force"] for model in single]),
         np.array([model["virial"] for model in single]),
         magnetic=magnetic,
     )
+
+
+def _check_single_point(result: dict, style: str) -> None:
+    """Only the first member drives the simulation, while both contribute to deviation."""
+    single = result["single"]
+    expected = _reference_row(single, style)
     assert np.max(expected[3:6]) > 1e-3, "the fixtures must disagree"
     ensemble = result["ensemble"]
-    if magnetic is not None:
+    if _STYLES[style] == "spin":
+        magnetic = np.array([model["magnetic_force"] for model in single])
         assert np.max(np.abs(magnetic[1] - magnetic[0])) > 1e-6
         np.testing.assert_allclose(
             ensemble["magnetic_force"], magnetic[0], rtol=1e-5, atol=1e-6
         )
+    assert ensemble["energy"] == pytest.approx(single[0]["energy"], rel=1e-5, abs=1e-6)
+    np.testing.assert_allclose(
+        ensemble["virial"], single[0]["virial"][:6], rtol=1e-4, atol=1e-5
+    )
     rows = np.array(ensemble["rows"])
     assert rows.shape == (1, 1 + len(expected))
     assert rows[0, 0] == 0
@@ -124,8 +134,11 @@ def test_model_deviation(style: str, ranks: int, tmp_path: Path) -> None:
     counts = result["every_step"]["local_counts"]
     assert all(min(step) > 0 for step in counts)
     if ranks == 2:
-        # Atom 10 changed rank at the rebuild of step 3.
+        # One atom migrates during the six-step run.
         assert counts[1] == [counts[0][0] - 1, counts[0][1] + 1]
+        expected = _reference_row(result["every_step"]["after_reset"], style)
+        assert not np.allclose(expected, every_step[2, 1:], rtol=1e-4, atol=1e-6)
+        np.testing.assert_allclose(every_step[-1, 1:], expected, rtol=1e-4, atol=1e-6)
 
 
 @pytest.mark.parametrize("style", list(_STYLES))

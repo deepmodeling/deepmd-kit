@@ -565,7 +565,11 @@ void apply(Op op, Run run, Field x, Field w, Field y) {
               (!x.packed() || x.precision == op.precision) &&
               (!y.packed() || y.precision == op.precision),
           "Invalid compact matrix storage");
+  const bool consume = run.reverse() && x.g && x.g == x.v && (w.g || w.h);
+  // An angular weight reduction reuses the transpose buffer. When the weight
+  // gradient precedes the input gradient, read the original weight directly.
   if (op.dx_map.offset >= 0 && run.reverse() && !run.tf32 &&
+      !(std::is_same_v<Op, Angular> && consume) &&
       (run.dual() ? x.h || (x.reconstruct && x.g) : x.g != nullptr)) {
     auto* target = run.scratch + op.dx_map.offset;
     if constexpr (std::is_same_v<Op, Angular>) {
@@ -577,23 +581,21 @@ void apply(Op op, Run run, Field x, Field w, Field y) {
     }
     op.dx_map.weight = target;
   }
-  if constexpr (std::is_same_v<Op, Contraction>) {
-    // A linear map can consume its sole input in reverse. Read x.v for
-    // the first weight product, then x.d for the mixed term while writing
-    // x.g over x.v. Only then may x.h replace x.d.
-    if (run.reverse() && x.g && x.g == x.v && (w.g || w.h)) {
-      require(!w.d && !w.reconstruct && x.exclusive,
-              "An in-place projection requires a static weight");
-      auto* dy = run.dual() ? y.h : y.g;
-      auto* dw = run.dual() ? w.h : w.g;
-      op.adjoint(run, x.v, w.v, dy, nullptr, dw);
-      if (run.dual()) {
-        op.exclusive_w = false;
-        op.adjoint(run, x.d, w.v, y.g, x.g, dw);
-      }
-      op.adjoint(run, nullptr, w.v, dy, run.dual() ? x.h : x.g, nullptr);
-      return;
+  // A linear map can consume its sole input in reverse. Read x.v for
+  // the first weight product, then x.d for the mixed term while writing
+  // x.g over x.v. Only then may x.h replace x.d.
+  if (consume) {
+    require(!w.d && !w.reconstruct && x.exclusive,
+            "An in-place projection requires a static weight");
+    auto* dy = run.dual() ? y.h : y.g;
+    auto* dw = run.dual() ? w.h : w.g;
+    op.adjoint(run, x.v, w.v, dy, nullptr, dw);
+    if (run.dual()) {
+      op.exclusive_w = false;
+      op.adjoint(run, x.d, w.v, y.g, x.g, dw);
     }
+    op.adjoint(run, nullptr, w.v, dy, run.dual() ? x.h : x.g, nullptr);
+    return;
   }
   switch (run.pass) {
     case Pass::Forward:
@@ -953,7 +955,8 @@ Var Program::angular(
   op.dx_map.plan(*this, precision, w, x->rows, k, n, l + 1, pointers);
   if (l) {
     scratch(pointers);
-    if (pass != Pass::Forward) {
+    // The physical reverse also differentiates a coordinate-dependent map.
+    if (pass != Pass::Forward || (physical() && w->has_tangent)) {
       op.partitions = weight_partitions(x->rows, k, n, dim, precision);
       scratch(op.partitions * dim * k * n);
     }

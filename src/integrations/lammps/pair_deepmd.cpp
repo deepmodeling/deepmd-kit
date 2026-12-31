@@ -2,6 +2,7 @@
 #include "pair_deepmd.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "atom.h"
 #include "domain.h"
@@ -11,7 +12,8 @@ using namespace LAMMPS_NS;
 
 PairDeepMD::PairDeepMD(LAMMPS* lmp) : PairModelHost(lmp, ModelStyle::DeepMD) {}
 
-double PairDeepMD::fparam_energy_difference(double upper, double lower) {
+double PairDeepMD::fparam_derivative(const ParameterReference& source,
+                                     double delta) {
   if (!ensemble.empty()) {
     error->all(FLERR,
                "compute deepmd/fparam/dedn requires one model in pair_style "
@@ -23,14 +25,32 @@ double PairDeepMD::fparam_energy_difference(double upper, double lower) {
         "deepmd/fparam/dedn requires run 0 after pair_style or pair_coeff");
   }
   // A partial derivative holds positions and all atomic conditions fixed.
-  auto params = step_parameters({upper});
+  auto params = step_parameters(&source);
+  // The compiled input can round distinct host values to the same point.
+  // Form the requested offsets in double, then measure the actual interval.
+  const bool fp32 = primary->uses_fp32_fparam();
+  const auto model_value = [fp32](double x) -> double {
+    return fp32 ? static_cast<float>(x) : x;
+  };
+  const double x = params.frame[0];
+  const double value = model_value(x);
+  const double upper = model_value(x + delta);
+  const double lower = model_value(x - delta);
+  const double width = upper - lower;
+  if (!(lower < value && value < upper && std::isfinite(width))) {
+    error->all(FLERR,
+               "compute deepmd/fparam/dedn requires distinct finite "
+               "perturbations on both sides of the source. Check the "
+               "source and adjust delta.");
+  }
+  params.frame[0] = upper;
   auto frame = host_frame();
   HostModelFrame::Output out;
   evaluate_host(frame, params, out, {nullptr, nullptr}, false);
   const double plus = out.energy;
   params.frame[0] = lower;
   evaluate_host(frame, params, out, {nullptr, nullptr}, false);
-  return (plus - out.energy) * scale[1][1] * ener_unit_cvt_factor;
+  return (plus - out.energy) * scale[1][1] * ener_unit_cvt_factor / width;
 }
 
 void PairDeepMD::init_style() {

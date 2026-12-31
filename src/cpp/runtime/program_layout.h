@@ -4,6 +4,7 @@
 #include <c10/core/ScalarType.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <json.hpp>
@@ -214,6 +215,61 @@ inline std::size_t output_slot(const std::vector<std::string>& keys,
   return static_cast<std::size_t>(found - keys.begin());
 }
 
+// The two table indices follow dpmodel.charge_state.CHARGE_STATE_TABLE_RANGES.
+// A wider interval in the archive would permit an unchecked out-of-bounds
+// gather. Fixed tables have neither a condition input nor a rebuild program.
+inline constexpr std::array<std::pair<int, int>, 2> kChargeSpinTableRanges{
+    {{-100, 100}, {0, 100}}};
+
+inline int read_charge_spin_width(const JsonValue& metadata, int input_width) {
+  const bool folded = metadata.contains("charge_state_constants");
+  if (!input_width && !folded) {
+    return 0;
+  }
+  constexpr int width = kChargeSpinTableRanges.size();
+  const auto ranges = metadata.find("chg_spin_table_ranges");
+  if ((input_width && input_width != width) || ranges == metadata.end() ||
+      !ranges->is_array() || ranges->size() != width) {
+    throw deepmd_exception(
+        "A variable charge state requires two chg_spin_table_ranges.");
+  }
+  for (int i = 0; i < width; ++i) {
+    const auto& bounds = (*ranges)[i];
+    const auto [low, high] = kChargeSpinTableRanges[i];
+    if (!bounds.is_array() || bounds.size() != 2 ||
+        !bounds[0].is_number_integer() || !bounds[1].is_number_integer() ||
+        bounds[0].get<double>() != low || bounds[1].get<double>() != high) {
+      throw deepmd_exception("Expected chg_spin_table_ranges[" +
+                             std::to_string(i) + "] = [" + std::to_string(low) +
+                             ", " + std::to_string(high) + "].");
+    }
+  }
+  return width;
+}
+
+inline std::vector<std::pair<int, int>> read_pair_exclusions(
+    const JsonValue& metadata, int ntypes) {
+  const auto pairs = metadata.find("pair_exclude_types");
+  if (pairs == metadata.end()) {
+    return {};
+  }
+  if (!pairs->is_array()) {
+    throw deepmd_exception("Expected an array of pair_exclude_types.");
+  }
+  const auto valid = [ntypes](const JsonValue& type) {
+    return type.is_number_integer() && type >= 0 && type < ntypes;
+  };
+  for (const auto& pair : *pairs) {
+    if (!pair.is_array() || pair.size() != 2 || !valid(pair[0]) ||
+        !valid(pair[1])) {
+      throw deepmd_exception(
+          "Each pair_exclude_types entry requires two integer types in [0, " +
+          std::to_string(ntypes) + ").");
+    }
+  }
+  return pairs->get<std::vector<std::pair<int, int>>>();
+}
+
 // The primary program declares its positional inputs independently of the
 // descriptor's message passing and any separate communication program.
 struct ProgramMetadata {
@@ -228,6 +284,8 @@ struct ProgramMetadata {
         has_comm_artifact(read_flag(metadata, "has_comm_artifact")),
         do_atomic_virial(read_flag(metadata, "do_atomic_virial")),
         charge_spin_input_width(read_width(metadata, "dim_chg_spin")),
+        charge_spin_width(
+            read_charge_spin_width(metadata, charge_spin_input_width)),
         main_halo(read_flag(metadata, "graph_main_halo")),
         edge_fp32(read_fp32(metadata, "graph_edge_dtype")),
         bounded(read_flag(metadata, "bounded_neighbors")),
@@ -243,7 +301,12 @@ struct ProgramMetadata {
       neutral_requires_count =
           read_flag(metadata, "graph_neutral_requires_n_global");
     }
-    if (main_halo && has_comm_artifact) {
+    if (main_halo && !canonical && spin_scheme != SpinScheme::Native) {
+      throw deepmd_exception(
+          "Primary halo inputs require a compact graph or native spin.");
+    }
+    if (has_comm_artifact &&
+        (main_halo || canonical || spin_scheme == SpinScheme::Native)) {
       throw deepmd_exception("Conflicting primary and separate halo programs.");
     }
     if (bounded && (canonical || (metadata.contains("full_neighbor_list") &&
@@ -256,6 +319,10 @@ struct ProgramMetadata {
     }
     long_range = metadata.contains("topologies");
     if (long_range) {
+      if (spin_scheme != SpinScheme::None) {
+        throw deepmd_exception(
+            "Spin inference does not accept long-range topologies.");
+      }
       const auto& names = metadata.at("topologies");
       if (names != JsonValue::array({"all_pairs"}) &&
           names != JsonValue::array({"all_pairs", "pme_mesh"})) {
@@ -318,6 +385,7 @@ struct ProgramMetadata {
   // Compression can fold a condition into the program constants. Its
   // positional width is then zero even if the condition remains settable.
   int charge_spin_input_width;
+  int charge_spin_width;
   // A missing slot differs from a slot unused for the neutral singlet.
   std::optional<bool> neutral_requires_count;
   bool main_halo;
@@ -444,7 +512,8 @@ inline void ProgramMetadata::check_layout(const JsonValue& metadata,
   };
   if (rebuild) {
     const auto& condition = metadata.at("default_chg_spin");
-    if (charge_spin_input_width || !condition.is_array() || condition.empty() ||
+    if (charge_spin_input_width || !condition.is_array() ||
+        condition.size() != static_cast<std::size_t>(charge_spin_width) ||
         has_comm_artifact || metadata.contains("canonical_checkpoint")) {
       throw deepmd_exception(
           "A folded charge state requires a default condition and a single "
@@ -567,32 +636,6 @@ inline std::vector<double> read_default_chg_spin(const JsonValue& metadata,
         ") does not match dim_chg_spin (" + std::to_string(width) + ").");
   }
   return values;
-}
-
-// Each column of the condition indexes one embedding table. The optional
-// ranges describe the half-open interval of valid row indices per column.
-inline std::vector<std::pair<double, double>> read_chg_spin_table_ranges(
-    const JsonValue& metadata, int width) {
-  const auto values = metadata.find("chg_spin_table_ranges");
-  if (!width || values == metadata.end() || values->is_null()) {
-    return {};
-  }
-  if (!values->is_array() ||
-      values->size() != static_cast<std::size_t>(width)) {
-    throw deepmd_exception("chg_spin_table_ranges must hold " +
-                           std::to_string(width) + " ranges.");
-  }
-  std::vector<std::pair<double, double>> ranges;
-  for (const auto& bounds : *values) {
-    if (!bounds.is_array() || bounds.size() != 2 || !bounds[0].is_number() ||
-        !bounds[1].is_number() || bounds[0] >= bounds[1]) {
-      throw deepmd_exception(
-          "chg_spin_table_ranges must hold a nonempty [low, high) pair per "
-          "value.");
-    }
-    ranges.emplace_back(bounds[0].get<double>(), bounds[1].get<double>());
-  }
-  return ranges;
 }
 
 }  // namespace deepmd::runtime

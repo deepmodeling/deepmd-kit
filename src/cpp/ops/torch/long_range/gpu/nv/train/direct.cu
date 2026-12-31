@@ -5,6 +5,8 @@
 
 #include <c10/cuda/CUDAException.h>
 
+#include <utility>
+
 #include "jet.cuh"
 #include "long_range/gpu/nv/direct/multipole_direct.cuh"
 #include "long_range/gpu/nv/response.h"
@@ -275,8 +277,9 @@ Moments moments(JetView<double> x) {
 
 class DirectField final : public Field {
  public:
-  explicit DirectField(const FieldBatch& b)
+  DirectField(const FieldBatch& b, std::unique_ptr<Field> lattice)
       : batch_(b),
+        lattice_(std::move(lattice)),
         pairs_{b.pair_mask.numel(),         b.pair_index.data_ptr<int64_t>(),
                b.frame.data_ptr<int64_t>(), output_data(b.pair_vector),
                output_data(b.coefficient),  b.pair_mask.data_ptr<bool>(),
@@ -296,7 +299,12 @@ class DirectField final : public Field {
   }
 
   Jet apply(const Jet& x, const Jet* primal) override {
-    auto y = zeros_like(x);
+    // A lattice solve initializes every response row. Direct pairs add
+    // both endpoint contributions to that same buffer on the field stream.
+    if (!lattice_) {
+      batch_.check_sources(x, primal);
+    }
+    auto y = lattice_ ? lattice_->apply(x, primal) : zeros_like(x);
     if (blocks_) {
       if (x.d.defined()) {
         launch<true>(x, primal, y);
@@ -326,6 +334,7 @@ class DirectField final : public Field {
   }
 
   const FieldBatch& batch_;
+  std::unique_ptr<Field> lattice_;
   Pairs pairs_;
   int64_t blocks_;
   at::Tensor radial_;
@@ -333,8 +342,9 @@ class DirectField final : public Field {
 
 }  // namespace
 
-std::unique_ptr<Field> direct_field(const FieldBatch& batch) {
-  return std::make_unique<DirectField>(batch);
+std::unique_ptr<Field> direct_field(const FieldBatch& batch,
+                                    std::unique_ptr<Field> lattice) {
+  return std::make_unique<DirectField>(batch, std::move(lattice));
 }
 
 }  // namespace deepmd::long_range::training

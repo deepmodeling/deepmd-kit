@@ -60,9 +60,13 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
   //         * d_ij (x) d_ij
   //
   // Each periodic frame uses its own mesh to sum over cell images, then
-  // subtracts the self potential prefactor * K(0) q_i. With m_f the mean
-  // potential of the constrained channel over the active rows, the outputs
-  // are float32 except for the float64 atomic energies.
+  // subtracts the self potential prefactor * K(0) q_i. CUDA rounds each
+  // contribution to the mesh to the nearest multiple of 2^-40 e. Each
+  // contribution and the sum at each mesh point per channel must lie
+  // in [-2^23, 2^23) e.
+  //
+  // With m_f the mean potential of the constrained channel over the active
+  // rows, the outputs are float32 except for the float64 atomic energies.
   //
   //   atom_energy_i      = q_i . phi_i / 2
   //   charge_gradient_ic = dE / dc_ic = w_i (phi_ic - [c = ch] m_f)

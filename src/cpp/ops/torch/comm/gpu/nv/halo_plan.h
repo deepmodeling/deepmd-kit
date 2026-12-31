@@ -35,17 +35,10 @@ struct HaloPlan {
   /// Overlap the exchange with independent work on the caller's stream.
   /// MPI waits for packing on the host, so the caller submits its work first.
   template <class Local>
-  void exchange(BorderRows<float> rows, const Local& local) const {
-    if (!swaps.defined() || !swaps.numel()) {
-      local();
-      return;
-    }
-    const auto order = border_waits_on_host(swaps, communicator)
-                           ? BranchOrder::CallerFirst
-                           : BranchOrder::SideFirst;
-    const auto submit = [&] {
-      border_exchange(rows, send_nodes, swaps, communicator, false);
-    };
+  void exchange(const at::Tensor& rows, const Local& local) const {
+    const auto order = border_uses_nccl(swaps) ? BranchOrder::SideFirst
+                                               : BranchOrder::CallerFirst;
+    const auto submit = [&] { exchange(rows); };
     enqueue_branch(border_stream(swaps), ready, completed, submit, local,
                    order);
   }

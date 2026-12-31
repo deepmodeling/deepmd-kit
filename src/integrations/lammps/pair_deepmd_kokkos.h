@@ -59,7 +59,6 @@ class PairDeepMDKokkos : public PairModelKokkos<DeviceType, PairDeepMD, false> {
   void evaluate_model(deepmd_compat::DeepPot& model,
                       const ModelKokkosStep& frame,
                       const Inputs& input,
-                      double* atomic_virial,
                       const DP_CanonicalStep* step);
 
   std::optional<CanonicalSlabsKokkos<DeviceType> > slabs;

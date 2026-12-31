@@ -1839,20 +1839,16 @@ __global__ __launch_bounds__(
         }
       }
       float gradient[3];
-      basis_vjp(geometry, low, direction, radial_gradient, gradient);
+      basis_vjp(geometry, args.eps, low, direction, radial_gradient, gradient);
       // The edge emitted by the row points from its destination to the row:
       // the destination gains +g and the row -g, and the virial -g (x) v.
-      unsigned long long* const words =
-          args.force + edges.node[e] * kForceWords;
+      // The row share waits in the leading rows of the operand until
+      // the panel reduction.
+      const long source = args.node_begin + scan.row[row];
 #pragma unroll
       for (int component = 0; component < 3; ++component) {
-        accumulate_force(words, component, gradient[component]);
-      }
-      // The row share of the edge waits in the leading rows of the operand,
-      // which the panel no longer reads, for the row sums below.
-#pragma unroll
-      for (int component = 0; component < 3; ++component) {
-        operand[component * Stride + e] = -gradient[component];
+        operand[component * Stride + e] = accumulate_pair_force(
+            args.force, source, edges.node[e], component, -gradient[component]);
       }
 #pragma unroll
       for (int component = 0; component < 9; ++component) {

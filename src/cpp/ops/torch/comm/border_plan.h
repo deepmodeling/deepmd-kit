@@ -44,7 +44,7 @@ using Count = std::int64_t;
 // ordinal. A rank-specific visibility mask can hide that device, even
 // when an explicit virtual memory mapping between the same GPUs works.
 struct Placement {
-  int local_ranks = 1;
+  int local_ranks = 0;  // Zero until device placement has been discovered.
   bool distinct = false;
   bool visible = true;
 

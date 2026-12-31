@@ -162,12 +162,16 @@ bool tune(cudaStream_t stream,
     const auto& choice = candidates[i];
     if (choice.state != CUBLAS_STATUS_SUCCESS ||
         choice.workspaceSize > workspace ||
-        execute(choice.algo, output, workspace) != CUBLAS_STATUS_SUCCESS) {
+        !execute(choice.algo, output, workspace)) {
       continue;
     }
     check(cudaEventRecord(start[i].value, stream));
-    for (int rep = 0; rep < 3; ++rep) {
-      check(execute(choice.algo, output, workspace));
+    int rep = 0;
+    while (rep < 3 && execute(choice.algo, output, workspace)) {
+      ++rep;
+    }
+    if (rep != 3) {
+      continue;
     }
     check(cudaEventRecord(end[i].value, stream));
     timed[i] = true;
@@ -268,9 +272,25 @@ inline bool multiply(cublasLtHandle_t handle,
   const float alpha = 1.f, beta = p.add ? 1.f : 0.f;
   auto execute = [&](const cublasLtMatmulAlgo_t& algorithm, void* out,
                      size_t available) {
-    return cublasLtMatmul(handle, &plan.operation, &alpha, a, &plan.a, b,
-                          &plan.b, &beta, p.add ? c : out, &plan.c, out,
-                          &plan.d, &algorithm, workspace, available, stream);
+    // Only an unsupported algorithm permits another attempt. An execution
+    // failure may already have affected an in-place accumulation.
+    const auto status =
+        cublasLtMatmul(handle, &plan.operation, &alpha, a, &plan.a, b, &plan.b,
+                       &beta, p.add ? c : out, &plan.c, out, &plan.d,
+                       &algorithm, workspace, available, stream);
+    if (status == CUBLAS_STATUS_NOT_SUPPORTED) {
+      return false;
+    }
+    if (status != CUBLAS_STATUS_SUCCESS) {
+      throw std::runtime_error(
+          "cuBLASLt training contraction failed (status " +
+          std::to_string(int(status)) + ", m=" + std::to_string(p.m) +
+          ", n=" + std::to_string(p.n) + ", k=" + std::to_string(p.k) +
+          ", op=" + (p.ta ? "T" : "N") + (p.tb ? "T" : "N") +
+          ", batch=" + std::to_string(p.batch) +
+          (p.indirect() ? " indirect)" : " strided)"));
+    }
+    return true;
   };
   if (shape != plan.shape) {
     plan.configure(p);
@@ -300,8 +320,7 @@ inline bool multiply(cublasLtHandle_t handle,
     search = capture == cudaStreamCaptureStatusNone;
   }
   if (!search && plan.algorithm &&
-      execute(plan.algorithm->value, d, p.workspace_bytes) ==
-          CUBLAS_STATUS_SUCCESS) {
+      execute(plan.algorithm->value, d, p.workspace_bytes)) {
     return true;
   }
   plan.algorithm.reset();
@@ -348,7 +367,7 @@ inline bool multiply(cublasLtHandle_t handle,
   for (int i = 0; i < count; ++i) {
     auto& choice = candidates[i];
     if (choice.state == CUBLAS_STATUS_SUCCESS &&
-        execute(choice.algo, d, p.workspace_bytes) == CUBLAS_STATUS_SUCCESS) {
+        execute(choice.algo, d, p.workspace_bytes)) {
       // Only the winning algorithm at the front of the list was selected
       // by timing. A later successful fallback is still a heuristic.
       plan.algorithm = Plan::Algorithm{choice.algo, tuned && i == 0};

@@ -68,9 +68,13 @@ extern "C" {
  */
 
 /** C API version.
+ *
+ * A pull request may increment the target branch's C API version at most
+ * once. All C API changes in the pull request share that version.
+ *
  * @since API version 22
  */
-#define DP_C_API_VERSION 36
+#define DP_C_API_VERSION 34
 
 /**
  * @brief Borrowed neighbor list and optional communication plan.
@@ -115,7 +119,8 @@ extern DP_Nlist* DP_NewNlist_comm(int inum_,
                                   int nprocs);
 
 /**
- * The neighbor index in row r is firstneigh[r][k] & mask.
+ * An entry of -1 denotes padding. Decode other entries as firstneigh[r][k] &
+ * mask.
  * @since API version 23
  */
 extern void DP_NlistSetMask(DP_Nlist* nl, int mask);
@@ -177,7 +182,7 @@ extern DP_DeepPot* DP_NewDeepPotWithParam2(const char* c_model,
 
 /**
  * Borrow a base view until the concrete handle is deleted.
- * @since API version 36
+ * @since API version 34
  */
 DP_DeepBaseModel* DP_DeepPotGetBase(DP_DeepPot* dp);
 
@@ -206,7 +211,7 @@ extern DP_DeepSpin* DP_NewDeepSpinWithParam2(const char* c_model,
 
 /**
  * Borrow a base view until the concrete handle is deleted.
- * @since API version 36
+ * @since API version 34
  */
 DP_DeepBaseModel* DP_DeepSpinGetBase(DP_DeepSpin* dp);
 
@@ -237,7 +242,7 @@ extern DP_DeepPotModelDevi* DP_NewDeepPotModelDeviWithParam(
 
 /**
  * Borrow a base view until the concrete handle is deleted.
- * @since API version 36
+ * @since API version 34
  */
 DP_DeepBaseModelDevi* DP_DeepPotModelDeviGetBase(DP_DeepPotModelDevi* dp);
 
@@ -271,7 +276,7 @@ extern DP_DeepSpinModelDevi* DP_NewDeepSpinModelDeviWithParam(
 
 /**
  * Borrow a base view until the concrete handle is deleted.
- * @since API version 36
+ * @since API version 34
  */
 DP_DeepBaseModelDevi* DP_DeepSpinModelDeviGetBase(DP_DeepSpinModelDevi* dp);
 
@@ -1206,7 +1211,7 @@ extern bool DP_DeepPotHasLongRange(DP_DeepPot* dp);
 
 /**
  * Return the subdivision plan, with zero hops when unavailable.
- * @since API version 36
+ * @since API version 34
  */
 extern DP_CanonicalSlab DP_DeepPotGetCanonicalSlab(const DP_DeepPot* dp);
 
@@ -1435,7 +1440,7 @@ extern bool DP_DeepSpinUsesNativeSpinScheme(DP_DeepSpin* dp);
  * Return a borrowed displacement multiplier per model type or NULL
  * for native spin. Do not modify or free the array. It remains valid
  * until the model is deleted.
- * @since API version 36
+ * @since API version 34
  */
 extern const double* DP_DeepSpinGetVirtualScale(const DP_DeepSpin* dp);
 
@@ -1593,6 +1598,13 @@ const char* DP_DeepBaseModelDeviCheckOK(DP_DeepBaseModelDevi* dpbase);
 /// Number of parameter values per frame.
 int DP_DeepPotGetDimFParam(DP_DeepPot* dp);
 
+/**
+ * Return true if the compiled model receives frame parameters in FP32.
+ * Models without frame parameters return false.
+ * @since API version 34
+ */
+bool DP_DeepPotUsesFP32FParam(DP_DeepPot* dp);
+
 /// Number of parameter values per atom.
 int DP_DeepPotGetDimAParam(DP_DeepPot* dp);
 
@@ -1603,9 +1615,9 @@ int DP_DeepPotGetDimAParam(DP_DeepPot* dp);
 int DP_DeepPotGetDimChgSpin(DP_DeepPot* dp);
 
 /**
- * Set the current condition. Supply exactly
- * DP_DeepPotGetDimChgSpin(dp) values and pass
- * that count as numb_chg_spin.
+ * Set the current condition. The width returned by
+ * DP_DeepPotGetDimChgSpin(dp) must be positive. Pass that width
+ * as numb_chg_spin and supply a complete row.
  * @since API version 30
  */
 extern void DP_DeepPotSetChargeSpin(DP_DeepPot* dp,
@@ -1661,9 +1673,10 @@ int DP_DeepPotModelDeviGetDimAParam(DP_DeepPotModelDevi* dp);
 int DP_DeepPotModelDeviGetDimChgSpin(DP_DeepPotModelDevi* dp);
 
 /**
- * Set the current condition on every member. Supply exactly
- * DP_DeepPotModelDeviGetDimChgSpin(dp) values and pass
- * that count as numb_chg_spin.
+ * Set the current condition on every member. The width returned by
+ * DP_DeepPotModelDeviGetDimChgSpin(dp) must be positive. Pass that width
+ * as numb_chg_spin and supply a complete row. Every member must
+ * support the supplied condition.
  * @since API version 30
  */
 extern void DP_DeepPotModelDeviSetChargeSpin(DP_DeepPotModelDevi* dp,
@@ -1725,9 +1738,9 @@ int DP_DeepSpinGetDimAParam(DP_DeepSpin* dp);
 int DP_DeepSpinGetDimChgSpin(DP_DeepSpin* dp);
 
 /**
- * Set the current condition. Supply exactly
- * DP_DeepSpinGetDimChgSpin(dp) values and pass
- * that count as numb_chg_spin.
+ * Set the current condition. The width returned by
+ * DP_DeepSpinGetDimChgSpin(dp) must be positive. Pass that width
+ * as numb_chg_spin and supply a complete row.
  * @since API version 30
  */
 extern void DP_DeepSpinSetChargeSpin(DP_DeepSpin* dp,
@@ -1813,9 +1826,10 @@ int DP_DeepSpinModelDeviGetDimAParam(DP_DeepSpinModelDevi* dp);
 int DP_DeepSpinModelDeviGetDimChgSpin(DP_DeepSpinModelDevi* dp);
 
 /**
- * Set the current condition on every member. Supply exactly
- * DP_DeepSpinModelDeviGetDimChgSpin(dp) values and pass
- * that count as numb_chg_spin.
+ * Set the current condition on every member. The width returned by
+ * DP_DeepSpinModelDeviGetDimChgSpin(dp) must be positive. Pass that width
+ * as numb_chg_spin and supply a complete row. Every member must
+ * support the supplied condition.
  * @since API version 30
  */
 extern void DP_DeepSpinModelDeviSetChargeSpin(DP_DeepSpinModelDevi* dp,
@@ -1862,7 +1876,6 @@ const char* DP_DeepSpinModelDeviCheckOK(DP_DeepSpinModelDevi* dp);
 
 /**
  * @brief Dipole or polarizability model for single-frame inference.
- * @since API version 35
  */
 typedef struct DP_DeepTensor DP_DeepTensor;
 
@@ -1996,7 +2009,11 @@ void DP_DeepTensorComputeNListf(DP_DeepTensor* dt,
                                 float** atomic,
                                 float* atom_virial,
                                 int* size);
+/// Release a double-precision array returned by the library.
+/// @since API version 34
 void DP_DeleteDouble(double* data);
+/// Release a single-precision array returned by the library.
+/// @since API version 34
 void DP_DeleteFloat(float* data);
 /** @} */
 
@@ -2010,7 +2027,7 @@ extern void DP_PrintSummary(const char* c_pre);
 /**
  * Return the build and runtime summary, or NULL on failure. Pass a
  * prefix for every line or NULL for no prefix. Free with DP_DeleteChar.
- * @since API version 36
+ * @since API version 34
  */
 const char* DP_GetSummary(const char* prefix);
 

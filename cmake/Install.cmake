@@ -71,7 +71,7 @@ function(deepmd_install_config template output destination)
     ${ARGN})
 endfunction()
 
-function(deepmd_runtime_paths target)
+function(deepmd_runtime_paths target cudart)
   # Prefer the libraries shipped beside the consuming target. A wheel uses the
   # Torch package in the same environment as the installed module.
   if(APPLE)
@@ -85,44 +85,52 @@ function(deepmd_runtime_paths target)
     TARGET ${target}
     PROPERTY INSTALL_RPATH)
   list(PREPEND paths "${origin}")
+  set(cuda_torch FALSE)
   if(torch IN_LIST dependencies)
+    set(cuda_torch "${DEEPMD_PT_CUDA}")
     if(BUILD_PY_IF)
       list(APPEND paths "${origin}/../../torch/lib")
     endif()
     list(APPEND paths "${PyTorch_LIBRARY_PATH}")
-    # CUDA PyTorch extensions directly link toolkit libraries (cudart, cuBLAS,
-    # cuFFT). Resolve the NVIDIA wheel libraries shipped alongside PyTorch
-    # before the host loader cache so wheels and SDKs do not mix toolkit builds
-    # or fail on hosts without a system CUDA installation.
-    if(DEEPMD_PT_CUDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-      if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0"
-         AND CUDAToolkit_VERSION VERSION_LESS "14.0")
-        set(_cuda_subdirs "nvidia/cu13/lib")
-      elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.0"
-             AND CUDAToolkit_VERSION VERSION_LESS "13.0")
-        set(_cuda_subdirs "nvidia/cuda_runtime/lib" "nvidia/cublas/lib"
-                          "nvidia/cufft/lib")
-      else()
-        set(_cuda_subdirs)
-      endif()
-      foreach(_subdir IN LISTS _cuda_subdirs)
-        if(BUILD_PY_IF)
-          list(APPEND paths "${origin}/../../${_subdir}")
-        endif()
-        get_filename_component(
-          _cuda_dir "${PyTorch_LIBRARY_PATH}/../../${_subdir}" ABSOLUTE)
-        if(IS_DIRECTORY "${_cuda_dir}")
-          list(APPEND paths "${_cuda_dir}")
-        endif()
-      endforeach()
-    endif()
   endif()
+
+  # RUNPATH applies only to direct dependencies. A wheel can ship the CUDA core
+  # and its runtime loader alongside CPU-only PyTorch operators.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (cuda_torch OR cudart))
+    set(subdirs "")
+    if(CUDAToolkit_VERSION_MAJOR EQUAL 13)
+      set(subdirs "nvidia/cu13/lib")
+    elseif(CUDAToolkit_VERSION_MAJOR EQUAL 12)
+      set(subdirs "nvidia/cuda_runtime/lib")
+      if(cuda_torch)
+        list(APPEND subdirs "nvidia/cublas/lib" "nvidia/cufft/lib")
+      endif()
+    endif()
+    foreach(subdir IN LISTS subdirs)
+      if(BUILD_PY_IF)
+        list(APPEND paths "${origin}/../../${subdir}")
+      endif()
+      if(cuda_torch)
+        get_filename_component(
+          directory "${PyTorch_LIBRARY_PATH}/../../${subdir}" ABSOLUTE)
+        if(IS_DIRECTORY "${directory}")
+          list(APPEND paths "${directory}")
+        endif()
+      endif()
+    endforeach()
+  endif()
+  if(cudart)
+    list(APPEND paths "${CUDAToolkit_LIBRARY_DIR}")
+  endif()
+
   # MPI wrappers can inject a search path before the target's own origin.
   # Resolve colocated libraries first and retain MPI as an external dependency.
   if(MPI::MPI_CXX IN_LIST dependencies)
     set_property(TARGET ${target} PROPERTY INSTALL_REMOVE_ENVIRONMENT_RPATH ON)
-    if(SKBUILD)
+    if(SKBUILD AND NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CIBUILDWHEEL))
       # From lib/pythonX.Y/site-packages/deepmd/lib to the environment's lib.
+      # auditwheel drops RUNPATH entries outside the wheel root; repaired Linux
+      # wheels resolve mpich from package metadata at runtime instead.
       list(APPEND paths "${origin}/../../../..")
     endif()
     foreach(library IN LISTS MPI_CXX_LIBRARIES)
@@ -137,9 +145,9 @@ function(deepmd_runtime_paths target)
 endfunction()
 
 function(deepmd_install_runtime target)
-  cmake_parse_arguments(PARSE_ARGV 1 install "EXPORT" "" "")
+  cmake_parse_arguments(PARSE_ARGV 1 install "EXPORT;CUDART" "" "")
   set_property(GLOBAL APPEND PROPERTY DEEPMD_RUNTIME_TARGETS ${target})
-  deepmd_runtime_paths(${target})
+  deepmd_runtime_paths(${target} ${install_CUDART})
   if(BUILD_PY_IF)
     install(
       TARGETS ${target}

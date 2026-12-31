@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -8,9 +9,9 @@
 #include "errors.h"
 #include "execution/halo.h"
 #include "graph/tensors.h"
-#include "graph_replay.h"
 #include "local_node_extent.h"
 #include "program_layout.h"
+#include "session/aoti.h"
 
 namespace deepmd::runtime {
 
@@ -69,67 +70,65 @@ struct CanonicalRequest {
 
   const double* coord = nullptr;
   const double* box = nullptr;
-
-  // Null source keys identify the workspace's immutable placeholders.
-  // The callback layout describes captured addresses and scalar arguments.
-  // The host context itself is only used when enqueuing the callbacks.
-  GraphReplay::Key replay_inputs(const DP_CanonicalStep* step,
-                                 bool long_range) const {
-    GraphReplay::Key key;
-    // Reserve room for the workspace and exchange identities as well.
-    key.reserve(36 + static_cast<std::size_t>(step ? step->layout_size : 0));
-    key.insert(
-        key.end(),
-        {address_key(graph.atype), address_key(graph.source),
-         address_key(graph.edge_vec), address_key(graph.destination_row_ptr),
-         address_key(graph.source_row_ptr), address_key(graph.source_order),
-         address_key(graph.spin), address_key(long_range ? coord : nullptr),
-         address_key(step ? nullptr : outputs.force),
-         address_key(step ? nullptr : outputs.magnetic),
-         address_key(outputs.virial), address_key(outputs.atom_virial),
-         address_key(context.stream), graph.width,
-         step ? step->layout_size : 0});
-    if (step) {
-      key.push_back(reinterpret_cast<std::intptr_t>(step->bind_stream));
-      key.push_back(reinterpret_cast<std::intptr_t>(step->fill));
-      key.push_back(reinterpret_cast<std::intptr_t>(step->consume));
-      key.insert(key.end(), step->layout, step->layout + step->layout_size);
-    }
-    return key;
-  }
 };
 
-// Resolve all bindings of the physical exchange once per submission.
+// Resolve all bindings and per-submission targets once per canonical call.
 // Only an explicitly empty, noncollective exchange identifies a replica.
 // A collective rank with no swaps still participates in the plan.
 struct CanonicalSubmission {
+  using Mesh = std::array<std::int64_t, 3>;
+
+  const CanonicalRequest& call;
+  const torch::Device device;
   const DP_CanonicalStep* const step;
-  const bool long_range;
-  const bool empty_domain;
-  const bool replicated;
-  const bool fold_force;
+  const bool long_range, empty_domain, replicated, domain, fold_force;
   const std::uint64_t epoch;
   CanonicalRetry* const retry;
 
+  // Resolved during local preparation inside the domain vote.
+  bool retained = false, allow_replay = false;
+  std::int64_t rows = 0;
+  // Write destinations: callbacks omit force pointers; domains stage energy.
+  CanonicalRequest::Outputs targets;
+  Program* selected = nullptr;
+  Mesh mesh{};
+  at::Tensor cell;
+  const HaloTensors* exchange = nullptr;
+
   CanonicalSubmission(const CanonicalRequest& call,
-                      const ProgramMetadata& program)
-      : step(resolve_step(call.context.request, program.spin_scheme)),
+                      const ProgramMetadata& program,
+                      torch::Device device)
+      : call(call),
+        device(device),
+        step(resolve_step(call.context.request, program.spin_scheme)),
         long_range(program.spin_scheme == SpinScheme::None &&
                    program.long_range),
         empty_domain(long_range && call.context.world && !call.graph.total),
         replicated(program.spin_scheme == SpinScheme::None &&
                    program.replicated_domain && step && !call.context.world &&
                    call.graph.local > 0 && empty_exchange(call.context.halo)),
+        domain(!call.context.halo && !long_range &&
+               call.graph.local < call.graph.total),
         fold_force(call.context.halo &&
                    CanonicalForceFold::lookup(call.context.halo)),
         epoch(call.context.halo ? CanonicalHaloEpoch::lookup(call.context.halo)
                                 : 0),
         retry(call.context.halo
                   ? CanonicalRetry::Binding::lookup(call.context.halo)
-                  : nullptr) {}
+                  : nullptr),
+        allow_replay(!replicated),
+        targets{nullptr, step ? nullptr : call.outputs.force,
+                call.outputs.virial, call.outputs.atom_virial,
+                step ? nullptr : call.outputs.magnetic} {}
 
-  void check(const CanonicalRequest& call,
-             const ProgramMetadata& program) const {
+  bool collective() const {
+    return long_range || (call.context.halo && call.context.halo->collective);
+  }
+  bool rejected(bool stream_complete = false) const {
+    return retry && retry->overflow(stream_complete);
+  }
+
+  void check(const ProgramMetadata& program) const {
     const auto* halo = call.context.halo;
     const auto& graph = call.graph;
     if (fold_force && (!step || call.outputs.atom_virial || !halo->collective ||
@@ -139,7 +138,7 @@ struct CanonicalSubmission {
           "an atomic virial.");
     }
     if (!empty_domain || graph.local || graph.edge_storage) {
-      validate(call, program);
+      validate(program);
     }
     check_canonical_halo(halo, program.main_halo, graph.local, graph.total,
                          fold_force);
@@ -161,8 +160,7 @@ struct CanonicalSubmission {
            !halo->plan_generation && !halo->d_sendlist && !halo->d_required;
   }
 
-  void validate(const CanonicalRequest& call,
-                const ProgramMetadata& program) const {
+  void validate(const ProgramMetadata& program) const {
     const auto& graph = call.graph;
     const auto& out = call.outputs;
     if (graph.local < 0 || graph.total <= 0 || graph.local > graph.total ||

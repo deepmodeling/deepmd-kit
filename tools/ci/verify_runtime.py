@@ -202,16 +202,28 @@ def _check_wheel(mode: str) -> None:
     pt_device = GLOBAL_CONFIG["pt_device"]
     if mode == "release":
         assert pt_device == "cpu", pt_device
+        if sys.platform == "linux":
+            for name in ("libdeepmd_op_pt.so", "libdeepmd_runtime.so"):
+                dynamic = subprocess.check_output(
+                    ["readelf", "-d", lib / name], text=True
+                )
+                assert "$ORIGIN/../../torch/lib" in dynamic, (name, dynamic)
+                assert "$ORIGIN/../../../.." not in dynamic, (name, dynamic)
         # The x86-64 manylinux wheel ships CUDA kernels alongside the CPU
         # operators. Verify the linked runtime without loading it on the host.
         if variant == "cuda":
             major = os.environ["CUDA_VERSION"].partition(".")[0]
             version = GLOBAL_CONFIG["cuda_version"]
             assert version.partition(".")[0] == major, (version, major)
-            dynamic = subprocess.check_output(
-                ["readelf", "-d", lib / "libdeepmd_op_cuda.so"], text=True
-            )
-            assert f"[libcudart.so.{major}]" in dynamic, dynamic
+            runtime = {"12": "cuda_runtime", "13": "cu13"}[major]
+            location = f"$ORIGIN/../../nvidia/{runtime}/lib"
+            for name in ("libdeepmd_op_cuda.so", "libdeepmd_dyn_cudart.so"):
+                dynamic = subprocess.check_output(
+                    ["readelf", "-d", lib / name], text=True
+                )
+                assert location in dynamic, (name, dynamic)
+                if name == "libdeepmd_op_cuda.so":
+                    assert f"[libcudart.so.{major}]" in dynamic, dynamic
     elif pt_device != "cpu" or DEVICE.type == "cuda":
         assert pt_device == variant == _torch_device() != "cpu", (
             pt_device,

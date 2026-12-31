@@ -25,14 +25,14 @@
 //   backward      the edge scan of the backward over source rows: a canonical
 //                 graph holds both directions of every bond, so the entries of
 //                 the row of a source are the edges it emits, and the scan
-//                 accumulates the cotangent of the source features in
-//                 registers instead of scattering it;
+//                 reduces source cotangents within a panel in registers
+//                 and across panels in shared memory;
 //   map_backward  the backward of the node maps, into the descriptor
 //                 cotangent of block k - 1 and the moment gradient of its keys.
 //
-// The node set may hold halo rows, which carry no edges; the caller refreshes
-// the source features and the destination cotangents of every halo row from
-// its owner between the stages (border_exchange.h).
+// Halo nodes can supply features to owned rows. Their own destination rows
+// are empty. Between stages the caller refreshes the required halo features
+// and destination cotangents from their owners (border_exchange.h).
 
 #pragma once
 
@@ -117,20 +117,29 @@ struct BlockProfile {
   static constexpr int NodeHidden = 2 * StateHidden;
   static constexpr int NodeWidth = NodeHidden + Channels;
 
+  // Select compile-time coordinates even for a runtime degree. Indexing
+  // the geometry arrays dynamically spills the layout into local memory.
+  struct Degree {
+    int width;
+    int offset;
+  };
+
+  template <int L = 0>
+  static constexpr Degree coordinates(int degree) {
+    if constexpr (L < Lmax) {
+      if (degree != L) {
+        return coordinates<L + 1>(degree);
+      }
+    }
+    return {P::Geometry.degree_channels[L], P::Geometry.degree_offset(L)};
+  }
   static constexpr int width_of(int degree) {
-    constexpr int high = P::Geometry.degree_channels[3];
-    return degree == 0   ? P::C0
-           : degree == 1 ? P::C1
-           : degree == 2 ? P::C2
-                         : high;
+    return coordinates(degree).width;
   }
   static constexpr int moment_offset(int degree) {
-    return degree == 0   ? P::ScalarOffset
-           : degree == 1 ? P::VectorOffset
-           : degree == 2 ? P::TensorOffset
-           : degree == 3 ? P::HighOffset
-                         : P::HighOffset + P::High3;
+    return coordinates(degree).offset;
   }
+
   /// First harmonic of a degree from one in the key layout.
   static constexpr int harmonic_offset(int degree) {
     return degree * degree - 1;
@@ -230,20 +239,20 @@ struct BlockArguments {
   const int* scan_rows = nullptr;
   const int* scan_row_count = nullptr;
 
-  // === Node set ===
-  /// Moments and norms of the first block, (N, StateWidth).
-  const float* first_state = nullptr;
+  // === All nodes, including halo rows ===
   /// Source features, (N, SourceWidth).
   float* sources = nullptr;
-  /// Null-mass logits of every centre, (N, Heads).
-  float* centers = nullptr;
-  /// Calibrated divisor columns of the descriptor of the first block, which
-  /// the descriptor of every further block carries, (N, 2).
-  float* divisors = nullptr;
   /// Destination cotangents, (N, CotangentWidth).
   float* cotangents = nullptr;
-  /// Moment gradient of the first block carried back from the further
-  /// blocks, (N, StateWidth), in the layout of the node backward.
+
+  // === Owned nodes ===
+  /// Moments and norms of the first block, (owned, StateStride).
+  const float* first_state = nullptr;
+  /// Null-mass logits, (owned, Heads).
+  float* centers = nullptr;
+  /// Calibrated divisor columns carried by every block, (owned, 2).
+  float* divisors = nullptr;
+  /// Moment gradient carried back to the first block, (owned, StateStride).
   float* carried = nullptr;
   /// Whether the cotangent stage adds to ``carried`` rather than writing it.
   bool accumulate_carried = false;
@@ -252,7 +261,7 @@ struct BlockArguments {
   /// Transport for the backward, (run, TransportWidth), null for energies
   /// alone.
   float* transport = nullptr;
-  /// Node-backward output at the moments of block k, (run, StateWidth).
+  /// Node-backward output at the moments of block k, (run, StateStride).
   const float* moment_gradient = nullptr;
   /// Cotangent of the null-mass logits, (run, Heads).
   float* center_gradient = nullptr;
@@ -261,7 +270,7 @@ struct BlockArguments {
   /// Virial of the edges every row emits, which the backward adds, (run, 9).
   float* source_virial = nullptr;
   /// Moment gradient of the keys of block k, in the node-backward layout of
-  /// block k - 1, (run, StateWidth).
+  /// block k - 1, (run, StateStride).
   float* keys_gradient = nullptr;
   /// Cotangent of the node input layer of every row, which the backward of the
   /// node maps passes between its two kernels, (run, NodeWidth).

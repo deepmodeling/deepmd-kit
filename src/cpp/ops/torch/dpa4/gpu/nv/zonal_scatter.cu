@@ -12,7 +12,8 @@
 //
 // A warp walks the destination CSR rows and accumulates one channel tile
 // in registers. R = (lmax + 1)^2 - 1 non-scalar rows share radial slots
-// by degree. The radial row stride L may exceed lmax.
+// by degree. The input views may omit the first radial slot and the
+// unused rows of the packed rotation. Both gradients are compact.
 //
 // The reduction follows the CSR order, so it is bitwise reproducible and needs
 // no atomics.
@@ -74,7 +75,8 @@ __global__ __launch_bounds__(kThreads) void zonal_scatter_fwd_kernel(
     float* __restrict__ out,               // (N, R + 1, C)
     int n_node,
     int n_channel,
-    int n_slot) {
+    int64_t zonal_stride,
+    int64_t radial_stride) {
   constexpr int R = row_count<LMAX>();
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & (kWarp - 1);
@@ -98,9 +100,8 @@ __global__ __launch_bounds__(kThreads) void zonal_scatter_fwd_kernel(
     }
     for (int64_t p = begin; p < end; ++p) {
       const int64_t edge = order[p];
-      const float* rad =
-          radial + edge * static_cast<int64_t>(n_slot) * n_channel + channel;
-      const float* zon = zonal + edge * R;
+      const float* rad = radial + edge * radial_stride + channel;
+      const float* zon = zonal + edge * zonal_stride;
       // Rows of one degree are contiguous, so the repeated radial load of a
       // degree block is one L1 hit after the first.
 #pragma unroll
@@ -134,7 +135,9 @@ __global__ __launch_bounds__(kThreads) void zonal_scatter_bwd_kernel(
     float* __restrict__ g_radial,          // (E, L, C)
     int64_t n_edge,
     int n_channel,
-    int n_slot) {
+    int n_slot,
+    int64_t zonal_stride,
+    int64_t radial_stride) {
   constexpr int R = row_count<LMAX>();
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & (kWarp - 1);
@@ -149,8 +152,8 @@ __global__ __launch_bounds__(kThreads) void zonal_scatter_bwd_kernel(
   const float scale = node_scale[node];
   const float* gout =
       grad_out + node * static_cast<int64_t>(R + 1) * n_channel + n_channel;
-  const float* rad = radial + edge * static_cast<int64_t>(n_slot) * n_channel;
-  const float* zon = zonal + edge * R;
+  const float* rad = radial + edge * radial_stride;
+  const float* zon = zonal + edge * zonal_stride;
   float* g_rad = g_radial + edge * static_cast<int64_t>(n_slot) * n_channel;
   float* g_zon = g_zonal + edge * R;
 
@@ -206,9 +209,9 @@ __global__ __launch_bounds__(kThreads) void zonal_scatter_bwd_kernel(
 
 // The same compiled degrees determine the admissible packed row counts
 // and the kernel specializations.
-int check_inputs(const torch::Tensor& zonal,
-                 const torch::Tensor& radial,
-                 const char* what) {
+int prepare_inputs(torch::Tensor& zonal,
+                   torch::Tensor& radial,
+                   const char* what) {
   TORCH_CHECK(zonal.is_cuda() && zonal.scalar_type() == torch::kFloat &&
                   radial.device() == zonal.device() &&
                   radial.scalar_type() == torch::kFloat,
@@ -232,6 +235,12 @@ int check_inputs(const torch::Tensor& zonal,
   TORCH_CHECK(radial.size(1) >= lmax, what,
               ": the radial feature must hold degrees 1..lmax at slots "
               "0..lmax-1");
+  if (zonal.stride(1) != 1) {
+    zonal = zonal.contiguous();
+  }
+  if (radial.stride(2) != 1 || radial.stride(1) != radial.size(2)) {
+    radial = radial.contiguous();
+  }
   return lmax;
 }
 
@@ -248,7 +257,7 @@ torch::Tensor dpa4_zonal_scatter(torch::Tensor zonal,
                                  torch::Tensor node_scale,
                                  c10::SymInt node_count) {
   const at::cuda::OptionalCUDAGuard device_guard(zonal.device());
-  const int lmax = check_inputs(zonal, radial, "dpa4_zonal_scatter");
+  const int lmax = prepare_inputs(zonal, radial, "dpa4_zonal_scatter");
   const int64_t n_node_64 = node_count.expect_int();
   TORCH_CHECK(n_node_64 >= 0,
               "dpa4_zonal_scatter: node_count must be non-negative");
@@ -270,7 +279,6 @@ torch::Tensor dpa4_zonal_scatter(torch::Tensor zonal,
 
   const int n_node = static_cast<int>(n_node_64);
   const int n_row = static_cast<int>(zonal.size(1));
-  const int n_slot = static_cast<int>(radial.size(1));
   const int n_channel = static_cast<int>(radial.size(2));
   // The packed node layout carries the scalar row the embedding leaves zero.
   auto out = torch::empty({n_node, n_row + 1, n_channel}, radial.options());
@@ -278,8 +286,6 @@ torch::Tensor dpa4_zonal_scatter(torch::Tensor zonal,
     return out;
   }
 
-  zonal = zonal.contiguous();
-  radial = radial.contiguous();
   dst_order = dst_order.contiguous();
   dst_rowptr = dst_rowptr.contiguous();
   node_scale = node_scale.contiguous();
@@ -292,7 +298,7 @@ torch::Tensor dpa4_zonal_scatter(torch::Tensor zonal,
         zonal.data_ptr<float>(), radial.data_ptr<float>(),                     \
         dst_order.data_ptr<int64_t>(), dst_rowptr.data_ptr<int64_t>(),         \
         node_scale.data_ptr<float>(), out.data_ptr<float>(), n_node,           \
-        n_channel, n_slot);                                                    \
+        n_channel, zonal.stride(0), radial.stride(0));                         \
     break;
   switch (lmax) {
 #include "dpa4/gpu/nv/degrees.def"
@@ -309,7 +315,7 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4_zonal_scatter_backward(
     torch::Tensor dst,
     torch::Tensor node_scale) {
   const at::cuda::OptionalCUDAGuard device_guard(zonal.device());
-  const int lmax = check_inputs(zonal, radial, "dpa4_zonal_scatter_backward");
+  const int lmax = prepare_inputs(zonal, radial, "dpa4_zonal_scatter_backward");
   const auto dev = zonal.device();
   const int64_t n_edge = zonal.size(0);
   TORCH_CHECK(
@@ -342,8 +348,6 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4_zonal_scatter_backward(
   }
 
   grad_out = grad_out.contiguous();
-  zonal = zonal.contiguous();
-  radial = radial.contiguous();
   dst = dst.scalar_type() == torch::kLong ? dst.contiguous()
                                           : dst.to(torch::kLong).contiguous();
   node_scale = node_scale.contiguous();
@@ -356,7 +360,8 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4_zonal_scatter_backward(
         grad_out.data_ptr<float>(), zonal.data_ptr<float>(),                   \
         radial.data_ptr<float>(), dst.data_ptr<int64_t>(),                     \
         node_scale.data_ptr<float>(), g_zonal.data_ptr<float>(),               \
-        g_radial.data_ptr<float>(), n_edge, n_channel, n_slot);                \
+        g_radial.data_ptr<float>(), n_edge, n_channel, n_slot,                 \
+        zonal.stride(0), radial.stride(0));                                    \
     break;
   switch (lmax) {
 #include "dpa4/gpu/nv/degrees.def"

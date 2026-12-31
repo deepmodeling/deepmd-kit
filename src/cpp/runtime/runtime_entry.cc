@@ -80,7 +80,8 @@ std::shared_ptr<DeepTensorBackend> load_tensor(const std::string& model,
 }  // namespace
 }  // namespace deepmd
 
-extern "C" const deepmd::Runtime* deepmd_runtime_v5(int cxx_abi) noexcept {
+extern "C" const deepmd::Runtime* deepmd_model_runtime_v1(
+    int cxx_abi) noexcept {
   static const deepmd::Runtime runtime{deepmd::load_potential,
                                        deepmd::load_spin, deepmd::load_tensor};
   return cxx_abi == deepmd::kRuntimeCxxAbi ? &runtime : nullptr;

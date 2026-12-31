@@ -53,7 +53,7 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
   library.def(
       "contact_record.graph(Tensor edge_vec, Tensor edge_index, Tensor atype, "
       "Tensor mask, Tensor node_frame, Tensor start, Tensor contacts, "
-      "float bin_scale) -> Tensor");
+      "float bin_scale, int? nframes=None) -> Tensor");
   library.def(
       "verlet_displacements(Tensor coord, Tensor? cell, Tensor center, "
       "Tensor source, Tensor shift, Tensor ptr, float cutoff, ScalarType "

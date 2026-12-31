@@ -86,7 +86,7 @@ void nccl_sum(const Plan& plan,
               const double* local,
               double* total,
               Count count);
-void reuse_transport(Plan& plan, const Plan* prior);
+void stage_transport(Plan& plan, const Plan& prior);
 
 template <class T>
 void nccl_exchange(const Plan& plan,

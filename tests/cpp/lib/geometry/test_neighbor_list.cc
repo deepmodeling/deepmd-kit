@@ -26,11 +26,13 @@ void check_gpu(const std::vector<double>& coordinates,
                float cutoff,
                int capacity,
                const Rows& expected,
-               int expected_max) {
+               int expected_max,
+               const std::vector<int>& types = {}) {
   const int nrows = expected.size();
   const int nframes = nrows / nloc;
   DeviceBuffer<double> positions(coordinates);
-  DeviceBuffer<int> workspace(2 * nrows * capacity);
+  DeviceBuffer<int> species(types);
+  DeviceBuffer<int> workspace(1);
   DeviceBuffer<int> neighbors(nrows * capacity), centers(nrows), counts(nrows);
   std::vector<int*> row_ptr(nrows);
   for (int row = 0; row < nrows; ++row) {
@@ -40,9 +42,9 @@ void check_gpu(const std::vector<double>& coordinates,
   deepmd::InputNlist list(nrows, centers.data(), counts.data(), rows.data());
 
   int max_size = -1;
-  const int result = deepmd::build_nlist_gpu(list, &max_size, workspace.data(),
-                                             positions.data(), nloc, nall,
-                                             capacity, cutoff, nframes);
+  const int result = deepmd::build_nlist_gpu(
+      list, &max_size, workspace.data(), positions.data(), nloc, nall, capacity,
+      cutoff, nframes, types.empty() ? nullptr : species.data());
   // The GPU scan needs one candidate slot per atom, including images.
   ASSERT_EQ(result, capacity < nall ? 1 : 0);
   if (result != 0) {
@@ -60,7 +62,6 @@ void check_gpu(const std::vector<double>& coordinates,
     // The tail of each row is scratch capacity, even in a nonempty frame.
     std::vector<int> actual(numneigh[row]);
     deepmd::memcpy_device_to_host(row_ptr[row], actual);
-    std::sort(actual.begin(), actual.end());
     EXPECT_EQ(actual, expected[row]);
   }
 }
@@ -73,15 +74,18 @@ class TestNeighborList : public ::testing::Test {
   const float cutoff = deepmd_test::two_cells.cutoff;
   std::vector<double> coordinates = deepmd_test::two_cells.expected_coordinates;
   Rows expected = deepmd_test::image_neighbors;
+  std::vector<int> types;
 
   void add_sparse_frame() {
-    // The second frame has just one pair. Reusing the first frame's
-    // coordinates or counts would populate its isolated centers.
+    // The second frame has two close pairs. Only the first is active.
     const auto offset = coordinates.size();
     for (int i = 0; i < nall; ++i) {
       coordinates.insert(coordinates.end(), {10.0 * i, 0., 0.});
     }
     coordinates[offset + 3] = 1.;
+    coordinates[offset + 9] = 21.;
+    types.assign(2 * nall, 0);
+    types[nall + 2] = -1;
     expected.push_back({1});
     expected.push_back({0});
     expected.resize(2 * nloc);
@@ -98,9 +102,9 @@ class TestNeighborList : public ::testing::Test {
     }
     deepmd::InputNlist list(nrows, centers.data(), counts.data(), rows.data());
     int max_size = -1;
-    const int result =
-        deepmd::build_nlist_cpu(list, &max_size, coordinates.data(), nloc, nall,
-                                capacity, cutoff, nframes);
+    const int result = deepmd::build_nlist_cpu(
+        list, &max_size, coordinates.data(), nloc, nall, capacity, cutoff,
+        nframes, types.empty() ? nullptr : types.data());
     ASSERT_EQ(list.inum, nrows);
     EXPECT_EQ(max_size, 5);
     ASSERT_EQ(result, capacity < 5 ? 1 : 0);
@@ -129,12 +133,12 @@ TEST(TestNeighborListStandalone, cutoff_squared_in_coordinate_precision) {
   constexpr float cutoff = 1.1f;
   const double inside = std::nextafter(double(cutoff), 0.);
   const std::vector<double> coord{0., 0., 0., inside, 0., 0., -cutoff, 0., 0.};
-  int center = 0, count, selected, maximum;
+  int center = 0, count, selected, capacity = 1;
   int* row = &selected;
   deepmd::InputNlist list(1, &center, &count, &row);
-  ASSERT_EQ(
-      deepmd::build_nlist_cpu(list, &maximum, coord.data(), 1, 3, 1, cutoff, 1),
-      0);
+  ASSERT_EQ(deepmd::build_nlist_cpu(list, &capacity, coord.data(), 1, 3,
+                                    capacity, cutoff, 1),
+            0);
   ASSERT_EQ(count, 1);
   EXPECT_EQ(selected, 1);
 #if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
@@ -157,6 +161,20 @@ TEST(TestNeighborListStandalone, cpu_empty_axes) {
             0);
   EXPECT_EQ(list.inum, 0);
   EXPECT_EQ(max_size, 0);
+
+  const double coord[] = {0., 0., 0.};
+  for (int nall : {0, 1}) {
+    std::vector<int> centers(2, -1), counts(2, -1);
+    deepmd::InputNlist rows(0, centers.data(), counts.data(), nullptr);
+    max_size = -1;
+    EXPECT_EQ(deepmd::build_nlist_cpu(rows, &max_size, nall ? coord : nullptr,
+                                      2, nall, 0, 1.0f),
+              0);
+    EXPECT_EQ(rows.inum, 2);
+    EXPECT_EQ(max_size, 0);
+    EXPECT_EQ(centers, std::vector<int>({0, 1}));
+    EXPECT_EQ(counts, std::vector<int>({0, 0}));
+  }
 }
 
 void sort_rows(Rows& rows) {
@@ -250,6 +268,46 @@ TEST(TestNeighborListGrid, extended_grid_nonzero_local_and_extended_origins) {
   }
 }
 
+TEST(TestNeighborListGrid, projected_cell_boundaries) {
+  SimulationRegion<double> region;
+  const double box[] = {5., 0., 0., 0., 5., 0., 0., 0., 5.};
+  region.reinitBox(box);
+  const std::vector<int> grid{5, 4, 4};
+  const std::vector<double> pair{1.9999999999999998, .2, .2,
+                                 2.9999999999999996, .2, .2};
+  Rows inner, outer;
+  const Rows expected{{1}, {0}};
+  // Fractional binning rounds the second atom up into cell three.
+  build_nlist(inner, outer, pair, -1., 1., grid, region);
+  EXPECT_EQ(outer, expected);
+  build_nlist(inner, outer, pair, {0}, {1}, -1., 1., grid, region);
+  EXPECT_EQ(outer, (Rows{{1}, {}}));
+  // The explicit grid has only one layer of image cells.
+  build_nlist(inner, outer, pair, 2, -1., 1., {0, 0, 0}, grid, {-1, -1, -1},
+              {6, 5, 5}, region, grid);
+  EXPECT_EQ(outer, expected);
+
+  // Cancellation in the skew projection can exceed a grid-size-only bound.
+  const double skew[] = {
+      174.53553390593282, 167.46446609406718, 0., 171., 171., 0., 0., 0., 5.1};
+  region.reinitBox(skew);
+  const std::vector<double> coord{233.97421356237317, 231.1457864376269,  2.,
+                                  234.68132034355969, 230.43867965644034, 2.};
+  const double cutoff = std::nextafter(1., 2.);
+  std::vector<double> positions;
+  std::vector<int> types, owners, cells, ghosts;
+  copy_coord(positions, types, owners, cells, ghosts, coord, {0, 0}, cutoff,
+             region);
+  std::vector<int> start(3), stop(3);
+  for (int d = 0; d < 3; ++d) {
+    start[d] = -ghosts[d];
+    stop[d] = cells[d] + ghosts[d];
+  }
+  build_nlist(inner, outer, positions, 2, -1., cutoff, {0, 0, 0}, cells, start,
+              stop, region, cells);
+  EXPECT_EQ(outer, expected);
+}
+
 TEST(TestNeighborListGrid, periodic_grid_matches_minimum_image) {
   double box[] = {6.0, 0.4, 0.0, 0.0, 6.2, 0.3, 0.2, 0.0, 6.5};
   SimulationRegion<double> region;
@@ -329,7 +387,7 @@ TEST_F(TestNeighborList, gpu_lessmem) {
 
 TEST_F(TestNeighborList, gpu_multiple_frames) {
   add_sparse_frame();
-  check_gpu(coordinates, nloc, nall, cutoff, nall, expected, 5);
+  check_gpu(coordinates, nloc, nall, cutoff, nall, expected, 5, types);
 }
 
 TEST(TestNeighborListStandalone, gpu_tail_segment_prefix_scan) {

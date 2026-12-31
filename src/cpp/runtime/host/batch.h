@@ -24,6 +24,25 @@ struct FrameResults {
   std::vector<T>& virial;
   AtomicOutputs<T> atomic;
   std::vector<T>* magnetic = nullptr;
+
+  // A batch appends each frame to empty vectors. A single frame overwrites
+  // each field directly, so reserving its storage preserves existing values.
+  void prepare(std::size_t atoms, int frames = 1) const {
+    const auto reserve = [frames](auto* field, std::size_t width) {
+      if (field) {
+        if (frames > 1) {
+          field->clear();
+        }
+        field->reserve(frames * width);
+      }
+    };
+    reserve(&energy, 1);
+    reserve(&force, 3 * atoms);
+    reserve(&virial, 9);
+    reserve(magnetic, 3 * atoms);
+    reserve(atomic.energy, atoms);
+    reserve(atomic.virial, 9 * atoms);
+  }
 };
 
 // The graph ABI reports one row per node. A folded graph already includes
@@ -221,18 +240,7 @@ void compute_frames(const Model& model,
                             "charge_spin", true);
   FrameField<T> spins(inputs.spin, nframes, 3 * atoms, "spin");
 
-  const auto prepare = [nframes](auto* field, std::size_t width) {
-    if (field) {
-      field->clear();
-      field->reserve(nframes * width);
-    }
-  };
-  prepare(&energy, 1);
-  prepare(&force, 3 * atoms);
-  prepare(&virial, 9);
-  prepare(magnetic, 3 * atoms);
-  prepare(atomic.energy, atoms);
-  prepare(atomic.virial, 9 * atoms);
+  output.prepare(atoms, nframes);
   std::vector<ENERGYTYPE> frame_energy;
   std::vector<T> frame_force, frame_virial, frame_magnetic;
   std::vector<T> atom_energy, atom_virial;

@@ -38,8 +38,7 @@ constexpr int kModeStride = kMaxRadialModes + 4;
 // shift multiplies, at index `radial_modes`; each reaches every harmonic
 // component.
 //
-// The folded scans pay off once the per-channel coefficient work is a sizeable
-// part of an edge, which holds from thirty-two channels on.
+// Canonical profiles with at least 32 channels are eligible for folding.
 
 template <int Channels, bool Canonical>
 constexpr bool foldable() {
@@ -81,14 +80,10 @@ constexpr bool foldable() {
 // takes the kernels of four slots, and one of five to eight types those of
 // eight (`type_slots`). The profiles that slot the mode profiles run
 // the kernels of eight slots in both directions, and those that slot the
-// basis functions alone in the forward only: their backward of eight slots is
-// no faster than the pairwise backward, since the shared rows of eight slots
-// per warp need a shared-memory configuration that takes L1 cache from the
-// table reads, unless the kernel gives up resident warps. The forward of such
-// a system reads the low-rank table and its backward the radial table, two
-// interpolants whose knot values and slopes agree to the tolerance of the
-// low-rank table's adoption check. Its forces follow the energy gradient
-// to the accuracy of the compression.
+// basis functions alone in the forward only. For five to eight types and
+// no modes, the forward scan reads the certified low-rank table and the
+// backward scan reads the direct table. Certification bounds the differences
+// in value and slope over every interpolation interval.
 //
 // Native profiles slot their mode profiles while their spin amplitudes stay
 // edge local. A certified basis serves their single-type geometry; without
@@ -854,6 +849,30 @@ __global__ __launch_bounds__(
     float leading_payload = 0.0f;
     [[maybe_unused]] float leading_value = 0.0f;
 
+    const auto accumulate_angular = [&](int channel, int tile, float angular) {
+      if (channel < P::C1) {
+#pragma unroll
+        for (int component = 0; component < 3; ++component) {
+          vector[tile][component] =
+              fmaf(angular, basis[1 + component], vector[tile][component]);
+        }
+      }
+      if (channel < P::C2) {
+#pragma unroll
+        for (int component = 0; component < 5; ++component) {
+          tensor[tile][component] =
+              fmaf(angular, basis[4 + component], tensor[tile][component]);
+        }
+      }
+    };
+    const auto accumulate_feature = [&](float (&sums)[9], float value) {
+      sums[0] = fmaf(value, envelope, sums[0]);
+      const float angular = value * squared;
+#pragma unroll
+      for (int component = 1; component < 9; ++component) {
+        sums[component] = fmaf(angular, basis[component], sums[component]);
+      }
+    };
     const auto neighbor = neighbor_spin<P>(args, geometry, pair, base_channel);
     [[maybe_unused]] float spin_zero = 0.0f;
     const auto accumulate_spin = [&](int channel, int tile, float radial) {
@@ -912,20 +931,7 @@ __global__ __launch_bounds__(
         const float radial = evaluate_table(row, channel, coordinate);
         scalar[tile] = fmaf(radial, envelope, scalar[tile]);
         const float angular = radial * squared;
-        if (channel < P::C1) {
-#pragma unroll
-          for (int component = 0; component < 3; ++component) {
-            vector[tile][component] =
-                fmaf(angular, basis[1 + component], vector[tile][component]);
-          }
-        }
-        if (channel < P::C2) {
-#pragma unroll
-          for (int component = 0; component < 5; ++component) {
-            tensor[tile][component] =
-                fmaf(angular, basis[4 + component], tensor[tile][component]);
-          }
-        }
+        accumulate_angular(channel, tile, angular);
         accumulate_spin(channel, tile, radial);
         if (tile == 0) {
           leading = radial;
@@ -940,13 +946,7 @@ __global__ __launch_bounds__(
               extra_feature(row, FoldColumns, base_channel + tile * EdgeWidth,
                             radial_modes, coordinate);
           feature_value[tile] = value;
-          extra[tile][0] = fmaf(value, envelope, extra[tile][0]);
-          const float angular = value * squared;
-#pragma unroll
-          for (int component = 1; component < 9; ++component) {
-            extra[tile][component] =
-                fmaf(angular, basis[component], extra[tile][component]);
-          }
+          accumulate_feature(extra[tile], value);
         }
       }
       if constexpr (Lmax >= 3) {
@@ -996,20 +996,7 @@ __global__ __launch_bounds__(
         const float amplitude = film_value * envelope;
         const float angular = amplitude * envelope;
         scalar[tile] += amplitude;
-        if (channel < P::C1) {
-#pragma unroll
-          for (int component = 0; component < 3; ++component) {
-            vector[tile][component] =
-                fmaf(angular, basis[1 + component], vector[tile][component]);
-          }
-        }
-        if (channel < P::C2) {
-#pragma unroll
-          for (int component = 0; component < 5; ++component) {
-            tensor[tile][component] =
-                fmaf(angular, basis[4 + component], tensor[tile][component]);
-          }
-        }
+        accumulate_angular(channel, tile, angular);
         accumulate_spin(channel, tile, radial);
         if (channel == 0) {
           leading_payload = angular;
@@ -1028,17 +1015,10 @@ __global__ __launch_bounds__(
               mode < radial_modes
                   ? evaluate_table(row, FoldColumns + mode, coordinate)
                   : 0.0f;
-          const float angular = profile * squared;
 #pragma unroll
           for (int tile = 0; tile < SlotTiles; ++tile) {
             if (owned_slot<EdgeWidth>(base_channel, tile) == slot) {
-              slot_extra[tile][0] =
-                  fmaf(profile, envelope, slot_extra[tile][0]);
-#pragma unroll
-              for (int component = 1; component < 9; ++component) {
-                slot_extra[tile][component] = fmaf(angular, basis[component],
-                                                   slot_extra[tile][component]);
-              }
+              accumulate_feature(slot_extra[tile], profile);
             }
           }
           if constexpr (Lmax >= 3) {
@@ -1826,7 +1806,10 @@ __global__ __launch_bounds__(
             args.pair_mixing + (pair * Channels + base_channel) * radial_modes;
 #pragma unroll
         for (int mode = 0; mode < kFoldedModes; ++mode) {
-          if (mode < radial_modes) {
+          // Shared slots need one projection per row. Assign each
+          // (slot, mode) to one warp and publish all nine components.
+          if (mode < radial_modes &&
+              (!SharedSlots || (slot + Slots * mode) % Split == part)) {
             float sums[9] = {};
 #pragma unroll
             for (int tile = 0; tile < ChannelTiles; ++tile) {
@@ -1840,9 +1823,7 @@ __global__ __launch_bounds__(
               sums[component] =
                   subwarp_allsum<EdgeWidth>(sums[component], mask);
               if constexpr (SharedSlots) {
-                // Every warp of a shared row forms the same sums; the first
-                // one publishes them.
-                if (part == 0 && thread == component) {
+                if (thread == component) {
                   slot_cotangent[(slot * kFoldedModes + mode) *
                                      CotangentStride +
                                  component] = sums[component];
@@ -2462,7 +2443,8 @@ __global__ __launch_bounds__(
     // applying it per lane reduces three Cartesian components instead of the
     // full set of angular components across the edge group.
     float output[3];
-    basis_vjp(geometry, d_basis, direction_gradient, radial_gradient, output);
+    basis_vjp(geometry, args.eps, d_basis, direction_gradient, radial_gradient,
+              output);
 #pragma unroll
     for (int component = 0; component < 3; ++component) {
       output[component] = subwarp_allsum<EdgeWidth>(output[component], mask);
@@ -2484,10 +2466,9 @@ __global__ __launch_bounds__(
         const int component = first + base_channel;
         if (component < 3) {
           const float value = vector_component(output, component);
-          unsigned long long* const source_words =
-              args.force + geometry.source * kForceWords;
-          accumulate_force(source_words, component, -value);
-          destination_force[first / EdgeWidth] += value;
+          destination_force[first / EdgeWidth] +=
+              accumulate_pair_force(args.force, args.node_begin + node,
+                                    geometry.source, component, value);
           if constexpr (WholeRows) {
 #pragma unroll
             for (int k = 0; k < 3; ++k) {

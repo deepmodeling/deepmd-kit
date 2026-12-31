@@ -222,6 +222,7 @@ __device__ __forceinline__ void compact_canonical_finish_row(
     const Input& input,
     const Output& output,
     const std::uint32_t (&candidate_key)[K],
+    ModelNeighborBond lane_bond,
     const unsigned count,
     const std::int64_t prefix,
     const int lane,
@@ -239,9 +240,8 @@ __device__ __forceinline__ void compact_canonical_finish_row(
   // === Gather the survivors onto the sorting registers ===
   // The network sorts any arrangement of its input, so the survivors enter it
   // in the order they are gathered.
-  static_assert((KS & (KS - 1)) == 0 && KS >= 4,
-                "the sorting network spans 32 * KS keys, KS a power of two "
-                "of at least four");
+  static_assert((K == 1 && KS == 1) ||
+                (K > 1 && KS >= 4 && (KS & (KS - 1)) == 0));
   std::uint32_t key[KS];
   if constexpr (KS >= K) {
 #pragma unroll
@@ -298,31 +298,39 @@ __device__ __forceinline__ void compact_canonical_finish_row(
     }
   }
 
-  // === Lay the source atoms out in the register-major order of the row ===
-  // The survivors precede the rejected keys, so position ``p`` of the row
-  // holds a survivor when ``p < count``. Every lane looks up the atoms of its
-  // positions before any is stored over the entries, and writes them four at
-  // a time: a quad that starts below ``count`` ends below ``32 * K``, inside
-  // the row.
+  // === Restore the sorted bonds in register-major order ===
   int atom[KS];
+  if constexpr (K == 1) {
+    // For one candidate per lane, the sorted slot names the lane that
+    // evaluated the bond. All lanes participate, including padding lanes.
+    const int slot = key[0] & 31;
+    lane_bond.source = __shfl_sync(kFull, lane_bond.source, slot);
+    lane_bond.dx = __shfl_sync(kFull, lane_bond.dx, slot);
+    lane_bond.dy = __shfl_sync(kFull, lane_bond.dy, slot);
+    lane_bond.dz = __shfl_sync(kFull, lane_bond.dz, slot);
+  } else {
+    // Wider rows retain only the atom indices. Every lane reads its
+    // positions before overwriting the shared entries. A quad starting
+    // below count ends below 32 * K, inside this row.
 #pragma unroll
-  for (int k = 0; k < KS; ++k) {
-    atom[k] =
-        key[k] != kRejected ? slot_atom[key[k] & kSlotMask] & NEIGHMASK : 0;
-  }
-  __syncwarp();
-#pragma unroll
-  for (int quad = 0; quad < KS; quad += 4) {
-    if (lane * KS + quad < count) {
-      *reinterpret_cast<int4*>(&slot_atom[lane * KS + quad]) =
-          make_int4(atom[quad], atom[quad + 1], atom[quad + 2], atom[quad + 3]);
+    for (int k = 0; k < KS; ++k) {
+      atom[k] =
+          key[k] != kRejected ? slot_atom[key[k] & kSlotMask] & NEIGHMASK : 0;
     }
-  }
-  __syncwarp();
+    __syncwarp();
 #pragma unroll
-  for (int k = 0; k < KS; ++k) {
-    const unsigned position = k * 32 + lane;
-    atom[k] = position < count ? slot_atom[position] : -1;
+    for (int quad = 0; quad < KS; quad += 4) {
+      if (lane * KS + quad < count) {
+        *reinterpret_cast<int4*>(&slot_atom[lane * KS + quad]) = make_int4(
+            atom[quad], atom[quad + 1], atom[quad + 2], atom[quad + 3]);
+      }
+    }
+    __syncwarp();
+#pragma unroll
+    for (int k = 0; k < KS; ++k) {
+      const unsigned position = k * 32 + lane;
+      atom[k] = position < count ? slot_atom[position] : -1;
+    }
   }
 
   // === Publish the row ===
@@ -357,9 +365,9 @@ __device__ __forceinline__ void compact_canonical_finish_row(
 #pragma unroll
   for (int k = 0; k < KS; ++k) {
     const std::int64_t position = prefix + k * 32 + lane;
-    const int j = atom[k];
-    if (j >= 0 && position < output.capacity) {
-      const auto bond = input.geometry(i, j);
+    const bool active = K == 1 ? lane < count : atom[k] >= 0;
+    if (active && position < output.capacity) {
+      const auto bond = K == 1 ? lane_bond : input.geometry(i, atom[k]);
       const int source = bond.source;
       output.source(position) = static_cast<std::uint32_t>(source);
       bond.write(output.edge_vec, position, input.inv_dist);
@@ -407,10 +415,11 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(const int rank,
   constexpr int kSlot = compact_canonical_slot_bits(K);
   // Highest length level of a survivor, one below the levels the key holds.
   constexpr std::uint32_t kTopLevel = (std::uint32_t{1} << (32 - kSlot)) - 2u;
-  // Candidate slots of one row; the row stride adds four, which spreads the
-  // stores of a warp, eight centers by four slots, over all 32 banks.
+  // Each warp stages 32 / Warps slots per center. Offset successive
+  // centers by that many banks so the warp writes all 32 without conflicts.
+  static_assert(32 % Warps == 0, "a warp covers whole slots of the block");
   constexpr int kSlots = 32 * K;
-  constexpr int kSlotStride = kSlots + 4;
+  constexpr int kSlotStride = kSlots + 32 / Warps;
 
   // === Take the ticket that orders this block ===
   const int lane = rank & 31;
@@ -433,9 +442,9 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(const int rank,
 
   // === Stage the candidate entries of every center of the block ===
   // Thread ``rank`` stages slots ``rank / Warps + 32 s`` of center
-  // ``rank % Warps``, so a warp reads one sector per slot, holding the slot
-  // for all centers, and lane ``warp`` of every warp stages the warp's own
-  // center, whose model node and candidate count it hands the other lanes.
+  // ``rank % Warps``. Adjacent lanes read the same slot across centers.
+  // Lane ``warp`` stages the warp's own center and broadcasts its model
+  // node and candidate count to the other lanes.
   // The model nodes, the candidate counts and the center types are requested
   // together. The entries are copied as the list holds them: every reader
   // masks off the special-bond bits, and the key pass passes over the slots
@@ -443,7 +452,6 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(const int rank,
   // before the first completes: on a device of compute capability 8.0 or
   // higher as asynchronous copies, which hold no registers, and otherwise as
   // loads that are all issued before the first is stored.
-  static_assert(32 % Warps == 0, "a warp covers whole slots of the block");
   const int c = rank % Warps;
   const int row_c = block * Warps + c;
   const int atom_c =
@@ -501,6 +509,7 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(const int rank,
 
   // === Key every candidate and count the survivors ===
   std::uint32_t key[K];
+  ModelNeighborBond lane_bond{};
   unsigned count = 0;
 #pragma unroll
   for (int k = 0; k < K; ++k) {
@@ -508,6 +517,9 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(const int rank,
     key[k] = kRejected;
     if (slot < candidates) {
       const auto bond = input.geometry(i, row_atom[slot]);
+      if constexpr (K == 1) {
+        lane_bond = bond;
+      }
       if (bond.inside(input.cutsq)) {
         const auto level =
             min(static_cast<std::uint32_t>(bond.length2 * input.key_scale),
@@ -555,10 +567,12 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(const int rank,
   const std::int64_t prefix = block_offset + row_offset;
   const auto finish = [&](auto width) {
     compact_canonical_finish_row<decltype(width)::value>(
-        input, output, key, count, prefix, lane, staging[warp], slot_atom[warp],
-        center, mi, i);
+        input, output, key, lane_bond, count, prefix, lane, staging[warp],
+        slot_atom[warp], center, mi, i);
   };
-  if (count <= 128u) {
+  if constexpr (K == 1) {
+    finish(std::integral_constant<int, 1>{});
+  } else if (count <= 128u) {
     finish(std::integral_constant<int, 4>{});
   } else if (K > 8 && count <= 256u) {
     finish(std::integral_constant<int, 8>{});

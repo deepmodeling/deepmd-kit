@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(kSelectThreads)
     return;
   }
   const int lane = threadIdx.x % 32;
-  int count = 0;
+  long count = 0;
   for (long position = row_ptr[row] + lane; position < row_ptr[row + 1];
        position += 32) {
     count += inside_cutoff(edge_vec, position, bound) ? 1 : 0;
@@ -176,7 +176,8 @@ __global__ void __launch_bounds__(kSelectThreads)
   }
 }
 
-/// The edges of ``graph`` inside ``cutoff`` in Å, in the storage of ``graph``.
+/// Keep qualifying edges in row order in a separate allocation sized to
+/// the input capacity. The new row pointers delimit the populated prefix.
 EdgeGraph select_block_edges(const EdgeGraph& graph,
                              double cutoff,
                              cudaStream_t stream) {
@@ -404,8 +405,7 @@ class BlockScans {
         split_.rows ? split_.rows : dynamic_[b].rows.data_ptr<int>();
     part.scan_row_count =
         split_.counts ? split_.counts : dynamic_[b].counts.data_ptr<int>();
-    halo_.exchange({{{exchanged.data_ptr<float>(), exchanged.size(1)}}},
-                   [&] { launch(stage, part); });
+    halo_.exchange(exchanged, [&] { launch(stage, part); });
     if (split_.known && !split_.border) {
       return;
     }
@@ -474,22 +474,23 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass) {
   // head also needs the final block's buffers after the global field solve.
   // For energies alone the next node maps consume the run state immediately.
   // Adjacent blocks need distinct source rows until all runs have read them.
+  // Only exchanged features and cotangents address neighbors in the halo.
   const long kept = gradients ? block_count - 1 + deferred : 0;
   const long slots = gradients ? block_count : std::min<long>(2, block_count);
-  auto first_state = torch::empty({node_count, state_stride}, f32);
-  auto states = torch::empty({kept, node_count, state_stride}, f32);
-  auto transports = torch::empty({kept, node_count, sizes.transport}, f32);
+  auto first_state = torch::empty({owned, state_stride}, f32);
+  auto states = torch::empty({kept, owned, state_stride}, f32);
+  auto transports = torch::empty({kept, owned, sizes.transport}, f32);
   auto sources = torch::empty({slots, node_count, sizes.source}, f32);
-  auto centers = torch::empty({slots, node_count, kBlockHeads}, f32);
-  auto divisors = torch::empty({node_count, 2}, f32);
+  auto centers = torch::empty({slots, owned, kBlockHeads}, f32);
+  auto divisors = torch::empty({owned, 2}, f32);
   // Adjacent attention blocks alternate read and write buffers. A single
   // attention block consumes its cotangents without a preceding writer.
   torch::Tensor cotangents, center_gradient, carried, onsite;
   if (gradients) {
     cotangents = torch::empty(
         {std::min<long>(block_count, 2), node_count, sizes.cotangent}, f32);
-    center_gradient = torch::empty({node_count, kBlockHeads}, f32);
-    carried = torch::empty({node_count, state_stride}, f32);
+    center_gradient = torch::empty({owned, kBlockHeads}, f32);
+    carried = torch::empty({owned, state_stride}, f32);
     if (widths.spin_mode) {
       onsite = torch::empty({run, 3}, f32);
     }

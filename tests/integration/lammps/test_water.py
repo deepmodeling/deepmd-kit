@@ -330,17 +330,18 @@ def test_pair_deepmd_mpi(
     tmp_path: Path,
 ) -> None:
     output = tmp_path / "md.out"
-    extra_args = ["--balance"] if balance else []
-    if model.boundary == "f f f":
-        extra_args.append("--nopbc")
-    pe = run_mpi_model_deviation(
+    fields = run_mpi_model_deviation(
         data["metal"],
         model.path,
         second_model.path,
         output,
-        extra_args=extra_args,
+        partition="balanced" if balance else "unowned",
+        boundary=model.boundary,
     )
-    assert pe == pytest.approx(model.reference["expected_e"].sum())
+    assert fields["pe"] == pytest.approx(model.reference["expected_e"].sum())
+    assert fields["forces"] == pytest.approx(
+        model.reference["expected_f"].reshape(-1, 3)
+    )
     _check_deviation(output, model, second_model, "metal", "relative")
 
 

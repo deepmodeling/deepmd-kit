@@ -7,8 +7,10 @@
 #include <string>
 #include <vector>
 
+#include "DeepPot.h"
 #include "common.h"
 #include "file_sample.h"
+#include "model_test_utils.h"
 #include "program_metadata.h"
 #include "session/archive.h"
 #include "session/conditioning.h"
@@ -86,6 +88,29 @@ TEST(TestMetadata, program_inputs_require_explicit_fields) {
   expect_invalid(metadata, {{"lower_input_kind", "nlist"}});
 }
 
+TEST(TestMetadata, frame_parameter_spacing_uses_input_precision) {
+  // Measure the interval after conversion, even when the edge vectors use
+  // a different precision. The spacing around 1 is asymmetric in FP32.
+  constexpr double delta = 1.e-6;
+  const auto width = [](const ProgramMetadata& program, double center) {
+    const std::vector<double> pair{center - delta, center + delta};
+    const auto tensor = deepmd::runtime::make_fparam_tensor(
+        pair, {}, 2, torch::kCPU, program.coord_dtype());
+    const auto values = tensor.to(torch::kFloat64);
+    const auto* points = values.data_ptr<double>();
+    return points[1] - points[0];
+  };
+
+  auto metadata = deepmd_test::bounded_program_metadata();
+  EXPECT_DOUBLE_EQ(width(ProgramMetadata(metadata), 300.),
+                   (300. + delta) - (300. - delta));
+  metadata["graph_coord_dtype"] = "float32";
+  metadata["graph_edge_dtype"] = "float64";
+  const ProgramMetadata single(metadata);
+  EXPECT_EQ(width(single, 300.), 0.);
+  EXPECT_EQ(width(single, 1.), 33. / (1 << 24));
+}
+
 TEST(TestMetadata, program_slots_match_graph_inputs) {
   deepmd::runtime::PackageArchive package(DP_TEST_MODELS
                                           "/deeppot_dpa3_mpi.pt2");
@@ -140,6 +165,15 @@ TEST(TestMetadata, spin_sites_are_independent_of_input_layout) {
   expect_invalid(sites, {{"virtual_scale", {0.314, 0.314}}});
 }
 
+TEST_F(FileSample, package_requires_deployment_metadata) {
+  {
+    caffe2::serialize::PyTorchStreamWriter writer(path);
+    writer.writeRecord("data", bytes.data(), bytes.size());
+  }
+  deepmd::DeepPot model;
+  deepmd_test::expect_error([&] { model.init(path); }, "extra/metadata.json");
+}
+
 TEST_F(FileSample, package_retains_program_after_replacement) {
   const auto record = deepmd_test::bounded_program_metadata().dump();
   {
@@ -185,6 +219,7 @@ TEST(TestMetadata, canonical_metadata_gating_and_slab_budget) {
   EXPECT_FALSE(graph.replicated_domain);
   EXPECT_EQ(graph.slab.hops, 0);
   EXPECT_FALSE(graph.main_halo);
+  expect_invalid(metadata, {{"graph_main_halo", true}});
   EXPECT_TRUE(graph.has_message_passing);
 
   metadata["lower_input_kind"] = "dpa_canonical";
@@ -245,27 +280,49 @@ TEST(TestMetadata, condition_slot_and_default_are_independent) {
   EXPECT_EQ(read_default_chg_spin(metadata, 2), (std::vector<double>{0., 1.}));
 }
 
-TEST(TestMetadata, chg_spin_table_ranges_are_optional) {
-  using deepmd::runtime::read_chg_spin_table_ranges;
-  auto metadata = deepmd::runtime::JsonValue::object();
-  EXPECT_TRUE(read_chg_spin_table_ranges(metadata, 2).empty());
-  metadata["chg_spin_table_ranges"] = {{-100, 100}, {0, 100}};
-  // A folded condition takes its width from the default state of its rebuild.
-  EXPECT_TRUE(read_chg_spin_table_ranges(metadata, 0).empty());
-  const auto ranges = read_chg_spin_table_ranges(metadata, 2);
-  EXPECT_EQ(ranges,
-            (std::vector<std::pair<double, double>>{{-100, 100}, {0, 100}}));
+TEST(TestMetadata, variable_charge_states_require_table_ranges) {
+  auto metadata = deepmd_test::bounded_program_metadata();
+  EXPECT_EQ(ProgramMetadata(metadata).charge_spin_width, 0);
+  // Fixed tables need no rebuild and accept no condition input.
+  metadata["has_chg_spin_ebd"] = true;
+  metadata["default_chg_spin"] = {0., 1.};
+  EXPECT_EQ(ProgramMetadata(metadata).charge_spin_width, 0);
+  for (bool folded : {false, true}) {
+    SCOPED_TRACE(folded);
+    auto model = metadata;
+    if (folded) {
+      model["charge_state_constants"] = {"charge_table"};
+    } else {
+      model["dim_chg_spin"] = 2;
+    }
+    EXPECT_THROW(ProgramMetadata{model}, deepmd::deepmd_exception);
+    model["chg_spin_table_ranges"] = {{-100, 100}, {0, 100}};
+    EXPECT_EQ(ProgramMetadata(model).charge_spin_width, 2);
+    for (const auto* ranges :
+         {"null", "[[-100, 100]]", "[[-100, 100], [0, 100], [0, 100]]",
+          "[[-100, 100], [0, 0]]", "[[-100, 100], [2, 1]]",
+          "[[-100, 100], [0]]", "[[-100, 100], [null, 100]]",
+          "[[-100, 100], [false, 100]]", "[[-100, 100], [0.5, 100]]",
+          "[[-101, 100], [0, 100]]", "[[-100, 100], [0, 101]]"}) {
+      SCOPED_TRACE(ranges);
+      model["chg_spin_table_ranges"] = JsonValue::parse(ranges);
+      EXPECT_THROW(ProgramMetadata{model}, deepmd::deepmd_exception);
+    }
+  }
 }
 
-TEST(TestMetadata, rejects_invalid_condition_ranges) {
-  using deepmd::runtime::JsonValue;
-  JsonValue metadata;
-  for (const auto* ranges :
-       {"[[0, 1]]", "[[0, 1], [0, 1], [0, 1]]", "[[0, 1], [0, 0]]",
-        "[[0, 1], [2, 1]]", "[[0, 1], [0]]", "[[0, 1], [null, 1]]"}) {
-    SCOPED_TRACE(ranges);
-    metadata["chg_spin_table_ranges"] = JsonValue::parse(ranges);
-    EXPECT_THROW(deepmd::runtime::read_chg_spin_table_ranges(metadata, 2),
-                 deepmd::deepmd_exception);
+TEST(TestMetadata, pair_exclusions_are_type_indices) {
+  using deepmd::runtime::read_pair_exclusions;
+  JsonValue metadata = {{"pair_exclude_types", {{0, 3}}}};
+  // Type 3 is a virtual site only in the expanded two-species model.
+  EXPECT_EQ(read_pair_exclusions(metadata, 4),
+            (std::vector<std::pair<int, int>>{{0, 3}}));
+  EXPECT_THROW(read_pair_exclusions(metadata, 2), deepmd::deepmd_exception);
+  for (const auto* pairs :
+       {"null", "[[0.5, 1]]", "[[true, 1]]", "[[0, 1, 1]]", "[[1]]",
+        "[[0, -1]]", "[[0, 4]]", "[[18446744073709551615, 1]]"}) {
+    SCOPED_TRACE(pairs);
+    metadata["pair_exclude_types"] = JsonValue::parse(pairs);
+    EXPECT_THROW(read_pair_exclusions(metadata, 4), deepmd::deepmd_exception);
   }
 }

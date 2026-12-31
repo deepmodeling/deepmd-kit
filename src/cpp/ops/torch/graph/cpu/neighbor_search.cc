@@ -463,13 +463,16 @@ void emit_pairs(const PreparedSearch& prepared, Emitter&& emitter) {
         std::vector<CandidateCell> candidates;
         for (std::int64_t center = begin; center < end; ++center) {
           std::int64_t cursor = prepared.row_ptr[center];
-          visit_neighbors(center, prepared, candidates,
-                          [&](std::int64_t neighbor, const std::int64_t* image,
-                              const double* displacement) {
-                            emitter(cursor, center, neighbor, image,
-                                    displacement);
-                            ++cursor;
-                          });
+          visit_neighbors(
+              center, prepared, candidates,
+              [&](std::int64_t neighbor, const std::int64_t* image,
+                  const double* displacement) {
+                TORCH_INTERNAL_ASSERT_DEBUG_ONLY(cursor <
+                                                 prepared.row_ptr[center + 1]);
+                emitter(cursor, center, neighbor, image, displacement);
+                ++cursor;
+              });
+          TORCH_INTERNAL_ASSERT(cursor == prepared.row_ptr[center + 1]);
         }
       });
 }
@@ -555,11 +558,11 @@ neighbor_graph(torch::Tensor coord,
   const std::int64_t edge_count = node_count ? real_edges + 2 : 0;
 
   const auto index_options = torch::TensorOptions().dtype(torch::kInt64);
-  torch::Tensor edge_index = torch::zeros({2, edge_count}, index_options);
+  torch::Tensor edge_index = torch::empty({2, edge_count}, index_options);
   torch::Tensor edge_vec =
-      torch::zeros({edge_count, 3}, torch::TensorOptions().dtype(edge_dtype));
+      torch::empty({edge_count, 3}, torch::TensorOptions().dtype(edge_dtype));
   torch::Tensor edge_mask =
-      torch::zeros({edge_count}, torch::TensorOptions().dtype(torch::kBool));
+      torch::empty({edge_count}, torch::TensorOptions().dtype(torch::kBool));
   auto* source_data = edge_index.data_ptr<std::int64_t>();
   auto* destination_data = source_data + edge_count;
   auto* mask_data = edge_mask.data_ptr<bool>();
@@ -567,22 +570,23 @@ neighbor_graph(torch::Tensor coord,
       edge_dtype == torch::kFloat32 ? edge_vec.data_ptr<float>() : nullptr;
   double* vec_f64 =
       edge_dtype == torch::kFloat32 ? nullptr : edge_vec.data_ptr<double>();
-  emit_pairs(prepared,
-             [&](std::int64_t slot, std::int64_t center, std::int64_t neighbor,
-                 const std::int64_t*, const double* displacement) {
-               source_data[slot] = neighbor;
-               destination_data[slot] = center;
-               mask_data[slot] = true;
-               if (vec_f32 != nullptr) {
-                 vec_f32[slot * 3] = static_cast<float>(displacement[0]);
-                 vec_f32[slot * 3 + 1] = static_cast<float>(displacement[1]);
-                 vec_f32[slot * 3 + 2] = static_cast<float>(displacement[2]);
-               } else {
-                 vec_f64[slot * 3] = displacement[0];
-                 vec_f64[slot * 3 + 1] = displacement[1];
-                 vec_f64[slot * 3 + 2] = displacement[2];
-               }
-             });
+  const auto emit = [&](std::int64_t slot, std::int64_t center,
+                        std::int64_t neighbor, const std::int64_t*,
+                        const double* displacement) {
+    source_data[slot] = neighbor;
+    destination_data[slot] = center;
+    mask_data[slot] = slot < real_edges;
+    if (vec_f32 != nullptr) {
+      std::copy_n(displacement, 3, vec_f32 + slot * 3);
+    } else {
+      std::copy_n(displacement, 3, vec_f64 + slot * 3);
+    }
+  };
+  emit_pairs(prepared, emit);
+  const double zero[3] = {};
+  for (std::int64_t guard = real_edges; guard < edge_count; ++guard) {
+    emit(guard, 0, 0, nullptr, zero);
+  }
 
   auto destination_row_ptr = torch::empty({node_count + 1}, index_options);
   std::copy(prepared.row_ptr.begin(), prepared.row_ptr.end(),

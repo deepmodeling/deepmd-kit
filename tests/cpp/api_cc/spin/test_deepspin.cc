@@ -367,6 +367,10 @@ TEST(TestInferDeepSpinDpa4Graph, external_filtered_empty_entry_checks) {
   deepmd::InputNlist distributed_empty;
   distributed_empty.nprocs = 2;
   distributed_empty.world = &world;
+  energy.assign(1, 1);
+  force.assign(coord.size(), 1);
+  magnetic.assign(spin.size(), 1);
+  virial.assign(9, 1);
   ASSERT_NO_THROW(dp.compute(energy, force, magnetic, virial, coord, spin,
                              types, box, 0, distributed_empty, 0));
   EXPECT_EQ(energy, (std::vector<double>{0.0}));

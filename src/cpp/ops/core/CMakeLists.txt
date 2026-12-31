@@ -22,7 +22,6 @@ function(deepmd_configure_numerics target)
   endif()
 
   deepmd_target_defaults(${target} ${ARGN})
-  deepmd_install_runtime(${target} EXPORT)
 endfunction()
 
 add_library(
@@ -52,6 +51,7 @@ add_library(
   interactions/cpu/soft_min_switch_virial_grad.cc
   tabulation/cpu/tabulate.cc)
 deepmd_configure_numerics(${LIB_DEEPMD} OPENMP)
+deepmd_install_runtime(${LIB_DEEPMD} EXPORT)
 if(USE_CUDA_TOOLKIT)
   target_link_libraries(${LIB_DEEPMD} PUBLIC deepmd_dyn_cudart)
 endif()
@@ -77,10 +77,10 @@ if(USE_CUDA_TOOLKIT OR USE_ROCM_TOOLKIT)
 
   set(LIB_DEEPMD_GPU "deepmd_op_${DP_VARIANT}")
   add_library(${LIB_DEEPMD_GPU} SHARED ${gpu_sources})
+  set(runtime_components "")
   if(USE_CUDA_TOOLKIT)
+    set(runtime_components CUDART)
     set_property(TARGET ${LIB_DEEPMD_GPU} PROPERTY CUDA_RUNTIME_LIBRARY Shared)
-    set_property(TARGET ${LIB_DEEPMD_GPU} PROPERTY INSTALL_RPATH
-                                                   "${CUDAToolkit_LIBRARY_DIR}")
     # A CPU client of the SDK must not load the CUDA device library or its
     # runtime. Keep the device kernels available to callers that use them.
     target_link_libraries(
@@ -93,4 +93,5 @@ if(USE_CUDA_TOOLKIT OR USE_ROCM_TOOLKIT)
     target_link_libraries(${LIB_DEEPMD} INTERFACE ${LIB_DEEPMD_GPU})
   endif()
   deepmd_configure_numerics(${LIB_DEEPMD_GPU})
+  deepmd_install_runtime(${LIB_DEEPMD_GPU} EXPORT ${runtime_components})
 endif()

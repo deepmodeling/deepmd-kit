@@ -28,6 +28,10 @@ struct Network {
   Jet project_backward(const Jet& features, const Jet& adjoint);
 
   struct Tape {
+    // The forward call determines the dynamic input and the first-layer
+    // weight block, independently of which adjoints the caller requests.
+    int64_t rows, width;
+    bool tangent, conditioned;
     std::vector<Jet> hidden;
     // The affine buffer retains the activated gate and, for a GLU, the
     // value branch. Their directional derivatives suffice for the pullback.

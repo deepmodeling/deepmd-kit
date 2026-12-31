@@ -52,9 +52,10 @@ class CanonicalBinding {
 using CanonicalRowBound = CanonicalBinding<std::int64_t>;
 
 // A producer binds the immutable plan generation to the address of its
-// DP_HaloExchange when every captured buffer, extent and callback argument
-// stays fixed until a collective transition. Zero requests per-step checks.
-// Leaving a fixed layout requires a transition on all participating ranks.
+// DP_HaloExchange while all captured buffers, extents, callback arguments,
+// mapped types and force return settings stay fixed. Before any of them
+// changes, all participating ranks leave the fixed layout together.
+// A zero generation requests per-step checks.
 using CanonicalHaloEpoch = CanonicalBinding<std::uint64_t>;
 
 // All participants bind the same decision to the DP_HaloExchange. When

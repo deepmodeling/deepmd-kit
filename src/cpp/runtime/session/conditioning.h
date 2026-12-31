@@ -177,34 +177,21 @@ inline torch::Tensor make_chg_spin_tensor(
  *
  * The gather is not bounds-checked and the index is truncated from a double,
  * so a fractional value would silently land on a neighbouring row and an
- * out-of-range value would read past the table. An archive that names no
- * ranges is left unchecked.
+ * out-of-range value would read past the table.
  *
  * @param[in] charge_spin One or more states laid out end to end.
- * @param[in] ranges Half-open row range of each value of one state.
  **/
-inline void check_charge_spin_domain(
-    const std::vector<double>& charge_spin,
-    const std::vector<std::pair<double, double>>& ranges) {
-  if (ranges.empty() || charge_spin.empty()) {
-    return;
-  }
-  const std::size_t width = ranges.size();
-  static const char* kFields[] = {"charge", "multiplicity"};
+inline void check_charge_spin_domain(const std::vector<double>& charge_spin) {
+  constexpr const char* kFields[] = {"charge", "multiplicity"};
   for (std::size_t ii = 0; ii < charge_spin.size(); ++ii) {
-    const std::size_t column = ii % width;
+    const auto column = ii % kChargeSpinTableRanges.size();
     const double value = charge_spin[ii];
-    const auto& [lower, upper] = ranges[column];
+    const auto [lower, upper] = kChargeSpinTableRanges[column];
     if (value >= lower && value < upper && value == std::floor(value)) {
       continue;
     }
     std::ostringstream message;
-    message << "the ";
-    if (column < 2) {
-      message << kFields[column];
-    } else {
-      message << "charge_spin value " << column;
-    }
+    message << "the " << kFields[column];
     if (!std::isfinite(value) || value != std::floor(value)) {
       message << " indexes an embedding table row and must be an integer";
     } else {

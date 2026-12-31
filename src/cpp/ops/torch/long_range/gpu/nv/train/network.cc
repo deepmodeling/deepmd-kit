@@ -248,7 +248,7 @@ void NetworkReader::finish() const {
 }
 
 void Network::append_gradients(std::vector<Tensor>& out) const {
-  for (size_t i = 0; i < layers.size(); ++i) {
+  for (size_t i = 0; i < gradients.size(); ++i) {
     const auto& layer = layers[i];
     const auto& g = gradients[i];
     out.push_back(g.weight);
@@ -263,13 +263,19 @@ void Network::append_gradients(std::vector<Tensor>& out) const {
 
 Jet Network::project(const Jet& features) const {
   const auto& first = layers.front();
+  features.check(first.weight, {features.v.size(0), features.v.size(1)},
+                 features.d.defined(), "projection input");
   const auto w = first.weight.narrow(0, 0, features.v.size(1));
   return affine(Products(features, tf32), features, w, first.bias);
 }
 
 Jet Network::project_backward(const Jet& features, const Jet& adjoint) {
-  Products products(features, tf32);
   const auto& first = layers.front();
+  features.check(first.weight, {features.v.size(0), features.v.size(1)},
+                 features.d.defined(), "projection input");
+  adjoint.check(first.weight, {features.v.size(0), first.weight.size(1)},
+                features.d.defined(), "projection adjoint");
+  Products products(features, tf32);
   if (!gradients.empty()) {
     products.parameters(features, adjoint, first, gradients.front(), 0, true);
   }
@@ -280,6 +286,16 @@ Jet Network::project_backward(const Jet& features, const Jet& adjoint) {
 Jet Network::forward(const Jet& input,
                      Tape& tape,
                      const Jet& projection) const {
+  const auto& weight = layers.front().weight;
+  tape.rows = input.v.size(0);
+  tape.width = input.v.size(1);
+  tape.tangent = input.d.defined();
+  tape.conditioned = projection.v.defined();
+  input.check(weight, {tape.rows, tape.width}, tape.tangent, "readout input");
+  if (tape.conditioned) {
+    projection.check(weight, {tape.rows, weight.size(1)}, tape.tangent,
+                     "readout projection");
+  }
   Products products(input, tf32);
   const auto last = layers.size() - 1;
   tape.hidden.resize(last);
@@ -287,7 +303,7 @@ Jet Network::forward(const Jet& input,
   Jet x = input;
   for (size_t i = 0; i < layers.size(); ++i) {
     const auto& layer = layers[i];
-    const bool conditioned = !i && projection.v.defined();
+    const bool conditioned = !i && tape.conditioned;
     const auto offset = conditioned ? projection : Jet{};
     const auto bias = conditioned ? Tensor{} : layer.bias;
     auto w = layer.weight;
@@ -314,14 +330,25 @@ Jet Network::backward(const Jet& input,
                       const Jet& adjoint,
                       const Tape& tape,
                       Jet* projection_adjoint) {
+  const auto& first_weight = layers.front().weight;
+  input.check(first_weight, {tape.rows, tape.width}, tape.tangent,
+              "readout input");
+  adjoint.check(first_weight, {tape.rows, layers.back().weight.size(1)},
+                tape.tangent, "readout adjoint");
+  TORCH_CHECK(!projection_adjoint || tape.conditioned,
+              "A projection adjoint requires a projected forward pass");
+  if (projection_adjoint && projection_adjoint->v.defined()) {
+    projection_adjoint->check(first_weight, {tape.rows, first_weight.size(1)},
+                              tape.tangent, "projection adjoint");
+  }
   Products products(input, tf32);
   Jet g = adjoint;
   for (size_t i = layers.size(); i-- > 0;) {
     const auto& x = i ? tape.hidden[i - 1] : input;
     const auto& layer = layers[i];
     const auto& w = layer.weight;
-    const bool conditioned = !i && projection_adjoint;
-    const auto first = conditioned ? w.size(0) - x.v.size(1) : 0;
+    const bool conditioned = !i && tape.conditioned;
+    const auto first = conditioned ? w.size(0) - tape.width : 0;
     Jet delta = g, skip;
     if (i < tape.hidden.size()) {
       delta = matrix(g, w.size(1), true);
@@ -341,7 +368,7 @@ Jet Network::backward(const Jet& input,
       if (scale_grad.defined()) {
         accumulate(gradients[i].timestep, scale_grad, layer.timestep);
       }
-    } else if (conditioned) {
+    } else if (conditioned && projection_adjoint) {
       add_linear(projection_adjoint->v, delta.v);
       if (delta.d.defined()) {
         add_linear(projection_adjoint->d, delta.d);

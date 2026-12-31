@@ -122,10 +122,10 @@ void deepmd::ewald_recp(VALUETYPE& ener,
   const ReciprocalGrid grid(region.boxt, param);
 
   const int natoms = static_cast<int>(ncharge);
-  force.assign(ncharge * 3, VALUETYPE(0));
-  virial.assign(9, VALUETYPE(0));
-  ener = 0;
   if (natoms == 0) {
+    force.clear();
+    virial.assign(9, VALUETYPE(0));
+    ener = 0;
     return;
   }
 
@@ -202,6 +202,9 @@ void deepmd::ewald_recp(VALUETYPE& ener,
     }
   }
 
+  // The input coordinates and charges may also hold the results.
+  force.resize(ncharge * 3);
+  virial.resize(9);
   const double scale = ElectrostaticConvertion / vol_prefactor;
   double energy = 0.;
   for (const auto& sum : partials) {

@@ -168,6 +168,5 @@ if(NOT MSVC
              "-mavx512dq"
              "-mavx512bw"
              "-mavx512vl"
-             "-mprefer-vector-width=512"
-             "-mtune=native")
+             "-mprefer-vector-width=512")
 endif()

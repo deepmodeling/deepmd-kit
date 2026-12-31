@@ -115,8 +115,10 @@ void select_real_atoms_coord(std::vector<VALUETYPE>& dcoord,
  * For multiple frames, pass both atom counts per frame, output first and
  * input second. The vector overload maps the rows present in the input.
  * Preallocate the output for every destination row. Skipped rows retain
- * their values. The iterator overload maps the entire index range in each
- * frame and requires valid source and destination ranges.
+ * their values. The vector overload supports in-place selection.
+ * The iterator overload maps the entire index range in each frame.
+ * Use non-overlapping input and output ranges and keep the map unchanged
+ * throughout an iterator call.
  */
 template <typename VT>
 void select_map(std::vector<VT>& out,
@@ -141,9 +143,10 @@ void select_map(typename std::vector<VT>::iterator out,
  * @brief Gather input row map[i] into output row i, skipping negative entries.
  *
  * Copy stride components per row. The vector overload visits the rows in
- * the preallocated output. Skipped rows retain their values. The iterator
- * overload visits every entry and requires valid source and destination
- * ranges.
+ * the preallocated output and supports in-place selection. Skipped rows
+ * retain their values. The iterator overload visits every entry. Use
+ * non-overlapping input and output ranges and keep the map unchanged
+ * throughout an iterator call.
  */
 template <typename VT>
 void select_map_inv(std::vector<VT>& out,
@@ -212,7 +215,8 @@ void print_summary(const std::string& pre);
  * @tparam VT The value type (double or float).
  * @param[out] out Output vector of size nframes * nloc * ndim.
  * @param[in] in Input vector of size nframes * nall * ndim (extended region).
- * @param[in] mapping Mapping from extended index to local index, size nall.
+ * @param[in] mapping Mapping of size nall. Only ghost indices are read.
+ *            The mapping may be omitted when nloc equals nall.
  * @param[in] nloc Number of local atoms.
  * @param[in] nall Number of all atoms (local + ghost).
  * @param[in] ndim Number of dimensions per atom (e.g. 3 for force, 9 for
@@ -227,21 +231,44 @@ void fold_back(std::vector<VT>& out,
                const int nall,
                const int ndim,
                const int nframes = 1) {
-  const ptrdiff_t nloc_ = nloc;
-  const ptrdiff_t nall_ = nall;
-  const ptrdiff_t ndim_ = ndim;
-  out.resize(static_cast<size_t>(nframes) * nloc_ * ndim_);
-  for (ptrdiff_t kk = 0; kk < nframes; ++kk) {
-    std::copy(in.begin() + kk * nall_ * ndim_,
-              in.begin() + kk * nall_ * ndim_ + nloc_ * ndim_,
-              out.begin() + kk * nloc_ * ndim_);
-    for (ptrdiff_t ii = nloc_; ii < nall_; ++ii) {
-      ptrdiff_t out_idx = mapping[ii];
-      for (ptrdiff_t dd = 0; dd < ndim_; ++dd) {
-        out[kk * nloc_ * ndim_ + out_idx * ndim_ + dd] +=
-            in[kk * nall_ * ndim_ + ii * ndim_ + dd];
+  if (nloc < 0 || nloc > nall || ndim <= 0 || nframes < 0) {
+    throw deepmd_exception(
+        "Expected 0 <= nloc <= nall, ndim > 0 and nframes >= 0.");
+  }
+  const auto frames = static_cast<std::size_t>(nframes);
+  if ((nall && frames > in.max_size() / ndim / nall) ||
+      in.size() != frames * nall * ndim) {
+    throw deepmd_exception("Expected nframes * nall * ndim input values.");
+  }
+  if (nloc != nall && mapping.size() != static_cast<std::size_t>(nall)) {
+    throw deepmd_exception("Expected a mapping for all extended atoms.");
+  }
+  for (int i = nloc; i < nall; ++i) {
+    if (mapping[i] < 0 || mapping[i] >= nloc) {
+      throw deepmd_exception("Each ghost must map to a local atom.");
+    }
+  }
+  if (nall == nloc) {
+    out = in;
+    return;
+  }
+  std::vector<VT> buffer;
+  auto& result =
+      &out == &in || static_cast<const void*>(&out) == &mapping ? buffer : out;
+  result.resize(frames * nloc * ndim);
+  for (std::ptrdiff_t frame = 0; frame < nframes; ++frame) {
+    auto src = in.begin() + frame * nall * ndim;
+    auto dst = result.begin() + frame * nloc * ndim;
+    std::copy_n(src, static_cast<std::ptrdiff_t>(nloc) * ndim, dst);
+    for (std::ptrdiff_t i = nloc; i < nall; ++i) {
+      const std::ptrdiff_t owner = mapping[i];
+      for (int d = 0; d < ndim; ++d) {
+        dst[owner * ndim + d] += src[i * ndim + d];
       }
     }
+  }
+  if (&result == &buffer) {
+    out.swap(buffer);
   }
 }
 

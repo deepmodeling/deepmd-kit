@@ -35,6 +35,16 @@ inline void check_tensor(const Tensor& t, at::Device device) {
               "CUDA training requires contiguous tensors on ", device);
 }
 
+inline void check_charge(const Tensor& state, at::Device device, Index frames) {
+  if (state.numel()) {
+    graph::check_tensor("CUDA training", "charge and spin", state, device,
+                        at::kFloat, {frames, 2});
+  } else {
+    graph::check_tensor("CUDA training", "empty charge and spin", state, device,
+                        at::kFloat, {0});
+  }
+}
+
 struct Batch {
   Index n, e, real, frames;
   at::Device device;
@@ -61,11 +71,7 @@ struct Batch {
     check(Count, "count", at::kLong, {frames});
     check(Vector, "edge vector", at::kDouble, {e, 3});
     check(Weight, "weight", at::kFloat, {real});
-    if (data[Charge].numel()) {
-      check(Charge, "charge and spin", at::kFloat, {frames, 2});
-    } else {
-      check(Charge, "empty charge and spin", at::kFloat, {0});
-    }
+    check_charge(data[Charge], device, frames);
     if (extent == Size) {
       check(Endpoints, "endpoints", at::kLong, {2, e});
       check(Mask, "edge mask", at::kBool, {e});

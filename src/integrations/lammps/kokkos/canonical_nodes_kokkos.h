@@ -239,8 +239,10 @@ class CanonicalNodesKokkos : protected Pointers {
   void refresh(bool sync_membership) {
     const int nlocal = atom->nlocal, nall = nlocal + atom->nghost;
     // An intermittent pair may miss the step on which the list was built.
-    bool need = cached_build_ != neighbor->ncalls || neighbor->ago == 0 ||
-                cached_nlocal_ != nlocal || cached_nghost_ != atom->nghost;
+    const bool rebuild =
+        cached_build_ != neighbor->ncalls || neighbor->ago == 0;
+    bool need =
+        rebuild || cached_nlocal_ != nlocal || cached_nghost_ != atom->nghost;
     if (!need && has_null_types && nall > 0) {
       atomKK->sync(execution_space, TYPE_MASK);
       const auto type = atomKK->k_type.template view<DeviceType>();
@@ -286,8 +288,13 @@ class CanonicalNodesKokkos : protected Pointers {
     } else {
       fold_images(nlocal, nall);
     }
-    if (extended && fractional_borders()) {
+    // Ghost translations belong to the physical border list. A local type
+    // change can alter model membership without replacing that list. Only
+    // the shared rebuild exchanges owners, even on ranks without model rows.
+    if (extended && rebuild && periodic()) {
       exchange_positions();
+      atomKK->sync(execution_space, X_MASK);
+      prepare_images();
     }
     cached_nlocal_ = nlocal;
     cached_nghost_ = atom->nghost;
@@ -321,87 +328,91 @@ class CanonicalNodesKokkos : protected Pointers {
   }
 
   ModelNeighborGeometry<DeviceType> geometry() {
+    // Single-rank replicas can select different owners on each evaluation.
+    if (!extended && refreshed && periodic()) {
+      prepare_images();
+    }
+    Kokkos::Array<double, 6> h;
+    std::copy_n(domain->h, 6, h.data());
+    return {atomKK->k_x.template view<DeviceType>(),
+            d_candidate_to_model.data(),
+            d_model2loc.data(),
+            d_shifts.data(),
+            fractional_borders() ? d_positions.data() : nullptr,
+            atom->nlocal + (periodic() ? 0 : atom->nghost),
+            h};
+  }
+
+  void prepare_images() {
+    const int local = atom->nlocal;
+    const int ghosts = atom->nghost;
+    if (!ghosts) {
+      return;
+    }
+    if (d_shifts.extent(0) < std::size_t(ghosts)) {
+      d_shifts = Shifts(Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                                           "compact_canonical:shifts"),
+                        ghosts);
+    }
+    const bool project = fractional_borders();
+    if (project && !extended) {
+      reserve_positions();
+    }
     const auto x = atomKK->k_x.template view<DeviceType>();
     const auto sources = d_candidate_to_model;
     const auto owners = d_model2loc;
-    const int local = atom->nlocal;
-    const int ghosts = atom->nghost;
-    const bool project = fractional_borders();
+    const auto shifts = d_shifts;
+    const auto positions = d_positions;
+    const bool exchanged = extended;
     Kokkos::Array<double, 6> h;
     std::copy_n(domain->h, 6, h.data());
-    if (ghosts && refreshed) {
-      if (d_shifts.extent(0) < std::size_t(ghosts)) {
-        d_shifts = Shifts(Kokkos::view_alloc(Kokkos::WithoutInitializing,
-                                             "compact_canonical:shifts"),
-                          ghosts);
-      }
-      // Integer image indices remain valid until the next neighbor rebuild,
-      // including when a particle crosses a face or the cell deforms.
-      const auto shifts = d_shifts;
-      const bool remote = extended && !project;
-      const bool exchanged = project && extended;
-      if (project) {
-        reserve_positions();
-      }
-      const auto positions = d_positions;
-      Kokkos::Array<double, 3> origin;
-      Kokkos::Array<int, 3> periodic;
-      std::copy_n(domain->boxlo, 3, origin.data());
-      std::copy_n(domain->periodicity, 3, periodic.data());
-      Kokkos::parallel_for(
-          "compact_canonical:shifts",
-          Kokkos::RangePolicy<DeviceType>(0, ghosts), KOKKOS_LAMBDA(int k) {
-            const int j = local + k;
-            if (sources(j) < 0) {
-              shifts(k) = {};
-              if (project) {
-                for (int d = 0; d < 3; ++d) {
-                  positions(k, d) = 0.;
-                }
-              }
-              return;
-            }
-            // The difference from an owner is a lattice vector. Without
-            // an owner, identify the translated cell containing the image.
-            double delta[3];
-            for (int d = 0; d < 3; ++d) {
-              const double base = remote      ? origin[d]
-                                  : exchanged ? positions(k, d)
-                                              : x(owners(sources(j)), d);
-              delta[d] = x(j, d) - base;
-              if (project) {
-                positions(k, d) = base;
-              }
-            }
-            const double z = delta[2] / h[2];
-            const double y = (delta[1] - z * h[3]) / h[1];
-            const double xrel = (delta[0] - y * h[5] - z * h[4]) / h[0];
-            const auto period = [&](int d, double value) {
-              if (!periodic[d]) {
-                return 0;
-              }
-              return -static_cast<int>(remote ? Kokkos::floor(value)
-                                              : Kokkos::round(value));
-            };
-            const int a = period(0, xrel);
-            const int b = period(1, y);
-            const int c = period(2, z);
-            shifts(k) = {a, b, c};
+    Kokkos::Array<int, 3> axes;
+    std::copy_n(domain->periodicity, 3, axes.data());
+    // The difference from the untranslated owner is a lattice vector,
+    // even if subtracting the box origin would round a point onto a face.
+    // Its integer coefficients survive motion and deformation until the
+    // next border rebuild.
+    Kokkos::parallel_for(
+        "compact_canonical:shifts", Kokkos::RangePolicy<DeviceType>(0, ghosts),
+        KOKKOS_LAMBDA(int k) {
+          const int j = local + k;
+          if (!exchanged && sources(j) < 0) {
+            shifts(k) = {};
             if (project) {
-              positions(k, 0) =
-                  positions(k, 0) - a * h[0] - b * h[5] - c * h[4];
-              positions(k, 1) = positions(k, 1) - b * h[1] - c * h[3];
-              positions(k, 2) -= c * h[2];
+              for (int d = 0; d < 3; ++d) {
+                positions(k, d) = 0.;
+              }
             }
-          });
-    }
-    return {x,
-            sources.data(),
-            owners.data(),
-            d_shifts.data(),
-            project ? d_positions.data() : nullptr,
-            local,
-            h};
+            return;
+          }
+          double delta[3];
+          for (int d = 0; d < 3; ++d) {
+            const double base =
+                exchanged ? positions(k, d) : x(owners(sources(j)), d);
+            delta[d] = x(j, d) - base;
+            if (project) {
+              positions(k, d) = base;
+            }
+          }
+          const double z = delta[2] / h[2];
+          const double y = (delta[1] - z * h[3]) / h[1];
+          const double xrel = (delta[0] - y * h[5] - z * h[4]) / h[0];
+          const auto period = [&](int d, double value) {
+            return axes[d] ? -static_cast<int>(Kokkos::round(value)) : 0;
+          };
+          const int a = period(0, xrel);
+          const int b = period(1, y);
+          const int c = period(2, z);
+          shifts(k) = {a, b, c};
+          // Triclinic border construction operates in fractional space.
+          // Reproduce Cartesian communication from the owner to avoid
+          // roundoff from independently projecting its periodic copies.
+          if (project) {
+            positions(k, 0) = positions(k, 0) - a * h[0] - b * h[5] - c * h[4];
+            positions(k, 1) = positions(k, 1) - b * h[1] - c * h[3];
+            positions(k, 2) -= c * h[2];
+          }
+        });
   }
 
   size_t memory_usage() const {
@@ -414,9 +425,12 @@ class CanonicalNodesKokkos : protected Pointers {
            mapped_types.capacity() * sizeof(std::int64_t);
   }
 
+  bool periodic() const {
+    return domain->xperiodic || domain->yperiodic || domain->zperiodic;
+  }
+
   bool fractional_borders() const {
-    return domain->triclinic && neighbor->ago == 0 &&
-           (domain->xperiodic || domain->yperiodic || domain->zperiodic);
+    return domain->triclinic && neighbor->ago == 0 && periodic();
   }
 
  private:
@@ -428,10 +442,6 @@ class CanonicalNodesKokkos : protected Pointers {
     }
   }
 
-  // Triclinic borders are exchanged in fractional coordinates. Back in
-  // Cartesian space a ghost need not equal its owner plus a lattice vector.
-  // Exchange untranslated owners at a rebuild, including on empty ranks.
-  // Ordinary forward communication already sends Cartesian images.
   void exchange_positions() {
     reserve_positions();
     atomKK->sync(Host, X_MASK);

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "prod_env_mat.h"
 
-#include <cassert>
-
 #include "environment_cpu.h"
 
 namespace {
@@ -24,16 +22,29 @@ void produce_environment(T* em,
                          float rcut,
                          float rcut_smth,
                          const std::vector<int>& sec) {
+  const int nrows =
+      deepmd::environment::check_batch(inlist, nframes, nloc, nall, sec);
   const int nnei = sec.back();
   const int_64 width = int_64(nnei) * Components;
-  const int_64 nrows = int_64(nframes) * nloc;
-  assert(nrows == inlist.inum);
-  if (nnei == 0) {
+  if (nrows == 0 || nnei == 0) {
     return;
   }
 
   // Input rows follow ilist within each frame. Outputs follow local atom
   // order, while coordinates and types also contain the frame's ghost atoms.
+  std::vector<int> seen(nloc, -1);
+  for (int row = 0; row < nrows; ++row) {
+    const int center = inlist.ilist[row];
+    const int count = inlist.numneigh[row];
+    const int frame = row / nloc;
+    if (center < 0 || center >= nloc || seen[center] == frame || count < 0 ||
+        (count && !inlist.firstneigh[row])) {
+      throw deepmd::deepmd_exception("Invalid neighbor row " +
+                                     std::to_string(row) + ".");
+    }
+    seen[center] = frame;
+  }
+  int status = deepmd::environment::Complete;
 #pragma omp parallel for
   for (int_64 row = 0; row < nrows; ++row) {
     const int_64 frame = row / nloc;
@@ -43,17 +54,24 @@ void produce_environment(T* em,
     int* neighbors = nlist + output * nnei;
     T* values = em + output * width;
     T* deriv = em_deriv + output * width * 3;
+    const int result = deepmd::environment::format_row(
+        neighbors, positions, type + frame * nall, center,
+        inlist.firstneigh[row], inlist.numneigh[row], rcut, sec, nall,
+        inlist.mask, selection_type + frame * nall);
+    if (result < deepmd::environment::Complete) {
+#pragma omp critical
+      {
+        status = std::min(status, result);
+      }
+      continue;
+    }
     const int t = type[frame * nall + center];
     if (t < 0) {
       std::fill_n(values, width, T(0));
       std::fill_n(deriv, width * 3, T(0));
-      std::fill_n(neighbors, nnei, -1);
       std::fill_n(rij + output * nnei * 3, 3 * int_64(nnei), T(0));
       continue;
     }
-    deepmd::environment::format_row(
-        neighbors, positions, selection_type + frame * nall, center,
-        inlist.firstneigh[row], inlist.numneigh[row], rcut, sec, inlist.mask);
     deepmd::environment::evaluate_row<Components>(
         values, deriv, rij + output * nnei * 3, positions, center, neighbors,
         sec, rcut_smth, rcut);
@@ -68,6 +86,7 @@ void produce_environment(T* em,
       }
     }
   }
+  deepmd::environment::check_row(status);
 }
 
 }  // namespace

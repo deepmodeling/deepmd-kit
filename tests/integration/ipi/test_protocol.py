@@ -28,6 +28,24 @@ def test_initialization_and_clean_exit() -> None:
     assert session.returncode == 0, session.output
 
 
+@pytest.mark.parametrize("header", ["POSDATA", "INIT"])
+def test_pending_forces(header: str) -> None:
+    """Reject a second frame or initialization before reading its payload."""
+    with driver_session() as session:
+        connection = session.connection
+        cell = struct.pack("=9d", 20, 0, 0, 0, 20, 0, 0, 0, 20)
+        inverse = struct.pack("=9d", 0.05, 0, 0, 0, 0.05, 0, 0, 0, 0.05)
+        connection.sendall(
+            b"POSDATA     " + cell + inverse + struct.pack("=i3d", 1, 0, 0, 0)
+        )
+        connection.sendall(b"STATUS      ")
+        assert receive(connection, 12) == b"HAVEDATA    "
+        connection.sendall(header.ljust(12).encode())
+        connection.shutdown(socket.SHUT_WR)
+    assert session.returncode == 1, session.output
+    assert f"GETFORCE before sending {header}." in session.stderr
+
+
 def test_disconnected_reader() -> None:
     """A failed STATUS reply reports a write error even with default signals."""
     with driver_session() as session:

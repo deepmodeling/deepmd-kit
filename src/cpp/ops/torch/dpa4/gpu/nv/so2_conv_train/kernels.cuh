@@ -36,8 +36,7 @@ struct ValueTile {
 };
 
 // One warp computes a single focus logit. Only lane zero consumes it.
-// Resident tiles keep the scalar row in accumulator precision. Composed
-// kernels read the working-precision row produced by the rotation.
+// Both layouts consume the same working-precision rotation values.
 template <typename row_t, typename scalar_t, typename acc_t>
 __device__ __forceinline__ acc_t competition_logit(const row_t* gate,
                                                    const scalar_t* w_fc,
@@ -109,11 +108,11 @@ __device__ __forceinline__ void mixing_column(const acc_t* u,
                                               int row_w,
                                               int stride,
                                               acc_t (&result)[TE]) {
-  const bool scalar_block = column < m0;
-  const int width = scalar_block ? m0 : m1;
-  const int local = scalar_block ? column : (column - m0) % m1;
+  const bool order_zero = column < m0;
+  const int width = order_zero ? m0 : m1;
+  const int local = order_zero ? column : (column - m0) % m1;
   const int start = focus * row_w + column - local;
-  const scalar_t* w = (scalar_block ? w0 : w1) + (int64_t)focus * width * width;
+  const scalar_t* w = (order_zero ? w0 : w1) + (int64_t)focus * width * width;
 #pragma unroll
   for (int e = 0; e < TE; ++e) {
     result[e] = 0;
@@ -125,6 +124,11 @@ __device__ __forceinline__ void mixing_column(const acc_t* u,
     for (int e = 0; e < TE; ++e) {
       result[e] += u[e * stride + start + i] * weight;
     }
+  }
+  // The next projection and its pullback consume the same rounded values.
+#pragma unroll
+  for (int e = 0; e < TE; ++e) {
+    result[e] = (scalar_t)result[e];
   }
 }
 
@@ -299,7 +303,7 @@ __global__ void so2_value_fwd_kernel(
       }
 #pragma unroll
       for (int e = 0; e < TE; ++e) {
-        sig[e * slg_p + f * lg + g] = sigmoid_a(acc[e]);
+        sig[e * slg_p + f * lg + g] = sigmoid_a((acc_t)(scalar_t)acc[e]);
       }
     }
     __syncthreads();
@@ -331,12 +335,13 @@ __global__ void so2_value_fwd_kernel(
         } else {
           act = z[e] * sig[e * slg_p + f * lg + ((o - m0) % lg)];
         }
-        const acc_t next = u_cur[e * frow_p + f * row_w + o] + act;
+        const scalar_t next =
+            (scalar_t)(u_cur[e * frow_p + f * row_w + o] + act);
         u_nxt[e * frow_p + f * row_w + o] = next;
         if (e < n_here) {
           const int64_t row =
               ((int64_t)layer * n_focus + f) * n_edge + edge0 + e;
-          u_all[row * row_w + o] = (scalar_t)next;
+          u_all[row * row_w + o] = next;
         }
       }
     }

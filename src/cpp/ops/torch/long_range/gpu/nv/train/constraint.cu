@@ -104,9 +104,18 @@ void project(const FieldBatch& field,
   if (!rows) {
     return;
   }
+  source.check(target, {rows, 4}, Planes == 2, "charge projection input");
+  if (constraint.weight.v.defined()) {
+    const auto& w = constraint.weight;
+    TORCH_CHECK(w.v.numel() == rows, "Expected one charge weight per row");
+    w.check(target, w.v.sizes(), Planes == 2, "charge projection weights");
+  }
   const auto slices = frame_slices(rows, frames);
   constexpr int width = (Transpose ? 1 : 2) * Planes;
-  if constexpr (!Transpose) {
+  if constexpr (Transpose) {
+    check_tensor(constraint.sums, target.device(), at::kDouble,
+                 {3 * frames, Planes}, "saved charge projection sums");
+  } else {
     constraint.sums = at::empty({3 * frames, Planes}, target.options());
   }
   auto* sums = constraint.sums.data_ptr<double>();

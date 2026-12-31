@@ -7,6 +7,7 @@
 #include <numeric>
 #include <vector>
 
+#include "errors.h"
 #include "periodic_environment.h"
 #include "soft_min_switch.h"
 #include "soft_min_switch_force.h"
@@ -37,6 +38,25 @@ struct SwitchInput {
     return result;
   }
 };
+
+TEST(TestSoftMinSwitch, invalid_distances) {
+  const auto evaluate = [](double alpha, double rmin, double rmax) {
+    const int neighbor = 1;
+    const double rij[] = {1., 0., 0.};
+    double value, derivative[3];
+    deepmd::soft_min_switch_cpu(&value, derivative, rij, &neighbor, 1, 1, alpha,
+                                rmin, rmax);
+  };
+  const auto inf = std::numeric_limits<double>::infinity();
+  for (double alpha :
+       {0., -1., inf, std::numeric_limits<double>::quiet_NaN()}) {
+    EXPECT_THROW(evaluate(alpha, 0., 1.), deepmd::deepmd_exception);
+  }
+  EXPECT_THROW(evaluate(0.5, -1., 1.), deepmd::deepmd_exception);
+  EXPECT_THROW(evaluate(0.5, 1., 1.), deepmd::deepmd_exception);
+  EXPECT_THROW(evaluate(0.5, 2., 1.), deepmd::deepmd_exception);
+  EXPECT_THROW(evaluate(0.5, 0., inf), deepmd::deepmd_exception);
+}
 
 TEST(TestSoftMinSwitch, values_and_displacement_derivatives) {
   const SwitchInput input;

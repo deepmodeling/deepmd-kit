@@ -8,6 +8,7 @@
 
 #include "components.h"
 #include "env_mat.h"
+#include "errors.h"
 #include "neighbor_rows.h"
 #include "periodic_environment.h"
 #include "prod_env_mat.h"
@@ -332,6 +333,10 @@ struct Batch {
     if (selection.mixed()) {
       std::fill(types.begin() + kCenters, types.begin() + kAtoms, 0);
       std::fill_n(types.begin() + kAtoms, kCenters, 1);
+      // Atom 32 remains a candidate in both frames but only participates in
+      // the first. Center one stays active even with a negative selection type.
+      selection_types[kAtoms + 32] = -1;
+      selection_types[kAtoms + 1] = -1;
       return;
     }
     for (int i = 0; i < kAtoms; ++i) {
@@ -450,6 +455,25 @@ void check_cpu(const Selection& selection) {
       check_mapping(output.slots, types, mask.get());
     }
   }
+}
+
+TEST(TestEnvMatA, invalid_rows) {
+  Batch batch(kAngular, 1);
+  auto& rows = batch.neighbors;
+  const auto evaluate = [&] { return batch.cpu(rows, 0, 1); };
+  --rows.list.inum;
+  EXPECT_THROW(evaluate(), deepmd::deepmd_exception);
+  ++rows.list.inum;
+  for (int invalid : {-1, 1, kCenters}) {
+    rows.centers[0] = invalid;
+    EXPECT_THROW(evaluate(), deepmd::deepmd_exception);
+  }
+  rows.centers[0] = 0;
+  rows.neighbors[0][0] = kAtoms;
+  EXPECT_THROW(evaluate(), deepmd::deepmd_exception);
+  rows.neighbors[0][0] = 32;
+  batch.types[32] = 2;
+  EXPECT_THROW(evaluate(), deepmd::deepmd_exception);
 }
 
 TEST(TestEnvMatA, prod_cpu) { check_cpu(kAngular); }

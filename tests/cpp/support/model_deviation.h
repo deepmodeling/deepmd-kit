@@ -181,26 +181,32 @@ void check_pair(Potential (&members)[2],
   output.check_statistics(ensemble, standalone, tolerance);
 }
 
-template <typename T, typename Potential, typename Ensemble>
+template <typename T, typename List, typename Potential, typename Ensemble>
 void check_spin_pair(Potential (&members)[2], Ensemble& ensemble) {
   const auto frame = virtual_frame<T>();
   PairOutput<T> output;
   output.template check<true>(members, ensemble, epsilon<T>, frame.coord,
                               frame.spin, frame.types, frame.box);
+  NeighborRows rows(full_neighbors(frame.types.size()));
+  auto list = rows.view<List>();
+  SCOPED_TRACE("external neighbor list");
+  output.template check<true>(members, ensemble, epsilon<T>, frame.coord,
+                              frame.spin, frame.types, std::vector<T>{}, 0,
+                              list, 0);
 }
 
 inline constexpr const char* spin_models[] = {
     DP_TEST_MODELS "/deeppot_dpa_spin.pt2",
     DP_TEST_MODELS "/deeppot_dpa_spin_md1.pt2"};
 
-template <typename Potential, typename Ensemble>
+template <typename Potential, typename Ensemble, typename List>
 void check_spin_ensemble() {
   const std::vector<std::string> paths = {spin_models[0], spin_models[1]};
   Potential members[2] = {Potential(paths[0]), Potential(paths[1])};
   Ensemble ensemble(paths);
   check_members(members, ensemble);
-  check_spin_pair<double>(members, ensemble);
-  check_spin_pair<float>(members, ensemble);
+  check_spin_pair<double, List>(members, ensemble);
+  check_spin_pair<float, List>(members, ensemble);
 }
 
 }  // namespace deepmd_test

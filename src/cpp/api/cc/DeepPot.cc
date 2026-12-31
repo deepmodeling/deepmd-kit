@@ -404,6 +404,8 @@ void DeepPot::compute_canonical_graph_gpu(
       stream, step);
 }
 
+bool DeepPot::uses_fp32_fparam() const { return model().uses_fp32_fparam(); }
+
 bool DeepPot::uses_fp32_edge_vectors() const {
   return model().uses_fp32_edge_vectors();
 }

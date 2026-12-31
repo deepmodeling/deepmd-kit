@@ -156,6 +156,10 @@ class PotentialModel final : public EnergyModel<DeepPotBackend> {
    * @brief Whether the loaded graph artifact consumes FP32 edge vectors.
    */
   bool uses_fp32_edge_vectors() const override;
+  bool uses_fp32_fparam() const override {
+    return session_.dfparam > 0 &&
+           session_.program.coord_dtype() == torch::kFloat32;
+  }
   DP_CanonicalSlab canonical_slab() const noexcept override {
     return session_.program.slab;
   }
@@ -194,20 +198,20 @@ class PotentialModel final : public EnergyModel<DeepPotBackend> {
   template <typename T>
   void compute_frame(FrameResults<T> output, const FrameInputs<T>& input);
 
-  // Graph programs share the topology and condition prefix. A distributed
-  // message-passing program also reads the host communication tensors.
+  // Long-range inputs follow the graph and its frame conditions.
   template <typename Graph>
-  EnergyOutputs run_model_graph(const Graph& graph,
-                                const GraphConditions& conditions,
-                                const torch::Tensor& coord,
-                                const std::vector<double>& box,
-                                const std::vector<at::Tensor>& comm = {});
+  std::vector<at::Tensor> model_graph_inputs(const Graph& graph,
+                                             const GraphConditions& conditions,
+                                             const torch::Tensor& coord,
+                                             const std::vector<double>& box);
 
-  // Whole-frame models constrain the cell and the partition of the frame.
-  void check_frame_domain(const std::vector<double>& box,
-                          const std::vector<int>& types,
-                          int ghosts = 0,
-                          int ranks = 1) const;
+  // Validate the frame and supply a cell only to long-range
+  // programs.
+  template <typename T>
+  std::vector<double> prepare_frame_domain(const std::vector<T>& box,
+                                           const std::vector<int>& types,
+                                           int ghosts = 0,
+                                           int ranks = 1) const;
 };
 
 }  // namespace deepmd::runtime

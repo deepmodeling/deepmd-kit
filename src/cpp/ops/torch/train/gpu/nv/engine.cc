@@ -201,16 +201,19 @@ class Execution {
       saved.rewind(0);
       p.retain_edges(retain);
       p.allocate(scratch, saved, limit, sweep.peak());
-      if (retain && !can_retain(b.device.index(), scratch.peak())) {
+      const auto& offsets = p.workspace_offsets();
+      const size_t workspace = suspend ? offsets.size() - 2 : 0;
+      // The CSR sort shares one block with the sweep, not the entire arena.
+      const Index shared = offsets[workspace + 1] - offsets[workspace];
+      const Index extra = std::max<Index>(0, sort - shared);
+      if (retain && !can_retain(b.device.index(), scratch.peak() + extra)) {
         return false;
       }
-      const auto& offsets = p.workspace_offsets();
       std::vector<char*> bases;
-      const size_t workspace = suspend ? offsets.size() - 2 : 0;
       for (size_t i = 1; i < offsets.size(); ++i) {
         const Index bytes = offsets[i] - offsets[i - 1];
         scratch_.push_back(
-            b.allocate(i - 1 == workspace ? std::max(bytes, sort) : bytes));
+            b.allocate(bytes + (i - 1 == workspace ? extra : 0)));
         bases.push_back(reinterpret_cast<char*>(scratch_.back().data_ptr()));
       }
       // Gradients survive the sweep. Allocating them last lets the allocator

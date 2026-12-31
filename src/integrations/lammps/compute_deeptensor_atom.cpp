@@ -10,6 +10,7 @@
 #include "error.h"
 #include "force.h"
 #include "memory.h"
+#include "model_deviation.h"
 #include "model_frame.h"
 #include "neigh_request.h"
 #include "neighbor.h"
@@ -65,6 +66,7 @@ ComputeDeeptensorAtom::ComputeDeeptensorAtom(LAMMPS* lmp, int narg, char** arg)
   } catch (const deepmd_compat::deepmd_exception& e) {
     error->one(FLERR, e.what());
   }
+  input_path = ModelDeviation::resolve_input_path(lmp, arg[3]);
   peratom_flag = 1;
   size_peratom_cols = model.output_dim();
 }

@@ -15,12 +15,10 @@ namespace deepmd::long_range::training {
 struct Jet {
   at::Tensor v, d;
 
-  void add_(const Jet& other) const {
-    v.add_(other.v);
-    if (d.defined()) {
-      d.add_(other.d);
-    }
-  }
+  void check(const at::Tensor& like,
+             at::IntArrayRef shape,
+             bool tangent,
+             const char* name) const;
 };
 
 struct FieldBatch {
@@ -36,6 +34,8 @@ struct FieldBatch {
   at::Tensor force_seed, virial_seed;
   // Optional accumulation targets, initialized to zero once per sweep.
   at::Tensor force, virial, coefficient_grad;
+
+  void check_sources(const Jet& x, const Jet* primal) const;
 };
 
 // A geometry-bound symmetric map. Each application returns (A v, A d + A' v)
@@ -57,7 +57,8 @@ void check_tensor(const at::Tensor& tensor,
 std::unique_ptr<Field> prepare_field(FieldBatch& batch,
                                      at::TensorList geometry,
                                      at::IntArrayRef config);
-std::unique_ptr<Field> direct_field(const FieldBatch& batch);
+std::unique_ptr<Field> direct_field(const FieldBatch& batch,
+                                    std::unique_ptr<Field> lattice = {});
 std::unique_ptr<Field> reciprocal_field(const FieldBatch& batch);
 std::unique_ptr<Field> mesh_field(const FieldBatch& batch);
 

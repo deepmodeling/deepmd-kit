@@ -126,7 +126,8 @@ typedef struct DP_HaloExchange {
   const int* d_sendlist;
   /** Nonzero identity of an immutable border plan within this partition.
    * Advance on every rank at each rebuild, including changes to the device,
-   * domain or plan producer that reuse storage. Zero disables caching. */
+   * domain or plan producer that reuse storage. The values may differ across
+   * ranks. Zero disables caching and forces a collective plan to rebuild. */
   uint64_t plan_generation;
   /** Optional device mask of shape ``(nall_nodes)``. A nonzero ghost entry
    * denotes a possible source before the next rebuild, including the neighbor

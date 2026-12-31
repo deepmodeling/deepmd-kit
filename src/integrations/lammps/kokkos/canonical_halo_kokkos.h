@@ -38,7 +38,16 @@ struct CanonicalRequirements {
 // The partition selects storage before materializing the edge list. Only
 // collective plans with a common stream can consume folded force fields.
 struct CanonicalDomain {
-  const DP_HaloExchange* halo = nullptr;
+  // Each plan spans one border generation. A fixed layout may still have
+  // speculative storage until all ranks cover their candidate bounds.
+  struct Plan {
+    DP_HaloExchange exchange = {};
+    bool streams = false;
+    bool fixed = false;
+    bool covered = false;
+  };
+
+  Plan* plan = nullptr;
   bool fixed_storage = false;
   bool fold = false;
   bool retry = false;
@@ -64,10 +73,10 @@ struct CanonicalDomain {
                    const CompactCanonicalGraphKokkos<DeviceType>& graph,
                    bool atomic_virial) const {
     const bool exchange =
-        halo && (fold || model.canonical_graph_requires_halo());
+        plan && (fold || model.canonical_graph_requires_halo());
     const bool source =
         atomic_virial || model.canonical_graph_requires_source_csr();
-    return {exchange ? halo : nullptr,
+    return {exchange ? &plan->exchange : nullptr,
             source ? graph.d_source_row_ptr.data() : nullptr,
             source ? graph.d_source_order.data() : nullptr};
   }
@@ -84,7 +93,7 @@ class CompactCanonicalHalo {
  public:
   // A collective change of model settings ends the fixed layout even if
   // the next evaluation reuses the physical neighbor list.
-  void invalidate() { halo.plan_generation = 0; }
+  void invalidate() { plan_.exchange.plan_generation = 0; }
 
   // A local model can reuse the brick swaps solely to return force rows.
   // A per-atom virial needs the physical ghost suffix for LAMMPS reverse.
@@ -117,15 +126,15 @@ class CompactCanonicalHalo {
           "This model needs Kokkos brick communication to exchange ghost "
           "features. Use comm_style brick with Kokkos enabled.");
     }
-    if (nodes.refreshed || !halo.plan_generation) {
-      rebuild(*brick, list, nodes, lmp->atom->nlocal, group,
+    if (nodes.refreshed || !plan_.exchange.plan_generation) {
+      rebuild(*brick, list, graph, lmp->atom->nlocal, group,
               nodes.unique_sources ? lmp->world : MPI_COMM_NULL, stream);
     }
 
     CanonicalDomain domain;
-    domain.halo = &halo;
-    domain.fixed_storage = stream && (!model.long_range || streams);
-    const bool shared = eligible && stream && streams;
+    domain.plan = &plan_;
+    domain.fixed_storage = stream && (!model.long_range || plan_.streams);
+    const bool shared = eligible && plan_.streams;
     domain.fold = shared && !atomic_virial;
     // The edge extent remains stable across intermittent atomic tallies.
     domain.retry = Graph::retry_supported && shared &&
@@ -257,11 +266,12 @@ class CompactCanonicalHalo {
 
   void rebuild(CommKokkos& comm,
                const NeighListKokkos<DeviceType>& list,
-               const CanonicalNodesKokkos<DeviceType>& nodes,
+               const Graph& graph,
                int nlocal,
                MPI_Comm group,
                MPI_Comm images,
                bool has_stream) {
+    const auto& nodes = graph.nodes;
     const auto plan = KokkosBrickPlan::read(comm);
     const auto total = snapshot(plan);
     if (static_cast<std::int64_t>(d_sendlist.extent(0)) < total) {
@@ -280,17 +290,20 @@ class CompactCanonicalHalo {
     } else {
       gather(plan.lists);
     }
-    // Ranks without any nodes skip model evaluation. Every rank still joins
-    // border reconstruction, so they agree here to use ordinary point-to-point
-    // swaps on such a partition. A ghost-only rank can forward rows as usual.
-    int ready[] = {nodes.total > 0, has_stream};
+    // A rank without nodes can skip inference, so the partition uses
+    // point-to-point swaps. A ghost-only rank can still forward rows.
+    // Skipping SDK preparation also requires every rank to retain its
+    // layout, independently of its choice of local fill and storage.
+    int collective = 0;
+    plan_ = {};
     if (group != MPI_COMM_NULL) {
-      MPI_Allreduce(MPI_IN_PLACE, ready, 2, MPI_INT, MPI_MIN, group);
-    } else {
-      ready[0] = 0;
+      int ready[] = {nodes.total > 0, has_stream,
+                     graph.supports_fixed_extent(list)};
+      MPI_Allreduce(MPI_IN_PLACE, ready, 3, MPI_INT, MPI_MIN, group);
+      collective = ready[0];
+      plan_.streams = collective && ready[1];
+      plan_.fixed = plan_.streams && ready[2];
     }
-    const int collective = ready[0];
-    streams = collective && ready[1];
     if (collective) {
       const int* map = mapping ? nodes.d_loc2model.data() : nullptr;
       mark_candidates(list, nlocal, nodes.owned, nodes.total, map);
@@ -298,16 +311,16 @@ class CompactCanonicalHalo {
     // Replacing a builder must not reuse another plan's generation in
     // a still-live model. Only equality within a rank is significant.
     static std::atomic<std::uint64_t> generation{0};
-    halo = {plan.count,
-            sendproc.data(),
-            recvproc.data(),
-            sendnum.data(),
-            recvnum.data(),
-            firstrecv.data(),
-            d_sendlist.data(),
-            ++generation,
-            collective ? d_required.data() : nullptr,
-            collective};
+    plan_.exchange = {plan.count,
+                      sendproc.data(),
+                      recvproc.data(),
+                      sendnum.data(),
+                      recvnum.data(),
+                      firstrecv.data(),
+                      d_sendlist.data(),
+                      ++generation,
+                      collective ? d_required.data() : nullptr,
+                      collective};
   }
 
   // Every model node occupies its first physical receive position. Only the
@@ -364,8 +377,7 @@ class CompactCanonicalHalo {
   std::vector<int> host_rows;
   std::vector<int*> host_lists;
   Kokkos::View<int*, DeviceType> d_sendlist, d_required;
-  DP_HaloExchange halo = {};
-  bool streams = false;
+  CanonicalDomain::Plan plan_;
 };
 
 // A submission binds only metadata backed by this exact CSR and halo.
@@ -382,6 +394,7 @@ class CanonicalHaloBindings {
                         bool fixed)
 #ifdef DEEPMD_CANONICAL_BINDING
       : graph_(graph),
+        plan_(domain.plan),
         world_(world),
         validation_(this, vote)
 #endif
@@ -390,21 +403,20 @@ class CanonicalHaloBindings {
     if (row_bound) {
       bound_.emplace(graph.d_destination_row_ptr.data(), row_bound);
     }
-    const auto* halo = domain.halo;
-    if (!halo) {
+    if (!plan_) {
       return;
     }
+    const auto* halo = &plan_->exchange;
     if (halo->d_required && graph.nodes.owned > 0) {
       interior_.emplace(halo->d_required, graph.nodes.owned);
     }
-    if (domain.fixed_storage && halo->collective && graph.fixed_extent &&
-        fixed) {
+    if (plan_->fixed && fixed) {
       epoch_.emplace(halo, halo->plan_generation);
     }
     if (domain.fold) {
       fold_.emplace(halo, true);
     }
-    if (domain.retry) {
+    if (domain.retry && !plan_->covered) {
       retry_.emplace(halo, &validation_);
     }
 #endif
@@ -415,6 +427,7 @@ class CanonicalHaloBindings {
     if (retry_ && validation_.overflow()) {
       epoch_.reset();
       graph_.retry(true);
+      plan_->covered = plan_->fixed;
       validation_.repeat();
       return true;
     }
@@ -426,12 +439,19 @@ class CanonicalHaloBindings {
 #ifdef DEEPMD_CANONICAL_BINDING
   static bool vote(void* context, bool complete) {
     auto& self = *static_cast<CanonicalHaloBindings*>(context);
-    int overflow = self.graph_.overflow(complete);
-    MPI_Allreduce(MPI_IN_PLACE, &overflow, 1, MPI_INT, MPI_LOR, self.world_);
-    return overflow != 0;
+    // Combine the capacity proof with validation. Once every fixed
+    // extent covers its candidate bound the remaining steps can omit
+    // this vote without changing the captured force layout.
+    auto& graph = self.graph_;
+    int status[] = {graph.overflow(complete),
+                    graph.edge_storage < graph.nodes.candidates.total};
+    MPI_Allreduce(MPI_IN_PLACE, status, 2, MPI_INT, MPI_LOR, self.world_);
+    self.plan_->covered = self.plan_->fixed && !status[1];
+    return status[0] != 0;
   }
 
   Graph& graph_;
+  CanonicalDomain::Plan* plan_;
   MPI_Comm world_;
   deepmd::CanonicalRetry validation_;
   std::optional<deepmd::CanonicalRowBound> bound_;

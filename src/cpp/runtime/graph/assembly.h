@@ -218,9 +218,8 @@ inline bool pair_kept(const int* keep_table,
   if (keep_table == nullptr) {
     return true;
   }
-  const std::int64_t source_type =
-      std::max<std::int64_t>(atype[source_node], 0);
-  const std::int64_t center_type = std::max<std::int64_t>(atype[center], 0);
+  const auto source_type = atype[source_node] < 0 ? ntypes : atype[source_node];
+  const auto center_type = atype[center] < 0 ? ntypes : atype[center];
   return keep_table[center_type * (ntypes + 1) + source_type] != 0;
 }
 

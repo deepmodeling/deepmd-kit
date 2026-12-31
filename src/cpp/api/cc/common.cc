@@ -237,19 +237,41 @@ void deepmd::remap_comm_sendlist(std::vector<std::vector<int>>& new_sendlist,
                                  std::vector<int>& new_recvnum,
                                  const InputNlist& lmp_list,
                                  const std::vector<int>& fwd_map) {
-  int nswap = lmp_list.nswap;
+  const int nswap = lmp_list.nswap;
+  if (nswap < 0 || (nswap && (!lmp_list.sendnum || !lmp_list.recvnum ||
+                              !lmp_list.firstrecv || !lmp_list.sendlist))) {
+    throw deepmd_exception(
+        "Expected a nonnegative swap count and complete communication arrays.");
+  }
   new_sendlist.resize(nswap);
   new_sendnum.resize(nswap);
   new_recvnum.resize(nswap);
 
   for (int s = 0; s < nswap; ++s) {
-    int orig_sendnum = lmp_list.sendnum[s];
+    const int orig_sendnum = lmp_list.sendnum[s];
+    const int orig_recvnum = lmp_list.recvnum[s];
+    const int firstrecv = lmp_list.firstrecv[s];
+    if (orig_sendnum < 0 || orig_recvnum < 0 ||
+        (orig_sendnum && !lmp_list.sendlist[s])) {
+      throw deepmd_exception(
+          "Expected nonnegative swap counts and a row for each nonempty send.");
+    }
+    if (orig_recvnum &&
+        (firstrecv < 0 ||
+         static_cast<std::size_t>(firstrecv) > fwd_map.size() ||
+         static_cast<std::size_t>(orig_recvnum) > fwd_map.size() - firstrecv)) {
+      throw deepmd_exception("Receive interval exceeds the atom map.");
+    }
     new_sendlist[s].clear();
     new_sendlist[s].reserve(orig_sendnum);
 
     for (int k = 0; k < orig_sendnum; ++k) {
-      int orig_idx = lmp_list.sendlist[s][k];
-      int real_idx = fwd_map[orig_idx];
+      const int orig_idx = lmp_list.sendlist[s][k];
+      if (orig_idx < 0 ||
+          static_cast<std::size_t>(orig_idx) >= fwd_map.size()) {
+        throw deepmd_exception("Send index is outside the atom map.");
+      }
+      const int real_idx = fwd_map[orig_idx];
       if (real_idx >= 0) {
         new_sendlist[s].push_back(real_idx);
       }
@@ -258,12 +280,9 @@ void deepmd::remap_comm_sendlist(std::vector<std::vector<int>>& new_sendlist,
 
     // Independently compute recvnum using firstrecv range.
     // In MPI, sendnum and recvnum are independent per process.
-    int firstrecv = lmp_list.firstrecv[s];
-    int orig_recvnum = lmp_list.recvnum[s];
     int recv_count = 0;
     for (int k = 0; k < orig_recvnum; ++k) {
-      int orig_idx = firstrecv + k;
-      if (fwd_map[orig_idx] >= 0) {
+      if (fwd_map[static_cast<std::size_t>(firstrecv) + k] >= 0) {
         ++recv_count;
       }
     }
@@ -293,7 +312,7 @@ void deepmd::NeighborListData::copy_from_nlist(const InputNlist& inlist,
     auto& row = jlist[i];
     row.resize(inlist.numneigh[i]);
     for (std::size_t k = 0; k < row.size(); ++k) {
-      row[k] = inlist.firstneigh[i][k] & inlist.mask;
+      row[k] = InputNlist::decode(inlist.firstneigh[i][k], inlist.mask);
     }
   }
 }

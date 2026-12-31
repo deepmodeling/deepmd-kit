@@ -71,17 +71,22 @@ def test_partition_border_on_empty_and_ghost_only_ranks(
     mask = torch.zeros(nodes, dtype=torch.int32, device=device)
     rows = torch.full((nodes, 513), float(rank), device=device)
     payload = torch.arange((count - 1) * 513, device=device).view(-1, 513)
+    # Every reverse row and component is distinct and exactly representable.
+    adjoint = payload + 1
+    returned_force = adjoint[:, :3]
     cotangent = torch.zeros_like(rows)
     expected_gradient = torch.zeros_like(rows)
     force = torch.zeros((nodes, 3), dtype=torch.float64, device=device)
     if rank == 0:
         rows[1:] = payload
-        expected_gradient[1:] = 1
+        expected_gradient[1:] = adjoint
         force[1:] = 2**-31
     if rank == 2:
         mask[1:] = 1
-        cotangent[1:] = 1
-        force[1:] = 1
+        # Row zero was never overwritten and keeps its local derivative.
+        cotangent[0] = expected_gradient[0] = -1
+        cotangent[1:] = adjoint
+        force[1:] = returned_force
     rows.requires_grad_(True)
     ops = torch.ops.deepmd
 
@@ -100,7 +105,9 @@ def test_partition_border_on_empty_and_ghost_only_ranks(
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
         torch.testing.assert_close(gradient, expected_gradient * scale, rtol=0, atol=0)
         if rank == 0:
-            torch.testing.assert_close(folded[1:], scale + force[1:], rtol=0, atol=0)
+            torch.testing.assert_close(
+                folded[1:], scale * returned_force + force[1:], rtol=0, atol=0
+            )
         if device.type == "cuda":
             torch.cuda.synchronize(device)
 
@@ -135,8 +142,9 @@ def test_partition_border_on_empty_and_ghost_only_ranks(
                     if rank == 0:
                         rows.detach()[1:] = payload * scale
                     if rank == 2:
-                        cotangent[1:] = scale
-                        force[1:] = scale
+                        cotangent[0] = -scale
+                        cotangent[1:] = adjoint * scale
+                        force[1:] = returned_force * scale
                     graph.replay()
                     check(outputs, scale)
                 graph.reset()

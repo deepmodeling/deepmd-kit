@@ -39,6 +39,13 @@ TEST(TestEwald, cpu) {
   EXPECT_LT(fabs(ener - expected_e), 1e-10);
   deepmd_test::expect_components(force, expected_f, 1e-10, 3);
   deepmd_test::expect_components(virial, expected_v, 1e-10, 9);
+
+  auto positions = coord;
+  auto charges = charge;
+  ewald_recp(ener, positions, charges, positions, charges, region, eparam);
+  EXPECT_NEAR(ener, expected_e, 1e-10);
+  deepmd_test::expect_components(positions, expected_f, 1e-10, 3);
+  deepmd_test::expect_components(charges, expected_v, 1e-10, 9);
 }
 
 template <class T>

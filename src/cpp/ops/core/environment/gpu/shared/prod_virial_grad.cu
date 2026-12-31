@@ -10,19 +10,21 @@ __global__ void virial_grad_wrt_neighbors(T* grad_net,
                                           const T* env_deriv,
                                           const T* rij,
                                           const int* nlist,
-                                          int nloc,
-                                          int nnei) {
+                                          int_64 count) {
   __shared__ T frame_grad[9];
-  if (threadIdx.x < 9 && threadIdx.y == 0) {
+  if (threadIdx.x < 9) {
     frame_grad[threadIdx.x] = grad[threadIdx.x];
   }
   __syncthreads();
-  const int_64 row = blockIdx.x * blockDim.x + threadIdx.x;
-  const int_64 slot = row * nnei + blockIdx.y;
-  if (row >= nloc || nlist[slot] < 0) {
+  const int_64 a = int_64(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (a >= count) {
     return;
   }
-  const int_64 a = slot * Components + threadIdx.y;
+  const int_64 slot = a / Components;
+  if (nlist[slot] < 0) {
+    grad_net[a] = 0;
+    return;
+  }
   T value = 0;
   for (int d = 0; d < 9; ++d) {
     const T product = rij[slot * 3 + d % 3] * env_deriv[a * 3 + d / 3];
@@ -41,19 +43,12 @@ void assemble_virial_grad(FPTYPE* grad_net,
                           const int nnei) {
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
-  const int ndescrpt = nnei * Components;
-  const size_t output_size =
-      sizeof(FPTYPE) * static_cast<size_t>(nloc) * ndescrpt;
-  if (output_size == 0) {
+  const int_64 count = int_64(nloc) * nnei * Components;
+  if (count == 0) {
     return;
   }
-  DPErrcheck(gpuMemset(grad_net, 0, output_size));
-  constexpr int LEN = 128;
-  const int nblock = (nloc + LEN - 1) / LEN;
-  dim3 block_grid(nblock, nnei);
-  dim3 thread_grid(LEN, Components);
-  virial_grad_wrt_neighbors<Components><<<block_grid, thread_grid>>>(
-      grad_net, grad, env_deriv, rij, nlist, nloc, nnei);
+  virial_grad_wrt_neighbors<Components><<<(count + TPB - 1) / TPB, TPB>>>(
+      grad_net, grad, env_deriv, rij, nlist, count);
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
 }

@@ -39,13 +39,34 @@ __device__ __forceinline__ acc_t compact_entry_weight(const scalar_t* kb,
   return weight;
 }
 
+// The RMS competition head consumes only output degree zero.
+template <int L, int RANK, typename scalar_t, typename acc_t>
+__device__ __forceinline__ acc_t
+mix_order_zero(const acc_t* xl, const scalar_t* kb, const acc_t* cbv, int o) {
+  constexpr int NS0 = L + 1;
+  using Layout = CompactKernelIndex<L, RANK>;
+  constexpr bool folded = RANK == 1;
+  acc_t acc = acc_t(0);
+#pragma unroll
+  for (int i = 0; i < NS0; ++i) {
+    const int column = Layout::column0(i, o);
+    const acc_t weight =
+        folded ? (acc_t)kb[column]
+               : compact_entry_weight<scalar_t, RANK>(kb, column, cbv);
+    acc += weight * xl[i];
+  }
+  if (folded) {
+    acc *= cbv[0];
+  }
+  return acc;
+}
+
 // Degree mixing of one channel lane over the reduced rows of the m-major
 // layout: row ``r`` of ``out`` receives the mixed row ``r``.
 //
-// ``ADD`` selects accumulation onto the target (the paired forward's two output
-// surfaces) over assignment (the single-output kernels); ``stride`` places the
-// rows, which is the focus stride of a focus-major surface and one for a
-// compact row array.
+// The paired traversal adds cotangent contributions in accumulator precision.
+// Forward activations round to the working type before either the resident
+// tile or the focus-major tensor feeds the next projection.
 //
 // In rank one the basis is independent of the slot and factors out
 // of the degree contraction.
@@ -65,22 +86,11 @@ __device__ __forceinline__ void degree_mix_rows(const acc_t* __restrict__ xl,
   constexpr bool folded = RANK == 1;
 #pragma unroll
   for (int o = 0; o < NS0; ++o) {
-    acc_t acc = acc_t(0);
-#pragma unroll
-    for (int i = 0; i < NS0; ++i) {
-      const int column = Layout::column0(i, o);
-      const acc_t weight =
-          folded ? (acc_t)kb[column]
-                 : compact_entry_weight<scalar_t, RANK>(kb, column, cbv);
-      acc += weight * xl[i];
-    }
-    if (folded) {
-      acc *= cbv[0];
-    }
+    const acc_t acc = mix_order_zero<L, RANK>(xl, kb, cbv, o);
     if constexpr (ADD) {
       out[o * stride] += acc;
     } else {
-      out[o * stride] = (value_t)acc;
+      out[o * stride] = (scalar_t)acc;
     }
   }
 #pragma unroll
@@ -104,14 +114,13 @@ __device__ __forceinline__ void degree_mix_rows(const acc_t* __restrict__ xl,
       out[(NS0 + o) * stride] += an;
       out[(NS0 + L + o) * stride] += aq;
     } else {
-      out[(NS0 + o) * stride] = (value_t)an;
-      out[(NS0 + L + o) * stride] = (value_t)aq;
+      out[(NS0 + o) * stride] = (scalar_t)an;
+      out[(NS0 + L + o) * stride] = (scalar_t)aq;
     }
   }
 }
 
-// Store one rotated channel in either a register-precision tile or a
-// working-precision focus-major tensor.
+// Store one rotated channel in the resident tile or focus-major tensor.
 template <int L, int RANK, typename acc_t, typename scalar_t, typename value_t>
 __device__ __forceinline__ void mix_lane(const acc_t* xl,
                                          const scalar_t* kc,
@@ -126,13 +135,13 @@ __device__ __forceinline__ void mix_lane(const acc_t* xl,
     const scalar_t* rad = kc + edge * (int64_t)NS0 * c_wide + c;
 #pragma unroll
     for (int o = 0; o < NS0; ++o) {
-      ub[o * cf] = (value_t)(xl[o] * (acc_t)rad[o * (int64_t)c_wide]);
+      ub[o * cf] = (scalar_t)(xl[o] * (acc_t)rad[o * (int64_t)c_wide]);
     }
 #pragma unroll
     for (int o = 0; o < L; ++o) {
       const acc_t r = (acc_t)rad[(o + 1) * (int64_t)c_wide];
-      ub[(NS0 + o) * cf] = (value_t)(xl[NS0 + o] * r);
-      ub[(NS0 + L + o) * cf] = (value_t)(xl[NS0 + L + o] * r);
+      ub[(NS0 + o) * cf] = (scalar_t)(xl[NS0 + o] * r);
+      ub[(NS0 + L + o) * cf] = (scalar_t)(xl[NS0 + L + o] * r);
     }
   } else {
     acc_t cbv[RANK];

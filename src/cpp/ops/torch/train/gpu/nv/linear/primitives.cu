@@ -276,6 +276,7 @@ Var Program::sigmoid(Var x) { return point<Op::Sigmoid>(*this, x); }
 Var Program::tanh(Var x) { return point<Op::Tanh>(*this, x); }
 Var Program::silu(Var x) { return point<Op::Silu>(*this, x); }
 Var Program::swiglu(Var x, bool right_gate) {
+  require(x->width % 2 == 0, "SwiGLU requires two equal channel panels");
   return right_gate ? point<Op::RightGate>(*this, x)
                     : point<Op::LeftGate>(*this, x);
 }
@@ -283,12 +284,12 @@ Var Program::scale(Var x, float factor) {
   return point<Op::Scale>(*this, x, nullptr, factor);
 }
 Var Program::mul(Var x, Var y) { return point<Op::Multiply>(*this, x, y); }
-// An affine projection passes its input cotangent through unchanged. Its
-// last consumer writes that cotangent over the biased projection.
+// The affine map leaves the input cotangent unchanged. Its consumer
+// determines whether the biased value can share storage with that cotangent.
 Var Program::add_bias(Var x, Var bias) {
-  require(bias->rows == 1 && bias->width == x->width,
-          "Invalid projection bias");
-  consume(x);
+  require(x->storage == Storage::Temporary && bias->rows == 1 &&
+              bias->width == x->width,
+          "Expected a temporary projection and a matching row bias");
   step(x, [=](Run r) {
     dispatch(r, [&](auto value, auto reverse) {
       using S = decltype(value);

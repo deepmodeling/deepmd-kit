@@ -5,11 +5,7 @@ import os
 import platform
 from ctypes import (
     CDLL,
-    RTLD_GLOBAL,
     c_char_p,
-)
-from importlib import (
-    metadata,
 )
 from pathlib import (
     Path,
@@ -20,6 +16,7 @@ import torch
 from deepmd.build_info import (
     GLOBAL_CONFIG,
     SHARED_LIB_DIR,
+    load_mpi_library,
 )
 from deepmd.execution.runtime import (
     TORCH_VERSION,
@@ -96,8 +93,7 @@ def _load_operator_library() -> bool:
             _verify_loaded_library(module_file)
         return True
 
-    if GLOBAL_CONFIG.get("cibuildwheel") == "1" and system in ("Linux", "Darwin"):
-        _load_mpi_library(system)
+    load_mpi_library(system)
     try:
         torch.ops.load_library(module_file)
     except OSError as error:
@@ -106,19 +102,6 @@ def _load_operator_library() -> bool:
             "Check that the dynamic loader can find the required libraries."
         ) from error
     return True
-
-
-def _load_mpi_library(system: str) -> None:
-    """Preload the MPI dependency of a repaired wheel before loading operators."""
-    pattern = "libmpi.so.*" if system == "Linux" else "libmpi.*.dylib"
-    files = metadata.files("mpich") or ()
-    library = next((entry for entry in files if entry.match(pattern)), None)
-    if library is None:
-        raise RuntimeError(
-            f"Could not find {pattern} in the installed mpich package. "
-            f"Install an MPICH build for {system}."
-        )
-    CDLL(library.locate(), mode=RTLD_GLOBAL)
 
 
 ENABLE_CUSTOMIZED_OP = _load_operator_library()

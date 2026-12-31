@@ -13,8 +13,10 @@
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda/atomic>
+#include <optional>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "dispatch/gpu/nv/hw_dispatch.cuh"
@@ -226,8 +228,14 @@ __global__ void remap_pairs_kernel(const IndexT* __restrict__ pair_index,
   }
 }
 
-std::tuple<at::Tensor, at::Tensor> dedup_pairs_fallback(
-    const at::Tensor& pair_index) {
+// Compact tables and any contiguous input copies expire before a wide
+// sort allocates its per-edge keys and inverse indices. Only a capacity
+// miss returns nullopt. Invalid input still raises at the point of detection.
+using Pairs = std::tuple<at::Tensor, at::Tensor>;
+using StatePairs =
+    std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>;
+
+Pairs dedup_pairs_fallback(const at::Tensor& pair_index) {
   at::Tensor pair_i64 = (pair_index.scalar_type() == at::kLong)
                             ? pair_index
                             : pair_index.to(at::kLong);
@@ -236,17 +244,14 @@ std::tuple<at::Tensor, at::Tensor> dedup_pairs_fallback(
   return std::make_tuple(std::get<0>(res), std::get<1>(res));
 }
 
-std::tuple<at::Tensor, at::Tensor> dedup_pairs_cuda(
-    const at::Tensor& pair_index, int64_t table_size) {
-  TORCH_CHECK(pair_index.is_cuda(),
-              "dedup_pairs expects a CUDA tensor for pair_index");
+std::optional<Pairs> compact_pairs(const at::Tensor& pair_index,
+                                   int64_t table_size) {
   TORCH_CHECK(pair_index.dim() == 1,
               "dedup_pairs expects 1D pair_index, got dim=", pair_index.dim());
   TORCH_CHECK(
       at::isIntegralType(pair_index.scalar_type(), /*includeBool=*/false),
       "dedup_pairs expects an integer tensor for pair_index");
 
-  c10::cuda::CUDAGuard device_guard(pair_index.device());
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   auto i64_opts = pair_index.options().dtype(at::kLong);
   const int64_t E = pair_index.size(0);
@@ -258,7 +263,7 @@ std::tuple<at::Tensor, at::Tensor> dedup_pairs_cuda(
 
   const int64_t eff_table = (table_size > 0) ? table_size : kMaxDenseTable;
   if (eff_table > kMaxDenseTable) {
-    return dedup_pairs_fallback(pair_index);
+    return std::nullopt;
   }
 
   auto i32_opts = pair_index.options().dtype(at::kInt);
@@ -299,9 +304,19 @@ std::tuple<at::Tensor, at::Tensor> dedup_pairs_cuda(
   C10_CUDA_CHECK(cudaStreamSynchronize(stream));
 
   if (host_header[0] != 0) {
-    return dedup_pairs_fallback(pair_index);
+    return std::nullopt;
   }
   return std::make_tuple(u_pair_buf.narrow(0, 0, host_header[1]), edge_uid);
+}
+
+Pairs dedup_pairs_cuda(const at::Tensor& pair_index, int64_t table_size) {
+  TORCH_CHECK(pair_index.is_cuda(),
+              "dedup_pairs expects a CUDA tensor for pair_index");
+  c10::cuda::CUDAGuard device_guard(pair_index.device());
+  if (auto result = compact_pairs(pair_index, table_size)) {
+    return std::move(*result);
+  }
+  return dedup_pairs_fallback(pair_index);
 }
 
 // The Python model validates the narrower embedding ranges in
@@ -621,11 +636,10 @@ __global__ void scatter_sorted_keys_ht_kernel(
   }
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-dedup_keys_fallback(const at::Tensor& node_frame,
-                    const at::Tensor& dst,
-                    const at::Tensor& pair_index,
-                    const at::Tensor& charge_spin) {
+StatePairs dedup_keys_fallback(const at::Tensor& node_frame,
+                               const at::Tensor& dst,
+                               const at::Tensor& pair_index,
+                               const at::Tensor& charge_spin) {
   // The fallback uses a wider key for directed pairs and retains the
   // 16-bit multiplicity field in each frame state.
   at::Tensor q_int = charge_spin.select(1, 0).to(at::kLong);
@@ -665,12 +679,10 @@ dedup_keys_fallback(const at::Tensor& node_frame,
   return std::make_tuple(u_pair_idx, u_cs_idx, edge_uid, u_cs_vals, node_cs_id);
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-dedup_keys_cuda(const at::Tensor& node_frame,
-                const at::Tensor& dst,
-                const at::Tensor& pair_index,
-                const at::Tensor& charge_spin) {
-  TORCH_CHECK(pair_index.is_cuda(), "pair_index must be a CUDA tensor");
+std::optional<StatePairs> compact_state_pairs(const at::Tensor& node_frame,
+                                              const at::Tensor& dst,
+                                              const at::Tensor& pair_index,
+                                              const at::Tensor& charge_spin) {
   const auto dev_obj = pair_index.device();
   check_same_cuda_device(node_frame, dev_obj, "node_frame");
   check_same_cuda_device(dst, dev_obj, "dst");
@@ -687,7 +699,6 @@ dedup_keys_cuda(const at::Tensor& node_frame,
           at::isIntegralType(pair_index.scalar_type(), false),
       "dedup_keys expects integer tensors for node_frame, dst, pair_index");
 
-  c10::cuda::CUDAGuard device_guard(pair_index.device());
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   auto i64_opts = pair_index.options().dtype(at::kLong);
   auto cs_opts = charge_spin.options();
@@ -805,7 +816,7 @@ dedup_keys_cuda(const at::Tensor& node_frame,
               "] and integer multiplicity in [0, ", kCsMask,
               "] for pair indexing");
   if (host_hdr[0] != 0) {
-    return dedup_keys_fallback(node_frame, dst, pair_index, charge_spin);
+    return std::nullopt;
   }
 
   const int32_t k_cs = host_hdr[1];
@@ -843,6 +854,19 @@ dedup_keys_cuda(const at::Tensor& node_frame,
   return std::make_tuple(u_pair_buf.narrow(0, 0, u_cnt),
                          u_cs_buf.narrow(0, 0, u_cnt), edge_uid, u_cs_vals,
                          node_cs_id);
+}
+
+StatePairs dedup_keys_cuda(const at::Tensor& node_frame,
+                           const at::Tensor& dst,
+                           const at::Tensor& pair_index,
+                           const at::Tensor& charge_spin) {
+  TORCH_CHECK(pair_index.is_cuda(), "pair_index must be a CUDA tensor");
+  c10::cuda::CUDAGuard device_guard(pair_index.device());
+  if (auto result =
+          compact_state_pairs(node_frame, dst, pair_index, charge_spin)) {
+    return std::move(*result);
+  }
+  return dedup_keys_fallback(node_frame, dst, pair_index, charge_spin);
 }
 
 TORCH_LIBRARY_FRAGMENT(deepmd_train, m) {

@@ -373,6 +373,7 @@ class ReciprocalField final : public Field {
   }
 
   Jet apply(const Jet& x, const Jet* primal) override {
+    batch_.check_sources(x, primal);
     auto result = zeros_like(x);
     if (!x.v.numel() || !grid_.slots || !grid_.frames) {
       return result;

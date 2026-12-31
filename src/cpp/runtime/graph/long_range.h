@@ -3,6 +3,7 @@
 
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -27,8 +28,7 @@ inline std::vector<torch::Tensor> build_guard_pair_topology(
 }
 
 /**
- * @brief Build the all-pairs topology a long-range module of the graph lower
- * reads.
+ * @brief Build unordered pairs for a nonperiodic long-range graph.
  *
  * Each unordered pair appears once as ``[src, dst]`` with ``src < dst`` and
  * displacement ``r_src - r_dst``. Two masked guard pairs preserve the minimum
@@ -52,21 +52,31 @@ inline std::vector<torch::Tensor> build_all_pairs_topology(
     const int ntypes,
     const torch::ScalarType vec_dtype) {
   const std::int64_t node_count = coord.size(0);
-  const auto index_options =
-      torch::TensorOptions().dtype(torch::kInt64).device(coord.device());
-  const auto mask_options =
-      torch::TensorOptions().dtype(torch::kBool).device(coord.device());
-  const torch::Tensor index =
-      torch::triu_indices(node_count, node_count, 1, index_options);
-  const torch::Tensor vec = (coord.index_select(0, index.select(0, 0)) -
-                             coord.index_select(0, index.select(0, 1)))
-                                .to(vec_dtype);
-  const torch::Tensor mask =
-      apply_pair_mask(index, torch::ones({index.size(1)}, mask_options), atype,
-                      keep_table, ntypes);
-  const auto guard = build_guard_pair_topology(coord.device(), vec_dtype);
-  return {torch::cat({index, guard[0]}, 1), torch::cat({vec, guard[1]}),
-          torch::cat({mask, guard[2]})};
+  const auto count = node_count * (node_count - 1) / 2;
+  const auto options = coord.options();
+  auto index = torch::empty({2, count + 2}, options.dtype(torch::kInt64));
+  auto pairs = index.narrow(1, 0, count);
+  at::triu_indices_out(pairs, node_count, node_count, 1);
+  auto vec = torch::empty({count + 2, 3}, options.dtype(vec_dtype));
+  auto mask = torch::ones({count + 2}, options.dtype(torch::kBool));
+  // Bound the temporary coordinate gathers independently of frame size.
+  // Subtract in the original coordinate precision before converting vectors.
+  constexpr std::int64_t kPairsPerBlock = 1 << 20;
+  for (std::int64_t first = 0; first < count; first += kPairsPerBlock) {
+    const auto size = std::min(kPairsPerBlock, count - first);
+    const auto block = pairs.narrow(1, first, size);
+    auto delta = coord.index_select(0, block[0]);
+    delta.sub_(coord.index_select(0, block[1]));
+    vec.narrow(0, first, size).copy_(delta);
+    if (keep_table.defined()) {
+      auto valid = mask.narrow(0, first, size);
+      valid.copy_(apply_pair_mask(block, valid, atype, keep_table, ntypes));
+    }
+  }
+  index.narrow(1, count, 2).zero_();
+  vec.narrow(0, count, 2).zero_();
+  mask.narrow(0, count, 2).zero_();
+  return {index, vec, mask};
 }
 
 /**

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Sparse per-frame contact minima and distinct-bin order statistics.
+// Per-frame contact minima and distinct-bin order statistics.
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/library.h>
 
+#include <algorithm>
 #include <limits>
+#include <optional>
 
 namespace {
 
@@ -29,6 +31,7 @@ __device__ float square(float x) { return __fmul_rn(x, x); }
 __device__ double square(double x) { return __dmul_rn(x, x); }
 
 struct EdgeColumns {
+  static constexpr int64_t nframes = -1;
   const int64_t* center;
   const int64_t* neighbor;
   const int64_t* frame;
@@ -49,10 +52,12 @@ struct GraphColumns {
   const int64_t* type;
   const int64_t* frame;
   int64_t nodes;
+  int64_t nframes;
 
   __device__ Contact operator[](int64_t i) const {
     const auto a = dst[i], b = src[i];
     CUDA_KERNEL_ASSERT(a >= 0 && a < nodes && b >= 0 && b < nodes);
+    CUDA_KERNEL_ASSERT(nframes < 0 || (frame[a] >= 0 && frame[a] < nframes));
     return {type[a], type[b], frame[a]};
   }
 
@@ -98,6 +103,10 @@ __global__ void frame_minima(Keys keys,
     return;
   }
 
+  if (!owners) {
+    retain_minimum(minima + key.frame * stride * stride + pair, fabs(value));
+    return;
+  }
   // A slot stores an index into immutable input arrays. Comparing both
   // fields avoids assumptions about the range or density of frame ids.
   Word hash = static_cast<Word>(key.frame) * 0x9e3779b97f4a7c15ULL + pair;
@@ -123,7 +132,6 @@ __device__ void insert_contact(double* row,
                                double bin_scale) {
   for (int64_t j = 0; j < support; ++j) {
     const double prev = retain_minimum(row + j, value);
-    // PyTorch divides a CUDA tensor by a scalar via its reciprocal.
     if (isinf(prev) || floor(prev * bin_scale) == floor(value * bin_scale)) {
       return;
     }
@@ -134,23 +142,54 @@ __device__ void insert_contact(double* row,
 template <typename Keys>
 __global__ void merge_minima(Keys keys,
                              int64_t stride,
+                             Word slots,
                              const Word* owners,
                              const double* minima,
                              int64_t support,
                              double bin_scale,
                              double* contacts) {
   const Word slot = static_cast<Word>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const Word i = owners[slot];
-  if (i == ~0ULL) {
+  if (slot >= slots || isinf(minima[slot])) {
     return;
   }
-  const Contact key = keys[i];
-  const int64_t a = key.center, b = key.neighbor;
-  insert_contact(contacts + (a * stride + b) * support, support, minima[slot],
-                 bin_scale);
-  if (a != b) {
-    insert_contact(contacts + (b * stride + a) * support, support, minima[slot],
-                   bin_scale);
+  const auto pair =
+      owners ? keys[owners[slot]].pair(stride) : slot % (stride * stride);
+  insert_contact(contacts + pair * support, support, minima[slot], bin_scale);
+}
+
+// The batch contains one minimum per bin. Its value competes with only
+// the first saved slot of the same bin. Further distinct slots in that
+// bin survive rounding of a checkpoint until the merged row fills up.
+__global__ void merge_history(const double* history,
+                              const double* batch,
+                              int64_t stride,
+                              int64_t support,
+                              double bin_scale,
+                              double* result) {
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= stride * stride) {
+    return;
+  }
+  const Contact key{row / stride, row % stride, 0};
+  batch += key.pair(stride) * support;
+  history += row * support;
+  result += row * support;
+  int64_t saved = 0, fresh = 0;
+  for (int64_t j = 0; j < support; ++j) {
+    const double a = saved < support ? history[saved]
+                                     : std::numeric_limits<double>::infinity();
+    const double b = batch[fresh];
+    const bool same = floor(a * bin_scale) == floor(b * bin_scale);
+    result[j] = fmin(a, b);
+    if (same || a < b) {
+      ++saved;
+      // Equal copies represent one value even after a precision conversion.
+      while (saved < support && history[saved] == a) {
+        ++saved;
+      }
+    }
+    fresh += same || b < a;
   }
 }
 
@@ -190,36 +229,57 @@ at::Tensor record_minima(Keys keys,
               "K and bin_scale must be positive, got ", support, " and ",
               bin_scale, ".");
   c10::cuda::CUDAGuard guard(data.device());
-  auto result = contacts.clone();
-  if (n == 0) {
-    return result;
+  if (stride <= 1) {
+    return contacts.clone();
   }
   const auto stream = at::cuda::getCurrentCUDAStream();
   constexpr int threads = 256;
-  // A frame identifier comes from a single row of the supplied frame
-  // column. Its distinct count cannot exceed that column's length, even
-  // for sparse or unordered identifiers. Guard the product before forming it.
-  const auto pairs = stride * (stride - 1) / 2;
-  const auto entries =
-      pairs && frame_rows <= n / pairs ? frame_rows * pairs : n;
+  constexpr int64_t max_items =
+      static_cast<int64_t>(std::numeric_limits<int>::max()) * threads;
+  TORCH_CHECK(n <= max_items && start.numel() <= max_items,
+              "contact_record exceeds the CUDA grid size");
+  // Dense training frame IDs allow direct addressing when the table
+  // fits within the edge count. Otherwise hash at most one entry per
+  // unordered real pair and frame, even for sparse frame identifiers.
   int64_t slots = threads;
-  while (slots < 2 * entries) {
-    slots *= 2;
+  at::Tensor owners;
+  Word* ids = nullptr;
+  if (keys.nframes > 0 && keys.nframes <= n / start.numel()) {
+    slots = keys.nframes * start.numel();
+  } else {
+    const auto frames =
+        keys.nframes < 0 ? frame_rows : std::min(frame_rows, keys.nframes);
+    const auto pairs = stride * (stride - 1) / 2;
+    const auto entries = frames <= n / pairs ? frames * pairs : n;
+    while (slots < 2 * entries) {
+      slots *= 2;
+    }
+    TORCH_CHECK(slots <= max_items,
+                "contact_record exceeds the CUDA grid size");
+    owners = at::full({slots}, -1, data.options().dtype(at::kLong));
+    ids = reinterpret_cast<Word*>(owners.data_ptr<int64_t>());
   }
-  auto owners = at::full({slots}, -1, data.options().dtype(at::kLong));
-  auto minima = at::full({slots}, std::numeric_limits<double>::infinity(),
-                         data.options().dtype(at::kDouble));
-  auto* ids = reinterpret_cast<Word*>(owners.data_ptr<int64_t>());
-  const int blocks = (n + threads - 1) / threads;
+  // Both reduction stages start with infinite upper bounds.
+  auto workspace = at::full({slots + contacts.numel()},
+                            std::numeric_limits<double>::infinity(),
+                            data.options().dtype(at::kDouble));
+  auto* minima = workspace.data_ptr<double>();
+  auto* batch = minima + slots;
+  const int blocks = std::max<int64_t>(1, (n + threads - 1) / threads);
   AT_DISPATCH_FLOATING_TYPES(data.scalar_type(), "contact_record", [&] {
     frame_minima<<<blocks, threads, 0, stream>>>(
         keys, stride, data.data_ptr<scalar_t>(), mask.data_ptr<bool>(),
-        start.data_ptr<double>(), n, slots, ids, minima.data_ptr<double>());
+        start.data_ptr<double>(), n, slots, ids, minima);
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  merge_minima<<<slots / threads, threads, 0, stream>>>(
-      keys, stride, ids, minima.data_ptr<double>(), support, bin_scale,
-      result.data_ptr<double>());
+  merge_minima<<<(slots + threads - 1) / threads, threads, 0, stream>>>(
+      keys, stride, slots, ids, minima, support, bin_scale, batch);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  auto result = at::empty_like(contacts);
+  const int rows = (start.numel() + threads - 1) / threads;
+  merge_history<<<rows, threads, 0, stream>>>(contacts.data_ptr<double>(),
+                                              batch, stride, support, bin_scale,
+                                              result.data_ptr<double>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return result;
 }
@@ -253,7 +313,8 @@ at::Tensor graph_contact_record(const at::Tensor& edge_vec,
                                 const at::Tensor& node_frame,
                                 const at::Tensor& start,
                                 const at::Tensor& contacts,
-                                double bin_scale) {
+                                double bin_scale,
+                                std::optional<int64_t> nframes) {
   const auto n = mask.numel();
   TORCH_CHECK(edge_vec.dim() == 2 && edge_vec.size(0) == n &&
                   edge_vec.size(1) == 3 && edge_index.dim() == 2 &&
@@ -263,9 +324,15 @@ at::Tensor graph_contact_record(const at::Tensor& edge_vec,
   check_column(edge_index, "edge_index", edge_vec.device());
   check_column(atype, "atype", edge_vec.device());
   check_column(node_frame, "node_frame", edge_vec.device());
+  TORCH_CHECK(!nframes || *nframes >= 0,
+              "contact_record.graph requires a nonnegative frame count");
   const auto* index = edge_index.data_ptr<int64_t>();
-  const GraphColumns keys{index, index + n, atype.data_ptr<int64_t>(),
-                          node_frame.data_ptr<int64_t>(), atype.numel()};
+  const GraphColumns keys{index,
+                          index + n,
+                          atype.data_ptr<int64_t>(),
+                          node_frame.data_ptr<int64_t>(),
+                          atype.numel(),
+                          nframes.value_or(-1)};
   return record_minima(keys, edge_vec, mask, start, contacts, bin_scale,
                        node_frame.numel());
 }

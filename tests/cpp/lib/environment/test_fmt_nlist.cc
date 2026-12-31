@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "errors.h"
 #include "neighbor_rows.h"
 
 namespace {
@@ -49,6 +50,34 @@ TEST(TestFormatNlist, skips_inactive_candidates) {
       -1);
   EXPECT_EQ(angular, (std::vector<int>{2}));
   EXPECT_EQ(radial, (std::vector<int>{3}));
+}
+
+TEST(TestFormatNlist, standalone_input_bounds) {
+  const std::vector<double> coord{0., 0., 0., 1., 0., 0.};
+  std::vector<int> types{-1, 1}, candidates{-1, 1}, slots;
+  int center = 0, count = candidates.size(), *row = candidates.data();
+  deepmd::InputNlist input(1, &center, &count, &row);
+  const auto single = [&](const std::vector<int>& sec) {
+    return format_nlist_i_cpu(slots, coord, types, 0, candidates, 2.f, sec);
+  };
+  const auto batch = [&](const std::vector<int>& sec) {
+    deepmd::format_nlist_cpu(slots.data(), input, coord.data(), types.data(), 0,
+                             0, 2.f, sec);
+  };
+  for (int t : {-1, 0}) {
+    types[0] = t;
+    ASSERT_EQ(single({0, 0, 1}), -1);
+    EXPECT_EQ(slots, (std::vector<int>{t < 0 ? -1 : 1}));
+    slots[0] = -2;
+    batch({0, 0, 1});
+    EXPECT_EQ(slots.front(), t < 0 ? -1 : 1);
+  }
+  EXPECT_THROW(single({0, 1}), deepmd::deepmd_exception);
+  EXPECT_THROW(batch({0, 1}), deepmd::deepmd_exception);
+  EXPECT_THROW(single({}), deepmd::deepmd_exception);
+  EXPECT_THROW(batch({0, 1, 0}), deepmd::deepmd_exception);
+  candidates[1] = 2;
+  EXPECT_THROW(single({0, 1}), deepmd::deepmd_exception);
 }
 
 TEST(TestFormatNlist, cpu) {
@@ -140,6 +169,18 @@ TEST(TestFormatNlist, gpu) {
     check_gpu(rows.list, two_cells.expected_coordinates,
               two_cells.expected_types, deepmd_test::kRowCapacity,
               two_cells.cutoff, quota.sections, quota.expected());
+  }
+}
+
+TEST(FormatNlistGpu, rejects_missing_centers) {
+  int centers[2] = {0, 0}, counts[2] = {};
+  int* rows[2] = {};
+  deepmd::InputNlist input(2, centers, counts, rows);
+  for (int invalid : {-1, 0, 2}) {
+    centers[1] = invalid;
+    EXPECT_THROW(check_gpu(input, {0., 0., 0., 1., 0., 0.}, {0, 0},
+                           deepmd_test::kRowCapacity, 2.f, {0, 1}, {-1, -1}),
+                 deepmd::deepmd_exception);
   }
 }
 

@@ -49,11 +49,15 @@ TensorOutputSlots bind_tensor_outputs(const ModelPackage& package,
     throw deepmd_exception("DeepTensor requires an additive atomic tensor.");
   }
   TensorOutputSlots slots;
-  slots.shape = readout->at("shape").get<std::vector<int>>();
+  const auto& axes = readout->at("shape");
   const int rank = kind == "dipole" ? 1 : 2;
-  if (slots.shape != std::vector<int>(rank, 3)) {
+  if (!axes.is_array() || axes.size() != static_cast<std::size_t>(rank) ||
+      !std::all_of(axes.begin(), axes.end(), [](const JsonValue& axis) {
+        return axis.is_number_integer() && axis == 3;
+      })) {
     throw deepmd_exception("Invalid component axes for " + kind + ".");
   }
+  slots.shape.assign(rank, 3);
   slots.width = rank == 1 ? 3 : 9;
 
   const auto& keys = package.output_keys;
@@ -132,7 +136,8 @@ class TensorModel final : public DeepTensorBackend {
     }
     if (program_.canonical || program_.spin_scheme != SpinScheme::None ||
         program_.molecular || program_.main_halo ||
-        program_.charge_spin_input_width || program_.long_range ||
+        program_.charge_spin_width || program_.long_range ||
+        program_.neutral_requires_count.has_value() ||
         read_width(metadata, "dim_fparam") ||
         read_width(metadata, "dim_aparam") ||
         (metadata.contains("has_grid") && read_flag(metadata, "has_grid"))) {

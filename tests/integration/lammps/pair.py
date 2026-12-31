@@ -30,9 +30,11 @@ if TYPE_CHECKING:
 def run_pressure(lmp: Lammps) -> np.ndarray:
     """Run zero steps and return the six pressure components."""
     lmp.command("run 0")
-    return np.array(
+    pressure = np.array(
         [lmp.get_thermo(key) for key in ("pxx", "pyy", "pzz", "pxy", "pxz", "pyz")]
     )
+    assert np.isfinite(pressure).all(), pressure
+    return pressure
 
 
 def atomic_lammps_commands(

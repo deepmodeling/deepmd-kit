@@ -204,8 +204,11 @@ void local_readout(cudaStream_t stream,
                    float* output,
                    float* seed = nullptr,
                    FeatureReadout::Gradient gradient = {}) {
-  const int count = layers.size() - 1;
   const Index rows = tile.count;
+  if (!rows) {
+    return;
+  }
+  const int count = layers.size() - 1;
   Index columns = 0;
   for (int i = 0; i < count; ++i) {
     columns += Index(layers[i].out) + layers[i + 1].in;

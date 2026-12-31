@@ -20,6 +20,7 @@ from packaging.version import (
 from deepmd.build_info import (
     GLOBAL_CONFIG,
     SHARED_LIB_DIR,
+    load_mpi_library,
 )
 
 
@@ -110,12 +111,15 @@ def _cuda_libraries(version: str | None) -> list[str]:
 @cache
 def get_op_dir() -> str:
     """Prepare native library lookup once for LAMMPS and i-PI processes."""
-    if platform.system() not in {"Linux", "Darwin"}:
+    system = platform.system()
+    if system not in {"Linux", "Darwin"}:
         raise RuntimeError("The native runtime requires Linux or macOS.")
 
     # Operator-only wheels do not need to load PyTorch to discover plugins.
     runtime = SHARED_LIB_DIR / f"libdeepmd_runtime{library_suffix}"
-    torch_lib, torch_cuda = _torch_runtime() if runtime.is_file() else (None, None)
+    has_runtime = runtime.is_file()
+    torch_lib, torch_cuda = _torch_runtime() if has_runtime else (None, None)
+    mpi_dir = load_mpi_library(system) if has_runtime else None
     variant = GLOBAL_CONFIG.get("dp_variant", "cpu").strip().lower()
     # A native CUDA build can link CPU LibTorch. Conversely, a CPU SDK can
     # load a CUDA PyTorch wheel. Neither condition applies to ROCm libraries.
@@ -126,6 +130,11 @@ def get_op_dir() -> str:
     preload = [os.environ.get(preload_env), *_cuda_libraries(version)]
     os.environ[preload_env] = os.pathsep.join(p for p in preload if p)
     # Installed libraries take precedence over matching SONAMEs in a system SDK.
-    locations = [str(SHARED_LIB_DIR), torch_lib, os.environ.get(lib_env)]
+    locations = [
+        str(SHARED_LIB_DIR),
+        torch_lib,
+        str(mpi_dir) if mpi_dir else None,
+        os.environ.get(lib_env),
+    ]
     os.environ[lib_env] = os.pathsep.join(p for p in locations if p)
     return str(SHARED_LIB_DIR)

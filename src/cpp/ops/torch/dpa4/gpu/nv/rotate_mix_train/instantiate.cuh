@@ -6,20 +6,20 @@
 
 namespace dpa4_sezm_kernels {
 
-#define DPA4_RMT_ONE(T, L, R)                                                  \
-  DPA4_EXTERN template void launch_rotate_mix_fwd<T, L, R>(                    \
-      RotationRows<T>, const T*, const T*, const T*, T*, int64_t, int, int,    \
-      int, cudaStream_t);                                                      \
-  DPA4_EXTERN template void launch_rotate_mix_fwd_pair<T, L, R>(               \
-      RotationRows<T>, RotationRows<T>, const T*, const T*, const T*,          \
-      const T*, const T*, T*, T*, int64_t, int, int, int, cudaStream_t);       \
-  DPA4_EXTERN template void launch_rotate_mix_bwd<T, L, R>(                    \
-      const T*, RotationRows<T>, const T*, const T*, const T*, T*, T*, T*, T*, \
-      int64_t, int, int, int, cudaStream_t);                                   \
-  DPA4_EXTERN template void launch_rotate_mix_bwd2<T, L, R>(                   \
-      const T*, const T*, RotationRows<T>, RotationRows<T>, const T*,          \
-      const T*, const T*, const T*, const T*, T*, T*, T*, T*, int64_t, int,    \
-      int, int, cudaStream_t);
+#define DPA4_RMT_ONE(T, L, R)                                               \
+  DPA4_EXTERN template void launch_rotate_mix_fwd<T, L, R>(                 \
+      RotationRows<T>, const T*, const T*, const T*, T*, int64_t, int, int, \
+      int, cudaStream_t);                                                   \
+  DPA4_EXTERN template void launch_rotate_mix_fwd_pair<T, L, R>(            \
+      RotationRows<T>, RotationRows<T>, const T*, const T*, const T*,       \
+      const T*, const T*, T*, T*, int64_t, int, int, int, cudaStream_t);    \
+  DPA4_EXTERN template void launch_rotate_mix_bwd<T, L, R>(                 \
+      const T*, RotationRows<T>, const T*, const T*, const T*, T*, T*, T*,  \
+      typename acc_type<T>::type*, int64_t, int, int, int, cudaStream_t);   \
+  DPA4_EXTERN template void launch_rotate_mix_bwd2<T, L, R>(                \
+      const T*, const T*, RotationRows<T>, RotationRows<T>, const T*,       \
+      const T*, const T*, const T*, const T*, T*, T*, T*,                   \
+      typename acc_type<T>::type*, int64_t, int, int, int, cudaStream_t);
 
 #ifdef DPA4_TYPE
 #define DPA4_EXTERN

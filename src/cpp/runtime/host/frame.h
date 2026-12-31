@@ -106,11 +106,21 @@ struct HostGraph {
   }
 };
 
+// Even padding rows retain their original indices for host output scatter.
+inline std::size_t checked_atom_slots(std::size_t slots) {
+  if (slots > std::numeric_limits<int>::max()) {
+    throw deepmd_exception(
+        "A frame cannot contain more than INT_MAX atom slots.");
+  }
+  return slots;
+}
+
 // Real atoms occupy the leading rows. Periodic images refer to those atoms
 // through the owner map and share their input and output slots.
 struct StandaloneFrame {
   std::vector<double> coord;
   std::vector<int> types, mapping;
+  std::vector<bool> forward_images;
   std::vector<std::int64_t> owners;
   std::vector<std::int64_t> shift_rank;
   std::vector<std::vector<int>> neighbors;
@@ -126,7 +136,7 @@ struct StandaloneFrame {
                   bool ranked,
                   const T* spin = nullptr,
                   const double* virtual_scale = nullptr)
-      : size(atype.size()) {
+      : size(checked_atom_slots(atype.size())) {
     if (!size || positions.size() != size * 3) {
       throw deepmd_exception(
           "A standalone frame requires three coordinates per atom and at "
@@ -228,9 +238,9 @@ struct StandaloneFrame {
         xyz[i + d] -= shift[d];
       }
     }
-    std::vector<int> cells, ghosts;
-    copy_coord(coord, types, mapping, cells, ghosts, xyz,
-               original.empty() ? atype : real_types, rcut, region);
+    build_periodic_neighbors(neighbors, coord, types, mapping, forward_images,
+                             xyz, original.empty() ? atype : real_types, rcut,
+                             region);
     if (ranked && mapping.size() > static_cast<std::size_t>(owned)) {
       rank_translations(region);
     }
@@ -242,8 +252,6 @@ struct StandaloneFrame {
         index = original[index];
       }
     }
-
-    build_image_neighbors(neighbors, coord, owned, rcut, region, cells, ghosts);
   }
 
   // Rank only translations present in the search halo. Equal integer
@@ -283,13 +291,14 @@ struct StandaloneFrame {
   static double site_cell_index(double value,
                                 const double* point,
                                 const double* reciprocal) {
-    const double norm =
-        std::abs(point[0]) + std::abs(point[1]) + std::abs(point[2]);
-    const double scale =
-        std::max({std::abs(reciprocal[0]), std::abs(reciprocal[1]),
-                  std::abs(reciprocal[2])});
+    // SimulationRegion constructs reciprocal vectors from face normals.
+    // Coordinates parallel to an axis-aligned face have zero weight.
+    double scale = 0;
+    for (int d = 0; d < 3; ++d) {
+      scale += std::abs(point[d] * reciprocal[d]);
+    }
     constexpr auto eps = std::numeric_limits<double>::epsilon();
-    const double error = std::min(8 * eps * norm * scale, std::sqrt(eps));
+    const double error = std::min(8 * eps * scale, std::sqrt(eps));
     const double nearest = std::round(value);
     return std::abs(value - nearest) <= error ? nearest : std::floor(value);
   }
@@ -313,7 +322,7 @@ struct StandaloneFrame {
     auto topology = build_skin_topology(neighbors, owners, owned,
                                         static_cast<int>(types.size()), true);
     if (reciprocal && types.size() > static_cast<std::size_t>(owned)) {
-      return reciprocal_skin(topology, coord);
+      return reciprocal_skin(topology, coord, forward_images);
     }
     return topology;
   }
@@ -351,7 +360,6 @@ struct ExternalFrame {
   std::vector<T> coord, aparam;
   std::vector<int> types, selected, original;
   int ghosts = 0, total = 0, owned = 0;
-  bool finite = true;
 
   ExternalFrame() = default;
 
@@ -360,8 +368,7 @@ struct ExternalFrame {
                 const std::vector<T>& atomic,
                 int nghost,
                 int ntypes,
-                int width,
-                bool collective = false) {
+                int width) {
     // The external list describes one frame. Coordinates include ghosts,
     // whereas model atomic parameters cover the original local rows only.
     // Check both strides before selection changes the row counts.
@@ -376,19 +383,12 @@ struct ExternalFrame {
     owned = total - ghosts;
     types.resize(total);
     coord.resize(3 * original.size());
-    // The producer of a distributed list guarantees finite coordinates on
-    // all ranks. A rank cannot reject a frame alone before an exchange.
-    // Complete graphs with a communication program include the check in
-    // their collective size vote.
     for (std::size_t i = 0; i < original.size(); ++i) {
       const auto atom = static_cast<std::size_t>(original[i]);
       const auto* point = positions.data() + 3 * atom;
       if (!finite_position(point)) {
-        if (!collective) {
-          throw deepmd_exception("Non-finite coordinates for atom " +
-                                 std::to_string(atom) + ".");
-        }
-        finite = false;
+        throw deepmd_exception("Non-finite atom coordinates at input row " +
+                               std::to_string(atom) + ".");
       }
       types[i] = atype[atom];
       std::copy_n(point, 3, coord.data() + 3 * i);
@@ -496,11 +496,10 @@ struct ExternalFrame {
       }
       neighbors.reserve(count);
       for (int k = 0; k < count; ++k) {
-        const int entry = list.firstneigh[row][k];
-        if (entry == -1) {
+        const int j = InputNlist::decode(list.firstneigh[row][k], list.mask);
+        if (j == -1) {
           continue;
         }
-        const int j = entry & list.mask;
         if (static_cast<std::size_t>(j) >= selected.size()) {
           throw deepmd_exception("Neighbor " + std::to_string(j) +
                                  " of center " + std::to_string(i) +

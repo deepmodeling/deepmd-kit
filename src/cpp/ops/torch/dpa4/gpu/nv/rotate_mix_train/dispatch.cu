@@ -52,14 +52,14 @@ struct RotationGradients {
                       x.options())),
         grad_runs(at::empty_like(runs)),
         grad_kc(at::empty_like(kc)),
-        pcb(at::empty({runs.size(0), rank, x.size(2)}, x.options())) {}
+        pcb(at::empty(
+            {runs.size(0), rank, x.size(2)},
+            x.options().dtype(dpa4_sezm::alpha_dtype(x.scalar_type())))) {}
 
   auto finish(const at::Tensor& cb) const {
-    const auto dtype = dpa4_sezm::alpha_dtype(pcb.scalar_type());
-    auto grad_cb =
-        pcb.size(1) == 0
-            ? at::empty({0}, pcb.options())
-            : pcb.sum(0, false, dtype).to(cb.scalar_type()).view_as(cb);
+    auto grad_cb = pcb.size(1) == 0
+                       ? at::empty({0}, grad_kc.options())
+                       : pcb.sum(0).to(cb.scalar_type()).view_as(cb);
     return std::make_tuple(grad_x_edge, grad_runs, grad_kc, grad_cb);
   }
 };
@@ -137,16 +137,17 @@ std::tuple<at::Tensor, at::Tensor> rotate_mix_fwd_pair(
     const at::Tensor& cb,
     int64_t lmax,
     int64_t n_focus,
-    int64_t rank) {
+    int64_t rank,
+    bool need_head) {
   const auto& x = operand.x;
   const int64_t n_edge = operand.index.size(0);
   const int c_wide = (int)x.size(2);
   const int cf = c_wide / (int)n_focus;
   const int64_t row_w = (3 * lmax + 1) * cf;
-  auto u0 = at::empty({n_focus, n_edge, row_w}, x.options());
+  auto head = at::empty({need_head ? n_edge : 0, n_focus, cf}, x.options());
   auto hgu0 = at::empty({n_focus, n_edge, row_w}, x.options());
   if (n_edge == 0) {
-    return {u0, hgu0};
+    return {head, hgu0};
   }
   auto stream = at::cuda::getCurrentCUDAStream();
   const int threads = lane_count(c_wide);
@@ -159,12 +160,13 @@ std::tuple<at::Tensor, at::Tensor> rotate_mix_fwd_pair(
           h_gruns.defined() ? h_gruns.data_ptr<scalar_t>() : nullptr,
           kc.data_ptr<scalar_t>(),
           h_gkc.defined() ? h_gkc.data_ptr<scalar_t>() : nullptr,
-          rank > 0 ? cb.data_ptr<scalar_t>() : nullptr, u0.data_ptr<scalar_t>(),
+          rank > 0 ? cb.data_ptr<scalar_t>() : nullptr,
+          need_head ? head.data_ptr<scalar_t>() : nullptr,
           hgu0.data_ptr<scalar_t>(), n_edge, cf, c_wide, threads, stream);
     });
   });
   dpa4::check_launch("sezm_rotate_mix_fwd_pair");
-  return {u0, hgu0};
+  return {head, hgu0};
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd(
@@ -175,13 +177,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd(
     const at::Tensor& cb,
     int64_t lmax,
     int64_t n_focus,
-    int64_t rank) {
+    int64_t rank,
+    bool with_basis) {
   const auto& x = operand.x;
   const at::Tensor grad_u = grad_u_in.contiguous();
   const int64_t n_edge = operand.index.size(0);
   const int c_wide = (int)x.size(2);
   const int cf = c_wide / (int)n_focus;
-  RotationGradients grads(x, runs, kc, rank, true);
+  RotationGradients grads(x, runs, kc, with_basis ? rank : 0, true);
   if (n_edge == 0) {
     return grads.finish(cb);
   }
@@ -196,8 +199,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd(
           grads.grad_x_edge.data_ptr<scalar_t>(),
           grads.grad_runs.data_ptr<scalar_t>(),
           grads.grad_kc.data_ptr<scalar_t>(),
-          rank > 0 ? grads.pcb.data_ptr<scalar_t>() : nullptr, n_edge, cf,
-          c_wide, threads, stream);
+          with_basis ? grads.pcb.data_ptr<typename acc_type<scalar_t>::type>()
+                     : nullptr,
+          n_edge, cf, c_wide, threads, stream);
     });
   });
   dpa4::check_launch("sezm_rotate_mix_bwd");
@@ -243,7 +247,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd2(
           wants_gxe ? grads.grad_x_edge.data_ptr<scalar_t>() : nullptr,
           grads.grad_runs.data_ptr<scalar_t>(),
           grads.grad_kc.data_ptr<scalar_t>(),
-          rank > 0 ? grads.pcb.data_ptr<scalar_t>() : nullptr, n_edge, cf,
+          grads.pcb.data_ptr<typename acc_type<scalar_t>::type>(), n_edge, cf,
           c_wide, threads, stream);
     });
   });

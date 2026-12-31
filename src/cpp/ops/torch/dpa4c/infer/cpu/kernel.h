@@ -172,13 +172,11 @@ DPA4C_CPU_INLINE void harmonics(
 }
 
 template <std::size_t... I>
-DPA4C_CPU_INLINE void harmonics_backward(float x,
-                                         float y,
-                                         float z,
-                                         const float* cotangent,
-                                         float* gradient,
-                                         std::index_sequence<I...>) {
-  const deepmd_dpa4c::Harmonics direction{x, y, z};
+DPA4C_CPU_INLINE void harmonics_backward(
+    const deepmd_dpa4c::Harmonics& direction,
+    const float* cotangent,
+    float* gradient,
+    std::index_sequence<I...>) {
   direction.low_gradient(cotangent, gradient);
   (direction.add_high_gradient(I, cotangent[8 + I], gradient), ...);
 }

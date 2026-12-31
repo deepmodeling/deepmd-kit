@@ -1,12 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <exception>
+#include <vector>
+
 #include "execution/halo.h"
 #include "host/batch.h"
 #include "host/external.h"
 #include "session/energy.h"
 
 namespace deepmd::runtime {
+
+inline const void* host_partition(const InputNlist& list,
+                                  const ProgramMetadata& program,
+                                  bool separate) {
+  return list.nprocs > 1 &&
+                 (separate || program.main_halo || program.long_range)
+             ? list.world
+             : nullptr;
+}
 
 // The host supplies owned atoms followed by periodic images or remote
 // neighbors. Bounded models keep these rows for selection. A complete
@@ -22,34 +34,51 @@ struct ExternalDomain {
   HostExchange exchange;
   at::Tensor positions;
   std::optional<CanonicalGraphTensorPack> compact;
+  // Borrowed host storage and packed inputs stay alive until evaluation ends.
+  std::vector<T> moments;
+  std::vector<at::Tensor> inputs;
   Program* selected = nullptr;
 
-  template <class Validate>
+  template <class Validate, class Assemble>
   ExternalDomain(EnergySession& session,
                  ExternalTopology& topology,
                  const FrameInputs<T>& input,
                  const InputNlist& list,
                  int nghost,
                  int ago,
-                 bool atomic_virial,
-                 Validate validate)
+                 FrameResults<T> output,
+                 Validate validate,
+                 Assemble assemble)
       : separate(session.host_exchange(list)),
-        world(list.nprocs > 1 && (separate || session.program.main_halo ||
-                                  session.program.long_range)
-                  ? list.world
-                  : nullptr),
+        world(host_partition(list, session.program, separate)),
         reduce_owned(list.nprocs > 1 && !session.program.bounded) {
+    // The host rebuild supersedes the old rows even if validation rejects
+    // the frame before the new rows can be read.
+    if (ago == 0) {
+      topology.invalidate();
+    }
     const auto& program = session.program;
     const auto layout = source_rows(program, list.nprocs);
-    const bool cached = prepare_domain(world, [&] {
+    const auto agreement = prepare_domain(world, [&] {
+      if (program.main_halo) {
+        check_feature_exchange(list);
+      }
+      if (program.long_range && list.nprocs > 1 && !world) {
+        throw deepmd_exception(
+            "Multi-rank long-range inference requires InputNlist::world.");
+      }
       // A selection or input error on one rank must participate in the
       // same vote as its peers, including ranks with no owned atoms.
-      frame =
-          ExternalFrame<T>(input.coord, input.atype, input.aparam, nghost,
-                           program.ntypes, session.daparam, world != nullptr);
+      frame = ExternalFrame<T>(input.coord, input.atype, input.aparam, nghost,
+                               program.ntypes, session.daparam);
       nodes = layout == SourceRows::Folded ? frame.owned : frame.total;
       check_frame_box(input.box.size());
       validate(frame, nodes);
+      // Reserve every requested host field while a local allocation failure
+      // can still prevent all ranks from entering the model exchange.
+      if (world) {
+        output.prepare(input.atype.size());
+      }
       check_fparam_size(input.fparam, session.default_fparam, session.dfparam);
       if (separate) {
         if (program.spin_scheme == SpinScheme::Native) {
@@ -64,13 +93,13 @@ struct ExternalDomain {
                          main ? &session.device : nullptr, &frame.selected,
                          nghost);
       }
-      topology.prepare(frame, list, nghost, ago, program, session.device,
-                       layout, separate);
+      topology.prepare(frame, list, nghost, program, session.device, layout,
+                       separate);
       // Checkpoint selection depends on the actual edge extent. Bind the
       // selected program before peers can enter a feature exchange.
       if (program.canonical && nodes) {
         const auto device = session.device;
-        const bool source_csr = program.needs_source_csr(atomic_virial);
+        const bool source_csr = program.needs_source_csr(output.atomic.virial);
         if (device.is_cuda() || program.long_range) {
           positions = cartesian_tensor(frame.coord, device);
         }
@@ -88,11 +117,14 @@ struct ExternalDomain {
         }
         selected = &session.select(nodes, compact->source.size(0));
       }
+      const bool reject_empty = separate && !program.bounded && !nodes;
+      if (!reject_empty) {
+        assemble(*this);
+      }
       return DomainCheck{
-          frame.finite, separate && !program.bounded && !nodes,
-          ago != 0 && exchange.packets.matches(topology.packets)};
+          reject_empty, ago != 0 && exchange.packets.matches(topology.packets)};
     });
-    if (!cached) {
+    if (!agreement.reuse) {
       exchange.packets.check("host border exchange");
       topology.packets = std::move(exchange.packets);
     }
@@ -100,6 +132,10 @@ struct ExternalDomain {
 
   // A ranked communication program may have swaps even on an empty domain.
   bool empty() const { return !frame.total && !separate; }
+
+  EnergyOutputs evaluate(EnergySession& session, bool atomic_virial) {
+    return session.run_prepared(*selected, inputs, host_tally(atomic_virial));
+  }
 
   void copy(const EnergyOutputs& values, FrameResults<T> output) const {
     const FrameOutputs fields{values, frame.owned, nodes, reduce_owned};
@@ -138,7 +174,9 @@ class EnergyModel : public Interface {
   void get_type_map(std::string& type_map) override {
     type_map = session_.program.type_map;
   }
-  int dim_chg_spin() const override { return session_.charge_spin_width; }
+  int dim_chg_spin() const override {
+    return session_.program.charge_spin_width;
+  }
   void check_charge_spin(const std::vector<double>& condition) const override {
     session_.check_condition_update(condition);
   }
@@ -174,6 +212,22 @@ class EnergyModel : public Interface {
 
   EnergySession session_;
   ExternalTopology topology_;
+
+ private:
+  bool discard_input(const InputNlist& list, bool device_edges) override {
+    if (device_edges) {
+      return list.world && session_.device_exchange(&list, false);
+    }
+    return session_.with_lock([&] {
+      topology_.invalidate();
+      return list.world && host_partition(list, session_.program,
+                                          session_.host_exchange(list));
+    });
+  }
+
+  void reject_input(const InputNlist& list) const override {
+    domain_vote(list.world, 0);
+  }
 };
 
 }  // namespace deepmd::runtime

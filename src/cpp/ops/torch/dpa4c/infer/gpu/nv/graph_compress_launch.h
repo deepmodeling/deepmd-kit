@@ -56,9 +56,9 @@ struct Arguments {
   int type_count = 0;
   int table_width = 0;
   int radial_modes = 0;
-  // First node of the launched run within the system. Node-indexed buffers are
-  // already offset by the caller; the atom type table is not, because neighbor
-  // lookups index it with absolute source indices.
+  // First node of the launched run within the system. Index atype, spin,
+  // force and spin_force by absolute node ID. Other node buffers start at
+  // the first row of the run.
   long node_begin = 0;
   // Whether this run owns the reserved edge slots past the physical count.
   // They lie beyond every destination row, so only the run that ends at the
@@ -334,9 +334,7 @@ struct Profile {
   static constexpr int SpinOnsiteTensor = SpinOnsiteVector + 3;          // 5
   static constexpr int MomentWidth = SpinOffset + SpinMomentWidth;
   static constexpr int StateWidth = MomentWidth + 2;
-  // Row stride of the state and moment-gradient buffers, rounded up to an
-  // eight-float (32-byte) sector boundary so warp-wide reads and writes align
-  // to single cache sectors on every profile.
+  // State and moment-gradient row strides are multiples of 32 bytes.
   static constexpr int StateStride = aligned8(StateWidth);
 
   // Cached intermediates of the invariant readout.

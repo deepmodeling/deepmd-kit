@@ -9,6 +9,11 @@ from mpi4py import (
     MPI,
 )
 
+from .session import (
+    check_partition,
+    snapshot,
+)
+
 
 def main() -> None:
     """Evaluate two models with either real owners or an empty domain."""
@@ -18,8 +23,10 @@ def main() -> None:
     parser.add_argument("MODEL2", type=str)
     parser.add_argument("MD_FILE", type=str)
     parser.add_argument("OUTPUT", type=str)
-    parser.add_argument("--balance", action="store_true")
-    parser.add_argument("--nopbc", action="store_true")
+    parser.add_argument(
+        "--partition", choices=["balanced", "unowned", "ghosts", "empty"], required=True
+    )
+    parser.add_argument("--boundary", required=True)
     parser.add_argument("--spin", action="store_true")
     args = parser.parse_args()
     pair_style = "deepspin" if args.spin else "deepmd"
@@ -27,15 +34,15 @@ def main() -> None:
     masses = (58, 16) if args.spin else (16, 2)
 
     # The y split leaves a rank without owned atoms.
-    processors = "2 1 1" if args.balance else "1 2 1"
-    boundary = "f f f" if args.nopbc else "p p p"
+    assert MPI.COMM_WORLD.size == 2
+    processors = "2 1 1" if args.partition == "balanced" else "1 2 1"
     # LAMMPS must release its communicator before MPI finalization.
     with Lammps(cmdargs=["-log", "none"]) as lmp:
         lmp.commands_list(
             [
                 f"processors {processors}",
                 "units metal",
-                f"boundary {boundary}",
+                f"boundary {args.boundary}",
                 f"atom_style {atom_style}",
                 "neighbor 2.0 bin",
                 "neigh_modify every 10 delay 0 check no",
@@ -47,14 +54,15 @@ def main() -> None:
                 f"pair_style {pair_style} {args.MODEL} {args.MODEL2} "
                 f"out_file {args.MD_FILE} out_freq 1 atomic relative 1.0",
                 "pair_coeff * *",
-                "run 0",
             ]
         )
-        owned = MPI.COMM_WORLD.allgather(lmp.extract_setting("nlocal"))
-        assert len(owned) == 2 and (min(owned) > 0) == args.balance, owned
-        pe = lmp.get_thermo("pe")
-        if MPI.COMM_WORLD.Get_rank() == 0:
-            np.savetxt(args.OUTPUT, np.array([pe]))
+        if args.spin:
+            lmp.command("compute fmprop all property/atom fmx fmy fmz")
+        lmp.command("run 0")
+        check_partition(lmp, args.partition)
+        fields = snapshot(lmp, spin=args.spin, virial=False)
+        if MPI.COMM_WORLD.rank == 0:
+            np.savez(args.OUTPUT, **fields)
     MPI.Finalize()
 
 

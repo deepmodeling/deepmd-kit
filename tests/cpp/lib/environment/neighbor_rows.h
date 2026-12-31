@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <limits>
 #include <vector>
 
 #include "device_buffer.h"
@@ -22,6 +23,9 @@ struct BatchedNeighborRows {
         counts(centers.size()),
         rows(centers.size()),
         list(centers.size(), centers.data(), counts.data(), rows.data()) {
+    for (auto& row : neighbors) {
+      row.push_back(-1);
+    }
     for (size_t i = 0; i < rows.size(); ++i) {
       const int center = i % neighbors.size();
       centers[i] = center;
@@ -33,7 +37,8 @@ struct BatchedNeighborRows {
   void add_neighbor_flags() {
     list.set_mask(0x3fffffff);
     for (auto& row : neighbors) {
-      row.front() |= 1 << 30;
+      row.front() |= std::numeric_limits<int>::min();
+      row[1] |= 1 << 30;
     }
   }
 

@@ -277,6 +277,7 @@ class MeshField final : public Field {
   }
 
   Jet apply(const Jet& x, const Jet* primal) override {
+    batch_.check_sources(x, primal);
     const bool tangent = x.d.defined();
     auto y = empty_like(x);
     if (nodes_.size == 0) {

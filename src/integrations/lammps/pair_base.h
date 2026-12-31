@@ -20,6 +20,7 @@ class PairDeepBaseModel : public Pair {
   ~PairDeepBaseModel() override;
   void* extract(const char*, int&) override;
   void init_style() override;
+  void setup() override;
   double memory_usage() override;
   void write_restart(FILE*) override;
   void read_restart(FILE*) override;
@@ -48,8 +49,9 @@ class PairDeepBaseModel : public Pair {
   ModelDeviation model_deviation;
   bool is_restart = false;
 
-  // An explicit frame parameter replaces only the frame source for this call.
-  StepParameters step_parameters(std::vector<double> frame_override = {});
+  // The derivative compute supplies its own frame source for one evaluation.
+  StepParameters step_parameters(
+      const ParameterReference* frame_override = nullptr);
   int numb_types_spin = 0;
   int dim_fparam = 0;
   int dim_aparam = 0;

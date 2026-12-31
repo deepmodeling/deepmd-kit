@@ -79,7 +79,8 @@ class PairModelHost : public PairDeepBaseModel {
       resolve_types();
     }
     PairDeepBaseModel::init_style();
-    global_atoms.setup(type_idx_map, *primary, ensemble);
+    global_atoms.setup(type_idx_map, *primary, ensemble,
+                       model_deviation.enabled());
     primary_build = ensemble_build = -1;
     initialized = true;
   }
@@ -100,7 +101,7 @@ class PairModelHost : public PairDeepBaseModel {
     if (report) {
       model_deviation.write(ener_unit_cvt_factor, force_unit_cvt_factor);
     }
-    tally(out, eflag, vflag);
+    tally(out);
   }
 
   // Exchange this model's fields before tallying so a hybrid substyle never
@@ -281,7 +282,7 @@ class PairModelHost : public PairDeepBaseModel {
   // Pair Newton enables the atom and centroid reverse exchanges in LAMMPS.
   // Otherwise only the folded owner rows enter the shared tallies, even if
   // bond Newton still triggers a reverse exchange of the atom arrays.
-  void tally(const HostModelFrame::Output& out, int eflag, int vflag) {
+  void tally(const HostModelFrame::Output& out) {
     const double factor = scale[1][1];
     const double energy_unit = ener_unit_cvt_factor;
     const double force_unit = force_unit_cvt_factor;
@@ -296,10 +297,10 @@ class PairModelHost : public PairDeepBaseModel {
         }
       }
     }
-    if (eflag) {
+    if (eflag_global) {
       eng_vdwl += factor * out.energy * energy_unit;
     }
-    if (vflag) {
+    if (vflag_global) {
       add_model_virial(virial, out.virial.data(), factor, energy_unit, 6);
     }
     if (eflag_atom) {

@@ -150,7 +150,8 @@ inline at::Tensor halo_swap_table(const int nswap,
 inline HaloTensors halo_tensors(const DP_HaloExchange& halo,
                                 const torch::Device& device,
                                 std::int64_t nloc,
-                                std::int64_t nall_nodes) {
+                                std::int64_t nall_nodes,
+                                const void* world) {
   at::Tensor swaps =
       halo_swap_table(halo.nswap, halo.sendproc, halo.recvproc, halo.sendnum,
                       halo.recvnum, halo.firstrecv);
@@ -159,9 +160,30 @@ inline HaloTensors halo_tensors(const DP_HaloExchange& halo,
     throw deepmd::deepmd_exception(
         "the halo plan's owned-node count does not match nloc.");
   }
-  std::int64_t sent = 0;
+  border::Partition partition;
+#ifdef USE_MPI
+  if (world && !halo.collective) {
+    partition = border::Partition(*static_cast<const MPI_Comm*>(world));
+  }
+#endif
+  std::int64_t sent = 0, next = owned;
   for (int s = 0; s < halo.nswap; ++s) {
+    if (halo.sendnum[s] < 0 || halo.recvnum[s] < 0 ||
+        halo.firstrecv[s] != next || halo.recvnum[s] > nall_nodes - next) {
+      throw deepmd_exception("Invalid halo row counts or offset in swap " +
+                             std::to_string(s));
+    }
+    // Collective plans check partners during construction. Ordinary plans
+    // must reject invalid peers before the long-range input vote completes.
+    if (!halo.collective) {
+      border::check_partners(partition, halo.sendproc[s], halo.recvproc[s],
+                             halo.sendnum[s], halo.recvnum[s], s, "halo");
+    }
+    next += halo.recvnum[s];
     sent += halo.sendnum[s];
+  }
+  if (next != nall_nodes) {
+    throw deepmd_exception("Halo swaps must fill every ghost row.");
   }
   if (sent > 0 && halo.d_sendlist == nullptr) {
     throw deepmd::deepmd_exception(
@@ -192,19 +214,50 @@ inline at::Tensor border_communicator(const void* world) {
       torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64));
 }
 
-// No rank may begin an exchange after another rank has rejected its
-// local inputs. Use the graph eligibility vote to report preparation errors
-// and preserve the original diagnostic on the failing rank.
+// Immediate exchanges may omit a table on a rank without ghosts. A
+// prepared exchange and its optional force return require every rank.
 struct DomainCheck {
-  bool finite = true;
+  enum Exchange { Immediate = 1, Collective = 2, Folded = 4 };
+
   bool reject_empty = false;
   bool cached = false;
+  Exchange exchange = Immediate;
+  bool fixed = false;
 };
 
-template <class Prepare>
-bool prepare_domain(const void* world, Prepare prepare) {
+struct DomainAgreement {
+  bool reuse;
+  bool staged;
+  bool fixed;
+};
+
+// A zero vote rejects the submission, including failures before the
+// caller could construct the frame passed to the runtime.
+inline int domain_vote(const void* world, int agreed) {
+#ifdef USE_MPI
   if (!world) {
-    return prepare().cached;
+    return agreed;
+  }
+  const auto comm = *static_cast<const MPI_Comm*>(world);
+  if (comm != MPI_COMM_NULL) {
+    if (!mpi_active()) {
+      throw deepmd_exception(
+          "Domain preparation requires an active MPI runtime.");
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &agreed, 1, MPI_INT, MPI_BAND, comm);
+  }
+#endif
+  return agreed;
+}
+
+// A single vote propagates local failures and intersects the guarantees
+// supplied by all producers. A mixed cache result requires a second local
+// preparation on the ranks that retained a plan.
+template <class Prepare>
+DomainAgreement prepare_domain(const void* world, Prepare prepare) {
+  if (!world) {
+    const auto check = prepare();
+    return {check.cached, !check.cached, check.fixed};
   }
   DomainCheck check;
   std::exception_ptr failure;
@@ -213,39 +266,28 @@ bool prepare_domain(const void* world, Prepare prepare) {
   } catch (const std::exception&) {
     failure = std::current_exception();
   }
-  // A schedule can be reused only when every rank retains it. A
-  // participant may also have evaluated a different domain locally.
-  const int vote = failure              ? -2
-                   : !check.finite      ? -1
-                   : check.reject_empty ? 0
-                   : check.cached       ? 2
-                                        : 1;
-  int agreed = vote;
-#ifdef USE_MPI
-  const auto comm = *static_cast<const MPI_Comm*>(world);
-  if (comm != MPI_COMM_NULL) {
-    if (!mpi_active()) {
-      throw deepmd_exception(
-          "Domain preparation requires an active MPI runtime.");
-    }
-    MPI_Allreduce(&vote, &agreed, 1, MPI_INT, MPI_MIN, comm);
-  }
-#endif
+  enum { Valid = 8, Nonempty = 16, Cached = 32, Staged = 64, Fixed = 128 };
+  int agreed = failure ? 0
+                       : Valid | (check.reject_empty ? 0 : Nonempty) |
+                             (check.cached ? Cached : Staged) | check.exchange |
+                             (check.fixed ? Fixed : 0);
+  agreed = domain_vote(world, agreed);
   if (failure) {
     std::rethrow_exception(failure);
   }
-  if (agreed == -2) {
+  if (!(agreed & Valid)) {
     throw deepmd_exception("Domain preparation failed on another rank.");
   }
-  if (agreed == -1) {
-    throw deepmd_exception("Non-finite atom coordinates on at least one rank.");
-  }
-  if (!agreed) {
+  if (!(agreed & Nonempty)) {
     throw deepmd_exception(
         "Multi-rank message-passing graph inference cannot run with "
         "zero owned+ghost atoms on any rank.");
   }
-  return agreed == 2;
+  if (!(agreed & check.exchange)) {
+    throw deepmd_exception(
+        "All ranks must agree on collective halo exchange and force return.");
+  }
+  return {bool(agreed & Cached), bool(agreed & Staged), bool(agreed & Fixed)};
 }
 
 /**
@@ -260,11 +302,11 @@ class CanonicalHalo {
                 const void* world,
                 std::int64_t local,
                 std::int64_t total)
-      : tensors_(halo_tensors(halo, device, local, total)),
+      : tensors_(halo_tensors(halo, device, local, total, world)),
         generation_(halo.plan_generation),
         local_(local),
         total_(total),
-        collective_(halo.collective && generation_) {
+        collective_(halo.collective != 0) {
 #ifdef USE_MPI
     comm_ = world ? *static_cast<const MPI_Comm*>(world) : MPI_COMM_NULL;
 #endif
@@ -328,9 +370,9 @@ class CanonicalHalo {
             .findSchemaOrThrow("deepmd::prepare_border_exchange", "")
             .typed<Prepare>();
     auto& next = tensors_;
-    std::tie(next.swaps, can_activate_) =
-        prepare_plan.call(next.send_nodes, next.swaps, next.communicator,
-                          total_, required_, previous, total_ > 0);
+    std::tie(next.swaps, can_activate_) = prepare_plan.call(
+        next.send_nodes, next.swaps, next.communicator, total_, required_,
+        previous, generation_ && total_ > 0);
     required_.reset();
     if (long_range && next.send_nodes.is_cuda()) {
       using Domains =

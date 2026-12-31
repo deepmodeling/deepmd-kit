@@ -392,20 +392,20 @@ void PairDeepMDKokkos<DeviceType>::evaluate_model(
     deepmd_compat::DeepPot& model,
     const ModelKokkosStep& frame,
     const Inputs& input,
-    double* atomic_virial,
     const DP_CanonicalStep* step) {
   auto& graph = this->compact_graph;
+  const auto& outputs = frame.outputs;
   if (frame.partitioned) {
     auto* list = static_cast<NeighListKokkos<DeviceType>*>(this->list);
     slabs->evaluate(graph, *list, this->cutoff, this->dist_unit_cvt_factor,
                     model, frame.stream, this->d_out_force, this->d_atom_energy,
                     this->d_graph_virial, this->d_atom_virial,
-                    frame.global_virial, frame.atomic_virial);
+                    outputs.global_virial, outputs.atomic_virial);
     return;
   }
   if (this->canonical_graph) {
     const auto [halo, source_row_ptr, source_order] =
-        frame.partition.for_model(model, graph, atomic_virial != nullptr);
+        frame.partition.for_model(model, graph, outputs.atomic_virial);
     void* world = (this->long_range || halo) && this->multi_rank
                       ? static_cast<void*>(&this->world)
                       : nullptr;
@@ -413,21 +413,21 @@ void PairDeepMDKokkos<DeviceType>::evaluate_model(
                              ? input.cell.data()
                              : nullptr;
     model.compute_canonical_graph_gpu(
-        frame.energy ? this->d_atom_energy.data() : nullptr,
+        outputs.energy ? this->d_atom_energy.data() : nullptr,
         step ? nullptr : this->d_out_force.data(),
-        frame.global_virial ? this->d_graph_virial.data() : nullptr,
-        atomic_virial, graph.d_model_type.data(), graph.d_source.data(),
-        DP_CANONICAL_INDEX32, graph.d_edge_vec.data(),
-        graph.d_destination_row_ptr.data(), source_row_ptr, source_order,
-        input.positions, world, halo, cell, graph.nodes.owned, frame.rows,
-        graph.edge_storage, frame.stream, step);
+        outputs.global_virial ? this->d_graph_virial.data() : nullptr,
+        outputs.atomic_virial ? this->d_atom_virial.data() : nullptr,
+        graph.d_model_type.data(), graph.d_source.data(), DP_CANONICAL_INDEX32,
+        graph.d_edge_vec.data(), graph.d_destination_row_ptr.data(),
+        source_row_ptr, source_order, input.positions, world, halo, cell,
+        graph.nodes.owned, frame.rows, graph.edge_storage, frame.stream, step);
     return;
   }
   if (graph.nodes.owned || input.comm) {
     const auto evaluate = [&](const auto* edges) {
       model.compute_edges_gpu(
           this->d_atom_energy.data(), this->d_out_force.data(),
-          frame.atomic_virial ? this->d_atom_virial.data() : nullptr,
+          outputs.atomic_virial ? this->d_atom_virial.data() : nullptr,
           input.positions, d_model_type.data(), d_edge_index.data(), edges,
           graph.nodes.owned, frame.edge_count, input.parameters.frame,
           input.parameters.atomic, graph.nodes.total,

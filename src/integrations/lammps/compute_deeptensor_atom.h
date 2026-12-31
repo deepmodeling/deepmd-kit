@@ -8,6 +8,7 @@ ComputeStyle(deeptensor/atom, ComputeDeeptensorAtom)
 #ifndef LMP_COMPUTE_DEEPTENSOR_ATOM_H
 #define LMP_COMPUTE_DEEPTENSOR_ATOM_H
 
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -27,9 +28,11 @@ class ComputeDeeptensorAtom : public Compute {
   void init_list(int, class NeighList*) override;
   void compute_peratom() override;
   double memory_usage() override;
+  const std::string& model_path() const { return input_path; }
 
  private:
   deepmd_compat::DeepTensor model;
+  std::string input_path;
   std::vector<int> type_map;
   NeighList* list = nullptr;
   std::pair<double, bool> list_coverage{};

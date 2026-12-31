@@ -492,7 +492,7 @@ __global__ __launch_bounds__(T::NT,
   using S = ConvShape<L, CF>;
   extern __shared__ float smem[];
   ConvSmem<L, CF, T> sm;
-  sm.bind(smem, a.kc_len, a.parity);
+  sm.bind(smem, a.kc_len, false, a.parity);
   __shared__ ConvEdgeIndices<T> indices;
   auto& [edge_s, peer_s] = indices;
 
@@ -670,7 +670,7 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
   using S = ConvShape<L, CF>;
   extern __shared__ float smem[];
   ConvSmem<L, CF, T> sm;
-  sm.bind(smem, a.kc_len, a.parity);
+  sm.bind(smem, a.kc_len, true, a.parity);
   __shared__ ConvEdgeIndices<T> indices;
   auto& [edge_s, peer_s] = indices;
 

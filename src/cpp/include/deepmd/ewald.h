@@ -23,6 +23,7 @@ struct EwaldParameters {
 // in elementary charges. beta is in inverse angstroms and spacing is in
 // angstroms. The real-space cutoff rcut does not enter this sum. Return
 // energy and a 3 x 3 virial in eV, and force[N,3] in eV per angstrom.
+// The outputs must be distinct. Force and virial may reuse the input vectors.
 template <typename VALUETYPE>
 void ewald_recp(VALUETYPE& ener,
                 std::vector<VALUETYPE>& force,

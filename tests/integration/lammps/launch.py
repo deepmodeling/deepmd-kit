@@ -109,6 +109,15 @@ def run_lmp(
     )
 
 
+def read_force_dump(path: Path, natoms: int, *, spin: bool = False) -> np.ndarray:
+    """Read a single ID-sorted frame of forces and optional magnetic fields."""
+    atoms = np.loadtxt(path, skiprows=9, ndmin=2)
+    assert atoms.shape == (natoms, 7 if spin else 4), path
+    np.testing.assert_array_equal(atoms[:, 0], np.arange(1, natoms + 1))
+    assert np.isfinite(atoms[:, 1:]).all(), path
+    return atoms[:, 1:]
+
+
 def run_mpi(
     runner: str,
     ranks: int,
@@ -165,10 +174,12 @@ def run_mpi_model_deviation(
     second_model_file: Path,
     deviation_file: Path,
     *,
-    extra_args: list[str],
-) -> float:
-    """Run a two-rank model deviation and return the driving model energy."""
-    output = deviation_file.with_suffix(".energy")
+    partition: str,
+    boundary: str,
+    spin: bool = False,
+) -> dict[str, np.ndarray]:
+    """Run a two-rank ensemble and collect the first member's driving fields."""
+    output = deviation_file.with_suffix(".npz")
     run_mpi(
         "deviation",
         2,
@@ -177,6 +188,11 @@ def run_mpi_model_deviation(
         second_model_file,
         deviation_file,
         output,
-        *extra_args,
+        "--partition",
+        partition,
+        "--boundary",
+        boundary,
+        *(["--spin"] if spin else []),
     )
-    return float(output.read_text())
+    with np.load(output) as fields:
+        return dict(fields)

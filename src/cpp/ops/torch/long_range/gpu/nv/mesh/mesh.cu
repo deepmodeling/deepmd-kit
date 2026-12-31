@@ -380,7 +380,7 @@ void prepare_mesh_plans(MeshTransform* batch,
   // and keep the capture lock until all retired plans have been destroyed.
   std::unique_lock<std::mutex> retirement;
   std::vector<std::shared_ptr<MeshPlans>> evicted;
-  const std::lock_guard<std::mutex> lock(cache_mutex);
+  std::unique_lock<std::mutex> lock(cache_mutex);
   const auto device = c10::cuda::current_device();
   for (size_t i = 0; i < count; ++i) {
     auto& [mesh, axes, plan] = batch[i];
@@ -392,12 +392,13 @@ void prepare_mesh_plans(MeshTransform* batch,
                      order,
                      static_cast<int>(type),
                      axes};
-    const auto found =
-        std::find_if(cache.begin(), cache.end(),
-                     [&](const auto& entry) { return entry.first == key; });
-    if (found != cache.end()) {
-      cache.splice(cache.begin(), cache, found);
-    } else {
+    const auto find = [&] {
+      return std::find_if(cache.begin(), cache.end(), [&](const auto& entry) {
+        return entry.first == key;
+      });
+    };
+    auto found = find();
+    if (found == cache.end()) {
       TORCH_CHECK(capture.status == cudaStreamCaptureStatusNone,
                   "PME: no cached FFT plan for this CUDA graph. Run an eager "
                   "evaluation "
@@ -406,9 +407,23 @@ void prepare_mesh_plans(MeshTransform* batch,
                   mesh.n[2], ", channels ", channels, ", spline order ", order,
                   ", transform ", static_cast<int>(type), " and split axes ",
                   axes, ".");
-      cache.emplace_front(
-          key, create_mesh_plans(mesh, channels, order, stream, type, axes));
+      // Plan creation waits for the submitting stream. Serialize misses
+      // per device so hits on other streams can use published plans.
+      lock.unlock();
+      static std::vector<std::mutex> creators(c10::cuda::device_count());
+      const std::lock_guard<std::mutex> creating(creators[device]);
+      lock.lock();
+      found = find();
+      if (found == cache.end()) {
+        lock.unlock();
+        auto created =
+            create_mesh_plans(mesh, channels, order, stream, type, axes);
+        lock.lock();
+        cache.emplace_front(key, std::move(created));
+        found = cache.begin();
+      }
     }
+    cache.splice(cache.begin(), cache, found);
     plan = cache.front().second;
     if (capture.status == cudaStreamCaptureStatusActive) {
       hold_in_graph(*plan, capture.graph);

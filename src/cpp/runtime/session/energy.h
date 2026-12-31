@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "graph/tensors.h"
+#include "local_node_extent.h"
 #include "session/conditioning.h"
 #include "session/package.h"
 
@@ -18,6 +19,12 @@ namespace deepmd::runtime {
 
 class CanonicalExecution;
 class CanonicalPlanner;
+struct CanonicalRequest;
+
+inline LocalNodeExtent::Tally host_tally(bool atomic) {
+  return atomic ? LocalNodeExtent::Tally::Atomic
+                : LocalNodeExtent::Tally::Global;
+}
 
 // One model owns its programs, mutable conditions and replay resources.
 // Host evaluation and device submission both serialize on this session.
@@ -38,11 +45,22 @@ struct EnergySession {
 
   // A separate communication program consumes the swap tensors after the
   // graph and any long-range topologies. Both programs read counts last.
-  bool host_exchange(const InputNlist& list) const;
-  bool device_exchange(const InputNlist* list, bool extended) const;
+  bool host_exchange(const InputNlist& list) const noexcept;
+  bool device_exchange(const InputNlist* list, bool extended) const noexcept;
   void check_exchange(const InputNlist& list);
-  EnergyOutputs run_graph(std::vector<at::Tensor>& inputs,
-                          const std::vector<at::Tensor>& comm = {}) const;
+  Program& prepare_graph(std::vector<at::Tensor>& inputs,
+                         const std::vector<at::Tensor>& comm = {}) const {
+    inputs.insert(inputs.end(), comm.begin(), comm.end());
+    if (global_count) {
+      global_count->append(inputs);
+    }
+    return *(comm.empty() ? loader : with_comm_loader);
+  }
+  EnergyOutputs run_prepared(
+      Program& prog,
+      std::vector<at::Tensor>& inputs,
+      LocalNodeExtent::Tally tally = LocalNodeExtent::Tally::Global) const;
+  void submit_canonical(const CanonicalRequest& call);
 
   EnergyOutputs read_outputs(std::vector<at::Tensor> values,
                              std::int64_t nodes) const;
@@ -71,6 +89,12 @@ struct EnergySession {
     });
   }
 
+  template <class Action>
+  auto with_lock(Action&& action) const {
+    const std::lock_guard<std::mutex> lock(mutex);
+    return action();
+  }
+
   const ProgramMetadata program;
   const torch::Device device;
   const int dfparam;
@@ -82,10 +106,9 @@ struct EnergySession {
   std::optional<double> mesh_spacing;
   std::vector<int> pair_keep_host;
   at::Tensor pair_keep_table;
-  // A folded condition can remain settable without an input tensor slot.
-  int charge_spin_width;
 
  private:
+  friend struct CanonicalInputs;
   struct {
     std::size_t count, energy, atom_energy, force, virial, atom_virial,
         force_mag;
@@ -93,14 +116,12 @@ struct EnergySession {
   std::unique_ptr<Program> loader;
   std::unique_ptr<Program> with_comm_loader;
   std::vector<double> current_charge_spin;
-  std::vector<std::pair<double, double>> condition_ranges;
   std::unique_ptr<ChargeStateFold> fold;
   std::unique_ptr<CanonicalPlanner> planner;
 
   std::shared_ptr<PackageArchive> pending_comm;
   void wait();
 
- public:
   std::unique_ptr<GlobalAtomCount> global_count;
   at::Tensor canonical_charge_spin;
   std::int64_t condition_generation = 0;

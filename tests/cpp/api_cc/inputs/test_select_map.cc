@@ -45,6 +45,48 @@ TEST(TestSelectMap, integer_rows) {
   EXPECT_EQ(restored, values);
 }
 
+TEST(TestSelectMap, in_place_selection_preserves_unmapped_rows) {
+  std::vector<int> values{1, 2, 3};
+  const std::vector<int> map{2, -1, 0};
+  deepmd::select_map(values, values, map, 1);
+  EXPECT_EQ(values, (std::vector<int>{3, 2, 1}));
+  deepmd::select_map_inv(values, values, map, 1);
+  EXPECT_EQ(values, (std::vector<int>{1, 2, 3}));
+
+  auto indices = map;
+  deepmd::select_map(indices, values, indices, 1);
+  EXPECT_EQ(indices, (std::vector<int>{3, -1, 1}));
+  indices = map;
+  deepmd::select_map_inv(indices, values, indices, 1);
+  EXPECT_EQ(indices, (std::vector<int>{3, -1, 1}));
+}
+
+TEST(TestSelectMap, fold_ghosts_into_local_owners_per_frame) {
+  std::vector<double> values{1, 2, 3, 4, 5, 6, 7, 8};
+  const auto input = values;
+  for (const std::vector<int>& map :
+       {std::vector<int>{0, 1, 1}, {0, 1, 1, -1}, {0, 1, 2, 1}}) {
+    EXPECT_THROW(deepmd::fold_back(values, values, map, 2, 4, 1, 2),
+                 deepmd::deepmd_exception);
+  }
+  EXPECT_THROW(deepmd::fold_back(values, values, {}, 4, 4, 3),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::fold_back(values, values, {}, 5, 4, 1, 2),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::fold_back(values, values, {}, 4, 4, 0),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::fold_back(values, values, {}, 4, 4, 1, -1),
+               deepmd::deepmd_exception);
+  EXPECT_EQ(values, input);
+
+  deepmd::fold_back(values, values, {0, 1, 1, 1}, 2, 4, 1, 2);
+  EXPECT_EQ(values, (std::vector<double>{1, 9, 5, 21}));
+  deepmd::fold_back(values, input, {}, 4, 4, 1, 2);
+  EXPECT_EQ(values, input);
+  deepmd::fold_back(values, {}, {}, 4, 4, 1, 0);
+  EXPECT_TRUE(values.empty());
+}
+
 template <typename T>
 class TestSelectCoordinates : public ::testing::Test {};
 

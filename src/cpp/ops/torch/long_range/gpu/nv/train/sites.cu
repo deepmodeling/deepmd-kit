@@ -18,8 +18,19 @@ struct Vectors {
   int channels;
   FeatureTile<const float> value, tangent;
 
-  explicit Vectors(const Jet& x) : channels(x.v.size(2)) {
+  Vectors(const Jet& x,
+          const Jet& dipole,
+          const SourceProjection& sites,
+          bool has_tangent)
+      : channels(x.v.size(2)) {
+    x.check(sites.bias, {sites.field.mask.numel(), 3, channels}, has_tangent,
+            "Cartesian features");
     const int64_t c = channels;
+    const auto weights = sites.weighted ? x.v.size(0) * c : c;
+    TORCH_CHECK(c > 0 && dipole.v.numel() == weights, "Expected ", weights,
+                " dipole weights, got ", dipole.v.sizes());
+    dipole.check(sites.bias, dipole.v.sizes(), sites.weighted && has_tangent,
+                 "dipole weights");
     value = {0, x.v.size(0),           nullptr,
              0, x.v.data_ptr<float>(), {3 * c, {0, c, 2 * c}, {1.f, 1.f, 1.f}}};
     tangent = value;
@@ -129,12 +140,15 @@ Jet initial_state(const SourceProjection& sites,
                   const Jet& vectors,
                   const Jet& dipole) {
   const SiteRows rows(sites);
+  const bool tangent = charge.d.defined();
+  const Vectors input(vectors, dipole, sites, tangent);
+  TORCH_CHECK(charge.v.numel() == rows.count, "Expected one charge per row");
+  charge.check(sites.bias, charge.v.sizes(), tangent, "site charges");
   auto state = empty_jet({rows.count, 4}, charge.v.options().dtype(at::kDouble),
-                         charge.d.defined());
+                         tangent);
   if (rows.count) {
     project<<<blocks(rows.count * 32), kThreads, 0, sites.field.stream>>>(
-        rows, sites.bias.data_ptr<float>(), charge, Vectors(vectors), dipole,
-        state);
+        rows, sites.bias.data_ptr<float>(), charge, input, dipole, state);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return state;
@@ -148,8 +162,10 @@ void initial_backward(const SourceProjection& sites,
                       Jet& vector_grad,
                       Jet& dipole_grad) {
   const SiteRows rows(sites);
-  const Vectors input(vectors);
   const bool tangent = adjoint.d.defined();
+  const Vectors input(vectors, dipole, sites, tangent);
+  adjoint.check(sites.field.coefficient, {rows.count, 4}, tangent,
+                "site adjoint");
   charge_grad = empty_jet({rows.count, 1}, vectors.v.options(), tangent);
   vector_grad = empty_like(vectors);
   at::Tensor sum;

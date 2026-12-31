@@ -10,7 +10,7 @@
 
 namespace deepmd_test {
 
-// Read sections written by gen_common.write_expected_ref. Each array
+// Read sections written by expected.write_expected_ref. Each array
 // header is followed by exactly the declared number of numeric lines.
 class ExpectedRef {
  public:

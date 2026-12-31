@@ -36,15 +36,25 @@ inline void* compact_canonical_stream(const Kokkos::Cuda& space) {
 }
 #endif
 
-// One submission owns the graph, halo and tally decisions for a complete
-// LAMMPS step. An ensemble reuses these inputs and consumes each result
-// before the next model overwrites the output buffers.
+// One submission owns the graph, halo and output plan for a complete LAMMPS
+// step. Host requests resolve once into per-member device outputs; an ensemble
+// reuses the shared geometry and consumes each member before the next
+// overwrites the output buffers.
 struct ModelKokkosStep {
+  // Device output buffers written by a single model evaluation.
+  struct Outputs {
+    bool energy = false;
+    bool global_virial = false;
+    bool atomic_virial = false;
+
+    Outputs operator|(const Outputs& other) const {
+      return {energy || other.energy, global_virial || other.global_virial,
+              atomic_virial || other.atomic_virial};
+    }
+  };
+
   void* stream = nullptr;
   bool stream_submission = false;
-  bool energy = false;
-  bool global_virial = false;
-  bool atomic_virial = false;
   bool deviation = false;
   bool driving = true;
   bool independent_retry = false;
@@ -54,6 +64,8 @@ struct ModelKokkosStep {
   CanonicalDomain partition;
   int rows = 0;
   int edge_count = 0;
+  Outputs outputs;
+  Outputs ensemble;
 
   // Slabs supply their own callbacks and accumulate forces across replicas.
   // Secondary ensemble members use direct output buffers so they never scatter
@@ -62,13 +74,14 @@ struct ModelKokkosStep {
     return stream_submission && !partitioned && driving;
   }
   bool stage_forces() const { return !use_callbacks() || partition.retry; }
+  Outputs all_outputs() const { return outputs | ensemble; }
 
   ModelKokkosStep ensemble_step() const {
     ModelKokkosStep member = *this;
     member.driving = false;
-    member.energy = true;
     member.independent_retry = false;
     member.partition.retry = false;
+    member.outputs = ensemble;
     return member;
   }
 };
@@ -422,13 +435,12 @@ class PairModelKokkos : public HostPair, public KokkosBase {
                "Use the unsuffixed pair style for host evaluation.");
   }
 
-  // Every model reads the same physical graph. Reserve the union of its
-  // members' halo and transpose requirements, then bind each member's
-  // actual inputs when it runs.
+  // Validate the full ensemble. Reserve halo and transpose storage for
+  // every model that can run, even on steps without a report.
   template <class Check>
   void init_graph(const Check& check) {
     requirements = {};
-    requirements.single_model = this->ensemble.empty();
+    requirements.single_model = !this->model_deviation.enabled();
     requirements.long_range = this->long_range;
     const auto& primary = *this->primary;
     const auto include = [&](const auto& model, std::size_t index) {
@@ -437,7 +449,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
                          index);
       }
       check(model, index);
-      if (canonical_graph) {
+      if (canonical_graph && (index == 1 || !requirements.single_model)) {
         requirements.include(model);
       }
     };
@@ -486,11 +498,22 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     const bool fixed = requirements.source_csr ||
                        (multi_rank && canonical_graph &&
                         (frame.stream_submission || !requirements.reads_halo));
-    frame.global_virial = this->vflag_global || frame.deviation || fixed;
-    frame.atomic_virial =
-        this->cvflag_atom || (!canonical_graph && frame.global_virial);
-    frame.energy = !frame.stream_submission || fixed || this->eflag_global ||
-                   this->eflag_atom;
+    // Explicit graphs have no direct global-virial output and reduce the
+    // per-node virial buffer instead. Direct evaluations always require an
+    // atomic-energy buffer when local nodes are present.
+    const auto resolve = [&](bool energy, bool global_virial,
+                             bool atomic_virial, bool direct,
+                             bool keep_fixed) -> ModelKokkosStep::Outputs {
+      const bool virial = global_virial || keep_fixed;
+      return {energy || direct || keep_fixed, canonical_graph && virial,
+              atomic_virial || (!canonical_graph && virial)};
+    };
+    frame.outputs = resolve(this->eflag_global || this->eflag_atom,
+                            this->vflag_global || frame.deviation,
+                            this->cvflag_atom, !frame.stream_submission, fixed);
+    if (frame.deviation) {
+      frame.ensemble = resolve(false, true, false, true, false);
+    }
     return frame;
   }
 
@@ -501,11 +524,10 @@ class PairModelKokkos : public HostPair, public KokkosBase {
                        Model& model,
                        const ModelKokkosStep& frame,
                        const Input& input,
-                       bool atomic,
                        Tally tally) {
     CanonicalHaloBindings<DeviceType> bindings(
         compact_graph, frame.partition, this->world, frame.row_bound,
-        !atomic && !frame.atomic_virial && !this->domain->box_change &&
+        !frame.outputs.atomic_virial && !this->domain->box_change &&
             this->scale[1][1] == 1.);
 
     DP_CanonicalStep step{};
@@ -514,7 +536,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
       if (canonical_graph && !frame.rows) {
         // No per-node output is read on this rank. A long-range solver
         // still participates in its partition-wide evaluation.
-        if (frame.global_virial) {
+        if (frame.outputs.global_virial) {
           Kokkos::deep_copy(d_graph_virial, 0.);
         }
         if (!multi_rank || !requirements.long_range) {
@@ -525,9 +547,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
         Kokkos::fence();
       }
       try {
-        style.evaluate_model(model, frame, input,
-                             atomic ? d_atom_virial.data() : nullptr,
-                             callbacks);
+        style.evaluate_model(model, frame, input, callbacks);
       } catch (deepmd_compat::deepmd_exception& e) {
         this->error->one(FLERR, e.what());
       }
@@ -569,18 +589,17 @@ class PairModelKokkos : public HostPair, public KokkosBase {
 
     double energy = 0.;
     std::vector<double> virial;
+    const bool read_virial = this->vflag_global || frame.deviation;
     const auto tally = [&] {
       if (this->eflag_global) {
         energy = sum_energy();
       }
-      if (this->vflag_global || frame.deviation) {
+      if (read_virial) {
         virial = output_virial(style);
       }
-      return this->vflag_global || frame.deviation ||
-             (this->eflag_global && compact_graph.nodes.owned);
+      return read_virial || (this->eflag_global && compact_graph.nodes.owned);
     };
-    evaluate_device(style, *this->primary, frame, input, this->cvflag_atom,
-                    tally);
+    evaluate_device(style, *this->primary, frame, input, tally);
     if (frame.stage_forces()) {
       scatter_force(force_scatter(), d_out_force.data(),
                     d_out_force_mag.data());
@@ -617,7 +636,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
       store(0, virial);
       const auto member = frame.ensemble_step();
       for (std::size_t i = 0; i < this->ensemble.size(); ++i) {
-        evaluate_device(style, this->ensemble[i], member, input, false,
+        evaluate_device(style, this->ensemble[i], member, input,
                         [] { return false; });
         store(i + 1, output_virial(style));
       }
@@ -641,14 +660,15 @@ class PairModelKokkos : public HostPair, public KokkosBase {
   void prepare_graph(Style& style, ModelKokkosStep& frame) {
     auto& list = *static_cast<NeighListKokkos<DeviceType>*>(this->list);
     if (canonical_graph) {
+      const auto needed = frame.all_outputs();
       const bool short_range =
           frame.stream_submission && !requirements.long_range;
       frame.independent_retry =
           short_range && !multi_rank && requirements.source_csr;
       compact_graph.nodes.prepare(list);
-      frame.partition =
-          halo_exchange.partition(this->lmp, compact_graph, list, requirements,
-                                  frame.stream_submission, frame.atomic_virial);
+      frame.partition = halo_exchange.partition(
+          this->lmp, compact_graph, list, requirements, frame.stream_submission,
+          needed.atomic_virial);
       if constexpr (!Magnetic) {
         style.prepare_slabs(frame, list);
       }
@@ -657,9 +677,9 @@ class PairModelKokkos : public HostPair, public KokkosBase {
         frame.rows = compact_graph.nodes.total;
       } else {
         CanonicalGraphPlan plan;
-        plan.source_csr = requirements.source_csr || frame.atomic_virial;
+        plan.source_csr = requirements.source_csr || needed.atomic_virial;
         plan.pad_nodes =
-            multi_rank && !frame.partition.halo && !requirements.long_range;
+            multi_rank && !frame.partition.plan && !requirements.long_range;
         plan.defer_fill = short_range && !frame.partition.fixed_storage &&
                           !this->domain->box_change;
         plan.storage = frame.partition.storage_policy(frame.independent_retry);
@@ -677,7 +697,8 @@ class PairModelKokkos : public HostPair, public KokkosBase {
             << " images=" << this->atom->nghost
             << " candidates=" << compact_graph.nodes.candidates.total
             << " storage=" << compact_graph.edge_storage
-            << " fixed=" << compact_graph.fixed_extent
+            << " fixed=" << compact_graph.fixed_extent << " fixed_plan="
+            << (frame.partition.plan && frame.partition.plan->fixed)
             << " replicas=" << frame.replicas << '\n';
       }
 #endif
@@ -698,10 +719,11 @@ class PairModelKokkos : public HostPair, public KokkosBase {
         frame.partition.fold ? compact_graph.nodes.owned : frame.rows;
     // Ownership and total node count can grow independently. Folded force
     // buffers cover only owners, even when a model reads halo features.
+    const auto needed = frame.all_outputs();
     const auto local = static_cast<std::size_t>(this->atom->nlocal);
     const auto force_size = 3 * static_cast<std::size_t>(scatter_rows);
     const auto virial_size = 9 * static_cast<std::size_t>(frame.rows);
-    if ((frame.energy || frame.deviation) && d_atom_energy.extent(0) < local) {
+    if (needed.energy && d_atom_energy.extent(0) < local) {
       d_atom_energy = Values("deepmd/kk:atom_energy", local);
     }
     if ((frame.stage_forces() || frame.deviation) &&
@@ -711,7 +733,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
         d_out_force_mag = Values("dpa4spin/kk:out_force_mag", force_size);
       }
     }
-    if (frame.atomic_virial && d_atom_virial.extent(0) < virial_size) {
+    if (needed.atomic_virial && d_atom_virial.extent(0) < virial_size) {
       d_atom_virial = Values("deepmd/kk:atom_virial", virial_size);
     }
   }

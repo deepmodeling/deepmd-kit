@@ -30,8 +30,10 @@
 // part in collective plan preparation and transport activation.
 //
 // For immutable plans, deepmd::prepare_border_exchange returns a swap tensor
-// whose storage owns the validated schedule and packed buffers. The second
-// result indicates whether the partition can collectively attempt NCCL
+// whose storage owns the validated schedule and packed buffers. All ranks
+// must pass the prepared tensor or a full alias. Cloning copies only the
+// original table, discards pruning and reads the supplied send list again.
+// The second result indicates whether the partition can attempt NCCL
 // activation. MPI serves the plan until activate_border_transport succeeds.
 // BorderActivation describes whether the transport needs an eager
 // exchange before capture.
@@ -92,10 +94,6 @@ RowSplit border_row_split(const at::Tensor& swaps);
 /// The collective transport is selected independently of local packet counts.
 bool border_uses_nccl(const at::Tensor& swaps);
 
-/// Whether a host wait is necessary to communicate device rows.
-bool border_waits_on_host(const at::Tensor& swaps,
-                          const at::Tensor& communicator);
-
 /// Whether the partition can pass device buffers directly to MPI.
 bool border_device_mpi(const at::Tensor& swaps);
 
@@ -118,14 +116,6 @@ bool border_sum(const at::Tensor& swaps,
                 const double* local,
                 double* total,
                 std::int64_t count);
-
-/// Exchange the fields in place on the device of the send list. A reverse
-/// exchange accumulates every received contribution into its original row.
-void border_exchange(BorderRows<float> rows,
-                     const at::Tensor& send_nodes,
-                     const at::Tensor& swaps,
-                     const at::Tensor& communicator,
-                     bool reverse);
 
 /// Whether independent row work can overlap a prepared transfer channel.
 bool border_can_overlap(const at::Tensor& swaps);

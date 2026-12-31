@@ -115,6 +115,12 @@ TEST_P(TestRegion, cpu) {
   for (int ii = 0; ii < 3; ++ii) {
     EXPECT_LT(fabs(ri2[ii] - ref_ri[ii]), 1e-10);
   }
+  convert_to_phys_cpu(ri, region, ri);
+  convert_to_inter_cpu(rp, region, rp);
+  for (int d = 0; d < 3; ++d) {
+    EXPECT_DOUBLE_EQ(ri[d], rp2[d]);
+    EXPECT_DOUBLE_EQ(rp[d], ri2[d]);
+  }
   // A whole lattice translation must wrap back to the same point.
   for (int d = 0; d < 3; ++d) {
     rp[d] = ref_rp[d] - ref_boxt[d];
@@ -150,6 +156,13 @@ TEST_P(TestRegion, gpu) {
   deepmd::convert_to_phys_gpu(rp.data(), device_region, fractional.data());
   deepmd::memcpy_device_to_host(rp.data(), result);
   deepmd_test::expect_components(result, ref_rp, 1e-10, 3);
+  deepmd::convert_to_phys_gpu(fractional.data(), device_region,
+                              fractional.data());
+  deepmd::memcpy_device_to_host(fractional.data(), result);
+  deepmd_test::expect_components(result, ref_rp, 1e-10, 3);
+  deepmd::convert_to_inter_gpu(physical.data(), device_region, physical.data());
+  deepmd::memcpy_device_to_host(physical.data(), result);
+  deepmd_test::expect_components(result, ref_ri, 1e-10, 3);
   deepmd::convert_to_inter_gpu(ri.data(), device_region, rp.data());
   deepmd::memcpy_device_to_host(ri.data(), result);
   deepmd_test::expect_components(result, ref_ri, 1e-10, 3);

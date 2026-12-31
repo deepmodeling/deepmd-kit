@@ -200,9 +200,12 @@ void run(const json& config) {
     }
     if (request == "STATUS") {
       transmit(socket, has_data ? "HAVEDATA    " : "READY       ", header_size);
+    } else if (has_data && (request == "INIT" || request == "POSDATA")) {
+      throw std::invalid_argument(
+          "Retrieve pending forces with GETFORCE before sending " + request +
+          ".");
     } else if (request == "INIT") {
       receive_init(socket, verbose);
-      has_data = false;
     } else if (request == "POSDATA") {
       double h[9], inverse[9];
       receive(socket, h, 9);

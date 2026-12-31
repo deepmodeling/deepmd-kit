@@ -103,8 +103,8 @@ TEST(DeepPotModelDevi, frame_and_atom_parameters) {
 }
 
 TEST(DeepSpinModelDevi, model_order_and_atomic_virials) {
-  deepmd_test::check_spin_ensemble<deepmd::DeepSpin,
-                                   deepmd::DeepSpinModelDevi>();
+  deepmd_test::check_spin_ensemble<deepmd::DeepSpin, deepmd::DeepSpinModelDevi,
+                                   deepmd::InputNlist>();
 }
 
 TEST(DeepPotModelDevi, base_assignment_tracks_members_and_rejects_mismatch) {

@@ -235,6 +235,11 @@ struct Slot : Field {
   bool needs_clear() const { return !(exclusive || assigned); }
   Slot* replacement = nullptr;
   bool crosses_stage = false;
+  // A successor reads the value before replay and produces cotangents
+  // that must survive replay. Only stage-local fields can alias the two.
+  Adjoint stage_adjoint() const {
+    return crosses_stage ? Adjoint::Separate : adjoint;
+  }
   bool geometric = false;
   // Zero input conversions can still require a packed output cotangent.
   Index operand_count = -1;

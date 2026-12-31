@@ -146,18 +146,8 @@ void append_swap(Plan& plan,
                  const char* op) {
   const int sent = static_cast<int>(indices.numel());
   const auto s = plan.swaps.size();
-  const bool self_send = sent > 0 && dst == plan.partition.rank;
-  const bool self_recv = received > 0 && src == plan.partition.rank;
-  TORCH_CHECK(self_send == self_recv, op, ": self swap ", s, " sends ", sent,
-              " rows to rank ", dst, " and receives ", received,
-              " rows from rank ", src);
-  const bool self = (self_send && self_recv) || (!sent && !received);
-  TORCH_CHECK((!sent || (dst >= 0 && dst < plan.partition.size)) &&
-                  (!received || (src >= 0 && src < plan.partition.size)),
-              op, ": invalid partners of swap ", s, " (", dst, ", ", src,
-              ") for ", plan.partition.size, " ranks");
-  TORCH_CHECK(!self || sent == received, op, ": self swap ", s, " sends ", sent,
-              " rows but receives ", received);
+  const bool self =
+      check_partners(plan.partition, dst, src, sent, received, s, op);
   plan.swaps.push_back(
       {{dst, sent, 0, std::move(indices)}, {src, received, first, {}}, self});
 }
@@ -411,7 +401,7 @@ void prepare_placement(Plan& plan,
                   !prune_rows,
                   transport,
                   -transport,
-                  prior != nullptr,
+                  prior && prior->placement.local_ranks,
                   plan.device.is_cuda() && mpi_reads_device_memory(),
                   plan.nodes > 0};
     MPI_Allreduce(MPI_IN_PLACE, vote, 8, MPI_INT, MPI_MIN, partition.comm);
@@ -423,7 +413,7 @@ void prepare_placement(Plan& plan,
     allow_nccl = vote[3] && vote[3] == -vote[4];
     if (vote[5]) {
       plan.placement = prior->placement;
-    } else {
+    } else if (vote[6] || allow_nccl) {
       plan.placement.discover(partition, plan.device);
     }
 #if defined(DEEPMD_TORCH_HAS_CUDA)
@@ -479,6 +469,7 @@ void prepare_host(Plan& plan,
   const auto src = recvproc.accessor<int, 1>();
   const auto sends = sendnum.accessor<int, 1>();
   const auto receives = recvnum.accessor<int, 1>();
+  std::vector<int> last;
   Count next = owned;
   for (int i = 0; i < nswap; ++i) {
     const int sent = sends[i], received = receives[i];
@@ -486,20 +477,32 @@ void prepare_host(Plan& plan,
                 "border_op: invalid row counts in swap ", i);
     auto* data = reinterpret_cast<int*>(pointers[i]);
     TORCH_CHECK(!sent || data, "border_op: missing send list in swap ", i);
+    const bool group = reverse && plan.device.is_cuda() && sent > 1;
+    bool repeated = false;
+    if (group && last.empty()) {
+      last.assign(plan.nodes, -1);
+    }
     for (int k = 0; k < sent; ++k) {
       TORCH_CHECK(
           data[k] >= 0 && data[k] < next,
           "border_op: a swap can send only owned or earlier-received rows");
+      if (group) {
+        repeated |= last[data[k]] == i;
+        last[data[k]] = i;
+      }
     }
     auto indices =
         sent ? at::from_blob(data, {sent}, at::kInt) : at::empty({0}, at::kInt);
     append_swap(plan, dst[i], src[i], std::move(indices), received, next,
                 "border_op");
+    if (repeated) {
+      auto& swap = plan.swaps.back();
+      swap.reverse_order = reverse_order(swap.send);
+    }
     next += received;
   }
-  TORCH_CHECK(!nswap || next == plan.nodes,
-              "border_op: swaps must cover all ghost rows");
-  sequential(plan, reverse);
+  TORCH_CHECK(next == plan.nodes, "border_op: swaps must cover all ghost rows");
+  sequential(plan, false);
   upload_indices(plan);
 }
 
@@ -588,17 +591,16 @@ std::tuple<Tensor, bool> prepare_border_exchange(
 
 #ifdef USE_MPI
     packets.reserve(partition, static_cast<int>(plan->swaps.size()));
-    for (int i = 0; i < static_cast<int>(plan->swaps.size()); ++i) {
-      const auto& s = plan->swaps[i];
-      packets.append(s.send.peer, s.receive.peer, s.send.count, s.receive.count,
-                     i);
+    for (const auto& s : plan->swaps) {
+      packets.append(s.send.peer, s.receive.peer, s.send.count,
+                     s.receive.count);
     }
 #endif
   });
   bool prune_rows = required.has_value();
 #ifdef USE_MPI
   prepare_placement(*plan, prior, prune_rows, allow_nccl);
-  packets.check("prepare_border_exchange");
+  packets.check("prepare_border_exchange", /*aligned=*/true);
 #endif
   if (prune_rows) {
     prepare_collectively(partition, [&] {
@@ -636,12 +638,20 @@ std::tuple<Tensor, bool> prepare_border_exchange(
   }
 #endif
   Tensor table;
+  bool nccl = false;
 #ifdef DEEPMD_HAS_NCCL
   auto* snapshot = plan.get();
+  nccl = allow_nccl && partition.size > 1 && plan->placement.distinct;
+  plan->can_activate = nccl;
 #endif
   prepare_collectively(partition, [&] {
     schedule(*plan, dependencies);
     upload_indices(*plan);
+#ifdef DEEPMD_HAS_NCCL
+    if (nccl && prior) {
+      stage_transport(*plan, *prior);
+    }
+#endif
     if (plan->inner_rows >= 0 && canonical_profiling()) {
       canonical_profile(plan->device.index())
           << "event=rows owned=" << plan->owned << " inner=" << plan->inner_rows
@@ -654,12 +664,16 @@ std::tuple<Tensor, bool> prepare_border_exchange(
                 .options(swaps.options())
                 .make_tensor();
   });
-  bool nccl = false;
 #ifdef DEEPMD_HAS_NCCL
-  nccl = allow_nccl && partition.size > 1 && snapshot->placement.distinct;
-  snapshot->can_activate = nccl;
   if (nccl) {
-    reuse_transport(*snapshot, prior);
+    int reuse = snapshot->transport != nullptr;
+    MPI_Allreduce(MPI_IN_PLACE, &reuse, 1, MPI_INT, MPI_MIN, partition.comm);
+    if (!reuse) {
+      snapshot->transport.reset();
+#ifdef DEEPMD_NCCL_REGISTRATION
+      snapshot->warmup = {};
+#endif
+    }
   }
 #endif
   return {table, nccl};

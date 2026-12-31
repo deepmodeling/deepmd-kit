@@ -135,7 +135,7 @@ DPA4C_CPU_INLINE void film_amplitude(const Arguments& arguments,
                                      const float* __restrict modes,
                                      float* __restrict amplitude) {
   const int padded = layout.padded_channels;
-  const float* __restrict scale = arguments.tables->film.data() + pair * 2 * padded;
+  const float* __restrict scale = arguments.film + pair * 2 * padded;
   const float* __restrict shift = scale + padded;
   for (int base = 0; base < padded; base += kBlock) {
     for (int lane = 0; lane < kBlock; ++lane) {
@@ -145,7 +145,7 @@ DPA4C_CPU_INLINE void film_amplitude(const Arguments& arguments,
   }
   if (HAS_MODES) {
     const float* __restrict mixing =
-        arguments.tables->mixing.data() + pair * layout.modes * padded;
+        arguments.mixing + pair * layout.modes * padded;
     for (int mode = 0; mode < layout.modes; ++mode) {
       const float weight = modes[mode];
       const float* __restrict line = mixing + mode * padded;
@@ -187,7 +187,7 @@ void forward_scan(const Arguments& arguments,
           continue;
         }
         const float* interval =
-            arguments.tables->spline.data() + geometry.interval * layout.spline_stride;
+            arguments.spline + geometry.interval * layout.spline_stride;
         spline_value<kBlock, false>(interval, geometry.dx, layout.channel_blocks,
                                     work.value);
         if (HAS_MODES) {
@@ -269,6 +269,10 @@ void backward_scan(const Arguments& arguments,
   float mass_cotangent[2];
 
   for (int64_t node = node_begin; node < node_end; ++node) {
+    // Empty rows have no edge cotangents. Their pair energy stays zero.
+    if (arguments.row_ptr[node] == arguments.row_ptr[node + 1]) {
+      continue;
+    }
     const float* state = arguments.saved_state + node * layout.state_stride;
     const float scalar_divisor = state[0];
     const float angular_divisor = state[1];
@@ -336,7 +340,7 @@ void backward_scan(const Arguments& arguments,
         continue;
       }
       const float* interval =
-          arguments.tables->spline.data() + geometry.interval * layout.spline_stride;
+          arguments.spline + geometry.interval * layout.spline_stride;
       spline_value<kBlock, true>(interval, geometry.dx, layout.channel_blocks,
                                   work.value, work.slope);
       if (HAS_MODES) {
@@ -369,7 +373,7 @@ void backward_scan(const Arguments& arguments,
 
       const float* __restrict scalar = work.scalar;
       const float* __restrict film =
-          arguments.tables->film.data() + geometry.pair * 2 * padded;
+          arguments.film + geometry.pair * 2 * padded;
       const float* __restrict slope = work.slope;
       float* __restrict amplitude_cotangent = work.cotangent;
       float envelope_lanes[kBlock];
@@ -411,7 +415,7 @@ void backward_scan(const Arguments& arguments,
       }
       if (HAS_MODES) {
         const float* __restrict mixing =
-            arguments.tables->mixing.data() + geometry.pair * layout.modes * padded;
+            arguments.mixing + geometry.pair * layout.modes * padded;
         const float* __restrict mode_slope = work.mixed + layout.modes;
         for (int mode = 0; mode < layout.modes; ++mode) {
           const float* __restrict line = mixing + mode * padded;
@@ -439,20 +443,13 @@ void backward_scan(const Arguments& arguments,
            2.0f * chi * amplitude_dot) *
               geometry.chi_slope;
 
+      const deepmd_dpa4c::Harmonics direction{
+          geometry.direction[0], geometry.direction[1], geometry.direction[2]};
       float direction_cotangent[3];
-      harmonics_backward(geometry.direction[0], geometry.direction[1],
-                               geometry.direction[2], basis_cotangent,
-                               direction_cotangent, HighComponents<LMAX>{});
-      const float radial_part = direction_cotangent[0] * geometry.direction[0] +
-                                direction_cotangent[1] * geometry.direction[1] +
-                                direction_cotangent[2] * geometry.direction[2];
-      const float inverse_radius = 1.0f / geometry.radius;
-      for (int component = 0; component < 3; ++component) {
-        target[component] =
-            radial * geometry.direction[component] +
-            inverse_radius * (direction_cotangent[component] -
-                              radial_part * geometry.direction[component]);
-      }
+      harmonics_backward(direction, basis_cotangent, direction_cotangent,
+                         HighComponents<LMAX>{});
+      direction.edge_gradient(direction_cotangent, radial, 1.0f / geometry.radius,
+                              arguments.eps, target);
     }
     if (has_pair) {
       arguments.pair_energy[node] += static_cast<double>(pair_energy);

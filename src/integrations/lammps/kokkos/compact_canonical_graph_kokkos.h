@@ -52,7 +52,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   using CountedOrder = CompactCanonicalOrder<counted_slot_bits>;
   static constexpr int neighbor_lanes = 32;
   // The first fitting width determines both the layout and the kernel.
-  inline static constexpr int fill_widths[] = {8, 12, 16, 24};
+  inline static constexpr int fill_widths[] = {1, 8, 12, 16, 24};
   static constexpr auto execution_space =
       ExecutionSpaceFromDevice<DeviceType>::space;
 
@@ -156,6 +156,12 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   // list age can change within a captured epoch and cannot select its layout.
   bool scheduled_reuse() const {
     return neighbor->every >= stable_steps || neighbor->delay >= stable_steps;
+  }
+
+  // Only a full, single-pass fill can retain its extent for the entire
+  // list generation. A later atomic tally can require source ordering.
+  bool supports_fixed_extent(const List& list) const {
+    return keys_per_lane(list.inum, false) && fits_candidates(true);
   }
 
   // Bond vectors retain the displacement to the original neighbor image,
@@ -582,14 +588,14 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     fill_rows<width>(space);
   }
 
-  // Keys per lane fix the shared-memory footprint and occupancy target.
-  // The 8/12, 16 and 24-key kernels fit four, three and two teams per
-  // multiprocessor, respectively. The launch bounds keep the occasional
-  // tag tie-break sort from inflating the register budget of every row.
+  // Wider rows require more shared memory per warp. Limit the register
+  // budget for the occasional tag tie-break sort to maintain the target
+  // number of resident warps per multiprocessor.
   template <int K>
   void fill_rows(const Space& space) {
     static_assert(K * neighbor_lanes <= (1 << compact_canonical_slot_bits(K)));
-    constexpr int blocks = K <= 12 ? 4 : K == 16 ? 3 : 2;
+    constexpr int resident_warps = K <= 12 ? 32 : K == 16 ? 24 : 16;
+    constexpr int blocks = resident_warps / fill_warps;
     constexpr int threads = fill_warps * neighbor_lanes;
     using Policy =
         Kokkos::TeamPolicy<DeviceType, Kokkos::LaunchBounds<threads, blocks>>;
@@ -758,8 +764,8 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   }
 
  private:
-  // Eight adjacent centers share a 32-byte neighbor-list sector.
-  static constexpr int fill_warps = 8;
+  // Four centers share a scan ticket and the barriers around its prefix.
+  static constexpr int fill_warps = 4;
   static constexpr int stable_steps = 128;
   // Shortest edge axis the traced program accepts.
   static constexpr std::int64_t min_storage_edges = 2;
@@ -777,6 +783,11 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     }
 #endif
     return 0;
+  }
+
+  bool fits_candidates(bool source_csr) const {
+    return static_cast<std::uint64_t>(nodes.candidates.total) <=
+           bounded_storage_bytes() / edge_storage_bytes(source_csr);
   }
 
   void reserve_rows(std::size_t model_rows, int nall, bool source_csr) {
@@ -849,11 +860,9 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     // Filtering a full neighbor list never increases the number of
     // candidates. A fixed extent keeps both CSR addresses and the graph
     // replay key stable even when bonds move through the cutoff.
-    const auto bytes = edge_storage_bytes(source_csr);
     fixed_extent = (!source_csr || sizing == EdgeStorage::Verlet ||
                     sizing == EdgeStorage::CollectiveRetry) &&
-                   static_cast<std::uint64_t>(list_bound) <=
-                       bounded_storage_bytes() / bytes;
+                   fits_candidates(source_csr);
     const bool compact = retry_supported && source_csr &&
                          sizing == EdgeStorage::Retry && edge_storage > 0;
     const bool collective = retry_supported && fixed_extent &&

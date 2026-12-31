@@ -113,7 +113,7 @@ class SpinModel : public EnergyModel<DeepSpinBackend> {
                          int ago) {
     session_.run_synchronous([&] {
       ExternalDomain domain(
-          session_, topology_, input, list, nghost, ago, output.atomic.virial,
+          session_, topology_, input, list, nghost, ago, output,
           [&](const auto& frame, int nodes) {
             check_inputs(input, output, 1);
             check_frame_size("spin", input.spin.size(), input.coord.size());
@@ -124,11 +124,17 @@ class SpinModel : public EnergyModel<DeepSpinBackend> {
               const auto atom = static_cast<std::size_t>(frame.original[i]);
               check_moment(input.spin.data() + 3 * atom, atom);
             }
+          },
+          [&](auto& ready) {
+            if (!ready.empty()) {
+              static_cast<Model&>(*this).prepare_external(
+                  ready, input, output.atomic.virial != nullptr);
+            }
           });
       if (domain.empty()) {
         return FrameOutputs::zero(input.atype.size(), output);
       }
-      static_cast<Model&>(*this).compute_external(output, input, domain);
+      domain.copy(domain.evaluate(session_, output.atomic.virial), output);
     });
   }
 };

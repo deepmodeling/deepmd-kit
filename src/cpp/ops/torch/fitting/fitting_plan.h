@@ -38,8 +38,7 @@ struct FittingLayerPlan {
   long saved_width() const { return offset.back(); }
 };
 
-/// Consecutive layers alternate between two equally sized buffers.
-/// A single writer needs only one slot.
+/// Consecutive layers alternate between two slots in one allocation.
 struct FittingScratch {
   torch::Tensor storage;
   float* slot[2] = {nullptr, nullptr};
@@ -47,15 +46,18 @@ struct FittingScratch {
   FittingScratch(int writers,
                  int64_t nodes,
                  int64_t width,
+                 const torch::TensorOptions& options)
+      : FittingScratch(writers > 0 ? nodes * width : 0,
+                       writers > 1 ? nodes * width : 0,
+                       options) {}
+
+  FittingScratch(int64_t first,
+                 int64_t second,
                  const torch::TensorOptions& options) {
-    if (writers == 0 || nodes == 0) {
-      return;
-    }
-    const int slots = std::min(writers, 2);
-    storage = torch::empty({slots, nodes, width}, options);
-    slot[0] = storage.data_ptr<float>();
-    if (slots == 2) {
-      slot[1] = slot[0] + nodes * width;
+    if (first || second) {
+      storage = torch::empty({first + second}, options);
+      slot[0] = storage.data_ptr<float>();
+      slot[1] = second ? slot[0] + first : nullptr;
     }
   }
 };

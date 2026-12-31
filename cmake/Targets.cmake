@@ -2,6 +2,7 @@ set(LIB_DEEPMD deepmd)
 set(LIB_DEEPMD_CC deepmd_cc)
 set(LIB_DEEPMD_C deepmd_c)
 set(LIB_DEEPMD_IPI deepmd_ipi)
+set(DEEPMD_C_COMPILE_FEATURES c_std_99 cxx_std_11)
 set(DEEPMD_C_HEADERS c_api.h deepmd.hpp atomic_outputs.h tensor.h
                      canonical_graph.h ensemble_statistics.h)
 

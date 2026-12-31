@@ -5,10 +5,8 @@
 #include <math.h>
 #include <stdint.h>
 
-#include <algorithm>
 #include <type_traits>
 
-#include "dispatch/gpu/nv/device_profile.h"
 #include "math/gpu/nv/reduction.cuh"
 #include "math/gpu/nv/training_scalar.cuh"
 
@@ -189,24 +187,6 @@ __device__ __forceinline__ void swiglu_d012_cache_f4(float4& g,
   one(g.y, v.y, dg.y, dv.y, h_out.y, dh_out.y);
   one(g.z, v.z, dg.z, dv.z, h_out.z, dh_out.z);
   one(g.w, v.w, dg.w, dv.w, h_out.w, dh_out.w);
-}
-
-// Each branch receives at least one block for nonempty work. The launch
-// stays within the wave budget when it can accommodate every branch.
-inline int persistent_grid_per_branch(int active_blocks,
-                                      int64_t work_tiles,
-                                      int n_branches = 1,
-                                      int waves_cap = 1) {
-  if (work_tiles <= 0) {
-    return 0;
-  }
-  const DeviceCaps& caps = current_device_caps();
-  const int active = std::max(active_blocks, 1);
-  const int64_t total_slots =
-      static_cast<int64_t>(caps.sm_count) * active * std::max(waves_cap, 1);
-  const int64_t per_br =
-      std::max<int64_t>(total_slots / std::max(n_branches, 1), 1);
-  return static_cast<int>(std::min<int64_t>(work_tiles, per_br));
 }
 
 }  // namespace deepmd::training::math

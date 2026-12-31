@@ -22,11 +22,18 @@ template <typename T>
 inline void reciprocal_cell(T* reciprocal,
                             const T* cell,
                             T inverse_determinant) {
-  cprod(cell + 3, cell + 6, reciprocal);
-  cprod(cell + 6, cell, reciprocal + 3);
-  cprod(cell, cell + 3, reciprocal + 6);
-  for (int i = 0; i < 9; ++i) {
-    reciprocal[i] *= inverse_determinant;
+  // Round both products of each minor before subtracting. Contracting
+  // just one product into the subtraction can leave a nonzero normal
+  // component for a translation exactly parallel to the face.
+  for (int axis = 0; axis < 3; ++axis) {
+    const T* a = cell + 3 * ((axis + 1) % 3);
+    const T* b = cell + 3 * ((axis + 2) % 3);
+    for (int d = 0; d < 3; ++d) {
+      const int j = (d + 1) % 3, k = (d + 2) % 3;
+      const volatile T positive = a[j] * b[k];
+      const volatile T negative = a[k] * b[j];
+      reciprocal[3 * axis + d] = (positive - negative) * inverse_determinant;
+    }
   }
 }
 
@@ -56,6 +63,7 @@ void init_region_cpu(Region<FPTYPE>& region, const FPTYPE* boxt);
 template <typename FPTYPE>
 FPTYPE volume_cpu(const Region<FPTYPE>& region);
 
+// Both coordinate conversions allow in-place operation on CPU and GPU.
 template <typename FPTYPE>
 void convert_to_inter_cpu(FPTYPE* ri,
                           const Region<FPTYPE>& region,

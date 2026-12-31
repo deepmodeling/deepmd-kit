@@ -23,6 +23,22 @@ inline void check_selection(const std::vector<int>& indices,
   }
 }
 
+// Copy the original output only for in-place calls. Skipped rows retain
+// their values and the input and index map stay intact throughout the copy.
+template <typename VT, class Copy>
+void map_rows(std::vector<VT>& out,
+              const std::vector<VT>& in,
+              const std::vector<int>& map,
+              Copy copy) {
+  if (&out == &in || static_cast<const void*>(&out) == &map) {
+    auto result = out;
+    copy(result.begin());
+    out.swap(result);
+  } else {
+    copy(out.begin());
+  }
+}
+
 template <typename VT>
 void scatter_rows(typename std::vector<VT>::iterator out,
                   typename std::vector<VT>::const_iterator in,
@@ -85,8 +101,11 @@ void select_map(std::vector<VT>& out,
     capacity = out_atoms;
   }
   detail::check_selection(fwd_map, rows, capacity);
-  detail::scatter_rows<VT>(out.begin(), in.begin(), fwd_map, rows, stride,
-                           nframes, out_atoms, in_atoms);
+  detail::map_rows(
+      out, in, fwd_map, [&](typename std::vector<VT>::iterator dst) {
+        detail::scatter_rows<VT>(dst, in.begin(), fwd_map, rows, stride,
+                                 nframes, out_atoms, in_atoms);
+      });
 }
 
 template <typename VT>
@@ -111,7 +130,9 @@ void select_map_inv(std::vector<VT>& out,
   }
   const auto rows = out.size() / stride;
   detail::check_selection(map, rows, in.size() / stride);
-  detail::gather_rows<VT>(out.begin(), in.begin(), map, rows, stride);
+  detail::map_rows(out, in, map, [&](typename std::vector<VT>::iterator dst) {
+    detail::gather_rows<VT>(dst, in.begin(), map, rows, stride);
+  });
 }
 
 template <typename VT>

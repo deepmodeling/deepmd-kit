@@ -206,7 +206,9 @@ __global__ void physical_gradient(Graph g,
     double force = 0, v[3] = {};
     if constexpr (Force) {
       for (Index k = g.dst_ptr[node]; k < g.dst_ptr[node + 1]; ++k) {
-        force += gradient[k * 3 + a];
+        if (g.src[k] != node) {
+          force += gradient[k * 3 + a];
+        }
       }
     }
     for (Index k = g.src_ptr[node]; k < g.src_ptr[node + 1]; ++k) {
@@ -214,7 +216,9 @@ __global__ void physical_gradient(Graph g,
       const Index offset = 3 * e;
       double value = gradient[offset + a];
       if constexpr (Force) {
-        force -= value;
+        if (g.dst[e] != node) {
+          force -= value;
+        }
       }
       if constexpr (Virial) {
 #pragma unroll

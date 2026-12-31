@@ -71,8 +71,21 @@ inline bool is_supported_se_a_basis_dimension(std::int64_t ndescrpt) noexcept {
   return detail::SeABasisDimensions::supports(ndescrpt);
 }
 
-// CPU and GPU calls keep table_info on the host. Each interpolation row
-// stores six coefficients per output column. For y = f(x), the forward,
+// CPU and GPU calls read lower, upper, end, fine_step and coarse_step from
+// the first five host entries of table_info. Store six coefficients per output
+// column in ascending powers of the displacement from the row's left knot.
+// SE-A and SE-R start at lower. SE-T and SE-T-TEBD start at -end, with a
+// coarse segment up to lower. All use fine steps from lower to upper, then
+// coarse steps to end. Extrapolation follows the nearest endpoint tangent.
+//
+// Supply all reachable rows. In the table precision, truncate the lower
+// coarse and fine spans divided by their respective steps. Add one plus
+// trunc((nextafter(end, start) - upper) / coarse_step) for the upper tail.
+// For SE-A and SE-R with end <= upper, only the fine segment is used. Its
+// final zero-based row is trunc((end - lower) / fine_step), clamped to the
+// last fine interval.
+//
+// For y = f(x), the forward,
 // grad and grad_grad passes compute y, a vector-Jacobian product and a
 // Jacobian-vector product. The last pass differentiates the gradient with
 // respect to the upstream derivative dy only.

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "graph/assembly.h"
 #include "host/frame.h"
 #include "test_utils.h"
@@ -35,6 +37,12 @@ TEST(GraphAssembly, each_pack_owns_its_cpu_offsets) {
 }
 
 namespace deepmd::runtime {
+
+TEST(GraphAssembly, original_frame_rows_fit_host_indices) {
+  constexpr std::size_t limit = std::numeric_limits<int>::max();
+  EXPECT_EQ(checked_atom_slots(limit), limit);
+  EXPECT_THROW(checked_atom_slots(limit + 1), deepmd_exception);
+}
 
 class TestEdgeTensorPack : public ::testing::TestWithParam<torch::DeviceType> {
 };

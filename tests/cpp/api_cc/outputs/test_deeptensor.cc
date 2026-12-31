@@ -31,9 +31,18 @@ TYPED_TEST(TestDeepTensor, PhysicalCoordinates) {
                  deepmd::deepmd_exception);
   }
 
-  // The grid has 2048 cells on each axis and exceeds the flat index range.
+  // A large vacuum permits coarser bins without introducing periodic pairs.
+  std::vector<T> isolated;
+  model.compute(isolated, coord, types, {});
   const T side = T{2048} * model.cutoff() + 1;
   cell = {side, 0, 0, 0, side, 0, 0, 0, side};
+  model.compute(tensor, coord, types, cell);
+  EXPECT_EQ(tensor, isolated);
+
+  // A small cell requires at least 2048 image layers along each axis,
+  // exceeding the flat index range even with a single primary bin.
+  const T period = model.cutoff() / T{2048};
+  cell = {period, 0, 0, 0, period, 0, 0, 0, period};
   EXPECT_THROW(model.compute(tensor, coord, types, cell),
                deepmd::deepmd_exception);
 

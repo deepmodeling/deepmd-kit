@@ -3,7 +3,6 @@
 #include <c10/cuda/CUDAException.h>
 #include <math_constants.h>
 
-#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -77,6 +76,20 @@ __device__ __forceinline__ void write_force(
     // The magnetic force negates both on-site and source moment gradients.
     force_mag[entry] = -(static_cast<double>(spin_gradient[entry]) +
                          fixed_point_value(spin_fixed[word]));
+  }
+}
+
+// A fixed-point word cannot represent a nonfinite force. If a frame total
+// is nonfinite, invalidate all forces in that frame and leave padding alone.
+__device__ __forceinline__ void invalidate_forces(long begin,
+                                                  long end,
+                                                  double* force,
+                                                  double* force_mag) {
+  for (long i = 3 * begin + threadIdx.x; i < 3 * end; i += blockDim.x) {
+    force[i] = CUDART_NAN;
+    if (force_mag) {
+      force_mag[i] = CUDART_NAN;
+    }
   }
 }
 
@@ -202,14 +215,7 @@ __global__ void __launch_bounds__(kEpilogueThreads* Totals)
     finite = finite && isfinite(totals[index]);
   }
   if (!finite) {
-    const long frame_entries =
-        3 * (frame_end < node_count ? frame_end : node_count);
-    for (long index = threadIdx.x; index < frame_entries; index += blockDim.x) {
-      force[index] = CUDART_NAN;
-      if (force_mag != nullptr) {
-        force_mag[index] = CUDART_NAN;
-      }
-    }
+    invalidate_forces(0, min(frame_end, node_count), force, force_mag);
   }
 }
 
@@ -238,31 +244,21 @@ __global__ void energy_force_nodes_kernel(
   }
 }
 
-// A fixed-point force word cannot hold a non-finite value, so a frame of a
-// batch whose energy or virial is not finite reports every force of its
-// nodes, and every magnetic force unless ``force_mag`` is null, as not a
-// number (see energy_force_epilogue_kernel). Nodes past the last frame
-// belong to none and keep their forces.
-void mark_broken_frames(const torch::Tensor& energy,
-                        const torch::Tensor& virial,
-                        const torch::Tensor& frame_row_ptr,
-                        long node_count,
-                        torch::Tensor& force,
-                        torch::Tensor* force_mag) {
-  const auto broken =
-      torch::cat({torch::logical_not(torch::isfinite(energy).all(1).logical_and(
-                      torch::isfinite(virial).flatten(1).all(1))),
-                  torch::zeros({1}, energy.options().dtype(torch::kBool))});
-  const auto frame =
-      torch::searchsorted(frame_row_ptr,
-                          torch::arange(node_count, frame_row_ptr.options()),
-                          /*out_int32=*/false, /*right=*/true) -
-      1;
-  const auto node_broken = broken.index_select(0, frame).unsqueeze(1);
-  force.masked_fill_(node_broken, std::numeric_limits<double>::quiet_NaN());
-  if (force_mag != nullptr) {
-    force_mag->masked_fill_(node_broken,
-                            std::numeric_limits<double>::quiet_NaN());
+// One warp checks the final energy and virial of a frame after any
+// long-range contribution. Only a broken frame needs a pass over its nodes.
+__global__ void mark_broken_frames(const double* energy,
+                                   const double* virial,
+                                   const long* frame_row_ptr,
+                                   double* force,
+                                   double* force_mag) {
+  const long frame = blockIdx.x;
+  const int lane = threadIdx.x;
+  const bool broken =
+      lane == 0 ? !isfinite(energy[frame])
+                : lane <= 9 && !isfinite(virial[9 * frame + lane - 1]);
+  if (__any_sync(0xffffffffu, broken)) {
+    invalidate_forces(frame_row_ptr[frame], frame_row_ptr[frame + 1], force,
+                      force_mag);
   }
 }
 
@@ -349,8 +345,11 @@ void finish_energy_force(cudaStream_t stream,
     if (extra.frame_virial) {
       virial.view({-1, 9}).add_(long_range->frame_virial);
     }
-    mark_broken_frames(energy, virial, step.frame_row_ptr, node_count, force,
-                       spin != nullptr ? &spin->force_mag : nullptr);
+    mark_broken_frames<<<frames, kWarpSize, 0, stream>>>(
+        energy.data_ptr<double>(), virial.data_ptr<double>(),
+        step.frame_row_ptr.data_ptr<long>(), force.data_ptr<double>(),
+        force_mag);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   if (source_virial != nullptr) {
     canonical_source_virial(source_virial->edge_gradient,

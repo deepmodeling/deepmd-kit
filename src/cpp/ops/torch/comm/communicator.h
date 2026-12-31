@@ -41,7 +41,13 @@ inline std::int64_t communicator_slot(const torch::Tensor& communicator,
 /// The address held by ``communicator``, zero for a single process.
 inline std::int64_t communicator_address(const torch::Tensor& communicator,
                                          const char* op) {
-  return communicator_slot(communicator, op);
+  const auto address = communicator_slot(communicator, op);
+#ifndef USE_MPI
+  TORCH_CHECK(
+      !address, op,
+      ": a communicator was given, but DeePMD-kit was built without MPI");
+#endif
+  return address;
 }
 
 #ifdef USE_MPI
@@ -156,6 +162,29 @@ struct Partition {
 #endif
 };
 
+/// Validate nonempty packet endpoints and identify local copies.
+inline bool check_partners(const Partition& partition,
+                           int dst,
+                           int src,
+                           int sent,
+                           int received,
+                           size_t s,
+                           const char* op) {
+  const bool self_send = sent > 0 && dst == partition.rank;
+  const bool self_recv = received > 0 && src == partition.rank;
+  TORCH_CHECK(self_send == self_recv, op, ": self swap ", s, " sends ", sent,
+              " rows to rank ", dst, " and receives ", received,
+              " rows from rank ", src);
+  const bool self = (self_send && self_recv) || (!sent && !received);
+  TORCH_CHECK((!sent || (dst >= 0 && dst < partition.size)) &&
+                  (!received || (src >= 0 && src < partition.size)),
+              op, ": invalid partners of swap ", s, " (", dst, ", ", src,
+              ") for ", partition.size, " ranks");
+  TORCH_CHECK(!self || sent == received, op, ": self swap ", s, " sends ", sent,
+              " rows but receives ", received);
+  return self;
+}
+
 /// Every participant must finish local work before any peer starts a
 /// matching communication. Propagate a local failure to the whole partition
 /// and preserve its diagnostic on the rank where it originated.
@@ -184,10 +213,9 @@ void prepare_collectively(const Partition& partition,
   local();
 }
 
-// Check the ordered packet lengths before posting traffic. Collective
-// schedules include the swap index because pruning and grouping use that
-// index on every rank. Host plans may have different numbers of empty
-// swaps, so their messages match in stream order for each peer pair.
+// Match packet lengths in stream order for each peer pair. Collective
+// schedules also require equal swap indices for pruning and grouping.
+// Host schedules may omit empty swaps but cannot wait in a cycle.
 class PacketCounts {
  public:
 #ifdef USE_MPI
@@ -198,7 +226,7 @@ class PacketCounts {
     }
   }
 
-  void append(int dst, int src, int sent, int received, int slot = 0) {
+  void append(int dst, int src, int sent, int received) {
     const int size = partition_.size;
     if (size <= 1) {
       return;
@@ -206,7 +234,8 @@ class PacketCounts {
     TORCH_CHECK((!sent || (dst >= 0 && dst < size)) &&
                     (!received || (src >= 0 && src < size)),
                 "Invalid border exchange partners");
-    const auto key = std::int64_t(slot) << 32;
+    // The upper word records the execution slot, the lower word its length.
+    const auto key = static_cast<std::int64_t>(packets_.size()) << 32;
     packets_.push_back(
         {dst, src, sent ? key + sent : 0, received ? key + received : 0});
   }
@@ -221,7 +250,7 @@ class PacketCounts {
 #endif
   }
 
-  void check(const char* op) const {
+  void check(const char* op, bool aligned = false) const {
 #ifdef USE_MPI
     const int rank = partition_.rank;
     const int size = partition_.size;
@@ -274,24 +303,75 @@ class PacketCounts {
     MPI_Alltoallv(send.data(), sent.data(), send_offsets.data(), MPI_INT64_T,
                   receive.data(), expected.data(), receive_offsets.data(),
                   MPI_INT64_T, comm);
-    prepare_collectively(
-        partition_,
-        [&] {
-          for (const auto& packet : packets_) {
-            if (packet.received) {
-              const auto actual = receive[receive_offsets[packet.src]++];
-              TORCH_CHECK(packet.received == actual, op,
-                          ": mismatched border packet from rank ", packet.src,
-                          " to rank ", rank);
-            }
-          }
-        },
-        op);
+    // Vote once on the normal aligned path. A positive value identifies
+    // a malformed receiver. Zero requests a host ordering check.
+    int status = -1;
+    for (const auto& packet : packets_) {
+      if (!packet.received) {
+        continue;
+      }
+      const auto actual = receive[receive_offsets[packet.src]++];
+      if (packet.received == actual) {
+        continue;
+      }
+      if (aligned || static_cast<std::uint32_t>(packet.received) !=
+                         static_cast<std::uint32_t>(actual)) {
+        status = rank + 1;
+        break;
+      }
+      status = 0;
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_MAX, comm);
+    TORCH_CHECK(status <= 0, op, ": mismatched border packet on rank ",
+                status - 1);
+    if (!status) {
+      check_order(op);
+    }
 #endif
   }
 
 #ifdef USE_MPI
  private:
+  // A swap posts both directions before waiting. Simulate these requests
+  // without assuming buffered sends. Once a pair matches, both endpoints
+  // can complete it independently of the other direction in their swaps.
+  // Each iteration retires a message or proves a circular wait.
+  void check_order(const char* op) const {
+    std::vector<int> peers;
+    prepare_collectively(
+        partition_,
+        [&] { peers.resize(2 * static_cast<size_t>(partition_.size)); }, op);
+    size_t next = 0;
+    int pending[] = {-1, -1};
+    for (;;) {
+      while (pending[0] < 0 && pending[1] < 0 && next < packets_.size()) {
+        const auto& packet = packets_[next++];
+        pending[0] = packet.sent ? packet.dst : -1;
+        pending[1] = packet.received ? packet.src : -1;
+      }
+      MPI_Allgather(pending, 2, MPI_INT, peers.data(), 2, MPI_INT,
+                    partition_.comm);
+      bool complete = true, progress = false;
+      for (int rank = 0; rank < partition_.size; ++rank) {
+        const int dst = peers[2u * rank];
+        complete &= dst < 0 && peers[2u * rank + 1] < 0;
+        if (dst >= 0 && peers[2u * dst + 1] == rank) {
+          progress = true;
+          if (rank == partition_.rank) {
+            pending[0] = -1;
+          }
+          if (dst == partition_.rank) {
+            pending[1] = -1;
+          }
+        }
+      }
+      if (complete) {
+        return;
+      }
+      TORCH_CHECK(progress, op, ": circular wait in border swap order");
+    }
+  }
+
   Partition partition_;
   struct Packet {
     int dst, src;

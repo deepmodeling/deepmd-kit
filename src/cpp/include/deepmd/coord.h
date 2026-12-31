@@ -15,7 +15,10 @@ void normalize_coord_cpu(FPTYPE* coord,
 
 /// Copy local atoms followed by their periodic images. Each output atom
 /// occupies three entries in out_c and one in out_t and mapping. Mapping
-/// gives the local owner. The required atom count is written to nall even
+/// gives the local owner, which can differ from j % nloc. Keep image indices
+/// for the forward pass. For local force gradients replace nonnegative indices
+/// j with mapping[j] in a separate neighbor list.
+/// The required atom count is written to nall even
 /// if it exceeds mem_nall, in which case the function returns 1 instead of 0.
 template <typename FPTYPE>
 int copy_coord_cpu(FPTYPE* out_c,

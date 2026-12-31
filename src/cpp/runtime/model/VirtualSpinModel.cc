@@ -22,15 +22,20 @@ static void wrap_site_centers(RankedGraphTensorPack& graph,
                               int owned) {
   const auto options = graph.centers.options();
   const auto cell = torch::tensor(box, options).reshape({3, 3});
-  const auto inverse = std::get<0>(at::linalg_inv_ex(cell));
+  // Antisymmetric face normals retain exact zeros even when the cross
+  // product uses fused multiply-add. The common factor cancels.
+  const auto left = at::roll(cell, {-1}, {0});
+  const auto right = at::roll(cell, {1}, {0});
+  const auto normals =
+      at::linalg_cross(left, right) - at::linalg_cross(right, left);
+  const auto inverse = normals.t() / cell[0].dot(normals[0]);
   const auto centers = graph.centers.narrow(0, owned, owned);
   const auto fractional = centers.matmul(inverse);
   const auto nearest = fractional.round();
   const double eps = centers.scalar_type() == at::kFloat
                          ? std::numeric_limits<float>::epsilon()
                          : std::numeric_limits<double>::epsilon();
-  const auto scale =
-      centers.abs().sum(-1, true) * inverse.abs().amax({0}, true);
+  const auto scale = centers.abs().matmul(inverse.abs());
   const auto error = (8 * eps * scale).clamp_max(std::sqrt(eps));
   const auto shift = at::where((fractional - nearest).abs() <= error, nearest,
                                fractional.floor())
@@ -43,7 +48,9 @@ static void wrap_site_centers(RankedGraphTensorPack& graph,
 }
 
 template <typename Frame, typename T>
-EnergyOutputs VirtualSpinModel::run_graph(
+Program& VirtualSpinModel::prepare_graph(
+    std::vector<at::Tensor>& inputs,
+    std::vector<T>& moments,
     Frame& frame,
     int count,
     const std::vector<int>& image_rows,
@@ -59,7 +66,7 @@ EnergyOutputs VirtualSpinModel::run_graph(
   const auto dtype = program.coord_dtype();
   // Selection uses displaced image coordinates in double precision. The
   // graph carries paired sites, while conditions and exchange use atoms.
-  auto moments = gather_rows(input.spin, image_rows, image_rows.size(), 3);
+  moments = gather_rows(input.spin, image_rows, image_rows.size(), 3);
   const auto extended_spin = cartesian_tensor(moments, device);
   const RankedGraph model{program, session_.pair_keep_table};
   auto graph = model.assemble(
@@ -70,25 +77,25 @@ EnergyOutputs VirtualSpinModel::run_graph(
     wrap_site_centers(graph, input.box, frame.owned);
   }
   graph.owner_index = owners;
-  auto inputs = graph_inputs(
+  inputs = graph_inputs(
       graph, {extended_spin.narrow(0, 0, count).to(dtype),
               make_fparam_tensor(input.fparam, session_.default_fparam,
                                  session_.dfparam, device, dtype),
               make_aparam_tensor(aparam, frame.owned, count, session_.daparam,
                                  device, dtype),
               session_.condition_tensor(input.charge_spin)});
-  return session_.run_graph(inputs, comm);
+  return session_.prepare_graph(inputs, comm);
 }
 
 template <typename T>
-void VirtualSpinModel::compute_external(FrameResults<T> output,
+void VirtualSpinModel::prepare_external(ExternalDomain<T>& domain,
                                         const FrameInputs<T>& input,
-                                        ExternalDomain<T>& domain) {
+                                        bool) {
   auto& frame = domain.frame;
-  const auto values = run_graph(
-      frame, domain.nodes, frame.original, topology_.index, topology_.images,
-      topology_.owners, input, frame.aparam, domain.exchange.inputs(), nullptr);
-  domain.copy(values, output);
+  domain.selected = &prepare_graph(
+      domain.inputs, domain.moments, frame, domain.nodes, frame.original,
+      topology_.index, topology_.images, topology_.owners, input, frame.aparam,
+      domain.exchange.inputs(), nullptr);
 }
 
 template <typename T>
@@ -113,9 +120,12 @@ void VirtualSpinModel::compute_frame(FrameResults<T> output,
   const auto owners = program.reads_owner
                           ? torch::arange(frame.owned, index.options())
                           : at::Tensor();
-  const auto values =
-      run_graph(frame, frame.owned, frame.mapping, index, source_ext, owners,
-                input, params, {}, &frame.shift_rank);
+  std::vector<at::Tensor> inputs;
+  std::vector<T> moments;
+  auto& prog =
+      prepare_graph(inputs, moments, frame, frame.owned, frame.mapping, index,
+                    source_ext, owners, input, params, {}, &frame.shift_rank);
+  const auto values = session_.run_prepared(prog, inputs);
   const FrameOutputs outputs{values, frame.owned, frame.owned};
   outputs.copy({frame.mapping, atype.size()}, output);
 }

@@ -65,41 +65,26 @@ class NativeSpinModel final : public SpinModel<NativeSpinModel> {
   // Single-rank calls fold image forces onto local owners. Multi-rank
   // calls retain ghost force and magnetic-force rows for reverse exchange.
   template <typename T>
-  void compute_external(FrameResults<T> output,
+  void prepare_external(ExternalDomain<T>& domain,
                         const FrameInputs<T>& input,
-                        ExternalDomain<T>& domain);
+                        bool atomic_virial);
 
   template <typename T>
   void compute_frame(FrameResults<T> output, const FrameInputs<T>& input);
 
-  /**
-   * @brief Evaluate a destination-grouped host graph on the model device.
-   *
-   * For an ordinary graph, graph_inputs packs the moments and conditions.
-   * Optional halo inputs and the global atom count follow in archive order.
-   *
-   * @param[in] graph Graph with the model exclusions and cutoff applied.
-   * @param[in] node_count Number of graph nodes.
-   * @param[in] nloc Number of owned nodes, the prefix of the node axis.
-   * @param[in] spin Per-node moment, shape ``(node_count, 3)``.
-   * @param[in] fparam Frame parameter, ``dim_fparam`` values, or empty when
-   *   the model carries a default or declares no width.
-   * @param[in] aparam Atomic parameter, ``nloc * dim_aparam`` values, or empty
-   *   when the model declares no width.
-   * @param[in] charge_spin Optional charge and spin multiplicity.
-   * @param[in] world Partition communicator for feature exchange, or null.
-   * @param[in] halo Exchange plan of the node set, or null on a single rank.
-   */
+  // Pack an ordinary graph, moments, conditions and optional halo inputs in
+  // archive order, and return the program selected for execution.
   template <typename T>
-  EnergyOutputs run_graph_payload(const GraphTensorPack& graph,
-                                  const std::int64_t node_count,
-                                  const std::int64_t nloc,
-                                  const torch::Tensor& spin,
-                                  const std::vector<T>& fparam,
-                                  const std::vector<T>& aparam,
-                                  const std::vector<double>& charge_spin,
-                                  const void* world = nullptr,
-                                  const HaloTensors* halo = nullptr);
+  Program& prepare_graph_payload(std::vector<at::Tensor>& inputs,
+                                 const GraphTensorPack& graph,
+                                 std::int64_t node_count,
+                                 std::int64_t nloc,
+                                 const torch::Tensor& spin,
+                                 const std::vector<T>& fparam,
+                                 const std::vector<T>& aparam,
+                                 const std::vector<double>& charge_spin,
+                                 const void* world = nullptr,
+                                 const HaloTensors* halo = nullptr);
 };
 
 extern template class SpinModel<NativeSpinModel>;

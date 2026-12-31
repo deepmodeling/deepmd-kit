@@ -17,7 +17,7 @@ class SpinReference:
     boundary: str
     energy: float
     forces: np.ndarray
-    magnetic: np.ndarray
+    magnetic: np.ndarray  # Force in eV/μB. LAMMPS precession in metal units is in ps⁻¹.
     virials: np.ndarray
     atomic_energy: np.ndarray | None = None
     atomic_virial: np.ndarray | None = None

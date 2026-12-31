@@ -4,14 +4,17 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <new>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
 
+#include "../cc/DomainFailure.h"
 #include "DeepPot.h"
 #include "DeepSpin.h"
 #include "DeepTensor.h"
@@ -371,6 +374,28 @@ std::vector<T> input_values(const T* values, std::size_t count) {
                          : std::vector<T>{};
 }
 
+// Only conversion failures are reported here. A model or ensemble handles
+// errors during evaluation at the member that owns the next exchange.
+template <class Model>
+void reject_input(Model* dp, const DP_Nlist* list, bool device_edges = false) {
+  if (dp->ready && list && list->ready) {
+    deepmd::detail::DomainFailure{list->nl, device_edges}.report(dp->model());
+  }
+}
+
+template <class Model, class Read>
+void read_external(Model* dp,
+                   const DP_Nlist* list,
+                   Read read,
+                   bool device_edges = false) {
+  try {
+    read();
+  } catch (const std::exception&) {
+    reject_input(dp, list, device_edges);
+    throw;
+  }
+}
+
 enum class FrameLayout { SharedTypes, MixedTypes, ExternalList };
 
 template <typename T>
@@ -398,30 +423,25 @@ struct FrameInputs {
       throw deepmd::deepmd_exception(
           "Model-deviation C APIs support exactly one frame.");
     }
-    const bool external = layout == FrameLayout::ExternalList;
-    if (external && nframes != 1) {
+    if (layout == FrameLayout::ExternalList && nframes != 1) {
       throw deepmd::deepmd_exception(
           "An external neighbor list requires exactly one frame.");
     }
     if (nframes <= 0 || natoms < 0) {
       throw deepmd::deepmd_exception("Expected nframes > 0 and natoms >= 0.");
     }
-    // The external call passes nghost unchanged to collective validation.
-    // A malformed partition has no safe extent for the local arrays.
     if (nghost < 0 || nghost > natoms) {
-      return;
+      throw deepmd::deepmd_exception("Expected 0 <= nghost <= natoms.");
     }
     const auto frames = static_cast<std::size_t>(nframes);
     const auto rows = frames * natoms;
-    // A missing external column stays empty for collective size validation.
-    // Without both columns, a nonempty domain would look empty.
-    if (rows && (external ? !positions && !atype : !positions || !atype)) {
+    if (rows && (!positions || !atype)) {
       throw deepmd::deepmd_exception(
           "Each atom requires coordinates and a type.");
     }
     constexpr bool magnetic = std::is_same<Model, DP_DeepSpin>::value ||
                               std::is_same<Model, DP_DeepSpinModelDevi>::value;
-    if (magnetic && !external && rows && !moments) {
+    if (magnetic && rows && !moments) {
       throw deepmd::deepmd_exception("Each atom requires a spin.");
     }
     coord = input_values(positions, rows * 3);
@@ -566,8 +586,10 @@ void compute_potential_nlist(Model* dp,
                              const T* charge_spin = nullptr) {
   invoke(dp, [&] {
     FrameInputs<T> input;
-    input.read(*dp, nframes, natoms, nghost, coord, nullptr, atype, cell,
-               fparam, aparam, charge_spin, FrameLayout::ExternalList);
+    read_external(dp, nlist, [&] {
+      input.read(*dp, nframes, natoms, nghost, coord, nullptr, atype, cell,
+                 fparam, aparam, charge_spin, FrameLayout::ExternalList);
+    });
     const auto& nl = require_nlist(nlist);
     FrameOutputs<T, Model> out(atomic_energy, atomic_virial);
     dp->dp.compute(out.energy, out.force, out.virial, out.atomic, input.coord,
@@ -599,8 +621,10 @@ void compute_spin_nlist(Model* dp,
                         const T* charge_spin = nullptr) {
   invoke(dp, [&] {
     FrameInputs<T> input;
-    input.read(*dp, nframes, natoms, nghost, coord, spin, atype, cell, fparam,
-               aparam, charge_spin, FrameLayout::ExternalList);
+    read_external(dp, nlist, [&] {
+      input.read(*dp, nframes, natoms, nghost, coord, spin, atype, cell, fparam,
+                 aparam, charge_spin, FrameLayout::ExternalList);
+    });
     const auto& nl = require_nlist(nlist);
     FrameOutputs<T, Model> out(atomic_energy, atomic_virial);
     dp->dp.compute(out.energy, out.force, out.magnetic, out.virial, out.atomic,
@@ -720,10 +744,16 @@ void compute_edges(DP_DeepPot* dp,
                    const int nall_nodes,
                    const DP_Nlist* comm_nlist) {
   invoke(dp, [&] {
-    const auto fparam_values =
-        copy_optional_host_values(fparam, fparam_size, "fparam");
-    const auto aparam_values =
-        copy_optional_host_values(aparam, aparam_size, "aparam");
+    std::vector<double> fparam_values, aparam_values;
+    read_external(
+        dp, comm_nlist,
+        [&] {
+          fparam_values =
+              copy_optional_host_values(fparam, fparam_size, "fparam");
+          aparam_values =
+              copy_optional_host_values(aparam, aparam_size, "aparam");
+        },
+        true);
     const deepmd::InputNlist* communication =
         comm_nlist ? &require_nlist(comm_nlist) : nullptr;
     dp->dp.compute_edges_gpu(d_atom_energy, d_force, d_atom_virial, d_coord,
@@ -793,6 +823,20 @@ void compute_tensor(DP_DeepTensor* dt,
   });
 }
 }  // namespace
+
+// Private C linkage for the header-only wrapper. The caller retains its
+// original exception, including the actual vector sizes.
+extern "C" void deepmd_reject_domain(void* base,
+                                     int ensemble,
+                                     const DP_Nlist* list) noexcept {
+  if (ensemble) {
+    auto* dp = static_cast<DP_DeepBaseModelDevi*>(base);
+    invoke(dp, [&] { reject_input(dp, list); });
+  } else {
+    auto* dp = static_cast<DP_DeepBaseModel*>(base);
+    invoke(dp, [&] { reject_input(dp, list); });
+  }
+}
 
 extern "C" {
 
@@ -1007,6 +1051,10 @@ void DP_DPA4ComputeCanonicalGraphGPUStep(DP_DeepPot* dp,
 bool DP_DeepPotSupportsDeviceEdgeInference(DP_DeepPot* dp) {
   return query(dp, false,
                [&] { return dp->dp.supports_device_edge_inference(); });
+}
+
+bool DP_DeepPotUsesFP32FParam(DP_DeepPot* dp) {
+  return query(dp, false, [&] { return dp->dp.uses_fp32_fparam(); });
 }
 
 bool DP_DeepPotUsesFP32EdgeVectors(DP_DeepPot* dp) {

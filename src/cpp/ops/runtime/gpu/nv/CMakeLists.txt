@@ -8,8 +8,4 @@ target_compile_definitions(
 target_link_libraries(deepmd_dyn_cudart PRIVATE CUDA::toolkit ${CMAKE_DL_LIBS})
 set_property(TARGET deepmd_dyn_cudart PROPERTY BUILD_RPATH
                                                "${CUDAToolkit_LIBRARY_DIR}")
-if(NOT SKBUILD)
-  set_property(TARGET deepmd_dyn_cudart PROPERTY INSTALL_RPATH
-                                                 "${CUDAToolkit_LIBRARY_DIR}")
-endif()
-deepmd_install_runtime(deepmd_dyn_cudart EXPORT)
+deepmd_install_runtime(deepmd_dyn_cudart EXPORT CUDART)

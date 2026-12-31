@@ -180,6 +180,7 @@ TEST(TestCopyCoord, cpu_capacity_boundary) {
   for (const auto* input : {&two_cells, &five_cells}) {
     SCOPED_TRACE(input->cutoff);
     const int count = input->expected_types.size();
+    check_copy_cpu(*input, 0, 1);
     check_copy_cpu(*input, count, 0);
     check_copy_cpu(*input, count - 1, 1);
   }

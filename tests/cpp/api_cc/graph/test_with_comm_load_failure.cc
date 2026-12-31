@@ -128,14 +128,23 @@ TEST(TestPotentialModelCommunication,
   std::vector<double> force, virial;
   ASSERT_NO_THROW(
       model.compute(energy, force, virial, coord, types, {}, 0, list, 0));
+  energy = 1;
+  force.assign(coord.size(), 1);
+  virial.assign(9, 1);
   ASSERT_NO_THROW(
       model.compute(energy, force, virial, coord, {-1, -1}, {}, 0, list, 0));
+  EXPECT_EQ(energy, 0);
+  EXPECT_EQ(force, std::vector<double>(coord.size(), 0));
+  EXPECT_EQ(virial, std::vector<double>(9, 0));
   coord[0] = std::numeric_limits<double>::quiet_NaN();
   deepmd_test::expect_error(
       [&] {
         model.compute(energy, force, virial, coord, types, {}, 0, list, 0);
       },
-      "Non-finite atom coordinates");
+      "Non-finite atom coordinates at input row 0");
+
+  ASSERT_NO_THROW(
+      model.compute(energy, force, virial, coord, {-1, 1}, {}, 0, list, 0));
 
   // An empty plan is valid for a dropped image. Retaining that same image
   // requires the exchange to refresh its features before message passing.
@@ -173,9 +182,17 @@ TEST(TestVirtualSpinModelCommunication,
                                 frame.spin, frame.types, {}, 0, list, 0, {},
                                 aparam));
   const std::vector<int> empty_types(frame.types.size(), -1);
+  energy = 1;
+  force.assign(frame.coord.size(), 1);
+  magnetic.assign(frame.spin.size(), 1);
+  virial.assign(9, 1);
   ASSERT_NO_THROW(model.compute(energy, force, magnetic, virial, frame.coord,
                                 frame.spin, empty_types, {}, 0, list, 0, {},
                                 aparam));
+  EXPECT_EQ(energy, 0);
+  EXPECT_EQ(force, std::vector<double>(frame.coord.size(), 0));
+  EXPECT_EQ(magnetic, std::vector<double>(frame.spin.size(), 0));
+  EXPECT_EQ(virial, std::vector<double>(9, 0));
   frame.coord[0] = std::numeric_limits<double>::quiet_NaN();
   deepmd_test::expect_error(
       [&] {

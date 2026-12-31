@@ -593,7 +593,7 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
                         coord, spin, atype, box, nghost, inlist, ago, fparam,
                         aparam, charge_spin);
     };
-    compute_models(ener, force, virial, atomic, evaluate, &force_mag);
+    compute_models(ener, force, virial, atomic, evaluate, &force_mag, &inlist);
   }
 
  protected:

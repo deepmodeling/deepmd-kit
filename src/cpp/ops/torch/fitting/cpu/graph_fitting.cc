@@ -347,15 +347,15 @@ torch::Tensor graph_fitting_energy_gradient(torch::Tensor x,
   const auto plan = validate("graph_fitting_energy_gradient", x, atype, ws, bs,
                              resnets, w_head, b_head, bias_atom_e, act);
   const int64_t nodes = x.size(0);
+  TORCH_CHECK(seed.numel() == nodes && seed.device() == x.device(),
+              "graph_fitting_energy_gradient: seed must carry one entry per "
+              "node on the device of x");
   auto options = x.options();
   auto energy = torch::empty({nodes, 1}, options.dtype(torch::kFloat64));
   if (nodes == 0) {
     return energy;
   }
   auto seed_contiguous = seed.to(torch::kFloat64).contiguous();
-  TORCH_CHECK(seed_contiguous.numel() == nodes && seed.device() == x.device(),
-              "graph_fitting_energy_gradient: seed must carry one entry per "
-              "node on the device of x");
   const int64_t run = tile > 0 ? std::min(tile, nodes) : nodes;
   auto saved = torch::empty({run * plan.saved_width()}, options);
   // Only the saved state survives the forward pass. The backward pass

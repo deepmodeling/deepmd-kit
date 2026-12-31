@@ -26,6 +26,20 @@ struct NeighborInfo {
   }
 };
 
+// The OpenMP batch reports invalid rows after leaving the parallel region.
+// Nonnegative results identify a valid type whose quota was exhausted.
+enum RowStatus { InvalidIndex = -3, InvalidType = -2, Complete = -1 };
+
+inline int check_row(int status) {
+  if (status == InvalidIndex) {
+    throw deepmd_exception("Neighbor index is outside the atom range.");
+  }
+  if (status == InvalidType) {
+    throw deepmd_exception("Neighbor type is outside the slot table.");
+  }
+  return status;
+}
+
 // Selection uses single-precision positions and squared distances even when
 // the environment matrix is evaluated in double precision.
 template <typename T>
@@ -37,14 +51,26 @@ int format_row(int* output,
                std::size_t count,
                float rcut,
                const std::vector<int>& sec,
-               int mask = -1) {
+               std::size_t nall,
+               int mask = -1,
+               const int* selection_type = nullptr) {
   std::fill_n(output, sec.back(), -1);
+  if (type[center] < 0) {
+    return Complete;
+  }
+  const int* quota = selection_type ? selection_type : type;
   std::vector<NeighborInfo<float>> candidates;
   candidates.reserve(count);
   const float rcut2 = rcut * rcut;
   for (std::size_t k = 0; k < count; ++k) {
-    const int j = neighbors[k] & mask;
-    if (type[j] < 0) {
+    const int j = InputNlist::decode(neighbors[k], mask);
+    if (j == -1) {
+      continue;
+    }
+    if (j < 0 || static_cast<std::size_t>(j) >= nall) {
+      return InvalidIndex;
+    }
+    if (quota[j] < 0) {
       continue;
     }
     float diff[3];
@@ -54,13 +80,16 @@ int format_row(int* output,
     }
     const float r2 = dot3(diff, diff);
     if (r2 <= rcut2) {
-      candidates.push_back({type[j], r2, j});
+      if (static_cast<std::size_t>(quota[j]) >= sec.size() - 1) {
+        return InvalidType;
+      }
+      candidates.push_back({quota[j], r2, j});
     }
   }
   std::sort(candidates.begin(), candidates.end());
 
   std::vector<int> next = sec;
-  int overflowed = -1;
+  int overflowed = Complete;
   for (const auto& neighbor : candidates) {
     const int t = neighbor.type;
     if (next[t] < sec[t + 1]) {
