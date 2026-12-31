@@ -323,21 +323,44 @@ EnergyOutputs EnergySession::run_graph(
   if (global_count) {
     global_count->append(inputs);
   }
-  return read_outputs((comm.empty() ? loader : with_comm_loader)->run(inputs));
+  // A virtual-spin program consumes two sites per physical atom and
+  // projects both responses onto the original atom before returning.
+  const auto nodes = inputs.front().size(0) /
+                     (program.spin_scheme == SpinScheme::Virtual ? 2 : 1);
+  return read_outputs((comm.empty() ? loader : with_comm_loader)->run(inputs),
+                      nodes);
 }
 
-EnergyOutputs EnergySession::read_outputs(
-    std::vector<at::Tensor> values) const {
+EnergyOutputs EnergySession::read_outputs(std::vector<at::Tensor> values,
+                                          std::int64_t nodes) const {
   if (values.size() != slots.count) {
     throw deepmd_exception("Model returned " + std::to_string(values.size()) +
                            " outputs but expected " +
                            std::to_string(slots.count) + " from output_keys.");
   }
-  const auto take = [&](std::size_t index) {
-    return index == slots.count ? at::Tensor{} : std::move(values[index]);
+  // Check the physical axes before slicing owned rows or flattening
+  // tensor components for the host and device APIs.
+  const auto take = [&](std::size_t index, const char* name, std::int64_t rows,
+                        std::int64_t width) {
+    if (index == slots.count) {
+      return at::Tensor{};
+    }
+    const auto shape = values[index].sizes();
+    if (shape != at::IntArrayRef{rows, width} &&
+        !(width == 9 && shape == at::IntArrayRef{rows, 3, 3})) {
+      throw deepmd_exception(std::string(name) + " has shape " +
+                             c10::str(shape) + ". Expected " +
+                             std::to_string(rows) + " rows of " +
+                             std::to_string(width) + " values.");
+    }
+    return std::move(values[index]);
   };
-  return {take(slots.energy), take(slots.atom_energy), take(slots.force),
-          take(slots.virial), take(slots.atom_virial), take(slots.force_mag)};
+  return {take(slots.energy, "energy", 1, 1),
+          take(slots.atom_energy, "atom_energy", nodes, 1),
+          take(slots.force, "force", nodes, 3),
+          take(slots.virial, "virial", 1, 9),
+          take(slots.atom_virial, "atom_virial", nodes, 9),
+          take(slots.force_mag, "force_mag", nodes, 3)};
 }
 
 }  // namespace deepmd::runtime

@@ -63,10 +63,6 @@ struct FrameOutputs {
   template <typename T>
   void copy(const Rows& rows, FrameResults<T> output) const {
     auto& [energy, force, virial, atomic, magnetic] = output;
-    if (values.energy.numel() != 1 || values.virial.numel() != 9) {
-      throw deepmd_exception(
-          "A frame requires one energy and nine virial components.");
-    }
     if (reduce_owned) {
       copy_field(energy,
                  values.atom_energy.narrow(0, 0, owned).sum(at::kDouble));
@@ -103,11 +99,10 @@ struct FrameOutputs {
                         const at::Tensor& field,
                         std::int64_t expected) {
     const auto count = static_cast<std::size_t>(expected);
-    if (field.numel() != expected * Width || count > rows.indices.size()) {
-      throw deepmd_exception(std::string(name) + " has shape " +
-                             c10::str(field.sizes()) + ". Expected " +
-                             std::to_string(expected) + " rows of " +
-                             std::to_string(Width) + " values.");
+    if (count > rows.indices.size() || field.dim() == 0 ||
+        field.size(0) != expected || field.numel() != expected * Width) {
+      throw deepmd_exception(std::string(name) +
+                             " does not match the output row map.");
     }
     if (!count) {
       out.assign(rows.size * Width, T{});
@@ -226,12 +221,18 @@ void compute_frames(const Model& model,
                             "charge_spin", true);
   FrameField<T> spins(inputs.spin, nframes, 3 * atoms, "spin");
 
-  energy.clear();
-  force.clear();
-  virial.clear();
-  if (magnetic) {
-    magnetic->clear();
-  }
+  const auto prepare = [nframes](auto* field, std::size_t width) {
+    if (field) {
+      field->clear();
+      field->reserve(nframes * width);
+    }
+  };
+  prepare(&energy, 1);
+  prepare(&force, 3 * atoms);
+  prepare(&virial, 9);
+  prepare(magnetic, 3 * atoms);
+  prepare(atomic.energy, atoms);
+  prepare(atomic.virial, 9 * atoms);
   std::vector<ENERGYTYPE> frame_energy;
   std::vector<T> frame_force, frame_virial, frame_magnetic;
   std::vector<T> atom_energy, atom_virial;
@@ -241,12 +242,6 @@ void compute_frames(const Model& model,
                         {atomic.energy ? &atom_energy : nullptr,
                          atomic.virial ? &atom_virial : nullptr},
                         magnetic ? &frame_magnetic : nullptr};
-  if (atomic.energy) {
-    atomic.energy->clear();
-  }
-  if (atomic.virial) {
-    atomic.virial->clear();
-  }
 
   const auto append = [](auto& batch, const auto& field) {
     batch.insert(batch.end(), field.begin(), field.end());

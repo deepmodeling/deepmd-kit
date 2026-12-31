@@ -4,7 +4,6 @@
 #include <c10/core/DeviceGuard.h>
 #include <torch/torch.h>
 
-#include <iostream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -71,10 +70,6 @@ class ModelPackage {
       // Torch owns the program's device, independently of the toolchain
       // selected for the standalone numerical library.
       guard_.reset_device(device_);
-      std::cout << "load model from: " << model << " to gpu " << index
-                << std::endl;
-    } else {
-      std::cout << "load model from: " << model << " to cpu" << std::endl;
     }
   }
 

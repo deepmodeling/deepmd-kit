@@ -49,7 +49,7 @@ struct ExternalDomain {
                            program.ntypes, session.daparam, world != nullptr);
       nodes = layout == SourceRows::Folded ? frame.owned : frame.total;
       check_frame_box(input.box.size());
-      validate(frame);
+      validate(frame, nodes);
       check_fparam_size(input.fparam, session.default_fparam, session.dfparam);
       if (separate) {
         if (program.spin_scheme == SpinScheme::Native) {
@@ -68,13 +68,24 @@ struct ExternalDomain {
                        layout, separate);
       // Checkpoint selection depends on the actual edge extent. Bind the
       // selected program before peers can enter a feature exchange.
-      if (program.canonical && session.device.is_cuda() && nodes) {
-        positions = cartesian_tensor(frame.coord, session.device);
-        compact = assembleCanonicalGraph(
-            topology.index, topology.images, positions,
-            type_tensor(frame.types, nodes, session.device), topology.nodes,
-            topology.local, session.pair_exclude_table, program.ntypes,
-            program.rcut, program.needs_source_csr(atomic_virial));
+      if (program.canonical && nodes) {
+        const auto device = session.device;
+        const bool source_csr = program.needs_source_csr(atomic_virial);
+        if (device.is_cuda() || program.long_range) {
+          positions = cartesian_tensor(frame.coord, device);
+        }
+        if (device.is_cuda()) {
+          compact = assembleCanonicalGraph(
+              topology.index, topology.images, positions,
+              type_tensor(frame.types, nodes, device), topology.nodes,
+              topology.local, session.pair_exclude_table, program.ntypes,
+              program.rcut, source_csr, topology.centers);
+        } else {
+          const HostGraph model{program, session.pair_exclude_host, source_csr};
+          compact = model.assemble<CanonicalGraphTensorPack>(
+              topology.host, frame.coord, frame.types, topology.nodes,
+              topology.local);
+        }
         selected = &session.select(nodes, compact->source.size(0));
       }
       return DomainCheck{

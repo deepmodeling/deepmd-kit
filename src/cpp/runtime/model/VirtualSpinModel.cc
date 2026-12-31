@@ -13,6 +13,35 @@ VirtualSpinModel::VirtualSpinModel(ModelPackage& package)
           torch::tensor(session_.program.virtual_scale, torch::kFloat64)
               .to(session_.device)) {}
 
+// The multihop site virial uses independently wrapped centers. Translating
+// each source by the same lattice vector as its center leaves the selected
+// edge vectors and the fixed-spin strain displacements unchanged.
+template <typename T>
+static void wrap_site_centers(RankedGraphTensorPack& graph,
+                              const std::vector<T>& box,
+                              int owned) {
+  const auto options = graph.centers.options();
+  const auto cell = torch::tensor(box, options).reshape({3, 3});
+  const auto inverse = std::get<0>(at::linalg_inv_ex(cell));
+  const auto centers = graph.centers.narrow(0, owned, owned);
+  const auto fractional = centers.matmul(inverse);
+  const auto nearest = fractional.round();
+  const double eps = centers.scalar_type() == at::kFloat
+                         ? std::numeric_limits<float>::epsilon()
+                         : std::numeric_limits<double>::epsilon();
+  const auto scale =
+      centers.abs().sum(-1, true) * inverse.abs().amax({0}, true);
+  const auto error = (8 * eps * scale).clamp_max(std::sqrt(eps));
+  const auto shift = at::where((fractional - nearest).abs() <= error, nearest,
+                               fractional.floor())
+                         .matmul(cell);
+  centers.sub_(shift);
+  if (graph.sources.defined()) {
+    const auto delta = torch::cat({at::zeros_like(shift), shift});
+    graph.sources.sub_(delta.index_select(0, graph.edge_index.select(0, 1)));
+  }
+}
+
 template <typename Frame, typename T>
 EnergyOutputs VirtualSpinModel::run_graph(
     Frame& frame,
@@ -37,6 +66,9 @@ EnergyOutputs VirtualSpinModel::run_graph(
       index, source_ext, cartesian_tensor(frame.coord, device),
       type_tensor(frame.types, frame.types.size(), device), count, frame.owned,
       shift_rank, extended_spin, virtual_scale_);
+  if (program.virtual_site_wrap && !input.box.empty() && frame.owned > 0) {
+    wrap_site_centers(graph, input.box, frame.owned);
+  }
   graph.owner_index = owners;
   auto inputs = graph_inputs(
       graph, {extended_spin.narrow(0, 0, count).to(dtype),
@@ -65,7 +97,6 @@ void VirtualSpinModel::compute_frame(FrameResults<T> output,
   const auto& [coord, atype, box, fparam, aparam, charge_spin, spin] = input;
   const auto& program = session_.program;
   const auto& device = session_.device;
-  check_frame_size("spin", spin.size(), atype.size() * 3);
   StandaloneFrame frame(coord, atype, box, program.ntypes, program.rcut,
                         program.bounded, spin.data(),
                         program.virtual_scale.data());

@@ -41,7 +41,7 @@ struct CanonicalInputs {
     auto& program =
         selected ? *selected : model.select(nodes, graph.source.size(0));
     return model.read_outputs(
-        run(program, model.program.main_halo, model.global_count.get()));
+        run(program, model.program.main_halo, model.global_count.get()), nodes);
   }
 
   // A rank without nodes participates in every long-range collective. The
@@ -252,7 +252,7 @@ inline void CanonicalRequest::submit(EnergySession& model) const {
                                       i64.dtype(torch::kFloat64));
     }
     const auto output = model.read_outputs(
-        inputs.run(*selected, reads_halo, model.global_count.get()));
+        inputs.run(*selected, reads_halo, model.global_count.get()), total);
     execution.deliver(step, output, total, outputs,
                       submission.fold_force ? exchange : nullptr);
   };

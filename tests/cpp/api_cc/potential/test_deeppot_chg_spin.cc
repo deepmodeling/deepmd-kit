@@ -138,6 +138,8 @@ TYPED_TEST(TestInferDeepPotChgSpin, installed_state) {
   const double inf = std::numeric_limits<double>::infinity();
   for (const auto& state : std::vector<std::vector<double>>{{0.5, 1.0},
                                                             {0.0, 1.5},
+                                                            {-1e30, 1},
+                                                            {1e30, 1},
                                                             {-101, 1},
                                                             {100, 1},
                                                             {0, -1},

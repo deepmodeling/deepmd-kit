@@ -7,7 +7,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -19,160 +18,12 @@
 #include "SimulationRegion.h"
 #include "common.h"
 #include "errors.h"
-#include "graph/assembly.h"
 #include "graph/cell.h"
 #include "graph/ranked.h"
+#include "graph/reciprocal.h"
 #include "neighbor_list.h"
 
 namespace deepmd::runtime {
-
-/// One directed edge: local endpoints and the extended neighbor index.
-struct ReciprocalEdge {
-  int center;
-  int source;
-  int neighbor;
-};
-
-/** Match equal-size image lists of opposite directions for one node pair.
- * Displacements are recomputed in double precision from the original
- * coordinates, avoiding edge-sized geometry storage. Their tolerance includes
- * the input rounding of all four coordinates: epsilon(Value) times their
- * absolute values bounds cancellation in two independently rounded images.
- */
-template <typename Value>
-inline bool reciprocal_images_match(const ReciprocalEdge* forward,
-                                    const ReciprocalEdge* reverse,
-                                    size_t count,
-                                    const std::vector<Value>& coord) {
-  const auto opposite = [&](const ReciprocalEdge& a, const ReciprocalEdge& b) {
-    for (size_t axis = 0; axis < 3; ++axis) {
-      const double ac = coord[3 * static_cast<size_t>(a.center) + axis];
-      const double an = coord[3 * static_cast<size_t>(a.neighbor) + axis];
-      const double bc = coord[3 * static_cast<size_t>(b.center) + axis];
-      const double bn = coord[3 * static_cast<size_t>(b.neighbor) + axis];
-      const double av = an - ac, bv = bn - bc;
-      if (!std::isfinite(av) || !std::isfinite(bv)) {
-        throw deepmd_exception(
-            "multi-block DPA4C requires finite edge displacements");
-      }
-      const double eps = std::numeric_limits<Value>::epsilon();
-      const double rounding = eps * std::abs(ac) + eps * std::abs(an) +
-                              eps * std::abs(bc) + eps * std::abs(bn);
-      if (std::abs(av + bv) >
-          2e-6 * (1.0 + std::max(std::abs(av), std::abs(bv))) + rounding) {
-        return false;
-      }
-    }
-    return true;
-  };
-  if (std::equal(forward, forward + count, reverse, opposite)) {
-    return true;
-  }
-  // Tolerance is not a strict ordering. Augmenting paths match images
-  // one-to-one even when several candidates fit, preserving multiplicities.
-  std::vector<std::vector<size_t>> adjacent(count);
-  for (size_t i = 0; i < count; ++i) {
-    for (size_t j = 0; j < count; ++j) {
-      if (opposite(forward[i], reverse[j])) {
-        adjacent[i].push_back(j);
-      }
-    }
-  }
-  std::vector<size_t> owner(count, count);
-  std::function<bool(size_t, std::vector<bool>&)> augment =
-      [&](size_t node, std::vector<bool>& seen) {
-        for (const size_t target : adjacent[node]) {
-          if (seen[target]) {
-            continue;
-          }
-          seen[target] = true;
-          if (owner[target] == count || augment(owner[target], seen)) {
-            owner[target] = node;
-            return true;
-          }
-        }
-        return false;
-      };
-  for (size_t node = 0; node < count; ++node) {
-    std::vector<bool> seen(count, false);
-    if (!augment(node, seen)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/** Check the global reverse-edge contract at a single-domain list rebuild.
- * Two stable counting passes group unordered local node pairs and separate
- * their directions in linear time. Equal direction counts and
- * a one-to-one displacement match establish reciprocity, including duplicate
- * periodic images. Self-image edges match against their own negated group.
- * The topology builder validates the local-owner mapping before this check.
- * Domain-decomposed lists are checked by their producer across ranks instead.
- */
-template <typename Value>
-inline void check_reciprocal_nlist(const SkinTopology& topology,
-                                   const std::vector<Value>& coord) {
-  const auto visit = [&](auto consume) {
-    for (int center = 0; center < topology.node_count; ++center) {
-      for (auto edge = topology.row_ptr[center];
-           edge < topology.row_ptr[center + 1]; ++edge) {
-        consume(ReciprocalEdge{center, topology.source_node[edge],
-                               topology.source_ext[edge]});
-      }
-    }
-  };
-  const auto upper = [](const ReciprocalEdge& e) {
-    return 2 * static_cast<size_t>(std::max(e.center, e.source)) +
-           (e.center > e.source);
-  };
-  const auto lower = [](const ReciprocalEdge& e) {
-    return static_cast<size_t>(std::min(e.center, e.source));
-  };
-  // The upper endpoint and direction form the minor key. Both histograms
-  // can be counted on the original list before either scatter.
-  const auto nodes = static_cast<size_t>(topology.node_count);
-  std::vector<size_t> hi(2 * nodes + 1), lo(nodes + 1);
-  visit([&](const ReciprocalEdge& e) {
-    ++hi[upper(e) + 1];
-    ++lo[lower(e) + 1];
-  });
-  std::partial_sum(hi.begin(), hi.end(), hi.begin());
-  std::partial_sum(lo.begin(), lo.end(), lo.begin());
-  std::vector<ReciprocalEdge> edges(lo.back());
-  {
-    std::vector<ReciprocalEdge> by_upper(hi.back());
-    visit([&](const ReciprocalEdge& e) { by_upper[hi[upper(e)]++] = e; });
-    for (const auto& e : by_upper) {
-      edges[lo[lower(e)]++] = e;
-    }
-  }
-  for (size_t begin = 0; begin < edges.size();) {
-    const auto endpoints =
-        std::minmax(edges[begin].center, edges[begin].source);
-    size_t end = begin + 1;
-    while (end < edges.size() &&
-           std::minmax(edges[end].center, edges[end].source) == endpoints) {
-      ++end;
-    }
-    size_t split = begin;
-    size_t count = end - begin;
-    if (endpoints.first != endpoints.second) {
-      while (split < end && edges[split].center == endpoints.first) {
-        ++split;
-      }
-      count = split - begin;
-    }
-    if (count != end - split ||
-        !reciprocal_images_match(edges.data() + begin, edges.data() + split,
-                                 count, coord)) {
-      throw deepmd_exception(
-          "multi-block DPA4C requires a globally bidirectional graph: "
-          "each edge must have a reverse edge with opposite displacement");
-    }
-    begin = end;
-  }
-}
 
 // Cartesian CPU tensors may borrow the frame storage until evaluation ends.
 template <typename T>
@@ -209,6 +60,14 @@ bool finite_position(const T* position) {
 }
 
 template <typename T>
+void check_moment(const T* moment, std::size_t atom) {
+  if (!finite_position(moment)) {
+    throw deepmd_exception("Non-finite magnetic moment for atom " +
+                           std::to_string(atom) + ".");
+  }
+}
+
+template <typename T>
 std::vector<T> gather_rows(const std::vector<T>& input,
                            const std::vector<int>& indices,
                            std::size_t count,
@@ -228,22 +87,19 @@ struct HostGraph {
   const std::vector<int>& exclusions;
   bool source_csr;
 
-  template <typename T>
-  GraphTensorPack assemble(const SkinTopology& topology,
-                           const std::vector<T>& coord,
-                           std::vector<int>& types,
-                           const at::Tensor& nodes,
-                           const at::Tensor& owned) const {
+  template <typename Graph = GraphTensorPack, typename T>
+  Graph assemble(const SkinTopology& topology,
+                 const std::vector<T>& coord,
+                 std::vector<int>& types,
+                 const at::Tensor& nodes,
+                 const at::Tensor& owned) const {
     const auto host = type_tensor(types, topology.node_count, torch::kCPU);
-    // Compact programs upload the surviving source words and displacements
-    // only. Keep the offsets on the host until the live prefix is sliced.
-    const auto device =
-        program.canonical ? torch::Device(torch::kCPU) : nodes.device();
-    auto pack = assembleGraph(
+    const auto device = nodes.device();
+    auto pack = assembleGraph<Graph>(
         topology, coord.data(), host.const_data_ptr<std::int64_t>(),
         exclusions.empty() ? nullptr : exclusions.data(), program.ntypes,
         program.rcut, program.edge_fp32, source_csr, device);
-    pack.atype = host.to(nodes.device());
+    pack.atype = host.to(device);
     pack.n_node = nodes;
     pack.n_local = owned;
     return pack;
@@ -297,6 +153,9 @@ struct StandaloneFrame {
       }
       ++owned;
       if (spin) {
+        check_moment(spin + 3 * i, i);
+      }
+      if (virtual_scale) {
         const double scale = virtual_scale[type];
         const double x = spin[3 * i], y = spin[3 * i + 1], z = spin[3 * i + 2];
         max_offset_squared = std::max(max_offset_squared,
@@ -429,8 +288,8 @@ struct StandaloneFrame {
     const double scale =
         std::max({std::abs(reciprocal[0]), std::abs(reciprocal[1]),
                   std::abs(reciprocal[2])});
-    const double error =
-        8 * std::numeric_limits<double>::epsilon() * norm * scale;
+    constexpr auto eps = std::numeric_limits<double>::epsilon();
+    const double error = std::min(8 * eps * norm * scale, std::sqrt(eps));
     const double nearest = std::round(value);
     return std::abs(value - nearest) <= error ? nearest : std::floor(value);
   }
@@ -450,10 +309,13 @@ struct StandaloneFrame {
     return storage;
   }
 
-  SkinTopology skin() const {
-    return buildSkinTopology(neighbors, owners, owned,
-                             static_cast<int>(types.size()),
-                             /*fold_to_local=*/true);
+  SkinTopology skin(bool reciprocal = false) const {
+    auto topology = buildSkinTopology(neighbors, owners, owned,
+                                      static_cast<int>(types.size()), true);
+    if (reciprocal && types.size() > static_cast<std::size_t>(owned)) {
+      return reciprocal_skin(topology, coord);
+    }
+    return topology;
   }
 
   RankedGraphTensorPack ranked_graph(const RankedGraph& model,
@@ -469,11 +331,12 @@ struct StandaloneFrame {
     return graph;
   }
 
-  GraphTensorPack graph(const HostGraph& model, const torch::Device& device) {
-    const auto topology = skin();
+  template <typename Graph = GraphTensorPack>
+  Graph graph(const HostGraph& model, const torch::Device& device) {
+    const auto topology = skin(model.program.reciprocal);
     const auto nodes =
         torch::full({1}, owned, torch::dtype(torch::kInt64).device(device));
-    return model.assemble(topology, coord, types, nodes, nodes);
+    return model.assemble<Graph>(topology, coord, types, nodes, nodes);
   }
 };
 
@@ -499,15 +362,14 @@ struct ExternalFrame {
                 int ntypes,
                 int width,
                 bool collective = false) {
-    if (nghost < 0 || static_cast<std::size_t>(nghost) > atype.size()) {
-      throw deepmd_exception("nghost must be between 0 and " +
-                             std::to_string(atype.size()) + ", got " +
-                             std::to_string(nghost) + ".");
-    }
     // The external list describes one frame. Coordinates include ghosts,
     // whereas model atomic parameters cover the original local rows only.
     // Check both strides before selection changes the row counts.
     check_frame_size("coord", positions.size(), atype.size() * 3);
+    if (nghost < 0 || static_cast<std::size_t>(nghost) > atype.size()) {
+      throw deepmd_exception("Expected 0 <= nghost <= natoms, got nghost=" +
+                             std::to_string(nghost) + ".");
+    }
     check_frame_size("aparam", atomic.size(), (atype.size() - nghost) * width);
     select_real_atoms(selected, original, ghosts, atype, nghost, ntypes);
     total = static_cast<int>(original.size());
@@ -536,6 +398,18 @@ struct ExternalFrame {
     }
   }
 
+  // Cached owner indices stay valid only while an image has its owner's type.
+  void check_image_types(const int* mapping) const {
+    for (int i = owned; i < total; ++i) {
+      const int owner = selected[mapping[original[i]]];
+      if (types[i] != types[owner]) {
+        throw deepmd_exception("Image " + std::to_string(original[i]) +
+                               " has a different type from its local owner " +
+                               std::to_string(original[owner]) + ".");
+      }
+    }
+  }
+
   // Single-domain messages read local features by owner index. Geometry
   // may still address explicit ghost coordinates and return ghost forces.
   at::Tensor owner_index(const InputNlist& list,
@@ -549,12 +423,12 @@ struct ExternalFrame {
                     SourceRows layout,
                     bool reciprocal = false) const {
     const bool local = layout == SourceRows::Folded;
-    const auto rows = rebuild(list, nghost, layout);
+    const auto rows = rebuild(list, nghost);
     const auto owners =
         local ? map_owners(list.mapping) : std::vector<std::int64_t>{};
     auto topology = buildSkinTopology(rows, owners, owned, total, local);
     if (reciprocal && local) {
-      check_reciprocal_nlist(topology, coord);
+      pair_reciprocal_nlist(topology, coord);
     }
     return topology;
   }
@@ -579,16 +453,20 @@ struct ExternalFrame {
                                " requires a retained local owner, got " +
                                std::to_string(owner) + ".");
       }
+      if (i < owned && owner != original[i]) {
+        throw deepmd_exception("Local atom " + std::to_string(original[i]) +
+                               " must map to itself.");
+      }
       owners[i] = selected[owner];
     }
+    check_image_types(mapping);
     return owners;
   }
 
   // InputNlist rows may be permuted or omit centers. Restore center order
   // without changing the relative order of candidates in the same row.
   std::vector<std::vector<int>> rebuild(const InputNlist& list,
-                                        int nghost,
-                                        SourceRows layout) const {
+                                        int nghost) const {
     const int nlocal = static_cast<int>(selected.size()) - nghost;
     if (list.inum < 0 ||
         (list.inum && (!list.ilist || !list.numneigh || !list.firstneigh))) {
@@ -599,7 +477,12 @@ struct ExternalFrame {
     std::vector<std::vector<int>> rows(owned);
     for (int row = 0; row < list.inum; ++row) {
       const int i = list.ilist[row];
-      if (i < 0 || i >= nlocal || selected[i] < 0) {
+      if (i < 0 || i >= nlocal) {
+        throw deepmd_exception("Neighbor center " + std::to_string(i) +
+                               " is outside the local atom range [0, " +
+                               std::to_string(nlocal) + ").");
+      }
+      if (selected[i] < 0) {
         continue;
       }
       auto& neighbors = rows[selected[i]];
@@ -613,13 +496,20 @@ struct ExternalFrame {
       }
       neighbors.reserve(count);
       for (int k = 0; k < count; ++k) {
-        const int j = list.firstneigh[row][k] & list.mask;
-        // Paired centers supply their own partner exactly once. Periodic
-        // images have distinct indices and remain candidates.
-        if (layout == SourceRows::Paired && i == j) {
+        const int entry = list.firstneigh[row][k];
+        if (entry == -1) {
           continue;
         }
-        if (static_cast<std::size_t>(j) < selected.size() && selected[j] >= 0) {
+        const int j = entry & list.mask;
+        if (static_cast<std::size_t>(j) >= selected.size()) {
+          throw deepmd_exception("Neighbor " + std::to_string(j) +
+                                 " of center " + std::to_string(i) +
+                                 " is outside the atom range [0, " +
+                                 std::to_string(selected.size()) + ").");
+        }
+        // Only the identical input row is a self edge. Distinct images and
+        // coincident atoms remain candidates, including for ranked selection.
+        if (i != j && selected[j] >= 0) {
           neighbors.push_back(selected[j]);
         }
       }

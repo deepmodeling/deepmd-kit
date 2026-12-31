@@ -120,14 +120,14 @@ TYPED_TEST(TestInferDpa1PairExcl, standalone_exclusion_before_selection) {
 }
 
 TYPED_TEST(TestInferDpa1PairExcl, selection_on_cached_candidates) {
-  // Only atom 0 is local. The closest candidate is an excluded H, followed
-  // by 29 O atoms and two tied O images competing for the 30th slot.
+  // The local center and an excluded H must leave all 30 slots available
+  // for 29 O atoms and two tied O images competing for the last slot.
   std::vector<TypeParam> coord{0, 0, 0, 0.5, 0, 0};
   std::vector<int> types(33, 0);
   types[1] = 1;
   deepmd::NeighborListData rows;
   rows.ilist = {0};
-  rows.jlist = {{1}};
+  rows.jlist = {{0, 1}};
   for (int i = 2; i <= 30; ++i) {
     coord.insert(coord.end(), {1 + TypeParam(i) / 20, 0, 0});
     rows.jlist[0].push_back(i);

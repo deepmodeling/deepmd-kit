@@ -18,7 +18,7 @@ namespace deepmd::runtime {
 struct ExternalTopology {
   SkinTopology host;
   border::PacketCounts packets;
-  at::Tensor index, images, owners;
+  at::Tensor index, images, owners, centers;
   at::Tensor nodes, local;
 
   template <typename T>
@@ -40,6 +40,9 @@ struct ExternalTopology {
         mask_ == list.mask &&
         (filtered ? selected_ == frame.selected : selected_.empty()) &&
         same_owners(mapping, frame.selected.size())) {
+      if (mapping) {
+        frame.check_image_types(mapping);
+      }
       return;
     }
 
@@ -67,6 +70,9 @@ struct ExternalTopology {
                   : torch::full({1}, frame.owned, options);
       if (program.canonical && device.is_cuda()) {
         std::tie(index, images) = uploadSkinTopology(skin, device);
+        if (!skin.center_ext.empty()) {
+          centers = torch::tensor(skin.center_ext, torch::kInt32).to(device);
+        }
       } else {
         host = std::move(skin);
       }

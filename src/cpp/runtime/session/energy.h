@@ -44,7 +44,8 @@ struct EnergySession {
   EnergyOutputs run_graph(std::vector<at::Tensor>& inputs,
                           const std::vector<at::Tensor>& comm = {}) const;
 
-  EnergyOutputs read_outputs(std::vector<at::Tensor> values) const;
+  EnergyOutputs read_outputs(std::vector<at::Tensor> values,
+                             std::int64_t nodes) const;
   Program& select(std::int64_t nodes, std::int64_t edges);
 
   // A canonical program keeps the default condition at a stable address.

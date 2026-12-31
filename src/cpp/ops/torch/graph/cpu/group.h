@@ -113,17 +113,19 @@ inline void group_by_node(const Index* key,
   }
 }
 
-/// Construct the source permutation and offsets for a contiguous host
-/// edge_index of shape (2, E) with int64 source indices in its first row.
+/// Source indices occupy a contiguous vector or the first row of a
+/// (2, E) array. CSR offsets and the permutation use 64-bit edge indices.
+template <typename Index = std::int64_t>
 inline std::pair<at::Tensor, at::Tensor> build_source_csr(
     const at::Tensor& edge_index,
     std::int64_t node_count,
     std::int64_t valid_edges) {
-  const auto capacity = edge_index.size(1);
-  auto order = at::empty({capacity}, edge_index.options());
-  auto rows = at::empty({node_count + 1}, edge_index.options());
-  group_by_node(edge_index.const_data_ptr<std::int64_t>(), valid_edges,
-                capacity, node_count, rows.data_ptr<std::int64_t>(),
+  const auto capacity = edge_index.size(-1);
+  const auto options = edge_index.options().dtype(at::kLong);
+  auto order = at::empty({capacity}, options);
+  auto rows = at::empty({node_count + 1}, options);
+  group_by_node(edge_index.const_data_ptr<Index>(), valid_edges, capacity,
+                node_count, rows.data_ptr<std::int64_t>(),
                 order.data_ptr<std::int64_t>());
   return {std::move(order), std::move(rows)};
 }

@@ -27,16 +27,10 @@ EnergyOutputs NativeSpinModel::run_graph_payload(
     const std::vector<T>& fparam,
     const std::vector<T>& aparam,
     const std::vector<double>& charge_spin,
-    bool atomic_virial,
     const void* world,
     const HaloTensors* halo) {
   const torch::Device device = graph.atype.device();
   const auto condition = session_.condition_tensor(charge_spin);
-  if (session_.program.canonical) {
-    const auto compact = compactCanonicalGraph(graph);
-    const CanonicalInputs inputs{compact, condition, world, halo, spin, {}, {}};
-    return inputs.evaluate(session_, host_tally(atomic_virial));
-  }
   auto inputs = graph_inputs(
       graph,
       {spin,
@@ -84,10 +78,9 @@ void NativeSpinModel::compute_external(FrameResults<T> output,
                           program.needs_source_csr(output.atomic.virial)};
     const auto graph = model.assemble(topology_.host, frame.coord, frame.types,
                                       topology_.nodes, topology_.local);
-    values =
-        run_graph_payload(graph, node_count, nloc, spin_tensor, input.fparam,
-                          frame.aparam, input.charge_spin, output.atomic.virial,
-                          domain.world, domain.exchange.halo());
+    values = run_graph_payload(graph, node_count, nloc, spin_tensor,
+                               input.fparam, frame.aparam, input.charge_spin,
+                               domain.world, domain.exchange.halo());
   }
 
   domain.copy(values, output);
@@ -100,7 +93,7 @@ void NativeSpinModel::compute_frame(FrameResults<T> output,
   const auto& program = session_.program;
   const auto& device = session_.device;
   StandaloneFrame frame(coord, atype, box, program.ntypes, program.rcut,
-                        /*ranked=*/false);
+                        /*ranked=*/false, spin.data());
   const int nloc = frame.owned;
   std::vector<T> local_spin, local_aparam;
   const auto& moments = frame.local_field("spin", spin, 3, local_spin);
@@ -112,14 +105,21 @@ void NativeSpinModel::compute_frame(FrameResults<T> output,
   }
   const HostGraph model{program, session_.pair_exclude_host,
                         program.needs_source_csr(output.atomic.virial)};
-  const auto graph = frame.graph(model, device);
   const auto spin_tensor =
       torch::from_blob(const_cast<T*>(moments.data()), {nloc, 3},
                        c10::CppTypeToScalarType<T>::value)
           .to(device, program.canonical ? torch::kFloat32 : torch::kFloat64);
-  const auto values =
-      run_graph_payload(graph, nloc, nloc, spin_tensor, fparam, params,
-                        charge_spin, output.atomic.virial);
+  EnergyOutputs values;
+  if (program.canonical) {
+    const auto graph = frame.graph<CanonicalGraphTensorPack>(model, device);
+    const auto condition = session_.condition_tensor(charge_spin);
+    const CanonicalInputs inputs{graph,       condition, nullptr, nullptr,
+                                 spin_tensor, {},        {}};
+    values = inputs.evaluate(session_, host_tally(output.atomic.virial));
+  } else {
+    values = run_graph_payload(frame.graph(model, device), nloc, nloc,
+                               spin_tensor, fparam, params, charge_spin);
+  }
 
   const FrameOutputs outputs{values, nloc, nloc};
   outputs.copy({frame.mapping, atype.size()}, output);

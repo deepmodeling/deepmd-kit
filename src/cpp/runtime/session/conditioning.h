@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -193,22 +194,24 @@ inline void check_charge_spin_domain(
   for (std::size_t ii = 0; ii < charge_spin.size(); ++ii) {
     const std::size_t column = ii % width;
     const double value = charge_spin[ii];
-    const std::string field =
-        column < 2 ? kFields[column]
-                   : "charge_spin value " + std::to_string(column);
+    const auto& [lower, upper] = ranges[column];
+    if (value >= lower && value < upper && value == std::floor(value)) {
+      continue;
+    }
+    std::ostringstream message;
+    message << "the ";
+    if (column < 2) {
+      message << kFields[column];
+    } else {
+      message << "charge_spin value " << column;
+    }
     if (!std::isfinite(value) || value != std::floor(value)) {
-      throw deepmd::deepmd_exception("the " + field +
-                                     " indexes an embedding table row and "
-                                     "must be an integer, got " +
-                                     std::to_string(value));
+      message << " indexes an embedding table row and must be an integer";
+    } else {
+      message << " must lie in [" << lower << ", " << upper << ")";
     }
-    if (value < ranges[column].first || value >= ranges[column].second) {
-      throw deepmd::deepmd_exception(
-          "the " + field + " must lie in [" +
-          std::to_string(static_cast<long>(ranges[column].first)) + ", " +
-          std::to_string(static_cast<long>(ranges[column].second)) + "), got " +
-          std::to_string(static_cast<long>(value)));
-    }
+    message << ", got " << value;
+    throw deepmd_exception(message.str());
   }
 }
 

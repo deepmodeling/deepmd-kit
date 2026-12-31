@@ -97,6 +97,7 @@ class SpinModel : public EnergyModel<DeepSpinBackend> {
     session_.run_synchronous([&] {
       const int frames = frame_count(input.coord, input.atype.size());
       check_inputs(input, output, frames);
+      check_frame_size("spin", input.spin.size(), input.coord.size());
       compute_frames(*this, frames, input, output,
                      [&](auto out, const auto& in) {
                        static_cast<Model&>(*this).compute_frame(out, in);
@@ -111,12 +112,19 @@ class SpinModel : public EnergyModel<DeepSpinBackend> {
                          const InputNlist& list,
                          int ago) {
     session_.run_synchronous([&] {
-      ExternalDomain domain(session_, topology_, input, list, nghost, ago,
-                            output.atomic.virial, [&](const auto&) {
-                              check_inputs(input, output, 1);
-                              check_frame_size("spin", input.spin.size(),
-                                               input.atype.size() * 3);
-                            });
+      ExternalDomain domain(
+          session_, topology_, input, list, nghost, ago, output.atomic.virial,
+          [&](const auto& frame, int nodes) {
+            check_inputs(input, output, 1);
+            check_frame_size("spin", input.spin.size(), input.coord.size());
+            if (session_.program.virtual_site_wrap && !input.box.empty()) {
+              checked_cell_volume({input.box.begin(), input.box.end()});
+            }
+            for (int i = 0; i < nodes; ++i) {
+              const auto atom = static_cast<std::size_t>(frame.original[i]);
+              check_moment(input.spin.data() + 3 * atom, atom);
+            }
+          });
       if (domain.empty()) {
         return FrameOutputs::zero(input.atype.size(), output);
       }

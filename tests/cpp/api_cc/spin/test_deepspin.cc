@@ -92,6 +92,13 @@ void check_filtered_spin_rows(deepmd::DeepSpin& dp,
                               const deepmd::InputNlist& list,
                               SpinOutput<T>& output) {
   auto& [coord, spin, box, types] = frame;
+  spin.front() = std::numeric_limits<T>::quiet_NaN();
+  EXPECT_THROW(dp.compute(output.energy, output.force, output.magnetic,
+                          output.virial, coord, spin, types, box),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(dp.compute(output.energy, output.force, output.magnetic,
+                          output.virial, coord, spin, types, box, 0, list, 1),
+               deepmd::deepmd_exception);
   types.front() = -1;
   dp.compute(output.energy, output.force, output.magnetic, output.virial,
              output.sites, output.tensors, coord, spin, types, box, 0, list, 1);
@@ -306,6 +313,19 @@ TEST(TestInferDeepSpinDpa, periodic_image_derivatives) {
       check_images(f, ref_f, 3);
       check_images(fm, ref_fm, 3);
       check_images(av, ref_av, 9);
+      if (messages && ago) {
+        // A live species change preserves the row map but invalidates
+        // the image's cached feature owner.
+        auto changed = types;
+        changed[3] = 1;
+        EXPECT_THROW(dp.compute(energy, f, fm, v, coord, spin, changed, box, 2,
+                                list, ago, {}, params),
+                     deepmd::deepmd_exception);
+        std::swap(mapping[0], mapping[2]);
+        EXPECT_THROW(dp.compute(energy, f, fm, v, coord, spin, types, box, 2,
+                                list, ago, {}, params),
+                     deepmd::deepmd_exception);
+      }
     }
   }
 }

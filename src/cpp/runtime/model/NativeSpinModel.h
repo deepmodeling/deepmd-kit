@@ -87,7 +87,6 @@ class NativeSpinModel final : public SpinModel<NativeSpinModel> {
    * @param[in] aparam Atomic parameter, ``nloc * dim_aparam`` values, or empty
    *   when the model declares no width.
    * @param[in] charge_spin Optional charge and spin multiplicity.
-   * @param[in] atomic_virial Whether per-atom virials are requested.
    * @param[in] world Partition communicator for feature exchange, or null.
    * @param[in] halo Exchange plan of the node set, or null on a single rank.
    */
@@ -99,7 +98,6 @@ class NativeSpinModel final : public SpinModel<NativeSpinModel> {
                                   const std::vector<T>& fparam,
                                   const std::vector<T>& aparam,
                                   const std::vector<double>& charge_spin,
-                                  bool atomic_virial,
                                   const void* world = nullptr,
                                   const HaloTensors* halo = nullptr);
 };

@@ -6,9 +6,11 @@
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -29,12 +31,10 @@ namespace deepmd {
  * neighbours by center: keeping that grouping means the per-step assembly
  * needs a prefix sum instead of a sort.
  *
- * ``source_ext`` indexes the extended atoms and drives the geometry;
- * ``source_node`` indexes the graph nodes, which for a single-rank folded
- * graph is the local owner of the same atom. Both are 32-bit because a
- * neighbor list that a host can hold has fewer than two billion atoms, and
- * halving the index traffic matters for a pass whose arithmetic is three
- * subtractions per edge.
+ * Source and center rows refer to extended coordinates for geometry.
+ * The source node identifies the feature row of a local owner on folded
+ * graphs. Host lists use int atom indices and 64-bit offsets because
+ * the total edge count may exceed the atom index range.
  */
 struct SkinTopology {
   /// Offsets into the edge arrays, one per node plus the total.
@@ -45,6 +45,8 @@ struct SkinTopology {
   std::vector<std::int32_t> source_node;
   /// Number of nodes the row pointers span.
   std::int64_t node_count = 0;
+  /// A reverse edge may use the translated center of its forward pair.
+  std::vector<std::int32_t> center_ext;
 
   /// Return true if no topology has been built.
   bool empty() const { return row_ptr.empty(); }
@@ -152,9 +154,10 @@ inline CanonicalGraphTensorPack assembleCanonicalGraph(
     const torch::Tensor& keep_table,
     const int ntypes,
     const double rcut,
-    const bool with_source_csr) {
-  const auto [vec, mask] =
-      skinDisplacements(source_ext, index.select(0, 1), coord, rcut);
+    const bool with_source_csr,
+    const torch::Tensor& center_ext = {}) {
+  const auto centers = center_ext.defined() ? center_ext : index.select(0, 1);
+  const auto [vec, mask] = skinDisplacements(source_ext, centers, coord, rcut);
   const auto valid = applyPairExclusion(index, mask, atype, keep_table, ntypes);
   // The dynamic edge extent requires one synchronization. Both CSR views
   // use this same extent without reading device row pointers on the host.
@@ -196,7 +199,15 @@ inline bool edge_survives(const VALUETYPE* coord,
        static_cast<double>(coord[center_ext * 3 + 1]);
   dz = static_cast<double>(coord[source_ext * 3 + 2]) -
        static_cast<double>(coord[center_ext * 3 + 2]);
-  const double rr = dx * dx + dy * dy + dz * dz;
+  // Match the independent FP64 square rounding in skinDisplacements.
+  const auto square = [](double value) {
+#if defined(FP_FAST_FMA) || defined(__FMA__) || defined(__ARM_FEATURE_FMA)
+    return std::fma(value, value, 0.);
+#else
+    return value * value;
+#endif
+  };
+  const double rr = (square(dx) + square(dy)) + square(dz);
   return source_ext != center_ext && rr <= rcut_squared;
 }
 
@@ -225,8 +236,9 @@ inline bool pair_kept(const int* keep_table,
  * recomputes the same predicate and writes directly into the final arrays.
  * Both passes use double precision for the cutoff and the same pair table.
  *
- * Two masked edges terminate the payload so that the exported graph never
- * observes an empty edge axis.
+ * Ordinary programs read both endpoints and two masked trailing edges.
+ * Compact programs infer destinations from the offsets and need only the
+ * source index. Both layouts provide at least two edge slots.
  *
  * @param topology Cached skin topology, destination-grouped.
  * @param coord Extended coordinates, length ``3 * nall``, in the index space
@@ -244,25 +256,28 @@ inline bool pair_kept(const int* keep_table,
  *   are grouped by destination. Without source CSR, the source fields
  *   are placeholders and cannot be used for source reductions.
  */
-template <typename VALUETYPE>
-inline GraphTensorPack assembleGraph(const SkinTopology& topology,
-                                     const VALUETYPE* coord,
-                                     const std::int64_t* atype,
-                                     const int* keep_table,
-                                     const int ntypes,
-                                     const double rcut,
-                                     const bool edge_vec_fp32,
-                                     const bool with_source_csr,
-                                     const torch::Device& device) {
+template <typename Graph = GraphTensorPack, typename VALUETYPE>
+inline Graph assembleGraph(const SkinTopology& topology,
+                           const VALUETYPE* coord,
+                           const std::int64_t* atype,
+                           const int* keep_table,
+                           const int ntypes,
+                           const double rcut,
+                           const bool edge_vec_fp32,
+                           const bool with_source_csr,
+                           const torch::Device& device) {
   const std::int64_t node_count = topology.node_count;
   const double rcut_squared = rcut * rcut;
   const std::int32_t* source_ext = topology.source_ext.data();
   const std::int32_t* source_node = topology.source_node.data();
+  const auto* centers =
+      topology.center_ext.empty() ? nullptr : topology.center_ext.data();
   const std::int64_t* skin_row_ptr = topology.row_ptr.data();
 
   const auto keep_edge = [&](std::int64_t edge, std::int64_t node, double& dx,
                              double& dy, double& dz) {
-    return detail::edge_survives(coord, source_ext[edge], node, rcut_squared,
+    const auto center = centers ? centers[edge] : node;
+    return detail::edge_survives(coord, source_ext[edge], center, rcut_squared,
                                  dx, dy, dz) &&
            detail::pair_kept(keep_table, atype, source_node[edge], node,
                              ntypes);
@@ -292,18 +307,21 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
     row_ptr[node + 1] += row_ptr[node];
   }
   const std::int64_t real_edges = row_ptr[node_count];
-  const std::int64_t edge_count = real_edges + 2;
+  constexpr bool compact = std::is_same_v<Graph, CanonicalGraphTensorPack>;
+  using Index = std::conditional_t<compact, std::int32_t, std::int64_t>;
+  const auto edge_count =
+      compact ? std::max(real_edges, kMinCanonicalEdges) : real_edges + 2;
 
   // === Step 2. Allocate the payload and write it in place ===
   const auto vec_options = torch::TensorOptions().dtype(
       edge_vec_fp32 ? torch::kFloat32 : torch::kFloat64);
-  at::Tensor edge_index = torch::empty({2, edge_count}, index_options);
-  at::Tensor edge_vec = torch::empty({edge_count, 3}, vec_options);
-  at::Tensor edge_mask =
-      torch::empty({edge_count}, torch::TensorOptions().dtype(torch::kBool));
-  std::int64_t* source_out = edge_index.data_ptr<std::int64_t>();
-  std::int64_t* destination_out = source_out + edge_count;
-  bool* mask_out = edge_mask.data_ptr<bool>();
+  const auto index = compact ? torch::empty({edge_count}, torch::kInt32)
+                             : torch::empty({2, edge_count}, index_options);
+  const auto edge_vec = torch::empty({edge_count, 3}, vec_options);
+  const auto mask =
+      compact ? at::Tensor() : torch::empty({edge_count}, torch::kBool);
+  auto* source_out = index.data_ptr<Index>();
+  auto* mask_out = compact ? nullptr : mask.data_ptr<bool>();
   float* vec_f32 = edge_vec_fp32 ? edge_vec.data_ptr<float>() : nullptr;
   double* vec_f64 = edge_vec_fp32 ? nullptr : edge_vec.data_ptr<double>();
 
@@ -319,8 +337,10 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
           continue;
         }
         source_out[cursor] = source_node[edge];
-        destination_out[cursor] = node;
-        mask_out[cursor] = true;
+        if constexpr (!compact) {
+          source_out[edge_count + cursor] = node;
+          mask_out[cursor] = true;
+        }
         if (vec_f32 != nullptr) {
           vec_f32[cursor * 3] = static_cast<float>(dx);
           vec_f32[cursor * 3 + 1] = static_cast<float>(dy);
@@ -336,8 +356,10 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
   });
   for (std::int64_t slot = real_edges; slot < edge_count; ++slot) {
     source_out[slot] = 0;
-    destination_out[slot] = 0;
-    mask_out[slot] = false;
+    if constexpr (!compact) {
+      source_out[edge_count + slot] = 0;
+      mask_out[slot] = false;
+    }
     if (vec_f32 != nullptr) {
       vec_f32[slot * 3] = vec_f32[slot * 3 + 1] = vec_f32[slot * 3 + 2] = 0.0F;
     } else {
@@ -346,23 +368,27 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
   }
 
   // === Step 3. Publish the row pointers and the two permutations ===
-  GraphTensorPack pack;
-  pack.edge_index = edge_index.to(device);
+  Graph pack;
   pack.edge_vec = edge_vec.to(device);
-  pack.edge_mask = edge_mask.to(device);
-  pack.destination_order = torch::empty({0}, index_options.device(device));
   pack.destination_row_ptr = offsets.to(device);
   if (with_source_csr) {
-    std::tie(pack.source_order, pack.source_row_ptr) =
-        build_source_csr(edge_index, node_count, real_edges);
-    pack.source_order = pack.source_order.to(device);
-    pack.source_row_ptr = pack.source_row_ptr.to(device);
-  } else {
-    // The consumer never reads the source views; the axes still have to exist.
-    pack.source_row_ptr = pack.destination_row_ptr;
-    pack.source_order = pack.destination_order;
+    auto [order, rows] = build_source_csr<Index>(index, node_count, real_edges);
+    pack.source_row_ptr = rows.to(device);
+    pack.source_order = order.to(device);
   }
-  return pack;
+  if constexpr (compact) {
+    pack.source = index.to(device);
+    return padCanonicalGraph(std::move(pack));
+  } else {
+    pack.edge_index = index.to(device);
+    pack.edge_mask = mask.to(device);
+    pack.destination_order = torch::empty({0}, index_options.device(device));
+    if (!with_source_csr) {
+      pack.source_row_ptr = pack.destination_row_ptr;
+      pack.source_order = pack.destination_order;
+    }
+    return pack;
+  }
 }
 
 }  // namespace deepmd

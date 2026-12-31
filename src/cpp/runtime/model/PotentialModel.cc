@@ -106,7 +106,8 @@ void PotentialModel::compute_external(FrameResults<T> output,
   const auto& device = session_.device;
   const std::vector<double> long_range_box(box.begin(), box.end());
   ExternalDomain domain(session_, topology_, input, list, nghost, ago,
-                        output.atomic.virial, [&](const auto& domain_frame) {
+                        output.atomic.virial,
+                        [&](const auto& domain_frame, int) {
                           check_inputs(input, output, 1);
                           check_frame_domain(long_range_box, domain_frame.types,
                                              domain_frame.ghosts, list.nprocs);
@@ -153,31 +154,22 @@ void PotentialModel::compute_external(FrameResults<T> output,
                         type_tensor(frame.types, count, device), count, nloc);
     graph.owner_index = topology_.owners;
     values = evaluate(graph);
+  } else if (domain.compact) {
+    const CanonicalInputs inputs{
+        *domain.compact,
+        condition,
+        domain.world,
+        domain.exchange.halo(),
+        {},
+        node_coord,
+        program.long_range ? cell_tensor(long_range_box) : at::Tensor()};
+    values = inputs.evaluate(session_, host_tally(output.atomic.virial),
+                             domain.selected);
   } else {
-    const HostGraph model{
-        program, session_.pair_exclude_host,
-        domain.separate || program.needs_source_csr(output.atomic.virial)};
-    const auto assemble_host = [&]() {
-      return model.assemble(topology_.host, frame.coord, frame.types,
-                            topology_.nodes, topology_.local);
-    };
-    if (program.canonical) {
-      const auto compact = domain.compact
-                               ? std::move(*domain.compact)
-                               : compactCanonicalGraph(assemble_host());
-      const CanonicalInputs inputs{
-          compact,
-          condition,
-          domain.world,
-          domain.exchange.halo(),
-          {},
-          node_coord,
-          program.long_range ? cell_tensor(long_range_box) : at::Tensor()};
-      values = inputs.evaluate(session_, host_tally(output.atomic.virial),
-                               domain.selected);
-    } else {
-      values = evaluate(assemble_host());
-    }
+    const HostGraph model{program, session_.pair_exclude_host,
+                          domain.separate || program.source_csr};
+    values = evaluate(model.assemble(topology_.host, frame.coord, frame.types,
+                                     topology_.nodes, topology_.local));
   }
 
   domain.copy(values, output);
@@ -225,9 +217,8 @@ void PotentialModel::compute_frame(FrameResults<T> output,
   } else {
     const HostGraph model{program, session_.pair_exclude_host,
                           program.needs_source_csr(output.atomic.virial)};
-    const auto pack = frame.graph(model, device);
     if (program.canonical) {
-      const auto compact = compactCanonicalGraph(pack);
+      const auto compact = frame.graph<CanonicalGraphTensorPack>(model, device);
       const CanonicalInputs inputs{
           compact,
           condition,
@@ -238,7 +229,7 @@ void PotentialModel::compute_frame(FrameResults<T> output,
           program.long_range ? cell_tensor(long_range_box) : at::Tensor()};
       values = inputs.evaluate(session_, host_tally(output.atomic.virial));
     } else {
-      values = evaluate(pack);
+      values = evaluate(frame.graph(model, device));
     }
   }
 
@@ -502,6 +493,8 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
       return;
     }
 
+    // The host may reuse borrowed buffers immediately after an exception.
+    const CallerStreamScope stream_scope(nullptr, device.index());
     // === Step 1. Wrap the caller's node and edge buffers ===
 #ifndef DEEPMD_TORCH_HAS_CUDA
     check_device_buffers(

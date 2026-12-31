@@ -21,7 +21,17 @@ void check_images(std::vector<std::vector<int>> rows,
   const int ghosts = static_cast<int>(mapping.size() - centers.size());
   const deepmd::runtime::ExternalFrame<T> frame(
       coord, std::vector<int>(mapping.size()), {}, ghosts, 1, 0);
-  frame.skin(list, ghosts, deepmd::runtime::SourceRows::Folded, true);
+  const auto skin =
+      frame.skin(list, ghosts, deepmd::runtime::SourceRows::Folded, true);
+  std::size_t count = 0;
+  for (const auto& row : neighbors.jlist) {
+    count += row.size();
+  }
+  const auto graph =
+      deepmd::assembleGraph(skin, frame.coord.data(), nullptr, nullptr, 1, 10.,
+                            false, false, torch::kCPU);
+  EXPECT_EQ(graph.destination_row_ptr[-1].template item<int64_t>(), count);
+  EXPECT_LT(graph.edge_vec.sum(0).abs().max().template item<double>(), 1e-12);
 }
 }  // namespace
 
@@ -51,6 +61,11 @@ TYPED_TEST(TestReciprocalNlist, PeriodicImageMultiplicity) {
                deepmd::deepmd_exception);
   const std::vector<TypeParam> self{0, 0, 0, 1, 0, 0, -1, 0, 0};
   EXPECT_NO_THROW(check_images({{1, 2}}, {0}, {0, 0, 0}, self));
+  // Both transverse components can round in the same direction. The
+  // signed image pair must still produce exactly two directed edges.
+  const std::vector<TypeParam> transverse{0, 0, 0, 1e-7, 1, 0, 1e-7, -1, 0};
+  EXPECT_NO_THROW(check_images({{1, 2}}, {0}, {0, 0, 0}, transverse));
+  EXPECT_NO_THROW(check_images({{1, 1, 2, 2}}, {0}, {0, 0, 0}, transverse));
   EXPECT_THROW(check_images({{1, 1}}, {0}, {0, 0, 0}, self),
                deepmd::deepmd_exception);
 }
@@ -61,10 +76,8 @@ TYPED_TEST(TestReciprocalNlist, AmbiguousImagesRequireOneToOneMatching) {
                                      -1.0000025, 0, 0, -0.9999975, 0, 0};
   // The first forward image fits either reverse image. Only the first
   // reverse image fits the second forward image, so greedy matching fails.
-  const deepmd::runtime::ReciprocalEdge forward[]{{0, 1, 2}, {0, 1, 3}};
-  const deepmd::runtime::ReciprocalEdge reverse[]{{1, 0, 4}, {1, 0, 5}};
-  EXPECT_TRUE(
-      deepmd::runtime::reciprocal_images_match(forward, reverse, 2, coord));
+  EXPECT_NO_THROW(
+      check_images({{2, 3}, {4, 5}}, {0, 1}, {0, 1, 1, 1, 0, 0}, coord));
 }
 
 TEST(TestNeighborList, RankedPeriodicImages) {

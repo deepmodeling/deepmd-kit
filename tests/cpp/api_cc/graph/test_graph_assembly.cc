@@ -33,79 +33,97 @@ TEST(GraphAssembly, each_pack_owns_its_cpu_offsets) {
   }
 }
 
-TEST(GraphAssembly, compact_host_payload_on_model_device) {
-  if (!torch::cuda::is_available()) {
+namespace deepmd {
+
+class TestEdgeTensorPack : public ::testing::TestWithParam<torch::DeviceType> {
+};
+
+TEST_P(TestEdgeTensorPack, compact_host_payload_on_model_device) {
+  const auto device = GetParam();
+  if (device == torch::kCUDA && !torch::cuda::is_available()) {
     GTEST_SKIP();
   }
-  deepmd::load_op_library();
-  deepmd::SkinTopology topology{{0, 1, 2}, {1, 0}, {1, 0}, 2};
-  const double coords[] = {0., 0., 0., 5.e-6, 0., 0.};
+  load_op_library();
+  SkinTopology topology{{0, 1, 2}, {1, 0}, {1, 0}, 2};
+  const auto [index, source_ext] = uploadSkinTopology(topology, device);
   const std::int64_t types[] = {0, 1};
-  const auto [index, source_ext] =
-      deepmd::uploadSkinTopology(topology, torch::kCUDA);
-  const auto coord =
-      torch::tensor({{0., 0., 0.}, {5.e-6, 0., 0.}}, torch::kFloat64)
-          .to(torch::kCUDA);
-  const auto nodes = torch::tensor({2}, torch::kInt64).to(torch::kCUDA);
-  for (int count : {0, 1, 2}) {
-    int keep[9] = {0, count >= 1, 0, count == 2};
-    auto graph = deepmd::assembleGraph(topology, coords, types, keep, 2, 2.0,
-                                       true, true, torch::kCPU);
-    graph.atype = torch::tensor({0, 1}, torch::kInt64).to(torch::kCUDA);
-    const auto host = deepmd::compactCanonicalGraph(graph);
-    const auto table =
-        torch::from_blob(keep, {9}, torch::kInt32).to(torch::kCUDA);
-    const auto compact =
-        deepmd::assembleCanonicalGraph(index, source_ext, coord, host.atype,
-                                       nodes, nodes, table, 2, 1.0, true);
-    if (count == 1) {
-      EXPECT_TRUE(torch::equal(host.destination_row_ptr.cpu(),
-                               torch::tensor({0, 1, 1}, torch::kInt64)));
-      EXPECT_TRUE(torch::equal(host.source_row_ptr.cpu(),
-                               torch::tensor({0, 0, 1}, torch::kInt64)));
-      EXPECT_TRUE(torch::equal(host.source.cpu(),
-                               torch::tensor({1, 0}, torch::kInt32)));
-      EXPECT_TRUE(torch::equal(host.source_order.cpu(),
-                               torch::tensor({0, 1}, torch::kInt64)));
-      EXPECT_TRUE(
-          torch::equal(host.edge_vec.cpu(),
-                       torch::tensor({{5.e-6f, 0.f, 0.f}, {0.f, 0.f, 0.f}},
-                                     torch::kFloat32)));
+  const auto atype = torch::tensor({0, 1}, torch::kInt64).to(device);
+  const auto nodes = torch::tensor({2}, torch::kInt64).to(device);
+  // At this radius separately rounded squares sum to 1. A fused multiply
+  // and add may instead round the squared distance above the cutoff.
+  constexpr double y = 0.9886252272727012;
+  for (double dy : {std::nextafter(y, 0.), y, std::nextafter(y, 1.)}) {
+    const double xyz[] = {0., 0., 0., 0.1504, dy, 0.};
+    const auto coord =
+        torch::tensor({{0., 0., 0.}, {0.1504, dy, 0.}}, torch::kFloat64)
+            .to(device);
+    for (int count : {0, 1, 2}) {
+      int keep[9] = {0, count >= 1, 0, count == 2};
+      const auto host = assembleGraph<CanonicalGraphTensorPack>(
+          topology, xyz, types, keep, 2, 1., true, true, device);
+      const auto table = torch::from_blob(keep, {9}, torch::kInt32).to(device);
+      const auto compact = assembleCanonicalGraph(
+          index, source_ext, coord, atype, nodes, nodes, table, 2, 1., true);
+      EXPECT_EQ(host.source.scalar_type(), torch::kInt32);
+      EXPECT_EQ(host.source.numel(), 2);
+      EXPECT_EQ(host.destination_row_ptr[-1].item<int>(), dy > y ? 0 : count);
+      if (count == 1 && dy == y) {
+        EXPECT_TRUE(
+            host.destination_row_ptr.cpu().equal(torch::tensor({0, 1, 1})));
+        EXPECT_TRUE(host.source_row_ptr.cpu().equal(torch::tensor({0, 0, 1})));
+        EXPECT_TRUE(
+            host.source.cpu().equal(torch::tensor({1, 0}, torch::kInt32)));
+        EXPECT_TRUE(host.source_order.cpu().equal(torch::tensor({0, 1})));
+        EXPECT_TRUE(host.edge_vec[1].cpu().equal(torch::zeros({3})));
+      }
+      EXPECT_TRUE(host.source.equal(compact.source));
+      EXPECT_TRUE(host.edge_vec.equal(compact.edge_vec));
+      EXPECT_TRUE(host.destination_row_ptr.equal(compact.destination_row_ptr));
+      EXPECT_TRUE(host.source_row_ptr.equal(compact.source_row_ptr));
+      EXPECT_TRUE(host.source_order.equal(compact.source_order));
     }
-    EXPECT_TRUE(torch::equal(host.source, compact.source));
-    EXPECT_TRUE(torch::equal(host.edge_vec, compact.edge_vec));
-    EXPECT_TRUE(
-        torch::equal(host.destination_row_ptr, compact.destination_row_ptr));
-    EXPECT_TRUE(torch::equal(host.source_row_ptr, compact.source_row_ptr));
-    EXPECT_TRUE(torch::equal(host.source_order, compact.source_order));
   }
 }
 
-namespace deepmd {
-
-TEST(TestNeighborListData, CompactCanonicalGraphDropsMaskedGuards) {
-  GraphTensorPack graph;
-  graph.atype = torch::tensor({0}, torch::kInt64);
-  graph.n_node = torch::tensor({1}, torch::kInt64);
-  graph.n_local = torch::tensor({1}, torch::kInt64);
-  graph.edge_index = torch::tensor({{0, 0, 0}, {0, 0, 0}}, torch::kInt64);
-  graph.edge_vec = torch::tensor(
-      {{1.5, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}}, torch::kFloat64);
-  graph.edge_mask = torch::tensor({true, false, false}, torch::kBool);
-  graph.destination_order = torch::tensor({0, 1, 2}, torch::kInt64);
-  graph.destination_row_ptr = torch::tensor({0, 1}, torch::kInt64);
-  graph.source_order = torch::tensor({0, 1, 2}, torch::kInt64);
-  graph.source_row_ptr = torch::tensor({0, 1}, torch::kInt64);
-
-  const auto compact = compactCanonicalGraph(graph);
-  EXPECT_EQ(compact.source.scalar_type(), torch::kInt32);
-  EXPECT_EQ(compact.source.numel(), 2);
-  EXPECT_EQ(compact.edge_vec.scalar_type(), torch::kFloat32);
-  EXPECT_EQ(compact.edge_vec.size(0), 2);
-  EXPECT_TRUE(
-      torch::equal(compact.source_order, torch::tensor({0, 1}, torch::kInt64)));
-  EXPECT_EQ(compact.destination_row_ptr.select(0, 1).item<std::int64_t>(), 1);
-  EXPECT_EQ(compact.source_row_ptr.select(0, 1).item<std::int64_t>(), 1);
+TEST_P(TestEdgeTensorPack, periodic_cutoff_on_cached_images) {
+  const auto device = GetParam();
+  if (device == torch::kCUDA && !torch::cuda::is_available()) {
+    GTEST_SKIP();
+  }
+  load_op_library();
+  const auto types = torch::tensor({0, 1}, torch::kInt64).to(device);
+  const auto nodes = torch::tensor({2}, torch::kInt64).to(device);
+  const std::vector<double> cell{10., 0., 0., 0., 4., 0., 0., 0., 4.};
+  deepmd_test::NeighborRows rows({{2}, {3}});
+  int owners[] = {0, 1, 1, 0};
+  const auto list = rows.view(owners);
+  runtime::ExternalFrame<double> frame(
+      {.1, 0., 0., 9.099, 0., 0., 9.099 - 10., 0., 0., 10.1, 0., 0.},
+      {0, 1, 1, 0}, {}, 2, 2, 0);
+  auto skin = frame.skin(list, 2, runtime::SourceRows::Folded, true);
+  const auto [index, source] = uploadSkinTopology(skin, device);
+  const auto centers = torch::tensor(skin.center_ext, torch::kInt32).to(device);
+  // Reuse the same image rows while crossing the cutoff in both directions.
+  // At 9.1 the two independently rounded image distances straddle 1.
+  for (double x : {9.099, 9.1, 9.101, 9.099}) {
+    frame.coord[3] = x;
+    frame.coord[6] = x - 10.;
+    // Reverse the atom order in the independent cell search.
+    const runtime::StandaloneFrame standalone(
+        std::vector<double>{x, 0., 0., .1, 0., 0.}, {1, 0}, cell, 2, 1., false);
+    const auto host = assembleGraph<CanonicalGraphTensorPack>(
+        standalone.skin(true), standalone.coord.data(), nullptr, nullptr, 2, 1.,
+        true, true, device);
+    const auto compact = assembleCanonicalGraph(
+        index, source, runtime::cartesian_tensor(frame.coord, device), types,
+        nodes, nodes, {}, 2, 1., true, centers);
+    const int count = x >= 9.1;
+    EXPECT_TRUE(host.destination_row_ptr.cpu().equal(
+        torch::tensor({0, count, 2 * count})));
+    EXPECT_TRUE(host.edge_vec[0].equal(-host.edge_vec[1]));
+    EXPECT_TRUE(host.destination_row_ptr.equal(compact.destination_row_ptr));
+    EXPECT_TRUE(host.edge_vec.flip({0}).equal(compact.edge_vec));
+  }
 }
 
 TEST(GraphAssembly, compact_rows_and_skin_reuse) {
@@ -142,9 +160,6 @@ TEST(GraphAssembly, compact_rows_and_skin_reuse) {
   EXPECT_TRUE(second.source_order.equal(torch::tensor({1, 0, 2, 3})));
   EXPECT_TRUE(second.source_row_ptr.equal(torch::tensor({0, 1, 2, 2})));
 }
-
-class TestEdgeTensorPack : public ::testing::TestWithParam<torch::DeviceType> {
-};
 
 TEST_P(TestEdgeTensorPack, CanonicalizeGraphPayloadIsStableWithinDestination) {
   if (GetParam() == torch::kCUDA && !torch::cuda::is_available()) {

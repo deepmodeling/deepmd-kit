@@ -24,12 +24,11 @@ inline std::pair<torch::Tensor, torch::Tensor> skinDisplacements(
   const auto flat = coord.reshape({-1, 3});
   const auto vec =
       flat.index_select(0, src_ext).sub_(flat.index_select(0, dst_ext));
-  // A fixed accumulation order keeps the FP64 cutoff test independent of
-  // the parallel reduction layout.
-  const auto dx = vec.select(1, 0);
-  const auto dy = vec.select(1, 1);
-  const auto dz = vec.select(1, 2);
-  const auto rr = (dy * dy).addcmul_(dx, dx).addcmul_(dz, dz);
+  // Match the host cutoff with separately rounded squares and a fixed
+  // accumulation order independent of the parallel reduction layout.
+  const auto rr = vec.select(1, 0).square();
+  rr.add_(vec.select(1, 1).square());
+  rr.add_(vec.select(1, 2).square());
   // A periodic image has its own extended row even when it has the
   // same owner as the center. Coincident distinct rows remain neighbors.
   return {vec, (src_ext != dst_ext) & (rr <= rcut * rcut)};
@@ -94,36 +93,6 @@ inline CanonicalGraphTensorPack padCanonicalGraph(
     graph.source_order = graph.source_row_ptr;
   }
   return graph;
-}
-
-inline CanonicalGraphTensorPack compactCanonicalGraph(
-    const GraphTensorPack& graph) {
-  // The host assembler stores the live count at the end of its CPU row
-  // offsets. Device-resident skins use assembleCanonicalGraph directly.
-  const auto count =
-      graph.destination_row_ptr.select(0, -1).item<std::int64_t>();
-  const auto index_type =
-      canonical_index_width(graph.atype.size(0)) == DP_CANONICAL_INDEX32
-          ? torch::kInt32
-          : torch::kInt64;
-  const auto device = graph.atype.device();
-  CanonicalGraphTensorPack compact{
-      graph.atype,
-      graph.n_node,
-      graph.n_local,
-      graph.edge_index.select(0, 0)
-          .narrow(0, 0, count)
-          .to(index_type)
-          .to(device),
-      graph.edge_vec.narrow(0, 0, count).to(torch::kFloat32).to(device),
-      graph.destination_row_ptr.to(device),
-      {},
-      {}};
-  if (graph.source_order.numel()) {
-    compact.source_row_ptr = graph.source_row_ptr.to(device);
-    compact.source_order = graph.source_order.narrow(0, 0, count).to(device);
-  }
-  return padCanonicalGraph(std::move(compact));
 }
 
 /**
