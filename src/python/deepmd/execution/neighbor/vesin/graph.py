@@ -35,6 +35,7 @@ from deepmd.execution.neighbor.canonical_graph import (
 )
 from deepmd.execution.neighbor.edge_list import (
     build_neighbor_graph_from_frames,
+    search_frames,
 )
 from deepmd.execution.neighbor.vesin.search import (
     VesinNeighborSearch,
@@ -115,6 +116,40 @@ def build_neighbor_graph_vesin(
     )
 
 
+def vesin_pairs(
+    coord: torch.Tensor,
+    box: torch.Tensor | None,
+    rcut: float,
+    search: VesinNeighborSearch,
+    node_mask: torch.Tensor | None,
+    *,
+    return_vectors: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Lift the physical endpoints into the flattened rectangular atom axis."""
+
+    def compute(
+        frame: int, points: torch.Tensor, cell: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return search.compute(
+            points, cell, rcut, frame=frame, return_vectors=return_vectors
+        )
+
+    parts = []
+    for frame, dst, src, values in search_frames(coord, box, node_mask, compute):
+        if frame:
+            offset = frame * coord.shape[1]
+            dst, src = dst + offset, src + offset
+        parts.append((dst, src, values))
+    if not parts:
+        empty = coord.new_empty(0, dtype=torch.int64)
+        geometry = coord.new_empty((0, 3)) if return_vectors else empty.reshape(0, 3)
+        return empty, empty, geometry
+    if len(parts) == 1:
+        return parts[0]
+    dst, src, values = zip(*parts, strict=True)
+    return torch.cat(dst), torch.cat(src), torch.cat(values)
+
+
 def build_canonical_graph_vesin(
     coord: torch.Tensor,
     box: torch.Tensor | None,
@@ -152,39 +187,9 @@ def build_canonical_graph_vesin(
         models with explicit forces.
     """
     nf, nloc, _ = coord.shape
-    centers, sources, vectors = [], [], []
-    for frame in range(nf):
-        if nloc == 0:
-            break
-        center, source, edge_vec = search.compute(
-            coord[frame],
-            box[frame] if box is not None else None,
-            rcut,
-            frame=frame,
-            return_vectors=True,
-        )
-        if node_mask is not None:
-            active = node_mask[frame, center] & node_mask[frame, source]
-            indices = torch.nonzero(active, as_tuple=False).flatten()
-            center = center.index_select(0, indices)
-            source = source.index_select(0, indices)
-            edge_vec = edge_vec.index_select(0, indices)
-        if frame:
-            center = center + frame * nloc
-            source = source + frame * nloc
-        centers.append(center)
-        sources.append(source)
-        vectors.append(edge_vec)
-    if not centers:
-        center = torch.empty(0, dtype=torch.int64, device=coord.device)
-        source = torch.empty_like(center)
-        edge_vec = coord.new_empty((0, 3))
-    elif len(centers) == 1:
-        center, source, edge_vec = centers[0], sources[0], vectors[0]
-    else:
-        center = torch.cat(centers)
-        source = torch.cat(sources)
-        edge_vec = torch.cat(vectors)
+    center, source, edge_vec = vesin_pairs(
+        coord, box, rcut, search, node_mask, return_vectors=True
+    )
     return canonical_graph_from_pairs(
         center,
         source,

@@ -63,15 +63,10 @@ def build_neighbor_graph_fused(
 ) -> NeighborGraph:
     """Build a single-frame destination-major graph entirely in the operator.
 
-    The search already computes every displacement it tests, so handing them
-    back removes the gathers that would recompute them, the sort that would
-    group the payload, and the reordering of every edge field. What remains is
-    the search itself and one pass for the source permutation.
-
-    The displacements are therefore *not* a differentiable function of
-    ``coord``. This builder serves a frozen artifact, whose forces come from
-    the model's own analytical backward with the displacements as inputs; a
-    caller that differentiates through the graph must use
+    The operator returns the search displacements and both CSR orderings.
+    Live and exported inference programs can take physical derivatives
+    with respect to these displacements. To differentiate the geometry
+    with respect to coordinates or cell vectors, use
     :func:`build_neighbor_graph_cell`.
 
     Parameters

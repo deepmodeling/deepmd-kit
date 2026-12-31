@@ -41,7 +41,7 @@ def test_vesin_empty_system() -> None:
     coord = torch.zeros((1, 0, 3), dtype=torch.float64)
     atype = torch.zeros((0,), dtype=torch.int64)
     ng = vesin_builder.build_neighbor_graph_vesin(coord, atype, None, 2.0)
-    assert bool(ng.edge_mask.any()) is False  # only min_edges guard edges
+    assert ng.edge_index.shape == (2, 0)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -201,9 +201,13 @@ def test_canonical_vesin_matches_dense(
         points = coord.clone()
         if nloc:
             points[-1, 0, 0] += step * 0.3
-        actual = vesin_builder.build_canonical_graph_vesin(
-            points, box, 2.0, search, node_mask=atype >= 0 if nloc == 4 else None
-        )
+        with mock.patch.object(search, "compute", wraps=search.compute) as compute:
+            actual = vesin_builder.build_canonical_graph_vesin(
+                points, box, 2.0, search, node_mask=atype >= 0 if nloc == 4 else None
+            )
+        assert [len(call.args[0]) for call in compute.call_args_list] == [
+            count for count in (atype >= 0).sum(1).tolist() if count
+        ]
         reference = build_neighbor_graph(points, atype, box, 2.0, canonicalize=True)
         validate_canonical_graph_shapes(actual, nframes * nloc)
         torch.testing.assert_close(actual.n_node, reference.n_node)
@@ -232,9 +236,19 @@ def test_cached_search_handles_empty_nonempty_transition(
         ii, jj, geometry = search.compute(
             positions, None, 2.0, return_vectors=return_vectors
         )
-        assert ii.numel() == (2 if distance < 2.0 else 0)
-        expected = positions[jj] - positions[ii] if return_vectors else geometry * 0
-        torch.testing.assert_close(geometry, expected)
+        centers = torch.tensor(
+            [0, 1] if distance < 2.0 else [], dtype=torch.int64, device=device
+        )
+        order = torch.argsort(ii)
+        torch.testing.assert_close(ii[order], centers)
+        torch.testing.assert_close(jj[order], 1 - centers)
+        shifts = centers.new_zeros((len(centers), 3))
+        expected = shifts
+        if return_vectors:
+            expected = shifts.to(dtype=positions.dtype)
+            if distance < 2.0:
+                expected[:, 0] = positions.new_tensor([0.8, -0.8])
+        torch.testing.assert_close(geometry[order], expected)
 
 
 @_requires_vesin("cuda")

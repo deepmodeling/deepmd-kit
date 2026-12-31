@@ -416,3 +416,12 @@ def test_ase_image_edges() -> None:
                 expected.append((2 * frame + i, 2 * frame + j, image.tolist(), rank))
     np.testing.assert_array_equal(centers, coords.reshape(-1, 3))
     assert actual == sorted(expected)
+
+    # A periodic translation before subtraction keeps only one directed
+    # endpoint at the inclusive cutoff in float64.
+    points = np.array([[[0.002, 0.0, 0.0], [2.002, 0.0, 0.0]]])
+    cutoffs = np.full(2, 0.5, dtype=np.float32)
+    nl = neighborlist.NewPrimitiveNeighborList(cutoffs, skin=0.0)
+    edges = ase_image_edges(nl, points, types[:1], np.eye(3)[None] * 3, 1.0, limit=1)
+    np.testing.assert_array_equal(edges.dst, [1])
+    np.testing.assert_array_equal(edges.src, [0])

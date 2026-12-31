@@ -104,11 +104,6 @@ def _assert_csr_fields(
     assert_csr_consistent(graph)
 
 
-def _assert_grad_close(act: torch.Tensor, ref: torch.Tensor, tol: float) -> None:
-    ref_scale = float(ref.abs().max().item()) if ref.numel() > 0 else 0.0
-    torch.testing.assert_close(act, ref, rtol=tol, atol=max(tol, tol * ref_scale))
-
-
 def _build_nv_reference(
     coord: torch.Tensor,
     atype: torch.Tensor,
@@ -154,7 +149,9 @@ def _perm_invariant_loss(graph: NeighborGraph) -> torch.Tensor:
     src = graph.edge_index[0, mask].to(ev.dtype)
     dst = graph.edge_index[1, mask].to(ev.dtype)
     w = torch.tensor([1.3, -0.7, 2.1], dtype=ev.dtype, device=ev.device)
-    node_weight = 1.0 + 0.17 * src + 0.31 * dst
+    # Coprime periods distinguish directions without scaling the error
+    # budget with the number of nodes.
+    node_weight = 1.0 + 0.17 * (src % 7) + 0.31 * (dst % 11)
     r2 = (ev * ev).sum(dim=-1)
     return (node_weight * (torch.sin(ev @ w) + 0.5 * r2)).sum()
 
@@ -445,8 +442,8 @@ def test_cuda_large_shift_fp64_wrap_precision(dtype: torch.dtype) -> None:
     _, gb_sh = torch.autograd.grad(_perm_invariant_loss(ref_sh), (c_sh_ref, b_sh_ref))
     gc_act, gb_act = torch.autograd.grad(_perm_invariant_loss(actual), (c_act, b_act))
     grad_tol = 1e-9 if dtype == torch.float64 else 5e-4
-    _assert_grad_close(gc_act, gc_base, grad_tol)
-    _assert_grad_close(gb_act, gb_sh, grad_tol)
+    torch.testing.assert_close(gc_act, gc_base, rtol=grad_tol, atol=grad_tol)
+    torch.testing.assert_close(gb_act, gb_sh, rtol=grad_tol, atol=grad_tol)
 
 
 @_REQUIRES_CUDA_OPS
@@ -518,7 +515,12 @@ def test_cuda_grad_parity_coord_and_box(regime: str, dtype: torch.dtype) -> None
     grads_ref = torch.autograd.grad(_perm_invariant_loss(g_ref), leaves_ref)
     grads_act = torch.autograd.grad(_perm_invariant_loss(g_act), leaves_act)
     for ga, gr in zip(grads_act, grads_ref, strict=True):
-        _assert_grad_close(ga, gr, tol)
+        torch.testing.assert_close(ga, gr, rtol=tol, atol=tol)
+    incident = torch.zeros_like(atype, dtype=torch.bool)
+    incident[g_ref.edge_index[:, g_ref.edge_mask]] = True
+    assert torch.all(grads_act[0][~incident] == 0)
+    if box_act is not None:
+        assert torch.all(grads_act[1][n_node == 0] == 0)
 
 
 @_REQUIRES_CUDA_OPS
@@ -617,7 +619,11 @@ def test_strided_graph_and_gradients(
             torch.autograd.grad(_perm_invariant_loss(g_c), leaves_c),
             strict=True,
         ):
-            _assert_grad_close(gb[(slice(None, None, 2),) * gb.ndim], gc, gtol)
+            # The lattice gradient accumulates all periodic images of a frame.
+            atol = 5e-4 if gc.ndim == 3 and dtype == torch.float32 else gtol
+            torch.testing.assert_close(
+                gb[(slice(None, None, 2),) * gb.ndim], gc, rtol=gtol, atol=atol
+            )
 
 
 @_REQUIRES_CUDA_OPS

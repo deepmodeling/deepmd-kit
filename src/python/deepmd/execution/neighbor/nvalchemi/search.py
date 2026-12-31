@@ -105,8 +105,8 @@ def batch_neighbor_matrix(
     layout = (device, len(positions), len(batch_ptr), widest, periodic, rcut)
     if capacity is None:
         capacity = initial_nv_capacity(rcut)
-        if getattr(_previous_search, "layout", None) == layout:
-            capacity = max(capacity, _previous_search.width)
+    if getattr(_previous_search, "layout", None) == layout:
+        capacity = max(capacity, _previous_search.width)
     method = choose_nv_nlist_method(widest, periodic=periodic, device=device)
     options: dict[str, Any] = {}
     if method == "batch_naive":

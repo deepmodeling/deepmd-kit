@@ -56,6 +56,16 @@ class TypeSlots(NamedTuple):
     count: Array
 
 
+def candidate_radius(rcut: float, *, eps: float, extent: float = 0.0) -> float:
+    """Cover an inclusive cutoff with a strict floating-point search.
+
+    The provider and the ranking step can add the image translation to
+    different endpoints. Allow rounding in the translation, subtraction
+    and three-component norm. Selection still tests the original radius.
+    """
+    return float(rcut + 8 * eps * (rcut + extent))
+
+
 def neighbor_order(dst: Array, distance: Array, n_nodes: int) -> tuple[Array, Array]:
     """Return stable center-distance order and the rank within each sorted row."""
     xp = array_api_compat.array_namespace(distance)

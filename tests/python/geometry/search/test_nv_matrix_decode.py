@@ -153,8 +153,22 @@ class TestNvMatrixDecode:
 
 
 @pytest.mark.skipif(not is_nv_available("cpu"), reason="NV CPU search unavailable")
-def test_nearest_per_type_is_independent_of_batch_capacity() -> None:
+def test_nearest_per_type_is_independent_of_batch_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Only the second frame can overflow the total budget of two neighbors."""
+    from nvalchemiops.torch import (
+        neighbors,
+    )
+
+    search = neighbors.neighbor_list
+    widths = []
+
+    def record(*args: object, **kwargs: object) -> tuple:
+        widths.append(kwargs["max_neighbors"])
+        return search(*args, **kwargs)
+
+    monkeypatch.setattr(neighbors, "neighbor_list", record)
     coord = torch.zeros((2, 4, 3), dtype=torch.float64)
     coord[:, :, 0] = torch.tensor([0.0, 2.0, 1.0, 10.0])
     atype = torch.tensor([[1, 0, 0, 1]] * 2)
@@ -166,6 +180,7 @@ def test_nearest_per_type_is_independent_of_batch_capacity() -> None:
         _, types, nlist, _ = builder.build(coord, atype, None, rcut, sel)
         selected = nlist_distinguish_types(nlist, types, sel)
         torch.testing.assert_close(selected[:1], native)
+        widths.clear()
         graph = build_ranked_graph(
             coord,
             atype,
@@ -179,6 +194,7 @@ def test_nearest_per_type_is_independent_of_batch_capacity() -> None:
             edge_dtype=coord.dtype,
             coord_dtype=coord.dtype,
         )
+        assert len(widths) == 1
         for species, slots in enumerate(type_slots(graph, atype.flatten(), sel)):
             src, dst = graph.edge_index[:, slots.edges]
             expected = native[0, :, species]
@@ -186,9 +202,6 @@ def test_nearest_per_type_is_independent_of_batch_capacity() -> None:
             torch.testing.assert_close(src[dst < 4], expected[expected >= 0])
 
 
-@pytest.mark.skipif(
-    not is_nv_available("cpu"), reason="NVALCHEMI CPU search unavailable"
-)
 class TestNvBuilderOnPaddedBatches:
     """The search sees only real atoms and restores the padded row indices."""
 
@@ -225,6 +238,9 @@ class TestNvBuilderOnPaddedBatches:
             torch.tensor(np.tile(np.eye(3)[None] * boxlen, (len(nlocs), 1, 1))),
         )
 
+    @pytest.mark.skipif(
+        not is_nv_available("cpu"), reason="NVALCHEMI CPU search unavailable"
+    )
     @pytest.mark.parametrize(
         ("nlocs", "boxlen"),
         [((6, 6, 6), 9.0), ((4, 7, 3), 9.0), ((5, 9, 2), 6.0)],

@@ -6,6 +6,9 @@ search can include every neighbor inside the cutoff.
 """
 
 import copy
+from unittest.mock import (
+    patch,
+)
 
 import numpy as np
 import pytest
@@ -87,26 +90,24 @@ def _system(
     return coord, atype, box
 
 
-def _images(
-    points: np.ndarray,
-    positions: np.ndarray,
-    types: np.ndarray,
-    rows: np.ndarray,
-    owners: np.ndarray,
-) -> list[tuple[int, int, int, int, tuple[float, ...]]]:
-    """Compare physical owners and displacements independently of image numbering."""
-    frame, center, slot = np.nonzero(rows >= 0)
+def _selected_images(
+    positions: np.ndarray | torch.Tensor,
+    types: np.ndarray | torch.Tensor,
+    rows: np.ndarray | torch.Tensor,
+    owners: np.ndarray | torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    """Inspect every occupied and vacant slot independently of ghost numbering."""
+    positions, types, rows, owners = (
+        torch.as_tensor(x) for x in (positions, types, rows, owners)
+    )
+    occupied = rows >= 0
+    frame, center, slot = torch.where(occupied)
     image = rows[frame, center, slot]
-    displacement = positions[frame, image] - points[frame, center]
-    return sorted(
-        zip(
-            frame,
-            center,
-            owners[frame, image],
-            types[frame, image],
-            map(tuple, np.round(displacement, 6)),
-            strict=True,
-        )
+    return (
+        occupied,
+        owners[frame, image],
+        types[frame, image],
+        positions[frame, image] - positions[frame, center],
     )
 
 
@@ -331,18 +332,23 @@ def test_builder_matches_default(backend: str, periodic: bool) -> None:
         )
         assert all(tensor.device == points.device for tensor in tensors)
         actual = tuple(tensor.cpu().numpy() for tensor in tensors)
-    assert _images(coord, *actual) == _images(coord, *reference)
+    torch.testing.assert_close(
+        _selected_images(*actual), _selected_images(*reference), rtol=0, atol=1e-14
+    )
 
 
 @pytest.mark.parametrize("periodic", [False, True])
-@requires_vesin
 def test_builder_empty_system(periodic: bool) -> None:
     """Empty frames retain a zero-width atom axis without invoking Vesin."""
     coord = np.zeros((1, 0, 3), dtype=np.float64)
     atype = np.zeros((1, 0), dtype=np.int64)
     box = (np.eye(3) * 10.0).reshape(1, 9).astype(np.float64) if periodic else None
     sel = [20, 20, 8]
-    ec, ea, nl, mp = VesinNeighborList().build(coord, atype, box, 4.0, sel)
+    search = VesinNeighborSearch()
+    with patch.object(search, "compute", side_effect=AssertionError):
+        ec, ea, nl, mp = VesinNeighborList(search=search).build(
+            coord, atype, box, 4.0, sel
+        )
     assert ec.shape == (1, 0, 3)
     assert ea.shape == (1, 0)
     assert nl.shape == (1, 0, sum(sel))
@@ -534,6 +540,8 @@ def test_canonical_tie_break_by_shift_shell_and_owner(backend: str) -> None:
         (unwrapped, atype, box, 2.5, [1, 1], False, False),
         # With room for every image, rank still selects the statistics slot.
         (unwrapped, atype, box, 2.5, [12], True, False),
+        # Self images exactly at the cutoff survive the strict search.
+        (np.zeros((1, 1, 3)), skew_type[:, :1], np.eye(3)[None], 1.0, [6], True, False),
         (skew_coord, skew_type, skew, 2.25, [3], True, False),
         (thin_coord, thin_type, thin, 5.1, [31], True, True),
         (
@@ -568,18 +576,7 @@ def test_canonical_tie_break_by_shift_shell_and_owner(backend: str) -> None:
                 got.edge_vec[self_edges].numpy(), [[-2, 0, 0]] * 2
             )
 
-        def selected_images(builder: NeighborList) -> tuple[torch.Tensor, ...]:
-            positions, species, rows, owners = builder.build(*args)
-            occupied = rows[0] >= 0
-            images = rows[0][occupied]
-            centers = torch.where(occupied)[0]
-            return (
-                occupied,
-                owners[0, images],
-                species[0, images],
-                positions[0, images] - positions[0, centers],
-            )
-
-        actual = selected_images(provider)
-        expected = selected_images(DefaultNeighborList())
-        torch.testing.assert_close(actual, expected, rtol=0, atol=1e-14)
+        if backend != "native":
+            actual = _selected_images(*provider.build(*args))
+            expected = _selected_images(*DefaultNeighborList().build(*args))
+            torch.testing.assert_close(actual, expected, rtol=0, atol=1e-14)

@@ -293,6 +293,9 @@ def test_nv_single_frame_preserves_periodic_cutoff() -> None:
     from deepmd.execution.geometry.batch import (
         build_batch_graph,
     )
+    from deepmd.execution.neighbor.nvalchemi import (
+        ragged,
+    )
     from deepmd.execution.neighbor.nvalchemi.graph import (
         build_neighbor_graph_nv,
     )
@@ -306,7 +309,13 @@ def test_nv_single_frame_preserves_periodic_cutoff() -> None:
     )
     atype = torch.tensor([[0, -1, 1]], device=coord.device)
     box = torch.eye(3, dtype=coord.dtype, device=coord.device).unsqueeze(0) * 13
-    batch = build_batch_graph(model, "nv", coord, atype, box, None)
+    if not ragged.has_ragged_kernels():
+        pytest.skip("The native ragged NV decoder is required.")
+    with patch.object(
+        ragged, "build_single_frame_graph_nv", wraps=ragged.build_single_frame_graph_nv
+    ) as single:
+        batch = build_batch_graph(model, "nv", coord, atype, box, None)
+    single.assert_called_once()
     expected = build_neighbor_graph_nv(
         coord[:, ::2], atype[:, ::2], box, model.get_rcut()
     )

@@ -7,6 +7,7 @@ from __future__ import (
 
 from typing import (
     TYPE_CHECKING,
+    NamedTuple,
 )
 
 import torch
@@ -19,12 +20,14 @@ from deepmd.dpmodel.neighbor.graph.builder import (
     finalize_neighbor_graph,
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
+    candidate_radius,
     rank_candidate_rows,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterator,
     )
 
     from deepmd.dpmodel.neighbor.exclusions import (
@@ -36,113 +39,202 @@ if TYPE_CHECKING:
     )
 
 
-def real_atom_edge_mask(
-    atype_flat: torch.Tensor,
-    src: torch.Tensor,
-    dst: torch.Tensor,
-) -> torch.Tensor:
-    """Keep only the edges whose two endpoints are both real atoms.
-
-    Phantom atoms (``atype < 0``) pad a mixed-nloc batch to a rectangular
-    shape: they occupy a tensor slot but no physical site. A geometric
-    neighbor search cannot know that, and reports them as neighbors of
-    whichever real atoms lie near their placeholder coordinates. Dropping
-    those edges restores the invariant that a phantom neither carries an
-    environment of its own nor enters a real atom's.
-
-    Parameters
-    ----------
-    atype_flat : torch.Tensor
-        Atom types flattened over the batch, with shape ``(nf * nloc,)``.
-    src : torch.Tensor
-        Source endpoint of each edge, indexing ``atype_flat``.
-    dst : torch.Tensor
-        Destination endpoint of each edge, indexing ``atype_flat``.
-
-    Returns
-    -------
-    torch.Tensor
-        Boolean mask over edges, with shape ``(nedge,)``.
-    """
-    return (atype_flat[src] >= 0) & (atype_flat[dst] >= 0)
+def bounded_search_radius(
+    rcut: float, dtype: torch.dtype, box: torch.Tensor | None
+) -> float:
+    """Bound the magnitude of wrapped positions by the cell vectors."""
+    extent = 0.0
+    if box is not None and box.numel():
+        extent = float(box.detach().reshape(-1, 3, 3).abs().sum(1).amax())
+    return candidate_radius(rcut, eps=torch.finfo(dtype).eps, extent=extent)
 
 
-def image_offsets(
-    shifts: torch.Tensor, cell: torch.Tensor, frame: torch.Tensor | None = None
-) -> torch.Tensor:
-    """Convert integer lattice shifts to displacements in the search precision.
+def _unique_images(
+    src: torch.Tensor, shifts: torch.Tensor, nodes: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Group selected ghosts by flat source and integer lattice shift."""
+    if src.device.type == "cpu":
+        # A scalar key avoids per-row comparisons on the CPU. The width
+        # bounds every shifted digit and the source occupies the high part.
+        lo, hi = torch.aminmax(shifts)
+        width = int(hi) - int(lo) + 1
+        if nodes * width**3 < 1 << 63:
+            x, y, z = (shifts.to(torch.int64) - lo).unbind(1)
+            packed = ((src * width + x) * width + y) * width + z
+            keys, inverse = torch.unique(packed, sorted=True, return_inverse=True)
+            image = torch.stack(
+                ((keys // width**2) % width, (keys // width) % width, keys % width),
+                dim=1,
+            )
+            return keys // width**3, image + lo, inverse
 
-    A single cell with shape (3, 3) uses a short reduction, avoiding a tall
-    matrix product for three-component vectors. Batched cells use the frame
-    of each image and retain the batched contraction used for ranking.
-    """
-    shifts = shifts.to(dtype=cell.dtype)
-    if frame is None:
-        return (shifts[:, :, None] * cell).sum(1)
-    return torch.bmm(shifts.unsqueeze(1), cell.index_select(0, frame)).squeeze(1)
-
-
-@torch.no_grad()
-def rank_image_rows(
-    edges: ImageEdges,
-    shifts: torch.Tensor | None,
-    counts: torch.Tensor,
-    rcut: float,
-    limit: int,
-    *,
-    destination_sorted: bool,
-    width: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return original candidate indices and their slots after distance ranking."""
-    distance = torch.linalg.vector_norm(
-        edges.images - edges.centers.index_select(0, edges.dst), dim=-1
+    keys, inverse = torch.unique(
+        torch.cat((src[:, None], shifts), dim=1),
+        dim=0,
+        sorted=True,
+        return_inverse=True,
     )
-    owners = edges.src
-    group = None
-    if not destination_sorted:
-        group = torch.argsort(edges.dst, stable=True)
-        distance = distance[group]
-        owners = owners[group]
-        if shifts is not None:
-            shifts = shifts[group]
-    ids, slots = rank_candidate_rows(
-        distance, counts, limit, rcut, width=width, owners=owners, shifts=shifts
-    )
-    return (ids if group is None else group[ids]), slots
+    return keys[:, 0], keys[:, 1:], inverse
 
 
-def select_image_edges(
-    edges: ImageEdges,
-    shifts: torch.Tensor | None,
-    counts: torch.Tensor,
-    rcut: float,
-    limit: int,
-    *,
-    destination_sorted: bool,
-    width: int | None = None,
-) -> ImageEdges:
-    """Select bounded images, preserving the derivative of each chosen position.
+class ImageCandidates(NamedTuple):
+    """Periodic neighbor candidates on a rectangular frame-major atom axis."""
 
-    Slot-specific normalization makes the distance order observable even
-    when every candidate fits in the row.
-    """
-    if not edges.dst.numel():
-        return edges
-    ids, _ = rank_image_rows(
-        edges,
-        shifts,
-        counts,
-        rcut,
-        limit,
-        destination_sorted=destination_sorted,
-        width=width,
-    )
-    return ImageEdges(
-        edges.centers,
-        edges.dst.index_select(0, ids),
-        edges.src.index_select(0, ids),
-        edges.images.index_select(0, ids),
-    )
+    coord: torch.Tensor
+    cell: torch.Tensor | None
+    dst: torch.Tensor
+    src: torch.Tensor
+    shifts: torch.Tensor | None
+    counts: torch.Tensor
+    destination_sorted: bool
+    width: int | None = None
+
+    def _images(self, src: torch.Tensor, shifts: torch.Tensor | None) -> torch.Tensor:
+        source = self.coord.reshape(-1, 3).index_select(0, src)
+        if shifts is None:
+            return source
+        assert self.cell is not None
+        cells = self.cell
+        if len(cells) != 1:
+            cells = cells.index_select(0, src // self.coord.shape[1])
+        # A single cell broadcasts across all images. Summing lattice vectors
+        # directly preserves the position dtype and avoids a product of shape
+        # (E, 3, 3) before the reduction.
+        sx, sy, sz = shifts.to(cells.dtype).unsqueeze(-1).unbind(1)
+        a, b, c = cells.unbind(1)
+        return source + (sx * a + sy * b + sz * c)
+
+    @torch.no_grad()
+    def _rank(
+        self, images: torch.Tensor, rcut: float, limit: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return candidate IDs and slots after ranking by distance, shift and owner."""
+        centers = self.coord.reshape(-1, 3).index_select(0, self.dst)
+        distance = torch.linalg.vector_norm(images - centers, dim=-1)
+        owners, shifts = self.src, self.shifts
+        group = None
+        if not self.destination_sorted:
+            group = torch.argsort(self.dst, stable=True)
+            distance = distance[group]
+            owners = owners[group]
+            if shifts is not None:
+                shifts = shifts[group]
+        ids, slots = rank_candidate_rows(
+            distance,
+            self.counts,
+            limit,
+            rcut,
+            width=self.width,
+            owners=owners,
+            shifts=shifts,
+        )
+        return (ids if group is None else group[ids]), slots
+
+    def ranked_edges(self, rcut: float, limit: int) -> ImageEdges:
+        """Keep selected image coordinates differentiable on the original node axis."""
+        images = self._images(self.src, self.shifts)
+        ids, _ = self._rank(images, rcut, limit)
+        return ImageEdges(
+            self.coord.reshape(-1, 3),
+            self.dst.index_select(0, ids),
+            self.src.index_select(0, ids),
+            images.index_select(0, ids),
+        )
+
+    def extended(
+        self, atype: torch.Tensor, rcut: float, limit: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Materialize each selected periodic image once on its host frame."""
+        coord = self.coord
+        nf, nloc = coord.shape[:2]
+        device = coord.device
+        mapping = torch.arange(nloc, dtype=torch.int64, device=device).expand(nf, -1)
+        rows = torch.full((nf, nloc, limit), -1, dtype=torch.int64, device=device)
+        if not self.dst.numel():
+            return coord, atype, rows, mapping
+
+        with torch.no_grad():
+            ids, slots = self._rank(self._images(self.src, self.shifts), rcut, limit)
+        dst = self.dst.index_select(0, ids)
+        src = self.src.index_select(0, ids)
+        columns = src % nloc
+        if self.shifts is not None:
+            shifts = self.shifts.index_select(0, ids)
+            (shifted,) = torch.where(torch.any(shifts != 0, dim=1))
+            if shifted.numel():
+                image_src, image_shifts, inverse = _unique_images(
+                    src[shifted], shifts[shifted], nf * nloc
+                )
+                images = self._images(image_src, image_shifts)
+                coord, atype, mapping, ghosts = self._extend(
+                    atype, mapping, image_src, images
+                )
+                columns[shifted] = ghosts[inverse]
+        rows.view(-1, limit)[dst, slots] = columns
+        return coord, atype, rows, mapping
+
+    def _extend(
+        self,
+        atype: torch.Tensor,
+        mapping: torch.Tensor,
+        src: torch.Tensor,
+        images: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Append unique images in source order, padding to a common width."""
+        nf, nloc = atype.shape
+        rank = torch.arange(len(src), dtype=torch.int64, device=atype.device)
+        if nf == 1:
+            positions = images[None]
+            species = atype[:, src]
+            owners = src[None]
+        else:
+            # Sorting by flat source first makes each frame's ghosts contiguous.
+            frame, owner = src // nloc, src % nloc
+            counts = torch.bincount(frame, minlength=nf)
+            rank -= (counts.cumsum(0) - counts)[frame]
+            width = int(counts.max())
+            positions = self.coord.new_zeros((nf, width, 3))
+            species = atype.new_full((nf, width), -1)
+            owners = mapping.new_zeros((nf, width))
+            positions[frame, rank] = images
+            species[frame, rank] = atype[frame, owner]
+            owners[frame, rank] = owner
+        return (
+            torch.cat((self.coord, positions), dim=1),
+            torch.cat((atype, species), dim=1),
+            torch.cat((mapping, owners), dim=1),
+            nloc + rank,
+        )
+
+
+def search_frames(
+    coord: torch.Tensor,
+    box: torch.Tensor | None,
+    node_mask: torch.Tensor | None,
+    search: Callable[
+        [int, torch.Tensor, torch.Tensor | None],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ],
+) -> Iterator[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Search only physical atoms and restore each endpoint to its original frame slot."""
+    nf, width = coord.shape[:2]
+    for frame in range(nf if width else 0):
+        points = coord[frame]
+        nodes = None
+        if node_mask is not None:
+            (occupied,) = torch.where(node_mask[frame])
+            if not occupied.numel():
+                continue
+            if occupied.numel() != width:
+                nodes = occupied
+                points = points.index_select(0, nodes)
+        center, source, geometry = search(
+            frame, points, box[frame] if box is not None else None
+        )
+        if nodes is not None:
+            center = nodes.index_select(0, center)
+            source = nodes.index_select(0, source)
+        yield frame, center, source, geometry
 
 
 def build_neighbor_graph_from_frames(
@@ -163,9 +255,8 @@ def build_neighbor_graph_from_frames(
 ) -> NeighborGraph:
     """Combine single-frame searches in frame order on the coordinate device.
 
-    The search supplies detached local indices and image shifts. A single
-    stable selection removes pairs incident on virtual atoms across all frames
-    before the differentiable geometry and edge capacity are evaluated.
+    Detached indices refer to the original slots so coordinate and lattice
+    derivatives remain on their physical inputs.
     """
     if coord.ndim != 3:
         # A flattened Cartesian axis still contains one row per frame.
@@ -176,29 +267,21 @@ def build_neighbor_graph_from_frames(
         box = box.reshape(nf, 3, 3)
     device = coord.device
     types = torch.as_tensor(atype, device=device).reshape(nf, nloc)
-    parts = []
-    for frame in range(nf if nloc else 0):
-        center, source, image = search(
-            frame, coord[frame], box[frame] if box is not None else None
+    parts = [
+        (center, source, image, torch.full_like(center, frame))
+        for frame, center, source, image in search_frames(
+            coord, box, types >= 0, search
         )
-        parts.append((center, source, image, torch.full_like(center, frame)))
-
+    ]
     if not parts:
         center = source = frame_id = torch.empty(0, dtype=torch.int64, device=device)
         image = center.reshape(0, 3)
+    elif len(parts) == 1:
+        center, source, image, frame_id = parts[0]
     else:
-        if nf == 1:
-            center, source, image, frame_id = parts[0]
-        else:
-            center, source, image, frame_id = (
-                torch.cat(fields) for fields in zip(*parts, strict=True)
-            )
-        keep = (types[frame_id, center] >= 0) & (types[frame_id, source] >= 0)
-        indices = torch.nonzero(keep, as_tuple=False).flatten()
-        center = center.index_select(0, indices)
-        source = source.index_select(0, indices)
-        image = image.index_select(0, indices)
-        frame_id = frame_id.index_select(0, indices)
+        center, source, image, frame_id = (
+            torch.cat(fields) for fields in zip(*parts, strict=True)
+        )
 
     graph = neighbor_graph_from_ijs(
         center,

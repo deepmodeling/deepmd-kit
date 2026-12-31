@@ -36,6 +36,7 @@ from .from_ijs import (
     neighbor_graph_from_ijs,
 )
 from .selection import (
+    candidate_radius,
     rank_candidate_rows,
 )
 
@@ -128,7 +129,7 @@ def _search_frames(
         # to the same endpoint differences as the dense search.
         eps = np.finfo(np.result_type(positions.dtype, np.float32)).eps
         extent = np.abs(positions).max() if cell is not None else 0.0
-        radius = rcut + 8 * eps * (rcut + extent)
+        radius = candidate_radius(rcut, eps=eps, extent=extent)
         i, j, image = ase_search_ijs(positions, cell, float(radius))
         sources = positions[j]
         if cell is not None:
@@ -245,7 +246,12 @@ def ase_candidates(
     # ASE permits each endpoint to move by one skin before rebuilding.
     # A scalar cutoff bounds the pair distance directly, whereas ASE
     # adds the two radii for per-atom cutoffs. Its search uses strict <.
-    radius = np.nextafter(rcut + 2 * nl.skin, np.inf)
+    extent = np.abs(cell_3x3).sum(axis=0).max()
+    # A Python scalar would round to the dtype of the supplied cutoffs
+    # during comparison, potentially erasing the search margin.
+    radius = np.float64(
+        candidate_radius(rcut + 2 * nl.skin, eps=np.finfo(float).eps, extent=extent)
+    )
     if np.isscalar(nl.cutoffs):
         covers_model = nl.cutoffs >= radius
     else:
