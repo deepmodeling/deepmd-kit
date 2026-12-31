@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from deepmd.execution.kernels.dispatch import (
+    backend_device,
     backend_device_type,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
@@ -193,6 +194,26 @@ def test_reuse_matches_separate_workspace(
         torch.testing.assert_close(result, reference, atol=0, rtol=0)
     for value, snapshot in zip(inputs, snapshots, strict=True):
         torch.testing.assert_close(value, snapshot, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_focus_gradient_cancellation(dtype: torch.dtype) -> None:
+    """A product or a partial sum can overflow before the focus reduction."""
+    # Zero maps leave only the residual scaled by equal competition weights.
+    generator = torch.Generator(device=backend_device())
+    u, alpha, w0, w1, gate = (
+        value.zero_().to(dtype) for value in _operands(2, 1, 2, 2, 64, generator)
+    )
+    alpha.fill_(0.5).requires_grad_()
+    u[:, 0, 0], u[:, 0, 64] = 512, 510
+    u[:, 1, :64], u[:, 1, 64:128] = 70, 68
+    output = so2_stack._mixing_stack_op(u, alpha, w0, w1, gate, 2, 64, True)[0]
+    seed = torch.zeros_like(output)
+    seed[0, :, 0], seed[0, :, 64] = 256, -256
+    seed[1, :, :64], seed[1, :, 64:128] = 35, -35
+    (grad,) = torch.autograd.grad(output, alpha, seed)
+    reference = (seed.double() * u.transpose(0, 1)).sum(-1)
+    torch.testing.assert_close(grad.double(), reference, atol=0, rtol=0)
 
 
 def _differentiable_inputs(trainable_weights: tuple[bool, bool, bool]) -> list:

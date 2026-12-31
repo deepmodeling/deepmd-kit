@@ -300,21 +300,22 @@ def _tabulate(x: torch.Tensor, kind: str, width: int) -> torch.Tensor:
 @_requires_gpu
 @pytest.mark.parametrize("kind", _KINDS)
 def test_launch_width(kind: str) -> None:
-    """Only the angular point kernel tiles a width above the GPU block limit."""
+    """Pointwise splines span blocks narrower than their output vectors."""
     x = torch.zeros((1, 1), device="cuda", dtype=torch.float64, requires_grad=True)
     pointwise = kind in ("radial", "angular")
     limit = "last_layer_size must be between 1 and 1024"
     positive = "last_layer_size must be positive"
-    message = positive if kind == "angular" else limit
+    message = positive if pointwise else limit
     for width in (0,) if pointwise else (-1, 0):
         with pytest.raises(RuntimeError, match=message):
             _tabulate(x, kind, width)
 
-    if kind == "angular":
-        # Angular points distribute columns over fixed-size blocks.
-        y = _tabulate(x, kind, 1025)
-        assert y.shape == (1, 1025)
-        _check(y, x.expand_as(y), x)
+    if pointwise:
+        points = x.new_tensor([0.2, 0.75, 1.25], requires_grad=True)
+        angular = kind == "angular"
+        table, info, expected = _spline(points, 1025, angular=angular)
+        y = torch.ops.deepmd.tabulate_points(table, info, points, angular)
+        _check(y, expected, points)
     else:
         with pytest.raises(RuntimeError, match=limit):
             _tabulate(x, kind, 1025)

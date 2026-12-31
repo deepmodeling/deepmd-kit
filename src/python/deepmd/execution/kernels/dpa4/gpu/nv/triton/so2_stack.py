@@ -836,10 +836,10 @@ if TRITON_AVAILABLE:
         CF: tl.constexpr,
         BLOCK_M: tl.constexpr,
     ):
-        """Competition-weight gradient from the identity ``grad_alpha =
-        sum(grad * out) / alpha`` -- exact because label smoothing keeps
-        ``alpha`` strictly positive and the final store is a plain scale,
-        saving the two pre-scale activation copies.
+        """Recover the competition gradient as ``sum(grad * out) / alpha``.
+
+        Label smoothing keeps the final scale strictly positive. Products
+        and partial sums can exceed the input range before cancellation.
         """
         ROW: tl.constexpr = (3 * L + 1) * CF
         CP: tl.constexpr = triton.next_power_of_2(CF)
@@ -860,7 +860,7 @@ if TRITON_AVAILABLE:
         for r in tl.static_range(3 * L + 1):
             g_r = tl.load(g_row[:, None] + (r * CF + nc)[None, :], mask=cm, other=0.0)
             o_r = tl.load(o_row[:, None] + (r * CF + nc)[None, :], mask=cm, other=0.0)
-            ga += tl.sum(g_r * o_r, axis=1)
+            ga += tl.sum(g_r.to(tl.float32) * o_r.to(tl.float32), axis=1)
         alpha = tl.load(alpha_ptr + offs_m * n_focus + fid, mask=m_mask, other=1.0)
         tl.store(
             ga_ptr + offs_m * n_focus + fid,
@@ -972,9 +972,12 @@ def _mixing_stack_backward_reference(
     grad_gw_layers: list[Tensor] = []
     g_edge = grad_out  # (E, F, ROW)
     if apply_alpha:
-        # Focus competition is label-smoothed, so every scale is strictly
-        # positive and the pre-scale output is recovered exactly.
-        grad_alpha = (g_edge * x_local).sum(dim=-1) / alpha
+        # The contraction is accumulated before dividing by the positive
+        # competition scale. Only the final gradient uses the input dtype.
+        accumulator = torch.promote_types(g_edge.dtype, torch.float32)
+        grad_alpha = ((g_edge.to(accumulator) * x_local).sum(dim=-1) / alpha).to(
+            g_edge.dtype
+        )
         g_edge = g_edge * alpha.unsqueeze(-1).to(g_edge.dtype)
     else:
         grad_alpha = torch.zeros_like(alpha)

@@ -86,6 +86,10 @@ struct Tabulation {
     TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
   }
 
+  bool pointwise() const {
+    return kernel == Kernel::Radial || kernel == Kernel::Angular;
+  }
+
   void check_table() const {
     TORCH_CHECK_VALUE(table.dim() == 2, "Expected a 2-D table, got shape ",
                       table.sizes());
@@ -94,8 +98,8 @@ struct Tabulation {
     TORCH_CHECK(table.is_cpu() || table.is_cuda(),
                 "Tabulation requires a CPU or GPU table, got ", table.device());
     if (table.is_cuda()) {
-      // The angular point kernel loops over columns in fixed-size blocks.
-      if (kernel == Kernel::Angular) {
+      // Pointwise lookups distribute columns independently of the block width.
+      if (pointwise()) {
         TORCH_CHECK(width > 0,
                     "last_layer_size must be positive for GPU tabulation, "
                     "but got ",
@@ -162,7 +166,7 @@ struct Tabulation {
   at::DimVector descriptor_shape() const {
     check_table();
     const auto& x = features[0];
-    if (kernel == Kernel::Radial || kernel == Kernel::Angular) {
+    if (pointwise()) {
       check_storage(x, "points");
       TORCH_CHECK_VALUE(x.dim() == 1, "Expected 1-D points, got shape ",
                         x.sizes());
@@ -239,25 +243,25 @@ struct Launch {
 #endif
   }
 
+  template <deepmd::spline::Grid grid>
   void points(Pass pass) const {
     const int count = op.features[0].size(0);
     const int width = op.width;
-    // The SDK accepts grouped data. Each point is independent, and the
-    // angular point kernels never read a pair weight.
-    if (op.kernel == Kernel::Angular) {
 #ifdef DEEPMD_TABULATE_GPU
-      if (guard) {
-        const deepmd::detail::TabulateSeTGpu<T> gpu{
-            stream, table, info, x, nullptr, count, 1, 1, width};
-        if (pass == Pass::Forward) {
-          return gpu.forward_tebd(y);
-        }
-        if (pass == Pass::Grad) {
-          return gpu.grad_tebd(dx, y);
-        }
-        return gpu.grad_grad_tebd(y, dx);
+    if (guard) {
+      const deepmd::detail::TabulatePointsGpu<grid, T> gpu{
+          stream, table, info, x, count, width};
+      if (pass == Pass::Forward) {
+        return gpu.forward(y);
       }
+      if (pass == Pass::Grad) {
+        return gpu.grad(dx, y);
+      }
+      return gpu.grad_grad(y, dx);
+    }
 #endif
+    // Each point is a singleton group in the CPU descriptor interface.
+    if constexpr (grid == deepmd::spline::Grid::Angular) {
       if (pass == Pass::Forward) {
         return deepmd::tabulate_fusion_se_t_tebd_cpu<T>(
             y, table, info, x, nullptr, count, 1, 1, width);
@@ -269,19 +273,6 @@ struct Launch {
       return deepmd::tabulate_fusion_se_t_tebd_grad_grad_cpu<T>(
           y, table, info, x, nullptr, dx, count, 1, 1, width);
     }
-#ifdef DEEPMD_TABULATE_GPU
-    if (guard) {
-      const deepmd::detail::TabulateSeRGpu<T> gpu{stream, table, info, x,
-                                                  count,  1,     width};
-      if (pass == Pass::Forward) {
-        return gpu.forward(y);
-      }
-      if (pass == Pass::Grad) {
-        return gpu.grad(dx, y);
-      }
-      return gpu.grad_grad(y, dx);
-    }
-#endif
     if (pass == Pass::Forward) {
       return deepmd::tabulate_fusion_se_r_cpu(y, table, info, x, count, 1,
                                               width);
@@ -373,8 +364,9 @@ void Tabulation::run(Pass pass,
     const Launch<scalar_t> launch(*this, descriptor, gradients);
     switch (kernel) {
       case Kernel::Radial:
+        return launch.template points<deepmd::spline::Grid::Radial>(pass);
       case Kernel::Angular:
-        return launch.points(pass);
+        return launch.template points<deepmd::spline::Grid::Angular>(pass);
       case Kernel::SeASorted:
       case Kernel::SeAUnsorted:
         return launch.moment(pass);

@@ -73,30 +73,24 @@ struct TabulateSeTGpu {
   void grad_grad(FPTYPE* dz_dy,
                  const FPTYPE* dz_dy_dem_x,
                  const FPTYPE* dz_dy_dem) const;
-
-  // The type-embedding variant retains each pair instead of reducing over it.
-  void forward_tebd(FPTYPE* out) const;
-  void grad_tebd(FPTYPE* dy_dem_x, const FPTYPE* dy) const;
-  void grad_grad_tebd(FPTYPE* dz_dy, const FPTYPE* dz_dy_dem_x) const;
 };
 
-template <typename FPTYPE>
-struct TabulateSeRGpu {
+// Each scalar supplies an independent vector of spline values.
+template <spline::Grid grid, typename T>
+struct TabulatePointsGpu {
   GpuStream stream;
-  const FPTYPE* table;
-  const FPTYPE* table_info;
-  const FPTYPE* em;
-  int nloc;
-  int nnei;
-  int last_layer_size;
+  const T* table;
+  const T* table_info;
+  const T* x;
+  std::int64_t count;
+  int width;
 
-  const spline::Layout<spline::Grid::Radial, FPTYPE> layout =
-      spline::Layout<spline::Grid::Radial, FPTYPE>::from_info(table_info,
-                                                              last_layer_size);
+  const spline::Layout<grid, T> layout =
+      spline::Layout<grid, T>::from_info(table_info, width);
 
-  void forward(FPTYPE* out) const;
-  void grad(FPTYPE* dy_dem, const FPTYPE* dy) const;
-  void grad_grad(FPTYPE* dz_dy, const FPTYPE* dz_dy_dem) const;
+  void forward(T* out) const;
+  void grad(T* dx, const T* dy) const;
+  void grad_grad(T* ddy, const T* direction) const;
 };
 
 }  // namespace detail

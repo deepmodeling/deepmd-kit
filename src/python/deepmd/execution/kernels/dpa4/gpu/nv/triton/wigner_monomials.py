@@ -33,8 +33,8 @@ from torch.library import (
     wrap_triton,
 )
 
-from deepmd.execution.runtime.device import (
-    is_nvidia,
+from deepmd.execution.kernels.dispatch import (
+    triton_available,
 )
 
 from . import (
@@ -324,8 +324,11 @@ if TRITON_AVAILABLE:
 # Dispatch, operator registration and public API
 # ======================================================================
 def _use_triton(tensor: Tensor) -> bool:
+    # CUDA value training also uses this basis without binding a Triton stack.
     return (
-        TRITON_AVAILABLE and is_nvidia(tensor.device) and tensor.dtype is torch.float32
+        TRITON_AVAILABLE
+        and tensor.dtype is torch.float32
+        and triton_available(tensor.device)
     )
 
 

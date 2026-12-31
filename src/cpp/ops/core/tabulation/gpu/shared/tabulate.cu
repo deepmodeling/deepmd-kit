@@ -409,141 +409,51 @@ __global__ void tabulate_fusion_se_t_grad_grad_fifth_order_polynomial(
   dz_dy[block_idx * last_layer_size + thread_idx] = sum;
 }
 
-// SE-T-TEBD preserves both neighbor axes. A flattened pair index addresses
-// the scalar spline input and the corresponding contiguous row of channels.
-template <typename FPTYPE>
-__global__ void tabulate_fusion_se_t_tebd_fifth_order_polynomial(
-    FPTYPE* out,
-    const FPTYPE* table,
-    const FPTYPE* em_x,
-    const spline::Layout<spline::Grid::Angular, FPTYPE> layout,
-    const int last_layer_size,
-    const int_64 total_work) {
-  for (int_64 i = int_64(blockIdx.x) * blockDim.x + threadIdx.x; i < total_work;
-       i += int_64(gridDim.x) * blockDim.x) {
-    const auto point = layout.locate(em_x[i]);
-    const FPTYPE* row = table + 6 * point.index * last_layer_size;
-    for (int idx = 0; idx < last_layer_size; ++idx) {
-      out[i * last_layer_size + idx] = point.value(row + 6 * idx);
+// Each input row owns one vector of output channels. The same row layout
+// evaluates the spline or its directional derivative without a reduction.
+template <bool Directional, spline::Grid grid, typename T>
+__global__ void tabulate_points(T* out,
+                                const T* table,
+                                const T* x,
+                                const T* direction,
+                                spline::Layout<grid, T> layout,
+                                int width,
+                                int_64 count) {
+  for (int_64 i = int_64(blockIdx.x) * blockDim.y + threadIdx.y; i < count;
+       i += int_64(gridDim.x) * blockDim.y) {
+    const auto point = layout.locate(x[i]);
+    const T* row = table + 6 * point.index * width;
+    for (int k = threadIdx.x; k < width; k += blockDim.x) {
+      const T* coeff = row + 6 * k;
+      out[i * width + k] =
+          Directional ? direction[i] * point.slope(coeff) : point.value(coeff);
     }
   }
 }
 
-template <typename FPTYPE>
-__global__ void tabulate_fusion_se_t_tebd_grad_fifth_order_polynomial(
-    FPTYPE* dy_dem_x,
-    const FPTYPE* table,
-    const FPTYPE* em_x,
-    const FPTYPE* dy,
-    const spline::Layout<spline::Grid::Angular, FPTYPE> layout,
-    const int last_layer_size,
-    const int_64 total_work) {
-  for (int_64 i = int_64(blockIdx.x) * blockDim.x + threadIdx.x; i < total_work;
-       i += int_64(gridDim.x) * blockDim.x) {
-    const auto point = layout.locate(em_x[i]);
-    const FPTYPE* row = table + 6 * point.index * last_layer_size;
-    FPTYPE sum = 0;
-    for (int idx = 0; idx < last_layer_size; ++idx) {
-      sum += dy[i * last_layer_size + idx] * point.slope(row + 6 * idx);
+// The input gradient contracts all channels of a row within one warp.
+template <spline::Grid grid, typename T>
+__global__ void tabulate_points_grad(T* dx,
+                                     const T* table,
+                                     const T* x,
+                                     const T* dy,
+                                     spline::Layout<grid, T> layout,
+                                     int width,
+                                     int_64 count) {
+  const int lane = threadIdx.x % WARP_SIZE;
+  const int warp = threadIdx.x / WARP_SIZE;
+  for (int_64 i = int_64(blockIdx.x) * kWarpsPerBlock + warp; i < count;
+       i += int_64(gridDim.x) * kWarpsPerBlock) {
+    const auto point = layout.locate(x[i]);
+    const T* row = table + 6 * point.index * width;
+    T sum = 0;
+    for (int k = lane; k < width; k += WARP_SIZE) {
+      sum += dy[i * width + k] * point.slope(row + 6 * k);
     }
-    dy_dem_x[i] = sum;
-  }
-}
-
-template <typename FPTYPE>
-__global__ void tabulate_fusion_se_t_tebd_grad_grad_fifth_order_polynomial(
-    FPTYPE* dz_dy,
-    const FPTYPE* table,
-    const FPTYPE* em_x,
-    const FPTYPE* dz_dy_dem_x,
-    const spline::Layout<spline::Grid::Angular, FPTYPE> layout,
-    const int last_layer_size,
-    const int_64 total_work) {
-  for (int_64 i = int_64(blockIdx.x) * blockDim.x + threadIdx.x; i < total_work;
-       i += int_64(gridDim.x) * blockDim.x) {
-    const auto point = layout.locate(em_x[i]);
-    const FPTYPE* row = table + 6 * point.index * last_layer_size;
-    for (int idx = 0; idx < last_layer_size; ++idx) {
-      dz_dy[i * last_layer_size + idx] =
-          dz_dy_dem_x[i] * point.slope(row + 6 * idx);
+    warp_reduce(sum);
+    if (lane == 0) {
+      dx[i] = sum;
     }
-  }
-}
-
-template <typename FPTYPE>
-__global__ void tabulate_fusion_se_r_fifth_order_polynomial(
-    FPTYPE* out,
-    const FPTYPE* table,
-    const FPTYPE* em,
-    const spline::Layout<spline::Grid::Radial, FPTYPE> layout,
-    const int nnei,
-    const int last_layer_size) {
-  const int_64 block_idx = blockIdx.x;  // nloc
-  const int thread_idx = threadIdx.x;   // last_layer_size
-
-  CoefficientCache<FPTYPE> cache;
-  for (int ii = 0; ii < nnei; ii++) {
-    const FPTYPE xx = em[block_idx * nnei + ii];
-    const auto point = layout.locate(xx);
-    const FPTYPE* var =
-        cache.load(table, point.index, thread_idx, last_layer_size);
-    out[(block_idx * nnei + ii) * last_layer_size + thread_idx] =
-        point.value(var);
-  }
-}
-
-template <typename FPTYPE, int KTILE>
-__global__ void tabulate_fusion_se_r_grad_fifth_order_polynomial(
-    FPTYPE* dy_dem,
-    const FPTYPE* table,
-    const FPTYPE* em,
-    const FPTYPE* dy,
-    const spline::Layout<spline::Grid::Radial, FPTYPE> layout,
-    const int nnei,
-    const int last_layer_size) {
-  const int_64 block_idx = blockIdx.x;  // nloc
-  const int thread_idx = threadIdx.x;
-  const int warp_idx = thread_idx / WARP_SIZE;
-  const int lane_idx = thread_idx % WARP_SIZE;
-  for (int ii = warp_idx; ii < nnei; ii += KTILE) {
-    FPTYPE Csub = (FPTYPE)0.;
-    const FPTYPE xx = em[block_idx * nnei + ii];
-    const auto point = layout.locate(xx);
-
-    FPTYPE var[6];
-    for (int jj = lane_idx; jj < last_layer_size; jj += WARP_SIZE) {
-      load_polynomial_params(var, table, point.index, jj, last_layer_size);
-      Csub +=
-          point.slope(var) * dy[(block_idx * nnei + ii) * last_layer_size + jj];
-    }
-    warp_reduce(Csub);
-    if (lane_idx == 0) {
-      dy_dem[block_idx * nnei + ii] = Csub;
-    }
-  }
-}
-
-template <typename FPTYPE>
-__global__ void tabulate_fusion_se_r_grad_grad_fifth_order_polynomial(
-    FPTYPE* dz_dy,
-    const FPTYPE* table,
-    const FPTYPE* em,
-    const FPTYPE* dz_dy_dem,
-    const spline::Layout<spline::Grid::Radial, FPTYPE> layout,
-    const int nnei,
-    const int last_layer_size) {
-  const int_64 block_idx = blockIdx.x;  // nloc
-  const int thread_idx = threadIdx.x;   // last_layer_size
-
-  CoefficientCache<FPTYPE> cache;
-  for (int ii = 0; ii < nnei; ii++) {
-    const FPTYPE xx = em[block_idx * nnei + ii];
-    const auto point = layout.locate(xx);
-    const FPTYPE* var =
-        cache.load(table, point.index, thread_idx, last_layer_size);
-    FPTYPE res_grad = point.slope(var);
-    dz_dy[(block_idx * nnei + ii) * last_layer_size + thread_idx] =
-        dz_dy_dem[block_idx * nnei + ii] * res_grad;
   }
 }
 
@@ -767,93 +677,63 @@ void TabulateSeTGpu<FPTYPE>::grad_grad(FPTYPE* dz_dy,
   DPErrcheck(gpuGetLastError());
 }
 
-template <typename FPTYPE>
-void TabulateSeTGpu<FPTYPE>::forward_tebd(FPTYPE* out) const {
-  if (nloc <= 0 || nnei_i <= 0 || nnei_j <= 0) {
+namespace {
+
+int point_blocks(std::int64_t count, int rows) {
+  const auto blocks = 1 + (count - 1) / rows;
+  return blocks > INT_MAX ? INT_MAX : static_cast<int>(blocks);
+}
+
+template <bool Directional, spline::Grid grid, typename T>
+void launch_points(const TabulatePointsGpu<grid, T>& op,
+                   T* out,
+                   const T* direction = nullptr) {
+  if (op.count <= 0 || op.width <= 0) {
     return;
   }
-  const int_64 total_work = static_cast<int_64>(nloc) * nnei_i * nnei_j;
-  const int num_threads = TPB;
-  const int num_blocks = (total_work + num_threads - 1) / num_threads;
-
-  tabulate_fusion_se_t_tebd_fifth_order_polynomial<FPTYPE>
-      <<<num_blocks, num_threads, 0, stream>>>(out, table, em_x, layout,
-                                               last_layer_size, total_work);
+  // Short column groups share a stencil across several channels while
+  // keeping multiple independent rows resident in the same block.
+  constexpr int channels = 16;
+  const int columns = op.width < channels ? op.width : channels;
+  const int rows = TPB / columns;
+  const dim3 block(columns, rows);
+  tabulate_points<Directional>
+      <<<point_blocks(op.count, rows), block, 0, op.stream>>>(
+          out, op.table, op.x, direction, op.layout, op.width, op.count);
   DPErrcheck(gpuGetLastError());
 }
 
-template <typename FPTYPE>
-void TabulateSeTGpu<FPTYPE>::grad_tebd(FPTYPE* dy_dem_x,
-                                       const FPTYPE* dy) const {
-  if (nloc <= 0 || nnei_i <= 0 || nnei_j <= 0) {
+}  // namespace
+
+template <spline::Grid grid, typename T>
+void TabulatePointsGpu<grid, T>::forward(T* out) const {
+  launch_points<false>(*this, out);
+}
+
+template <spline::Grid grid, typename T>
+void TabulatePointsGpu<grid, T>::grad(T* dx, const T* dy) const {
+  if (count <= 0) {
     return;
   }
-  const int_64 total_work = static_cast<int_64>(nloc) * nnei_i * nnei_j;
-  const int num_threads = TPB;
-  const int num_blocks = (total_work + num_threads - 1) / num_threads;
-
-  tabulate_fusion_se_t_tebd_grad_fifth_order_polynomial<FPTYPE>
-      <<<num_blocks, num_threads, 0, stream>>>(
-          dy_dem_x, table, em_x, dy, layout, last_layer_size, total_work);
+  tabulate_points_grad<<<point_blocks(count, kWarpsPerBlock),
+                         grad_block_threads(), 0, stream>>>(
+      dx, table, x, dy, layout, width, count);
   DPErrcheck(gpuGetLastError());
 }
 
-template <typename FPTYPE>
-void TabulateSeTGpu<FPTYPE>::grad_grad_tebd(FPTYPE* dz_dy,
-                                            const FPTYPE* dz_dy_dem_x) const {
-  if (nloc <= 0 || nnei_i <= 0 || nnei_j <= 0) {
-    return;
-  }
-  const int_64 total_work = static_cast<int_64>(nloc) * nnei_i * nnei_j;
-  const int num_threads = TPB;
-  const int num_blocks = (total_work + num_threads - 1) / num_threads;
-
-  tabulate_fusion_se_t_tebd_grad_grad_fifth_order_polynomial<FPTYPE>
-      <<<num_blocks, num_threads, 0, stream>>>(
-          dz_dy, table, em_x, dz_dy_dem_x, layout, last_layer_size, total_work);
-  DPErrcheck(gpuGetLastError());
-}
-
-template <typename FPTYPE>
-void TabulateSeRGpu<FPTYPE>::forward(FPTYPE* out) const {
-  if (nloc <= 0 || nnei <= 0) {
-    return;
-  }
-  tabulate_fusion_se_r_fifth_order_polynomial<FPTYPE>
-      <<<nloc, last_layer_size, 0, stream>>>(out, table, em, layout, nnei,
-                                             last_layer_size);
-  DPErrcheck(gpuGetLastError());
-}
-
-template <typename FPTYPE>
-void TabulateSeRGpu<FPTYPE>::grad(FPTYPE* dy_dem, const FPTYPE* dy) const {
-  if (nloc <= 0 || nnei <= 0) {
-    return;
-  }
-  tabulate_fusion_se_r_grad_fifth_order_polynomial<FPTYPE, kWarpsPerBlock>
-      <<<nloc, grad_block_threads(), 0, stream>>>(dy_dem, table, em, dy, layout,
-                                                  nnei, last_layer_size);
-  DPErrcheck(gpuGetLastError());
-}
-
-template <typename FPTYPE>
-void TabulateSeRGpu<FPTYPE>::grad_grad(FPTYPE* dz_dy,
-                                       const FPTYPE* dz_dy_dem) const {
-  if (nloc <= 0 || nnei <= 0) {
-    return;
-  }
-  tabulate_fusion_se_r_grad_grad_fifth_order_polynomial<FPTYPE>
-      <<<nloc, last_layer_size, 0, stream>>>(dz_dy, table, em, dz_dy_dem,
-                                             layout, nnei, last_layer_size);
-  DPErrcheck(gpuGetLastError());
+template <spline::Grid grid, typename T>
+void TabulatePointsGpu<grid, T>::grad_grad(T* ddy, const T* direction) const {
+  launch_points<true>(*this, ddy, direction);
 }
 
 template struct TabulateSeAGpu<float>;
 template struct TabulateSeAGpu<double>;
 template struct TabulateSeTGpu<float>;
 template struct TabulateSeTGpu<double>;
-template struct TabulateSeRGpu<float>;
-template struct TabulateSeRGpu<double>;
+template struct TabulatePointsGpu<spline::Grid::Radial, float>;
+template struct TabulatePointsGpu<spline::Grid::Radial, double>;
+template struct TabulatePointsGpu<spline::Grid::Angular, float>;
+template struct TabulatePointsGpu<spline::Grid::Angular, double>;
 
 }  // namespace detail
 
@@ -999,16 +879,20 @@ void tabulate_fusion_se_t_tebd_gpu(FPTYPE* out,
                                    const FPTYPE* table,
                                    const FPTYPE* table_info,
                                    const FPTYPE* em_x,
-                                   const FPTYPE* em,
+                                   const FPTYPE*,
                                    const int nloc,
                                    const int nnei_i,
                                    const int nnei_j,
                                    const int last_layer_size) {
   tabulate_synchronously([&] {
-    const detail::TabulateSeTGpu<FPTYPE> op{nullptr, table,  table_info,
-                                            em_x,    em,     nloc,
-                                            nnei_i,  nnei_j, last_layer_size};
-    op.forward_tebd(out);
+    const detail::TabulatePointsGpu<spline::Grid::Angular, FPTYPE> op{
+        nullptr,
+        table,
+        table_info,
+        em_x,
+        spline::point_count(nloc, nnei_i, nnei_j),
+        last_layer_size};
+    op.forward(out);
   });
 }
 
@@ -1017,17 +901,21 @@ void tabulate_fusion_se_t_tebd_grad_gpu(FPTYPE* dy_dem_x,
                                         const FPTYPE* table,
                                         const FPTYPE* table_info,
                                         const FPTYPE* em_x,
-                                        const FPTYPE* em,
+                                        const FPTYPE*,
                                         const FPTYPE* dy,
                                         const int nloc,
                                         const int nnei_i,
                                         const int nnei_j,
                                         const int last_layer_size) {
   tabulate_synchronously([&] {
-    const detail::TabulateSeTGpu<FPTYPE> op{nullptr, table,  table_info,
-                                            em_x,    em,     nloc,
-                                            nnei_i,  nnei_j, last_layer_size};
-    op.grad_tebd(dy_dem_x, dy);
+    const detail::TabulatePointsGpu<spline::Grid::Angular, FPTYPE> op{
+        nullptr,
+        table,
+        table_info,
+        em_x,
+        spline::point_count(nloc, nnei_i, nnei_j),
+        last_layer_size};
+    op.grad(dy_dem_x, dy);
   });
 }
 
@@ -1036,17 +924,21 @@ void tabulate_fusion_se_t_tebd_grad_grad_gpu(FPTYPE* dz_dy,
                                              const FPTYPE* table,
                                              const FPTYPE* table_info,
                                              const FPTYPE* em_x,
-                                             const FPTYPE* em,
+                                             const FPTYPE*,
                                              const FPTYPE* dz_dy_dem_x,
                                              const int nloc,
                                              const int nnei_i,
                                              const int nnei_j,
                                              const int last_layer_size) {
   tabulate_synchronously([&] {
-    const detail::TabulateSeTGpu<FPTYPE> op{nullptr, table,  table_info,
-                                            em_x,    em,     nloc,
-                                            nnei_i,  nnei_j, last_layer_size};
-    op.grad_grad_tebd(dz_dy, dz_dy_dem_x);
+    const detail::TabulatePointsGpu<spline::Grid::Angular, FPTYPE> op{
+        nullptr,
+        table,
+        table_info,
+        em_x,
+        spline::point_count(nloc, nnei_i, nnei_j),
+        last_layer_size};
+    op.grad_grad(dz_dy, dz_dy_dem_x);
   });
 }
 
@@ -1059,8 +951,9 @@ void tabulate_fusion_se_r_gpu(FPTYPE* out,
                               const int nnei,
                               const int last_layer_size) {
   tabulate_synchronously([&] {
-    const detail::TabulateSeRGpu<FPTYPE> op{nullptr, table, table_info,     em,
-                                            nloc,    nnei,  last_layer_size};
+    const detail::TabulatePointsGpu<spline::Grid::Radial, FPTYPE> op{
+        nullptr,        table, table_info, em, spline::point_count(nloc, nnei),
+        last_layer_size};
     op.forward(out);
   });
 }
@@ -1075,8 +968,9 @@ void tabulate_fusion_se_r_grad_gpu(FPTYPE* dy_dem,
                                    const int nnei,
                                    const int last_layer_size) {
   tabulate_synchronously([&] {
-    const detail::TabulateSeRGpu<FPTYPE> op{nullptr, table, table_info,     em,
-                                            nloc,    nnei,  last_layer_size};
+    const detail::TabulatePointsGpu<spline::Grid::Radial, FPTYPE> op{
+        nullptr,        table, table_info, em, spline::point_count(nloc, nnei),
+        last_layer_size};
     op.grad(dy_dem, dy);
   });
 }
@@ -1091,8 +985,9 @@ void tabulate_fusion_se_r_grad_grad_gpu(FPTYPE* dz_dy,
                                         const int nnei,
                                         const int last_layer_size) {
   tabulate_synchronously([&] {
-    const detail::TabulateSeRGpu<FPTYPE> op{nullptr, table, table_info,     em,
-                                            nloc,    nnei,  last_layer_size};
+    const detail::TabulatePointsGpu<spline::Grid::Radial, FPTYPE> op{
+        nullptr,        table, table_info, em, spline::point_count(nloc, nnei),
+        last_layer_size};
     op.grad_grad(dz_dy, dz_dy_dem);
   });
 }

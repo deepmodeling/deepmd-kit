@@ -495,14 +495,6 @@ void tabulate_points_grad_grad(T* dz_dy,
   }
 }
 
-inline std::int64_t non_empty_count(int a, int b) {
-  return (a > 0 && b > 0) ? std::int64_t(a) * b : 0;
-}
-
-inline std::int64_t non_empty_count(int a, int b, int c) {
-  return (a > 0 && b > 0 && c > 0) ? std::int64_t(a) * b * c : 0;
-}
-
 }  // namespace
 
 template <typename FPTYPE>
@@ -515,9 +507,9 @@ void deepmd::tabulate_fusion_se_t_tebd_cpu(FPTYPE* out,
                                            const int nnei_i,
                                            const int nnei_j,
                                            const int last_layer_size) {
-  tabulate_points<spline::Grid::Angular>(out, table, table_info, em_x,
-                                         non_empty_count(nloc, nnei_i, nnei_j),
-                                         last_layer_size);
+  tabulate_points<spline::Grid::Angular>(
+      out, table, table_info, em_x, spline::point_count(nloc, nnei_i, nnei_j),
+      last_layer_size);
 }
 
 template <typename FPTYPE>
@@ -533,7 +525,7 @@ void deepmd::tabulate_fusion_se_t_tebd_grad_cpu(FPTYPE* dy_dem_x,
                                                 const int last_layer_size) {
   tabulate_points_grad<spline::Grid::Angular>(
       dy_dem_x, table, table_info, em_x, dy,
-      non_empty_count(nloc, nnei_i, nnei_j), last_layer_size);
+      spline::point_count(nloc, nnei_i, nnei_j), last_layer_size);
 }
 
 template <typename FPTYPE>
@@ -550,7 +542,7 @@ void deepmd::tabulate_fusion_se_t_tebd_grad_grad_cpu(
     const int last_layer_size) {
   tabulate_points_grad_grad<spline::Grid::Angular>(
       dz_dy, table, table_info, em_x, dz_dy_dem_x,
-      non_empty_count(nloc, nnei_i, nnei_j), last_layer_size);
+      spline::point_count(nloc, nnei_i, nnei_j), last_layer_size);
 }
 
 template <typename FPTYPE>
@@ -561,8 +553,9 @@ void deepmd::tabulate_fusion_se_r_cpu(FPTYPE* out,
                                       const int nloc,
                                       const int nnei,
                                       const int last_layer_size) {
-  tabulate_points<spline::Grid::Radial>(
-      out, table, table_info, em, non_empty_count(nloc, nnei), last_layer_size);
+  tabulate_points<spline::Grid::Radial>(out, table, table_info, em,
+                                        spline::point_count(nloc, nnei),
+                                        last_layer_size);
 }
 
 template <typename FPTYPE>
@@ -575,7 +568,7 @@ void deepmd::tabulate_fusion_se_r_grad_cpu(FPTYPE* dy_dem,
                                            const int nnei,
                                            const int last_layer_size) {
   tabulate_points_grad<spline::Grid::Radial>(dy_dem, table, table_info, em, dy,
-                                             non_empty_count(nloc, nnei),
+                                             spline::point_count(nloc, nnei),
                                              last_layer_size);
 }
 
@@ -589,7 +582,7 @@ void deepmd::tabulate_fusion_se_r_grad_grad_cpu(FPTYPE* dz_dy,
                                                 const int nnei,
                                                 const int last_layer_size) {
   tabulate_points_grad_grad<spline::Grid::Radial>(
-      dz_dy, table, table_info, em, dz_dy_dem, non_empty_count(nloc, nnei),
+      dz_dy, table, table_info, em, dz_dy_dem, spline::point_count(nloc, nnei),
       last_layer_size);
 }
 

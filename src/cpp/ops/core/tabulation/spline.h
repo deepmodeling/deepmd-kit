@@ -44,6 +44,11 @@ struct Point {
 
 enum class Grid { Radial, Angular };
 
+// Each neighbor in SE-R and each neighbor pair in SE-T-TEBD yields one row.
+inline std::int64_t point_count(int nloc, int ni, int nj = 1) {
+  return nloc > 0 && ni > 0 && nj > 0 ? std::int64_t(nloc) * ni * nj : 0;
+}
+
 // The host reads the five grid parameters, including for device launches.
 template <typename T>
 struct Bounds {

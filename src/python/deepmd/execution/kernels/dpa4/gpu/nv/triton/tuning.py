@@ -25,6 +25,9 @@ from typing import (
 
 import torch
 
+from deepmd.execution.kernels.dispatch import (
+    kernel_target,
+)
 from deepmd.execution.kernels.dpa4.gpu.nv.triton.tile_configs import (
     _ROTATE_MIX_FWD_DEFAULT,
     _STACK_FP32_DEFAULT,
@@ -1569,9 +1572,10 @@ def sweep_shape(
         )
         for name in groups
     )
-    _run_sweeps(
-        shape, sweeps, registered, n_edge=n_edge, device=device, release_cache=False
-    )
+    with kernel_target(torch.device(device)):
+        _run_sweeps(
+            shape, sweeps, registered, n_edge=n_edge, device=device, release_cache=False
+        )
     return registered
 
 
@@ -1619,6 +1623,22 @@ def collect_model_sweep_specs(
     return specs
 
 
+def _missing_sweeps(
+    shape: SweepShape, level: int
+) -> list[tuple[str, Callable[..., SweepResult]]]:
+    """Select uncovered groups on the active tuning device."""
+    pending = []
+    for group, spec in _SWEEP_SPECS.items():
+        if level < spec.min_level or (group == "flash_bwd" and not shape.n_head):
+            continue
+        if spec.parity is not None and spec.parity != shape.parity:
+            continue
+        missing = spec.missing(shape)
+        if missing:
+            pending.append((group, _inference_sweep(group, shape, missing)))
+    return pending
+
+
 def tune_missing_configs(
     shape_keys: Sequence[SweepShape],
     *,
@@ -1633,30 +1653,30 @@ def tune_missing_configs(
     registered: SweepResult = {}
     if level < 2:
         return registered
-    for shape in shape_keys:
-        pending = []
-        for group, spec in _SWEEP_SPECS.items():
-            if level < spec.min_level or (group == "flash_bwd" and not shape.n_head):
+    # Lookup, Triton launches, timing events and publication share one GPU.
+    device = torch.device(device)
+    with kernel_target(device):
+        for shape in shape_keys:
+            pending = _missing_sweeps(shape, level)
+            if not pending:
                 continue
-            if spec.parity is not None and spec.parity != shape.parity:
-                continue
-            missing = spec.missing(shape)
-            if missing:
-                pending.append((group, _inference_sweep(group, shape, missing)))
-        if not pending:
-            continue
-        log.info(
-            "Tuning DPA4 Triton kernels on %s for focus_dim=%d, lmax=%d, "
-            "n_focus=%d, rank=%d. Selected groups: %s. "
-            "Kernel compilation may take several minutes.",
-            torch.cuda.get_device_name(torch.device(device)),
-            shape.focus_dim,
-            shape.lmax,
-            shape.n_focus,
-            shape.rank,
-            ", ".join(group for group, _ in pending),
-        )
-        _run_sweeps(
-            shape, pending, registered, n_edge=n_edge, device=device, release_cache=True
-        )
+            log.info(
+                "Tuning DPA4 Triton kernels on %s for focus_dim=%d, lmax=%d, "
+                "n_focus=%d, rank=%d. Selected groups: %s. "
+                "Kernel compilation may take several minutes.",
+                torch.cuda.get_device_name(device),
+                shape.focus_dim,
+                shape.lmax,
+                shape.n_focus,
+                shape.rank,
+                ", ".join(group for group, _ in pending),
+            )
+            _run_sweeps(
+                shape,
+                pending,
+                registered,
+                n_edge=n_edge,
+                device=device,
+                release_cache=True,
+            )
     return registered
