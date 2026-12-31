@@ -75,6 +75,7 @@ from deepmd.execution.runtime.precision import (
 )
 from deepmd.files import (
     check_output_paths,
+    file_identity,
 )
 from deepmd.loggers import (
     activate_file_logging,
@@ -117,6 +118,7 @@ from deepmd.train.progress.sampling import (
 from deepmd.train.progress.storage import (
     build_checkpoint_stores,
     check_checkpoint_conflicts,
+    check_checkpoint_layout,
 )
 from deepmd.train.reporting.curve import (
     LearningCurveWriter,
@@ -470,8 +472,8 @@ class Trainer:
         self._bind_execution(compile_infer=compile_infer)
         self._resolved_input_path = bindings.output
         self._run_on_chief(
-            partial(self._check_output_paths, bindings, protected),
-            operation="checking training outputs",
+            partial(self._prepare_outputs, bindings, protected),
+            operation="preparing training outputs",
         )
         activate_file_logging()
         for validator in (self.full_validator, self.ema_full_validator):
@@ -538,14 +540,20 @@ class Trainer:
             )
         return protected + caches
 
-    def _check_output_paths(
+    def _prepare_outputs(
         self, bindings: TrainingBindings, protected: list[Path]
     ) -> None:
-        """Protect inputs and checkpoint names before restoring validation rankings."""
+        """Validate the complete layout before creating checkpoint directories."""
         stores = [self.ckpt_store]
         if self.model_ema is not None:
             stores.append(self.ema_ckpt_store)
+        folders = check_checkpoint_layout(stores, self.num_steps)
         reserved = [store.alias for store in stores]
+        for store in stores:
+            # The stable name may already point to this run's terminal step.
+            final = store.path_for(self.num_steps)
+            if file_identity(final) != file_identity(store.alias):
+                reserved.append(final)
         if self.ckpt_store.pointer_file is not None:
             reserved.append(self.ckpt_store.pointer_file)
         outputs = self.trace_output.destinations()
@@ -560,6 +568,15 @@ class Trainer:
             if validator is not None
         ]
         outputs.extend(validator.full_val_file for validator in validators)
+        # Creating an empty set directory alone changes the dataset.
+        directories = folders | {v.store.directory for v in validators if v.save_best}
+        if self.tensorboard.directory is not None:
+            directories.add(Path(self.tensorboard.directory))
+        if self.trace_output.profile_log_dir is not None:
+            directories.add(self.trace_output.profile_log_dir)
+        new_dirs = [path for path in directories if not path.is_dir()]
+        # Aliases share a destination but may create different intermediate directories.
+        outputs.extend({path.resolve() for path in new_dirs})
         check_checkpoint_conflicts(outputs + protected, stores)
         # A restart may use the current alias or numbered checkpoint itself.
         # Only ordinary text and trace outputs must avoid the source weights.
@@ -567,7 +584,22 @@ class Trainer:
             check_output_paths(outputs, [bindings.source.path])
         files = outputs + reserved
         check_checkpoint_conflicts(files, best_directory=self._best_directory)
-        check_output_paths(files, chain(protected, self._data_files(files)))
+
+        def data_inputs() -> Iterator[Path]:
+            # A column link may point at any step subject to replacement or pruning.
+            links = []
+            for path in self._data_files(files + new_dirs):
+                if path.is_symlink() or path.suffix == ".pt":
+                    links.append(path)
+                yield path
+            if links:
+                check_checkpoint_conflicts(
+                    links, stores, best_directory=self._best_directory
+                )
+
+        check_output_paths(files, chain(protected, data_inputs()))
+        for folder in folders:
+            folder.mkdir(parents=True, exist_ok=True)
 
     def _bind_schedule(self, progress: Mapping[str, Any] | None) -> None:
         """Choose tasks and reporting clocks against the restored data layout."""
@@ -594,7 +626,6 @@ class Trainer:
             training_params,
             num_steps=self.num_steps,
             rank=self.rank,
-            run_on_chief=self._run_on_chief,
         )
 
         self.lr_schedule = make_learning_rate_schedule(

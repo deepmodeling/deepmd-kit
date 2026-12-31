@@ -238,6 +238,13 @@ def test_details_preserve_source_columns(
             main([*command, *files])
         assert manifest.read_text() == f"{pair}\n"
 
+    source.parent.rename(Path(pair) / "snapshot.000")
+    reader = DeepmdData(pair, set_prefix="snapshot")
+    with pytest.raises(ValueError, match="conflicts with input"):
+        evaluate_dataset(
+            multi_pt, reader, head="water", detail_file=tmp_path / "detail"
+        )
+
 
 def test_failed_second_system_preserves_results(
     multi_pt: Path, pair: str, tmp_path: Path

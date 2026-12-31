@@ -57,7 +57,6 @@ from deepmd.pretrained import (
 
 if TYPE_CHECKING:
     from collections.abc import (
-        Callable,
         Iterator,
         Mapping,
         Sequence,
@@ -73,6 +72,7 @@ __all__ = [
     "CheckpointStore",
     "build_checkpoint_stores",
     "check_checkpoint_conflicts",
+    "check_checkpoint_layout",
     "check_checkpoint_output",
     "checkpoint_files",
     "ema_path",
@@ -351,17 +351,24 @@ def check_checkpoint_conflicts(
             and (match["file_id"] is not None or _is_checkpoint(path))
         )
 
-    linked = []
+    linked = {}
     for path in paths:
-        resolved = path.resolve()
-        if reserved(path) or reserved(resolved):
-            raise ValueError(f"Training file {path} conflicts with a checkpoint")
+        # Replacing any named link along the route can redirect a training input.
+        current = _entry_path(path)
+        seen = set()
+        while current not in seen:
+            if reserved(current):
+                raise ValueError(f"Training file {path} conflicts with a checkpoint")
+            if not current.is_symlink():
+                break
+            seen.add(current)
+            current = _entry_path(current.parent / current.readlink())
         try:
-            entry = resolved.stat()
+            entry = current.stat()
         except FileNotFoundError:
             continue
         if stat.S_ISREG(entry.st_mode) and entry.st_nlink > 1:
-            linked.append(path)
+            linked[entry.st_dev, entry.st_ino] = path
 
     # A hard link can have an unrelated name. Enumerate checkpoints only
     # when another training file shares its inode with a second directory entry.
@@ -375,7 +382,7 @@ def check_checkpoint_conflicts(
             for path in directory.glob("*")
             if reserved(path) and _is_checkpoint(path)
         )
-        check_output_paths(linked, files)
+        check_output_paths(linked.values(), files)
 
 
 def _check_destination(path: Path) -> int:
@@ -390,17 +397,14 @@ def _check_destination(path: Path) -> int:
     raise FileExistsError(f"Incompatible checkpoint destination: {path}")
 
 
-def _check_layout(
-    stores: Sequence[CheckpointStore], step: int | None = None
-) -> set[Path]:
+def check_checkpoint_layout(stores: Sequence[CheckpointStore], step: int) -> set[Path]:
     """Return the required directories after reserving every output name."""
     outputs: list[Path] = []
     for store in stores:
         if store.pointer_file is not None:
             outputs.append(store.pointer_file)
         outputs.append(store.alias)
-        if step is not None:
-            outputs.append(store.path_for(step))
+        outputs.append(store.path_for(step))
 
     # Resolve parents only. Resolving an alias itself would conflate a valid
     # existing symlink with the numbered checkpoint it points to.
@@ -423,11 +427,6 @@ def _check_layout(
     for path in outputs:
         _check_destination(path)
     return folders
-
-
-def _prepare_stores(stores: Sequence[CheckpointStore]) -> None:
-    for folder in _check_layout(stores):
-        folder.mkdir(parents=True, exist_ok=True)
 
 
 @dataclass
@@ -498,7 +497,7 @@ def checkpoint_files(
     stores: Sequence[CheckpointStore], step: int
 ) -> Iterator[list[Path]]:
     """Publish live and EMA checkpoints, stable names and retention together."""
-    _check_layout(stores, step)
+    check_checkpoint_layout(stores, step)
     paths = [store.path_for(step) for store in stores]
     with _checkpoint_transaction() as transaction:
         staged = [transaction.stage(path) for path in paths]
@@ -576,7 +575,6 @@ def build_checkpoint_stores(
     *,
     num_steps: int,
     rank: int = 0,
-    run_on_chief: Callable[..., None] | None = None,
 ) -> tuple[CheckpointStore, CheckpointStore]:
     """Build periodic and EMA stores with a shared directory and separate windows.
 
@@ -620,11 +618,4 @@ def build_checkpoint_stores(
         save_dir=directory,
         max_keep=ema_max_keep,
     )
-    stores = [store, ema_store] if training_params.get("enable_ema") else [store]
-    if run_on_chief is not None:
-        run_on_chief(
-            lambda: _prepare_stores(stores), operation="checkpoint layout preparation"
-        )
-    elif rank == 0:
-        _prepare_stores(stores)
     return store, ema_store

@@ -10,6 +10,9 @@ from abc import (
     ABC,
     abstractmethod,
 )
+from dataclasses import (
+    dataclass,
+)
 from pathlib import (
     Path,
 )
@@ -327,15 +330,23 @@ def is_lmdb(systems: str) -> bool:
 _SYSTEM_MARKERS = ("type.raw", "type_map.raw", "nopbc", "data.mdb")
 
 
+@dataclass(frozen=True)
+class SystemPath:
+    """A physical dataset location and the reader's set naming pattern."""
+
+    path: str
+    pattern: str = "set.*"
+
+
 def _array_inputs(
-    path: Path, columns: dict[Path, list[Path]], *, include_regular: bool
+    path: Path, pattern: str, columns: dict[Path, list[Path]], *, include_regular: bool
 ) -> Iterator[Path]:
     """Find aliases, including dangling links to a proposed output."""
     for name in _SYSTEM_MARKERS:
         marker = path / name
         if include_regular or marker.is_symlink():
             yield marker
-    for directory in path.glob("set.*"):
+    for directory in path.glob(pattern):
         if columns:
             # A set can link to a directory with an unrelated name.
             yield from columns.get(directory.resolve(), ())
@@ -350,7 +361,7 @@ def _array_inputs(
 
 
 def system_files(
-    systems: Iterable[str], *, outputs: Iterable[str | Path] | None = None
+    systems: Iterable[str | SystemPath], *, outputs: Iterable[str | Path] | None = None
 ) -> Iterator[Path]:
     """Yield files protected from writes for the selected dataset paths.
 
@@ -358,24 +369,31 @@ def system_files(
     array column also changes the input. Only existing outputs can be hard
     links, so new destinations need no per-column metadata lookups.
     """
+    sources = dict.fromkeys(
+        source if isinstance(source, SystemPath) else SystemPath(str(source))
+        for source in systems
+    )
+    patterns = {source.pattern for source in sources}
     include_regular = outputs is None
     columns: dict[Path, list[Path]] = {}
-    new_sets: dict[Path, list[Path]] = {}
+    new_entries: dict[tuple[Path, str], list[Path]] = {}
     if outputs is not None:
         for target in map(Path, outputs):
-            if target.exists():
-                include_regular = True
-                continue
             resolved = target.resolve()
-            if resolved.name in _SYSTEM_MARKERS:
+            # Recursive directory creation visits missing parents even when
+            # a later ".." removes them from the resolved destination.
+            for part in (resolved, *resolved.parents, *target.parents):
+                if part.suffix == ".npy":
+                    columns.setdefault(part.parent.resolve(), []).append(resolved)
+                for pattern in patterns:
+                    if part.name in _SYSTEM_MARKERS or part.match(pattern):
+                        if not part.exists():
+                            key = part.parent.resolve(), pattern
+                            new_entries.setdefault(key, []).append(resolved)
+            if resolved.exists():
                 include_regular = True
-            # Creating any descendant of an absent set makes it visible to readers.
-            for part in (resolved, *resolved.parents):
-                if part.name.startswith("set.") and not part.exists():
-                    new_sets.setdefault(part.parent, []).append(resolved)
-            if resolved.suffix == ".npy":
-                columns.setdefault(resolved.parent, []).append(resolved)
-    for system in dict.fromkeys(map(str, systems)):
+    for source in sources:
+        system = source.path
         path = Path(system)
         if not path.is_dir():
             yield Path(system.partition("#")[0])
@@ -383,9 +401,11 @@ def system_files(
             yield path / "data.mdb"
             yield path / "lock.mdb"
         else:
-            if new_sets:
-                yield from new_sets.get(path.resolve(), ())
-            yield from _array_inputs(path, columns, include_regular=include_regular)
+            if new_entries:
+                yield from new_entries.get((path.resolve(), source.pattern), ())
+            yield from _array_inputs(
+                path, source.pattern, columns, include_regular=include_regular
+            )
 
 
 def _inside_lmdb(path: Path, root: Path) -> bool:

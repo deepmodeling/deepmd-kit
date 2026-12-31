@@ -31,7 +31,13 @@ def file_identity(path: str | Path) -> FileIdentity:
     try:
         info = path.stat()
     except FileNotFoundError:
-        return path.resolve()
+        # Recursive directory creation can make "missing/.." lead to an
+        # existing file, including a hard link under a different name.
+        resolved = path.resolve()
+        try:
+            info = resolved.stat()
+        except FileNotFoundError:
+            return resolved
     return info.st_dev, info.st_ino
 
 

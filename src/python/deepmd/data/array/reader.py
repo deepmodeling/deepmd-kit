@@ -49,6 +49,7 @@ from deepmd.data.fields import (
 from deepmd.data.paths import (
     DPOSPath,
     DPPath,
+    SystemPath,
 )
 
 # Bound both HDF5 point-selection work and decoded storage per active set.
@@ -90,14 +91,14 @@ class DeepmdData:
         root = DPPath(sys_path)
         if not root.is_dir():
             raise FileNotFoundError(f"System {sys_path} is not found!")
-        self.dirs = root.glob(set_prefix + ".*")
+        self.system_path = SystemPath(str(Path(sys_path).absolute()), set_prefix + ".*")
+        self.dirs = root.glob(self.system_path.pattern)
         if not len(self.dirs):
             raise FileNotFoundError(f"No {set_prefix}.* is found in {sys_path}")
         self.dirs.sort()
         # Progress identifies sets by their configured names. Deferred reads
         # and output protection must stay bound to the original directory.
         self._set_names = [str(path) for path in self.dirs]
-        self._system_path = str(Path(sys_path).absolute())
         if isinstance(root, DPOSPath) and not root.path.is_absolute():
             self.dirs = [DPOSPath(Path(name).absolute()) for name in self._set_names]
         self.mixed_type = self._check_mode(self.dirs[0])
@@ -514,7 +515,7 @@ class DeepmdData:
     @property
     def system_dirs(self) -> list[str]:
         """Return the directory or HDF5 group backing this reader."""
-        return [self._system_path]
+        return [self.system_path.path]
 
     def for_evaluation(self, requirements: list[DataRequirementItem]) -> "DeepmdData":
         """Reuse the selected rows with a private set of model fields."""

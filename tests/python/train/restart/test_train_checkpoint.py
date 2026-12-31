@@ -94,7 +94,9 @@ def test_checkpoint_layout_rejects_pointer_as_directory(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ValueError, match="checkpoint"):
-        build_checkpoint_stores({"save_dir": "checkpoint"}, num_steps=1)
+        store, _ = build_checkpoint_stores({"save_dir": "checkpoint"}, num_steps=1)
+        with checkpoint_files([store], 1):
+            pytest.fail("A checkpoint pointer cannot be the save directory.")
     assert not Path("checkpoint").exists()
 
 
@@ -247,7 +249,7 @@ def test_built_stores_share_a_directory_and_split_the_pointer(
     # 4 periodic checkpoints; ceil(0.5 * 4) = 2 for both families.
     assert (store.max_keep, ema_store.max_keep) == (2, 2)
     assert store.directory == ema_store.directory == Path("ckpts")
-    assert store.directory.is_dir()
+    assert not store.directory.exists()
 
     with checkpoint_files([ema_store], 1) as (staged,):
         staged.write_text("ema")

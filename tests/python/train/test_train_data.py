@@ -84,6 +84,41 @@ def test_property_training_observations(tmp_path: Path, name: str) -> None:
     np.testing.assert_array_equal(labels[name].cpu(), target)
 
 
+def test_checkpoint_directory_preserves_input_sets(training_config: dict) -> None:
+    """A future set enters the reader's search as soon as it is created."""
+    training = training_config["training"]
+    system = Path(training["training_data"]["systems"][0])
+    directory = system / "set.002"
+    for path in (directory, directory / ".." / "checkpoints"):
+        training["save_dir"] = str(path)
+        with pytest.raises(ValueError, match="conflicts with input"):
+            get_trainer(training_config)
+        assert not directory.exists()
+
+    label = system / "set.001" / "energy.npy"
+    alias = Path("labels")
+    alias.hardlink_to(label)
+    training.update(save_dir="work", disp_file="work/../labels")
+    with pytest.raises(ValueError, match="conflicts with input"):
+        get_trainer(training_config)
+    assert not Path("work").exists()
+
+
+def test_input_link_protects_an_intermediate_checkpoint(training_config: dict) -> None:
+    """Replacing a named link must not redirect a force column."""
+    training = training_config["training"]
+    system = Path(training["training_data"]["systems"][0])
+    force = system / "set.000" / "force.npy"
+    original = force.rename(system / "forces")
+    checkpoint = Path("net-1.pt").absolute()
+    checkpoint.symlink_to(original)
+    force.symlink_to(checkpoint)
+    training.update(numb_steps=2, save_freq=1, save_ckpt="net")
+    with pytest.raises(ValueError, match="conflicts with a checkpoint"):
+        get_trainer(training_config)
+    assert force.samefile(original)
+
+
 def test_property_cannot_replace_a_model_input(training_config: dict) -> None:
     """The data reader routes fparam to inputs even for an unconditional model."""
     training_config["model"]["fitting_net"] = {

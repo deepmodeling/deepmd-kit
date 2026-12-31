@@ -45,7 +45,11 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.array.reader import (
+    DeepmdData,
+)
 from deepmd.data.paths import (
+    SystemPath,
     system_files,
 )
 from deepmd.data.sources import (
@@ -112,7 +116,7 @@ def staged_results(
     inputs: Iterable[str | Path | InputFile],
     targets: Iterable[Path] | None = None,
     *,
-    systems: Iterable[str] = (),
+    systems: Iterable[str | SystemPath] = (),
     append: bool = False,
 ) -> Iterator[Path]:
     """Publish result files only after every system has been evaluated.
@@ -199,15 +203,16 @@ class DetailFiles:
         """Reserve the model, data and log paths for the full evaluation."""
         if not self.prefix.name:
             raise ValueError("Expected a detail filename prefix.")
-        paths = tuple(
-            path
-            for source in systems
-            for path in (
-                (fspath(source),)
-                if isinstance(source, (str, PathLike))
-                else source.system_dirs
-            )
-        )
+        paths: list[str | SystemPath] = []
+        for source in systems:
+            if isinstance(source, (str, PathLike)):
+                paths.append(fspath(source))
+                continue
+            for reader, _ in iter_test_systems(source):
+                if isinstance(reader, DeepmdData):
+                    paths.append(reader.system_path)
+                else:
+                    paths.extend(reader.system_dirs)
         inputs = chain(self.reserved, (model,) if model else ())
         with staged_results(self.prefix.parent, inputs, systems=paths) as directory:
             yield directory / self.prefix.name
