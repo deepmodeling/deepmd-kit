@@ -159,27 +159,43 @@ def test_numpy_pytorch_parity_and_parameter_gradients(
     )
     for name, gradient in zip(parameters, gradients, strict=True):
         assert torch.isfinite(gradient).all(), name
-    (force_gradient,) = torch.autograd.grad(
-        result.square().sum(), coord, create_graph=True
-    )
+    # A linear readout fixes the feature cotangent across weight perturbations
+    # even when the interface rounds the descriptor output to float32.
+    (force_gradient,) = torch.autograd.grad(result.sum(), coord, create_graph=True)
     assert torch.count_nonzero(force_gradient)
     for index, block in enumerate(descriptor.attentions):
         name = f"attentions.{index}.adam_field_gain"
         assert name in parameters
         assert parameters[name] is block.adam_field_gain
         assert parameters[name].requires_grad
-    parameter_gradients = torch.autograd.grad(
-        force_gradient.square().mean(),
-        tuple(parameters.values()),
-        allow_unused=True,
+    derivatives = torch.autograd.grad(
+        force_gradient.square().mean(), tuple(parameters.values())
     )
-    for name, gradient in zip(
-        parameters,
-        parameter_gradients,
-        strict=True,
-    ):
-        assert gradient is not None, name
+    force_gradients = dict(zip(parameters, derivatives, strict=True))
+    for name, gradient in force_gradients.items():
         assert torch.isfinite(gradient).all(), name
+
+    if descriptor.n_blocks == 2:
+        name = "attentions.0.adam_field_gain"
+        gain = parameters[name]
+        analytic = force_gradients[name][0, 0]
+        assert analytic.abs() > 1e-5
+
+        def force_loss(shift: float) -> torch.Tensor:
+            shifted = gain.detach().clone()
+            shifted[0, 0] += shift
+            values = torch.func.functional_call(
+                descriptor,
+                {name: shifted},
+                (coord_ext, atype_ext, nlist),
+                {"mapping": mapping},
+            )[0]
+            (gradient,) = torch.autograd.grad(values.sum(), coord)
+            return gradient.square().mean()
+
+        for step in (1e-4, 1e-5):
+            estimate = (force_loss(step) - force_loss(-step)) / (2 * step)
+            torch.testing.assert_close(analytic, estimate, atol=1e-7, rtol=1e-7)
 
 
 @pytest.mark.parametrize("structure", STRUCTURES)
@@ -217,8 +233,12 @@ def test_coordinate_gradient_matches_finite_difference() -> None:
     steps = torch.eye(coord.numel(), device=coord.device, dtype=coord.dtype) * epsilon
     delta = steps.reshape(-1, *coord.shape[1:])
     probes = torch.cat((coord.detach() + delta, coord.detach() - delta))
-    perturbed = evaluate(descriptor, probes, atype.expand(probes.shape[0], -1))
-    values = (perturbed * cotangent).sum(dim=(1, 2))
+    # Difference the unrounded graph output with the same readout weights.
+    graph, types = build_graph(descriptor, probes, atype.expand(len(probes), -1))
+    perturbed = descriptor.call_graph(graph, types).invariant
+    values = (perturbed.reshape(len(probes), *output.shape[1:]) * cotangent).sum(
+        dim=(1, 2)
+    )
     plus, minus = values.chunk(2)
     finite_difference = ((plus - minus) / (2 * epsilon)).reshape_as(coord)
     torch.testing.assert_close(

@@ -171,18 +171,18 @@ class TestSpinGradients:
     def test_non_magnetic_types_carry_no_magnetic_degree_of_freedom(self) -> None:
         spin = self.spin.clone().requires_grad_(True)
         (gradient,) = torch.autograd.grad(self.probe(spin), spin, create_graph=True)
-        assert torch.equal(
-            gradient[self.flat_atype == 1],
-            torch.zeros_like(gradient[self.flat_atype == 1]),
+        magnetic = self.flat_atype == 0
+        assert not torch.count_nonzero(gradient[~magnetic])
+        # A linear projection keeps a nonzero cotangent even at zero force.
+        weights = self.onsite_weights()
+        inactive = torch.autograd.grad(
+            gradient[~magnetic].sum(), weights, retain_graph=True
         )
-        # The force loss differentiates the magnetic force again, which probes
-        # the spin direction even where the value vanishes. A multiplicative
-        # gate is what keeps that second derivative exactly zero as well.
-        self.descriptor.zero_grad()
-        gradient.pow(2).sum().backward()
-        for weight in self.onsite_weights():
-            assert weight.grad is not None
-            assert float(weight.grad[1].abs().max()) == 0.0
+        active = torch.autograd.grad(gradient[magnetic].sum(), weights)
+        for off, on in zip(inactive, active, strict=True):
+            assert not torch.count_nonzero(off)
+            assert on[0].abs() > 1e-8
+            assert on[1] == 0
 
     def test_zero_spin_leaves_no_magnetic_force(self) -> None:
         spin = torch.zeros_like(self.spin).requires_grad_(True)
@@ -195,11 +195,14 @@ class TestSpinGradients:
         for weight in self.onsite_weights():
             assert weight.grad is None or float(weight.grad.abs().max()) == 0.0
 
-    def test_spin_layers_retain_compute_precision(self) -> None:
-        assert all(
-            not layer.autocast_output
-            for layer in self.descriptor.radial_embedding.layers
-        )
+
+@pytest.mark.cpu_ci
+def test_restored_spin_layers_retain_compute_precision() -> None:
+    descriptor = DescrptDPA4C(**{**SPIN_CONFIG, "precision": "float32"})
+    restored = DescrptDPA4C.deserialize(descriptor.serialize()).cpu()
+    radial = restored.radial_basis(torch.ones(1, 1, dtype=torch.float32, device="cpu"))
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert restored.radial_embedding(radial).dtype == torch.float32
 
 
 def test_exchange_mode_spin_rotation_and_magnetic_gradient() -> None:

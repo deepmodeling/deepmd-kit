@@ -48,15 +48,17 @@ def test_low_precision_spin_references_survive_storage() -> None:
             requires_grad=True,
         )
         types = torch.arange(2, device=env.DEVICE)
-        descriptor.spin.set_spin_reference(moments.new_tensor([2e-6, 1.0, 1.0]))
+        reference = moments.new_tensor([2e-6, 1.0, 1.0])
+        stored = reference.to(getattr(torch, precision))
+        descriptor.spin.set_spin_reference(reference)
         restored = TensorDescriptor.deserialize(descriptor.serialize()).to(env.DEVICE)
+        torch.testing.assert_close(restored.spin.spin_reference, stored, atol=0, rtol=0)
         scaled = restored.spin.conditioned_spin(moments, types)
-        expected = moments[0] / restored.spin.spin_reference[0].float()
-        torch.testing.assert_close(scaled[0], expected.to(scaled.dtype))
-        assert not torch.count_nonzero(scaled[1])
+        gain = torch.zeros_like(moments)
+        gain[0] = stored[0].float().reciprocal()
+        torch.testing.assert_close(scaled, (moments * gain).to(stored.dtype))
         (gradient,) = torch.autograd.grad(scaled.sum(), moments)
-        assert torch.isfinite(gradient).all()
-        assert not torch.count_nonzero(gradient[1])
+        torch.testing.assert_close(gradient, gain)
 
 
 def test_strict_load_accepts_legacy_angular_keys() -> None:

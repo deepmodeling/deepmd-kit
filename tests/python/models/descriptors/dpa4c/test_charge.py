@@ -16,7 +16,6 @@ from .support import (
     COORD,
     build_graph,
     dense_inputs,
-    evaluate,
     make_charge_descriptor,
 )
 
@@ -65,7 +64,7 @@ def test_an_untrained_condition_head_reproduces_the_plain_descriptor() -> None:
     assert not plain.has_default_chg_spin()
 
     conditioned = make_charge_descriptor(activate=False)
-    reference = evaluate(plain).reshape(-1, plain.get_dim_out())
+    reference = evaluate_conditioned(plain, None)
     for condition in (NEUTRAL_SINGLET, CATION_TRIPLET):
         np.testing.assert_array_equal(
             evaluate_conditioned(conditioned, condition),
@@ -83,11 +82,13 @@ def test_each_condition_route_reaches_the_descriptor() -> None:
     ):
         head.w = route
         neutral = evaluate_conditioned(descriptor, NEUTRAL_SINGLET)
-        charged = evaluate_conditioned(descriptor, CATION_TRIPLET)
         geometry, types = slice(None, split), slice(split, None)
         changed, fixed = (types, geometry) if is_type else (geometry, types)
-        assert not np.allclose(neutral[:, changed], charged[:, changed])
-        np.testing.assert_array_equal(neutral[:, fixed], charged[:, fixed])
+        # Perturb charge and multiplicity independently at fixed geometry.
+        for condition in ([[2.0, 1.0]], [[0.0, 3.0]]):
+            result = evaluate_conditioned(descriptor, np.array(condition))
+            assert not np.allclose(neutral[:, changed], result[:, changed])
+            np.testing.assert_array_equal(neutral[:, fixed], result[:, fixed])
 
 
 def test_frames_carry_independent_conditions() -> None:

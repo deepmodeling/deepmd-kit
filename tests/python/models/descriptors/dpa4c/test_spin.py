@@ -603,13 +603,14 @@ def test_ordered_spin_tables_do_not_anchor_their_sign() -> None:
     initialization, so both signs occur across seeds.
     """
     signs: tuple[set[float], set[float]] = (set(), set())
-    for seed in range(8):
+    for seed in range(5):
         descriptor = make_spin_descriptor(seed=seed)
         _scale, _shift, _mixing, spin_scale, spin_shift = descriptor.pair_film.call(
             descriptor.type_embedding.call()
         )
         for seen, table in zip(signs, (spin_scale, spin_shift), strict=True):
-            seen.update(np.sign(table).ravel())
+            # Compare the same ordered pair and channel across draws.
+            seen.add(np.sign(table[0, 0]))
     assert all(seen == {-1.0, 1.0} for seen in signs)
 
 

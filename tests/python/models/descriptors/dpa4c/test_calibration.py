@@ -173,7 +173,10 @@ def test_calibration_resolves_small_changes_in_neighbor_mass() -> None:
     descriptor.compute_input_stats([{"coord": coord, "atype": types}])
     features = evaluate(descriptor, coord, types)
     masses = features[:, :, -descriptor.channels - 2 : -descriptor.channels]
-    assert np.all(masses[0] * masses[1] < 0)
+    table = descriptor.type_embedding.call()[: descriptor.ntypes]
+    target = np.sqrt(np.mean(table**2))
+    np.testing.assert_allclose(masses[0], target)
+    np.testing.assert_allclose(masses[1], -target)
     data = descriptor.serialize()
     data["@variables"]["stddev"][0] = np.inf
     with pytest.raises(ValueError, match="scales"):
@@ -211,9 +214,10 @@ def test_calibrated_floor_uses_mean_squared_envelope_mass() -> None:
 
     record = descriptor.serialize()
     restored = DescrptDPA4C.deserialize(record)
-    record["@variables"]["envelope_mass"] = np.zeros(1)
-    with pytest.raises(ValueError, match="envelope_mass"):
-        DescrptDPA4C.deserialize(record)
+    for mass in ([0.0], [np.nan], [1.0, 2.0]):
+        record["@variables"]["envelope_mass"] = np.array(mass)
+        with pytest.raises(ValueError, match="envelope_mass"):
+            DescrptDPA4C.deserialize(record)
     assert restored.density_floor == 8.0
     np.testing.assert_array_equal(restored.envelope_mass, descriptor.envelope_mass)
     assert restored._degree_floor() == pytest.approx(descriptor._degree_floor())

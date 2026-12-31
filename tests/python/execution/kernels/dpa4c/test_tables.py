@@ -268,7 +268,7 @@ def test_coupling_layout_is_fixed_by_the_descriptor() -> None:
 def test_descriptor_compression_routing_and_serialization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    descriptor = _build_descriptor(64)
+    descriptor = _build_descriptor(64, trainable=False)
     graph, atype = _build_graph(descriptor, canonical=False)
     reference = descriptor.call_graph(graph, atype).invariant
     descriptor.enable_compression(min_nbor_dist=0.5)

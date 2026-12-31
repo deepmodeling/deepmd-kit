@@ -135,9 +135,9 @@ class TestContactClamp:
         step = 1e-5
         for boundary in (self.INNER * self.EDGE, self.EDGE):
             distances = boundary + step * np.array([-2, -1, 0, 1, 2])
-            left, near_left, center, near_right, right = evaluate(
-                descriptor, *self.cluster(distances)
-            )
+            graph, types = build_graph(descriptor, *self.cluster(distances))
+            values = descriptor.call_graph(graph, types).invariant
+            left, near_left, center, near_right, right = np.split(values, 5)
             np.testing.assert_allclose(
                 2 * near_left - left, center, rtol=1e-6, atol=1e-7
             )
@@ -295,13 +295,9 @@ def test_cutoff_is_c3_continuous(n_blocks: int) -> None:
 
 @pytest.mark.parametrize("n_blocks", [1, 2])
 def test_contact_clamp_is_c4_continuous(n_blocks: int) -> None:
-    # The data edge of the dimer is 0.8 Å and the clamp freezes the
-    # separation at and below 0.5 Å. The septic smootherstep that is the
-    # slope of the read separation has a triple zero at both ends, so the
-    # separation is C^4 at the edge, where it joins the plain descriptor,
-    # and flat to the same order at the inner radius, where the probe
-    # joins a constant. Probe either side close enough to distinguish
-    # the limiting fourth derivative from a finite jump.
+    # The slope h(t) has a fourth-order zero at t = 0, as does 1 - h(t)
+    # at t = 1. The separation therefore joins the constant at 0.5 Å and
+    # the true distance at 0.8 Å with four continuous derivatives.
     descriptor = tensor_descriptor(
         channels=16, lmax=4, n_blocks=n_blocks, **CLAMP | {"contact_clamp": 0.625}
     )

@@ -53,7 +53,20 @@ def test_configuration_boundaries(
         DescrptDPA4C(**{"rcut": 3.0, "ntypes": 1, **config})
 
 
-def test_degree_channels_cannot_exceed_scalar_width() -> None:
+def test_record_preserves_radial_and_angular_widths() -> None:
+    for version, channels, width in ((6, None, 70), (7, [8, 6, 4], 81)):
+        descriptor = DescrptDPA4C(
+            **CONFIG, swiglu_width_multiple=16, degree_channels=channels
+        )
+        record = descriptor.serialize()
+        assert record["@version"] == version
+        assert record["radial_embedding"]["@variables"]["0.matrix"].shape == (4, 64)
+        restored = DescrptDPA4C.deserialize(record)
+        assert restored.swiglu_width_multiple == 16
+        assert restored.degree_channels == descriptor.degree_channels
+        assert restored.get_dim_out() == width
+        np.testing.assert_array_equal(evaluate(restored), evaluate(descriptor))
+
     with pytest.raises(ValueError, match="must not exceed"):
         DescrptDPA4C(
             rcut=6.0, ntypes=2, degree_channels=[8, 12, 4], precision="float64"
