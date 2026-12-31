@@ -109,11 +109,14 @@ def make_model(
         numb_aparam=numb_aparam,
         seed=1,
     )
+    preset = {"energy": BIAS}
+    if charge:
+        preset["@charge_spin"] = [[0.0, 3.0], [0.0, 2.0]]
     return DPAtomicModel(
         descriptor,
         fitting,
         type_map=TYPE_MAP,
-        preset_out_bias={"energy": BIAS},
+        preset_out_bias=preset,
     )
 
 

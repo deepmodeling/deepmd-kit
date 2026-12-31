@@ -28,7 +28,9 @@ from ....cases.models.vacuum import (
 )
 
 
-def bounded_reference(model: DPAtomicModel):
+def bounded_reference(
+    model: DPAtomicModel,
+) -> tuple[np.ndarray, NeighborGraph, np.ndarray, dict[str, np.ndarray]]:
     """Use two explicitly bounded dense slots, never the descriptor's sel.
 
     The native-spin interface is graph-only, so adapt the dense quartet and
@@ -41,10 +43,12 @@ def bounded_reference(model: DPAtomicModel):
     nlist = np.full((2, 1, 2), -1, dtype=np.int64)
     mapping = np.zeros((2, 1), dtype=np.int64)
     graph, flat_atype = graph_from_dense_quartet(coord, atype, nlist, mapping)
-    conditions = {
-        key: np.asarray(value, dtype=dtype)
-        for key, value in model.vacuum_conditions().items()
-    }
+    # Neutral O and H atoms have two and one unpaired electrons, respectively.
+    conditions = {}
+    if model.add_chg_spin_ebd:
+        conditions["charge_spin"] = np.array([[0, 3], [0, 2]], dtype=dtype)
+    if model.add_spin_ebd:
+        conditions["spin"] = np.array([[0, 0, 2], [0, 0, 1]], dtype=dtype)
     descriptor = model.descriptor
     expected = descriptor.call_graph(
         graph,
@@ -94,7 +98,7 @@ def test_vacuum_uses_bounded_graph(kind, charge, spin, precision) -> None:
 
 
 @pytest.mark.parametrize("kind", ["dpa4", "dpa4c"])
-def test_empty_and_masked_edges_preserve_conditions(kind) -> None:
+def test_empty_and_masked_edges_preserve_conditions(kind: str) -> None:
     model = make_model(kind, charge=True, spin=True)
     expected, dense_graph, atype, conditions = bounded_reference(model)
     np.testing.assert_allclose(model.vacuum_descriptor(), expected, atol=1e-12)
@@ -111,16 +115,12 @@ def test_empty_and_masked_edges_preserve_conditions(kind) -> None:
         )
         actual = model.descriptor.call_graph(graph, atype, **conditions).invariant
         np.testing.assert_allclose(actual, expected, atol=1e-12)
-    # The reference is the stored condition of each type, not zero and not
-    # the descriptor default, even when no real edges exist.
-    for name in conditions:
-        other = {**conditions, name: np.zeros_like(conditions[name])}
-        if name == "charge_spin":
-            # a charged, higher-multiplicity state differs from the stored one
-            other[name][:, 0] = 1.0
-            other[name][:, 1] = 2.0
+    for other in (
+        {"spin": conditions["spin"]},
+        {**conditions, "spin": np.zeros_like(conditions["spin"])},
+    ):
         actual = model.descriptor.call_graph(dense_graph, atype, **other).invariant
-        assert np.max(np.abs(actual - expected)) > 1e-7, name
+        assert np.max(np.abs(actual - expected)) > 1e-7
 
 
 def test_dense_forward_keeps_its_own_reference_semantics() -> None:
