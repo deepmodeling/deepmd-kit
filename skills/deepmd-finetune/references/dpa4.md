@@ -146,13 +146,14 @@ supply atomic moments. Native spin cannot be combined with
   energy.
 - For **DPA4C**, native spin appends magnetic channels and widens the
   first fitting layer's input. To transfer that layer, its residual
-  connection must be inactive in both models: for a residual-capable
+  connection must be inactive in both models. For a residual-capable
   first layer, the output width must differ from both the input width
   and twice that width before and after widening (even with `resnet_dt`
-  set to `false`). If incompatible, configure a fresh fitting and
-  select `RANDOM`, checking which descriptor it selects. With a
-  `dpa4_ener` or `sezm_ener` fitting, automatic hidden widths inherit
-  the source widths; explicit widths and the layer count must match.
+  set to `false`). With a `dpa4_ener` or `sezm_ener` fitting, automatic
+  hidden widths inherit the source widths. Explicit widths and the
+  layer count must match. If incompatible, configure a fresh fitting
+  without `fitting_net.moe` and select `RANDOM`. An expert fitting
+  retains its shared network and still requires compatible widths.
   Magnetic inputs are calibrated from target data before the energy
   bias correction, and shared descriptors use a common calibration.
 - Preserve the active magnetic elements on transfer from a native-spin

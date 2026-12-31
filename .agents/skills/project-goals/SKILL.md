@@ -18,15 +18,17 @@ fail if the change broke that result.
   different spins and energies. For metrics, split a dataset into unequal
   batches with missing labels and real zeros. Check valid counts and
   totals before comparing the reported errors.
-- **Model records.** Load a genuine earlier `pt_expt` checkpoint directly
-  and test a new `.pt` round trip separately. Produce the old checkpoint
-  with the original code in a separate environment. Save its training
-  input and an uninterrupted next step with the same data. Verify
-  [head selection](../../../src/python/deepmd/execution/checkpoint.py),
-  per-task predictions, fine-tuning with reordered elements and reloaded
-  frozen outputs. Check portable `.dp` predictions with NumPy alone.
+- **Model records.** Evaluate the same `pt_expt` weights with the
+  original code and the current installation in separate environments.
+  Match the [head](../../../src/python/deepmd/execution/checkpoint.py),
+  input conditions and atom order. Compare energies, forces and virials
+  for each input, including vacancies in bounded neighborhoods. Keep
+  model-specific record conventions with the model. Test current `.pt`
+  round trips, fine-tuning with reordered elements and frozen predictions
+  separately. Check portable `.dp` predictions with NumPy alone.
 - **Continuation.** Weights suffice for initialization. To test restart,
-  use a full training checkpoint. Check [shared weights](../../../src/python/deepmd/execution/bindings/state.py)
+  use a full checkpoint from the current training run. Check
+  [shared weights](../../../src/python/deepmd/execution/bindings/state.py)
   by identity. Keep task-specific conditions separate. Verify each
   trainable weight enters the optimizer once, with its own state even
   when another weight has the same shape. Compare uninterrupted training

@@ -197,9 +197,11 @@ dataset evaluation.
 
 ## Choose a neighbor search
 
-For a portable NumPy file, use the built-in search or supply an external
-ASE `neighbor_list` for a supported bounded model. Live NumPy models
-and grids always build their own lists.
+For a portable NumPy file, keep its saved neighborhood choice. If the
+record lacks that choice, models supporting neighbor limits apply their
+saved capacities. DPA4 and DPA4C always use full neighborhoods.
+For a supported bounded model file you can supply an external ASE
+`neighbor_list`. Live NumPy models and grids build their own lists.
 
 For `.pt`, `.pte` and `.pt2`, keep the default `"auto"` unless you need a
 specific search. Check
@@ -212,9 +214,10 @@ when comparing results.
   `"nv"` or `"dense"`. Dense all-pairs searches can exhaust memory.
 - Bounded neighborhoods use `nlist_backend`. Choose `"native"`, `"vesin"`
   or `"nv"`. For bounded spin models and grids, use `"auto"` or `"native"`.
-- Omit external `neighbor_list` objects for grids and full neighborhoods.
-  For other bounded models, use an external ASE list only with `"auto"`
-  or `"native"`.
+- Omit external `neighbor_list` objects for grids, full neighborhoods
+  and pure Uni-Mol models. In a bounded hybrid with Uni-Mol, the list
+  supplies only the local components. Use an external ASE list only
+  with `"auto"` or `"native"`.
 
 The `"vesin"` search requires Vesin's PyTorch bindings. The `"nv"` search
 requires NVALCHEMI Toolkit Ops and Warp for the selected device. For

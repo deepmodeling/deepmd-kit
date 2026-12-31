@@ -164,9 +164,9 @@ For a signed combination of atomic contributions, enable
 `loss.enable_atom_ener_coeff` and put one coefficient $c_i$ per atom
 in `atom_ener_coeff.npy`. The energy term compares $\sum_i c_iE_i$ to
 `energy.npy` {cite:p}`Zeng_JChemTheoryComput_2023_v19_p1261`. An absent
-coefficient file gives every atom coefficient one. These coefficients
-affect the energy loss only. Forces and virials still derive from the
-model energy.
+coefficient file gives every atom coefficient one. [Full validation](../../train/tensorboard.md#select-a-checkpoint-using-the-full-validation-set)
+uses this weighted sum even when both energy loss weights are zero. Forces, virials and
+[`dp test`](../../test/test.md) use the ordinary model energy.
 
 ### Symmetric virial labels
 
@@ -241,9 +241,11 @@ The input `training/reference/input.json` in the source examples reads
 `examples/` and replace the illustrative values with energies from your
 reference calculation before fitting production data.
 
-Cover every type that occurs in your data. Extra table entries outside
-`type_map` are ignored. For a prescribed output, unassigned types absent
-from the data start with zero bias or keep their stored bias on fine-tuning.
+Cover every contributing type in the training and validation data.
+If a rare element is absent from the statistics sample, a missing
+reference can surface when a later batch includes it. Extra table entries
+outside `type_map` are ignored. For a prescribed output, unassigned types
+absent from the data start with zero bias or keep their stored bias on fine-tuning.
 The model stores the resolved values, so prediction does not require the
 original file.
 

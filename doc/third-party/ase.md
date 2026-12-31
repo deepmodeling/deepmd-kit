@@ -56,7 +56,7 @@ settings. Keep it open while the calculator is in use.
 ### Freeze a PyTorch checkpoint
 
 For a checkpoint with a full neighborhood, `DP(model="multi.pt", head="water", freeze=True)`
-compiles the chosen head for one process. Each call publishes
+compiles the chosen head for one process. Successful setup writes
 `multi-ase_single.pt2` beside the resolved checkpoint. Load that file
 directly to reuse it. Exporting a different head to the same path replaces
 the shared file while existing calculators keep their original selection.
@@ -179,6 +179,12 @@ to the training data.
 | `atoms.info["charge_spin"]` | Total charge and spin multiplicity | `[0, 1]` for a neutral singlet                    |
 | `atoms.info["fparam"]`      | One vector per frame               | `[1.0, 2.0]` for two parameters                   |
 | `atoms.info["aparam"]`      | One row per atom                   | `np.full((len(atoms), 1), 0.1)` for one parameter |
+
+ASE keeps `info` unchanged when selecting or reordering atoms. For
+`subset = atoms[indices]`, set
+`subset.info["aparam"] = np.asarray(atoms.info["aparam"])[indices]`
+before evaluating the subset. Even a permutation that preserves the
+array shape can assign parameters to the wrong atoms.
 
 ### Relax magnetic moments
 

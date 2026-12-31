@@ -156,12 +156,16 @@ and takes effect only when `training.enable_compile` is enabled.
 :::{envvar} DP_TF32_INFER
 
 Set the precision of float32 matrix multiplications controlled by
-PyTorch. Values `0`, `1` and `2` select `highest`, `high` and `medium`.
+PyTorch on the GPU. CPU evaluation uses the host process's precision.
+Values `0`, `1` and `2` select `highest`, `high` and `medium`.
 Setting `validating.tf32_infer` to true selects level `1`. Choose the
 level before opening a `.pt` checkpoint or a `.pte` program. For a
-compiled `.pt2` package, choose the level before freezing. Loading the
-package preserves that choice. PyTorch applies this setting process-wide,
-so run different policies in separate processes.
+compiled `.pt2` package, choose the level before freezing. Generated kernels
+retain the selected precision. External BLAS calls still use the host
+process's setting. PyTorch applies this setting process-wide, including
+CPU and GPU operations. Evaluations at a common precision can overlap.
+Use separate processes to run different levels simultaneously or isolate
+other PyTorch work from this setting.
 :::
 
 :::{envvar} DP_AMP_INFER

@@ -43,7 +43,8 @@ The [`sel`](../selection/neighbors.md) value still sets the normalization of the
 The `--lower-kind nlist` option requests a bounded neighborhood where supported.
 It limits the mixed neighbor count to `sel`. A list supplies its sum as a single capacity.
 For smooth attention, vacant slots also enter the softmax denominator. Changing the selection can therefore change predictions even when every neighbor fits.
-Check energy, force and virial on identical structures after export.
+In `concat` mode and in `strip` mode without smoothing, a vacant slot uses the type of the first atom in the frame. A nonzero normalization mean can then make the prediction depend on atom order.
+Check energy, force and virial on [identical inputs](../../troubleshooting/model-compatibility.md#reproduce-an-earlier-prediction) after export.
 
 ## Type embedding
 

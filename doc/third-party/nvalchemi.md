@@ -14,6 +14,9 @@ python -m pip install 'deepmd-kit[nvalchemi]' ase
 ```
 
 Use an energy model with a [full neighborhood](../freeze/freeze.md#choose-the-neighborhood).
+For a model that can use either neighborhood, the portable file must
+specify the full neighborhood. Without that declaration the saved neighbor
+limits apply.
 For potentials with bounded neighborhoods, use [ASE](ase.md) or
 [LAMMPS](lammps-command.md).
 
@@ -94,8 +97,8 @@ head. Use the two objects serially and close the wrapper first.
 
 The wrapper also accepts a training checkpoint, portable `.dp` weights,
 a `.pte` program or an in-memory model. Use `head` for a
-multi-task checkpoint. With `freeze=True`, loading a checkpoint or `.dp`
-file writes `<stem>-nvalchemi_single.pt2` next to the resolved source.
+multi-task checkpoint. With `freeze=True` and a checkpoint or `.dp` file,
+successful setup writes `<stem>-nvalchemi_single.pt2` next to the resolved source.
 Each export from the same source replaces this file, even when the
 selected head changes. Existing wrappers keep their private copies.
 Save separate files to reuse several heads without recompiling.

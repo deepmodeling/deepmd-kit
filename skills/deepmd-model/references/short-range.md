@@ -115,9 +115,11 @@ The table contributes throughout its range. Use `"sum"` for unit
 weights, `"mean"` for an average or a list of coefficients in component
 order. A second learned model can replace the table. All components
 must support mixed types, cover the parent element map and use
-consistent auxiliary inputs. If the total training labels omit a
-correction, fitting a sum that includes it can teach the learned term
-to cancel it.
+consistent auxiliary inputs. An exclusion on one term still allows
+other terms and the outer bias to contribute. Set `atom_exclude_types`
+on the outer model to remove the entire atomic energy of a type.
+If the labels omit a correction, fitting a sum that includes it can
+teach the learned term to cancel it.
 
 ## Check a force inside the switch
 

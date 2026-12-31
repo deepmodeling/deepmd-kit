@@ -37,6 +37,8 @@ The {download}`example input <../../examples/training/multitask/input.json>` def
 
 Every task must use the same ordered `type_map`. A named `type_map`, `spin` or `preset_out_bias` reuses settings. A shared `descriptor`, `fitting_net` or supported `long_range` component ties trainable weights. Copying identical network settings into separate tasks creates separate parameters.
 
+The preset beside `model_dict` supplies defaults for the shared descriptor and fitting network. A task's own preset applies to its local components. Set overrides for a shared network in `shared_dict`. Without a model-wide preset, specify the shared network there, including its `type` when tasks have different defaults.
+
 For independent fitting networks, replace the `"energy"` reference in each branch with a `fitting_net` object, for example `{"seed": 2}` in the first branch and `{"seed": 3}` in the second. Remove the unused `energy` entry from `shared_dict`.
 
 In the example, a step on `water_1` updates the shared descriptor and the shared fitting network. With separate fitting networks, the same step updates the shared descriptor and only the `water_1` fitting network.
@@ -46,6 +48,8 @@ The description of multi-task training is adapted from Zhang et al. {cite:p}`Zha
 ### Share only part of the model
 
 A descriptor reference such as `"environment"` shares the full descriptor (level 0). DPA-1, DPA-2, DPA-3 and [SE-T with type embeddings](../model/representations/se-e3-tebd.md) also accept `"environment:1"` to share only the type embedding. Use level 0 with DPA4 and DPA4C.
+
+In a [hybrid descriptor](../model/representations/hybrid.md), use the same references in `descriptor.list`. For example, `"environment:0"` uses the same shared network and preset defaults as a direct reference to `"environment"`.
 
 To share a fitting network, refer to one `shared_dict` entry from both tasks. Output biases and case embeddings remain task-specific. In a fresh model, set `dim_case_embd` to the number of tasks to assign distinct one-hot task codes. The example uses two codes and provides `Water2` as an alias for `water_2`. Omitting the task during testing selects `water_1` through its `Default` alias.
 

@@ -115,12 +115,12 @@ slots can enter smooth attention.
 
 ### Reuse an earlier `pt_expt` checkpoint
 
-Bounded DPA-1 (`dpa1`, `se_atten`, `se_atten_v2`) and `se_e3_tebd`
-use a fixed type for vacant and excluded slots. This keeps predictions
-independent of which atom comes first. Check representative structures
-with vacant slots and compare isolated atoms in their reference states.
-Even full-neighborhood DPA-1 and DPA-2 evaluate `vacuum_ref` with vacant
-slots, so their reference energies can also differ.
+Keep the original atom order when comparing energy, forces and virial.
+In bounded DPA-1, DPA-2's `repinit` and `se_e3_tebd`, vacant slots use
+the first atom's type in `concat` mode and in `strip` mode without
+smoothing. Changing the first atom's type can change predictions when
+vacant slots contribute after normalization. Include sparse structures
+and isolated atoms in their reference states in the comparison.
 
 ### Configure the type embedding
 

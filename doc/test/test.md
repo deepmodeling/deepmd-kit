@@ -26,7 +26,7 @@ Use one data source per command. Supply the [input fields](../inference/python.m
 | `--train-data quickstart/dpa4c.json`            | Training systems from a configuration                     |
 | `--valid-data` followed by a configuration path | Validation systems from a configuration that defines them |
 
-Run configuration-based tests from the same working directory as `dp train`. The configuration supplies paths. Batch filters such as `"filter:128"` and sampling probabilities do not apply. Check the systems and frame counts before comparing with validation logs.
+Run configuration-based tests from the same working directory as `dp train`. The configuration supplies paths. Batch filters such as `"filter:128"` and sampling probabilities do not apply. When comparing with [full validation](../train/tensorboard.md#select-a-checkpoint-using-the-full-validation-set), check the frame selection and energy definition. Even with `--valid-data`, `dp test` uses the ordinary model energy and ignores the loss's [atomic coefficients](../model/outputs/energy.md#weighted-sums-of-atomic-energies).
 
 Omit `-n` or use `-n 0` to remove the frame limit. A positive `-n` limits frames per system. For LMDB data with several atom counts, the limit applies separately to each atom-count group. Use `--shuffle-test --rand-seed 7` to sample frames reproducibly. For NumPy and HDF5, shuffling also applies the [frame copy counts](../data/system.md#inputs-and-labels). Keep periodic and nonperiodic data in separate systems.
 

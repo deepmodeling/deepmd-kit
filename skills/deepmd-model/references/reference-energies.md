@@ -47,9 +47,10 @@ Supply one of the following as the value of `model.preset_out_bias.energy`.
 - A bundled table name such as `"omol25"`. A bundled name takes
   precedence over a file with the same name.
 
-An assigned output requires values for every contributing element
-present in the training data. Extra table symbols outside the model
-type map are ignored. The model stores the resolved values.
+An assigned output requires values for every contributing element in
+training and validation. Include rare elements even if the statistics
+sample misses them. Extra symbols outside the model type map are ignored.
+The model stores the resolved values.
 
 Check the available tables and their element coverage offline. Use
 a table only when its reference matches your labels.

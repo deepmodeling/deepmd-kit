@@ -29,11 +29,17 @@ Use `F:RMSE` for the water energy model to rank checkpoints by the root mean squ
 }
 ```
 
-This runs a separate pass every 1,000 steps. For the two-step water run, set `validation_freq` to 1. Read `val.log` for the metric values, units and paths of the selected `best.ckpt` files.
+This runs a separate pass every 1,000 steps. For the two-step water run, set `validation_freq` to 1. Read `val.log` for the metric values, units and selected checkpoint paths.
 
-Full validation applies the [frame copy counts](../data/system.md#inputs-and-labels). For force RMSE, squared errors and valid component counts accumulate across batches before taking the square root. Per-atom energy errors use the number of atoms contributing to the energy. If the model excludes atoms, [`dp test`](../test/test.md#interpret-energy-and-force-errors) can give a different result because it divides by all real atoms.
+Full validation applies the [frame copy counts](../data/system.md#inputs-and-labels). Each reported quantity uses the frames that carry its labels, even when its loss weight is zero. For example, stress errors use periodic frames with virial labels and nonzero volume. Missing labels contribute no observations. Measured zeros count. For RMSE, pool the squared errors and valid counts across batches before taking the square root.
 
-On restart, changing the validation paths, ranking metric or energy normalization starts a separate ranking. The same applies when a previous ranking lacks this information. Use a fresh path for changed validation data.
+Per-atom energy errors use the number of atoms contributing to the energy. With [atomic coefficients](../model/outputs/energy.md#weighted-sums-of-atomic-energies) enabled, full validation compares the weighted sum with the label even in a force-only fit. [`dp test`](../test/test.md#interpret-energy-and-force-errors) evaluates the ordinary total and divides by all real atoms for its per-atom error.
+
+With `save_best` enabled, training retains up to `max_best_ckpt` files with the lowest errors in each ranking. In `best.ckpt.<id>-<step>.t-<rank>.pt`, rank 1 has the lowest error. Check the paths in `val.log` against the files still present. Later improvements can rename or remove a file within the same ranking.
+
+On restart, point `validating.save_best_dir` to the directory containing the selected files. The checkpoint records the most recent ranking that saved a file. Changing the validation paths or metric starts a separate ranking when the first file is saved under the new settings. For energy ranking, this also applies to changes in the use of atomic coefficients or the contributing types. Use a fresh path for changed validation data.
+
+For example, switching from force to energy and back continues the force ranking if no energy checkpoint was saved. This includes intervals with `save_best` disabled or no full validation step. If an energy checkpoint was saved, returning to force starts a fresh ranking and keeps both earlier sets of files.
 
 With [EMA](training-advanced.md#keep-checkpoints) enabled, set `validating.ema_full_validation` to `true` to rank averaged weights independently. The default log is `val_ema.log` and the selected files use the `best_ema.ckpt` prefix.
 

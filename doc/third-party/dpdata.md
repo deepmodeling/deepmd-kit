@@ -31,9 +31,10 @@ Use a fresh output directory for each set of predictions.
 
 ## Reuse a model across systems
 
-The driver matches `atom_names` to the model's type map by name. The output
-keeps the input atom order and type numbering. Check element names before
-prediction, especially if two data sources number elements differently.
+The driver maps each atom to the model by element name. The model must
+cover all elements present in the frames. Unused entries in `atom_names`
+can be absent from the model. The output keeps the input type map and
+atom order, even when the model numbers the elements differently.
 For an isolated system, set `nopbc` in the input system so the driver ignores
 the cell.
 

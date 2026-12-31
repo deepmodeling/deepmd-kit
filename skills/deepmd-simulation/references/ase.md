@@ -180,6 +180,12 @@ singlet. Use `atoms.info["fparam"]` for a frame vector and
 `atoms.info["aparam"]` for an array with one row per atom. Match training
 widths and units. ASE initial atomic charges do not set the frame charge.
 
+When selecting or reordering atoms, apply the same indices to the
+rows in `aparam`. ASE carries the original `info` into the selection.
+For `subset = atoms[indices]`, assign
+`subset.info["aparam"] = np.asarray(atoms.info["aparam"])[indices]`
+before computing any properties.
+
 ## Relax magnetic moments
 
 Use the separate Ni–O example from

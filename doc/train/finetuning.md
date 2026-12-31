@@ -27,9 +27,11 @@ The log should report the energy bias adjustment and start at batch 1. Check for
 
 For a target dataset, set the system paths relative to the target directory. Supply the target `type_map` and verify each element name. A transferred energy head adjusts its per-element output biases using prediction errors on the target data. Changing the element set requires support from the descriptor and fitting network. Use compatible model dimensions and check the resolved definition in `out.json`.
 
-- To inherit the pretrained descriptor and fitting settings, add `--use-pretrain-script`. The target still supplies the data, loss and training schedule.
+- To inherit the pretrained descriptor and fitting settings, add `--use-pretrain-script`. An inherited fitting also carries its `long_range` settings. The target supplies the data, loss and training schedule.
 - To train a fresh conventional fitting network on the transferred descriptor, add `--task RANDOM`. Configure the target fitting network in the input. Its energy bias is estimated from target labels.
 - To keep the original bias with a matching architecture, use `--init-model ../model.ckpt-2.pt` in place of `--finetune ../model.ckpt-2.pt`. With `--init-model`, the optional `--use-pretrain-script` takes the model definition from the checkpoint.
+
+For a [pair table](../model/interactions/pairtab.md), supply the table for the target potential and check its element order. To change `default_fparam`, the polarizability fitting's `scale` or explicit [fixed grid bounds](../model/interactions/long-range.md#periodic-systems), specify the target architecture and omit `--use-pretrain-script`. A fixed grid with no explicit bounds can inherit the source bounds. Check the largest target cells for truncation.
 
 For a descriptor with `add_chg_spin_ebd`, check `default_chg_spin` in `out.json`. A target value takes precedence over the pretrained default. Omitting this field in a DPA4.5 preset selects `[0, 1]`. Set it to `null` to inherit the source default when available.
 
@@ -60,7 +62,7 @@ For a target with several tasks, omit the command-line `--task` and choose a sou
 | Explicit `finetune_head`, such as `"water_2"` or its alias `"Water2"`    | Transfer the selected head and adjust its bias to this task's data.                      |
 | `"finetune_head": "RANDOM"` or an unmatched name without `finetune_head` | Take the first source branch's descriptor and initialize the task without a source head. |
 
-For an element absent from the source, check the target's [energy reference](../model/outputs/energy.md#isolated-atom-energy-reference). A new task can share a trained fitting network. Check its task code and energy bias separately. When assigning distinct one-hot codes, reserve enough columns in `dim_case_embd` for both inherited and new codes on that network.
+For an element absent from the source, check the target's [energy reference](../model/outputs/energy.md#isolated-atom-energy-reference). Verify each new task's code and energy bias. When assigning one-hot codes, reserve enough columns in `fitting_net.dim_case_embd` for the inherited and new codes on each shared network. The energy fitting and charge network can serve different groups of tasks.
 
 To select a source by alias, set `finetune_head` explicitly. A single-task source offers `Default` as its name. If its input specified `model.task`, that name also identifies the source. The target can name the branch differently and select the source with `finetune_head`. The name `RANDOM` is reserved.
 
@@ -80,7 +82,9 @@ Match the [spin representation](../model/outputs/spin.md#choose-the-spin-represe
 
 For DPA4 and DPA4.5 (`dpa4`), keep `descriptor.use_env_seed` enabled. The fitting network transfers directly because its input width stays the same. Native spin always uses spatial inversion symmetry (`parity: true`). A DPA4.5 source already uses this symmetry, preserving its spin-free geometric weights at zero magnetic moments. For a DPA4 source with `parity: false`, conversion removes reflection-odd couplings from the SO(2) weights and applies the target parity constants. This can change the geometric energy.
 
-For DPA4C (`dpa4c`), magnetic channels widen the first fitting layer's input. Check that a residual-capable first layer has no active skip connection at either input width. Its output width must differ from the input width and twice the input width in both models. Check `ener` layers even when `resnet_dt` is `false`. If this fails, use `--task RANDOM` or set `finetune_head` to `"RANDOM"` for that task.
+For DPA4C (`dpa4c`), magnetic channels widen the first fitting layer's input. A residual-capable first layer must have no active skip connection at either input width. Its output width must differ from the input width and twice the input width in both models. Check `ener` layers even when `resnet_dt` is `false`.
+
+If the widths are incompatible, configure a fresh fitting network without `fitting_net.moe` and select `--task RANDOM` or set `finetune_head` to `"RANDOM"` for that task. With an expert fitting, `RANDOM` retains the shared weights, so the same width restrictions apply.
 
 With `dpa4_ener` or `sezm_ener`, automatic hidden widths (omitted `neuron` or zero entries) inherit the pretrained widths. Explicit widths and layer counts must match.
 

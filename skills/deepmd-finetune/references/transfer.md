@@ -20,6 +20,12 @@ model type, atomic exclusions, spin, bridging and reference energies. Use
 `--use-pretrain-script` for models with the networks at the top level of
 the selected task. For an explicit composition, supply its compatible
 components and keep corresponding learned parts in the same positions.
+Use the target's pair table and element order for a tabulated potential.
+To change `default_fparam`, the polarizability fitting's `scale` or the
+fixed reciprocal grid limits `long_range.k_grid_bounds`, supply the
+full target architecture and omit `--use-pretrain-script`. A fixed grid
+with no explicit limits can inherit those of the source. Check for
+truncation on large cells.
 
 - Set `model.descriptor.trainable` to `false` to update only the fitting
   of a simple potential. Otherwise inherited networks normally train.
@@ -52,6 +58,9 @@ The table describes each target before sharing. For an independent
 random head give the task its own `fitting_net` object. If it shares a
 fitting network or descriptor with an inherited task, the inherited task
 can supply those weights. Check the task code and bias separately.
+When using one-hot task codes, allocate enough `fitting_net.dim_case_embd`
+columns for both inherited and new codes. Check each group sharing an
+energy fitting or a charge network, since membership can differ.
 
 | Target     | Selection                                               | Ordinary energy head and bias                                                                  |
 | ---------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -82,26 +91,32 @@ energies. For fixed reference energies, see
 
 For an ordinary energy potential with a consistent force field and an
 energy offset that scales with composition, first check label units and
-reference conventions. Fit offsets from labeled NPY systems
-or HDF5 groups. For LMDB data, supply the calibration frames in one of
-those formats or use `--bias-value` for per-element values. Write a
-separate checkpoint. Run this small example in `water/finetune`.
+reference conventions. Write a separate checkpoint. For a multi-task
+checkpoint select `--task NAME`.
+
+If you know the final biases, pass `--bias-value` with one value in
+eV per element in `type_map` order. These values replace the stored
+biases even in the default mode. For example, to increase a stored
+−8 eV bias by 0.1 eV, use −7.9 eV for that element. This operation
+requires no data and preserves input normalization.
+
+To fit biases from data, use labeled NPY systems or HDF5 groups.
+For LMDB data, supply the calibration frames in one of those formats.
+Run this example in `water/finetune`.
 
 ```bash
 dp change-bias ../model.ckpt-2.pt -s datasets/water/tiny -o calibrated.pt
 dp test -m calibrated.pt -s datasets/water/tiny -n 0
 ```
 
-For a multi-task checkpoint select `--task NAME`. With only total energy
-labels, choose the calibration according to the target.
+With total energy labels, choose how to fit the biases.
 
 - The default `--mode change` fits constant offsets to residuals and
   preserves input normalization and forces.
 - `--mode set` fits absolute biases to labels, ignoring `preset_out_bias`.
-  It recomputes input statistics, which can change energies and forces
-  for models using frame or atomic parameters.
-- For known offsets, supply one value in eV per type in model order
-  with `--bias-value`. This leaves input statistics unchanged.
+  It recalculates fitting input statistics specific to the selected
+  task and preserves those shared with other tasks. Recalibration can
+  change energies and forces for models using frame or atomic parameters.
 
 When `atom_ener.npy` supplies observations for a type, their mean
 overrides its frame fit. `change` adds the mean atomic residual to the

@@ -64,6 +64,8 @@ Pass the following keyword arguments to `eval` or `predict` as needed. The model
 | `charge_spin` | `(B, 2)`     | The model takes total charge and spin multiplicity and has no `default_chg_spin` |
 | `spin`        | `(B, N, 3)`  | A spin model requires a magnetic moment in $\mu_B$ per atom                      |
 
+Use `(P,)` to share frame parameters. For atomic parameters, use `(N, Q)` to share a set of rows across frames or `(Q,)` to share one vector across all atoms and frames. Keep the component axis even for a single value, for example `(B, N, 1)`.
+
 Each `charge_spin` row holds `[charge, multiplicity]` for a whole frame. For a [linear combination](../model/interactions/linear.md#check-compatibility), omit a parameter only if the terms that use it share a default. For [compressed DPA4C](../model/representations/dpa4c.md#model-compression) with fixed tables, omit `charge_spin`. If the package can rebuild its tables, group frames by state and pass one state per call.
 
 ### Read the results
@@ -121,7 +123,7 @@ For models with a neighbor limit such as [SE-A](../model/representations/se-e2-a
 | `"vesin"`       | Use Vesin's cell lists through its PyTorch bindings                                                                    |
 | `"nv"`          | Use the CPU or CUDA search provided by `nvalchemi-toolkit-ops`                                                         |
 
-For bounded spin and grid models, leave `nlist_backend` on `"auto"` or set it to `"native"`. Grid models cannot use an external list. [Uni-Mol](../model/representations/unimol.md) uses the complete molecule.
+For bounded spin and grid models, leave `nlist_backend` on `"auto"` or set it to `"native"`. Omit `neighbor_list` for grids and for [Uni-Mol](../model/representations/unimol.md) alone. Uni-Mol uses the complete molecule. In a bounded hybrid with Uni-Mol, only the local components use the external list.
 
 For an ordinary bounded energy model, you can pass a dedicated `ase.neighborlist.NewPrimitiveNeighborList` as `neighbor_list`. Use the model cutoff, `bothways=True` and `self_interaction=False`. Leave `nlist_backend` at its default. Evaluation updates the list's cache and may change its cutoffs and pair options. Keep a separate list for each model instance.
 

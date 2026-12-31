@@ -74,6 +74,11 @@ references and matching task keys. Inspect the resolved settings in
 - `model.shared_dict` stores named components. Referring to `"elements"`
   reuses settings. Referring to `"environment"` or `"energy"` ties
   parameters. Repeating identical JSON objects creates separate networks.
+- A preset beside `model_dict` supplies defaults for the shared descriptor
+  and fitting network, including a descriptor referenced as
+  `"environment:0"` in a hybrid's `list`. A task's own preset applies to
+  its local components. Without a model-wide preset, define shared
+  networks in full in `shared_dict`.
 - The example shares both networks. Each task has its own energy bias.
   The two-component case embedding gives the shared fitting network
   a distinct one-hot input for each task. For a fresh model use the same

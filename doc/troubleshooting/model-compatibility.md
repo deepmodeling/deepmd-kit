@@ -35,17 +35,34 @@ training state. Portable weights and frozen programs alone cannot restore
 a training run. An export that includes model records can support
 fine-tuning when the required weights are present.
 
-For bounded DPA-1 (`dpa1`, `se_atten`, `se_atten_v2`) and `se_e3_tebd`
-descriptors, empty and excluded neighbor slots use a dedicated fixed
-padding representation (a zero type embedding in `concat` mode and the
-padding row in `strip` mode) instead of borrowing atom 0's type. This
-preserves atom-permutation invariance. When reloading an earlier
-`pt_expt` checkpoint for these descriptors (or a hybrid containing one),
-predictions on structures with empty or excluded neighbor slots and
-isolated-atom (`vacuum_ref`) references—where every slot is empty—can
-differ from the earlier implementation. Recheck energies, forces,
-virials and isolated-atom references on representative frames before
-reusing an older checkpoint.
+## Reproduce an earlier prediction
+
+Use the same weights, task, atom order, cell and model inputs as in the
+original calculation. Compare energies, forces and virials on identical
+frames. Include sparse environments and, for models with `vacuum_ref`,
+isolated atoms in their reference states.
+
+In bounded [DPA-1](../model/representations/dpa1.md#neighbor-selection),
+DPA-2's `repinit` and `se_e3_tebd`, vacant neighbor slots can carry the
+type of the first atom in each frame. When normalization gives a vacancy
+a nonzero contribution, changing the first atom's type can change the
+prediction. This affects `concat` and `strip` without smoothing.
+
+For a bounded [hybrid descriptor](../model/representations/hybrid.md)
+with different cutoffs, include a pair whose distance lies between the
+two cutoffs. A `pt_expt` model selects neighbors up to the largest cutoff.
+A neighbor beyond one component's cutoff can still occupy a slot. Its
+type can affect the prediction when the normalized slot contributes.
+New bounded hybrids treat that slot as vacant for the shorter-range
+component and save this rule with the weights. If a development build
+left the rule unspecified, DeePMD-kit uses the `pt_expt` convention.
+Compare predictions with the original build before reusing those weights.
+
+For a portable `.dp` or YAML model, keep the saved neighborhood settings
+with the weights. If the file does not specify a neighborhood, models
+that support a neighbor limit use the stored capacities. Models that
+require all eligible neighbors, such as DPA4 and DPA4C, retain them all.
+The same selection applies when loading the record as a dictionary.
 
 ## Check an exported model
 

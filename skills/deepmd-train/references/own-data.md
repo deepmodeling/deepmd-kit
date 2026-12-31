@@ -114,15 +114,22 @@ DEVICE=cpu dp test -m model.ckpt-4.pt --valid-data trial.json -n 0
 ### With full validation
 
 If you also enabled full validation, inspect `val.log` for steps 2 and 4.
-Compare step 4 with `dp test` using the same frames and precision.
+For this trial, compare step 4 with `dp test` using the same frames and precision.
 Multiply energy RMSE per atom in eV/atom by 1,000 for `E_RMSE` in
 meV/atom or force RMSE in eV/Å by 1,000 for `F_RMSE` in meV/Å.
-Check only quantities with labels. With excluded centers, full validation
-normalizes energy by the contributing atom count while `dp test` uses
-all real atoms. Missing stress references can give
-`nan` in `S` columns. Full validation pools squared residuals over
-valid components before taking the square root. Averaging batch RMSEs
-can change the answer.
+Each reported error uses its own labeled samples. Missing labels do
+not count. A measured zero does. For example, stress errors use periodic
+frames with virial labels and nonzero volume. With none, the `S` columns
+can show `nan`. Full validation pools squared residuals over valid
+components before taking the square root.
+
+Check the energy definition before comparing other runs. Full validation
+divides each energy residual by the contributing atom count. With
+`loss.enable_atom_ener_coeff` enabled, it compares the weighted sum of
+atomic energies against the label even if the energy loss has zero weight.
+`dp test --valid-data` evaluates the ordinary total and uses all real
+atoms for its per-atom error. Nonunit coefficients or excluded centers
+can therefore give different errors on identical frames.
 
 ## Select by the intended observable
 
@@ -140,10 +147,17 @@ The default metric is `E:MAE`. A symmetric virial loss also needs
 Set `full_val_start` to 0 for the first scheduled evaluation. A value
 between 0 and 1 delays evaluation by a fraction of the run, 1 disables
 it and a value above 1 specifies a step. `validation_freq` controls the
-interval independently of `disp_freq`. With `save_best` enabled, retain
-the lowest `max_best_ckpt` results. Check which `best.ckpt` files still
-exist before using a path from `val.log`. Later improvements can remove
-a file named on an earlier line.
+interval independently of `disp_freq`.
+
+With `save_best` enabled, training retains up to `max_best_ckpt` files
+per ranking. In `best.ckpt.<id>-<step>.t-<rank>.pt`, rank 1 has the
+lowest error. On restart, keep the selected files available in
+`validating.save_best_dir`. A change of metric starts
+a separate ranking when it first saves a file. If you switch back
+before then, for example after logging with `save_best` disabled,
+the original ranking continues. Check the paths in `val.log` against
+the files still present. Later improvements can rename or remove a file
+within the same ranking.
 
 ## Start the full run
 

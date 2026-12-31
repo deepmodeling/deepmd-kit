@@ -32,13 +32,15 @@ The least-squares targets differ.
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--mode change` (default) | Fit $C\,\Delta b$ to $E^{\rm ref}-E$ and add $\Delta b$ to $b$. Use this for a trained potential, including analytical or [tabulated](pairtab.md) terms. |
 | `--mode set`              | Fit $C\,b$ to the labels $E^{\rm ref}$ directly. The learned and analytical contributions remain in the resulting prediction.                            |
-| `-b`                      | Set one bias in eV per type in `type_map` order. No dataset is required.                                                                                 |
+| `-b`, `--bias-value`      | Replace the stored biases with the given values in eV, one per type in `type_map` order. No dataset is required.                                         |
 
 Atomic labels in `atom_ener.npy` take precedence for each observed type, even if training omitted the atomic energy loss.
 For those types, `change` adds the mean atomic residual to the existing bias and `set` replaces the bias with the mean atomic label.
 To fit composition offsets alone, use a separate calibration dataset with only frame energies.
 
-When fitting a DP model with `--mode set`, DeePMD-kit also recalculates the normalization of fitting inputs such as `fparam` and `aparam`. If their normalization changes, recheck forces and virials as well as energies.
+With `--bias-value`, supply the final biases even when the mode is `change`. For example, to raise a stored bias of −8 eV by 0.1 eV, supply −7.9 eV for that type.
+
+Only a data fit with `--mode set` recalculates the normalization of fitting inputs such as `fparam` and `aparam`. A selected task keeps the input statistics it shares with other tasks. If normalization changes, recheck forces and virials as well as energies.
 
 For water with only frame energies, the fit determines $b_{\rm O}+2b_{\rm H}$ per molecule. Independent elemental references require independent compositions or known offsets.
 For a model with `vacuum_ref`, changing the bias also changes the isolated-atom energy. Verify any prescribed references after calibration.
