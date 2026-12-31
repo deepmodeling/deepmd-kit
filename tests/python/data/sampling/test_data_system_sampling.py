@@ -124,12 +124,17 @@ def test_decimal_probabilities_at_draw_boundaries(dtype: type) -> None:
     large = np.array([0.6, 0.4], dtype=dtype)
     assert compute_total_numb_batch([6_000_001, 1], large) == 10_000_002
     thirds = np.array([1 / 3, 2 / 3], dtype=dtype)
-    assert compute_total_numb_batch([20_000_000, 40_000_001], thirds) == 60_000_002
+    for weights in (thirds, group_probabilities([1, 2], thirds)):
+        assert compute_total_numb_batch([20_000_000, 40_000_000], weights) == 60_000_000
+        assert compute_total_numb_batch([20_000_000, 40_000_001], weights) == 60_000_002
     below = np.nextafter(dtype(0.93), dtype(0))
     assert compute_total_numb_batch([93, 1], np.array([below, 1 - below])) == 101
     tiny = np.finfo(dtype).eps / 4
     explicit = process_sys_probs(np.array([1, tiny, -1], dtype=dtype), [1, 1, 1])
     assert explicit[1] == tiny
+    np.testing.assert_array_equal(
+        process_sys_probs([*thirds, -1], [1, 1, 1])[:2], thirds
+    )
     predecessor = np.nextafter(dtype(1), dtype(0))
     remainder = process_sys_probs(np.array([predecessor, -1], dtype=dtype), [1, 1])
     assert remainder[1] == 1 - predecessor

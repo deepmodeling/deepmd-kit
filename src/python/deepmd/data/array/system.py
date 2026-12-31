@@ -289,7 +289,7 @@ class DeepmdDataSystem:
             raise ValueError("DeepmdDataSystem progress has different batch sizes")
         try:
             saved_probs = np.array(state.get("sys_probs"), dtype=float, copy=True)
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, OverflowError) as error:
             raise ValueError(
                 "DeepmdDataSystem progress has invalid probabilities"
             ) from error
@@ -309,9 +309,7 @@ class DeepmdDataSystem:
             data._validate_state_dict(data_state)
         # Retain the checkpoint's exact thresholds for selection and rounding
         # the epoch length. NumPy uses the dtype for its probability tolerance.
-        if np.array_equal(saved_probs, self.sys_probs):
-            return np.array(self.sys_probs, copy=True)
-        return saved_probs
+        return saved_probs.astype(self.sys_probs.dtype, copy=False)
 
     def prepare_initial_epoch(self, state: dict[str, Any]) -> None:
         """Use the saved system weights before rounding the epoch length."""

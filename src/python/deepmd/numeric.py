@@ -2,9 +2,6 @@
 """Numeric input types before conversion to a model or interface precision."""
 
 import math
-from numbers import (
-    Real,
-)
 
 import ml_dtypes
 import numpy as np
@@ -24,8 +21,9 @@ def is_real_scalar(value: object) -> bool:
 
 def is_finite_number(value: object) -> bool:
     """Require a finite real coefficient, excluding flags and time intervals."""
-    return (
-        isinstance(value, Real)
-        and not isinstance(value, (bool, np.timedelta64))
-        and math.isfinite(value)
-    )
+    if not is_real_scalar(value):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False

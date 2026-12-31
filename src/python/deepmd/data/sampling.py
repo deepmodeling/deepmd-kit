@@ -23,6 +23,53 @@ from deepmd.numeric import (
 log = logging.getLogger(__name__)
 
 
+def _decimal_distribution(values: np.ndarray) -> np.ndarray | None:
+    """Recover decimal shares only if they form a complete distribution.
+
+    Narrow floats can put 57 / 0.57 just above 100. When decimal shares
+    do not sum to one, keep the supplied ratios, including the binary
+    ratio of rounded thirds.
+    """
+    shares = [Fraction(str(value)) for value in values]
+    if sum(shares) != 1:
+        return None
+    return np.array(shares, dtype=np.float64)
+
+
+def normalized_weights(values: np.ndarray) -> np.ndarray:
+    """Normalize ratios for double-precision calculations and group draws."""
+    if values.dtype.kind == "f" and values.dtype.itemsize < 8:
+        decimal = _decimal_distribution(values)
+        if decimal is not None:
+            return decimal
+    weights = values.astype(np.float64, copy=False)
+    peak = weights.max(initial=0.0)
+    if peak > 1 and peak > np.finfo(np.float64).max / weights.size:
+        weights = weights / peak
+    total = math.fsum(weights)
+    if total <= 0:
+        raise ValueError("Sampler weights must sum to a positive value.")
+    return weights / total
+
+
+def _probability_vector(values: Sequence[float | None]) -> np.ndarray:
+    """Keep the precision of explicit shares when adding unassigned slots."""
+    if isinstance(values, np.ndarray):
+        if values.dtype.kind not in "iuf" or values.ndim != 1:
+            raise ValueError(
+                "Sampling probabilities must be one-dimensional real numbers."
+            )
+        if not np.all(np.isfinite(values)):
+            raise ValueError("Sampling probabilities must be finite.")
+        return values if values.dtype.kind == "f" else values.astype(np.float64)
+    known = [value for value in values if value is not None and value >= 0]
+    dtype = np.asarray(known).dtype
+    return np.array(
+        [-1.0 if value is None or value < 0 else value for value in values],
+        dtype=dtype if dtype.kind == "f" else np.float64,
+    )
+
+
 def process_sys_probs(
     sys_probs: Sequence[float], nbatch: Sequence[int] | np.ndarray
 ) -> np.ndarray:
@@ -32,13 +79,18 @@ def process_sys_probs(
     share the remaining probability in proportion to their batch counts.
     A fully assigned probability vector does not depend on batch counts.
     """
-    probabilities = np.asarray(sys_probs)
-    if not np.issubdtype(probabilities.dtype, np.floating):
-        probabilities = probabilities.astype(np.float64)
-    if probabilities.ndim != 1:
-        raise ValueError("Sampling probabilities must be one-dimensional.")
-    if not np.all(np.isfinite(probabilities)):
-        raise ValueError("Sampling probabilities must be finite.")
+    if not isinstance(sys_probs, np.ndarray) and not all(
+        is_finite_number(value) for value in sys_probs
+    ):
+        raise ValueError("Sampling probabilities must be finite real numbers.")
+    return _fill_probabilities(_probability_vector(sys_probs), nbatch)
+
+
+def _fill_probabilities(
+    probabilities: np.ndarray, nbatch: Sequence[float] | np.ndarray
+) -> np.ndarray:
+    if np.any(probabilities > 1):
+        raise ValueError("The sum of assigned probabilities must not exceed 1.")
     assigned = probabilities >= 0
     assigned_sum = math.fsum(probabilities[assigned])
     precision = float(np.finfo(probabilities.dtype).eps)
@@ -51,7 +103,7 @@ def process_sys_probs(
     # whose reciprocal probability dominates the entire epoch. Check the
     # round-trip decimals only at this boundary, preserving explicit weights.
     if 0 < remaining <= precision and not assigned.all():
-        if sum(Fraction(str(p)) for p in probabilities[assigned]) >= 1:
+        if _decimal_distribution(probabilities[assigned]) is not None:
             remaining = 0.0
     if remaining > 0 and (remaining > tolerance or not assigned.all()):
         sizes = np.asarray(nbatch, dtype=np.float64)
@@ -61,9 +113,8 @@ def process_sys_probs(
             )
         if not np.all(np.isfinite(sizes)) or np.any(sizes < 0):
             raise ValueError("Batch counts must be finite and non-negative.")
-        remaining_size = float(sizes[~assigned].sum())
-        if remaining_size > 0:
-            result[~assigned] = remaining * sizes[~assigned] / remaining_size
+        if sizes[~assigned].any():
+            result[~assigned] = remaining * normalized_weights(sizes[~assigned])
         elif remaining > tolerance:
             raise ValueError(
                 "The remaining probability requires at least one unassigned, "
@@ -140,7 +191,7 @@ def block_probabilities(
     mass = np.asarray(weights, dtype=np.float64)
     if not mass.any():
         raise ValueError("At least one nonempty sampling block needs positive weight.")
-    for (start, end), probability in zip(blocks, mass / mass.sum(), strict=True):
+    for (start, end), probability in zip(blocks, normalized_weights(mass), strict=True):
         sizes_in_block = counts[start:end]
         probabilities[start:end] = sizes_in_block / sizes_in_block.sum() * probability
     return blocks, probabilities
@@ -180,10 +231,12 @@ def system_probabilities(
         sizes = (
             np.ones(nsystems, dtype=np.float64)
             if batch_nframes is None
-            else batch_nframes
+            else np.asarray(batch_nframes)
         )
-        weights = uniform_sampling_weights(sizes)
-        return group_probabilities(weights, [None] * nsystems)
+        if sizes.shape != (nsystems,):
+            raise ValueError("Expected one mean batch size per system.")
+        weights = uniform_sampling_weights(np.where(np.asarray(nbatches) > 0, sizes, 0))
+        return normalized_weights(weights) if weights.any() else weights
     _, probabilities = block_probabilities(auto_prob, nbatches)
     return probabilities
 
@@ -194,22 +247,17 @@ def group_probabilities(
     """Assign group probabilities, sharing any remainder by group size."""
     if len(sizes) != len(probabilities):
         raise ValueError("Group sizes and probabilities must have the same length.")
-    weights = []
     for index, probability in enumerate(probabilities):
         if probability is None:
-            weights.append(-1.0)
             continue
         if not is_finite_number(probability) or probability < 0:
             raise ValueError(
                 f"Data group {index} prob must be finite and non-negative "
                 f"or omitted, got {probability!r}."
             )
-        # Group probabilities are stored as doubles. Preserve the round-trip
-        # decimal of lower-precision inputs before combining them with -1.0.
-        if isinstance(probability, np.floating):
-            probability = float(str(probability))
-        weights.append(probability)
-    resolved = process_sys_probs(weights, sizes)
+    resolved = normalized_weights(
+        _fill_probabilities(_probability_vector(probabilities), sizes)
+    )
     if np.any((np.asarray(sizes) == 0) & (resolved > 0)):
         raise ValueError("A data group with positive probability must contain batches.")
     return resolved
@@ -262,28 +310,15 @@ def compute_total_numb_batch(
     pass counts actual local draws, including copies and short batches.
     """
     supplied = np.asarray(sampler_weights)
-    weights = supplied.astype(np.float64, copy=False)
-    if weights.ndim != 1:
+    if supplied.ndim != 1:
         raise ValueError("Sampler weights must be 1D.")
-    if weights.size == 0:
+    if supplied.size == 0:
         raise ValueError("Sampler weights are empty.")
-    if not np.all(np.isfinite(weights)):
+    if not np.all(np.isfinite(supplied)):
         raise ValueError("Sampler weights must be finite.")
-    if np.any(weights < 0.0):
+    if np.any(supplied < 0.0):
         raise ValueError("Sampler weights must be non-negative.")
-    weight_sum = math.fsum(weights)
-    if weight_sum <= 0.0:
-        raise ValueError("Sampler weights must sum to a positive value.")
-    # A short decimal probability such as 0.57 can straddle an integer draw
-    # boundary after conversion to float32. Recover the round-trip decimals
-    # only when they form a complete distribution. For rounded fractions
-    # such as float32 thirds, normalization must retain the original ratio.
-    if supplied.dtype.kind == "f" and supplied.dtype.itemsize < weights.dtype.itemsize:
-        decimal = supplied.astype(str).astype(np.float64)
-        decimal_sum = math.fsum(decimal)
-        if abs(decimal_sum - 1.0) <= np.finfo(np.float64).eps:
-            weights, weight_sum = decimal, decimal_sum
-    probs = weights / weight_sum
+    probs = normalized_weights(supplied)
     nbatches = np.asarray(numb_batches, dtype=np.float64)
     if nbatches.ndim != 1:
         raise ValueError("Number of batches must be 1D.")

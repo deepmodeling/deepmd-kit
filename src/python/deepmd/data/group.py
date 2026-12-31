@@ -26,6 +26,7 @@ from deepmd.data.sampling import (
     compute_total_numb_batch,
     data_child_seeds,
     group_probabilities,
+    normalized_weights,
 )
 
 if TYPE_CHECKING:
@@ -80,9 +81,9 @@ def bind_batches(
 
 
 def _cumulative_probabilities(probabilities: np.ndarray) -> np.ndarray:
-    """Close the final search interval despite floating-point accumulation."""
+    """Close the final positive interval without assigning mass to trailing zeros."""
     cdf = np.cumsum(probabilities)
-    cdf[-1] = 1.0
+    cdf /= cdf[-1]
     return cdf
 
 
@@ -156,7 +157,7 @@ class GroupedDataSystem:
         """Return global probabilities without duplicating child sampling state."""
         return np.concatenate(
             [
-                probability * np.asarray(child.sys_probs)
+                probability * normalized_weights(np.asarray(child.sys_probs))
                 for child, probability in zip(
                     self.children, self.component_probabilities, strict=True
                 )

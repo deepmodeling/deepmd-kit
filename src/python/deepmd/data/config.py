@@ -111,7 +111,9 @@ def data_group_configs(config: DataConfig) -> list[Mapping[str, Any]]:
         raise ValueError("Every data group must be a dictionary.")
     for index, group in enumerate(groups):
         batch_size = group.get("batch_size", "auto")
-        if not isinstance(batch_size, str):
+        if isinstance(batch_size, str):
+            BatchRule.parse(batch_size)
+        else:
             counts = batch_size if isinstance(batch_size, list) else [batch_size]
             if not counts or not all(map(is_batch_count, counts)):
                 raise ValueError(
