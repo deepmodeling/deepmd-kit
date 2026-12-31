@@ -174,6 +174,24 @@ class ModelEMA:
             t = weight if skip is None else _conditional_weight(param, weight, skip)
             shadow.lerp_(param.detach(), weight=t)
 
+    def averaged_state(
+        self, module: torch.nn.Module, snapshot: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Use one shadow for all names of each parameter in a model state.
+
+        Keep the module's own buffer layout, metadata and alias names. A
+        periodic save already holds a host snapshot of the same shadows.
+        """
+        weights = (
+            self.shadow_params if snapshot is None else snapshot[EMA_MODEL_STATE_KEY]
+        )
+        state = module.state_dict(keep_vars=True)
+        for key, value in state.items():
+            if isinstance(value, torch.Tensor):
+                owner = self._owners.get(value)
+                state[key] = weights[owner] if owner is not None else value.detach()
+        return state
+
     def state_dict(self) -> dict[str, Any]:
         """Serialize EMA state for restart."""
         weights = {}

@@ -22,6 +22,9 @@ from dataclasses import (
     dataclass,
     field,
 )
+from fractions import (
+    Fraction,
+)
 from math import (
     ceil,
 )
@@ -49,9 +52,6 @@ from deepmd.loggers import (
 from deepmd.pretrained import (
     MODEL_SUFFIXES,
 )
-from deepmd.train.progress import (
-    EMA_CHECKPOINT_KEY,
-)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -66,7 +66,6 @@ log = logging.getLogger(__name__)
 __all__ = [
     "BEST_CKPT_PREFIX",
     "EMA_BEST_CKPT_PREFIX",
-    "EMA_CHECKPOINT_KEY",
     "BestCheckpointRecord",
     "BestCheckpointStore",
     "CheckpointStore",
@@ -74,34 +73,23 @@ __all__ = [
     "check_checkpoint_conflicts",
     "check_checkpoint_output",
     "checkpoint_files",
-    "get_ema_checkpoint_prefix",
-    "get_ema_validation_log_path",
+    "ema_path",
     "publish_checkpoint",
     "resolve_keep_ckpt_count",
+    "write_validation_log",
 ]
 
 
 BEST_CKPT_PREFIX = "best.ckpt"
 EMA_BEST_CKPT_PREFIX = "best_ema.ckpt"
 _FILE_ID = r"[0-9a-f]{32}"
+_STEP = r"0|[1-9][0-9]*"
 
 
-def _append_suffix(path_like: str | Path, suffix: str) -> Path:
-    """Append a suffix before the final file suffix when present."""
-    path = Path(path_like)
-    if path.suffix:
-        return path.with_name(f"{path.stem}{suffix}{path.suffix}")
-    return path.with_name(f"{path.name}{suffix}")
-
-
-def get_ema_checkpoint_prefix(save_ckpt: str | Path) -> str:
-    """Derive the EMA checkpoint prefix from the regular checkpoint prefix."""
-    return str(_append_suffix(save_ckpt, "_ema"))
-
-
-def get_ema_validation_log_path(full_val_file: str | Path) -> Path:
-    """Derive the EMA validation log path from the regular validation log path."""
-    return _append_suffix(full_val_file, "_ema")
+def ema_path(path: str | Path) -> Path:
+    """Insert the EMA label before the last suffix of a checkpoint prefix or log."""
+    path = Path(path)
+    return path.with_name(f"{path.stem}_ema{path.suffix}")
 
 
 def _entry_path(path: Path) -> Path:
@@ -110,32 +98,11 @@ def _entry_path(path: Path) -> Path:
 
 
 class CheckpointStore:
-    """Naming, publication and retention of a family of checkpoints.
+    """Publish numbered weights, their stable alias and an optional restart pointer.
 
-    Numbered checkpoints are written as ``<directory>/<name>-<step><suffix>``,
-    where ``<name>`` is the file name of ``prefix`` and ``<directory>`` is
-    ``save_dir`` when given and the directory of ``prefix`` otherwise.
-    Publishing a checkpoint points the prefix-named files at it, so a consumer
-    that only knows the prefix always reaches the newest checkpoint.
-
-    Parameters
-    ----------
-    prefix : str or Path
-        The checkpoint prefix, such as ``model.ckpt``. Its directory receives
-        the prefix-named symlinks, and its file name seeds the numbered files.
-    save_dir : Path, optional
-        Directory holding the numbered checkpoints. Defaults to the directory
-        of ``prefix``.
-    max_keep : int, optional
-        Number of most recent numbered checkpoints to retain. Values below one
-        retain every checkpoint.
-    suffix : str, optional
-        File suffix of a checkpoint, including the leading dot.
-    pointer_file : str or Path, optional
-        File recording the path of the most recently published checkpoint.
-        ``None`` publishes symlinks only, which is what a secondary family of
-        checkpoints, such as the EMA one, requires so that it does not claim
-        the pointer of the primary family.
+    The alias and restart pointer stay beside the prefix. An explicit save
+    directory holds the numbered weights and a private validation directory.
+    A nonpositive retention count leaves every checkpoint in place.
     """
 
     def __init__(
@@ -144,7 +111,6 @@ class CheckpointStore:
         *,
         save_dir: Path | None = None,
         max_keep: int = 5,
-        suffix: str = ".pt",
         pointer_file: str | Path | None = None,
     ) -> None:
         self.prefix = Path(prefix)
@@ -155,79 +121,38 @@ class CheckpointStore:
             else self.prefix.parent
         )
         self.max_keep = int(max_keep)
-        self.suffix = suffix
+        self._numbered_name = re.compile(
+            rf"{re.escape(self.prefix.name)}-({_STEP})\.pt"
+        )
         self.pointer_file = Path(pointer_file) if pointer_file is not None else None
 
     @property
     def alias(self) -> Path:
         """Return the stable name of this checkpoint family."""
-        return self.prefix.with_name(self.prefix.name + self.suffix)
+        return self.prefix.with_name(self.prefix.name + ".pt")
 
     def best_directory(self, override: str | Path | None = None) -> Path:
         """Resolve the validation directory relative to this run's outputs."""
         return Path(override) if override else self._best_directory
 
     def path_for(self, step: int) -> Path:
-        """Return the path of the checkpoint recorded at a step.
-
-        Parameters
-        ----------
-        step : int
-            Training step encoded into the file name.
-
-        Returns
-        -------
-        Path
-            Path of the numbered checkpoint of this store.
-        """
-        return self.directory / f"{self.prefix.name}-{step}{self.suffix}"
+        """Return the numbered checkpoint for a training step."""
+        return self.directory / f"{self.prefix.name}-{step}.pt"
 
     def step_of(self, path: Path) -> int | None:
-        """Return the step encoded in a checkpoint name, or ``None``.
-
-        Only the file name is inspected; see :meth:`holds` for membership of
-        this store.
-
-        Parameters
-        ----------
-        path : Path
-            Candidate checkpoint path.
-
-        Returns
-        -------
-        int or None
-            The step of a numbered checkpoint of this store, or ``None`` when
-            the name does not follow ``<name>-<step><suffix>``.
-        """
-        stem_prefix = f"{self.prefix.name}-"
-        if path.suffix != self.suffix or not path.name.startswith(stem_prefix):
-            return None
-        step_text = path.name[len(stem_prefix) : -len(self.suffix)]
-        if not step_text.isdigit():
-            return None
-        return int(step_text)
+        """Recognize only the ASCII decimal representation emitted by path_for."""
+        match = self._numbered_name.fullmatch(path.name)
+        return int(match[1]) if match else None
 
     def holds(self, path: Path) -> bool:
-        """Whether a path is a numbered checkpoint of this store.
-
-        Parameters
-        ----------
-        path : Path
-            Candidate checkpoint path.
-
-        Returns
-        -------
-        bool
-            ``True`` when the path lies in this store's directory and its name
-            encodes a step.
-        """
+        """Whether the path belongs to the numbered family in this directory."""
         return (
             self.step_of(path) is not None
             and path.parent.resolve() == self.directory.resolve()
         )
 
     def _numbered(self) -> Iterator[tuple[Path, int]]:
-        for path in self.directory.glob(f"*{self.suffix}"):
+        for path in self.directory.glob("*.pt"):
             step = self.step_of(path)
             if step is not None and _is_checkpoint(path):
                 yield path, step
@@ -288,26 +213,25 @@ class BestCheckpointRecord:
             )
 
 
-def _ranked_pattern(prefixes: Sequence[str], suffix: str) -> re.Pattern[str]:
+def _ranked_pattern(prefixes: Sequence[str]) -> re.Pattern[str]:
     """Recognize ranked files, including names without a publication identifier."""
     names = "|".join(map(re.escape, prefixes))
     return re.compile(
         rf"(?:{names})(?:\.(?:(?P<file_id>{_FILE_ID})|[0-9a-f]{{16}}))?"
-        rf"-(?P<step>\d+)\.t-\d+{re.escape(suffix)}"
+        rf"-(?P<step>{_STEP})\.t-[1-9][0-9]*\.pt"
     )
 
 
 class BestCheckpointStore:
     """Manage only the checkpoint files recorded by one validation ranking."""
 
-    def __init__(self, directory: Path, prefix: str, suffix: str = ".pt") -> None:
+    def __init__(self, directory: Path, prefix: str) -> None:
         self.directory = directory
         self.prefix = prefix
-        self.suffix = suffix
 
     def path_for(self, record: BestCheckpointRecord, rank: int) -> Path:
         """Return the name of a particular publication at its current rank."""
-        name = f"{self.prefix}.{record.file_id}-{record.step}.t-{rank}{self.suffix}"
+        name = f"{self.prefix}.{record.file_id}-{record.step}.t-{rank}.pt"
         return self.directory / name
 
     def _ranked_paths(self, records: Sequence[BestCheckpointRecord]) -> dict[str, Path]:
@@ -326,7 +250,7 @@ class BestCheckpointStore:
         steps = {r.file_id: r.step for r in history}
         if len(steps) != len(history):
             raise ValueError("Duplicate publication in validation checkpoint ranking.")
-        pattern = _ranked_pattern([self.prefix], self.suffix)
+        pattern = _ranked_pattern([self.prefix])
         available = {}
         for path in self.directory.iterdir():
             match = pattern.fullmatch(path.name)
@@ -410,7 +334,7 @@ def check_checkpoint_conflicts(
     best_directory: Path | None = None,
 ) -> None:
     """Protect numbered and ranked checkpoints from other training files."""
-    ranked = _ranked_pattern((BEST_CKPT_PREFIX, EMA_BEST_CKPT_PREFIX), ".pt")
+    ranked = _ranked_pattern((BEST_CKPT_PREFIX, EMA_BEST_CKPT_PREFIX))
 
     def reserved(path: Path) -> bool:
         if any(store.holds(path) for store in stores):
@@ -585,6 +509,23 @@ def checkpoint_files(
             store._prune(step, transaction)
 
 
+def write_validation_log(path: Path, text: str, *, append: bool) -> None:
+    """Preserve prior rows if writing or closing a validation log fails."""
+    with _checkpoint_transaction() as transaction:
+        if append and path.is_file():
+            with path.open("a") as stream:
+                # Rollback must truncate the same file even if the log is
+                # rotated between the write and a delayed close error.
+                descriptor = os.dup(stream.fileno())
+                transaction.workspace.callback(os.close, descriptor)
+                size = os.fstat(descriptor).st_size
+                transaction.rollback.callback(os.ftruncate, descriptor, size)
+                stream.write(text)
+        else:
+            transaction.stage(path).write_text(text)
+            transaction.publish()
+
+
 def check_checkpoint_output(source: str, output: str) -> None:
     """Reserve a separate training checkpoint for an edited set of weights."""
     if output.endswith(MODEL_SUFFIXES) and not output.endswith(".pt"):
@@ -630,52 +571,22 @@ def resolve_keep_ckpt_count(
     """
     if ckpt_keep_ratio is None:
         return None
-    total_ckpts = max(1, ceil(num_steps / save_freq)) if save_freq > 0 else 1
-    return max(1, ceil(ckpt_keep_ratio * total_ckpts))
+    total_ckpts = -(-num_steps // save_freq) if save_freq > 0 else 1
+    return max(1, ceil(Fraction(str(ckpt_keep_ratio)) * total_ckpts))
 
 
 def build_checkpoint_stores(
     training_params: Mapping[str, Any],
     *,
     num_steps: int,
-    ema_prefix: str | Path | None = None,
     rank: int = 0,
-    suffix: str = ".pt",
     run_on_chief: Callable[..., None] | None = None,
 ) -> tuple[CheckpointStore, CheckpointStore]:
-    """Build the checkpoint stores of a training run.
+    """Build periodic and EMA stores with a shared directory and separate windows.
 
-    A run keeps two families of checkpoints: the periodic ones, which carry
-    the live weights and the state needed to resume, and the EMA ones, which
-    carry smoothed weights only. They share a directory and differ in prefix,
-    retention and whether they own the pointer file. The restart pointer
-    lives beside the stable name, even when numbered files use a separate
-    directory.
-
-    Parameters
-    ----------
-    training_params : Mapping[str, Any]
-        The normalized ``training`` section. ``save_ckpt``, ``save_dir``,
-        ``save_freq``, ``max_ckpt_keep``, ``ckpt_keep_ratio`` and
-        ``ema_ckpt_keep`` are read from it. When ``ema_ckpt_keep`` is unset,
-        the EMA family inherits ``max_ckpt_keep``.
-    num_steps : int
-        The resolved run length, needed to turn ``ckpt_keep_ratio`` into a
-        keep count.
-    ema_prefix : str or Path, optional
-        Override the EMA checkpoint prefix derived from ``save_ckpt``.
-    rank : int, optional
-        Global rank. Only the chief creates directories. The resolved
-        retention is reported by each node's local chief when available.
-    suffix : str, optional
-        Checkpoint file suffix, including the leading dot.
-    run_on_chief : callable, optional
-        Execute layout preparation on rank zero and synchronize failures.
-
-    Returns
-    -------
-    tuple[CheckpointStore, CheckpointStore]
-        The periodic store and the EMA store.
+    Only the periodic store owns the restart pointer. EMA inherits the
+    periodic retention count unless configured independently. A retention
+    ratio determines the window for both families.
     """
     save_dir = training_params.get("save_dir")
     save_freq = int(training_params.get("save_freq", 1000))
@@ -707,13 +618,11 @@ def build_checkpoint_stores(
         save_dir=directory,
         max_keep=max_keep,
         pointer_file=prefix.parent / "checkpoint",
-        suffix=suffix,
     )
     ema_store = CheckpointStore(
-        get_ema_checkpoint_prefix(prefix) if ema_prefix is None else ema_prefix,
+        ema_path(prefix),
         save_dir=directory,
         max_keep=ema_max_keep,
-        suffix=suffix,
     )
     stores = [store, ema_store] if training_params.get("enable_ema") else [store]
     if run_on_chief is not None:

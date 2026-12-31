@@ -47,19 +47,21 @@ from deepmd.data.progress import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.train.progress import (
+    EMA_CHECKPOINT_KEY,
+)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
 from deepmd.train.progress.sampling import (
     validate_task_rng_checkpoint,
 )
-from deepmd.train.progress.storage import (
-    EMA_CHECKPOINT_KEY,
-)
 from deepmd.train.run import (
     Trainer,
+    TrainStepResult,
 )
 from deepmd.train.tasks import (
+    TrainingTask,
     training_readers,
 )
 from deepmd.train.workflow import (
@@ -306,7 +308,7 @@ def test_hessian_precision_on_restart(
 
 @pytest.mark.parametrize("explicit_best_dir", [False, True])
 def test_best_validation_checkpoint_resumes_training(
-    tmp_path, monkeypatch, explicit_best_dir
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_best_dir: bool
 ) -> None:
     """The real full-validation callback writes a restartable snapshot."""
     monkeypatch.chdir(tmp_path)
@@ -329,8 +331,33 @@ def test_best_validation_checkpoint_resumes_training(
         directory /= Path(config["training"]["save_ckpt"]).name + ".best"
     if explicit_best_dir:
         config["validating"]["save_best_dir"] = str(directory)
-    original = get_trainer(deepcopy(config))
-    expected = _record_training(original)
+
+    def resume_point(trainer: Trainer) -> tuple[list, dict]:
+        # The first step after validation must use the same moments and
+        # live weights even when a separate EMA ranking is also active.
+        update = {}
+        train_step = trainer.train_step
+
+        def capture(task: TrainingTask, step: int) -> TrainStepResult:
+            result = train_step(task, step)
+            if step == 3:
+                assert result.step_applied
+                update["weights"] = deepcopy(trainer._unwrapped.state_dict())
+                update["weights"].pop("_extra_state")
+                update["gradients"] = deepcopy(
+                    [p.grad for p in trainer.wrapper.parameters()]
+                )
+                update["optimizer"] = deepcopy(trainer.optimizer.state_dict()["state"])
+                update["lr"] = result.learning_rate
+                update["ema"] = trainer.model_ema.state_dict()["model"]
+            return result
+
+        trainer.train_step = capture
+        records = _record_training(trainer)
+        assert update
+        return records, update
+
+    expected, update = resume_point(get_trainer(deepcopy(config)))
     if not explicit_best_dir:
         retained = {p: p.read_bytes() for p in directory.glob("*.pt")}
         assert any(p.name.startswith("best_ema") for p in retained)
@@ -346,7 +373,9 @@ def test_best_validation_checkpoint_resumes_training(
     for validator in (restarted.full_validator, restarted.ema_full_validator):
         (record,) = validator.topk_records
         assert record.step == 3
-    _assert_records_equal(expected[3:], _record_training(restarted))
+    actual, resumed = resume_point(restarted)
+    _assert_records_equal(expected[3:], actual)
+    torch.testing.assert_close(resumed, update, rtol=1e-12, atol=1e-12)
 
 
 def test_progress_omission_during_restart_init_and_finetune(

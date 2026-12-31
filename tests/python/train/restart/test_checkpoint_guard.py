@@ -6,6 +6,7 @@ from collections.abc import (
 )
 from contextlib import (
     closing,
+    contextmanager,
 )
 from copy import (
     deepcopy,
@@ -15,6 +16,10 @@ from dataclasses import (
 )
 from pathlib import (
     Path,
+)
+from typing import (
+    Any,
+    TextIO,
 )
 from unittest.mock import (
     patch,
@@ -26,12 +31,12 @@ import torch
 from deepmd.execution.bindings.state import (
     ModelState,
 )
+from deepmd.train.progress import (
+    EMA_CHECKPOINT_KEY,
+)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
     optimizer_parameters,
-)
-from deepmd.train.progress.storage import (
-    EMA_CHECKPOINT_KEY,
 )
 from deepmd.train.reporting.selection import (
     TOPK_RECORDS_INFO_KEY,
@@ -156,6 +161,32 @@ def test_failed_best_write_keeps_previous_ranking(
     tmp_path: Path, trainer: Trainer
 ) -> None:
     validator = trainer.full_validator
+    log = validator.full_val_file
+    log.write_bytes(b"previous run\n")
+    open_file = Path.open
+
+    @contextmanager
+    def fail_on_close(path: Path, *args: Any, **kwargs: Any) -> Iterator[TextIO]:
+        with open_file(path, *args, **kwargs) as stream:
+            yield stream
+        if path.name == log.name:
+            raise OSError("validation log close failed")
+
+    def check_failed_log(step: int, metric: float) -> None:
+        previous_log = log.read_bytes()
+        previous_state = deepcopy(validator.state_store)
+        previous_ranking = list(validator.topk_records)
+        with (
+            patch.object(Path, "open", fail_on_close),
+            pytest.raises(RuntimeError, match="validation log close failed"),
+        ):
+            validate_candidate(trainer, validator, step=step, metric=metric)
+        assert log.read_bytes() == previous_log
+        assert validator.state_store == previous_state
+        assert validator.topk_records == previous_ranking
+
+    check_failed_log(1, 2.0)
+    assert not list(tmp_path.glob("*.pt"))
     old_path = validate_candidate(trainer, validator, step=1, metric=2.0)
     old_bytes = old_path.read_bytes()
     old_state = deepcopy(validator.state_store)
@@ -171,10 +202,12 @@ def test_failed_best_write_keeps_previous_ranking(
     ):
         validate_candidate(trainer, validator, step=2, metric=1.0)
     assert validator.state_store == old_state
+    check_failed_log(2, 1.0)
     assert old_path.read_bytes() == old_bytes
     assert list(tmp_path.glob("*.pt")) == [old_path]
-    retried = validate_candidate(trainer, validator, step=3, metric=1.5)
+    retried = validate_candidate(trainer, validator, step=2, metric=1.0)
     assert retried.is_file()
+    assert log.read_text().count("# saved best checkpoint:") == 2
 
 
 def test_finite_best_checkpoints_store_live_and_averaged_weights(

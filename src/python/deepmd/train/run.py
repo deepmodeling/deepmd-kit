@@ -1086,7 +1086,7 @@ class Trainer:
         def prepare_live(state: dict[str, Any]) -> Callable[[Path], None]:
             self.ensure_finite_gradients_for_checkpoint()
             return partial(
-                self.checkpoints.write,
+                self.checkpoints.write_restart_checkpoint,
                 step=display_step,
                 data_progress=self._collect_data_progress(),
                 validation_state=state,
@@ -1094,7 +1094,7 @@ class Trainer:
 
         def prepare_ema(state: dict[str, Any]) -> Callable[[Path], None]:
             self.ensure_finite_gradients_for_checkpoint()
-            return partial(self.checkpoints.write_ema, step=display_step)
+            return partial(self.checkpoints.write_ema_weights, step=display_step)
 
         # A restartable snapshot records both validation rankings for this step.
         for validator, prepare in (

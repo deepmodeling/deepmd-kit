@@ -105,14 +105,10 @@ def _check_publication(trainer: Trainer, path: Path, boundary: str) -> None:
         (record,) = validator.state_store[TOPK_RECORDS_INFO_KEY]
         dist.all_gather_object(file_ids, record["file_id"])
         assert len(set(file_ids)) == 1
-    expected_calls = 2 if boundary == "regular" else 1
-    if rank != 0:
-        if not trainer.sharding.enabled:
-            expected_calls = 0
-        elif boundary == "regular":
-            # All ranks own a complete EMA replica under ZeRO-1.
-            expected_calls = 1
-    assert collect.call_count == expected_calls
+    # Every rank participates in a sharded restart save. EMA weights
+    # are complete on the chief and require no model or optimizer gather.
+    expected = not ema and (rank == 0 or trainer.sharding.enabled)
+    assert collect.call_count == int(expected)
     if boundary != "regular":
         # A tie at a later step cannot displace the earlier model.
         with patch.object(

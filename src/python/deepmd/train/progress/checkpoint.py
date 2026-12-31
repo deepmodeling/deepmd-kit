@@ -711,9 +711,7 @@ class CheckpointWriter:
         default_factory=dict
     )
 
-    def collect(
-        self, *, include_optimizer: bool
-    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    def collect(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """Assemble the model and optimizer on the chief from all shards."""
         if self.sharding.shards_parameters:
             from torch.distributed.checkpoint.state_dict import (
@@ -724,8 +722,6 @@ class CheckpointWriter:
 
             options = StateDictOptions(full_state_dict=True, cpu_offload=True)
             model = get_model_state_dict(self.wrapper, options=options)
-            if not include_optimizer:
-                return model, None
             # With no moments to shard, the distributed serializer would
             # perform a dummy update even if no gradients were observed.
             if not self.optimizer.state:
@@ -734,8 +730,6 @@ class CheckpointWriter:
                 self.wrapper, self.optimizer, options=options
             )
         model = self.wrapper.state_dict()
-        if not include_optimizer:
-            return model, None
         if self.sharding.shards_only_optimizer_state:
             from deepmd.train.update.zero import (
                 collect_optimizer_state,
@@ -744,70 +738,74 @@ class CheckpointWriter:
             return model, collect_optimizer_state(self.optimizer)
         return model, self.optimizer.state_dict()
 
-    def _save(
+    def _write(
         self,
         path: Path,
         step: int,
         model: dict[str, Any],
-        optimizer: dict[str, Any] | None,
         *,
-        data_progress: dict[str, Any] | None = None,
+        progress: dict[str, Any] | None = None,
         validation_state: dict[str, Any] | None = None,
     ) -> None:
         import torch
 
-        if self.rank != 0:
-            return
         model["_extra_state"]["train_infos"] = {
             **self.wrapper.train_infos,
             **(validation_state or {}),
             "step": step,
         }
-        state: dict[str, Any] = {"model": model}
-        if optimizer is not None:
-            state["optimizer"] = optimizer
-            state["optimizer_parameters"] = self.parameters
-            if self.amp.scaler is not None:
-                state["grad_scaler"] = self.amp.scaler.state_dict()
-            if self.scheduler.last_epoch != step:
-                state["scheduler_step"] = self.scheduler.last_epoch
-            state[DATA_PROGRESS_CHECKPOINT_KEY] = data_progress
-            if self.training_metrics is not None:
-                window = self.training_metrics.state_dict()
-                if window:
-                    state["training_metrics"] = window
-            if self.validation_readers:
-                state["validation_progress"] = {
-                    key: (params, reader.state_dict())
-                    for key, (params, reader) in self.validation_readers.items()
-                }
-            if self.ema is not None:
-                state[EMA_CHECKPOINT_KEY] = self.ema.state_dict()
         path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(state, path)
+        torch.save({"model": model, **(progress or {})}, path)
 
-    def write(
+    def write_restart_checkpoint(
         self,
         path: Path,
         *,
         step: int,
         data_progress: dict[str, Any],
-        validation_state: dict[str, Any],
+        validation_state: dict[str, Any] | None = None,
+        snapshot: tuple[dict[str, Any], dict[str, Any]] | None = None,
+        ema_path: Path | None = None,
     ) -> None:
-        """Write a restartable checkpoint selected by validation."""
-        self._save(
-            path,
-            step,
-            *self.collect(include_optimizer=True),
-            data_progress=data_progress,
-            validation_state=validation_state,
+        """Write the restart state and reuse its averaged weights for a periodic save."""
+        model, optimizer = snapshot or self.collect()
+        if self.rank != 0:
+            return
+        progress = {
+            "optimizer": optimizer,
+            "optimizer_parameters": self.parameters,
+            DATA_PROGRESS_CHECKPOINT_KEY: data_progress,
+        }
+        if self.amp.scaler is not None:
+            progress["grad_scaler"] = self.amp.scaler.state_dict()
+        if self.scheduler.last_epoch != step:
+            progress["scheduler_step"] = self.scheduler.last_epoch
+        if self.training_metrics is not None:
+            window = self.training_metrics.state_dict()
+            if window:
+                progress["training_metrics"] = window
+        if self.validation_readers:
+            progress["validation_progress"] = {
+                key: (params, reader.state_dict())
+                for key, (params, reader) in self.validation_readers.items()
+            }
+        if self.ema is not None:
+            progress[EMA_CHECKPOINT_KEY] = self.ema.state_dict()
+        self._write(
+            path, step, model, progress=progress, validation_state=validation_state
         )
+        if ema_path is not None:
+            self.write_ema_weights(
+                ema_path, step=step, snapshot=progress[EMA_CHECKPOINT_KEY]
+            )
 
-    def write_ema(self, path: Path, *, step: int) -> None:
-        """Write replicated EMA weights without a restart payload."""
+    def write_ema_weights(
+        self, path: Path, *, step: int, snapshot: dict[str, Any] | None = None
+    ) -> None:
+        """Write replicated EMA weights without mutating the live model."""
         assert self.ema is not None
-        with self.ema.apply_shadow():
-            self._save(path, step, *self.collect(include_optimizer=False))
+        model = self.ema.averaged_state(self.wrapper, snapshot)
+        self._write(path, step, model)
 
     def publish(
         self,
@@ -820,15 +818,18 @@ class CheckpointWriter:
         """Publish a periodic live checkpoint and its optional EMA snapshot."""
         # Sharded collection is collective. Replicated models require a
         # snapshot only on the writer, inside the publication transaction.
-        states = self.collect(include_optimizer=True) if self.sharding.enabled else None
+        states = self.collect() if self.sharding.enabled else None
 
         def save() -> None:
             stores = [store] if self.ema is None else [store, ema_store]
             with checkpoint_files(stores, step) as files:
-                snapshot = states or self.collect(include_optimizer=True)
-                self._save(files[0], step, *snapshot, data_progress=data_progress)
-                if self.ema is not None:
-                    self.write_ema(files[1], step=step)
+                self.write_restart_checkpoint(
+                    files[0],
+                    step=step,
+                    data_progress=data_progress,
+                    snapshot=states,
+                    ema_path=files[1] if self.ema is not None else None,
+                )
             log.info("Saved model to %s", store.path_for(step))
 
         run_on_chief(save, operation="checkpoint publication")

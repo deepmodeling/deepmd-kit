@@ -58,7 +58,7 @@ from deepmd.train.loss.ener import (
 from deepmd.train.progress.storage import (
     BEST_CKPT_PREFIX,
     EMA_BEST_CKPT_PREFIX,
-    get_ema_validation_log_path,
+    ema_path,
 )
 from deepmd.train.reporting.selection import (
     FullValidator,
@@ -317,16 +317,17 @@ def build_full_validators(
             rank=rank,
             restart_training=restart_training,
             checkpoint_dir=checkpoint_dir,
-            full_val_file=get_ema_validation_log_path(log_file)
-            if averaged
-            else log_file,
+            full_val_file=ema_path(log_file) if averaged else log_file,
             best_checkpoint_prefix=(
                 EMA_BEST_CKPT_PREFIX if averaged else BEST_CKPT_PREFIX
             ),
             emit_best_save_log=not averaged,
             stage=_DistributedStage if distributed else ValidationStage,
             collective_checkpoint=(
-                distributed and sharding is not None and sharding.enabled
+                distributed
+                and not averaged
+                and sharding is not None
+                and sharding.enabled
             ),
         )
 

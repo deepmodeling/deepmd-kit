@@ -117,6 +117,10 @@ def test_multitask_shared_parameters_and_checkpoint() -> None:
         torch.testing.assert_close(ema.shadow_params[name], expected[name])
     state = ema.state_dict()
     assert state["model"]["left.weight"] is state["model"]["right.weight"]
+    for snapshot in (None, state):
+        averaged = ema.averaged_state(torch.nn.ModuleDict(models), snapshot)
+        assert averaged["left.weight"] is averaged["right.weight"]
+        torch.testing.assert_close(averaged, expected)
     # Separate copies from an archive must still describe one shared tensor.
     state["model"]["right.weight"] = state["model"]["left.weight"].clone()
     ids = {name: id(tensor) for name, tensor in ema.shadow_params.items()}

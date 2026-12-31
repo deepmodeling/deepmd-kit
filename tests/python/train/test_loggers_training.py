@@ -285,7 +285,6 @@ def test_node_summary_does_not_take_checkpoint_ownership(
             "save_freq": 5,
         },
         num_steps=schedule.num_steps,
-        ema_prefix=tmp_path / "model.ema",
         rank=2,
     )
 

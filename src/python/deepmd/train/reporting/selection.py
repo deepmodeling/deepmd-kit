@@ -42,6 +42,7 @@ from deepmd.train.progress.storage import (
     BEST_CKPT_PREFIX,
     BestCheckpointRecord,
     BestCheckpointStore,
+    write_validation_log,
 )
 
 if TYPE_CHECKING:
@@ -223,7 +224,6 @@ class FullValidator:
         collective_checkpoint: bool = False,
         checkpoint_dir: Path | None = None,
         best_checkpoint_prefix: str = BEST_CKPT_PREFIX,
-        best_checkpoint_suffix: str = ".pt",
         emit_best_save_log: bool = True,
         profile: FullValidationMetricProfile = ENERGY_FULL_VALIDATION_PROFILE,
     ) -> None:
@@ -251,12 +251,11 @@ class FullValidator:
         self.store = BestCheckpointStore(
             Path(checkpoint_dir) if checkpoint_dir is not None else Path("."),
             best_checkpoint_prefix,
-            best_checkpoint_suffix,
         )
         self.full_val_file = Path(full_val_file)
         self.start_step = start_step
         self.step_column_width = max(len("step"), len(str(num_steps)))
-        self._write_mode = "a" if restart_training else "w"
+        self._append = restart_training
         columns = profile.columns(self.metric_name, symm_virial=symm_virial)
         self._selected = next(c for c in columns if c.key == self.metric_key)
         self._columns = []
@@ -318,16 +317,13 @@ class FullValidator:
                 return result
 
             proposed = self._ranking_state(selection.records)
-            result = self._save_selected_checkpoint(
+            return self._save_selected_checkpoint(
                 selection.path,
                 result=result,
                 validation_state=proposed,
                 records=selection.records,
                 prepare_checkpoint=prepare_checkpoint,
             )
-            self.topk_records = selection.records
-            self.state_store.update(proposed)
-            return result
 
     def _save_selected_checkpoint(
         self,
@@ -348,13 +344,22 @@ class FullValidator:
         ):
             if self.rank == 0 or self.collective_checkpoint:
                 write(staged)
+        score = None
         with self.stage("while publishing the best checkpoint"):
             if result is not None:
                 with self.store.publish(
                     staged, self.topk_records, records
                 ) as destination:
                     result = replace(result, saved_best_path=str(destination))
-                    self._log_result(result)
+                    score = self._log_result(result)
+        self.topk_records = records
+        self.state_store.update(validation_state)
+        if self.emit_best_save_log:
+            with self.stage("while announcing the published checkpoint"):
+                if result is not None:
+                    log.info(
+                        "Saved best model to %s with %s", result.saved_best_path, score
+                    )
         return result
 
     def _evaluate(self, display_step: int) -> FullValidationResult:
@@ -440,8 +445,8 @@ class FullValidator:
         records.sort()
         return records
 
-    def _log_result(self, result: FullValidationResult) -> None:
-        """Append one validation entry and announce successfully saved models."""
+    def _log_result(self, result: FullValidationResult) -> str | None:
+        """Write one validation entry and return the score of a saved candidate."""
         line = VAL_LOG_DATA_PREFIX + f"{result.display_step:^{self.step_column_width}d}"
         for column, width in self._columns:
             value = result.metrics.get(column.key, float("nan")) * column.scale
@@ -457,11 +462,9 @@ class FullValidator:
                 f"{format_metric_number_for_log(value)} {metric.unit}"
             )
             line += f"# saved best checkpoint: {result.saved_best_path} ({score})\n"
-        if self._header:
-            self.full_val_file.parent.mkdir(parents=True, exist_ok=True)
-        with self.full_val_file.open(self._write_mode, buffering=1) as fout:
-            fout.write(self._header + line)
+        write_validation_log(
+            self.full_val_file, self._header + line, append=self._append
+        )
         self._header = ""
-        self._write_mode = "a"
-        if score is not None and self.emit_best_save_log:
-            log.info("Saved best model to %s with %s", result.saved_best_path, score)
+        self._append = True
+        return score

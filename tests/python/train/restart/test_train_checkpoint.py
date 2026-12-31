@@ -82,9 +82,7 @@ def test_checkpoint_layout_preserves_directories(
     monkeypatch.chdir(tmp_path)
     sentinel = _write(Path(conflict) / "keep.txt")
     with pytest.raises(IsADirectoryError, match=conflict):
-        stores = build_checkpoint_stores(
-            {"enable_ema": True}, num_steps=2, ema_prefix="model_ema.ckpt"
-        )
+        stores = build_checkpoint_stores({"enable_ema": True}, num_steps=2)
         with checkpoint_files(stores, 2):
             pytest.fail("A conflicting layout reached the checkpoint writer")
     assert sentinel.is_file()
@@ -96,9 +94,7 @@ def test_checkpoint_layout_rejects_pointer_as_directory(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ValueError, match="checkpoint"):
-        build_checkpoint_stores(
-            {"save_dir": "checkpoint"}, num_steps=1, ema_prefix="model_ema.ckpt"
-        )
+        build_checkpoint_stores({"save_dir": "checkpoint"}, num_steps=1)
     assert not Path("checkpoint").exists()
 
 
@@ -106,9 +102,7 @@ def test_repeated_checkpoint_publication_rolls_back_both_families(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    stores = build_checkpoint_stores(
-        {"enable_ema": True}, num_steps=1, ema_prefix="model_ema.ckpt"
-    )
+    stores = build_checkpoint_stores({"enable_ema": True}, num_steps=1)
     if os.name != "nt":
         stores[0].alias.symlink_to("missing")
 
@@ -181,7 +175,13 @@ def test_prune_drops_checkpoints_left_by_a_longer_run(tmp_path: Path) -> None:
 def test_prune_ignores_foreign_names_and_symlinks(tmp_path: Path) -> None:
     store = CheckpointStore(tmp_path / "model.ckpt", max_keep=1)
     other = _write(tmp_path / "best.ckpt-5.pt")
-    unnumbered = _write(tmp_path / "model.ckpt-final.pt")
+    unnumbered = [
+        _write(tmp_path / f"model.ckpt-{number}.pt")
+        for number in ("final", "02", "\uff12", "\u0662", "\u00b2")
+    ]
+    assert store.latest() == (None, 0)
+    assert all(not store.holds(path) for path in unnumbered)
+    _write(store.path_for(0))
     foreign = _write(store.path_for(4) / "keep.txt")
     link = store.path_for(900)
     if os.name != "nt":
@@ -193,7 +193,8 @@ def test_prune_ignores_foreign_names_and_symlinks(tmp_path: Path) -> None:
     if os.name != "nt":
         assert link.is_symlink() and link.resolve() == other
     assert other.read_text() == other.name
-    assert unnumbered.exists()
+    assert all(path.read_text() == path.name for path in unnumbered)
+    assert not store.path_for(0).exists()
     assert foreign.exists()
     assert store.latest() == (current, 2)
     _assert_prefix_alias(tmp_path / "model.ckpt.pt", current, "model.ckpt-2.pt")
@@ -215,6 +216,9 @@ def test_retention_ratio_maps_to_a_window_count() -> None:
     assert resolve_keep_ckpt_count(None, 1000, 10) is None
     # 1000 / 10 = 100 periodic checkpoints; 40% keeps the most recent 40.
     assert resolve_keep_ckpt_count(0.4, 1000, 10) == 40
+    # The final off-interval save completes exactly 100 checkpoints.
+    assert resolve_keep_ckpt_count(0.07, 999, 10) == 7
+    assert resolve_keep_ckpt_count(0.070001, 999, 10) == 8
     # 4 periodic checkpoints; ceil(0.4 * 4) = ceil(1.6) = 2.
     assert resolve_keep_ckpt_count(0.4, 4, 1) == 2
     # A save frequency above the run length yields a single, final checkpoint.
@@ -238,7 +242,6 @@ def test_built_stores_share_a_directory_and_split_the_pointer(
             "ckpt_keep_ratio": 0.5,
         },
         num_steps=8,
-        ema_prefix="run/model_ema.ckpt",
     )
 
     # 4 periodic checkpoints; ceil(0.5 * 4) = 2 for both families.
@@ -271,7 +274,6 @@ def test_ema_retention(
     store, ema_store = build_checkpoint_stores(
         {"max_ckpt_keep": 7, "ema_ckpt_keep": ema_keep},
         num_steps=10,
-        ema_prefix="model_ema.ckpt",
     )
     assert store.max_keep == 7
     assert ema_store.max_keep == (7 if ema_keep is None else ema_keep)
@@ -313,7 +315,6 @@ def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
             rank=0,
             restart_training=True,
             checkpoint_dir=tmp_path,
-            best_checkpoint_suffix=".pt",
         )
         validator.restore()
         return validator
