@@ -609,5 +609,6 @@ class TestDpa2GraphLower:
         # Flat parameters already address all nodes, including ghosts.
         torch.testing.assert_close(energy(base[None]), expected)
         torch.testing.assert_close(energy(base[None, :owned]), expected)
-        with pytest.raises((RuntimeError, ValueError)):
-            energy(base[:owned])
+        for short in (base[:1], base[:owned], base.expand(-1, 2)):
+            with pytest.raises(ValueError, match="aparam"):
+                energy(short)

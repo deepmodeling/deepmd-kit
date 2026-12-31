@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import math
 from abc import (
     abstractmethod,
 )
@@ -753,11 +754,19 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         dtype = get_xp_precision(xp, self.precision)
 
         def normalize(
-            values: Array, avg: Array, inv_std: Array, shape: tuple[int, ...]
+            name: str,
+            values: Array,
+            avg: Array,
+            inv_std: Array,
+            shape: tuple[int, ...],
         ) -> Array:
             # Conditions can be integers, and a portable head can hold NumPy
             # statistics while the descriptor belongs to a different backend.
             values = xp_asarray_nodetach(xp, values, dtype=dtype, device=device)
+            if math.prod(values.shape) != math.prod(shape):
+                raise ValueError(
+                    f"Expected input {name} compatible with {shape}, got {values.shape}."
+                )
             mean = xp.asarray(avg, dtype=dtype, device=device)
             scale = xp.asarray(inv_std, dtype=dtype, device=device)
             return (xp.reshape(values, shape) - mean) * scale
@@ -773,6 +782,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
                     )
                 frames = 1
             rows = normalize(
+                "fparam",
                 fparam,
                 self.fparam_avg,
                 self.fparam_inv_std,
@@ -784,6 +794,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
                 raise ValueError("Missing aparam for the conditioned fitting network.")
             columns.append(
                 normalize(
+                    "aparam",
                     aparam,
                     self.aparam_avg,
                     self.aparam_inv_std,
@@ -1280,11 +1291,12 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             Each output has shape (N, *shape) on the flat node axis.
         """
         xp = array_api_compat.array_namespace(descriptor, atype)
-        if aparam is not None and aparam.ndim != 2:
-            raise ValueError(
-                "graph-route aparam must be flat (N, nda) on the node axis; "
-                f"got a rank-{aparam.ndim} array of shape {aparam.shape}"
-            )
+        if aparam is not None and self.numb_aparam:
+            expected = (descriptor.shape[0], self.numb_aparam)
+            if aparam.shape != expected:
+                raise ValueError(
+                    f"Expected graph aparam with shape {expected}, got {aparam.shape}."
+                )
         # Graph features can retain the descriptor precision independently
         # of the interface precision. Project both predictions and embeddings
         # with the same network inputs, including the isolated-atom reference.
