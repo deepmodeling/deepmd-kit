@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "model/VirtualSpinModel.h"
 
-#include "execution/halo.h"
 #include "graph/ranked.h"
 #include "host/batch.h"
 #include "host/frame.h"
@@ -52,31 +51,12 @@ EnergyOutputs VirtualSpinModel::run_graph(
 template <typename T>
 void VirtualSpinModel::compute_external(FrameResults<T> output,
                                         const FrameInputs<T>& input,
-                                        int nghost,
-                                        const InputNlist& list,
-                                        int ago) {
-  const auto& program = session_.program;
-  const auto& device = session_.device;
-  const bool exchange = session_.host_exchange(list);
-  ExternalFrame<T> frame(input.coord, input.atype, input.aparam, nghost,
-                         program.ntypes, session_.daparam, exchange);
-  Communication comm;
-  prepare_domain(exchange ? list.world : nullptr, frame.finite, false, [&] {
-    if (exchange) {
-      session_.check_exchange(list);
-      comm.prepare(list, frame.owned, frame.ghosts, &frame.selected, nghost);
-    }
-    topology_.prepare(frame, list, nghost, ago, program, device, exchange);
-  });
-  if (!frame.total && !exchange) {
-    check_fparam_size(input.fparam, session_.default_fparam, session_.dfparam);
-    return FrameOutputs::zero(input.atype.size(), output);
-  }
+                                        ExternalDomain<T>& domain) {
+  auto& frame = domain.frame;
   const auto values = run_graph(
-      frame, frame.total, frame.original, topology_.index, topology_.images,
-      topology_.owners, input, frame.aparam, comm.inputs(), nullptr);
-  const FrameOutputs outputs{values, frame.owned, frame.total};
-  outputs.copy({frame.original, input.atype.size()}, output);
+      frame, domain.nodes, frame.original, topology_.index, topology_.images,
+      topology_.owners, input, frame.aparam, domain.exchange.inputs(), nullptr);
+  domain.copy(values, output);
 }
 
 template <typename T>

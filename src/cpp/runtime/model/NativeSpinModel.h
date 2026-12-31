@@ -67,9 +67,7 @@ class NativeSpinModel final : public SpinModel<NativeSpinModel> {
   template <typename T>
   void compute_external(FrameResults<T> output,
                         const FrameInputs<T>& input,
-                        int nghost,
-                        const InputNlist& list,
-                        int ago);
+                        ExternalDomain<T>& domain);
 
   template <typename T>
   void compute_frame(FrameResults<T> output, const FrameInputs<T>& input);

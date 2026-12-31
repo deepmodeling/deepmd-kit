@@ -103,43 +103,20 @@ void PotentialModel::compute_external(FrameResults<T> output,
                                       int ago) {
   const auto& [coord, atype, box, fparam, aparam, charge_spin, spin] = input;
   const auto& program = session_.program;
-  check_inputs(input, output, 1);
   const auto& device = session_.device;
-  check_frame_box(box.size());
-  const bool multi_rank = list.nprocs > 1;
-  const bool bounded = program.bounded;
-  const bool exchange = session_.host_exchange(list);
-  const void* const world = multi_rank ? list.world : nullptr;
-  const bool collective =
-      exchange ||
-      (multi_rank && (canonical_graph_requires_halo() || program.long_range));
-  ExternalFrame<T> frame(coord, atype, aparam, nghost, program.ntypes,
-                         session_.daparam, collective);
-  const int nloc = frame.owned;
-  // A ranked graph keeps image rows for the host's reverse communication.
-  // Messages on a single domain read owner features at those images.
-  const bool fold = !bounded && !multi_rank;
   const std::vector<double> long_range_box(box.begin(), box.end());
-  check_frame_domain(long_range_box, frame.types, frame.ghosts, list.nprocs);
-  Communication comm;
-  std::optional<HaloTensors> halo;
-  prepare_domain(
-      collective ? world : nullptr, frame.finite,
-      exchange && !bounded && !frame.total, [&] {
-        if (exchange) {
-          session_.check_exchange(list);
-          comm.prepare(list, nloc, frame.ghosts, &frame.selected, nghost);
-        } else if (canonical_graph_requires_halo() && multi_rank &&
-                   frame.total) {
-          halo = halo_tensors(list, frame.selected, nloc, nghost, device);
-        }
-        topology_.prepare(frame, list, nghost, ago, program, device, exchange);
-      });
-  if (!frame.total && !exchange) {
-    check_fparam_size(fparam, session_.default_fparam, session_.dfparam);
+  ExternalDomain domain(session_, topology_, input, list, nghost, ago,
+                        [&](const auto& domain_frame) {
+                          check_inputs(input, output, 1);
+                          check_frame_domain(long_range_box, domain_frame.types,
+                                             domain_frame.ghosts, list.nprocs);
+                        });
+  auto& frame = domain.frame;
+  const int nloc = frame.owned;
+  if (domain.empty()) {
     // Long-range collectives include empty domains.
-    if (program.long_range && multi_rank) {
-      CanonicalInputs::join(session_, world,
+    if (program.long_range && domain.world) {
+      CanonicalInputs::join(session_, domain.world,
                             session_.condition_tensor(charge_spin),
                             long_range_box, host_tally(output.atomic.virial));
       // No host output copy follows the collective on an empty domain.
@@ -154,21 +131,22 @@ void PotentialModel::compute_external(FrameResults<T> output,
   const auto dtype = program.coord_dtype();
   const auto fparam_tensor = make_fparam_tensor(
       fparam, session_.default_fparam, session_.dfparam, device, dtype);
-  const int count = fold ? nloc : frame.total;
+  const int count = domain.nodes;
   const auto aparam_tensor = make_aparam_tensor(
       frame.aparam, nloc, count, session_.daparam, device, dtype);
   const auto condition = session_.condition_tensor(charge_spin);
-  const auto positions = bounded || device_compact || program.long_range
+  const auto positions = program.bounded || device_compact || program.long_range
                              ? cartesian_tensor(frame.coord, device)
                              : at::Tensor();
   const auto node_coord =
       program.long_range ? positions.narrow(0, 0, count) : at::Tensor();
   const auto evaluate = [&](const auto& graph) {
     return run_model_graph(graph, {{}, fparam_tensor, aparam_tensor, condition},
-                           node_coord, long_range_box, comm.inputs());
+                           node_coord, long_range_box,
+                           domain.exchange.inputs());
   };
   EnergyOutputs values;
-  if (bounded) {
+  if (program.bounded) {
     const RankedGraph ranked{program, session_.pair_exclude_table};
     auto graph =
         ranked.assemble(topology_.index, topology_.images, positions,
@@ -178,7 +156,7 @@ void PotentialModel::compute_external(FrameResults<T> output,
   } else {
     const HostGraph model{
         program, session_.pair_exclude_host,
-        exchange || program.needs_source_csr(output.atomic.virial)};
+        domain.separate || program.needs_source_csr(output.atomic.virial)};
     const auto assemble_host = [&]() {
       return model.assemble(topology_.host, frame.coord, frame.types,
                             topology_.nodes, topology_.local);
@@ -196,8 +174,8 @@ void PotentialModel::compute_external(FrameResults<T> output,
       const CanonicalInputs inputs{
           compact,
           condition,
-          world,
-          halo ? &*halo : nullptr,
+          domain.world,
+          domain.exchange.halo(),
           {},
           node_coord,
           program.long_range ? cell_tensor(long_range_box) : at::Tensor()};
@@ -207,8 +185,7 @@ void PotentialModel::compute_external(FrameResults<T> output,
     }
   }
 
-  const FrameOutputs outputs{values, nloc, count, multi_rank && !bounded};
-  outputs.copy({frame.original, atype.size()}, output);
+  domain.copy(values, output);
 }
 
 template <typename T>
@@ -425,68 +402,70 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
         "neighbor list for a model with bounded neighborhoods.");
   }
   constexpr bool edge_fp32 = std::is_same_v<EDGE_TYPE, float>;
-  if (edge_fp32 != program.edge_fp32) {
-    throw deepmd::deepmd_exception(
-        "compute_edges_gpu: edge-vector pointer precision does not match the "
-        "graph_edge_dtype recorded by the .pt2 artifact.");
-  }
   // ``nall_nodes`` is the graph node count: ``nloc`` folds ghosts onto local
   // owners (single domain, minimum image); ``nall_nodes > nloc`` keeps the
   // extended (local + ghost) node set so a domain-decomposed run operates on
-  // per-extended forces. A non-message-passing graph then reverse-communicates
-  // ghost forces to their owners (the caller's responsibility); a
-  // message-passing model instead exchanges ghost features across ranks inside
-  // the forward pass, which requires ``comm_nlist`` and the with-comm artifact.
-  if (nloc < 0 || nedge < 0 || nall_nodes < 0 ||
-      (nall_nodes > 0 && nall_nodes < nloc)) {
-    throw deepmd::deepmd_exception(
-        "compute_edges_gpu received nloc=" + std::to_string(nloc) +
-        ", nall_nodes=" + std::to_string(nall_nodes) +
-        ", nedge=" + std::to_string(nedge) +
-        ". Expected nloc >= 0, nedge >= 0, and nall_nodes == 0 or "
-        "nall_nodes >= nloc.");
-  }
+  // per-extended forces. The caller returns ghost force and atomic virial
+  // contributions once. Message passing additionally exchanges intermediate
+  // features and their adjoints through the program bound to comm_nlist.
   const int nnode = (nall_nodes > 0) ? nall_nodes : nloc;
-  if (!nnode && nedge > 0) {
-    throw deepmd::deepmd_exception("compute_edges_gpu received nedge=" +
-                                   std::to_string(nedge) + " with zero nodes.");
-  }
   const bool extended = nnode != nloc;
-  if (program.long_range && (extended || comm_nlist != nullptr)) {
-    throw deepmd::deepmd_exception(
-        "Long-range device-edge inference requires a complete non-periodic "
-        "system on one rank with nall_nodes == nloc and no comm_nlist. "
-        "For periodic systems, provide a host neighbor list and cell. "
-        "For multiple ranks, use a compact canonical archive.");
-  }
   const bool exchange = session_.device_exchange(comm_nlist, extended);
-  session_.check_parameters(fparam.size(), aparam.size());
-  const auto require = [](const void* pointer, const char* name) {
-    if (!pointer) {
+  const auto validate = [&] {
+    if (edge_fp32 != program.edge_fp32) {
       throw deepmd::deepmd_exception(
-          std::string("compute_edges_gpu requires ") + name + ".");
+          "compute_edges_gpu: edge-vector pointer precision does not match the "
+          "graph_edge_dtype recorded by the .pt2 artifact.");
     }
-  };
-  if (nnode > 0) {
-    require(d_atype, "d_atype");
-    require(d_force, "d_force");
-    if (nloc > 0) {
-      require(d_atom_energy, "d_atom_energy");
-      if (program.long_range) {
-        require(d_coord, "d_coord");
+    if (nloc < 0 || nedge < 0 || nall_nodes < 0 ||
+        (nall_nodes > 0 && nall_nodes < nloc)) {
+      throw deepmd::deepmd_exception(
+          "compute_edges_gpu received nloc=" + std::to_string(nloc) +
+          ", nall_nodes=" + std::to_string(nall_nodes) +
+          ", nedge=" + std::to_string(nedge) +
+          ". Expected nloc >= 0, nedge >= 0, and nall_nodes == 0 or "
+          "nall_nodes >= nloc.");
+    }
+    if (!nnode && nedge > 0) {
+      throw deepmd::deepmd_exception(
+          "compute_edges_gpu received nedge=" + std::to_string(nedge) +
+          " with zero nodes.");
+    }
+    if (program.long_range && (extended || comm_nlist != nullptr)) {
+      throw deepmd::deepmd_exception(
+          "Long-range device-edge inference requires a complete non-periodic "
+          "system on one rank with nall_nodes == nloc and no comm_nlist. "
+          "For periodic systems, provide a host neighbor list and cell. "
+          "For multiple ranks, use a compact canonical archive.");
+    }
+    session_.check_parameters(fparam.size(), aparam.size());
+    const auto require = [](const void* pointer, const char* name) {
+      if (!pointer) {
+        throw deepmd::deepmd_exception(
+            std::string("compute_edges_gpu requires ") + name + ".");
+      }
+    };
+    if (nnode > 0) {
+      require(d_atype, "d_atype");
+      require(d_force, "d_force");
+      if (nloc > 0) {
+        require(d_atom_energy, "d_atom_energy");
+        if (program.long_range) {
+          require(d_coord, "d_coord");
+        }
+      }
+      if (nedge > 0) {
+        require(d_edge_index, "d_edge_index");
+        require(d_edge_vec, "d_edge_vec");
       }
     }
-    if (nedge > 0) {
-      require(d_edge_index, "d_edge_index");
-      require(d_edge_vec, "d_edge_vec");
+    if (!session_.device.is_cuda()) {
+      throw deepmd::deepmd_exception(
+          "compute_edges_gpu requires a CUDA device but the model was "
+          "loaded on CPU.");
     }
-  }
-  if (!session_.device.is_cuda()) {
-    throw deepmd::deepmd_exception(
-        "compute_edges_gpu requires a CUDA device but the model was loaded on "
-        "CPU.");
-  }
-  check_atomic_virial(d_atom_virial, program.do_atomic_virial);
+    check_atomic_virial(d_atom_virial, program.do_atomic_virial);
+  };
   session_.run_synchronous([&] {
     const auto& device = session_.device;
     const auto opt_f64 =
@@ -502,14 +481,27 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
     const auto opt_bool =
         torch::TensorOptions().dtype(torch::kBool).device(device);
 
-    session_.check_condition({}, 1);
-    Communication comm;
-    if (exchange) {
-      prepare_domain(comm_nlist->world, true, !nnode, [&] {
+    // All participating ranks validate the graph, condition rows and border
+    // plan before any of them can enter the model's feature exchange.
+    HostExchange comm;
+    GraphConditions conditions;
+    prepare_domain(exchange ? comm_nlist->world : nullptr, [&] {
+      validate();
+      session_.check_condition({}, 1);
+      if (exchange) {
         session_.check_exchange(*comm_nlist);
         comm.prepare(*comm_nlist, nloc, nnode - nloc);
-      });
-    }
+      }
+      if (nnode) {
+        conditions = {
+            {},
+            make_fparam_tensor(fparam, session_.default_fparam,
+                               session_.dfparam, device),
+            make_aparam_tensor(aparam, nloc, nnode, session_.daparam, device),
+            session_.condition_tensor({})};
+      }
+      return DomainCheck{true, !nnode};
+    });
     if (!nnode) {
       return;
     }
@@ -545,19 +537,7 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
     at::Tensor edge_mask = torch::cat(
         {torch::ones({nedge}, opt_bool), torch::zeros({2}, opt_bool)});
 
-    // === Step 3. Optional model inputs (runtime fparam/aparam or defaults) ===
-    // A non-empty runtime ``fparam`` overrides the stored default; an empty one
-    // falls back to the ``.pt2`` metadata default. ``aparam`` is per-atom and
-    // has no metadata default, so it must contain exactly ``nloc * dim_aparam``
-    // values. An empty owned partition therefore carries a valid empty tensor
-    // with shape ``(0, dim_aparam)``.
-    const auto fparam_tensor = make_fparam_tensor(
-        fparam, session_.default_fparam, session_.dfparam, device);
-    const auto aparam_tensor =
-        make_aparam_tensor(aparam, nloc, nnode, session_.daparam, device);
-    const auto charge_spin_tensor = session_.condition_tensor({});
-
-    // === Step 4. Build the two CSR views and evaluate the graph ===
+    // === Step 3. Build the two CSR views and evaluate the graph ===
     GraphTensorPack graph_pack;
     graph_pack.atype = atype_t;
     graph_pack.n_node = torch::full({1}, nnode, opt_i64);
@@ -577,13 +557,12 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
     {
       canonicalizeGraphPayload(graph_pack, nnode);
     }
-    const auto out = run_model_graph(
-        graph_pack, {{}, fparam_tensor, aparam_tensor, charge_spin_tensor},
-        coord_t, {}, comm.inputs());
+    const auto out =
+        run_model_graph(graph_pack, conditions, coord_t, {}, comm.inputs());
     const auto ae = out.atom_energy.reshape({nnode}).slice(0, 0, nloc);
     const auto force_t = out.force.reshape({nnode, 3});
 
-    // === Step 5. Copy outputs into caller GPU buffers (D2D) ===
+    // === Step 4. Copy outputs into caller GPU buffers (D2D) ===
     // Energy is per local atom (nloc); force and per-atom virial span the node
     // set (nnode == nloc folded, or nall extended).
     if (nloc > 0) {

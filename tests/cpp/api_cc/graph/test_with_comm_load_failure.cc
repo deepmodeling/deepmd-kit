@@ -107,7 +107,7 @@ TEST(TestVirtualSpinModelCommunication, corrupt_exchange_program) {
 }
 
 TEST(TestPotentialModelCommunication,
-     bounded_exchange_rejects_nonfinite_coordinates) {
+     bounded_exchange_validates_physical_rows) {
   deepmd::DeepPot model(DP_TEST_MODELS "/deeppot_dpa3_mpi.pt2");
   std::vector<double> coord{1, 1, 1, 2, 2, 2};
   std::vector<int> types{0, 1};
@@ -132,6 +132,20 @@ TEST(TestPotentialModelCommunication,
         model.compute(energy, force, virial, coord, types, {}, 0, list, 0);
       },
       "Non-finite atom coordinates");
+
+  // An empty plan is valid for a dropped image. Retaining that same image
+  // requires the exchange to refresh its features before message passing.
+  coord[0] = 1;
+  coord.insert(coord.end(), {1, 1, 1});
+  types.push_back(-1);
+  ASSERT_NO_THROW(
+      model.compute(energy, force, virial, coord, types, {}, 1, list, 0));
+  types.back() = 0;
+  deepmd_test::expect_error(
+      [&] {
+        model.compute(energy, force, virial, coord, types, {}, 1, list, 0);
+      },
+      "cover all ghost rows");
 }
 
 TEST(TestVirtualSpinModelCommunication,

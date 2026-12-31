@@ -2,7 +2,6 @@
 #include "model/NativeSpinModel.h"
 
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -57,43 +56,16 @@ EnergyOutputs NativeSpinModel::run_graph_payload(
 template <typename T>
 void NativeSpinModel::compute_external(FrameResults<T> output,
                                        const FrameInputs<T>& input,
-                                       int nghost,
-                                       const InputNlist& list,
-                                       int ago) {
-  const auto& [coord, atype, box, fparam, aparam, charge_spin, spin] = input;
+                                       ExternalDomain<T>& domain) {
   const auto& program = session_.program;
   const auto& device = session_.device;
-  const bool multi_rank = list.nprocs > 1;
-  if (session_.host_exchange(list)) {
-    throw deepmd_exception(
-        "Native-spin inference requires main-halo feature exchange.");
-  }
-  const bool exchange = multi_rank && program.main_halo;
-  const auto* world = exchange ? list.world : nullptr;
-  ExternalFrame<T> frame(coord, atype, aparam, nghost, program.ntypes,
-                         session_.daparam, exchange);
+  auto& frame = domain.frame;
   const int nloc = frame.owned;
-  const int nall_real = frame.total;
-
-  check_fparam_size(fparam, session_.default_fparam, session_.dfparam);
-  std::optional<HaloTensors> halo;
-  prepare_domain(world, frame.finite, false, [&] {
-    if (exchange && nall_real) {
-      halo = halo_tensors(list, frame.selected, nloc, nghost, device);
-    }
-    topology_.prepare(frame, list, nghost, ago, program, device, exchange);
-  });
-  if (nall_real == 0) {
-    // A rank holding neither a real local atom nor a real ghost contributes
-    // nothing, while the exported graph requires at least one node.
-    return FrameOutputs::zero(atype.size(), output);
-  }
-
   // Only the geometry uses image rows on a single rank. Types and moments
   // follow the model node axis, which also includes ghosts across ranks.
-  const std::int64_t node_count = multi_rank ? nall_real : nloc;
+  const std::int64_t node_count = domain.nodes;
   const bool device_compact = program.canonical && device.is_cuda();
-  auto moments = gather_rows(spin, frame.original, node_count, 3);
+  auto moments = gather_rows(input.spin, frame.original, node_count, 3);
   const auto spin_tensor = cartesian_tensor(
       moments, device, program.canonical ? torch::kFloat32 : torch::kFloat64);
   EnergyOutputs values;
@@ -104,22 +76,23 @@ void NativeSpinModel::compute_external(FrameResults<T> output,
         type_tensor(frame.types, node_count, device), topology_.nodes,
         topology_.local, session_.pair_exclude_table, program.ntypes,
         program.rcut, program.needs_source_csr(output.atomic.virial));
-    const auto condition = session_.condition_tensor(charge_spin);
+    const auto condition = session_.condition_tensor(input.charge_spin);
     const CanonicalInputs inputs{
-        graph, condition, world, halo ? &*halo : nullptr, spin_tensor, {}, {}};
+        graph, condition, domain.world, domain.exchange.halo(), spin_tensor,
+        {},    {}};
     values = inputs.evaluate(session_, host_tally(output.atomic.virial));
   } else {
     const HostGraph model{program, session_.pair_exclude_host,
                           program.needs_source_csr(output.atomic.virial)};
     const auto graph = model.assemble(topology_.host, frame.coord, frame.types,
                                       topology_.nodes, topology_.local);
-    values = run_graph_payload(graph, node_count, nloc, spin_tensor, fparam,
-                               frame.aparam, charge_spin, output.atomic.virial,
-                               world, halo ? &*halo : nullptr);
+    values =
+        run_graph_payload(graph, node_count, nloc, spin_tensor, input.fparam,
+                          frame.aparam, input.charge_spin, output.atomic.virial,
+                          domain.world, domain.exchange.halo());
   }
 
-  const FrameOutputs outputs{values, nloc, node_count, multi_rank};
-  outputs.copy({frame.original, atype.size()}, output);
+  domain.copy(values, output);
 }
 
 template <typename T>

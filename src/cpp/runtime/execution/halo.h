@@ -8,6 +8,7 @@
 #include <mpi.h>
 #endif
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -193,18 +194,21 @@ inline at::Tensor border_communicator(const void* world) {
 // No rank may begin an exchange after another rank has rejected its
 // local inputs. Use the graph eligibility vote to report preparation errors
 // and preserve the original diagnostic on the failing rank.
+struct DomainCheck {
+  bool finite = true;
+  bool reject_empty = false;
+};
+
 template <class Prepare>
-void prepare_domain(const void* world,
-                    bool finite,
-                    bool reject_empty,
-                    Prepare prepare) {
+void prepare_domain(const void* world, Prepare prepare) {
   if (!world) {
     prepare();
     return;
   }
+  DomainCheck check;
   std::exception_ptr failure;
   try {
-    prepare();
+    check = prepare();
   } catch (const std::exception&) {
     failure = std::current_exception();
   }
@@ -212,7 +216,10 @@ void prepare_domain(const void* world,
       c10::Dispatcher::singleton()
           .findSchemaOrThrow("deepmd_export::allreduce_min_int", "")
           .typed<at::Tensor(const at::Tensor&, const at::Tensor&)>();
-  const std::int64_t vote = failure ? -2 : !finite ? -1 : reject_empty ? 0 : 1;
+  const std::int64_t vote = failure              ? -2
+                            : !check.finite      ? -1
+                            : check.reject_empty ? 0
+                                                 : 1;
   const auto local = torch::full({1}, vote, torch::kInt64);
   const auto agreed =
       minimum.call(local, border_communicator(world)).item<std::int64_t>();
@@ -263,7 +270,7 @@ class CanonicalHalo {
     const bool collective = halo.collective && halo.plan_generation != 0;
     HaloTensors next;
     std::optional<at::Tensor> required;
-    prepare_domain(collective ? world : nullptr, true, false, [&] {
+    prepare_domain(collective ? world : nullptr, [&] {
       next = halo_tensors(halo, device, nloc, nall_nodes);
       const auto options = next.send_nodes.options().dtype(torch::kInt64);
       next.n_node = torch::full({1}, nall_nodes, options);
@@ -275,6 +282,7 @@ class CanonicalHalo {
                                       {nall_nodes}, next.send_nodes.options());
         }
       }
+      return DomainCheck{};
     });
     bool can_activate = false;
     if (collective) {
@@ -325,13 +333,17 @@ class CanonicalHalo {
 };
 
 // The receiving prefix grows in swap order. A later send may forward a
-// ghost that has already arrived. An empty schedule is the identity.
-inline void check_host_swaps(const InputNlist& list, int owned, int total) {
-  if (!list.nswap) {
+// ghost that has already arrived. Dropped atoms need no feature exchange.
+inline void check_host_swaps(const InputNlist& list,
+                             int owned,
+                             int total,
+                             int retained_ghosts) {
+  if (!list.nswap && !retained_ghosts) {
     return;
   }
-  if (list.nswap < 0 || !list.sendproc || !list.recvproc || !list.sendnum ||
-      !list.recvnum || !list.firstrecv || !list.sendlist) {
+  if (list.nswap < 0 ||
+      (list.nswap && (!list.sendproc || !list.recvproc || !list.sendnum ||
+                      !list.recvnum || !list.firstrecv || !list.sendlist))) {
     throw deepmd_exception(
         "A nonempty communication plan requires all swap arrays.");
   }
@@ -363,75 +375,77 @@ inline void check_host_swaps(const InputNlist& list, int owned, int total) {
   }
 }
 
-/**
- * @brief The halo exchange of the extended node set of a host neighbor list,
- * whose ``nloc`` owned nodes precede the ghost atoms that ``fwd_map`` keeps,
- * in the order of the atoms. ``fwd_map`` maps an atom to its node, or to -1
- * for an atom of a type the model drops, whose swaps send and receive the
- * nodes that remain. The send list is copied to ``device``.
- */
-inline HaloTensors halo_tensors(const InputNlist& lmp_list,
-                                const std::vector<int>& fwd_map,
-                                const int nloc,
-                                int nghost,
-                                const torch::Device& device) {
-  const int total = static_cast<int>(fwd_map.size());
-  check_host_swaps(lmp_list, total - nghost, total);
-  std::vector<std::vector<int>> sendlist;
-  std::vector<int> sendnum, recvnum;
-  remap_comm_sendlist(sendlist, sendnum, recvnum, lmp_list, fwd_map);
-  std::vector<int> firstrecv(lmp_list.nswap);
-  std::vector<int> nodes;
-  int next = nloc;
-  for (int s = 0; s < lmp_list.nswap; ++s) {
-    firstrecv[s] = next;
-    next += recvnum[s];
-    nodes.insert(nodes.end(), sendlist[s].begin(), sendlist[s].end());
-  }
-  at::Tensor send_nodes =
-      torch::from_blob(nodes.data(), {static_cast<std::int64_t>(nodes.size())},
-                       torch::TensorOptions().dtype(torch::kInt32))
-          .to(device, torch::kInt32, /*non_blocking=*/false, /*copy=*/true);
-  return {send_nodes,
-          halo_swap_table(lmp_list.nswap, lmp_list.sendproc, lmp_list.recvproc,
-                          sendnum.data(), recvnum.data(), firstrecv.data())};
-}
-
-// The positional tensor stores addresses of send lists. Keep the remapped
-// lists alive through the forward pass, including swaps that relay ghosts
-// received by a partition without owned atoms.
-class Communication {
+// A host plan uses physical atom indices, including ghosts propagated by
+// earlier swaps. The two program layouts share selection and ownership.
+// The host pointer layout borrows each row through the end of evaluation.
+// A main-program halo uses the same rows concatenated on the model device.
+class HostExchange {
  public:
-  Communication() = default;
-  Communication(const Communication&) = delete;
-  Communication& operator=(const Communication&) = delete;
+  HostExchange() = default;
+  HostExchange(const HostExchange&) = delete;
+  HostExchange& operator=(const HostExchange&) = delete;
 
   void prepare(const InputNlist& list,
                int owned,
                int ghosts,
+               const torch::Device* halo_device = nullptr,
                const std::vector<int>* selected = nullptr,
                int original_ghosts = 0) {
     const int total =
         selected ? static_cast<int>(selected->size()) : owned + ghosts;
-    check_host_swaps(list, selected ? total - original_ghosts : owned, total);
-    if (!selected ||
-        selected->size() == static_cast<std::size_t>(owned + ghosts)) {
-      pack(list, list.sendlist, list.sendnum, list.recvnum, owned, ghosts);
-      return;
+    check_host_swaps(list, selected ? total - original_ghosts : owned, total,
+                     ghosts);
+    auto** rows = list.sendlist;
+    auto* sent = list.sendnum;
+    auto* received = list.recvnum;
+    std::vector<int> send_counts, receive_counts;
+    std::vector<int*> pointers;
+    if (selected && total != owned + ghosts) {
+      remap_comm_sendlist(rows_, send_counts, receive_counts, list, *selected);
+      pointers.reserve(list.nswap);
+      for (auto& row : rows_) {
+        pointers.push_back(row.data());
+      }
+      rows = pointers.data();
+      sent = send_counts.data();
+      received = receive_counts.data();
     }
-
-    std::vector<int> sent, received;
-    remap_comm_sendlist(rows_, sent, received, list, *selected);
-    std::vector<int*> pointers(list.nswap);
-    for (int s = 0; s < list.nswap; ++s) {
-      pointers[s] = rows_[s].data();
+    if (halo_device) {
+      halo_ = upload(list, rows, sent, received, owned, *halo_device);
+    } else {
+      pack(list, rows, sent, received, owned, ghosts);
     }
-    pack(list, pointers.data(), sent.data(), received.data(), owned, ghosts);
   }
 
   const std::vector<at::Tensor>& inputs() const { return inputs_; }
+  const HaloTensors* halo() const { return halo_ ? &*halo_ : nullptr; }
 
  private:
+  static HaloTensors upload(const InputNlist& list,
+                            int** rows,
+                            const int* sent,
+                            const int* received,
+                            int owned,
+                            const torch::Device& device) {
+    std::vector<int> first(list.nswap);
+    std::int64_t count = 0;
+    for (int s = 0; s < list.nswap; ++s) {
+      first[s] = owned;
+      owned += received[s];
+      count += sent[s];
+    }
+    auto nodes = torch::empty({count}, torch::kInt32);
+    auto* output = nodes.data_ptr<int>();
+    for (int s = 0; s < list.nswap; ++s) {
+      if (sent[s]) {
+        output = std::copy_n(rows[s], sent[s], output);
+      }
+    }
+    return {nodes.to(device),
+            halo_swap_table(list.nswap, list.sendproc, list.recvproc, sent,
+                            received, first.data())};
+  }
+
   enum Slot : std::size_t {
     kSendRows,
     kSendRanks,
@@ -473,6 +487,7 @@ class Communication {
     inputs_[kGhosts] = torch::tensor(ghosts, counts);
   }
 
+  std::optional<HaloTensors> halo_;
   std::vector<at::Tensor> inputs_;
   std::vector<std::vector<int>> rows_;
 };

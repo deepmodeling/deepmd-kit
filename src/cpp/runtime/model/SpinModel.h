@@ -111,11 +111,15 @@ class SpinModel : public EnergyModel<DeepSpinBackend> {
                          const InputNlist& list,
                          int ago) {
     session_.run_synchronous([&] {
-      check_inputs(input, output, 1);
-      check_frame_size("spin", input.spin.size(), input.atype.size() * 3);
-      check_frame_box(input.box.size());
-      static_cast<Model&>(*this).compute_external(output, input, nghost, list,
-                                                  ago);
+      ExternalDomain domain(
+          session_, topology_, input, list, nghost, ago, [&](const auto&) {
+            check_inputs(input, output, 1);
+            check_frame_size("spin", input.spin.size(), input.atype.size() * 3);
+          });
+      if (domain.empty()) {
+        return FrameOutputs::zero(input.atype.size(), output);
+      }
+      static_cast<Model&>(*this).compute_external(output, input, domain);
     });
   }
 };

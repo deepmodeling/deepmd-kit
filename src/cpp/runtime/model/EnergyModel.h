@@ -1,11 +1,88 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include "execution/halo.h"
 #include "graph/external.h"
 #include "host/batch.h"
 #include "session/energy.h"
 
 namespace deepmd::runtime {
+
+// The host supplies owned atoms followed by periodic images or remote
+// neighbors. Bounded models keep these rows for selection. A complete
+// single domain folds the endpoints onto their owners after using the
+// image coordinates. Every distributed graph returns the extended forces.
+template <typename T>
+struct ExternalDomain {
+  const bool separate;
+  const void* const world;
+  const bool reduce_owned;
+  ExternalFrame<T> frame;
+  int nodes = 0;
+  HostExchange exchange;
+
+  template <class Validate>
+  ExternalDomain(EnergySession& session,
+                 ExternalTopology& topology,
+                 const FrameInputs<T>& input,
+                 const InputNlist& list,
+                 int nghost,
+                 int ago,
+                 Validate validate)
+      : separate(session.host_exchange(list)),
+        world(list.nprocs > 1 && (separate || session.program.main_halo ||
+                                  session.program.long_range)
+                  ? list.world
+                  : nullptr),
+        reduce_owned(list.nprocs > 1 && !session.program.bounded) {
+    const auto& program = session.program;
+    const auto layout = source_rows(program, list.nprocs);
+    prepare_domain(world, [&] {
+      // A selection or input error on one rank must participate in the
+      // same vote as its peers, including ranks with no owned atoms.
+      frame =
+          ExternalFrame<T>(input.coord, input.atype, input.aparam, nghost,
+                           program.ntypes, session.daparam, world != nullptr);
+      nodes = layout == SourceRows::Folded ? frame.owned : frame.total;
+      check_frame_box(input.box.size());
+      validate(frame);
+      check_fparam_size(input.fparam, session.default_fparam, session.dfparam);
+      if (separate) {
+        if (program.spin_scheme == SpinScheme::Native) {
+          throw deepmd_exception(
+              "Native-spin inference requires main-halo feature exchange.");
+        }
+        session.check_exchange(list);
+      }
+      const bool main = list.nprocs > 1 && program.main_halo && nodes;
+      if (separate || main) {
+        exchange.prepare(list, frame.owned, frame.ghosts,
+                         main ? &session.device : nullptr, &frame.selected,
+                         nghost);
+      }
+      topology.prepare(frame, list, nghost, ago, program, session.device,
+                       layout, separate);
+      return DomainCheck{frame.finite, separate && !program.bounded && !nodes};
+    });
+  }
+
+  // A ranked communication program may have swaps even on an empty domain.
+  bool empty() const { return !frame.total && !separate; }
+
+  void copy(const EnergyOutputs& values, FrameResults<T> output) const {
+    const FrameOutputs fields{values, frame.owned, nodes, reduce_owned};
+    fields.copy({frame.original, frame.selected.size()}, output);
+  }
+
+ private:
+  static SourceRows source_rows(const ProgramMetadata& program, int ranks) {
+    if (program.spin_scheme == SpinScheme::Virtual) {
+      return SourceRows::Paired;
+    }
+    return program.bounded || ranks > 1 ? SourceRows::Extended
+                                        : SourceRows::Folded;
+  }
+};
 
 // Both SDK energy interfaces expose the same metadata and session controls.
 // The concrete models supply their respective host and device entry points.

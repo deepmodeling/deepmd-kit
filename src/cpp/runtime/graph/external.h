@@ -26,15 +26,16 @@ struct ExternalTopology {
                int ago,
                const ProgramMetadata& program,
                const torch::Device& device,
-               bool exchange) {
-    const bool distributed = list.nprocs > 1;
-    const bool fold = !program.bounded && !distributed;
-    const bool read_owner = program.reads_owner && !exchange;
-    const auto* mapping = (fold || read_owner) ? list.mapping : nullptr;
+               SourceRows layout,
+               bool separate) {
+    const bool read_owner = program.reads_owner && !separate;
+    const auto* mapping =
+        (layout == SourceRows::Folded || read_owner) ? list.mapping : nullptr;
     const bool filtered = frame.original.size() != frame.selected.size();
     // The unfiltered selection is the identity, determined by its extents.
     if (ago != 0 && owned_ == frame.owned && total_ == frame.total &&
-        distributed_ == distributed && mask_ == list.mask &&
+        layout_ == layout && owners.defined() == read_owner &&
+        mask_ == list.mask &&
         (filtered ? selected_ == frame.selected : selected_.empty()) &&
         same_owners(mapping, frame.selected.size())) {
       return;
@@ -43,26 +44,25 @@ struct ExternalTopology {
     // An empty domain may observe a host rebuild without running a model.
     // Publish the new row identity only after all its resources are ready.
     *this = {};
-    if (!frame.total && !(program.bounded && exchange)) {
+    if (!frame.total && !(program.bounded && separate)) {
       return;
     }
-    const bool paired = program.spin_scheme == SpinScheme::Virtual;
-    const auto layout =
-        paired ? SourceRows::Paired
-               : (fold ? SourceRows::Folded : SourceRows::Extended);
     auto skin = frame.skin(list, nghost, layout, program.reciprocal);
     if (program.bounded) {
       std::tie(index, images) =
-          paired ? RankedGraph::upload(std::move(skin), device, frame.owned,
-                                       frame.total)
-                 : RankedGraph::upload(std::move(skin), device);
+          layout == SourceRows::Paired
+              ? RankedGraph::upload(std::move(skin), device, frame.owned,
+                                    frame.total)
+              : RankedGraph::upload(std::move(skin), device);
       if (read_owner) {
         owners = frame.owner_index(list, device);
       }
     } else {
       const auto options = torch::dtype(torch::kInt64).device(device);
       nodes = torch::full({1}, skin.node_count, options);
-      local = distributed ? torch::full({1}, frame.owned, options) : nodes;
+      local = layout == SourceRows::Folded
+                  ? nodes
+                  : torch::full({1}, frame.owned, options);
       if (program.canonical && device.is_cuda()) {
         std::tie(index, images) = uploadSkinTopology(skin, device);
       } else {
@@ -76,7 +76,7 @@ struct ExternalTopology {
       mapping_.assign(mapping, mapping + frame.selected.size());
     }
     mask_ = list.mask;
-    distributed_ = distributed;
+    layout_ = layout;
     total_ = frame.total;
     owned_ = frame.owned;
   }
@@ -91,7 +91,7 @@ struct ExternalTopology {
   }
 
   int owned_ = -1, total_ = 0, mask_ = 0;
-  bool distributed_ = false;
+  SourceRows layout_ = SourceRows::Folded;
   std::vector<int> selected_, mapping_;
 };
 

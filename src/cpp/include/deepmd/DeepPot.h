@@ -255,7 +255,8 @@ class DeepPot : public DeepBaseModel {
                const std::vector<T>& fparam = {},
                const std::vector<T>& aparam = {},
                const std::vector<double>& charge_spin = {}) {
-    check_scalar_energy(coord.size(), atype.size(), box.size());
+    // The external-list backend validates the single frame collectively
+    // before any rank enters a feature or long-range exchange.
     std::vector<ENERGYTYPE> energies;
     compute(energies, force, virial, atomic, coord, atype, box, nghost, inlist,
             ago, fparam, aparam, charge_spin);

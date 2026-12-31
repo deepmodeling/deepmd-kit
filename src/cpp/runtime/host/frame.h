@@ -487,8 +487,10 @@ template <typename T>
 struct ExternalFrame {
   std::vector<T> coord, aparam;
   std::vector<int> types, selected, original;
-  int ghosts, total, owned;
+  int ghosts = 0, total = 0, owned = 0;
   bool finite = true;
+
+  ExternalFrame() = default;
 
   ExternalFrame(const std::vector<T>& positions,
                 const std::vector<int>& atype,
