@@ -165,7 +165,7 @@ def _checkpoint_definition(data: dict, state: dict[str, Any], prefix: str) -> di
             raise ValueError(
                 f"Missing pair table at {key!r}. Expected tab_info and tab_data."
             )
-        return to_numpy_array(info).copy(), to_numpy_array(values).copy()
+        return to_numpy_array(info), to_numpy_array(values)
 
     def term(config: dict, index: int | None = None) -> dict:
         if "descriptor" not in config:

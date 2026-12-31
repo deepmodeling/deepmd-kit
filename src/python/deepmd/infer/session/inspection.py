@@ -221,6 +221,7 @@ def _checkpoint_tasks(
         checkpoint_head_state,
         checkpoint_model_params,
         load_model_state,
+        normalize_pt_model_params,
     )
 
     state = load_model_state(source)
@@ -232,13 +233,17 @@ def _checkpoint_tasks(
         if selected is not None:
             definitions = {selected: branches[selected]}
 
+    @cache
+    def resolved_script() -> dict[str, Any]:
+        return normalize_pt_model_params(checkpoint_model_params(state))
+
     def restore(name: str) -> BaseModel:
         from deepmd.execution.bindings.factory import (
             restore_model_state,
         )
 
         weights = checkpoint_head_state(
-            state, script, name if branches is not None else None
+            state, resolved_script(), name if branches is not None else None
         )
         return restore_model_state(weights)
 

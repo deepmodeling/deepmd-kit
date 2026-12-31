@@ -50,6 +50,7 @@ from deepmd.dpmodel.spin import (
 from deepmd.execution.checkpoint import (
     checkpoint_head_state,
     normalize_pt_model_params,
+    project_checkpoint_state,
     read_checkpoint,
 )
 from deepmd.pretrained import (
@@ -99,6 +100,13 @@ FINETUNE_SUFFIXES = (".pt", ".pt2", ".pte")
 type TrainingMode = Literal["init", "restart", "finetune"]
 
 
+def _component_path(name: str) -> str:
+    """Keep the task name outside component-local parameter classification."""
+    if name.startswith("model."):
+        return name.removeprefix("model.").partition(".")[2]
+    return name
+
+
 def check_expert_state(missing: Sequence[str], unexpected: Sequence[str]) -> None:
     """Allow weight transfer to add zero-initialized expert parameters.
 
@@ -110,7 +118,9 @@ def check_expert_state(missing: Sequence[str], unexpected: Sequence[str]) -> Non
         shown = ", ".join(sorted(keys)[:5])
         return shown if len(keys) <= 5 else f"{shown} and {len(keys) - 5} more"
 
-    required = [name for name in missing if not is_expert_parameter(name)]
+    required = [
+        name for name in missing if not is_expert_parameter(_component_path(name))
+    ]
     if required:
         raise ValueError(
             f"The checkpoint is missing required non-MoE entries: {summarize(required)}"
@@ -124,13 +134,14 @@ def check_expert_state(missing: Sequence[str], unexpected: Sequence[str]) -> Non
 
 def _task_type_table(name: str) -> bool:
     """Identify tables derived from a task's type order and exclusions."""
-    return ".mapping_list." in name or name.endswith(".type_mask")
+    path = _component_path(name)
+    return ".mapping_list." in path or path.endswith(".type_mask")
 
 
 def iter_finetune_weights(
     state: Mapping[str, torch.Tensor],
     *,
-    target: torch.nn.Module | None = None,
+    target: torch.nn.Module,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Select transferable state after aligning the source and target paths.
 
@@ -139,10 +150,9 @@ def iter_finetune_weights(
     components. All of these buffers remain persistent for restoration.
     """
     constants = set()
-    if target is not None:
-        for path, component in target.named_modules(remove_duplicate=False):
-            for field in getattr(component, "finetune_constants", ()):
-                constants.add(f"{path}.{field}" if path else field)
+    for path, component in target.named_modules(remove_duplicate=False):
+        for attribute in getattr(component, "finetune_constants", ()):
+            constants.add(f"{path}.{attribute}" if path else attribute)
     for name, value in state.items():
         if name not in constants and not _task_type_table(name):
             yield name, value
@@ -510,6 +520,13 @@ class TrainingSource:
         import torch
 
         extra = wrapper.get_extra_state()
+        state = project_checkpoint_state(
+            self.model_state,
+            lambda name: (
+                name if self.mode == "restart" or not _task_type_table(name) else None
+            ),
+        )
+        state["_extra_state"] = extra
         tables = {
             name: value
             for name, value in wrapper.named_buffers(remove_duplicate=False)
@@ -529,14 +546,12 @@ class TrainingSource:
             extra["train_infos"] = deepcopy(
                 self.model_state["_extra_state"]["train_infos"]
             )
-            wrapper.load_state_dict({**self.model_state, "_extra_state": extra})
+            wrapper.load_state_dict(state)
             return
 
         # Initialization and fine-tuning use the target task's type tables.
         # An absent expert bank starts at zero only for weight transfer.
-        state: dict[str, Any] = dict(iter_finetune_weights(self.model_state))
         state.update(tables)
-        state["_extra_state"] = extra
         incompatible = wrapper.load_state_dict(state, strict=False)
         check_expert_state(incompatible.missing_keys, incompatible.unexpected_keys)
 

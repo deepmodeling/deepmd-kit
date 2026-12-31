@@ -482,6 +482,21 @@ class TestUniMolTorch(unittest.TestCase):
         del incomplete["gbf_proj.linear2.bias"]
         with self.assertRaisesRegex(ValueError, "gbf_proj.linear2.bias"):
             apply_unimol_backbone(descriptor, incomplete)
+        for key, value in (
+            ("encoder.extra.weight", np.ones(1)),
+            ("embed_tokens_typo", np.ones(1)),
+            (
+                "encoder.final_layer_norm.bias",
+                descriptor.encoder.final_layer_norm.b.astype(np.complex128),
+            ),
+        ):
+            malformed = {**self.backbone, key: value}
+            malformed["embed_tokens.weight"] = descriptor.embed_tokens.w + 1
+            with self.assertRaisesRegex(ValueError, key):
+                apply_unimol_backbone(descriptor, malformed)
+            np.testing.assert_array_equal(
+                descriptor.embed_tokens.w, self.weights["embed_tokens.weight"]
+            )
         tokens = descriptor.vocabulary.copy()
         tokens[4], tokens[5] = tokens[5], tokens[4]
         for override, message in (

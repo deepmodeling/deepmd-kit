@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import unittest
 from contextlib import (
+    chdir,
     closing,
 )
 from copy import (
@@ -14,6 +15,9 @@ from copy import (
 )
 from pathlib import (
     Path,
+)
+from unittest.mock import (
+    patch,
 )
 
 import numpy as np
@@ -77,6 +81,11 @@ from ....cases.training.multitask import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _training_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+
+
 def _network_parameters(model: torch.nn.Module) -> dict[str, str]:
     """Map each trainable network path to its checkpoint key across compositions."""
     return {
@@ -130,9 +139,9 @@ def _subsample_data(src_dir: str, dst_dir: str, nframes: int = 2) -> None:
 class TestEnergyModelDPA1(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls._tmpdir = tempfile.mkdtemp(prefix="dp_ft_dpa1_data_")
-        _subsample_data(WATER_TRAIN, cls._tmpdir)
-        cls.config = _make_config(cls._tmpdir)
+        data = cls.enterClassContext(tempfile.TemporaryDirectory())
+        _subsample_data(WATER_TRAIN, data)
+        cls.config = _make_config(data)
         cls.config["model"]["descriptor"] = {
             "type": "dpa1",
             "sel": 18,
@@ -145,10 +154,6 @@ class TestEnergyModelDPA1(unittest.TestCase):
             "attn_dotr": True,
             "seed": 1,
         }
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        shutil.rmtree(cls._tmpdir, ignore_errors=True)
 
     def test_finetune_change_type(self) -> None:
         """Remapping the same source head preserves its predictions across targets."""
@@ -167,10 +172,6 @@ class TestEnergyModelDPA1(unittest.TestCase):
 
         # The graph path uses unordered atomic additions on CUDA.
         tol = 1e-10 if DEVICE.type == "cpu" else 1e-5
-        workdir = tempfile.TemporaryDirectory(prefix="dp_ft_type_")
-        self.addCleanup(workdir.cleanup)
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(workdir.name)
         config = deepcopy(self.config)
         config["training"]["save_ckpt"] = "source/model.ckpt"
         config["model"]["type_map"] = ["O", "H", "B"]
@@ -220,11 +221,7 @@ class TestEnergyModelDPA1(unittest.TestCase):
 
     def test_init_model_without_pair_table_file(self) -> None:
         """Direct initialization reconstructs archived pair tables without the source file."""
-        workdir = tempfile.TemporaryDirectory(prefix="dp_init_table_")
-        self.addCleanup(workdir.cleanup)
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(workdir.name)
-        table = os.path.join(workdir.name, "water.table")
+        table = "water.table"
         shutil.copyfile(SYNTHETIC_THREE_TYPE_TABLE, table)
         config = deepcopy(self.config)
         config["model"].update(
@@ -237,7 +234,7 @@ class TestEnergyModelDPA1(unittest.TestCase):
         config["model"]["descriptor"]["attn_layer"] = 0
         resolved, _ = resolve_training(deepcopy(config))
         model = get_model(deepcopy(resolved["model"]))
-        checkpoint = os.path.join(workdir.name, "water.pt")
+        checkpoint = "water.pt"
         torch.save(
             {"model": ModelState(model, resolved["model"]).state_dict()}, checkpoint
         )
@@ -274,18 +271,13 @@ class TestFinetuneCLI(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.data_dir = WATER_TRAIN
-        workdir = tempfile.TemporaryDirectory(prefix="dp_ft_source_")
-        cls.addClassCleanup(workdir.cleanup)
-        previous = os.getcwd()
-        os.chdir(workdir.name)
-        try:
+        source = cls.enterClassContext(tempfile.TemporaryDirectory())
+        with chdir(source):
             trainer = get_trainer(*resolve_training(_make_config(cls.data_dir)))
             trainer.run()
             cls.source_names = _network_parameters(trainer.wrapper)
-            cls.checkpoint = os.path.join(workdir.name, "model.ckpt.pt")
+            cls.checkpoint = os.path.join(source, "model.ckpt.pt")
             assert os.path.isfile(cls.checkpoint), "Pretrained checkpoint not found"
-        finally:
-            os.chdir(previous)
 
     def _check_finetune_artifact(self, suffix: str) -> None:
         """Verify transfer from the requested checkpoint or deployment format."""
@@ -293,29 +285,17 @@ class TestFinetuneCLI(unittest.TestCase):
             export_checkpoint,
         )
 
-        tmpdir = tempfile.mkdtemp(prefix="dp_ft_cli_")
-        old_cwd = os.getcwd()
-        os.chdir(tmpdir)
-        try:
-            checkpoint = self.checkpoint
-            pretrained = torch.load(checkpoint, map_location="cpu", weights_only=True)[
-                "model"
-            ]
-            artifact = checkpoint
-            if suffix != ".pt":
-                artifact = os.path.join(tmpdir, "pretrained" + suffix)
-                export_checkpoint(model=checkpoint, output=artifact)
-            self.assertTrue(os.path.exists(artifact))
-
-            # Both deployment formats use the same inheritance rules.
-            self._run_finetune_cli(artifact, pretrained, use_pretrain_script=False)
-            if suffix == ".pt":
-                os.mkdir("inherit")
-                os.chdir("inherit")
-                self._run_finetune_cli(artifact, pretrained, use_pretrain_script=True)
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        pretrained = torch.load(self.checkpoint, map_location="cpu", weights_only=True)[
+            "model"
+        ]
+        artifact = self.checkpoint
+        if suffix != ".pt":
+            artifact = os.path.abspath("pretrained" + suffix)
+            export_checkpoint(model=self.checkpoint, output=artifact)
+        self._run_finetune_cli(artifact, pretrained, use_pretrain_script=False)
+        os.mkdir("inherit")
+        with chdir("inherit"):
+            self._run_finetune_cli(artifact, pretrained, use_pretrain_script=True)
 
     def _run_finetune_cli(
         self,
@@ -333,9 +313,6 @@ class TestFinetuneCLI(unittest.TestCase):
         config = _make_config(self.data_dir)
         if use_pretrain_script:
             config["model"]["descriptor"]["neuron"] = [4, 8]
-        else:
-            config["learning_rate"]["start_lr"] = 1e-30
-            config["learning_rate"]["stop_lr"] = 1e-30
         with open("finetune_input.json", "w") as handle:
             json.dump(config, handle)
         if not use_pretrain_script and artifact.endswith((".pte", ".pt2")):
@@ -346,7 +323,19 @@ class TestFinetuneCLI(unittest.TestCase):
             flags.append("--use-pretrain-script")
         if random:
             flags.extend(["--task", "RANDOM"])
-        main([*flags, "--skip-neighbor-stat"])
+        run = Trainer.run
+
+        def check_and_train(trainer: Trainer) -> None:
+            _check_transfer(
+                trainer.wrapper,
+                pretrained,
+                self.source_names,
+                random_target=trainer.wrapper.model_params if random else None,
+            )
+            run(trainer)
+
+        with patch.object(Trainer, "run", check_and_train):
+            main([*flags, "--skip-neighbor-stat"])
 
         state = torch.load("model.ckpt.pt", map_location=DEVICE, weights_only=True)[
             "model"
@@ -361,13 +350,6 @@ class TestFinetuneCLI(unittest.TestCase):
             self.assertEqual(
                 output_config["model"]["descriptor"]["neuron"],
                 pretrained["_extra_state"]["model_params"]["descriptor"]["neuron"],
-            )
-        else:
-            _check_transfer(
-                wrapper,
-                pretrained,
-                self.source_names,
-                random_target=config["model"] if random else None,
             )
 
     def test_finetune_cli(self) -> None:
@@ -384,10 +366,6 @@ class TestFinetuneCLI(unittest.TestCase):
 
     def test_finetune_shared_random_fitting(self) -> None:
         """Fresh tasks share trained weights and receive unoccupied case codes."""
-        workdir = tempfile.TemporaryDirectory(prefix="dp_ft_shared_")
-        self.addCleanup(workdir.cleanup)
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(workdir.name)
         descriptor = water_model()["descriptor"]
         config = _make_multitask_config(descriptor, share_fitting=True)
         config["model"]["shared_dict"]["my_fitting"]["dim_case_embd"] = 3
@@ -445,21 +423,14 @@ class TestFinetuneCLI(unittest.TestCase):
 
     def test_finetune_random_fitting(self) -> None:
         """RANDOM reuses the descriptor and initializes a fresh fitting network."""
-        workdir = tempfile.TemporaryDirectory(prefix="dp_ft_random_")
-        self.addCleanup(workdir.cleanup)
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(workdir.name)
         source = TrainingSource.load(finetune_model=self.checkpoint)
         self._run_finetune_cli(
             self.checkpoint, source.model_state, use_pretrain_script=False, random=True
         )
 
 
-def test_finetune_new_element_statistics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_finetune_new_element_statistics() -> None:
     """An inherited head keeps its known offsets and takes new rows from its target."""
-    monkeypatch.chdir(tmp_path)
     params = water_model()
     params["descriptor"] = {**descriptor_dpa3, "precision": "float64", "seed": 1}
     original = get_model(params)
@@ -481,11 +452,8 @@ def test_finetune_new_element_statistics(
             assert result["energy"].item() == pytest.approx(-7.0)
 
 
-def test_explicit_bridge_case_codes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_explicit_bridge_case_codes() -> None:
     """An analytical term before the network cannot hide its task code."""
-    monkeypatch.chdir(tmp_path)
     config = _make_multitask_config(water_model()["descriptor"])
     branch = deepcopy(ZBL_CONFIG)
     branch["type_map"] = ["O", "H"]
@@ -516,18 +484,17 @@ class TestFinetuneComposition(unittest.TestCase):
 
     def _transfer(self, original: dict, target: dict, branch: str = "") -> Trainer:
         """Train one source and initialize a target with the requested composition."""
-        workdir = tempfile.TemporaryDirectory(prefix="dp_ft_composition_")
-        self.addCleanup(workdir.cleanup)
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(workdir.name)
         initial = _make_config(self.data_dir, original)
         initial["training"]["save_ckpt"] = "source/model.ckpt"
         trainer = get_trainer(*resolve_training(initial))
         trainer.run()
         source = TrainingSource.load(finetune_model="source/model.ckpt.pt")
-        config, bindings = resolve_training(
-            _make_config(self.data_dir, target), source, model_branch=branch
-        )
+        inputs = _make_config(self.data_dir, target)
+        if branch == "RANDOM":
+            # A force-only fit has no energy labels to remove a transferred offset.
+            source.model_state["model.Default.atomic_model.out_bias"].fill_(7.0)
+            inputs["loss"].update(start_pref_e=0.0, limit_pref_e=0.0)
+        config, bindings = resolve_training(inputs, source, model_branch=branch)
         tuned = get_trainer(config, bindings)
         self.addCleanup(tuned.close)
         _check_transfer(
@@ -577,14 +544,12 @@ class TestFinetuneComposition(unittest.TestCase):
 
     def test_finetune_pair_table_order(self) -> None:
         """The same replacement O-O table gives the same force in either order."""
-        workdir = tempfile.TemporaryDirectory()
-        self.addCleanup(workdir.cleanup)
         distance = np.linspace(0.0, 3.0, 13)
         energy = (distance - 3.0) ** 2
         values = np.column_stack((distance, energy, distance - 3.0, 2 * energy))
 
         def composition(names: list[str], columns: np.ndarray) -> dict:
-            path = Path(workdir.name) / "-".join(names)
+            path = Path("-".join(names))
             np.savetxt(path, columns)
             table = {
                 "type": "pairtab",
@@ -682,6 +647,10 @@ class TestFinetuneComposition(unittest.TestCase):
         source, target = (bridged, plain) if source_bridged else (plain, bridged)
         tuned = self._transfer(source, target, model_branch)
         ft_state = tuned.wrapper.state_dict()
+        if model_branch == "RANDOM":
+            self.assertFalse(
+                bool(ft_state["model.Default.atomic_model.out_bias"].any())
+            )
         edges = [key for key in ft_state if key.endswith(".contact_clamp.edges")]
         records = [key for key in ft_state if key.endswith(".contact_clamp.contacts")]
         # Only a bridged target has a clamp, and a plain source recorded
@@ -743,10 +712,6 @@ class TestFinetuneComposition(unittest.TestCase):
             k_grid_bounds_of_cells,
         )
 
-        workdir = tempfile.TemporaryDirectory()
-        self.addCleanup(workdir.cleanup)
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(workdir.name)
         target = self._long_range_model()
         target["long_range"]["kernel"]["alpha"] = 0.25
         data_dir = self.data_dir
@@ -847,10 +812,6 @@ class TestFinetuneComposition(unittest.TestCase):
 
     def test_finetune_shared_charge_inputs(self) -> None:
         """Shared charges retain the target conditions and distinct task inputs."""
-        workdir = tempfile.TemporaryDirectory()
-        self.addCleanup(workdir.cleanup)
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(workdir.name)
         params = self._long_range_model()
         params["long_range"]["kernel"]["alpha"] = 0.25
         params["long_range"]["k_grid_bounds"] = [8, 9, 10]
@@ -889,11 +850,6 @@ class TestFinetuneComposition(unittest.TestCase):
 
     def test_frozen_descriptor_contact_clamp_policy(self) -> None:
         """A frozen descriptor freezes branch-local contact clamps unless a legacy restart omits the policy."""
-        workdir = tempfile.TemporaryDirectory(prefix="dp_frozen_contacts_")
-        self.addCleanup(workdir.cleanup)
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(workdir.name)
-
         descriptor = {
             "type": "dpa4c",
             "rcut": 4.0,

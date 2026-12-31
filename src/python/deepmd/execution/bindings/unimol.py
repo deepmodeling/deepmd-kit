@@ -44,7 +44,7 @@ UNIMOL_V1_BASE_ARCHITECTURE = {
     "max_seq_len": 512,
 }
 
-_BACKBONE_PREFIXES = ("embed_tokens", "gbf.", "gbf_proj.", "encoder.")
+_BACKBONE_PREFIXES = ("embed_tokens.", "gbf.", "gbf_proj.", "encoder.")
 _HEAD_PREFIXES = ("lm_head.", "pair2coord_proj.", "dist_head.")
 
 
@@ -141,8 +141,14 @@ def apply_unimol_backbone(
         add_layer(prefix + "fc2", layer.fc2, linear=True)
         add_layer(prefix + "final_layer_norm", layer.final_layer_norm)
 
+    backbone, _ = split_unimol_state_dict(state_dict)
+    unexpected = backbone.keys() - targets.keys()
+    if unexpected:
+        raise ValueError(
+            f"Unexpected Uni-Mol backbone parameters: {sorted(unexpected)}"
+        )
     for key, target in targets.items():
-        value = state_dict.get(key)
+        value = backbone.get(key)
         if value is None:
             raise ValueError(f"Missing Uni-Mol checkpoint parameter {key}.")
         if value.shape != target.shape:
@@ -150,8 +156,14 @@ def apply_unimol_backbone(
                 f"Checkpoint parameter {key} has shape {value.shape}, "
                 f"but the descriptor expects {target.shape}."
             )
+        if not np.issubdtype(value.dtype, np.floating) or not np.can_cast(
+            value.dtype, target.dtype, casting="same_kind"
+        ):
+            raise ValueError(
+                f"Checkpoint parameter {key} requires a floating-point array, got {value.dtype}."
+            )
     for key, target in targets.items():
-        np.copyto(target, state_dict[key])
+        np.copyto(target, backbone[key])
 
 
 def descriptor_from_unimol_checkpoint(
@@ -184,12 +196,11 @@ def descriptor_from_unimol_checkpoint(
     )
 
     state_dict = load_unimol_state_dict(path)
-    backbone, _ = split_unimol_state_dict(state_dict)
     arch = {**UNIMOL_V1_BASE_ARCHITECTURE, **overrides}
     descriptor = DescrptUniMol(
         type_map=type_map if type_map is not None else list(UNIMOL_ELEMENTS),
         precision=precision,
         **arch,
     )
-    apply_unimol_backbone(descriptor, backbone)
+    apply_unimol_backbone(descriptor, state_dict)
     return descriptor

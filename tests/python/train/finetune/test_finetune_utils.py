@@ -305,6 +305,48 @@ def test_finetune_inherits_unset_default_chg_spin(
     assert updated["descriptor"]["default_chg_spin"] == expected
 
 
+def test_hybrid_defaults_follow_their_learned_terms() -> None:
+    first = _dpa4_config(["O", "H"])
+    first["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[5.0, 1.0])
+    peer = deepcopy(first)
+    peer["descriptor"]["default_chg_spin"] = [0.0, 3.0]
+    first["descriptor"] = {
+        "type": "hybrid",
+        "list": [first["descriptor"], deepcopy(first["descriptor"])],
+    }
+    pretrained = {
+        "type": "linear_ener",
+        "type_map": ["O", "H"],
+        "models": [first, peer],
+    }
+    target = deepcopy(pretrained)
+    leaves = target["models"][0]["descriptor"]["list"]
+    del leaves[0]["default_chg_spin"]
+    leaves[1]["default_chg_spin"] = [1.0, 2.0]
+    del target["models"][1]["descriptor"]["default_chg_spin"]
+    updated, _ = _rules(pretrained, target, change_model_params=False)
+    hybrid, plain = updated["models"]
+    assert [leaf["default_chg_spin"] for leaf in hybrid["descriptor"]["list"]] == [
+        [5.0, 1.0],
+        [1.0, 2.0],
+    ]
+    assert plain["descriptor"]["default_chg_spin"] == [0.0, 3.0]
+
+
+def test_reserved_pretrained_alias_cannot_redirect_finetuning() -> None:
+    target = _model_config(["O", "H"])
+    source = {
+        "model_dict": {
+            "water": target,
+            "ice": {**target, "model_branch_alias": ["RANDOM"]},
+        }
+    }
+    with pytest.raises(ValueError, match="RANDOM"):
+        _rules(source, target, model_branch="RANDOM")
+    _, links = _rules(source, target, model_branch="ice")
+    assert links["Default"].model_branch == "ice"
+
+
 def test_finetune_keeps_default_chg_spin_off_unconditioned_targets() -> None:
     pretrained = _dpa4_config(["O", "H"])
     pretrained["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[1.0, 2.0])

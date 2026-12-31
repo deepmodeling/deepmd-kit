@@ -10,6 +10,9 @@ from copy import (
 from pathlib import (
     Path,
 )
+from unittest.mock import (
+    patch,
+)
 
 import pytest
 import torch
@@ -263,20 +266,25 @@ class TestExpertTasks(unittest.TestCase):
             self.assertFalse(bool(fresh.any()), name)
         # The shared networks of the descriptor and of the fitting are those
         # of the pretrained model in every branch.
-        shared = [
-            name
-            for name in state
-            if name.startswith(("model.vapor.", "model.water."))
-            and "element_weight" in name
-        ]
+        shared = {
+            name.removeprefix("model.Default."): value
+            for name, value in pretrained["model"].items()
+            if "element_weight" in name
+        }
         for part in (".descriptor.", ".fitting_net."):
-            self.assertTrue(any(part in name for name in shared), part)
-        for name in shared:
-            branch = name.split(".")[1]
-            torch.testing.assert_close(
-                state[name],
-                pretrained["model"][name.replace(f"model.{branch}.", "model.Default.")],
-            )
+            self.assertTrue(any(part in path for path in shared), part)
+        for path, expected in shared.items():
+            weights = [
+                task.model.get_parameter(path) for task in trainer.tasks.values()
+            ]
+            self.assertTrue(all(weight is weights[0] for weight in weights))
+            torch.testing.assert_close(weights[0], expected)
+        for name in task_names:
+            path = name.removeprefix("model.Default.")
+            owners = {
+                id(task.model.get_parameter(path)) for task in trainer.tasks.values()
+            }
+            self.assertEqual(len(owners), len(trainer.tasks))
         # Several tasks train the weights of their own, and a single task
         # fixes nothing else.
         before = task_state(trainer.tasks)
@@ -292,8 +300,11 @@ class TestExpertTasks(unittest.TestCase):
                 },
                 fixed,
             )
-        trainer.run()
-        self.assertTrue(changed_tasks(before, trainer.tasks))
+        with patch.object(trainer, "train_step", wraps=trainer.train_step) as step:
+            trainer.run()
+        sampled = {call.args[0].key for call in step.call_args_list}
+        self.assertTrue(0 < len(sampled) < len(trainer.tasks))
+        self.assertEqual(changed_tasks(before, trainer.tasks), sampled)
 
     def test_new_task_initializes_a_fitting_without_moe(self) -> None:
         trainer = build_trainer(single_task_config("water", _PLAIN_FITTING))

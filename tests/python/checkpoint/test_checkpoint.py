@@ -2,12 +2,40 @@
 """Tests for PyTorch checkpoint compatibility helpers."""
 
 import logging
+from pathlib import (
+    Path,
+)
 
+import numpy as np
 import pytest
+import torch
 
+from deepmd.dpmodel.serialization import (
+    save_dp_model,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.bindings.state import (
+    ModelState,
+)
 from deepmd.execution.checkpoint import (
     apply_pt_checkpoint_defaults,
     select_checkpoint_head,
+)
+from deepmd.infer import (
+    DeepPot,
+)
+from deepmd.train.progress.checkpoint import (
+    TrainingSource,
+)
+
+from ...cases.models.dpa4c import (
+    _compressed_config,
+    activate_blocks,
+)
+from ...cases.training.checkpoints import (
+    _build_model_and_params,
 )
 
 
@@ -104,3 +132,74 @@ def test_checkpoint_defaults_preserve_explicit_config(
     apply_pt_checkpoint_defaults(explicit_params, model_params, restart=True)
     assert explicit_params["fitting_net"]["distinguish_types"] is True
     assert not caplog.records
+
+
+def test_frozen_charge_survives_selection_and_initialization(tmp_path: Path) -> None:
+    """Selected weights retain the condition used by untabulated descriptor blocks."""
+    config = _compressed_config(32)
+    config["descriptor"].update(
+        n_blocks=2, add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0]
+    )
+    model = get_model(config).cpu().eval()
+    descriptor = model.get_descriptor()
+    activate_blocks(descriptor)
+    with torch.no_grad():
+        descriptor.charge_spin_embedding.network.layers[-1].w.fill_(0.1)
+    descriptor.enable_compression(0.5)
+    reference = tmp_path / "frozen.dp"
+    save_dp_model(str(reference), {"model": model.serialize()})
+    frozen = {"type": "frozen", "model_file": str(reference)}
+    model = get_model(frozen).cpu()
+    model.get_descriptor().apply_charge_state([2.0, 3.0])
+    state = ModelState(
+        {"charged": model, "neutral": get_model(frozen)},
+        {
+            "model_dict": {
+                "charged": {**frozen, "model_branch_alias": ["ion"]},
+                "neutral": frozen,
+            }
+        },
+    )
+    path = str(tmp_path / "heads.pt")
+    torch.save({"model": state.state_dict()}, path)
+    source = TrainingSource.from_path(path, mode="finetune")
+    selected, _, name = source.select_finetune_head("ion")
+    restored, _ = selected.finetune_head(name)
+    initialized = get_model(frozen).cpu()
+    TrainingSource.from_path(path, mode="init").restore_weights(
+        ModelState({"charged": initialized, "neutral": get_model(frozen)})
+    )
+    coordinates = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+
+    def evaluate(source: object, head: str | None = None) -> tuple[np.ndarray, ...]:
+        with DeepPot(
+            source,
+            head=head,
+            device="cpu",
+            auto_batch_size=False,
+            neighbor_graph_method="dense",
+        ) as potential:
+            return potential.eval(coordinates, None, [0, 1])
+
+    expected = evaluate(model)
+    assert abs((evaluate(path, "neutral")[0] - expected[0]).item()) > 1e-5
+    for actual in (evaluate(path, "ion"), evaluate(restored), evaluate(initialized)):
+        for value, target in zip(actual, expected, strict=True):
+            np.testing.assert_array_equal(value, target)
+
+
+def test_task_names_do_not_classify_weights() -> None:
+    """Only a component path can identify type tables or expert parameters."""
+    names = ("mapping_list", "task_bias", "expert_router")
+    models = ModelState({name: _build_model_and_params()[0] for name in names})
+    state = models.state_dict()
+    source = TrainingSource("source.pt", "init", {}, state)
+    source.restore_weights(models)
+    for name in names:
+        key = next(
+            k for k in state if k.startswith(f"model.{name}.") and k.endswith(".w")
+        )
+        value = state.pop(key)
+        with pytest.raises(ValueError, match="missing required non-MoE"):
+            source.restore_weights(models)
+        state[key] = value

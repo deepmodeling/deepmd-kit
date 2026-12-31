@@ -1228,7 +1228,7 @@ def test_finetune_shared_owner_and_restart(
         assert (fit_a.fparam_avg is fit_b.fparam_avg) == share_fitting
         if share_fitting:
             torch.testing.assert_close(
-                fit_a.case_embd, fit_a.case_embd.new_tensor([0.0, 0.0])
+                fit_a.case_embd, fit_a.case_embd.new_tensor([1.0, 0.0])
             )
             torch.testing.assert_close(
                 fit_b.case_embd, fit_b.case_embd.new_tensor([0.0, 1.0])

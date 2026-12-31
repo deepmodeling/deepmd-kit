@@ -175,14 +175,20 @@ def transfer_finetune_weights(
     network. A conventional fitting starts from its own initialization.
     """
     pretrained = _pretrained_model(source, target, params, rule)
+    learned = learned_parts(target)
     fresh_fitting = {
         path: part
-        for path, part in learned_parts(target).items()
+        for path, part in learned.items()
         if rule.fresh_fitting(has_experts=part.fitting_net.has_experts())
     }
     local = set()
     if rule.random_fitting:
         local = {id(parameter) for parameter in branch_local_parameters(target)}
+        if fresh_fitting and len(fresh_fitting) == len(learned):
+            # The total energy may be calibrated on the composition itself.
+            local.update(
+                (id(target.atomic_model.out_bias), id(target.atomic_model.out_std))
+            )
         if rule.preserve_descriptor_task:
             # A frozen extractor includes the chosen task's router and
             # increments. RANDOM alone starts from the shared weights.

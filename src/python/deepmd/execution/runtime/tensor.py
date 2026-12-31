@@ -21,21 +21,19 @@ _NUMPY_TO_TORCH = {
 }
 
 
+def _host_array(value: np.ndarray) -> np.ndarray:
+    """Normalize byte order and strides, including singleton and empty axes."""
+    array = np.asarray(value)
+    if not array.dtype.isnative or not array.flags.writeable:
+        return array.astype(array.dtype.newbyteorder("="), order="C")
+    return array.ravel().reshape(array.shape)
+
+
 def host_tensor(
     value: np.ndarray, *, dtype: torch.dtype | None = None, device: torch.device | str
 ) -> torch.Tensor:
-    """Bind a NumPy view to Torch, sharing compatible host storage.
-
-    NumPy allows arbitrary byte strides on singleton and empty axes even
-    in C-contiguous arrays. Torch requires nonnegative whole-element strides,
-    native byte order and a writable buffer.
-    """
-    array = np.asarray(value)
-    if not array.dtype.isnative or not array.flags.writeable:
-        array = array.astype(array.dtype.newbyteorder("="), order="C")
-    else:
-        # Ravel normalizes strides without copying C-contiguous storage.
-        array = array.ravel().reshape(array.shape)
+    """Bind a NumPy view to Torch, sharing compatible host storage."""
+    array = _host_array(value)
     return torch.as_tensor(array, dtype=dtype, device=device)
 
 
@@ -62,6 +60,7 @@ def to_torch_tensor(
     prec = _NUMPY_TO_TORCH.get(xx.dtype.type)
     if prec is None:
         raise ValueError(f"unknown precision {xx.dtype}")
+    xx = _host_array(xx)
     if xx.dtype == ml_dtypes.bfloat16:
         # https://github.com/pytorch/pytorch/issues/109873
         xx = xx.astype(np.float32)

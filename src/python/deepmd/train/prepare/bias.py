@@ -49,7 +49,10 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterable,
+        Iterator,
     )
+
+    import torch
 
     from deepmd.execution.bindings.state import (
         ModelState,
@@ -111,26 +114,32 @@ def change_model_out_bias_by_task(tasks: Iterable[TrainingTask]) -> None:
         change_model_out_bias(task.model, task.sample)
 
 
-def _store_task_calibration(state: dict[str, Any], task: ModelState) -> None:
-    """Write task-local statistics while preserving checkpoint storage aliases."""
+def _calibration_buffers(
+    state: dict[str, Any], task: ModelState
+) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    """Pair original task-local calibration tensors with their working copies."""
     import torch
 
-    # A single task's sample cannot replace the moments pooled across tasks.
-    # The restored model is independent, but the checkpoint retains the
-    # actual buffer aliases of the fitting and long-range networks.
+    # A sample for one task cannot replace moments pooled across tasks.
     persistent = task.state_dict(keep_vars=True)
     shared = {
         tensor.data_ptr()
         for key, tensor in state.items()
         if key not in persistent and torch.is_tensor(tensor)
     }
-    for key, value in task.named_buffers(remove_duplicate=False):
-        target = state.get(key)
-        if key not in persistent or target is None or target.data_ptr() in shared:
-            continue
-        value = value.to(target.device)
-        if not torch.equal(target, value):
-            target.copy_(value)
+    fields = {
+        "out_bias",
+        "out_std",
+        "fparam_avg",
+        "fparam_inv_std",
+        "aparam_avg",
+        "aparam_inv_std",
+    }
+    for key, value in persistent.items():
+        if key.rpartition(".")[2] in fields:
+            target = state.get(key)
+            if target is not None and target.data_ptr() not in shared:
+                yield target, value
 
 
 def _bias_labels(atomic_model: Any) -> list[DataRequirementItem]:
@@ -229,6 +238,9 @@ def change_bias(
         log.info("Adjusting the output bias for task %s.", branch)
     model_to_change = restore_model_state(selected.state)
     type_map = model_to_change.get_type_map()
+    wrapper = ModelState(
+        model_to_change if branch is None else {branch: model_to_change}
+    )
 
     if bias_value is not None:
         if "energy" not in model_to_change.model_output_type():
@@ -242,15 +254,26 @@ def change_bias(
         # Virtual sites follow the physical species in a DeepSpin table.
         # Only the public element rows of the scalar energy are adjustable.
         row = model_to_change.atomic_model.bias_keys.index("energy")
-        bias_to_set = old_bias.clone()
-        bias_to_set[row, : len(type_map), 0] = old_bias.new_tensor(bias_value)
-        model_to_change.set_out_bias(bias_to_set)
+        bias = next(
+            (
+                target
+                for target, value in _calibration_buffers(model_state_dict, wrapper)
+                if value is old_bias
+            ),
+            None,
+        )
+        if bias is None:
+            raise ValueError(
+                "The checkpoint lacks an independent energy bias for this task."
+            )
+        stored = bias[row, : len(type_map), 0]
         log.info(
             "Change output bias of %s from %s to %s.",
             type_map,
-            to_numpy_array(old_bias[row, : len(type_map), 0]),
+            to_numpy_array(stored).copy(),
             bias_value,
         )
+        stored.copy_(stored.new_tensor(bias_value))
     else:
         if datafile is not None:
             check_output_paths([output_path], [datafile])
@@ -280,12 +303,13 @@ def change_bias(
             preset_out_bias={},
         )
 
-    # The wrapper names the tensors of the model as the checkpoint does,
-    # so the other branches of a multi-task checkpoint stay as they are.
-    wrapper = ModelState(
-        model_to_change if branch is None else {branch: model_to_change}
-    )
-    _store_task_calibration(model_state_dict, wrapper)
+        # Restoration can cast statistics to the active interface precision.
+        # Only write the entries that changed at that precision.
+        for target, value in _calibration_buffers(model_state_dict, wrapper):
+            value = value.to(target.device)
+            changed = value != target.to(value.dtype)
+            target[changed] = value[changed].to(target.dtype)
+
     updated = (
         model_state_dict
         if run_state is None

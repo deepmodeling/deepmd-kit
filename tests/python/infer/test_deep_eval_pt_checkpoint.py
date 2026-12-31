@@ -47,6 +47,9 @@ from deepmd.infer.session.torch import (
     InferenceSession,
 )
 
+from ...cases.paths import (
+    REFERENCE,
+)
 from ...cases.seed import (
     GLOBAL_SEED,
 )
@@ -61,6 +64,44 @@ from ..support.dpa4c_graph import (
 from ..support.energy import (
     _assert_energy_outputs,
 )
+
+
+def test_pt_expt_hybrid_predictions(tmp_path: Path) -> None:
+    """A pt_expt checkpoint retains vacant slots on both sides of a child cutoff."""
+    checkpoint = REFERENCE / "pt_expt" / "hybrid.pt"
+    compiled = tmp_path / "hybrid.pt2"
+    export_checkpoint(str(checkpoint), str(compiled))
+    distances = [1.25, 3.999999, 4.0, 4.000001, 5.0]
+    coordinates = np.zeros((len(distances), 2, 3))
+    coordinates[:, 1, 0] = distances
+    # The dimer lies on the x axis. The two atomic forces are opposite.
+    energy = np.array(
+        [
+            -0.327412338804217,
+            -0.3795717729537734,
+            -0.379571774860785,
+            -0.3795717767677934,
+            -0.3803377362073557,
+        ]
+    )
+    force = np.zeros_like(coordinates)
+    force[:, 1, 0] = [
+        0.08147997635535363,
+        0.001907013300271485,
+        0.0019070099445956997,
+        0.0019070065889275928,
+        0.00011496201810911217,
+    ]
+    force[:, 0, 0] = -force[:, 1, 0]
+    virial = np.zeros((len(distances), 9))
+    virial[:, 0] = np.asarray(distances) * force[:, 1, 0]
+    for path in (checkpoint, compiled):
+        with DeepPot(path, auto_batch_size=False, nlist_backend="native") as potential:
+            actual = potential.eval(coordinates, None, [0, 1])
+            for value, expected in zip(
+                actual, (energy[:, None], force, virial), strict=True
+            ):
+                np.testing.assert_allclose(value, expected, rtol=1e-11, atol=1e-11)
 
 
 @pytest.mark.parametrize(

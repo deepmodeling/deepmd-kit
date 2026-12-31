@@ -2,11 +2,16 @@
 """Read checkpoint payloads, select model branches and restore recorded defaults."""
 
 import logging
+from collections import (
+    OrderedDict,
+)
 from collections.abc import (
+    Callable,
     Mapping,
     MutableMapping,
 )
 from copy import (
+    copy,
     deepcopy,
 )
 from typing import (
@@ -68,6 +73,37 @@ def _checkpoint_model_key(key: str, frozen: set[str]) -> str | None:
     return f"model.{task}.{name}"
 
 
+def project_checkpoint_state(
+    state: Mapping[str, Any], project: Callable[[str], str | None]
+) -> dict[str, Any]:
+    """Apply one path mapping to parameters, buffers and module metadata.
+
+    A module path ends in a dot except for the root, whose path is empty.
+    A path mapped to None is omitted. Tensor storage stays with the source.
+    """
+    weights = OrderedDict()
+    for key, value in state.items():
+        if not isinstance(key, str):
+            raise ValueError(f"Expected a string model state key, got {key!r}.")
+        target = project(key)
+        if target is None:
+            continue
+        if target in weights:
+            raise ValueError(f"Duplicate checkpoint weights for {target!r}.")
+        weights[target] = value
+    metadata = getattr(state, "_metadata", None)
+    if metadata is not None:
+        # PyTorch records module paths without a trailing dot. Descendants
+        # follow their parents, so the inner module supplies the metadata
+        # when removing a wrapper maps both modules to one path.
+        weights._metadata = {
+            target.removesuffix("."): values
+            for path, values in metadata.items()
+            if (target := project(path + "." if path else "")) is not None
+        }
+    return weights
+
+
 def read_checkpoint(filename: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Read the model and any accompanying run state once, on the host.
 
@@ -103,18 +139,9 @@ def read_checkpoint(filename: str) -> tuple[dict[str, Any], dict[str, Any] | Non
         drop_inert_checkpoint_options(params)
         frozen = {name for name, cfg in branches.items() if cfg.get("type") == "frozen"}
 
-    # Preserve serialized parameter order when removing execution wrappers.
-    weights = {}
-    for key, value in state.items():
-        if not isinstance(key, str):
-            raise ValueError(f"Expected a string model state key, got {key!r}.")
-        target = _checkpoint_model_key(key, frozen)
-        if target is None:
-            continue
-        if target in weights:
-            raise ValueError(f"Duplicate checkpoint weights for {target!r}.")
-        weights[target] = value
-    return weights, run
+    return project_checkpoint_state(
+        state, lambda key: _checkpoint_model_key(key, frozen)
+    ), run
 
 
 def load_model_state(filename: str) -> dict[str, Any]:
@@ -130,7 +157,7 @@ def checkpoint_model_params(state: dict[str, Any]) -> dict[str, Any]:
             "Unsupported checkpoint format: missing '_extra_state.model_params' "
             "in the model state dictionary."
         )
-    return normalize_pt_model_params(deepcopy(extra["model_params"]))
+    return deepcopy(extra["model_params"])
 
 
 def select_checkpoint_head(
@@ -145,7 +172,7 @@ def select_checkpoint_head(
     storage, drops cross-task sharing links and preserves the original script
     for inspection.
     """
-    script = checkpoint_model_params(state)
+    script = normalize_pt_model_params(checkpoint_model_params(state))
     name = resolve_checkpoint_head(
         script.get("model_dict"), head, require_head=require_head
     )
@@ -162,7 +189,7 @@ def checkpoint_head_state(
     """Select one branch, retaining its name for task-specific transfer rules."""
     extra = state["_extra_state"]
     if name is None:
-        weights = state.copy()
+        weights = copy(state)
         weights["_extra_state"] = {**extra, "model_params": script}
         return weights
 
@@ -182,11 +209,13 @@ def checkpoint_head_state(
     )
     prefix = f"model.{name}."
     target = prefix if preserve_name else f"model.{DEFAULT_TASK_KEY}."
-    weights = {
-        target + key.removeprefix(prefix): value
-        for key, value in state.items()
-        if key.startswith(prefix)
-    }
+
+    def select(key: str) -> str | None:
+        if key in ("", "model."):
+            return key
+        return target + key[len(prefix) :] if key.startswith(prefix) else None
+
+    weights = project_checkpoint_state(state, select)
     weights["_extra_state"] = selected
     return weights
 

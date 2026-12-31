@@ -226,6 +226,11 @@ class TestChangeBias(unittest.TestCase):
         peer_key = "model.Default.atomic_model.descriptor.dstd"
         self.assertIn(key, model_state)
         self.assertIn(peer_key, model_state)
+        # The archived precision can exceed the runtime descriptor precision.
+        model_state["_extra_state"]["model_params"]["descriptor"]["precision"] = (
+            "float32"
+        )
+        model_state[key] = model_state[key].double().fill_(1.6234567890123)
         model_state[peer_key] = model_state[key]
         # An auxiliary view of the changed tensor must follow the in-place
         # edit, including when calibration runs on an accelerator.
@@ -241,6 +246,9 @@ class TestChangeBias(unittest.TestCase):
         self.assertEqual(
             updated_state[key].untyped_storage().data_ptr(),
             updated_state[peer_key].untyped_storage().data_ptr(),
+        )
+        torch.testing.assert_close(
+            updated_state[key], model_state[key].cpu(), atol=0, rtol=0
         )
         updated_bias = updated_state["model.Default.atomic_model.out_bias"]
         self.assertEqual(updated_bias.device.type, "cpu")

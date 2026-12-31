@@ -771,8 +771,28 @@ def test_shared_spin_finetune_restart(
 
     # Geometry is shared by all three tasks, spin weights only by the magnetic pair.
     slots = continuous["optimizer_parameters"]
-    owners = [{key.split(".")[1] for key in names} for names, _ in slots]
-    assert set(tasks) in owners and {"left", "right"} in owners
+    previous = torch.load("model.ckpt-2.pt", map_location=DEVICE, weights_only=True)
+    geometry_keys = dict(source.named_parameters())
+    magnetic = []
+    registered = set()
+    for names, _ in slots:
+        owners = {name.split(".")[1] for name in names}
+        path = names[0].split(".", 2)[2]
+        if ".fitting_net." in path:
+            assert len(owners) == 1
+            continue
+        assert path not in registered
+        registered.add(path)
+        if path in geometry_keys:
+            assert owners == set(tasks)
+        else:
+            assert owners == {"left", "right"}
+            magnetic.append(names[0])
+        assert set(names) == {f"model.{key}.{path}" for key in owners}
+    assert any(
+        not torch.equal(previous["model"][key], continuous["model"][key])
+        for key in magnetic
+    )
     assert slots == resumed["optimizer_parameters"]
     torch.testing.assert_close(continuous["optimizer"], resumed["optimizer"])
     for name in tasks:

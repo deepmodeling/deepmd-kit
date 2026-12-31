@@ -711,18 +711,21 @@ def _assign_case_codes(
                 result.add(tuple(to_numpy_array(head.case_embd).tolist()))
         return result
 
+    def one_hot(code: tuple[float, ...]) -> bool:
+        return code.count(0.0) == dimension - 1 and 1.0 in code
+
     reserved = codes(inherited)
-    # A fresh charge network starts with its local fitting's task code.
-    # The two networks can be shared by different groups of tasks.
-    if group is not None:
+    # Only a fresh charge readout can have a code from its local fitting.
+    # A newly initialized fitting's zero vector leaves every column unused.
+    if charge:
         initial = codes(fresh)
-        if len(initial) == len(fresh) and reserved.isdisjoint(initial):
+        if (
+            len(initial) == len(fresh)
+            and all(map(one_hot, initial))
+            and reserved.isdisjoint(initial)
+        ):
             return
-    occupied = {
-        code.index(1.0)
-        for code in reserved
-        if code.count(0.0) == dimension - 1 and 1.0 in code
-    }
+    occupied = {code.index(1.0) for code in reserved if one_hot(code)}
     required = len(fresh) + len(occupied)
     if required > dimension:
         label = f"shared readout {group!r}" if group is not None else "the model"

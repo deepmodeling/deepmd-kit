@@ -35,6 +35,7 @@ from deepmd.config.arguments.descriptor import (
 from deepmd.config.branches import (
     DEFAULT_TASK_KEY,
     resolve_checkpoint_head,
+    task_aliases,
 )
 from deepmd.config.bridging import (
     resolve_task_options,
@@ -117,6 +118,14 @@ def get_finetune_rules(
     for key, target in targets.items():
         resolve_task_options(target)
         requested = model_branch or target.get("finetune_head")
+        if requested == "RANDOM" and (
+            "RANDOM" in names
+            or (branches is not None and "RANDOM" in task_aliases(branches))
+        ):
+            raise ValueError(
+                "RANDOM is both a source task or alias and a request for a fresh "
+                "fitting. Select the intended source by its unambiguous task name."
+            )
         resume = multitask and requested is None and key in names
         if multitask and requested is None:
             requested = key if resume else "RANDOM"
@@ -377,22 +386,36 @@ def _learned_model_config(
     return next(iter(learned.values())) if len(learned) == 1 else None
 
 
+def _matching_terms(
+    target: Mapping[str, Any], pretrained: Mapping[str, Any]
+) -> Iterator[tuple[str, Mapping[str, Any], Mapping[str, Any]]]:
+    """Match a single learned term across compositions or several by path."""
+    sources = _learned_models(pretrained)
+    targets = _learned_models(target)
+    if len(sources) == len(targets) == 1:
+        sources = {next(iter(targets)): next(iter(sources.values()))}
+    for path, dest in targets.items():
+        if path in sources:
+            yield path, dest, sources[path]
+
+
 def _inherit_default_chg_spin(
     target: dict[str, Any], pretrained: Mapping[str, Any]
 ) -> None:
-    """Inherit a missing default only when the target embeds charge and spin."""
-    target_learned = _learned_model_config(target)
-    source_learned = _learned_model_config(pretrained)
-    if target_learned is None or source_learned is None:
+    """Inherit conditions at matching descriptor leaves without changing overrides."""
+    if target.get("type") == "hybrid":
+        for child, source in zip(
+            target["list"], pretrained.get("list", ()), strict=False
+        ):
+            _inherit_default_chg_spin(child, source)
         return
-    default = source_learned["descriptor"].get("default_chg_spin")
-    descriptor = target_learned["descriptor"]
+    default = pretrained.get("default_chg_spin")
     if (
         default is not None
-        and descriptor.get("add_chg_spin_ebd")
-        and descriptor.get("default_chg_spin") is None
+        and target.get("add_chg_spin_ebd")
+        and target.get("default_chg_spin") is None
     ):
-        descriptor["default_chg_spin"] = list(default)
+        target["default_chg_spin"] = list(default)
 
 
 def _inherit_native_spin_fitting_widths(
@@ -462,16 +485,7 @@ class FinetuneRuleItem:
         self, target: Mapping[str, Any], pretrained: Mapping[str, Any]
     ) -> None:
         """Compare the resolved task with its selected pretrained branch."""
-        sources = _learned_models(pretrained)
-        targets = _learned_models(target)
-        # A single learned network may move into or out of a composition.
-        # Multiple networks transfer weights by matching component paths.
-        if len(sources) == len(targets) == 1:
-            sources = {next(iter(targets)): next(iter(sources.values()))}
-        for path, dest in targets.items():
-            if path not in sources:
-                continue
-            source = sources[path]
+        for path, dest, source in _matching_terms(target, pretrained):
             warn_configuration_mismatch_during_finetune(
                 dest["descriptor"],
                 source["descriptor"],
@@ -635,7 +649,8 @@ def inherit_task(
         _inherit_model(target, source, rule)
         log.info("Applying pretrained branch '%s' settings to task '%s'.", head, task)
     else:
-        _inherit_default_chg_spin(target, source)
+        for _, dest, saved in _matching_terms(target, source):
+            _inherit_default_chg_spin(dest["descriptor"], saved["descriptor"])
     if convert:
         _inherit_native_spin_fitting_widths(target, source, rule)
     return rule
