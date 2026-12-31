@@ -14,6 +14,9 @@ from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
 
+from ....cases.paths import (
+    EXAMPLES,
+)
 from .terms import (
     TABLE,
 )
@@ -97,17 +100,25 @@ def test_periodic_graph(model: PairTabAtomicModel) -> None:
             model.forward_common_atomic_graph(incompatible, atype.ravel())
 
 
-def test_rounded_last_interval(tmp_path: Path) -> None:
+def test_rounded_last_interval(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """The last representable interior distance still uses the final polynomial."""
+    # The example's exact zero endpoint maps to 5998.999999999999 grid steps.
+    example = EXAMPLES / "training" / "zbl" / "H2O_tab_potential.txt"
+    PairTabAtomicModel(str(example), rcut=6.0, sel=1, type_map=["O", "H"])
+    assert "does not decay to zero at rcut" not in caplog.text
+
     path = tmp_path / "pairs.txt"
-    np.savetxt(path, [[1.28, 2.0], [2.56, 1.0], [3.84, 0.0]])
+    np.savetxt(path, [[1.28, 2.0], [2.56, 1.0], [3.84, 0.75]])
     table = PairTabAtomicModel(str(path), rcut=3.84, sel=1, type_map=["H"])
+    assert "does not decay to zero at rcut" in caplog.text
     coord = np.zeros((3, 2, 3))
     coord[:, 1, 0] = [2.56, np.nextafter(3.84, -np.inf), 3.84]
     atype = np.zeros((3, 2), dtype=np.int64)
     neighbors = np.tile([[[1], [0]]], (3, 1, 1))
     energy = table.forward_atomic(coord, atype, neighbors)["energy"]
-    np.testing.assert_allclose(energy.sum(axis=(1, 2)), [1.0, 0.0, 0.0], atol=1e-14)
+    np.testing.assert_allclose(energy.sum(axis=(1, 2)), [1.0, 0.75, 0.0], atol=1e-14)
 
 
 def test_extrapolation_nonzero_rmax(tmp_path: Path) -> None:

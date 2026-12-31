@@ -243,10 +243,11 @@ class InnerPotential:
     by Taylor's theorem :math:`\phi(r)=\int_r^R V^{(4)}(t)\,(t-r)^3/6\,dt` is
     non-negative, decreasing and convex, with value and first three
     derivatives zero at :math:`R` (C³). The subtracted polynomial is bounded at
-    the origin, so the nuclear asymptote of :math:`V` is kept. A pair term
-    that decreases and is convex in the separation adds a positive pressure and
-    bulk modulus along every uniform compression, whatever the learned model
-    does there, and it is exactly zero at long range.
+    the origin, so the analytical series retains the nuclear asymptote of
+    :math:`V`. The implementation uses :math:`\sqrt{r^2 + \epsilon^2}` with
+    :math:`\epsilon = 10^{-10}` Å as its argument. The energy remains finite
+    at coincidence, and repulsive pairs contribute positive pressure only
+    inside the interaction range at nonzero separation.
 
     Constants are built in double precision and stored in the descriptor's
     compute precision, with half precision promoted to float32. The symmetric

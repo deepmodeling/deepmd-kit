@@ -14,6 +14,7 @@ import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_check_all,
 )
 from deepmd.dpmodel.neighbor.graph import (
     PME_MESH,
@@ -102,9 +103,16 @@ def extend_graph_aparam(
     if aparam is None or n_local is None or aparam.ndim != 3:
         return aparam
     xp = array_api_compat.array_namespace(aparam, n_node, n_local)
+    nf, width, dim = aparam.shape
+    if n_node.shape != (nf,) or n_local.shape != (nf,):
+        raise ValueError(
+            f"Expected one node and owner count per aparam frame, got "
+            f"{n_node.shape} and {n_local.shape} for {nf} frames."
+        )
+    # A flat gather would read the next frame if a row lacked an owned site.
+    xp_check_all(n_local <= width, f"Local atom count exceeds aparam capacity {width}.")
     frame_id = frame_id_from_n_node(n_node, n_total=n_total)
     position, owned = owned_node_indices(n_node, n_local, n_total, frame_id=frame_id)
-    nf, width, dim = aparam.shape
     rows = xp.reshape(aparam, (nf * width, dim))
     sentinel = xp.zeros(
         (1, dim), dtype=aparam.dtype, device=array_api_compat.device(aparam)

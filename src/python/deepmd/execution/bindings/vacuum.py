@@ -116,9 +116,8 @@ def cached_vacuum_bias(atomic: Any) -> torch.Tensor:
 def fused_atom_bias(atomic_model: Any, learned: Any) -> torch.Tensor:
     """Collect the per-type energy bias a fused pipeline adds to every atom.
 
-    Add the fitting bias and the outer atomic bias. A bridged composition
-    holds the output statistics on the outer model. Count the learned
-    child's atomic bias separately, even when it is zero.
+    The learned term supplies a fitting bias and its own output offset.
+    A sum also includes the parent and analytical term offsets.
 
     Parameters
     ----------
@@ -136,9 +135,9 @@ def fused_atom_bias(atomic_model: Any, learned: Any) -> torch.Tensor:
     fitting = learned.fitting_net
     static = uses_fp64_vacuum(learned)
     bias = cached_vacuum_bias(learned) if static else fitting.bias_atom_e
-    atom_bias = bias[:, 0] + atomic_model.out_bias[0, :, 0]
+    atom_bias = bias[:, 0] + learned.out_bias[0, :, 0]
     if learned is not atomic_model:
-        atom_bias = atom_bias + learned.out_bias[0, :, 0]
+        atom_bias = atom_bias + atomic_model.fused_parent_bias(learned)[:, 0]
     # Tracing and autograd require tensor operations on the live parameters.
     if not static and fitting.vacuum_ref and fitting.uniform_conditioning():
         descriptor, site_energy = learned._vacuum_descriptor_and_energy()

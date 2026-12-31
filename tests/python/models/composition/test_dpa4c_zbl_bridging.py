@@ -12,6 +12,9 @@ import dataclasses
 from typing import (
     Any,
 )
+from unittest.mock import (
+    patch,
+)
 
 import numpy as np
 import pytest
@@ -563,6 +566,8 @@ class TestCompressedDPA4CZBLBridging:
         descriptor = cls.model.atomic_model.models[0].descriptor
         with torch.no_grad():
             descriptor.contact_clamp.edges[:2, :2] = edge
+            bias = cls.model.atomic_model.models[1].out_bias
+            bias[0, :, 0] = bias.new_tensor([2.0, 3.0])
         cls.model.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
         lower = CLAMP * edge
         assert ((length > lower) & (length < edge)).sum() > 4
@@ -602,7 +607,8 @@ class TestCompressedDPA4CZBLBridging:
             term.forward_common_atomic_graph(graph, inputs.atype)["energy"]
             for term in (learned, pair)
         )
-        assert zbl.sum().item() > 1.0
+        offset = pair.out_bias[0, inputs.atype] * reference["mask"][:, None]
+        assert (zbl - offset).sum().item() > 1.0
         torch.testing.assert_close(reference["energy"], dp + zbl, atol=2e-4, rtol=2e-4)
 
         descriptor = learned.descriptor
@@ -644,14 +650,24 @@ class TestCompressedDPA4CZBLBridging:
         reference = self._autograd_lower(monkeypatch, self.inputs)
         graph = canonical_graph_from_neighbor_graph(self.inputs.graph)
         inputs = CanonicalInputs.from_graph(graph, atype=self.inputs.atype)
-        canonical = self.model.forward_lower_canonical_graph(
-            *inputs.tensor_args(), do_atomic_virial=True
-        )
-        self._check_outputs(canonical, reference)
+        name = "dpa4c_canonical_compress_energy_force"
+        operator = getattr(torch.ops.deepmd, name)
+        with patch.object(torch.ops.deepmd, name, wraps=operator) as invoke:
+            canonical = self.model.forward_lower_canonical_graph(
+                *inputs.tensor_args(), do_atomic_virial=True
+            )
+        invoke.assert_called_once()
+        fields = [arg.name for arg in operator.default._schema.arguments]
+        assert invoke.call_args.args[fields.index("tile")] == int(tile)
+        assert invoke.call_args.args[fields.index("pair_table")].numel() > 0
+        self._check_outputs(canonical, reference, compact=True)
 
     @staticmethod
     def _check_outputs(
-        actual: dict[str, torch.Tensor], reference: dict[str, torch.Tensor]
+        actual: dict[str, torch.Tensor],
+        reference: dict[str, torch.Tensor],
+        *,
+        compact: bool = False,
     ) -> None:
         for key, reference_key in (
             ("atom_energy", "energy"),
@@ -660,12 +676,15 @@ class TestCompressedDPA4CZBLBridging:
             ("atom_virial", "energy_derv_c"),
             ("virial", "energy_derv_c_redu"),
         ):
-            torch.testing.assert_close(
-                actual[key].double().reshape(-1),
-                reference[reference_key].double().reshape(-1),
-                atol=2e-4,
-                rtol=2e-4,
-            )
+            expected = reference[reference_key]
+            if key in ("force", "atom_virial", "virial"):
+                expected = expected.squeeze(-2)
+            if compact:
+                if key != "atom_virial":
+                    expected = expected.double()
+                if key in ("atom_virial", "virial"):
+                    expected = expected.unflatten(-1, (3, 3))
+            torch.testing.assert_close(actual[key], expected, atol=2e-4, rtol=2e-4)
 
     def test_compressed_model_exports_like_its_learned_part(
         self, monkeypatch: pytest.MonkeyPatch

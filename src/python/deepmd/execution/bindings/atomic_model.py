@@ -104,6 +104,7 @@ class DPZBLLinearEnergyAtomicModel(
 
 BaseAtomicModel._implementations = {
     dp.DPAtomicModel: DPAtomicModel,
+    dp.DPUniMolAtomicModel: DPUniMolAtomicModel,
     dp.PairTabAtomicModel: PairTabAtomicModel,
     dp.InnerPotentialAtomicModel: InnerPotentialAtomicModel,
     dp.LinearEnergyAtomicModel: LinearEnergyAtomicModel,

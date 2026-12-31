@@ -118,12 +118,10 @@ class TestDPZBLModel(unittest.TestCase):
         types = torch.as_tensor(atype, device=self.device)
         periodic = torch.eye(3, dtype=xyz.dtype, device=self.device).reshape(1, 9) * 12
         keys = ("energy", "force", "virial", "atom_energy", "atom_virial")
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "zbl.pt2")
-            deserialize_to_file(
-                path, {"model": model.serialize()}, do_atomic_virial=True
-            )
-            frozen = DeepPot(path, auto_batch_size=False)
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        path = os.path.join(tmp, "zbl.pt2")
+        deserialize_to_file(path, {"model": model.serialize()}, do_atomic_virial=True)
+        with DeepPot(path, auto_batch_size=False) as frozen:
             energies = []
             for cell in (None, periodic):
                 with self.subTest(periodic=cell is not None):

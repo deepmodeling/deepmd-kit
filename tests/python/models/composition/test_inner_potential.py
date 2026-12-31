@@ -412,7 +412,7 @@ def test_truncated_term_is_positive_decreasing_and_convex(mode: str) -> None:
     assert torch.all(curvature > 0)
 
 
-def test_padded_zero_length_edge_has_a_finite_hessian():
+def test_padded_zero_length_edge_has_a_finite_hessian() -> None:
     """A masked edge of zero length leaves every second derivative finite."""
     import torch
 
@@ -433,10 +433,13 @@ def test_padded_zero_length_edge_has_a_finite_hessian():
         2,
     )
     grad = torch.autograd.grad(out.sum(), ev, create_graph=True)[0]
-    hessian_row = torch.autograd.grad(grad.sum(), ev)[0]
+    hessian = torch.stack(
+        [torch.autograd.grad(g, ev, retain_graph=True)[0] for g in grad.reshape(-1)]
+    ).reshape(3, 3, 3, 3)
     assert torch.isfinite(grad).all()
-    assert torch.isfinite(hessian_row).all()
-    assert hessian_row[2].abs().max().item() == 0.0
+    assert torch.isfinite(hessian).all()
+    assert torch.count_nonzero(grad[2]) == 0
+    assert torch.count_nonzero(hessian[2]) == torch.count_nonzero(hessian[:, :, 2]) == 0
 
 
 @pytest.mark.parametrize("distance", [0.0, 1e-9])

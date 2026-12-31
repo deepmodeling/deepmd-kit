@@ -140,7 +140,9 @@ class CUDATrainingEngine(NamedTuple):
                 fitting.bias_atom_e.double().contiguous(),
                 learned.out_bias[0].double().contiguous(),
                 None if energy else learned.out_std[0].double().contiguous(),
-                None if learned is atomic else atomic.out_bias[0].double().contiguous(),
+                None
+                if learned is atomic
+                else atomic.fused_parent_bias(learned).double().contiguous(),
                 None if pair is None else pair.pair_table,
                 energy or fitting.distinguish_types,
                 not energy and fitting.intensive,

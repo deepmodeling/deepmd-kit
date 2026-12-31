@@ -1362,7 +1362,12 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
     def deserialize(cls, data: dict) -> "BaseAtomicModel":
         """Restore a portable record or bind the statistics of a concrete model."""
         if cls is cls._registry_owner:
-            return cls.get_class_by_type(data["type"]).deserialize(data)
+            target = cls.get_class_by_type(data["type"])
+            if data["type"] == "standard":
+                fitting = target.base_fitting_cls.deserialize(data["fitting"])
+                target = cls._lookup(fitting.output_kind) or target
+                data = {**data, "fitting": fitting}
+            return target.deserialize(data)
         # A shallow copy preserves the identity of the restored components.
         data = data.copy()
         variables = data.pop("@variables")

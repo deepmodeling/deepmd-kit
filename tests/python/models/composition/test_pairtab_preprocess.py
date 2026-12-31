@@ -40,10 +40,16 @@ def test_decayed_and_mixed_endpoints(tmp_path: Path) -> None:
     decayed = np.vstack([TABLE[1:], [0.025, 0.0, 0.0, 0.0]])
     path = tmp_path / "decayed.txt"
     np.savetxt(path, decayed)
+    original = PairTab(str(path))
+    coefficients = PairTab.coefficient_grid(*original.get())
     for cutoff, extra_rows in ((0.023, 0), (0.025, 0), (0.028, 1), (0.033, 2)):
         expected = np.pad(decayed, ((0, extra_rows), (0, 0)))
         expected[len(decayed) :, 0] = [0.030, 0.035][:extra_rows]
-        np.testing.assert_allclose(PairTab(str(path), cutoff).vdata, expected)
+        extended = PairTab(str(path), cutoff)
+        np.testing.assert_allclose(extended.vdata, expected)
+        grid = PairTab.coefficient_grid(*extended.get())
+        np.testing.assert_array_equal(grid[:, :, : original.nspline], coefficients)
+        np.testing.assert_array_equal(grid[:, :, original.nspline :], 0.0)
 
     mixed = np.vstack([TABLE, [0.025, 0.0, 0.1, 0.0]])
     path = tmp_path / "mixed.txt"

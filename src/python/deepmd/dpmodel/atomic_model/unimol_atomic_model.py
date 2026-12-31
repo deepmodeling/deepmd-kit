@@ -19,11 +19,15 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
 
+from .base_atomic_model import (
+    BaseAtomicModel,
+)
 from .dp_atomic_model import (
     DPAtomicModel,
 )
 
 
+@BaseAtomicModel.register("unimol_pretrain")
 class DPUniMolAtomicModel(DPAtomicModel):
     """Uni-Mol pretraining at token resolution.
 

@@ -84,6 +84,9 @@ from .base_atomic_model import (
 from .dp_atomic_model import (
     DPAtomicModel,
 )
+from .geometry import (
+    extend_graph_aparam,
+)
 from .pairtab_atomic_model import (
     PairTabAtomicModel,
     neighbor_distances,
@@ -469,6 +472,8 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
     ) -> None:
         """Tabulate each component with the shared distance and grid settings."""
         self.check_compression_features()
+        for learned in learned_atomic_models(self):
+            learned.descriptor.validate_compression()
         for model in self.models:
             model.enable_compression(
                 min_nbor_dist,
@@ -531,7 +536,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         their own. The learned model must consume the full parent cutoff.
         An analytical term can have a shorter cutoff: its pair table makes
         both energy and force vanish before that cutoff, so the additional
-        edges contribute zero. Its output statistics also remain zero.
+        edges contribute zero. Each term retains its own output bias.
         """
         if (
             self._coefficients is None
@@ -559,6 +564,14 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         if learned is None or learned.get_rcut() != self.get_rcut():
             return None
         return learned, potential
+
+    def fused_parent_bias(self, learned: DPAtomicModel) -> Array:
+        """Collect offsets outside the learned term of a fusible sum."""
+        bias = self.out_bias[0]
+        for model in self.models:
+            if model is not learned:
+                bias = bias + model.out_bias[0]
+        return bias
 
     def compute_fitting_input_stats(
         self, sampled_func: Callable[[], list[dict]] | list[dict]
@@ -717,6 +730,9 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         dict
             Weighted atomic energies under ``"energy"`` with shape (N, 1).
         """
+        aparam = extend_graph_aparam(
+            aparam, graph.n_node, graph.n_local, atype.shape[0]
+        )
         inputs = self._child_inputs(graph, atype, range(len(self.models)))
         # Full-neighborhood models accumulate each term in its native
         # precision. Ranked models combine promoted terms with weights
@@ -1094,11 +1110,12 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         """Use the wider child neighborhood, favoring the table for equal widths."""
         return 1 if self.models[1].get_nsel() >= self.models[0].get_nsel() else 0
 
-    def _switch_coefficient(self, sigma: Array) -> Array:
-        """Evaluate the ZBL fraction, retaining only DP for empty environments."""
+    def _switch_weights(self, sigma: Array, occupied: Array) -> list[Array]:
+        """Distinguish empty rows from occupied rows at zero weighted distance."""
         xp = array_api_compat.array_namespace(sigma)
         weight = compute_smooth_weight(sigma, self.sw_rmin, self.sw_rmax)
-        return xp.where(sigma == 0, xp.zeros_like(weight), weight)
+        weight = xp.where(occupied, weight, xp.zeros_like(weight))[..., None]
+        return [1 - weight, weight]
 
     def _graph_weights(self, inputs: list[tuple[NeighborGraph, Array]]) -> list[Array]:
         """Differentiate the switch through distances in coordinate precision."""
@@ -1113,8 +1130,9 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
             -distance / self.smin_alpha, dst, n_nodes, mask=graph.edge_mask
         )
         sigma = segment_sum(distance * probability, dst, n_nodes)
-        weight = self._switch_coefficient(sigma)[:, None]
-        return [1 - weight, weight]
+        xp = array_api_compat.array_namespace(graph.edge_mask)
+        counts = segment_sum(xp.astype(graph.edge_mask, xp.int64), dst, n_nodes)
+        return self._switch_weights(sigma, counts > 0)
 
     def _compute_weight(
         self,
@@ -1126,6 +1144,7 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         xp = array_api_compat.array_namespace(extended_coord, extended_atype)
         nlist = nlists_[self._switch_index()]
         valid = nlist >= 0
+        occupied = xp.any(valid, axis=-1)
         distance = neighbor_distances(
             extended_coord, xp.maximum(nlist, xp.zeros_like(nlist))
         )
@@ -1134,8 +1153,7 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         distance = xp.where(valid, distance, xp.zeros_like(distance))
         if self.get_nsel() > 0:
             logits = xp.where(valid, -distance / self.smin_alpha, -xp.inf)
-            logits = xp.where(xp.any(valid, axis=-1, keepdims=True), logits, 0.0)
+            logits = xp.where(occupied[..., None], logits, 0.0)
             distance = distance * xp_softmax(logits)
         sigma = xp.sum(distance, axis=-1)
-        weight = self._switch_coefficient(sigma)[..., None]
-        return [1 - weight, weight]
+        return self._switch_weights(sigma, occupied)

@@ -391,6 +391,20 @@ def xp_add_at(x: Array, indices: Array, values: Array) -> Array:
     return x
 
 
+def xp_check_all(condition: Array, message: str) -> None:
+    """Validate an input constraint without a data-dependent tracing branch.
+
+    PyTorch records the reduction as a runtime assertion. Eager execution
+    reads the result on the host, so this check belongs at input boundaries.
+    """
+    if array_api_compat.is_torch_array(condition):
+        import torch
+
+        torch._check_tensor_all_with(ValueError, condition, lambda: message)
+    elif not array_api_compat.array_namespace(condition).all(condition):
+        raise ValueError(message)
+
+
 def xp_hint_dynamic_size(x: Array) -> None:
     """Check that a data-dependent leading dimension is nonnegative for torch.export.
 

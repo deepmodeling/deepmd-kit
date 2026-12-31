@@ -81,11 +81,14 @@ class PairTab:
             vdata = self._extend_grid(vdata, hh, cutoff)
         nspline = len(vdata) - 1
         info = np.array([rmin, hh, nspline, ntypes])
-        data = self._make_data(vdata, hh, ntypes)
-        if rmin < cutoff <= rmin + nspline * hh:
+        # A decayed table has a clamped endpoint at its original radius.
+        # Appending zero knots to the fit would move this boundary.
+        fit = vdata if np.any(vdata[nrows - 1, 1:]) else vdata[:nrows]
+        data = self._make_data(fit, hh, ntypes, nspline)
+        if rmin < cutoff <= vdata[-1, 0]:
             # Evaluate the last active interval from the left. Even adjacent
             # zero knots can enclose nonzero energy and force.
-            grid = (cutoff - rmin) / hh
+            grid = nspline if cutoff == vdata[-1, 0] else (cutoff - rmin) / hh
             index = min(math.ceil(grid), nspline) - 1
             u = grid - index
             coeff = data[:, :, index, :]
@@ -227,9 +230,11 @@ class PairTab:
         return np.concatenate((vdata, extra), axis=0)
 
     @staticmethod
-    def _make_data(vdata: np.ndarray, hh: float, ntypes: int) -> np.ndarray:
-        """Build clamped cubic coefficients in descending powers of the unit interval."""
-        data = np.empty((ntypes, ntypes, len(vdata) - 1, 4), dtype=vdata.dtype)
+    def _make_data(
+        vdata: np.ndarray, hh: float, ntypes: int, nspline: int
+    ) -> np.ndarray:
+        """Build unit-interval cubic coefficients with an optional zero extension."""
+        data = np.zeros((ntypes, ntypes, nspline, 4), dtype=vdata.dtype)
         radii = vdata[:, 0]
         first, second = np.triu_indices(ntypes)
         for column, (i, j) in enumerate(zip(first, second, strict=True), start=1):
@@ -239,10 +244,11 @@ class PairTab:
             slopes = spline(radii, 1) * hh
             v0, v1 = values[:-1], values[1:]
             d0, d1 = slopes[:-1], slopes[1:]
-            data[i, j, :, 0] = 2 * v0 - 2 * v1 + d0 + d1
-            data[i, j, :, 1] = -3 * v0 + 3 * v1 - 2 * d0 - d1
-            data[i, j, :, 2] = d0
-            data[i, j, :, 3] = v0
+            coeff = data[i, j, : len(v0)]
+            coeff[:, 0] = 2 * v0 - 2 * v1 + d0 + d1
+            coeff[:, 1] = -3 * v0 + 3 * v1 - 2 * d0 - d1
+            coeff[:, 2] = d0
+            coeff[:, 3] = v0
             if i != j:
-                data[j, i] = data[i, j]
+                data[j, i, : len(v0)] = coeff
         return data

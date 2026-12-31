@@ -36,6 +36,7 @@ from deepmd.dpmodel.model import (
     LinearEnergyModel,
 )
 from deepmd.dpmodel.neighbor.graph import (
+    build_bounded_graph,
     build_neighbor_graph,
 )
 
@@ -59,6 +60,8 @@ def _energy_model(
     *,
     descriptor_pairs: tuple[tuple[int, int], ...] = (),
     rcut: float = 3.0,
+    env_protection: float = 0.0,
+    tebd_input_mode: str = "concat",
     seed: int = 1,
     sel: int = 4,
     dim_case_embd: int = 0,
@@ -72,6 +75,8 @@ def _energy_model(
         type_map=type_map,
         attn_layer=0,
         exclude_types=list(descriptor_pairs),
+        env_protection=env_protection,
+        tebd_input_mode=tebd_input_mode,
         seed=seed,
     )
     fitting = InvarFitting(
@@ -94,9 +99,9 @@ def test_switched_energies_and_reload(tmp_path: Path) -> None:
     path = tmp_path / "pairs.txt"
     table = TABLE.copy()
     table[:, 0] *= 10
-    np.savetxt(path, np.vstack([table, [0.25, 0.0, 0.0, 0.0]]))
+    np.savetxt(path, np.vstack([[0.0, 10.0, 11.0, 12.0], table, [0.25, 0.0, 0.0, 0.0]]))
     type_map = ["O", "H"]
-    learned = _energy_model(type_map)
+    learned = _energy_model(type_map, env_protection=0.01)
     pair = PairTabAtomicModel(str(path), rcut=0.3, sel=2, type_map=type_map)
     model = DPZBLLinearEnergyAtomicModel(
         learned, pair, sw_rmin=0.1, sw_rmax=0.25, type_map=type_map
@@ -105,7 +110,7 @@ def test_switched_energies_and_reload(tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             DPZBLLinearEnergyAtomicModel.deserialize({**model.serialize(), **invalid})
     restored = DPZBLLinearEnergyAtomicModel.deserialize(model.serialize())
-    distances = np.sort(np.r_[np.linspace(0.05, 0.3, 10), 0.1, 0.25])
+    distances = np.sort(np.r_[0.0, 1e-5, np.linspace(0.05, 0.3, 10), 0.1, 0.25])
     coord = np.zeros((distances.size, 2, 3))
     coord[:, 1, 1] = distances
     atype = np.zeros(coord.shape[:2], dtype=np.int64)
@@ -126,6 +131,24 @@ def test_switched_energies_and_reload(tmp_path: Path) -> None:
             expected,
             rtol=1e-12,
             atol=1e-12,
+        )
+
+    # The graph contains both orientations. Excluding the pair empties both rows.
+    assert expected[0, 0, 0] == 5.0
+    for exclusions, index in (([], 0), ([(0, 0)], 1)):
+        model.reinit_pair_exclude(exclusions)
+        graph = build_bounded_graph(
+            coord,
+            atype,
+            None,
+            model.get_rcut(),
+            limit=model.get_nsel(),
+            edge_dtype=coord.dtype,
+            pair_excl=model.pair_excl,
+        )
+        result = model.forward_common_atomic_graph(graph, atype.ravel())["energy"]
+        np.testing.assert_allclose(
+            result[:, 0], np.repeat(expected[:, index, 0], 2), rtol=1e-12, atol=1e-12
         )
 
     with pytest.raises(ValueError, match="Pair table"):
@@ -201,6 +224,15 @@ class TestLinearWeights(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 )
                 np.testing.assert_allclose(lower["atom_energy"], expected)
                 np.testing.assert_allclose(lower["energy"], expected.sum(axis=1))
+
+
+def test_compression_checks_all_terms_before_building_tables() -> None:
+    types = ["H"]
+    terms = [_energy_model(types, tebd_input_mode=mode) for mode in ("strip", "concat")]
+    model = LinearEnergyAtomicModel(terms, type_map=types, weights="sum")
+    with pytest.raises(RuntimeError, match="strip"):
+        model.enable_compression(0.5)
+    assert not any(term.descriptor.compress for term in terms)
 
 
 def test_full_graph_child_cutoffs() -> None:

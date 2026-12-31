@@ -8,6 +8,7 @@ from shutil import (
     copyfile,
 )
 
+import numpy as np
 import torch
 
 from deepmd.dpmodel.model import DPZBLModel as NumPyDPZBLModel
@@ -92,6 +93,26 @@ def test_zbl_checkpoint_without_source_table(tmp_path: Path) -> None:
     reference = NumPyDPZBLModel.deserialize(restored.serialize())
     expected = reference(coord.numpy(), atype.numpy())
     actual = model(coord, atype, do_atomic_virial=True)
+    # The center sees two distances, so neither the nearest distance nor
+    # their arithmetic mean yields the exponentially weighted switch.
+    nlist = np.full((1, 4, 2), -1, dtype=np.int64)
+    nlist[0, 0] = [1, 2]
+    dp, tab = (
+        term.forward_common_atomic(coord.numpy(), atype.numpy(), nlist)["energy"][
+            0, 0, 0
+        ]
+        for term in reference.atomic_model.models
+    )
+    distances = np.array([1.0, 1.25])
+    sigma = np.average(distances, weights=np.exp(-distances / 0.37))
+    u = (sigma - 0.2) / 3.8
+    fraction = u**3 * (10 - 15 * u + 6 * u**2)
+    np.testing.assert_allclose(
+        actual["atom_energy"][0, 0, 0].item(),
+        fraction * dp + (1 - fraction) * tab - 1.0,
+        rtol=1e-10,
+        atol=1e-10,
+    )
     assert actual["atom_energy"][0, -1, 0].item() == -2.0
     torch.testing.assert_close(
         restored(coord, atype, do_atomic_virial=True), actual, rtol=0, atol=0

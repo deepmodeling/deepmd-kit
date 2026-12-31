@@ -17,6 +17,9 @@ from deepmd.config.input import (
 )
 from deepmd.dpmodel.descriptor.unimol import DescrptUniMol as DescrptUniMolDP
 from deepmd.dpmodel.model import BaseModel as ReferenceModel
+from deepmd.execution.bindings.atomic_model import (
+    BaseAtomicModel,
+)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -228,6 +231,15 @@ class TestUniMolTorch(unittest.TestCase):
         source = self.reference(nloc, single_precision_basis=False)
         model = BaseModel.deserialize(source.serialize()).cpu().eval()
         ret = model(coord, atype)
+        atomic = (
+            BaseAtomicModel.deserialize(source.atomic_model.serialize()).cpu().eval()
+        )
+        self.assertEqual(atomic.max_frame_size(), nloc)
+        prediction = atomic.forward_common_atomic(
+            coord, atype, atype.new_empty((*atype.shape, 0))
+        )
+        for key, value in prediction.items():
+            torch.testing.assert_close(value, ret[key])
         descriptor, fitting = source.get_descriptor(), source.get_fitting_net()
         reference = fitting(descriptor.forward_tokens(coord.numpy(), atype.numpy()))
         real = (atype >= 0).numpy()

@@ -160,6 +160,10 @@ def test_ragged_local_aparam_expands_to_halo_axis() -> None:
         dtype=torch.float64,
         device=env.DEVICE,
     )
+    with pytest.raises(ValueError, match="aparam capacity"):
+        extend_graph_aparam(aparam[:, :1], n_node, n_local, 7)
+    with pytest.raises(ValueError, match="aparam frame"):
+        extend_graph_aparam(aparam[:1], n_node, n_local, 7)
     actual = extend_graph_aparam(aparam, n_node, n_local, 7)
     expected = torch.tensor(
         [
