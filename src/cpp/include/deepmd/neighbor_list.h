@@ -216,7 +216,12 @@ void build_nlist(std::vector<std::vector<int>>& nlist0,
                  const SimulationRegion<double>& region,
                  const std::vector<int>& global_grid);
 
-// build nlist by a grid for a periodic region
+// Build two strict-cutoff periodic neighbor lists (r^2 < rc0^2 in nlist0,
+// rc0^2 <= r^2 < rc1^2 in nlist1; rc0 <= 0 disables nlist0) returning owner
+// indices in [0, nloc). Throws deepmd::deepmd_exception if any center has a
+// periodic self-image or multiple periodic images of the same owner within rc1
+// across both lists; use copy_coord with the extended-grid build_nlist
+// overload when explicit periodic images are required.
 void build_nlist(std::vector<std::vector<int>>& nlist0,
                  std::vector<std::vector<int>>& nlist1,
                  const std::vector<double>& coord,
@@ -225,7 +230,12 @@ void build_nlist(std::vector<std::vector<int>>& nlist0,
                  const std::vector<int>& grid,
                  const SimulationRegion<double>& region);
 
-// build nlist by a grid for a periodic region, atoms selected by sel0 and sel1
+// Build two strict-cutoff periodic neighbor lists for centers in sel0 and
+// targets in sel1 (deduplicated), returning owner indices in [0, nloc). Throws
+// deepmd::deepmd_exception if any queried center has a periodic self-image or
+// multiple periodic images of the same target owner within rc1 across both
+// lists; use copy_coord with the extended-grid build_nlist overload when
+// explicit periodic images are required.
 void build_nlist(std::vector<std::vector<int>>& nlist0,
                  std::vector<std::vector<int>>& nlist1,
                  const std::vector<double>& coord,

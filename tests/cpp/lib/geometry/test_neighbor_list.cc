@@ -2,7 +2,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -341,6 +346,426 @@ TEST(TestNeighborListGrid, periodic_grid_matches_minimum_image) {
   EXPECT_EQ(sel_inner[3], std::vector<int>({4}));
   EXPECT_TRUE(sel_outer[3].empty());
   EXPECT_TRUE(sel_inner[1].empty() && sel_outer[1].empty());
+}
+
+struct PeriodicOwnerReference {
+  Rows inner;
+  Rows outer;
+  bool ambiguous = false;
+};
+
+PeriodicOwnerReference reference_periodic_shells(
+    const std::vector<double>& coord,
+    const std::vector<int>& sel0,
+    const std::vector<int>& sel1,
+    double rc0,
+    double rc1,
+    const SimulationRegion<double>& region) {
+  const int nloc = static_cast<int>(coord.size() / 3);
+  PeriodicOwnerReference result;
+  result.inner.resize(nloc);
+  result.outer.resize(nloc);
+  const double rc02 = rc0 > 0. ? rc0 * rc0 : 0.;
+  const double rc12 = rc1 > 0. ? rc1 * rc1 : 0.;
+  double height[3];
+  region.toFaceDistance(height);
+  const double* box = region.getBoxTensor();
+
+  std::vector<std::array<int, 3>> winding(nloc);
+  for (int i = 0; i < nloc; ++i) {
+    double fractional[3];
+    region.phys2Inter(fractional, coord.data() + std::size_t(i) * 3);
+    for (int d = 0; d < 3; ++d) {
+      winding[i][d] = static_cast<int>(std::floor(fractional[d]));
+    }
+  }
+  int bound[3];
+  for (int d = 0; d < 3; ++d) {
+    bound[d] = static_cast<int>(std::ceil(rc1 / height[d])) + 2;
+  }
+
+  for (int i : sel0) {
+    std::map<int, int> hits;
+    for (int j : sel1) {
+      for (int s0 = -bound[0]; s0 <= bound[0]; ++s0) {
+        for (int s1 = -bound[1]; s1 <= bound[1]; ++s1) {
+          for (int s2 = -bound[2]; s2 <= bound[2]; ++s2) {
+            if (i == j && s0 == 0 && s1 == 0 && s2 == 0) {
+              continue;
+            }
+            const int shift[3] = {s0 + winding[j][0] - winding[i][0],
+                                  s1 + winding[j][1] - winding[i][1],
+                                  s2 + winding[j][2] - winding[i][2]};
+            double diff[3];
+            for (int d = 0; d < 3; ++d) {
+              diff[d] = coord[std::size_t(i) * 3 + d] -
+                        coord[std::size_t(j) * 3 + d] + shift[0] * box[d] +
+                        shift[1] * box[3 + d] + shift[2] * box[6 + d];
+            }
+            const double r2 = deepmd::dot3(diff, diff);
+            if (r2 < rc12) {
+              if (i == j || ++hits[j] > 1) {
+                result.ambiguous = true;
+              }
+              (r2 < rc02 ? result.inner[i] : result.outer[i]).push_back(j);
+            }
+          }
+        }
+      }
+    }
+    std::sort(result.inner[i].begin(), result.inner[i].end());
+    std::sort(result.outer[i].begin(), result.outer[i].end());
+  }
+  return result;
+}
+
+TEST(TestNeighborListGrid, periodic_grid_owner_uniqueness_and_boundaries) {
+  struct PeriodicCase {
+    const char* name;
+    std::array<double, 9> box;
+    std::vector<double> coord;
+    double rc0;
+    double rc1;
+    std::vector<int> grid;
+    bool expected_ambiguous;
+  };
+
+  auto cubic_lattice = [](int n) {
+    std::vector<double> pos;
+    pos.reserve(std::size_t(n * n * n) * 3);
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j < n; ++j) {
+        for (int k = 0; k < n; ++k) {
+          pos.insert(pos.end(), {0.5 + i * 3.5, 0.5 + j * 3.5, 0.5 + k * 3.5});
+        }
+      }
+    }
+    return pos;
+  };
+
+  const std::vector<PeriodicCase> cases = {
+      {"cubic-1",
+       {3.5, 0., 0., 0., 3.5, 0., 0., 0., 3.5},
+       cubic_lattice(1),
+       -1.,
+       4.,
+       {1, 1, 1},
+       true},
+      {"cubic-2",
+       {7., 0., 0., 0., 7., 0., 0., 0., 7.},
+       cubic_lattice(2),
+       -1.,
+       4.,
+       {2, 2, 2},
+       true},
+      {"cubic-3",
+       {10.5, 0., 0., 0., 10.5, 0., 0., 0., 10.5},
+       cubic_lattice(3),
+       -1.,
+       4.,
+       {3, 3, 3},
+       false},
+      {"far",
+       {1., 0., 0., 0., 1., 0., 0., 0., 1.},
+       {0.2, 0.3, 0.4},
+       -1.,
+       4.,
+       {1, 1, 1},
+       true},
+      {"isolated",
+       {5., 0., 0., 0., 5., 0., 0., 0., 5.},
+       {1., 1., 1.},
+       -1.,
+       4.,
+       {1, 1, 1},
+       false},
+      // Perpendicular height 0.9 < rc1 = 1.0, yet shortest lattice vector > 1
+      // and the pair has a single unique periodic image within rc1.
+      {"skew-unique",
+       {3., 0., 0., 2.5, 0.9, 0., 0., 0., 10.},
+       {0., 0., 0., 2.4, 0.8, 0.},
+       -1.,
+       1.,
+       {1, 1, 1},
+       false},
+      // Left-handed orientation of the same skew cell.
+      {"skew-unique-lh",
+       {2.5, 0.9, 0., 3., 0., 0., 0., 0., 10.},
+       {0., 0., 0., 2.4, 0.8, 0.},
+       -1.,
+       1.,
+       {1, 1, 1},
+       false},
+      // Basis vectors exceed rc1, but a1 - a0 has length sqrt(0.5) < rc1.
+      {"skew-ambig-self",
+       {3., 0., 0., 2.5, 0.5, 0., 0., 0., 10.},
+       {0.5, 0.2, 1.},
+       -1.,
+       1.,
+       {1, 1, 1},
+       true},
+      {"tie-out",
+       {4., 0., 0., 0., 10., 0., 0., 0., 10.},
+       {0., 1., 1., 2., 1., 1.},
+       -1.,
+       2.,
+       {2, 2, 2},
+       false},
+      {"tie-in",
+       {4., 0., 0., 0., 10., 0., 0., 0., 10.},
+       {0., 1., 1., 2., 1., 1.},
+       -1.,
+       std::nextafter(2., 3.),
+       {2, 2, 2},
+       true},
+      // One image lies in inner (< 1.5) and another in outer [1.5, 3.0).
+      {"split-lists",
+       {4., 0., 0., 0., 10., 0., 0., 0., 10.},
+       {0., 1., 1., 1.2, 1., 1.},
+       1.5,
+       3.,
+       {2, 2, 2},
+       true},
+      {"equal-radii-unique",
+       {5., 0., 0., 0., 10., 0., 0., 0., 10.},
+       {0., 1., 1., 1.2, 1., 1.},
+       2.,
+       2.,
+       {2, 2, 2},
+       false},
+      {"equal-radii-ambig",
+       {4., 0., 0., 0., 10., 0., 0., 0., 10.},
+       {0., 1., 1., 1.2, 1., 1.},
+       3.,
+       3.,
+       {2, 2, 2},
+       true},
+  };
+
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    SimulationRegion<double> region;
+    region.reinitBox(tc.box.data());
+    const int nloc = static_cast<int>(tc.coord.size() / 3);
+    std::vector<int> all_indices(nloc);
+    std::iota(all_indices.begin(), all_indices.end(), 0);
+    const auto ref = reference_periodic_shells(
+        tc.coord, all_indices, all_indices, tc.rc0, tc.rc1, region);
+    ASSERT_EQ(ref.ambiguous, tc.expected_ambiguous);
+
+    Rows inner, outer;
+    if (tc.expected_ambiguous) {
+      EXPECT_THROW(
+          build_nlist(inner, outer, tc.coord, tc.rc0, tc.rc1, tc.grid, region),
+          deepmd::deepmd_exception);
+      EXPECT_EQ(inner.size(), static_cast<std::size_t>(nloc));
+      EXPECT_EQ(outer.size(), static_cast<std::size_t>(nloc));
+      for (int i = 0; i < nloc; ++i) {
+        EXPECT_TRUE(inner[i].empty() && outer[i].empty());
+      }
+      EXPECT_THROW(build_nlist(inner, outer, tc.coord, all_indices, all_indices,
+                               tc.rc0, tc.rc1, tc.grid, region),
+                   deepmd::deepmd_exception);
+      EXPECT_EQ(inner.size(), static_cast<std::size_t>(nloc));
+      EXPECT_EQ(outer.size(), static_cast<std::size_t>(nloc));
+      for (int i = 0; i < nloc; ++i) {
+        EXPECT_TRUE(inner[i].empty() && outer[i].empty());
+      }
+    } else {
+      build_nlist(inner, outer, tc.coord, tc.rc0, tc.rc1, tc.grid, region);
+      sort_rows(inner);
+      sort_rows(outer);
+      EXPECT_EQ(inner, ref.inner);
+      EXPECT_EQ(outer, ref.outer);
+
+      build_nlist(inner, outer, tc.coord, all_indices, all_indices, tc.rc0,
+                  tc.rc1, tc.grid, region);
+      sort_rows(inner);
+      sort_rows(outer);
+      EXPECT_EQ(inner, ref.inner);
+      EXPECT_EQ(outer, ref.outer);
+    }
+  }
+
+  // Disjoint sel0/sel1 in a small cell avoids unqueried self-images while
+  // overlapping selections that query them fail.
+  {
+    const double box[] = {3.5, 0., 0., 0., 10., 0., 0., 0., 10.};
+    SimulationRegion<double> region;
+    region.reinitBox(box);
+    const std::vector<double> coord = {0.5, 0.5, 0.5, 0.5, 1.0, 0.5};
+    Rows inner, outer;
+    build_nlist(inner, outer, coord, {0}, {1}, -1., 3.52, {1, 2, 2}, region);
+    EXPECT_TRUE(inner[0].empty());
+    EXPECT_EQ(outer[0], std::vector<int>({1}));
+    EXPECT_TRUE(outer[1].empty());
+    EXPECT_THROW(build_nlist(inner, outer, coord, {0}, {0}, -1., 3.52,
+                             {1, 2, 2}, region),
+                 deepmd::deepmd_exception);
+  }
+
+  // Duplicate indices in sel0/sel1 are deduplicated consistently across both
+  // unchecked (height > 2 * rc1) and checked (height <= 2 * rc1) regimes.
+  {
+    const double box[] = {6., 0., 0., 0., 6., 0., 0., 0., 6.};
+    SimulationRegion<double> region;
+    region.reinitBox(box);
+    const std::vector<double> coord = {1., 1., 1., 2., 1., 1.};
+    for (double rc1 : {2.5, 3.5}) {
+      Rows inner, outer;
+      build_nlist(inner, outer, coord, {0, 0}, {1}, -1., rc1, {2, 2, 2},
+                  region);
+      EXPECT_EQ(outer, (Rows{{1}, {}}));
+      build_nlist(inner, outer, coord, {0}, {1, 1}, -1., rc1, {2, 2, 2},
+                  region);
+      EXPECT_EQ(outer, (Rows{{1}, {}}));
+    }
+  }
+
+  // High-degree thin slab exercising the checked path above ordinary small-cell
+  // degrees, followed by a perturbation that creates a duplicate z-image.
+  {
+    const double slab[] = {20., 0., 0., 0., 20., 0., 0., 0., 5.};
+    SimulationRegion<double> region;
+    region.reinitBox(slab);
+    std::vector<double> coord;
+    for (int i = 0; i < 40; ++i) {
+      const double angle = 2. * 3.14159265358979323846 * i / 40.;
+      coord.insert(coord.end(), {10. + 2. * std::cos(angle),
+                                 10. + 2. * std::sin(angle), 2.5});
+    }
+    const int nloc = 40;
+    std::vector<int> all_indices(nloc);
+    std::iota(all_indices.begin(), all_indices.end(), 0);
+    const auto ref = reference_periodic_shells(coord, all_indices, all_indices,
+                                               1.5, 4.5, region);
+    ASSERT_FALSE(ref.ambiguous);
+    ASSERT_EQ(ref.inner[0].size() + ref.outer[0].size(), 39u);
+
+    Rows inner, outer;
+    build_nlist(inner, outer, coord, 1.5, 4.5, {4, 4, 1}, region);
+    sort_rows(inner);
+    sort_rows(outer);
+    EXPECT_EQ(inner, ref.inner);
+    EXPECT_EQ(outer, ref.outer);
+
+    coord[2] = 0.2;
+    coord[5] = 4.6;
+    EXPECT_THROW(build_nlist(inner, outer, coord, 1.5, 4.5, {4, 4, 1}, region),
+                 deepmd::deepmd_exception);
+    EXPECT_THROW(build_nlist(inner, outer, coord, all_indices, all_indices, 1.5,
+                             4.5, {4, 4, 1}, region),
+                 deepmd::deepmd_exception);
+  }
+}
+
+TEST(TestNeighborListGrid, periodic_grid_sparse_coarse_unwrapped_and_invalid) {
+  Rows inner, outer;
+
+  // Coarse 1x1x1 grid on a large box wraps back to the same cell with nonzero
+  // shifts; every pair must still be emitted exactly once in each direction.
+  {
+    const double box[] = {10., 0., 0., 0., 10., 0., 0., 0., 10.};
+    SimulationRegion<double> region;
+    region.reinitBox(box);
+    const std::vector<double> coord = {0.2, 0.5, 0.5, 9.8, 0.5, 0.5};
+    build_nlist(inner, outer, coord, -1., 1., {1, 1, 1}, region);
+    EXPECT_EQ(outer, (Rows{{1}, {0}}));
+    build_nlist(inner, outer, coord, {0, 1}, {0, 1}, -1., 1., {1, 1, 1},
+                region);
+    EXPECT_EQ(outer, (Rows{{1}, {0}}));
+  }
+
+  // Sparse huge grid dimensions must coarsen safely without overflow or OOM.
+  {
+    const double box[] = {10000., 0., 0., 0., 10000., 0., 0., 0., 10000.};
+    SimulationRegion<double> region;
+    region.reinitBox(box);
+    const std::vector<double> coord = {0.2, 0.5, 0.5, 9999.8, 0.5, 0.5};
+    build_nlist(inner, outer, coord, -1., 1., {100000, 100000, 100000}, region);
+    EXPECT_EQ(outer, (Rows{{1}, {0}}));
+    build_nlist(inner, outer, coord, {0}, {1}, -1., 1.,
+                {100000, 100000, 100000}, region);
+    EXPECT_EQ(outer, (Rows{{1}, {}}));
+  }
+
+  // Unwrapped, face-boundary, and large opposite-winding coordinates stay
+  // wrapped at cell scale and never emit duplicate owners when height > 2*rc1.
+  {
+    const double box[] = {10., 0., 0., 0., 10., 0., 0., 0., 10.};
+    SimulationRegion<double> region;
+    region.reinitBox(box);
+    const std::vector<double> coord = {24.2, -9.5, 0.5, 4.5, 0.5, 10.5};
+    build_nlist(inner, outer, coord, -1., 1., {5, 5, 5}, region);
+    EXPECT_EQ(outer, (Rows{{1}, {0}}));
+    build_nlist(inner, outer, coord, {0, 1}, {0, 1}, -1., 1., {5, 5, 5},
+                region);
+    EXPECT_EQ(outer, (Rows{{1}, {0}}));
+
+    const std::vector<double> face = {-1e-17, 0.2, 0.2, 10., 0.2, 0.2};
+    build_nlist(inner, outer, face, -1., 1., {5, 4, 4}, region);
+    EXPECT_EQ(outer, (Rows{{1}, {0}}));
+
+    const double side = 10.3;
+    const double box_wide[] = {side, 0., 0., 0., side, 0., 0., 0., side};
+    SimulationRegion<double> wide;
+    wide.reinitBox(box_wide);
+    const double winding = static_cast<double>(50000000000001LL) * side;
+    const std::vector<double> far_opposite = {winding,         1., 1.,
+                                              -winding + 5.10, 1., 1.};
+    build_nlist(inner, outer, far_opposite, -1., 5.14, {2, 2, 2}, wide);
+    EXPECT_LE(outer[0].size(), 1u);
+    EXPECT_LE(outer[1].size(), 1u);
+  }
+
+  // Zero outer cutoff succeeds with empty rows even on a small cell.
+  {
+    const double box[] = {1., 0., 0., 0., 1., 0., 0., 0., 1.};
+    SimulationRegion<double> region;
+    region.reinitBox(box);
+    const std::vector<double> coord = {0.2, 0.3, 0.4};
+    build_nlist(inner, outer, coord, -1., 0., {1, 1, 1}, region);
+    EXPECT_EQ(inner, (Rows{{}}));
+    EXPECT_EQ(outer, (Rows{{}}));
+  }
+
+  // Invalid inputs raise deepmd_exception consistently across cell sizes and
+  // cutoffs.
+  {
+    const double box[] = {10., 0., 0., 0., 10., 0., 0., 0., 10.};
+    const double small_box[] = {1., 0., 0., 0., 1., 0., 0., 0., 1.};
+    SimulationRegion<double> region, small_region, uninit;
+    region.reinitBox(box);
+    small_region.reinitBox(small_box);
+    const std::vector<double> coord = {1., 2., 3.};
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(build_nlist(inner, outer, coord, 2., 1., {2, 2, 2}, region),
+                 deepmd::deepmd_exception);
+    EXPECT_THROW(build_nlist(inner, outer, coord, -2., -1., {2, 2, 2}, region),
+                 deepmd::deepmd_exception);
+    EXPECT_THROW(build_nlist(inner, outer, coord, -1., 1., {0, 2, 2}, region),
+                 deepmd::deepmd_exception);
+    EXPECT_THROW(build_nlist(inner, outer, coord, -1., 1., {2, 2, 2}, uninit),
+                 deepmd::deepmd_exception);
+    EXPECT_THROW(
+        build_nlist(inner, outer, coord, {0}, {1}, -1., 1., {2, 2, 2}, region),
+        deepmd::deepmd_exception);
+    try {
+      build_nlist(inner, outer, {nan, 0., 0.}, -1., 4., {1, 1, 1},
+                  small_region);
+      FAIL() << "Expected non-finite coordinates to be rejected before search";
+    } catch (const deepmd::deepmd_exception& error) {
+      EXPECT_NE(std::string(error.what()).find("Non-finite"),
+                std::string::npos);
+    }
+    const std::vector<double> with_nan = {1., 1., 1., 2., 1., 1., nan, 0., 0.};
+    EXPECT_THROW(build_nlist(inner, outer, with_nan, {0}, {1}, -1., 1.5,
+                             {2, 2, 2}, region),
+                 deepmd::deepmd_exception);
+    EXPECT_THROW(build_nlist(inner, outer, with_nan, {0}, {1}, -1., 0.,
+                             {2, 2, 2}, region),
+                 deepmd::deepmd_exception);
+  }
 }
 
 #if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
