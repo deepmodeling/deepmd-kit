@@ -3,6 +3,32 @@
 
 import torch
 
+from deepmd.execution.runtime import (
+    env,
+)
+
+from ...cases.data.neighbor_lists import (
+    TestCaseSingleFrameWithNlist,
+)
+
+
+class DPA4Frame(TestCaseSingleFrameWithNlist):
+    """Two permutations of local atoms and a periodic image with its owner."""
+
+    def setup_method(self) -> None:
+        super().setUp()
+        self.device = env.DEVICE
+
+    def inputs(
+        self, dtype: torch.dtype = torch.float64
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            torch.tensor(self.coord_ext, dtype=dtype, device=self.device),
+            torch.tensor(self.atype_ext, dtype=torch.int64, device=self.device),
+            torch.tensor(self.nlist, dtype=torch.int64, device=self.device),
+            torch.tensor(self.mapping, dtype=torch.int64, device=self.device),
+        )
+
 
 @torch.no_grad()
 def perturb_parameters(model: torch.nn.Module, seed: int) -> None:

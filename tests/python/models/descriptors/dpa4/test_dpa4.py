@@ -27,11 +27,11 @@ from deepmd.execution.runtime.precision import (
     precision_scope,
 )
 
-from .....cases.data.neighbor_lists import (
-    TestCaseSingleFrameWithNlist,
-)
 from .....cases.models.dpa4 import (
     jitter_zero_arrays,
+)
+from ....support.dpa4_parity import (
+    DPA4Frame,
 )
 
 
@@ -104,11 +104,7 @@ DPA45_OPTIONS = [
 ]
 
 
-class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
-    def setup_method(self) -> None:
-        TestCaseSingleFrameWithNlist.setUp(self)
-        self.device = env.DEVICE
-
+class TestDescrptDPA4(DPA4Frame):
     @pytest.mark.parametrize(
         "options",  # edge-local grid and Cartesian configurations
         [
@@ -217,13 +213,14 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         descriptor = active_descriptor(
             self.nt, self.sel_mix, self.rcut, precision=precision, **options
         ).to(self.device)
-        coord, atype, nlist = self._inputs()
-        coord.requires_grad_()
-        output = descriptor(coord, atype, nlist)[0]
+        coord, *neighbors = self.inputs()
+        output = descriptor(coord.requires_grad_(), *neighbors)[0]
         (gradient,) = torch.autograd.grad(output.sum(), coord)
         assert torch.isfinite(gradient).all()
         reference = DPDescrptDPA4.deserialize(descriptor.serialize())
-        expected = reference(self.coord_ext, self.atype_ext, self.nlist)[0]
+        expected = reference(self.coord_ext, self.atype_ext, self.nlist, self.mapping)[
+            0
+        ]
         np.testing.assert_allclose(
             output.detach().float().cpu().numpy(),
             expected.astype(np.float32),
@@ -268,27 +265,23 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         for cls in (DescrptDPA4, DPDescrptDPA4):
             assert cls.deserialize(copy.deepcopy(record)).parity == native
 
-    def _inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return (
-            torch.tensor(self.coord_ext, dtype=torch.float64, device=self.device),
-            torch.tensor(self.atype_ext, dtype=torch.int64, device=self.device),
-            torch.tensor(self.nlist, dtype=torch.int64, device=self.device),
-        )
-
     def _assert_consistent(
         self, dd0: DescrptDPA4, use_mapping: bool, err_msg: str
     ) -> None:
         """Compare a descriptor with its round-trip copy and the dpmodel one."""
-        coord_ext, atype_ext, nlist = self._inputs()
-        mapping = (
-            torch.tensor(self.mapping, dtype=torch.int64, device=self.device)
-            if use_mapping
-            else None
-        )
-        rd0 = dd0(coord_ext, atype_ext, nlist, mapping)[0]
+        inputs = self.inputs()
+        if not use_mapping:
+            # A local-only list needs no extension or owner indices.
+            coord, atype, nlist, _ = inputs
+            inputs = (
+                coord[:, : self.nloc * 3],
+                atype[:, : self.nloc],
+                nlist.masked_fill(nlist >= self.nloc, -1),
+            )
+        rd0 = dd0(*inputs)[0]
         record = dd0.serialize()
         dd1 = DescrptDPA4.deserialize(record)
-        rd1 = dd1(coord_ext, atype_ext, nlist, mapping)[0]
+        rd1 = dd1(*inputs)[0]
         np.testing.assert_allclose(
             rd0.detach().cpu().numpy(),
             rd1.detach().cpu().numpy(),
@@ -297,12 +290,7 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
             err_msg=err_msg,
         )
         dd2 = DPDescrptDPA4.deserialize(record)
-        rd2 = dd2.call(
-            self.coord_ext,
-            self.atype_ext,
-            self.nlist,
-            mapping=self.mapping if use_mapping else None,
-        )[0]
+        rd2 = dd2.call(*(value.cpu().numpy() for value in inputs))[0]
         # Parallel GPU reductions can accumulate in a different order.
         if self.device.type == "cpu":
             rtol, atol = 1e-12, 1e-14
@@ -325,21 +313,21 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
             add_chg_spin_ebd=True,
             default_chg_spin=[-1.0, 3.0],
         ).to(self.device)
-        coord_ext, atype_ext, nlist = self._inputs()
+        inputs = self.inputs()
 
         with mock.patch.object(
             torch.Tensor,
             "numpy",
             side_effect=TypeError("direct conversion is unavailable"),
         ):
-            output = descriptor(coord_ext, atype_ext, nlist)[0]
+            output = descriptor(*inputs)[0]
 
         assert output.device == self.device
-        explicit = coord_ext.new_tensor([[-1.0, 3.0]])
-        expected = descriptor(coord_ext, atype_ext, nlist, charge_spin=explicit)[0]
-        alternate = descriptor(
-            coord_ext, atype_ext, nlist, charge_spin=coord_ext.new_tensor([[0.0, 1.0]])
-        )[0]
+        explicit = inputs[0].new_tensor([[-1.0, 3.0]])
+        expected = descriptor(*inputs, charge_spin=explicit)[0]
+        alternate = descriptor(*inputs, charge_spin=inputs[0].new_tensor([[0.0, 1.0]]))[
+            0
+        ]
         torch.testing.assert_close(output, expected)
         assert not torch.allclose(output, alternate)
 
@@ -355,7 +343,7 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
                 precision="float32",
                 so3_readout="none",
             ).to(self.device)
-        coord, atype, nlist = self._inputs()
+        inputs = self.inputs(torch.float32)
         modes = []
 
         def observe(module: torch.nn.Module, args: tuple) -> None:
@@ -372,7 +360,7 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
                 descriptor.train(training)
                 modes.clear()
                 with precision_scope(torch.float32 if infer_amp else torch.bfloat16):
-                    output = descriptor(coord.float(), atype, nlist)[0]
+                    output = descriptor(*inputs)[0]
                 assert torch.isfinite(output).all()
                 assert modes == [
                     torch.bfloat16 if training != infer_amp else None,
@@ -394,7 +382,7 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
             self.device
         )
         dd0.train()
-        coord_ext, atype_ext, nlist = self._inputs()
+        inputs = self.inputs()
 
         def _rolled_quat() -> torch.Tensor:
             """One train-mode forward's post-roll edge quaternion."""
@@ -407,7 +395,7 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
                 return out
 
             with mock.patch.object(ec_mod, "quaternion_multiply", spy):
-                dd0(coord_ext, atype_ext, nlist)
+                dd0(*inputs)
             assert captured, "the random roll never ran"
             return captured[0].detach().clone()
 
@@ -426,10 +414,10 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
             ec_mod, "quaternion_multiply", wraps=ec_mod.quaternion_multiply
         ) as roll:
             dd0.eval()
-            first = dd0(coord_ext, atype_ext, nlist)[0]
-            assert torch.equal(first, dd0(coord_ext, atype_ext, nlist)[0])
+            first = dd0(*inputs)[0]
+            assert torch.equal(first, dd0(*inputs)[0])
             reference = DPDescrptDPA4.deserialize(dd0.serialize())
-            reference.call(self.coord_ext, self.atype_ext, self.nlist)
+            reference.call(self.coord_ext, self.atype_ext, self.nlist, self.mapping)
             assert not roll.called
 
     def test_exported_features_and_traced_gradients(self) -> None:
@@ -437,13 +425,13 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         descriptor = (
             active_descriptor(self.nt, self.sel_mix, self.rcut).to(self.device).eval()
         )
-        inputs = self._inputs()
+        inputs = self.inputs()
 
         def evaluate(
-            coord: torch.Tensor, types: torch.Tensor, neighbors: torch.Tensor
+            coord: torch.Tensor, *neighbors: torch.Tensor
         ) -> tuple[torch.Tensor, torch.Tensor]:
             coord = coord.detach().requires_grad_(True)
-            features = descriptor(coord, types, neighbors)[0]
+            features = descriptor(coord, *neighbors)[0]
             return features, torch.autograd.grad(features.sum(), coord)[0]
 
         eager = evaluate(*inputs)

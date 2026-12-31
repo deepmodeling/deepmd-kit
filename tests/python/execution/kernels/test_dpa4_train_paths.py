@@ -41,9 +41,6 @@ from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
 from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
     TRITON_AVAILABLE,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.device import (
     is_nvidia,
 )
@@ -55,9 +52,6 @@ from deepmd.execution.runtime.target import (
     backend_device_type,
 )
 
-from ....cases.data.neighbor_lists import (
-    TestCaseSingleFrameWithNlist,
-)
 from ....cases.models.dpa4 import (
     four_atom_spin_inputs,
     jitter_zero_arrays,
@@ -67,6 +61,9 @@ from ...support.dpa4_kernels import (
     kernel_descriptor,
     parameter_gradients,
     trace_so2,
+)
+from ...support.dpa4_parity import (
+    DPA4Frame,
 )
 from .conditioning import (
     assert_conditioned,
@@ -338,23 +335,20 @@ def test_grid_pair_train_follows_its_gate_and_slot_bound(
 
 
 @requires_cuda
-class TestDPA4TrainPathParity(TestCaseSingleFrameWithNlist):
+class TestDPA4TrainPathParity(DPA4Frame):
     """Compare fused and dense BF16 training against shared FP64 weights."""
-
-    def setup_method(self) -> None:
-        TestCaseSingleFrameWithNlist.setUp(self)
-        self.device = env.DEVICE
 
     def _step(self, descriptor: DescrptDPA4) -> dict[str, torch.Tensor]:
         """Differentiate a force loss against a harmonic reference field."""
         descriptor.zero_grad(set_to_none=True)
         dtype = torch.float64 if descriptor.precision == "float64" else torch.float32
-        coord = torch.tensor(
-            self.coord_ext, dtype=dtype, device=self.device, requires_grad=True
-        )
-        atype = torch.tensor(self.atype_ext, dtype=torch.int64, device=self.device)
-        nlist = torch.tensor(self.nlist, dtype=torch.int64, device=self.device)
-        output = descriptor(coord, atype, nlist)[0]
+        positions, atype, nlist, owner = self.inputs(dtype)
+        # Each periodic image moves with its owner at fixed cell.
+        positions = positions.view(self.nf, self.nall, 3)
+        coord = positions[:, : self.nloc].detach().requires_grad_()
+        owned = coord.gather(1, owner[..., None].expand(-1, -1, 3))
+        shift = positions - owned.detach()
+        output = descriptor(owned + shift, atype, nlist, owner)[0]
         objective = output.square().sum()
         force = -torch.autograd.grad(objective, coord, create_graph=True)[0]
         # The zero-initialized residual projections give zero initial forces.

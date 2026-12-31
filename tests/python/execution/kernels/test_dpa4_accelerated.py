@@ -60,9 +60,6 @@ from deepmd.execution.runtime.target import (
     backend_device_type,
 )
 
-from ....cases.data.neighbor_lists import (
-    TestCaseSingleFrameWithNlist,
-)
 from ....cases.models.dpa4 import (
     four_atom_spin_inputs,
     jitter_zero_arrays,
@@ -75,6 +72,7 @@ from ...support.dpa4_kernels import (
     trace_so2,
 )
 from ...support.dpa4_parity import (
+    DPA4Frame,
     perturb_parameters,
 )
 from .conditioning import (
@@ -214,23 +212,11 @@ def test_edge_csr_preserves_symbolic_node_count() -> None:
 
 @requires_cuda
 @pytest.mark.usefixtures("calibrated_so2_device")
-class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
-    def setup_method(self) -> None:
-        TestCaseSingleFrameWithNlist.setUp(self)
-        self.device = env.DEVICE
-
-    def _inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        coord = torch.tensor(
-            self.coord_ext, dtype=torch.float32, device=self.device, requires_grad=True
-        )
-        atype = torch.tensor(self.atype_ext, dtype=torch.int64, device=self.device)
-        nlist = torch.tensor(self.nlist, dtype=torch.int64, device=self.device)
-        return coord, atype, nlist
-
+class TestDPA4AcceleratedParity(DPA4Frame):
     def _step(self, descriptor: DescrptDPA4) -> tuple[torch.Tensor, torch.Tensor]:
         """Evaluate one descriptor output and its coordinate gradient."""
-        coord, atype, nlist = self._inputs()
-        output = descriptor(coord, atype, nlist)[0]
+        coord, *neighbors = self.inputs(torch.float32)
+        output = descriptor(coord.requires_grad_(), *neighbors)[0]
         gradient = torch.autograd.grad(output.sum(), coord)[0]
         return output.detach(), gradient.detach()
 

@@ -31,23 +31,20 @@ from deepmd.execution.runtime.policy import (
     validation_policy,
 )
 
-from ....cases.data.neighbor_lists import (
-    TestCaseSingleFrameWithNlist,
-)
 from ....cases.models.dpa4 import (
     dpa4_model_config,
     jitter_zero_arrays,
 )
+from ...support.dpa4_parity import (
+    DPA4Frame,
+)
 
 
-class TestDPA4RuntimeFeatures(TestCaseSingleFrameWithNlist):
+class TestDPA4RuntimeFeatures(DPA4Frame):
     @pytest.fixture(autouse=True)
     def _setup(self, monkeypatch: pytest.MonkeyPatch, portable_baseline: None) -> None:
-        TestCaseSingleFrameWithNlist.setUp(self)
-        monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
-        self.coord = torch.tensor(self.coord_ext, dtype=torch.float64)
-        self.types = torch.tensor(self.atype_ext, dtype=torch.int64)
-        self.neighbors = torch.tensor(self.nlist, dtype=torch.int64)
+        self.device = torch.device("cpu")
+        monkeypatch.setattr(env, "DEVICE", self.device)
 
     def _weights(self, mmax: int) -> dict:
         config = dpa4_model_config()["descriptor"]
@@ -77,11 +74,11 @@ class TestDPA4RuntimeFeatures(TestCaseSingleFrameWithNlist):
         ) -> tuple[torch.Tensor, torch.Tensor]:
             monkeypatch.setenv("DP_ACT_INFER", str(int(enabled)))
             model = DescrptDPA4.deserialize(data).cpu().train(training)
-            positions = self.coord.detach().requires_grad_()
+            positions, *neighbors = self.inputs()
             with patch.object(
                 block, "checkpoint", wraps=block.checkpoint
             ) as checkpoint:
-                output = model(positions, self.types, self.neighbors)[0]
+                output = model(positions.requires_grad_(), *neighbors)[0]
             assert checkpoint.called is (enabled and not training)
             (gradient,) = torch.autograd.grad(output.sum(), positions)
             return output.detach(), gradient
@@ -116,7 +113,7 @@ class TestDPA4RuntimeFeatures(TestCaseSingleFrameWithNlist):
         mixers = [x for x in model.modules() if isinstance(x, DynamicRadialDegreeMixer)]
         assert mixers and all(x.triton_infer_level >= 1 for x in mixers)
 
-        inputs = (self.coord, self.types, self.neighbors)
+        inputs = self.inputs()
         if mmax == 2:
             # A copied dense rotation must read the copy's coefficient indices.
             copied = deepcopy(model)
@@ -128,7 +125,7 @@ class TestDPA4RuntimeFeatures(TestCaseSingleFrameWithNlist):
             out = model(*inputs)[0]
 
         dd = DPDescrptDPA4.deserialize(data)
-        ref = dd.call(self.coord_ext, self.atype_ext, self.nlist)[0]
+        ref = dd.call(self.coord_ext, self.atype_ext, self.nlist, self.mapping)[0]
         np.testing.assert_allclose(
             out.detach().numpy(),
             np.asarray(ref),
