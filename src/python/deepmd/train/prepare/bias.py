@@ -14,6 +14,9 @@ from typing import (
 from deepmd.data.array.system import (
     DeepmdDataSystem,
 )
+from deepmd.data.batch import (
+    frame_label,
+)
 from deepmd.data.fields import (
     DataRequirementItem,
 )
@@ -144,7 +147,7 @@ def _bias_labels(atomic_model: Any) -> list[DataRequirementItem]:
     for key in atomic_model.bias_keys:
         output = outputs[key]
         if output.reducible:
-            labels.append(DataRequirementItem(key, output.size, high_prec=True))
+            labels.append(frame_label(key, output.size, must=False))
         if output.atomic:
             labels.append(
                 DataRequirementItem(atomic_stat_label(key), output.size, atomic=True)

@@ -147,7 +147,7 @@ class EnergyTester(ModelTester):
                 extra.update(("force_mag", "mask_mag"))
             fields.update(extra & self.available_outputs)
         if self.atomic:
-            fields.add("atom_energy")
+            fields.update(("atom_energy", "mask"))
         if "hessian" in self.available_outputs and has_labels(
             label_frames(test_data, "hessian")
         ):

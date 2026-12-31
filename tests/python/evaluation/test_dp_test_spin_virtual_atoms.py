@@ -38,6 +38,7 @@ def test_spin_force_selection(tmp_path: Path) -> None:
     # validity must both hold before a component enters an error sum.
     magnetic = types != 1
     force = np.arange(types.size * 3, dtype=float).reshape(*types.shape, 3) / 10 + 1
+    force[..., 1] *= -1
     predictions = {
         "energy": np.zeros((nframes, 1)),
         "virial": np.zeros((nframes, 9)),
@@ -52,7 +53,7 @@ def test_spin_force_selection(tmp_path: Path) -> None:
         "energy": np.zeros((nframes, 1)),
         "virial": np.zeros((nframes, 9)),
         "force": np.zeros_like(force),
-        "force_mag": np.where(valid[..., None], 0.0, np.nan) + np.zeros_like(force),
+        "force_mag": np.where(valid[..., None], np.full_like(force, 0.25), np.nan),
         "find_force": np.array([True, False, True, True]),
         "find_force_mag": np.array([False, True, True, True]),
     }
@@ -93,9 +94,9 @@ def test_spin_force_selection(tmp_path: Path) -> None:
             ("fm", "force_mag", valid & magnetic),
         ):
             selected = mask & labels[f"find_{key}"][:, None]
-            values = predictions[key][selected]
+            values = predictions[key][selected] - labels[key][selected]
             assert actual[f"mae_{suffix}"] == pytest.approx(
-                (values.mean(), values.size)
+                (np.abs(values).mean(), values.size)
             )
             assert actual[f"rmse_{suffix}"] == pytest.approx(
                 (np.sqrt(np.mean(values**2)), values.size)

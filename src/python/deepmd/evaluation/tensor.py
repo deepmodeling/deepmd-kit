@@ -27,6 +27,9 @@ from deepmd.evaluation.dataset import (
     ChunkContext,
     ModelTester,
 )
+from deepmd.evaluation.metrics import (
+    observed_frames,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -77,7 +80,10 @@ class TensorTester(ModelTester):
     ) -> dict[str, tuple[float, float]]:
         """Evaluate one chunk of a tensor test."""
         types = test_data["type"]
-        mask = types >= 0
+        selected = observed_frames(test_data)
+        if not selected.any():
+            return {}
+        mask = (types >= 0) & selected[:, None]
         outputs = None
         if self.selected_types is not None:
             mask &= np.isin(types, self.selected_types)
@@ -101,6 +107,9 @@ class TensorTester(ModelTester):
         else:
             prediction = prediction.reshape(len(types), self.ndof)
             reference = test_data[self.label].reshape(len(types), self.ndof)
+            if not selected.all():
+                prediction, reference = prediction[selected], reference[selected]
+                counts, populated = counts[selected], populated[selected]
 
         diff = np.subtract(prediction, reference, dtype=np.float64)
         squared = diff * diff

@@ -168,9 +168,9 @@ def test_zero_labels_in_unequal_frames() -> None:
     )
 
 
-@pytest.mark.parametrize("extension", ["dp", "pte"])
+@pytest.mark.parametrize("extension", ["dp", "pte", "pt2"])
 def test_population_inference(model: DPModel, tmp_path: Path, extension: str) -> None:
-    """Compare both model formats and their detail files in atom order."""
+    """Compare population predictions and detail files in atom order."""
     from deepmd.execution.bindings.records import (
         serialize_model,
     )

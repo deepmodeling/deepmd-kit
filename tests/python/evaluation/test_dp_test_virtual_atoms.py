@@ -43,6 +43,10 @@ from deepmd.infer import (
     DeepEval,
 )
 
+from ...cases.data.lmdb import (
+    _array,
+    write_lmdb,
+)
 from .predictions import (
     predict_columns,
 )
@@ -108,6 +112,71 @@ def test_property_with_tensor_name(tmp_path: Path) -> None:
     assert report.sources[0].metrics["mae_aproperty"].weight == 4.0
     assert report.metrics["mae_property"].weight == 2.0
     assert all(m.unit is None for m in report.sources[0].metrics.values())
+
+
+@pytest.mark.parametrize(
+    "fitting,name,metric",
+    [
+        (
+            {"type": "property", "property_name": "type", "task_dim": 2},
+            "type",
+            "aproperty",
+        ),
+        ({"type": "dos", "numb_dos": 2}, "dos", "ados"),
+        ({"type": "ener"}, "energy", "ae"),
+    ],
+)
+def test_atomic_contributions(
+    tmp_path: Path, fitting: dict, name: str, metric: str
+) -> None:
+    """Frame labels retain their values and excluded centers contribute no errors."""
+    path = tmp_path / "model.dp"
+    _save_readout(path, fitting)
+    coord = np.array([[0.0, 0, 0], [1.0, 0, 0]])
+    types = np.array([0, 1])
+    with DeepEval(path) as model:
+        outputs = model.predict(coord, None, types, atomic=True)
+        target = outputs[name].ravel()
+        # H contributes to the frame sum. The excluded O has no atomic label.
+        atoms = outputs[f"atom_{name}"].reshape(2, -1).copy()
+        atoms[0] += 2
+        atoms[1] = np.nan
+        key = "atom_ener" if name == "energy" else f"atom_{name}"
+        folder = tmp_path / "set.000"
+        folder.mkdir()
+        (tmp_path / "type.raw").write_text("0 1")
+        (tmp_path / "nopbc").touch()
+        for field, value in (("coord", coord), (name, target), (key, atoms)):
+            np.save(folder / f"{field}.npy", value.reshape(1, -1))
+        record = {
+            "coords": _array(coord),
+            "atom_types": _array(types),
+            name: _array(target),
+            key: _array(atoms),
+            "label:type": _array(np.array([8.0, 9.0])),
+        }
+        db = write_lmdb(
+            tmp_path / "test.lmdb",
+            {
+                "nframes": 1,
+                "frame_idx_fmt": "012d",
+                "type_map": ["H", "O"],
+                "system_info": {"natoms": [1, 1]},
+            },
+            [record],
+        )
+        for source in (tmp_path, db):
+            prefix = tmp_path / "detail"
+            report = evaluate_dataset(model, source, atomic=True, detail_file=prefix)
+            errors = report.sources[0].metrics
+            mae = errors[f"mae_{metric}"]
+            assert (mae.value, mae.weight) == pytest.approx((2.0, target.size))
+            if name == "type":
+                assert errors["mae_property"].value == pytest.approx(0.0, abs=1e-12)
+                frame = np.loadtxt(f"{prefix}.property.out.0")
+                np.testing.assert_allclose(frame[:, 0], target)
+                atom = np.loadtxt(f"{prefix}.aproperty.out.0")
+                np.testing.assert_allclose(atom[:, 0], atoms[0])
 
 
 @pytest.mark.parametrize(
@@ -221,6 +290,7 @@ def _evaluate(
     valid_hessian = valid[:, :, None] & valid[:, None, :]
     # Different errors in every row/column catch masking just one Hessian axis.
     force_error = np.arange(valid.size).reshape(valid.shape) / 10 + 1
+    force_error[:, 1::3] *= -1
     hessian_error = np.arange(valid_hessian.size).reshape(valid_hessian.shape) / 10 + 1
     force = np.where(valid, force_error, padding_error)
     hessian = np.where(valid_hessian, hessian_error, padding_error)

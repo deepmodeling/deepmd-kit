@@ -40,8 +40,30 @@ def test_property_scale() -> None:
         assert value.item() == expected
         assert metrics["mae"].item() == 2.5
         torch.testing.assert_close(gradient, tensor(grad))
-    with pytest.raises(ValueError, match="out_std"):
-        PropertyLoss(2, "volume", out_std=[0.0, 2.0])
+    for invalid in ([0, 2], [1], [1, 2, 3], [[1], [2]], [1, np.inf], [1, np.nan]):
+        with pytest.raises(ValueError, match="out_std"):
+            PropertyLoss(2, "volume", out_std=invalid)
+    with pytest.raises(ValueError, match="rmse_f"):
+        PropertyLoss(2, "volume", metric=["rmse_f"])
+    with pytest.raises(ValueError, match="rmse_f"):
+        PopulationLoss(metric=["rmse_f"])
+
+
+def test_property_mape_denominator() -> None:
+    """The offset applies to observed targets after per-atom normalization."""
+    batch = {
+        "gap": np.array([[-0.002], [-0.001], [-0.000999]]),
+        "atype": np.array([[0, 1], [0, -1], [1, -1]]),
+        "frame_mask": np.array([True, True, True]),
+    }
+    extensive = PropertyLoss(1, "gap", loss_func="mape")
+    intensive = PropertyLoss(1, "gap", intensive=True, metric=["mape"])
+    for loss, index in ((extensive, 0), (intensive, 1)):
+        with pytest.raises(ValueError, match=f"MAPE.*gap.*frame {index}"):
+            loss.validate_batch(batch)
+        batch["frame_mask"][index] = False
+    extensive.validate_batch(batch)
+    intensive.validate_batch(batch)
 
 
 @pytest.mark.parametrize(

@@ -202,7 +202,7 @@ def test_excluded_grid(sample: GridSample, tmp_path: Path) -> None:
         assert not list(tmp_path.glob("detail.density.out.*"))
 
 
-@pytest.mark.parametrize("extension", ["dp", "pte"])
+@pytest.mark.parametrize("extension", ["dp", "pte", "pt2"])
 def test_density_inference(
     sample: GridSample,
     tmp_path: Path,

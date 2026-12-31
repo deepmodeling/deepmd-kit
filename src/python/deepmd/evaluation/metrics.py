@@ -97,6 +97,18 @@ def stress_scale(box: np.ndarray) -> np.ndarray:
     return -1.0 / np.where(volume > 0, volume, np.nan)[:, None]
 
 
+def observed_frames(data: Mapping[str, Any], *labels: str) -> np.ndarray:
+    """Select valid frames carrying all requested optional observations."""
+    return np.broadcast_to(label_frames(data, *labels), (len(data["type"]),))
+
+
+def contributing_sites(
+    prediction: Mapping[str, np.ndarray], real: np.ndarray
+) -> np.ndarray:
+    """Select outputs at real centers included by the model."""
+    return real & (prediction["mask"].reshape(real.shape) != 0)
+
+
 def energy_outputs(
     labels: Mapping[str, Any], *, has_pbc: bool, has_spin: bool
 ) -> set[str]:
@@ -133,9 +145,6 @@ def compute_energy_type_metrics(
     nframes, natoms = shape
     counts = real.sum(axis=1)
     errors: dict[str, tuple[float, float]] = {}
-
-    def frames(*keys: str) -> np.ndarray:
-        return np.broadcast_to(label_frames(test_data, *keys), (nframes,))
 
     def record(
         name: str,
@@ -182,7 +191,7 @@ def compute_energy_type_metrics(
             selected & (size > 0),
         )
 
-    selected = frames("energy")
+    selected = observed_frames(test_data, "energy")
     if selected.any() or detail is not None:
         # Full validation can restrict the energy sum to a subset of
         # atoms. Dataset tests and frame virials use all real atoms.
@@ -194,7 +203,7 @@ def compute_energy_type_metrics(
             counts if energy_counts is None else energy_counts,
         )
 
-    selected = frames("force")
+    selected = observed_frames(test_data, "force")
     if selected.any() or (detail is not None and "force" in prediction):
         pred = prediction["force"].reshape(*shape, 3)
         ref = test_data["force"].reshape(*shape, 3)
@@ -204,12 +213,12 @@ def compute_energy_type_metrics(
                 "force_weighted",
                 pred,
                 ref,
-                frames("force", "atom_pref"),
+                observed_frames(test_data, "force", "atom_pref"),
                 sites=real,
                 weight=test_data["atom_pref"].reshape(*shape, 3),
             )
 
-    selected = frames("force_mag")
+    selected = observed_frames(test_data, "force_mag")
     if "force_magnetic" in metric_keys and (selected.any() or detail is not None):
         if (
             prediction.get("force_mag") is None
@@ -229,7 +238,7 @@ def compute_energy_type_metrics(
             magnetic=magnetic,
         )
 
-    selected = frames("virial") & has_pbc
+    selected = observed_frames(test_data, "virial") & has_pbc
     if selected.any() or (detail is not None and "virial" in prediction):
         pred = prediction["virial"].reshape(nframes, 9)
         ref = test_data["virial"].reshape(nframes, 9)
@@ -243,20 +252,26 @@ def compute_energy_type_metrics(
             )
 
     if "atom_energy" in metric_keys and "atom_energy" in prediction:
-        selected = frames("atom_ener") if "find_atom_ener" in test_data else frames()
+        selected = (
+            observed_frames(test_data, "atom_ener")
+            if "find_atom_ener" in test_data
+            else observed_frames(test_data)
+        )
         record(
             "atom_energy",
             prediction["atom_energy"].reshape(shape),
             test_data["atom_ener"].reshape(shape),
             selected,
-            sites=real,
+            sites=contributing_sites(prediction, real),
         )
 
-    selected = frames("hessian")
+    selected = observed_frames(test_data, "hessian")
     if "hessian" in metric_keys and selected.any() and "hessian" in prediction:
         # The same real-site mask applies to both Cartesian axes.
-        dof = np.repeat(real, 3, axis=1)
-        pairs = (dof[:, :, None] & dof[:, None, :]).reshape(nframes, -1)
+        pairs = None
+        if not real.all():
+            dof = np.repeat(real, 3, axis=1)
+            pairs = (dof[:, :, None] & dof[:, None, :]).reshape(nframes, -1)
         record(
             "hessian",
             prediction["hessian"].reshape(nframes, -1),

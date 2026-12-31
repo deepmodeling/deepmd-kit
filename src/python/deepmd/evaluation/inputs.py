@@ -45,6 +45,15 @@ FORCE_LABEL = DataRequirementItem("force", 3, atomic=True)
 VIRIAL_LABEL = DataRequirementItem("virial", 9)
 MAGNETIC_FORCE_LABEL = DataRequirementItem("force_mag", 3, atomic=True)
 ENERGY_LABELS = (ENERGY_LABEL, FORCE_LABEL, VIRIAL_LABEL)
+POPULATION_LABEL = DataRequirementItem(
+    "atom_population", 2, atomic=True, must=True, high_prec=True
+)
+QUERY_GRID = DataRequirementItem(
+    "grid", 3, must=True, high_prec=True, special_shape="frame_major"
+)
+DENSITY_LABEL = DataRequirementItem(
+    "density", 1, must=True, high_prec=True, special_shape="frame_major"
+)
 ATOM_ENER_COEFF = DataRequirementItem(
     "atom_ener_coeff", 1, atomic=True, default=1.0, source_policy="default"
 )

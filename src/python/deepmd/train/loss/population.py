@@ -17,6 +17,9 @@ from deepmd.dpmodel.neighbor.graph.graph import (
 from deepmd.dpmodel.neighbor.graph.segment import (
     segment_sum,
 )
+from deepmd.evaluation.inputs import (
+    POPULATION_LABEL,
+)
 from deepmd.evaluation.reduction import (
     Diagnostic,
     label_frames,
@@ -97,6 +100,9 @@ class PopulationLoss(ScheduledLoss):
         self.starter_learning_rate = starter_learning_rate
         self.loss_func = loss_func
         self.metric = ["mae"] if metric is None else list(metric)
+        for name in self.metric:
+            if name not in ("mae", "rmse"):
+                raise ValueError(f"Unknown population metric {name!r}")
         self.beta = beta
         self.prefactors = {
             "spin": (start_pref_spin, limit_pref_spin),
@@ -207,7 +213,13 @@ class PopulationLoss(ScheduledLoss):
         """Population errors count atoms and the mean total spin counts frames."""
         metrics = {"spin_total": Diagnostic("populated")}
         for name in self.prefactors:
-            metrics[f"{name}_loss"] = Diagnostic("step")
+            metrics[f"{name}_loss"] = Diagnostic(
+                "step",
+                convention=(
+                    self.loss_func,
+                    self.beta if self.loss_func == "smooth_mae" else None,
+                ),
+            )
         for name in ("mae", "rmse"):
             if name in self.metric:
                 metrics[name] = Diagnostic("atom")
@@ -215,8 +227,4 @@ class PopulationLoss(ScheduledLoss):
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:
-        return [
-            DataRequirementItem(
-                "atom_population", ndof=2, atomic=True, must=True, high_prec=True
-            )
-        ]
+        return [POPULATION_LABEL]

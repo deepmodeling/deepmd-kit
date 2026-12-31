@@ -32,6 +32,7 @@ from deepmd.train.batches import (
 )
 from deepmd.train.loss import (
     EnergyLoss,
+    PropertyLoss,
 )
 from deepmd.train.tasks import (
     get_additional_data_requirement,
@@ -63,6 +64,24 @@ def test_training_outputs_protect_statistics(training_config: dict) -> None:
     with pytest.raises(ValueError, match="conflicts with input"):
         get_trainer(training_config)
     assert path.read_bytes() == stored
+
+
+@pytest.mark.parametrize("name", ["type", "pair_margin", "hessian", "label:type"])
+def test_property_training_observations(tmp_path: Path, name: str) -> None:
+    """Statistics and supervision read the same literal property beside the geometry."""
+    target = np.array([[2.5, -0.5]])
+    frame = {
+        "coord": np.array([[0.0, 0, 0, 1, 0, 0]]),
+        "box": np.eye(3).reshape(1, 9) * 8,
+        name: target,
+    }
+    system = write_system(tmp_path / "data.h5", np.array([0, 1]), [frame])
+    data = DeepmdDataSystem([system], 1)
+    data.add_data_requirements(PropertyLoss(2, name).label_requirement)
+    np.testing.assert_array_equal(make_stat_input(data, 1)[0][name], target)
+    inputs, labels = to_device(next_training_batch(data))
+    np.testing.assert_array_equal(inputs["atype"].cpu(), [[0, 1]])
+    np.testing.assert_array_equal(labels[name].cpu(), target)
 
 
 def test_property_cannot_replace_a_model_input(training_config: dict) -> None:

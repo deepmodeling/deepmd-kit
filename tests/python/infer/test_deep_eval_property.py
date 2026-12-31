@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Check property-model dispatch, metadata and inference after export."""
 
-import tempfile
-import unittest
 from pathlib import (
     Path,
 )
 
 import numpy as np
+import pytest
 import torch
 
 from deepmd.execution.bindings.models import (
@@ -32,65 +31,47 @@ from ...cases.seed import (
 )
 
 
-class TestDeepEvalProperty(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.rcut = 4.0
-        cls.rcut_smth = 0.5
-        cls.sel = [8, 6]
-        cls.nt = 2
-        cls.task_dim = 3
-        cls.type_map = ["foo", "bar"]
+@pytest.mark.parametrize(
+    "suffix,name,intensive", [("pte", "property", False), ("pt2", "gap", True)]
+)
+def test_property_export(
+    tmp_path: Path, suffix: str, name: str, intensive: bool
+) -> None:
+    """Export preserves the property name, component axis and frame reduction."""
+    descriptor = DescrptSeA(4.0, 0.5, [8, 6], seed=GLOBAL_SEED)
+    fitting = PropertyFittingNet(
+        2,
+        descriptor.get_dim_out(),
+        task_dim=3,
+        property_name=name,
+        intensive=intensive,
+        mixed_types=descriptor.mixed_types(),
+        seed=GLOBAL_SEED,
+    )
+    model = DPModel(descriptor, fitting, type_map=["foo", "bar"]).to(torch.float64)
+    model.eval()
+    path = tmp_path / f"model.{suffix}"
+    deserialize_to_file(str(path), {"model": model.serialize()})
 
-        ds = DescrptSeA(cls.rcut, cls.rcut_smth, cls.sel)
-        ft = PropertyFittingNet(
-            cls.nt,
-            ds.get_dim_out(),
-            task_dim=cls.task_dim,
-            mixed_types=ds.mixed_types(),
-            seed=GLOBAL_SEED,
-        )
-        cls.model = DPModel(ds, ft, type_map=cls.type_map).to(torch.float64)
-        cls.model.eval()
-
-        directory = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(directory.cleanup)
-        path = str(Path(directory.name) / "model.pte")
-        deserialize_to_file(path, {"model": cls.model.serialize()})
-        cls.dp = DeepEval(path)
-        cls.addClassCleanup(cls.dp.close)
-
-    def test_property_metadata(self) -> None:
-        self.assertEqual(self.dp.output_kind, "property")
-        self.assertIsInstance(self.dp, DeepProperty)
-        self.assertEqual(self.dp.get_var_name(), self.model.get_var_name())
-        self.assertEqual(self.dp.task_dim, self.task_dim)
-        self.assertEqual(self.dp.get_intensive(), self.model.get_intensive())
-
-    def test_eval_outputs(self) -> None:
-        rng = np.random.default_rng(0)
-        coords = rng.random([1, 4, 3]) * 3.0
-        cells = (np.eye(3) * 10.0).reshape(1, 9)
-        atypes = np.array([[0, 1, 0, 1]], dtype=np.int32)
-        device = next(self.model.parameters()).device
-        reference = self.model(
-            torch.as_tensor(coords, device=device),
-            torch.as_tensor(atypes, dtype=torch.long, device=device),
-            torch.as_tensor(cells, device=device),
-        )
-        prop, atom_prop = self.dp.eval(coords, cells, atypes, atomic=True)
-        self.assertEqual(prop.shape, (1, self.task_dim))
-        self.assertEqual(atom_prop.shape, (1, 4, self.task_dim))
-        np.testing.assert_allclose(self.dp.eval(coords, cells, atypes)[0], prop)
-        name = self.dp.get_var_name()
-        for key, value in ((name, prop), (f"atom_{name}", atom_prop)):
-            np.testing.assert_allclose(
-                value,
-                reference[key].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-            )
-
-
-if __name__ == "__main__":
-    unittest.main()
+    coords = np.random.default_rng(0).random([1, 4, 3]) * 3.0
+    cells = (np.eye(3) * 10.0).reshape(1, 9)
+    atypes = np.array([[0, 1, 0, 1]], dtype=np.int64)
+    device = next(model.parameters()).device
+    reference = model(
+        torch.as_tensor(coords, device=device),
+        torch.as_tensor(atypes, device=device),
+        torch.as_tensor(cells, device=device),
+    )
+    atoms = reference[f"atom_{name}"].detach().cpu().numpy()
+    expected = atoms.mean(axis=1) if intensive else atoms.sum(axis=1)
+    with DeepEval(path) as dp:
+        assert isinstance(dp, DeepProperty)
+        assert dp.output_kind == "property"
+        assert dp.get_var_name() == name
+        assert dp.task_dim == 3
+        assert dp.get_intensive() == intensive
+        prop, atom_prop = dp.eval(coords, cells, atypes, atomic=True)
+        assert atom_prop.shape == (1, 4, 3)
+        np.testing.assert_allclose(atom_prop, atoms, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(prop, expected, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(dp.eval(coords, cells, atypes)[0], prop)

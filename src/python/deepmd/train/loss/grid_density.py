@@ -9,6 +9,9 @@ from deepmd.data.fields import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
+from deepmd.evaluation.inputs import (
+    DENSITY_LABEL,
+)
 from deepmd.evaluation.reduction import (
     Diagnostic,
     label_frames,
@@ -92,13 +95,4 @@ class GridDensityLoss(ScheduledLoss):
     @property
     def label_requirement(self) -> list[DataRequirementItem]:
         """Declare one mandatory density value per query point."""
-        return [
-            DataRequirementItem(
-                "density",
-                ndof=1,
-                atomic=False,
-                must=True,
-                high_prec=True,
-                special_shape="frame_major",
-            )
-        ]
+        return [DENSITY_LABEL]

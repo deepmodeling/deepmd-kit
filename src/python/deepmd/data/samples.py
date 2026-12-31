@@ -21,6 +21,7 @@ import numpy as np
 
 from deepmd.data.batch import (
     normalize_training_batch,
+    restore_frame_labels,
     select_frames,
 )
 from deepmd.data.fields import (
@@ -75,6 +76,7 @@ def _stat_labels(row: dict) -> dict:
     The energy loss reads atom_ener. Keep the source name for tasks that
     fit a frame property of that name and share the packed observation.
     """
+    restore_frame_labels(row)
     for source, target in _ATOMIC_LABELS.items():
         if source in row and target not in row:
             row[target] = row[source]
@@ -142,7 +144,7 @@ def make_stat_sampler(
     keys = set()
     outputs = set()
     for field in labels:
-        key = canonical_data_key(field.key, atomic=field.atomic)
+        key = canonical_data_key(field.source or field.key, atomic=field.atomic)
         if field.atomic:
             key = _ATOMIC_LABELS.get(key, key)
         keys.add(key)

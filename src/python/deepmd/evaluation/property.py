@@ -16,6 +16,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.batch import (
+    frame_label,
+)
 from deepmd.data.fields import (
     DataRequirementItem,
 )
@@ -24,8 +27,15 @@ from deepmd.evaluation.dataset import (
     ChunkContext,
     ModelTester,
 )
+from deepmd.evaluation.inputs import (
+    DENSITY_LABEL,
+    POPULATION_LABEL,
+    QUERY_GRID,
+)
 from deepmd.evaluation.metrics import (
     compute_error_stat,
+    contributing_sites,
+    observed_frames,
 )
 
 if TYPE_CHECKING:
@@ -52,10 +62,11 @@ class PropertyTester(ModelTester):
     )
     per_system_only = ("mae_aproperty", "rmse_aproperty")
 
+    def __post_init__(self) -> None:
+        self._target = frame_label(self.label, self.width)
+
     def label_requirements(self) -> list[DataRequirementItem]:
-        fields = [
-            DataRequirementItem(self.label, self.width, must=True, high_prec=True)
-        ]
+        fields = [self._target]
         if self.atomic:
             fields.append(
                 DataRequirementItem(
@@ -74,22 +85,28 @@ class PropertyTester(ModelTester):
         test_data: dict[str, Any],
         context: ChunkContext,
     ) -> dict[str, tuple[float, float]]:
-        """Compare frame components and real atomic components."""
+        """Compare observed frames and the atomic contributions to each."""
         nframes, natoms = test_data["type"].shape
-        fields = (self.label, self.atomic_label) if self.atomic else (self.label,)
+        selected = observed_frames(test_data)
+        if not selected.any():
+            return {}
+        fields = (
+            (self.label, self.atomic_label, "mask") if self.atomic else (self.label,)
+        )
         outputs = self.predict_batch(data, test_data, atomic=self.atomic, output=fields)
         prediction = outputs[self.label].reshape(nframes, self.width)
-        reference = test_data[self.label].reshape(nframes, self.width)
-        errors = compute_error_stat(prediction, reference).totals(
+        reference = test_data[self._target.key].reshape(nframes, self.width)
+        rows = slice(None) if selected.all() else selected
+        errors = compute_error_stat(prediction[rows], reference[rows]).totals(
             f"mae_{self.suffix}", f"rmse_{self.suffix}"
         )
         if context.detail_path is not None:
-            context.write_frames(self.suffix, reference, prediction)
+            context.write_frames(self.suffix, reference, prediction, selected)
 
         real = test_data["type"] >= 0
         if self.per_atom_metrics is not None:
             counts = real.sum(axis=1)
-            populated = counts > 0
+            populated = (counts > 0) & selected
             if populated.any():
                 size = counts[populated, None]
                 normalized = compute_error_stat(
@@ -101,14 +118,16 @@ class PropertyTester(ModelTester):
             key = self.atomic_label
             shape = (nframes, natoms, self.width)
             pred, ref = outputs[key].reshape(shape), test_data[key].reshape(shape)
-            if real.any():
+            sites = contributing_sites(outputs, real)
+            sites &= selected[:, None]
+            if sites.any():
                 errors.update(
-                    compute_error_stat(pred[real], ref[real]).totals(
+                    compute_error_stat(pred[sites], ref[sites]).totals(
                         *self.per_system_only
                     )
                 )
             if context.detail_path is not None:
-                context.write_frames(f"a{self.suffix}", ref, pred, real)
+                context.write_frames(f"a{self.suffix}", ref, pred, sites)
 
         return errors
 
@@ -140,12 +159,7 @@ class DensityTester(ModelTester):
     )
 
     def label_requirements(self) -> list[DataRequirementItem]:
-        return [
-            DataRequirementItem(
-                key, width, must=True, high_prec=True, special_shape="frame_major"
-            )
-            for key, width in (("grid", 3), ("density", 1))
-        ]
+        return [QUERY_GRID, DENSITY_LABEL]
 
     def evaluate_chunk(
         self,
@@ -159,7 +173,9 @@ class DensityTester(ModelTester):
         outputs = self.predict_batch(data, test_data, grid=grid, atomic=True)
         prediction = outputs["density"].reshape(nframes, -1)
         label = test_data["density"].reshape(prediction.shape)
-        mask = outputs["mask"].reshape(prediction.shape).astype(bool, copy=False)
+        mask = (outputs["mask"].reshape(prediction.shape) != 0) & observed_frames(
+            test_data
+        )[:, None]
         if not mask.any():
             return {}
         if context.detail_path is not None:
@@ -180,11 +196,7 @@ class PopulationTester(ModelTester):
     )
 
     def label_requirements(self) -> list[DataRequirementItem]:
-        return [
-            DataRequirementItem(
-                "atom_population", 2, atomic=True, must=True, high_prec=True
-            )
-        ]
+        return [POPULATION_LABEL]
 
     def evaluate_chunk(
         self,
@@ -194,8 +206,9 @@ class PopulationTester(ModelTester):
     ) -> dict[str, tuple[float, float]]:
         """Pool the two components of every included atom in frame order."""
         outputs = self.predict_batch(data, test_data, atomic=True)
-        mask = outputs["mask"].reshape(-1).astype(bool)
-        mask &= test_data["type"].reshape(-1) >= 0
+        mask = contributing_sites(outputs, test_data["type"] >= 0)
+        mask &= observed_frames(test_data)[:, None]
+        mask = mask.reshape(-1)
         if not mask.any():
             return {}
         prediction = outputs["population"].reshape(-1, 2)[mask]

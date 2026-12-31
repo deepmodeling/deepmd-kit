@@ -38,11 +38,11 @@ from deepmd.data.distance import (
 )
 from deepmd.data.fields import (
     DataRequirementItem,
-    atomic_source_names,
     availability_requirement_keys,
     canonical_data_key,
     frame_major_extent,
     frame_type_counts,
+    source_columns,
     type_remap,
     validate_atom_types,
 )
@@ -174,6 +174,10 @@ class DeepmdData:
         """Register source fields without mutating the caller's requirements."""
         for item in requirements:
             key = canonical_data_key(item.key, atomic=item.atomic)
+            if key == "real_atom_types":
+                raise ValueError(
+                    "The real_atom_types column stores the element indices."
+                )
             self.requirements[key] = item
             if key == "numb_copy":
                 self._batch_indices = None
@@ -183,11 +187,7 @@ class DeepmdData:
 
     def _bind_columns(self) -> None:
         """Bind source filenames and discard arrays for stale requirements."""
-        self._column_names: dict[str, tuple[str, ...]] = {
-            key: (key, source)
-            for source, key in atomic_source_names(self.requirements).items()
-            if key != source
-        }
+        self._column_names = source_columns(self.requirements)
         # The system's boundary condition determines cell availability across
         # all sets. A nonperiodic batch retains only the zero placeholder.
         if not self.pbc and not self.requirements["box"].must:

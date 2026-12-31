@@ -73,6 +73,8 @@ class DataRequirementItem:
         available. ``"derived"`` computes the value from structural frame
         data. Only optional tracked fields can have mixed availability
         within one batch.
+    source : str, optional
+        Literal storage name when the batch uses a different field key.
     """
 
     key: str
@@ -87,6 +89,7 @@ class DataRequirementItem:
     output_natoms_for_type_sel: bool = False
     special_shape: str | None = None
     source_policy: DataRequirementSourcePolicy = "tracked"
+    source: str | None = None
 
     def __post_init__(self) -> None:
         if self.source_policy not in {"tracked", "default", "derived"}:
@@ -127,19 +130,24 @@ def canonical_data_key(key: str, *, atomic: bool = True) -> str:
     return key
 
 
-def atomic_source_names(
+def source_columns(
     requirements: Mapping[str, DataRequirementItem],
-) -> dict[str, str]:
-    """Bind atomic_ source names, giving declared frame properties priority."""
+) -> dict[str, tuple[str, ...]]:
+    """List source names for each stored field in order of preference.
+
+    A literal frame label takes precedence over an atomic alias. Derived
+    fields consume no source column, even when a frame label has their name.
+    """
     names = {}
     for key, field in requirements.items():
-        if key.startswith("atom_"):
-            source = f"atomic_{key[5:]}"
-        elif key.startswith("atomic_"):
-            source = key
-        else:
+        if field.source_policy == "derived":
             continue
-        names[source] = key if field.atomic and source not in requirements else source
+        sources: tuple[str, ...] = (field.source or key,)
+        if field.atomic and key.startswith("atom_"):
+            alias = f"atomic_{key[5:]}"
+            if alias not in requirements:
+                sources += (alias,)
+        names[key] = sources
     return names
 
 

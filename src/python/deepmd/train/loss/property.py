@@ -5,9 +5,13 @@ from typing import (
 )
 
 import array_api_compat
+import numpy as np
 
 from deepmd.config.loss import (
     check_smooth_l1_beta,
+)
+from deepmd.data.batch import (
+    frame_label,
 )
 from deepmd.data.fields import (
     DataRequirementItem,
@@ -29,7 +33,11 @@ from deepmd.train.loss.reduction import (
     observed_mean,
     safe_sqrt,
     smooth_l1_error,
+    work_precision,
 )
+
+_PROPERTY_ERRORS = ("smooth_mae", "mae", "mse", "rmse", "mape")
+_MAPE_OFFSET = 1.0e-3
 
 
 @Loss.register("property")
@@ -65,7 +73,7 @@ class PropertyLoss(Loss):
         Finite, nonnegative transition point for ``smooth_mae``. Zero gives
         the absolute error.
     out_std : list or None
-        Optional nonzero component scales for the objective. Diagnostics
+        Optional finite, nonzero component scales for the objective. Diagnostics
         and MAPE always use the unscaled residuals.
     intensive : bool
         Whether the property is intensive.
@@ -79,7 +87,12 @@ class PropertyLoss(Loss):
             var_name=model.get_var_name(),
             intensive=model.get_intensive(),
         )
-        return cls(**params)
+        loss = cls(**params)
+        if not loss.intensive and loss._uses_mape:
+            types = model.atomic_model.contributing_types()
+            if types is not None:
+                loss._included_types = tuple(types)
+        return loss
 
     def __init__(
         self,
@@ -92,18 +105,53 @@ class PropertyLoss(Loss):
         intensive: bool = False,
     ) -> None:
         check_smooth_l1_beta(beta)
-        if out_std is not None and 0.0 in out_std:
-            raise ValueError("Explicit out_std must contain only nonzero scales.")
-        if metric is None:
-            metric = ["mae"]
+        if out_std is not None:
+            scales = np.asarray(out_std)
+            if (
+                scales.shape != (task_dim,)
+                or scales.dtype.kind not in "iuf"
+                or not (np.isfinite(scales) & (scales != 0)).all()
+            ):
+                raise ValueError(f"Expected {task_dim} finite, nonzero out_std scales.")
+        metric = ["mae"] if metric is None else list(metric)
+        for name in (loss_func, *metric):
+            if name not in _PROPERTY_ERRORS:
+                raise ValueError(f"Unknown property error {name!r}")
+        self._uses_mape = loss_func == "mape" or "mape" in metric
+        self._included_types: tuple[int, ...] | None = None
+        self._label = frame_label(var_name, task_dim)
         self.task_dim = task_dim
         self.var_name = var_name
         self.required_outputs = frozenset((var_name,))
         self.loss_func = loss_func
         self.metric = metric
         self.beta = beta
-        self.out_std = out_std
+        self.out_std = None if out_std is None else tuple(out_std)
         self.intensive = intensive
+
+    def validate_batch(self, batch: dict[str, Any]) -> None:
+        """Check normalized MAPE denominators while labels are on the host."""
+        if not self._uses_mape:
+            return
+        targets = batch[self._label.key].reshape(-1, self.task_dim)
+        valid = label_frames(batch)
+        if not self.intensive:
+            types = batch["atype"]
+            included = (
+                types >= 0
+                if self._included_types is None
+                else np.isin(types, self._included_types)
+            )
+            counts = included.sum(axis=1)
+            valid = valid & (counts > 0)
+            targets = targets / np.maximum(counts, 1)[:, None]
+        singular = valid & np.any(targets == -_MAPE_OFFSET, axis=1)
+        if singular.any():
+            index = np.flatnonzero(singular)[0]
+            raise ValueError(
+                f"MAPE for {self.var_name!r} is undefined in batch frame {index} "
+                f"at a normalized target of {-_MAPE_OFFSET}. Choose MAE instead."
+            )
 
     def __call__(
         self,
@@ -116,12 +164,12 @@ class PropertyLoss(Loss):
         r"""Evaluate the configured property error.
 
         For extensive targets, both prediction and label are divided by the
-        real atom count before the equations in :class:`PropertyLoss` are
+        number of contributing atoms before the equations in :class:`PropertyLoss` are
         applied.
         """
         del learning_rate, mae
         var_name = self.var_name
-        pred = model_dict[var_name]
+        pred = work_precision(model_dict[var_name])
         xp = array_api_compat.array_namespace(pred)
         dev = array_api_compat.device(pred)
         frame_mask = label_frames(label_dict)
@@ -131,7 +179,9 @@ class PropertyLoss(Loss):
             if counts is not None:
                 frame_mask = (counts > 0) & frame_mask
         pred = mask_rows(pred, frame_mask)
-        label = mask_rows(xp.reshape(label_dict[var_name], pred.shape), frame_mask)
+        label = mask_rows(
+            xp.reshape(work_precision(label_dict[var_name]), pred.shape), frame_mask
+        )
         if not self.intensive:
             scale = (
                 natoms
@@ -148,23 +198,21 @@ class PropertyLoss(Loss):
         residual = label - pred
         diff = residual
         if self.out_std is not None:
-            diff = diff / xp.asarray(self.out_std, dtype=pred.dtype, device=dev)
+            diff = diff / xp.asarray(self.out_std, dtype=diff.dtype, device=dev)
 
         def error(name: str, value: Array, *, objective: bool) -> Array:
             if name == "rmse":
                 return safe_sqrt(observed_mean(xp.square(value), frame_mask))
             if name == "mape":
                 return observed_mean(
-                    absolute_error(residual / (label + 1e-3)), frame_mask
+                    absolute_error(residual / (label + _MAPE_OFFSET)), frame_mask
                 )
             if name == "smooth_mae":
                 terms = smooth_l1_error(value, self.beta)
             elif name == "mae":
                 terms = absolute_error(value)
-            elif name == "mse":
-                terms = xp.square(value)
             else:
-                raise ValueError(f"Unknown property error {name!r}")
+                terms = xp.square(value)
             return xp.sum(terms) if objective else observed_mean(terms, frame_mask)
 
         loss = error(self.loss_func, diff, objective=True)
@@ -176,11 +224,19 @@ class PropertyLoss(Loss):
     def training_metrics(self) -> dict[str, Diagnostic]:
         """Return the selected property metrics."""
         unit = "frame" if self.intensive else "populated"
-        return dict.fromkeys(self.metric, Diagnostic(unit))
+        return {
+            name: Diagnostic(
+                unit,
+                convention=(
+                    self.var_name,
+                    self.task_dim,
+                    self.beta if name == "smooth_mae" else None,
+                ),
+            )
+            for name in self.metric
+        }
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:
         """Return data label requirements needed for this loss calculation."""
-        return [
-            DataRequirementItem(self.var_name, self.task_dim, must=True, high_prec=True)
-        ]
+        return [self._label]

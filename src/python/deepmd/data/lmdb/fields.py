@@ -28,11 +28,11 @@ from deepmd.data.distance import (
 from deepmd.data.fields import (
     DataRequirementItem,
     SampledFrameTransform,
-    atomic_source_names,
     canonical_data_key,
     expand_atomic_labels,
     frame_major_extent,
     frame_type_counts,
+    source_columns,
     validate_atom_types,
 )
 from deepmd.dpmodel.precision import (
@@ -174,6 +174,8 @@ class LmdbDecodeConfig:
         """Bind training and validation to the same in-memory column names."""
         for item in items:
             key = canonical_data_key(item.key, atomic=item.atomic)
+            if key in _RECORD_METADATA or _KEY_REMAP.get(key) in _STRUCTURAL_KEYS:
+                raise ValueError(f"LMDB field {key!r} is reserved for structure data.")
             self.data_requirements[key] = item
         self._resolve_source_layouts()
 
@@ -201,9 +203,10 @@ class LmdbDecodeConfig:
     def _resolve_source_layouts(self) -> None:
         """Resolve fixed-width columns once, leaving the frame's atom count open."""
         self.source_names = _KEY_REMAP.copy()
-        for source, target in atomic_source_names(self.data_requirements).items():
-            self.source_names[source] = target
-            self.source_names[f"find_{source}"] = f"find_{target}"
+        for key, sources in source_columns(self.data_requirements).items():
+            for source in sources:
+                self.source_names[source] = key
+                self.source_names[f"find_{source}"] = f"find_{key}"
         # Statistics may consume either the global or the atomic label. The
         # axis of each optional column is independent of its presence on disk.
         labels = _STANDARD_LABELS | {
@@ -447,7 +450,13 @@ def _decode_fields(
             )
         if source in _RECORD_METADATA:
             continue
-        key = config.source_names.get(source) or canonical_data_key(source)
+        key = config.source_names.get(source)
+        if key is None:
+            key = canonical_data_key(source)
+            # An unrelated column can share an internal key or atomic alias.
+            # Only declared source names may supply a bound field.
+            if key.removeprefix("find_") in config.data_requirements:
+                continue
         # Publication checks fixed aliases even when the label payloads
         # are not selected. Task decoders compare only the bound columns.
         if key in frame or (for_publication and source in _KEY_REMAP and key in record):

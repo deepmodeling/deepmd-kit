@@ -16,6 +16,7 @@ from deepmd.data.distance import (
     pair_margin_frame_mask,
 )
 from deepmd.data.fields import (
+    DataRequirementItem,
     batch_find_flag,
 )
 from deepmd.dpmodel.charge_state import (
@@ -57,6 +58,34 @@ def is_reserved_label(key: str) -> bool:
         }
         or key.startswith("find_")
     )
+
+
+# Frame observations may share names with structural fields, derived fields
+# and Cartesian Hessians. Escaping the prefix itself keeps the mapping injective.
+_LABEL_PREFIX = "label:"
+
+
+def frame_label(name: str, width: int, *, must: bool = True) -> DataRequirementItem:
+    """Bind one frame observation without changing the model's output name."""
+    key = name
+    if name in {"type", "pair_margin", "hessian"} or name.startswith(_LABEL_PREFIX):
+        key = _LABEL_PREFIX + name
+    if is_reserved_label(key):
+        raise ValueError(
+            f"Frame label {name!r} conflicts with a model input or batch metadata."
+        )
+    return DataRequirementItem(
+        key, width, must=must, high_prec=True, source=name if name != key else None
+    )
+
+
+def restore_frame_labels(labels: dict[str, Any]) -> None:
+    """Expose frame observations after type normalization and distance filtering."""
+    for key in tuple(labels):
+        if key.startswith(_LABEL_PREFIX):
+            name = key.removeprefix(_LABEL_PREFIX)
+            labels[name] = labels.pop(key)
+            labels["find_" + name] = labels.pop("find_" + key)
 
 
 @runtime_checkable
@@ -355,4 +384,5 @@ def split_batch(
         elif key not in ("numb_copy", "find_numb_copy"):
             label_dict[key] = val
 
+    restore_frame_labels(label_dict)
     return input_dict, label_dict

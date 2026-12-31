@@ -36,9 +36,6 @@ from deepmd.config.training import (
 from deepmd.data.batch import (
     is_reserved_label,
 )
-from deepmd.data.fields import (
-    DataRequirementItem,
-)
 from deepmd.data.group import (
     bind_batches,
 )
@@ -62,6 +59,7 @@ from deepmd.dpmodel.spin import (
     parse_spin_scheme,
 )
 from deepmd.evaluation.inputs import (
+    QUERY_GRID,
     condition_fields,
 )
 
@@ -77,6 +75,9 @@ if TYPE_CHECKING:
 
     from deepmd.data.config import (
         DataConfig,
+    )
+    from deepmd.data.fields import (
+        DataRequirementItem,
     )
     from deepmd.dpmodel.stats.samples import (
         StatSampler,
@@ -331,11 +332,7 @@ def get_additional_data_requirement(
             item = replace(item, must=False, default=default, source_policy="default")
         requirements.append(item)
     if model.has_grid():
-        requirements.append(
-            DataRequirementItem(
-                "grid", 3, must=True, high_prec=True, special_shape="frame_major"
-            )
-        )
+        requirements.append(QUERY_GRID)
     return requirements
 
 
