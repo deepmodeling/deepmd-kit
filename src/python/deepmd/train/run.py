@@ -553,13 +553,13 @@ class Trainer:
             if validator is not None
         ]
         outputs.extend(validator.full_val_file for validator in validators)
-        ranked = [validator.store for validator in validators if validator.save_best]
-        check_checkpoint_conflicts(outputs + protected, [*stores, *ranked])
+        check_checkpoint_conflicts(outputs + protected, stores)
         # A restart may use the current alias or numbered checkpoint itself.
         # Only ordinary text and trace outputs must avoid the source weights.
         if self.restart_training:
             check_output_paths(outputs, [bindings.source.path])
         files = outputs + reserved
+        check_checkpoint_conflicts(files, best_directory=self._best_directory)
         check_output_paths(files, chain(protected, self._data_files(files)))
 
     def _bind_schedule(self) -> None:
@@ -720,15 +720,16 @@ class Trainer:
             for key, executor in executors.items():
                 self.tasks[key].executor = executor
 
+        self._best_directory = self.ckpt_store.best_directory(
+            validating_params.get("save_best_dir")
+        )
         self.full_validator, self.ema_full_validator = build_full_validators(
             wrapper=self._unwrapped,
             validating_params=validating_params,
             num_steps=self.num_steps,
             rank=self.rank,
             restart_training=self.restart_training,
-            checkpoint_dir=self.ckpt_store.best_directory(
-                validating_params.get("save_best_dir")
-            ),
+            checkpoint_dir=self._best_directory,
             model_ema=self.model_ema,
             sharding=self.sharding,
         )
@@ -771,18 +772,19 @@ class Trainer:
         if not is_train:
             if task.validation_data is None:
                 raise ValueError(f"No validation reader for task {task_key!r}.")
-            return to_device(normalize_batch(task.validation_data.get_batch()))
-
-        if self._prefetch is not None:
-            pending = self._prefetch.take()
-            if pending is not None:
-                return pending
-
-        batch = next_training_batch(
-            task.training_data,
-            filter_enabled=task.filter_enabled,
-            task_key=task_key,
-        )
+            batch = normalize_batch(task.validation_data.get_batch())
+        else:
+            if self._prefetch is not None:
+                pending = self._prefetch.take()
+                if pending is not None:
+                    return pending
+            batch = next_training_batch(
+                task.training_data,
+                filter_enabled=task.filter_enabled,
+                task_key=task_key,
+            )
+        if task.check_preset is not None:
+            task.check_preset(batch["atype"])
         return to_device(batch)
 
     @property
@@ -1124,7 +1126,10 @@ class Trainer:
         data = task.training_data
         if isinstance(data, Prefetchable) and not task.filter_enabled:
             self._prefetch = BatchPrefetch(
-                data, task.model, distributed=self.is_distributed
+                data,
+                task.model,
+                distributed=self.is_distributed,
+                check_preset=task.check_preset,
             )
             _close_on_exit(self._step_resources, self._stop_prefetch, "prefetch")
 

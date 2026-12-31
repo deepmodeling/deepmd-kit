@@ -203,13 +203,17 @@ def test_trace_rejects_training_outputs(training_config: dict, name: str) -> Non
 
 
 def test_validation_log_protects_ranked_checkpoints(training_config: dict) -> None:
+    checkpoint = Path("best_ema.ckpt-1.t-1.pt")
+    checkpoint.write_bytes(b"original")
     training_config["validating"] = {
         "full_validation": True,
         "full_val_start": 0.0,
-        "full_val_file": "best.ckpt-1.t-1.pt",
+        "save_best": False,
+        "full_val_file": str(checkpoint),
     }
-    with pytest.raises(ValueError, match=r"best\.ckpt-1\.t-1\.pt.*conflicts"):
+    with pytest.raises(ValueError, match=r"best_ema\.ckpt-1\.t-1\.pt.*conflicts"):
         get_trainer(training_config)
+    assert checkpoint.read_bytes() == b"original"
 
 
 def test_trace_replaces_previous_trace(profile_outputs):

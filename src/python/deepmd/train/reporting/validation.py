@@ -28,6 +28,11 @@ from deepmd.data.sampling import (
 from deepmd.data.sources import (
     iter_test_systems,
 )
+from deepmd.evaluation.inputs import (
+    ATOM_ENER_COEFF,
+    ENERGY_LABELS,
+    MAGNETIC_FORCE_LABEL,
+)
 from deepmd.evaluation.metrics import (
     energy_outputs,
 )
@@ -70,6 +75,9 @@ if TYPE_CHECKING:
 
     import numpy as np
 
+    from deepmd.data.sources import (
+        TestSystem,
+    )
     from deepmd.execution.runtime.precision import (
         MatmulPrecisionPolicy,
     )
@@ -112,6 +120,7 @@ class _ValidationBatches:
     ) -> None:
         self.validation_data = task.validation_data
         self.model = task.model
+        self.check_preset = task.check_preset
         self.matmul_precision = matmul_precision
         self.executor = task.executor
         self.model_ema = model_ema
@@ -121,6 +130,12 @@ class _ValidationBatches:
         self.conditions = [field for field in task.conditions if field.key != "grid"]
         self.symm_virial = task.loss.symm_virial
         self.enable_atom_ener_coeff = task.loss.enable_atom_ener_coeff
+        # Full reports observe labels independently of their loss prefactors.
+        self.requirements = [*self.conditions, *ENERGY_LABELS]
+        if self.profile.needs_spin and self.model.has_spin():
+            self.requirements.append(MAGNETIC_FORCE_LABEL)
+        if self.enable_atom_ener_coeff:
+            self.requirements.append(ATOM_ENER_COEFF)
 
     def __iter__(self) -> Iterator[dict[str, tuple[float, float]]]:
         """Yield each bounded batch and restore live weights before serialization."""
@@ -144,12 +159,13 @@ class _ValidationBatches:
                 torch.cuda.empty_cache()
 
     def _evaluate_system(
-        self, data_system: Any
+        self, data_system: TestSystem
     ) -> Iterator[dict[str, tuple[float, float]]]:
         """Respect both the reader work budget and the current device capacity."""
         budget = min(test_chunk_atoms(), self.auto_batch_size.current_batch_size)
-        for batch in data_system.iter_test(chunk_atoms=budget):
-            yield self._evaluate_test_data(batch, has_pbc=data_system.pbc)
+        data = data_system.for_evaluation(self.requirements)
+        for batch in data.iter_test(chunk_atoms=budget):
+            yield self._evaluate_test_data(batch, has_pbc=data.pbc)
 
     def _evaluate_test_data(
         self, test_data: dict[str, Any], *, has_pbc: bool
@@ -161,6 +177,8 @@ class _ValidationBatches:
         )
         if not request:
             return {}
+        if self.check_preset is not None:
+            self.check_preset(test_data["type"])
 
         # The reader groups frames by condition availability. A missing
         # optional condition selects the model default, including for spin.

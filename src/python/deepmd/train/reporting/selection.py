@@ -14,6 +14,7 @@ from contextlib import (
 )
 from dataclasses import (
     dataclass,
+    field,
     replace,
 )
 from pathlib import (
@@ -39,6 +40,7 @@ from deepmd.evaluation.reduction import (
 )
 from deepmd.train.progress.storage import (
     BEST_CKPT_PREFIX,
+    BestCheckpointRecord,
     BestCheckpointStore,
 )
 
@@ -59,6 +61,7 @@ TOPK_RECORDS_INFO_KEY = "full_validation_topk_records"
 BEST_METRIC_NAME_INFO_KEY = "full_validation_metric"
 RANKING_ID_INFO_KEY = "full_validation_ranking_id"
 STALE_FULL_VALIDATION_INFO_KEYS = (
+    "full_validation_separate",
     "full_validation_topk_records_normalization",
     "full_validation_best_metric",
     "full_validation_best_step",
@@ -81,14 +84,6 @@ class FullValidationResult:
     saved_best_path: str | None
 
 
-@dataclass(order=True, frozen=True)
-class BestCheckpointRecord:
-    """One best-checkpoint record ordered by metric then step."""
-
-    metric: float
-    step: int
-
-
 @dataclass
 class ValidationStage:
     """Exchange a chief decision or collect failures before the next operation.
@@ -100,7 +95,7 @@ class ValidationStage:
 
     action: str
     collective: bool = False
-    records: list[BestCheckpointRecord] | None = None
+    records: list[BestCheckpointRecord] = field(default_factory=list)
     path: Path | None = None
 
     def __enter__(self) -> Self:
@@ -250,25 +245,12 @@ class FullValidator:
         self.ranking_id = _ranking_id(
             validation_sources, self.metric_name, energy_coefficients, included_types
         )
-        previous = state_store.get(RANKING_ID_INFO_KEY)
-        self._resume_ranking = restart_training and previous == self.ranking_id
-        # A new ranking must never prune the old ranking's checkpoint files.
-        # A checkpoint without a source identity cannot establish comparability.
-        self._separate = restart_training and (
-            state_store.get("full_validation_separate", False)
-            or (
-                not self._resume_ranking
-                and (
-                    previous is not None or bool(state_store.get(TOPK_RECORDS_INFO_KEY))
-                )
-            )
+        self._resume_ranking = (
+            restart_training and state_store.get(RANKING_ID_INFO_KEY) == self.ranking_id
         )
-        prefix = best_checkpoint_prefix
-        if self._separate:
-            prefix += f".{self.ranking_id[:16]}"
         self.store = BestCheckpointStore(
             Path(checkpoint_dir) if checkpoint_dir is not None else Path("."),
-            prefix,
+            best_checkpoint_prefix,
             best_checkpoint_suffix,
         )
         self.full_val_file = Path(full_val_file)
@@ -288,20 +270,19 @@ class FullValidator:
 
     def restore(self) -> None:
         """Reconcile retained files only after all training paths are validated."""
+        self.topk_records: list[BestCheckpointRecord] = []
+        if not self.save_best:
+            return
         with self.stage("while restoring best checkpoints") as restored:
             if self.rank == 0:
                 history = self._load_topk_records() if self._resume_ranking else []
-                restored.records = history[: self.max_best_ckpt]
-                self.store.prepare()
-                if self.save_best and history:
-                    kept = self.store.restore(
-                        (record.step for record in history), self.max_best_ckpt
-                    )
-                    restored.records = [r for r in history if r.step in kept]
-        self.topk_records = restored.records or []
+                restored.records = self.store.restore(history, self.max_best_ckpt)
+        self.topk_records = restored.records
         for key in STALE_FULL_VALIDATION_INFO_KEYS:
             self.state_store.pop(key, None)
-        self.state_store.update(self._ranking_state(self.topk_records))
+        # A ranking supersedes the recorded one only on its first publication.
+        if self._resume_ranking:
+            self.state_store.update(self._ranking_state(self.topk_records))
 
     def should_run(self, display_step: int) -> bool:
         """Check whether the current step should trigger full validation."""
@@ -328,22 +309,22 @@ class FullValidator:
             with self.stage("during evaluation") as selection:
                 if self.rank == 0:
                     result = self._evaluate(display_step)
-                    self._select_checkpoint(result, selection, workspace)
+                    if self.save_best:
+                        self._select_checkpoint(result, selection, workspace)
                     if selection.path is None:
                         self._log_result(result)
 
-            if selection.records is None:
+            if selection.path is None:
                 return result
 
             proposed = self._ranking_state(selection.records)
-            if selection.path is not None:
-                result = self._save_selected_checkpoint(
-                    selection.path,
-                    result=result,
-                    validation_state=proposed,
-                    records=selection.records,
-                    prepare_checkpoint=prepare_checkpoint,
-                )
+            result = self._save_selected_checkpoint(
+                selection.path,
+                result=result,
+                validation_state=proposed,
+                records=selection.records,
+                prepare_checkpoint=prepare_checkpoint,
+            )
             self.topk_records = selection.records
             self.state_store.update(proposed)
             return result
@@ -369,8 +350,9 @@ class FullValidator:
                 write(staged)
         with self.stage("while publishing the best checkpoint"):
             if result is not None:
-                steps = (record.step for record in records)
-                with self.store.publish(staged, steps) as destination:
+                with self.store.publish(
+                    staged, self.topk_records, records
+                ) as destination:
                     result = replace(result, saved_best_path=str(destination))
                     self._log_result(result)
         return result
@@ -418,19 +400,18 @@ class FullValidator:
         if candidate not in records:
             return
         selection.records = records
-        if self.save_best:
-            selection.path = workspace.enter_context(
-                self.store.stage(candidate.step, (record.step for record in records))
-            )
+        selection.path = workspace.enter_context(
+            self.store.stage(candidate, records.index(candidate) + 1)
+        )
 
     def _ranking_state(self, records: list[BestCheckpointRecord]) -> dict[str, Any]:
         """Encode the ranking fields shared by the writer and the live state."""
         return {
             BEST_METRIC_NAME_INFO_KEY: self.metric_name,
             RANKING_ID_INFO_KEY: self.ranking_id,
-            "full_validation_separate": self._separate,
             TOPK_RECORDS_INFO_KEY: [
-                {"metric": record.metric, "step": record.step} for record in records
+                {"metric": r.metric, "step": r.step, "file_id": r.file_id}
+                for r in records
             ],
         }
 
@@ -442,8 +423,13 @@ class FullValidator:
         records = []
         steps = set()
         for raw_record in raw_records:
+            # A score without a file identifier cannot authorize a replacement.
+            if "file_id" not in raw_record:
+                continue
             record = BestCheckpointRecord(
-                metric=float(raw_record["metric"]), step=int(raw_record["step"])
+                metric=float(raw_record["metric"]),
+                step=int(raw_record["step"]),
+                file_id=raw_record["file_id"],
             )
             if not np.isfinite(record.metric):
                 raise ValueError(f"Non-finite validation score at step {record.step}.")
@@ -471,6 +457,8 @@ class FullValidator:
                 f"{format_metric_number_for_log(value)} {metric.unit}"
             )
             line += f"# saved best checkpoint: {result.saved_best_path} ({score})\n"
+        if self._header:
+            self.full_val_file.parent.mkdir(parents=True, exist_ok=True)
         with self.full_val_file.open(self._write_mode, buffering=1) as fout:
             fout.write(self._header + line)
         self._header = ""

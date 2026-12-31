@@ -55,13 +55,16 @@ def validate_candidate(
     step: int,
     metric: float,
     ema: bool = False,
-) -> Path:
-    """Rank one known error through the trainer and return its candidate path."""
+) -> Path | None:
+    """Rank one known error through the trainer and locate a saved candidate."""
     trainer.full_validator = None if ema else validator
     trainer.ema_full_validator = validator if ema else None
     validator.batches = [{validator.metric_key: (metric, 1.0)}]
     trainer.run_full_validation(display_step=step)
-    return validator.store.directory / f"{validator.store.prefix}-{step}.t-1.pt"
+    return next(
+        validator.store.directory.glob(f"{validator.store.prefix}.*-{step}.t-1.pt"),
+        None,
+    )
 
 
 def record_recovered_gradients(trainer: Trainer) -> None:

@@ -99,9 +99,10 @@ def test_mixed_set_statistics_and_force_gradient(
     tmp_path: Path, force_set: int
 ) -> None:
     """Each label contributes exactly once regardless of which set is read first."""
+    energy = 100000.001
     sets = [
         {"coord": np.array([[1.0, 0.0, 0.0]]), "force": np.full((1, 3), 3.0)},
-        {"coord": np.array([[4.0, 0.0, 0.0]]), "energy": np.array([[7.0]])},
+        {"coord": np.array([[4.0, 0.0, 0.0]]), "energy": np.array([[energy]])},
     ]
     if force_set:
         sets.reverse()
@@ -113,13 +114,14 @@ def test_mixed_set_statistics_and_force_gradient(
     with preserve_training_data_progress({"statistics": data}):
         samples = make_stat_input(data, nbatches=2)
         bias, _ = compute_output_stats(samples, 1, "energy")
-    np.testing.assert_allclose(bias["energy"], [[7.0]])
+    np.testing.assert_allclose(bias["energy"], [[energy]])
 
     inputs, labels = to_device(next_training_batch(data))
+    assert labels["energy"].max().item() == energy
     coord = inputs["coord"]
     weight = coord.new_tensor(1.0, requires_grad=True)
     model = {
-        "energy": torch.full_like(labels["energy"], 7.0),
+        "energy": torch.full_like(labels["energy"], energy),
         "force": (coord[:, :1] * weight).expand(-1, 3),
         "mask": inputs["atype"] >= 0,
     }

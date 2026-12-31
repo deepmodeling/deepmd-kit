@@ -22,6 +22,12 @@ from deepmd.dpmodel.neighbor.graph.graph import (
 from deepmd.dpmodel.neighbor.graph.segment import (
     segment_sum,
 )
+from deepmd.evaluation.inputs import (
+    ATOM_ENER_COEFF,
+    ENERGY_LABEL,
+    FORCE_LABEL,
+    VIRIAL_LABEL,
+)
 from deepmd.evaluation.metrics import (
     ENERGY_FULL_VALIDATION_PROFILE,
     symmetrize_virial,
@@ -68,7 +74,8 @@ def weighted_energy(
     atomic = model["atom_energy"]
     xp = array_api_compat.array_namespace(atomic)
     nodes = label_atoms(frames, model.get("mask"), natoms, frame_id)
-    sites = xp.reshape(atomic, (-1,))
+    # The weighted sum has the same energy precision as the model total.
+    sites = xp.astype(xp.reshape(atomic, (-1,)), xp.float64, copy=False)
     coefficients = xp.reshape(coefficients, sites.shape)
     weighted = mask_rows(coefficients, nodes) * mask_rows(sites, nodes)
     if frame_id is not None:
@@ -237,7 +244,7 @@ class EnergyLoss(ScheduledLoss):
         self.may_have_unused_parameters = not (self.has_e or self.has_ae)
         self.relative_f = relative_f
         self.numb_generalized_coord = numb_generalized_coord
-        self.enable_atom_ener_coeff = enable_atom_ener_coeff and self.has_e
+        self.enable_atom_ener_coeff = enable_atom_ener_coeff
         self.hvp = HVPConfig(**hvp) if self.has_h and hvp is not None else None
         if self.has_gf and self.numb_generalized_coord < 1:
             raise RuntimeError(
@@ -289,7 +296,7 @@ class EnergyLoss(ScheduledLoss):
             outputs.add("hvp" if self.hvp is not None else "hessian")
             self.hessian_method = "exact" if self.hvp is None else self.hvp.method
         self.required_outputs = frozenset(outputs)
-        self._reference_key = "energy" if "energy" in outputs else min(outputs)
+        self._reference_key = min(outputs)
 
     @property
     def supports_ragged_batches(self) -> bool:
@@ -337,7 +344,10 @@ class EnergyLoss(ScheduledLoss):
         # Extensive terms count included atoms before applying independent
         # label selections. Missing force labels cannot change an energy count.
         if self.has_e or self.has_v or self.has_h:
-            counts = frame_atom_counts(model_dict, reference.dtype, frame_id)
+            # The reciprocal count follows the frame energy precision even
+            # when only the atomic contributions are requested from the model.
+            dtype = xp.float64 if self.has_e else reference.dtype
+            counts = frame_atom_counts(model_dict, dtype, frame_id)
             if counts is None:
                 inverse = 1.0 / natoms
                 nonempty = None
@@ -699,11 +709,11 @@ class EnergyLoss(ScheduledLoss):
         """Return data label requirements needed for this loss calculation."""
         requirements = []
         if self.has_e:
-            requirements.append(DataRequirementItem("energy", 1, high_prec=True))
+            requirements.append(ENERGY_LABEL)
         if self.requires_force:
-            requirements.append(DataRequirementItem("force", 3, atomic=True))
+            requirements.append(FORCE_LABEL)
         if self.has_v:
-            requirements.append(DataRequirementItem("virial", 9))
+            requirements.append(VIRIAL_LABEL)
         if self.has_ae:
             requirements.append(DataRequirementItem("atom_ener", 1, atomic=True))
         if self.has_pf:
@@ -723,16 +733,8 @@ class EnergyLoss(ScheduledLoss):
                     "drdq", 3 * self.numb_generalized_coord, atomic=True
                 )
             )
-        if self.enable_atom_ener_coeff:
-            requirements.append(
-                DataRequirementItem(
-                    "atom_ener_coeff",
-                    1,
-                    atomic=True,
-                    default=1.0,
-                    source_policy="default",
-                )
-            )
+        if self.has_e and self.enable_atom_ener_coeff:
+            requirements.append(ATOM_ENER_COEFF)
         if self.hvp is not None:
             requirements.extend(
                 DataRequirementItem(

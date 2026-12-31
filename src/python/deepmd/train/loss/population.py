@@ -131,9 +131,13 @@ class PopulationLoss(ScheduledLoss):
         if natoms <= 0:
             raise ValueError("natoms must be positive.")
         pred = model_dict["population"]
+        target = label_dict["atom_population"]
         xp = array_api_compat.array_namespace(pred)
-        pred = xp.reshape(pred, (-1, 2))
-        target = xp.reshape(label_dict["atom_population"], pred.shape)
+        # Frame totals can exceed the FP16 range. A shared reduction precision
+        # prevents spurious residuals for identical inputs of different dtypes.
+        dtype = xp.float64 if xp.float64 in (pred.dtype, target.dtype) else xp.float32
+        pred = xp.reshape(xp.astype(pred, dtype, copy=False), (-1, 2))
+        target = xp.reshape(xp.astype(target, dtype, copy=False), pred.shape)
         n_node = model_dict.get("n_node")
         if n_node is None:
             nframes = pred.shape[0] // natoms
@@ -143,7 +147,7 @@ class PopulationLoss(ScheduledLoss):
             frame_id = frame_id_from_n_node(n_node, n_total=pred.shape[0])
 
         frames = label_frames(label_dict)
-        counts = frame_atom_counts(model_dict, pred.dtype, frame_id)
+        counts = frame_atom_counts(model_dict, dtype, frame_id)
         if counts is not None:
             frames = (counts > 0) & frames
         nodes = label_atoms(frames, model_dict.get("mask"), natoms, frame_id)
@@ -163,16 +167,12 @@ class PopulationLoss(ScheduledLoss):
 
         predicted = totals(pred, spin)
         total_diff = predicted - totals(target, spin_target)
+        spin_sum = xp.sum(predicted[:, 2])
 
         def count(mask: Array | bool, size: int) -> Array:
             if isinstance(mask, bool):
-                return xp.full(
-                    (),
-                    size if mask else 0,
-                    dtype=diff.dtype,
-                    device=array_api_compat.device(diff),
-                )
-            included = xp.astype(mask, diff.dtype, copy=False)
+                return xp.full_like(spin_sum, size if mask else 0)
+            included = xp.astype(mask, dtype, copy=False)
             return xp.sum(included) if included.ndim else included * size
 
         n_atoms = count(nodes, pred.shape[0])
@@ -191,7 +191,7 @@ class PopulationLoss(ScheduledLoss):
             prefactor(start, limit, ratio) * terms[name]
             for name, (start, limit) in self.prefactors.items()
         )
-        metrics = {"spin_total": xp.sum(predicted[:, 2]) / frame_count}
+        metrics = {"spin_total": spin_sum / frame_count}
         metrics.update({f"{name}_loss": value for name, value in terms.items()})
         components = xp.clip(2 * n_atoms, 1.0, None)
         if "mae" in self.metric:

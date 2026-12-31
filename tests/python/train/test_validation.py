@@ -2,20 +2,17 @@
 """Selection, aggregation and reporting of full validation metrics."""
 
 import math
-from contextlib import (
-    nullcontext,
-)
 from pathlib import (
     Path,
-)
-from types import (
-    SimpleNamespace,
 )
 
 import numpy as np
 import pytest
 import torch
 
+from deepmd.data.sources import (
+    iter_test_systems,
+)
 from deepmd.evaluation.metrics import (
     ENERGY_FULL_VALIDATION_PROFILE,
 )
@@ -24,9 +21,6 @@ from deepmd.evaluation.reduction import (
 )
 from deepmd.execution.bindings.factory import (
     get_model,
-)
-from deepmd.execution.graph import (
-    forward_graph,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -50,38 +44,71 @@ from deepmd.train.reporting.validation import (
 from deepmd.train.tasks import (
     TrainingTask,
 )
+from deepmd.train.update.ema import (
+    ModelEMA,
+)
 
+from ...cases.data.columns import (
+    write_system,
+)
+from ...cases.data.lmdb import (
+    _array,
+    write_lmdb,
+)
 from ...cases.training.checkpoints import (
     model_params,
 )
 
 
+@pytest.fixture
+def energy_model() -> torch.nn.Module:
+    """Only the O and H biases contribute, with C excluded from the energy."""
+    params = model_params()
+    params["type_map"] = ["O", "H", "C"]
+    params["descriptor"]["sel"] = [8, 6, 4]
+    params["atom_exclude_types"] = [2]
+    model = get_model(params).to(DEVICE).eval()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+    return model
+
+
 def test_full_validation_inherits_comparison_and_records_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, energy_model: torch.nn.Module
 ) -> None:
-    model = torch.nn.Module()
-    model.has_spin = lambda: True
-    model.atomic_model = SimpleNamespace(contributing_types=lambda: {0})
-    labels = {
-        "type": np.array([[0, 0, 1]], dtype=np.int32),
-        "coord": np.zeros((1, 9)),
-        "energy": np.zeros((1, 1)),
-        "find_energy": 1.0,
-        "atom_ener_coeff": np.array([[1.0, -1.0, np.nan]]),
-        "box": np.eye(3).reshape(1, 9),
-        "virial": np.zeros((1, 9)),
-        "find_virial": 1.0,
+    """A missing virial changes neither observed values nor their normalization."""
+    bias = energy_model.get_out_bias()
+    bias[0, :, 0] = bias.new_tensor([1.0, -1.0, 0.0])
+    frame = {
+        "atom_types": _array(np.arange(3)),
+        "coords": _array(np.eye(3)),
+        "cells": _array(np.eye(3) * 10),
+        "energies": _array(np.zeros(1)),
+        "forces": _array(np.full((3, 3), 4.0)),
+        "atom_ener_coeff": _array(np.array([1.0, -1.0, np.nan])),
     }
-    data = SimpleNamespace(
-        source_name="water", pbc=True, iter_test=lambda *, chunk_atoms: (labels,)
+    skew = np.array([[0, 3, 0], [-3, 0, 0], [0, 0, 0]])
+    path = write_lmdb(
+        tmp_path / "valid.lmdb",
+        {"nframes": 3, "frame_idx_fmt": "012d", "type_map": ["O", "H", "C"]},
+        [
+            {**frame, "virials": _array(skew + 1.0)},
+            frame,
+            {**frame, "virials": _array(skew + 3.0)},
+        ],
     )
-    ema = SimpleNamespace(validation_state={}, apply_shadow=nullcontext)
-    task = TrainingTask(
-        "Default",
-        model,
-        EnergyLoss(1.0, symm_virial=True, enable_atom_ener_coeff=True),
-        validation_data=data,
+    ((data, _),) = iter_test_systems(path)
+    loss = EnergyLoss(
+        1.0,
+        start_pref_e=0.0,
+        limit_pref_e=0.0,
+        symm_virial=True,
+        enable_atom_ener_coeff=True,
     )
+    assert [item.key for item in loss.label_requirement] == ["force"]
+    data.add_data_requirements(loss.label_requirement)
+    task = TrainingTask("Default", energy_model, loss, validation_data=data)
     wrapper = ModelWrapper({task.key: task})
     params = {
         "full_validation": True,
@@ -90,7 +117,7 @@ def test_full_validation_inherits_comparison_and_records_it(
         "validation_freq": 1,
         "save_best": False,
         "full_val_file": str(tmp_path / "val.log"),
-        "validation_metric": "V:RMSE",
+        "validation_metric": "F:MAE",
     }
     live, averaged = build_full_validators(
         validating_params=params,
@@ -99,38 +126,26 @@ def test_full_validation_inherits_comparison_and_records_it(
         rank=0,
         restart_training=True,
         checkpoint_dir=tmp_path,
-        model_ema=ema,
+        model_ema=ModelEMA(energy_model, decay=0.9),
     )
 
-    def predict(
-        model: torch.nn.Module,
-        coord: torch.Tensor,
-        types: torch.Tensor,
-        *,
-        request: frozenset[str],
-        **kwargs: object,
-    ) -> dict[str, torch.Tensor]:
-        outputs = {
-            "atom_energy": coord.new_tensor([[[1.0], [-1.0], [0.0]]]),
-            "mask": types == 0,
-            "virial": coord.new_tensor(
-                [[0.0, 3.0, 0.0, -3.0, 0.0, 0.0, 0.0, 0.0, 0.0]]
-            ),
-        }
-        return {key: outputs[key] for key in request}
-
-    monkeypatch.setattr("deepmd.train.reporting.validation.forward_graph", predict)
-    for validator in (live, averaged):
+    for validator, budget in ((live, 6), (averaged, 9)):
+        monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", str(budget))
         validator.restore()
         result = validator.run(display_step=1)
+        assert result.selected_metric_value == 4.0
         assert result.metrics["rmse_e_per_atom"] == 1.0
-        assert result.metrics["rmse_v_per_atom"] == 0.0
+        assert result.metrics["mae_s"] == pytest.approx(0.002)
+        assert result.metrics["rmse_v_per_atom"] == pytest.approx(math.sqrt(5) / 3)
         assert validator.state_store["full_validation_symm_virial"] is True
         content = validator.full_val_file.read_text()
         assert "symm_v=" not in content
-        assert "SYMM_V_RMSE" in content
-        assert "SYMM_V_MAE" in content
+        assert "SYMM_S_RMSE" in content
+        assert "SYMM_S_MAE" in content
         assert "F_RMSE" in content and "FR_RMSE" not in content
+    assert merge_weighted_errors(live.batches)["mae_s"] == pytest.approx((0.002, 18))
+    # A full report must not change how the original reader groups training labels.
+    assert len(list(data.iter_test(chunk_atoms=9))) == 1
     task.loss = EnergyLoss(1.0)
     with pytest.raises(ValueError, match="different symm_virial"):
         build_full_validators(
@@ -143,38 +158,32 @@ def test_full_validation_inherits_comparison_and_records_it(
         )
 
 
-def test_energy_ranking_with_exclusions(tmp_path: Path) -> None:
+def test_energy_ranking_with_exclusions(
+    tmp_path: Path, energy_model: torch.nn.Module
+) -> None:
     """Unit atomic coefficients preserve energy rankings across unequal selections."""
-    params = model_params()
-    params["atom_exclude_types"] = [1]
-    model = get_model(params).to(DEVICE).eval()
-    coord = np.array([[[0.0, 0, 0], [0, 0, 1]], [[0.0, 0, 0], [0, 1, 0]]])
-    types = np.array([[0, 1], [0, 0]])
-    outputs = forward_graph(
-        model,
-        torch.as_tensor(coord, device=DEVICE),
-        torch.as_tensor(types, device=DEVICE),
-        request=frozenset({"energy"}),
+    data = write_system(
+        tmp_path / "mixed",
+        np.zeros(2, dtype=int),
+        [
+            {
+                "coord": np.array([[[0.0, 0, 0], [0, 0, 1]], [[0.0, 0, 0], [0, 1, 0]]]),
+                "energy": np.zeros((2, 1)),
+                "real_atom_types": np.array([[0, 2], [1, 1]]),
+            }
+        ],
+        type_map=["O", "H", "C"],
     )
-    energy = outputs["energy"].detach().cpu().numpy().reshape(2, 1)
-    labels = {
-        "type": types,
-        "coord": coord,
-        "find_energy": True,
-        "atom_ener_coeff": np.ones_like(types, dtype=float),
-    }
-    data = SimpleNamespace(
-        source_name="mixed", pbc=False, iter_test=lambda *, chunk_atoms: (labels,)
-    )
+    (Path(data) / "nopbc").touch()
     for enabled in (False, True):
         loss = EnergyLoss(1.0, enable_atom_ener_coeff=enabled)
-        task = TrainingTask("Default", model, loss, validation_data=data)
+        task = TrainingTask("Default", energy_model, loss, validation_data=data)
         live, _ = build_full_validators(
             validating_params={
                 "full_validation": True,
                 "validation_freq": 1,
                 "full_val_start": 0,
-                "save_best": False,
+                "save_best": True,
                 "full_val_file": str(tmp_path / "val.log"),
             },
             wrapper=ModelWrapper({task.key: task}),
@@ -184,9 +193,13 @@ def test_energy_ranking_with_exclusions(tmp_path: Path) -> None:
             checkpoint_dir=tmp_path,
         )
         live.restore()
-        for step, residual in enumerate(([4, 0], [0, 6]), 1):
-            labels["energy"] = energy - np.array(residual)[:, None]
-            result = live.run(display_step=step)
+        bias = energy_model.get_out_bias()
+        for step, offsets in enumerate(([4, 0, 0], [0, 3, 0]), 1):
+            bias[0, :, 0] = bias.new_tensor(offsets)
+            result = live.run(
+                display_step=step,
+                prepare_checkpoint=lambda _: lambda path: path.touch(),
+            )
             assert result.selected_metric_value == pytest.approx((2.0, 1.5)[step - 1])
         assert live.topk_records[0].step == 2
 
@@ -229,10 +242,6 @@ def test_multitask_without_full_validation_has_no_default_loss(
 def test_full_validation_symmetric_metric_labels(
     family: str, key: str, unit: str
 ) -> None:
-    from deepmd.evaluation.metrics import (
-        ENERGY_FULL_VALIDATION_PROFILE,
-    )
-
     profile = ENERGY_FULL_VALIDATION_PROFILE
     selector = profile.resolve_metric(f"{family.upper()}:RMSE")
     assert selector == f"{family}:rmse"

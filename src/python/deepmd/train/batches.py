@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Device staging and workspace planning for training batches."""
 
+from collections.abc import (
+    Callable,
+)
 from concurrent.futures import (
     Future,
     ThreadPoolExecutor,
@@ -72,9 +75,11 @@ def to_device(batch: dict[str, Any], *, asynchronous: bool = False) -> Batch:
             if not isinstance(value, (np.ndarray, float)):
                 continue
             tensor = torch.from_numpy(np.asarray(value))
+            # Readers already resolve each label's precision. In particular,
+            # total energies retain float64 with a float32 model interface.
             dtype = (
                 GLOBAL_PT_FLOAT_PRECISION
-                if tensor.is_floating_point()
+                if fields is inputs and tensor.is_floating_point()
                 else tensor.dtype
             )
             if asynchronous:
@@ -96,9 +101,11 @@ class BatchPrefetch:
         model: torch.nn.Module,
         *,
         distributed: bool = False,
+        check_preset: Callable[[np.ndarray], None] | None = None,
     ) -> None:
         self.data = data
         self.model = model
+        self._check_preset = check_preset
         # Neighbor search must read buffers broadcast by DDP on the
         # consumer stream. Host decoding and transfers can still overlap.
         self._stage_geometry = not distributed or not reads_broadcast_buffers(model)
@@ -153,9 +160,12 @@ class BatchPrefetch:
         raw = decoded.result()
         if raw is None:
             return None
+        normalized = normalize_batch(raw)
+        if self._check_preset is not None:
+            self._check_preset(normalized["atype"])
         try:
             with torch.cuda.device(env.DEVICE), torch.cuda.stream(self._stream):
-                batch = to_device(normalize_batch(raw), asynchronous=True)
+                batch = to_device(normalized, asynchronous=True)
                 if self._stage_geometry:
                     batch.inputs["prepared_batch"] = batch.geometry(self.model)
                 return batch, self._stream.record_event()

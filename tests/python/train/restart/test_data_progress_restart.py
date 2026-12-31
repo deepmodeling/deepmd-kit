@@ -340,9 +340,12 @@ def test_best_validation_checkpoint_resumes_training(
             other["validating"]["save_best"] = save_best
             get_trainer(deepcopy(other)).close()
             assert all(p.read_bytes() == contents for p, contents in retained.items())
-    checkpoint = next(directory.glob("best.ckpt-3.t-*.pt"))
+    (checkpoint,) = directory.glob("best.ckpt.*-3.t-*.pt")
     restarted = _resume(config, checkpoint)
     assert restarted.start_step == 3
+    for validator in (restarted.full_validator, restarted.ema_full_validator):
+        (record,) = validator.topk_records
+        assert record.step == 3
     _assert_records_equal(expected[3:], _record_training(restarted))
 
 
@@ -623,7 +626,8 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
             assert dp_random.get_state() == before["rng"]
     assert len(evaluations) == 4
     if save_best:
-        checkpoint = torch.load("best.ckpt-2.t-1.pt", weights_only=True)
+        (live_path,) = tmp_path.glob("best.ckpt.*-2.t-1.pt")
+        checkpoint = torch.load(live_path, weights_only=True)
         progress = checkpoint[DATA_PROGRESS_CHECKPOINT_KEY]
         saved_rng = progress["ranks"][0].pop("model_rng")
         assert torch.equal(saved_rng["cpu"], torch.get_rng_state())
@@ -636,7 +640,8 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
             "task_rng": trainer._task_rng.bit_generator.state,
             "ranks": [before],
         }
-        ema = torch.load("best_ema.ckpt-2.t-1.pt", weights_only=True)
+        (ema_path,) = tmp_path.glob("best_ema.ckpt.*-2.t-1.pt")
+        ema = torch.load(ema_path, weights_only=True)
         assert DATA_PROGRESS_CHECKPOINT_KEY not in ema
     else:
         assert not list(tmp_path.glob("best*.pt"))
@@ -800,7 +805,7 @@ def test_restart_validates_padded_frames(
         for line in log.read_text().splitlines()
         if (parts := line.split()) and parts[0].isdigit()
     }
-    best = next(tmp_path.glob("best.ckpt-3.t-*.pt"))
+    (best,) = tmp_path.glob("best.ckpt.*-3.t-*.pt")
     prior_log = "# step E F\n3 500 1\n"
     log.write_text(prior_log)
     config["training"]["numb_steps"] = 5
@@ -815,7 +820,7 @@ def test_restart_validates_padded_frames(
         if (parts := line.split()) and parts[0].isdigit()
     }
     assert set(resumed_rows) == {4, 5}
-    (selected,) = tmp_path.glob("best.ckpt-*.pt")
+    (selected,) = tmp_path.glob("best.ckpt.*.pt")
     selected_step = int(selected.name.split("-")[1].split(".")[0])
     candidates = {**initial_rows, **resumed_rows}
     row = candidates[selected_step]
@@ -868,7 +873,7 @@ def test_restart_preserves_best_directory(
         "max_best_ckpt": 1,
     }
     get_trainer(deepcopy(config)).run()
-    (best,) = directory.glob("best.ckpt-3.t-*.pt")
+    (best,) = directory.glob("best.ckpt.*-3.t-*.pt")
     saved = best.read_bytes()
     training["numb_steps"] = 6 if nested else 4
     if not nested:
@@ -878,7 +883,7 @@ def test_restart_preserves_best_directory(
     assert resumed.start_step == 3
     assert resumed.full_validator.store.directory.resolve() == directory.resolve()
     resumed.run()
-    assert len(list(directory.glob("best.ckpt-*.pt"))) == 1
+    assert len(list(directory.glob("best.ckpt.*.pt"))) == 1
     assert not (directory / "model.ckpt.best").exists()
     if not nested:
         assert best.read_bytes() == saved

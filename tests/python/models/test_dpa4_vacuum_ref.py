@@ -306,6 +306,29 @@ def test_default_reference_for_non_element_types() -> None:
     )
 
 
+def test_fold_after_removing_the_only_preset_element() -> None:
+    """An element subset preserves the fitting's isolated-atom subtraction."""
+    model = get_model(
+        {
+            **CONFIG,
+            "descriptor": {**CONFIG["descriptor"], "precision": "float32"},
+            "fitting_net": {**CONFIG["fitting_net"], "vacuum_ref": True},
+            "preset_out_bias": {"energy": {"O": -3.0}},
+        }
+    ).eval()
+    model.change_type_map(["H"])
+    restored = EnergyModel.deserialize(model.serialize()).to(env.DEVICE).eval()
+    restored.fold_vacuum_reference()
+    energy = atom_energies(
+        restored,
+        np.zeros((1, 1, 3)),
+        np.array([[0]]),
+        np.array([[0.0, 1.0]]),
+        np.zeros((1, 1, 3)),
+    )
+    np.testing.assert_allclose(energy, 0.0, atol=1e-6)
+
+
 def test_fold_vacuum_reference_keeps_cpu_residency(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

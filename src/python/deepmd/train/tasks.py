@@ -54,6 +54,9 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
 )
+from deepmd.dpmodel.elements.output_bias import (
+    preset_type_check,
+)
 from deepmd.dpmodel.spin import (
     DEFAULT_SPIN_SCHEME,
     parse_spin_scheme,
@@ -69,6 +72,7 @@ if TYPE_CHECKING:
         Iterator,
     )
 
+    import numpy as np
     import torch
 
     from deepmd.data.config import (
@@ -228,6 +232,7 @@ class TrainingTask:
     training_plan: TrainingPlan | None = None
     sample: StatSampler = field(init=False, repr=False)
     conditions: tuple[DataRequirementItem, ...] = field(init=False, default=())
+    check_preset: Callable[[np.ndarray], None] | None = field(init=False, default=None)
 
     @property
     def may_have_unused_parameters(self) -> bool:
@@ -341,6 +346,13 @@ def bind_task_data(task: TrainingTask, config: TrainingTaskConfig) -> None:
     )
 
     labels = task.loss.label_requirement
+    atomic = task.model.atomic_model
+    task.check_preset = preset_type_check(
+        atomic.preset_out_bias,
+        atomic.type_map,
+        atomic.bias_keys,
+        atomic.atom_exclude_types,
+    )
     task.conditions = tuple(
         get_additional_data_requirement(task.model, config.model_params)
     )

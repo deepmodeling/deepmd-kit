@@ -20,6 +20,7 @@ from contextlib import (
 )
 from dataclasses import (
     dataclass,
+    field,
 )
 from math import (
     ceil,
@@ -34,6 +35,9 @@ from tempfile import (
 from typing import (
     TYPE_CHECKING,
     Any,
+)
+from uuid import (
+    uuid4,
 )
 
 from deepmd.files import (
@@ -52,7 +56,6 @@ from deepmd.train.progress import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
-        Iterable,
         Iterator,
         Mapping,
         Sequence,
@@ -64,6 +67,7 @@ __all__ = [
     "BEST_CKPT_PREFIX",
     "EMA_BEST_CKPT_PREFIX",
     "EMA_CHECKPOINT_KEY",
+    "BestCheckpointRecord",
     "BestCheckpointStore",
     "CheckpointStore",
     "build_checkpoint_stores",
@@ -79,6 +83,7 @@ __all__ = [
 
 BEST_CKPT_PREFIX = "best.ckpt"
 EMA_BEST_CKPT_PREFIX = "best_ema.ckpt"
+_FILE_ID = r"[0-9a-f]{32}"
 
 
 def _append_suffix(path_like: str | Path, suffix: str) -> Path:
@@ -268,87 +273,116 @@ class CheckpointStore:
             transaction.remove(path)
 
 
+@dataclass(order=True, frozen=True)
+class BestCheckpointRecord:
+    """A published checkpoint ordered by score and step, identified by file."""
+
+    metric: float
+    step: int
+    file_id: str = field(default_factory=lambda: uuid4().hex, compare=False)
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(_FILE_ID, self.file_id):
+            raise ValueError(
+                f"Invalid validation checkpoint identifier {self.file_id!r}"
+            )
+
+
+def _ranked_pattern(prefixes: Sequence[str], suffix: str) -> re.Pattern[str]:
+    """Recognize ranked files, including names without a publication identifier."""
+    names = "|".join(map(re.escape, prefixes))
+    return re.compile(
+        rf"(?:{names})(?:\.(?:(?P<file_id>{_FILE_ID})|[0-9a-f]{{16}}))?"
+        rf"-(?P<step>\d+)\.t-\d+{re.escape(suffix)}"
+    )
+
+
 class BestCheckpointStore:
-    """Manage the files of one validation ranking in score order."""
+    """Manage only the checkpoint files recorded by one validation ranking."""
 
     def __init__(self, directory: Path, prefix: str, suffix: str = ".pt") -> None:
         self.directory = directory
         self.prefix = prefix
         self.suffix = suffix
-        self._pattern = re.compile(
-            rf"{re.escape(prefix)}-(\d+)\.t-\d+{re.escape(suffix)}"
-        )
 
-    def holds(self, path: Path) -> bool:
-        """Whether this store reserves the name, even before publication."""
-        return (
-            self._pattern.fullmatch(path.name) is not None
-            and path.parent.resolve() == self.directory.resolve()
-        )
+    def path_for(self, record: BestCheckpointRecord, rank: int) -> Path:
+        """Return the name of a particular publication at its current rank."""
+        name = f"{self.prefix}.{record.file_id}-{record.step}.t-{rank}{self.suffix}"
+        return self.directory / name
 
-    def _paths(self) -> dict[Path, int]:
-        """Find regular checkpoints by step, independent of their saved rank."""
-        paths = {}
-        for path in sorted(self.directory.iterdir()):
-            match = self._pattern.fullmatch(path.name)
-            if match is not None and _is_checkpoint(path):
-                paths[path] = int(match.group(1))
-        return paths
-
-    def _ranked_paths(self, steps: Iterable[int]) -> dict[int, Path]:
+    def _ranked_paths(self, records: Sequence[BestCheckpointRecord]) -> dict[str, Path]:
         return {
-            step: self.directory / f"{self.prefix}-{step}.t-{rank}{self.suffix}"
-            for rank, step in enumerate(steps, start=1)
+            record.file_id: self.path_for(record, rank)
+            for rank, record in enumerate(records, start=1)
         }
 
-    def prepare(self) -> None:
-        """Create the validation output directory on the chief."""
+    def restore(
+        self, history: Sequence[BestCheckpointRecord], max_keep: int
+    ) -> list[BestCheckpointRecord]:
+        """Find the recorded publications even if a later pass changed their ranks."""
         self.directory.mkdir(parents=True, exist_ok=True)
-
-    def restore(self, steps: Iterable[int], max_keep: int) -> set[int]:
-        """Restore the highest-ranked available files from the recorded order."""
-        paths = self._paths()
-        available = set(paths.values())
-        kept = [step for step in steps if step in available][:max_keep]
-        # A snapshot may predate every retained checkpoint. Their scores are
-        # unknown, so leave them intact until a replacement is published.
-        if kept:
-            with _checkpoint_transaction() as transaction:
-                self._reconcile(kept, paths, transaction)
-        return set(kept)
+        if not history:
+            return []
+        steps = {r.file_id: r.step for r in history}
+        if len(steps) != len(history):
+            raise ValueError("Duplicate publication in validation checkpoint ranking.")
+        pattern = _ranked_pattern([self.prefix], self.suffix)
+        available = {}
+        for path in self.directory.iterdir():
+            match = pattern.fullmatch(path.name)
+            if match is None or match["file_id"] not in steps:
+                continue
+            key = match["file_id"]
+            if steps[key] != int(match["step"]) or not _is_checkpoint(path):
+                continue
+            if key in available:
+                raise ValueError(f"Duplicate validation checkpoint {path}")
+            available[key] = path
+        kept = [record for record in history if record.file_id in available][:max_keep]
+        with _checkpoint_transaction() as transaction:
+            self._reconcile(available, kept, transaction)
+        return kept
 
     @contextmanager
-    def stage(self, step: int, steps: Iterable[int]) -> Iterator[Path]:
+    def stage(self, candidate: BestCheckpointRecord, rank: int) -> Iterator[Path]:
         """Reserve a private writer path with the candidate's final basename."""
-        ranked = self._ranked_paths(steps)
-        for destination in ranked.values():
-            _check_destination(destination)
         with TemporaryDirectory(dir=self.directory, prefix=".validation-") as workspace:
-            yield Path(workspace) / ranked[step].name
+            yield Path(workspace) / self.path_for(candidate, rank).name
 
     @contextmanager
-    def publish(self, staged: Path, steps: Iterable[int]) -> Iterator[Path]:
+    def publish(
+        self,
+        staged: Path,
+        previous: Sequence[BestCheckpointRecord],
+        records: Sequence[BestCheckpointRecord],
+    ) -> Iterator[Path]:
         """Publish the ranked files and commit when the validation log succeeds."""
         destination = self.directory / staged.name
+        paths = self._ranked_paths(previous)
+        for path in paths.values():
+            if not _is_checkpoint(path):
+                raise FileNotFoundError(f"Ranked checkpoint disappeared: {path}")
+        if _mode(destination):
+            raise FileExistsError(f"Cannot publish checkpoint at {destination}")
         with _checkpoint_transaction() as transaction:
             transaction.replace(staged, destination)
-            self._reconcile(steps, self._paths(), transaction)
+            self._reconcile(paths, records, transaction)
             yield destination
 
     def _reconcile(
         self,
-        steps: Iterable[int],
-        paths: Mapping[Path, int],
+        paths: Mapping[str, Path],
+        records: Sequence[BestCheckpointRecord],
         transaction: _CheckpointTransaction,
     ) -> None:
-        expected = self._ranked_paths(steps)
-        # Rank changes cannot collide across steps. An existing correct name
-        # takes precedence over stale duplicates of the same step.
-        for path, step in paths.items():
-            destination = expected.get(step)
+        expected = self._ranked_paths(records)
+        # A rank change retains the publication identity. A different file
+        # at the target rank can belong to a separate continuation.
+        for key, path in paths.items():
+            destination = expected.get(key)
             if destination == path:
                 continue
-            if destination is None or _is_checkpoint(destination):
+            if destination is None:
                 transaction.remove(path)
             elif _mode(destination):
                 raise FileExistsError(f"Cannot rank checkpoint at {destination}")
@@ -370,13 +404,31 @@ def _is_checkpoint(path: Path) -> bool:
 
 
 def check_checkpoint_conflicts(
-    paths: Sequence[Path], stores: Sequence[CheckpointStore | BestCheckpointStore]
+    paths: Sequence[Path],
+    stores: Sequence[CheckpointStore] = (),
+    *,
+    best_directory: Path | None = None,
 ) -> None:
     """Protect numbered and ranked checkpoints from other training files."""
+    ranked = _ranked_pattern((BEST_CKPT_PREFIX, EMA_BEST_CKPT_PREFIX), ".pt")
+
+    def reserved(path: Path) -> bool:
+        if any(store.holds(path) for store in stores):
+            return True
+        # Restoring a ranking can create a target that a dangling log symlink
+        # already points to. Published files remain protected during a pause.
+        match = ranked.fullmatch(path.name)
+        return (
+            best_directory is not None
+            and match is not None
+            and path.parent.resolve() == best_directory.resolve()
+            and (match["file_id"] is not None or _is_checkpoint(path))
+        )
+
     linked = []
     for path in paths:
         resolved = path.resolve()
-        if any(store.holds(path) or store.holds(resolved) for store in stores):
+        if reserved(path) or reserved(resolved):
             raise ValueError(f"Training file {path} conflicts with a checkpoint")
         try:
             entry = resolved.stat()
@@ -388,11 +440,14 @@ def check_checkpoint_conflicts(
     # A hard link can have an unrelated name. Enumerate checkpoints only
     # when another training file shares its inode with a second directory entry.
     if linked:
+        directories = {store.directory for store in stores}
+        if best_directory is not None:
+            directories.add(best_directory)
         files = (
             path
-            for store in stores
-            for path in store.directory.glob(f"*{store.suffix}")
-            if store.holds(path) and _is_checkpoint(path)
+            for directory in directories
+            for path in directory.glob("*")
+            if reserved(path) and _is_checkpoint(path)
         )
         check_output_paths(linked, files)
 

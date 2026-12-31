@@ -7,6 +7,7 @@ Other outputs remain eligible for statistical calibration.
 """
 
 from collections.abc import (
+    Callable,
     Iterable,
     Sequence,
 )
@@ -356,6 +357,48 @@ def make_preset_out_bias(
     return np.asarray([missing if entry is None else entry for entry in ibias])
 
 
+def preset_type_check(
+    preset_out_bias: CanonicalBias | None,
+    type_map: list[str],
+    keys: list[str],
+    excluded_types: Iterable[int],
+) -> Callable[[np.ndarray], None] | None:
+    """Bind a coverage check for partial presets in model type order.
+
+    A finite statistics sample cannot establish that an unassigned element
+    never occurs. Check the types of each consumed batch on the host. Fully
+    covered outputs and outputs fitted from data require no per-batch work.
+    """
+    if not preset_out_bias:
+        return None
+    excluded = set(excluded_types)
+    missing = {}
+    for key in keys:
+        if not preset_assigns(preset_out_bias, key):
+            continue
+        # The final slot accepts the reader's -1 padding index.
+        gaps = [
+            value is None and i not in excluded
+            for i, value in enumerate(preset_out_bias[key])
+        ]
+        if any(gaps):
+            missing[key] = np.asarray([*gaps, False])
+    if not missing:
+        return None
+
+    def check(atype: np.ndarray) -> None:
+        for key, mask in missing.items():
+            absent = mask[atype]
+            if absent.any():
+                names = [type_map[i] for i in np.unique(atype[absent])]
+                raise ValueError(
+                    f"preset_out_bias[{key!r}] is missing values for observed, "
+                    f"non-excluded elements {names}."
+                )
+
+    return check
+
+
 def preset_out_bias_rows(
     preset_out_bias: CanonicalBias,
     type_map: list[str],
@@ -404,13 +447,11 @@ def preset_out_bias_rows(
         output.
     """
     ntypes = len(type_map)
-    index = {name: ii for ii, name in enumerate(type_map)}
-    excluded = set(excluded_types)
-    required = [
-        index[name]
-        for name in observed_types
-        if name in index and index[name] not in excluded
-    ]
+    check = preset_type_check(preset_out_bias, type_map, keys, excluded_types)
+    if check is not None and observed_types:
+        observed = set(observed_types)
+        indices = [i for i, name in enumerate(type_map) if name in observed]
+        check(np.asarray(indices, dtype=np.intp))
     rows = {}
     for idx, (key, size) in enumerate(zip(keys, sizes, strict=True)):
         preset = make_preset_out_bias(ntypes, preset_out_bias.get(key, [None] * ntypes))
@@ -418,12 +459,6 @@ def preset_out_bias_rows(
             continue
         preset = preset.reshape(ntypes, size)
         unassigned = np.isnan(preset).any(axis=1)
-        missing = [type_map[ii] for ii in required if unassigned[ii]]
-        if missing:
-            raise ValueError(
-                f"preset_out_bias[{key!r}] is missing values for observed, "
-                f"non-excluded elements {missing}."
-            )
         fill = stored_bias[idx, :, :size] if keep_unassigned else np.zeros_like(preset)
         rows[key] = np.where(unassigned[:, None], fill, preset)
     return rows

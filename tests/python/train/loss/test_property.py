@@ -9,6 +9,7 @@ from deepmd.execution.runtime.env import (
     DEVICE,
 )
 from deepmd.train.loss import (
+    PopulationLoss,
     PropertyLoss,
 )
 
@@ -90,10 +91,6 @@ def test_intensive_property_reports_unscaled_errors(
 
 def test_population_totals_exclude_unobserved_frames() -> None:
     """The spin sum and mean atom count exclude frames with no included sites."""
-    from deepmd.train.loss import (
-        PopulationLoss,
-    )
-
     nan = torch.nan
     population = torch.tensor(
         [[nan, nan], [1.0, 0.0], [0.0, 0.0]], device=DEVICE, requires_grad=True
@@ -116,3 +113,25 @@ def test_population_totals_exclude_unobserved_frames() -> None:
     torch.testing.assert_close(
         population.grad, population.new_tensor([[0.0, 0.0], [3.0, -1.5], [2.0, -1.0]])
     )
+
+
+@pytest.mark.parametrize(
+    ("prediction_dtype", "label_dtype"),
+    [(torch.float16, torch.float16), (torch.float32, torch.float64)],
+    ids=["half", "mixed"],
+)
+def test_population_totals_at_exact_fit(
+    prediction_dtype: torch.dtype, label_dtype: torch.dtype
+) -> None:
+    """Identical populations yield zero frame residuals and gradients."""
+    # The total exceeds the FP16 range and its last term is below one FP32 ULP.
+    pred = torch.full((4096, 2), 20.0, dtype=prediction_dtype, device=DEVICE)
+    pred[-1, 0] = 2.0**-10
+    target = pred.to(label_dtype, copy=True)
+    pred.requires_grad_()
+    value, _ = PopulationLoss()(
+        1.0, len(pred), {"population": pred}, {"atom_population": target}
+    )
+    value.backward()
+    assert value.item() == 0.0
+    assert torch.count_nonzero(pred.grad).item() == 0

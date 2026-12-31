@@ -93,6 +93,7 @@ def static_vacuum_bias(atomic: Any) -> torch.Tensor:
         ),
         type_map=atomic.type_map,
         preset_out_bias=atomic.preset_out_bias,
+        recorded_vacuum_ref=atomic.fitting_net.vacuum_ref,
         atom_exclude_types=atomic.atom_exclude_types,
     )
     if not atomic.uses_graph_lower() and reference.uses_graph_lower():

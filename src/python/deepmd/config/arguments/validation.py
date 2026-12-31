@@ -59,10 +59,13 @@ def validating_args() -> Argument:
     )
     doc_save_best_dir = (
         "Directory for selected checkpoints with prefixes ``best.ckpt`` and "
-        "``best_ema.ckpt``. Missing directories are created automatically. By default, "
+        "``best_ema.ckpt``. Each saved file has a unique identifier. "
+        "Missing directories are created automatically. By default, "
         "checkpoints are saved beside ``training.save_ckpt``. If ``training.save_dir`` "
         "is set, the default is ``<save_dir>/<save_ckpt filename>.best``. "
-        "On restart, point to the directory containing the recorded best checkpoints."
+        "On restart, point to the directory containing the recorded best checkpoints. "
+        "A new metric or validation set starts a separate ranking when its first "
+        "checkpoint is saved."
     )
     doc_ema_full_validation = (
         "Evaluate the moving average model on the entire validation dataset. "
@@ -72,7 +75,7 @@ def validating_args() -> Argument:
         "``best_ema.ckpt`` checkpoint prefix."
     )
     doc_max_best_ckpt = (
-        "Number of top-ranked checkpoints to retain per model. Training and EMA "
+        "Number of checkpoints to retain per ranking. Training and EMA "
         "checkpoints are ranked separately in ascending order of validation error."
     )
     doc_validation_metric = (

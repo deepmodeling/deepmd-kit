@@ -26,29 +26,32 @@ def test_weighted_energy_excludes_missing_frames_and_padding() -> None:
         limit_pref_f=0.0,
         enable_atom_ener_coeff=True,
     )
+    # The first weighted sum loses its unit digit in single precision.
     atomic = torch.tensor(
-        [[1.0, 5.0, 9.0], [2.0, 3.0, 4.0], [6.0, 7.0, 8.0]],
+        [[2**24, 5.0, 9.0], [2.0, 3.0, 4.0], [6.0, 7.0, 8.0]],
+        dtype=torch.float32,
         device=DEVICE,
         requires_grad=True,
     )
     mask = torch.tensor(
-        [[1, 1, 0], [1, 1, 1], [1, 0, 0]], device=DEVICE, dtype=torch.bool
+        [[1, 1, 1], [1, 1, 1], [1, 0, 0]], device=DEVICE, dtype=torch.bool
     )
     coeff = atomic.new_tensor(
         [
-            [-2.0, 1.0, torch.nan],
+            [-2.0, 1.0, 0.0],
             [torch.nan, torch.inf, 1.0],
             [0.5, torch.nan, torch.nan],
         ]
     )
     labels = {
-        "energy": atomic.new_tensor([1.0, 2.0, 2.0]),
+        "energy": atomic.new_tensor([2 - 2**25, 2.0, 2.0], dtype=torch.float64),
         "find_energy": atomic.new_tensor([1, 0, 1]),
     }
-    first = -2 * atomic[0, 0] + atomic[0, 1] - labels["energy"][0]
+    first = -2 * atomic[0, 0].double() + atomic[0, 1] - labels["energy"][0]
     last = 0.5 * atomic[2, 0] - labels["energy"][2]
-    expected = (first.square() / 2 + last.square()) / 2
-    metric = ((first.square() / 4 + last.square()) / 2).sqrt()
+    # A site with a zero coefficient still counts in the per-atom normalization.
+    expected = (first.square() / 3 + last.square()) / 2
+    metric = ((first.square() / 9 + last.square()) / 2).sqrt()
     (expected_gradient,) = torch.autograd.grad(expected, atomic)
     for flat in (False, True):
         if flat:
@@ -56,9 +59,9 @@ def test_weighted_energy_excludes_missing_frames_and_padding() -> None:
         else:
             model = {"atom_energy": atomic, "mask": mask}
         labels["atom_ener_coeff"] = coeff[mask] if flat else coeff
-        actual, metrics = loss(1e-3, 6 if flat else 3, model, labels)
-        torch.testing.assert_close(actual, expected)
-        torch.testing.assert_close(metrics["rmse_e"], metric)
+        actual, metrics = loss(1e-3, 7 if flat else 3, model, labels)
+        torch.testing.assert_close(actual, expected, rtol=1e-13, atol=0)
+        torch.testing.assert_close(metrics["rmse_e"], metric, rtol=1e-13, atol=0)
         (gradient,) = torch.autograd.grad(actual, atomic)
         torch.testing.assert_close(gradient, expected_gradient)
 

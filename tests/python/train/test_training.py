@@ -479,16 +479,19 @@ def test_ema_full_validation_selects_its_own_best(water: dict) -> None:
     for path in (Path("val.log"), Path("val_ema.log")):
         assert len(np.loadtxt(path, ndmin=2)) == 2
     records = "full_validation_topk_records"
-    assert trainer._unwrapped.train_infos[records] == [{"metric": 1.0, "step": 1}]
-    assert trainer.model_ema.validation_state[records] == [{"metric": 0.5, "step": 2}]
-    assert not Path("best_ema.ckpt-1.t-1.pt").exists()
-    assert not Path("best.ckpt-2.t-1.pt").exists()
-    ema_path = Path("best_ema.ckpt-2.t-1.pt")
+    (live_record,) = trainer._unwrapped.train_infos[records]
+    (ema_record,) = trainer.model_ema.validation_state[records]
+    assert (live_record["metric"], live_record["step"]) == (1.0, 1)
+    assert (ema_record["metric"], ema_record["step"]) == (0.5, 2)
+    (ema_path,) = Path.cwd().glob("best_ema.ckpt.*.pt")
+    (live_path,) = Path.cwd().glob("best.ckpt.*.pt")
+    assert ema_path.name == f"best_ema.ckpt.{ema_record['file_id']}-2.t-1.pt"
+    assert live_path.name == f"best.ckpt.{live_record['file_id']}-1.t-1.pt"
     best_ema = torch.load(ema_path, weights_only=True)
     assert set(best_ema) == {"model"}
-    live_path = "best.ckpt-1.t-1.pt"
     live = torch.load(live_path, weights_only=True)
-    assert live["ema"]["validation_state"][records] == [{"metric": 2.0, "step": 1}]
+    (first_ema,) = live["ema"]["validation_state"][records]
+    assert (first_ema["metric"], first_ema["step"]) == (2.0, 1)
     periodic_ema = torch.load("model_ema.ckpt.pt", weights_only=True)
     for key, value in periodic_ema["model"].items():
         if torch.is_tensor(value):
@@ -499,16 +502,15 @@ def test_ema_full_validation_selects_its_own_best(water: dict) -> None:
     regular = TrainingSource.load(restart_model="model.ckpt-2.pt")
     restored = get_trainer(*resolve_training(copy.deepcopy(config), regular))
     try:
-        for validator, metric, step in (
-            (restored.full_validator, 1.0, 1),
-            (restored.ema_full_validator, 0.5, 2),
+        for validator, saved in (
+            (restored.full_validator, live_record),
+            (restored.ema_full_validator, ema_record),
         ):
-            assert validator.state_store[records] == [{"metric": metric, "step": step}]
-            assert [(r.metric, r.step) for r in validator.topk_records] == [
-                (metric, step)
-            ]
-            (best,) = validator.store.directory.glob(f"{validator.store.prefix}-*.pt")
-            assert best.name == f"{validator.store.prefix}-{step}.t-1.pt"
+            assert validator.state_store[records] == [saved]
+            (best,) = validator.topk_records
+            assert best.metric == saved["metric"]
+            assert best.step == saved["step"]
+            assert best.file_id == saved["file_id"]
     finally:
         restored.close()
 
@@ -516,16 +518,18 @@ def test_ema_full_validation_selects_its_own_best(water: dict) -> None:
     # missing record must leave a vacancy even for a worse validation score.
     saved_ema = ema_path.read_bytes()
     resumed = get_trainer(
-        *resolve_training(config, TrainingSource.load(restart_model=live_path))
+        *resolve_training(config, TrainingSource.load(restart_model=str(live_path)))
     )
     assert ema_path.read_bytes() == saved_ema
-    assert resumed._unwrapped.train_infos[records] == [{"metric": 1.0, "step": 1}]
+    assert resumed._unwrapped.train_infos[records] == [live_record]
     assert resumed.model_ema.validation_state[records] == []
     for validator in (resumed.full_validator, resumed.ema_full_validator):
         validator.batches = Batches(3.0)
     resumed.run()
-    assert ema_path.is_file()
-    assert resumed.model_ema.validation_state[records] == [{"metric": 3.0, "step": 2}]
+    assert ema_path.read_bytes() == saved_ema
+    (replacement,) = resumed.model_ema.validation_state[records]
+    assert (replacement["metric"], replacement["step"]) == (3.0, 2)
+    assert replacement["file_id"] != ema_record["file_id"]
 
 
 def test_ema_validation_without_averaging(water: dict) -> None:

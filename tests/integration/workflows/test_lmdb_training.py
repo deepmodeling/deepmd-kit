@@ -360,6 +360,32 @@ class TestLmdbTrainingLoop(_TrainingDirectory):
         # train.lmdb holds eight frames, read one frame per batch.
         self.assertEqual(trainer.num_steps, 2 * 8)
 
+    def test_partial_preset_covers_types_outside_the_statistics_sample(self) -> None:
+        """A cached sample of O2 alone cannot establish coverage of OH."""
+        oxygen = _make_frame(2, 0)
+        oxygen.update(atom_numbs=[2, 0], atom_types=_encode_array(np.array([0, 0])))
+        path = write_lmdb(
+            "pairs.lmdb",
+            {"nframes": 2, "frame_idx_fmt": "012d", "type_map": ["O", "H"]},
+            [oxygen, _make_frame(2, 1)],
+        )
+        config = _make_config(numb_steps=2)
+        del config["training"]["validation_data"]
+        config["training"]["training_data"]["systems"] = path
+        config["training"]["stat_file"] = "stats"
+        config["model"]["preset_out_bias"] = {"energy": {"O": -10.0, "H": -3.0}}
+        trainer = self._trainer(*resolve_training(copy.deepcopy(config)))
+        self.assertEqual(
+            trainer.tasks["Default"].model.atomic_model.observed_type, ["O"]
+        )
+        trainer.run()
+
+        config["training"]["stat_file_mode"] = "read"
+        del config["model"]["preset_out_bias"]["energy"]["H"]
+        trainer = self._trainer(*resolve_training(config))
+        with self.assertRaisesRegex(ValueError, r"preset_out_bias.*elements \['H'\]"):
+            trainer.run()
+
     def test_numb_epoch_counts_mixed_nloc_batches(self) -> None:
         """One epoch of a ``mix:N`` dataset is one pass over its padded batches.
 

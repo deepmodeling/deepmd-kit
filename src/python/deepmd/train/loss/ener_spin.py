@@ -13,6 +13,9 @@ from deepmd.data.fields import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
+from deepmd.evaluation.inputs import (
+    MAGNETIC_FORCE_LABEL,
+)
 from deepmd.evaluation.metrics import (
     SPIN_FULL_VALIDATION_PROFILE,
 )
@@ -192,5 +195,5 @@ class EnergySpinLoss(EnergyLoss):
         """Return data label requirements needed for this loss calculation."""
         requirements = super().label_requirement
         if self.has_fm:
-            requirements.append(DataRequirementItem("force_mag", 3, atomic=True))
+            requirements.append(MAGNETIC_FORCE_LABEL)
         return requirements

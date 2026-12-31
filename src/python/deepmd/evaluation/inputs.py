@@ -40,10 +40,13 @@ if TYPE_CHECKING:
     )
 
 
-ENERGY_LABELS = (
-    DataRequirementItem("energy", 1, high_prec=True),
-    DataRequirementItem("force", 3, atomic=True),
-    DataRequirementItem("virial", 9),
+ENERGY_LABEL = DataRequirementItem("energy", 1, high_prec=True)
+FORCE_LABEL = DataRequirementItem("force", 3, atomic=True)
+VIRIAL_LABEL = DataRequirementItem("virial", 9)
+MAGNETIC_FORCE_LABEL = DataRequirementItem("force_mag", 3, atomic=True)
+ENERGY_LABELS = (ENERGY_LABEL, FORCE_LABEL, VIRIAL_LABEL)
+ATOM_ENER_COEFF = DataRequirementItem(
+    "atom_ener_coeff", 1, atomic=True, default=1.0, source_policy="default"
 )
 
 

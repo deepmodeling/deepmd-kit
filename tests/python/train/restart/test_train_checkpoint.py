@@ -293,16 +293,19 @@ def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
     old = tmp_path / "best.ckpt-1.t-1.pt"
     old.write_bytes(b"original")
 
-    def resume(source: str = "water") -> FullValidator:
+    def resume(
+        source: str = "water", *, save_best: bool = True, criterion: str = metric
+    ) -> FullValidator:
         validator = FullValidator(
             validation_sources=(source,),
             batches=(scores,),
             start_step=0,
             validating_params={
-                "validation_metric": f"{metric}:mae",
+                "validation_metric": f"{criterion}:mae",
                 "full_validation": True,
                 "validation_freq": 1,
                 "full_val_start": 0.0,
+                "save_best": save_best,
             },
             full_val_file=tmp_path / "val.log",
             state_store=state,
@@ -340,10 +343,29 @@ def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
     first.write_bytes(b"water")
     other = resume("nio")
     assert not other.topk_records
-    other.run(
+    second = other.run(
         display_step=3,
-        prepare_checkpoint=lambda state: lambda path: path.touch(),
+        prepare_checkpoint=lambda state: lambda path: path.write_bytes(b"nio"),
     )
-    assert resume("nio").topk_records[0].step == 3
+    published = resume("nio").topk_records
+    assert published[0].step == 3
+    # A better score with saving disabled cannot replace a published candidate.
+    scores = {result.selected_metric_key: (0.0, 1.0)}
+    paused = resume("nio", save_best=False).run(display_step=4)
+    assert paused.selected_metric_value == 0.0
+    scores = {result.selected_metric_key: (expected * 2, 1.0)}
+    resumed = resume("nio")
+    assert resumed.topk_records == published
+    assert resumed.run(display_step=5).saved_best_path is None
+    # Switching back to a metric cannot confer ownership of a preceding run.
+    alternate = "v" if metric == "e" else "e"
+    scores[f"mae_{alternate}_per_atom"] = (0.1, 1.0)
+    for step, criterion in enumerate((alternate, metric), 6):
+        saved = resume("nio", criterion=criterion).run(
+            display_step=step,
+            prepare_checkpoint=lambda state: lambda path: path.touch(),
+        )
+        assert Path(saved.saved_best_path).is_file()
     assert first.read_bytes() == b"water"
+    assert Path(second.saved_best_path).read_bytes() == b"nio"
     assert old.read_bytes() == b"original"

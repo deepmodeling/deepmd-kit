@@ -27,6 +27,7 @@ from deepmd.evaluation.dataset import (
 )
 from deepmd.evaluation.inputs import (
     ENERGY_LABELS,
+    MAGNETIC_FORCE_LABEL,
 )
 from deepmd.evaluation.metrics import (
     compute_energy_type_metrics,
@@ -122,7 +123,7 @@ class EnergyTester(ModelTester):
         if self.atomic:
             fields.append(DataRequirementItem("atom_ener", 1, atomic=True, must=True))
         if self.has_spin:
-            fields.append(DataRequirementItem("force_mag", 3, atomic=True))
+            fields.append(MAGNETIC_FORCE_LABEL)
         else:
             fields.append(DataRequirementItem("atom_pref", 1, atomic=True, repeat=3))
         if "hessian" in self.available_outputs:

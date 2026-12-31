@@ -149,7 +149,7 @@ def test_best_checkpoint_rejects_prior_nan_without_publication(
     assert validator.topk_records == old_records
     assert validator.state_store == old_state
     assert old_path.read_bytes() == old_bytes
-    assert list(tmp_path.glob(f"{validator.store.prefix}-*.pt")) == [old_path]
+    assert list(tmp_path.glob(f"{validator.store.prefix}.*.pt")) == [old_path]
 
 
 def test_failed_best_write_keeps_previous_ranking(
@@ -193,9 +193,11 @@ def test_finite_best_checkpoints_store_live_and_averaged_weights(
                 assert torch.all(checkpoint["model"][name] == expected_weight)
                 assert torch.all(parameter == 3.0)
             if not ema:
-                assert checkpoint["model"]["_extra_state"]["train_infos"][
+                (record,) = checkpoint["model"]["_extra_state"]["train_infos"][
                     TOPK_RECORDS_INFO_KEY
-                ] == [{"metric": metric, "step": step}]
+                ]
+                assert (record["metric"], record["step"]) == (metric, step)
+                assert record["file_id"] in path.name
             else:
                 assert "optimizer" not in checkpoint
                 assert EMA_CHECKPOINT_KEY not in checkpoint
@@ -216,7 +218,7 @@ def test_validation_without_save_keeps_accumulated_failure(
         validator.validation_freq = 3
     record_recovered_gradients(trainer)
     path = validate_candidate(trainer, validator, step=2, metric=2.0, ema=ema)
-    assert not path.exists()
+    assert path is None
     with pytest.raises(RuntimeError, match="Non-finite gradient norm"):
         trainer.ensure_finite_gradients_for_checkpoint()
 

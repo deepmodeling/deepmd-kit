@@ -99,6 +99,12 @@ def _check_publication(trainer: Trainer, path: Path, boundary: str) -> None:
         wraps=trainer.checkpoints.collect,
     ) as collect:
         save(2)
+    if boundary != "regular":
+        # Each rank records the identity of the file published by the chief.
+        file_ids = [None] * dist.get_world_size()
+        (record,) = validator.state_store[TOPK_RECORDS_INFO_KEY]
+        dist.all_gather_object(file_ids, record["file_id"])
+        assert len(set(file_ids)) == 1
     expected_calls = 2 if boundary == "regular" else 1
     if rank != 0:
         if not trainer.sharding.enabled:
@@ -118,7 +124,7 @@ def _check_publication(trainer: Trainer, path: Path, boundary: str) -> None:
         checkpoint_path = (
             trainer.ckpt_store.path_for(2)
             if boundary == "regular"
-            else path / f"{validator.store.prefix}-2.t-1.pt"
+            else path / f"{validator.store.prefix}.{record['file_id']}-2.t-1.pt"
         )
         checkpoint = torch.load(checkpoint_path, weights_only=True)
         if ema:
@@ -134,9 +140,8 @@ def _check_publication(trainer: Trainer, path: Path, boundary: str) -> None:
                 for local in progress["ranks"]
             ] == [1, 2]
         if boundary != "regular":
-            assert validator.state_store[TOPK_RECORDS_INFO_KEY] == [
-                {"metric": 0.5, "step": 2}
-            ]
+            assert validator.state_store[TOPK_RECORDS_INFO_KEY] == [record]
+            assert (record["metric"], record["step"]) == (0.5, 2)
     if boundary == "regular":
         previous = {p: p.read_bytes() for p in path.glob("*.pt")}
 
