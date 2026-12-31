@@ -518,6 +518,10 @@ def test_compressed_frozen_model_matches_uncompressed(
     else:
         config = _compressible_config(kernel, constraint=None)
         config["long_range"]["periodic"] = periodic
+    if periodic:
+        # At 1.2 Å spacing, a 9.6 Å lattice vector needs eight points.
+        # Rounding the cell to the compressed edge precision would select ten.
+        config["long_range"]["pme_spacing"] = 1.2
     if bridged:
         config.update(type_map=["O", "H"], bridging_method="ZBL")
     composed = config["long_range"]["channels"] > 1
@@ -537,7 +541,7 @@ def test_compressed_frozen_model_matches_uncompressed(
         assert metadata["canonical_requires_source_csr"] is composed
 
     rng = np.random.default_rng(3)
-    box = np.array([[[12.0, 0.0, 0.0], [0.8, 11.0, 0.0], [-0.5, 0.6, 13.0]]])
+    box = np.array([[[9.6, 0.0, 0.0], [0.8, 11.0, 0.0], [-0.5, 0.6, 13.0]]])
     cluster = rng.uniform(0.0, 7.0, (1, 40, 3)) + 100.0
     atype = rng.integers(0, 2, (1, 40))
     samples = [(cluster, None, state) for state in states]

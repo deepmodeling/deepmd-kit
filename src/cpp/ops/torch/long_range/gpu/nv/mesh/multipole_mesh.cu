@@ -454,7 +454,9 @@ class MultipoleMesh final : public MultipoleOperator {
                : 0);
     const VirialLayout layout(sys.frames, moments, sys.distributed(), split);
     const auto totals_at = scratch.reserve<double>(stress ? layout.total : 0);
-    transform.allocate(sys.coord.device(), sys.storage);
+    if (auto* field = transform.allocate(sys.coord.device(), sys.storage)) {
+      field->plans.push_back(plans_);
+    }
     scratch.allocate(sys.coord.device());
     auto* grid = transform.at<double>(grid_at);
     auto* work = transform.at<uint8_t>(work_at);

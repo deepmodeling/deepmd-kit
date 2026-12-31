@@ -247,9 +247,9 @@ class ChargeStateFold {
     std::unique_ptr<ChargeStateFold> fold(new ChargeStateFold());
     fold->constants_ =
         metadata.at("charge_state_constants").get<std::vector<std::string>>();
-    fold->tempfile_ = std::make_unique<TempFile>(archive, "charge_state.pt2");
+    const PackageFile file(archive, "charge_state.pt2");
     fold->loader_ = std::make_unique<torch::inductor::AOTIModelPackageLoader>(
-        fold->tempfile_->path(), "model", false, 1, device.index());
+        file.path(), "model", false, 1, device.index());
     return fold;
   }
 
@@ -309,7 +309,6 @@ class ChargeStateFold {
   ChargeStateFold() = default;
 
   std::vector<std::string> constants_;
-  std::unique_ptr<TempFile> tempfile_;
   std::unique_ptr<torch::inductor::AOTIModelPackageLoader> loader_;
 };
 

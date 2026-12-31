@@ -41,6 +41,9 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.batch_size import (
     AutoBatchSize,
 )
+from deepmd.execution.runtime.precision import (
+    host_matmul_precision,
+)
 from deepmd.execution.runtime.submission import (
     GraphSubmission,
 )
@@ -251,17 +254,23 @@ class InferenceSession(ModelEvaluator):
         fold = self.charge_state_fold
         if fold is not None:
             state = fold.resolve(charge_spin, nframes)
-            if feature_model is not None:
-                if state != self._feature_charge_state:
-                    with cuda_device(self.device):
+            current = (
+                self._feature_charge_state
+                if feature_model is not None
+                else fold.current
+            )
+            if state != current:
+                # The rebuilt tables persist beyond this forward and must use
+                # the same host precision as the compiled program.
+                with cuda_device(self.device), host_matmul_precision():
+                    if feature_model is not None:
                         learned, _ = feature_model.atomic_model.fused_decomposition()
                         learned.descriptor.apply_charge_state(state)
-                    self._feature_charge_state = state
-            elif state != fold.current:
-                # A captured forward holds pointers to the folded constants.
-                with cuda_device(self.device):
-                    self.graph.invalidate()
-                    fold.apply(state)
+                        self._feature_charge_state = state
+                    else:
+                        # A captured forward holds pointers to the folded constants.
+                        self.graph.invalidate()
+                        fold.apply(state)
             return None
 
         width = self.get_dim_chg_spin()

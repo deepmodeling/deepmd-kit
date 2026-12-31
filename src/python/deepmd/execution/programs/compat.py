@@ -117,7 +117,8 @@ static bool deepmd_allocation_failure(std::string_view entry, std::string_view e
                 and threading.get_ident() == thread
                 and config.aot_inductor.dynamic_linkage
             ):
-                self.header.splice(runtime)
+                # The companion JIT wrapper has no packaged constants.
+                self.header.splice_aot(runtime)
             else:
                 emit(self)
 

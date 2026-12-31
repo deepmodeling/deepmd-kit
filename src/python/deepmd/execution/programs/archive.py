@@ -8,12 +8,17 @@ from __future__ import (
 import copy
 import json
 import math
+import os
+import shutil
+import sys
+import tempfile
 import zipfile
 from collections.abc import (
     Mapping,
 )
 from contextlib import (
     contextmanager,
+    nullcontext,
 )
 from dataclasses import (
     dataclass,
@@ -49,6 +54,9 @@ if TYPE_CHECKING:
     )
 
     import torch
+    from torch._inductor.package import (
+        AOTICompiledModel,
+    )
 
 LOWER_INPUT_KINDS = frozenset({"graph", CANONICAL_LOWER_KIND})
 COMPACT_INDEX_LAYOUT = {
@@ -294,45 +302,78 @@ def _pte_extra_prefix(names: set[str], model_file: str) -> str:
     return f"{roots.pop()}/extra/"
 
 
+def _descriptor_path(fd: int) -> str | None:
+    """Check that the native loader can reopen this file by descriptor."""
+    path = f"/dev/fd/{fd}"
+    try:
+        with open(path, "rb") as probe:
+            return path if os.path.sameopenfile(fd, probe.fileno()) else None
+    except OSError:
+        # The process may run without a mounted descriptor filesystem.
+        return None
+
+
+@contextmanager
+def package_file(source: str | bytes) -> Iterator[str]:
+    """Keep one archive generation available through all AOTInductor opens.
+
+    Linux can reopen a descriptor independently of its published name.
+    Otherwise, stream a private copy with bounded memory. The write handle
+    must close before the native loader can reopen the package on Windows.
+    """
+    if isinstance(source, str) and sys.platform == "linux":
+        with open(source, "rb") as stream:
+            descriptor = _descriptor_path(stream.fileno())
+            if descriptor is not None:
+                yield descriptor
+                return
+    with tempfile.TemporaryDirectory() as directory:
+        package = Path(directory) / "model.pt2"
+        if isinstance(source, bytes):
+            package.write_bytes(source)
+        else:
+            shutil.copyfile(source, package)
+        yield str(package)
+
+
 def read_archive(
     model_file: str,
     *,
     for_inference: bool = False,
     metadata_only: Callable[[dict[str, Any]], bool] | None = None,
+    label: str | None = None,
 ) -> ArchiveRecords:
     """Read the requested deployment records without deserializing a program.
 
     Prediction accepts packages without weights and reads any declared
     auxiliary programs. For inspection, the metadata_only predicate can
     finish the read when the stored model definition answers the request.
-    Conversion and training require portable weights.
+    Conversion and training require portable weights. A private snapshot
+    retains the original path as the diagnostic label.
     """
-    suffix = Path(model_file).suffix
+    label = label or model_file
+    suffix = Path(label).suffix
     if suffix not in (".pt2", ".pte"):
-        raise ValueError(f"Expected a .pt2 or .pte archive, got {model_file!r}.")
+        raise ValueError(f"Expected a .pt2 or .pte archive, got {label!r}.")
     with zipfile.ZipFile(model_file) as archive:
         names = set(archive.namelist())
         prefix = (
-            _pte_extra_prefix(names, model_file)
-            if suffix == ".pte"
-            else PT2_EXTRA_PREFIX
+            _pte_extra_prefix(names, label) if suffix == ".pte" else PT2_EXTRA_PREFIX
         )
 
         def read(entry: str, *, required: bool = True) -> bytes:
             data = archive.read(entry) if entry in names else b""
             if required and not data:
-                raise ValueError(
-                    f"Invalid {suffix} file '{model_file}': missing '{entry}'"
-                )
+                raise ValueError(f"Invalid {suffix} file '{label}': missing '{entry}'")
             return data
 
-        metadata = _deployment_metadata(read(prefix + "metadata.json"), model_file)
+        metadata = _deployment_metadata(read(prefix + "metadata.json"), label)
         raw_script = read(prefix + "model_def_script.json", required=False)
-        script = _model_script(raw_script, model_file)
+        script = _model_script(raw_script, label)
         if metadata_only is not None and metadata_only(script or {}):
             return ArchiveRecords(metadata, b"", script)
         if for_inference:
-            _check_program_inputs(metadata, model_file)
+            _check_program_inputs(metadata, label)
         model = read(prefix + "model.json", required=not for_inference)
         checkpoint = None
         charge_state = None
@@ -343,7 +384,7 @@ def read_archive(
             # defines the input width of the separate rebuild program.
             if not metadata.get("default_chg_spin"):
                 raise ValueError(
-                    f"Invalid .pt2 file '{model_file}': a charge-state fold "
+                    f"Invalid .pt2 file '{label}': a charge-state fold "
                     "requires default_chg_spin to define the charge-state width"
                 )
             charge_state = read(PT2_BINARY_PREFIX + CHARGE_STATE_PROGRAM)
@@ -354,6 +395,35 @@ def read_archive(
             checkpoint,
             charge_state,
         )
+
+
+def load_package(source: str | bytes, device: torch.device) -> AOTICompiledModel:
+    """Bind the AOTInductor program in a pinned archive or a nested package."""
+    from torch.export.pt2_archive import (
+        PT2ArchiveReader,
+        constants,
+    )
+    from torch.export.pt2_archive._package import (
+        _load_aoti,
+    )
+
+    from deepmd.execution.kernels.dispatch import (
+        cuda_device,
+    )
+
+    package = package_file(source) if isinstance(source, bytes) else nullcontext(source)
+    with package as path, cuda_device(device):
+        # PT2ArchiveReader checks the format. The program loader checks the
+        # execution device without decoding the portable weights a second time.
+        with open(path, "rb") as stream, PT2ArchiveReader(stream) as archive:
+            version = archive.read_string(constants.ARCHIVE_VERSION_PATH)
+            if version != constants.ARCHIVE_VERSION_VALUE:
+                raise ValueError(
+                    f"Expected PT2 archive version {constants.ARCHIVE_VERSION_VALUE}, "
+                    f"got {version}"
+                )
+        index = device.index if device.index is not None else -1
+        return _load_aoti(path, "model", True, 1, index)
 
 
 def load_pte(model_file: str) -> tuple[torch.export.ExportedProgram, ArchiveRecords]:

@@ -42,6 +42,9 @@ from deepmd.dpmodel.neighbor.region import (
 from deepmd.dpmodel.serialization import (
     CANONICAL_LOWER_KIND,
 )
+from deepmd.execution.runtime.precision import (
+    host_matmul_precision,
+)
 from deepmd.execution.runtime.submission import (
     GraphSubmission,
     graph_session_type,
@@ -356,8 +359,8 @@ class GraphSession:
         """Bind a shared periodic mesh without reading the device lattice back.
 
         Only coordinates, cells and volumes vary while the mesh is unchanged.
-        The ordinary graph chooses one grid for all frames in the precision
-        of its input vectors. The all-pairs topology carries guards only.
+        The ordinary graph chooses one grid for all frames from the original
+        cells. The all-pairs topology carries guards only.
         """
         if cells is None:
             self._grid = None
@@ -365,9 +368,7 @@ class GraphSession:
             return None
         if coord.dtype != dtype:
             coord = self.upload("mesh_coord", coord, dtype=dtype)
-        cells = np.asarray(
-            cells, dtype=np.float32 if dtype == torch.float32 else np.float64
-        )
+        cells = np.asarray(cells, dtype=np.float64)
         grid = self._grid
         changed = (
             self._cell is None
@@ -384,8 +385,11 @@ class GraphSession:
             ):
                 self._mesh = (dims,)
                 grid = None
-        if grid is None or grid.coord.data_ptr() != coord.data_ptr():
-            box = self.upload("mesh_box", self._cell.view(-1, 3, 3))
+        rebind = grid is None or grid.coord.data_ptr() != coord.data_ptr()
+        if not changed and not rebind:
+            return self._grid_inputs
+        box = self.upload("mesh_box", self._cell.view(-1, 3, 3))
+        if rebind:
             mask = torch.ones(len(box), dtype=torch.bool, device=self.device)
             grid = mesh_grid_of_dims(box, coord, self._mesh[0], mask)
             self._grid = grid
@@ -394,9 +398,9 @@ class GraphSession:
                 for name in self._topologies
             }
             self._layout = None
-        elif changed:
-            grid.box.copy_(self._cell.view(-1, 3, 3), non_blocking=True)
-            grid.volume.copy_(cell_volume(grid.box))
+        else:
+            grid.box.copy_(box)
+            grid.volume.copy_(cell_volume(box))
         return self._grid_inputs
 
     def condition(self, value: np.ndarray) -> torch.Tensor:
@@ -487,7 +491,11 @@ class GraphSession:
         def submit(checkpoint: bool) -> None:
             # The engine retires the previous graph before invoking this
             # callback. Retain its inputs until then, even across a resize.
-            self._bindings = (pairs, bind) if self._replayable and replayable else None
+            self._bindings = (
+                (pairs, bind)
+                if self._engine is not None and torch.cuda.is_current_stream_capturing()
+                else None
+            )
             graph = pairs.compact(
                 source_csr,
                 canonical=self._canonical,
@@ -513,21 +521,30 @@ class GraphSession:
                         request,
                         self._capacity,
                     )
-                    if layout != self._layout:
+                    changed = layout != self._layout
+                    if changed:
                         # Drop the last output references before the engine
                         # reclaims the retiring graph's private memory pool.
                         self._outputs.clear()
                         self._host_outputs.clear()
                         self._epoch += 1
                         self._layout = layout
-                    self._engine.run(
-                        pairs.count,
-                        len(self.types),
-                        self._capacity,
-                        self._epoch,
-                        int(request.tally),
-                        replayable and self._replayable is not False,
-                    )
+                    # Acquire the host setting before a capture can take the
+                    # native capture lock. Replaying a bound graph invokes no
+                    # Python program or host BLAS dispatch.
+                    with (
+                        host_matmul_precision()
+                        if changed or self._bindings is None
+                        else nullcontext()
+                    ):
+                        self._engine.run(
+                            pairs.count,
+                            len(self.types),
+                            self._capacity,
+                            self._epoch,
+                            int(request.tally),
+                            replayable and self._replayable is not False,
+                        )
                 if not self.device_outputs or self._capacity < pairs.capacity:
                     torch.cuda.current_stream(self.device.index).synchronize()
                 if self._capacity >= pairs.capacity:

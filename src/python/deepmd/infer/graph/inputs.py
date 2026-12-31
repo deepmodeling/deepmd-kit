@@ -490,22 +490,21 @@ class InputBuilder:
             if box_input is not None and self._topology_params is not None
             else self.metadata.get("topology_params")
         )
-        if (
-            session is not None
-            and self.pair_excl is None
-            and PME_MESH in self._topologies
-        ):
+        pme = PME_MESH in self._topologies
+        if session is not None and self.pair_excl is None and pme:
             mesh = session.mesh_inputs(
                 coord, box_input, edge_dtype, params[PME_MESH]["spacing"]
             )
             if mesh is not None:
                 return mesh
-        # Build topology leaves on the coordinate device and exclude padded
-        # slots from the physical pairs of each frame.
+        # PME sizes its mesh on the host from the original lattice. The
+        # compressed edge precision applies only to the resulting geometry.
         box_t = (
-            host_tensor(box_input, dtype=edge_dtype, device=device).reshape(
-                nframes, 3, 3
-            )
+            host_tensor(
+                box_input,
+                dtype=torch.float64 if pme else edge_dtype,
+                device="cpu" if pme else device,
+            ).reshape(nframes, 3, 3)
             if box_input is not None
             else None
         )

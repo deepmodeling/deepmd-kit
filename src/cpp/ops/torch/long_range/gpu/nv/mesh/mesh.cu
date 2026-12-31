@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "graph_resources.h"
 #include "long_range/mesh_size.h"
 #include "mesh.cuh"
 #include "mesh_fft.cuh"
@@ -375,8 +376,9 @@ void prepare_mesh_plans(MeshTransform* batch,
   using Cache = std::list<std::pair<Key, std::shared_ptr<MeshPlans>>>;
   static std::mutex cache_mutex;
   static Cache& cache = *new Cache();
-  // Plans that leave the cache are released after the lock, since their
-  // release waits for the device.
+  // Plan destruction waits for the device. Release the cache lock first
+  // and keep the capture lock until all retired plans have been destroyed.
+  std::unique_lock<std::mutex> retirement;
   std::vector<std::shared_ptr<MeshPlans>> evicted;
   const std::lock_guard<std::mutex> lock(cache_mutex);
   const auto device = c10::cuda::current_device();
@@ -412,7 +414,15 @@ void prepare_mesh_plans(MeshTransform* batch,
       hold_in_graph(*plan, capture.graph);
     }
   }
-  if (capture.status == cudaStreamCaptureStatusNone) {
+  if (capture.status == cudaStreamCaptureStatusNone &&
+      cache.size() > kPlanCacheSize) {
+    // A capture may itself need the cache. Defer eviction to the next
+    // eager call when its lock is busy.
+    retirement = std::unique_lock<std::mutex>(runtime::device_wide_mutex(),
+                                              std::try_to_lock);
+    if (!retirement) {
+      return;
+    }
     // Release idle entries in LRU order. Calls hold shared references,
     // while graphs retain their plans through the CUDA user object.
     auto entry = cache.end();

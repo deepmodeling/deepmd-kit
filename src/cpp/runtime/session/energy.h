@@ -92,8 +92,6 @@ struct EnergySession {
         force_mag;
   } slots;
   std::unique_ptr<Loader> loader;
-  // Declaration order keeps each nested archive alive through loader teardown.
-  std::unique_ptr<TempFile> with_comm_file;
   std::unique_ptr<Loader> with_comm_loader;
   std::vector<double> default_chg_spin;
   std::vector<std::pair<double, double>> condition_ranges;

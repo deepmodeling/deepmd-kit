@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import runpy
 import sys
+from concurrent.futures import (
+    ThreadPoolExecutor,
+)
+from threading import (
+    Event,
+)
 
 import pytest
 import torch
@@ -11,6 +17,9 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.device import (
     is_nvidia,
     resolve_device,
+)
+from deepmd.execution.runtime.precision import (
+    MatmulPrecisionPolicy,
 )
 
 
@@ -49,6 +58,35 @@ def test_nvidia_target(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not is_nvidia("cuda")
     monkeypatch.setattr(torch.version, "hip", "6.0")
     assert not is_nvidia("cuda")
+
+
+def test_overlapping_matmul_precision() -> None:
+    """Only the last forward restores the host's process-wide setting."""
+    host = torch.get_float32_matmul_precision()
+    level = "high" if host != "high" else "medium"
+    device = torch.device("cuda")
+    first = MatmulPrecisionPolicy(False, device=device, eval_precision=level)
+    second = MatmulPrecisionPolicy(False, device=device, eval_precision=level)
+    entered, released = Event(), Event()
+
+    def evaluate() -> None:
+        with second.applied(training=False):
+            entered.set()
+            assert released.wait(10)
+            assert torch.get_float32_matmul_precision() == level
+            with pytest.raises(ValueError, match="projection"):
+                with second.projected("exact"):
+                    assert torch.get_float32_matmul_precision() == "highest"
+                    raise ValueError("projection")
+            assert torch.get_float32_matmul_precision() == level
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with first.applied(training=False):
+            result = pool.submit(evaluate)
+            assert entered.wait(10)
+        released.set()
+        result.result(timeout=10)
+    assert torch.get_float32_matmul_precision() == host
 
 
 def test_has_op_checks_device_kernels(monkeypatch: pytest.MonkeyPatch) -> None:

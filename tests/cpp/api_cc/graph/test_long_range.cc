@@ -228,6 +228,20 @@ TEST_F(TestInferDeepPotDpa4cLongRangeDevice, periodic_cell) {
   const auto strained = scaled_box(1.01);
   const auto strained_eager =
       evaluate(graph, out, strained.data(), Stage::Eager);
+
+  // A second model fills the plan cache with 16 other meshes between
+  // warmup and capture. The first model still owns its prepared transforms.
+  deepmd::DeepPot other(kPeriodicCompressedModelPath);
+  double energy;
+  std::vector<double> force, virial;
+  for (int i = 0; i < 16; ++i) {
+    auto cell = kBox;
+    cell[0] += 2 * (1 + i % 4);
+    cell[4] += 2 * (1 + i / 4);
+    other.compute(energy, force, virial, deeppot_coord(), deeppot_atype(),
+                  cell);
+  }
+
   const auto first = evaluate(graph, out, kBox.data(), Stage::Capture);
   expect_reference(first, "periodic");
   EXPECT_NE(first.atom_energy, strained_eager.atom_energy);

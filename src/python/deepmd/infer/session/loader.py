@@ -36,7 +36,9 @@ from deepmd.execution.kernels.dispatch import (
     kernel_target,
 )
 from deepmd.execution.programs.archive import (
+    load_package,
     load_pte,
+    package_file,
     place_program,
     read_archive,
 )
@@ -55,7 +57,6 @@ from deepmd.execution.runtime.policy import (
 from deepmd.infer.graph.program import (
     BoxedGraph,
     LiveGraph,
-    load_package,
 )
 from deepmd.infer.session.charge_state import (
     ChargeStateFold,
@@ -138,6 +139,25 @@ def load_model(
         )
 
 
+def _package_device(
+    path: str, target: str | None, device: torch.device | None
+) -> torch.device:
+    """Keep the portable feature weights on the compiled program's device."""
+    if target not in ("cpu", "cuda"):
+        raise ValueError(
+            f"Expected a CPU or CUDA deployment target for {path!r}, "
+            f"got {target!r}. Re-freeze the model with the current DeePMD-kit."
+        )
+    if device is None:
+        device = torch.device("cpu") if target == "cpu" else backend_device()
+    if device.type != target:
+        raise ValueError(
+            f"'{path}' was compiled for {target} and cannot run on {device}. "
+            "Freeze the model on the requested device type."
+        )
+    return device
+
+
 def _load_archive(path: str, device: torch.device | None) -> ModelBinding:
     """Bind a frozen program without materializing its portable feature weights."""
     fold = None
@@ -157,26 +177,13 @@ def _load_archive(path: str, device: torch.device | None) -> ModelBinding:
             )
         runner = program.module()
     else:
-        records = read_archive(path, for_inference=True)
-        # A compiled package fixes the device type. Its portable feature
-        # weights must follow the package even when the host defaults to CUDA.
-        target = records.metadata.get("program_layout", {}).get("device")
-        if target not in ("cpu", "cuda"):
-            raise ValueError(
-                f"Expected a CPU or CUDA deployment target for {path!r}, "
-                f"got {target!r}. Re-freeze the model with the current DeePMD-kit."
-            )
-        if device is None:
-            device = torch.device("cpu") if target == "cpu" else backend_device()
-        if device.type != target:
-            raise ValueError(
-                f"'{path}' was compiled for {target} and cannot run on {device}. "
-                "Freeze the model on the requested device type."
-            )
-
-        if target == "cuda":
-            register_archive_kernels()
-        package = load_package(path, device)
+        with package_file(path) as snapshot:
+            records = read_archive(snapshot, for_inference=True, label=path)
+            target = records.metadata.get("program_layout", {}).get("device")
+            device = _package_device(path, target, device)
+            if device.type == "cuda":
+                register_archive_kernels()
+            package = load_package(snapshot, device)
         if records.charge_state is not None:
             fold = ChargeStateFold(
                 records.metadata,

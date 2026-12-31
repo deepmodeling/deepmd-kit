@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include <c10/util/tempfile.h>
 #include <caffe2/serialize/inline_container.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
+#include "common.h"
+#include "file_sample.h"
 #include "program_metadata.h"
 #include "session/archive.h"
 #include "session/conditioning.h"
 
 namespace {
+using deepmd::runtime::ArchiveReader;
 using deepmd::runtime::JsonValue;
+using deepmd::runtime::PackageFile;
 using deepmd::runtime::ProgramMetadata;
+using deepmd_test::FileSample;
 
 void expect_invalid(const JsonValue& valid, const JsonValue& changes) {
   SCOPED_TRACE(changes.dump());
@@ -102,17 +107,27 @@ TEST(TestMetadata, spin_sites_are_independent_of_input_layout) {
   expect_invalid(sites, {{"virtual_scale", nullptr}});
 }
 
-TEST(TestMetadata, compressed_metadata_record) {
+TEST_F(FileSample, package_retains_program_after_replacement) {
   const auto record = deepmd_test::bounded_program_metadata().dump();
-  const auto archive = c10::make_tempfile("deepmd-pt2-");
   {
-    caffe2::serialize::PyTorchStreamWriter writer(archive.name);
+    caffe2::serialize::PyTorchStreamWriter writer(path);
     writer.writeRecord("extra/metadata.json", record.data(), record.size(),
                        true);
+    writer.writeRecord("data/deepmd/charge_state.pt2", bytes.data(),
+                       bytes.size());
   }
-  deepmd::runtime::ArchiveReader reader(archive.name);
+  const PackageFile package(path);
+  ArchiveReader reader(package.path());
   EXPECT_EQ(deepmd::runtime::read_metadata(reader),
             deepmd_test::bounded_program_metadata());
+  // The compiled loader reopens the archive after reading the metadata.
+  ASSERT_TRUE(std::filesystem::remove(path));
+  ASSERT_NO_FATAL_FAILURE(write("another package"));
+  ArchiveReader reopened(package.path());
+  const PackageFile nested(reopened, "charge_state.pt2");
+  std::string contents;
+  deepmd::read_file_to_string(nested.path(), contents);
+  EXPECT_EQ(contents, bytes);
 }
 
 TEST(TestMetadata, canonical_metadata_gating_and_slab_budget) {

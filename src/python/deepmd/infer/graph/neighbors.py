@@ -257,6 +257,7 @@ class NeighborSearch:
                 pair_excl=self.pair_excl,
                 edge_dtype=self._ranked_edge_dtype,
             )
+        radius = self._rcut
         molecules = None
         if molecular:
             molecules = BatchGraph(
@@ -273,6 +274,16 @@ class NeighborSearch:
             # A local term in a molecular composition uses the same real
             # atoms. A zero cell marks the absence of periodic images.
             cells = box = None
+            if self._nlist_builder is not None:
+                # A molecular cutoff can be nominal. The next whole angstrom
+                # above every frame diagonal covers all real pairs even with
+                # strict search cutoffs, without oversized spatial stencils.
+                points = np.asarray(coords, dtype=np.float64)
+                real = atom_types[:, :, None] >= 0
+                lo = points.min(axis=1, where=real, initial=np.inf)
+                hi = points.max(axis=1, where=real, initial=-np.inf)
+                diameter = np.linalg.norm(hi - lo, axis=1).max(initial=0.0)
+                radius = min(radius, float(np.floor(diameter) + 1))
         candidates = None
         if external:
             candidates = self._ase_edges(coords, cells, atom_types, spins)
@@ -299,7 +310,7 @@ class NeighborSearch:
             positions,
             types,
             box,
-            self._rcut,
+            radius,
             self.metadata["sel"],
             mixed_types=self.metadata["mixed_types"],
             pair_excl=self.pair_excl,

@@ -53,6 +53,9 @@ from deepmd.export.serialization import (
 from deepmd.infer import (
     DeepPot,
 )
+from deepmd.infer.session import (
+    loader,
+)
 from deepmd.infer.session.charge_state import (
     charge_states,
     charge_states_per_frame,
@@ -450,8 +453,25 @@ def test_metadata_only_pt2(
     )
 
 
-def test_pt2_vs_pte_consistency(compiled_sea: Path, sea: EnergyArchive) -> None:
-    with DeepPot(compiled_sea) as compiled, DeepPot(sea.path) as exported:
+def test_pt2_vs_pte_consistency(
+    compiled_sea: Path, sea: EnergyArchive, tmp_path: Path
+) -> None:
+    """Removing the published path during loading leaves the selected graph intact."""
+    path = tmp_path / "model.pt2"
+    os.link(compiled_sea, path)
+    load = loader.load_package
+
+    def unpublish(package: str, device: torch.device) -> object:
+        path.unlink()
+        return load(package, device)
+
+    with (
+        mock.patch.object(loader, "load_package", unpublish),
+        DeepPot(path) as compiled,
+        DeepPot(sea.path) as exported,
+    ):
+        assert not path.exists()
+        np.testing.assert_equal(compiled.serialize(), sea.model.serialize())
         _check_bounded_inference(sea.model, compiled, exported)
 
 

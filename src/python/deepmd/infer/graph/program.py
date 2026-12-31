@@ -5,7 +5,6 @@ from __future__ import (
     annotations,
 )
 
-import io
 from dataclasses import (
     dataclass,
 )
@@ -26,11 +25,17 @@ from deepmd.dpmodel.output_def import (
 from deepmd.execution.kernels.dispatch import (
     cuda_device,
 )
+from deepmd.execution.programs.archive import (
+    load_package,
+)
 from deepmd.execution.programs.contract import (
     CanonicalInputs,
 )
 from deepmd.execution.runtime import (
     torch,
+)
+from deepmd.execution.runtime.precision import (
+    host_matmul_precision,
 )
 from deepmd.execution.runtime.submission import (
     GraphSubmission,
@@ -38,6 +43,10 @@ from deepmd.execution.runtime.submission import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
+
     from torch._inductor.package import (
         AOTICompiledModel,
     )
@@ -57,20 +66,6 @@ if TYPE_CHECKING:
     from deepmd.execution.runtime.precision import (
         MatmulPrecisionPolicy,
     )
-
-
-def load_package(source: str | bytes, device: torch.device) -> AOTICompiledModel:
-    """Bind an on-disk or nested AOTInductor package to the selected device."""
-    from torch._inductor import (
-        aoti_load_package,
-    )
-
-    with cuda_device(device):
-        return aoti_load_package(
-            io.BytesIO(source) if isinstance(source, bytes) else source,
-            run_single_threaded=True,
-            device_index=device.index if device.index is not None else -1,
-        )
 
 
 @dataclass
@@ -127,9 +122,17 @@ class BoxedGraph:
         self.output_keys = output_keys
 
     def __call__(self, *args: torch.Tensor | None) -> dict[str, torch.Tensor]:
+        with cuda_device(self.device), host_matmul_precision():
+            # A thread calling get_model() directly may have the right device
+            # index but no active driver context for the packaged kernels.
+            if self.device.type == "cuda":
+                torch.cuda.set_device(self.device)
+            return self._run(*args)
+
+    def _run(self, *args: torch.Tensor | None) -> dict[str, torch.Tensor]:
+        """Invoke the program with device and precision bound by the caller."""
         # boxed_run steals the list. The persistent inputs keep their owners.
-        with cuda_device(self.device):
-            out = self.loader.boxed_run([x for x in args if x is not None])
+        out = self.loader.boxed_run([x for x in args if x is not None])
         return dict(zip(self.output_keys, out, strict=True))
 
     @cached_property
@@ -204,12 +207,13 @@ class GraphRequest:
         batch_size: AutoBatchSize | None = None,
     ) -> dict[str, torch.Tensor]:
         """Limit live derivatives without changing an exported program's ABI."""
-        # AOTInductor fixes matrix precision at compilation. Its loader
-        # consumes optional slots directly when building the argument list.
+        # AOTInductor fixes generated kernels at compilation. External BLAS
+        # calls in the package still read the host's matmul precision.
         if isinstance(program, BoxedGraph):
-            if not bind_tally:
-                return program(*inputs)
-            return self._submit(program, inputs, inputs, batch_size)
+            with host_matmul_precision():
+                if not bind_tally:
+                    return program._run(*inputs)
+                return self._submit(program._run, inputs, inputs, batch_size)
 
         with self.precision.applied(training=False):
             if isinstance(program, LiveGraph):
@@ -228,7 +232,7 @@ class GraphRequest:
 
     def _submit(
         self,
-        program: BoxedGraph | torch.nn.Module,
+        program: Callable[..., dict[str, torch.Tensor]],
         inputs: CanonicalInputs,
         args: tuple,
         batch_size: AutoBatchSize | None,

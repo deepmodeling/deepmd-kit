@@ -6,11 +6,17 @@ from __future__ import (
 )
 
 from contextlib import (
+    ExitStack,
     contextmanager,
     nullcontext,
 )
 from contextvars import (
     ContextVar,
+)
+from threading import (
+    Condition,
+    Lock,
+    local,
 )
 from typing import (
     TYPE_CHECKING,
@@ -134,6 +140,91 @@ def descriptor_amp_context(descriptor: Any) -> AbstractContextManager:
     return torch.autocast("cuda", dtype=dtype)
 
 
+class _MatmulPrecision:
+    """Admit compatible use of the process-wide setting in groups."""
+
+    def __init__(self) -> None:
+        self._admit = Lock()
+        self._lock = Lock()
+        self._idle = Condition(self._lock)
+        self._users = 0
+        self._override: str | None = None
+        self._host: str
+
+    def join(self, level: str | None) -> None:
+        # The first incompatible request holds admission until the running
+        # group finishes. Existing users can always leave.
+        with self._admit, self._lock:
+            if level is not None:
+                if self._override is None:
+                    self._host = torch.get_float32_matmul_precision()
+                if level == self._host:
+                    level = None
+            while self._users and self._override != level:
+                self._idle.wait()
+            if not self._users and level is not None:
+                torch.set_float32_matmul_precision(level)
+                self._override = level
+            self._users += 1
+
+    def leave(self) -> None:
+        with self._lock:
+            self._users -= 1
+            if not self._users:
+                if self._override is not None:
+                    torch.set_float32_matmul_precision(self._host)
+                    self._override = None
+                if self._admit.locked():
+                    self._idle.notify()
+
+
+class _Requests(local):
+    def __init__(self) -> None:
+        self.levels: list[str | None] = []
+
+
+_matmul = _MatmulPrecision()
+_requests = _Requests()
+
+
+class _MatmulScope:
+    """Suspend an outer level before requesting an incompatible one."""
+
+    def __init__(self, level: str | None) -> None:
+        self._level = level
+
+    def __enter__(self) -> None:
+        levels = _requests.levels
+        if not levels:
+            _matmul.join(self._level)
+        elif levels[-1] != self._level:
+            # A nested caller releases its level before waiting. If PyTorch
+            # rejects the requested setting, the outer scope remains active.
+            with ExitStack() as rollback:
+                _matmul.leave()
+                rollback.callback(_matmul.join, levels[-1])
+                _matmul.join(self._level)
+                rollback.pop_all()
+        levels.append(self._level)
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        levels = _requests.levels
+        levels.pop()
+        if not levels:
+            _matmul.leave()
+        elif levels[-1] != self._level:
+            _matmul.leave()
+            _matmul.join(levels[-1])
+
+
+_host = _MatmulScope(None) if torch.backends.cuda.is_built() else nullcontext()
+
+
+def host_matmul_precision() -> AbstractContextManager[None]:
+    """Protect CPU and compiled BLAS calls from a concurrent GPU override."""
+    return _host
+
+
 class MatmulPrecisionPolicy:
     """
     Select FP32 matrix multiplication precision for each forward mode.
@@ -178,37 +269,23 @@ class MatmulPrecisionPolicy:
         ):
             yield
 
-    @contextmanager
-    def applied(self, *, training: bool) -> Iterator[None]:
+    def applied(self, *, training: bool) -> AbstractContextManager[None]:
         """
         Run a block at the matmul precision of the requested mode.
 
-        The previous process-wide level is restored on exit, so a caller that
-        evaluates in the middle of training does not disturb the surrounding
-        training precision. CPU executions leave the global policy unchanged.
+        Compatible GPU forwards can overlap. A different level waits until
+        the active forwards finish. Nested scopes resume their caller's
+        precision and the last user restores the host setting. CPU forwards
+        retain the host's precision since PyTorch also changes oneDNN settings.
 
         Parameters
         ----------
         training : bool
             Whether the block is a training forward.
-
-        Yields
-        ------
-        None
-            Control returns to the caller with the precision in effect.
         """
         if not self._gpu:
-            yield
-            return
-        previous = torch.get_float32_matmul_precision()
+            return host_matmul_precision()
         precision = self.train_precision if training else self.eval_precision
         if hvp_method() is not None:
             precision = "highest"
-        if previous == precision:
-            yield
-            return
-        torch.set_float32_matmul_precision(precision)
-        try:
-            yield
-        finally:
-            torch.set_float32_matmul_precision(previous)
+        return _MatmulScope(precision)

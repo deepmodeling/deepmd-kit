@@ -14,7 +14,7 @@ class CanonicalPlanner {
 
   CanonicalPlanner(ArchiveReader& archive, const JsonValue& metadata)
       : plan_([&](const char* key) { return metadata.at(key).get<double>(); }),
-        file_(archive, "forward_lower_checkpointed.pt2") {}
+        file_(std::in_place, archive, "forward_lower_checkpointed.pt2") {}
 
   bool matches(std::int64_t nodes, std::int64_t edges) const {
     return nodes == nodes_ && edges == edges_;
@@ -27,10 +27,11 @@ class CanonicalPlanner {
 #ifdef DEEPMD_TORCH_HAS_CUDA
     if (!matches(nodes, edges)) {
       const bool use = plan_.use_checkpoint(device, nodes, edges);
-      if (use && !loader_) {
+      if (use && file_) {
         loader_ =
-            std::make_unique<Loader>(file_.path(), "model", true, 1,
+            std::make_unique<Loader>(file_->path(), "model", true, 1,
                                      static_cast<c10::DeviceIndex>(device));
+        file_.reset();
       }
       checkpointed_ = use;
       nodes_ = nodes;
@@ -48,7 +49,7 @@ class CanonicalPlanner {
   const GraphMemoryPlan plan_;
   std::int64_t nodes_ = -1, edges_ = -1;
   bool checkpointed_ = false;
-  TempFile file_;
+  std::optional<PackageFile> file_;
   std::unique_ptr<Loader> loader_;
 };
 
@@ -121,11 +122,9 @@ EnergySession::EnergySession(ModelPackage& package)
   // distributed call requires every rank to use the communication program.
   if (program.has_comm_artifact) {
     try {
-      auto file = std::make_unique<TempFile>(package.archive,
-                                             "forward_lower_with_comm.pt2");
-      with_comm_loader = std::make_unique<Loader>(file->path(), "model", false,
+      const PackageFile file(package.archive, "forward_lower_with_comm.pt2");
+      with_comm_loader = std::make_unique<Loader>(file.path(), "model", false,
                                                   1, device.index());
-      with_comm_file = std::move(file);
     } catch (const c10::Error& error) {
       communication_error = error.what_without_backtrace();
     } catch (const std::exception& error) {

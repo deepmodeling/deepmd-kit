@@ -842,7 +842,12 @@ FieldResponse ChargeEvaluation::mesh_sum(const ChargeRows& rows) const {
   const int64_t owner_slice_at = workspace.reserve<double>(
       int64_t{frame_count} *
       frame_slices(capacity, frame_count, kFrameThreads) * kOwnerSums);
-  workspace.allocate(rows.coord.device(), storage);
+  if (auto* field = workspace.allocate(rows.coord.device(), storage)) {
+    field->plans.reserve(meshes.frames.size());
+    for (const auto& frame : meshes.frames) {
+      field->plans.push_back(frame.plan);
+    }
+  }
   auto* frames_ptr = workspace.at<FrameMesh<float>>(frames_at);
   auto* node_charge = workspace.at<float>(node_charge_at);
   auto* fixed_mesh = workspace.at<unsigned long long>(meshes.spectrum_at);

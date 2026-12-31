@@ -30,11 +30,11 @@ auto translate_error(Evaluate&& evaluate) {
 }
 
 // The reader lives only while the selected runtime binds the archive.
-// A model retains its compiled programs and any nested files they use.
+// AOTInductor owns each extracted program after construction.
 class ModelPackage {
  private:
   using Loader = torch::inductor::AOTIModelPackageLoader;
-  const std::string path_;
+  const PackageFile file_;
   torch::Device device_{torch::kCPU};
   c10::OptionalDeviceGuard guard_;
 
@@ -44,8 +44,8 @@ class ModelPackage {
   const ProgramMetadata program;
 
   ModelPackage(const std::string& model, int rank)
-      : path_(model),
-        archive(path_),
+      : file_(model),
+        archive(file_.path()),
         metadata(read_metadata(archive)),
         program(metadata) {
     // AOTInductor resolves custom operators when loading the program.
@@ -78,8 +78,8 @@ class ModelPackage {
   // CUDA graph capture requires an event-free runner. Its owner serializes
   // all evaluations of the program, including replays.
   std::unique_ptr<Loader> load_program(bool single_threaded) const {
-    auto loader = std::make_unique<Loader>(path_, "model", single_threaded, 1,
-                                           device_.index());
+    auto loader = std::make_unique<Loader>(file_.path(), "model",
+                                           single_threaded, 1, device_.index());
     const auto target = loader->get_metadata().at("AOTI_DEVICE_KEY");
     if (target != (program.cuda ? "cuda" : "cpu")) {
       throw deepmd_exception(
