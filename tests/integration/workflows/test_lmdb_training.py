@@ -33,9 +33,6 @@ from deepmd.data.samples import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.train.batches import (
-    BatchPrefetch,
-)
 from deepmd.train.loss import (
     EnergyLoss,
 )
@@ -592,16 +589,19 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
     def test_side_stream_preserves_the_training_sequence(self) -> None:
         """The main stream consumes the queued graph and advances exactly once."""
         config = self._config(self._dpa1())
-        config["training"]["neighbor_graph_method"] = "dense"
+        config["training"].update(neighbor_graph_method="dense", numb_steps=3)
         trainer = self._trainer(config)
         task = trainer.tasks["Default"]
         data = task.training_data
-        trainer.next_batch()
+        trainer.on_train_begin()
+        # Calibrate the workspace on both sides of optimizer initialization.
+        for step in range(2):
+            self.assertTrue(trainer.train_step(task, step).step_applied)
         progress = data.state_dict()
-        prefetch = BatchPrefetch(data, task.model)
-        self.addCleanup(prefetch.close)
+        prefetch = trainer._prefetch
+        assert prefetch is not None
         prefetch.submit()
-        batch = prefetch.take()
+        batch = trainer.next_batch()
         geometry = batch.inputs.pop("prepared_batch")
         next_progress = data.state_dict()
         data.load_state_dict(progress)
