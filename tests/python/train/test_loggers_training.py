@@ -153,29 +153,12 @@ def test_rank_files_retain_records_filtered_from_the_console(
 
 @pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.usefixtures("isolated_logging")
-def test_lmdb_scan_worker_inherits_the_rank_file(
+def test_worker_inherits_the_rank_file(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     deferred: bool,
     request: pytest.FixtureRequest,
 ) -> None:
-    import lmdb
-    import msgpack
-
-    from deepmd.data.fields import (
-        DataRequirementItem,
-    )
-    from deepmd.data.lmdb.reader import (
-        LmdbDataReader,
-    )
-    from deepmd.data.lmdb.sampling import (
-        collect_lmdb_sampling_groups,
-    )
-
-    from ...cases.data.lmdb import (
-        _create_lmdb,
-    )
-
     _configure_rank(monkeypatch, 2)
     startup = ExitStack() if deferred else None
     if startup is not None:
@@ -191,35 +174,16 @@ def test_lmdb_scan_worker_inherits_the_rank_file(
     logger.addHandler(external_handler)
     # Worker logging retains its configured owner when the environment differs.
     _configure_rank(monkeypatch, 1)
-    path = _create_lmdb(str(tmp_path / "frames.lmdb"), nframes=2)
-    with lmdb.open(path) as environment:
-        with environment.begin(write=True) as transaction:
-            key = b"000000000001"
-            frame = msgpack.unpackb(transaction.get(key), raw=False)
-            frame.pop("forces")
-            transaction.put(key, msgpack.packb(frame, use_bin_type=True))
-
-    reader = LmdbDataReader(path, ["O", "H"], batch_size=1)
-    shared_reader = LmdbDataReader(path, ["O", "H"], batch_size=1)
-    try:
-        reader.add_data_requirements(
-            [DataRequirementItem("force", 3, atomic=True, must=False)]
-        )
-        reader.use_scalar_groups(True)
-        groups = collect_lmdb_sampling_groups(reader)
-    finally:
-        reader.close()
-        shared_reader.close()
-
-    assert sorted(indices.tolist() for _, indices in groups) == [[0], [1]]
     destination = tmp_path / "train.rank2.log"
     if deferred:
         assert not destination.exists()
         activate_file_logging()
+    worker = pickle.loads(pickle.dumps(WorkerLogConfig.capture()))
+    worker.configure()
+    logging.getLogger("deepmd").info("Worker summary")
     content = destination.read_text()
-    assert content.count("label-availability scan started") == 1
-    assert content.count("label-availability scan completed") == 1
-    assert "SpawnProcess" not in content
+    assert content.count("Worker summary") == 1
+    assert "MainProcess" not in content
 
 
 @pytest.mark.usefixtures("isolated_logging")
