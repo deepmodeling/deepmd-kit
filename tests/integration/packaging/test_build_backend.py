@@ -232,8 +232,8 @@ def test_vesin_runtime_platforms() -> None:
     requirements = {Requirement(s).name: Requirement(s) for s in runtime}
     assert requirements["vesin"].extras == {"torch"}
     for name in ("vesin", "vesin-torch"):
-        assert "0.5.9" not in requirements[name].specifier
-        assert "0.6" in requirements[name].specifier
+        assert "0.6.3" not in requirements[name].specifier
+        assert "0.7.0" in requirements[name].specifier
         for system, machine, supported in (
             ("Darwin", "x86_64", False),
             ("Darwin", "arm64", True),

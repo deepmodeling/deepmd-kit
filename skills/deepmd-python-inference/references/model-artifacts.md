@@ -219,7 +219,8 @@ when comparing results.
   supplies only the local components. Use an external ASE list only
   with `"auto"` or `"native"`.
 
-The `"vesin"` search requires Vesin's PyTorch bindings. The `"nv"` search
-requires NVALCHEMI Toolkit Ops and Warp for the selected device. For
-successive frames, `neighbor_skin` in Å allows supported searches to reuse
-a neighbor list. See `dp skills read deepmd-simulation references/ase.md`.
+The `"vesin"` search requires Vesin 0.7.0 or later with its PyTorch
+bindings. The `"nv"` search requires NVALCHEMI Toolkit Ops and Warp for the
+selected device. For successive frames, `neighbor_skin` in Å allows supported
+searches to reuse a neighbor list. See
+`dp skills read deepmd-simulation references/ase.md`.

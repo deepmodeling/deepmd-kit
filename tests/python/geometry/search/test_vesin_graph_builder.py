@@ -232,7 +232,8 @@ def test_cached_search_handles_empty_nonempty_transition(
     device: str, return_vectors: bool
 ) -> None:
     search = VesinNeighborSearch(skin=1.0)
-    for distance in (8.0, 0.8, 8.0):
+    # Distinct atoms at the same position still form a directed pair.
+    for distance in (8.0, 0.8, 0.0, 8.0):
         positions = torch.tensor(
             [[0.0, 0.0, 0.0], [distance, 0.0, 0.0]],
             dtype=torch.float64,
@@ -252,7 +253,7 @@ def test_cached_search_handles_empty_nonempty_transition(
         if return_vectors:
             expected = shifts.to(dtype=positions.dtype)
             if distance < 2.0:
-                expected[:, 0] = positions.new_tensor([0.8, -0.8])
+                expected[:, 0] = positions.new_tensor([distance, -distance])
         torch.testing.assert_close(geometry[order], expected)
 
 

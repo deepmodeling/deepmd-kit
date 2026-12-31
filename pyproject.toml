@@ -118,8 +118,8 @@ test = [
 # Native wheels require the patch release used to compile the operators.
 [tool.deepmd_build_backend]
 torch = "torch>=2.13,<2.15"
-vesin = "vesin[torch]>=0.6; platform_system != 'Darwin' or platform_machine != 'x86_64'"
-vesin-torch = "vesin-torch>=0.6; platform_system != 'Darwin' or platform_machine != 'x86_64'"
+vesin = "vesin[torch]>=0.7.0; platform_system != 'Darwin' or platform_machine != 'x86_64'"
+vesin-torch = "vesin-torch>=0.7.0; platform_system != 'Darwin' or platform_machine != 'x86_64'"
 nvalchemi = 'nvalchemi-toolkit-ops>=0.6.0; python_version < "3.15" and (platform_system == "Linux" or (platform_system == "Darwin" and platform_machine != "x86_64"))'
 
 [tool.deepmd_build_backend.scripts]

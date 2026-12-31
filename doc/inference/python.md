@@ -110,7 +110,7 @@ With portable weights, `eval` fills the unavailable force and virial arrays with
 
 Start with the automatic search. The model determines whether its neighborhood has a size limit. Changing the search method keeps that choice. The following options apply to `.pt`, `.pte` and `.pt2` and to the [ASE calculator](../third-party/ase.md#choose-a-neighbor-search).
 
-The `"vesin"` and `"nv"` searches require CPU or NVIDIA CUDA tensors and the corresponding PyTorch bindings. An explicit request fails if that search is unavailable. On ROCm, leave the search on `"auto"` or select a compatible method.
+The `"vesin"` and `"nv"` searches require CPU or NVIDIA CUDA tensors and the corresponding PyTorch bindings. The `"vesin"` search requires Vesin 0.7.0 or later. An explicit request fails if that search is unavailable. On ROCm, leave the search on `"auto"` or select a compatible method.
 
 ### Bounded neighborhoods
 
