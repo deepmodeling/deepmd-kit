@@ -105,7 +105,6 @@ void PotentialModel::compute_external(FrameResults<T> output,
                                       int nghost,
                                       const InputNlist& list,
                                       int ago) {
-  const auto& [coord, atype, box, fparam, aparam, charge_spin, spin] = input;
   const auto& program = session_.program;
   const auto& device = session_.device;
   std::vector<double> long_range_box;
@@ -121,8 +120,8 @@ void PotentialModel::compute_external(FrameResults<T> output,
           // Long-range collectives include empty domains.
           if (program.long_range && ready.world) {
             ready.inputs = CanonicalInputs::empty_inputs(
-                session_, ready.world, session_.condition_tensor(charge_spin),
-                long_range_box);
+                session_, ready.world,
+                session_.condition_tensor(input.charge_spin), long_range_box);
             ready.selected = &session_.select(0, 0);
           }
           return;
@@ -131,7 +130,7 @@ void PotentialModel::compute_external(FrameResults<T> output,
         const int nloc = frame.owned;
         const int count = ready.nodes;
         const auto dtype = program.coord_dtype();
-        const auto condition = session_.condition_tensor(charge_spin);
+        const auto condition = session_.condition_tensor(input.charge_spin);
         const auto positions = ready.compact ? ready.positions
                                : program.bounded || program.long_range
                                    ? cartesian_tensor(frame.coord, device)
@@ -142,7 +141,7 @@ void PotentialModel::compute_external(FrameResults<T> output,
           ready.inputs = model_graph_inputs(
               graph,
               {{},
-               make_fparam_tensor(fparam, session_.default_fparam,
+               make_fparam_tensor(input.fparam, session_.default_fparam,
                                   session_.dfparam, device, dtype),
                make_aparam_tensor(frame.aparam, nloc, count, session_.daparam,
                                   device, dtype),
@@ -183,7 +182,7 @@ void PotentialModel::compute_external(FrameResults<T> output,
         current_accelerator_stream(device.index()).synchronize();
       }
     }
-    return FrameOutputs::zero(atype.size(), output);
+    return FrameOutputs::zero(input.atype.size(), output);
   }
   domain.copy(domain.evaluate(session_, output.atomic.virial), output);
 }
