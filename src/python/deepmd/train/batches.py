@@ -136,7 +136,7 @@ class BatchPrefetch:
     def can_overlap(self) -> bool:
         # A transient backlog (compilation or an unusually dense frame) is
         # insufficient evidence of sustained device work to overlap.
-        return self._busy_steps >= 8 and self._planner.can_prefetch
+        return self._busy_steps >= 8
 
     def mark_backward(self) -> None:
         self._backward_done.record(torch.cuda.current_stream(env.DEVICE))
@@ -151,18 +151,24 @@ class BatchPrefetch:
     def submit(self) -> None:
         """Order reads of immutable graph configuration after initialization."""
         self._stream.wait_stream(torch.cuda.current_stream(env.DEVICE))
-        decoded = self._worker.submit(self.data.peek_batch)
+        decoded = self._worker.submit(self._decode)
         self._pending = decoded, self._worker.submit(self._stage, decoded)
 
-    def _stage(
-        self, decoded: Future[dict[str, Any] | None]
-    ) -> tuple[Batch, torch.cuda.Event] | None:
-        raw = decoded.result()
+    def _decode(self) -> dict[str, Any] | None:
+        raw = self.data.peek_batch()
         if raw is None:
             return None
         normalized = normalize_batch(raw)
         if self._validate_batch is not None:
             self._validate_batch(normalized)
+        return normalized
+
+    def _stage(
+        self, decoded: Future[dict[str, Any] | None]
+    ) -> tuple[Batch, torch.cuda.Event] | None:
+        normalized = decoded.result()
+        if normalized is None or not self._planner.can_stage(normalized):
+            return None
         try:
             with torch.cuda.device(env.DEVICE), torch.cuda.stream(self._stream):
                 batch = to_device(normalized, asynchronous=True)
@@ -179,15 +185,15 @@ class BatchPrefetch:
         if self._pending is None:
             return None
         (decoded, staged), self._pending = self._pending, None
-        raw = decoded.result()
-        if raw is None:
+        normalized = decoded.result()
+        if normalized is None:
             return None
         # Advance the sampler as soon as the logical consumer accepts this
         # batch. Decoding its successor can overlap the current graph build.
         self.data.get_batch()
         result = staged.result()
         if result is None:
-            return to_device(normalize_batch(raw))
+            return to_device(normalized)
         batch, event = result
         stream = torch.cuda.current_stream(env.DEVICE)
         stream.wait_event(event)
@@ -224,7 +230,9 @@ class _BatchPlanner:
             self._edge_bytes += 3 * 8
         self._scale = 1.0
         self._work = 0
+        self._atoms = 0
         self._base = 0
+        self._allocated = 0
         self._budget = 0
         self._peak = 0
         self._profiled_work = 0
@@ -234,12 +242,13 @@ class _BatchPlanner:
     def update(self, batch: Batch) -> None:
         """Estimate workspace from allocator peaks for the current batch.
 
-        Prefetch can overlap a larger batch. A process-wide peak only
-        calibrates the estimate when this forward and backward exceed it.
+        The bytes allocated during the first step bound the initial
+        estimate when earlier work dominates the process-wide peak.
         """
         geometry = batch.inputs["prepared_batch"]
         # Account for both padded outputs and any additional interaction sites.
-        nodes = max(batch.inputs["atype"].numel(), geometry.atype.numel())
+        self._atoms = batch.inputs["atype"].numel()
+        nodes = max(self._atoms, geometry.atype.numel())
         edges = geometry.graph.edge_vec.shape[0]
         self._work = max(1, self._node_bytes * nodes + self._edge_bytes * edges)
         # Sample both sides of optimizer state initialization, then only on
@@ -253,11 +262,14 @@ class _BatchPlanner:
         self._steps += 1
         if self._sample:
             stats = torch.cuda.memory_stats_as_nested_dict(env.DEVICE)
-            self._base = stats["allocated_bytes"]["all"]["current"]
-            self._peak = stats["allocated_bytes"]["all"]["peak"]
-            free, _ = torch.cuda.mem_get_info(env.DEVICE)
-            cached = stats["reserved_bytes"]["all"]["current"] - self._base
-            self._budget = free + cached
+            allocated = stats["allocated_bytes"]["all"]
+            self._base = allocated["current"]
+            self._allocated = allocated["allocated"]
+            self._peak = allocated["peak"]
+            free, total = torch.cuda.mem_get_info(env.DEVICE)
+            reserved = stats["reserved_bytes"]["all"]["current"]
+            limit = int(total * torch.cuda.get_per_process_memory_fraction(env.DEVICE))
+            self._budget = min(free + reserved, limit) - self._base
             self._profiled_work = self._work
 
     def observe(self) -> None:
@@ -265,11 +277,22 @@ class _BatchPlanner:
         if not self._sample:
             return
         stats = torch.cuda.memory_stats_as_nested_dict(env.DEVICE)
-        peak = stats["allocated_bytes"]["all"]["peak"]
-        if peak > self._peak:
-            self._scale = max(1.0, (peak - self._base) / self._work)
+        allocated = stats["allocated_bytes"]["all"]
+        peak = allocated["peak"]
+        if self._steps == 1 or peak > self._peak:
+            volume = allocated["allocated"] - self._allocated
+            self._scale = max(1.0, min(peak - self._base, volume) / self._work)
 
-    @property
-    def can_prefetch(self) -> bool:
-        """Withhold speculative device allocations near the memory limit."""
-        return self._steps > 1 and self._work * self._scale < 0.7 * self._budget
+    def can_stage(self, batch: dict[str, Any]) -> bool:
+        """Reserve headroom for the current step and the queued draw.
+
+        Graph construction uses a separate allocator stream. Account for
+        the sampled workload as well as the larger of the current and
+        queued atom counts, since stream-local caches can outlive a step.
+        """
+        if self._steps < 2 or not self._atoms:
+            return False
+        atoms = max(self._atoms, batch["atype"].size)
+        transfer = sum(v.nbytes for v in batch.values() if isinstance(v, np.ndarray))
+        work = max(self._profiled_work, self._work * atoms / self._atoms)
+        return work * self._scale + transfer < 0.7 * self._budget
