@@ -31,6 +31,9 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.bindings.state import (
     ModelState,
 )
+from deepmd.execution.checkpoint import (
+    read_checkpoint,
+)
 from deepmd.execution.programs.graph import (
     forward_graph,
 )
@@ -479,17 +482,17 @@ def test_ema_full_validation_selects_its_own_best(water: dict) -> None:
     (live_path,) = Path.cwd().glob("best.ckpt.*.pt")
     assert ema_path.name == f"best_ema.ckpt.{ema_record['file_id']}-2.t-1.pt"
     assert live_path.name == f"best.ckpt.{live_record['file_id']}-1.t-1.pt"
-    best_ema = torch.load(ema_path, weights_only=True)
-    assert set(best_ema) == {"model"}
-    live = torch.load(live_path, weights_only=True)
-    (first_ema,) = live["ema"]["validation_state"][records]
+    _, progress = read_checkpoint(str(live_path))
+    assert progress is not None
+    (first_ema,) = progress["ema"]["validation_state"][records]
     assert (first_ema["metric"], first_ema["step"]) == (2.0, 1)
-    periodic_ema = torch.load("model_ema.ckpt.pt", weights_only=True)
-    for key, value in periodic_ema["model"].items():
+    best_ema, best_progress = read_checkpoint(str(ema_path))
+    periodic_ema, periodic_progress = read_checkpoint("model_ema.ckpt.pt")
+    assert best_progress == periodic_progress == {}
+    assert best_ema.keys() == periodic_ema.keys()
+    for key, value in periodic_ema.items():
         if torch.is_tensor(value):
-            torch.testing.assert_close(
-                best_ema["model"][key], value, rtol=0, atol=0, msg=key
-            )
+            torch.testing.assert_close(best_ema[key], value, rtol=0, atol=0, msg=key)
 
     regular = TrainingSource.load(restart_model="model.ckpt-2.pt")
     restored = Trainer(*resolve_training(copy.deepcopy(config), regular))
@@ -845,13 +848,13 @@ def test_checkpoint_retention_and_ema_restart(water: dict) -> None:
         if platform.system() != "Windows":
             assert alias.resolve() == directory.resolve() / f"{prefix}.ckpt-3.pt"
     saved = directory / "model.ckpt-3.pt"
-    live = torch.load(saved, weights_only=True)
-    deployment = torch.load("model_ema.ckpt.pt", weights_only=True)
-    assert "ema" in live
-    assert set(deployment) == {"model"}
+    live, progress = read_checkpoint(str(saved))
+    deployment, ema_progress = read_checkpoint("model_ema.ckpt.pt")
+    assert progress is not None and "ema" in progress
+    assert ema_progress == {}
     assert any(
-        not torch.equal(value, live["model"][key])
-        for key, value in deployment["model"].items()
+        not torch.equal(value, live[key])
+        for key, value in deployment.items()
         if isinstance(value, torch.Tensor) and torch.is_floating_point(value)
     )
     config["training"]["numb_steps"] = 4
