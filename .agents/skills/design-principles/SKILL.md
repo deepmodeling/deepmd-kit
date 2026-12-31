@@ -1,73 +1,54 @@
 ---
 name: design-principles
-description: Locate the owner of a DeePMD-kit rule and decide what to share, specialize or remove.
+description: Choose where a DeePMD-kit rule belongs and weigh correctness, performance and simplicity.
 ---
 
 # Design principles
 
-Trace a real command or API call to its observable result. Compare an
-ordinary input with one that needs different behavior. Find where the
-meaning changes, who owns the state and how long it must remain valid.
+## Derive the rule from the result
 
-## Put the rule with its owner
+Start with the user's operation and the physical quantity or state it must
+produce. Identify the inputs that determine the result, the invariants
+that must hold and the conditions under which the behavior changes. Trace
+an ordinary case and a boundary case through every affected entry point.
 
-Follow the input through the relevant modules in [deepmd](../../../src/python/deepmd/).
+Find the first decision that can violate an invariant. Correct the
+representation or control flow there. If several callers interpret the
+same fact, give one component responsibility for it. A neighbor search
+supplies candidates. The descriptor determines which contribute. The same
+selection rule applies wherever that descriptor runs.
 
-- `cli/` parses commands. `config/` resolves external syntax and presets
-  using component definitions. `data/` reads, samples and batches frames
-  with their conditions and label availability.
-- `dpmodel/` defines the physics, outputs and NumPy reference. Keep it
-  usable without PyTorch. `execution/` binds PyTorch parameters and buffers
-  and implements derivatives, compilation and kernels. The neighbor search
-  supplies candidates. The descriptor decides which ones contribute.
-- `pretrained/` locates named models. `execution/checkpoint.py` reads a
-  checkpoint and selects its task. `train/` owns objectives, updates and
-  restart. `metrics/` defines errors and effective counts for full
-  validation and `dp test`. `evaluation/` selects labels, evaluates
-  datasets and writes reports.
-- In `infer/`, `api/` adapts user inputs and results, `session/` holds
-  model state and `graph/` prepares inputs and manages replay. `export/`
-  freezes and packages a model. Both workflows share the
-  [archive code](../../../src/python/deepmd/execution/programs/archive.py)
-  for `.pte` and `.pt2`. Keep record inspection independent of training
-  and compilation.
+## Assign responsibility
 
-For a new scalar property, check the [property head](../../../src/python/deepmd/dpmodel/fitting/property_fitting.py)
-for the label, width and reduction. A different readout can reuse the
-features and training loop. A grid density also changes the evaluation
-points. Keep that distinction in the geometry and model.
+In [the Python package](../../../src/python/deepmd/), the CLI parses requests,
+configuration resolves them and data readers establish sample identity,
+axes and label availability. The model defines the physics and NumPy
+reference. Execution binds tensors, evaluates derivatives and selects
+kernels. Training owns updates and restart. Metrics define reductions
+shared by validation and evaluation.
 
-## Decide what to share
+Inference sessions own live model state. Export records the program and
+its inputs. Writers and readers share the format definition. In
+[native code](../../../src/cpp/), the API defines the caller's contract,
+the runtime manages resources and operators implement the computation.
+[Host integrations](../../../src/integrations/) adapt the host's data and
+lifetime rules.
 
-If a change to one physical convention would require two callers to change
-together, define it once and remove the duplicate branches. Keep similar
-calculations separate when their rules evolve independently. Introduce an
-interface only for concrete differences between real consumers. Remove
-redundant state, forwarding and switches first. For equivalent behavior,
-speed, clarity and extensibility, prefer less code in the finished design.
+Name each concept by its meaning. Distinguish a local atom count from
+storage capacity and a task request from the selected weights. Document
+units, axes, ownership and validity where they cross a boundary. Keep
+independent rules separate even when their implementations look alike.
 
-Favor better algorithms, memory layout, batching and parallelism. Prepare
-the execution plan before the hot loop. Let each resource owner decide
-when a change in weights, buffers, topology or stream invalidates reuse.
-Isolate device-specific code where measurements justify it. Preserve the
-numerical contract, including the derivatives the workload requires.
+## Choose the simplest correct implementation
 
-Keep Python adapters in `deepmd.integrations` and host code such as LAMMPS
-in `src/integrations/`. In `src/cpp/`, `api/` exposes the C and C++ interfaces,
-`runtime/` manages programs and resources, and `ops/` groups numerical
-implementations by function. Keep PyTorch-independent implementations in
-`ops/core/` and PyTorch-specific operators and bindings in `ops/torch/`.
-See the [native build guide](../../../doc/development/cmake.md) for targets.
-Use `cpu/` for CPU code, `gpu/nv/` for NVIDIA code and `gpu/shared/` for
-kernels used across GPU vendors. Check the target and registered
-implementation before selecting a kernel. PyTorch uses the `cuda` device
-type for ROCm as well.
+Correctness comes first. Among correct designs, compare the cost of the
+complete operation. Prefer algorithms and layouts that avoid work, batch
+independent calculations and keep transfers and synchronization out of
+repeated steps. Reuse state only while all its dependencies remain valid.
+Every rank must agree before any rank omits a collective operation.
 
-## Complete the change
-
-Repair the underlying representation or control flow. Update callers,
-documentation and tests together. Remove obsolete internal paths even
-when old tests relied on them. Group code by responsibility and keep
-names and abstraction levels consistent. Use formal English for code,
-comments and documentation. Explain current mathematics, dimensions,
-precision and ownership where they affect the result. Omit revision history.
+For comparable performance, prefer fewer decisions and less mutable state.
+Introduce an interface when real callers need different implementations.
+Remove redundant conversions, forwarding and obsolete paths together
+with their callers. Keep a specialization only when its measured benefit
+justifies its maintenance cost.

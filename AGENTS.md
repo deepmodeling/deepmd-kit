@@ -41,11 +41,11 @@ the plugin implementation requires the development steps below.
 Before changing project code, tests or documentation, preparing a pull
 request or reviewing one, read all three standards in full.
 
-1. [Design principles](.agents/skills/design-principles/SKILL.md) — Who owns the behavior and what should be shared?
-1. [Project goals](.agents/skills/project-goals/SKILL.md) — Which user results must hold and which failures matter?
-1. [Empirical research](.agents/skills/empirical-research/SKILL.md) — What evidence distinguishes the alternatives?
+1. [Design principles](.agents/skills/design-principles/SKILL.md) guide decisions about responsibilities, interfaces and tradeoffs.
+1. [Project goals](.agents/skills/project-goals/SKILL.md) define the results users can rely on.
+1. [Empirical research](.agents/skills/empirical-research/SKILL.md) explains how to test a claim and establish its limits.
 
-Apply the checks relevant to the change. Use [CONTRIBUTING.md](CONTRIBUTING.md)
-for setup, testing and submission. Consult the [model](doc/development/create-a-model.md),
+Use [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing and submission.
+Consult the [model](doc/development/create-a-model.md),
 [native build](doc/development/cmake.md) and [CI](doc/development/cicd.md)
 guides as needed.

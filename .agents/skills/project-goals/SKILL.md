@@ -1,62 +1,65 @@
 ---
 name: project-goals
-description: Judge scientific correctness, compatibility, test value and readiness for a DeePMD-kit contribution or review.
+description: Identify the scientific results, data integrity and compatibility that DeePMD-kit users rely on.
 ---
 
 # Project goals
 
-Correctness comes first. Identify the user operation, supported inputs
-and physical result to preserve. Choose the smallest check that would
-fail if the change broke that result.
+## Data and evaluation
 
-## What must survive?
+Each sample retains its source, frame, atom order, element mapping, cell,
+units, conditions and labels through conversion, batching and evaluation.
+Identical coordinates can describe distinct spin or electronic states.
+Missing labels, measured zeros and padding have distinct meanings. A
+change in batch boundaries preserves the selected samples and the totals
+and valid counts used for each reported metric.
 
-- **Data and predictions.** Preserve type and frame order, units, axes,
-  neighbor selection, reductions and required derivatives. Keep samples
-  distinct when conditions differ. In the [NiO training set](../../../examples/datasets/nio/train/0/set.000/),
-  frames 3 and 13 (zero-based) have identical coordinates and cells but
-  different spins and energies. For metrics, split a dataset into unequal
-  batches with missing labels and real zeros. Check valid counts and
-  totals before comparing the reported errors.
-- **Model records.** Evaluate the same `pt_expt` weights with the
-  original code and the current installation in separate environments.
-  Match the [head](../../../src/python/deepmd/execution/checkpoint.py),
-  input conditions and atom order. Compare energies, forces and virials
-  for each input, including vacancies in bounded neighborhoods. Keep
-  model-specific record conventions with the model. Test current `.pt`
-  round trips, fine-tuning with reordered elements and frozen predictions
-  separately. Check portable `.dp` predictions with NumPy alone.
-- **Continuation.** Weights suffice for initialization. To test restart,
-  use a full checkpoint from the current training run. Check
-  [shared weights](../../../src/python/deepmd/execution/bindings/state.py)
-  by identity. Keep task-specific conditions separate. Verify each
-  trainable weight enters the optimizer once, with its own state even
-  when another weight has the same shape. Compare uninterrupted training
-  with the first update after a [restart](../../../src/python/deepmd/train/progress/checkpoint.py).
-  Let each run choose its task and batch. Check that prefetching leaves
-  the next sample unchanged. Compare sample identities, random state,
-  outputs, gradients, learning rate, updated weights, buffers, optimizer
-  and any scaler or moving averages. State which missing records limit
-  reproducibility in older files. See [multi-task cases](../../../tests/python/train/test_multitask.py).
-- **Simulation.** Run the installed client. Check element mapping, units,
-  forces after ghost contributions return to their owners, and reduced
-  energies and virials. Repeat across runs and neighbor rebuilds. Verify
-  buffer lifetime and stream completion when input addresses change.
-  Measure step time and peak memory on affected devices.
+Invalid input fails before it can silently change a prediction or damage
+a source. Publishing a dataset or model preserves the last usable version
+until its replacement is complete and readable by the intended consumer.
 
-## Which tests belong?
+## Predictions and derivatives
 
-Keep a test when removing it would leave a credible failure undetected.
-Extend a case through a public interface where possible. Merge equivalent
-variants and discard checks of incidental structure. Preserve distinct
-failure modes. Never weaken an assertion or skip a failure to obtain a
-passing run.
+For the same model, inputs and requested outputs, supported execution
+paths agree within the accuracy of their precision and physical
+approximations. Energies, forces, virials and tensor outputs obey the
+model's symmetry, periodicity and derivative conventions. Unused storage
+does not affect predictions. Vacant neighbor slots follow the model's
+[saved neighborhood convention](../../../doc/troubleshooting/model-compatibility.md#reproduce-an-earlier-prediction).
+Training through a derivative requires correct gradients with respect
+to the trainable parameters.
 
-## How should a change be reviewed?
+Supported legacy `pt_expt` weights reproduce the original predictions for
+the same entry point, task, atom mapping, neighborhood and conditions.
+Current checkpoints preserve model state across a round trip. Frozen
+models preserve the predictions promised by their export settings.
+Portable `.dp` models support reference evaluation with NumPy without
+importing PyTorch. Public native interfaces retain their documented
+extension points.
 
-Check the integrated diff against its baseline and follow supported callers.
-Prioritize data loss, incorrect results and broken contracts. Examine
-duplication and avoidable costs by their consequences. Lead with verified
-findings in order of impact, giving the location, trigger, effect and
-simplest remedy. Separate existing issues, optional improvements and
-unverified claims. If no actionable defect remains, say so.
+## Training and continuation
+
+A shared parameter has one identity and one optimizer state. Each update
+uses the contributions of every participating rank. A parameter absent
+from the loss remains distinct from one whose gradient is zero.
+
+A full checkpoint restores sampling, random state, model buffers, optimizer,
+schedule and any active scaling or averaging state. With unchanged data,
+settings and process count, restart resumes at the next unconsumed batch,
+including with prefetching. The next update matches uninterrupted training
+under deterministic execution. Otherwise, differences must stay within
+the measured variation of equivalent runs.
+
+Initialization loads compatible weights. [Fine-tuning](../../../doc/train/finetuning.md)
+transfers selected parameters to a target task. Both start with a fresh
+optimizer, schedule and sampling sequence. Reordering elements preserves
+the association between each retained species and its learned parameters.
+
+## Simulation
+
+A client receives outputs in its own atom order and units. Partitioning
+returns ghost contributions to their owners and counts each contribution
+to global observables once. Rebuilding neighbors, reusing a plan or
+replacing a buffer preserves the physical result. Ranks follow a compatible
+communication sequence through retries and recoverable failures. The
+runtime respects the caller's buffer lifetimes and stream ordering.
