@@ -54,8 +54,10 @@ from deepmd.train.prepare.spin import (
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
+from deepmd.train.run import (
+    Trainer,
+)
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
@@ -894,7 +896,7 @@ def test_random_spin_head_initialization(
     resolved = resolve_training(
         config, checkpoint, model_branch="" if multitask else "RANDOM"
     )
-    with closing(get_trainer(*resolved, compute_neighbor_stats=False)) as trainer:
+    with closing(Trainer(*resolved, compute_neighbor_stats=False)) as trainer:
         trained = trainer.tasks["magnetic" if multitask else "Default"].model
         fitting = dict(_learned(trained).fitting_net.named_parameters())
         assert fitting
@@ -1059,11 +1061,11 @@ def test_magnetic_force_is_live_after_finetune(
     monkeypatch.chdir(tmp_path)
     initial = native_spin_training_config(numb_steps=1)
     initial["model"]["spin"]["use_spin"] = [False, False]
-    get_trainer(*resolve_training(initial)).run()
+    Trainer(*resolve_training(initial)).run()
     source = TrainingSource.load(finetune_model="model.ckpt.pt")
     target = native_spin_training_config(numb_steps=1)
     target["training"]["save_ckpt"] = "magnetic/model.ckpt"
-    trainer = get_trainer(*resolve_training(target, source))
+    trainer = Trainer(*resolve_training(target, source))
     try:
         task = trainer.tasks["Default"]
         inputs, _ = trainer.next_batch()

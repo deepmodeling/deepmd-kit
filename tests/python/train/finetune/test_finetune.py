@@ -52,7 +52,6 @@ from deepmd.train.run import (
     Trainer,
 )
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
@@ -176,7 +175,7 @@ class TestEnergyModelDPA1(unittest.TestCase):
         config["training"]["save_ckpt"] = "source/model.ckpt"
         config["model"]["type_map"] = ["O", "H", "B"]
         config["model"]["descriptor"]["exclude_types"] = [[0, 0], [2, 2]]
-        trainer = get_trainer(*resolve_training(config))
+        trainer = Trainer(*resolve_training(config))
         trainer.run()
         reference = predict(trainer.tasks["Default"].model)
         source = TrainingSource.load(finetune_model="source/model.ckpt.pt")
@@ -193,9 +192,7 @@ class TestEnergyModelDPA1(unittest.TestCase):
         for key, names in maps.items():
             config = deepcopy(self.config)
             config["model"]["type_map"] = names
-            tuned = get_trainer(
-                *resolve_training(config, source, use_pretrain_script=True)
-            )
+            tuned = Trainer(*resolve_training(config, source, use_pretrain_script=True))
             self.addCleanup(tuned.close)
             task = tuned.tasks["Default"]
             target = task.model
@@ -243,7 +240,7 @@ class TestEnergyModelDPA1(unittest.TestCase):
         for use_pretrain_script in (True, False):
             with self.subTest(use_pretrain_script=use_pretrain_script):
                 source = TrainingSource.load(init_model=checkpoint)
-                trainer = get_trainer(
+                trainer = Trainer(
                     *resolve_training(
                         deepcopy(config),
                         source,
@@ -273,7 +270,7 @@ class TestFinetuneCLI(unittest.TestCase):
         cls.data_dir = WATER_TRAIN
         source = cls.enterClassContext(tempfile.TemporaryDirectory())
         with chdir(source):
-            trainer = get_trainer(*resolve_training(_make_config(cls.data_dir)))
+            trainer = Trainer(*resolve_training(_make_config(cls.data_dir)))
             trainer.run()
             cls.source_names = _network_parameters(trainer.wrapper)
             cls.checkpoint = os.path.join(source, "model.ckpt.pt")
@@ -373,7 +370,7 @@ class TestFinetuneCLI(unittest.TestCase):
 
         def finetune(checkpoint: str) -> Trainer:
             source = TrainingSource.load(finetune_model=checkpoint)
-            trainer = get_trainer(
+            trainer = Trainer(
                 *resolve_training(deepcopy(config), source, use_pretrain_script=True)
             )
             self.addCleanup(trainer.close)
@@ -443,7 +440,7 @@ def test_finetune_new_element_statistics() -> None:
     config["model"]["preset_out_bias"] = {"energy": [1.0, -2.0, -7.0]}
     for task in config["model"]["model_dict"].values():
         task["fitting_net"]["vacuum_ref"] = True
-    with closing(get_trainer(*resolve_training(config, source))) as trainer:
+    with closing(Trainer(*resolve_training(config, source))) as trainer:
         for key, expected in (("model_1", [4, 3, -7]), ("model_2", [1, -2, -7])):
             model = trainer.tasks[key].model
             assert model.get_out_bias().flatten().tolist() == expected
@@ -461,7 +458,7 @@ def test_explicit_bridge_case_codes() -> None:
     explicit = expand_bridging_method(deepcopy(branch))
     explicit["models"].reverse()
     config["model"] = {"model_dict": {"model_1": explicit, "model_2": branch}}
-    with closing(get_trainer(*resolve_training(deepcopy(config)))) as trainer:
+    with closing(Trainer(*resolve_training(deepcopy(config)))) as trainer:
         codes = [
             task.model.get_fitting_net().case_embd.tolist()
             for task in trainer.tasks.values()
@@ -472,7 +469,7 @@ def test_explicit_bridge_case_codes() -> None:
     with pytest.raises(
         ValueError, match=r"fitting_net\.dim_case_embd.*model_1.*2.*model_2.*3"
     ):
-        get_trainer(*resolve_training(config))
+        Trainer(*resolve_training(config))
 
 
 class TestFinetuneComposition(unittest.TestCase):
@@ -486,7 +483,7 @@ class TestFinetuneComposition(unittest.TestCase):
         """Train one source and initialize a target with the requested composition."""
         initial = _make_config(self.data_dir, original)
         initial["training"]["save_ckpt"] = "source/model.ckpt"
-        trainer = get_trainer(*resolve_training(initial))
+        trainer = Trainer(*resolve_training(initial))
         trainer.run()
         source = TrainingSource.load(finetune_model="source/model.ckpt.pt")
         inputs = _make_config(self.data_dir, target)
@@ -495,7 +492,7 @@ class TestFinetuneComposition(unittest.TestCase):
             source.model_state["model.Default.atomic_model.out_bias"].fill_(7.0)
             inputs["loss"].update(start_pref_e=0.0, limit_pref_e=0.0)
         config, bindings = resolve_training(inputs, source, model_branch=branch)
-        tuned = get_trainer(config, bindings)
+        tuned = Trainer(config, bindings)
         self.addCleanup(tuned.close)
         _check_transfer(
             tuned.wrapper,
@@ -756,7 +753,7 @@ class TestFinetuneComposition(unittest.TestCase):
                     model_params=state.model_params,
                     model_state=state.state_dict(),
                 )
-                trainer = get_trainer(*resolve_training(deepcopy(config), source))
+                trainer = Trainer(*resolve_training(deepcopy(config), source))
                 self.addCleanup(trainer.close)
                 left, right = (
                     task.model.atomic_model.long_range
@@ -835,7 +832,7 @@ class TestFinetuneComposition(unittest.TestCase):
             task["long_range"] = "charges"
             task["finetune_head"] = head
             task["fitting_net"] = {**params["fitting_net"], "default_fparam": [value]}
-        with closing(get_trainer(*resolve_training(config, source))) as trainer:
+        with closing(Trainer(*resolve_training(config, source))) as trainer:
             left, right = (task.model.atomic_model for task in trainer.tasks.values())
             self.assertIs(
                 left.long_range.kernel.log_alpha, right.long_range.kernel.log_alpha
@@ -876,7 +873,7 @@ class TestFinetuneComposition(unittest.TestCase):
             return clamp
 
         # Fresh training with a frozen descriptor freezes branch-local contacts.
-        initial = get_trainer(*resolve_training(deepcopy(config)))
+        initial = Trainer(*resolve_training(deepcopy(config)))
         self.addCleanup(initial.close)
         desc_before = {
             name: param.detach().clone()
@@ -905,7 +902,7 @@ class TestFinetuneComposition(unittest.TestCase):
         initial.save_checkpoint(2)
 
         # Restart with the recorded freeze policy keeps contacts frozen.
-        recorded = get_trainer(
+        recorded = Trainer(
             *resolve_training(
                 deepcopy(config), TrainingSource.load(restart_model="model.ckpt-2.pt")
             )
@@ -921,7 +918,7 @@ class TestFinetuneComposition(unittest.TestCase):
         saved = torch.load("model.ckpt-2.pt", map_location="cpu", weights_only=True)
         saved["model"]["_extra_state"]["train_infos"].pop("freeze_descriptor_contacts")
         torch.save(saved, "legacy_contacts.pt")
-        legacy = get_trainer(
+        legacy = Trainer(
             *resolve_training(
                 deepcopy(config),
                 TrainingSource.load(restart_model="legacy_contacts.pt"),

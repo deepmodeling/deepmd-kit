@@ -21,8 +21,10 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.bindings.models import (
     NativeSpinEnergyModel,
 )
+from deepmd.train.run import (
+    Trainer,
+)
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
@@ -81,7 +83,7 @@ def test_magnetic_force_training(
             limit_pref_fm=1.0,
         )
     config = resolve_training(config)[0]
-    with closing(get_trainer(config)) as trainer:
+    with closing(Trainer(config)) as trainer:
         task = trainer.tasks[DEFAULT_TASK_KEY]
         model = task.model
         assert isinstance(model, NativeSpinEnergyModel)

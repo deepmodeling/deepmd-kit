@@ -54,7 +54,6 @@ from deepmd.train.run import (
     Trainer,
 )
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
@@ -163,7 +162,7 @@ class MultiTaskTrainTest:
         os.chdir(workdir.name)
         try:
             cls.config, bindings = resolve_training(config)
-            trainer = get_trainer(deepcopy(cls.config), bindings)
+            trainer = Trainer(deepcopy(cls.config), bindings)
             trainer.run()
             cls.models = trainer.wrapper.model
             cls.addClassCleanup(delattr, cls, "models")
@@ -181,7 +180,7 @@ class MultiTaskTrainTest:
         config = deepcopy(self.config)
         config["training"].update(numb_steps=3, save_freq=3)
         source = TrainingSource.load(restart_model=self.checkpoint)
-        resumed = get_trainer(*resolve_training(config, source))
+        resumed = Trainer(*resolve_training(config, source))
         assert resumed.start_step == 2
         first, second = (resumed.tasks[key].model for key in ("model_1", "model_2"))
         for key, task in resumed.tasks.items():
@@ -235,9 +234,7 @@ class MultiTaskTrainTest:
         for task in ("model_2", "model_3"):
             branches[task]["finetune_head"] = "model_2"
         source = TrainingSource.load(finetune_model=self.checkpoint)
-        trainer = get_trainer(
-            *resolve_training(config, source, use_pretrain_script=True)
-        )
+        trainer = Trainer(*resolve_training(config, source, use_pretrain_script=True))
 
         # Only the resumed head inherits its output calibration. The random
         # readout uses the first pretrained descriptor without fitting weights.
@@ -287,7 +284,7 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
         branches["model_1"]["fitting_net"].update(
             neuron=[16, 16, 16], trainable=[False, True, False, True]
         )
-        get_trainer(*resolve_training(deepcopy(config))).run()
+        Trainer(*resolve_training(deepcopy(config))).run()
 
         state = torch.load("model.ckpt.pt", map_location="cpu", weights_only=True)
         state.pop("optimizer_parameters")
@@ -297,7 +294,7 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
         # Expanded checkpoints without link metadata rely on the original
         # component references to reconstruct the shared parameter identities.
         source = TrainingSource.load(init_model="without_parameter_names_and_links.pt")
-        initialized = get_trainer(
+        initialized = Trainer(
             *resolve_training(deepcopy(config), source, use_pretrain_script=True)
         )
         self.addCleanup(initialized.close)
@@ -318,12 +315,12 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
         )
         for path in ("model.ckpt.pt", "without_parameter_names_and_links.pt"):
             source = TrainingSource.load(restart_model=path)
-            resumed = get_trainer(*resolve_training(deepcopy(config), source))
+            resumed = Trainer(*resolve_training(deepcopy(config), source))
             self.assertEqual(resumed.start_step, 1)
             resumed.close()
             for changed in (frozen, rebound):
                 with self.assertRaisesRegex(ValueError, "optimizer parameter"):
-                    get_trainer(*resolve_training(deepcopy(changed), source))
+                    Trainer(*resolve_training(deepcopy(changed), source))
 
     def test_multitask_finetune_model_params(self) -> None:
         """Pretrained settings may replace the cutoff but preserve trainability."""
@@ -398,7 +395,7 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
             },
         }
         single_config, _ = resolve_training(single_config)
-        trainer_st = get_trainer(single_config)
+        trainer_st = Trainer(single_config)
         trainer_st.run()
         ref_model = trainer_st.tasks["Default"].model
         finetune_config["model"]["model_dict"]["model_1"]["finetune_head"] = "Default"
@@ -410,7 +407,7 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
         # The single-task source owns the zero code. A new task sharing its
         # fitting network must use a different code.
         shared_config["training"]["save_ckpt"] = "shared.ckpt"
-        shared = get_trainer(deepcopy(shared_config), bindings)
+        shared = Trainer(deepcopy(shared_config), bindings)
         inherited = shared.tasks["model_1"].model.get_fitting_net()
         fresh = shared.tasks["model_2"].model.get_fitting_net()
         for name, parameter in inherited.nets.named_parameters():
@@ -425,7 +422,7 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
 
         shared.run()
         restart = TrainingSource.load(restart_model="shared.ckpt-1.pt")
-        restarted = get_trainer(*resolve_training(shared_config, restart))
+        restarted = Trainer(*resolve_training(shared_config, restart))
         self.addCleanup(restarted.close)
         for key, task in shared.tasks.items():
             torch.testing.assert_close(
@@ -439,7 +436,7 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
         finetune_config["training"]["save_ckpt"] = "independent.ckpt"
         for model in finetune_config["model"]["model_dict"].values():
             model["fitting_net"] = deepcopy(fitting)
-        trainer_ft = get_trainer(
+        trainer_ft = Trainer(
             *resolve_training(finetune_config, source, use_pretrain_script=True)
         )
         independent = trainer_ft.tasks["model_2"].model.get_fitting_net()
@@ -588,7 +585,7 @@ def test_steps_and_prob_follow_epoch_targets(
     del script["training"]["numb_steps"]
     del script["training"]["model_prob"]
     script["training"]["num_epoch_dict"] = {"model_1": 1.0, "model_2": 3.0}
-    trainer = get_trainer(*resolve_training(script))
+    trainer = Trainer(*resolve_training(script))
     assert trainer.num_steps == 4 * nframes
     np.testing.assert_allclose(
         [task.probability for task in trainer.tasks.values()], [0.25, 0.75]
@@ -733,7 +730,7 @@ def test_task_gradients(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         fitting.update(seed=index + 1, numb_fparam=2, numb_aparam=3)
 
     config, bindings = resolve_training(config)
-    multi = get_trainer(deepcopy(config), bindings)
+    multi = Trainer(deepcopy(config), bindings)
     first, second = (task.model.get_descriptor() for task in multi.tasks.values())
     for name, parameter in first.named_parameters():
         assert second.get_parameter(name) is parameter
@@ -759,7 +756,7 @@ def test_task_gradients(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
                 "seed": 10,
             },
         }
-        single = get_trainer(*resolve_training(single_config))
+        single = Trainer(*resolve_training(single_config))
         single.tasks["Default"].model.load_state_dict(
             multi.tasks[key].model.state_dict()
         )
@@ -801,7 +798,7 @@ def test_shared_statistics_use_the_pooled_floor(
             data[split].update(systems=[path], batch_size=1)
     config, bindings = resolve_training(config)
     config["model"]["model_dict"]["model_2"]["descriptor"]["exclude_types"] = [[0, 1]]
-    trainer = get_trainer(config, bindings)
+    trainer = Trainer(config, bindings)
     first, second = (task.model.get_descriptor() for task in trainer.tasks.values())
     assert first.envelope_mass is second.envelope_mass
     assert not torch.equal(first.stddev, second.stddev)
@@ -873,7 +870,7 @@ def test_shared_periodic_potential(
     source = TrainingSource.load(init_model="weights.pt")
     target, bindings = resolve_training(script, source)
     target["model"]["model_dict"]["model_2"]["descriptor"]["exclude_types"] = [[0, 1]]
-    trainer = get_trainer(target, bindings)
+    trainer = Trainer(target, bindings)
     second.reinit_exclude([(0, 1)])
     losses = []
     for key, weight in (("model_1", 0.4), ("model_2", 0.6)):
@@ -939,11 +936,11 @@ def test_shared_potential_restart(
         task.pop("validation_data")
         task["training_data"] = {"systems": str(path), "batch_size": "mix:7"}
 
-    trainer = get_trainer(*resolve_training(deepcopy(config)))
+    trainer = Trainer(*resolve_training(deepcopy(config)))
     records = _record_training(trainer)
     assert [key for key, *_ in records] == ["model_1", "model_2"]
     restart = TrainingSource.load(restart_model="model.ckpt-1.pt")
-    resumed = get_trainer(*resolve_training(config, restart))
+    resumed = Trainer(*resolve_training(config, restart))
     _assert_records_equal(records[1:], _record_training(resumed))
     for run in (trainer, resumed):
         energy, curvature = (task.model for task in run.tasks.values())
@@ -1022,7 +1019,7 @@ def test_task_statistics_and_case_codes(
         _generate_random_data_dir(
             key, [0, 0, 1, 1, 1, 1], frames, seed, nfparam=0 if key == "default" else 2
         )
-    trainer = get_trainer(*resolve_training(_shared_config(probabilities)))
+    trainer = Trainer(*resolve_training(_shared_config(probabilities)))
 
     arrays = []
     heads = []
@@ -1236,7 +1233,7 @@ def test_finetune_shared_owner_and_restart(
         for order in (("head_0", "B"), ("B", "head_0")):
             stat_dirs = [tmp_path / f"stat_{order[0]}_{key}" for key in order]
             cfg = make_cfg(order, type_map=["H", "O", "C"], stat_dirs=stat_dirs)
-            pair = get_trainer(*resolve_training(cfg, source, use_pretrain_script=True))
+            pair = Trainer(*resolve_training(cfg, source, use_pretrain_script=True))
             try:
                 assert list(pair.tasks) == list(order)
                 assert_desc_owner(pair, order, order[0], stat_dirs)
@@ -1250,7 +1247,7 @@ def test_finetune_shared_owner_and_restart(
         source,
         use_pretrain_script=True,
     )
-    trainer = get_trainer(deepcopy(resolved), bindings)
+    trainer = Trainer(deepcopy(resolved), bindings)
     try:
         assert list(trainer.tasks) == ["A", "B"]
         assert_desc_owner(trainer, ("A", "B"), "B", ab_stats)
@@ -1325,7 +1322,7 @@ def test_finetune_shared_owner_and_restart(
         workdir = tmp_path / f"restart_{label}"
         workdir.mkdir()
         monkeypatch.chdir(workdir)
-        resumed = get_trainer(
+        resumed = Trainer(
             *resolve_training(
                 deepcopy(expanded), TrainingSource.load(restart_model=str(path))
             )

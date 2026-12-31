@@ -70,7 +70,6 @@ from deepmd.train.tasks import (
     training_readers,
 )
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
@@ -91,7 +90,7 @@ pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 def _resume(config: dict, checkpoint: str | Path) -> Trainer:
     """Resolve a fresh input for each restart of the same training experiment."""
     source = TrainingSource.load(restart_model=str(checkpoint))
-    return get_trainer(*resolve_training(deepcopy(config), source))
+    return Trainer(*resolve_training(deepcopy(config), source))
 
 
 @pytest.mark.parametrize(
@@ -146,7 +145,7 @@ def test_restart_matches_uninterrupted_training(
                 },
             ]
     sampling_rng.seed(19)
-    uninterrupted = get_trainer(deepcopy(config))
+    uninterrupted = Trainer(deepcopy(config))
     if mode in {"ragged", "hessian"}:
         sources = training_readers(uninterrupted.tasks)
         assert sources["first"]._reader.ragged_batches == (mode == "ragged")
@@ -191,7 +190,7 @@ def test_restart_frozen_descriptor(
     config["model"]["descriptor"] = {**descriptor_dpa3, "trainable": False, "seed": 1}
     config["training"].update(numb_steps=3, save_freq=1)
     config = normalize(config)
-    get_trainer(deepcopy(config)).run()
+    Trainer(deepcopy(config)).run()
     first = torch.load("model.ckpt-1.pt", weights_only=True)
     second = torch.load("model.ckpt-2.pt", weights_only=True)
     slots = first["optimizer_parameters"]
@@ -260,7 +259,7 @@ def test_restart_preserves_spin_elements(
     tasks["second"]["type_map"] = ["O", "H"]
     config["training"].update(numb_steps=1, save_freq=1)
     config = normalize(config, multi_task=True)
-    get_trainer(deepcopy(config)).run()
+    Trainer(deepcopy(config)).run()
     checkpoint = str(tmp_path / "model.ckpt-1.pt")
 
     tasks = config["model"]["model_dict"]
@@ -296,7 +295,7 @@ def test_hessian_precision_on_restart(
         enable_amp="fp16:0.5", enable_tf32=True, numb_steps=2, save_freq=1
     )
     caplog.set_level("INFO", logger="deepmd.train")
-    get_trainer(deepcopy(config)).run()
+    Trainer(deepcopy(config)).run()
     (notice,) = [m for m in caplog.messages if "Hessian supervision" in m]
     assert "AMP autocast" in notice and "TF32" in notice
     assert "first" in notice and "second" not in notice
@@ -361,7 +360,7 @@ def test_best_validation_checkpoint_resumes_training(
         assert update
         return records, update
 
-    expected, update = resume_point(get_trainer(deepcopy(config)))
+    expected, update = resume_point(Trainer(deepcopy(config)))
     if not explicit_best_dir:
         retained = {p: p.read_bytes() for p in directory.glob("*.pt")}
         assert any(p.name.startswith("best_ema") for p in retained)
@@ -369,7 +368,7 @@ def test_best_validation_checkpoint_resumes_training(
         other["training"]["save_ckpt"] = "second.ckpt"
         for save_best in (True, False):
             other["validating"]["save_best"] = save_best
-            get_trainer(deepcopy(other)).close()
+            Trainer(deepcopy(other)).close()
             assert all(p.read_bytes() == contents for p, contents in retained.items())
     (checkpoint,) = directory.glob("best.ckpt.*-3.t-*.pt")
     restarted = _resume(config, checkpoint)
@@ -393,7 +392,7 @@ def test_progress_omission_during_restart_init_and_finetune(
     config["training"].update(
         numb_steps=3, save_freq=3, enable_ema=True, reset_data_progress=True
     )
-    trainer = get_trainer(deepcopy(config))
+    trainer = Trainer(deepcopy(config))
     assert trainer.start_step == 0
     trainer.run()
     checkpoint = tmp_path / "model.ckpt-3.pt"
@@ -428,7 +427,7 @@ def test_progress_omission_during_restart_init_and_finetune(
     state[DATA_PROGRESS_CHECKPOINT_KEY] = {"version": -1}
     torch.save(state, checkpoint)
     config["training"]["save_ckpt"] = "fresh/model.ckpt"
-    fresh = get_trainer(
+    fresh = Trainer(
         *resolve_training(
             deepcopy(config), TrainingSource.load(init_model=str(checkpoint))
         )
@@ -437,7 +436,7 @@ def test_progress_omission_during_restart_init_and_finetune(
     fresh.close()
 
     source = TrainingSource.load(finetune_model=str(checkpoint))
-    tuned = get_trainer(*resolve_training(config, source))
+    tuned = Trainer(*resolve_training(config, source))
     assert tuned.start_step == 0
     tuned.close()
     assert "training.reset_data_progress is true" not in caplog.text
@@ -468,11 +467,11 @@ def test_relocated_restart_can_reset_only_data_progress(
     config["training"].update(numb_steps=3, save_freq=3, enable_ema=True)
     # The configured seed isolates every data format from the caller's RNG.
     sampling_rng.seed(1)
-    probe = get_trainer(deepcopy(config))
+    probe = Trainer(deepcopy(config))
     first = collect_training_data_progress(training_readers(probe.tasks))
     probe.close()
     sampling_rng.seed(999)
-    original = get_trainer(deepcopy(config))
+    original = Trainer(deepcopy(config))
     assert collect_training_data_progress(training_readers(original.tasks)) == first
     original.run()
     checkpoint = tmp_path / "model.ckpt-3.pt"
@@ -554,7 +553,7 @@ def test_changed_world_size_preserves_optimizer_without_progress(
     _write_directory(path)
     config = _config(path, mode="directory", multitask=False)
     config["training"].update(numb_steps=3, save_freq=3)
-    original = get_trainer(deepcopy(config))
+    original = Trainer(deepcopy(config))
     original.run()
     checkpoint = tmp_path / "model.ckpt-3.pt"
     state = torch.load(checkpoint, weights_only=True)
@@ -576,7 +575,7 @@ def test_changed_world_size_preserves_optimizer_without_progress(
     sampling_rng.seed(9876)
     source = TrainingSource.load(restart_model=str(changed_path))
     initial_slots = deepcopy(source.progress.optimizer["state"])
-    changed = get_trainer(*resolve_training(deepcopy(config), source))
+    changed = Trainer(*resolve_training(deepcopy(config), source))
     assert "world size changed from 2 to 1" in caplog.text
     assert "Rank-local cursors cannot be remapped" in caplog.text
     assert changed.start_step == 3
@@ -619,7 +618,7 @@ def test_ddp_warmup_preserves_training_progress(
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "data"
     _write_directory(path)
-    trainer = get_trainer(_config(path, mode="directory"))
+    trainer = Trainer(_config(path, mode="directory"))
     before = collect_training_data_progress(training_readers(trainer.tasks))
 
     clamp = ContactClamp(["O"], support=1)
@@ -681,7 +680,7 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
         "validation_freq": 2,
         "save_best": save_best,
     }
-    trainer = get_trainer(config)
+    trainer = Trainer(config)
     before = collect_training_data_progress(training_readers(trainer.tasks))
     evaluations = []
 
@@ -827,7 +826,7 @@ def test_restart_validates_padded_frames(
         "save_best": True,
         "max_best_ckpt": 1,
     }
-    get_trainer(deepcopy(config)).run()
+    Trainer(deepcopy(config)).run()
     log = Path("val.log")
     initial_rows = {
         int(parts[0]): parts
@@ -901,7 +900,7 @@ def test_restart_preserves_best_directory(
         "save_best": True,
         "max_best_ckpt": 1,
     }
-    get_trainer(deepcopy(config)).run()
+    Trainer(deepcopy(config)).run()
     (best,) = directory.glob("best.ckpt.*-3.t-*.pt")
     saved = best.read_bytes()
     training["numb_steps"] = 6 if nested else 4

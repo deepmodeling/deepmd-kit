@@ -18,8 +18,10 @@ from deepmd.config.branches import (
 from deepmd.execution.bindings.models import (
     LinearEnergyModel,
 )
+from deepmd.train.run import (
+    Trainer,
+)
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
@@ -48,7 +50,7 @@ def test_training_records_shortest_contacts(
     config = resolve_training(config)[0]
 
     monkeypatch.chdir(tmp_path)
-    with closing(get_trainer(config)) as trainer:
+    with closing(Trainer(config)) as trainer:
         task = trainer.tasks[DEFAULT_TASK_KEY]
         model = task.model
         assert type(model) is LinearEnergyModel

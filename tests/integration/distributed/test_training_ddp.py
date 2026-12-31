@@ -33,9 +33,10 @@ from deepmd.train.progress.checkpoint import (
 from deepmd.train.run import (
     Trainer,
 )
-from deepmd.train.workflow import (
+from deepmd.train.tasks import (
     TrainingBindings,
-    get_trainer,
+)
+from deepmd.train.workflow import (
     resolve_training,
 )
 
@@ -85,7 +86,7 @@ def data(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, str]:
 def _trainer(
     config: dict, source: TrainingSource | None = None, branch: str = ""
 ) -> Trainer:
-    trainer = get_trainer(*resolve_training(config, source, model_branch=branch))
+    trainer = Trainer(*resolve_training(config, source, model_branch=branch))
     assert next(trainer._unwrapped.parameters()).device == DEVICE
     return trainer
 
@@ -509,7 +510,7 @@ def _check_positional_restart(config: dict[str, Any], checkpoint: str) -> None:
         for index, name in enumerate(names)
         if name in saved["state"]
     }
-    resumed = get_trainer(config, TrainingBindings(source=source))
+    resumed = Trainer(config, TrainingBindings(source=source))
     try:
         for index, parameter in enumerate(resumed.wrapper.parameters()):
             if index not in saved["state"]:
@@ -601,7 +602,7 @@ def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
     config = _make_config(*data, numb_steps=3)
     config["training"].update(zero_stage=stage, gradient_max_norm=5.0, save_freq=2)
     config = resolve_training(config)[0]
-    trainer = get_trainer(deepcopy(config))
+    trainer = Trainer(deepcopy(config))
     assert next(trainer.wrapper.parameters()).device == DEVICE
     steps = []
 
@@ -619,7 +620,7 @@ def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
     if stage == 2:
         _check_positional_restart(deepcopy(config), checkpoint)
     source = TrainingSource.load(restart_model=checkpoint)
-    resumed = get_trainer(config, TrainingBindings(source=source))
+    resumed = Trainer(config, TrainingBindings(source=source))
     assert resumed.start_step == 2
     assert resumed.scheduler.get_last_lr()[0] == learning_rate
     torch.testing.assert_close(_local_weights(resumed), trained, rtol=0, atol=0)
@@ -685,7 +686,7 @@ def _worker_fsdp2_fp16_overflow(
         return resolve_training(config)[0]
 
     config = make_config()
-    trainer = get_trainer(deepcopy(config))
+    trainer = Trainer(deepcopy(config))
     resumed = None
     try:
         trainer.on_train_begin()
@@ -749,7 +750,7 @@ def _worker_fsdp2_fp16_overflow(
 
         # Restarting from the step-0 overflow checkpoint must match step 1.
         source = TrainingSource.load(restart_model="model.ckpt-1.pt")
-        resumed = get_trainer(deepcopy(config), TrainingBindings(source=source))
+        resumed = Trainer(deepcopy(config), TrainingBindings(source=source))
         resumed.on_train_begin()
         assert resumed.start_step == 1
         assert resumed.scheduler.last_epoch == 0
@@ -816,7 +817,7 @@ def _worker_zero_stage_muon(rank: int, data: Path) -> dict:
     config["training"].pop("validation_data")
     config["optimizer"] = {"type": "HybridMuon"}
     config = resolve_training(config)[0]
-    trainer = get_trainer(deepcopy(config))
+    trainer = Trainer(deepcopy(config))
     assert next(trainer.wrapper.parameters()).device == DEVICE
     trainer.on_train_begin()
     if DEVICE.type == "cuda":
@@ -834,7 +835,7 @@ def _worker_zero_stage_muon(rank: int, data: Path) -> dict:
     dist.barrier()
     path = "model.ckpt-1.pt"
     source = TrainingSource.load(restart_model=path)
-    resumed = get_trainer(config, TrainingBindings(source=source))
+    resumed = Trainer(config, TrainingBindings(source=source))
     if prefetched is not None:
         fresh = resumed.next_batch()
         torch.testing.assert_close(
@@ -921,7 +922,7 @@ def _worker_zero_stage_muon_split_clock(rank: int, data: tuple[str, str]) -> dic
         return resolve_training(config)[0]
 
     # Phase 1: force-only training leaves the fitting output bias without a gradient.
-    phase1 = get_trainer(make_config(2, with_energy=False))
+    phase1 = Trainer(make_config(2, with_energy=False))
     phase1.run()
     phase1.close()
     dist.barrier()
@@ -943,9 +944,7 @@ def _worker_zero_stage_muon_split_clock(rank: int, data: tuple[str, str]) -> dic
     # Phase 2: enabling energy activates the delayed bias on rank 0 while rank 1's
     # Adam parameters stay on the shared group clock across two updates.
     source2 = TrainingSource.load(restart_model="model.ckpt-2.pt")
-    phase2 = get_trainer(
-        make_config(5, with_energy=True), TrainingBindings(source=source2)
-    )
+    phase2 = Trainer(make_config(5, with_energy=True), TrainingBindings(source=source2))
     phase2.on_train_begin()
     phase2.train_step(phase2.tasks["Default"], 2)
     phase2.train_step(phase2.tasks["Default"], 3)
@@ -986,7 +985,7 @@ def _worker_zero_stage_muon_split_clock(rank: int, data: tuple[str, str]) -> dic
 
     # Phase 3: restarting from ckpt-4 must match uninterrupted continuation on step 5.
     source4 = TrainingSource.load(restart_model="model.ckpt-4.pt")
-    resumed = get_trainer(
+    resumed = Trainer(
         make_config(5, with_energy=True), TrainingBindings(source=source4)
     )
     resumed.on_train_begin()

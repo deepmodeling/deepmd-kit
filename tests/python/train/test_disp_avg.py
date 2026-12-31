@@ -116,12 +116,12 @@ def test_display_matches_optimization_metrics(
     validation: bool,
 ) -> None:
     """Unequal task counts, unseen tasks and window resets preserve batch order."""
-    from deepmd.train.workflow import (
-        get_trainer,
+    from deepmd.train.run import (
+        Trainer,
     )
 
     monkeypatch.chdir(tmp_path)
-    trainer = get_trainer(_config(multi_task, validation, disp_avg))
+    trainer = Trainer(_config(multi_task, validation, disp_avg))
     forward = trainer.wrapper.forward
     observations: list[tuple[str, dict[str, float]]] = []
 
@@ -199,8 +199,10 @@ def test_restart_between_displays(
     from deepmd.train.progress.checkpoint import (
         TrainingSource,
     )
+    from deepmd.train.run import (
+        Trainer,
+    )
     from deepmd.train.workflow import (
-        get_trainer,
         resolve_training,
     )
 
@@ -208,7 +210,7 @@ def test_restart_between_displays(
     # Seed 2 selects a, a, b. The first display closes its own interval.
     config = _config(multi_task=True, validation=True, disp_avg=True)
     config["training"].update(numb_steps=3, save_freq=2, seed=2)
-    initial = get_trainer(deepcopy(config))
+    initial = Trainer(deepcopy(config))
     initial.run()
     curve = tmp_path / "lcurve.out"
     lines = curve.read_text().splitlines(keepends=True)
@@ -224,7 +226,7 @@ def test_restart_between_displays(
     for checkpoint in ("model.ckpt-2.pt", "without_pending_metrics.pt"):
         curve.write_text("".join(lines[:-1]))
         source = TrainingSource.load(restart_model=checkpoint)
-        resumed = get_trainer(*resolve_training(deepcopy(config), source))
+        resumed = Trainer(*resolve_training(deepcopy(config), source))
         assert resumed.start_step == 2
         resumed.run()
         rows = [

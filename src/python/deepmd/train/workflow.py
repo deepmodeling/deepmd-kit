@@ -53,10 +53,6 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from deepmd.train.run import (
-        Trainer,
-    )
-
 log = logging.getLogger(__name__)
 
 
@@ -161,20 +157,6 @@ def _training_process_group() -> Iterator[None]:
         dist.destroy_process_group()
 
 
-def get_trainer(
-    config: dict[str, Any],
-    bindings: TrainingBindings = TrainingBindings(),
-    *,
-    compute_neighbor_stats: bool = True,
-) -> Trainer:
-    """Bind a resolved input, recording measured selections in its configuration."""
-    from deepmd.train.run import (
-        Trainer,
-    )
-
-    return Trainer(config, bindings, compute_neighbor_stats=compute_neighbor_stats)
-
-
 def train(
     input_file: str,
     init_model: str | None = None,
@@ -273,7 +255,11 @@ def train_from_config(
     log_training_summary()
 
     with _training_process_group():
-        trainer = get_trainer(
+        from deepmd.train.run import (
+            Trainer,
+        )
+
+        trainer = Trainer(
             config,
             replace(bindings, input_file=input_file, output=output),
             compute_neighbor_stats=not skip_neighbor_stat,

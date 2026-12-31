@@ -34,11 +34,13 @@ from deepmd.train.loss import (
     EnergyLoss,
     PropertyLoss,
 )
+from deepmd.train.run import (
+    Trainer,
+)
 from deepmd.train.tasks import (
     get_additional_data_requirement,
 )
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
@@ -56,13 +58,13 @@ def test_training_outputs_protect_statistics(training_config: dict) -> None:
     training = training_config["training"]
     training.update(stat_file=str(path), stat_file_mode="read", numb_steps=1)
     with pytest.raises(FileNotFoundError, match="read mode"):
-        get_trainer(training_config)
+        Trainer(training_config)
     training["stat_file_mode"] = "update"
-    get_trainer(training_config).run()
+    Trainer(training_config).run()
     stored = path.read_bytes()
     training.update(stat_file_mode="read", disp_file=str(path))
     with pytest.raises(ValueError, match="conflicts with input"):
-        get_trainer(training_config)
+        Trainer(training_config)
     assert path.read_bytes() == stored
 
 
@@ -92,7 +94,7 @@ def test_checkpoint_directory_preserves_input_sets(training_config: dict) -> Non
     for path in (directory, directory / ".." / "checkpoints"):
         training["save_dir"] = str(path)
         with pytest.raises(ValueError, match="conflicts with input"):
-            get_trainer(training_config)
+            Trainer(training_config)
         assert not directory.exists()
 
     label = system / "set.001" / "energy.npy"
@@ -100,7 +102,7 @@ def test_checkpoint_directory_preserves_input_sets(training_config: dict) -> Non
     alias.hardlink_to(label)
     training.update(save_dir="work", disp_file="work/../labels")
     with pytest.raises(ValueError, match="conflicts with input"):
-        get_trainer(training_config)
+        Trainer(training_config)
     assert not Path("work").exists()
 
 
@@ -115,7 +117,7 @@ def test_input_link_protects_an_intermediate_checkpoint(training_config: dict) -
     force.symlink_to(checkpoint)
     training.update(numb_steps=2, save_freq=1, save_ckpt="net")
     with pytest.raises(ValueError, match="conflicts with a checkpoint"):
-        get_trainer(training_config)
+        Trainer(training_config)
     assert force.samefile(original)
 
 
@@ -128,7 +130,7 @@ def test_property_cannot_replace_a_model_input(training_config: dict) -> None:
     }
     training_config["loss"] = {"type": "property"}
     with pytest.raises(ValueError, match="label 'fparam' conflicts"):
-        get_trainer(*resolve_training(training_config))
+        Trainer(*resolve_training(training_config))
 
 
 @pytest.mark.parametrize("default", [None, [0.0, 1.0]])

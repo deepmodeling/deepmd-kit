@@ -26,11 +26,11 @@ from deepmd.train.progress.sampling import (
     task_rng_rank_state,
     validate_task_rng_checkpoint,
 )
+from deepmd.train.run import (
+    Trainer,
+)
 from deepmd.train.tasks import (
     TrainingTask,
-)
-from deepmd.train.workflow import (
-    get_trainer,
 )
 
 from ...cases.training.restart import (
@@ -186,7 +186,7 @@ def test_explicit_task_sampling_requires_multiple_models(
         config["loss_dict"].pop("second")
     config["training"]["task_sampling"] = sampling
     with pytest.raises((ValueError, RuntimeError), match="at least two tasks"):
-        get_trainer(deepcopy(config))
+        Trainer(deepcopy(config))
 
 
 @pytest.mark.parametrize("missing_rank", [0, 1])
@@ -224,7 +224,7 @@ def test_task_sampling_does_not_change_within_task_batches(
         ("synchronized", 17),
         ("independent", 17),
     ):
-        trainer = get_trainer(_config(path, mode=mode, task_sampling=sampling))
+        trainer = Trainer(_config(path, mode=mode, task_sampling=sampling))
         batches = []
         try:
             for _ in range(5):

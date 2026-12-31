@@ -33,11 +33,8 @@ from deepmd.train.run import (
     TrainStepResult,
 )
 from deepmd.train.tasks import (
-    training_readers,
-)
-from deepmd.train.workflow import (
     TrainingBindings,
-    get_trainer,
+    training_readers,
 )
 
 from ...cases.training.restart import (
@@ -64,7 +61,7 @@ def _check_task_draws(config: dict, sampling: str) -> None:
     script["training"].update(
         seed=None, model_prob={"first": probability, "second": 1 - probability}
     )
-    trainer = get_trainer(script)
+    trainer = Trainer(script)
     try:
         choices = [trainer.select_task().key for _ in range(10000)]
         ranks = [None, None]
@@ -126,7 +123,7 @@ def _ddp_restart_worker(
         )
     _check_task_draws(config, sampling)
     sampling_rng.seed([rank, 19])
-    trainer = get_trainer(deepcopy(config))
+    trainer = Trainer(deepcopy(config))
     readers = training_readers(trainer.tasks)
     with preserve_training_data_progress(readers):
         first = next(iter(readers.values()))
@@ -159,7 +156,7 @@ def _ddp_restart_worker(
             assert sequence == expected_keys.tolist()
     dist.barrier()
     sampling_rng.seed([rank, 9876])
-    restarted = get_trainer(
+    restarted = Trainer(
         deepcopy(config),
         TrainingBindings(source=TrainingSource.load(restart_model="model.ckpt-5.pt")),
     )
@@ -171,7 +168,7 @@ def _ddp_restart_worker(
 
     if mode == "directory":
         single = _config(path, mode=mode, multitask=False)
-        trainer = get_trainer(single)
+        trainer = Trainer(single)
         message = (
             "NaN detected at batch 1"
             if rank == 0
@@ -215,7 +212,7 @@ def _ddp_event_worker(rank: int) -> dict[int, float]:
     config["training"].update(
         numb_steps=2, tensorboard=True, tensorboard_log_dir="events"
     )
-    trainer = get_trainer(config)
+    trainer = Trainer(config)
     next_batch = trainer.next_batch
 
     def read(is_train: bool = True, task_key: str = "Default") -> Batch:

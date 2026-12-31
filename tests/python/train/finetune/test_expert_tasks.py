@@ -33,7 +33,6 @@ from deepmd.train.tasks import (
     TrainingTask,
 )
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
@@ -124,7 +123,7 @@ def build_trainer(
         restart_model=restart_model,
         init_model=init_model,
     )
-    return get_trainer(*resolve_training(deepcopy(config), source))
+    return Trainer(*resolve_training(deepcopy(config), source))
 
 
 def _task_parameters(model: torch.nn.Module) -> dict[str, torch.nn.Parameter]:

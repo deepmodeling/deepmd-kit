@@ -14,7 +14,6 @@ from deepmd.train.run import (
     Trainer,
 )
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
@@ -39,7 +38,7 @@ def checkpoint_trainer(directory: Path, *, stage: int = 0) -> Trainer:
         "full_val_start": 0.0,
         "full_val_file": str(directory / "val.log"),
     }
-    trainer = get_trainer(*resolve_training(config), compute_neighbor_stats=False)
+    trainer = Trainer(*resolve_training(config), compute_neighbor_stats=False)
     with torch.no_grad():
         for parameter in trainer.wrapper.parameters():
             parameter.fill_(3.0)

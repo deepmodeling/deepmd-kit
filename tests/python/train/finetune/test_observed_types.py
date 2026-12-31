@@ -24,8 +24,10 @@ from deepmd.infer import (
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
+from deepmd.train.run import (
+    Trainer,
+)
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
@@ -115,7 +117,7 @@ def _train(
     workdir.mkdir()
     with chdir(workdir):
         resolved, bindings = resolve_training(config, source, model_branch=model_branch)
-        trainer = get_trainer(resolved, bindings, compute_neighbor_stats=False)
+        trainer = Trainer(resolved, bindings, compute_neighbor_stats=False)
         trainer.run()
         params = trainer.wrapper.state_dict()["_extra_state"]["model_params"]
     return workdir / "model.ckpt.pt", params

@@ -28,14 +28,12 @@ from deepmd.train.batches import (
     Batch,
 )
 from deepmd.train.run import (
+    Trainer,
     TrainStepResult,
 )
 from deepmd.train.tasks import (
     TrainingTask,
     training_readers,
-)
-from deepmd.train.workflow import (
-    get_trainer,
 )
 
 from ...cases.training.restart import (
@@ -57,7 +55,7 @@ def test_skipped_display_step(
     training_config["training"].update(
         numb_steps=6, disp_freq=3, disp_avg=average, save_freq=2
     )
-    trainer = get_trainer(training_config)
+    trainer = Trainer(training_config)
     events = []
 
     def train_step(task: TrainingTask, step: int) -> TrainStepResult:
@@ -123,7 +121,7 @@ def test_display_checks_only_observed_metrics(
         if validation_failure is not None and math.isinf(validation_failure)
         else "NaN detected"
     )
-    trainer = get_trainer(training_config)
+    trainer = Trainer(training_config)
     skipped = TrainStepResult("Default", 0, 1e-3, step_applied=False)
     if validation_failure is not None:
         second = TrainStepResult("Default", 1, 1e-3, step_applied=False)
@@ -210,7 +208,7 @@ def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
             batches.append(Batch(batch.inputs, labels))
         return batches
 
-    trainer = get_trainer(training_config)
+    trainer = Trainer(training_config)
     missing_batches = make_batches(trainer, "missing")
     trainer.train_step = Mock(
         return_value=TrainStepResult("Default", 0, 1e-3, step_applied=False)
@@ -231,7 +229,7 @@ def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
 
     # Mixed missing + real-zero batches retain real effective counts and log 0.0.
     tensorboard_writer.reset_mock()
-    trainer = get_trainer(training_config)
+    trainer = Trainer(training_config)
     try:
         trainer.tensorboard.open(0)
         zero_batches = make_batches(trainer, "zero")
@@ -257,7 +255,7 @@ def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
     finally:
         trainer.close()
 
-    trainer = get_trainer(training_config)
+    trainer = Trainer(training_config)
     bad_batches = make_batches(trainer, "nonfinite")
     trainer.train_step = Mock(
         return_value=TrainStepResult("Default", 0, 1e-3, step_applied=False)
@@ -274,7 +272,7 @@ def test_progress_after_losses_and_final_checkpoint(
 ) -> None:
     """A nonperiodic final checkpoint still follows all validation reads."""
     training_config["training"].update(numb_steps=3, disp_freq=1, save_freq=2)
-    trainer = get_trainer(training_config)
+    trainer = Trainer(training_config)
     events = Mock()
     with (
         patch.object(
@@ -313,7 +311,7 @@ def test_reader_closed_when_validation_setup_fails(training_config: dict) -> Non
         ),
         pytest.raises(OSError, match="reader failed"),
     ):
-        get_trainer(training_config, compute_neighbor_stats=False)
+        Trainer(training_config, compute_neighbor_stats=False)
     reader.close.assert_called_once_with()
 
 
@@ -322,7 +320,7 @@ def test_teardown_when_learning_curve_open_fails(
 ) -> None:
     training_config["training"]["disp_file"] = str(tmp_path / "missing" / "curve.out")
     training_config["training"]["tensorboard"] = True
-    trainer = get_trainer(training_config)
+    trainer = Trainer(training_config)
     with pytest.raises(FileNotFoundError):
         trainer.run()
     tensorboard_writer.close.assert_called_once_with()
@@ -337,7 +335,7 @@ def test_multitask_display_preserves_shared_training_stream(
     _write_directory(tmp_path / "data")
     config = _config(tmp_path / "data", mode="directory")
     config["training"].update(numb_steps=1, disp_avg=False)
-    trainer = get_trainer(config)
+    trainer = Trainer(config)
     active = trainer.tasks["first"]
     active.validation_data = active.training_data
     result = trainer.train_step(active, 0)

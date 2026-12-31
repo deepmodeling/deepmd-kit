@@ -208,8 +208,10 @@ def test_multitask_without_full_validation_has_no_default_loss(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Disabling full validation leaves each task's virial convention intact."""
+    from deepmd.train.run import (
+        Trainer,
+    )
     from deepmd.train.workflow import (
-        get_trainer,
         resolve_training,
     )
 
@@ -221,7 +223,7 @@ def test_multitask_without_full_validation_has_no_default_loss(
     monkeypatch.chdir(tmp_path)
     script = _make_multitask_config(_descriptor_se_e2_a)
     script["loss_dict"]["model_1"]["symm_virial"] = True
-    trainer = get_trainer(*resolve_training(script))
+    trainer = Trainer(*resolve_training(script))
     try:
         assert trainer.tasks["model_1"].loss.symm_virial
         assert not trainer.tasks["model_2"].loss.symm_virial

@@ -42,9 +42,10 @@ from deepmd.train.progress.checkpoint import (
 from deepmd.train.run import (
     Trainer,
 )
-from deepmd.train.workflow import (
+from deepmd.train.tasks import (
     TrainingBindings,
-    get_trainer,
+)
+from deepmd.train.workflow import (
     resolve_training,
 )
 
@@ -265,7 +266,7 @@ class _TrainingDirectory(unittest.TestCase):
     def _trainer(
         self, config: dict, bindings: TrainingBindings = TrainingBindings()
     ) -> Trainer:
-        trainer = get_trainer(config, bindings)
+        trainer = Trainer(config, bindings)
         self.addCleanup(trainer.close)
         return trainer
 
@@ -328,7 +329,7 @@ class TestLmdbTrainingLoop(_TrainingDirectory):
             [task.probability for task in trainer.tasks.values()], [0.8, 0.2]
         )
 
-    def test_get_trainer_runs_weighted_lmdb_groups(self) -> None:
+    def test_training_consumes_weighted_lmdb_groups(self) -> None:
         config = self._make_lmdb_config(numb_steps=2)
         config["training"]["seed"] = 12
         config["training"]["training_data"] = [

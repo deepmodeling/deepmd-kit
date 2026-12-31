@@ -47,11 +47,13 @@ from deepmd.train.prepare.bias import (
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
+from deepmd.train.run import (
+    Trainer,
+)
 from deepmd.train.tasks import (
     TrainingTask,
 )
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
@@ -82,7 +84,7 @@ def _water_config() -> dict:
 def _train(config: dict, directory: str) -> None:
     with pytest.MonkeyPatch.context() as patch:
         patch.chdir(directory)
-        get_trainer(*resolve_training(config)).run()
+        Trainer(*resolve_training(config)).run()
 
 
 def _load_model(path: str) -> torch.nn.Module:
@@ -435,7 +437,7 @@ def test_spin_fitting_statistics(
     calibrated = _load_model(str(tmp_path / "spin_updated.pt"))
     options["training"]["training_data"]["systems"] = [data]
     source = TrainingSource.load(finetune_model=str(checkpoint))
-    trainer = get_trainer(*resolve_training(options, source, model_branch="RANDOM"))
+    trainer = Trainer(*resolve_training(options, source, model_branch="RANDOM"))
     sites = [2.0, 4.0, 0.0, 0.0]
     try:
         for model in (calibrated, trainer.tasks["Default"].model):

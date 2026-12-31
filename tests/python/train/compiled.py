@@ -21,18 +21,16 @@ import torch
 from deepmd.execution.programs.graph import (
     forward_graph,
 )
+from deepmd.train.run import (
+    Trainer,
+)
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
-    )
-
-    from deepmd.train.run import (
-        Trainer,
     )
 
 
@@ -46,9 +44,9 @@ def paired_trainers(
 ) -> Iterator[tuple[Trainer, Trainer]]:
     """Run eager and compiled trainers on identical weights and task bindings."""
     config, bindings = resolve_training(script)
-    with closing(get_trainer(deepcopy(config), deepcopy(bindings))) as eager:
+    with closing(Trainer(deepcopy(config), deepcopy(bindings))) as eager:
         config["training"]["enable_compile"] = True
-        with closing(get_trainer(config, bindings)) as compiled:
+        with closing(Trainer(config, bindings)) as compiled:
             compiled.wrapper.load_state_dict(eager.wrapper.state_dict())
             assert all(task.executor is None for task in eager.tasks.values())
             assert all(not task.executor._graphs for task in compiled.tasks.values())

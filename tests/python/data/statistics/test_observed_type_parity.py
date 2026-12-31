@@ -41,8 +41,10 @@ def test_observed_types(
     from deepmd.infer import (
         DeepPot,
     )
+    from deepmd.train.run import (
+        Trainer,
+    )
     from deepmd.train.workflow import (
-        get_trainer,
         resolve_training,
     )
 
@@ -67,8 +69,8 @@ def test_observed_types(
         incomplete["model"]["info"]["observed_type"] = ["O"]
         incomplete["model"]["preset_out_bias"] = {"energy": {"O": -1.0}}
         with pytest.raises(ValueError, match=r"preset_out_bias.*elements \['H'\]"):
-            get_trainer(incomplete, bindings)
-    trainer = get_trainer(deepcopy(config), bindings)
+            Trainer(incomplete, bindings)
+    trainer = Trainer(deepcopy(config), bindings)
     trainer.run()
     data_types = ["H", "O"]
     observed = data_types if preset is None else preset

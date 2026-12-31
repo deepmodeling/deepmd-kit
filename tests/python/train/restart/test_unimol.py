@@ -27,7 +27,6 @@ from deepmd.train.run import (
     Trainer,
 )
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
@@ -126,7 +125,7 @@ def _run(trainer: Trainer) -> tuple[dict, dict, dict]:
 def test_restart_reproduces_masking_and_dropout(tmp_path: Path) -> None:
     """Display frequency must not change the next training mask or optimizer state."""
     config = _training_input(tmp_path)
-    trainer = get_trainer(*resolve_training(deepcopy(config)))
+    trainer = Trainer(*resolve_training(deepcopy(config)))
     original = trainer.tasks["Default"].model
     assert isinstance(original, UniMolPretrainModel)
     train, valid, expected_step = _run(trainer)
@@ -137,7 +136,7 @@ def test_restart_reproduces_masking_and_dropout(tmp_path: Path) -> None:
 
     config["training"]["disp_freq"] = 1
     source = TrainingSource.load(restart_model=str(tmp_path / "model.ckpt-2.pt"))
-    resumed = get_trainer(*resolve_training(config, source))
+    resumed = Trainer(*resolve_training(config, source))
     assert resumed.start_step == 2
     _, _, actual_step = _run(resumed)
     torch.testing.assert_close(expected_step, actual_step, rtol=0, atol=0)

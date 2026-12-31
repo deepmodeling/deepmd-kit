@@ -41,7 +41,6 @@ from deepmd.train.update.amp import (
     TrainingAmpPolicy,
 )
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
 )
 
@@ -196,7 +195,7 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     for bound in ("start", "limit"):
         cfg["loss"].update({f"{bound}_pref_e": 0.001, f"{bound}_pref_f": 0.001})
     cfg = resolve_training(cfg)[0]
-    trainer = get_trainer(deepcopy(cfg))
+    trainer = Trainer(deepcopy(cfg))
     trainer.on_train_begin()
     task = trainer.tasks["Default"]
     model = task.model
@@ -252,7 +251,7 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     state = torch.load(path, map_location="cpu", weights_only=True)
     assert state["scheduler_step"] == 0
     source = TrainingSource.load(restart_model=str(path))
-    resumed = get_trainer(*resolve_training(deepcopy(cfg), source))
+    resumed = Trainer(*resolve_training(deepcopy(cfg), source))
     assert resumed.training_amp.scaler.state_dict() == state["grad_scaler"]
     assert resumed.scheduler.get_last_lr() == trainer.scheduler.get_last_lr()
     resumed.on_train_begin()

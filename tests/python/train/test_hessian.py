@@ -14,8 +14,8 @@ from deepmd.config.input import (
 from deepmd.execution.programs.graph import (
     forward_graph,
 )
-from deepmd.train.workflow import (
-    get_trainer,
+from deepmd.train.run import (
+    Trainer,
 )
 
 from ...cases.seed import (
@@ -257,16 +257,16 @@ def test_molecular_hvp_dropout(
     if method == "finite_difference":
         config["loss"]["hvp"]["displacement"] = 1e-3
         with pytest.raises(ValueError, match="attention_dropout, dropout, emb_dropout"):
-            get_trainer(normalize(config))
+            Trainer(normalize(config))
         molecule.update(
             dropout=0.0, emb_dropout=0.0, attention_dropout=0.0, activation_dropout=0.1
         )
         model["descriptor"] = {"type": "hybrid", "list": [local, molecule]}
         with pytest.raises(ValueError, match="activation_dropout"):
-            get_trainer(normalize(config))
+            Trainer(normalize(config))
         molecule["activation_dropout"] = 0.0
 
-    trainer = get_trainer(normalize(config))
+    trainer = Trainer(normalize(config))
     try:
         batch = trainer.next_batch()
         batch.labels["hvp_probe"].fill_(1.0)
@@ -287,7 +287,7 @@ def test_bounded_hvp_reselects_displaced_neighbors(
     config["model"]["descriptor"]["sel"] = [0, 1]
     h = 0.01
     config["loss"]["hvp"] = {"method": "finite_difference", "displacement": h}
-    trainer = get_trainer(config)
+    trainer = Trainer(config)
     try:
         model = trainer.tasks["Default"].model
         batch = trainer.next_batch()
@@ -337,7 +337,7 @@ def test_compiled_mixed_hessian_step(
             sel=[1, 1], neuron=[2], type_one_side=False
         )
     config["training"]["enable_compile"] = True
-    trainer = get_trainer(config)
+    trainer = Trainer(config)
     try:
         inputs, labels = trainer.next_batch()
         assert (inputs["atype"] < 0).any()

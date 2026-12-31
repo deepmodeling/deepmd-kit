@@ -21,8 +21,10 @@ from deepmd.train.progress.checkpoint import (
 from deepmd.train.reporting.profiling import (
     TraceOutput,
 )
+from deepmd.train.run import (
+    Trainer,
+)
 from deepmd.train.workflow import (
-    get_trainer,
     resolve_training,
     train_from_config,
 )
@@ -69,7 +71,7 @@ def test_training_trace(
         tensorboard=True,
         tensorboard_freq=1,
     )
-    trainer = get_trainer(training_config)
+    trainer = Trainer(training_config)
 
     def mark_tail(task_key: str, step: int, metrics: dict, lr: float) -> None:
         with torch.profiler.record_function(f"train_tail_{step}"):
@@ -125,7 +127,7 @@ def test_training_profiler_closes_after_failure(
     training_config["training"].update(numb_steps=3, profiling=True)
     if blocked:
         training_config["training"]["profiling_file"] = "blocked/trace.json"
-    trainer = get_trainer(training_config)
+    trainer = Trainer(training_config)
     if blocked:
         # The destination becomes unavailable after the initial path check.
         Path("blocked").touch()
@@ -199,7 +201,7 @@ def test_trace_rejects_training_outputs(training_config: dict, name: str) -> Non
         except OSError:
             pytest.skip("Cannot create symbolic links")
     with pytest.raises(ValueError, match="conflicts"):
-        get_trainer(training_config)
+        Trainer(training_config)
 
 
 def test_validation_log_protects_ranked_checkpoints(training_config: dict) -> None:
@@ -212,7 +214,7 @@ def test_validation_log_protects_ranked_checkpoints(training_config: dict) -> No
         "full_val_file": str(checkpoint),
     }
     with pytest.raises(ValueError, match=r"best_ema\.ckpt-1\.t-1\.pt.*conflicts"):
-        get_trainer(training_config)
+        Trainer(training_config)
     assert checkpoint.read_bytes() == b"original"
 
 
@@ -232,7 +234,7 @@ def test_training_outputs_protect_external_checkpoint(
 ) -> None:
     """The resolved input and profiler cannot overwrite source weights."""
     training_config["training"].update(numb_steps=1, save_ckpt="seed")
-    get_trainer(training_config).run()
+    Trainer(training_config).run()
     seed = tmp_path / "seed-1.pt"
     saved = seed.read_bytes()
     training_config["training"].update(numb_steps=2, save_ckpt="new.ckpt")
@@ -244,7 +246,7 @@ def test_training_outputs_protect_external_checkpoint(
     checkpoint = TrainingSource.load(restart_model=str(seed))
     training_config["training"].update(profiling=True, profiling_file="trace")
     with pytest.raises(ValueError, match=r"trace.*conflicts"):
-        get_trainer(*resolve_training(training_config, checkpoint))
+        Trainer(*resolve_training(training_config, checkpoint))
     assert seed.read_bytes() == saved
 
 
@@ -257,18 +259,18 @@ def test_profile_restart_preserves_trace_without_steps(training_config: dict) ->
         enable_profiler=True,
         tensorboard_log_dir="events",
     )
-    get_trainer(training_config).run()
+    Trainer(training_config).run()
     trace = Path("trace.json")
     previous = trace.read_bytes()
     events = list(Path("events").glob("*.pt.trace.json"))
     assert len(events) == 1
     source = TrainingSource.load(restart_model="model.ckpt.pt")
-    get_trainer(*resolve_training(training_config, source)).run()
+    Trainer(*resolve_training(training_config, source)).run()
     assert trace.read_bytes() == previous == events[0].read_bytes()
     assert list(Path("events").glob("*.pt.trace.json")) == events
     training_config["training"]["numb_steps"] = 2
     source = TrainingSource.load(restart_model="model.ckpt.pt")
-    get_trainer(*resolve_training(training_config, source)).run()
+    Trainer(*resolve_training(training_config, source)).run()
     assert len(list(Path("events").glob("*.pt.trace.json"))) == 2
     assert trace.read_bytes() != previous
 
@@ -319,7 +321,7 @@ def test_successful_training_reports_profiler_error_inside_except(
         raise ValueError("handled by caller")
     except ValueError:
         with pytest.raises(OSError, match="export failed"):
-            get_trainer(training_config).run()
+            Trainer(training_config).run()
 
 
 @pytest.mark.parametrize("training_fails", [False, True])
@@ -330,7 +332,7 @@ def test_training_resources_close_after_curve_error(
     training_fails: bool,
 ) -> None:
     training_config["training"].update(numb_steps=2, profiling=True, tensorboard=True)
-    trainer = get_trainer(training_config)
+    trainer = Trainer(training_config)
     profiler = Mock()
     monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: profiler)
     with trainer.lcurve_writer.open(
@@ -373,7 +375,7 @@ def test_training_tensorboard_frequency(training_config: dict) -> None:
         tensorboard_log_dir="events",
         disp_freq=3,
     )
-    trainer = get_trainer(training_config)
+    trainer = Trainer(training_config)
     trainer.run()
     assert trainer.tensorboard.writer is None
     log = accumulator.EventAccumulator("events").Reload()
@@ -388,7 +390,7 @@ def test_training_tensorboard_frequency(training_config: dict) -> None:
         writer.add_scalar("train/learning_rate", -1.0, 4)
     training_config["training"]["numb_steps"] = 6
     source = TrainingSource.load(restart_model="model.ckpt.pt")
-    restart = get_trainer(*resolve_training(training_config, source))
+    restart = Trainer(*resolve_training(training_config, source))
     restart.run()
     log.Reload()
     rates = log.Scalars("train/learning_rate")
@@ -410,7 +412,7 @@ def test_tensorboard_close_preserves_training_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     training_config["training"].update(numb_steps=2, tensorboard=True)
-    trainer = get_trainer(training_config)
+    trainer = Trainer(training_config)
     tensorboard_writer.close.side_effect = OSError("flush failed")
     try:
         raise ValueError("handled by caller")
