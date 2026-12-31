@@ -65,6 +65,9 @@ if TYPE_CHECKING:
     from deepmd.evaluation.budget import (
         AutoBatchSize,
     )
+    from deepmd.execution.geometry.communication import (
+        Domain,
+    )
 
 
 class GraphEvaluator:
@@ -288,12 +291,13 @@ class GraphEvaluator:
         charge_spin: np.ndarray | None = None,
         positions: torch.Tensor | None = None,
         cells: np.ndarray | None = None,
+        domain: Domain | None = None,
     ) -> dict[str, np.ndarray] | dict[str, torch.Tensor]:
         """Evaluate a device graph with the requested physical outputs."""
         session = self._session
         bind = self.inputs.graph_arguments(
             types,
-            source.count,
+            source.n_node,
             fparam,
             aparam,
             moments,
@@ -301,6 +305,7 @@ class GraphEvaluator:
             positions=positions,
             cells=cells,
             session=session,
+            domain=domain,
         )
         csr = self.inputs.wants_source_csr(request.atomic_virial)
         if session is not None:

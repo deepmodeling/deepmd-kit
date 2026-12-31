@@ -89,6 +89,13 @@ end-before: <!-- /nvalchemi-dynamics -->
 ---
 ```
 
+```{include} ../../skills/deepmd-simulation/references/nvalchemi.md
+---
+start-after: <!-- nvalchemi-domains -->
+end-before: <!-- /nvalchemi-domains -->
+---
+```
+
 ## Choose the potential and extra inputs
 
 To reuse a PyTorch-backed `DeepPot` instance, pass it directly to

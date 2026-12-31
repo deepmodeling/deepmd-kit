@@ -148,6 +148,52 @@ stages in `FusedStage` and pass the model's neighbor hooks to that workflow.
 
 <!-- /nvalchemi-dynamics -->
 
+<!-- nvalchemi-domains -->
+
+## Split one periodic system across GPUs
+
+Use one PyTorch process per GPU and a one-dimensional device mesh. Keep
+the total atom count fixed for the lifetime of the distributed model.
+Choose a short-range potential with a full neighborhood. For multi-hop models,
+load the uncompressed checkpoint with `freeze=False` so nvalchemi can
+exchange features between layers. A frozen program can run on spatial
+domains when it needs no intermediate exchange.
+
+In each process, set the local CUDA device before loading the model.
+With an initialized NCCL process group, a wrapper named `model` and a
+one-frame `batch` on rank zero, run
+
+```python
+import torch
+import torch.distributed as dist
+from nvalchemi.distributed import DistributedModel, DomainConfig, ShardedBatch
+from torch.distributed.device_mesh import init_device_mesh
+
+mesh = init_device_mesh("cuda", (dist.get_world_size(),), mesh_dim_names=("domain",))
+cfg = DomainConfig(
+    mesh=mesh, cutoff=model.rcut, skin=model.model_config.neighbor_config.skin
+)
+with DistributedModel(model, cfg) as potential:
+    shard = ShardedBatch.from_batch(batch if dist.get_rank() == 0 else None, mesh, cfg)
+    fewest = torch.tensor(shard.n_owned, device=model.device, dtype=torch.int64)
+    dist.all_reduce(fewest, op=dist.ReduceOp.MIN, group=mesh.get_group())
+    if fewest.item() == 0:
+        raise ValueError("Each domain must own at least one atom.")
+    result = potential(shard)
+    print(dist.get_rank(), result["energy"], result["forces"].shape)
+```
+
+Each rank receives the total energy and, when requested, stress. Forces
+follow the local order of the owned atoms. Contributions from neighboring
+domains have already been added. Repeat the occupancy check after
+repartitioning, before the toolkit builds neighbor lists. In Toolkit 0.3.0
+an empty domain can interrupt neighbor construction on one rank while
+other ranks wait for it. If the toolkit builds the padded batch, verify
+that it carries every required field, including custom atomic parameters
+and magnetic moments. Use a single domain for long-range models.
+
+<!-- /nvalchemi-domains -->
+
 ## Supply the model and conditions
 
 The wrapper accepts a checkpoint, a `.dp` model path, a `.pte` program,

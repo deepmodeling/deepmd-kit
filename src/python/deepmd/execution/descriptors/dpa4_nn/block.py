@@ -58,13 +58,13 @@ if TYPE_CHECKING:
         EdgeCache,
     )
     from deepmd.execution.geometry.communication import (
-        BorderPlan,
+        RowExchange,
     )
 
 
 def exchange_ghost_features(
     x: torch.Tensor,
-    comm_dict: dict[str, torch.Tensor] | BorderPlan,
+    comm_dict: dict[str, torch.Tensor] | RowExchange,
 ) -> torch.Tensor:
     """Exchange the multipole coefficients of each node as a single row.
 
@@ -107,7 +107,7 @@ class SeZMInteractionBlock(Module, SeZMInteractionBlockDP):
         )
 
     def _exchange_features(
-        self, x: torch.Tensor, comm_dict: dict[str, torch.Tensor] | BorderPlan
+        self, x: torch.Tensor, comm_dict: dict[str, torch.Tensor] | RowExchange
     ) -> torch.Tensor:
         return exchange_ghost_features(x, comm_dict)
 

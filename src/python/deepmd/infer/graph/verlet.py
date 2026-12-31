@@ -198,7 +198,9 @@ class VerletPairs:
         )
         self._positions = self._host.numpy()
         self.positions = torch.empty_like(self._host, device=device)
-        self.count = torch.tensor([nodes], device=device, dtype=torch.int64)
+        self.n_node = self.n_local = torch.tensor(
+            [nodes], device=device, dtype=torch.int64
+        )
         self.cell: torch.Tensor | None = None
         self._cell_version: object | None = None
         self.source_order: torch.Tensor | None = None
@@ -263,7 +265,7 @@ class VerletPairs:
             or within_native_frame_limit(len(self.positions), periodic=box is not None)
         ):
             result = search_verlet_pairs(
-                self.positions, self.count, box, radius, allow_matrix=use_nv
+                self.positions, self.n_node, box, radius, allow_matrix=use_nv
             )
             if use_nv or result is not None:
                 return result
@@ -418,8 +420,8 @@ class VerletPairs:
                 # The compact ABI only reads the physical prefix of the permutation.
                 order = order[:size].clamp_max(size - 1)
             return CanonicalGraph(
-                self.count,
-                self.count,
+                self.n_node,
+                self.n_local,
                 source[:size].view(index),
                 edges[:size],
                 dst,
@@ -441,8 +443,8 @@ class VerletPairs:
         else:
             order, src = ordinal, torch.zeros_like(dst)
         return NeighborGraph(
-            n_node=self.count,
-            n_local=self.count,
+            n_node=self.n_node,
+            n_local=self.n_local,
             # A single sentinel would serialize scatter-adds of all masked
             # contributions on the same node. Self edges distribute this work.
             edge_index=torch.where(

@@ -46,7 +46,7 @@ if TYPE_CHECKING:
         Topology,
     )
     from deepmd.execution.geometry.communication import (
-        BorderPlan,
+        RowExchange,
     )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
@@ -249,7 +249,7 @@ class GraphInputs(NamedTuple):
         hessian_layout: tuple[torch.Tensor, int] | None = None,
         do_atomic_virial: bool = False,
         request: frozenset[str] | None = None,
-        comm_dict: "dict[str, torch.Tensor] | BorderPlan | None" = None,
+        comm_dict: "dict[str, torch.Tensor] | RowExchange | None" = None,
         n_global: torch.Tensor | None = None,
         input_precision: torch.dtype | None = None,
         executor: "ModelExecutor | None" = None,

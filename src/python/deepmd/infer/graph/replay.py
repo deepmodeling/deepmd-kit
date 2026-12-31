@@ -65,9 +65,14 @@ if TYPE_CHECKING:
 
 
 class GraphSource(Protocol):
-    """Device-resident geometry producer with a bounded edge axis."""
+    """Device-resident geometry producer with a bounded edge axis.
 
-    count: torch.Tensor
+    Each frame stores its owned prefix followed by halo rows. The total
+    node count sets the graph size. The owned count selects energy rows.
+    """
+
+    n_node: torch.Tensor
+    n_local: torch.Tensor
     generation: object
     capacity: int
 
@@ -189,8 +194,8 @@ class GraphSession:
             self.release()
 
     def stage_device_batch(
-        self, types: torch.Tensor, offsets: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self, types: torch.Tensor, offsets: torch.Tensor, n_local: int | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Bind species and per-frame counts before staging the remaining inputs."""
         stream = torch.cuda.current_stream(self.device.index)
         if self._stream is not None and self._stream != stream:
@@ -207,14 +212,20 @@ class GraphSession:
         # Read them on this stream directly into the graph's fixed count buffer.
         offsets.record_stream(stream)
         frames = offsets.numel() - 1
-        counts = self._inputs.get("n_local")
+        counts = self._inputs.get("n_node")
         if counts is None or counts.numel() != frames:
-            counts = self._inputs["n_local"] = torch.empty(
+            counts = self._inputs["n_node"] = torch.empty(
                 frames, dtype=torch.int64, device=self.device
             )
             self._layout = None
         torch.diff(offsets, out=counts)
-        return self.types, counts
+        if n_local is None:
+            return self.types, counts, counts
+        owned = self._inputs.get("n_local")
+        if owned is None or owned.shape != counts.shape:
+            owned = self._inputs["n_local"] = torch.empty_like(counts)
+            self._layout = None
+        return self.types, counts, owned.fill_(n_local)
 
     def stage_types(self, types: np.ndarray, version: object | None) -> torch.Tensor:
         """Refresh the species binding when any node type changes."""
@@ -541,7 +552,7 @@ class GraphSession:
                         else nullcontext()
                     ):
                         self._engine.run(
-                            pairs.count,
+                            pairs.n_local,
                             len(self.types),
                             self._capacity,
                             self._epoch,

@@ -3,7 +3,7 @@
 
 A device send list and a host swap table describe a compact border plan.
 The host pointer interface supplies a separate send list for each swap.
-Both layouts use native kernels for the exchange and its adjoint.
+A host with its own transport supplies a differentiable row exchange.
 """
 
 from __future__ import (
@@ -18,6 +18,7 @@ from functools import (
 )
 from typing import (
     TYPE_CHECKING,
+    Protocol,
 )
 
 import torch
@@ -70,6 +71,28 @@ def _register_exchange(
         torch.library.register_fake(op)(fake)
         if derivative is not None:
             torch.library.register_autograd(op, derivative, setup_context=setup_context)
+
+
+class RowExchange(Protocol):
+    """Refresh halo features with an adjoint that accumulates on their owners."""
+
+    def exchange(self, rows: torch.Tensor, /) -> torch.Tensor:
+        """Exchange a contiguous matrix of owned and halo features."""
+        ...
+
+
+@dataclass(frozen=True)
+class Domain:
+    """Ownership and differentiable halo refresh for a partitioned frame.
+
+    The host supplies rows in owned-then-halo order. Its exchange updates
+    the halo rows of per-node features and accumulates their adjoints on
+    the owners. Forces at image endpoints are returned to the host separately.
+    """
+
+    n_local: int
+    n_global: int
+    exchange: Callable[[torch.Tensor], torch.Tensor]
 
 
 @dataclass(frozen=True)
@@ -202,7 +225,7 @@ def _exchange_rows(
 
 
 def exchange_graph_rows(
-    rows: torch.Tensor, comm_dict: dict[str, torch.Tensor] | BorderPlan
+    rows: torch.Tensor, comm_dict: dict[str, torch.Tensor] | RowExchange
 ) -> torch.Tensor:
     """Refresh halo features in graph node order.
 
@@ -212,7 +235,7 @@ def exchange_graph_rows(
         Node features with shape (N, W), including halo sites and any
         isolated reference nodes.
     comm_dict
-        A device border plan or a dictionary of communication tensors.
+        A row exchange or a dictionary of communication tensors.
         Local images use an ``owner_index`` mapping every physical row to
         its owner on the flat batch axis. MPI uses the send and receive
         lists of one frame. For paired sites, ``site_index`` with shape
@@ -223,7 +246,7 @@ def exchange_graph_rows(
     torch.Tensor
         Features in the original site order with halo rows from their owners.
     """
-    if isinstance(comm_dict, BorderPlan):
+    if not isinstance(comm_dict, dict):
         return comm_dict.exchange(rows.contiguous())
     if "has_spin" in comm_dict:
         raise NotImplementedError("Graph exchange does not accept dense spin metadata.")

@@ -7,6 +7,7 @@ from __future__ import (
 
 from dataclasses import (
     dataclass,
+    replace,
 )
 from typing import (
     TYPE_CHECKING,
@@ -26,6 +27,9 @@ from deepmd.execution.neighbor.canonical_graph import (
 if TYPE_CHECKING:
     import numpy as np
 
+    from deepmd.execution.geometry.communication import (
+        Domain,
+    )
     from deepmd.infer.graph.replay import (
         GraphSession,
     )
@@ -51,6 +55,28 @@ class GraphBatch:
     # Packed single systems and regrouped frames rebuild their matrices per call.
     transient_neighbors: bool = False
     active_outputs: tuple[str, ...]
+    domain: Domain | None = None
+
+    def empty_domain(self) -> GraphBatch:
+        """Keep one masked endpoint so a vacant rank joins every feature exchange."""
+        types = self.types.new_full((1,), -1)
+        return replace(
+            self,
+            positions=self.positions.new_zeros((1, 3)),
+            types=types,
+            batch_idx=self.batch_idx.new_zeros(1),
+            ptr=torch.arange(2, dtype=self.ptr.dtype, device=self.ptr.device),
+            matrix=self.matrix.new_empty((1, 0)),
+            counts=self.counts.new_zeros(1),
+            shifts=None,
+            aparam=self.aparam.new_zeros((1, self.aparam.shape[1]))
+            if self.aparam is not None
+            else None,
+            moments=self.moments.new_zeros((1, 3))
+            if self.moments is not None
+            else None,
+            transient_neighbors=True,
+        )
 
     @property
     def frames(self) -> int:
@@ -74,11 +100,26 @@ class MatrixGraph:
                 return value.to(dtype).contiguous()
             return session.upload(name, value, dtype=dtype, borrow=borrow)
 
+        domain = batch.domain
+        n_local = None if domain is None else domain.n_local
         if session is None:
             self.types = batch.types
-            self.count = batch.ptr.diff().long()
+            self.n_node = batch.ptr.diff().long()
+            self.n_local = (
+                self.n_node
+                if n_local is None
+                else self.n_node.new_full(self.n_node.shape, n_local)
+            )
         else:
-            self.types, self.count = session.stage_device_batch(batch.types, batch.ptr)
+            self.types, self.n_node, self.n_local = session.stage_device_batch(
+                batch.types, batch.ptr, n_local
+            )
+        counts = stage("counts", batch.counts, batch.counts.dtype)
+        if n_local is not None:
+            # Halo sites are valid sources. Only owned sites are centers.
+            if session is None:
+                counts = counts.clone()
+            counts[n_local:].zero_()
         self.positions = stage("positions", batch.positions, torch.float64)
         cell = (
             stage("cell", batch.cell, torch.float64) if batch.cell is not None else None
@@ -101,7 +142,7 @@ class MatrixGraph:
             self.positions,
             stage("batch_idx", batch.batch_idx, torch.int32),
             matrix,
-            stage("counts", batch.counts, batch.counts.dtype),
+            counts,
             shifts,
             cell,
             pbc,
@@ -112,8 +153,10 @@ class MatrixGraph:
         self.capacity = max(2, matrix.numel())
         self.generation = tuple(
             (t.data_ptr(), t.shape) if t is not None else None
-            for t in (self.count, *self.args[:-1])
+            for t in (self.n_node, *self.args[:-1])
         )
+        if domain is not None:
+            self.generation += (self.n_local.data_ptr(), domain.n_global)
 
     def initial_edge_count(self) -> int:
         return self.capacity
@@ -162,12 +205,12 @@ class MatrixGraph:
             if not with_source_csr:
                 src_row = order = self.types.new_zeros(2)
             return CanonicalGraph(
-                self.count, self.count, source, vectors, row, src_row, order
+                self.n_node, self.n_local, source, vectors, row, src_row, order
             )
         ordinal = torch.arange(capacity, dtype=torch.int64, device=device)
         return NeighborGraph(
-            n_node=self.count,
-            n_local=self.count,
+            n_node=self.n_node,
+            n_local=self.n_local,
             edge_index=endpoints,
             edge_vec=vectors,
             edge_mask=mask,

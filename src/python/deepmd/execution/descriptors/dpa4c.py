@@ -44,7 +44,7 @@ from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
 )
 from deepmd.execution.geometry.communication import (
-    BorderPlan,
+    RowExchange,
     exchange_graph_rows,
 )
 from deepmd.execution.kernels.dispatch import (
@@ -303,7 +303,7 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
     def exchange_ghost_rows(
         self,
         values: torch.Tensor,
-        comm_dict: dict[str, torch.Tensor] | BorderPlan,
+        comm_dict: dict[str, torch.Tensor] | RowExchange,
     ) -> torch.Tensor:
         """Refresh the halo of a feature matrix with shape (N, W).
 

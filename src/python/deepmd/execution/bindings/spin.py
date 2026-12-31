@@ -53,7 +53,7 @@ from deepmd.execution.runtime import (
 
 if TYPE_CHECKING:
     from deepmd.execution.geometry.communication import (
-        BorderPlan,
+        RowExchange,
     )
 
 
@@ -217,7 +217,7 @@ class VirtualSiteEnergy(GraphModel, SpinModelBase, AtomicModelBinding):
         inputs: GraphInputs,
         fields: OutputRequest,
         request: frozenset[str] | None,
-        comm_dict: "dict[str, torch.Tensor] | BorderPlan | None",
+        comm_dict: "dict[str, torch.Tensor] | RowExchange | None",
         topologies: dict[str, Any] | None,
     ) -> AtomicPrediction:
         """Evaluate both sites and bind their derivatives to physical atoms.

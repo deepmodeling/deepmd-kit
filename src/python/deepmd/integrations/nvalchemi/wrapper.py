@@ -52,6 +52,9 @@ from deepmd.dpmodel.elements import (
 from deepmd.dpmodel.neighbor.region import (
     cell_volume,
 )
+from deepmd.execution.geometry.communication import (
+    Domain,
+)
 from deepmd.execution.runtime.device import (
     resolve_device,
 )
@@ -74,6 +77,15 @@ if TYPE_CHECKING:
 
     from nvalchemi._typing import (
         ModelOutputs,
+    )
+    from nvalchemi.distributed import (
+        MLIPSpec,
+    )
+    from nvalchemi.distributed.config import (
+        StrategyKind,
+    )
+    from nvalchemi.distributed.ops import (
+        DistributedContext,
     )
 
     from deepmd.execution.bindings.models import (
@@ -317,6 +329,44 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             )
             self.eval()
 
+    def distribution_spec(self, strategy: StrategyKind | None = None) -> MLIPSpec:
+        """Use spatial halos and sum per-domain energy and stress once."""
+        from nvalchemi.distributed import (
+            DistributionSpec,
+            MLIPSpec,
+            OutputKind,
+            OutputSpec,
+            Reduce,
+        )
+        from nvalchemi.distributed.config import (
+            StrategyKind,
+        )
+        from nvalchemi.distributed.ops import (
+            HaloStoragePolicy,
+        )
+
+        if strategy not in (None, StrategyKind.HALO):
+            raise NotImplementedError("DeePMD requires spatial halo partitioning.")
+        return MLIPSpec(
+            distribution=DistributionSpec(policy=HaloStoragePolicy(), shard_fields=()),
+            outputs={
+                key: (
+                    OutputSpec(OutputKind.PER_GRAPH, Reduce.ALL_REDUCE)
+                    if key in ("energy", "stress")
+                    else OutputSpec(OutputKind.PER_NODE, Reduce.OWNED_ONLY)
+                )
+                for key in self.model_config.outputs
+            },
+        )
+
+    def distributed_setup(self, ctx: DistributedContext) -> None:
+        """Bind a halo that covers the host's full search radius."""
+        self.adapter.check_domain()
+        radius = self.rcut + self.model_config.neighbor_config.skin
+        if ctx.halo_config is None or ctx.halo_config.ghost_width < radius:
+            raise ValueError(f"DeePMD requires a halo at least {radius} angstrom wide.")
+        super().distributed_setup(ctx)
+
     @classmethod
     def from_checkpoint(cls, model_file: str | os.PathLike[str], **kwargs: Any) -> Self:
         """Load a .pt2, .pte, .pt or .dp potential."""
@@ -514,7 +564,22 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
                 width=self.adapter.dim_aparam,
                 length=n,
             )
+        domain = None
+        if self._dist_ctx is not None:
+            from nvalchemi.distributed import (
+                current_dd_context,
+                refresh_neighbors,
+            )
+
+            ctx = current_dd_context()
+            if ctx.is_halo and ctx.world_size > 1:
+                if nf != 1 or n != ctx.n_padded:
+                    raise ValueError(
+                        "A spatial domain requires a single owned-plus-halo frame."
+                    )
+                domain = Domain(ctx.n_owned, ctx.n_atoms_total, refresh_neighbors)
         return GraphBatch(
+            domain=domain,
             positions=positions,
             types=self._atom_types(batch.atomic_numbers, n),
             batch_idx=batch_idx,
@@ -567,7 +632,21 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         if not active:
             return OrderedDict()
         batch = self._pack(data, active)
-        return self.adapt_output(self.adapter.evaluate(batch), batch)
+        values = self.adapter.evaluate(batch)
+        if batch.domain is not None:
+            from nvalchemi.distributed.ops import (
+                halo_reverse_exchange,
+            )
+
+            # The feature pullback has returned remote gradients. Only
+            # endpoint forces on physical images remain to be accumulated.
+            ctx = self._dist_ctx
+            for key in ("force", "force_mag"):
+                if key in values:
+                    values[key] = halo_reverse_exchange(
+                        values[key][: ctx.n_padded], ctx.halo_meta, ctx.halo_config
+                    )
+        return self.adapt_output(values, batch)
 
     @property
     def embedding_shapes(self) -> dict[str, tuple[int, ...]]:

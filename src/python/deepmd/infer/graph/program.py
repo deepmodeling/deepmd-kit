@@ -65,6 +65,9 @@ if TYPE_CHECKING:
     from deepmd.evaluation.budget import (
         AutoBatchSize,
     )
+    from deepmd.execution.geometry.communication import (
+        Domain,
+    )
     from deepmd.execution.graph import (
         GraphInputs,
     )
@@ -143,6 +146,7 @@ class LiveGraph:
         inputs: GraphInputs,
         topologies: dict[str, Topology],
         n_global: torch.Tensor | None,
+        domain: Domain | None = None,
         *,
         request: frozenset[str],
         do_atomic_virial: bool,
@@ -153,6 +157,7 @@ class LiveGraph:
             do_atomic_virial=do_atomic_virial,
             request=request,
             n_global=n_global,
+            comm_dict=domain,
             input_precision=inputs.external_precision,
         )
 

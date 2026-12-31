@@ -60,7 +60,7 @@ from deepmd.execution.runtime.precision import (
 
 if TYPE_CHECKING:
     from deepmd.execution.geometry.communication import (
-        BorderPlan,
+        RowExchange,
     )
 
 
@@ -162,7 +162,7 @@ class GraphModel(Module):
         inputs: GraphInputs,
         fields: OutputRequest,
         request: frozenset[str] | None,
-        comm_dict: "dict[str, torch.Tensor] | BorderPlan | None",
+        comm_dict: "dict[str, torch.Tensor] | RowExchange | None",
         topologies: dict[str, Any] | None,
     ) -> AtomicPrediction:
         """Evaluate the atomic model on its own Cartesian or displacement leaves."""
@@ -194,7 +194,7 @@ class GraphModel(Module):
         inputs: GraphInputs,
         *,
         do_atomic_virial: bool = False,
-        comm_dict: "dict[str, torch.Tensor] | BorderPlan | None" = None,
+        comm_dict: "dict[str, torch.Tensor] | RowExchange | None" = None,
         topologies: dict[str, Any] | None = None,
         hvp_probes: torch.Tensor | None = None,
         compute_virial: bool = True,

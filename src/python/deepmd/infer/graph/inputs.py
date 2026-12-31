@@ -33,6 +33,7 @@ from deepmd.execution.geometry.batch import (
 )
 from deepmd.execution.geometry.communication import (
     BorderPlan,
+    Domain,
 )
 from deepmd.execution.graph import (
     GraphInputs,
@@ -312,11 +313,13 @@ class InputBuilder:
         return bind(graph), None
 
     def _global_count(
-        self, counts: torch.Tensor, atom_types: np.ndarray | None
+        self, counts: torch.Tensor, atom_types: np.ndarray | None, domain: Domain | None
     ) -> torch.Tensor | None:
         """Reuse full frame counts unless the host supplied padded atom types."""
         if not self.metadata.get("graph_reads_n_global"):
             return None
+        if domain is not None:
+            return counts.new_full(counts.shape, domain.n_global)
         if atom_types is None or not (atom_types < 0).any():
             return counts
         if atom_types.ndim == 1:
@@ -365,8 +368,9 @@ class InputBuilder:
         cells: np.ndarray | None = None,
         atom_types: np.ndarray | None = None,
         session: GraphSession | None = None,
+        domain: Domain | None = None,
     ) -> Callable[[NeighborGraph | CanonicalGraph], tuple]:
-        """Bind complete frames to a graph carrying neighbor-image displacements.
+        """Bind frame or domain inputs to a graph carrying neighbor-image displacements.
 
         The graph supplies all short-range geometry. Long-range topologies
         additionally read the physical coordinates and any periodic cells.
@@ -404,7 +408,7 @@ class InputBuilder:
                 else None,
                 halo_send=self._border.send_nodes if halo else None,
                 halo_swaps=self._border.swaps if halo else None,
-                n_global=self._global_count(counts, atom_types),
+                n_global=self._global_count(counts, atom_types, domain),
             )
 
         if session is not None:
@@ -413,7 +417,13 @@ class InputBuilder:
             if aparam is not None:
                 aparam = session.upload("aparam", aparam)
         tail = self._graph_tail(
-            atype, counts, positions, cells, session, atom_types=atom_types
+            atype,
+            counts,
+            positions,
+            cells,
+            session,
+            atom_types=atom_types,
+            domain=domain,
         )
 
         def bind(graph: NeighborGraph | CanonicalGraph) -> tuple:
@@ -465,9 +475,10 @@ class InputBuilder:
         session: GraphSession | None,
         *,
         atom_types: np.ndarray | None,
+        domain: Domain | None = None,
     ) -> tuple:
         """Preserve named topologies until the ordinary program needs flat inputs."""
-        n_global = self._global_count(counts, atom_types)
+        n_global = self._global_count(counts, atom_types, domain)
         topologies = {}
         if self._topologies:
             assert positions is not None
@@ -476,7 +487,7 @@ class InputBuilder:
                 positions.reshape(-1, 3), boxes, atype, counts, session
             )
         if self.eager:
-            return topologies, n_global
+            return topologies, n_global, domain
         tail = []
         halo = self.metadata.get("graph_main_halo")
         if halo:

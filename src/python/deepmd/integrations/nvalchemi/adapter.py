@@ -53,6 +53,7 @@ from deepmd.infer import (
 )
 from deepmd.infer.graph.program import (
     BoxedGraph,
+    LiveGraph,
 )
 from deepmd.infer.session.torch import (
     InferenceSession,
@@ -274,6 +275,23 @@ class GraphAdapter:
         self._open(
             source, device, startup, head=head, freeze=freeze, source_path=source_path
         )
+
+    def check_domain(self) -> None:
+        """Require a short-range program that accepts the host's transport."""
+        model = self._model
+        metadata = model.metadata
+        if metadata.get("topologies") or metadata.get("canonical_has_long_range"):
+            raise NotImplementedError(
+                "Long-range models require complete frames in nvalchemi."
+            )
+        runner = model.graph.runner
+        if isinstance(runner, LiveGraph) and runner.route is None:
+            return
+        if metadata["has_message_passing"]:
+            raise NotImplementedError(
+                "A deployed multi-hop program requires its native exchange. "
+                "Use a live checkpoint without compression for nvalchemi domains."
+            )
 
     def _cleanup_on_failure(
         self, exc_type: object, exc_value: object, traceback: object
@@ -509,6 +527,8 @@ class GraphAdapter:
     ) -> dict[str, torch.Tensor]:
         if request is None:
             return self._embed(batch)
+        if len(batch.types) == 0 and batch.domain is not None:
+            batch = batch.empty_domain()
         if len(batch.types) == 0:
             result = {}
             if "energy" in request.requested:
@@ -540,6 +560,7 @@ class GraphAdapter:
             charge_spin=state,
             positions=source.positions,
             cells=cells,
+            domain=batch.domain,
         )
         return {key: outputs[key].detach() for key in request.keys}
 
