@@ -16,9 +16,6 @@ from deepmd.config.factory import get_model as get_reference_model
 from deepmd.dpmodel.serialization import (
     save_dp_model,
 )
-from deepmd.execution.runtime.tensor import (
-    host_tensor,
-)
 from deepmd.infer import (
     DeepEval,
 )
@@ -407,6 +404,10 @@ def test_reversed_host_views_and_split_tail(
 def test_host_staging_zero_copy_and_empty_parameters() -> None:
     """Normal host arrays avoid copies; dim-0 models reject empty parameters."""
     import torch
+
+    from deepmd.execution.runtime.tensor import (
+        host_tensor,
+    )
 
     arr = np.arange(6, dtype=np.float32).reshape(2, 3)
     staged = host_tensor(arr, device="cpu")

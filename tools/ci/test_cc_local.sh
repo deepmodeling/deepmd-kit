@@ -15,9 +15,10 @@ if [[ $# == 0 ]]; then
 		settings+=("-DDEEPMD_TEST_MODEL_DIR=$(realpath -m -- "$DEEPMD_TEST_MODEL_DIR")")
 	fi
 	BUILD_TMP_DIR="$build" INSTALL_PREFIX="$prefix" "$root/tools/build/build_cc.sh" "${settings[@]}"
-elif [[ $# != 1 || $1 != --installed ]]; then
-	echo "Usage: $0 [--installed]" >&2
+elif [[ $1 != --installed || $# -gt 2 || ($# == 2 && $2 != cpu && $2 != cuda) ]]; then
+	echo "Usage: $0 [--installed [cpu|cuda]]" >&2
 	echo "--installed skips the SDK rebuild and reuses the configured build tree." >&2
+	echo "Specify a CI device to require the full SDK and its GoogleTest reports." >&2
 	echo "Native CTest targets search the build tree first for runtime libraries." >&2
 	exit 2
 fi
@@ -40,7 +41,13 @@ done <"$build/tests/models.txt"
 export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p "$build/reports"
 report=$(mktemp -d "$build/reports/run.XXXXXX")
-export GTEST_OUTPUT=${GTEST_OUTPUT:-"json:$report/"}
+checks=(--strict)
+if [[ $# == 2 ]]; then
+	checks+=(--native "$2")
+	export GTEST_OUTPUT="json:$report/"
+else
+	export GTEST_OUTPUT=${GTEST_OUTPUT:-"json:$report/"}
+fi
 ctest --test-dir "$build" -FA '.*' -E '^generate_models_' \
 	--output-on-failure --output-junit "$report/ctest.xml" --no-tests=error
-python "$root/tools/ci/check_reports.py" "$report/ctest.xml"
+python "$root/tools/ci/check_reports.py" "${checks[@]}" "$report/ctest.xml"

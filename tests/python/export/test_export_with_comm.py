@@ -7,7 +7,6 @@ reproduces the mapping from ghost atoms to their local owners.
 
 import copy
 import json
-import os
 import zipfile
 from pathlib import (
     Path,
@@ -83,16 +82,7 @@ from .export_helpers import (
 
 @pytest.mark.parametrize(
     "aoti",
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.skipif(
-                os.environ.get("CI") == "true",
-                reason="AOTInductor compilation runs locally.",
-            ),
-        ),
-    ],
+    [False, pytest.param(True, marks=pytest.mark.cpu_ci)],
     ids=["raw_program", "pt2_package"],
 )
 def test_border_program_round_trip(

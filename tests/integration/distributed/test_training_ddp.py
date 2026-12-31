@@ -783,6 +783,7 @@ def _worker_fsdp2_fp16_overflow(
         trainer.close()
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize("stage", [2, 3])
 def test_fsdp2_fp16_single_rank_overflow_stays_synchronized(
     data: tuple[str, str], stage: int, tmp_path: Path

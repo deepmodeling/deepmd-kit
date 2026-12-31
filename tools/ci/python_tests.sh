@@ -11,14 +11,15 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 markers='not mpi'
-report_options=()
 options=()
 if [[ $DEVICE == cuda ]]; then
 	markers+=' and not cpu_ci'
-	report_options=(--strict)
-elif [[ $1 == run || $1 == distributed ]]; then
-	export COVERAGE_FILE="$reports/.coverage.${2:-distributed}"
-	options=(--cov=deepmd --cov=dpa_adapt --cov-config="$root/pyproject.toml" --cov-report=)
+else
+	markers+=' and not cuda_ci'
+	if [[ $1 == run || $1 == distributed ]]; then
+		export COVERAGE_FILE="$reports/.coverage.${2:-distributed}"
+		options=(--cov=deepmd --cov=dpa_adapt --cov-config="$root/pyproject.toml" --cov-report=)
+	fi
 fi
 case "$1" in
 collect | run)
@@ -41,7 +42,7 @@ collect | run)
 distributed)
 	timeout 300 "$MPI_HOME/bin/mpiexec" -n 4 python "$ci/mpi.py"
 	python -m pytest -q -rs "${options[@]}" -m "$markers" "$root/tests/integration/distributed" --junitxml="$reports/ddp.xml"
-	python "$ci/check_reports.py" "${report_options[@]}" "$reports/ddp.xml"
+	python "$ci/check_reports.py" --strict "$reports/ddp.xml"
 	;;
 compile)
 	suite="$root/tests/python/train/test_training.py"
@@ -60,8 +61,14 @@ numpy)
 	python -c 'from importlib.util import find_spec; assert find_spec("torch") is None'
 	dp --help
 	python -m pytest -q -rs --junitxml="$reports/numpy.xml" \
+		"$root/tests/python/cli/test_serialization_tree.py" \
 		"$root/tests/python/config/test_argcheck_training.py" \
+		"$root/tests/python/infer/test_deep_eval_serialize_api.py" \
+		"$root/tests/python/infer/test_dpmodel_deep_eval_spin.py" \
+		"$root/tests/python/infer/test_parameter_shorthand.py::test_integral_positions_preserve_fractional_inputs" \
+		"$root/tests/python/infer/test_parameter_shorthand.py::test_batch_views_and_parameter_order[.dp]" \
 		"$root/tests/python/models/test_dp_model.py" \
+		"$root/tests/python/models/descriptors/dpa4/test_descrpt_dpa4.py::TestDescrptDPA4::test_geometric_symmetries_and_padding" \
 		"$root/tests/python/models/descriptors/dpa1/test_dpa1_graph_model_energy.py::test_binding_sel_preserves_neighbor_selection"
 	python "$ci/check_reports.py" --strict "$reports/numpy.xml"
 	;;

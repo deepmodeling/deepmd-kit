@@ -448,6 +448,7 @@ dpa_adapt = ["src/python/dpa_adapt", "*/site-packages/dpa_adapt"]
 testpaths = ["tests/python", "tests/integration"]
 markers = [
     "cpu_ci: cover this device-independent case in CPU CI only",
+    "cuda_ci: requires the CUDA test environment",
     "kokkos: requires a Kokkos-enabled LAMMPS build",
     "mpi: requires multiple MPI ranks",
     "mpi_cpu: run this MPI case on CPU",

@@ -125,8 +125,17 @@ def test_partition_reports(tmp_path: Path) -> None:
         for name, reason in json.loads(report.read_text())["skipped"].items()
     }
     assert "no device" in skipped["test_sample.py::test_zero"]
-    (tmp_path / "shard-2.json").write_bytes(first.read_bytes())
+    second = tmp_path / "shard-2.json"
+    original = second.read_bytes()
+    second.write_bytes(first.read_bytes())
     with pytest.raises(ValueError, match="incomplete"):
+        _merge(tmp_path)
+    second.write_bytes(original)
+
+    # The same IDs and assignments still require fresh execution after collection.
+    (tmp_path / "durations.json").unlink()
+    assert invoke("collect", 2) == 0
+    with pytest.raises(ValueError, match="different plan"):
         _merge(tmp_path)
     suite.write_text("import pytest\ndef test_one(): pytest.skip('no device')\n")
     assert invoke("run", 1) == pytest.ExitCode.USAGE_ERROR

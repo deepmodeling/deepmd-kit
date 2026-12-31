@@ -19,6 +19,7 @@ from ...python.geometry.search.graph_checks import (
 )
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.skipif(
     torch.cuda.device_count() < 2 or not is_vesin_torch_available("cuda:1"),
     reason="Requires two NVIDIA CUDA devices with Vesin",

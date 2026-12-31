@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Requirements for accelerator, multi-rank and host reports."""
 
+import json
 from pathlib import (
     Path,
 )
@@ -26,9 +27,41 @@ def test_required_cases(tmp_path: Path) -> None:
         check(report, strict=True)
     with pytest.raises(ValueError, match="expected 3"):
         check(report, count=3)
+    report.write_text(
+        '<testsuite disabled="1"><testcase status="run"/>'
+        '<testcase status="disabled"/></testsuite>'
+    )
+    with pytest.raises(ValueError, match="required case skipped"):
+        check(report, strict=True)
     report.write_text("<testsuite><testcase><skipped/></testcase></testsuite>")
     with pytest.raises(ValueError, match="no tests executed"):
         check(report)
+
+
+def test_native_reports(tmp_path: Path) -> None:
+    """A passing CTest process can hide an empty or skipped native suite."""
+    report = tmp_path / "ctest.xml"
+    suites = ("runUnitTests_lib", "runUnitTests_cc", "runUnitTests_c")
+    cases = "".join(f'<testcase name="{name}" status="run"/>' for name in suites)
+    report.write_text(
+        f'<testsuite>{cases}<testcase name="test_ipi_sockets" status="run"/></testsuite>'
+    )
+    case = {"name": "example", "status": "RUN", "result": "COMPLETED"}
+    suite = {"name": "unit", "testsuite": [case]}
+    results = {"tests": 1, "failures": 0, "errors": 0, "testsuites": [suite]}
+    for name in suites:
+        (tmp_path / f"{name}.json").write_text(json.dumps(results))
+    check(report, native="cpu")
+    with pytest.raises(ValueError, match="missing CUDA cases"):
+        check(report, native="cuda")
+    first = tmp_path / "runUnitTests_lib.json"
+    case["result"] = "SKIPPED"
+    first.write_text(json.dumps(results))
+    with pytest.raises(ValueError, match="no GoogleTest cases passed"):
+        check(report, native="cpu")
+    first.write_text(json.dumps({**results, "tests": 0, "testsuites": []}))
+    with pytest.raises(ValueError, match="no GoogleTest cases passed"):
+        check(report, native="cpu")
 
 
 def test_core_libraries(tmp_path: Path) -> None:

@@ -20,6 +20,18 @@ print("%d.%d" % torch.cuda.get_device_capability())
 PYTHON
 }
 
+# Verify the full set of installation inputs before reading the CUDA selection.
+wheel_manifest() (
+	cd "$wheelhouse"
+	files=(./*.whl requirements.txt)
+	if [[ $DEVICE == cuda ]]; then files+=(architecture.txt cuda-version.txt); fi
+	sha256sum "${files[@]}"
+)
+
+if [[ $mode == shard ]]; then
+	wheel_manifest | diff -u "$wheelhouse/SHA256SUMS" -
+fi
+
 extras=test,mpi
 settings=()
 torch=(--group pin_pytorch)
@@ -36,7 +48,6 @@ else
 fi
 
 if [[ $mode == shard ]]; then
-	(cd "$wheelhouse" && sha256sum -c SHA256SUMS)
 	"$ci/uv_with_retry.sh" pip install "${torch[@]}" -r "$wheelhouse/requirements.txt" "$wheelhouse"/*.whl
 	if [[ $DEVICE == cuda ]]; then
 		capability=$(cuda_architecture)
@@ -103,7 +114,7 @@ else
 	fi
 	if [[ $mode == python ]]; then
 		uv pip freeze --exclude deepmd-kit >"$wheelhouse/requirements.txt"
-		(cd "$wheelhouse" && sha256sum ./*.whl requirements.txt >SHA256SUMS)
+		wheel_manifest >"$wheelhouse/SHA256SUMS"
 	fi
 fi
 if [[ ${CXXFLAGS:-} == *-fsanitize=leak* ]]; then

@@ -43,10 +43,14 @@ cmake -S "$root" -B "$plugin" "${common[@]}" "${plugin_args[@]}" \
 cmake --build "$plugin" --target deepmd_lmp
 cmake --install "$plugin/integrations/lammps/plugin" --component sdk
 
+markers='not kokkos'
 if [[ $DEVICE == cuda ]]; then
 	cmake --build "$native" --target deepmd_test_models_kokkos
+	DEEPMD_TEST_MODEL_DIR=$(test_model_directory "$native")
+else
+	DEEPMD_TEST_MODEL_DIR=$(test_model_directory "$native" "${DEEPMD_TEST_MODEL_DIR:-}")
+	markers+=' and not cuda_ci'
 fi
-DEEPMD_TEST_MODEL_DIR=$(test_model_directory "$native" "${DEEPMD_TEST_MODEL_DIR:-}")
 export DEEPMD_TEST_MODEL_DIR
 export LAMMPS_PLUGIN_PATH="$build/install/lib/deepmd_lmp"
 export PATH="$host:$sdk/bin:$PATH"
@@ -85,7 +89,7 @@ if [[ $DEVICE == cpu ]]; then
 	coverage=(--cov=deepmd --cov-append --cov-config="$root/pyproject.toml" --cov-report=)
 fi
 "$ci/retry_on_sigterm.sh" 3 "$ci/pytest_with_junit.sh" lammps \
-	"$python" -m pytest -rs "${coverage[@]}" -m 'not kokkos' "$root/tests/integration/lammps"
+	"$python" -m pytest -rs "${coverage[@]}" -m "$markers" "$root/tests/integration/lammps"
 "$ci/pytest_with_junit.sh" ipi "$python" -m pytest -rs "${coverage[@]}" "$root/tests/integration/ipi"
 if [[ $DEVICE == cuda ]]; then
 	"$ci/pytest_with_junit.sh" kokkos "$python" -m pytest -rs -m kokkos "$root/tests/integration/lammps"

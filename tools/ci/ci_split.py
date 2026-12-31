@@ -27,6 +27,9 @@ from dataclasses import (
 from pathlib import (
     Path,
 )
+from uuid import (
+    uuid4,
+)
 
 import pytest
 
@@ -152,6 +155,7 @@ class _Partition:
             self.plan_path.write_text(
                 json.dumps(
                     {
+                        "collection": uuid4().hex,
                         "commit": os.environ.get("GITHUB_SHA"),
                         "wheel": os.environ.get("CI_WHEEL_ID"),
                         "groups": [

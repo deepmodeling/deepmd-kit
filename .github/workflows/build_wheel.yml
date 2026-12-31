@@ -101,6 +101,29 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  compile_torch_214:
+    name: Compile training with PyTorch 2.14
+    needs: build_sdist
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-tests
+      - uses: actions/download-artifact@v8
+        with:
+          name: cibw-sdist
+          path: dist
+      - name: Build the native extension from the source distribution
+        run: |
+          . tools/build/build_parallel.sh
+          tools/ci/uv_with_retry.sh pip install --torch-backend cpu torch==2.14.1 pytest pytest-timeout
+          PYTORCH_ROOT=$(python -c 'from importlib.util import find_spec; print(find_spec("torch").submodule_search_locations[0])')
+          export PYTORCH_ROOT
+          tools/ci/uv_with_retry.sh pip install --no-cache --torch-backend cpu dist/*.tar.gz
+          uv pip check
+          python -c "from deepmd.execution.runtime.cxx_op import ENABLE_CUSTOMIZED_OP; assert ENABLE_CUSTOMIZED_OP"
+      - name: Run compiled training on PyTorch 2.14
+        run: tools/ci/python_tests.sh compile
+
   build_pypi_index:
     needs: [build_wheels, build_sdist]
     runs-on: ubuntu-latest
@@ -114,8 +137,10 @@ jobs:
         name: Install Python
         with:
           python-version: ${{ needs.build_sdist.outputs.python }}
-      - run: pip install dumb-pypi
-      - run: |
+      - name: Install the index generator
+        run: pip install dumb-pypi
+      - name: Generate the package index
+        run: |
           ls dist/packages > package_list.txt
           dumb-pypi --output-dir dist --packages-url ../../packages --package-list package_list.txt --title "DeePMD-kit Development Builds"
       - name: Upload Pages artifact

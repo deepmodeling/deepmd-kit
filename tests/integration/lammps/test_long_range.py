@@ -180,6 +180,7 @@ def test_uncompressed_mpi_rejected(water_data: dict[str, Path]) -> None:
     )
 
 
+@pytest.mark.cuda_ci
 @cuda
 @pytest.mark.parametrize(
     ("section", "bridged", "grid", "kokkos"),
@@ -262,6 +263,7 @@ def replicated_reference(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     return data, run_pair(data, COMPRESSED, nprocs=1, args=["--boundary", "f f f"])
 
 
+@pytest.mark.cuda_ci
 @cuda
 @pytest.mark.mpi
 @pytest.mark.parametrize("ranks,grid", [(3, "3 1 1"), (4, "1 1 4")])
