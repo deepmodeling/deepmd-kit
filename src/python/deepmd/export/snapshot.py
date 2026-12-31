@@ -422,7 +422,7 @@ def prepare_model(
             prepare = getattr(module, "prepare_export_weights", None)
             if prepare is not None:
                 prepare(target, canonical=canonical)
-            if canonical and hasattr(module, "set_export_checkpointing"):
+            if canonical and hasattr(module, "set_activation_checkpointing"):
                 units.append(module)
 
     metadata = program_metadata(

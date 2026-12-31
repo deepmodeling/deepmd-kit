@@ -88,9 +88,9 @@ memory use. Set `0` to process the entire node dimension at once.
 
 :::{envvar} DP_ACT_INFER
 
-Set `1` to recompute DPA4 activations during eager inference, trading
-additional computation for less memory. This option is off by default
-and does not apply to compiled evaluation.
+Set `1` to recompute DPA4 activations during eager prediction or validation,
+trading additional computation for less memory. This option is off by
+default. Compiled validation and frozen programs use their own schedules.
 :::
 
 :::{envvar} DP_CPU_MALLOC_RETAIN
@@ -141,17 +141,9 @@ time when comparing short jobs.
 
 ### Validation and prediction
 
-The following three settings override the corresponding `validating`
-options during training. With no environment or input override, each
-defaults to `0`. Compare predictions at the precision required by your
-application before changing a production run.
-
-:::{envvar} DP_COMPILE_INFER
-
-Set `1` before opening a `.pt` checkpoint to allow compiled predictions.
-During training this setting overrides `validating.compiled_infer`
-and takes effect only when `training.enable_compile` is enabled.
-:::
+The following precision settings override their `validating` options
+during training. Both default to `0`. Compare predictions at the precision
+required by your application before changing a production run.
 
 :::{envvar} DP_TF32_INFER
 

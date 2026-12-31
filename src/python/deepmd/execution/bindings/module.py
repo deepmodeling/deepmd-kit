@@ -70,24 +70,17 @@ def _state_device(obj: torch.nn.Module, name: str) -> torch.device:
 type TensorVersions = list[tuple[WeakIdRef, int, int]]
 
 
-def tensor_versions(
-    module: torch.nn.Module, *, track_updates: bool = True
-) -> TensorVersions | None:
-    """Match tensor replacements and storage changes without retaining old weights.
-
-    Derived constants depend on tensor values. A compiled program with live
-    inputs can reuse its bindings across in-place updates.
-    """
+def tensor_versions(module: torch.nn.Module) -> TensorVersions | None:
+    """Identify replacements, storage changes and updates without retaining weights."""
     from torch._subclasses.fake_tensor import (
         is_fake,
     )
 
     versions = []
     for tensor in chain(module.parameters(), module.buffers()):
-        if (track_updates and tensor.is_inference()) or is_fake(tensor):
+        if tensor.is_inference() or is_fake(tensor):
             return None
-        version = tensor._version if track_updates else 0
-        versions.append((WeakIdRef(tensor), tensor.data_ptr(), version))
+        versions.append((WeakIdRef(tensor), tensor.data_ptr(), tensor._version))
     return versions
 
 

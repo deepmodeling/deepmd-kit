@@ -53,7 +53,7 @@ from ...cases.models.water_model import (
 @pytest.fixture(autouse=True)
 def cpu_export(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
-    for name in ("DP_CUDA_INFER", "DP_TRITON_INFER", "DP_COMPILE_INFER"):
+    for name in ("DP_CUDA_INFER", "DP_TRITON_INFER"):
         monkeypatch.delenv(name, raising=False)
 
 

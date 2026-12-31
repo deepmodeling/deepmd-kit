@@ -375,7 +375,6 @@ class GraphEvaluator:
             ap,
             self.inputs.charge_spin(charge_spin),
             moments,
-            executor=self.runner.executor,
             prepared_batch=batch,
             request=request.requested,
             compute_hessian=True,

@@ -436,7 +436,6 @@ def test_checkpointed_block_history(monkeypatch: pytest.MonkeyPatch) -> None:
 
     config = copy.deepcopy(_CONFIG)
     config["descriptor"].update(l_schedule=[2, 2, 2], block_attn_res="dependent")
-    monkeypatch.setenv("DP_COMPILE_INFER", "0")
     monkeypatch.setenv("DP_ACT_INFER", "0")
     model = _model("plain", config)
     points, atype = _frame(36, seed=47)

@@ -71,9 +71,6 @@ if TYPE_CHECKING:
     from deepmd.execution.graph import (
         GraphInputs,
     )
-    from deepmd.execution.programs.executor import (
-        ModelExecutor,
-    )
     from deepmd.execution.runtime.precision import (
         MatmulPrecisionPolicy,
     )
@@ -84,7 +81,6 @@ class LiveGraph:
     """Evaluate named graph inputs with the selected head's live weights."""
 
     model: torch.nn.Module
-    compile_eval: bool
     route: CanonicalRoute | None = None
 
     _shared: bool = field(default=False, init=False)
@@ -104,13 +100,10 @@ class LiveGraph:
 
     def share_model(self) -> torch.nn.Module:
         """Track live constants once another owner can update their storage."""
-        if not self._shared and (self.route is not None or self.compile_eval):
-            self._versions = self._weight_versions()
+        if self.route is not None and not self._shared:
+            self._versions = tensor_versions(self.model)
             self._shared = True
         return self.model
-
-    def _weight_versions(self) -> TensorVersions | None:
-        return tensor_versions(self.model, track_updates=self.route is not None)
 
     def refresh_weights(
         self,
@@ -120,26 +113,17 @@ class LiveGraph:
         """Retire captures before replacing their modules or packed weights."""
         if not self._shared:
             return
-        versions = self._weight_versions()
+        assert self.route is not None
+        versions = tensor_versions(self.model)
         if versions is not None and versions == self._versions:
             return
-        if self.route is None:
-            self.__dict__.pop("executor", None)
-        else:
-            # A replacement may change the descriptor and fitting references.
-            # The session retains the kernel policy selected when it opened.
-            route = resolve_canonical_lower(
-                self.model, device=self.route.device, live=True
-            )
-            if (
-                route.engine is not self.route.engine
-                or route.readout != self.route.readout
-            ):
-                raise ValueError(
-                    "The model layout changed. Open a new inference session."
-                )
-            release()
-            self.bind_weights(route, precision)
+        # A replacement may change the descriptor and fitting references.
+        # The session retains the kernel policy selected when it opened.
+        route = resolve_canonical_lower(self.model, device=self.route.device, live=True)
+        if route.engine is not self.route.engine or route.readout != self.route.readout:
+            raise ValueError("The model layout changed. Open a new inference session.")
+        release()
+        self.bind_weights(route, precision)
         self._versions = versions
 
     @torch.no_grad()
@@ -150,17 +134,6 @@ class LiveGraph:
         return self.model._evaluate_canonical_graph(
             self.route, **inputs._asdict(), do_atomic_virial=do_atomic_virial
         )
-
-    @cached_property
-    def executor(self) -> ModelExecutor | None:
-        """Share compiled predictions and derivative traces within this session."""
-        if not self.compile_eval:
-            return None
-        from deepmd.execution.programs.executor import (
-            ModelExecutor,
-        )
-
-        return ModelExecutor(self.model, compile_eval=True)
 
     def __call__(
         self,
@@ -174,7 +147,6 @@ class LiveGraph:
         return inputs.evaluate(
             self.model,
             topologies,
-            executor=self.executor,
             do_atomic_virial=do_atomic_virial,
             request=request,
             n_global=n_global,

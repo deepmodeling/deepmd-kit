@@ -130,24 +130,6 @@ class TestTorchLoadPt(unittest.TestCase):
                 neighbor_graph_method="dense",
             )
 
-    def test_compiled_parameter_replacement(self) -> None:
-        """A warmed prediction reads the parameters assigned to the live model."""
-        replacement, _ = _build_model_and_params(seed=GLOBAL_SEED + 1)
-        coords = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
-        with (
-            DeepPot(replacement) as reference,
-            mock.patch.dict("os.environ", DP_COMPILE_INFER="1"),
-            DeepPot(self.pt_path) as compiled,
-        ):
-            expected = reference.predict(coords, None, [0, 1], output="energy")[
-                "energy"
-            ]
-            before = compiled.predict(coords, None, [0, 1], output="energy")["energy"]
-            self.assertFalse(np.allclose(before, expected))
-            compiled.get_model().load_state_dict(replacement.state_dict(), assign=True)
-            after = compiled.predict(coords, None, [0, 1], output="energy")["energy"]
-            np.testing.assert_allclose(after, expected, rtol=1e-11, atol=1e-11)
-
     def test_eval_matches_source_model(self) -> None:
         """Load the checkpoint once and compare all sources with a direct forward."""
         with mock.patch("torch.load", wraps=torch.load) as read:

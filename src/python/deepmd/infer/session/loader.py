@@ -57,7 +57,8 @@ from deepmd.execution.runtime.device import (
     resolve_device,
 )
 from deepmd.execution.runtime.policy import (
-    infer_compile_enabled,
+    infer_activation_checkpointing,
+    validation_policy,
 )
 from deepmd.infer.graph.program import (
     BoxedGraph,
@@ -108,7 +109,7 @@ def load_model(
 
     if target is None:
         target = backend_device()
-    with kernel_target(target):
+    with kernel_target(target), validation_policy(None):
         support = None
         if isinstance(source, str):
             from deepmd.execution.bindings.factory import (
@@ -129,17 +130,22 @@ def load_model(
             # The caller can resume training or move the original module
             # independently of the prediction and feature weights.
             model = deepcopy(source)
+            # Recompute activations according to this session, independently
+            # of the trainer's validation schedule.
+            checkpoint = infer_activation_checkpointing()
+            for module in model.modules():
+                bind = getattr(module, "set_activation_checkpointing", None)
+                if bind is not None:
+                    bind(checkpoint)
 
         model = model.to(target).eval()
-        compile_eval = infer_compile_enabled()
-        route = None
-        if not compile_eval:
-            candidate = resolve_canonical_lower(model, device=target, live=True)
-            if (
-                candidate.status is CanonicalStatus.SELECTED
-                and candidate.engine.live_enabled()
-            ):
-                route = candidate
+        candidate = resolve_canonical_lower(model, device=target, live=True)
+        route = (
+            candidate
+            if candidate.status is CanonicalStatus.SELECTED
+            and candidate.engine.live_enabled()
+            else None
+        )
         metadata = (
             input_metadata(model)
             if route is None
@@ -148,7 +154,7 @@ def load_model(
         if support is not None:
             metadata["supports_embedding"] = support
         return ModelBinding(
-            runner=LiveGraph(model, compile_eval, route),
+            runner=LiveGraph(model, route),
             device=target,
             metadata=metadata,
             output_def=model.model_output_def(),

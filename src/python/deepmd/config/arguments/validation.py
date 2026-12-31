@@ -96,8 +96,8 @@ def validating_args() -> Argument:
         "down to a whole step. Set to 1 to disable both full validation modes."
     )
     doc_compiled_infer = (
-        "Compile validation with ``torch.compile``. Requires ``training.enable_compile``. "
-        "Override with ``DP_COMPILE_INFER``."
+        "Compile validation when ``training.enable_compile`` is enabled. "
+        "Otherwise, validation uses eager execution."
     )
     doc_tf32_infer = (
         "Use TF32 (``high`` matrix multiplication precision) for validation, "
@@ -210,7 +210,7 @@ def validating_args() -> Argument:
         default={},
         doc="Compilation and precision options apply to sampled and full "
         "validation in this training run. Environment variables override the "
-        "corresponding settings. Full validation runs on its own schedule and "
+        "precision settings. Full validation runs on its own schedule and "
         "requires single-task energy or spin-energy training, "
         "``training.validation_data`` and ``training.zero_stage`` below 2.",
     )

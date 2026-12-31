@@ -37,6 +37,21 @@ class ValidationPolicy(NamedTuple):
     matmul_precision: str
     amp_infer: bool
 
+    @classmethod
+    def from_config(
+        cls, params: Mapping[str, Any], *, enable_compile: bool
+    ) -> "ValidationPolicy":
+        """Resolve validation compilation and precision before constructing the model."""
+        return cls(
+            compiled_infer=enable_compile and params.get("compiled_infer", False),
+            matmul_precision=infer_matmul_precision(
+                default=params.get("tf32_infer", False)
+            ),
+            amp_infer=infer_amp_enabled(
+                os.environ.get("DP_AMP_INFER", "1" if params.get("amp_infer") else "0")
+            ),
+        )
+
 
 _validation: ContextVar[ValidationPolicy | None] = ContextVar(
     "validation_policy", default=None
@@ -59,24 +74,12 @@ def _boolean(name: str, raw: str) -> bool:
     return BOOL_ENV_VALUES[value]
 
 
-def infer_compile_enabled(*, default: bool = False) -> bool:
-    """Resolve compiled evaluation, giving ``DP_COMPILE_INFER`` precedence."""
-    return _boolean(
-        "DP_COMPILE_INFER", os.environ.get("DP_COMPILE_INFER", "1" if default else "0")
-    )
-
-
 def infer_activation_checkpointing() -> bool:
     """Allow evaluation-time recomputation only for eager descriptor calls."""
-    if not BOOL_ENV_VALUES.get(os.environ.get("DP_ACT_INFER", "").strip().lower()):
-        return False
     policy = _validation.get()
-    if policy is not None:
-        return not policy.compiled_infer
-    # A standalone descriptor does not request compilation. The session
-    # that selects a compiled program validates the switch.
-    compiled = os.environ.get("DP_COMPILE_INFER", "").strip().lower()
-    return not BOOL_ENV_VALUES.get(compiled, False)
+    return (policy is None or not policy.compiled_infer) and BOOL_ENV_VALUES.get(
+        os.environ.get("DP_ACT_INFER", "").strip().lower(), False
+    )
 
 
 def infer_amp_enabled(value: str | None = None) -> bool:
@@ -90,26 +93,10 @@ def infer_amp_enabled(value: str | None = None) -> bool:
 
 
 @contextmanager
-def validation_policy(params: Mapping[str, Any]) -> Iterator[ValidationPolicy]:
-    """Bind a trainer's validation settings while it constructs task models.
-
-    Explicit environment values override the corresponding ``validating``
-    fields. Only descriptor construction reads the context. The trainer
-    keeps the resolved compilation and precision choices for later forwards.
-    """
-    policy = ValidationPolicy(
-        compiled_infer=infer_compile_enabled(
-            default=params.get("compiled_infer", False)
-        ),
-        matmul_precision=infer_matmul_precision(
-            default=params.get("tf32_infer", False)
-        ),
-        amp_infer=infer_amp_enabled(
-            os.environ.get("DP_AMP_INFER", "1" if params.get("amp_infer") else "0")
-        ),
-    )
+def validation_policy(policy: ValidationPolicy | None) -> Iterator[None]:
+    """Bind a trainer's settings or use independent prediction defaults."""
     token = _validation.set(policy)
     try:
-        yield policy
+        yield
     finally:
         _validation.reset(token)

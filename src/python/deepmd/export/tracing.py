@@ -172,7 +172,7 @@ def trace_lower(
             "this deployment does not use a separate with-comm artifact."
         )
     for unit in prepared.checkpoint_units:
-        unit.set_export_checkpointing(checkpointed)
+        unit.set_activation_checkpointing(checkpointed)
 
     inputs = trace_inputs(prepared, with_comm=with_comm)
     label = "multi-rank inference graph" if with_comm else "inference graph"

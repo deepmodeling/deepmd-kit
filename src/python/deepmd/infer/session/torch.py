@@ -41,6 +41,9 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.batch_size import (
     AutoBatchSize,
 )
+from deepmd.execution.runtime.policy import (
+    validation_policy,
+)
 from deepmd.execution.runtime.precision import (
     host_matmul_precision,
 )
@@ -238,7 +241,11 @@ class InferenceSession(ModelEvaluator):
                 "includes the model record."
             )
         record = decode_model_record(self._model_json, self.metadata)
-        with torch.inference_mode(False), kernel_target(self.device):
+        with (
+            torch.inference_mode(False),
+            kernel_target(self.device),
+            validation_policy(None),
+        ):
             model, self._supports_embedding = restore_feature_model(record)
             self._model = model.to(self.device).eval()
         return self._model

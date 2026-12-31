@@ -73,7 +73,7 @@ def inference_device(
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is required")
     monkeypatch.setattr(env, "DEVICE", torch.device(device))
-    for name in (*_LEVELS, "DP_COMPILE_INFER"):
+    for name in _LEVELS:
         monkeypatch.delenv(name, raising=False)
     return device
 

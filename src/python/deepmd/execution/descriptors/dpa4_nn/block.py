@@ -94,8 +94,8 @@ class SeZMInteractionBlock(Module, SeZMInteractionBlockDP):
             for scale in self.adam_ffn_layer_scales:
                 yield scale, "adam"
 
-    def set_export_checkpointing(self, enabled: bool) -> None:
-        """Select local activation recomputation on the exporter's private model."""
+    def set_activation_checkpointing(self, enabled: bool) -> None:
+        """Choose whether the block recomputes activations during differentiation."""
         self._act_infer = enabled
 
     def _use_infer_activation_checkpoint(self, *tensors: torch.Tensor) -> bool:

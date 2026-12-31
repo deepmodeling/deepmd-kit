@@ -67,6 +67,7 @@ from deepmd.execution.runtime import (
     env,
 )
 from deepmd.execution.runtime.policy import (
+    ValidationPolicy,
     validation_policy,
 )
 from deepmd.execution.runtime.precision import (
@@ -317,22 +318,23 @@ class Trainer:
                     _close_on_exit(resources, close, "reader")
                     registered.add(id(reader))
 
-            # Descriptor construction and the precision policy read the same
-            # validation defaults, scoped to this training run.
-            with validation_policy(config.get("validating") or {}) as policy:
-                self.matmul_precision = MatmulPrecisionPolicy(
-                    enable_tf32=bool(config["training"].get("enable_tf32", False)),
-                    device=env.DEVICE,
-                    eval_precision=policy.matmul_precision,
-                )
-                readers = load_readers(
-                    configs.values(),
-                    seed=self._configured_data_seed,
-                    rank=self.rank,
-                    world_size=self.world_size,
-                    distributed=self.is_distributed,
-                    register_reader=register_reader,
-                )
+            policy = ValidationPolicy.from_config(
+                config.get("validating") or {}, enable_compile=self.enable_compile
+            )
+            self.matmul_precision = MatmulPrecisionPolicy(
+                enable_tf32=bool(config["training"].get("enable_tf32", False)),
+                device=env.DEVICE,
+                eval_precision=policy.matmul_precision,
+            )
+            readers = load_readers(
+                configs.values(),
+                seed=self._configured_data_seed,
+                rank=self.rank,
+                world_size=self.world_size,
+                distributed=self.is_distributed,
+                register_reader=register_reader,
+            )
+            with validation_policy(policy):
                 self.tasks = build_tasks(config, configs, bindings, readers=readers)
             self._initialize(bindings, configs, compile_infer=policy.compiled_infer)
             self._readers = resources.pop_all()

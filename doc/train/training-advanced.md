@@ -102,7 +102,7 @@ Use a [compatible PyTorch build](../install/install-from-source.md#select-a-pyto
 
 Use full descriptor sharing when compiling a shared model. [Sharding stages 2 and 3](parallel-training.md#shard-training-state) exclude compilation.
 
-Set `validating.compiled_infer` separately to compile validation as well. The environment variable `DP_COMPILE_INFER` takes precedence.
+To compile validation as well, set `validating.compiled_infer` to `true`. If `training.enable_compile` is `false`, validation runs eagerly. For repeated predictions outside training, [freeze the checkpoint](../freeze/freeze.md) as a `.pt2` package.
 
 ## CUDA training
 

@@ -26,6 +26,10 @@ from deepmd.execution.descriptors.dpa4_nn.so2 import (
 from deepmd.execution.runtime import (
     env,
 )
+from deepmd.execution.runtime.policy import (
+    ValidationPolicy,
+    validation_policy,
+)
 
 from ....cases.data.neighbor_lists import (
     TestCaseSingleFrameWithNlist,
@@ -41,7 +45,6 @@ class TestDPA4RuntimeFeatures(TestCaseSingleFrameWithNlist):
     def _setup(self, monkeypatch: pytest.MonkeyPatch, portable_baseline: None) -> None:
         TestCaseSingleFrameWithNlist.setUp(self)
         monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
-        monkeypatch.setenv("DP_COMPILE_INFER", "0")
         self.coord = torch.tensor(self.coord_ext, dtype=torch.float64)
         self.types = torch.tensor(self.atype_ext, dtype=torch.int64)
         self.neighbors = torch.tensor(self.nlist, dtype=torch.int64)
@@ -88,6 +91,14 @@ class TestDPA4RuntimeFeatures(TestCaseSingleFrameWithNlist):
         for training in (False, True):
             torch.testing.assert_close(
                 evaluate(True, training), baseline, rtol=1e-12, atol=1e-14
+            )
+        # A validation request without a training compiler still executes eagerly.
+        policy = ValidationPolicy.from_config(
+            {"compiled_infer": True}, enable_compile=False
+        )
+        with validation_policy(policy):
+            torch.testing.assert_close(
+                evaluate(True, False), baseline, rtol=1e-12, atol=1e-14
             )
 
     @pytest.mark.parametrize("mmax", [1, 2], ids=["block", "dense"])

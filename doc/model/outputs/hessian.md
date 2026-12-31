@@ -143,6 +143,4 @@ The final array has shape `(nframes, 3 * natoms, 3 * natoms)`, here
 `(1, 54, 54)`. With `atomic=True` the Hessian still comes last. Padded
 rows and columns are zero. On-demand matrices require a differentiable
 training checkpoint. Frozen `.pt2` and `.pte` models cannot add this
-output at evaluation time. If tracing fails for SE-A with `type_one_side`
-set to `false`, set {envvar}`DP_COMPILE_INFER` to `0` before opening the
-checkpoint.
+output at evaluation time.
