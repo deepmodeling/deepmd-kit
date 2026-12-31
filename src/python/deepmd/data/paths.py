@@ -313,6 +313,9 @@ def read_system_list(datafile: str) -> list[str]:
 
 def is_lmdb(systems: str) -> bool:
     """Return whether a path identifies an LMDB dataset."""
+    # A group inside an HDF5 file may itself have a .lmdb suffix.
+    if "#" in systems and not Path(systems).is_dir():
+        return False
     return systems.endswith(".lmdb") or Path(systems, "data.mdb").is_file()
 
 

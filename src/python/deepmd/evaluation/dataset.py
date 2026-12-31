@@ -13,9 +13,16 @@ from abc import (
 from collections.abc import (
     Iterable,
 )
+from contextlib import (
+    contextmanager,
+    nullcontext,
+)
 from dataclasses import (
     dataclass,
     field,
+)
+from itertools import (
+    chain,
 )
 from os import (
     PathLike,
@@ -23,6 +30,12 @@ from os import (
 )
 from pathlib import (
     Path,
+)
+from shutil import (
+    copyfileobj,
+)
+from tempfile import (
+    TemporaryDirectory,
 )
 from typing import (
     TYPE_CHECKING,
@@ -46,7 +59,8 @@ from deepmd.evaluation.reduction import (
     WeightedMetrics,
 )
 from deepmd.files import (
-    file_identity,
+    check_output_paths,
+    publish_dataset,
 )
 
 if TYPE_CHECKING:
@@ -71,9 +85,6 @@ if TYPE_CHECKING:
     from deepmd.data.sources import (
         TestSystem,
     )
-    from deepmd.files import (
-        FileIdentity,
-    )
 
     type EvaluationSource = (
         str
@@ -88,6 +99,47 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 REFERENCE_UNITS = "Errors use the units of the reference labels."
+
+
+@contextmanager
+def staged_results(
+    directory: Path,
+    inputs: Iterable[str | Path],
+    targets: Iterable[Path] | None = None,
+    *,
+    append: bool = False,
+) -> Iterator[Path]:
+    """Publish result files only after every system has been evaluated.
+
+    Feature filenames are known before reading the data. Detail filenames
+    depend on the observed labels and frame groups. Validate the whole set
+    of destinations before replacing any file or appending the new rows.
+    """
+    if targets is not None:
+        check_output_paths(targets, inputs)
+    directory.mkdir(parents=True, exist_ok=True)
+    # Resolve directory links before tempfile normalizes the path.
+    directory = directory.resolve()
+    with TemporaryDirectory(dir=directory) as workspace:
+        staged = Path(workspace)
+        yield staged
+        files = {directory / path.name: path for path in staged.iterdir()}
+        if not files:
+            return
+        if targets is None:
+            check_output_paths(files, inputs)
+        for target in files:
+            if target.exists() and not target.is_file():
+                raise ValueError(f"Expected a regular output file, got {target}.")
+        if len(files) > 1:
+            publish_dataset(files, directory)
+            return
+        target, path = files.popitem()
+        if append and target.exists():
+            with path.open("rb") as source, target.open("ab") as output:
+                copyfileobj(source, output)
+        else:
+            path.replace(target)
 
 
 @dataclass(frozen=True)
@@ -127,13 +179,13 @@ class DetailFiles:
     prefix: Path
     reserved: tuple[Path, ...] = ()
 
-    def protected_files(
+    @contextmanager
+    def stage(
         self, model: str | None, systems: Iterable[EvaluationSource]
-    ) -> dict[FileIdentity, Path]:
-        """Index inputs before the first detail can overwrite a later system."""
-        files = {file_identity(path): path for path in self.reserved}
-        if model is not None:
-            files[file_identity(model)] = Path(model)
+    ) -> Iterator[Path]:
+        """Reserve the model, data and log paths for the full evaluation."""
+        if not self.prefix.name:
+            raise ValueError("Expected a detail filename prefix.")
         paths = (
             path
             for source in systems
@@ -143,8 +195,9 @@ class DetailFiles:
                 else source.system_dirs
             )
         )
-        files.update((file_identity(path), path) for path in system_files(paths))
-        return files
+        inputs = chain(self.reserved, (model,) if model else (), system_files(paths))
+        with staged_results(self.prefix.parent, inputs) as directory:
+            yield directory / self.prefix.name
 
 
 @dataclass
@@ -155,8 +208,6 @@ class ChunkContext:
     detail_path: Path | None
     frame_offset: int = 0
     detail_group: int = 0
-    written_paths: dict[FileIdentity, Path] = field(default_factory=dict)
-    inputs: dict[FileIdentity, Path] = field(default_factory=dict)
 
     def write_detail(
         self,
@@ -165,22 +216,13 @@ class ChunkContext:
         header: str,
     ) -> None:
         """Write a header at the first available observation of each quantity."""
-        identity = file_identity(path)
-        source = self.inputs.get(identity)
-        if source is not None:
-            raise ValueError(f"Detail file {path} conflicts with {source}.")
-        previous = self.written_paths.get(identity)
-        if previous is not None and previous != path:
-            raise ValueError(f"Detail file {path} conflicts with {previous}.")
-        append = previous is not None
         blocks = (data,) if isinstance(data, np.ndarray) else data
-        with path.open("a" if append else "w", encoding="utf-8") as stream:
-            if not append:
-                # A newly created path acquires an inode only after opening.
-                self.written_paths[file_identity(path)] = path
+        with path.open("a", encoding="utf-8") as stream:
+            if stream.tell():
+                header = ""
             for block in blocks:
-                np.savetxt(stream, block, header="" if append else header)
-                append = True
+                np.savetxt(stream, block, header=header)
+                header = ""
 
     def path(
         self, suffix: str, *, grouped: bool = True, frame: int | None = None
@@ -329,31 +371,28 @@ class ModelTester(ABC):
             else systems
         )
         totals = WeightedMetrics()
-        written: dict[FileIdentity, Path] = {}
         if detail_file is not None:
             if not isinstance(detail_file, DetailFiles):
                 detail_file = DetailFiles(Path(detail_file))
             items = tuple(items)
-            inputs = detail_file.protected_files(self.model, items)
+            outputs = detail_file.stage(self.model, items)
         else:
-            inputs = {}
+            outputs = nullcontext()
         sources: list[SourceEvaluation] = []
         count = 0
-        for system in items:
-            count += 1
-            target = fspath(system) if isinstance(system, PathLike) else system
-            for reader, label in iter_test_systems(
-                target, type_map=type_map, shuffle_test=shuffle_test, numb_test=limit
-            ):
-                context = ChunkContext(
-                    label,
-                    detail_file.prefix if detail_file is not None else None,
-                    detail_group=len(sources),
-                    written_paths=written,
-                    inputs=inputs,
-                )
-                sources.append(self._run_source(reader, context, limit, totals))
-        metrics = self._build_metrics(totals.result(), include_per_system=False)
+        with outputs as prefix:
+            for system in items:
+                count += 1
+                target = fspath(system) if isinstance(system, PathLike) else system
+                for reader, label in iter_test_systems(
+                    target,
+                    type_map=type_map,
+                    shuffle_test=shuffle_test,
+                    numb_test=limit,
+                ):
+                    context = ChunkContext(label, prefix, detail_group=len(sources))
+                    sources.append(self._run_source(reader, context, limit, totals))
+            metrics = self._build_metrics(totals.result(), include_per_system=False)
         if self.report:
             log.info(
                 "Weighted errors across %d system%s", count, "" if count == 1 else "s"

@@ -203,7 +203,9 @@ def test_details_preserve_source_columns(
     source = Path(pair) / "set.000" / "energy.npy"
     original = source.read_bytes()
     (tmp_path / "detail.e.out").hardlink_to(source)
-    with pytest.raises(ValueError, match=r"Detail file .* conflicts"):
+    with pytest.raises(
+        ValueError, match=r"detail\.e\.out.*conflicts with input.*energy\.npy"
+    ):
         evaluate_dataset(multi_pt, pair, head="water", detail_file=tmp_path / "detail")
     assert source.read_bytes() == original
     monkeypatch.delenv("RANK", raising=False)
@@ -219,9 +221,37 @@ def test_details_preserve_source_columns(
         str(tmp_path / "report"),
     ]
     for files in (["-f", str(manifest)], ["-s", pair, "-l", str(manifest)]):
-        with pytest.raises(ValueError, match=r"Detail file .* conflicts"):
+        with pytest.raises(ValueError, match=r"report\.e\.out.*conflicts with input"):
             main([*command, *files])
         assert manifest.read_text() == f"{pair}\n"
+
+
+def test_failed_second_system_preserves_results(
+    multi_pt: Path, pair: str, tmp_path: Path
+) -> None:
+    """A rejected element in a later system invalidates the complete export."""
+    other = write_system(
+        tmp_path / "other",
+        np.array([0]),
+        [{"coord": np.zeros((1, 3))}],
+        type_map=["Si"],
+    )
+    manifest = tmp_path / "systems.txt"
+    manifest.write_text(f"{pair}\n{other}\n")
+    options = ["-m", str(multi_pt), "--task", "water", "-f", str(manifest)]
+    folder = tmp_path / "results"
+    folder.mkdir()
+    for command, option, output, filename in (
+        ("test", "-d", "detail", "detail.e.out"),
+        ("embed", "-o", "data.h5", "data.h5"),
+        ("eval-desc", "-o", ".", f"{Path(pair).name}.npy"),
+    ):
+        target = folder / filename
+        target.write_bytes(b"original")
+        with pytest.raises(ValueError, match="Si"):
+            main([command, *options, option, str(folder / output)])
+        assert target.read_bytes() == b"original"
+    assert len(list(folder.iterdir())) == 3
 
 
 def test_export_head_identity(multi_pt: Path, pair: str, tmp_path: Path) -> None:

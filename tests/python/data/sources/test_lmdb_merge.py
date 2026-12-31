@@ -269,12 +269,12 @@ def test_encoded_integer_tables_are_accepted(tmp_path: Path) -> None:
     assert meta["frame_system_ids"] == [0, 1]
 
 
-def _link_directory(link: Path, target: Path) -> None:
+def _symlink(link: Path, target: Path) -> None:
     try:
-        link.symlink_to(target, target_is_directory=True)
+        link.symlink_to(target, target_is_directory=(link.parent / target).is_dir())
     except OSError as exc:
         if getattr(exc, "winerror", None) == 1314 or isinstance(exc, PermissionError):
-            pytest.skip(f"Directory symlink permission required: {exc}")
+            pytest.skip(f"Symlink permission required: {exc}")
         raise
 
 
@@ -290,7 +290,7 @@ class TestMergeDestination:
         target = tmp_path / "other"
         _create_lmdb(str(target), nframes=2)
         link = tmp_path / "linked"
-        _link_directory(link, target)
+        _symlink(link, target)
         with pytest.raises(ValueError, match="link"):
             merge_lmdb([lmdb_dir], str(link))
         assert link.is_symlink()
@@ -379,7 +379,9 @@ class TestMergeDestination:
         with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
             assert txn.get(b"notes") == b"keep"
 
-    @pytest.mark.parametrize("relation", ["same", "ancestor", "descendant", "symlink"])
+    @pytest.mark.parametrize(
+        "relation", ["same", "ancestor", "descendant", "symlink", "file-link"]
+    )
     def test_merge_rejects_overlapping_paths(
         self, tmp_path: Path, relation: str
     ) -> None:
@@ -387,14 +389,18 @@ class TestMergeDestination:
         _create_lmdb(str(src), nframes=3, natoms=6)
         alias = tmp_path / "alias"
         if relation == "symlink":
-            _link_directory(alias, src)
+            _symlink(alias, src)
+        elif relation == "file-link":
+            alias.mkdir()
+            _symlink(alias / "data.mdb", src / "data.mdb")
         dst = {
             "same": src,
             "ancestor": tmp_path,
             "descendant": src / "out",
             "symlink": src,
+            "file-link": src,
         }[relation]
-        source = alias if relation == "symlink" else src
+        source = alias if alias.exists() else src
         with lmdb.open(str(src), readonly=True) as env, env.begin() as txn:
             original = dict(txn.cursor())
         with pytest.raises(ValueError, match="overlap"):
@@ -415,11 +421,11 @@ class TestMergeDestination:
         sentinel = dst / "sentinel"
         sentinel.write_text("original")
         alias = dst / "source-link"
-        _link_directory(alias, src)
+        _symlink(alias, src)
         source = alias
         if chained:
             source = tmp_path / "outer-link"
-            _link_directory(source, alias.relative_to(tmp_path))
+            _symlink(source, alias.relative_to(tmp_path))
         with pytest.raises(ValueError, match="overlap"):
             merge_lmdb([str(source)], str(dst))
         assert alias.is_symlink()
@@ -440,11 +446,11 @@ class TestMergeDestination:
         source = "/" + str(src)
         if kind != "descendant":
             alias = dst / "link"
-            _link_directory(alias, src)
+            _symlink(alias, src)
             source = "/" + str(alias)
             if kind == "chain":
                 outer = tmp_path / "outer"
-                _link_directory(outer, source)
+                _symlink(outer, source)
                 source = str(outer)
         with pytest.raises(ValueError, match="overlap"):
             merge_lmdb([source], str(dst))

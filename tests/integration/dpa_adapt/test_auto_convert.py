@@ -85,6 +85,62 @@ def test_xlsx_with_coordinates(tmp_path: Path) -> None:
     assert len(list(output.glob("*/*/set.000"))) == 2
 
 
+def test_molecular_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the supplied structures and the last complete split on failure."""
+    from dpa_adapt.cli import (
+        main,
+    )
+
+    table = tmp_path / "labels.csv"
+    table.write_text("SMILES,gap\nC,1.5\nN,0.0\n")
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    structures = {"id0.xyz": "1\n\nC 1 0 0\n", "id1.xyz": "1\n\nN 2 0 0\n"}
+    for name, data in structures.items():
+        (raw / name).write_text(data)
+    options = [
+        "data",
+        "convert",
+        "--input",
+        str(table),
+        "--mol-dir",
+        str(tmp_path),
+        "--mol-template",
+        "raw/id{row}.xyz",
+        "--property-col",
+        "gap",
+        "--overwrite",
+    ]
+    output = tmp_path / "output"
+    output.mkdir()
+    old = output / "prior"
+    old.write_text("keep")
+    with pytest.raises(ValueError, match="overlap"):
+        main([*options, "--output", str(raw)])
+    log = tmp_path / "log"
+    log.hardlink_to(raw / "id1.xyz")
+    with pytest.raises(ValueError, match="conflicts"):
+        main([*options, "--output", str(output), "--log-path", str(log)])
+    assert {path.name: path.read_text() for path in raw.iterdir()} == structures
+
+    save = np.save
+
+    def fail_validation(path: Path, values: np.ndarray) -> None:
+        if "valid" in Path(path).parts and Path(path).name == "gap.npy":
+            raise OSError("failed validation write")
+        save(path, values)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(np, "save", fail_validation)
+        with pytest.raises(OSError, match="failed validation write"):
+            main([*options, "--output", str(output)])
+    assert list(output.iterdir()) == [old] and old.read_text() == "keep"
+    with pytest.raises(SystemExit) as done:
+        main([*options, "--output", str(output)])
+    assert done.value.code == 0
+    assert {path.name for path in output.iterdir()} == {"train", "valid"}
+
+
 @pytest.mark.parametrize("suffix", [".csv", ".xlsx"])
 def test_non_molecular_table_reaches_dpdata(tmp_path: Path, suffix: str) -> None:
     table = tmp_path / f"properties{suffix}"

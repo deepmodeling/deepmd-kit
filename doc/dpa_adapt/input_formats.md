@@ -79,13 +79,14 @@ Use `data convert` with a structure format supported by dpdata. For
 example, choose `--fmt vasp/poscar` for a POSCAR. A quoted input glob
 such as `'calcs/**/OUTCAR'` with `--fmt vasp/outcar` writes one system per
 file and a `manifest.json` listing successful and skipped inputs. Files
-in one directory must have distinct stems to keep their outputs separate. Use
-`--strict` to stop on a failed conversion.
+in one directory must have distinct stems. Use `--strict` to stop before
+publishing any system if a conversion or validation check fails.
 
 Choose an empty destination for each system. For structure files,
-`--overwrite` replaces existing `set.*` directories, type files and the
-batch manifest. This discards labels stored in those sets. Keep the input
-files outside the destination systems.
+`--overwrite` replaces the sets, type files and boundary flag of each
+successfully converted system and the batch manifest. This discards labels
+stored in those sets. Keep input files and logs outside the output systems
+and choose a log path that does not match the input glob.
 
 For molecules, provide a CSV with one SMILES string and one scalar target
 per row. The `--property-col` name must match exactly one header after
@@ -107,5 +108,6 @@ The converter writes `gap.npy` and the original zero-based row indices in
 structures before using the split. At least two usable molecules are
 required. To use existing coordinates, supply `--mol-dir` and a template
 such as `--mol-template 'id{row}.xyz'`. The row number excludes the header.
-Use a fresh output directory. `--overwrite` removes an existing molecular
-output directory.
+Keep the table and every referenced structure outside the output directory.
+Use a fresh directory or specify `--overwrite` to replace the entire
+directory once both the training and validation partitions are ready.

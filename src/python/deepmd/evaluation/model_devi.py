@@ -8,6 +8,9 @@ from __future__ import (
 from itertools import (
     chain,
 )
+from pathlib import (
+    Path,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -20,6 +23,9 @@ from deepmd.data.array.reader import (
 )
 from deepmd.data.paths import (
     system_files,
+)
+from deepmd.evaluation.dataset import (
+    staged_results,
 )
 from deepmd.evaluation.inputs import (
     ENERGY_LABELS,
@@ -148,30 +154,31 @@ def calc_model_devi_v(
 
 
 def write_model_devi_out(
-    devi: np.ndarray, fname: str, header: str = "", atomic: bool = False
+    devi: np.ndarray, fname: str, header: str | None = "", atomic: bool = False
 ) -> np.ndarray:
-    """Append the frame statistics and optional per-atom columns to a file."""
+    """Append frame statistics, omitting the heading for continuation chunks."""
     if devi.ndim != 2 or devi.shape[1] < 8 or (not atomic and devi.shape[1] != 8):
         raise ValueError(
             f"Expected eight columns plus optional atomic deviations, got {devi.shape}."
         )
-    header = f"{header}\n{'step':10s}"
-    for item in "vf":
-        header += "{:19s}{:19s}{:19s}".format(
-            f"max_devi_{item}",
-            f"min_devi_{item}",
-            f"avg_devi_{item}",
-        )
-    header += f"{'devi_e':19s}"
-    if atomic:
-        header += f"{'atm_devi_f(N)':19s}"
+    if header is not None:
+        header = f"{header}\n{'step':10s}"
+        for item in "vf":
+            header += "{:19s}{:19s}{:19s}".format(
+                f"max_devi_{item}",
+                f"min_devi_{item}",
+                f"avg_devi_{item}",
+            )
+        header += f"{'devi_e':19s}"
+        if atomic:
+            header += f"{'atm_devi_f(N)':19s}"
     with open(fname, "ab") as fp:
         np.savetxt(
             fp,
             devi,
             fmt=["%12d"] + ["%19.6e" for _ in range(devi.shape[1] - 1)],
             delimiter="",
-            header=header,
+            header=header or "",
         )
     return devi
 
@@ -429,45 +436,42 @@ def make_model_devi(
     """
     tmap, conditions = _ensemble_inputs(models)
     sources = (model.model_path for model in models if model.model_path)
-    check_output_paths([output], chain(sources, system_files(systems)))
+    target = Path(output)
+    inputs = chain(sources, system_files(systems))
     uniform_state = any(model.requires_uniform_charge_spin for model in models)
     fields = [*conditions, *ENERGY_LABELS] if real_error else list(conditions)
 
-    for path in systems:
-        dataset = DeepmdData(path, shuffle_test=False, type_map=tmap, sort_atoms=False)
-        dataset.add_data_requirements(fields)
-
-        # Consecutive chunks have uniform label availability and preserve
-        # trajectory order, including frames with no available reference.
-        width = 8 + (dataset.get_natoms() if atomic else 0)
-        output_rows = np.full((dataset.nframes, width), np.nan, dtype=np.float64)
-        output_rows[:, 0] = np.arange(dataset.nframes, dtype=np.int64) * frequency
-        offset = 0
-        has_labels = False
-        for data in evaluation_batches(dataset, uniform_charge_spin=uniform_state):
-            rows = slice(offset, offset + len(data["coord"]))
-            offset = rows.stop
-            real_data = None
-            if real_error:
-                real_data = _references(data)
-                if not real_data:
-                    continue
-                has_labels = True
-            devi = evaluate_batch(
-                _deviations,
-                dataset,
-                data,
-                models=models,
-                conditions=conditions,
-                real_data=real_data,
-                atomic=atomic,
-                relative=relative,
-                relative_v=relative_v,
+    with staged_results(target.parent, inputs, [target], append=True) as directory:
+        report = str(directory / target.name)
+        for path in systems:
+            dataset = DeepmdData(
+                path, shuffle_test=False, type_map=tmap, sort_atoms=False
             )
-            output_rows[rows, 1:] = devi[:, 1:]
-        if real_error and not has_labels:
-            raise ValueError(
-                f"--real_error requires energy, force or virial labels in {path}."
-            )
-        write_model_devi_out(output_rows, output, header=path, atomic=atomic)
-        del output_rows
+            dataset.add_data_requirements(fields)
+            offset = 0
+            has_labels = False
+            for data in evaluation_batches(dataset, uniform_charge_spin=uniform_state):
+                references = _references(data) if real_error else None
+                has_labels |= bool(references)
+                rows = evaluate_batch(
+                    _deviations,
+                    dataset,
+                    data,
+                    models=models,
+                    conditions=conditions,
+                    real_data=references,
+                    frequency=frequency,
+                    atomic=atomic,
+                    relative=relative,
+                    relative_v=relative_v,
+                )
+                rows[:, 0] += offset * frequency
+                write_model_devi_out(
+                    rows, report, header=path if offset == 0 else None, atomic=atomic
+                )
+                offset += len(rows)
+                del rows
+            if real_error and not has_labels:
+                raise ValueError(
+                    f"--real_error requires energy, force or virial labels in {path}."
+                )

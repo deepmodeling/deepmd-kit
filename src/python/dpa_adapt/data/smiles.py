@@ -8,13 +8,13 @@ from __future__ import (
 import csv
 import random
 import re
-import shutil
 import warnings
 from contextlib import (
     closing,
 )
 from dataclasses import (
     dataclass,
+    field,
 )
 from pathlib import (
     Path,
@@ -32,6 +32,10 @@ from dpdata.periodic_table import (
     ELEMENTS,
 )
 
+from deepmd.files import (
+    check_directory_inputs,
+    staged_directory,
+)
 from dpa_adapt._validation import (
     label_name,
 )
@@ -44,6 +48,11 @@ if TYPE_CHECKING:
         Generator,
         Iterator,
         Sequence,
+    )
+
+    import dpdata
+    from dpdata.format import (
+        Format,
     )
 
 
@@ -344,7 +353,7 @@ def _molecular_rows(
             source = (
                 str(row[smiles_col])
                 if mol_dir is None
-                else (Path(mol_dir) / mol_template.format(row=index)).resolve()
+                else Path(mol_dir) / mol_template.format(row=index)
             )
             target = row[property_col] if property_col is not None else None
             yield index, row, source, target
@@ -354,8 +363,19 @@ def _row_coordinates(
     source: str | Path, seed: int, index: int
 ) -> tuple[list[str], np.ndarray]:
     if isinstance(source, Path):
-        return read_structure_coords(source)
+        return read_structure_coords(source.resolve(strict=True))
     return smiles_to_3d_coords(source, random_seed=seed + index)
+
+
+@dataclass
+class _Molecules:
+    """Usable frames and all input paths, including those of rejected rows."""
+
+    records: list[_Record]
+    sources: list[Path]
+    failed_rows: list[tuple[int, str, str]] = field(default_factory=list)
+    skipped_zero: int = 0
+    skipped_overlap: int = 0
 
 
 def _records_from_table(
@@ -367,29 +387,34 @@ def _records_from_table(
     smiles_col: str = "SMILES",
     overlap_tol: float = 1e-6,
     conformer_seed: int = 42,
-) -> tuple[list[_Record], list[tuple[int, str, str]], int, int]:
+) -> _Molecules:
     """Filter labeled rows while preserving their original table indices."""
-    records: list[_Record] = []
-    failed_rows: list[tuple[int, str, str]] = []
-    skipped_zero = 0
-    skipped_overlap = 0
+    table = dataset["dataset"] if isinstance(dataset, dict) else dataset
+    molecules = _Molecules([], [Path(table)])
     rows = _molecular_rows(dataset, mol_dir, mol_template, smiles_col, property_col)
     for index, _, source, target in rows:
+        if isinstance(source, Path):
+            molecules.sources.append(source)
         try:
             value = _parse_property_value(target)
             symbols, coords = _row_coordinates(source, conformer_seed, index)
         except (OSError, RuntimeError, ValueError) as exc:
-            failed_rows.append((index, str(source), str(exc)))
+            molecules.failed_rows.append((index, str(source), str(exc)))
             continue
         if np.allclose(coords, 0.0):
-            skipped_zero += 1
+            molecules.skipped_zero += 1
         elif _has_overlapping_atoms(coords, overlap_tol):
-            skipped_overlap += 1
+            molecules.skipped_overlap += 1
         else:
-            records.append((symbols, coords, value, index))
-    if not (records or failed_rows or skipped_zero or skipped_overlap):
+            molecules.records.append((symbols, coords, value, index))
+    if not (
+        molecules.records
+        or molecules.failed_rows
+        or molecules.skipped_zero
+        or molecules.skipped_overlap
+    ):
         raise ValueError(f"No rows found in dataset: {dataset}")
-    return records, failed_rows, skipped_zero, skipped_overlap
+    return molecules
 
 
 @dataclass
@@ -405,20 +430,20 @@ class SmilesDataResult:
 
 
 def _write_partition(
-    systems: list, indices: list[int], directory: Path, property_name: str
+    systems: list[dpdata.System],
+    indices: list[int],
+    directory: Path,
+    property_name: str,
+    fmt: Format,
 ) -> list[str]:
     """Write each scalar column in the final mixed-system frame order."""
     import dpdata
-    from dpdata.formats.deepmd.mixed import (
-        mix_system,
-    )
 
     partition = dpdata.MultiSystems(*(systems[index] for index in indices))
-    mixed = mix_system(*partition.systems.values(), type_map=partition.atom_names)
-    paths = []
+    mixed = fmt.mix_system(*partition.systems.values(), type_map=partition.atom_names)
     for name, system in mixed.items():
         path = directory / name
-        system.to_deepmd_npy_mixed(str(path))
+        system.to_fmt_obj(fmt, str(path))
         start = 0
         for folder in sorted(path.glob("set.*")):
             count = _set_nframes(folder)
@@ -428,8 +453,7 @@ def _write_partition(
             np.save(folder / f"{property_name}.npy", system.data["_target"][start:stop])
             np.save(folder / "stru_id.npy", system.data["_row"][start:stop])
             start = stop
-        paths.append(str(path))
-    return sorted(paths)
+    return sorted(mixed)
 
 
 def smiles_to_npy(
@@ -487,7 +511,7 @@ def smiles_to_npy(
     conformer_seed : int, optional
         Random seed for RDKit 3D conformer generation. Defaults to 42.
     overwrite
-        If True, remove *output_dir* before writing.
+        If True, replace the output directory once both partitions are complete.
 
     Returns
     -------
@@ -498,6 +522,9 @@ def smiles_to_npy(
         Axis,
         DataType,
     )
+    from dpdata.system import (
+        load_format,
+    )
 
     label_name(property_name)
     if not 0 < train_ratio < 1:
@@ -507,8 +534,9 @@ def smiles_to_npy(
     if conformer_seed is None:
         conformer_seed = 42
 
+    fmt = load_format("deepmd/npy/mixed")
     if isinstance(data, (str, Path)) or "dataset" in data:
-        records, failed_rows, skipped_zero, skipped_overlap = _records_from_table(
+        molecules = _records_from_table(
             data,
             property_col,
             mol_dir=mol_dir,
@@ -519,14 +547,15 @@ def smiles_to_npy(
         )
     else:
         records, _ = records_from_direct_data(data)
-        failed_rows, skipped_zero, skipped_overlap = [], 0, 0
+        molecules = _Molecules(records, [])
 
-    for row_idx, source, error in failed_rows:
+    for row_idx, source, error in molecules.failed_rows:
         warnings.warn(
             f"Skipping row {row_idx}: {source!r} — {error}",
             RuntimeWarning,
         )
 
+    records = molecules.records
     used_elements = {symbol for symbols, _, _, _ in records for symbol in symbols}
     if type_map is None:
         type_map = _build_type_map_from_elements(used_elements)
@@ -580,42 +609,34 @@ def smiles_to_npy(
     train_count = max(1, min(int(n_total * train_ratio), n_total - 1))
 
     output_path = Path(output_dir).resolve()
-    if output_path.exists() and any(output_path.iterdir()):
-        if not overwrite:
-            raise FileExistsError(
-                f"Output directory {output_path} is not empty. "
-                "Use a fresh directory or request overwrite explicitly."
-            )
-        dataset = data.get("dataset") if isinstance(data, dict) else data
-        structures = mol_dir or (
-            data.get("mol_dir") if isinstance(data, dict) else None
+    check_directory_inputs(
+        [Path(output_dir)], (path for path in molecules.sources if path.exists())
+    )
+    if output_path.exists() and (
+        not output_path.is_dir() or (not overwrite and any(output_path.iterdir()))
+    ):
+        raise FileExistsError(
+            f"Expected an empty output directory at {output_path}. "
+            "Use a fresh directory or request overwrite explicitly."
         )
-        for source in (dataset, structures):
-            if source is not None and Path(source).resolve().is_relative_to(
-                output_path
-            ):
-                raise ValueError(
-                    f"Cannot remove {output_path} containing input {source}."
-                )
-        shutil.rmtree(output_path)
-    output_path.mkdir(parents=True, exist_ok=True)
-
-    train_systems = _write_partition(
-        systems, indices[:train_count], output_path / "train", property_name
-    )
-    valid_systems = _write_partition(
-        systems, indices[train_count:], output_path / "valid", property_name
-    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with staged_directory(output_path) as stage:
+        train = _write_partition(
+            systems, indices[:train_count], stage / "train", property_name, fmt
+        )
+        valid = _write_partition(
+            systems, indices[train_count:], stage / "valid", property_name, fmt
+        )
 
     return SmilesDataResult(
         output_dir=output_path,
-        train_systems=train_systems,
-        valid_systems=valid_systems,
+        train_systems=[str(output_path / "train" / name) for name in train],
+        valid_systems=[str(output_path / "valid" / name) for name in valid],
         type_map=type_map,
-        failed_rows=failed_rows,
+        failed_rows=molecules.failed_rows,
         samples_used=n_total,
-        skipped_zero=skipped_zero,
-        skipped_overlap=skipped_overlap,
+        skipped_zero=molecules.skipped_zero,
+        skipped_overlap=molecules.skipped_overlap,
     )
 
 

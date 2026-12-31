@@ -122,8 +122,9 @@ class TestSystemDiscovery(unittest.TestCase):
             container = Path(directory) / "systems.h5"
             with h5py.File(container, "w") as handle:
                 handle.create_dataset("first/type.raw", data=[0])
-                handle.create_dataset("nested/second/type.raw", data=[0, 1])
-            expected = [f"{container}#/first", f"{container}#/nested/second"]
+                handle.create_dataset("nested/second.lmdb/type.raw", data=[0, 1])
+            expected = [f"{container}#/first", f"{container}#/nested/second.lmdb"]
+            self.assertFalse(is_lmdb(expected[1]))
             self.assertEqual(process_systems(str(container)), expected)
             self.assertEqual(
                 process_systems([expected[1], expected[0]]), expected[::-1]

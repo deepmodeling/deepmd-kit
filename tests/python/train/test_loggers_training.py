@@ -131,14 +131,21 @@ def test_rank_files_retain_records_filtered_from_the_console(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    log_path = tmp_path / "train.log"
+    directory = tmp_path / "records"
+    (directory / "child").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(directory / "child", target_is_directory=True)
+    log_path = link / ".." / "train.log"
+    protected = tmp_path / "train.rank2.log"
+    protected.write_text("model")
     logger = logging.getLogger("deepmd.train")
     for rank in (2, 3):
         _configure_rank(monkeypatch, rank)
-        set_log_handles(logging.INFO, log_path)
+        set_log_handles(logging.INFO, log_path, protected_paths=[protected])
         logger.info("Rank %d dataset summary", rank)
         logger.debug("Disabled detail")
-    set_log_handles(logging.INFO, log_path)
+    set_log_handles(logging.INFO, log_path, protected_paths=[protected])
+    assert protected.read_text() == "model"
     logger.warning("After reinitialization")
 
     output = capsys.readouterr().err
@@ -146,7 +153,7 @@ def test_rank_files_retain_records_filtered_from_the_console(
     assert "Rank 3 dataset summary" not in output
     assert output.count("After reinitialization") == 1
     for rank in (2, 3):
-        rank_path = tmp_path / f"{log_path.stem}.rank{rank}{log_path.suffix}"
+        rank_path = directory / f"{log_path.stem}.rank{rank}{log_path.suffix}"
         content = rank_path.read_text()
         assert f"Rank {rank} dataset summary" in content
         assert content.count("dataset summary") == 1

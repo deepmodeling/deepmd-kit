@@ -281,7 +281,9 @@ class _PendingFileLog(logging.Handler):
         self, path: Path, config: _LogHandlerConfig, mpi_log: str | None
     ) -> None:
         super().__init__(config.level)
-        self.path = path.absolute()
+        # FileHandler collapses ".." lexically. Resolve the directory first
+        # so links and rank-specific names refer to the checked destinations.
+        self.path = path.parent.resolve() / path.name
         self.config = config
         self.mpi_log = mpi_log
         self.setFormatter(_MPI_FILE if mpi_log == "collect" else _FILE)
@@ -442,7 +444,11 @@ def set_log_handles(
             world_size = MPI.COMM_WORLD.Get_size()
         elif context is not None:
             world_size = int(os.environ.get("WORLD_SIZE", "1"))
-        check_output_paths(file.destinations(world_size), protected_paths)
+        destinations = file.destinations(world_size)
+        check_output_paths(destinations, protected_paths)
+        for destination in destinations:
+            if destination.is_dir():
+                raise IsADirectoryError(f"Expected a log file, got {destination}")
         if not config.mpi_master or rank == 0:
             if startup is None:
                 handlers.append(file.open())

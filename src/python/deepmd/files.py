@@ -1,8 +1,19 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""File identity checks before opening workflow outputs."""
+"""File identity checks and publication of complete dataset directories."""
 
+import os
+import shutil
+import stat
+import tempfile
+import warnings
 from collections.abc import (
     Iterable,
+    Iterator,
+    Mapping,
+)
+from contextlib import (
+    ExitStack,
+    contextmanager,
 )
 from pathlib import (
     Path,
@@ -43,3 +54,98 @@ def check_output_paths(
             raise ValueError(
                 f"Output {targets[identity]!r} conflicts with input {source!r}."
             )
+
+
+def check_directory_inputs(
+    outputs: Iterable[Path], inputs: Iterable[str | Path]
+) -> None:
+    """Protect input paths, including intermediate links, from directory replacement."""
+
+    def is_link(info: os.stat_result) -> bool:
+        return stat.S_ISLNK(info.st_mode) or (
+            os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        )
+
+    directories = {}
+    for target in outputs:
+        if os.path.lexists(target):
+            if is_link(target.lstat()):
+                raise ValueError(f"Output directory must not be a link: {target}")
+            directories[file_identity(target)] = target
+    if not directories:
+        return
+
+    checked: set[Path] = set()
+    for source in map(Path, inputs):
+        absolute = source.absolute()
+        # Ordinary siblings share the same route to their directory. A file
+        # link can introduce further directories and must be traced to its end.
+        if stat.S_ISREG(absolute.lstat().st_mode):
+            absolute = absolute.parent
+        if absolute in checked:
+            continue
+        checked.add(absolute)
+        # Reject loops before walking individual links. The final path alone
+        # cannot identify an intermediate link inside a directory being replaced.
+        absolute.resolve(strict=True)
+        current = Path(absolute.anchor)
+        pending = list(reversed(absolute.parts[1:]))
+        while pending:
+            part = pending.pop()
+            current = current.parent if part == ".." else current / part
+            if output := directories.get(file_identity(current)):
+                raise ValueError(
+                    f"Paths overlap. Cannot replace {output} containing input {source}."
+                )
+            info = current.lstat()
+            if is_link(info):
+                target = current.readlink()
+                current = (
+                    Path(target.anchor) if target.is_absolute() else current.parent
+                )
+                pending.extend(
+                    reversed(target.parts[1:] if target.is_absolute() else target.parts)
+                )
+
+
+def publish_dataset(entries: Mapping[Path, Path | None], parent: Path) -> None:
+    """Install prepared dataset entries by rename on the same filesystem.
+
+    Keys are destinations. A missing replacement retires an obsolete set.
+    Backups stay outside the staging area so a failed rollback preserves
+    the original data.
+    """
+    backup = Path(tempfile.mkdtemp(dir=parent.resolve(), prefix=".backup-"))
+    try:
+        with ExitStack() as restore:
+            for index, (target, staged) in enumerate(entries.items()):
+                if os.path.lexists(target):
+                    original = target.rename(backup / str(index))
+                    restore.callback(original.rename, target)
+                if staged is not None:
+                    staged.rename(target)
+                    restore.callback(target.rename, staged)
+            restore.pop_all()
+    except BaseException:
+        if not any(backup.iterdir()):
+            backup.rmdir()
+        raise
+    # Once committed, the backup can already be partly removed. Report
+    # any remaining entries without rolling back the complete dataset.
+    try:
+        shutil.rmtree(backup)
+    except OSError as exc:
+        warnings.warn(
+            f"Dataset published but unable to clean up {backup}: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+
+@contextmanager
+def staged_directory(destination: Path) -> Iterator[Path]:
+    """Build a complete dataset beside the destination before replacing it."""
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        staged = Path(tmp) / "dataset.partial"
+        yield staged
+        publish_dataset({destination: staged}, destination.parent)

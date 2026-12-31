@@ -103,6 +103,8 @@ def test_single_level_glob(tmp_path: Path) -> None:
         convert(str(source / "*"), str(out), fmt="vasp/poscar")
     assert not out.exists()
     write_system(out / "b", energy=np.arange(3))
+    (out / "b" / "notes").write_text("keep")
+    (out / "b" / "set.001").mkdir()
     pattern = str(source / "*.sdf")
     with pytest.raises(FileExistsError, match="empty directory"):
         convert(pattern, str(out), fmt="vasp/poscar")
@@ -112,6 +114,8 @@ def test_single_level_glob(tmp_path: Path) -> None:
     )
     assert result["method"] == "batch_dpdata"
     assert result["output_dirs"] == [str(out / stem) for stem in stems]
+    assert (out / "b" / "notes").read_text() == "keep"
+    assert not (out / "b" / "set.001").exists()
     assert sorted(p.name for p in out.iterdir() if p.is_dir()) == list(stems)
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["converted"] == [
@@ -128,13 +132,43 @@ def test_convert_glob_no_match(tmp_path: Path) -> None:
         convert(str(tmp_path / "*.sdf"), str(tmp_path / "out"), fmt="vasp/poscar")
 
 
+def test_convert_glob_precedes_log_creation(tmp_path: Path) -> None:
+    from dpa_adapt.cli import (
+        main,
+    )
+
+    source = tmp_path / "input.in"
+    _write_poscar(source)
+    out = tmp_path / "out"
+    with pytest.raises(SystemExit) as result:
+        main(
+            [
+                "data",
+                "convert",
+                "--input",
+                str(tmp_path / "*.in"),
+                "--output",
+                str(out),
+                "--fmt",
+                "vasp/poscar",
+                "--log-path",
+                str(tmp_path / "trace.in"),
+                "--strict",
+            ]
+        )
+    assert result.value.code == 0
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert [entry["input"] for entry in manifest["converted"]] == [str(source)]
+    assert not manifest["skipped"]
+
+
 def test_convert_glob_bad_structure(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     source = tmp_path / "in"
     good = source / "good/POSCAR"
     _write_poscar(good)
-    bad = source / "bad/POSCAR"
+    bad = source / "invalid/POSCAR"
     bad.parent.mkdir()
     bad.write_text("garbage not a poscar\n")
     pattern = str(source / "**" / "POSCAR")
@@ -156,8 +190,7 @@ def test_convert_glob_bad_structure(
     assert skipped["input"] == str(bad)
     assert "Failed to load" in skipped["error"]
     assert "skipping" in caplog.text
-    # This input fails before the output directory is created.
-    assert not (out / "bad/POSCAR").exists()
+    assert not (out / "invalid/POSCAR").exists()
 
 
 def test_conversion_validation(
@@ -169,8 +202,10 @@ def test_conversion_validation(
     assert "non-finite" not in caplog.text
     convert(str(source), str(tmp_path / "checked"))
     assert "non-finite" in caplog.text
+    strict = write_system(tmp_path / "strict", energy=np.arange(3))
     with pytest.raises(DPADataError, match="non-finite"):
-        convert(str(source), str(tmp_path / "strict"), strict=True)
+        convert(str(source), str(strict), strict=True, overwrite=True)
+    np.testing.assert_array_equal(np.load(strict / "set.000/energy.npy"), np.arange(3))
 
 
 @pytest.mark.parametrize(

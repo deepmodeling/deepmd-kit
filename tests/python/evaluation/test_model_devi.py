@@ -142,6 +142,7 @@ def test_real_error_mixed_frames(tmp_path: Path) -> None:
         np.testing.assert_equal(empty[:, 0], [0, 1])
         assert np.isnan(empty[:, 1:]).all()
     expected[4:, 7] = expected[:2, 7]
+    assert Path(output).read_text().count("# step") == 1
     np.testing.assert_allclose(np.loadtxt(output), expected, rtol=1e-6)
 
 

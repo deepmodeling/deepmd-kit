@@ -9,7 +9,6 @@ import argparse
 import glob
 import json
 import logging
-import os
 import sys
 from contextlib import (
     ExitStack,
@@ -62,8 +61,9 @@ def _command_handlers(level: int, log_path: str | None) -> list[logging.Handler]
     console.setFormatter(formatter)
     handlers: list[logging.Handler] = [console]
     if log_path:
-        os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
-        file_handler = logging.FileHandler(log_path)
+        path = Path(log_path).resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(path)
         file_handler.setLevel(level)
         file_handler.setFormatter(formatter)
         handlers.append(file_handler)
@@ -89,6 +89,22 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
         outputs.append(args.output)
     elif args.command == "fit" and args.strategy == "frozen_sklearn":
         outputs.append(args.output)
+    if args.command == "data" and args.data_command == "convert":
+        from dpa_adapt.data.conversion import (
+            Conversion,
+        )
+
+        args.conversion = Conversion(
+            args.input,
+            args.output,
+            args.fmt,
+            args.mol_dir,
+            args.mol_template,
+            args.smiles_col,
+        )
+        if args.log_path:
+            args.conversion.check_log(args.log_path)
+        return
     if not outputs:
         return
 
@@ -99,11 +115,7 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
         resolve_model_path,
     )
 
-    if args.command == "data" and args.data_command == "convert":
-        sources.extend(glob.glob(args.input, recursive=True))
-        sources.append(args.output)
-        patterns = []
-    elif args.command == "data" and args.data_command == "attach-labels":
+    if args.command == "data" and args.data_command == "attach-labels":
         sources.append(args.values)
         patterns = [args.data, str(Path(args.data) / "*")]
     elif args.command == "fit":
@@ -331,21 +343,11 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
 def _cmd_data_convert(args: argparse.Namespace) -> int:
     type_map = _maybe_split_list(args.type_map)
 
-    from dpa_adapt import (
-        convert,
-    )
-
-    result = convert(
-        input_path=args.input,
-        output_dir=args.output,
-        fmt=args.fmt,
+    result = args.conversion.run(
         type_map=type_map,
         property_name=args.property_name or args.property_col,
         property_col=args.property_col,
         train_ratio=args.train_ratio,
-        smiles_col=args.smiles_col,
-        mol_dir=args.mol_dir,
-        mol_template=args.mol_template,
         split_seed=args.split_seed,
         conformer_seed=args.conformer_seed,
         overwrite=args.overwrite,
@@ -673,7 +675,7 @@ def get_parser() -> argparse.ArgumentParser:
         "--overwrite",
         action="store_true",
         help="Replace existing structure sets, type files and the batch manifest. "
-        "For molecular tables, remove the entire output directory.",
+        "For molecular tables, replace the directory after writing both partitions.",
     )
 
     # data validate

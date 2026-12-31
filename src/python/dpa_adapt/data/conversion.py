@@ -8,8 +8,16 @@ from __future__ import (
 import glob as _glob
 import json
 import logging
+import os
+import tempfile
+from itertools import (
+    chain,
+)
 from pathlib import (
     Path,
+)
+from typing import (
+    TYPE_CHECKING,
 )
 
 import numpy as np
@@ -18,7 +26,9 @@ from deepmd.data.paths import (
     system_files,
 )
 from deepmd.files import (
+    check_directory_inputs,
     check_output_paths,
+    publish_dataset,
 )
 from dpa_adapt._validation import (
     label_key,
@@ -31,6 +41,7 @@ from dpa_adapt.data.loader import (
     read_system,
 )
 from dpa_adapt.data.smiles import (
+    _molecular_rows,
     is_molecular_table,
     smiles_to_npy,
 )
@@ -38,7 +49,40 @@ from dpa_adapt.data.validate import (
     check_data,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterable,
+        Iterator,
+    )
+
 _LOG = logging.getLogger("dpa_adapt")
+
+
+def _system_roots(targets: dict[Path, Path]) -> set[Path]:
+    """Return all input and output system directories in the conversion."""
+    return set(targets).union(
+        path.resolve() for path in targets.values() if path.is_dir()
+    )
+
+
+def _check_system_entry(path: Path, systems: set[Path]) -> None:
+    """Creating a set directory or marker changes the containing system."""
+    for parent in path.parents:
+        if parent not in systems:
+            continue
+        name = path.relative_to(parent).parts[0]
+        if name.startswith("set.") or name.endswith(".raw") or name == "nopbc":
+            raise ValueError(f"Output {path} conflicts with system {parent}.")
+
+
+def _structure_paths(systems: Iterable[Path]) -> Iterator[Path]:
+    """Include the real files read through raw and NPY dataset directories."""
+    for system in systems:
+        yield system
+        if system.is_dir():
+            yield from system.glob("*.raw")
+            yield from system.glob("set.*")
+        yield from system_files([str(system)])
 
 
 def convert(
@@ -75,18 +119,111 @@ def convert(
     and output paths. Each destination system must be empty unless
     ``overwrite=True`` permits replacing its sets and type files.
     """
-    is_smiles_fmt = isinstance(fmt, str) and fmt.lower() == "smiles"
-    if is_smiles_fmt or (fmt is None and is_molecular_table(input_path, smiles_col)):
+    conversion = Conversion(
+        input_path, output_dir, fmt, mol_dir, mol_template, smiles_col
+    )
+    return conversion.run(
+        type_map=type_map,
+        property_name=property_name,
+        property_col=property_col,
+        train_ratio=train_ratio,
+        split_seed=split_seed,
+        conformer_seed=conformer_seed,
+        validate=validate,
+        strict=strict,
+        overwrite=overwrite,
+        verbose=verbose,
+    )
+
+
+class Conversion:
+    """Bind the input selection and output locations before opening a CLI log."""
+
+    def __init__(
+        self,
+        input_path: str,
+        output_dir: str,
+        fmt: str | None,
+        mol_dir: str | None,
+        mol_template: str,
+        smiles_col: str,
+    ) -> None:
+        self.input_path = str(input_path)
+        self.output_dir = Path(output_dir)
+        self.root = self.output_dir.resolve()
+        self.fmt = fmt or "auto"
+        self.mol_dir = mol_dir
+        self.mol_template = mol_template
+        self.smiles_col = smiles_col
+        table = (
+            is_molecular_table(input_path, smiles_col)
+            if fmt is None
+            else fmt.lower() == "smiles"
+        )
+        self.structures = (
+            None if table else _structure_targets(self.input_path, self.root)
+        )
+
+    def check_log(self, log_path: str) -> None:
+        """Protect existing inputs, generated files and declared structure paths."""
+        log = Path(log_path)
+        absolute = log.absolute()
+        resolved = log.resolve()
+        root = self.root
+        check_output_paths([log], [root])
+        if self.structures is None:
+            if absolute.is_relative_to(root) or resolved.is_relative_to(root):
+                raise ValueError(f"Log {log} conflicts with molecular output {root}.")
+            log_parent = next(p for p in absolute.parents if p.exists())
+            check_directory_inputs([root], [log_parent])
+            check_output_paths([log], [self.input_path])
+            if log.exists():
+                check_output_paths([log], root.rglob("*"))
+            if self.mol_dir is not None:
+                rows = _molecular_rows(
+                    self.input_path,
+                    self.mol_dir,
+                    self.mol_template,
+                    self.smiles_col,
+                    None,
+                )
+                check_output_paths([log], (source for _, _, source, _ in rows))
+            return
+        targets, _, manifest = self.structures
+        if manifest is not None:
+            check_output_paths([log], [manifest])
+        check_output_paths([log], _structure_paths(chain(targets, targets.values())))
+        systems = _system_roots(targets)
+        _check_system_entry(absolute, systems)
+        _check_system_entry(resolved, systems)
+
+    def run(
+        self,
+        *,
+        type_map: list[str] | None,
+        property_name: str,
+        property_col: str,
+        train_ratio: float,
+        split_seed: int | None,
+        conformer_seed: int | None,
+        validate: bool,
+        strict: bool,
+        overwrite: bool,
+        verbose: bool,
+    ) -> dict:
+        """Convert the selected inputs without rescanning a mutable directory."""
+        if self.structures is not None:
+            return self._convert_structures(type_map, validate, strict, overwrite)
         result = smiles_to_npy(
-            data=input_path,
-            mol_dir=mol_dir,
-            output_dir=output_dir,
+            data=self.input_path,
+            mol_dir=self.mol_dir,
+            output_dir=self.output_dir,
             property_name=property_name,
             property_col=property_col,
             type_map=type_map,
             train_ratio=train_ratio,
-            smiles_col=smiles_col,
-            mol_template=mol_template,
+            smiles_col=self.smiles_col,
+            mol_template=self.mol_template,
             split_seed=split_seed,
             conformer_seed=conformer_seed,
             overwrite=overwrite,
@@ -106,43 +243,101 @@ def convert(
             _LOG.info("Failed rows: %s", len(converted["failed_rows"]))
         return converted
 
-    input_str = str(input_path)
-    if _glob.has_magic(input_str):
-        outputs = _batch_convert(
-            glob_pattern=input_str,
-            output_dir=output_dir,
-            fmt=fmt or "auto",
-            type_map=type_map,
-            validate=validate,
-            strict=strict,
-            overwrite=overwrite,
+    def _convert_structures(
+        self,
+        type_map: list[str] | None,
+        validate: bool,
+        strict: bool,
+        overwrite: bool,
+    ) -> dict:
+        """Prepare all successful systems and their manifest before publication."""
+        assert self.structures is not None
+        targets, skipped, manifest = self.structures
+        root = self.root
+        fmt = self.fmt
+        _check_structure_outputs(targets, overwrite, manifest)
+        workspace = root if root.is_dir() else root.parent
+        workspace.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=workspace, prefix=".convert-") as tmp:
+            changes: dict[Path, Path | None] = {}
+            converted = []
+            for index, (output, source) in enumerate(targets.items()):
+                stage = Path(tmp) / str(index)
+                try:
+                    _write_structure(source, stage, fmt, type_map, validate, strict)
+                except (DPADataError, OSError, ValueError) as exc:
+                    if strict or manifest is None:
+                        raise
+                    _LOG.warning("[convert] skipping %s: %s", source, exc)
+                    skipped.append({"input": str(source), "error": str(exc)})
+                    continue
+                changes.update(_structure_entries(stage, output))
+                converted.append({"input": str(source), "output": str(output)})
+
+            if manifest is not None:
+                summary = {
+                    "glob_pattern": self.input_path,
+                    "fmt": fmt,
+                    "type_map": type_map,
+                    "converted": converted,
+                    "skipped": skipped,
+                }
+                report = Path(tmp) / manifest.name
+                report.write_text(json.dumps(summary, indent=2))
+                changes[manifest] = report
+
+            for folder in {path.parent for path in changes}:
+                if folder in changes or any(
+                    parent in changes for parent in folder.parents
+                ):
+                    raise ValueError(f"Overlapping output systems at {folder}.")
+                folder.mkdir(parents=True, exist_ok=True)
+            publish_dataset(changes, workspace)
+
+        if manifest is None:
+            return {"method": "dpdata", "output_dir": str(root)}
+        _LOG.info(
+            "[convert] %d converted, %d skipped — manifest: %s",
+            len(converted),
+            len(skipped),
+            manifest,
         )
         return {
             "method": "batch_dpdata",
-            "output_dirs": outputs,
-            "manifest": str(Path(output_dir).resolve() / "manifest.json"),
+            "output_dirs": [item["output"] for item in converted],
+            "manifest": str(manifest),
         }
 
-    _check_structure_outputs({Path(output_dir).resolve(): Path(input_path)}, overwrite)
-    out = _convert_dpdata(
-        input_path=input_path,
-        output_dir=output_dir,
-        fmt=fmt,
-        type_map=type_map,
-        validate=validate,
-        strict=strict,
-    )
-    return {"method": "dpdata", "output_dir": out}
+
+def _structure_entries(stage: Path, output: Path) -> dict[Path, Path | None]:
+    """Retire stale sets and boundary flags while preserving unrelated files."""
+    entries: dict[Path, Path | None] = {}
+    for path in output.glob("set.*"):
+        if not path.is_dir() or (
+            any(path.iterdir()) and not (path / "coord.npy").is_file()
+        ):
+            raise FileExistsError(f"Refusing to replace a non-system set at {path}.")
+        entries[path] = None
+    if (output / "nopbc").is_file():
+        entries[output / "nopbc"] = None
+    for path in stage.iterdir():
+        target = output / path.name
+        if target.exists() and target.is_dir() != path.is_dir():
+            raise FileExistsError(f"Unexpected output type at {target}.")
+        entries[target] = path
+    return entries
 
 
 def _check_structure_outputs(
     targets: dict[Path, Path], overwrite: bool, manifest: Path | None = None
 ) -> None:
-    """Check every destination before dpdata removes any existing set directories."""
+    """Check every input and destination before converting any system."""
     outputs = list(targets)
+    systems = _system_roots(targets)
     if manifest is not None:
         outputs.append(manifest)
     for folder in targets:
+        _check_system_entry(folder, systems)
         if not folder.exists():
             continue
         if not folder.is_dir() or (not overwrite and any(folder.iterdir())):
@@ -150,35 +345,34 @@ def _check_structure_outputs(
                 f"Use an empty directory for the output system at {folder}."
             )
         outputs.extend(folder.glob("*.raw"))
-    for source in targets.values():
-        for path in (source.absolute(), source.resolve()):
-            if any(parent in targets for parent in path.parents):
-                raise ValueError(f"Cannot replace a system containing input {source}.")
-    check_output_paths(outputs, targets.values())
-    if manifest is not None and manifest.exists() and not overwrite:
+    inputs = list(_structure_paths(targets.values()))
+    check_directory_inputs(targets, (path for path in inputs if path.exists()))
+    check_output_paths(outputs, inputs)
+    if (
+        manifest is not None
+        and os.path.lexists(manifest)
+        and (not overwrite or not manifest.is_file())
+    ):
         raise FileExistsError(
             f"Manifest {manifest} exists. Use a fresh output directory."
         )
 
 
-def _convert_dpdata(
-    input_path: str,
-    output_dir: str,
-    fmt: str | None = None,
-    type_map: list[str] | None = None,
-    validate: bool = True,
-    strict: bool = False,
-) -> str:
-    """Convert structure files in the requested element order and validate on disk."""
-    system = read_system(str(input_path), fmt or "auto", type_map)
-    output_dir = str(Path(output_dir).resolve())
-    Path(output_dir).mkdir(parents=True, exist_ok=True)
-    system.to("deepmd/npy", output_dir)
+def _write_structure(
+    source: Path,
+    stage: Path,
+    fmt: str,
+    type_map: list[str] | None,
+    validate: bool,
+    strict: bool,
+) -> None:
+    """Validate the complete on-disk system before changing any output."""
+    system = read_system(str(source), fmt, type_map)
+    system.to("deepmd/npy", str(stage))
     if validate:
-        loaded = read_system(output_dir, "deepmd/npy")
+        loaded = read_system(str(stage), "deepmd/npy")
         for issue in check_data(loaded, strict=strict):
-            _LOG.warning("[Validation] %s", issue.description)
-    return output_dir
+            _LOG.warning("[Validation] %s: %s", source, issue.description)
 
 
 def _glob_base(pattern: str) -> Path:
@@ -196,60 +390,18 @@ def _glob_base(pattern: str) -> Path:
     return Path(*base_parts)
 
 
-def _batch_convert(
-    glob_pattern: str,
-    output_dir: str,
-    fmt: str,
-    type_map: list[str] | None = None,
-    validate: bool = True,
-    strict: bool = False,
-    overwrite: bool = False,
-) -> list[str]:
-    """
-    Convert every file matching a glob pattern to deepmd/npy in one call.
-
-    The input directory tree is mirrored under ``output_dir``: a match at
-    ``<base>/sub/run/OUTCAR`` (where ``<base>`` is the non-wildcard prefix of
-    ``glob_pattern``) is written to ``<output_dir>/sub/run/OUTCAR/``. Files
-    in one directory must have distinct stems. For example, ``a.xyz`` and
-    ``a.sdf`` both map to ``a/``.
-
-    A ``manifest.json`` recording inputs, outputs, and skipped files is
-    written into ``output_dir``.
-
-    Parameters
-    ----------
-    glob_pattern : str
-        Glob pattern for the input files, e.g. ``"./calcs/**/OUTCAR"``.
-    output_dir : str
-        Root directory for the mirrored deepmd/npy output tree.
-    fmt : str
-        dpdata format string, applied to every match.
-    type_map : list[str], optional
-        Ordered element symbol list, passed through to ``convert()``.
-    validate : bool
-        Passed through to the dpdata converter.
-    strict : bool
-        If True, the first failure (a conversion error or, when ``validate``
-        is on, a validation issue) raises instead of being skipped. If False
-        (default), failures are logged and skipped, and conversion continues.
-    overwrite : bool
-        Allow replacement of existing system sets, type files and the manifest.
-
-    Returns
-    -------
-    list[str]
-        Resolved paths of the successfully created deepmd/npy directories,
-        in sorted input order. Feeds directly into ``load_data()``.
-    """
-    output_root = Path(output_dir).resolve()
+def _structure_targets(
+    glob_pattern: str, output_root: Path
+) -> tuple[dict[Path, Path], list[dict[str, str]], Path | None]:
+    """Select the single output or mirror a glob by relative directory and stem."""
+    if not _glob.has_magic(glob_pattern):
+        return {output_root: Path(glob_pattern)}, [], None
     base = _glob_base(glob_pattern)
     matches = sorted(_glob.glob(glob_pattern, recursive=True))
     if not matches:
         raise FileNotFoundError(f"No files matched pattern: {glob_pattern}")
 
-    converted: list[dict] = []
-    skipped: list[dict] = []
+    skipped = []
 
     targets: dict[Path, Path] = {}
     for input_path in matches:
@@ -264,49 +416,15 @@ def _batch_convert(
             continue
         rel = in_path.relative_to(base)
         target = (output_root / rel.parent / in_path.stem).resolve()
+        if not target.is_relative_to(output_root):
+            raise ValueError(f"Output for {in_path} escapes {output_root}.")
         if target in targets:
             raise ValueError(
                 f"Inputs {targets[target]} and {in_path} both map to {target}."
             )
         targets[target] = in_path
 
-    manifest_path = output_root / "manifest.json"
-    _check_structure_outputs(targets, overwrite, manifest_path)
-    output_root.mkdir(parents=True, exist_ok=True)
-    for out_sub, in_path in targets.items():
-        try:
-            out = _convert_dpdata(
-                input_path=str(in_path),
-                output_dir=str(out_sub),
-                fmt=fmt,
-                type_map=type_map,
-                validate=validate,
-                strict=strict,
-            )
-            converted.append({"input": str(in_path), "output": out})
-        except (DPADataError, OSError, ValueError) as e:
-            if strict:
-                raise
-            _LOG.warning("[convert] skipping %s: %s", in_path, e)
-            skipped.append({"input": str(in_path), "error": str(e)})
-
-    manifest = {
-        "glob_pattern": glob_pattern,
-        "fmt": fmt,
-        "type_map": type_map,
-        "converted": converted,
-        "skipped": skipped,
-    }
-    manifest_path.write_text(json.dumps(manifest, indent=2))
-
-    _LOG.info(
-        "[convert] %d converted, %d skipped — manifest: %s",
-        len(converted),
-        len(skipped),
-        manifest_path,
-    )
-
-    return [c["output"] for c in converted]
+    return targets, skipped, output_root / "manifest.json"
 
 
 def _label_path(

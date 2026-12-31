@@ -54,11 +54,18 @@ def _systems(
     """Preserve listed system order or discover systems in supported formats."""
     from deepmd.data.paths import (
         expand_sys_str,
+        is_lmdb,
         read_system_list,
     )
 
     if datafile is not None:
-        return read_system_list(datafile)
+        systems = read_system_list(datafile)
+        for path in systems:
+            if "lmdb" not in formats and is_lmdb(path):
+                raise ValueError(
+                    f"Expected a NumPy or HDF5 system in {datafile!r}, got LMDB {path!r}."
+                )
+        return systems
     systems = expand_sys_str(system, formats=formats)
     if not systems:
         raise RuntimeError(f"No supported systems found under {system!r}.")

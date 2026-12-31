@@ -25,13 +25,13 @@ from deepmd.data.array.reader import (
 from deepmd.data.paths import (
     system_files,
 )
+from deepmd.evaluation.dataset import (
+    staged_results,
+)
 from deepmd.evaluation.inputs import (
     evaluate_batch,
     evaluation_batches,
     model_conditions,
-)
-from deepmd.files import (
-    check_output_paths,
 )
 
 if TYPE_CHECKING:
@@ -63,10 +63,11 @@ def write_descriptors(
     names receive consecutive suffixes, starting at ``_1``.
     """
     targets = descriptor_files(systems, output)
-    _check_files(model, systems, datafile, targets)
-    Path(output).mkdir(parents=True, exist_ok=True)
+    inputs = _feature_inputs(model, systems, datafile)
+    with staged_results(Path(output), inputs, targets) as directory:
+        for target, path in targets.items():
+            np.save(directory / target.name, _descriptors(model, path, dtype))
     for target, path in targets.items():
-        np.save(target, _descriptors(model, path, dtype))
         log.info("Saved descriptors for %s to %s", path, target)
 
 
@@ -86,9 +87,11 @@ def write_embeddings(
     and the atom types in model order.
     """
     target = Path(output)
-    _check_files(model, systems, datafile, [target])
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with h5py.File(target, "w") as h5file:
+    inputs = _feature_inputs(model, systems, datafile)
+    with (
+        staged_results(target.parent, inputs, [target]) as directory,
+        h5py.File(directory / target.name, "w") as h5file,
+    ):
         h5file.attrs["type_map"] = np.array(
             model.get_type_map(), dtype=h5py.string_dtype()
         )
@@ -96,23 +99,22 @@ def write_embeddings(
             group = h5file.create_group(name)
             group.attrs["system"] = path
             _write_embeddings(group, model, path, dtype)
-            log.info("Saved %d frames to group %s", group.attrs["nframes"], name)
+            log.info("Computed %d frames for group %s", group.attrs["nframes"], name)
     log.info("Embeddings saved to %s", target)
 
 
-def _check_files(
+def _feature_inputs(
     model: DeepEval,
     systems: Sequence[str],
     datafile: str | None,
-    targets: Iterable[Path],
-) -> None:
-    """Check the entire operation before writing the first system."""
+) -> Iterable[str | Path]:
+    """Identify every source that the feature files must preserve."""
     if model.has_spin:
         raise NotImplementedError(
             "Feature extraction is not supported for spin models."
         )
     sources = (p for p in (model.model_path, datafile) if p is not None)
-    check_output_paths(targets, chain(sources, system_files(systems)))
+    return chain(sources, system_files(systems))
 
 
 def descriptor_files(systems: Sequence[str], output: str) -> dict[Path, str]:

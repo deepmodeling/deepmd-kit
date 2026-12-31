@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Staging and safe replacement of DeePMD LMDB datasets."""
 
-import os
-import shutil
-import stat
-import tempfile
 from collections.abc import (
     Iterator,
     Sequence,
@@ -20,6 +16,11 @@ import lmdb
 import msgpack
 import numpy as np
 
+from deepmd.files import (
+    check_directory_inputs,
+    staged_directory,
+)
+
 from .fields import (
     _remap_keys,
 )
@@ -31,54 +32,6 @@ from .storage import (
     _parse_metadata,
     _read_metadata,
 )
-
-
-def _resolve_destination(src_paths: Sequence[str], dst_path: str) -> Path:
-    """Exclude aliases of a source and directories needed to reach one."""
-
-    def is_link(info: os.stat_result) -> bool:
-        return stat.S_ISLNK(info.st_mode) or (
-            os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
-        )
-
-    target = Path(dst_path)
-    if os.path.lexists(target) and is_link(target.lstat()):
-        raise ValueError("LMDB destination must not be a link or overlap a source")
-    destination = target.resolve()
-    destination_stat = destination.stat() if destination.exists() else None
-    for source in map(Path, src_paths):
-        path = source.resolve(strict=True)
-        if (
-            path == destination
-            or path in destination.parents
-            or destination in path.parents
-        ):
-            raise ValueError(
-                f"LMDB source and destination overlap: {source} and {dst_path}"
-            )
-        # Walk each symlink hop: deleting an intermediate link also breaks the input.
-        absolute = source.absolute()
-        current = Path(absolute.anchor)
-        pending = list(reversed(absolute.parts[1:]))
-        while pending:
-            part = pending.pop()
-            current = current.parent if part == ".." else current / part
-            if destination_stat is not None and os.path.samestat(
-                current.stat(), destination_stat
-            ):
-                raise ValueError(
-                    f"LMDB source and destination overlap: {source} and {dst_path}"
-                )
-            info = current.lstat()
-            if is_link(info):
-                target = current.readlink()
-                current = (
-                    Path(target.anchor) if target.is_absolute() else current.parent
-                )
-                pending.extend(
-                    reversed(target.parts[1:] if target.is_absolute() else target.parts)
-                )
-    return destination
 
 
 def _validate_destination(destination: Path, *, check_records: bool) -> None:
@@ -146,35 +99,21 @@ def _validate_destination(destination: Path, *, check_records: bool) -> None:
 def staged_lmdb(
     src_paths: Sequence[str], dst_path: str, map_size: int
 ) -> Iterator[lmdb.Environment]:
-    """Publish only a complete dataset and restore the original on failure.
-
-    The backup lives outside the staging directory so an unsuccessful rollback
-    cannot remove the last copy. Both directories have unique names alongside
-    the destination to keep renames on one filesystem.
-    """
-    destination = _resolve_destination(src_paths, dst_path)
+    """Validate both the destination's contents and its ownership before replacing it."""
+    destination = Path(dst_path).resolve()
+    inputs = []
+    for source in map(Path, src_paths):
+        if destination.is_relative_to(source.resolve(strict=True)):
+            raise ValueError(
+                f"LMDB source and destination overlap: {source} and {dst_path}"
+            )
+        # Directory datasets may link the actual database file independently.
+        inputs.append(source / "data.mdb" if source.is_dir() else source)
+    check_directory_inputs([Path(dst_path)], inputs)
     if destination.exists():
         _validate_destination(destination, check_records=False)
-    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
-        staged = Path(tmp) / "dataset.partial"
+    with staged_directory(destination) as staged:
         with lmdb.open(str(staged), map_size=map_size) as env:
             yield env
-
         if destination.exists():
             _validate_destination(destination, check_records=True)
-            backup = Path(tempfile.mkdtemp(dir=destination.parent))
-            original = backup / "original"
-            try:
-                destination.rename(original)
-            except OSError:
-                backup.rmdir()
-                raise
-            try:
-                staged.rename(destination)
-            except BaseException:
-                original.rename(destination)
-                backup.rmdir()
-                raise
-            shutil.rmtree(backup)
-        else:
-            staged.rename(destination)

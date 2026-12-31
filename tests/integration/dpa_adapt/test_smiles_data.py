@@ -57,19 +57,19 @@ def test_table_filters_preserve_original_rows(tmp_path: Path) -> None:
     with patch.object(
         smiles, "smiles_to_3d_coords", side_effect=coordinates
     ) as generate:
-        records, failures, zero, overlap = _records_from_table(table, "Property")
+        data = _records_from_table(table, "Property")
     assert generate.call_args_list == [
         call(source, random_seed=42 + index)
         for index, source in enumerate(["O", "bad", "CC", "CO", "CN", "N"])
     ]
-    assert failures == [(1, "bad", "invalid SMILES")]
-    assert (zero, overlap) == (1, 2)
-    assert [(symbols, value, row) for symbols, _, value, row in records] == [
+    assert data.failed_rows == [(1, "bad", "invalid SMILES")]
+    assert (data.skipped_zero, data.skipped_overlap) == (1, 2)
+    assert [(symbols, value, row) for symbols, _, value, row in data.records] == [
         (["O", "H", "H"], -1.25, 0),
         (["N"], 4.0, 5),
     ]
-    np.testing.assert_array_equal(records[0][1], water)
-    np.testing.assert_array_equal(records[1][1], nitrogen)
+    np.testing.assert_array_equal(data.records[0][1], water)
+    np.testing.assert_array_equal(data.records[1][1], nitrogen)
 
 
 def test_mol_coordinates_for_training_and_prediction(tmp_path: Path) -> None:
@@ -82,15 +82,13 @@ def test_mol_coordinates_for_training_and_prediction(tmp_path: Path) -> None:
         "M  END\n"
     )
     with patch.object(smiles, "smiles_to_3d_coords") as generate:
-        records, failures, zero, overlap = _records_from_table(
-            dataset, "Property", mol_dir=tmp_path
-        )
+        data = _records_from_table(dataset, "Property", mol_dir=tmp_path)
         atoms, coords, rows = predict_records_from_data(
             {"dataset": dataset, "mol_dir": tmp_path}, property_col=None
         )
     generate.assert_not_called()
-    assert (failures, zero, overlap) == ([], 0, 0)
-    ((symbols, positions, value, row),) = records
+    assert (data.failed_rows, data.skipped_zero, data.skipped_overlap) == ([], 0, 0)
+    ((symbols, positions, value, row),) = data.records
     assert symbols == ["C"] and (value, row) == (1.5, 0)
     np.testing.assert_allclose(positions, [[0.1, 0.2, 0.3]])
     assert atoms == [["C"]]
@@ -102,7 +100,7 @@ def test_mol_coordinates_for_training_and_prediction(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Ambiguous column"):
         _records_from_table(dataset, "Property", mol_dir=tmp_path)
     dataset.write_text("SMILES, Gap \nC,H2O = -76.24 eV\nO,<0.05 eV\nN,1.2 ± 0.5\n")
-    records, failures, _, _ = _records_from_table(dataset, "gap", mol_dir=tmp_path)
-    assert records[0][2] == -76.24
-    assert [index for index, _, _ in failures] == [1, 2]
-    assert all("finite scalar" in error for _, _, error in failures)
+    data = _records_from_table(dataset, "gap", mol_dir=tmp_path)
+    assert data.records[0][2] == -76.24
+    assert [index for index, _, _ in data.failed_rows] == [1, 2]
+    assert all("finite scalar" in error for _, _, error in data.failed_rows)
