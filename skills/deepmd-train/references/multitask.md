@@ -93,8 +93,7 @@ references and matching task keys. Inspect the resolved settings in
   a scan. Check each term's counts in its own type order.
 - DPA4.5 and DPA4C use full descriptor sharing, level 0. Descriptors
   supporting partial sharing, including DPA-3, also accept a reference
-  such as `"environment:1"` for sharing only the type embedding. Use
-  full descriptor sharing for compiled training.
+  such as `"environment:1"` for sharing only the type embedding.
 - A supported shared `long_range` entry ties charge-network and kernel
   parameters. Task conditions and reciprocal grid limits remain local.
   See `dp skills read deepmd-interactions`.

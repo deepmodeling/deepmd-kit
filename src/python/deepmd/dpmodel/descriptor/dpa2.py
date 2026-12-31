@@ -807,12 +807,9 @@ class DescrptDPA2(SelectableDescriptor):
             g1 = xp.concat([g1, g1_inp], axis=-1)
         return self._graph_features(graph, g1, rot_mat, edge_dtype)
 
-    def serialize(self) -> dict:
-        """Record the descriptor and each block's nested environment state."""
-        data = {
-            "@class": "Descriptor",
-            "type": "dpa2",
-            "@version": 4 if self.compress else 3,
+    def structure_signature(self) -> dict:
+        """Return the DPA2 configuration independently of learned tensors."""
+        return {
             "ntypes": self.ntypes,
             "repinit_args": self.repinit_args.serialize(),
             "repformer_args": self.repformer_args.serialize(),
@@ -826,6 +823,15 @@ class DescrptDPA2(SelectableDescriptor):
             "use_econf_tebd": self.use_econf_tebd,
             "use_tebd_bias": self.use_tebd_bias,
             "type_map": self.type_map,
+        }
+
+    def serialize(self) -> dict:
+        """Record the descriptor and each block's nested environment state."""
+        data = {
+            "@class": "Descriptor",
+            "type": "dpa2",
+            "@version": 4 if self.compress else 3,
+            **self.structure_signature(),
             "type_embedding": self.type_embedding.serialize(),
             "g1_shape_tranform": self.g1_shape_tranform.serialize(),
         }

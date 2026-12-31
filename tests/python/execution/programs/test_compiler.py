@@ -16,6 +16,7 @@ from deepmd.execution.programs.compat import (
 )
 from deepmd.execution.programs.fx import (
     differentiable_graph,
+    graph_decompositions,
 )
 
 
@@ -43,6 +44,34 @@ def test_dynamic_indexing_and_tiling() -> None:
             assert not SIMDScheduling.can_use_32bit_indexing(size, [])
             assert config.triton.max_tiles == 1
         assert SIMDScheduling.can_use_32bit_indexing(size, [])
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_scalar_embedding_pullback(dtype: torch.dtype) -> None:
+    """The contraction cancels large products and preserves a small residual."""
+    from torch.fx.experimental.proxy_tensor import (
+        make_fx,
+    )
+
+    eps = torch.finfo(dtype).eps
+    left = torch.tensor([[300, 300, 1 + eps, -1]], dtype=dtype, requires_grad=True)
+    right = torch.tensor(
+        [[300, 0], [-300, 0], [0, 1 + eps], [0, 1 + 2 * eps]],
+        dtype=dtype,
+        requires_grad=True,
+    )
+    traced = make_fx(
+        torch.mm,
+        tracing_mode="symbolic",
+        decomposition_table=graph_decompositions(bounded=True),
+    )(left, right)
+    actual = traced(left, right)
+    expected = torch.mm(left, right)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.sum(), (left, right)),
+        torch.autograd.grad(expected.sum(), (left, right)),
+    )
 
 
 def test_reshape_noncontiguous_input() -> None:

@@ -25,6 +25,7 @@ from deepmd.execution.layers.expert_route import (
 from deepmd.execution.layers.network import (
     NativeLayer,
     NetworkCollection,
+    layer_operations,
 )
 from deepmd.execution.neighbor.exclude_mask import (
     AtomExcludeMask,
@@ -50,41 +51,36 @@ class FittingModule(Module):
                 self.default_fparam, self.default_fparam_tensor
             )
 
+    def structure_signature(self) -> dict[str, Any]:
+        """Identify the input partition and realized operations of the readout."""
+        # Equal total widths can hide incompatible feature boundaries.
+        return {
+            "dim_descrpt": self.dim_descrpt,
+            "numb_fparam": self.numb_fparam,
+            "numb_aparam": self.numb_aparam,
+            "use_aparam_as_mask": self.use_aparam_as_mask,
+            "dim_case_embd": self.dim_case_embd,
+            "mixed_types": self.mixed_types,
+            "ntypes": self.ntypes,
+            "type_map": self.type_map,
+            "activation_function": self.activation_function,
+            "moe": self.moe,
+            "embedding_width": getattr(self, "embedding_width", None),
+            "fit_diag": getattr(self, "fit_diag", None),
+            "layer operations": layer_operations(self.nets),
+        }
+
     def _check_shared_fitting(self, base: Any) -> None:
-        """Check the input partition and the realized network before any mutation."""
+        """Check compatibility before binding parameters or merging statistics."""
         if type(self) is not type(base):
             raise TypeError("Parameter sharing requires fitting nets of the same type.")
-        # Equal total input widths can hide incompatible feature boundaries.
-        for name in (
-            "dim_descrpt",
-            "numb_fparam",
-            "numb_aparam",
-            "use_aparam_as_mask",
-            "dim_case_embd",
-            "mixed_types",
-            "ntypes",
-            "type_map",
-            "activation_function",
-            "moe",
-        ):
-            value, expected = getattr(self, name), getattr(base, name)
-            if value != expected:
+        reference = base.structure_signature()
+        for name, value in self.structure_signature().items():
+            if value != reference[name]:
                 raise ValueError(
                     f"Shared fitting networks require matching {name}, "
-                    f"got {value!r} and {expected!r}."
+                    f"got {value!r} and {reference[name]!r}."
                 )
-
-        def operations(net: torch.nn.Module) -> tuple:
-            return tuple(
-                (layer.activation_function, layer.resnet)
-                for layer in net.modules()
-                if isinstance(layer, NativeLayer)
-            )
-
-        if operations(self.nets) != operations(base.nets):
-            raise ValueError(
-                "Shared fitting networks require matching layer operations."
-            )
 
     def _share_input_stats(
         self,

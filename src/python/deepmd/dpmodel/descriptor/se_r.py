@@ -211,4 +211,4 @@ class DescrptSeR(RadialEmbeddingSE):
 
     def serialize(self) -> dict:
         """Write the descriptor configuration, weights and normalization."""
-        return self._serialize("se_r", type_one_side=self.type_one_side, spin=self.spin)
+        return self._serialize("se_r")

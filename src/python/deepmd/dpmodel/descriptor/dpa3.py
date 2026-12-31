@@ -612,12 +612,9 @@ class DescrptDPA3(BaseDescriptor):
         cs_cat = xp.concat([chg_ebd, spin_ebd], axis=-1)
         return self.cs_activation_fn(self.mix_cs_mlp(cs_cat))
 
-    def serialize(self) -> dict:
-        repflows = self.repflows
-        data = {
-            "@class": "Descriptor",
-            "type": "dpa3",
-            "@version": 2,
+    def structure_signature(self) -> dict:
+        """Return the DPA3 configuration independently of learned tensors."""
+        return {
             "ntypes": self.ntypes,
             "repflow_args": self.repflow_args.serialize(),
             "concat_output_tebd": self.concat_output_tebd,
@@ -632,6 +629,15 @@ class DescrptDPA3(BaseDescriptor):
             "add_chg_spin_ebd": self.add_chg_spin_ebd,
             "default_chg_spin": self.default_chg_spin,
             "type_map": self.type_map,
+        }
+
+    def serialize(self) -> dict:
+        repflows = self.repflows
+        data = {
+            "@class": "Descriptor",
+            "type": "dpa3",
+            "@version": 2,
+            **self.structure_signature(),
             "type_embedding": self.type_embedding.serialize(),
         }
         if self.add_chg_spin_ebd:

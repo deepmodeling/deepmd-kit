@@ -329,7 +329,6 @@ def test_shared_weights_preserve_task_local_compiled_outputs() -> None:
         tasks,
         {key: bind_training(model, env.DEVICE) for key, model in tasks.items()},
         compile_eval=False,
-        shared_links=None,
     )
 
     def evaluate(key: str) -> torch.Tensor:

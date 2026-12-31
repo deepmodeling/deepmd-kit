@@ -70,7 +70,6 @@ from deepmd.dpmodel.nn.type_embed import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
-    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -1321,44 +1320,37 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
         mask = _GraphAttentionMask(pairs, sw_q, sw_k, angular, vacant_count)
         return self.dpa1_attention(gg, mask)
 
+    def structure_signature(self) -> dict:
+        """Add the angular projection and attention operations to the embedding."""
+        return {
+            **super().structure_signature(),
+            "axis_neuron": self.axis_neuron,
+            "attn": self.attn,
+            "attn_layer": self.attn_layer,
+            "attn_dotr": self.attn_dotr,
+            "attn_mask": False,
+            "scaling_factor": self.scaling_factor,
+            "normalize": self.normalize,
+            "temperature": self.temperature,
+            "trainable_ln": self.trainable_ln,
+            "ln_eps": self.ln_eps,
+            "trainable": self.trainable,
+            "type_one_side": self.type_one_side,
+            **({"lmax": self.lmax} if self.lmax != 1 else {}),
+        }
+
     def serialize(self) -> dict:
         """Serialize the attention block and its learned statistics."""
         data = {
             "@class": "DescriptorBlock",
             "type": "dpa1",
             "@version": 2 if self.lmax != 1 else 1,
-            "rcut": self.rcut,
-            "rcut_smth": self.rcut_smth,
-            "sel": self.sel,
-            "ntypes": self.ntypes,
-            "neuron": self.neuron,
-            "axis_neuron": self.axis_neuron,
-            "tebd_dim": self.tebd_dim,
-            "tebd_input_mode": self.tebd_input_mode,
-            "set_davg_zero": self.set_davg_zero,
-            "attn": self.attn,
-            "attn_layer": self.attn_layer,
-            "attn_dotr": self.attn_dotr,
-            "attn_mask": False,
-            "activation_function": self.activation_function,
-            "resnet_dt": self.resnet_dt,
-            "scaling_factor": self.scaling_factor,
-            "normalize": self.normalize,
-            "temperature": self.temperature,
-            "trainable_ln": self.trainable_ln,
-            "ln_eps": self.ln_eps,
-            "smooth": self.smooth,
-            "trainable": self.trainable,
-            "type_one_side": self.type_one_side,
-            "precision": precision_name(self.precision),
+            **self.structure_signature(),
             "attention_layers": self.dpa1_attention.serialize(),
-            "exclude_types": self.exclude_types,
-            "env_protection": self.env_protection,
             "env_mat": self.env_mat.serialize(),
             **self.embedding_variables(),
         }
         if self.lmax != 1:
-            data["lmax"] = self.lmax
             data["@variables"]["degree_gain_raw"] = to_numpy_array(
                 self.adam_degree_gain_raw
             )

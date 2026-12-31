@@ -590,20 +590,44 @@ def test_steps_and_prob_follow_epoch_targets(
     trainer.close()
 
 
-@pytest.mark.parametrize("shared", ["descriptor", "fitting", "both"])
+@pytest.mark.parametrize("shared", ["descriptor", "fitting", "embedding", "both"])
 def test_compile_multitask_correctness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: str
 ) -> None:
     """A common trace is valid only for heads sharing both learned components."""
     monkeypatch.chdir(tmp_path)
-    config = _make_multitask_config(
-        _descriptor_se_e2_a,
-        share_fitting=shared != "descriptor",
-        numb_steps=6 if shared == "both" else 2,
+    descriptor = (
+        {**_descriptor_dpa1, "attn_layer": 0}
+        if shared == "embedding"
+        else _descriptor_se_e2_a
     )
-    if shared == "fitting":
+    config = _make_multitask_config(
+        descriptor,
+        share_fitting=shared != "descriptor",
+        numb_steps=6 if shared in ("both", "embedding") else 2,
+    )
+    model = config["model"]
+    if shared == "both":
+        # Frozen weights are live buffers. The first task supplies the same
+        # tensor twice, while the second needs two independent values.
+        for seed in (1, 2, 3):
+            model["shared_dict"][f"frozen_{seed}"] = {
+                **descriptor,
+                "trainable": False,
+                "seed": seed,
+            }
+        for branch, pair in zip(
+            model["model_dict"].values(), [(1, 1), (2, 3)], strict=True
+        ):
+            branch["descriptor"] = {
+                "type": "hybrid",
+                "list": ["my_descriptor", *(f"frozen_{i}" for i in pair)],
+            }
+    elif shared == "embedding":
+        model["model_dict"]["model_2"]["descriptor"] = "my_descriptor:1"
+    elif shared == "fitting":
         # The same readout must respect different task-local neighbor limits.
-        config["model"]["model_dict"]["model_2"]["descriptor"] = {
+        model["model_dict"]["model_2"]["descriptor"] = {
             **_descriptor_se_e2_a,
             "sel": [4, 8],
             "rcut_smth": 0.30,
@@ -616,7 +640,7 @@ def test_compile_multitask_correctness(
         )
 
     tasks = config["training"]["data_dict"]
-    if shared == "both":
+    if shared in ("both", "embedding"):
         # The first batch size coincides with dim_case_embd. The shared
         # trace must broadcast each task's own code at both batch sizes.
         for index, (key, task) in enumerate(tasks.items(), start=1):
@@ -638,6 +662,12 @@ def test_compile_multitask_correctness(
         first, second = (task.executor for task in compiled.tasks.values())
         shared_cache = first._graphs is second._graphs
         assert shared_cache == (shared == "both")
+        if shared == "embedding":
+            left, right = (
+                task.model.get_descriptor() for task in compiled.tasks.values()
+            )
+            aliases = set(left.parameters()).intersection(right.parameters())
+            assert aliases and aliases == set(left.type_embedding.parameters())
         if shared != "descriptor":
             for task in compiled.tasks.values():
                 assert task.model.get_fitting_net().case_embd.shape == (2,)

@@ -20,9 +20,6 @@ import torch
 from deepmd.cache import (
     BoundedCache,
 )
-from deepmd.config.multi_task import (
-    parse_shared_type,
-)
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
 )
@@ -232,14 +229,16 @@ class ModelExecutor:
 
 
 def _warn_compiled_attention(model: torch.nn.Module, task_key: str) -> None:
-    """Report reduction-order sensitivity for each learned attention descriptor."""
+    """Report attention reduction-order sensitivity once per task."""
     from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1DP
 
     for learned in learned_atomic_models(getattr(model, "atomic_model", None)):
-        if not isinstance(learned.descriptor, DescrptDPA1DP):
-            continue
-        n_attn = learned.descriptor.get_numb_attn_layer()
-        if n_attn > 0:
+        for leaf in learned.descriptor.iter_leaf_descriptors():
+            if not isinstance(leaf, DescrptDPA1DP):
+                continue
+            n_attn = leaf.get_numb_attn_layer()
+            if not n_attn:
+                continue
             log.warning(
                 "Task %s uses %d attention layer%s. Parallel reductions can make "
                 "compiled forces and gradients differ slightly from eager results. "
@@ -248,6 +247,7 @@ def _warn_compiled_attention(model: torch.nn.Module, task_key: str) -> None:
                 n_attn,
                 "" if n_attn == 1 else "s",
             )
+            return
 
 
 def compile_tasks(
@@ -255,7 +255,6 @@ def compile_tasks(
     plan: Mapping[str, TrainingPlan],
     *,
     compile_eval: bool,
-    shared_links: dict[str, Any] | None,
 ) -> dict[str, ModelExecutor]:
     """Share traces across tasks with the same parameters and static lower."""
     scopes = {
@@ -275,22 +274,6 @@ def compile_tasks(
             _warn_compiled_attention(model, task_key)
             key = model_structure_key(model)
         groups.setdefault(key, []).append(task_key)
-
-    for info in (shared_links or {}).values():
-        for link in info["links"]:
-            task_key = link["model_key"]
-            if (
-                task_key in scopes
-                and (compile_eval or scopes[task_key] is CompileScope.MODEL)
-                and parse_shared_type(link["shared_type"])[0] == "descriptor"
-                and int(link["shared_level"]) > 0
-            ):
-                raise RuntimeError(
-                    f"torch.compile is incompatible with partial descriptor "
-                    f"sharing (task {task_key!r}, shared_level={link['shared_level']}). "
-                    "Use shared_level=0 for all descriptors, "
-                    "or set 'enable_compile: false'."
-                )
 
     executors = {}
     for tasks in groups.values():

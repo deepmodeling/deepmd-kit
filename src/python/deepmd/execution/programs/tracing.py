@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Symbolic traces of graph models with live parameter bindings."""
 
+import json
 from collections.abc import (
     Iterator,
 )
@@ -19,9 +20,6 @@ from deepmd.dpmodel.model.base_model import (
     model_output_kind,
     model_uses_bounded_neighbors,
 )
-from deepmd.dpmodel.model.expert_merge import (
-    branch_local_parameters,
-)
 from deepmd.dpmodel.neighbor.contact_clamp import ContactClamp as ContactClampDP
 from deepmd.dpmodel.neighbor.graph import (
     unflatten_topologies,
@@ -31,6 +29,9 @@ from deepmd.dpmodel.output_def import (
 )
 from deepmd.execution.graph import (
     GraphInputs,
+)
+from deepmd.execution.layers.network import (
+    layer_operations,
 )
 from deepmd.execution.programs.compiler import (
     compile_lower,
@@ -93,6 +94,14 @@ class TaskBuffer(NamedTuple):
     name: str
 
 
+def _component_key(component: torch.nn.Module) -> tuple:
+    """Compare declared static operations without serializing live weights."""
+    signature = getattr(component, "structure_signature", None)
+    if signature is None:
+        return type(component), id(component)
+    return type(component), json.dumps(signature(), sort_keys=True)
+
+
 def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
     """Identify energy branches that can share the same compiled lower.
 
@@ -110,15 +119,18 @@ def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
         return (id(model),)
     learned, pair = parts
     desc, fitting = learned.descriptor, learned.fitting_net
+    leaves = tuple(desc.iter_leaf_descriptors())
 
     # Exclusions can change both the input masks and kernel selection.
     # Compressed descriptors can read a snapshot of their contact tables.
     if (
         atomic.atom_exclude_types
         or atomic.pair_exclude_types
-        or getattr(desc, "exclude_types", None)
         or getattr(fitting, "exclude_types", None)
-        or getattr(desc, "compress", False)
+        or any(
+            getattr(leaf, "exclude_types", None) or getattr(leaf, "compress", False)
+            for leaf in leaves
+        )
     ):
         return (id(model),)
 
@@ -147,27 +159,31 @@ def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
         (name, tuple(condition.flatten().tolist()))
         for name, condition in learned.vacuum_conditions().items()
     )
-    # Hybrid descriptors aggregate the outer radius and selection widths.
-    # Their children still trace each of their own switching functions.
-    neighborhoods = tuple(
+    # Each hybrid child owns its own switching function and activation.
+    # A shared parameter can enter different formulas in different tasks.
+    equations = tuple(
         (
-            type(leaf),
-            leaf.get_rcut(),
-            leaf.get_rcut_smth(),
-            () if leaf.requires_full_neighbor_list() else tuple(leaf.get_sel()),
+            _component_key(leaf),
+            layer_operations(leaf),
+            getattr(leaf, "spin_mode", None),
+            tuple(getattr(leaf, "use_spin", None) or ()),
             getattr(leaf, "use_amp_infer", False),
         )
-        for leaf in desc.iter_leaf_descriptors()
+        for leaf in leaves
+    )
+    # A hybrid can reuse a weight in several slots. The unique parameter
+    # list alone cannot distinguish (A, A, B) from (A, B, A).
+    parameters = tuple(
+        (path, id(value))
+        for path, value in model.named_parameters(remove_duplicate=False)
     )
     return (
         model.has_spin(),
         model_uses_bounded_neighbors(model),
-        tuple(getattr(desc, "use_spin", None) or ()),
         type(desc),
-        neighborhoods,
-        type(fitting),
-        tuple(map(id, desc.parameters())) or (id(desc),),
-        tuple(map(id, fitting.parameters())) or (id(fitting),),
+        equations,
+        _component_key(fitting),
+        parameters or (id(model),),
         tuple(getattr(fitting, "remove_vaccum_contribution", None) or ()),
         fitting.vacuum_ref,
         fitting.needs_vacuum_descriptor(),
@@ -177,7 +193,6 @@ def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
         composition,
         block_cutoffs,
         contact_clamps,
-        tuple(map(id, branch_local_parameters(model))),
     )
 
 
@@ -294,7 +309,9 @@ def compile_graph(
     """
     geometry = inputs.graph
     trace_device = geometry.edge_vec.device
-    task_buf_vals_trace = task_buffer_values(task_buffers)
+    # Distinct task slots may alias in the first branch only. Independent
+    # views keep every FX placeholder live without copying tensor storage.
+    task_buf_vals_trace = tuple(t.detach() for t in task_buffer_values(task_buffers))
     if topology_names is None:
         topology_names = tuple(model.atomic_model.required_topologies())
     probe_count = 0 if probes is None else probes.shape[-1]

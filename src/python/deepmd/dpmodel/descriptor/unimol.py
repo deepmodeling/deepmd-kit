@@ -606,12 +606,9 @@ class DescrptUniMol(BaseDescriptor):
         node = gather_atom_rows(out["node_ebd"][:, 1:-1, :], out["atom_rows"])
         return node, None, None, None, None
 
-    def serialize(self) -> dict:
-        """Serialize the descriptor."""
+    def structure_signature(self) -> dict:
+        """Return the Uni-Mol configuration independently of learned tensors."""
         return {
-            "@class": "Descriptor",
-            "type": "unimol",
-            "@version": 1,
             "type_map": self.type_map,
             "encoder_layers": self.encoder_layers,
             "encoder_embed_dim": self.encoder_embed_dim,
@@ -631,6 +628,15 @@ class DescrptUniMol(BaseDescriptor):
             "gaussian_kernels": self.gaussian_kernels,
             "precision": self.precision,
             "type_map_tokens": self.vocabulary,
+        }
+
+    def serialize(self) -> dict:
+        """Serialize the descriptor."""
+        return {
+            "@class": "Descriptor",
+            "type": "unimol",
+            "@version": 1,
+            **self.structure_signature(),
             "embed_tokens": self.embed_tokens.serialize(),
             "gbf": self.gbf.serialize(),
             "gbf_proj": self.gbf_proj.serialize(),

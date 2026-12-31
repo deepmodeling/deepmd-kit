@@ -237,6 +237,25 @@ class TypeEmbeddingBlock(DescriptorBlock):
     def strip_type_table(self, type_embedding: Array) -> Array:
         """Return type gates in the order used by this block's embedding."""
 
+    def structure_signature(self) -> dict:
+        """Describe the scalar embedding, its type gates and neighborhood rules."""
+        return {
+            "rcut": self.rcut,
+            "rcut_smth": self.rcut_smth,
+            "sel": self.sel,
+            "ntypes": self.ntypes,
+            "neuron": self.neuron,
+            "tebd_dim": self.tebd_dim,
+            "tebd_input_mode": self.tebd_input_mode,
+            "set_davg_zero": self.set_davg_zero,
+            "activation_function": self.activation_function,
+            "resnet_dt": self.resnet_dt,
+            "precision": precision_name(self.precision),
+            "exclude_types": self.exclude_types,
+            "env_protection": self.env_protection,
+            "smooth": self.smooth,
+        }
+
     def embedding_variables(self) -> dict:
         """Record the scalar and optional type networks with their input statistics."""
         data = {
@@ -486,12 +505,9 @@ class SpeciesSE(BaseDescriptor):
     ) -> NoReturn:
         self.validate_type_map(type_map)
 
-    def _serialize(self, kind: str, **options: Any) -> dict:
-        """Record the species networks and slot statistics in type order."""
-        data = {
-            "@class": "Descriptor",
-            "type": kind,
-            "@version": 3 if self.compress else 2,
+    def structure_signature(self) -> dict:
+        """Return the static settings of the species-indexed embeddings."""
+        return {
             "rcut": self.rcut,
             "rcut_smth": self.rcut_smth,
             "sel": self.sel,
@@ -503,14 +519,22 @@ class SpeciesSE(BaseDescriptor):
             "set_davg_zero": self.set_davg_zero,
             "activation_function": self.activation_function,
             "precision": precision_name(self.precision),
+            "type_map": self.type_map,
+        }
+
+    def _serialize(self, kind: str) -> dict:
+        """Record the species networks and slot statistics in type order."""
+        data = {
+            "@class": "Descriptor",
+            "type": kind,
+            "@version": 3 if self.compress else 2,
+            **self.structure_signature(),
             "env_mat": self.env_mat.serialize(),
             "embeddings": self.embeddings.serialize(),
             "@variables": {
                 "davg": to_numpy_array(self.davg),
                 "dstd": to_numpy_array(self.dstd),
             },
-            "type_map": self.type_map,
-            **options,
         }
         if self.compress:
             data["compress"] = {"@variables": spline_variables(self)}
@@ -546,6 +570,14 @@ class RadialEmbeddingSE(SpeciesSE):
     """SE-A and SE-R embed radial inputs indexed by neighbor or center-neighbor type."""
 
     type_one_side: bool
+
+    def structure_signature(self) -> dict:
+        """Identify the species indices used by each radial embedding."""
+        return {
+            **super().structure_signature(),
+            "type_one_side": self.type_one_side,
+            "spin": self.spin,
+        }
 
     def validate_compression(self) -> None:
         """Check the tabulation prerequisites without binding weights."""

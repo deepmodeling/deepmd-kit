@@ -556,6 +556,20 @@ class DescrptDPA1(SelectableDescriptor):
         self.compress = True
         refresh_type_table(self, self.se_atten)
 
+    def _type_options(self) -> dict:
+        return {
+            "concat_output_tebd": self.concat_output_tebd,
+            "use_econf_tebd": self.use_econf_tebd,
+            "use_tebd_bias": self.use_tebd_bias,
+            "type_map": self.type_map,
+            "trainable": self.trainable,
+            "spin": None,
+        }
+
+    def structure_signature(self) -> dict:
+        """Include the type embedding and the block consuming it."""
+        return {**self.se_atten.structure_signature(), **self._type_options()}
+
     def serialize(self) -> dict:
         """Serialize the descriptor to dict."""
         # The descriptor record stores the attention block inline, with a
@@ -565,13 +579,7 @@ class DescrptDPA1(SelectableDescriptor):
         data["@version"] = 4 if self.se_atten.lmax != 1 else (3 if self.compress else 2)
         data["smooth_type_embedding"] = data.pop("smooth")
         data.update(
-            concat_output_tebd=self.concat_output_tebd,
-            use_econf_tebd=self.use_econf_tebd,
-            use_tebd_bias=self.use_tebd_bias,
-            type_map=self.type_map,
-            type_embedding=self.type_embedding.serialize(),
-            trainable=self.trainable,
-            spin=None,
+            self._type_options(), type_embedding=self.type_embedding.serialize()
         )
         if self._graph_lower_disabled:
             data["@variables"]["graph_lower_disabled"] = True

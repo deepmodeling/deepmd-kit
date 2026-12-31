@@ -75,6 +75,20 @@ class NativeLayer(_AffineModule, NativeLayerDP):
         return y
 
 
+def layer_operations(network: torch.nn.Module) -> tuple:
+    """Read activations and residual connections from the instantiated layers."""
+    return tuple(
+        (
+            name,
+            layer.activation_function,
+            getattr(layer, "resnet", None),
+            getattr(layer, "autocast_output", False),
+        )
+        for name, layer in network.named_modules()
+        if hasattr(layer, "activation_function")
+    )
+
+
 def _torch_activation(x: torch.Tensor, activation_function: str) -> torch.Tensor:
     """Use native activations to preserve PyTorch fusion and FX tracing."""
     name = canonical_activation(activation_function)

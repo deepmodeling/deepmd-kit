@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Spin and reference conditions that distinguish traces of shared weights."""
+"""Static operations that distinguish traces of shared weights."""
 
 from deepmd.execution.bindings.factory import (
     get_model,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
+)
+from deepmd.execution.layers.network import (
+    NativeLayer,
 )
 from deepmd.execution.programs.tracing import (
     model_structure_key,
@@ -17,6 +20,45 @@ from ....cases.models.dpa4 import (
 from ....cases.models.vacuum_reference import (
     CONFIG,
 )
+from ....cases.training.config import (
+    water_model,
+)
+
+
+def _share_weights(model: EnergyModel, base: EnergyModel) -> None:
+    model.get_descriptor().share_params(base.get_descriptor(), 0, resume=True)
+    model.get_fitting_net().share_params(base.get_fitting_net(), 0, resume=True)
+
+
+def test_trace_key_distinguishes_descriptor_operations() -> None:
+    """Shared weights can enter distinct environment or activation formulas."""
+    base = get_model(water_model())
+    key = model_structure_key(base)
+    for protection in (0.0, 0.25):
+        config = water_model()
+        config["descriptor"]["env_protection"] = protection
+        model = get_model(config)
+        _share_weights(model, base)
+        assert (model_structure_key(model) == key) == (protection == 0.0)
+
+    for component in (base.get_descriptor(), base.get_fitting_net()):
+        layer = next(m for m in component.modules() if isinstance(m, NativeLayer))
+        previous = layer.activation_function
+        layer.activation_function = "silu"
+        assert model_structure_key(base) != key
+        layer.activation_function = previous
+
+
+def test_trace_key_preserves_hybrid_parameter_positions() -> None:
+    """The third block can repeat either of the first two parameter sets."""
+    config = water_model()
+    config["descriptor"] = {"type": "hybrid", "list": [config["descriptor"]] * 3}
+    model = get_model(config)
+    first, second, last = model.get_descriptor().iter_leaf_descriptors()
+    last.share_params(first, 0, resume=True)
+    key = model_structure_key(model)
+    last.share_params(second, 0, resume=True)
+    assert model_structure_key(model) != key
 
 
 def test_trace_key_distinguishes_magnetic_types() -> None:
@@ -27,12 +69,7 @@ def test_trace_key_distinguishes_magnetic_types() -> None:
         config["spin"] = {"scheme": "native", "use_spin": [element]}
         model = get_model(config)
         if models:
-            model.get_descriptor().share_params(
-                models[0].get_descriptor(), 0, resume=True
-            )
-            model.get_fitting_net().share_params(
-                models[0].get_fitting_net(), 0, resume=True
-            )
+            _share_weights(model, models[0])
         models.append(model)
     first, same, other = map(model_structure_key, models)
     assert first == same

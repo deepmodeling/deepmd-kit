@@ -255,11 +255,10 @@ class DescrptSeA(RadialEmbeddingSE):
             gr += xp.matmul(xp.matrix_transpose(moment_input(gg)), moment_input(tr))
         return gr
 
+    def structure_signature(self) -> dict:
+        """Include the width of the invariant projection."""
+        return {**super().structure_signature(), "axis_neuron": self.axis_neuron}
+
     def serialize(self) -> dict:
         """Write the descriptor configuration, weights and normalization."""
-        return self._serialize(
-            "se_e2_a",
-            axis_neuron=self.axis_neuron,
-            type_one_side=self.type_one_side,
-            spin=self.spin,
-        )
+        return self._serialize("se_e2_a")

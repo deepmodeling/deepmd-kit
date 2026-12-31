@@ -467,7 +467,7 @@ class Trainer:
         self._bind_checkpointing(
             configs, parameters, progress, resume_readers=data_progress is not None
         )
-        self._bind_execution(bindings.shared_links, compile_infer=compile_infer)
+        self._bind_execution(compile_infer=compile_infer)
         self._resolved_input_path = bindings.output
         self._run_on_chief(
             partial(self._check_output_paths, bindings, protected),
@@ -703,9 +703,7 @@ class Trainer:
             validation_readers=validation_readers,
         )
 
-    def _bind_execution(
-        self, shared_links: dict[str, Any] | None, *, compile_infer: bool
-    ) -> None:
+    def _bind_execution(self, *, compile_infer: bool) -> None:
         """Prepare each task's training and validation programs."""
         training_params = self._config["training"]
         validating_params = self._config.get("validating") or {}
@@ -725,7 +723,6 @@ class Trainer:
                 self._unwrapped.model,
                 {key: task.training_plan for key, task in self.tasks.items()},
                 compile_eval=compile_infer,
-                shared_links=shared_links,
             )
             for key, executor in executors.items():
                 self.tasks[key].executor = executor

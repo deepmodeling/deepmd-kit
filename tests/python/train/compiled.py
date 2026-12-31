@@ -131,9 +131,20 @@ def compare_training_step(
     outputs: tuple[str, ...] = _ENERGY_OUTPUTS,
 ) -> None:
     """Reuse one executor cache entry across batches and advance both models."""
+    executor = compiled.tasks[task_key].executor
+    previous = next(iter(executor._graphs.values()), None)
     assert_compiled_training_matches_eager(
         compiled, eager, inputs, labels, task_key=task_key, outputs=outputs
     )
-    assert len(compiled.tasks[task_key].executor._graphs) == 1
-    eager._optimizer_step()
-    compiled._optimizer_step()
+    (current,) = executor._graphs.values()
+    assert previous is None or current is previous
+    for trainer in (eager, compiled):
+        assert trainer._optimizer_step()
+    torch.testing.assert_close(
+        dict(compiled.wrapper.named_parameters()),
+        dict(eager.wrapper.named_parameters()),
+        **_TOL,
+    )
+    torch.testing.assert_close(
+        compiled.optimizer.state_dict(), eager.optimizer.state_dict(), **_TOL
+    )

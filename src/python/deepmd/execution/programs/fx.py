@@ -68,6 +68,16 @@ def differentiable_graph(module: torch.fx.GraphModule) -> torch.fx.GraphModule:
             copy.target = methods[node.target]
         elif node.target is aten.view.default:
             copy.target = aten.reshape.default
+    if any(node.meta.get("unbacked_bindings") for node in graph.nodes):
+        from torch._functorch.compile_utils import (
+            fx_graph_cse,
+        )
+
+        # Repeated selections must share their data-dependent dimensions
+        # before AOTAutograd partitions the forward and backward programs.
+        # Merging them after shape propagation leaves the backward inputs
+        # with expressions in symbols that the forward no longer computes.
+        graph = fx_graph_cse(graph)
     graph.lint()
     return torch.fx.GraphModule(module, graph)
 
@@ -118,13 +128,17 @@ def _scalar_embedding_mm(
     (1, N) to several operations. Inductor orders these strides for mm,
     but N can depend on which edges survived selection, including N <= 1.
     The forward map is an outer product and its adjoint contracts the
-    feature axis. Both use the operands after autocasting.
+    feature axis. Half-precision products in the pullback must accumulate
+    before rounding to the output type, as they do in matrix multiplication.
     """
     rows, width = left.shape
     if isinstance(width, int) and width == 1:
         return left * right
     if isinstance(rows, int) and rows == 1:
-        return (left.mT * right).sum(dim=0, keepdim=True)
+        dtype = left.dtype
+        if dtype in (torch.float16, torch.bfloat16):
+            left, right = left.float(), right.float()
+        return (left.mT * right).sum(dim=0, keepdim=True).to(dtype)
     return NotImplemented
 
 

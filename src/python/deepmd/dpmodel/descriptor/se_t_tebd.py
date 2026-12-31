@@ -51,7 +51,6 @@ from deepmd.dpmodel.nn.type_embed import (
 from deepmd.dpmodel.precision import (
     cast_precision,
     get_xp_precision,
-    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -381,20 +380,7 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
             "@class": "Descriptor",
             "type": "se_e3_tebd",
             "@version": 1,
-            "rcut": self.rcut,
-            "rcut_smth": self.rcut_smth,
-            "sel": self.sel,
-            "ntypes": self.ntypes,
-            "neuron": self.neuron,
-            "tebd_dim": self.tebd_dim,
-            "tebd_input_mode": self.tebd_input_mode,
-            "set_davg_zero": self.set_davg_zero,
-            "activation_function": self.activation_function,
-            "resnet_dt": self.resnet_dt,
-            "precision": precision_name(self.precision),
-            "exclude_types": self.exclude_types,
-            "env_protection": self.env_protection,
-            "smooth": self.smooth,
+            **self.structure_signature(),
             "env_mat": self.env_mat.serialize(),
             **self.embedding_variables(),
         }
@@ -714,16 +700,24 @@ class DescrptSeTTebd(BaseDescriptor):
             )
         return GraphFeatures.for_fitting(result)
 
+    def _type_options(self) -> dict:
+        return {
+            "concat_output_tebd": self.concat_output_tebd,
+            "use_econf_tebd": self.use_econf_tebd,
+            "type_map": self.type_map,
+            "trainable": self.trainable,
+        }
+
+    def structure_signature(self) -> dict:
+        """Include the type embedding and the block consuming it."""
+        return {**self.se_ttebd.structure_signature(), **self._type_options()}
+
     def serialize(self) -> dict:
         """Extend the block record with the type embedding and optional tables."""
         data = self.se_ttebd.serialize()
         data["@version"] = 2 if self.compress else 1
         data.update(
-            concat_output_tebd=self.concat_output_tebd,
-            use_econf_tebd=self.use_econf_tebd,
-            type_map=self.type_map,
-            type_embedding=self.type_embedding.serialize(),
-            trainable=self.trainable,
+            self._type_options(), type_embedding=self.type_embedding.serialize()
         )
         if self.compress:
             tables = spline_variables(self)
