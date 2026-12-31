@@ -61,7 +61,7 @@ class BatchCursor:
         # batches or advancing the sampler to its next pass.
         self._iterator = iter(batches[self._batch_index :])
 
-    def indices(self) -> list[int]:
+    def peek_indices(self) -> list[int]:
         """Return the pending draw without advancing the saved position."""
         if self.pending is None:
             if self._iterator is None:
@@ -120,7 +120,7 @@ class BatchCursor:
         nsystems = self._reader.sampling_nsystems
         if not nsystems:
             return 0.0
-        self.indices()
+        self.peek_indices()
         assert self._counts is not None
         return nsystems / float(self._counts[self._batch_index])
 
@@ -146,10 +146,15 @@ class BatchCursor:
         """Reject changed sampling, deferring trainer-selected configuration."""
         current = self._sampling_config()
         for key in sorted(current.keys() | config.keys()):
+            if key not in config and key in {"layout", "min_pair_dist"}:
+                continue
             if not final and key in {"ragged", "availability_keys"}:
                 continue
             if config.get(key) != current.get(key):
-                raise ValueError(f"LMDB data progress is incompatible: {key} changed")
+                raise ValueError(
+                    f"LMDB data progress is incompatible: {key} changed. "
+                    "Set training.reset_data_progress=true to restart sampling."
+                )
 
     def state_dict(self) -> dict[str, Any]:
         """Return a compact next-batch checkpoint for this rank.

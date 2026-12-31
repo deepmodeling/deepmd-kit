@@ -56,10 +56,6 @@ def test_batch_coverage_and_epoch_order(mixed: str) -> None:
             replay = LmdbBatchSampler(reader, shuffle=True, seed=5)
             previous = None
             plan = sampler.batches()
-            assert all(
-                isinstance(block, np.ndarray) and np.issubdtype(block.dtype, np.integer)
-                for block in (plan._order, *plan._batches)
-            )
             assert list(plan[::3]) == list(plan)[::3]
             for _ in range(2):
                 length = len(sampler)
@@ -88,7 +84,8 @@ def test_mixed_packing(mixed: str) -> None:
         with closing(LmdbDataReader(mixed, ["O", "H"], batch_size=rule)) as reader:
             assert reader.mixed_nloc
             nlocs = reader.frame_nlocs
-            batches = _chop_mixed_nloc(reader, order)
+            indices, stops = _chop_mixed_nloc(reader, order)
+            batches = np.split(indices, stops[:-1])
             np.testing.assert_array_equal(
                 np.concatenate(batches), sorted(order, key=nlocs.__getitem__)
             )
@@ -105,7 +102,8 @@ def test_mixed_packing(mixed: str) -> None:
 
             if budget == 36:
                 reader.use_ragged_batches(True)
-                flat = _chop_mixed_nloc(reader, order)
+                indices, stops = _chop_mixed_nloc(reader, order)
+                flat = np.split(indices, stops[:-1])
                 np.testing.assert_array_equal(np.concatenate(flat), order)
                 assert all(nlocs[b].sum() <= budget for b in flat)
                 for batch, following in pairwise(flat):
@@ -124,9 +122,13 @@ def test_mix_tracks_the_atom_proportional_weighting(tmp_path: Path) -> None:
     def weighting_error(spec: str) -> tuple[float, float, float]:
         with closing(LmdbDataReader(path, ["O", "H"], batch_size=spec)) as reader:
             nlocs = np.asarray(reader.frame_nlocs, dtype=np.float64)
+            batches = list(LmdbBatchSampler(reader, shuffle=True, seed=0))
+            np.testing.assert_array_equal(
+                np.sort(np.concatenate(batches)), np.arange(len(nlocs))
+            )
             weight = np.empty(len(nlocs))
             slots = 0
-            for batch in LmdbBatchSampler(reader, shuffle=True, seed=0):
+            for batch in batches:
                 # A frame-averaged loss assigns 1 / batch size to each frame.
                 weight[batch] = 1.0 / len(batch)
                 slots += len(batch) * max(nlocs[batch])

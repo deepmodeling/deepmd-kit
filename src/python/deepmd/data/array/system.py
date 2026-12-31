@@ -129,12 +129,12 @@ class DeepmdDataSystem:
                     "count into one batch and is only available for LMDB datasets"
                 )
             self.batch_size = [
-                rule.frames(system.get_natoms()) for system in self.data_systems
+                rule.frames(system.natoms) for system in self.data_systems
             ]
 
         self.nsystems = len(self.data_systems)
         self.sys_ntypes = max(system.get_ntypes() for system in self.data_systems)
-        self.natoms = [system.get_natoms() for system in self.data_systems]
+        self.natoms = [system.natoms for system in self.data_systems]
         self.nbatches = [
             system.get_sys_numb_batch(size)
             for system, size in zip(self.data_systems, self.batch_size, strict=True)
@@ -184,6 +184,8 @@ class DeepmdDataSystem:
         sys_probs: list[float] | None = None,
         auto_prob_style: str = "prob_sys_size",
     ) -> None:
+        if not any(self.nbatches):
+            raise ValueError("No system has frames with positive numb_copy.")
         probabilities = system_probabilities(
             self.nbatches,
             sys_probs=sys_probs,
@@ -194,6 +196,13 @@ class DeepmdDataSystem:
                 else None
             ),
         )
+
+        if np.any((probabilities > 0) & (np.asarray(self.nbatches) == 0)):
+            raise ValueError(
+                "A system with positive probability needs positive numb_copy."
+            )
+        if not probabilities.any():
+            raise ValueError("No nonempty system has positive probability.")
 
         if self.mixed_systems and self.batch_size[0] > 1:
             periodic = {
@@ -215,7 +224,7 @@ class DeepmdDataSystem:
     def mean_batch_nframes(self) -> np.ndarray:
         """Return native mean batch sizes for per-system selection."""
         if self.mixed_systems:
-            return np.ones(self.nsystems, dtype=np.float64)
+            return (np.asarray(self.nbatches) > 0).astype(np.float64)
         return np.asarray(
             [
                 system.get_mean_batch_nframes(size)
@@ -228,7 +237,7 @@ class DeepmdDataSystem:
     def uniform_sampling_mass(self) -> float:
         """Return the summed systems-per-frame weights of the native streams."""
         if self.mixed_systems:
-            return float(self.nsystems / self.batch_size[0])
+            return float(np.count_nonzero(self.nbatches) / self.batch_size[0])
         return float(uniform_sampling_weights(self.mean_batch_nframes).sum())
 
     @property
@@ -391,8 +400,8 @@ class DeepmdDataSystem:
         return self.sys_ntypes
 
     def get_model_sampling_size(self) -> int:
-        """Count array systems for multi-task sampling, independently of copies."""
-        return self.nsystems
+        """Count sampleable systems independently of their copy multiplicities."""
+        return int(np.count_nonzero(self.nbatches))
 
     def get_batch_pass_length(self, *, planned: bool = False) -> int:
         """Count batches in a copy-weighted local sampling pass.

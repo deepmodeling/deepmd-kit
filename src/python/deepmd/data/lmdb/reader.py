@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Random-access LMDB reader and retained frame indices."""
 
+import hashlib
+import json
 import logging
 from collections.abc import (
     Callable,
@@ -10,10 +12,14 @@ from collections.abc import (
 from contextlib import (
     contextmanager,
 )
+from functools import (
+    cached_property,
+)
 from pathlib import (
     Path,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -30,10 +36,6 @@ from deepmd.data.distance import (
 from deepmd.data.fields import (
     DataRequirementItem,
     availability_requirement_keys,
-)
-from deepmd.data.lmdb.availability import (
-    _availability_groups,
-    _AvailabilityIndex,
 )
 from deepmd.data.lmdb.batch import (
     decode_lmdb_batch,
@@ -68,6 +70,11 @@ from deepmd.data.lmdb.validation import (
     LmdbTestData,
     LmdbTestDataNlocView,
 )
+
+if TYPE_CHECKING:
+    from deepmd.data.lmdb.availability import (
+        _AvailabilityIndex,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -208,8 +215,8 @@ class LmdbDataReader:
         self._test_views: list[LmdbTestDataNlocView] | None = None
         self._scalar_groups = False
         self._saved_atomic_keys: tuple[str, ...] = ()
-        self._scalar_index: _AvailabilityIndex | None = None
-        self._scalar_index_revision = -1
+        self._availability_index: _AvailabilityIndex | None = None
+        self._availability_index_revision = -1
         # Which fields carry an atom axis follows from the registered
         # requirements, so this cache is invalidated when they change.
         self._inferred_strides: dict[str, int] = {}
@@ -552,11 +559,37 @@ class LmdbDataReader:
         """Whether sampling follows the scalar-only grouping convention."""
         return self._scalar_groups
 
+    @cached_property
+    def _layout_digest(self) -> str:
+        """Identify the frame order and grouping tables of this immutable snapshot."""
+        labels = self._source.availability
+        description = (
+            self._source.frame_format,
+            self._source.stored_types,
+            None if labels is None else [sorted(keys) for keys in labels.signatures],
+        )
+        digest = hashlib.sha256(json.dumps(description).encode())
+        for table in (
+            None if self._keys_are_identity else self._retained_keys,
+            self._frame_nlocs,
+            self._frame_system_ids,
+            None if labels is None else labels.frame_ids,
+        ):
+            if table is None:
+                digest.update(b"-")
+            else:
+                digest.update(f"{table.dtype.str}:{table.size}:".encode())
+                digest.update(np.ascontiguousarray(table))
+        return digest.hexdigest()
+
     def sampling_config(self) -> dict[str, Any]:
         """Identify the source and grouping rules without reading frame data."""
         rule = self.batch_rule
+        threshold = self._decode_config.pair_margin
         return {
             "path": self.lmdb_path,
+            "layout": self._layout_digest,
+            "min_pair_dist": float(threshold.default) if threshold is not None else 0.0,
             "transaction": self._transaction().id(),
             "nframes": self.nframes,
             "type_map": list(self.type_map),
@@ -584,7 +617,6 @@ class LmdbDataReader:
         if self._scalar_groups != required or self._saved_atomic_keys != atomic_keys:
             self._scalar_groups = required
             self._saved_atomic_keys = atomic_keys
-            self._scalar_index = None
             self._data_requirements_revision += 1
 
     def availability_groups(self, indices: np.ndarray) -> list[np.ndarray]:
@@ -594,20 +626,23 @@ class LmdbDataReader:
         index can produce mixed batches, with frame-aligned availability.
         A scalar-only sampler plan carries its own grouping convention.
         """
-        if self._scalar_groups and self._source.availability is None and len(indices):
-            if self._scalar_index_revision != self._data_requirements_revision:
-                self._scalar_index = _scalar_group_index(
-                    self, availability_requirement_keys(self._sampling_requirements)
-                )
-                self._scalar_index_revision = self._data_requirements_revision
-            if self._scalar_index is not None:
-                return self._scalar_index.groups(indices, positions=indices)
-        return _availability_groups(
-            indices,
-            self._sampling_requirements,
-            self._source.availability,
-            None if self._keys_are_identity else self._retained_keys,
-        )
+        if not len(indices):
+            return []
+        stored = self._source.availability
+        if stored is None and not self._scalar_groups:
+            return [indices]
+        if self._availability_index_revision != self._data_requirements_revision:
+            keys = availability_requirement_keys(self._sampling_requirements)
+            self._availability_index = (
+                stored.project(keys)
+                if stored is not None
+                else _scalar_group_index(self, keys)
+            )
+            self._availability_index_revision = self._data_requirements_revision
+        if self._availability_index is None:
+            return [indices]
+        retained = None if self._keys_are_identity else self._retained_keys
+        return self._availability_index.groups(indices, retained)
 
     @property
     def data_requirements(self) -> list[DataRequirementItem]:

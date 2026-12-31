@@ -106,6 +106,39 @@ def test_logical_cursor_ignores_prefetch(lmdb_path, workers, seed, consumed):
             assert _draw(resumed, 12) == expected
 
 
+def test_same_path_and_transaction_with_changed_layout(
+    lmdb_path: str, tmp_path: Path
+) -> None:
+    with closing(_system(lmdb_path)) as original:
+        original.get_batch()
+        saved = original.state_dict()
+    Path(lmdb_path).rename(tmp_path / "previous")
+    _create_lmdb(lmdb_path, nframes=10, natoms=9)
+    with closing(_system(lmdb_path)) as replaced:
+        with pytest.raises(ValueError, match="layout"):
+            replaced.load_state_dict(saved)
+
+
+def test_uniform_group_uses_upcoming_short_batch(tmp_path: Path) -> None:
+    first = _create_lmdb(str(tmp_path / "first"), nframes=3, natoms=6)
+    second = _create_lmdb(str(tmp_path / "second"), nframes=4, natoms=9)
+    with closing(
+        GroupedDataSystem(
+            [_system(first, seed=1), _system(second)],
+            [None, None],
+            seed=1,
+            uniform=True,
+        )
+    ) as group:
+        assert group.get_batch()["coord"].shape == (2, 6, 3)
+        # With one pending frame against two, the first source has weight
+        # 2/3. Its nominal share from the mean batch lengths would be 4/7.
+        reference = np.random.default_rng()
+        reference.bit_generator.state = group.state_dict()["rng"]
+        assert 4 / 7 < reference.random() < 2 / 3
+        assert group.get_batch()["coord"].shape == (1, 6, 3)
+
+
 def test_lmdb_progress_size_is_independent_of_frame_count(tmp_path: Path) -> None:
     sizes = []
     for name, frames in (("a", 10), ("b", 1000)):

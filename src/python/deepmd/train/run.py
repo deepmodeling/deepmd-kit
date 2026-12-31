@@ -431,7 +431,7 @@ class Trainer:
             progress.data_progress,
             reset=self._config["training"].get("reset_data_progress", False),
         )
-        self._bind_schedule()
+        self._bind_schedule(data_progress)
 
         # === Step 2. Resolve shared parameter identities before sharding ===
         bind_parameters(
@@ -564,7 +564,7 @@ class Trainer:
         check_checkpoint_conflicts(files, best_directory=self._best_directory)
         check_output_paths(files, chain(protected, self._data_files(files)))
 
-    def _bind_schedule(self) -> None:
+    def _bind_schedule(self, progress: Mapping[str, Any] | None) -> None:
         """Choose tasks and reporting clocks against the restored data layout."""
         training_params = self._config["training"]
         schedule = resolve_step_schedule(
@@ -578,7 +578,10 @@ class Trainer:
         self.num_steps = schedule.num_steps
         self.training_amp.bind_steps(self.num_steps)
         self.select_task = bind_task_selection(
-            self.tasks, schedule.model_prob, self._task_rng
+            self.tasks,
+            schedule.model_prob,
+            self._task_rng,
+            saved=progress.get("task_probabilities") if progress is not None else None,
         )
 
         # The retention ratio depends on the resolved step count.
@@ -822,6 +825,10 @@ class Trainer:
     def _collect_data_progress(self) -> dict[str, Any]:
         """Gather compact rank-local progress only at a checkpoint boundary."""
         local_progress = collect_training_data_progress(training_readers(self.tasks))
+        if len(self.tasks) > 1:
+            local_progress["task_probabilities"] = {
+                key: task.probability for key, task in self.tasks.items()
+            }
         local_progress["model_rng"] = capture_model_rng(env.DEVICE)
         sampling = self.task_sampling
         local_progress.update(task_rng_rank_state(sampling, self._task_rng))

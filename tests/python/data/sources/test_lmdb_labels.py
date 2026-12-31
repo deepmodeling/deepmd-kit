@@ -425,6 +425,9 @@ def test_stored_availability_projects_active_labels_without_probing(
         with mock.patch.object(reader, "_transaction", side_effect=AssertionError):
             groups = reader.availability_groups(np.arange(4))
         assert [group.tolist() for group in groups] == [[0, 2, 3], [1]]
+        reader.add_data_requirements([DataRequirementItem("energy", 1)])
+        groups = reader.availability_groups(np.arange(4))
+        assert [group.tolist() for group in groups] == [[0, 3], [1], [2]]
         # Training groups like labels. Validation caps the original frame
         # order once per atom count, then splits runs by label availability.
         (view,) = reader.data_systems
@@ -467,13 +470,10 @@ def test_stored_signature_encoding() -> None:
             {"label_availability": {**base, "signatures": rows, "frame_ids": raw}},
             0,
         )
-        assert empty.groups([], np.array([], dtype=int), np.array([], dtype=int)) == []
+        assert empty.project([]) is None
     for index in ({"version": 1, "signatures": [["energy"]]}, base):
         stored = parse({"label_availability": index}, 2)
-        keys = mock.MagicMock()
-        groups = stored.groups(["missing"], np.array([1, 0]), keys)
-        keys.__getitem__.assert_not_called()
-        np.testing.assert_array_equal(groups[0], [1, 0])
+        assert stored.project(["missing"]) is None
 
 
 def test_failed_exact_scan_restores_random_read_environment(tmp_path: Path) -> None:

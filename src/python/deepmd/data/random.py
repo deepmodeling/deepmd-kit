@@ -38,9 +38,23 @@ def get_state() -> tuple:
     return kind, keys.tolist(), int(pos), int(has_gauss), float(cached_gaussian)
 
 
+def numpy_state(state: tuple) -> tuple:
+    """Validate the saved MT19937 stream before changing a reader or generator."""
+    kind, keys, pos, has_gauss, cached_gaussian = state
+    keys = np.asarray(keys, dtype=np.uint32)
+    # RandomState also accepts three-item legacy tuples, ignores excess keys
+    # and permits positions outside its state vector.
+    if (
+        kind != "MT19937"
+        or keys.shape != (624,)
+        or type(pos) is not int
+        or not 0 <= pos <= len(keys)
+        or has_gauss not in (0, 1)
+    ):
+        raise ValueError("Invalid MT19937 state.")
+    return kind, keys, pos, int(has_gauss), float(cached_gaussian)
+
+
 def set_state(state: tuple) -> None:
     """Restore a state returned by :func:`get_state`."""
-    kind, keys, pos, has_gauss, cached_gaussian = state
-    _stream.set_state(
-        (kind, np.asarray(keys, dtype=np.uint32), pos, has_gauss, cached_gaussian)
-    )
+    _stream.set_state(numpy_state(state))

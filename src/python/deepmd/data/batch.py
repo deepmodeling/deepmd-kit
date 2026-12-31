@@ -352,7 +352,7 @@ def split_batch(
             if key in ("fparam", "charge_spin") and not batch.get(f"find_{key}", True):
                 continue
             input_dict[key] = val
-        else:
+        elif key not in ("numb_copy", "find_numb_copy"):
             label_dict[key] = val
 
     return input_dict, label_dict

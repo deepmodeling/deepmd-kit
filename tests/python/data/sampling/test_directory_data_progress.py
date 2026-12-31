@@ -25,6 +25,7 @@ from deepmd.data.array.system import (
 )
 from deepmd.data.fields import (
     DataRequirementItem,
+    min_pair_dist_requirement,
 )
 
 from ....cases.data.columns import (
@@ -72,36 +73,41 @@ def _assert_batch_equal(actual: dict, expected: dict) -> None:
 
 
 @pytest.mark.parametrize(
-    "hdf5,nsets,copies,consumed",
+    "hdf5,nsets,copies,consumed,batch_size",
     [
-        (False, 1, False, 0),
-        (True, 1, True, 1),
-        (False, 3, False, 3),
-        (True, 3, False, 11),
-        (False, 3, True, 11),
-        (True, 3, True, 3),
+        (False, 1, False, 0, 2),
+        (True, 1, True, 1, 2),
+        (False, 3, False, 3, 2),
+        (True, 3, False, 11, 2),
+        (False, 3, True, 11, 2),
+        (True, 3, True, 3, 2),
+        (False, 1, False, 5, 1),
+        (True, 1, True, 5, 1),
     ],
 )
-def test_reader_resume_multiple_rounds(tmp_path, hdf5, nsets, copies, consumed):
-    """Resume before/within/after sets, including previously reshuffled caches."""
+def test_reader_resume_multiple_rounds(
+    tmp_path: Path, hdf5: bool, nsets: int, copies: bool, consumed: int, batch_size: int
+) -> None:
+    """Resume across set boundaries and within a decoded block."""
     path = _write_system(tmp_path / "data", hdf5=hdf5, nsets=nsets, copies=copies)
     original = DeepmdData(path)
     original.add_data_requirements([DataRequirementItem("energy", 1)])
     dp_random.seed(482)
     for _ in range(consumed):
-        original.get_batch(2)
+        original.get_batch(batch_size)
     progress = original.state_dict()
     rng_state = dp_random.get_state()
-    expected = [(original.get_batch(2), dp_random.random()) for _ in range(17)]
+    expected = [(original.get_batch(batch_size), dp_random.random()) for _ in range(17)]
 
-    restored = DeepmdData(path)
-    restored.load_state_dict(progress)
-    # Requirements can be installed after logical state restoration.
-    restored.add_data_requirements([DataRequirementItem("energy", 1)])
-    dp_random.set_state(rng_state)
-    for batch, random_value in expected:
-        _assert_batch_equal(restored.get_batch(2), batch)
-        assert dp_random.random() == random_value
+    for restored in (original, DeepmdData(path)):
+        restored.load_state_dict(progress)
+        if restored is not original:
+            # Requirements can be installed after logical state restoration.
+            restored.add_data_requirements([DataRequirementItem("energy", 1)])
+        dp_random.set_state(rng_state)
+        for batch, random_value in expected:
+            _assert_batch_equal(restored.get_batch(batch_size), batch)
+            assert dp_random.random() == random_value
 
 
 @pytest.mark.parametrize("hdf5", [False, True], ids=["directory", "hdf5"])
@@ -168,9 +174,12 @@ def test_exhausted_set_is_not_decoded_on_resume(tmp_path):
     state = original.state_dict()
     restored = DeepmdData(path)
     restored.load_state_dict(state)
-    with patch.object(restored, "_load_set", wraps=restored._load_set) as load:
-        restored.get_batch(2)
-    assert [call.args[0] for call in load.call_args_list] == [restored.dirs[1]]
+    with patch.object(restored, "_decode_rows", wraps=restored._decode_rows) as decode:
+        batch = restored.get_batch(2)
+    assert np.all(batch["coord"][:, 0] >= 100)
+    assert [call.args[0].source.directory for call in decode.call_args_list] == [
+        restored.dirs[1]
+    ]
 
 
 def test_numb_copy_does_not_compound_between_rounds(tmp_path):
@@ -370,7 +379,9 @@ def test_checkpoint_is_compact_and_detached(tmp_path: Path) -> None:
     assert lengths[1] - lengths[0] <= 2 * extra_digits
 
 
-@pytest.mark.parametrize("change", ["source", "batch_size", "sys_probs", "order"])
+@pytest.mark.parametrize(
+    "change", ["source", "batch_size", "sys_probs", "order", "copies", "threshold"]
+)
 def test_incompatible_system_progress_is_rejected(tmp_path, change):
     paths = [_write_system(tmp_path / f"data{index}") for index in range(2)]
     original = DeepmdDataSystem(paths, 2, sys_probs=[0.3, 0.7])
@@ -385,7 +396,13 @@ def test_incompatible_system_progress_is_rejected(tmp_path, change):
         kwargs["sys_probs"] = [0.4, 0.6]
     elif change == "order":
         paths.reverse()
+    elif change == "copies":
+        np.save(Path(paths[0]) / "set.000/numb_copy.npy", [2, 0, 1, 1, 1, 1, 1])
     restored = DeepmdDataSystem(paths, **kwargs)
+    if change == "threshold":
+        threshold = min_pair_dist_requirement(0.5)
+        assert threshold is not None
+        restored.add_data_requirements([threshold])
     initial = restored.state_dict()
     with pytest.raises(ValueError):
         restored.load_state_dict(state)

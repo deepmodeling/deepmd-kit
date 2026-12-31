@@ -29,6 +29,7 @@ from deepmd.data.samples import (
 )
 from deepmd.data.sampling import (
     compute_total_numb_batch,
+    group_probabilities,
 )
 
 from ....cases.data.columns import (
@@ -65,9 +66,47 @@ def test_filter_reaches_last_copy_weighted_draw(
     # The first five draws select the frame below the distance threshold.
     dp_random.seed(0)
     batch = next_training_batch(data, filter_enabled=True)
-    np.testing.assert_array_equal(np.unique(batch["coord"][:, 3]), [2.0])
+    expected = [2.0, 2.0] if batch_size == "mixed:4" else [2.0]
+    np.testing.assert_array_equal(batch["coord"][:, 3], expected)
     assert data.get_batch_pass_length() == pass_length
     np.testing.assert_array_equal(data.get_epoch_batch_counts(1), [epoch])
+
+
+def test_epoch_length_excludes_empty_systems(tmp_path: Path) -> None:
+    paths = [
+        write_system(
+            tmp_path / str(size),
+            np.array([0]),
+            [
+                {
+                    "coord": np.zeros((size, 3)),
+                    "box": np.tile(np.eye(3), (size, 1, 1)),
+                    "numb_copy": np.full(size, int(size != 2)),
+                }
+            ],
+        )
+        for size in (4, 11, 2)
+    ]
+    for order in (paths, paths[::-1]):
+        data = DeepmdDataSystem(order, batch_size=1)
+        assert data.get_batch_pass_length() == 15
+        for ranks, expected in ((1, 15), (2, 8), (5, 3)):
+            counts = data.get_epoch_batch_counts(ranks)
+            assert compute_total_numb_batch(counts, data.sys_probs) == expected
+    mixed = DeepmdDataSystem(paths, "mixed:2", auto_prob_style="prob_uniform")
+    np.testing.assert_array_equal(mixed.sys_probs, [0.5, 0.5, 0])
+    assert mixed.uniform_sampling_mass == 1
+    with pytest.raises(ValueError, match="numb_copy"):
+        DeepmdDataSystem(paths, 1, sys_probs=[0, 0, 1])
+    with pytest.raises(ValueError, match="numb_copy"):
+        DeepmdDataSystem(paths[-1:], 1)
+
+
+def test_probability_remainder_is_not_rounded_away() -> None:
+    assigned = 0.999999999
+    shares = group_probabilities([1, 1], [assigned, None])
+    assert shares[1] == 1 - assigned
+    assert compute_total_numb_batch([1, 1], shares) == int(np.ceil(1 / (1 - assigned)))
 
 
 def test_group_epoch_and_reader_pass_lengths(tmp_path: Path) -> None:
@@ -230,13 +269,11 @@ def test_invalid_copy_counts_are_rejected_without_truncation(tmp_path: Path) -> 
         np.array([True, False], dtype=bool),
         np.array([1 << 63, 1], dtype=np.uint64),
         np.array([-1, 1], dtype=np.int32),
+        np.array([2**62, 2**62], dtype=np.int64),
     ]
     for index, copies in enumerate(invalid):
-        data = _copy_system(tmp_path / str(index), copies)
         with pytest.raises(ValueError, match="numb_copy"):
-            make_stat_input(data, 1)
-        with pytest.raises(ValueError, match="numb_copy"):
-            data.get_batch()
+            _copy_system(tmp_path / str(index), copies)
 
 
 def test_exact_copy_counts_preserve_multiplicities(tmp_path: Path) -> None:

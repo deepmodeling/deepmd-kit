@@ -196,7 +196,9 @@ def test_element_validation_follows_batch_selection(tmp_path: Path) -> None:
 
     class SelectedFrames(LmdbBatchSampler):
         def _build_pass(self) -> _LmdbBatchPlan:
-            return _LmdbBatchPlan([np.array([1, 1]), np.array([1, 0])])
+            return _LmdbBatchPlan(
+                np.array([1, 1, 1, 0]), np.array([0, 2, 4]), np.arange(2)
+            )
 
     path = _subset_frames(tmp_path / "unsupported_first", (1, 2))
     with closing(LmdbDataReader(path, names, batch_size=2)) as reader:

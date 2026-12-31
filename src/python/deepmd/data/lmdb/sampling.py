@@ -221,20 +221,21 @@ def _resample_groups(
 
 
 def _chop_same_nloc(
-    reader: "LmdbDataReader", indices: Sequence[int]
-) -> list[np.ndarray]:
-    """Split one homogeneous group into fixed-size batches."""
-    batch_size = reader.get_batch_size_for_nloc(int(reader.frame_nlocs[indices[0]]))
-    index_array = np.asarray(indices, dtype=np.int64)
-    return [
-        index_array[start : start + batch_size]
-        for start in range(0, len(index_array), batch_size)
-    ]
+    reader: "LmdbDataReader", indices: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Keep frame order and record the end of each homogeneous batch."""
+    size = min(
+        len(indices),
+        reader.get_batch_size_for_nloc(int(reader.frame_nlocs[indices[0]])),
+    )
+    ends = np.arange(1, 1 + (len(indices) + size - 1) // size, dtype=np.int64) * size
+    ends[-1] = len(indices)
+    return indices, ends
 
 
 def _chop_mixed_nloc(
     reader: "LmdbDataReader", indices: Sequence[int]
-) -> list[np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Split one group into batches under an atom-axis budget.
 
     A ragged batch costs the sum of its atom counts and preserves draw
@@ -256,8 +257,8 @@ def _chop_mixed_nloc(
 
     Returns
     -------
-    list[np.ndarray]
-        Batch slices sharing one contiguous index array.
+    tuple[np.ndarray, np.ndarray]
+        Frame indices in batch order and exclusive stops along that axis.
     """
     budget = reader.atom_budget
     if budget is None:
@@ -267,7 +268,7 @@ def _chop_mixed_nloc(
     # Gathered, not widened: the atom counts are one entry per frame, so a
     # dtype conversion here would copy the whole dataset for one group.
     nloc_array = reader.frame_nlocs[index_array]
-    batches: list[np.ndarray] = []
+    ends = []
     if reader.ragged_batches:
         # Prefix sums make each greedy boundary a binary search instead of a
         # Python operation for every frame. An oversized frame advances the
@@ -281,9 +282,9 @@ def _chop_mixed_nloc(
                 start + 1,
                 int(np.searchsorted(prefix, prefix[start] + budget, side="right")) - 1,
             )
-            batches.append(index_array[start:stop])
+            ends.append(stop)
             start = stop
-        return batches
+        return index_array, np.asarray(ends, dtype=np.int64)
 
     order = np.argsort(nloc_array, kind="stable")
     index_array, nloc_array = index_array[order], nloc_array[order]
@@ -294,10 +295,10 @@ def _chop_mixed_nloc(
         # rectangular layout the ascending sort makes the current frame the
         # widest, so it alone sets the padded width.
         if count > 1 and count * nloc > budget:
-            batches.append(index_array[batch_start:position])
+            ends.append(position)
             batch_start = position
-    batches.append(index_array[batch_start:])
-    return batches
+    ends.append(len(index_array))
+    return index_array, np.asarray(ends, dtype=np.int64)
 
 
 class _LmdbBatchPlan(Sequence[list[int]]):
@@ -310,13 +311,13 @@ class _LmdbBatchPlan(Sequence[list[int]]):
 
     def __init__(
         self,
-        batches: Sequence[np.ndarray],
-        order: np.ndarray | None = None,
+        rows: np.ndarray,
+        offsets: np.ndarray,
+        order: np.ndarray,
     ) -> None:
-        self._batches = tuple(batches)
-        self._order = (
-            np.arange(len(self._batches), dtype=np.int64) if order is None else order
-        )
+        self._rows = rows
+        self._offsets = offsets
+        self._order = order
 
     def __len__(self) -> int:
         return len(self._order)
@@ -329,23 +330,25 @@ class _LmdbBatchPlan(Sequence[list[int]]):
 
     def __getitem__(self, index: int | slice) -> "list[int] | _LmdbBatchPlan":
         if isinstance(index, slice):
-            return _LmdbBatchPlan(self._batches, self._order[index])
-        return self._batches[int(self._order[index])].tolist()
+            return _LmdbBatchPlan(self._rows, self._offsets, self._order[index])
+        return self._batch(int(self._order[index]))
+
+    def _batch(self, index: int) -> list[int]:
+        return self._rows[self._offsets[index] : self._offsets[index + 1]].tolist()
 
     def __iter__(self) -> Iterator[list[int]]:
         for index in self._order:
-            yield self._batches[int(index)].tolist()
+            yield self._batch(int(index))
 
     def frame_counts(self) -> np.ndarray:
         """Return ordered frame counts without materializing frame-index lists."""
-        counts = np.fromiter((len(batch) for batch in self._batches), dtype=np.float64)
-        return counts[self._order]
+        return np.diff(self._offsets)[self._order].astype(np.float64)
 
     def repeat_to(self, count: int) -> "_LmdbBatchPlan":
         """Repeat batch IDs in pass order while sharing all frame indices."""
         if count == len(self):
             return self
-        return _LmdbBatchPlan(self._batches, np.resize(self._order, count))
+        return _LmdbBatchPlan(self._rows, self._offsets, np.resize(self._order, count))
 
 
 def _build_all_batches(
@@ -390,25 +393,32 @@ def _build_all_batches(
             groups, system_ids, reader.nsystems, block_targets, rng
         )
 
-    group_batches: list[list[np.ndarray]] = []
+    rows, offsets, rounds = [], [np.zeros(1, dtype=np.int64)], []
+    total = 0
     for indices in sampled:
+        if not len(indices):
+            continue
         if shuffle:
-            # ``permutation`` returns a copy, which matters because a group
-            # may alias one of the reader's own index tables.
+            # A group can alias the reader's index tables.
             indices = rng.permutation(indices)
-        group_batches.append(chop(reader, indices) if len(indices) else [])
+        frames, ends = chop(reader, indices)
+        rows.append(frames)
+        offsets.append(ends + total)
+        rounds.append(np.arange(len(ends), dtype=np.int64))
+        total += len(frames)
 
-    all_batches: list[np.ndarray] = []
-    max_len = max(map(len, group_batches), default=0)
-    for i in range(max_len):
-        for gb in group_batches:
-            if i < len(gb):
-                all_batches.append(gb[i])
-
+    # Batch k of every group precedes batch k+1. Stable sorting on that
+    # integer preserves group order without visiting exhausted groups.
+    if len(rows) > 1:
+        order = np.argsort(np.concatenate(rounds), kind="stable")
+        frames = np.concatenate(rows)
+    elif rows:
+        order, frames = rounds[0], rows[0]
+    else:
+        order = frames = np.empty(0, dtype=np.int64)
     if shuffle:
-        rng.shuffle(all_batches)
-
-    return _LmdbBatchPlan(all_batches)
+        rng.shuffle(order)
+    return _LmdbBatchPlan(frames, np.concatenate(offsets), order)
 
 
 class LmdbBatchSampler:

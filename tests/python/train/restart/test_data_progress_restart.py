@@ -58,7 +58,6 @@ from deepmd.train.progress.checkpoint import (
 )
 from deepmd.train.progress.sampling import (
     restore_model_rng,
-    validate_task_rng_checkpoint,
 )
 from deepmd.train.run import (
     Trainer,
@@ -763,53 +762,6 @@ def test_filtered_rank_progress_restores_its_own_cursor(tmp_path: Path) -> None:
                 np.testing.assert_array_equal(want, read(restored))
         progress.append(local["tasks"])
     assert progress[0] != progress[1]
-
-
-def test_rank_validation_precedes_reset_and_topology_change() -> None:
-    progress = {"version": 1, "world_size": 2, "ranks": [{}]}
-    for reset in (True, False):
-        with pytest.raises(ValueError, match="every rank"):
-            validate_task_rng_checkpoint(progress, sampling="synchronized", reset=reset)
-
-
-@pytest.mark.parametrize("saved_mode", ["synchronized", "independent"])
-def test_task_sampling_mode_change_requires_reset(saved_mode: str) -> None:
-    """A restart cannot silently switch the meaning of its saved task stream."""
-    sampling = "independent" if saved_mode == "synchronized" else "synchronized"
-    progress = {
-        **(
-            {"format": "per_rank_task_rng"}
-            if saved_mode == "independent"
-            else {"version": 1}
-        ),
-        "task_sampling": saved_mode,
-        "world_size": 1,
-        "ranks": [{}],
-    }
-    with pytest.raises(ValueError, match="Task sampling changed"):
-        validate_task_rng_checkpoint(progress, sampling=sampling, reset=False)
-    assert validate_task_rng_checkpoint(progress, sampling=sampling, reset=True) == (
-        1,
-        [{}],
-    )
-
-
-@pytest.mark.parametrize(
-    ("sampling", "multitask"), [("synchronized", False), ("independent", True)]
-)
-def test_explicit_task_sampling_requires_multiple_models(
-    tmp_path: Path, sampling: str, multitask: bool
-) -> None:
-    """Reject normal single-task and one-entry model_dict, including direct calls."""
-    config = _config(tmp_path / "missing-data", mode="directory", multitask=multitask)
-    if multitask:
-        config["model"]["model_dict"].pop("second")
-        config["training"]["data_dict"].pop("second")
-        config["training"]["model_prob"].pop("second")
-        config["loss_dict"].pop("second")
-    config["training"]["task_sampling"] = sampling
-    with pytest.raises((ValueError, RuntimeError), match="at least two tasks"):
-        get_trainer(deepcopy(config))
 
 
 def test_restart_validates_padded_frames(

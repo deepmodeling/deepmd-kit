@@ -27,7 +27,7 @@ def shuffled_rows(
         dp_random.shuffle(rows)
     else:
         rng = np.random.RandomState(0)
-        rng.set_state(shuffle_state)
+        rng.set_state(dp_random.numpy_state(shuffle_state))
         rng.shuffle(rows)
     return rows
 

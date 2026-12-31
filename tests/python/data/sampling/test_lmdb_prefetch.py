@@ -65,6 +65,11 @@ def test_batch_iterator_advances_epoch_before_prefetch(reader: LmdbDataReader) -
     expected.set_epoch(1)
     with closing(LmdbBatchIterator(reader, sampler, num_workers=2)) as iterator:
         first = [next(iterator)["fid"] for _ in range(len(sampler))]
+        with (
+            mock.patch.object(reader, "decode_batch", side_effect=AssertionError),
+            mock.patch.object(iterator, "_offer", side_effect=AssertionError),
+        ):
+            assert iterator.peek() is not None
         second = [next(iterator)["fid"] for _ in range(len(sampler))]
         assert first != second
         assert second == [reader.original_keys(indices) for indices in expected]
@@ -75,18 +80,27 @@ def test_decoder_reopens_replaced_source(
 ) -> None:
     """A shared pool survives replacement of a second database at the same path."""
     source = tmp_path / "source"
-    with closing(LmdbBatchIterator(reader, LmdbBatchSampler(reader), 2)) as shared:
+    # Both snapshots must reach the same worker, even on a busy host.
+    with (
+        workers._create_lmdb_executor(1) as pool,
+        mock.patch.object(
+            workers, "_create_lmdb_executor", return_value=pool
+        ) as create,
+        closing(LmdbBatchIterator(reader, LmdbBatchSampler(reader), 2)) as shared,
+    ):
         next(shared)
         for size in (6, 9):
             _create_lmdb(str(source), nframes=8, natoms=size)
             with (
                 closing(LmdbDataReader(str(source), ["O", "H"], batch_size=4)) as data,
                 closing(LmdbBatchIterator(data, LmdbBatchSampler(data), 2)) as batches,
+                mock.patch.object(data, "decode_batch", side_effect=AssertionError),
             ):
                 for _ in range(2):
                     assert next(batches)["coord"].shape == (4, size, 3)
             if size == 6:
                 source.rename(tmp_path / "previous")
+        create.assert_called_once_with(2)
 
 
 def _lost_decoder() -> mock.Mock:

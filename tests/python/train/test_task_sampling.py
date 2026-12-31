@@ -64,6 +64,16 @@ def test_shared_selection_preserves_existing_sequence(
     assert actual.bit_generator.state == reference.bit_generator.state
 
 
+def test_task_selection_validates_checkpoint_intervals() -> None:
+    tasks = {key: TrainingTask(key, None, EnergyLoss(1.0)) for key in ("a", "b")}
+    rng = make_task_rng("synchronized", 17, 0)
+    weights = np.array([0.25, 0.75])
+    with pytest.raises(ValueError, match="task order"):
+        bind_task_selection(tasks, weights, rng, saved={"b": 0.75, "a": 0.25})
+    with pytest.raises(ValueError, match="Task probabilities"):
+        bind_task_selection(tasks, weights, rng, saved={"a": 0.75, "b": 0.25})
+
+
 def test_single_task_does_not_consume_task_rng() -> None:
     assert task_sampling_mode({}, 1) == "synchronized"
     rng = make_task_rng("synchronized", 19, 0)
@@ -133,10 +143,51 @@ def test_task_rng_checkpoint_roundtrip(
 )
 def test_invalid_rank_records_are_rejected(changed: dict, reason: str) -> None:
     progress = {"version": 1, "world_size": 2, "ranks": [{}, {}]}
-    with pytest.raises(ValueError, match=reason):
-        validate_task_rng_checkpoint(
-            progress | changed, sampling="synchronized", reset=True
-        )
+    for reset in (True, False):
+        with pytest.raises(ValueError, match=reason):
+            validate_task_rng_checkpoint(
+                progress | changed, sampling="synchronized", reset=reset
+            )
+
+
+@pytest.mark.parametrize("saved_mode", ["synchronized", "independent"])
+def test_task_sampling_mode_change_requires_reset(saved_mode: str) -> None:
+    """A restart cannot silently switch the meaning of its saved task stream."""
+    sampling = "independent" if saved_mode == "synchronized" else "synchronized"
+    progress = {
+        **(
+            {"format": "per_rank_task_rng"}
+            if saved_mode == "independent"
+            else {"version": 1}
+        ),
+        "task_sampling": saved_mode,
+        "world_size": 1,
+        "ranks": [{}],
+    }
+    with pytest.raises(ValueError, match="Task sampling changed"):
+        validate_task_rng_checkpoint(progress, sampling=sampling, reset=False)
+    assert validate_task_rng_checkpoint(progress, sampling=sampling, reset=True) == (
+        1,
+        [{}],
+    )
+
+
+@pytest.mark.parametrize(
+    ("sampling", "multitask"), [("synchronized", False), ("independent", True)]
+)
+def test_explicit_task_sampling_requires_multiple_models(
+    tmp_path: Path, sampling: str, multitask: bool
+) -> None:
+    """Reject normal single-task and one-entry model_dict, including direct calls."""
+    config = _config(tmp_path / "missing-data", mode="directory", multitask=multitask)
+    if multitask:
+        config["model"]["model_dict"].pop("second")
+        config["training"]["data_dict"].pop("second")
+        config["training"]["model_prob"].pop("second")
+        config["loss_dict"].pop("second")
+    config["training"]["task_sampling"] = sampling
+    with pytest.raises((ValueError, RuntimeError), match="at least two tasks"):
+        get_trainer(deepcopy(config))
 
 
 @pytest.mark.parametrize("missing_rank", [0, 1])

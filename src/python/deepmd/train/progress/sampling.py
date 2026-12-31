@@ -31,6 +31,8 @@ def bind_task_selection(
     tasks: Mapping[str, TrainingTask],
     probabilities: np.ndarray | None,
     rng: np.random.Generator,
+    *,
+    saved: Mapping[str, float] | None = None,
 ) -> Callable[[], TrainingTask]:
     """Bind the task order and the restored random stream for this run."""
     choices = tuple(tasks.values())
@@ -41,6 +43,22 @@ def bind_task_selection(
         return lambda: task
 
     assert probabilities is not None
+    if saved is not None:
+        if not isinstance(saved, Mapping) or tuple(saved) != tuple(tasks):
+            raise ValueError(
+                "The task order changed. Set training.reset_data_progress=true "
+                "to restart sampling."
+            )
+        stored = np.asarray(list(saved.values()), dtype=np.float64)
+        if stored.shape != probabilities.shape or not np.allclose(
+            stored, probabilities, rtol=1e-12, atol=0
+        ):
+            raise ValueError(
+                "Task probabilities changed. Set training.reset_data_progress=true "
+                "to restart sampling."
+            )
+        # Rounding on another host must not move a sample across a threshold.
+        probabilities = stored
     for choice, probability in zip(choices, probabilities, strict=True):
         choice.probability = float(probability)
     # Match Generator.choice's normalization and right-open intervals,

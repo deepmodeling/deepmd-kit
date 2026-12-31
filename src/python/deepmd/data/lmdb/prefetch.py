@@ -104,7 +104,7 @@ class LmdbBatchIterator:
             and self._can_prefetch
             and (self._pool is None or self._pool.healthy)
         ):
-            self._futures = self._offer(self._cursor.indices())
+            self._futures = self._offer(self._cursor.peek_indices())
         return batch
 
     def peek(self) -> dict[str, Any] | None:
@@ -122,7 +122,7 @@ class LmdbBatchIterator:
         return self._decoded
 
     def _read(self) -> dict[str, Any]:
-        indices = self._cursor.indices()
+        indices = self._cursor.peek_indices()
         futures, self._futures = self._futures, None
         if futures is None:
             futures = self._offer(indices)

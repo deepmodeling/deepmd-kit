@@ -55,8 +55,10 @@ def _saved_sources(
             "Training tasks differ from the saved data sources. "
             f"The checkpoint lacks {missing} and contains additional tasks {extra}."
         )
-    if "rng" not in progress:
-        raise ValueError("data-progress checkpoint is missing the selection RNG.")
+    try:
+        dp_random.numpy_state(progress["rng"])
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
+        raise ValueError("Invalid or missing data selection RNG state.") from error
     for key, data in training_data_by_task.items():
         yield data, tasks[key]
 

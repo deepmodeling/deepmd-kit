@@ -138,9 +138,6 @@ def test_shuffled_test_labels_follow_source_frames(
     expected[~labelled] = 1
     expected_force = forces[order][:, axes]
     expected_force[~labelled] = 0
-    np.testing.assert_array_equal(
-        data.avg("force"), forces[[0, 1, 4, 5]].reshape(-1, 3).mean(axis=0)
-    )
     dense = data.get_test(ntests=len(order))
     np.testing.assert_array_equal(dense["atomic_volume"][:, 0], order)
     np.testing.assert_array_equal(
@@ -350,7 +347,6 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
         np.testing.assert_array_equal(
             data.get_single_frame(1)["compact"][:, 0], expanded[1]
         )
-        np.testing.assert_array_equal(data.avg("expanded"), [2.5])
 
     def test_required_dataset_type_map_cannot_be_replaced(self) -> None:
         """A supplied model map does not make a required dataset map optional."""

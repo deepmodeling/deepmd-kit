@@ -64,6 +64,8 @@ class TestDataProgress(unittest.TestCase):
         sources = {"water": _Source()}
         progress = collect_training_data_progress(sources)
         sources["water"].cursor = 7
+        dp_random.choice(10)
+        before = collect_training_data_progress(sources)
         missing_rng = progress.copy()
         del missing_rng["rng"]
         for invalid, reason in (
@@ -71,8 +73,9 @@ class TestDataProgress(unittest.TestCase):
             (progress | {"tasks": []}, "mapping"),
             (progress | {"tasks": {"ice": {"cursor": 5}}}, "tasks differ"),
             (missing_rng, "selection RNG"),
+            (progress | {"rng": progress["rng"][:3]}, "selection RNG"),
         ):
             with self.subTest(reason=reason):
                 with self.assertRaisesRegex(ValueError, reason):
                     restore_training_data_progress(sources, invalid)
-                self.assertEqual(sources["water"].cursor, 7)
+                self.assertEqual(collect_training_data_progress(sources), before)

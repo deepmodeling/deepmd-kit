@@ -2,6 +2,7 @@
 """Sampling probabilities and frame selection across data formats."""
 
 import logging
+import math
 import os
 from collections.abc import (
     Sequence,
@@ -31,13 +32,13 @@ def process_sys_probs(
     if not np.all(np.isfinite(probabilities)):
         raise ValueError("Sampling probabilities must be finite.")
     assigned = probabilities >= 0
-    assigned_sum = float(probabilities[assigned].sum())
+    assigned_sum = math.fsum(probabilities[assigned])
     tolerance = max(1e-8, float(np.finfo(probabilities.dtype).eps))
     if assigned_sum > 1.0 + tolerance:
         raise ValueError("The sum of assigned probabilities must not exceed 1.")
     result = np.where(assigned, probabilities, 0.0)
     remaining = max(0.0, 1.0 - assigned_sum)
-    if remaining > tolerance:
+    if remaining > 0 and (remaining > tolerance or not assigned.all()):
         sizes = np.asarray(nbatch, dtype=np.float64)
         if probabilities.shape != sizes.shape:
             raise ValueError(
@@ -46,12 +47,13 @@ def process_sys_probs(
         if not np.all(np.isfinite(sizes)) or np.any(sizes < 0):
             raise ValueError("Batch counts must be finite and non-negative.")
         remaining_size = float(sizes[~assigned].sum())
-        if remaining_size <= 0:
+        if remaining_size > 0:
+            result[~assigned] = remaining * sizes[~assigned] / remaining_size
+        elif remaining > tolerance:
             raise ValueError(
                 "The remaining probability requires at least one unassigned, "
                 "nonempty dataset."
             )
-        result[~assigned] = remaining * sizes[~assigned] / remaining_size
     if result.size == 0 or result.sum() <= 0:
         raise ValueError("Sampling probabilities must contain a positive entry.")
     return result / result.sum()
@@ -258,4 +260,21 @@ def compute_total_numb_batch(
         raise ValueError(
             "Sampler probabilities must contain at least one positive entry."
         )
-    return int(np.ceil(np.max(nbatches[valid] / probs[valid])))
+    work = nbatches[valid]
+    total = math.fsum(work)
+    # For size-proportional sampling every stream takes the same number
+    # of draws in expectation. Dividing back by a rounded probability can
+    # put that integer just above the boundary for the next draw.
+    if (
+        len(work) > 1
+        and total
+        and np.allclose(
+            probs[valid], work / total, rtol=4 * np.finfo(np.float64).eps, atol=0
+        )
+    ):
+        # Per-rank workloads can each carry a division rounding error.
+        nearest = round(total)
+        if nearest and abs(total - nearest) <= math.ulp(total):
+            return nearest
+        return math.ceil(total)
+    return math.ceil(np.max(work / probs[valid]))

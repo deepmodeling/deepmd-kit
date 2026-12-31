@@ -9,6 +9,7 @@ from unittest.mock import (
 )
 
 import numpy as np
+import pytest
 
 from deepmd.data import random as dp_random
 from deepmd.data.group import (
@@ -29,8 +30,10 @@ from deepmd.data.sources import (
 from ....cases.training.lmdb_training import (
     _create_test_lmdb,
 )
+from ...support.sampling import preserve_data_rng as preserve_data_rng
 
 
+@pytest.mark.usefixtures("preserve_data_rng")
 class TestLmdbDatasetGroups(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = self.enterContext(tempfile.TemporaryDirectory())
@@ -45,7 +48,6 @@ class TestLmdbDatasetGroups(unittest.TestCase):
         self.addCleanup(workers.stop)
 
     def test_unseeded_distributed_groups_share_source_choices(self) -> None:
-        self.addCleanup(dp_random.set_state, dp_random.get_state())
         sequences = []
         for rank in range(2):
             dp_random.seed(17 + rank)

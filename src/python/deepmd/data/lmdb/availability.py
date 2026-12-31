@@ -16,11 +16,6 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.fields import (
-    DataRequirementItem,
-    availability_requirement_keys,
-)
-
 from .fields import (
     _KEY_REMAP,
 )
@@ -32,42 +27,34 @@ class _AvailabilityIndex:
 
     ids: np.ndarray
     signature_count: int
+    projection: np.ndarray | None = None
 
     def groups(
-        self,
-        indices: np.ndarray,
-        *,
-        positions: np.ndarray | None = None,
+        self, indices: np.ndarray, retained_keys: np.ndarray | None = None
     ) -> list[np.ndarray]:
-        """Partition indices by cached signature IDs without source reads."""
-        index_array = np.asarray(indices)
-        signature_ids = (
-            self.ids
-            if positions is None
-            else self.ids[np.asarray(positions, dtype=np.int64)]
-        )
-        if len(index_array) != len(signature_ids):
-            raise ValueError(
-                "availability index and frame indices have different lengths: "
-                f"{len(signature_ids)} != {len(index_array)}"
-            )
-        if len(index_array) == 0:
-            return []
+        """Partition a retained subset by active labels, preserving order."""
         if self.signature_count == 1:
-            return [index_array]
+            return [indices]
+        # Stored signatures cover the original source. A scalar scan already
+        # assigns the active signature to each retained frame.
+        if self.projection is None:
+            signature_ids = self.ids[indices]
+        else:
+            keys = indices if retained_keys is None else retained_keys[indices]
+            signature_ids = self.projection[self.ids[keys]]
 
         if self.signature_count <= 8:
             groups: list[np.ndarray] = []
             for signature_id in range(self.signature_count):
                 mask = signature_ids == signature_id
                 if np.any(mask):
-                    groups.append(index_array[mask])
+                    groups.append(indices[mask])
             return groups
 
         order = np.argsort(signature_ids, kind="stable")
         ordered_ids = signature_ids[order]
         cuts = np.flatnonzero(ordered_ids[1:] != ordered_ids[:-1]) + 1
-        ordered_indices = index_array[order]
+        ordered_indices = indices[order]
         return list(np.split(ordered_indices, cuts))
 
 
@@ -169,38 +156,15 @@ class _StoredAvailability:
             raise ValueError("invalid LMDB label_availability frame_ids range")
         return cls(signatures, ids)
 
-    def groups(
-        self,
-        keys: Sequence[str],
-        indices: np.ndarray,
-        retained_keys: np.ndarray | None = None,
-    ) -> list[np.ndarray]:
-        if not len(indices):
-            return []
-        if self.frame_ids is None:
-            return [indices]
+    def project(self, keys: Sequence[str]) -> _AvailabilityIndex | None:
+        """Map stored signatures to active labels without remapping all frames."""
+        if self.frame_ids is None or not keys:
+            return None
         masks = [tuple(k in row for k in keys) for row in self.signatures]
         distinct = {mask: i for i, mask in enumerate(dict.fromkeys(masks))}
-        if len(distinct) == 1:
-            return [indices]
+        if len(distinct) < 2:
+            return None
         projection = np.asarray(
             [distinct[mask] for mask in masks], dtype=self.frame_ids.dtype
         )
-        positions = indices if retained_keys is None else retained_keys[indices]
-        return _AvailabilityIndex(
-            projection[self.frame_ids[positions]], len(distinct)
-        ).groups(indices)
-
-
-def _availability_groups(
-    indices: np.ndarray,
-    requirements: dict[str, DataRequirementItem],
-    stored: _StoredAvailability | None,
-    retained: np.ndarray | None = None,
-) -> list[np.ndarray]:
-    """Use exact metadata for planning, leaving actual availability to decoding."""
-    if not len(indices):
-        return []
-    if stored is None:
-        return [indices]
-    return stored.groups(availability_requirement_keys(requirements), indices, retained)
+        return _AvailabilityIndex(self.frame_ids, len(distinct), projection)
