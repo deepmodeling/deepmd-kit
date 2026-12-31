@@ -318,15 +318,19 @@ def select_vesin_rows(
     source: torch.Tensor,
     rcut: float,
     limit: int,
+    *,
+    counts: torch.Tensor | None = None,
+    width: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return selected Vesin edge IDs and their slots in center order."""
     # Vesin may interleave rows. The stable grouping preserves the search
     # order within each row, including each distinct image of a single owner.
-    counts = torch.bincount(dst, minlength=positions.shape[0])
+    if counts is None:
+        counts = torch.bincount(dst, minlength=positions.shape[0])
     group = torch.argsort(dst, stable=True)
     distance = torch.linalg.vector_norm(source - positions[dst], dim=-1)
     distance = torch.where(distance <= rcut, distance, torch.inf)
-    ids, slot = rank_candidate_rows(distance[group], counts, limit, rcut)
+    ids, slot = rank_candidate_rows(distance[group], counts, limit, rcut, width=width)
     return group[ids], slot
 
 
@@ -348,6 +352,8 @@ def _build_single(
     device = positions.device
     nsel = sum(sel)
     nloc = positions.shape[0]
+    counts: torch.Tensor | None = None
+    width: int | None = None
 
     ii, jj, shifted, ghost_s = strategy._candidate_edges(
         positions, cell, atype, rcut, frame
@@ -364,7 +370,7 @@ def _build_single(
             if device.type == "cpu"
             else _MIN_GHOSTS_FOR_DEDUP_GPU
         )
-        if nghost < min_ghosts:
+        if nghost == 0 or nghost < min_ghosts:
             out_idx = ghost_j
             out_shifts = ghost_s
             if nghost == 0:
@@ -375,7 +381,14 @@ def _build_single(
                     nloc, nloc + nghost, dtype=torch.int64, device=device
                 )
         else:
-            out_idx, out_shifts, inv = _deduplicate_ghosts(ghost_j, ghost_s, nloc)
+            # Coalesce the candidate width and max shift into one D2H sync on CUDA.
+            counts = torch.bincount(ii, minlength=nloc)
+            width, max_shift = torch.stack(
+                [counts.max().to(torch.int64), ghost_s.abs().max().to(torch.int64)]
+            ).tolist()
+            out_idx, out_shifts, inv = _deduplicate_ghosts(
+                ghost_j, ghost_s, nloc, max_shift=max_shift
+            )
             neigh_idx = jj.clone()
             neigh_idx[shifted] = nloc + inv
         out_coords = positions[out_idx] + image_offsets(out_shifts, cell)
@@ -387,7 +400,13 @@ def _build_single(
     )
 
     ids, slot = select_vesin_rows(
-        positions, ii, extended_coord.detach()[neigh_idx], rcut, nsel
+        positions,
+        ii,
+        extended_coord.detach()[neigh_idx],
+        rcut,
+        nsel,
+        counts=counts,
+        width=width,
     )
     nlist = torch.full((nloc, nsel), -1, dtype=torch.int64, device=device)
     nlist[ii[ids], slot] = neigh_idx[ids]
