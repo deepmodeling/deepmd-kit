@@ -76,10 +76,9 @@ def _boolean(name: str, raw: str) -> bool:
 
 def infer_activation_checkpointing() -> bool:
     """Allow evaluation-time recomputation only for eager descriptor calls."""
+    enabled = _boolean("DP_ACT_INFER", os.environ.get("DP_ACT_INFER", "0"))
     policy = _validation.get()
-    return (policy is None or not policy.compiled_infer) and BOOL_ENV_VALUES.get(
-        os.environ.get("DP_ACT_INFER", "").strip().lower(), False
-    )
+    return enabled and (policy is None or not policy.compiled_infer)
 
 
 def infer_amp_enabled(value: str | None = None) -> bool:

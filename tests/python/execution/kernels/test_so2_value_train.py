@@ -71,12 +71,15 @@ class _EdgeRuns(torch.nn.Module):
 
 
 def test_edge_runs_match_the_quaternion_dtype() -> None:
-    """Packed-run coefficients follow the dtype selected by autocast."""
+    """Autocast preserves the quaternion precision of packed rotations."""
     model = _EdgeRuns(lmax=3)
     generator = torch.Generator(device="cuda").manual_seed(193)
     for dtype in (torch.bfloat16, torch.float32):
         q = torch.randn(8, 4, device="cuda", dtype=dtype, generator=generator)
-        assert model(q).dtype is dtype
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            actual = model(q)
+        assert actual.dtype is dtype
+        torch.testing.assert_close(actual, model(q), atol=0, rtol=0)
 
 
 def test_run_table_enters_every_trace_as_a_buffer() -> None:

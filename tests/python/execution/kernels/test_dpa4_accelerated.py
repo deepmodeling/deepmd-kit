@@ -41,9 +41,6 @@ from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
     wigner_runs,
     zonal_scatter,
 )
-from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
-    TRITON_AVAILABLE,
-)
 from deepmd.execution.kernels.dpa4.topology import (
     edge_csr,
 )
@@ -371,7 +368,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         unbridged one.
         """
         _require_convolution()
-        if not TRITON_AVAILABLE:
+        if not dispatch.triton_available(env.DEVICE):
             pytest.skip("Triton is unavailable")
 
         data = kernel_descriptor(
@@ -425,12 +422,13 @@ class TestDPA4AcceleratedParity(DPA4Frame):
             actual, (dense_output, dense_gradient), rtol=2e-4, atol=2e-5
         )
 
-    @pytest.mark.skipif(not TRITON_AVAILABLE, reason="Requires Triton")
     @pytest.mark.parametrize("amp", [False, True])
     def test_compensated_stack_precision(
         self, monkeypatch: pytest.MonkeyPatch, amp: bool
     ) -> None:
         """The compensated stack consumes FP32 activations, including wide gates."""
+        if not dispatch.triton_available(env.DEVICE):
+            pytest.skip("Requires Triton on the selected device")
         from unittest.mock import (
             Mock,
         )
@@ -470,7 +468,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
             _require_convolution()
             if not (edge_radial.op_available() and wigner_dense.op_available()):
                 pytest.skip("Requires CUDA radial and Wigner operators")
-        if backend == "triton" and not TRITON_AVAILABLE:
+        if backend == "triton" and not dispatch.triton_available(env.DEVICE):
             pytest.skip("Triton is unavailable")
         if backend == "cutile" and not CUTILE_AVAILABLE:
             pytest.skip("cuda.tile is unavailable")
@@ -706,7 +704,7 @@ def test_o3_accelerated_model_matches_dense(
         _require_convolution()
     if gate == "DP_CUDA_TRAIN" and not so2_conv_train.op_available():
         pytest.skip("Requires CUDA training operators")
-    if gate.startswith("DP_TRITON") and not TRITON_AVAILABLE:
+    if gate.startswith("DP_TRITON") and not dispatch.triton_available(env.DEVICE):
         pytest.skip("Requires Triton")
     dense = get_model(config).to("cuda").train(training)
     perturb_parameters(dense, 541)
@@ -801,8 +799,10 @@ def test_triton_infer_level_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_unavailable_triton_target(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A CUDA target without Triton disables nonzero inference levels."""
+    """A CUDA target without Triton uses neither training nor inference kernels."""
     monkeypatch.setenv("DP_TRITON_INFER", "2")
+    monkeypatch.setenv("DP_TRITON_TRAIN", "1")
     monkeypatch.setattr(env, "DEVICE", torch.device("cuda"))
     monkeypatch.setattr(dispatch, "triton_available", lambda device: False)
     assert dispatch.triton_infer_level() == 0
+    assert dispatch.triton_train_level() == 0

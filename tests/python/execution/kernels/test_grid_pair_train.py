@@ -18,6 +18,9 @@ from types import (
 from typing import (
     TYPE_CHECKING,
 )
+from unittest.mock import (
+    patch,
+)
 
 import pytest
 import torch
@@ -28,6 +31,9 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.execution.kernels.dispatch import (
+    triton_available,
+)
 from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
     TRITON_AVAILABLE,
 )
@@ -36,11 +42,8 @@ from deepmd.execution.kernels.dpa4.gpu.nv.triton.grid_pair import (
     _built_in_launch_config,
     grid_pair_train,
 )
-from deepmd.execution.runtime.device import (
-    is_nvidia,
-)
 from deepmd.execution.runtime.target import (
-    backend_device_type,
+    backend_device,
 )
 
 from .conditioning import (
@@ -63,9 +66,13 @@ if TYPE_CHECKING:
 pytestmark = [
     pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton is unavailable"),
 ]
-requires_cuda = pytest.mark.skipif(
-    not is_nvidia(backend_device_type()), reason="CUDA is required"
-)
+requires_cuda = pytest.mark.usefixtures("triton_device")
+
+
+@pytest.fixture
+def triton_device() -> None:
+    if not triton_available(backend_device()):
+        pytest.skip("Triton must support the target GPU")
 
 
 @pytest.fixture
@@ -385,7 +392,7 @@ class _GridPairCase:
         ((5, 1, 2, 64, 344), True, True, False),
         ((5, 3, 2, 64, 344), False, False, False),
         ((5, 3, 1, 64, 344), True, False, False),
-        ((6, 3, 2, 96, 460), True, False, False),
+        ((6, 3, 2, 96, 584), True, False, False),
         ((4, 1, 2, 192, 43), True, False, True),
         ((4, 1, 2, 320, 43), True, False, True),
     ],
@@ -421,9 +428,26 @@ def _compare_grid_pair(
     eager_strided: bool,
     fused_strided: bool,
 ) -> None:
+    if amp and not torch.cuda.is_bf16_supported(including_emulation=False):
+        pytest.skip("Native CUDA bfloat16 is required")
     working = torch.bfloat16 if amp else torch.float32
+    tuned = grid_pair_module.device_table(
+        torch.cuda.get_device_name(), grid_pair_module.GRID_PAIR_CONFIGS
+    )
     for seed in DRAW_SEEDS:
         case = _GridPairCase(*shape, seed=seed, n_node=n_node, parity=parity)
+        with patch.object(
+            grid_pair_module, "wrap_triton", wraps=grid_pair_module.wrap_triton
+        ) as launches:
+            actual = case.evaluate(
+                fused=True, dtype=torch.float32, amp=amp, strided=fused_strided
+            )
+        if parity or tuned:
+            assert {call.args[0] for call in launches.call_args_list} == {
+                grid_pair_module._grid_pair_fwd_kernel,
+                grid_pair_module._grid_pair_bwd_kernel,
+                grid_pair_module._grid_pair_bwd2_kernel,
+            }
         assert_conditioned(
             deviations(
                 case.quantity_names(),
@@ -433,9 +457,7 @@ def _compare_grid_pair(
                 case.evaluate(
                     fused=False, dtype=torch.float32, amp=amp, strided=eager_strided
                 ),
-                case.evaluate(
-                    fused=True, dtype=torch.float32, amp=amp, strided=fused_strided
-                ),
+                actual,
                 # The operator walks the grid axis in its natural order while
                 # the eager chain reduces through cuBLAS, so the two agree to
                 # the conditioning of the same contraction. Under bfloat16 the
@@ -649,7 +671,7 @@ def test_cold_compiled_force_backward(
         monkeypatch.setattr(kernel, "warmup", validate_candidate)
 
     # Degree six reproduces the P=147 resource pressure.
-    n_frames, coeff_dim, n_grid = 3, 49, 587
+    n_frames, coeff_dim, n_grid = 3, 49, 584 if amp else 587
     device = torch.device("cuda")
     generator = torch.Generator(device=device).manual_seed(40529)
     projectors = tuple(
@@ -743,7 +765,18 @@ def test_cold_compiled_force_backward(
                     pytest.fail(
                         f"{op} rejected every tile although its minimum tile loads"
                     )
-            expected = force_forward(*inputs, *projectors)
+            if force_reference:
+                out = _eager_pair(
+                    *(operand.permute(1, 0, 2, 3) for operand in inputs),
+                    *projectors,
+                    n_frames,
+                )
+                expected = (
+                    out,
+                    *torch.autograd.grad(out.sum(), inputs, create_graph=True),
+                )
+            else:
+                expected = force_forward(*inputs, *projectors)
             expected_gradients = force_loss_gradient(expected, inputs)
             for got, want in zip(
                 (*actual, *actual_gradients),
@@ -767,16 +800,8 @@ def test_cold_compiled_force_backward(
 def test_parity_split_matches_paired_quadrature(
     shape: tuple[int, ...],
     amp: bool,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """One quadrature preserves paired-plan values and both derivative orders."""
-    if amp and not torch.cuda.is_bf16_supported(including_emulation=False):
-        pytest.skip("Native CUDA bfloat16 is required")
-
-    def reject_fallback(*args: object, **kwargs: object) -> tuple[torch.Tensor, ...]:
-        raise AssertionError("The parity test requires the fused grid kernels")
-
-    monkeypatch.setattr(grid_pair_module, "_eager_projected", reject_fallback)
     _compare_grid_pair(
         shape,
         amp=amp,

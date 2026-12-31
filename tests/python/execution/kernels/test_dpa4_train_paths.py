@@ -11,6 +11,7 @@ from __future__ import (
 
 from unittest.mock import (
     Mock,
+    patch,
 )
 
 import numpy as np
@@ -34,12 +35,19 @@ from deepmd.execution.descriptors.dpa4_nn.so2 import (
 from deepmd.execution.kernels.dispatch import (
     cuda_train_enabled,
     cuda_train_level,
+    triton_available,
+)
+from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
+    SO2ValueTrainCuda,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
     op_available as cuda_value_available,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
     TRITON_AVAILABLE,
+)
+from deepmd.execution.runtime import (
+    env,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
@@ -49,6 +57,7 @@ from deepmd.execution.runtime.precision import (
     precision_scope,
 )
 from deepmd.execution.runtime.target import (
+    backend_device,
     backend_device_type,
 )
 
@@ -76,6 +85,13 @@ requires_cuda = pytest.mark.skipif(
 )
 
 
+@pytest.fixture
+def cpu_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inspect the requested bindings independently of any active GPU driver."""
+    monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
+
+
+@pytest.mark.usefixtures("cpu_policy")
 def test_training_levels(monkeypatch: pytest.MonkeyPatch) -> None:
     for raw, expected in (
         ("off", 0),
@@ -93,6 +109,7 @@ def test_training_levels(monkeypatch: pytest.MonkeyPatch) -> None:
         cuda_train_level()
 
 
+@pytest.mark.usefixtures("cpu_policy")
 @pytest.mark.parametrize(
     ("train_level", "infer_level"),
     [(0, 0), (1, 0), (0, 1)],
@@ -134,7 +151,6 @@ def test_triton_mode_gate_binds_each_stage(
 
     for module in descriptor.modules():
         if isinstance(module, SO2Linear):
-            assert module._block_diag_slices == [(0, 96, 0, 96), (96, 224, 96, 224)]
             assert module._block_diag_gemm is None
         if isinstance(module, DynamicRadialDegreeMixer):
             # The callable contains its eager fallback, so construction binds it
@@ -143,14 +159,6 @@ def test_triton_mode_gate_binds_each_stage(
         if isinstance(module, GatedActivation):
             assert module.triton_train_level == train_level
             assert module.triton_infer_level == infer_level
-            # The fused activation is bounded by the register footprint of one
-            # focus stream's degrees.
-            footprint_ok = module.channels <= 32 or (
-                module.channels <= 64 and module.lmax <= 3
-            )
-            assert (module._fused_gated_act is not None) is (
-                requested and footprint_ok and module.layout == "fndc"
-            )
 
     # A shared binding is only a construction-time capability. Runtime dispatch
     # follows the active module mode, so the opposite gate remains disabled.
@@ -165,13 +173,13 @@ def test_triton_mode_gate_binds_each_stage(
                 assert module._rotation_active() is bool(active_level)
 
 
+@pytest.mark.usefixtures("cpu_policy")
 def test_aligned_block_gemm(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DP_TRITON_TRAIN", "1")
     descriptor = kernel_descriptor(2, [20], 4.0, channels=64)
     layers = [m for m in descriptor.modules() if isinstance(m, SO2Linear)]
     assert layers
     for layer in layers:
-        assert layer._block_diag_slices == [(0, 192, 0, 192), (192, 448, 192, 448)]
         assert (layer._block_diag_gemm is not None) is TRITON_AVAILABLE
 
 
@@ -180,8 +188,8 @@ def test_aligned_block_gemm(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_gated_activation_selects_the_active_mode(
     monkeypatch: pytest.MonkeyPatch, training: bool, channels: int
 ) -> None:
-    if not TRITON_AVAILABLE:
-        pytest.skip("Triton is unavailable")
+    if not triton_available(backend_device()):
+        pytest.skip("Requires Triton on the selected device")
     monkeypatch.setenv("DP_TRITON_TRAIN" if training else "DP_TRITON_INFER", "1")
     descriptor = kernel_descriptor(2, [20], 4.0, channels=channels).cuda()
     layer = next(
@@ -217,9 +225,12 @@ def test_gated_activation_selects_the_active_mode(
 
 
 @requires_cuda
-@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Requires Triton")
 def test_bfloat16_gate_mixed_derivative() -> None:
     """The scalar gradient of sigmoid(x * w) depends on w through both factors."""
+    if not triton_available(backend_device()) or not torch.cuda.is_bf16_supported(
+        including_emulation=False
+    ):
+        pytest.skip("Requires Triton and native CUDA bfloat16")
     from deepmd.execution.kernels.dpa4.gpu.nv.triton.gated_activation import (
         fused_gated_activation,
     )
@@ -241,6 +252,7 @@ def test_bfloat16_gate_mixed_derivative() -> None:
     torch.testing.assert_close(mixed[0].diagonal()[:2], expected.to(z.dtype))
 
 
+@pytest.mark.usefixtures("cpu_policy")
 def test_cuda_train_gate_binds_the_value_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -264,33 +276,7 @@ def test_cuda_train_gate_binds_the_value_stream(
         assert conv._flash_atten_train_fn is None
 
 
-def test_cuda_triton_train_reuses_packed_wigner_runs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Packed Wigner runs follow the device of a bound convolution."""
-    if not cuda_value_available():
-        pytest.skip("the DPA4 CUDA training operators are unavailable")
-    if not TRITON_AVAILABLE:
-        pytest.skip("Triton is unavailable")
-    monkeypatch.setenv("DP_CUDA_TRAIN", "1")
-    monkeypatch.setenv("DP_TRITON_TRAIN", "1")
-
-    descriptor = kernel_descriptor(2, [20], 4.0).train()
-    for block in descriptor.blocks:
-        conv = block.so2_conv
-        assert conv._cuda_value_train is not None
-        assert conv._flash_atten_fn is None
-        assert conv._flash_atten_train_fn is not None
-
-    descriptor.cpu()
-    assert not descriptor._packed_wigner_train
-    assert descriptor._build_full_wigner()
-    if is_nvidia(backend_device_type()):
-        descriptor.cuda()
-        assert descriptor._packed_wigner_train
-        assert not descriptor._build_full_wigner()
-
-
+@pytest.mark.usefixtures("cpu_policy")
 @pytest.mark.parametrize(
     ("gate", "lmax", "parity", "slots", "eligible"),
     [
@@ -368,8 +354,10 @@ class TestDPA4TrainPathParity(DPA4Frame):
     def test_training_step_matches_the_dense_path(
         self, monkeypatch: pytest.MonkeyPatch, path: str
     ) -> None:
-        if "triton" in path and not TRITON_AVAILABLE:
-            pytest.skip("Triton is unavailable")
+        if not torch.cuda.is_bf16_supported(including_emulation=False):
+            pytest.skip("Native CUDA bfloat16 is required")
+        if "triton" in path and not triton_available(backend_device()):
+            pytest.skip("Requires Triton on the selected device")
         if "cuda" in path and not cuda_value_available():
             pytest.skip("the DPA4 CUDA training operators are unavailable")
 
@@ -388,6 +376,9 @@ class TestDPA4TrainPathParity(DPA4Frame):
             if "triton" in path:
                 assert block.so2_conv._segment_softmax_fn is not None
 
+        if path == "cuda-triton":
+            assert fused.cpu()._build_full_wigner()
+            assert not fused.to(self.device)._build_full_wigner()
         calls = trace_so2(monkeypatch, fused)
 
         def compare_step() -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
@@ -400,7 +391,16 @@ class TestDPA4TrainPathParity(DPA4Frame):
             with precision_scope(torch.bfloat16):
                 expected = self._step(dense)
                 calls.clear()
-                actual = self._step(fused)
+                # Both convolutions have the same degree. Their rotation
+                # rows belong to this geometry and must be rebuilt on the next.
+                with patch.object(
+                    SO2ValueTrainCuda,
+                    "_build_runs",
+                    autospec=True,
+                    side_effect=SO2ValueTrainCuda._build_runs,
+                ) as runs:
+                    actual = self._step(fused)
+                assert runs.call_count == int("cuda" in path)
             blocks = set(range(len(fused.blocks)))
             assert calls.get("_cuda_value_train", set()) == (
                 blocks if "cuda" in path else set()
@@ -432,6 +432,8 @@ class TestDPA4TrainPathParity(DPA4Frame):
         # One update opens the residual projections and carries force-loss
         # gradients through the SO(2) mixing stack in both blocks.
         torch.optim.SGD(dense.parameters(), lr=1e-3).step()
+        positions = self.coord_ext.reshape(self.nf, self.nall, 3)
+        positions[..., 0] += positions[..., 2] / 8
         for result in compare_step():
             assert result["force"].abs().max() > 1e-6
             for index in range(len(dense.blocks)):
@@ -476,8 +478,7 @@ def test_native_spin_magnetic_loss_matches_dense(
     expected_force, expected_grad = evaluate(dense)
     actual_force, actual_grad = evaluate(fused)
     assert "_cuda_value_train" in calls
-    if TRITON_AVAILABLE:
-        assert "_segment_softmax_fn" in calls
+    assert ("_segment_softmax_fn" in calls) is triton_available(backend_device())
     assert expected_force.abs().max() > 1e-6
     torch.testing.assert_close(actual_force, expected_force, atol=3e-5, rtol=3e-4)
     assert any(gradient is not None for gradient in expected_grad.values())

@@ -70,7 +70,7 @@ class TestDPA4RuntimeFeatures(DPA4Frame):
         data = self._weights(mmax=1)
 
         def evaluate(
-            enabled: bool, training: bool
+            enabled: bool, training: bool, *, recompute: bool = False
         ) -> tuple[torch.Tensor, torch.Tensor]:
             monkeypatch.setenv("DP_ACT_INFER", str(int(enabled)))
             model = DescrptDPA4.deserialize(data).cpu().train(training)
@@ -79,24 +79,25 @@ class TestDPA4RuntimeFeatures(DPA4Frame):
                 block, "checkpoint", wraps=block.checkpoint
             ) as checkpoint:
                 output = model(positions.requires_grad_(), *neighbors)[0]
-            assert checkpoint.called is (enabled and not training)
+            assert checkpoint.called is recompute
             (gradient,) = torch.autograd.grad(output.sum(), positions)
             return output.detach(), gradient
 
         baseline = evaluate(False, False)
         assert baseline[1].abs().max() > 1e-10
         for training in (False, True):
-            torch.testing.assert_close(
-                evaluate(True, training), baseline, rtol=1e-12, atol=1e-14
+            actual = evaluate(True, training, recompute=not training)
+            torch.testing.assert_close(actual, baseline, rtol=1e-12, atol=1e-14)
+        for compiled in (False, True):
+            policy = ValidationPolicy.from_config(
+                {"compiled_infer": True}, enable_compile=compiled
             )
-        # A validation request without a training compiler still executes eagerly.
-        policy = ValidationPolicy.from_config(
-            {"compiled_infer": True}, enable_compile=False
-        )
-        with validation_policy(policy):
-            torch.testing.assert_close(
-                evaluate(True, False), baseline, rtol=1e-12, atol=1e-14
-            )
+            with validation_policy(policy):
+                actual = evaluate(True, False, recompute=not compiled)
+            torch.testing.assert_close(actual, baseline, rtol=1e-12, atol=1e-14)
+        monkeypatch.setenv("DP_ACT_INFER", "invalid")
+        with pytest.raises(ValueError, match="DP_ACT_INFER"):
+            DescrptDPA4.deserialize(data)
 
     @pytest.mark.parametrize("mmax", [1, 2], ids=["block", "dense"])
     def test_triton_eager_fallback_parity(

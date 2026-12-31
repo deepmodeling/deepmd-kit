@@ -48,17 +48,27 @@ def test_verified_grid_tables(degree: int) -> None:
         seed=7,
     ).cpu()
 
+    synthesis = grid._to_grid_mat.double()
+    expected = torch.einsum(
+        "gi,gj,gk->ijk", grid._from_grid_t.double(), synthesis, synthesis
+    )
     prepare_sphere_grid(grid)
     slots = (degree + 1) ** 2
     polar, fourier, order = verified_grid_tables(grid, scalar_only=False)
     assert not order.numel()
-    # Multiplication by the constant field preserves every coefficient.
+    # Reflect the first octant under inversion, a half turn and azimuthal reflection.
     indices = torch.arange(slots)
     ell = indices.sqrt().long()
     m = indices - ell * (ell + 1)
     basis = polar.double()[:, :, None, :] * fourier.double()[:, degree + m]
-    diagonal = (basis[0] * basis[1]).sum((0, 1))
-    torch.testing.assert_close(diagonal, torch.ones_like(diagonal), atol=2e-7, rtol=0)
+    signs = torch.tensor([1, -1])
+    inversion, turn, reflection = torch.cartesian_prod(signs, signs, signs).T[
+        :, :, None
+    ]
+    factors = inversion**ell * turn ** m.abs() * reflection ** (m < 0).long()
+    synthesis, analysis = (basis.flatten(1, 2)[:, :, None, :] * factors).flatten(1, 2)
+    actual = torch.einsum("gi,gj,gk->ijk", analysis, synthesis, synthesis) / 8
+    torch.testing.assert_close(actual, expected, atol=2e-7, rtol=0)
 
     # A changed non-scalar analysis coefficient must retain the loaded rule.
     grid._from_grid_t[0, -1] += 0.25
