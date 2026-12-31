@@ -208,8 +208,10 @@ def test_charge_state_with_comm_is_rejected_before_compilation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Independent compiled lowers cannot share one mutable charge state."""
-    from deepmd.export import (
+    from deepmd.execution.programs import (
         metadata,
+    )
+    from deepmd.export import (
         serialization,
     )
 
