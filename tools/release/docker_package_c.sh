@@ -76,26 +76,13 @@ if (( ${#torch[@]} == 0 )); then
     exit 0
 fi
 
-# Export with the packaged operators and the Python distribution's LibTorch.
 DP_ENABLE_PYTORCH=0 install_packages "${torch[@]}" .
 model="$PWD/tests/cases/deployment/inputs/deeppot_sea.yaml"
+check="$PWD/tests/integration/packaging/c_consumer/check_water.py"
 torch_dirs=$("$PYTHON_BIN" tools/build/torch_library_path.py)
 cd "$work"
-LD_LIBRARY_PATH="$package/lib:$torch_dirs" "$PYTHON_BIN" - "$model" <<'PY'
-import sys
-from pathlib import Path
 
-import torch
-
-torch.ops.load_library(Path("libdeepmd_c/lib/libdeepmd_op_pt.so").resolve())
-
-from deepmd.dpmodel.serialization import load_dp_model
-from deepmd.export.serialization import deserialize_to_file
-
-deserialize_to_file("model.pt2", load_dp_model(sys.argv[1]), do_atomic_virial=True)
-PY
-
-# Run the client with the runtime supplied by the archive's installer.
+# Check the runtime supplied by the archive's installer.
 "$package/download_libtorch.sh"
 export LD_LIBRARY_PATH="$package/lib"
 . "$package/libtorch_env.sh"
@@ -104,5 +91,8 @@ if grep -Eq "not found|undefined symbol" runtime.ldd; then
     exit 1
 fi
 grep -Fq "$package/libtorch/lib/libtorch_cpu.so" runtime.ldd
-./infer_water model.pt2
+
+# Python exports with its own LibTorch. The C client uses the verified runtime.
+client_runtime=$LD_LIBRARY_PATH
+LD_LIBRARY_PATH="$package/lib:$torch_dirs" "$PYTHON_BIN" "$check" "$model" "$client_runtime"
 CONTAINER

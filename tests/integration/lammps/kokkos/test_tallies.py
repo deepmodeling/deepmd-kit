@@ -12,22 +12,30 @@ import pytest
 
 
 @pytest.mark.kokkos
-@pytest.mark.parametrize("spin", [False, True], ids=["deepmd", "dpa4spin"])
-def test_per_atom_energy_survives_capacity_growth(spin: bool) -> None:
+@pytest.mark.parametrize(
+    ("spin", "newton"), [(False, True), (True, False)], ids=["deepmd", "dpa4spin"]
+)
+def test_per_atom_energy_survives_capacity_growth(spin: bool, newton: bool) -> None:
+    from ..launch import (
+        kokkos_options,
+    )
     from ..models import (
         MODEL_DIR,
     )
 
     style = "dpa4spin/kk" if spin else "deepmd/kk"
     model = MODEL_DIR / f"deeppot_dpa4_canonical{'_spin' if spin else ''}.pt2"
+    # With Newton on, LAMMPS sends VIRIAL_FDOTR. The pair must still report
+    # the global virial explicitly because folded forces omit image offsets.
+    options = kokkos_options(1, suffix=False, newton=newton)
     # Keep Kokkos initialization/finalization and native allocator errors local
     # to this simulation.
     subprocess.run(
-        [sys.executable, __file__, style, str(model)], check=True, timeout=180
+        [sys.executable, __file__, style, str(model), *options], check=True, timeout=180
     )
 
 
-def _check_growth(style: str, model: Path) -> None:
+def _check_growth(style: str, model: Path, options: list[str]) -> None:
     from lammps import (
         LMP_STYLE_ATOM,
         LMP_TYPE_ARRAY,
@@ -36,11 +44,10 @@ def _check_growth(style: str, model: Path) -> None:
     )
 
     spin = style == "dpa4spin/kk"
-    lmp = lammps(cmdargs=["-log", "none", "-screen", "none", "-k", "on", "g", "1"])
+    lmp = lammps(cmdargs=["-log", "none", "-screen", "none", *options])
     try:
         lmp.commands_list(
             [
-                "package kokkos neigh full newton off",
                 "units metal",
                 f"atom_style {'spin' if spin else 'atomic'}/kk",
                 "atom_modify map yes",
@@ -131,4 +138,4 @@ def _check_growth(style: str, model: Path) -> None:
 
 
 if __name__ == "__main__":
-    _check_growth(sys.argv[1], Path(sys.argv[2]))
+    _check_growth(sys.argv[1], Path(sys.argv[2]), sys.argv[3:])

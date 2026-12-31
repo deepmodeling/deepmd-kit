@@ -54,10 +54,11 @@ def run_command(
                 os.killpg(process.pid, signal.SIGKILL)
             output, _ = process.communicate()
             pytest.fail(f"{command} exceeded {timeout:g} seconds\n{output}")
-        if diagnostic is None:
-            assert process.returncode == 0, output
-        else:
-            assert process.returncode != 0, output
+        # Both the LAMMPS executable and the Python driver exit with status 1
+        # on input errors. A diagnostic may also precede a fatal signal.
+        expected_status = 0 if diagnostic is None else 1
+        assert process.returncode == expected_status, output
+        if diagnostic is not None:
             assert diagnostic in output, output
         return output
 

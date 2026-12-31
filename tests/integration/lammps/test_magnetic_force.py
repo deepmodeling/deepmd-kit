@@ -26,6 +26,7 @@ from .constants import (
     HBAR_METAL,
 )
 from .launch import (
+    kokkos_options,
     run_lmp,
 )
 from .models import (
@@ -167,24 +168,7 @@ def test_pair_scale_and_repeated_compute(data_file: Path) -> None:
 def test_change_units_after_pair_style(tmp_path: Path, kokkos: bool) -> None:
     model = _MODEL.with_name("deeppot_dpa4c_spin_lmp_kokkos.pt2") if kokkos else _MODEL
     assert model.is_file(), model
-    args = None
-    if kokkos:
-        args = [
-            "-k",
-            "on",
-            "g",
-            "1",
-            "-sf",
-            "kk",
-            "-pk",
-            "kokkos",
-            "newton",
-            "on",
-            "neigh",
-            "half",
-            "gpu/aware",
-            "off",
-        ]
+    args = kokkos_options(1, newton=True) if kokkos else None
     style = "dpa4spin/kk" if kokkos else "dpa4spin"
     commands = (
         "units metal\natom_style spin\natom_modify map yes\n"
