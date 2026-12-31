@@ -239,7 +239,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "test",
         _test,
         "Compare predictions with available labels across systems.",
-        example="dp test -m model.pt2 -s datasets/water/tiny -n 1",
+        example="dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1",
     )
     test.add_argument(
         "-m",
@@ -285,10 +285,14 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     test.add_argument(
         "-d",
         "--detail-file",
-        help="Write references and predictions to files with this prefix.",
+        help="Write references and predictions. Use a prefix without an extension. "
+        "Both run.A and run.B produce run.e.out for energy.",
     )
     test.add_argument(
-        "-a", "--atomic", action="store_true", help="Evaluate per-atom labels."
+        "-a",
+        "--atomic",
+        action="store_true",
+        help="Compare per-atom labels. Energy models require atom_ener.",
     )
     test.add_argument(
         "--symm-virial",

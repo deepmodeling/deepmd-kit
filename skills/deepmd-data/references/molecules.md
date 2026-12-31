@@ -24,7 +24,7 @@ Choose one Nano preset in a fresh directory. For DPA4C, set `template` below to 
 
 ```sh
 export DEVICE=cpu
-dp skills example water
+dp skills example water &&
 cd water
 ```
 
@@ -121,7 +121,7 @@ for step, split in [(1, "train"), (2, "test")]:
         neutral = dp.eval(xyz, None, types, charge_spin=control)[0]
     print(split, "Q, M, predicted eV, neutral singlet eV")
     print(np.column_stack((states, e, neutral)))
-    assert np.isfinite(e).all() and np.isfinite(f).all()
+    assert all(np.isfinite(x).all() for x in (e, f, neutral, ref))
     np.testing.assert_allclose(neutral[::2], neutral[1::2], atol=1e-6)
     if split == "train":
         curve = np.genfromtxt("molecules/lcurve.out", names=True)
@@ -143,6 +143,7 @@ for step, split in [(1, "train"), (2, "test")]:
         np.testing.assert_allclose(energies[:, 0], ref)
         np.testing.assert_allclose(energies[:, 1], e.ravel(), rtol=1e-6, atol=1e-6)
         force_ref = np.load(block / "force.npy").reshape(-1, 3)
+        assert np.isfinite(force_ref).all()
         np.testing.assert_allclose(forces[:, :3], force_ref, rtol=1e-6, atol=1e-6)
         np.testing.assert_allclose(forces[:, 3:], f.reshape(-1, 3), rtol=1e-6, atol=1e-6)
 PY

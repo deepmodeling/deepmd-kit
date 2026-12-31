@@ -10,8 +10,8 @@ communication and NCCL or RCCL for distributed GPU training.
 Start in an empty writable directory.
 
 ```bash
-dp skills example water
-cd water
+dp skills example water &&
+cd water &&
 DEVICE=cpu torchrun --standalone --nproc-per-node=2 --no-python dp train quickstart/dpa4c.json
 ```
 
@@ -101,10 +101,13 @@ reports the main rank's training metrics. A missing task there can still
 contribute on another rank. TensorBoard training scalars average the
 participating ranks for each task.
 
-To resume, append `--restart model.ckpt.pt` to the original training
-command on every launcher. Changing process count restarts sampling.
-Changing `task_sampling` requires `training.reset_data_progress`.
-See `dp skills read deepmd-train references/restart.md`.
+To resume, keep the launcher options on each node. Replace the training
+command, including any initialization, fine-tuning or task selection
+options. For a run with the resolved target input in `out.json`, use
+`dp train out.json --restart model.ckpt.pt -o resumed.json`. Changing the
+process count restarts sampling. Changing `task_sampling` requires
+`training.reset_data_progress`. For inherited network definitions and
+older sharing records, see `dp skills read deepmd-train references/restart.md`.
 
 ## Choose how much state to shard
 

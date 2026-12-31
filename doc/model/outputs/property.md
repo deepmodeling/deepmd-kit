@@ -36,9 +36,9 @@ replaces the preset's energy fitting settings.
 
 ## Interpret the objective
 
-The model scales and shifts the atomic outputs using statistics estimated
-from the training data. By default `distinguish_types` is `true`, with
-separate output statistics for each type. Set it to `false` to share them.
+With frame labels the model fits an offset for each atom type by default.
+Set `distinguish_types` to `false` for a common offset. In both cases the
+residual scale of each output component is shared across types.
 
 Use `loss.loss_func` to choose the objective and `loss.metric` to select
 diagnostics in `bands.out`. For extensive properties the training loss
@@ -57,8 +57,9 @@ $e^2/(2\beta)$ for $|e|<\beta$ and $|e|-\beta/2$ otherwise. A zero `beta`
 gives the absolute error.
 
 The `mape` option averages $|(y-\hat y)/(y+10^{-3})|$ for labels $y$
-and predictions $\hat y$. The offset is in label units, so check the scale
-of small or negative targets before using this option.
+and predictions $\hat y$. The denominator is zero at $y=-0.001$ after
+any atom-count normalization. Use `mae` if labels can reach or approach
+this value.
 
 ## Check a prediction
 

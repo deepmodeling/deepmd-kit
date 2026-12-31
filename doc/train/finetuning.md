@@ -17,9 +17,9 @@ For `--init-model` or `--finetune`, start in a separate run directory. Check tha
 First [train the water example](training.md). Run the following commands from `water/`.
 
 ```bash
-mkdir finetune
-cp -R quickstart datasets finetune/
-cd finetune
+mkdir finetune &&
+cp -R quickstart datasets finetune/ &&
+cd finetune &&
 dp train quickstart/dpa4c.json --finetune ../model.ckpt-2.pt
 ```
 
@@ -45,8 +45,8 @@ Start at the source example root after [training the two water tasks](multi-task
 
 ```bash
 dp show multitask/model.ckpt-4.pt model-branch --json
-dp skills example water
-cd water
+dp skills example water &&
+cd water &&
 dp train quickstart/dpa4c.json --finetune ../multitask/model.ckpt-4.pt --task water_2 --use-pretrain-script
 ```
 

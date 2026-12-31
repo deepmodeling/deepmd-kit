@@ -50,16 +50,16 @@ start in an empty directory and use the matching packaged input. Keep
 the parent's checkpoint and the target output in separate directories.
 
 ```bash
-dp skills example water
-cd water
-export DEVICE=cpu
-dp train quickstart/dpa4.5.json -o source.out.json
-dp show dpa4.5/model.ckpt-2.pt descriptor fitting-net type-map --json
-mkdir downstream
-cp -R quickstart datasets downstream/
-cd downstream
-dp train quickstart/dpa4.5.json --finetune ../dpa4.5/model.ckpt-2.pt --use-pretrain-script
-dp test -m dpa4.5/model.ckpt-2.pt -s datasets/water/tiny -n 0
+dp skills example water &&
+cd water &&
+export DEVICE=cpu &&
+dp train quickstart/dpa4.5.json -o source.out.json &&
+dp show dpa4.5/model.ckpt-2.pt descriptor fitting-net type-map --json &&
+mkdir downstream &&
+cp -R quickstart datasets downstream/ &&
+cd downstream &&
+dp train quickstart/dpa4.5.json --finetune ../dpa4.5/model.ckpt-2.pt --use-pretrain-script &&
+dp test -m dpa4.5/model.ckpt-2.pt -s datasets/water/tiny -n 0 &&
 cd ..
 ```
 
@@ -98,10 +98,10 @@ dp test -m merged.pt -s datasets/water/tiny -n 0
 
 Check `experts.out.json` for both `moe` sections. When inheriting an
 existing expert network, its settings take precedence. Match the
-expert count and the ordered `moe.element` list. A new task starts
-without the source task's individual increments. An expert fitting
-retains the shared network even with `RANDOM`. Keep `dim_case_embd`
-at zero for that fitting.
+expert count and the ordered `moe.element` list. Selecting a source
+head transfers its task-specific increments even when the target has
+a different name. `RANDOM` keeps the shared expert weights and initializes
+fresh task increments. Set `dim_case_embd` to zero for an expert fitting.
 
 Merge an active router before deployment.
 
@@ -113,8 +113,10 @@ Merge an active router before deployment.
   inference default. Isolated-atom references keep their own states.
 - `--elements O H` retains individual contributions for O and H.
   `--elements all` retains every available element contribution.
-  Omitting this option uses shared weights only. The type map stays
-  intact. Keep element contributions if `moe.mat_prob` was zero.
+  Each named element must have weights in every component that uses
+  element increments. Omitting this option uses shared weights only.
+  If element weights exist and `moe.mat_prob` is zero, select elements
+  explicitly. The type map stays intact.
 - For an equivalence check retain all relevant element weights.
   Evaluate the original selected task and `merged.pt` with identical
   geometries and the selected state. Compare energy, force and virial
@@ -140,8 +142,10 @@ supply atomic moments. Native spin cannot be combined with
   and fitting input width unchanged, so fitting transfer has no
   residual-widening restriction. Native spin always enables
   `descriptor.parity`. A DPA4.5 source already sets `parity: true` and
-  retains its geometric energy at zero moments; a spin-free DPA4 source
-  with `parity: false` is projected onto reflection-even operators,
+  retains the geometric contribution at zero moments when transferring
+  the same head and geometry settings. Bias calibration on the target
+  data can shift the total energy. A spin-free DPA4 source with
+  `parity: false` is projected onto reflection-even operators,
   which removes reflection-odd couplings and can change the geometric
   energy.
 - For **DPA4C**, native spin appends magnetic channels and widens the

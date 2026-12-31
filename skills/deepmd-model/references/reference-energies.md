@@ -55,6 +55,8 @@ The model stores the resolved values.
 Check the available tables and their element coverage offline. Use
 a table only when its reference matches your labels.
 
+- The `domain_cluster` table does not specify the calculation method.
+  Verify its source before using these energies.
 - `mptraj` uses VASP free energy `TOTEN`.
 - The UMA tables `omat24`, `omol25`, `omc25` and `odac25` come from
   fairchem (MIT license). `omol25` specifies neutral ground-state

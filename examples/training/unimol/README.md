@@ -1,12 +1,13 @@
 # Pretrain Uni-Mol on molecular coordinates
 
-Use `dpdata` with the `deepmd/npy/mixed` and `lmdb` formats. Run from
-`examples/` with the [QM9 molecules](../../datasets/qm9/bands) in place.
+Run from a fresh copy of `examples/` with the [QM9 molecules](../../datasets/qm9/bands)
+in place. The preparation script uses NumPy, LMDB and MessagePack from
+the DeePMD-kit installation.
 
 <!-- unimol -->
 
 ```bash
-python training/unimol/prepare.py
+python training/unimol/prepare.py &&
 dp train training/unimol/input.json -o unimol.out.json
 ```
 
@@ -15,7 +16,9 @@ dp train training/unimol/input.json -o unimol.out.json
 [prepare.py](prepare.py) reads the coordinates and elements from
 `train/0` and `validation` without the property labels. It writes 80
 nonperiodic molecules to each of `train.lmdb` and `validation.lmdb`
-under `datasets/qm9/unimol`. Run this step once.
+under `datasets/qm9/unimol`. The directory appears after both splits
+are ready. If it already exists, check the data before running only the
+training command in a separate copy.
 
 The [two-layer encoder](input.json) processes 20 atoms per training
 molecule and 24 per validation molecule. The descriptor and distance

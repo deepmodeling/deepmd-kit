@@ -3,9 +3,8 @@
 For either example, run the preparation block in
 `dp skills read deepmd-properties` in a fresh directory. With `dp test -a`,
 provide both frame and site labels. The atomic comparison includes
-every real atom and is reported per system. To restrict it to selected
-sites, apply the same Boolean mask to predictions and references in
-Python.
+real sites with valid model outputs. Use the same Boolean mask on
+predictions and references for a comparison in Python.
 
 ## Fit a scalar or several independent scalar columns
 
@@ -69,16 +68,18 @@ The loss supervises frame values. The decomposition into site values
 need not match a separate partition of the observable. Use `dp test -a`
 only with independent atomic references such as `atom_gap.npy` of shape
 `(F, N, K)` in addition to the frame labels. Check
-`check.aproperty.out.0` for one pair per real atom and component.
+`check.aproperty.out.0` for one pair per included site and component.
 
 For extensive properties, training divides both prediction and reference
 by the included atom count. The `dp test` comparison uses frame totals.
-`distinguish_types` defaults to true for separate output statistics by
-element. Set it to false for shared statistics. The default objective
+With frame labels, `distinguish_types` fits an offset per element by
+default. Set it to false for a common offset. Both choices share the
+residual scale across elements for each component. The default objective
 `smooth_mae` uses a quadratic penalty near zero and a linear one above
 `loss.beta` (default 1). Other `loss.loss_func` choices are `mae`, `mse`,
-`rmse` and `mape`. The last divides by the label plus 0.001 and can be
-unstable near that denominator's zero. Set `loss.metric` to
+`rmse` and `mape`. The `mape` denominator vanishes at a label of −0.001
+after any atom-count normalization. Use `mae` if labels can approach
+this value. Set `loss.metric` to
 `["mae", "rmse"]` to track both errors.
 
 For a DPA4.5 or DPA4C preset, keep the preset and place the property
@@ -130,6 +131,7 @@ xyz = np.load("molecule/set.000/coord.npy").reshape(2, 3, 3)
 with DeepDOS("model.ckpt-2.pt") as model:
     total, sites = model.eval(xyz, None, [0, 1, 1], atomic=True)
     print(total.shape, sites.shape)
+    assert np.isfinite(total).all() and np.isfinite(sites).all()
     np.testing.assert_allclose(total, sites.sum(axis=1), rtol=1e-6, atol=1e-7)
 PY
 ```
@@ -139,7 +141,8 @@ Expect `(2, 4)` and `(2, 3, 4)`. Without `atomic=True`, unpack
 requires `dos.npy` and writes four reference/prediction pairs in
 `check.dos.out.0`. Adding `-a` requires `atom_dos.npy` and writes
 12 pairs in `check.ados.out.0`. With only site labels, compare the
-site array to the real atoms in Python.
+site array to the included atoms in Python. For per-atom frame DOS
+errors, `dp test` divides by the number of all real atoms.
 
 Choose loss terms by setting `start_pref_*` and `limit_pref_*`.
 Only the atomic term `ados` is active by default. For total-only

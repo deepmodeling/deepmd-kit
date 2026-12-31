@@ -31,14 +31,14 @@ checkout root in a development environment.
 
 ```bash
 root="$PWD"
-work=$(mktemp -d)
-cd "$work"
-mkdir plan
-split="$root/tools/ci/ci_split.py"
-suite="$root/tests/python/cli/test_argument_parser.py"
-python "$split" collect plan 2 "$suite" -q
-python "$split" run plan 1 "$suite" -q
-python "$split" run plan 2 "$suite" -q
+work=$(mktemp -d) &&
+cd "$work" &&
+mkdir plan &&
+split="$root/tools/ci/ci_split.py" &&
+suite="$root/tests/python/cli/test_argument_parser.py" &&
+python "$split" collect plan 2 "$suite" -q &&
+python "$split" run plan 1 "$suite" -q &&
+python "$split" run plan 2 "$suite" -q &&
 python "$split" merge plan
 ```
 

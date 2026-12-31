@@ -179,6 +179,9 @@ to the total charge and spin multiplicity, e.g. `[0, 1]` for a neutral
 singlet. Use `atoms.info["fparam"]` for a frame vector and
 `atoms.info["aparam"]` for an array with one row per atom. Match training
 widths and units. ASE initial atomic charges do not set the frame charge.
+For fixed charge tables, omit `atoms.info["charge_spin"]` even when the
+value matches the stored state. See
+`dp skills read deepmd-python-inference references/model-artifacts.md`.
 
 When selecting or reordering atoms, apply the same indices to the
 rows in `aparam`. ASE carries the original `info` into the selection.

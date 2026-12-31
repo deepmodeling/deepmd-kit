@@ -19,7 +19,7 @@ Compare `model.type_map`, `model.descriptor` and `model.fitting_net` in `out.jso
 
 ## Choose the range and resolution
 
-For the first block, each neighbor $j$ contributes a type-dependent radial amplitude $w$ and a real spherical harmonic $Y_{\ell m}$ to an angular moment at atom $i$,
+For the first block, each neighbor $j$ contributes a type-dependent radial amplitude $w$ and a real spherical harmonic $Y_{\ell m}$ to an unnormalized angular moment at atom $i$,
 
 ```math
 M_{i,c}^{\ell m} =
@@ -27,7 +27,7 @@ M_{i,c}^{\ell m} =
 \,Y_{\ell m}(\hat{\mathbf r}_{ij}).
 ```
 
-Here $Z_i,Z_j$ are the ordered atom types, $r_{ij}$ is the separation, $\hat{\mathbf r}_{ij}$ the bond direction, $\ell$ the degree, $m$ its angular component and $c$ a channel. The radial amplitude includes a smooth cutoff. Contractions within and across degrees produce rotation-invariant features for the fitting network. Further blocks use the neighbors' previous features to weight and orient the messages.
+Here $Z_i,Z_j$ are the ordered atom types, $r_{ij}$ is the separation, $\hat{\mathbf r}_{ij}$ the bond direction, $\ell$ the degree, $m$ its angular component and $c$ a channel. The radial amplitude includes a smooth cutoff. The model normalizes scalar and higher-degree moments separately. Contractions within and across degrees produce rotation-invariant features for the fitting network. Further blocks use the neighbors' previous features to weight and orient the messages.
 
 | Setting                  | What changes                                                                                                                                                                                         |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -35,7 +35,7 @@ Here $Z_i,Z_j$ are the ordered atom types, $r_{ij}$ is the separation, $\hat{\ma
 | `n_blocks`               | Each additional block extends the range by one more neighbor exchange.                                                                                                                               |
 | `channels`, `lmax`       | Scalar width and maximum angular degree. Higher degrees resolve more angular components.                                                                                                             |
 | `basis_type`, `n_radial` | Radial basis family and size. Use `bessel/fix` or `gaussian/fix` to freeze the frequencies or centers.                                                                                               |
-| `radial_modes`           | With zero modes, ordered type pairs rescale the shared radial profile. Positive values let each pair mix several profiles.                                                                           |
+| `radial_modes`           | Ordered type pairs scale and shift each shared radial profile. Positive values add a pair-specific mixture of extra profiles.                                                                        |
 
 For native spin or compression, omit `degree_channels`. Set `channels` and `lmax` to select a standard profile. An explicit list of widths selects a custom profile even if the widths match a standard one.
 

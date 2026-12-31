@@ -34,7 +34,7 @@ Let $a$ denote `start_lr`, $b$ the target and $f$ the `warmup_start_factor`. Dur
 
 ## Exponential decay
 
-For interval $s$ and factor $r$, the rate is
+For the effective decay interval $s$ and factor $r$, the rate is
 
 ```math
 \eta(t)=\max(b, a r^{q}),\qquad
@@ -47,7 +47,7 @@ t/s & \text{smooth}.
 By default the schedule is stepped. Set `smooth` to `true` for a fractional exponent. Set `decay_rate` to a factor in $(0,1]$ to choose $r$ directly. Otherwise the schedule derives
 
 ```math
-r=\left(\frac{\max(b,10^{-10})}{a}\right)^{s/D}.
+r=\left(\frac{\max(b,\min(a,10^{-10}))}{a}\right)^{s/D}.
 ```
 
 To keep the interval you specify, choose {ref}`decay_steps <learning_rate[exp]/decay_steps>` below the number of post-warmup steps $D$ or set `decay_rate` explicitly.

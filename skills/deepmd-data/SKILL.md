@@ -28,8 +28,8 @@ In a new working directory, copy the packaged example and run from `water/`.
 
 ```sh
 export DEVICE=cpu
-dp skills example water
-cd water
+dp skills example water &&
+cd water &&
 dp neighbor-stat -s datasets/water/tiny -r 3 -t O H
 ```
 

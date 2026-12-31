@@ -2,7 +2,7 @@
 
 The [i-PI server](https://ipi-code.org/) advances the atoms. The
 DeePMD-kit client `dp_ipi` returns energies, forces and virials over a
-socket. Choose one way to install the client.
+socket. Install the client on Linux or macOS using one of the following methods.
 
 ## Python package
 

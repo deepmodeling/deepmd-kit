@@ -11,7 +11,7 @@ dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1 -d checkpoint
 dp test -m model.pt2 -s datasets/water/tiny -n 1 -d frozen
 ```
 
-Check for one frame in each report and compare the results with the {ref}`CPU reference errors <water-rmse>`. The two-step model uses these frames for training, so the numbers only check the workflow. The example has no virial labels. To compare all predicted components directly, including the virial, use the [Python export check](../inference/python.md#check-the-export).
+Check for one frame in each report and compare the results with the {ref}`CPU reference errors <water-rmse>`. The two-step model uses these frames for training, so the numbers only check the workflow. The example has no virial labels. To compare all predicted components, including the virial, run both [Python blocks](../inference/python.md#predict-one-periodic-frame) from `water/` in order in the same session.
 
 Portable NumPy models can evaluate energy labels and write energy details. Use a checkpoint or an exported program for datasets with force or virial labels.
 
@@ -39,7 +39,8 @@ Mean absolute error (MAE) averages absolute residuals. Root mean square error (R
 - Energy errors use frame totals in eV. For `Energy RMSE/Natoms`, each residual is divided by the frame's real atom count before squaring. The same rule applies to the virial per atom.
 - Force errors pool the three Cartesian components of all real atoms in eV/Å. A padded slot with type `-1` contributes no components. For [spin models](../model/outputs/spin.md), magnetic force errors use the model's magnetic-site mask.
 - For non-spin models with `atom_pref` labels, the additional weighted force errors divide by the sum of the component weights. Each atom's weight applies to all three components. The [weighted force loss](../model/outputs/energy.md#relative-and-weighted-forces) uses a different normalization.
-- Use `--atomic` for an energy model only when atomic energy labels (`atom_ener`) are available. The resulting errors measure the model's atomic contributions against those labels.
+- Use `--atomic` for an energy model only when atomic energy labels (`atom_ener`) are available.
+- Atomic energy, DOS and property errors include only real atoms with valid model outputs. Per-atom errors for the frame DOS divide by the number of all real atoms.
 
 ## Read the detail files
 

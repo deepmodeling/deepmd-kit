@@ -91,6 +91,10 @@ dedent: 2
 
 Include every candidate within the cutoff, even beyond a bounded model's [neighbor limit `sel`](../model/selection/neighbors.md). For an ensemble, use its largest cutoff, returned by `cutoff()`. For interactions across a periodic boundary, supply the required image atoms as ghosts after the owned atoms and map them to their owners.
 
+Allocate per-atom outputs for all input rows, including ghosts. Complete single-domain graphs fold periodic images onto their owners. For bounded or distributed graphs, add any retained ghost forces, magnetic forces and atomic virials to the owners exactly once.
+
+If the model needs atomic parameters, supply one row per owned atom. Include ghost rows when `is_aparam_nall()` returns true. In C, query `DP_DeepPotIsAParamNAll` or `DP_DeepSpinIsAParamNAll`.
+
 Keep the lists and backing arrays alive while in use. Mark the list as rebuilt when its membership or indexing changes.
 
 ## Model runtime

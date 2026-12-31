@@ -22,13 +22,17 @@ dp --version
 
 If no 4.x wheel matches your platform, [build from source][install] with
 a C++ compiler. Run `python -m pip install .` from the repository root.
-The installation guide also covers GPU builds and simulation software.
+For help before installation, open the [installation guide](skills/deepmd-install/SKILL.md).
+After installation, run `dp skills list` for offline guides or
+`dp COMMAND --help` for options. Without a model or data, start with the
+[water example](#train-a-water-potential).
 
 ## Check an existing potential
 
-For a single-task energy checkpoint named `model.pt` and a labeled
-[DeePMD system][data] in `data/`, inspect the element order and evaluate
-the first frame.
+Use a [compatible energy checkpoint](doc/troubleshooting/model-compatibility.md)
+from DeePMD-kit 4 or `pt_expt`. This example evaluates the first frame
+of one labeled [NumPy system][data] in `data/` with a single-task
+checkpoint named `model.pt`. Check the element order first.
 
 ```bash
 dp show model.pt type-map
@@ -54,16 +58,17 @@ Start in a writable directory without a `water/` subdirectory. The
 offline.
 
 ```bash
-dp skills example water
-cd water
-export DEVICE=cpu
+dp skills example water &&
+cd water &&
+export DEVICE=cpu &&
 dp train quickstart/dpa4c.json
 ```
 
-Check for `model.ckpt-1.pt` and `model.ckpt-2.pt` after the two DPA4C Nano
-updates. Continue in `water/` with `quickstart/README.md` or the
-[water tutorial][water] to resume from step 1, check the first frame,
-freeze the model and compare predictions in [Python] and [LAMMPS].
+The two DPA4C Nano updates produce `model.ckpt-1.pt` and `model.ckpt-2.pt`.
+If you already have these files, stay in `water/` and follow
+[Check the checkpoint](examples/quickstart/README.md#check-the-checkpoint).
+The [water tutorial][water] also covers restarting, freezing the model
+and comparing predictions in [Python] and [LAMMPS].
 The two training frames cannot establish simulation accuracy.
 
 For your own dataset, [choose a model][models], [train it][train] and

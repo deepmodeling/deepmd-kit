@@ -11,6 +11,8 @@ Use `dp freeze` to export one task from a training checkpoint. Keep the original
 
 `dp freeze` writes `frozen_model.pt2` by default. It appends `.pt2` to a bare or numbered prefix such as `water.001`. Use the explicit `.pte` suffix to export a PyTorch program for Python. Compile a `.pt2` package on the intended device type. When changing the deployment environment, check [model compatibility](../troubleshooting/model-compatibility.md) and rebuild the package from the checkpoint as needed.
 
+Freezing a periodic [latent-charge model](../model/interactions/long-range.md) selects particle-mesh Ewald (PME) even without compression. If training used a direct reciprocal sum, check mesh convergence on representative frames.
+
 For [multi-block DPA4C compression](../model/representations/dpa4c.md#check-whether-the-model-can-be-compressed) on NVIDIA GPUs, use `.pt2` and keep `--lower-kind auto`. An explicit `--lower-kind graph` prevents selection of the required compact layout.
 
 ## Export the water checkpoint
@@ -28,7 +30,7 @@ The first command writes the compiled package and logs the model's citations. If
 
 ## Check the package
 
-Run `dp show model.pt2 type-map` and confirm that O comes before H. Check the single frame from `dp test` against the {ref}`CPU reference errors <water-rmse>`. Then [compare the checkpoint and package in Python](../inference/python.md#check-the-export) for the same coordinates, cell and type indices. This checks the energy, all forces and the full virial, including components without reference labels.
+Run `dp show model.pt2 type-map` and confirm that O comes before H. Check the single frame from `dp test` against the {ref}`CPU reference errors <water-rmse>`. From `water/`, run both blocks in the [Python example](../inference/python.md#predict-one-periodic-frame) in order in the same session. This checks the energy, all forces and the full virial, including components without reference labels.
 
 `dp freeze` includes per-atom virials for energy models. Compare total virials first. Models can distribute the same total differently among atoms.
 
@@ -36,7 +38,7 @@ Run `dp show model.pt2 type-map` and confirm that O comes before H. Check the si
 
 For a [multi-task checkpoint](../train/multi-task-training.md), [inspect the task names](../model/selection/inspect.md) with `dp show` and its `model-branch` attribute. Pass one name or alias to `--task` when freezing, even if a default task exists. Use a separate output file for each task. Load each export without a task argument.
 
-In Python, `deepmd.export.checkpoint.export_checkpoint` takes the checkpoint and destination paths, accepts the task as `head`, and returns the selected task's citation keys. For a model with an active mixture-of-experts router, [merge the experts](../model/representations/dpa4.md#merging-an-moe-model) for the intended task and state before exporting.
+For a model with an active mixture-of-experts router, [merge the experts](../model/representations/dpa4.md#merging-an-moe-model) for the intended task and state before exporting.
 
 ## Choose the neighborhood
 

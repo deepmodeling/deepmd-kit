@@ -3,8 +3,9 @@
 [i-PI](https://ipi-code.org/) integrates the nuclei. The
 [`dp_ipi` client](../install/install-ipi.md) supplies energy, forces and
 virial at the positions and cell requested by the server.
-The client supplies only coordinates, the cell and fixed atom types
-to the model. Check that any stored model defaults describe every frame.
+The client passes a periodic cell on every force request. Use a model
+for periodic systems with fixed atom types. Check that any stored model
+defaults describe every frame.
 
 ## Run two steps with water
 
@@ -61,9 +62,11 @@ model's type map. For `["O", "H"]`, oxygen maps to 0 and hydrogen to 1.
 The server sends coordinates on every force request. A difference in atom
 order can silently assign a force to the wrong element.
 
-With `use_unix` set to `true`, set `host` to the XML `<address>` and use a
-distinct name for each concurrent simulation. Include an integer `port`
-in the JSON file, for example `0` for a Unix socket. For TCP, use
+Keep the `verbose` key. Set it to `true` to trace requests. With
+`use_unix` set to `true`, set `host` to the XML `<address>` and use a
+distinct name for each concurrent simulation. The client connects to
+`/tmp/ipi_deepmd-water` for `host` equal to `deepmd-water`. Supply an
+integer `port` even though Unix sockets ignore its value. For TCP, use
 `mode="inet"` in `<ffsocket>`, set `use_unix` to `false` and supply the
 reachable server hostname and matching port as an integer from 1 to 65535.
 

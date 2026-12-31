@@ -115,17 +115,16 @@ To start a single-task fit from `target`, select it explicitly. Run in a
 separate directory to preserve the previous `transfer` checkpoints.
 
 ```bash
-mkdir selected
-cp -R transfer.json datasets selected/
-cd selected
+mkdir selected &&
+cp -R transfer.json datasets selected/ &&
+cd selected &&
 dp train transfer.json --finetune ../joint/model.ckpt-4.pt --task target --use-pretrain-script
 ```
 
 Check the log for `target`. Without a head selection, even a checkpoint
 with a `Default` task can give a fresh fitting during fine-tuning.
-For direct export of the original joint model's selected task, use
-the following commands from `selected/`. DPA-3 does not support table
-compression.
+To check the selected task in Python, export it from the joint model
+in `selected/`. DPA-3 does not support table compression.
 
 ```bash
 dp freeze -c ../joint/model.ckpt-4.pt --task target -o target.pte

@@ -12,9 +12,9 @@ Start in `water/` with the CPU export from `dp skills read deepmd-simulation`.
 Use a fresh directory so npm installs only in this application.
 
 ```sh
-mkdir node-water
-cp model.pt2 deployment/native/predict.cjs node-water/
-cd node-water
+mkdir node-water &&
+cp model.pt2 deployment/native/predict.cjs node-water/ &&
+cd node-water &&
 printf '{"private":true}\n' > package.json
 ```
 
@@ -30,15 +30,16 @@ Choose one package source.
   npm install --prefix . --install-links "$NODE_PACKAGE"
   ```
 
-- For a Linux release with a matching published C library archive, use
-  the npm package of the same version. Its installation retrieves the
-  archive. With network access, download the matching LibTorch once,
+- For CPU inference on Linux x86-64, set `DEEPMD_VERSION` to the npm
+  release number with the matching C library archive. Leaving it unset
+  selects an available 4.x release. The installer retrieves the archive.
+  With network access, download the matching LibTorch once,
   then source its environment in each shell used to launch the app.
 
   ```sh
-  npm install --prefix . deepmd-kit@4
-  sdk="$(npm root)/deepmd-kit/libdeepmd_c"
-  "$sdk/download_libtorch.sh"
+  npm install --prefix . "deepmd-kit@${DEEPMD_VERSION:-4}" &&
+  sdk="$(npm root)/deepmd-kit/libdeepmd_c" &&
+  (cd "$sdk" && ./download_libtorch.sh) &&
   . "$sdk/libtorch_env.sh"
   ```
 

@@ -71,9 +71,14 @@ includes for `long_range/sources.cmake` and `train/sources.cmake`, use
 `if(DEEPMD_PT_CUDA)` to guard the program sources and the call to
 `deepmd_training_sources()` that adds the traversal engine to
 `deepmd_op_pt`. Register the program's `Program::Builder` with
-`register_model` and provide the descriptor's `training_engine` method.
-Check the selection conditions in
-`src/python/deepmd/execution/programs/training.py`.
+`register_model`. The descriptor's `training_engine()` returns a module
+with `bind_training(task)`. Under `src/python/deepmd/execution/programs/`,
+check the static `TrainingRequest` in `training.py`, then the CUDA
+binding and `CUDATrainingEngine.accepts` in `gpu/nv/engine.py` for
+the actual batch layout.
+With `DP_CUDA_TRAIN=2`, trace the registered operator on an eligible
+batch. Compare outputs and parameter gradients with level 0. Check that
+an unsupported request still runs through the tensor program.
 
 If the program needs multipole field derivatives, also call
 `deepmd_multipole_training_sources()` in the same CUDA block. Inference

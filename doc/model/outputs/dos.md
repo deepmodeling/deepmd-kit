@@ -38,14 +38,15 @@ integrated DOS is $\Delta E\,C_k$. The loss uses $C_k$ itself, so changing
 the grid spacing also changes the relative scale of the two objectives.
 
 Each term averages squared errors over the observed components. Atomic terms
-omit padded sites. In `dos.out` the global RMSE uses residuals divided
+use real sites with valid model outputs. In `dos.out` the global RMSE uses residuals divided
 by each frame's atom count, while the global objective uses total spectra.
 
 ## Check a silicon spectrum
 
 Run from a fresh copy of the source `examples/` directory. This DPA4C Nano
-example checks one training frame. Use a separate system to measure
-generalization.
+example checks one training frame. The spectral units and energy grid
+are unspecified, so compare by bin index only. Use a separate system
+to measure generalization.
 
 ```{include} ../../../examples/properties/dos/README.md
 ---
@@ -57,4 +58,5 @@ end-before: <!-- /dos -->
 `dp test` requires `dos.npy`. Adding `-a` also requires `atom_dos.npy`.
 The first frame has 32 atoms and 250 bins. Expect 250 data rows in
 `dos/check.dos.out.0` and 8,000 in `dos/check.ados.out.0`. Each row pairs the
-reference value with its prediction.
+reference value with its prediction. For frame DOS errors per atom,
+`dp test` divides by the frame's total number of real atoms.

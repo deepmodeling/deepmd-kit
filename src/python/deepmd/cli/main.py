@@ -29,7 +29,7 @@ def main_parser() -> argparse.ArgumentParser:
         epilog=(
             "Run 'dp COMMAND --help' for options and 'dp skills list' for guides.\n"
             "Run 'dp skills example water' to copy the two-step water example.\n"
-            "From the water directory, run 'dp train quickstart/dpa4c.json'."
+            "In water/, run 'export DEVICE=cpu' before 'dp train quickstart/dpa4c.json'."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

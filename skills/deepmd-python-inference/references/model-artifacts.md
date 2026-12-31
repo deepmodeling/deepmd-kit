@@ -200,8 +200,10 @@ dataset evaluation.
 For a portable NumPy file, keep its saved neighborhood choice. If the
 record lacks that choice, models supporting neighbor limits apply their
 saved capacities. DPA4 and DPA4C always use full neighborhoods.
-For a supported bounded model file you can supply an external ASE
-`neighbor_list`. Live NumPy models and grids build their own lists.
+For a supported bounded model file, `neighbor_list` accepts an ASE
+`ase.neighborlist.NewPrimitiveNeighborList`. Dedicate a separate instance
+to each model because evaluation updates it in place. Live NumPy models
+and grids build their own lists.
 
 For `.pt`, `.pte` and `.pt2`, keep the default `"auto"` unless you need a
 specific search. Check

@@ -67,12 +67,12 @@ Work in a separate run directory. Copy `quickstart/dpa4c.json` to `input.json` t
 1. Choose the [outputs and loss](../model/outputs/energy.md) for the available labels. A recorded zero is a target value. Leave unavailable labels out of the data.
 1. Set `training.numb_steps` to the total number of steps, `disp_freq` to the reporting interval and `save_freq` to the checkpoint interval. Check the [input reference](train-input.rst) for the remaining fields.
 
-Use `dp train input.json` in your run directory. To start a run from Python, pass the same input path to `train`. For example, in a fresh copy of the offline example, run
+Use `dp train input.json` in your run directory or start training there from Python with the same input.
 
 ```python
 from deepmd.train.workflow import train
 
-train("quickstart/dpa4c.json")
+train("input.json")
 ```
 
 See [resume training](training-advanced.md#resume-training) to repeat the second water step, [fine-tuning](finetuning.md) to adapt the weights, or [freezing](../freeze/freeze.md) to export `model.ckpt-2.pt` for deployment.

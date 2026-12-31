@@ -122,6 +122,9 @@ Use the widths and units from training.
 | Atom parameters         | Use `default_aparam` for shared values or `batch.aparam` for one row per atom.                                                           |
 | Native magnetic moments | Supply `batch.magnetic_moments` with shape `(N, 3)` in μB. Use the returned `magnetic_mask` to select active `magnetic_forces` in eV/μB. |
 
+For fixed charge tables, use the stored state. Omit `batch.charge`,
+`batch.spin` and `default_charge_spin` even when their values match.
+
 Override the batch field names with `fparam_key` and `aparam_key`. For a
 nonmagnetic model with descriptor weights, call `model.compute_embeddings(batch)`
 after building neighbors. Read the per-atom vectors from `batch.node_embeddings`
@@ -129,9 +132,9 @@ and their per-system sums from `batch.graph_embeddings`.
 
 ## Include D3 dispersion
 
-Add dispersion only if it is absent from the training targets. Configure a
-`DFTD3ModelWrapper` with the damping parameters of the reference functional
-and the desired cutoff. On the model device, combine the potentials with
-`potential = model + d3.to(model.device)`. Use `potential.make_neighbor_hooks()`
-so the integrator covers both cutoffs. To run offline, supply the toolkit's
-parameter table via `param_file` and set `auto_download=False`.
+```{include} ../../skills/deepmd-simulation/references/nvalchemi.md
+---
+start-after: <!-- nvalchemi-d3 -->
+end-before: <!-- /nvalchemi-d3 -->
+---
+```

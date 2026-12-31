@@ -6,15 +6,17 @@ Use Node.js with matching headers, npm, Python and a C++ compiler for
 
 ## Use a released module
 
-On Linux, choose a release with a matching `libdeepmd_c.tar.gz` archive.
+For CPU inference on Linux x86-64, choose a release with a matching
+`libdeepmd_c.tar.gz` archive. On other platforms, [build against a local SDK](#build-against-a-local-sdk).
 The installer uses `curl` and `tar` to obtain the C library. Download the
 matching LibTorch libraries and load their environment in each shell
-that runs the application.
+that runs the application. Set `DEEPMD_VERSION` to the chosen npm
+release number. Leaving it unset selects an available 4.x version.
 
 ```bash
-npm install --prefix . deepmd-kit@4
-sdk="$(npm root)/deepmd-kit/libdeepmd_c"
-(cd "$sdk" && ./download_libtorch.sh)
+npm install --prefix . "deepmd-kit@${DEEPMD_VERSION:-4}" &&
+sdk="$(npm root)/deepmd-kit/libdeepmd_c" &&
+(cd "$sdk" && ./download_libtorch.sh) &&
 . "$sdk/libtorch_env.sh"
 ```
 

@@ -75,8 +75,9 @@ The C++ clients resize output vectors. In C, allocate space for `B`
 energies in eV, `3BN` force components in eV/Å and `9B` virial components
 in eV. Optional atomic energy and atomic virial buffers take `BN` and
 `9BN` values. Pass `NULL` for each unwanted atomic field. Request atomic
-virials only if the export includes them. After loading and computing,
-inspect `DP_DeepPotCheckOK` before using results. Free each returned
+virials only if the export includes them. Call `DP_DeepPotCheckOK` immediately
+after loading, setting the charge and multiplicity, or computing. Stop on
+a null pointer or a nonempty message. Free each returned
 string with `DP_DeleteChar`, including an empty success message, and
 release the model with `DP_DeleteDeepPot`.
 

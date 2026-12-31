@@ -20,6 +20,11 @@ therefore select hydrogen, padding and oxygen, in that order. A zero type
 vector alone cannot mask a nonlinear network with a bias. Check neighbor
 validity separately.
 
+A neighbor index of `-1` marks a vacant slot. In
+[bounded DPA-1](../model/representations/dpa1.md#neighbor-selection)
+that slot can still use the first atom's type. Check the slot assignment
+before tracing the type lookup.
+
 ## Trace one pair
 
 Trace the [DPA-1 pair input](../model/representations/dpa1.md#type-embedding)

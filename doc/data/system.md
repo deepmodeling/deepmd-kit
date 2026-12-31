@@ -100,8 +100,8 @@ components gives a frame with more atoms proportionally more weight.
 
 In each training or validation group, NumPy and HDF5 systems must
 either all use `real_atom_types.npy` in every set or all omit it.
-To draw four frames
-from separate systems in one batch, set [the batch size](../train/training-advanced.md#choose-batches)
+To draw four frames in one batch, choosing a system independently for
+each frame, set [the batch size](../train/training-advanced.md#choose-batches)
 to `"mixed:4"` as in `examples/training/nonperiodic/input.json`. This works
 with either storage layout.
 

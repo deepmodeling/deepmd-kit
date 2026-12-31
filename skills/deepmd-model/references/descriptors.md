@@ -172,8 +172,10 @@ enter the initial representation and two layers exchange messages.
 ```
 
 Keep `repinit.rcut` and `repinit.nsel` strictly larger than their
-`repformer` counterparts, including after automatic selection. Check
-the three-body capacity separately. This example is bounded. Ordinary
+`repformer` counterparts, including after automatic selection. Include
+the three-body neighborhood when comparing all three capacities. As
+the cutoff increases, capacity must stay the same or increase.
+This example is bounded. Ordinary
 spin-free energy models use full neighborhoods when `use_three_body`
 is false, `repinit.tebd_input_mode` is `concat` or `strip` and both
 blocks set `set_davg_zero` true. `nsel` still sets a normalization scale.

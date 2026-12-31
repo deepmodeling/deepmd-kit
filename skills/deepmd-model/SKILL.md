@@ -30,7 +30,7 @@ step, choose its numbered file, such as `model.ckpt-2.pt` below. Preserve
 the selected task's architecture and input conditions when reusing
 weights. See `dp skills read deepmd-finetune`.
 
-## Check a preset on two water frames
+## Train on two water frames and test the first
 
 In a new directory, run `dp skills example water` and `cd water`.
 Follow **Train the potential** in `quickstart/README.md` or use its

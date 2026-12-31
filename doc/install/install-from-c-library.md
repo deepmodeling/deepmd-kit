@@ -7,8 +7,9 @@ and libraries, so it can run without PyTorch headers or a CUDA compiler.
 ## Locate the library
 
 For a [local SDK](install-from-source.md#install-deepmd-kits-c-interface),
-set `deepmd_root` to its installation prefix. To use a prebuilt Linux
-package, obtain `libdeepmd_c.tar.gz` for your version from the
+set `deepmd_root` to its installation prefix. The prebuilt package targets
+CPU inference on Linux x86-64. For this platform, obtain
+`libdeepmd_c.tar.gz` for your version from the
 [release assets](https://github.com/deepmodeling/deepmd-kit/releases)
 and extract it in an empty directory.
 

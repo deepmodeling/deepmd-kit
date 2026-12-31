@@ -127,6 +127,10 @@ torch_lib=$(python -c 'import torch; print(torch.__path__[0] + "/lib")')
 LD_LIBRARY_PATH="$torch_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$dp_lib/libdeepmd_op_pt.so"
 ```
 
+On Linux, release wheels preload MPICH from the Python package. If only
+`ldd` reports a missing MPI library, check the library loaded by the
+Python process before changing the environment.
+
 A missing dependency such as `libmpi.so.40` can prevent even
 single-process training in a locally built MPI wheel. Python dependency
 checks cannot detect this. Load the same MPI environment used at build

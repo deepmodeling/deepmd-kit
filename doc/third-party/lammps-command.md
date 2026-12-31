@@ -28,7 +28,9 @@ lmp -in deployment/lammps/in.lammps
 ```
 
 `run 0` evaluates the first frame of `datasets/water/tiny/set.000` without moving any
-atoms. A warning about the absence of a time integration fix is expected.
+atoms. After changing `pair_style` or `pair_coeff`, issue `run 0` before
+extracting compute results to refresh values cached for this timestep.
+A warning about the absence of a time integration fix is expected.
 Step 0 should report 192 atoms. Compare `PotEng` in eV with the
 [Python prediction](../inference/python.md#predict-one-periodic-frame).
 To check forces, set a tag to write a dump after `run 0`.
@@ -95,9 +97,11 @@ pair_coeff * * O H
 
 For the water type map `["O", "H"]`, this maps LAMMPS types 1 and 2 to
 model indices 0 and 1. If the data file numbers hydrogen first, write
-`pair_coeff * * H O`. Masses do not determine the mapping. Omitting names
-maps type $i$ to model index $i-1$. In a hybrid pair style, use `NULL`
-for types handled exclusively by another potential.
+`pair_coeff * * H O`. List one element per LAMMPS type, using `NULL` in
+a hybrid pair style for types handled exclusively by another potential.
+Masses do not determine the mapping. Without names, `deepmd` maps type
+$i$ to model index $i-1$. A type beyond every model's map is ignored
+with a warning. A type present in only part of an ensemble causes an error.
 
 A model with a long-range term requires either three periodic axes or
 none, matching the model's boundary conditions. For a nonperiodic ensemble
@@ -116,31 +120,22 @@ pair_style deepmd temperature.pt2 fparam_from_compute bath
 pair_coeff * * O H
 ```
 
-| Option                            | Input supplied to the model                                                    |
-| --------------------------------- | ------------------------------------------------------------------------------ |
-| `fparam values...`                | A fixed vector for the whole system                                            |
-| `aparam values...`                | The same fixed vector for every atom                                           |
-| `fparam_from_compute ID`          | A global scalar or vector from a compute                                       |
-| `aparam_from_compute ID`          | A per-atom vector or array from a compute                                      |
-| `fparam_from_fix ID [index]`      | A global fix scalar, or a vector with a one-based starting index               |
-| `aparam_from_fix ID`              | One row per atom from a fix, for host `dpa4spin` only                          |
-| `ttm ID`                          | Electronic temperature from a replicated `fix ttm` grid in a TTM-enabled build |
-| `charge_spin charge multiplicity` | Total charge and spin multiplicity, for example `0 1` for a neutral singlet    |
+```{include} ../../skills/lammps-deepmd/references/commands-and-workflow.md
+---
+start-after: <!-- parameter-sources -->
+end-before: <!-- /parameter-sources -->
+---
+```
 
-For a scalar frame parameter, `ttm` supplies the mean over nonzero grid
-cells, or zero if all cells are zero. For a scalar per-atom parameter,
-atoms in the fix group receive their grid cell's temperature and atoms
-outside the group receive zero.
-
-The `ttm` option passes grid temperatures without converting units.
 The [Be frame model](../../examples/training/parameters/frame.json)
 expects $k_B T_e$ in eV. For a uniform electronic temperature of 3000 K,
 use `fparam 0.25852028` instead of `ttm`.
 
-`charge_spin` applies to the entire frame and every model in the ensemble.
-Supply it once for a charge-conditioned model. If omitted, each member
-uses its own stored default. Check that all members describe the same
-electronic state. Per-atom moments are separate.
+Use `charge_spin charge multiplicity` to set the electronic state of the
+entire frame for all ensemble members, for example `charge_spin 0 1` for
+a neutral singlet. Omit this option for models with fixed tables, even
+when the state matches. If omitted, each member uses its stored default.
+Check that the states agree. Per-atom moments are separate.
 
 During `minimize`, coordinate trials can share a timestep. Use constant
 parameters for known values. Compute-backed parameters are unsupported
@@ -277,24 +272,29 @@ the model and target before export.
 - `deepmd/kk` requires full neighborhoods. Use `deepmd` for bounded
   neighborhoods. Ensemble members must agree on cutoff, graph format,
   edge-vector precision and the presence of long-range interactions.
-  Periodic long-range models require a compact graph.
+  Long-range models require a compact graph for periodic systems or
+  multiple ranks. With a noncompact long-range package, use one rank
+  and select `deepmd` for periodic systems.
 - `dpa4spin/kk` requires the SPIN package and a compact graph
   for every model. Use single-precision DPA4 or compressed DPA4C
   without frame or atom parameters. All cutoffs must agree. Add
   `--compress` only for a [compatible DPA4C spin model](../model/representations/dpa4c.md#check-whether-the-model-can-be-compressed).
 
-For the water example, keep the CPU package and use a separate copy of
-`water/` containing `model.ckpt-2.pt`. Run these commands there to export
-for CUDA and evaluate one frame with `deepmd/kk` on one GPU.
+In the water example directory, export a separate CUDA package. Choose
+unused names for the model, log and dump tag. Keep the same shell for
+the Python comparison so it uses the same GPU.
 
 ```bash
-DEVICE=cuda dp freeze -c model.ckpt-2.pt -o model.pt2
-lmp -k on g 1 -sf kk -in deployment/lammps/in.lammps
+export DEVICE=cuda:0
+dp freeze -c model.ckpt-2.pt -o water-gpu.pt2 &&
+lmp -k on g 1 -sf kk -pk kokkos gpu/aware off \
+    -var style deepmd/kk -var model water-gpu.pt2 -var tag kk \
+    -log kk.log -in deployment/lammps/in.lammps
 ```
 
-Check the log for `deepmd/kk` and the selected device. Repeat the
-[energy and force checks](#check-one-water-frame) using the CUDA package
-in Python and the same LAMMPS options with a fresh dump tag.
+Check the screen output for `pair deepmd/kk` and `to gpu 0`. Repeat the
+[energy and force checks](#check-one-water-frame) with `kk.dump` and
+`DeepPot("water-gpu.pt2")`.
 
 ## compute `deepmd/fparam/dedn`
 

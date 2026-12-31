@@ -14,9 +14,9 @@ boundary conditions. The constraint makes the single charge channel
 neutral in every frame.
 
 ```sh
-dp skills example water
-cd water
-python - <<'PY'
+dp skills example water &&
+cd water &&
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -30,7 +30,7 @@ cfg["model"]["long_range"] = {
 cfg["training"]["enable_compile"] = False
 Path("periodic.json").write_text(json.dumps(cfg, indent=2))
 PY
-dp train periodic.json
+dp train periodic.json &&
 dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
 ```
 

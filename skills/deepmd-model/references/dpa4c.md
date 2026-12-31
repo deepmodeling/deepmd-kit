@@ -51,12 +51,10 @@ the fitting type is `ener`. Both use `float32`. The fitting uses `silu`,
 descriptor name would give 32 channels, a Bessel basis and a fixed
 normalization floor. Set the fitting fields as well when reproducing Nano.
 
-Compare the resolved `type_map`, `descriptor` and `fitting_net` sections
-rather than the whole `model` dictionary—replaying the optional restart
-step in `quickstart/README.md` populates `model.info` (such as
-`observed_type`) from the checkpoint, whereas a fresh explicit run leaves
-`model.info` empty. Then compare total energy, forces and virial on the
-same frame after two seeded CPU updates.
+Compare the resolved `type_map`, `descriptor` and `fitting_net` sections.
+The optional restart can populate `model.info` from the checkpoint.
+Compare total energy, forces and virial on the same frame after two
+seeded CPU updates.
 
 ```bash
 python - <<'PY'

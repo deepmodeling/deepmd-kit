@@ -7,14 +7,14 @@ Use a `.pt2` model compiled for the device that runs Node.js.
 
 Use [Node.js](https://nodejs.org/) with matching headers, npm, Python and a C++ compiler for [node-gyp](https://github.com/nodejs/node-gyp). Run npm commands in the application directory containing your `package.json`.
 
-### Linux release
+### Linux x86-64 CPU release
 
-Choose a DeePMD-kit release with a matching `libdeepmd_c.tar.gz` archive. Installation uses `curl` and `tar`. Download LibTorch once and source its environment in each shell that runs the application.
+Choose a DeePMD-kit release with a matching `libdeepmd_c.tar.gz` archive. Set `DEEPMD_VERSION` to the chosen npm release number. Leaving it unset selects an available 4.x version. Installation uses `curl` and `tar`. Download LibTorch once and source its environment in each shell that runs the application.
 
 ```sh
-npm install --prefix . deepmd-kit@4
-sdk="$(npm root)/deepmd-kit/libdeepmd_c"
-"$sdk/download_libtorch.sh"
+npm install --prefix . "deepmd-kit@${DEEPMD_VERSION:-4}" &&
+sdk="$(npm root)/deepmd-kit/libdeepmd_c" &&
+(cd "$sdk" && ./download_libtorch.sh) &&
 . "$sdk/libtorch_env.sh"
 ```
 

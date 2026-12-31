@@ -20,7 +20,7 @@ collection. Inconsistent references can require separate tasks.
 Start in an empty directory and use the installed template.
 
 ```bash
-dp skills example water
+dp skills example water &&
 cd water
 ```
 

@@ -20,7 +20,9 @@ dp model-devi -m model.ckpt-1.pt model.ckpt-2.pt -s datasets/water/tiny -o error
 ```
 
 Use a DeePMD array system with the same `fparam`, `aparam`, `charge_spin`
-or `spin` data that the models require for prediction. To select a
+or `spin` data that the models require for prediction. Each model can use
+its own default for an omitted condition. Check that all members use the
+same electronic state and temperature. To select a
 specific multi-task head, open each checkpoint with `head` in Python
 or freeze the selected tasks first with `dp skills read deepmd-freeze`.
 The command accepts no task selector.
@@ -30,18 +32,19 @@ component, subtract the mean, square the residuals, average over all
 models and take the square root. For each atom's force, sum the three
 squared Cartesian residuals before averaging and taking the square root.
 
-| Columns, starting at 1 | Interpretation                                                                                                   |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| 1                      | `step` starts at zero per system. `-f 10` labels successive frames 0, 10, 20 and so on, without skipping frames. |
-| 2–4                    | Maximum, minimum and root mean square of the nine virial component deviations in eV/atom                         |
-| 5–7                    | Maximum, minimum and arithmetic mean of the force deviations over real atoms in eV/Å                             |
-| 8                      | Deviation of total energy divided by the real atom count in eV/atom                                              |
-| 9 onward               | With `--atomic`, each atom's force deviation in input order. Ignore zeros at padded slots.                       |
+| Columns, starting at 1 | Interpretation                                                                                                 |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------- |
+| 1                      | `step` starts at zero per system. `-f` takes a positive integer. `-f 10` labels successive frames 0, 10, 20, … |
+| 2–4                    | Maximum, minimum and root mean square of the nine virial component deviations in eV/atom                       |
+| 5–7                    | Maximum, minimum and arithmetic mean of the force deviations over real atoms in eV/Å                           |
+| 8                      | Deviation of total energy divided by the real atom count in eV/atom                                            |
+| 9 onward               | With `--atomic`, each atom's force deviation in input order. Ignore zeros at padded slots.                     |
 
 The second command uses each reference label as the center. It reports
 the RMS error of the individual models about that label. Each system
 needs at least one measured energy, force or virial. Missing labels
-yield `NaN` in the affected columns. The water data have no virial labels.
+yield `NaN` in the affected columns. Missing force labels also give `NaN`
+at padded slots with `--atomic`. The water data have no virial labels.
 
 ```python
 import numpy as np
@@ -51,7 +54,7 @@ errors = np.loadtxt("errors.out", ndmin=2)
 assert spread.shape == (2, 200) and errors.shape == (2, 8)
 assert np.isnan(errors[:, 1:4]).all()
 np.testing.assert_array_equal(spread[:, 0], errors[:, 0])
-np.testing.assert_allclose(spread[:, 4], spread[:, 8:].max(axis=1))
+np.testing.assert_allclose(spread[:, 4], spread[:, 8:].max(axis=1), equal_nan=False)
 frame = spread[:, 4].argmax()
 atom = spread[frame, 8:].argmax()
 print("Step", int(spread[frame, 0]))
@@ -70,7 +73,7 @@ one model, read
 ## Choose an absolute or relative scale
 
 The default absolute values retain their physical units. Relative
-deviations use positive reference levels and are dimensionless.
+deviations use finite positive reference levels and are dimensionless.
 
 - `--relative 0.1` divides each force deviation by the norm of that
   atom's mean force plus 0.1 eV/Å.

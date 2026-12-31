@@ -14,10 +14,10 @@ curve shows which task supplied each update.
 For real tasks, replace each task's data and loss in the generated JSON.
 
 ```bash
-dp skills example water
-cd water
-export DEVICE=cpu
-python - <<'PY'
+dp skills example water &&
+cd water &&
+export DEVICE=cpu &&
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -47,8 +47,8 @@ train.update(numb_steps=4, save_freq=2, seed=10,
 with Path("multitask.json").open("x") as stream:
     json.dump(cfg, stream, indent=2)
 PY
-dp train multitask.json -o multitask.out.json
-dp show multitask/model.ckpt-4.pt model-branch --json
+dp train multitask.json -o multitask.out.json &&
+dp show multitask/model.ckpt-4.pt model-branch --json &&
 cat multitask.out
 ```
 
@@ -94,9 +94,11 @@ references and matching task keys. Inspect the resolved settings in
 - DPA4.5 and DPA4C use full descriptor sharing, level 0. Descriptors
   supporting partial sharing, including DPA-3, also accept a reference
   such as `"environment:1"` for sharing only the type embedding.
-- A supported shared `long_range` entry ties charge-network and kernel
-  parameters. Task conditions and reciprocal grid limits remain local.
-  See `dp skills read deepmd-interactions`.
+- To share charge-network and kernel parameters, put the complete
+  long-range definition in `model.shared_dict.charges` and set
+  `"long_range": "charges"` in each task. Conditions and reciprocal grid
+  limits remain local to each task. See
+  `dp skills read deepmd-interactions references/long-range.md`.
 
 ## Allocate updates
 

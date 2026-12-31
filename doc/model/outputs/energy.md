@@ -140,7 +140,8 @@ For forces that span a wide range, set `relative_f` to a positive force
 scale $\nu$ in eV/Å. The force residual becomes
 $\Delta\mathbf F_i/(\|\mathbf F_i^\ast\|_2+\nu)$, where
 $\mathbf F_i^\ast$ is the reference. The scale limits the weight of
-near-zero forces. This normalization applies to both `f` and `pf`.
+near-zero forces. The `f` and `pf` diagnostics in the training log become
+dimensionless. Use [`dp test`](../../test/test.md) for force errors in eV/Å.
 
 To emphasize selected atoms, set `start_pref_pf` and `limit_pref_pf`
 and provide one nonnegative weight $w_i$ per atom in `atom_pref.npy`.
@@ -212,7 +213,7 @@ The bundled tables supply the following isolated-atom energies in eV.
 
 | Table            | Reference calculation                  | Elements                                  |
 | ---------------- | -------------------------------------- | ----------------------------------------- |
-| `domain_cluster` | Domain_cluster                         | Al, Si, Ni, Cu, Ru, Pd, Ag, Pt, Au        |
+| `domain_cluster` | Method unspecified                     | Al, Si, Ni, Cu, Ru, Pd, Ag, Pt, Au        |
 | `openmd`         | OpenMD, ABACUS PBE plane waves         | H through Bi                              |
 | `mptraj`         | MPtraj, final VASP free energy `TOTEN` | H through Pu except Po, At, Rn, Fr and Ra |
 | `omat24`         | OMat24                                 | H through Pu except Po, At, Rn, Fr and Ra |
@@ -230,9 +231,8 @@ a 30 Å cubic cell, Gamma-point sampling, `nspin=1`, no spin–orbit coupling
 and Gaussian smearing of 0.01 Ry. These references describe non-spin-polarized
 atoms at finite smearing.
 
-La is the only OpenMD reference that missed the density convergence
-target. After 120 iterations its residual was $1.2043\times10^{-7}$ against
-a target of $10^{-8}$. The table uses that final energy.
+The La calculation did not converge. Verify this reference energy before
+fitting systems that contain La.
 
 For a custom reference, supply a dictionary keyed by element symbol, a
 JSON file holding that dictionary, or a list in `type_map` order.

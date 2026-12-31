@@ -22,8 +22,7 @@ parts to reuse before preparing the target input.
 Choose one option. Initialization and fine-tuning start a fresh optimizer
 and schedule. A preset supplies an architecture. Obtain learned weights
 from a trusted training run or publisher. Record the model source, version,
-reference method and intended task. Check `dp --help` for availability of
-registered downloads before relying on any published model name.
+reference method and intended task. Use a local file for the source model.
 
 ## Try a transfer offline
 
@@ -44,13 +43,14 @@ has one task and type order O, H. Check element coverage
 against the training data. Observed types can be declared, collected
 during statistics calculation or restored. Without a record, a bias-based
 estimate can miss an element with zero output bias.
-Keep all target outputs separate from the source.
+Keep all target outputs separate from the source. Choose a fresh directory
+for each transfer.
 
 ```bash
-mkdir finetune
-cp -R quickstart datasets finetune/
-cd finetune
-dp train quickstart/dpa4c.json --finetune ../model.ckpt-2.pt --use-pretrain-script
+mkdir finetune &&
+cp -R quickstart datasets finetune/ &&
+cd finetune &&
+dp train quickstart/dpa4c.json --finetune ../model.ckpt-2.pt --use-pretrain-script &&
 dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 0
 ```
 

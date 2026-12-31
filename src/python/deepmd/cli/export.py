@@ -84,7 +84,8 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--lower-kind",
         default="auto",
         choices=("auto", "nlist", "graph"),
-        help="Keep the model neighborhood with auto (default) or graph. "
+        help="Use auto (default) for compressed multi-block DPA4C on NVIDIA GPUs. "
+        "Choose graph for the standard layout with the same neighborhood. "
         "Use nlist to request bounded neighbors where supported.",
     )
     freeze.add_argument(

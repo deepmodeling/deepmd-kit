@@ -17,10 +17,10 @@ Use a fresh copy of the :doc:`water example <quick_start>` with
 
 .. code-block:: bash
 
-   dp skills example water
-   cd water
-   export DEVICE=cpu
-   dp train quickstart/dpa4.5.json
+   dp skills example water &&
+   cd water &&
+   export DEVICE=cpu &&
+   dp train quickstart/dpa4.5.json &&
    dp show dpa4.5/model.ckpt-2.pt type-map
 
 This short run checks the procedure. For a scientific calculation,
@@ -29,9 +29,9 @@ use a validated teacher that covers the structures of interest.
 Generate labels
 ---------------
 
-Run the following Python code once. It reads the structures from the
-original system and writes new labels under ``student/``. The student
-directory preserves the relative paths in the DPA4C training input.
+Run this code once from ``water/``. It copies the DPA4C training input
+to ``student/quickstart/`` and writes the teacher's predictions to
+``student/datasets/water/tiny/``.
 
 .. code-block:: python
 
@@ -55,8 +55,8 @@ Train and assess the student
 
 .. code-block:: bash
 
-   cd student
-   dp train quickstart/dpa4c.json
+   cd student &&
+   dp train quickstart/dpa4c.json &&
    dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 2
 
 The errors measure agreement with the teacher on the two training frames.

@@ -197,10 +197,10 @@ frozen-descriptor example uses type order H, O and has its own input
 below checks only the O, H transfer.
 
 ```bash
-mkdir replay
-cp -R quickstart datasets replay/
-cd replay
-dp train quickstart/dpa4c.json --restart ../model.ckpt-1.pt
+mkdir replay &&
+cp -R quickstart datasets replay/ &&
+cd replay &&
+dp train quickstart/dpa4c.json --restart ../model.ckpt-1.pt &&
 cat lcurve.out
 ```
 

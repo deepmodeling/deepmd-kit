@@ -18,7 +18,7 @@ Check for two training steps in `dpa4.5.out` and finite energy and force errors 
 
 The water example sets `model.preset` to `dpa4.5-nano-v20261111` and `type_map` to `["O", "H"]`. See the {ref}`preset catalog and override rules <model-presets>` for other architectures and the {download}`shared water model <../../../examples/training/multitask/input.json>` for [multi-task training](../../train/multi-task-training.md). To initialize learned weights, use a [pretrained model](../selection/pretrained.md).
 
-Without a preset, `model.type` equal to `dpa4` selects the DPA4 descriptor and `dpa4_ener` fitting by default. For a property target, choose a `property` fitting and the matching loss, as in the {download}`orbital energy example <../../../examples/properties/bands/input.json>`. A property fit can use the same close-contact geometry as an energy fit. Only the energy fit adds analytical repulsion or supports [long-range latent charges](../interactions/long-range.md).
+Without a preset, provide `model.type_map`, set `model.type` to `dpa4` and include both `descriptor` and `fitting_net` in `model`. Empty objects (`{}`) select the default `dpa4` descriptor and `dpa4_ener` fitting. For a property target, choose a `property` fitting and the matching loss, as in the {download}`orbital energy example <../../../examples/properties/bands/input.json>`. A property fit can use the same close-contact geometry as an energy fit. Only the energy fit adds analytical repulsion or supports [long-range latent charges](../interactions/long-range.md).
 
 ### Frame state and energy reference
 

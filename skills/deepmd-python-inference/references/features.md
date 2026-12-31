@@ -84,9 +84,10 @@ with DeepPot("model.ckpt-2.pt") as model:
 print(descriptor.shape, atomic.shape, structural.shape)
 ```
 
-Use `model.eval_descriptor(coords, cells, types)` or
-`model.eval_fitting_last_layer(coords, cells, types)` to request one
-array. These default to `native` precision. The combined call and
+To request one array, replace the call inside the `with` block with
+`descriptor = model.eval_descriptor(coords, cells, types)` or
+`atomic = model.eval_fitting_last_layer(coords, cells, types)` and print
+only that array's shape. Both methods default to `native` precision. The combined call and
 `dp embed` default to `fp32`. Set `dtype` in Python or `--dtype` on the
 command line to `native`, `fp32` or `fp64` for the output arrays. Converting
 the output cannot recover precision lost in the network. Compare identical

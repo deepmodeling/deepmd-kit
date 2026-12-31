@@ -73,9 +73,9 @@ distinct environments for DPA4C calibration. Each distance occurs with two diffe
 Preserve all four records.
 
 ```sh
-dp skills example water
-cd water
-python - <<'PY'
+dp skills example water &&
+cd water &&
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -112,7 +112,7 @@ cfg["loss"] = {
 cfg["training"]["training_data"]["systems"] = ["fit"]
 Path("spin.json").write_text(json.dumps(cfg, indent=2))
 PY
-dp train spin.json
+dp train spin.json &&
 dp test -m model.ckpt-2.pt -s check -n 1 -d result
 ```
 

@@ -24,8 +24,11 @@ Kokkos or a wheel without the plugin, build from source.
 Start at the DeePMD-kit repository root. Set `deepmd_root` to the
 [native SDK prefix](install-from-source.md#install-deepmd-kits-c-interface).
 For plugin mode, an [installed C library](install-from-c-library.md)
-also works. Use Python for the build and select the same compiler, MPI
-and C++ ABI as the LAMMPS executable.
+also works. Match the compiler, MPI implementation and C++ ABI of the
+LAMMPS executable. Both build modes need Python 3.13 or later to generate
+the citation header. To select an interpreter, pass
+`-DPython_EXECUTABLE=/path/to/python3.13` to CMake when configuring the
+project that builds the pair styles.
 
 Use LAMMPS 30 September 2026 Update 2 (`stable_30Sep2026_update2`).
 Use C++17 for the host or C++20 with Kokkos. Build the plugin against
@@ -122,11 +125,11 @@ For a traditional Make build, stage the package from the SDK build
 directory, then enable `EXTRA-FIX` before `USER-DEEPMD`.
 
 ```bash
-cmake --build build/sdk --target lammps
-cp -R build/sdk/USER-DEEPMD "$lammps_root/src/"
-cd "$lammps_root/src"
-make yes-extra-fix
-make yes-user-deepmd
+cmake --build build/sdk --target lammps &&
+cp -R build/sdk/USER-DEEPMD "$lammps_root/src/" &&
+cd "$lammps_root/src" &&
+make yes-extra-fix &&
+make yes-user-deepmd &&
 make mpi -j4
 ```
 

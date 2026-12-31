@@ -47,7 +47,9 @@ write_dump all custom initial.dump id type x y z fx fy fz modify sort id format 
   through `type_map.raw` or a verified ordering. Give `pair_coeff` one
   model element name per **LAMMPS type** in increasing order. If type 1
   is H, put H first in `pair_coeff`, masses and dump labels. Omitting
-  element names assumes model index `i-1` for LAMMPS type `i`.
+  element names assumes model index `i-1` for LAMMPS type `i`. The
+  `deepmd` style warns and ignores types beyond every model's map.
+  Use `NULL` for types handled exclusively by another potential.
 - `pair_style` loads the compiled model. `run 0` evaluates it without
   advancing time. `thermo_style` selects the totals, and `thermo_modify`
   keeps total energy unnormalized with sufficient digits. `write_dump`
@@ -107,8 +109,9 @@ pair_coeff * * O H
 Set the condition once for the whole run and compare with a Python
 evaluation at the same state, e.g. `charge_spin=np.array([[1, 2]])`.
 See `dp skills read deepmd-python-inference references/model-artifacts.md`.
-Omission can select a stored default such as the neutral singlet `0 1`.
-Omit this option for an unconditioned model.
+Omit `charge_spin` for unconditioned models or fixed tables, even if the
+value matches the stored state. Each ensemble member uses its own default
+when a condition is absent. Verify that all members describe the same state.
 
 For magnetic models, use the SPIN package and `atom_style spin`.
 Select `deepspin` for virtual atoms or `dpa4spin` with `units metal` for
@@ -120,6 +123,8 @@ For other model parameters, use the dimensions, order and units used in
 training. Choose one source per parameter. For instance, if the scalar
 frame input is instantaneous temperature in K, define `compute bath all temp`
 before `pair_style deepmd temperature.pt2 fparam_from_compute bath`.
+
+<!-- parameter-sources -->
 
 Let `P` and `Q` be the frame and atomic widths returned by
 `model.get_dim_fparam()` and `model.get_dim_aparam()` in Python.
@@ -134,17 +139,21 @@ Let `P` and `Q` be the frame and atomic widths returned by
 | `aparam_from_fix ID`         | Per-atom vector or array as for `aparam_from_compute`, for host `dpa4spin`                               |
 | `ttm ID`                     | Electronic temperature from a replicated `fix ttm` grid in a TTM-enabled build                           |
 
+With `ttm` and `Q=1`, atoms in the fix group receive their grid cell's
+temperature. Other atoms receive zero. Supply any required frame
+parameters separately. With `Q=0` and `P=1`, the frame input is the mean
+over nonzero cells, or zero if there are none. Other widths cannot use
+`ttm`. Grid values pass through unchanged. Check training units.
+
+<!-- /parameter-sources -->
+
+For example, if a model expects `k_B T` in eV, use `fparam 0.25852028`
+for a fixed 3000 K.
+
 Minimization does not support compute-derived parameters. Supply
 constants if the values are known. Fix outputs must be available when
 forces are evaluated. A per-atom fix must supply values at every such
 step.
-
-With `ttm` and `Q=1`, atoms in the fix group receive their grid cell's
-temperature. Other atoms receive zero. With `Q=0` and `P=1`, the frame
-input is the mean over nonzero cells, or zero if there are none. The
-pair style passes grid values through unchanged. Check training units.
-For example, if a model expects `k_B T` in eV, use `fparam 0.25852028`
-for a fixed 3000 K.
 
 ## Monitor disagreement during dynamics
 

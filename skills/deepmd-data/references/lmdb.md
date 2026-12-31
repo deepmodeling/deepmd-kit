@@ -82,6 +82,7 @@ for suffix, shape in [("e", (4, 2)), ("f", (8, 6))]:
     a = np.loadtxt(f"molecules/check.{suffix}.out")
     b = np.loadtxt(f"molecules/db.{suffix}.out")
     assert a.shape == b.shape == shape
+    assert np.isfinite(a).all() and np.isfinite(b).all()
     np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-6)
     print(suffix, a.shape, "max difference", np.abs(a - b).max())
 PY
@@ -119,11 +120,11 @@ A positive integer `batch_size` draws that many frames of a common atom count, s
 
 For a variable-size database, `dp test` groups frames by atom count. `-n 0` tests all groups in full. A positive limit applies to each group. Match reference identities within groups before comparing detail rows to another layout.
 
-For custom `auto_prob` blocks, use nonoverlapping ranges of system indices in the original database order. Give every nonempty block positive weight. Check the retained frames after filtering.
+For custom `auto_prob` blocks, put the database in its own group. Record one system index per frame in `frame_system_ids` in the metadata. If omitted, all frames belong to one system. Choose nonoverlapping ranges of original system indices, then give each nonempty block positive weight after filtering.
 
 ## Optional label index
 
-For ordinary training you can omit `label_availability`. This optional metadata index groups frames by their available labels. When resuming a version 1 sampling record, the reader may scan the database to recover these groups if the index is missing. For example, if all three records have energy and only the first and last have forces, the corresponding metadata entry is
+For ordinary training you can omit `label_availability`. The index groups frames by available labels, which can change the number of batches per epoch. Keep the index consistent across restarts. When resuming a version 1 sampling record, the reader may scan the database to recover these groups if the index is missing. For example, if all three records have energy and only the first and last have forces, the corresponding metadata entry is
 
 ```python
 meta["label_availability"] = {

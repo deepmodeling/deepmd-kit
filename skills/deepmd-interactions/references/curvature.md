@@ -92,9 +92,9 @@ three-by-three blocks of the Hessian have one longitudinal and two
 transverse curvatures. The off-diagonal blocks carry their negatives.
 
 ```sh
-dp skills example water
-cd water
-python - <<'PY'
+dp skills example water &&
+cd water &&
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -134,7 +134,7 @@ cfg["loss"]["hvp"] = {"method": "exact", "num_probes": 2}
 cfg["training"].update(save_ckpt="projected/model.ckpt", disp_file="projected.out")
 Path("projected.json").write_text(json.dumps(cfg, indent=2))
 PY
-dp train full.json
+dp train full.json &&
 dp train projected.json -o projected.out.json
 ```
 

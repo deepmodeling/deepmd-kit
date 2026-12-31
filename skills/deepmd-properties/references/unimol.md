@@ -10,19 +10,34 @@ memory grows quadratically with molecule size.
 ## Create a small LMDB and train
 
 Run the preparation block in `dp skills read deepmd-properties` first.
-Use an installation of `dpdata` supporting the `deepmd/npy` and `lmdb`
-formats. The conversion below reads just the molecular geometry and
-elements. Use a fresh destination.
+The two frames have the same element order. Write their elements and
+coordinates to a fresh `clean.lmdb`. Omit cells for isolated molecules.
+For the record format, see `dp skills read deepmd-data references/lmdb.md`.
 
 ```bash
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
-import dpdata
+import lmdb
+import msgpack
+import numpy as np
 
-system = dpdata.System("molecule", fmt="deepmd/npy")
-assert system.nopbc and system.get_nframes() == 2
-dpdata.MultiSystems(system).to("lmdb", "clean.lmdb")
+def encode(a: np.ndarray) -> dict:
+    return {"type": a.dtype.str, "shape": list(a.shape), "data": a.tobytes()}
+
+root = Path("molecule")
+types = np.loadtxt(root / "type.raw", dtype=np.int64)
+xyz = np.load(root / "set.000/coord.npy")
+assert (root / "nopbc").is_file() and xyz.shape == (2, 3 * len(types))
+meta = {"nframes": len(xyz), "frame_nlocs": [len(types)] * len(xyz),
+        "type_map": (root / "type_map.raw").read_text().split()}
+Path("clean.lmdb").mkdir()
+with lmdb.open("clean.lmdb") as env, env.begin(write=True) as txn:
+    for i, row in enumerate(xyz):
+        frame = {"atom_types": encode(types), "coords": encode(row.reshape(-1, 3))}
+        txn.put(f"{i:012d}".encode(), msgpack.packb(frame, use_bin_type=True))
+    txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+
 config = json.loads(Path("base.json").read_text())
 config["model"] = {
     "type_map": ["O", "H", "[MASK]"],
@@ -39,7 +54,7 @@ config["loss"] = {"type": "unimol", "mask_prob": 0.5}
 config["training"]["training_data"]["systems"] = ["clean.lmdb"]
 Path("unimol.json").write_text(json.dumps(config, indent=2))
 PY
-dp train unimol.json
+dp train unimol.json &&
 cat lcurve.out
 ```
 

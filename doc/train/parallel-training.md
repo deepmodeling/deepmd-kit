@@ -7,8 +7,8 @@ Use `torchrun` from the same environment as `dp`. Each process, called a rank, r
 Start in an empty directory. The [water example](training.md) can check the launcher and checkpoint files with two CPU processes.
 
 ```bash
-dp skills example water
-cd water
+dp skills example water &&
+cd water &&
 DEVICE=cpu torchrun --standalone --nproc-per-node=2 --no-python dp train quickstart/dpa4c.json
 ```
 

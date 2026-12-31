@@ -66,6 +66,10 @@ with your filenames and the intended `DEVICE`.
   and requests the standard layout.
   The `nlist` option imposes neighbor limits where supported and can
   change predictions. DPA4, DPA4.5 and DPA4C require full neighborhoods.
+- Freezing a periodic latent-charge model selects particle-mesh Ewald
+  (PME) even without compression. If training used a direct reciprocal
+  sum, check mesh convergence with the same frames. See
+  `dp skills read deepmd-interactions references/long-range.md`.
 - Keep the defaults for multi-rank MPI. Use `--single-rank` only for a
   package that will run on one rank. Verify the export at the intended
   rank count before dynamics.

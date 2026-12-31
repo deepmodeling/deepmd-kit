@@ -12,7 +12,7 @@ dp model-devi -m model.ckpt-1.pt model.ckpt-2.pt -s datasets/water/tiny -o sprea
 
 Use `-m` to list energy models with the same type map. For a multi-task checkpoint, [export each selected task](../freeze/freeze.md) first. Use a fresh output filename for each comparison because the command appends results.
 
-Use a NumPy or HDF5 [system](../data/system.md) with the same [input fields](../inference/python.md#supply-model-conditions) for every model. Supply any required frame parameters, atomic parameters, charge and multiplicity, or magnetic moments. For spin models, the force columns describe spatial forces only.
+Use a NumPy or HDF5 [system](../data/system.md) with the same [input fields](../inference/python.md#supply-model-conditions) for every model. Supply any required frame parameters, atomic parameters, charge and multiplicity, or magnetic moments. When a condition is absent, each model can use its own default. Check that the defaults agree or the deviation may include a change of electronic state or temperature. For spin models, the force columns describe spatial forces only.
 
 The example produces two data rows in `spread.out`. The first eight columns have fixed meanings. With `--atomic`, another 192 columns give force deviations in atom order.
 
@@ -23,7 +23,7 @@ The example produces two data rows in `spread.out`. The first eight columns have
 | 5–7    | `max_devi_f`, `min_devi_f`, `avg_devi_f` | Maximum, minimum and arithmetic mean over real atoms' force deviations in eV/Å       |
 | 8      | `devi_e`                                 | Deviation of the total energy divided by the real atom count, in eV per atom         |
 
-Set `--frequency` to the number of simulation steps between stored frames. It changes the step labels only. Padding has type `-1` and contributes neither to the atom count nor to the statistics. Its optional force columns contain zeros. Frames with no real atoms have undefined statistics (`NaN`).
+Set `--frequency` to the positive integer number of simulation steps between stored frames. It changes the step labels only. Padding has type `-1` and contributes neither to the atom count nor to the statistics. Its optional force columns contain zeros except with `--real_error` and missing force labels, when all force columns contain `NaN`. Frames with no real atoms have undefined statistics (`NaN`).
 
 In Python, reuse the arrays from [predicting one frame](../inference/python.md#predict-one-periodic-frame). The result has the same columns.
 
@@ -57,7 +57,7 @@ The average over models uses the ensemble size as the denominator. The force nor
 
 ## Relative model deviation
 
-For a trajectory spanning a wide range of forces, choose positive reference levels in the same units as the absolute quantities {cite:p}`Zeng_EnergyFuels_2021_v35_p762`. The normalized deviations are dimensionless.
+For a trajectory spanning a wide range of forces, choose finite positive reference levels in the same units as the absolute quantities {cite:p}`Zeng_EnergyFuels_2021_v35_p762`. The normalized deviations are dimensionless.
 
 - `--relative` supplies the force level $l_F$ in eV/Å. Divide each $d_{F,i}$ by $\|\langle\mathbf F_i\rangle\|_2 + l_F$, including the optional atom columns.
 - `--relative_v` supplies the virial level $l_V$ in eV per atom. Divide all nine $d_{V,\alpha\beta}$ in one frame by the same denominator $\|\langle\Xi/N\rangle\|_\mathrm{F} + l_V$. The Frobenius norm uses all nine components.

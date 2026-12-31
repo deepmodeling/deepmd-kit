@@ -165,8 +165,8 @@ have their own directory.
 
 ```bash
 python -m pip install ./extension
-dp skills example water
-cd water
+dp skills example water &&
+cd water &&
 cp quickstart/dpa4c_explicit.json bounded.json
 ```
 
@@ -224,10 +224,10 @@ when selected, so generating the schema alone does not exercise discovery.
 
 ```bash
 root="$PWD"
-work=$(mktemp -d)
-cd "$work"
-dp doc-train-input --out-type json_schema > train.schema.json
-suite="$root/tests/python/models/descriptors/dpa4c/test_training.py"
+work=$(mktemp -d) &&
+cd "$work" &&
+dp doc-train-input --out-type json_schema > train.schema.json &&
+suite="$root/tests/python/models/descriptors/dpa4c/test_training.py" &&
 python -m pytest -q -rs \
     "${suite}::test_numpy_pytorch_parity_and_parameter_gradients" \
     "$root/tests/python/models/test_plugin.py"
@@ -246,3 +246,22 @@ python -m pytest -q -rs \
   and required derivatives before timing. Match weights, graph, precision
   and requests. Separate compilation from steady execution and report
   variation across runs and peak memory.
+
+### Verify tabulated embeddings
+
+For descriptors that support [compression](../freeze/compress.md), compare
+the embedding values and their first two derivatives before and after
+tabulation. Test at knots and between them.
+
+For each output component $y$ of the scalar embedding network, tabulation records a quintic polynomial on each interval $[x_l,x_{l+1})$. With $t=x-x_l$ and $h=x_{l+1}-x_l$, the polynomial is
+
+```math
+p_l(t) = y(x_l) + y'(x_l)t + \tfrac12 y''(x_l)t^2
+       + a_3 t^3 + a_4 t^4 + a_5 t^5.
+```
+
+The remaining three coefficients solve $p_l(h)=y(x_{l+1})$, $p_l'(h)=y'(x_{l+1})$ and $p_l''(h)=y''(x_{l+1})$. Adjacent polynomials therefore match in value, slope and curvature. Between knots the interpolation is approximate.
+
+A fused implementation can combine interpolation with the next matrix product. For [SE-A](../model/representations/se-e2-a.md), the product $\mathcal G^\mathsf{T}\mathcal R$ is a sum of outer products of the embedding and environment rows. Accumulating a row as soon as it is evaluated avoids storing the entire embedding matrix. The performance benefit depends on the actual inference program and hardware.
+
+This explanation is adapted from Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

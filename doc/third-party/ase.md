@@ -180,6 +180,9 @@ to the training data.
 | `atoms.info["fparam"]`      | One vector per frame               | `[1.0, 2.0]` for two parameters                   |
 | `atoms.info["aparam"]`      | One row per atom                   | `np.full((len(atoms), 1), 0.1)` for one parameter |
 
+For fixed charge tables, omit `atoms.info["charge_spin"]` and use the
+stored state. Even an explicit matching value is unsupported.
+
 ASE keeps `info` unchanged when selecting or reordering atoms. For
 `subset = atoms[indices]`, set
 `subset.info["aparam"] = np.asarray(atoms.info["aparam"])[indices]`

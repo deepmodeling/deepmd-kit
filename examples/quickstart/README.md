@@ -13,7 +13,7 @@ subdirectory. The example runs offline.
 <!-- water-get -->
 
 ```bash
-dp skills example water
+dp skills example water &&
 cd water
 ```
 
@@ -22,15 +22,13 @@ cd water
 Alternatively, use a writable copy of `examples/` from a source checkout.
 Keep the directory containing `quickstart/`, `datasets/` and `deployment/`
 as your working directory. If you have already trained the model there,
-skip to [Resume from step 1](#resume-from-step-1).
+skip to [Check the checkpoint](#check-the-checkpoint).
 
 ## Train the potential
 
 The `dpa4c-nano-v20261111` preset uses single-precision weights and includes
 all neighbors within the cutoff. Training computes model statistics
-without a preliminary neighbor survey. On supported GPUs,
-`training.enable_amp` controls automatic mixed precision. It is off by
-default.
+without a preliminary neighbor survey.
 
 `datasets/water/tiny/` contains the first two periodic frames from
 `examples/datasets/water/train/0/set.000` with coordinates wrapped into
@@ -96,12 +94,13 @@ expect the following approximate root mean square errors (RMSE).
 ## Export and check the first frame
 
 Keep `model.ckpt-2.pt` for further training. Freezing a CPU package
-requires a C++ compiler and can take several minutes.
+requires a C++ compiler and can take several minutes. If you already
+exported this checkpoint to `model.pt2`, skip `dp freeze`.
 
 <!-- water-freeze -->
 
 ```bash
-dp freeze -c model.ckpt-2.pt -o model.pt2
+dp freeze -c model.ckpt-2.pt -o model.pt2 &&
 dp test -m model.pt2 -s datasets/water/tiny -n 1
 ```
 
@@ -161,8 +160,9 @@ tolerances = {"energy": 1e-4, "force": 1e-5, "virial": 1e-4}
 for name, actual, expected in zip(
     tolerances, (energy, force, virial), reference, strict=True
 ):
+    assert np.isfinite(actual).all() and np.isfinite(expected).all(), name
     np.testing.assert_allclose(
-        actual, expected, rtol=0, atol=tolerances[name], equal_nan=False, err_msg=name
+        actual, expected, rtol=0, atol=tolerances[name], err_msg=name
     )
     print(name, np.max(np.abs(actual - expected)))
 ```

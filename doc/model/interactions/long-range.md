@@ -35,7 +35,7 @@ Choose the {ref}`kernel <model[standard]/long_range[latent_charge]/kernel>` to m
 - Latent Ewald summation (`les`) uses $K(r)=\operatorname{erf}(\alpha r)/r$. The positive inverse width `alpha` is in Å⁻¹. The kernel tends to $2\alpha/\sqrt{\pi}$ at contact and to $1/r$ at large distances.
 - A sum of Gaussians (`sog`) uses $K(r)=\sum_m a_m\exp[-r^2/(2\sigma_m^2)]$. Widths $\sigma_m$ are positive in Å. Amplitudes $a_m$ are in Å⁻¹ and may have either sign.
 
-If you set `width`, supply `amplitude` as one shared value or one value per width. Otherwise the model generates `n_gaussian` widths starting at `base_width` with a common ratio `width_ratio` of $b>1$. For generated widths you can supply `amplitude` or use the default $a_m=\sqrt{2/\pi}\ln(b)/\sigma_m$. The initial kernel then approximates $1/r$ up to a nearly constant offset, from a few times `base_width` to a fraction of the widest Gaussian.
+If you set `width`, supply `amplitude` as one shared value or one value per width. Otherwise the model generates `n_gaussian` widths starting at `base_width` with a common ratio `width_ratio` of $b>1$. For generated widths you can supply `amplitude` or use the default $a_m=\sqrt{2/\pi}\ln(b)/\sigma_m$. With the default amplitudes the initial kernel approximates $1/r$ up to a nearly constant offset, from a few times `base_width` to a fraction of the widest Gaussian.
 
 ### Total charge
 
@@ -72,7 +72,7 @@ Choose {ref}`k_grid_mode <model[standard]/long_range[latent_charge]/k_grid_mode>
 
 | Mode     | Calculation and checks                                                                                                                                                                                                                             |
 | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pme`    | The default smooth particle-mesh Ewald calculation spreads charges on a mesh with B-splines of order `pme_order`, at least 2. A positive `pme_spacing` sets the maximum spacing in Å. Check convergence by reducing the spacing.                   |
+| `pme`    | The default smooth particle-mesh Ewald calculation spreads charges on a mesh with B-splines of order `pme_order`, at least 2. The maximum spacing defaults to $0.75\pi/k_{\max}$ in Å. A positive `pme_spacing` overrides this estimate.           |
 | `ragged` | Enumerate reciprocal vectors within the cutoff for each frame. This provides a direct reference for a mesh convergence check.                                                                                                                      |
 | `fixed`  | Share an integer grid across the batch. The training statistics set the bounds unless `k_grid_bounds` gives three nonnegative integers, at least one positive. A warning indicates a cell needs vectors outside the grid and its sum is truncated. |
 

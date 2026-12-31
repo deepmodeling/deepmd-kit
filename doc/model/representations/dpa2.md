@@ -59,4 +59,4 @@ The neighborhood depends on the model.
 
 ## Model compression
 
-To prepare the example for compression, set `repinit.tebd_input_mode` to `strip` before training. This separates type and radial embeddings so the type contribution can be precomputed and the radial function tabulated. Keep `repinit.resnet_dt` false. Check [which programs use the tables](../../freeze/compress.md#choose-a-compatible-model) before timing inference.
+To prepare the example for compression, set `repinit.tebd_input_mode` to `strip` before training. This separates type and radial embeddings so the type contribution can be precomputed and the radial function tabulated. Keep `repinit.resnet_dt` false. [Compressed archives](../../freeze/compress.md#choose-a-compatible-model) store RepInit tables for conversion. The exported program evaluates the original networks.

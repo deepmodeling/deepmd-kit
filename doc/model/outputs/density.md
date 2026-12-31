@@ -36,9 +36,8 @@ The loss averages squared errors over the included points in each frame,
 then averages the frame means. A point with no neighbors still counts.
 Excluded points and frames with no included points do not.
 
-The weights `start_pref_d` and `limit_pref_d` control this term. If either
-is nonzero, provide `density.npy` in every training and validation system.
-Set both weights to zero to disable density supervision.
+Provide `density.npy` in every training and validation system. Set at
+least one of `start_pref_d` and `limit_pref_d` to a positive value.
 
 The loss imposes no positivity or integrated electron count constraint.
 To check the total electron count, integrate the predicted values using

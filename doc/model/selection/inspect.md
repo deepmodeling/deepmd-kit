@@ -22,8 +22,7 @@ For example, after [training the two water tasks](../../train/multi-task-trainin
 dp show multitask/model.ckpt-4.pt type-map size observed-type --task Water2 --json
 ```
 
-The JSON result has `multitask` set to `true`. The selected definition appears under `tasks.water_2` because the keys use stored names.
-`RANDOM` is a [fine-tuning](../../train/finetuning.md) choice for a fresh fitting network.
+The JSON result has `multitask` set to `true`. The requested attributes appear under `tasks.water_2`, the stored task name for the alias `Water2`.
 
 ## Interpret the attributes
 

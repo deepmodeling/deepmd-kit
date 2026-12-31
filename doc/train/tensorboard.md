@@ -41,7 +41,7 @@ With `save_best` enabled, training retains up to `max_best_ckpt` files with the 
 
 On restart, point `validating.save_best_dir` to the directory containing the selected files. The checkpoint records the most recent ranking that saved a file. Changing the validation paths or metric starts a separate ranking when the first file is saved under the new settings. For energy ranking, this also applies to changes in the use of atomic coefficients or the contributing types. Use a fresh path for changed validation data.
 
-For example, switching from force to energy and back continues the force ranking if no energy checkpoint was saved. This includes intervals with `save_best` disabled or no full validation step. If an energy checkpoint was saved, returning to force starts a fresh ranking and keeps both earlier sets of files.
+Keep `loss.symm_virial` unchanged when resuming a recorded full-validation run. Start a separate run to change this convention.
 
 With [EMA](training-advanced.md#keep-checkpoints) enabled, set `validating.ema_full_validation` to `true` to rank averaged weights independently. The default log is `val_ema.log` and the selected files use the `best_ema.ckpt` prefix.
 

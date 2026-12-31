@@ -19,7 +19,7 @@ A full checkpoint restores the model and optimizer and resumes the learning-rate
 
 ### Continue the sampling sequence
 
-Keep the dataset contents and paths, HDF5 groups, batching, sampling rules, seed and number of processes unchanged. The next batch follows the last consumed batch when the checkpoint contains the sampling state. Replacing data in place can change the samples even if the paths match.
+Keep the data, paths, HDF5 groups, batching, sampling rules, seed and number of processes unchanged. With saved sampling state, training resumes after the last consumed batch. DeePMD checks the recorded settings, including task probabilities, `min_pair_dist`, array copy counts and LMDB frame groups. Older checkpoints may omit some of these settings. Keep the original files even if the paths and groups match. The checks cannot detect every change to coordinates or labels.
 
 - If you intentionally move data or change sampling rules, set {ref}`reset_data_progress <training/reset_data_progress>` to `true`. This restarts data and task sampling for every task while retaining training progress. Remove the setting for subsequent restarts.
 - Changing the number of processes starts fresh sampling streams. The same applies to checkpoints without saved data positions. Batches may repeat.
@@ -36,7 +36,7 @@ For an exponential moving average (EMA) of the parameters, set `training.enable_
 
 ## Choose batches
 
-Set {ref}`training_data.systems <training/training_data/systems>` to a [system](../data/system.md), a parent directory or a list of paths. Directory discovery can find NPY, HDF5 and LMDB data. Check the expanded list at startup before assigning per-system settings.
+Set {ref}`training_data.systems <training/training_data/systems>` to a [system](../data/system.md), a parent directory or a list of paths. Directory searches find NumPy systems and LMDB directories. List each HDF5 file or group explicitly. Use `file.hdf5#/train` to exclude other groups in that file. Check the expanded list at startup before assigning per-system settings.
 
 Choose {ref}`batch_size <training/training_data/batch_size>` for each process. Let $n$ be the number of atoms in a frame. Use a positive integer $N$ for the frame count or atom budget.
 
@@ -51,7 +51,7 @@ Choose {ref}`batch_size <training/training_data/batch_size>` for each process. L
 
 For `"mixed:N"`, the same system can be drawn more than once. If $N>1$, all systems with positive probability must have the same boundary conditions. The [mixed-type storage rules](../data/system.md#mixed-type) apply independently of batching.
 
-For `"mix:N"`, a model that accepts concatenated frames counts only real atoms against the budget. A model requiring equal frame widths counts the padded size, the number of frames times the largest atom count in the batch. Padding contributes no labels. An atom budget alone cannot bound memory for systems with very different neighbor counts.
+For `"mix:N"`, concatenated batches count the sum of the stored frame widths (`frame_nlocs`), including existing `-1` padding. Rectangular batches count the number of frames times the largest stored width in the batch. Padding contributes no labels. An atom budget alone cannot bound memory for systems with very different neighbor counts.
 
 Set `training.numb_steps` for a fixed step budget. For a budget in epochs, use `training.numb_epoch` for a single model or [`training.num_epoch_dict`](multi-task-training.md#allocate-the-training-steps) with `model_dict`, even for one named task. Epoch counts can be fractional. Random sampling can revisit a frame before it visits every other frame.
 
@@ -59,11 +59,11 @@ Set `training.numb_steps` for a fixed step budget. For a budget in epochs, use `
 
 The data summary gives the batch count `n_bch` and system probability `prob`. A [training group](#combine-collections) is chosen once per batch. Within a NumPy or HDF5 group, the system is chosen once per batch or, for `"mixed:N"`, once per frame.
 
-- `auto_prob: "prob_sys_size"` allocates draws in proportion to batch counts. To assign 60% to the first two systems and 40% to the third, use `"prob_sys_size;0:2:0.6;2:3:0.4"`. The ending indices are exclusive.
+- `auto_prob: "prob_sys_size"` allocates draws in proportion to batch counts. To assign 60% to the first two systems and 40% to the third, use `"prob_sys_size;0:2:0.6;2:3:0.4"`. Indices follow the expansion order after `filter:N`. The ending indices are exclusive.
 - `auto_prob: "prob_uniform"` balances the expected number of sampled frames per retained system. Systems yielding 1 and 10 frames per batch receive batch probabilities of $10/11$ and $1/11$. Actual shares can change if a geometry filter rejects frames.
 - {ref}`sys_probs <training/training_data/sys_probs>` sets explicit system probabilities. When selecting by batch, equal probabilities can give unequal frame counts.
 
-For LMDB, uniform sampling includes the nonempty internal systems. A pass over $M$ such systems containing $N$ retained frames draws $\lceil N/M \rceil$ frames per system before distributed padding. Smaller systems may repeat frames. Larger systems may supply a different subset each pass.
+In an LMDB database, `frame_system_ids` identifies the original system of each frame. Without this field the entire database is one system. The default `prob_sys_size` uses retained frame counts. Uniform sampling includes the nonempty internal systems. A pass over $M$ such systems containing $N$ retained frames draws $\lceil N/M \rceil$ frames per system before distributed padding. Smaller systems may repeat frames. Larger systems may supply a different subset each pass.
 
 ### Combine collections
 
@@ -88,7 +88,7 @@ Run `dp train quickstart/dpa4c.json` from the example root. Each batch comes fro
 
 Assigned probabilities must sum to one if every group specifies `prob`. Groups without `prob` divide the remainder in proportion to their batch counts.
 
-A single LMDB can use block weights for its internal system indices. Use nonoverlapping index ranges and positive weights for nonempty blocks. In a group with several sources including LMDB, use `prob_sys_size` or `prob_uniform` and omit `sys_probs`. Give an LMDB its own group to assign a separate weight or use its internal indices.
+A single LMDB can use block weights for its internal system indices. Use nonoverlapping index ranges and positive weights for nonempty blocks. Omit `sys_probs` in any group containing LMDB. With multiple sources in such a group, use `prob_sys_size` or `prob_uniform`. Give an LMDB its own group to assign a separate weight or use its internal indices.
 
 ### Reuse data statistics
 

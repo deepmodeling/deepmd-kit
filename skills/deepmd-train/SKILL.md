@@ -20,12 +20,13 @@ metadata:
 
 ## Train DPA4C Nano on water
 
-In a writable directory without a `water/` entry, extract the two periodic
-frames and the offline instructions.
+If you already trained the water model, stay in `water/` and proceed to
+**Check the checkpoint and export** below. Otherwise, start in a writable
+directory without a `water/` entry and extract the two periodic frames.
 
 ```bash
-dp skills example water
-cd water
+dp skills example water &&
+cd water &&
 cat quickstart/README.md
 ```
 
@@ -39,14 +40,10 @@ preliminary neighbor scan.
 
 ### Resume from step 1
 
-If you have already run the two water steps in `water/`, stay in that
-directory and go directly to **Resume from step 1** in
-`quickstart/README.md` to repeat the second update, or skip to
-**Check the checkpoint** below. Save copies of `model.ckpt-2.pt`,
-`out.json` and `lcurve.out` first if you need to keep the uninterrupted
-results, since replay replaces `model.ckpt-2.pt` and `out.json` and
-appends to `lcurve.out`. Confirm the log loads step 1 and the two step 2
-rows agree.
+To repeat the second update, follow **Resume from step 1** in
+`quickstart/README.md`. Save `model.ckpt-2.pt`, `out.json` and `lcurve.out`
+first if you need the original results. Replay replaces the checkpoint
+and input and appends to the curve. Check that the two step 2 rows agree.
 
 ### Check the checkpoint and export
 
@@ -58,9 +55,10 @@ dp show model.ckpt-2.pt descriptor fitting-net type-map --json
 ```
 
 Expect `dpa4c`, element order O, H and `float32` for both networks.
-Compare the first-frame energy and force errors with the table in
-**Check the checkpoint**. The curve measures the batch before the
-update. The test evaluates the saved weights on a training frame.
+In **Check the checkpoint** in `quickstart/README.md`, run `dp test`
+and compare its first-frame energy and force errors with the table.
+The learning curve measures the batch before the update. The test
+evaluates the saved weights on a training frame.
 Assess accuracy on independent systems.
 
 For CPU deployment, follow **Export and check the first frame**.

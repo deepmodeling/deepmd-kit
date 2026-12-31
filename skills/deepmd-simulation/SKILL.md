@@ -36,8 +36,8 @@ directory and follow “Train the potential”, “Check the checkpoint”
 and “Export and check the first frame” in the printed guide.
 
 ```sh
-dp skills example water
-cd water
+dp skills example water &&
+cd water &&
 cat quickstart/README.md
 ```
 

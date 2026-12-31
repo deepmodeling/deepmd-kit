@@ -38,9 +38,10 @@ bond length occupy three distinct 10⁻⁶ Å intervals. This run therefore
 keeps the initial thresholds.
 
 In the `zbl` example, all separations in the two training frames and the
-first validation frame exceed 0.8 Å. Use the
-[0.65 Å O–H force check](../../doc/model/interactions/pairtab.md#interpolation-with-a-short-range-pairwise-potential)
-to exercise the switch. Repeat at 0.4 Å, where only the table contributes
+first validation frame exceed 0.8 Å. To exercise the switch, compare
+the O–H force at 0.65 Å with a central energy difference as shown in
+the [pair potential guide](https://docs.deepmodeling.com/projects/deepmd/en/latest/model/interactions/pairtab.html#interpolation-with-a-short-range-pairwise-potential).
+Repeat at 0.4 Å, where only the table contributes
 to the force. The hydrogen force along the bond should equal the negative
 slope of the O–H table, about 314.70 eV/Å.
 
@@ -53,11 +54,9 @@ tables give distance in Å followed by O–O, O–H and H–H energies in eV.
 These tables illustrate the input format. Use independently validated
 pair energies for simulation. The D3 table uses a coarse 0.1 Å grid.
 You can generate D3 data with
-[simple-dftd3](https://github.com/dftd3/simple-dftd3). The water
-labels omit dispersion, so fitting the sum to these labels makes the
-network compensate for the table. To add dispersion during a simulation,
-train the learned model without the pair table on the uncorrected labels.
-Apply the correction once in LAMMPS, for example with the
+[simple-dftd3](https://github.com/dftd3/simple-dftd3). Check how the
+reference labels were generated. If they exclude D3, train on those labels
+without the table and add D3 once in LAMMPS, for example with the
 [dispersion/d3 pair style](https://docs.lammps.org/pair_dispersion_d3.html).
 
 ## Merge experts for one task

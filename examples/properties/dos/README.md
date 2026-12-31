@@ -13,6 +13,9 @@ dp test -m dos/model.ckpt-2.pt -s datasets/silicon -n 1 -a -d dos/check
 
 <!-- /dos -->
 
+The spectral units and energy grid are unspecified. Compare these
+spectra by bin index only.
+
 The model sums the 32 atomic spectra at each of 250 energy bins. The
 reference spectra do not satisfy this sum exactly. For example, in the
 first frame at bin 75 (counting from 1), the atomic labels sum to 10.0187

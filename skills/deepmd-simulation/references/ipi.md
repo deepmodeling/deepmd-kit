@@ -28,8 +28,8 @@ head -n 5 deployment/ipi/conf.xyz
 i-pi deployment/ipi/input.xml
 ```
 
-Wait until the server creates the `deepmd-water` Unix socket, then run
-the client in the second terminal.
+Wait until the server creates the Unix socket `/tmp/ipi_deepmd-water`,
+then run the client in the second terminal.
 
 ```sh
 dp_ipi deployment/ipi/water.json
@@ -55,18 +55,19 @@ forces. Virials use Hartree. The client performs the conversions.
 Start with copies of the supplied XML, XYZ and JSON. Resolve paths from
 each process's working directory. Keep all keys in the JSON.
 
-| Key                | Value to supply                                                                                                                               |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `graph_file`       | A `.pt2` energy model compiled for the client device, usable with coordinates, types and cell alone                                           |
-| `coord_file`       | XYZ with a positive integer atom count alone on line 1, a comment on line 2, then one `name x y z` row per atom in server order               |
-| `atom_type`        | Map each XYZ name to its zero-based model index, e.g. `{"O": 0, "H": 1}` for `["O", "H"]`                                                     |
-| `use_unix`, `host` | For a local socket use `true` and the XML `<address>`. Choose a distinct name for each concurrent simulation.                                 |
-| `port`             | JSON integer. Use 0 for a Unix socket. For TCP use the XML port (1–65535), `mode="inet"`, `use_unix` false and the server hostname as `host`. |
-| `verbose`          | Set to `true` to trace requests and the client energy in eV.                                                                                  |
+| Key                | Value to supply                                                                                                                                    |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `graph_file`       | A `.pt2` energy model compiled for the client device, usable with coordinates, types and cell alone                                                |
+| `coord_file`       | XYZ with a positive integer atom count alone on line 1, a comment on line 2, then one `name x y z` row per atom in server order                    |
+| `atom_type`        | Map each XYZ name to its zero-based model index, e.g. `{"O": 0, "H": 1}` for `["O", "H"]`                                                          |
+| `use_unix`, `host` | For a local socket use `true` and the XML `<address>`. Choose a distinct name for each concurrent simulation.                                      |
+| `port`             | Required integer, ignored for Unix sockets. For TCP use the XML port (1–65535), `mode="inet"`, `use_unix` false and the server hostname as `host`. |
+| `verbose`          | Set to `true` to trace requests and the client energy in eV.                                                                                       |
 
 The XYZ reader also accepts six or nine fields after the name. The
 client uses the names from this file. The server sends the positions
-and cell for each force request. The client checks atom counts and type
+and cell for each force request. The client always evaluates a periodic
+cell. It checks atom counts and type
 index ranges, but an incorrect permutation of names can still assign
 forces to the wrong elements. If the server waits indefinitely, inspect
 the client error, socket name and mode, then check the model and paths.

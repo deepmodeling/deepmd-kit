@@ -16,10 +16,9 @@ combine it with a full-neighborhood descriptor such as DPA4 or DPA4C.
 
 ## Run the molecular example
 
-Install [dpdata](../../data/dpdata.md) with support for the `deepmd/npy/mixed`
-and `lmdb` formats. Use a fresh copy of the source `examples/` directory,
-including `datasets/qm9/bands`. From `examples/`, prepare the data once
-and train the two-layer model.
+In a fresh copy of the source `examples/` directory, keep
+`datasets/qm9/bands` in place. Prepare the two splits once and train
+the two-layer model.
 
 ```{include} ../../../examples/training/unimol/README.md
 ---

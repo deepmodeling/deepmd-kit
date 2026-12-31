@@ -30,10 +30,12 @@ dp show multitask/model.ckpt-4.pt model-branch --json
 dp test -m multitask/model.ckpt-4.pt --task water_2 -s datasets/water/validation -n 1
 ```
 
-To resume training, use a checkpoint containing the optimizer and
-training state. Portable weights and frozen programs alone cannot restore
-a training run. An export that includes model records can support
-fine-tuning when the required weights are present.
+To [resume training](../train/training-advanced.md#resume-training),
+use the target input and a checkpoint containing the optimizer and step.
+Reproducing the next update also depends on the
+[sampling and random state](../train/training-advanced.md#continue-the-sampling-sequence).
+For weights alone, start a [separate run](../train/finetuning.md).
+An export with restorable weights can support fine-tuning.
 
 ## Reproduce an earlier prediction
 
@@ -46,7 +48,8 @@ In bounded [DPA-1](../model/representations/dpa1.md#neighbor-selection),
 DPA-2's `repinit` and `se_e3_tebd`, vacant neighbor slots can carry the
 type of the first atom in each frame. When normalization gives a vacancy
 a nonzero contribution, changing the first atom's type can change the
-prediction. This affects `concat` and `strip` without smoothing.
+prediction. This affects `concat` regardless of smoothing, and `strip`
+when smoothing is off.
 
 For a bounded [hybrid descriptor](../model/representations/hybrid.md)
 with different cutoffs, include a pair whose distance lies between the
@@ -54,9 +57,9 @@ two cutoffs. A `pt_expt` model selects neighbors up to the largest cutoff.
 A neighbor beyond one component's cutoff can still occupy a slot. Its
 type can affect the prediction when the normalized slot contributes.
 New bounded hybrids treat that slot as vacant for the shorter-range
-component and save this rule with the weights. If a development build
-left the rule unspecified, DeePMD-kit uses the `pt_expt` convention.
-Compare predictions with the original build before reusing those weights.
+component and save this rule with the weights. When the checkpoint omits
+this rule, DeePMD-kit uses the `pt_expt` convention. Check predictions
+against the original run before reusing those weights.
 
 For a portable `.dp` or YAML model, keep the saved neighborhood settings
 with the weights. If the file does not specify a neighborhood, models

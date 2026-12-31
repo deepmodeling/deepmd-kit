@@ -40,6 +40,11 @@ application initializes its thread pool.
 Adjust the budget for the stage that exceeds available memory. Each
 budget applies to a single process. A single frame must still fit.
 
+To choose the process-wide CUDA allocator policy, set `PYTORCH_ALLOC_CONF`
+before importing PyTorch or DeePMD-kit. Outside recognized MPI launches,
+DeePMD-kit sets `PYTORCH_ALLOC_CONF=expandable_segments:True` if both
+`PYTORCH_ALLOC_CONF` and `PYTORCH_CUDA_ALLOC_CONF` are unset.
+
 :::{envvar} DP_INFER_BATCH_SIZE
 
 Set the initial inference budget in atoms, equal to the number of frames
@@ -66,8 +71,11 @@ Hessian entries. For a system of `N` atoms the full Hessian contributes
 
 Set the maximum number of frames per neighbor-statistics calculation.
 Use a positive integer, default `8`. Smaller batches reduce temporary
-distance storage. All frames still contribute and each `set.*` directory
-must fit in host memory. The training batch size is independent.
+distance storage. This limit changes neither the training batch size
+nor the frames selected for statistics. Each LMDB source contributes
+a fixed sample of up to 2,000 retained frames. Reported extrema may
+miss unusually dense structures or short contacts. Check those frames
+separately.
 :::
 
 :::{envvar} DP_LMDB_NUM_WORKERS

@@ -158,9 +158,10 @@ alone cannot confirm replay.
   `deepmd/kk/host` cannot run this device path. On other execution spaces
   use the ordinary pair style with a compatible model runtime.
 - For `deepmd/kk` ensembles, match cutoff, graph layout, edge precision and
-  presence of long-range terms. Periodic long-range models need the compact
-  canonical graph, recorded as `lower_input_kind=dpa_canonical`. Use
-  `deepmd` when this condition fails.
+  presence of long-range terms. For periodic or multi-rank long-range
+  runs, `deepmd/kk` needs a compact graph (`lower_input_kind=dpa_canonical`).
+  Other long-range packages require one MPI rank, with `deepmd` for
+  periodic systems.
 - For `dpa4spin/kk` build LAMMPS with SPIN and KOKKOS. Use compact
   canonical exports with matching cutoffs. Use single-precision
   DPA4 or compressed DPA4C without frame or atom parameters. See

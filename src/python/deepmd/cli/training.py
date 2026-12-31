@@ -75,6 +75,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "Train a model and save checkpoints, or resume a run.",
         example=(
             "dp train quickstart/dpa4c.json\n"
+            "Optional restart replaces model.ckpt-2.pt and out.json and appends to lcurve.out.\n"
             "dp train quickstart/dpa4c.json --restart model.ckpt-1.pt\n"
             "For training and restart instructions, run 'dp skills read deepmd-train'."
         ),
@@ -154,7 +155,8 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--bias-value",
         type=float,
         nargs="+",
-        help="Set one energy bias in eV per element, in type-map order.",
+        help="Set final energy biases in eV in type-map order. These values "
+        "replace the stored biases even in change mode.",
     )
     bias.add_argument(
         "-n",

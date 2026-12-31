@@ -36,13 +36,15 @@ integrator, timestep and neighbor settings. Include the first neighbor
 rebuild. Replace the step-zero test with the following commands.
 
 ```lammps
+thermo_style custom step temp pe nbuild
 thermo 1
 dump check all custom 1 replay.dump id x y z vx vy vz fx fy fz
 dump_modify check sort id format float %.17g
 run 10
 ```
 
-Compare velocities and forces by step and atom ID. If the same spike
+Extend the run until `nbuild` increases. Compare velocities and forces
+by step and atom ID just before and after the rebuild. If the same spike
 appears in both runs, check the timestep and the
 [accuracy of the model](precision.md) on the first suspect configurations.
 Large errors on short contacts can indicate that the training set lacks

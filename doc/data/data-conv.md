@@ -92,8 +92,9 @@ end-before: <!-- /lmdb -->
 
 Encode records using MessagePack. Store a metadata mapping at
 `b"__metadata__"` with the number of committed frames in `nframes`. Include
-`type_map` for the element names and `frame_nlocs` for the atom count of
-each frame. Use zero-based frame keys encoded as bytes. The default
+`type_map` for the ordered element names. Store `len(atom_types)` for
+each frame in `frame_nlocs`, including any `-1` padding. Use zero-based
+frame keys encoded as bytes. The default
 `frame_idx_fmt` is `"012d"`, so the first key is `b"000000000000"`.
 
 For each frame, store `atom_types` with shape `(N,)`, `coords` with shape
@@ -102,8 +103,8 @@ For each frame, store `atom_types` with shape `(N,)`, `coords` with shape
 and isolated systems.
 
 The water example includes a scalar `energies` and an `(N, 3)` array of `forces`.
-Each array is a mapping with `type` (the NumPy dtype name), `shape`
-(the list of dimensions) and `data` (the raw bytes in C order).
+For each numeric array `a`, store `a.dtype.str` as `type` to preserve byte
+order, `list(a.shape)` as `shape` and `a.tobytes(order="C")` as `data`.
 Use the same [units](system.md#inputs-and-labels) as in NumPy files.
 
 ### Record missing labels
@@ -139,6 +140,19 @@ order. Use the smallest width of 1, 2, 4 or 8 bytes that can represent
 signature, `frame_ids` is optional. For zero frames, use empty signatures
 and an empty byte string.
 
-A read-only filter can keep the original keys and index. When writing a
-filtered or merged database, number the frames consecutively from zero,
-update `nframes` and `frame_nlocs`, and rebuild or omit `label_availability`.
+The index can change how frames are grouped into training batches and
+the number of updates per epoch. A read-only filter can keep the original
+keys and index.
+
+### Filter or merge records
+
+Merge only sources with matching element names, type order and boundary
+conditions. Frames with missing or all-zero cells are nonperiodic.
+A partially readable source can skip a missing frame key with a warning.
+A malformed frame aborts the merge.
+
+When writing a filtered or merged database, number the frames consecutively
+from zero. Rebuild `nframes`, `frame_nlocs` and any `frame_system_ids` in
+output order. Give each source system a distinct ID for
+[per-system sampling](../train/training-advanced.md#control-how-often-a-system-contributes).
+Rebuild or omit `label_availability`.

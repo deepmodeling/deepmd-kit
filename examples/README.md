@@ -12,7 +12,7 @@ With DeePMD-kit installed, start in a writable directory without a
 `water/` subdirectory to get the offline example.
 
 ```sh
-dp skills example water
+dp skills example water &&
 cd water
 ```
 

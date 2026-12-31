@@ -88,15 +88,17 @@ frame count and a list gives one count per expanded system. Start with
 1 for large frames. For systems with different numbers of atoms, choose
 an atom budget. These examples use 512 atoms.
 
-| Setting        | Effect                                                                                                                  |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `"auto:512"`   | Round the frame count up to reach at least 512 atoms in a full batch. Plain `"auto"` uses 32.                           |
-| `"max:512"`    | Round down to stay within 512, allowing one larger frame alone.                                                         |
-| `"filter:512"` | Apply the upper bound and exclude larger systems or individual oversized LMDB frames. Check the retained data.          |
-| `"mix:512"`    | Pack variable-size LMDB frames, counting padding when rectangular batches are required. One larger frame can run alone. |
+| Setting        | Effect                                                                                                         |
+| -------------- | -------------------------------------------------------------------------------------------------------------- |
+| `"auto:512"`   | Round the frame count up to reach at least 512 atoms in a full batch. Plain `"auto"` uses 32.                  |
+| `"max:512"`    | Round down to stay within 512, allowing one larger frame alone.                                                |
+| `"filter:512"` | Apply the upper bound and exclude larger systems or individual oversized LMDB frames. Check the retained data. |
+| `"mix:512"`    | Pack LMDB frames by stored width, including padding. For rectangular batches, count each at the largest width. |
 
+A single frame larger than the `mix` budget forms its own batch.
 Check `n_bch` and `prob` in the startup summary. The default `auto_prob`
-of `"prob_sys_size"` draws in proportion to batch counts.
+of `"prob_sys_size"` uses batch counts for NumPy or HDF5 systems and
+retained frame counts for systems within a single LMDB database.
 `"prob_uniform"` balances expected sampled frame counts per system,
 accounting for unequal batch sizes. Equal batch probabilities can yield
 unequal numbers of frames.

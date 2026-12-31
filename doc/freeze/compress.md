@@ -37,7 +37,13 @@ For portable files, use `.dp`, `.yaml` or `.yml` for both input and output. This
 
 DPA4C tabulates its radial functions from zero to the cutoff. The `--step` value gives the uniform spacing in Å. The default is 0.01 Å. No training data are needed.
 
-Some descriptors use the minimum neighbor distance in the training data to bound the embedding input. If the model lacks this statistic, pass the training configuration to `-t` and keep the training data accessible. For a multi-task run, use a single-task configuration with the data and type map of the exported task.
+Some descriptors use the minimum neighbor distance in the training data to bound the embedding input. If a checkpoint lacks this statistic, run `dp freeze` without `--compress` first. Then supply the training configuration to `dp compress` with the data accessible.
+
+```sh
+dp compress -i model.pt2 -o compressed.pt2 -t input.json
+```
+
+For a multi-task run, use a single-task configuration with the data and type map of the exported task.
 
 For a `.pte` or `.pt2` source, combine `--recompute-min-nbor-dist` with `-t` to measure the distance again. Models with analytically bounded inputs do not need this measurement.
 
@@ -50,17 +56,5 @@ For smooth edition descriptors, `--step` sets the base spacing $s$ in the scalar
 
 For angular inputs the coarse grid extends both ends of the fine range. Outside the table, smooth edition models extrapolate along the tangent at the nearest endpoint. The `--frequency` option records a value in the table metadata without enabling periodic range checks. Consult the [command reference](../cli.rst) for compression options.
 
-## How interpolation works
-
-For each output component $y$ of the scalar embedding network, tabulation records a quintic polynomial on each interval $[x_l,x_{l+1})$. With $t=x-x_l$ and $h=x_{l+1}-x_l$, the polynomial is
-
-```math
-p_l(t) = y(x_l) + y'(x_l)t + \tfrac12 y''(x_l)t^2
-       + a_3 t^3 + a_4 t^4 + a_5 t^5.
-```
-
-The remaining three coefficients solve $p_l(h)=y(x_{l+1})$, $p_l'(h)=y'(x_{l+1})$ and $p_l''(h)=y''(x_{l+1})$. Adjacent polynomials therefore match in value, slope and curvature. Between knots the interpolation is approximate.
-
-A fused implementation can combine interpolation with the next matrix product. For [SE-A](../model/representations/se-e2-a.md), the product $\mathcal G^\mathsf{T}\mathcal R$ is a sum of outer products of the embedding and environment rows. Accumulating a row as soon as it is evaluated avoids storing the entire embedding matrix. The performance benefit depends on the actual inference program and hardware.
-
-This explanation is adapted from Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+For the interpolation conditions and derivative checks, see
+[verify tabulated embeddings](../development/create-a-model.md#verify-tabulated-embeddings).

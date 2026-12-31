@@ -187,7 +187,7 @@ with DeepPot("water-gpu.pt2", device=device) as model:
         torch.cuda.synchronize(device)
 
 for event in trace.events():
-    if "dpa4c" in event.name.lower():
+    if "dpa4c" in event.name.lower() or "latent_charge_sum" in event.name:
         print(event.device_type, event.device_index, event.name)
 ```
 
@@ -195,7 +195,7 @@ For Nano, look for `deepmd::dpa4c_canonical_compress_energy_force` and
 CUDA events such as `deepmd_dpa4c::forward_kernel` and
 `deepmd_dpa4c::edge_backward_kernel` on the selected device. A CPU operator
 event can record a host launch. Only device events confirm GPU execution.
-Names vary by build. The `dpa4c` filter is specific to this example.
+Names vary by build. The event filter is specific to DPA4C.
 Remove it for other models. For long-range DPA4C look for
 `deepmd::dpa4c_canonical_compress_long_range_energy_force` or a separate
 `deepmd::latent_charge_sum` and the associated CUDA events. If CUDA

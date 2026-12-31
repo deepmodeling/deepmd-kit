@@ -16,7 +16,7 @@ For `["O", "H"]` the columns are distance, O–O, O–H and H–H.
 Use strictly increasing distances on a uniform grid.
 With $n$ rows and step $h=(r_{\max}-r_{\min})/(n-1)$, every distance at zero-based index $k$ must be within $0.01h$ of $r_{\min}+kh$.
 Start the grid below the smallest separation you expect. The spline has zero slope at the first knot.
-Keep sampled separations within the table and compare repulsive forces near its lower end with the original potential.
+Values below the first knot can be discontinuous. Compare repulsive forces near the lower end with the original potential.
 Supply a smooth decay of energy and force at the cutoff.
 If the table ends before the cutoff, the model pads it with zeros when every energy in the last row is zero. Otherwise it extrapolates toward zero.
 Check the resulting energy and force near the cutoff.
@@ -90,7 +90,7 @@ From `examples/`, run `dp train training/pairtab/input.json -o pairtab.out.json`
 The `pairtab` component uses its own `tab_file`, `rcut` and mixed `sel`.
 Here the table acts out to 10 Å while the learned term has a shorter cutoff.
 
-The supplied water labels omit dispersion. This short example checks that the two terms run together. Training their sum against these labels makes the learned term compensate for the table.
-For a physical fit, either include the desired interaction in the total labels or fit the uncorrected labels without the table and add the correction once during simulation.
+This short example checks that the two terms run together. Check whether the reference labels include the desired dispersion correction.
+If they exclude D3, train on the uncorrected labels without the table and add D3 once during simulation.
 
 The interpolation description adapts Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

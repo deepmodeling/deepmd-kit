@@ -10,7 +10,8 @@ the export. These two frames are too few to train a potential for
 molecular dynamics.
 
 If you already trained the model from the project homepage, stay in
-``water/`` and :ref:`resume from step 1 <water-restart>`.
+``water/`` and :ref:`check the first frame <water-rmse>`. To repeat the
+second update, :ref:`resume from step 1 <water-restart>` first.
 
 Prepare the water system
 ------------------------

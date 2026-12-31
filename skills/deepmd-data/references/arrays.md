@@ -63,12 +63,14 @@ sets = sorted(root.glob("set.*"))
 assert sets
 for block in sets:
     xyz = np.load(block / "coord.npy")
-    cell = np.load(block / "box.npy").reshape(-1, 3, 3)
-    energy = np.load(block / "energy.npy").reshape(-1)
+    cell = np.load(block / "box.npy")
+    energy = np.load(block / "energy.npy")
     force = np.load(block / "force.npy")
     n = len(xyz)
     assert n and xyz.shape == force.shape == (n, 3 * len(types))
-    assert len(cell) == len(energy) == n
+    assert cell.shape == (n, 9) and energy.shape in {(n,), (n, 1)}
+    cell = cell.reshape(n, 3, 3)
+    energy = energy.reshape(n)
     assert all(np.isfinite(a).all() for a in (xyz, cell, energy, force))
     assert np.all(np.abs(np.linalg.det(cell)) > 0)
     print(block, n, "frames", len(types), "atoms")

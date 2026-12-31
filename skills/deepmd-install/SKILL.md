@@ -12,9 +12,9 @@ container or batch job, repeat the checks inside the image or allocation.
 
 ## Choose the installation
 
-Use Python 3.13 or later with compatible dependency wheels. Source
-builds support PyTorch 2.13.x and 2.14.x. A compiled wheel requires the
-PyTorch patch release it was built with. The standard installation
+Use Python 3.13 for the published wheels. A compiled wheel requires the
+PyTorch patch release it was built with. Source builds support Python
+3.13 or later with PyTorch 2.13.x or 2.14.x. The standard installation
 includes PyTorch and the neighbor search packages for your platform.
 
 The examples use Python 3.13. In a POSIX shell, start in an empty
@@ -79,9 +79,9 @@ and across operations, respectively.
 
 ```bash
 export DEVICE=cpu
-dp skills example water
-cd water
-dp train quickstart/dpa4c.json
+dp skills example water &&
+cd water &&
+dp train quickstart/dpa4c.json &&
 dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
 ```
 

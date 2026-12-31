@@ -81,20 +81,23 @@ see `dp skills read deepmd-model references/dpa4c.md`.
 
 For multiple blocks use `--lower-kind auto` and `.pt2`. The compact CUDA
 path requires an eligible descriptor and no atom or pair exclusions.
-Use a shared scalar `fitting_net` with
+For a fused energy network, use a shared scalar `fitting_net` with
 `float32` weights, at least one hidden layer and `resnet_dt` false. Use
 the same `tanh` or `silu` activation in all hidden layers and make each
 hidden width divisible by four. Avoid width-doubling residuals,
 including from the input to the first hidden layer. Frame or atomic
-parameters, active experts or a remaining case embedding prevent this path.
+parameters, active experts or a remaining case embedding prevent fusion.
 
 For a latent-charge long-range term, the compact path also requires LES
 or SOG with at most 32 Gaussians, spline order at most 12 and no frame
 or atomic parameters in `long_range.charge_net`.
 
-- One block without bridging can use a separate
-  charge network with up to eight channels. The energy `fitting_net`
-  still has to meet the requirements above.
+- With one spin-free block and no bridge, the energy and charge
+  networks can run separately from the descriptor. This requires
+  the corresponding CUDA operators. The charge network can have up
+  to eight channels. A separate energy network can use `float64`.
+  It cannot require frame or atom parameters, an additional vacuum
+  descriptor or active experts.
 - With a bridge or multiple blocks, use one charge
   channel. The charge network must meet the same fused network
   requirements as `fitting_net`.

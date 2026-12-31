@@ -34,9 +34,10 @@ def _system_fields() -> list[Argument]:
         "- ``mixed:N`` draws N NumPy or HDF5 frames. Each frame draws its own "
         "system, so a system can appear more than once. For N above 1, all "
         "systems with positive probability must have the same boundary conditions.\n"
-        "- ``mix:N`` combines LMDB frames of different sizes. The atom budget counts "
-        "real atoms for concatenated frames and includes padding for rectangular "
-        "batches. A frame larger than N forms its own batch."
+        "- ``mix:N`` combines LMDB frames of different sizes. Concatenated batches "
+        "count stored atom slots, including existing padding. Rectangular batches "
+        "count frames times the largest stored width. A frame larger than N "
+        "forms its own batch."
     )
     doc_auto_prob_style = (
         "Choose a system for each batch, or for each frame with ``mixed:N``. "

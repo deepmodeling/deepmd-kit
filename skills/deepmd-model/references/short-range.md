@@ -140,6 +140,7 @@ xyz = np.zeros((3, 2, 3))
 xyz[:, 1, 0] = [0.65 - h, 0.65, 0.65 + h]
 with DeepPot("switch/model.ckpt-2.pt") as model:
     energy, force, _ = model.eval(xyz, None, np.array([0, 1]))
+assert np.isfinite(energy).all() and np.isfinite(force).all()
 fd = (energy[0, 0] - energy[2, 0]) / (2 * h)
 np.testing.assert_allclose(force[1, 1, 0], fd, rtol=1e-6, atol=1e-6)
 PY

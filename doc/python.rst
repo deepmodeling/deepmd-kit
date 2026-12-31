@@ -7,7 +7,9 @@ from its recorded output type. Use :class:`~deepmd.infer.DeepPot` directly
 for an energy model. Check the element order with
 :meth:`~deepmd.infer.DeepEval.get_type_map` before passing type indices.
 Use :meth:`~deepmd.infer.DeepEval.predict` for named outputs or
-:meth:`~deepmd.infer.DeepPot.eval` for an ordered tuple.
+:meth:`~deepmd.infer.DeepPot.eval` for an ordered tuple. With
+:ref:`portable NumPy weights <portable-weights>`,
+unavailable forces and virials in the tuple are ``NaN``.
 
 Predictions and features
 ------------------------
@@ -57,6 +59,8 @@ the model definition and arrays from a ``.dp`` file.
 .. autofunction:: deepmd.execution.checkpoint.load_model_state
 
 .. autofunction:: deepmd.execution.checkpoint.select_checkpoint_head
+
+.. autofunction:: deepmd.export.checkpoint.export_checkpoint
 
 .. autofunction:: deepmd.dpmodel.serialization.load_dp_model
 

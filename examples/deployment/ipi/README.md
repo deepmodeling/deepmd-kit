@@ -17,8 +17,10 @@ i-pi deployment/ipi/input.xml
 
 <!-- /ipi-server -->
 
-When i-PI creates the `deepmd-water` Unix socket, start the driver in
-a second terminal with the same working directory and environment.
+The XML address and JSON `host` are both `deepmd-water`. The driver
+requires an integer `port` but ignores its value for Unix sockets.
+When i-PI creates `/tmp/ipi_deepmd-water`, start the driver in a second
+terminal with the same working directory and environment.
 
 <!-- ipi-driver -->
 

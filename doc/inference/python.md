@@ -88,7 +88,9 @@ Use `DeepPopulation` for [atomic electron populations](../model/outputs/populati
 
 ## Request a named output
 
-Use `model.predict(coord, cell, atype, output="energy")` to return a dictionary containing just `energy` with shape `(B, 1)`. This skips force and virial differentiation on a training checkpoint. An exported program retains the computation selected at freeze time. With `output` omitted, `predict` returns the available named quantities.
+Use `model.predict(coord, cell, atype, output="energy")` to return a dictionary containing just `energy` with shape `(B, 1)`. This skips force and virial differentiation on a training checkpoint. An exported program retains the computation selected at freeze time. For an ordinary energy model the default outputs are `energy`, `force` and `virial`. Inspect `model.available_outputs` and pass `output` to request additional fields.
+
+(portable-weights)=
 
 ## Portable weights
 

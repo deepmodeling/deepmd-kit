@@ -218,6 +218,10 @@ on the model device before computing neighbors or starting dynamics.
 | Atomic parameters                  | `batch.aparam`, one row per atom, or shared `default_aparam`                                                                                                   |
 | Native magnetic moments            | `batch.magnetic_moments` with shape `(N, 3)` in μB. Select active `magnetic_forces` in eV/μB with `magnetic_mask`.                                             |
 
+For fixed charge tables, use the stored state. Omit `batch.charge`,
+`batch.spin` and `default_charge_spin` even when their values match.
+See `dp skills read deepmd-python-inference references/model-artifacts.md`.
+
 On GPU, update atomic numbers, charge or multiplicity with PyTorch
 in-place operations. After an external write, replace the tensor so
 the wrapper reads the new values.
@@ -227,9 +231,18 @@ Match training widths and units. Override parameter field names with
 weights, call `model.compute_embeddings(batch)` after building neighbors.
 Read `batch.node_embeddings` and their per-system sums in `batch.graph_embeddings`.
 
+<!-- nvalchemi-d3 -->
+
 Add D3 dispersion only when absent from the targets. Configure
 `nvalchemi.models.dftd3.DFTD3ModelWrapper` with damping parameters for the
 reference functional and its cutoff. For offline use pass a local parameter
-table as `param_file` with `auto_download=False`. Form
-`potential = model + d3.to(model.device)` and pass
-`potential.make_neighbor_hooks()` to the integrator to cover both cutoffs.
+table as `param_file` with `auto_download=False`.
+
+For variable-cell simulations, set `compute_stress=True` on the DeePMD
+wrapper and call `d3.model_config.active_outputs.add("stress")` before
+combining the potentials. Form `potential = model + d3.to(model.device)`
+and pass `potential.make_neighbor_hooks()` to the integrator to cover both
+cutoffs. At fixed positions and cell, check that the combined energy,
+forces and requested stress equal the sums of the two contributions.
+
+<!-- /nvalchemi-d3 -->
