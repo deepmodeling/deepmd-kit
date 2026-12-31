@@ -28,11 +28,10 @@ from deepmd.dpmodel.stats.output import (
     compute_stats_do_not_distinguish_types,
     compute_stats_from_atomic,
     compute_stats_from_redu,
-    reduce_model_predictions,
     resolve_stat_exclusions,
     retained_type_mask,
     sampled_fit_rmse,
-    sampled_redu_stats,
+    sampled_frame_equations,
 )
 from deepmd.dpmodel.stats.samples import (
     StatSample,
@@ -78,14 +77,13 @@ def collect_observed_types(sampled: list[dict], type_map: list[str]) -> list[str
     return sort_element_type(observed_types)
 
 
-def _compute_model_predict(
+def _predict_samples(
     sampled: list[dict],
     keys: list[str],
     model_forward: Callable,
-) -> tuple[dict[str, list[np.ndarray]], list[np.ndarray]]:
-    """Collect atomic predictions and their model masks."""
-    model_mask = []
-    model_predict = {kk: [] for kk in keys}
+) -> list[dict[str, np.ndarray]]:
+    """Keep each system's atomic predictions with its site mask."""
+    predictions = []
     for system in sampled:
         coord = to_numpy_array(system["coord"])
         atype = to_numpy_array(system["atype"])
@@ -106,10 +104,10 @@ def _compute_model_predict(
             charge_spin=charge_spin,
             spin=spin,
         )
-        model_mask.append(to_numpy_array(sample_predict.get("mask", atype >= 0)))
-        for kk in keys:
-            model_predict[kk].append(sample_predict[kk])
-    return model_predict, model_mask
+        row = {key: sample_predict[key] for key in keys}
+        row["mask"] = sample_predict["mask"] if "mask" in sample_predict else atype >= 0
+        predictions.append(row)
+    return predictions
 
 
 def _output_samples(
@@ -157,9 +155,14 @@ def _fit_settings(
     distinguish_types: bool,
     intensive: bool,
     rcond: float | None,
+    weighted: bool,
 ) -> dict[str, np.ndarray]:
     """Identify a fit without sampling data or inspecting unrelated task labels."""
     sources = [] if labels is None else [key in labels, "atom_" + key in labels]
+    if weighted:
+        # The signed energy fit consumes a third column in addition to the
+        # frame and site label declarations.
+        sources.append(True)
     threshold = (
         rcond if distinguish_types and (labels is None or key in labels) else None
     )
@@ -200,8 +203,10 @@ def compute_output_stats(
         Sample rows or a callable that loads them. A sampler with declared
         labels restricts cache lookup and fitting to the requested outputs
         with a declared frame or atomic label. An empty declaration skips
-        output statistics. Without a declaration, fitting uses the union of
-        label columns across the sampled systems.
+        output statistics. Declaring ``atom_ener_coeff`` weights both the
+        frame energy and its per-type offsets. Without a declaration,
+        fitting uses the union of label columns across the sampled systems
+        and the ordinary frame sum.
     ntypes
         Number of atom types.
     keys
@@ -239,6 +244,11 @@ def compute_output_stats(
     if not keys:
         return {}, {}
 
+    weighted_key = (
+        "energy"
+        if labels is not None and {"energy", "atom_ener_coeff"} <= labels
+        else None
+    )
     assigned_bias = {
         key: make_preset_out_bias(ntypes, preset_bias[key])
         if preset_bias is not None and key in preset_bias
@@ -261,6 +271,7 @@ def compute_output_stats(
                 stats_distinguish_types,
                 intensive,
                 rcond,
+                key == weighted_key,
             )
             for key in keys
         }
@@ -277,24 +288,21 @@ def compute_output_stats(
             if any(key in row or "atom_" + key in row for row in sampled)
         ]
     sampled, atomic_rows, frame_rows = _output_samples(sampled, keys, labels)
-    model_pred = None
-    reduced_pred = None
-    if model_forward is not None:
-        model_pred, model_mask = _compute_model_predict(sampled, keys, model_forward)
-        reduced_pred = reduce_model_predictions(
-            model_pred, model_mask, frame_rows, sampled, retained, intensive
-        )
-
+    model_pred = (
+        _predict_samples(sampled, keys, model_forward)
+        if model_forward is not None
+        else None
+    )
     bias, std = _compute_output_stats_global(
         sampled,
-        keys,
         frame_rows,
         assigned_bias,
         retained,
         rcond=rcond,
         distinguish_types=stats_distinguish_types,
         intensive=intensive,
-        model_pred=reduced_pred,
+        weighted_key=weighted_key,
+        model_pred=model_pred,
     )
     _apply_atomic_stats(
         sampled, atomic_rows, model_pred, assigned_bias, retained, bias, std
@@ -307,7 +315,6 @@ def compute_output_stats(
 
 def _compute_output_stats_global(
     sampled: list[dict],
-    keys: list[str],
     frame_rows: dict[str, list[int]],
     assigned_bias: dict[str, np.ndarray | None],
     retained: np.ndarray,
@@ -315,26 +322,28 @@ def _compute_output_stats_global(
     rcond: float | None,
     distinguish_types: bool,
     intensive: bool,
-    model_pred: dict[str, np.ndarray] | None,
+    weighted_key: str | None,
+    model_pred: list[dict[str, np.ndarray]] | None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Fit outputs with frame observations and retain a scale for each type."""
-    counts, labels = sampled_redu_stats(
-        sampled,
-        keys,
-        frame_rows,
-        None if retained.all() else retained,
-        model_pred,
-    )
     bias = {}
     std = {}
-    for key, values in labels.items():
-        atoms = counts[key]
-        if len(atoms) == 0:
+    for key, rows in frame_rows.items():
+        design, values, sizes = sampled_frame_equations(
+            sampled,
+            key,
+            rows,
+            retained,
+            model_pred,
+            weighted=key == weighted_key,
+            intensive=intensive,
+        )
+        if len(sizes) == 0:
             raise RuntimeError(f"Cannot fit {key}: no retained frames")
         if distinguish_types:
             bias[key], scale = compute_stats_from_redu(
                 values,
-                atoms,
+                design,
                 assigned_bias=assigned_bias[key],
                 rcond=rcond,
                 intensive=intensive,
@@ -342,20 +351,19 @@ def _compute_output_stats_global(
             std[key] = broadcast_output_scale(scale, bias[key])
         else:
             bias[key], std[key] = compute_stats_do_not_distinguish_types(
-                values, atoms, intensive=intensive
+                values, design, intensive=intensive
             )
 
-        rmse = sampled_fit_rmse(atoms, values, bias[key], intensive)
-        if rmse is not None:
-            unit = "" if intensive else " per atom"
-            log.info("RMSE of %s%s after the frame fit is %s.", key, unit, rmse)
+        rmse = sampled_fit_rmse(design, values, sizes, bias[key], intensive)
+        unit = "" if intensive else " per atom"
+        log.info("RMSE of %s%s after the frame fit is %s.", key, unit, rmse)
     return bias, std
 
 
 def _apply_atomic_stats(
     sampled: list[dict],
     indices: dict[str, list[int]],
-    model_pred: dict[str, list[np.ndarray]] | None,
+    model_pred: list[dict[str, np.ndarray]] | None,
     assigned_bias: dict[str, np.ndarray | None],
     retained: np.ndarray,
     bias: dict[str, np.ndarray],
@@ -379,7 +387,7 @@ def _apply_atomic_stats(
                 len(atype), 1, -1
             )
             if model_pred is not None:
-                target = target - model_pred[key][idx].reshape(target.shape)
+                target = target - model_pred[idx][key].reshape(target.shape)
             types.append(atype)
             values.append(target)
 

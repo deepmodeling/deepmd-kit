@@ -7,7 +7,7 @@ from deepmd.dpmodel.stats.output import (
     compute_stats_from_atomic,
     compute_stats_from_redu,
     sampled_fit_rmse,
-    sampled_redu_stats,
+    sampled_frame_equations,
 )
 
 
@@ -72,16 +72,12 @@ def test_sampled_fit_excludes_empty_rows() -> None:
             "energy": np.array([[3.0], [4.0], [99.0]]),
         }
     ]
-    counts, labels = sampled_redu_stats(
-        data,
-        ["energy"],
-        {"energy": [0]},
-        np.array([1, 0]),
-        None,
+    design, labels, sizes = sampled_frame_equations(
+        data, "energy", [0], np.array([True, False]), None
     )
-    np.testing.assert_array_equal(counts["energy"], [[1, 0], [2, 0]])
-    np.testing.assert_array_equal(labels["energy"], [[3.0], [4.0]])
-    atoms = np.array([[2, 0], [0, 0]])
+    np.testing.assert_array_equal(design, [[1, 0], [2, 0]])
+    np.testing.assert_array_equal(labels, [[3.0], [4.0]])
+    np.testing.assert_array_equal(sizes, [1, 2])
     fitted = np.array([4.0, 0.0])
-    assert sampled_fit_rmse(atoms, np.array([4.0, 99.0]), fitted, True) == 0.0
-    assert sampled_fit_rmse(atoms, np.array([8.0, 99.0]), fitted, False) == 0.0
+    assert sampled_fit_rmse(design, labels, sizes, fitted, True) == np.sqrt(0.5)
+    assert sampled_fit_rmse(design, labels, sizes, fitted, False) == np.sqrt(2.5)

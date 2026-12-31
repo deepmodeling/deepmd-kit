@@ -373,6 +373,39 @@ def test_output_cache_fit_settings(tmp_path: Path, filename: str) -> None:
             np.testing.assert_allclose(bias["energy"], expected)
 
 
+def test_signed_energy_calibration(tmp_path: Path) -> None:
+    """One composition separates two biases through signed observations."""
+    sample = {
+        "atype": np.tile([0, 1, 2, -1], (3, 1)),
+        "natoms": np.tile([4, 4, 1, 1, 1], (3, 1)),
+        "coord": np.zeros((3, 4, 3)),
+        "energy": np.array([[2.0], [-5.0], [4.0]]),
+        "find_energy": True,
+        "atom_ener_coeff": np.array(
+            [[1, -1, np.nan, np.nan], [-2, 1, np.nan, np.nan], [1, 1, np.nan, np.nan]]
+        ),
+    }
+
+    def predict(*args: Any, **kwargs: Any) -> dict[str, np.ndarray]:
+        return {"energy": np.tile([0.5, 2, np.nan, np.nan], (3, 1))[..., None]}
+
+    labels = frozenset({"energy"})
+    ordinary = StatSampler(lambda: [sample], label_keys=labels)
+    signed = StatSampler(lambda: [sample], label_keys=labels | {"atom_ener_coeff"})
+    path = DPPath(str(tmp_path), "a")
+    bias, _ = compute_output_stats(ordinary, 3, "energy", path, atom_exclude_types=[2])
+    np.testing.assert_allclose(bias["energy"][:, 0], [1 / 6, 1 / 6, 0])
+    bias, scale = compute_output_stats(
+        signed, 3, "energy", path, atom_exclude_types=[2]
+    )
+    np.testing.assert_allclose(bias["energy"][:, 0], [3, 1, 0])
+    np.testing.assert_array_equal(scale["energy"], 0)
+    correction, _ = compute_output_stats(
+        signed, 3, "energy", model_forward=predict, atom_exclude_types=[2]
+    )
+    np.testing.assert_allclose(correction["energy"][:, 0], [2.5, -1, 0])
+
+
 def test_read_mode_rejects_entirely_missing_output_pair(tmp_path: Path) -> None:
     target = tmp_path / "stat.hdf5"
     with open_stat_file(StatFileSpec(str(target))) as path:
