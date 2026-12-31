@@ -27,18 +27,21 @@ def _require_mpi(available: bool, *, ranks: int = 2) -> ModuleType:
 
 
 @pytest.mark.parametrize(
-    "accelerator",
+    ("backend", "capture"),
     [
-        pytest.param(False, marks=pytest.mark.mpi_cpu),
-        pytest.param(True, marks=pytest.mark.mpi_cuda),
+        pytest.param("cpu", False, marks=pytest.mark.mpi_cpu, id="mpi-cpu"),
+        pytest.param("cuda", False, marks=pytest.mark.mpi_cuda, id="mpi-cuda"),
+        pytest.param("cuda", True, marks=pytest.mark.mpi_cuda, id="nccl-replay"),
     ],
 )
-def test_partition_border_on_empty_and_ghost_only_ranks(accelerator: bool) -> None:
+def test_partition_border_on_empty_and_ghost_only_ranks(
+    backend: str, capture: bool
+) -> None:
     """A ghost-only intermediary forwards demand while an empty rank stays idle."""
-    device = torch.device("cuda" if accelerator else "cpu")
+    device = torch.device(backend)
     mpi = _require_mpi(supports_exchange(device, compact=True), ranks=4)
     world = mpi.COMM_WORLD
-    if accelerator:
+    if device.type == "cuda":
         local = world.Split_type(mpi.COMM_TYPE_SHARED)
         available = torch.cuda.device_count() >= local.size
         device = torch.device("cuda", local.rank)
@@ -98,22 +101,25 @@ def test_partition_border_on_empty_and_ghost_only_ranks(accelerator: bool) -> No
         torch.testing.assert_close(gradient, expected_gradient * scale, rtol=0, atol=0)
         if rank == 0:
             torch.testing.assert_close(folded[1:], scale + force[1:], rtol=0, atol=0)
-        if accelerator:
+        if device.type == "cuda":
             torch.cuda.synchronize(device)
 
     previous = None
     for generation in range(3):
         prepared, capable = ops.prepare_border_exchange(
-            send, table, communicator, nodes, mask, previous, True
+            send, table, communicator, nodes, mask, previous, capture
         )
         plan = BorderPlan(send_nodes=send, swaps=prepared, communicator=communicator)
         previous = prepared
         check(evaluate(plan))
-        if not capable:
+        if not capture:
             break
+        if generation == 0 and not capable:
+            partition.Free()
+            pytest.skip("NCCL capture requires an NCCL build and distinct GPUs")
+        assert capable, "NCCL capability changed across border generations"
         activation = ops.activate_border_transport(prepared)
-        if not activation:
-            break
+        assert activation, "Failed to activate the NCCL border transport"
         # Only the middle generation can reuse warm registered packets.
         if activation == 1:
             check(evaluate(plan))
