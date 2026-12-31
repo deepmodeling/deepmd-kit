@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Symbolic derivative graph lowering and Inductor compilation."""
+"""Compilation of differentiable predictions and task-local readouts."""
 
 from __future__ import (
     annotations,
@@ -14,6 +14,9 @@ from typing import (
 )
 
 import torch
+from torch._functorch import (
+    config,
+)
 
 from deepmd.cache import (
     BoundedCache,
@@ -38,6 +41,11 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
     )
+
+
+# A retained readout can consume its saved tensors in multiple pullbacks.
+# Each patch owns a context variable, shared across calls and local to each thread.
+retain_saved_tensors = config.patch(donated_buffer=False)
 
 
 def trace_precision(
@@ -70,136 +78,42 @@ def pme_mesh_regime(topologies: dict[str, Topology]) -> str | None:
     return None if mesh is None else mesh.regime()
 
 
-class HessianLower(torch.nn.Module):
-    """Batch a traced force pullback over the Cartesian basis before lowering.
-
-    Symbolic tracing sees one direction. Batching the resulting operations
-    preserves the independent dynamic node and edge sizes, and applies the
-    direction axis only to quantities that depend on the cotangent.
-    """
-
-    def __init__(self, graph: torch.fx.GraphModule, direction_arg: int) -> None:
-        super().__init__()
-        self.graph = graph
-        self.direction_arg = direction_arg
-
-    def forward(self, *inputs: torch.Tensor | None) -> dict[str, torch.Tensor]:
-        dims = tuple(0 if i == self.direction_arg else None for i in range(len(inputs)))
-        evaluate = torch.vmap(
-            self.graph, in_dims=dims, out_dims=(None, -1), randomness="same"
-        )
-        values, products = evaluate(*inputs)
-        values["hessian"] = products
-        return values
-
-
-def _split_hessian(
-    graph: torch.fx.GraphModule, direction_arg: int
-) -> tuple[torch.fx.GraphModule, torch.fx.GraphModule]:
-    """Separate the direction-independent tape from the force pullback.
-
-    vmap batching rules for reductions and slices require input-backed
-    sizes. A compact neighborhood defines some sizes through nonzero inside
-    the model. Returning the tape across a compilation boundary makes those
-    sizes visible as input dimensions of the vectorized pullback.
-    """
-    inputs = [node for node in graph.graph.nodes if node.op == "placeholder"]
-    direction = inputs[direction_arg]
-    prepare = torch.fx.Graph()
-    pullback = torch.fx.Graph()
-    primal: dict[torch.fx.Node, torch.fx.Node] = {}
-    tangent = {direction: pullback.placeholder("direction")}
-    tape: list[torch.fx.Node] = []
-
-    def bind(node: torch.fx.Node) -> torch.fx.Node:
-        if node not in tangent:
-            tape.append(primal[node])
-            tangent[node] = pullback.placeholder(node.name)
-        return tangent[node]
-
-    for node in graph.graph.nodes:
-        if node is direction:
-            continue
-        if node.op == "output":
-            values, product = node.args[0]
-            pullback.output(({}, bind(product)))
-            prepare.output((torch.fx.map_arg(values, primal.__getitem__), tuple(tape)))
-        elif all(arg in primal for arg in node.all_input_nodes):
-            primal[node] = prepare.node_copy(node, primal.__getitem__)
-        else:
-            tangent[node] = pullback.node_copy(node, bind)
-    return torch.fx.GraphModule(graph, prepare), torch.fx.GraphModule(graph, pullback)
-
-
-class _SplitHessian(torch.nn.Module):
-    """Run the model once and share its saved tensors across Cartesian directions."""
-
-    def __init__(
-        self, graph: torch.fx.GraphModule, direction_arg: int, options: dict[str, Any]
-    ) -> None:
-        super().__init__()
-        prepare, pullback = _split_hessian(graph, direction_arg)
-        self.direction_arg = direction_arg
-        self.prepare = torch.compile(prepare, dynamic=True, options=options)
-        self.project = torch.compile(
-            HessianLower(pullback, 0), dynamic=True, fullgraph=True, options=options
-        )
-
-    def forward(self, *inputs: torch.Tensor | None) -> dict[str, torch.Tensor]:
-        i = self.direction_arg
-        values, tape = self.prepare(*inputs[:i], *inputs[i + 1 :])
-        values.update(self.project(inputs[i], *tape))
-        return values
-
-
 def compile_lower(
-    traced_lower: torch.fx.GraphModule,
+    fn: Callable,
+    sample: tuple[torch.Tensor | None, ...],
     *,
     device: torch.device,
     training: bool,
     direction_arg: int | None = None,
+    bounded: bool = False,
 ) -> torch.nn.Module:
-    """Compile a traced lower with differentiable geometry and dynamic strides."""
-    from deepmd.execution.programs.compat import (
-        configure_inductor,
+    """Trace a prediction or a readout with its requested physical derivatives.
+
+    The caller supplies a representative geometry and live state slots. The
+    compiler receives the resulting tensor program, including intentional
+    gradient stops and the position of any Hessian direction input.
+    """
+    from torch.fx.experimental.proxy_tensor import (
+        make_fx,
     )
 
-    traced_lower = differentiable_graph(traced_lower)
-    inductor_options = configure_inductor()
-    if direction_arg is not None:
-        # Reductions over the direction axis gather through atom indices.
-        # A tiled reduction can issue out-of-range indirect loads on its
-        # partial tile. Persistent kernels keep the short reduction intact.
-        inductor_options["triton.persistent_reductions"] = True
-    # Dynamic edge-to-frame reductions use scalar indices that Inductor's
-    # CPU vectorizer cannot lower as a vector scatter.
-    inductor_options["cpp.simdlen"] = 0
-    if device.type == "cpu":
-        if training:
-            # Peak-memory scheduling can read a node gradient after its zero
-            # fill but before index_add accumulates the edge contributions.
-            inductor_options["reorder_for_peak_memory"] = False
-        if direction_arg is not None:
-            # With a fixed single thread, CPU Inductor can fuse the read of a
-            # batched scatter result with its zero fill, before the accumulation.
-            # Dynamic threading keeps scatter-add as an ordered ATen reduction.
-            inductor_options["cpp.dynamic_threads"] = True
-
-    if direction_arg is not None and any(
-        node.meta.get("unbacked_bindings") for node in traced_lower.graph.nodes
-    ):
-        return _SplitHessian(traced_lower, direction_arg, inductor_options)
-    lower = (
-        traced_lower
-        if direction_arg is None
-        else HessianLower(traced_lower, direction_arg)
+    from deepmd.execution.programs.inductor import (
+        compile_inductor,
     )
-    return torch.compile(
-        lower,
-        backend="inductor",
-        fullgraph=direction_arg is not None,
-        dynamic=True,
-        options=inductor_options,
+
+    traced = make_fx(
+        fn,
+        tracing_mode="symbolic",
+        _allow_non_fake_inputs=True,
+        decomposition_table=graph_decompositions(
+            compute_hessian=direction_arg is not None, bounded=bounded
+        ),
+    )(*sample)
+    return compile_inductor(
+        differentiable_graph(traced),
+        device=device,
+        training=training,
+        direction_arg=direction_arg,
     )
 
 
@@ -236,22 +150,6 @@ class CompiledRegion:
         """Release compiled training graphs at the precision boundary."""
         self._graphs.clear()
 
-    def trace(
-        self, fn: Callable, first: torch.Tensor, *sample: torch.Tensor | None
-    ) -> torch.nn.Module:
-        """Trace symbolic batch axes and explicit tensor state."""
-        from torch.fx.experimental.proxy_tensor import (
-            make_fx,
-        )
-
-        traced = make_fx(
-            fn,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
-            decomposition_table=graph_decompositions(),
-        )(first, *sample)
-        return compile_lower(traced, device=first.device, training=True)
-
     def run(
         self,
         key: tuple,
@@ -260,10 +158,6 @@ class CompiledRegion:
         *inputs: torch.Tensor | None,
     ) -> Any:
         """Pass live task inputs through the cached derivative contract."""
-        from torch._functorch import (
-            config,
-        )
-
         from deepmd.execution.programs.compat import (
             live_graph_tracing,
         )
@@ -272,7 +166,7 @@ class CompiledRegion:
         graph = self._graphs.get(key)
         # AOTAutograd may specialize lazily. A retained long-range pullback
         # needs each of its saved tensors for every subsequent invocation.
-        with live_graph_tracing, config.patch(donated_buffer=False):
+        with live_graph_tracing, retain_saved_tensors:
             if graph is not None:
                 return graph(first, *inputs)
             graph = trace()

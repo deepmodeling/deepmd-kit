@@ -296,8 +296,8 @@ def _long_range_vjp(
     seeds: tuple[torch.Tensor | None, ...],
 ) -> tuple[torch.Tensor | None, ...]:
     """Contract the selected partial derivatives without traversing DDP hooks."""
-    from torch._functorch import (
-        config,
+    from deepmd.execution.programs.compiler import (
+        retain_saved_tensors,
     )
 
     pairs = [
@@ -310,7 +310,7 @@ def _long_range_vjp(
         return (None,) * len(leaves)
     outputs, gradients = zip(*pairs, strict=True)
     # AOTAutograd also checks buffer donation during a retained backward.
-    with config.patch(donated_buffer=False):
+    with retain_saved_tensors:
         result = iter(
             torch.autograd.grad(
                 outputs,

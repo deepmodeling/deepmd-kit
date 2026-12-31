@@ -36,9 +36,6 @@ from deepmd.execution.programs.compiler import (
     compile_lower,
     topology_inputs,
 )
-from deepmd.execution.programs.fx import (
-    graph_decompositions,
-)
 from deepmd.execution.programs.samples import (
     build_graph_sample,
 )
@@ -292,10 +289,6 @@ def compile_graph(
     input_precision
         Original coordinate precision for models that restore output dtypes.
     """
-    from torch.fx.experimental.proxy_tensor import (
-        make_fx,
-    )
-
     geometry = inputs.graph
     trace_device = geometry.edge_vec.device
     task_buf_vals_trace = task_buffer_values(task_buffers)
@@ -388,19 +381,11 @@ def compile_graph(
                 return result, product
             return result
 
-    traced_lower = make_fx(
-        fn,
-        tracing_mode="symbolic",
-        _allow_non_fake_inputs=True,
-        decomposition_table=graph_decompositions(
-            compute_hessian=compute_hessian,
-            bounded=selection is not None,
-        ),
-    )(*arguments.tensor_args(task_buf_vals_trace))
-
     return compile_lower(
-        traced_lower,
+        fn,
+        arguments.tensor_args(task_buf_vals_trace),
         device=trace_device,
         training=model.training,
         direction_arg=arguments.direction_arg if compute_hessian else None,
+        bounded=selection is not None,
     )

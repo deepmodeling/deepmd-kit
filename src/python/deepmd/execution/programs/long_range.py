@@ -29,6 +29,7 @@ from deepmd.execution.geometry.topology import (
     topology_force_virial,
 )
 from deepmd.execution.programs.compiler import (
+    compile_lower,
     input_dtypes,
     pme_mesh_regime,
     topology_inputs,
@@ -229,7 +230,7 @@ def _compiled_response(
     # only the feature and parameter leaves, never a geometry Hessian.
     return compiler.run(
         key,
-        lambda: _trace(compiler, batch, state, invariant, l1, mesh_regime=regime),
+        lambda: _trace(batch, state, invariant, l1, mesh_regime=regime),
         invariant,
         l1,
         *batch.nodes,
@@ -239,7 +240,6 @@ def _compiled_response(
 
 
 def _trace(
-    compiler: CompiledRegion,
     batch: LongRangeBatch,
     state: dict[str, torch.Tensor],
     invariant: torch.Tensor,
@@ -297,11 +297,15 @@ def _trace(
         x.new_empty((size, *x.shape[1:])) if x is not None else None
         for x, size in zip(batch.nodes, (n, n, nf, nf, nf, n), strict=True)
     )
-    return compiler.trace(
+    return compile_lower(
         fn,
-        feature(invariant),
-        feature(l1) if l1 is not None else None,
-        *nodes,
-        *fields,
-        *state.values(),
+        (
+            feature(invariant),
+            feature(l1) if l1 is not None else None,
+            *nodes,
+            *fields,
+            *state.values(),
+        ),
+        device=device,
+        training=True,
     )

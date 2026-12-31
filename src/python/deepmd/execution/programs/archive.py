@@ -23,6 +23,9 @@ from contextlib import (
 from dataclasses import (
     dataclass,
 )
+from functools import (
+    cache,
+)
 from pathlib import (
     Path,
 )
@@ -51,6 +54,9 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterator,
+    )
+    from contextlib import (
+        AbstractContextManager,
     )
 
     import torch
@@ -445,16 +451,14 @@ def load_pte(model_file: str) -> tuple[torch.export.ExportedProgram, ArchiveReco
     return program, ArchiveRecords(metadata, extra["model.json"], script)
 
 
-@contextmanager
-def symbolic_shapes() -> Iterator[None]:
+@cache
+def symbolic_shapes() -> AbstractContextManager[None]:
     """Preserve singleton frames and empty neighborhoods during tracing and placement."""
     from torch.fx.experimental import _config as symbolic_config
 
-    with symbolic_config.patch(backed_size_oblivious=True):
-        yield
+    return symbolic_config.patch(backed_size_oblivious=True)
 
 
-@symbolic_shapes()
 def place_program(
     exported: torch.export.ExportedProgram,
     device: torch.device,
@@ -469,16 +473,18 @@ def place_program(
         move_to_device_pass,
     )
 
-    if not host_names:
-        return move_to_device_pass(exported, device)
-    host_meta = {
-        node.name: node.meta["val"]
-        for node in exported.graph.nodes
-        if node.op == "placeholder" and node.name in host_names
-    }
-    examples = exported.example_inputs
-    moved = move_to_device_pass(exported, device)
-    if host_meta:
+    with symbolic_shapes():
+        if not host_names:
+            return move_to_device_pass(exported, device)
+        host_meta = {
+            node.name: node.meta["val"]
+            for node in exported.graph.nodes
+            if node.op == "placeholder" and node.name in host_names
+        }
+        examples = exported.example_inputs
+        moved = move_to_device_pass(exported, device)
+        if not host_meta:
+            return moved
         if examples is not None:
             args, kwargs = moved.example_inputs
             moved.example_inputs = (

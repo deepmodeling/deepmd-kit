@@ -22,6 +22,7 @@ from deepmd.dpmodel.neighbor.graph import (
     frame_id_from_n_node,
 )
 from deepmd.execution.programs.compiler import (
+    compile_lower,
     input_dtypes,
 )
 from deepmd.execution.programs.samples import (
@@ -143,6 +144,11 @@ def _compiled_readout(
             else None
             for x, size in zip(inputs, (n, n, n, nf, nf, n), strict=True)
         )
-        return compiler.trace(head, *sample, *state.values())
+        return compile_lower(
+            head,
+            (*sample, *state.values()),
+            device=inputs.descriptor.device,
+            training=True,
+        )
 
     return compiler.run(key, trace, *inputs, *state.values())
