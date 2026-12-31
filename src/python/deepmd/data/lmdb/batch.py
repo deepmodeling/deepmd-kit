@@ -165,6 +165,7 @@ def decode_lmdb_batch(
 
     A missing cell denotes a nonperiodic frame. A batch containing cells
     represents those frames with zero rows so geometry stays frame aligned.
+    A missing frame mask denotes a valid frame.
 
     Frames need not expose the same optional fields. A field only some of
     them carry is left out of the batch, and the matching ``find_*`` flag
@@ -177,7 +178,7 @@ def decode_lmdb_batch(
 
     batch: dict[str, Any] | None = None
     batch_size = len(original_keys)
-    boxes = None
+    boxes = frame_mask = None
     field_counts: dict[str, int] = {}
     if config.hessians and layout.ragged:
         raise ValueError("A full Hessian requires a rectangular atom axis")
@@ -205,6 +206,10 @@ def decode_lmdb_batch(
             if boxes is None:
                 boxes = np.zeros((batch_size, 9), dtype=box.dtype)
             boxes[row] = box
+        if "frame_mask" in frame:
+            if frame_mask is None:
+                frame_mask = np.ones(batch_size, dtype=np.bool_)
+            frame_mask[row] = frame.pop("frame_mask")
         frame_nloc = frame["coord"].shape[0]
         if int(layout.n_node[row]) != frame_nloc:
             raise ValueError(
@@ -279,6 +284,8 @@ def decode_lmdb_batch(
         batch["real_natoms_vec"] = counts.copy()
     if boxes is not None:
         batch["box"] = boxes
+    if frame_mask is not None:
+        batch["frame_mask"] = frame_mask
     if layout.ragged:
         layout = layout.compact_nodes(batch)
         batch["n_node"] = layout.n_node
@@ -310,17 +317,19 @@ def _merge_find_flags(parts: list[dict[str, Any]], key: str) -> np.float32 | np.
     )
 
 
-def _collate_boxes(batch: dict[str, Any], parts: list[dict[str, Any]]) -> None:
-    """Keep one cell per frame when any worker chunk supplies cells."""
-    boxes = [part.get("box") for part in parts]
-    cell = next((box for box in boxes if box is not None), None)
-    if cell is None:
+def _collate_frame_column(
+    batch: dict[str, Any], parts: list[dict[str, Any]], key: str, default: bool | int
+) -> None:
+    """Fill missing structural rows only when some chunk supplied the column."""
+    arrays = [part.get(key) for part in parts]
+    first = next((value for value in arrays if value is not None), None)
+    if first is None:
         return
-    for index, box in enumerate(boxes):
-        if box is None:
-            shape = (len(parts[index]["fid"]), 9)
-            boxes[index] = np.zeros(shape, dtype=cell.dtype)
-    batch["box"] = np.concatenate(boxes, axis=0)
+    for index, value in enumerate(arrays):
+        if value is None:
+            shape = (len(parts[index]["fid"]), *first.shape[1:])
+            arrays[index] = np.full(shape, default, dtype=first.dtype)
+    batch[key] = np.concatenate(arrays, axis=0)
 
 
 def _prepare_model_box(batch: dict[str, Any]) -> None:
@@ -349,7 +358,7 @@ def _merge_lmdb_chunks(chunks: list[dict[str, Any]]) -> dict[str, Any]:
     for key, value in chunks[0].items():
         if key.startswith("find_"):
             merged[key] = _merge_find_flags(chunks, key)
-        elif key == "box":
+        elif key in ("box", "frame_mask"):
             continue
         elif key == "sid" or value is None:
             merged[key] = value
@@ -365,7 +374,8 @@ def _merge_lmdb_chunks(chunks: list[dict[str, Any]]) -> dict[str, Any]:
                     f"LMDB field {key!r} changes shape across chunks for frames {frames}."
                 )
             merged[key] = np.concatenate(arrays, axis=0)
-    _collate_boxes(merged, chunks)
+    _collate_frame_column(merged, chunks, "box", 0)
+    _collate_frame_column(merged, chunks, "frame_mask", True)
     _finalize_find_flags(merged, chunks)
     return merged
 

@@ -98,6 +98,7 @@ def test_shuffled_test_labels_follow_source_frames(
     """Copy weights, shuffling and truncation apply equally to every label."""
     sets = []
     matrices = np.arange(4 * 36).reshape(4, 6, 6)
+    forces = np.arange(6 * 6).reshape(6, 6)
     for index in range(3):
         frames = np.arange(2 * index, 2 * index + 2)
         columns = {
@@ -107,7 +108,7 @@ def test_shuffled_test_labels_follow_source_frames(
             "atom_atomic_volume": np.stack((frames, -frames), axis=1),
         }
         if index != 1:
-            columns["force"] = columns["coord"] + 1
+            columns["force"] = forces[frames]
             columns["atomic_pref"] = np.stack((frames, frames + 1), axis=1)
             columns["fparam"] = np.full((2, 2), index)
         if index != 2:
@@ -135,13 +136,18 @@ def test_shuffled_test_labels_follow_source_frames(
     labelled = order // 2 != 1
     expected = np.stack((order + 1, order), axis=1)
     expected[~labelled] = 1
-    np.testing.assert_array_equal(data.avg("force"), [3.5, 3.5, 3.5])
+    expected_force = forces[order][:, axes]
+    expected_force[~labelled] = 0
+    np.testing.assert_array_equal(
+        data.avg("force"), forces[[0, 1, 4, 5]].reshape(-1, 3).mean(axis=0)
+    )
     dense = data.get_test(ntests=len(order))
     np.testing.assert_array_equal(dense["atomic_volume"][:, 0], order)
     np.testing.assert_array_equal(
         dense["atom_atomic_volume"], np.stack((-order, order), axis=1)
     )
     np.testing.assert_array_equal(dense["find_force"], labelled)
+    np.testing.assert_array_equal(dense["force"], expected_force)
     np.testing.assert_array_equal(dense["find_atom_pref"], labelled)
     np.testing.assert_array_equal(dense["atom_pref"], np.repeat(expected, 3, axis=1))
     assert dense["find_fparam"] == 1.0
@@ -155,6 +161,9 @@ def test_shuffled_test_labels_follow_source_frames(
         chunks = list(data.iter_test(chunk_atoms=budget, numb_test=6))
         np.testing.assert_array_equal(
             np.concatenate([chunk["coord"][:, 0] for chunk in chunks]), order
+        )
+        np.testing.assert_array_equal(
+            np.concatenate([chunk["force"] for chunk in chunks]), expected_force
         )
         for chunk in chunks:
             ids = chunk["coord"][:, 0].astype(int)

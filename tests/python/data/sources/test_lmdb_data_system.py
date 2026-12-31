@@ -36,6 +36,7 @@ from deepmd.dpmodel.stats.bias import (
 )
 
 from ....cases.data.lmdb import (
+    _array,
     _create_lmdb,
     _create_lmdb_with_extra_keys,
     _create_mixed_nloc_lmdb,
@@ -158,8 +159,8 @@ def test_incomplete_atomic_bias_column(tmp_path: Path) -> None:
 
 
 def test_optional_energy_across_stat_batches(tmp_path: Path) -> None:
-    """Only batches with a complete optional column contribute to the fit."""
-    path = _create_lmdb(str(tmp_path / "global.lmdb"), nframes=3, natoms=2)
+    """Fit only valid frames of batches with a complete optional column."""
+    path = _create_lmdb(str(tmp_path / "global.lmdb"), nframes=4, natoms=2)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         frame = _make_frame(2, seed=1)
         del frame["energies"]
@@ -167,7 +168,12 @@ def test_optional_energy_across_stat_batches(tmp_path: Path) -> None:
         txn.put(b"000000000001", msgpack.packb(frame))
         labeled = _make_frame(2, seed=2)
         labeled["energies"]["data"] = np.array([7.0]).tobytes()
+        labeled["find_energy"] = _array(np.array([1.0]))
         txn.put(b"000000000002", msgpack.packb(labeled))
+        masked = _make_frame(2, seed=3)
+        masked["frame_mask"] = False
+        masked["energies"]["data"] = np.array([27.0]).tobytes()
+        txn.put(b"000000000003", msgpack.packb(masked))
 
     with closing(LmdbDataSystem(path, ["O", "H"], batch_size=2, num_workers=0)) as data:
         data.add_data_requirements([DataRequirementItem("force", 3, atomic=True)])

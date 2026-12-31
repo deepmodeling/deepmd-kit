@@ -113,7 +113,7 @@ Check for `lmdb/model.ckpt-1.pt` and `lmdb/model.ckpt-2.pt` and finite energy an
 
 ## Missing labels and variable sizes
 
-Omit unavailable optional labels. A stored zero force counts as an observation. An explicit `find_force` of zero marks a force unavailable. A required input such as `charge_spin` with no model default must be supplied for every frame.
+Omit unavailable optional labels. A stored zero force counts as an observation. An explicit `find_force` of zero marks a force unavailable. Set `frame_mask` to `false` to exclude a frame from normalization, output bias fitting, supervised losses and error metrics. The mask defaults to `true`. Supply required fields such as `charge_spin` without a model default for every frame.
 
 A positive integer `batch_size` draws that many frames of a common atom count, subject to available records. For different atom counts in one batch, use `"mix:256"` for a budget of 256 atom slots, including any padding needed by the model. An oversized frame forms a batch by itself. Use `"filter:256"` only if you intend to drop larger frames. The NPY rule `"mixed:4"` counts frames and is unavailable for LMDB.
 

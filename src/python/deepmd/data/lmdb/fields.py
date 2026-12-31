@@ -601,6 +601,15 @@ def decode_lmdb_frame(
     elif transform is not None:
         frame = transform(frame, original_key)
 
+    if "frame_mask" in frame:
+        mask = np.asarray(frame["frame_mask"])
+        if mask.size != 1 or mask.dtype.kind not in "biuf" or mask.item() not in (0, 1):
+            raise ValueError(
+                f"LMDB frame_mask in frame {original_key} of {config.dataset} "
+                f"must contain one boolean value, got {mask!r}"
+            )
+        frame["frame_mask"] = bool(mask.item())
+
     for key in list(frame):
         if key in _STRUCTURAL_KEYS or key in requirements:
             continue

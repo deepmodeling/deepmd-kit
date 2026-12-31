@@ -42,6 +42,7 @@ from deepmd.dpmodel.precision import (
 )
 
 from ....cases.data.lmdb import (
+    _array,
     _create_lmdb,
     _create_lmdb_with_extra_keys,
     _make_frame,
@@ -102,15 +103,17 @@ def test_sparse_labels_follow_frame_order_across_chunks(tmp_path: Path) -> None:
     """An unindexed pass can mix real zeros, missing payloads and masked labels."""
     path = _create_lmdb(str(tmp_path / "sparse.lmdb"), nframes=4)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
-        for index in range(3):
+        for index in range(4):
             frame = _make_frame(seed=index)
             if index == 0:
                 frame["forces"]["data"] = np.zeros((6, 3)).tobytes()
             elif index == 1:
                 del frame["forces"]
                 frame["find_force"] = 1.0
-            else:
+            elif index == 2:
                 frame["find_force"] = 0.0
+            else:
+                frame["frame_mask"] = _array(np.array([False]))
             txn.put(f"{index:012d}".encode(), msgpack.packb(frame))
 
     with closing(LmdbDataReader(path, ["O", "H"], batch_size=4)) as reader:
@@ -132,6 +135,9 @@ def test_sparse_labels_follow_frame_order_across_chunks(tmp_path: Path) -> None:
             reader.test_data().get_test_by_indices(order),
         ):
             np.testing.assert_array_equal(batch["find_force"], [0, 1, 0, 1, 1])
+            np.testing.assert_array_equal(
+                batch["frame_mask"], [True, True, True, True, False], strict=True
+            )
             force = batch["force"].reshape(len(order), 6, 3)
             np.testing.assert_array_equal(force[[0, 2]], 7.0)
             np.testing.assert_array_equal(force[[1, 3]], 0.0)

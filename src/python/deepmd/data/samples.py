@@ -54,6 +54,11 @@ def _stat_batches(
         batch = normalize_training_batch(raw, filter_enabled=filter_enabled)
         if batch is None:
             continue
+        mask = batch.pop("frame_mask", None)
+        if mask is not None and not mask.all():
+            if not mask.any():
+                continue
+            batch = select_frames(batch, mask)
         # A task fits only its declared labels. A direct dataset query may
         # also use extra columns with observations on retained frames.
         for key in getattr(raw, "optional_labels", ()):

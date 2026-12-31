@@ -388,6 +388,11 @@ class LmdbTestData:
             np.stack(atypes) if atypes else np.zeros((0, natoms), dtype=np.int64)
         )
 
+        if any("frame_mask" in frame for frame in frames):
+            result["frame_mask"] = np.array(
+                [frame.get("frame_mask", True) for frame in frames], dtype=np.bool_
+            )
+
         # Registered columns always have one slot per frame. An unregistered
         # optional array is stackable only when every frame supplies it.
         keys = dict.fromkeys(

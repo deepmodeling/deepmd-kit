@@ -114,6 +114,11 @@ set `find_force` to 0, even when the array is named `forces`. A stored
 zero without this flag counts as a measured force. Omit `label_availability`
 from the metadata to let the reader check each frame.
 
+Set `frame_mask` to `false` to exclude a frame from normalization,
+output bias fitting, supervised losses and error metrics. The mask
+defaults to `true`. Masked frames still participate in neighbor searches
+and require all mandatory inputs and labels.
+
 To index available labels, use distinct lists of canonical field names.
 For example, this value of `label_availability` describes three frames
 with energy on all three and force only on the first and third.
