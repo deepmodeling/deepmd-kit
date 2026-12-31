@@ -16,8 +16,10 @@ from types import (
     ModuleType,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
     NamedTuple,
+    Self,
 )
 
 import torch
@@ -49,6 +51,46 @@ from deepmd.execution.neighbor.canonical_graph import (
 from deepmd.execution.runtime.device import (
     is_nvidia,
 )
+
+if TYPE_CHECKING:
+    from deepmd.execution.bindings.atomic_model import (
+        BaseAtomicModel,
+        DPAtomicModel,
+        InnerPotential,
+    )
+
+
+class ModelParts(NamedTuple):
+    """A learned backbone and readouts with an optional additive pair potential.
+
+    The atomic model decides whether the composition preserves the node axis,
+    type mapping, cutoff and coefficients required for joint evaluation.
+    """
+
+    learned: "DPAtomicModel"
+    pair: "InnerPotential | None"
+
+    @classmethod
+    def resolve(cls, atomic: "BaseAtomicModel") -> Self | None:
+        """Select a single learned term without losing the parent model's masks."""
+        parts = atomic.fused_decomposition()
+        if parts is None or parts[0] is None:
+            return None
+        return cls(*parts)
+
+    def feature_error(self, *, vectors: bool, charge_input: bool) -> str | None:
+        """Check the features and conditions consumed across the readout boundary."""
+        module = self.learned.long_range
+        if module is None:
+            return None
+        if self.learned.requires_l1() and not vectors:
+            return "the readout requires Cartesian vector features"
+        if not charge_input and module.uses_charge_spin():
+            return (
+                "this readout requires a fixed charge state. Compress the full model "
+                "to fold the state into the model constants"
+            )
+        return None
 
 
 class CanonicalInputs(NamedTuple):
@@ -197,7 +239,7 @@ class CanonicalStatus(Enum):
 
 
 class ReadoutMode(Enum):
-    """Long-range response coupled to the backbone or evaluated on its output."""
+    """Readout computed inside a backbone operator or on its feature outputs."""
 
     FUSED = auto()
     COMPOSED = auto()
@@ -227,8 +269,9 @@ class CanonicalRoute:
     requires_reciprocal: bool = False
     runtime_constant_folding: bool = False
     required: bool = False
-    parts: tuple[Any, Any] | None = None
+    parts: ModelParts | None = None
     device: torch.device | None = None
+    fitting: ReadoutMode = ReadoutMode.FUSED
     readout: ReadoutMode | None = None
     fitting_networks: tuple[torch.nn.Module, ...] = ()
     slab: SlabBudget | None = None
@@ -250,7 +293,7 @@ class CanonicalRoute:
 
 
 def resolve_readout(
-    module: torch.nn.Module,
+    parts: ModelParts,
     *,
     as_compressed: bool,
     fused: bool,
@@ -259,14 +302,12 @@ def resolve_readout(
     charge_input: bool,
 ) -> tuple[ReadoutMode, tuple[torch.nn.Module, ...]] | str:
     """Match the input features and coupling options of a selected engine."""
-    if module.requires_l1() and not vectors:
-        return "the readout requires Cartesian vector features"
-    if module.uses_charge_spin() and not (as_compressed or charge_input):
-        return (
-            "this readout requires a fixed charge state. Compress the full model "
-            "to fold the state into the model constants"
-        )
-    select = getattr(module, "canonical_readout", None)
+    error = parts.feature_error(
+        vectors=vectors, charge_input=as_compressed or charge_input
+    )
+    if error is not None:
+        return error
+    select = getattr(parts.learned.long_range, "canonical_readout", None)
     if select is None:
         return "the long-range module has no compact canonical operator"
     return select(fused=fused, composed=composed)
@@ -317,9 +358,9 @@ def resolve_canonical_lower(
     if atomic is None or model_uses_bounded_neighbors(model):
         return CanonicalRoute(status=CanonicalStatus.FALLBACK, reason=reason)
 
-    parts = atomic.fused_decomposition() if can_evaluate else None
-    if parts is not None and parts[0] is not None:
-        descriptors = (parts[0].descriptor,)
+    parts = ModelParts.resolve(atomic) if can_evaluate else None
+    if parts is not None:
+        descriptors = (parts.learned.descriptor,)
     else:
         # A term can require canonical execution even when the entire
         # composition cannot use the fused evaluator.

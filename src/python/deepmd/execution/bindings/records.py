@@ -26,6 +26,25 @@ if TYPE_CHECKING:
     import torch
 
 
+def charge_state_owner(atomic: torch.nn.Module) -> torch.nn.Module | None:
+    """Locate the single learned term whose folded tables need rebuilding.
+
+    An intermediate sum can contribute its own bias without owning charge
+    tables. A single rebuild program cannot update independent learned terms.
+    """
+    from deepmd.dpmodel.atomic_model.dp_atomic_model import (
+        DPAtomicModel,
+    )
+
+    if not isinstance(atomic, DPAtomicModel):
+        terms = [term for term in atomic.modules() if isinstance(term, DPAtomicModel)]
+        if len(terms) != 1:
+            return None
+        atomic = terms[0]
+    constants = getattr(atomic.descriptor, "charge_state_constants", None)
+    return atomic if constants is not None and constants() else None
+
+
 def unfolded_bias(model: torch.nn.Module) -> dict[str, np.ndarray]:
     """Save the per-type offsets subject to rounding when folding vacuum energies."""
     from deepmd.dpmodel.array_api import (

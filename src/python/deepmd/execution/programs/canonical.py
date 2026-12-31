@@ -33,6 +33,7 @@ from deepmd.execution.graph import (
 from deepmd.execution.programs.contract import (
     CanonicalRoute,
     CanonicalStatus,
+    ReadoutMode,
     resolve_canonical_lower,
 )
 
@@ -205,7 +206,7 @@ class CanonicalEnergy(EnergyOutput):
                 model_ret, atype, do_atomic_virial=do_atomic_virial
             )
         assert route.parts is not None
-        learned, _ = route.parts
+        learned = route.parts.learned
         if learned.has_long_range():
             if coord is None:
                 raise ValueError("Long-range evaluation requires coord.")
@@ -222,7 +223,7 @@ class CanonicalEnergy(EnergyOutput):
                     )
                 box = None
             check_owned_frames(graph.n_node, graph.n_local, communicator, box)
-        if atom_bias is None:
+        if atom_bias is None and route.fitting is ReadoutMode.FUSED:
             atom_bias = fused_atom_bias(self.atomic_model, learned)
         energy, atom_energy, force, virial, atom_virial, force_mag, mask = (
             route.engine.evaluate(
@@ -305,8 +306,12 @@ class CanonicalEnergy(EnergyOutput):
         # The isolated-site energy is evaluated in FP64 on the host before
         # make_fx installs the proxy mode that traces live model arithmetic.
         atom_bias = None
-        if route.parts is not None and uses_fp64_vacuum(route.parts[0]):
-            atom_bias = fused_atom_bias(self.atomic_model, route.parts[0])
+        if (
+            route.parts is not None
+            and route.fitting is ReadoutMode.FUSED
+            and uses_fp64_vacuum(route.parts.learned)
+        ):
+            atom_bias = fused_atom_bias(self.atomic_model, route.parts.learned)
 
         def lower(*values: torch.Tensor) -> dict[str, torch.Tensor]:
             tensors = dict(zip(inputs, values, strict=True))

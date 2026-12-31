@@ -20,9 +20,6 @@ from deepmd.dpmodel.neighbor.graph import (
     flatten_topologies,
     unflatten_topologies,
 )
-from deepmd.dpmodel.precision import (
-    get_xp_precision,
-)
 from deepmd.execution.geometry.topology import (
     active_topology_leaves,
     releaf_topologies,
@@ -85,7 +82,7 @@ def _evaluate(
         module,
         state,
         (
-            invariant.to(get_xp_precision(torch, module.charge_net.precision)),
+            invariant,
             nodes.atype,
             nodes.live,
             nodes.n_node,

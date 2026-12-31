@@ -504,21 +504,26 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             or not all(self._identity_mappings)
         ):
             return None
-        if any(
-            model.atom_excl is not None or model.pair_excl is not None
-            for model in self.models
-        ):
+        learned = potential = None
+        for model in self.models:
+            if model.atom_excl is not None or model.pair_excl is not None:
+                return None
+            parts = model.fused_decomposition()
+            if parts is None:
+                return None
+            term, pair = parts
+            # Flattening a nested sum would omit its independent calibration.
+            if term is not None:
+                if learned is not None or term is not model:
+                    return None
+                learned = term
+            if pair is not None:
+                if potential is not None:
+                    return None
+                potential = pair
+        if learned is None or learned.get_rcut() != self.get_rcut():
             return None
-        parts = [model.fused_decomposition() for model in self.models]
-        if any(part is None for part in parts):
-            return None
-        learned = [part[0] for part in parts if part[0] is not None]
-        potentials = [part[1] for part in parts if part[1] is not None]
-        if len(learned) != 1 or len(potentials) > 1:
-            return None
-        if learned[0].get_rcut() != self.get_rcut():
-            return None
-        return learned[0], potentials[0] if potentials else None
+        return learned, potential
 
     def compute_fitting_input_stats(
         self, sampled_func: Callable[[], list[dict]] | list[dict]

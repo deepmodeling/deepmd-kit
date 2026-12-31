@@ -1126,7 +1126,6 @@ def test_compressed_charge_state(
 
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     if route == "portable":
-        monkeypatch.setattr(canonical, "op_available", lambda: False)
         monkeypatch.setattr(graph_compress, "op_available", lambda *args: False)
         monkeypatch.setattr(graph_compress, "ef_op_available", lambda *args: False)
     elif not graph_compress.op_available():
@@ -1152,7 +1151,12 @@ def test_compressed_charge_state(
 
     model.get_descriptor().enable_compression(0.5)
     path = tmp_path / "model.pt2"
-    deserialize_to_file(str(path), {"model": model.serialize()}, with_comm=False)
+    deserialize_to_file(
+        str(path),
+        {"model": model.serialize()},
+        lower_kind="auto" if route == "dpa_canonical" else "graph",
+        with_comm=False,
+    )
     with DeepPot(path, auto_batch_size=False) as frozen:
         assert frozen.metadata["lower_input_kind"] == (
             "graph" if route == "portable" else route

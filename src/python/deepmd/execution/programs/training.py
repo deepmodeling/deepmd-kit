@@ -11,7 +11,6 @@ from enum import (
 )
 from typing import (
     TYPE_CHECKING,
-    Any,
     NamedTuple,
     Protocol,
 )
@@ -26,6 +25,9 @@ from deepmd.dpmodel.model.base_model import (
 )
 from deepmd.execution.kernels.dispatch import (
     backend_device,
+)
+from deepmd.execution.programs.contract import (
+    ModelParts,
 )
 
 if TYPE_CHECKING:
@@ -56,7 +58,7 @@ class TrainingRequest(NamedTuple):
     """Static requirements of a single evaluation, including its pullback."""
 
     model: torch.nn.Module
-    parts: tuple[Any, Any]
+    parts: ModelParts
     device: torch.device
     output_kind: str
     keys: frozenset[str] | None
@@ -119,10 +121,10 @@ def resolve_training_engine(
         or get_proxy_mode() is not None
     ):
         return None
-    parts = model.atomic_model.fused_decomposition()
-    if parts is None or parts[0] is None:
+    parts = ModelParts.resolve(model.atomic_model)
+    if parts is None:
         return None
-    learned = parts[0]
+    learned = parts.learned
     select = getattr(learned.descriptor, "training_engine", None)
     if not callable(select) or not learned.descriptor.training:
         return None

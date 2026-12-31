@@ -36,6 +36,9 @@ from deepmd.execution.programs.compiler import (
     compile_lower,
     topology_inputs,
 )
+from deepmd.execution.programs.contract import (
+    ModelParts,
+)
 from deepmd.execution.programs.samples import (
     build_graph_sample,
 )
@@ -102,8 +105,8 @@ def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
     atomic = getattr(model, "atomic_model", None)
     if atomic is None or model_output_kind(model) != "ener":
         return (id(model),)
-    parts = atomic.fused_decomposition()
-    if parts is None or parts[0] is None:
+    parts = ModelParts.resolve(atomic)
+    if parts is None:
         return (id(model),)
     learned, pair = parts
     desc, fitting = learned.descriptor, learned.fitting_net

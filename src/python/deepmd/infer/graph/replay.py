@@ -123,8 +123,16 @@ class _CaptureProbe(TorchDispatchMode):
         # AOTI can dispatch the resize of a data-dependent result without
         # exposing its producing operation to the Python dispatcher.
         tags = func.tags
+        dynamic = torch.Tag.dynamic_output_shape in tags
+        if func is torch.ops.aten.index.Tensor:
+            # Integer indices select a fixed number of entries. Mask indices
+            # select as many entries as there are true values in the mask.
+            dynamic = any(
+                index is not None and index.dtype not in (torch.int32, torch.int64)
+                for index in args[1]
+            )
         if (
-            torch.Tag.dynamic_output_shape in tags
+            dynamic
             or torch.Tag.data_dependent_output in tags
             or (torch.Tag.inplace_view in tags and not self._mesh_view(func, args))
         ):

@@ -21,6 +21,7 @@ from deepmd.execution.kernels.dpa4c import (
 from deepmd.execution.programs.contract import (
     CanonicalInputs,
     CanonicalStatus,
+    ReadoutMode,
     resolve_canonical_lower,
 )
 from deepmd.execution.programs.metadata import (
@@ -612,9 +613,14 @@ def test_folded_charge_state_selects_compact_lower(
     )
     assert compressed.lower_kind == "dpa_canonical"
     monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: False)
+    monkeypatch.setattr(dpa4c_canonical, "operator_available", lambda name: True)
+    route = resolve_canonical_lower(model, device=nvidia_target)
+    assert route.status is CanonicalStatus.SELECTED
+    assert route.fitting is ReadoutMode.COMPOSED
+    monkeypatch.setattr(dpa4c_canonical, "operator_available", lambda name: False)
     route = resolve_canonical_lower(model, device=nvidia_target)
     assert route.status is CanonicalStatus.FALLBACK
-    assert "dpa4c_canonical_compress_energy_force" in route.reason
+    assert "dpa4c_canonical_compress" in route.reason
     fallback = resolve_export(
         "model.pt2", {"model": model.serialize()}, "auto", device=nvidia_target
     )

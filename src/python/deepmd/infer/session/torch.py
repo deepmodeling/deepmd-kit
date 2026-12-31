@@ -25,6 +25,7 @@ from deepmd.dpmodel.nn.type_embed import (
     TypeEmbedNet,
 )
 from deepmd.execution.bindings.records import (
+    charge_state_owner,
     restore_feature_model,
     serialize_model,
 )
@@ -275,8 +276,12 @@ class InferenceSession(ModelEvaluator):
                 # the same host precision as the compiled program.
                 with cuda_device(self.device), host_matmul_precision():
                     if feature_model is not None:
-                        learned, _ = feature_model.atomic_model.fused_decomposition()
-                        learned.descriptor.apply_charge_state(state)
+                        owner = charge_state_owner(feature_model.atomic_model)
+                        if owner is None:
+                            raise ValueError(
+                                "The feature model has no unique folded charge state."
+                            )
+                        owner.descriptor.apply_charge_state(state)
                         self._feature_charge_state = state
                     else:
                         # A captured forward holds pointers to the folded constants.

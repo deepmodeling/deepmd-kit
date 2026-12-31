@@ -578,6 +578,50 @@ def test_compressed_frozen_model_matches_uncompressed(
 @pytest.mark.skipif(
     not is_nvidia(env.DEVICE), reason="the compact canonical path requires NVIDIA"
 )
+def test_composed_energy_readout(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tensor energy head preserves child and parent biases on owned nodes."""
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
+    child = _fused_config("les", False)
+    child["fitting_net"]["precision"] = "float64"
+    child["long_range"]["charge_net"]["precision"] = "float32"
+    config = {
+        "type": "linear_ener",
+        "type_map": child["type_map"],
+        "models": [child],
+        "weights": "sum",
+    }
+    model = get_model(config).to(env.DEVICE).eval()
+    atomic = model.atomic_model
+    learned = atomic.models[0]
+    with torch.no_grad():
+        atomic.out_bias.fill_(1.5)
+        learned.out_bias.fill_(-0.25)
+        learned.fitting_net.bias_atom_e.fill_(0.2)
+    coord, atype = _batch(seed=12)
+    reference = model(coord, atype, do_atomic_virial=True)
+    atomic.enable_compression(0.5)
+    with (
+        DeepPot(model, auto_batch_size=False) as live,
+        _freeze(tmp_path / "energy.pt2", config, model, "auto") as frozen,
+    ):
+        for potential in (live, frozen):
+            assert potential.metadata["canonical_evaluator"] == "dpa4c"
+            assert potential.metadata["canonical_requires_source_csr"]
+            values = potential.eval(
+                coord.cpu().numpy(),
+                None,
+                atype.cpu().numpy(),
+                atomic=True,
+                mixed_type=True,
+            )
+            _assert_energy_outputs(values, reference, tol=2e-5)
+
+
+@pytest.mark.skipif(
+    not is_nvidia(env.DEVICE), reason="the compact canonical path requires NVIDIA"
+)
 def test_compressed_model_requires_fused_long_range(tmp_path: pathlib.Path) -> None:
     """A three-channel SOG projection cannot use the fused two-block readout."""
     config = _fused_config("sog", periodic=False, dual_block=True)
@@ -674,7 +718,8 @@ def test_canonical_operator_requirements(
         (fused | composed, ReadoutMode.FUSED),
         (fused, ReadoutMode.FUSED),
         (composed, ReadoutMode.COMPOSED),
-        (composed - {"graph_fitting_energy_gradient"}, None),
+        (composed - {"graph_fitting_energy_gradient"}, ReadoutMode.COMPOSED),
+        (composed - {"dpa4c_canonical_compress_backward_inplace"}, None),
     ):
         monkeypatch.setattr(
             long_range_kernels,
@@ -685,11 +730,16 @@ def test_canonical_operator_requirements(
         route = resolve_canonical_lower(model, device=nvidia_target)
         if expected is None:
             assert route.evaluator != "dpa4c"
-            assert "graph_fitting_energy_gradient" in route.reason
+            assert "dpa4c_canonical_compress_backward_inplace" in route.reason
             continue
         assert route.status is CanonicalStatus.SELECTED
         assert route.evaluator == "dpa4c"
         assert route.readout is expected
+        tensor_fitting = (
+            expected is ReadoutMode.COMPOSED
+            and "graph_fitting_energy_gradient" not in kernels
+        )
+        assert (route.fitting is ReadoutMode.COMPOSED) == tensor_fitting
         assert route.requires_source_csr is (expected is ReadoutMode.COMPOSED)
         metadata = program_metadata(model, canonical_route=route)
         assert metadata["canonical_requires_source_csr"] is (

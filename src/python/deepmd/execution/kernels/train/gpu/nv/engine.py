@@ -87,7 +87,7 @@ class CUDATrainingEngine(NamedTuple):
         hessian_layout: tuple[torch.Tensor, int] | None,
     ) -> bool:
         """Check that the batch uses complete neighborhoods and first derivatives."""
-        learned, _ = self.task.parts
+        learned = self.task.parts.learned
         spin = inputs.spin
         if (
             probes is not None
@@ -239,8 +239,9 @@ def bind_training(
     if pair is not None and not supports_weight(pair.pair_table, target):
         return None
     requires_l1 = learned.requires_l1()
-    if requires_l1 and not (
-        getattr(engine, "SUPPORTS_L1", False) and desc.get_l1_channels() > 0
+    if task.parts.feature_error(
+        vectors=getattr(engine, "SUPPORTS_L1", False) and desc.get_l1_channels() > 0,
+        charge_input=True,
     ):
         return None
     if not engine.supports_descriptor(desc):

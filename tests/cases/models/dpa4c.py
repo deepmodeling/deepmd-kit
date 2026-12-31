@@ -83,9 +83,7 @@ def _compressed_config(channels: int = 8) -> dict:
     fitting["neuron"] = [32, 32]
     fitting["activation_function"] = "silu"
     fitting["precision"] = "float32"
-    # The fused fitting operator has no per-layer timestep, and the shipped
-    # DPA4C grades do not use one either, so the compact canonical path is
-    # only reachable without it.
+    # The fused fitting operator requires layers without learned timesteps.
     fitting["resnet_dt"] = False
     return config
 

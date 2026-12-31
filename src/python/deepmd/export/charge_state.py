@@ -33,19 +33,14 @@ class ChargeStateRebuild(torch.nn.Module):
         cls, snapshot: ExportSnapshot, metadata: dict[str, Any]
     ) -> ChargeStateRebuild | None:
         """Detect tables bound to one charge state in the learned term of the model."""
+        from deepmd.execution.bindings.records import (
+            charge_state_owner,
+        )
+
         if not metadata["has_chg_spin_ebd"] or metadata["dim_chg_spin"] != 0:
             return None
-        parts = (
-            snapshot.route.parts
-            if snapshot.route is not None
-            else snapshot.model.atomic_model.fused_decomposition()
-        )
-        if parts is None or parts[0] is None:
-            return None
-        learned, _ = parts
-        descriptor = learned.descriptor
-        constants = getattr(descriptor, "charge_state_constants", None)
-        if constants is None or not constants():
+        learned = charge_state_owner(snapshot.model.atomic_model)
+        if learned is None:
             return None
         if metadata["has_comm_artifact"]:
             raise ValueError(
@@ -56,7 +51,7 @@ class ChargeStateRebuild(torch.nn.Module):
         long_range = learned.long_range
         if long_range is not None and not long_range.charge_state_constants():
             long_range = None
-        return cls(descriptor, long_range)
+        return cls(learned.descriptor, long_range)
 
     def forward(self, charge_spin: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Return descriptor tables followed by any long-range constants."""

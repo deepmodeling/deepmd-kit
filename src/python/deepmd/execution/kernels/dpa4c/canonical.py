@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     )
     from deepmd.execution.programs.contract import (
         CanonicalRoute,
+        ModelParts,
     )
 
 NAME = "dpa4c"
@@ -69,7 +70,7 @@ live_enabled = fused_energy_force_enabled
 
 def _canonical_layout(
     atomic_model: Any,
-    parts: tuple[Any, Any] | None,
+    parts: ModelParts | None,
     *,
     device: torch.device,
     as_compressed: bool,
@@ -102,10 +103,14 @@ def _canonical_layout(
         The source ordering and fitting networks consumed by the operator,
         or the first condition that prevents the model from using it.
     """
+    from deepmd.execution.kernels.fitting.graph import (
+        fitting_rejection,
+    )
     from deepmd.execution.programs.contract import (
         CanonicalRoute,
         CanonicalStatus,
         ReadoutMode,
+        resolve_readout,
     )
 
     if not is_nvidia(device):
@@ -113,59 +118,19 @@ def _canonical_layout(
             "the compact canonical operators run on CUDA devices with an NVIDIA "
             "build of PyTorch"
         )
-    if parts is None or parts[0] is None:
+    if parts is None:
         return (
             "the composition cannot be fused into one DPA4C energy model "
             "and an optional pair potential"
         )
-    descriptor = parts[0].descriptor
-    fitting = parts[0].fitting_net
+    descriptor = parts.learned.descriptor
+    fitting = parts.learned.fitting_net
     if getattr(descriptor, "exclude_types", None):
         return "the descriptor excludes type pairs"
     if getattr(atomic_model, "pair_excl", None) is not None:
         return "the model excludes type pairs (pair_exclude_types)"
     if getattr(atomic_model, "atom_excl", None) is not None:
         return "the model excludes atom types (atom_exclude_types)"
-    readout = None
-    networks = (fitting,)
-    if parts[0].has_long_range():
-        from deepmd.execution.programs.contract import (
-            resolve_readout,
-        )
-
-        # The composed readout consumes only a single descriptor block.
-        # Pair and electronic energies require the fused force assembly.
-        coupling = resolve_readout(
-            parts[0].long_range,
-            as_compressed=as_compressed,
-            fused=long_range_op_available(),
-            composed=parts[1] is None and not required,
-            vectors=descriptor.supports_compressed_l1(),
-            charge_input=False,
-        )
-        if isinstance(coupling, str):
-            return coupling
-        readout, heads = coupling
-        if readout is ReadoutMode.COMPOSED:
-            # The explicit pullback overwrites the descriptor tape. It does
-            # not call either of the whole-model energy-force operators.
-            for name in (
-                "dpa4c_canonical_compress",
-                "dpa4c_canonical_compress_backward_inplace",
-                "graph_fitting_energy_gradient",
-                "canonical_edge_force_virial",
-                "frame_scalar_sum",
-            ):
-                if not operator_available(name):
-                    return f"the composed readout requires deepmd::{name}"
-            networks = ()
-        else:
-            networks = (fitting, *heads)
-
-    from deepmd.execution.kernels.fitting.graph import (
-        fitting_rejection,
-    )
-
     if not mega_eligible(descriptor):
         return "the fused kernels are not compiled for the descriptor profile"
     if not profile.cuda_shape_available(descriptor):
@@ -180,20 +145,64 @@ def _canonical_layout(
             f"n_blocks={descriptor.n_blocks}, spin={spin_desc}; "
             "rebuild with -DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON for custom shapes"
         )
-    if (reason := fitting_rejection(fitting, gated=False)) is not None:
+    # The split descriptor operator produces a single invariant block. Its
+    # pullback supplies edge derivatives without pair or magnetic responses.
+    split = parts.pair is None and not required and descriptor.spin is None
+    reason = fitting_rejection(fitting, gated=False)
+    if reason is not None and not split:
         return f"the operator cannot fuse the energy fitting because {reason}"
-    if readout is None and not op_available():
-        return (
-            "the loaded library lacks the compact canonical operators "
-            "for deepmd::dpa4c_canonical_compress_energy_force"
+    mode = ReadoutMode.FUSED if reason is None else ReadoutMode.COMPOSED
+    readout = None
+    heads = ()
+    if parts.learned.has_long_range():
+        coupling = resolve_readout(
+            parts,
+            as_compressed=as_compressed,
+            fused=mode is ReadoutMode.FUSED and long_range_op_available(),
+            composed=split,
+            vectors=descriptor.supports_compressed_l1(),
+            charge_input=False,
         )
+        if isinstance(coupling, str):
+            return coupling
+        readout, heads = coupling
+        if readout is ReadoutMode.COMPOSED and not operator_available(
+            "graph_fitting_energy_gradient"
+        ):
+            mode = ReadoutMode.COMPOSED
+    elif not op_available():
+        if not split:
+            return (
+                "the loaded library lacks the compact canonical operators "
+                "for deepmd::dpa4c_canonical_compress_energy_force"
+            )
+        mode = ReadoutMode.COMPOSED
+
+    if mode is ReadoutMode.COMPOSED and (
+        fitting.numb_fparam
+        or fitting.numb_aparam
+        or fitting.needs_vacuum_descriptor()
+        or fitting.has_experts()
+    ):
+        return "the energy fitting requires inputs absent from the compact graph"
+    composed = ReadoutMode.COMPOSED in (mode, readout)
+    if composed:
+        for name in (
+            "dpa4c_canonical_compress",
+            "dpa4c_canonical_compress_backward_inplace",
+            "canonical_edge_force_virial",
+            "frame_scalar_sum",
+        ):
+            if not operator_available(name):
+                return f"the composed readout requires deepmd::{name}"
     return CanonicalRoute(
         status=CanonicalStatus.SELECTED,
         required=required,
-        requires_source_csr=readout is ReadoutMode.COMPOSED,
+        requires_source_csr=composed,
         requires_reciprocal=bool(atomic_model.has_message_passing()),
+        fitting=mode,
         readout=readout,
-        fitting_networks=networks,
+        fitting_networks=() if composed else (fitting, *heads),
     )
 
 
@@ -215,7 +224,7 @@ def requires_canonical_compression(
 def check_canonical(
     model: Any,
     *,
-    parts: tuple[Any, Any] | None,
+    parts: ModelParts | None,
     descriptor: Any,
     device: torch.device,
     as_compressed: bool,
@@ -838,7 +847,7 @@ def evaluate(
     route: CanonicalRoute,
     graph: CanonicalGraph,
     atype: torch.Tensor,
-    atom_bias: torch.Tensor,
+    atom_bias: torch.Tensor | None,
     *,
     do_atomic_virial: bool,
     spin: torch.Tensor | None = None,
@@ -864,70 +873,59 @@ def evaluate(
         ReadoutMode,
     )
 
+    from .readout import (
+        composed_energy_force,
+        dpa4c_canonical_compress_long_range_energy_force,
+    )
+
     assert route.parts is not None
     learned, pair_potential = route.parts
+    if ReadoutMode.COMPOSED in (route.fitting, route.readout):
+        if border is not None:
+            raise ValueError("The composed readout does not support border exchange.")
+        atype, ownership = model.atomic_model._prepare_graph_nodes(
+            graph.n_node, graph.n_local, atype, graph.edge_vec
+        )
+        energy, atom_energy, force, virial, atom_virial = composed_energy_force(
+            model.atomic_model,
+            learned,
+            graph,
+            atype,
+            ownership,
+            atom_bias,
+            do_atomic_virial,
+            coord,
+            communicator,
+            box,
+        )
+        return energy, atom_energy, force, virial, atom_virial, None, ownership.int()
+
+    assert atom_bias is not None
     descriptor = learned.descriptor
     fitting = learned.fitting_net
     tables = fitting_routes(route)
     pair_table = None if pair_potential is None else pair_potential.pair_table
-
-    if not do_atomic_virial and route.readout is not ReadoutMode.COMPOSED:
+    if not do_atomic_virial:
         graph = graph.without_source_csr()
-
-    if route.readout is not None:
-        from deepmd.execution.kernels.dpa4c.canonical_long_range import (
-            dpa4c_canonical_compress_long_range_energy_force,
-            dpa4c_canonical_long_range_energy_force,
-        )
-
+    if route.readout is ReadoutMode.FUSED:
         assert coord is not None
-        if route.readout is ReadoutMode.FUSED:
-            # Each fitted scalar network contributes one route table to the
-            # traced program. The operator derives ownership from frame counts.
-            energy, atom_energy, force, virial, atom_virial, mask = (
-                dpa4c_canonical_compress_long_range_energy_force(
-                    descriptor,
-                    fitting,
-                    learned.long_range,
-                    graph,
-                    atype,
-                    coord,
-                    communicator,
-                    box,
-                    atom_bias,
-                    *tables,
-                    border=border,
-                    pair_table=pair_table,
-                    charge_spin=charge_spin,
-                )
-            )
-        else:
-            if border is not None:
-                raise ValueError(
-                    "The composed long-range operator does not support border exchange."
-                )
-            atype, output_mask = model.atomic_model._prepare_graph_nodes(
-                graph.n_node,
-                graph.n_local,
+        energy, atom_energy, force, virial, atom_virial, mask = (
+            dpa4c_canonical_compress_long_range_energy_force(
+                descriptor,
+                fitting,
+                learned.long_range,
+                graph,
                 atype,
-                graph.edge_vec,
+                coord,
+                communicator,
+                box,
+                atom_bias,
+                *tables,
+                border=border,
+                pair_table=pair_table,
+                charge_spin=charge_spin,
             )
-            mask = output_mask.to(torch.int32)
-            energy, atom_energy, force, virial, atom_virial = (
-                dpa4c_canonical_long_range_energy_force(
-                    descriptor,
-                    fitting,
-                    learned.long_range,
-                    graph,
-                    atype,
-                    coord,
-                    communicator,
-                    box,
-                    output_mask,
-                    atom_bias,
-                    do_atomic_virial,
-                )
-            )
+        )
         return energy, atom_energy, force, virial, atom_virial, None, mask
 
     energy, atom_energy, force, virial, atom_virial, force_mag, mask = (

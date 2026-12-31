@@ -57,7 +57,7 @@ def _network_routes(regime: str) -> dict:
     from deepmd.execution.bindings.vacuum import (
         fused_atom_bias,
     )
-    from deepmd.execution.kernels.dpa4c.canonical_long_range import (
+    from deepmd.execution.kernels.dpa4c.readout import (
         dpa4c_canonical_compress_long_range_energy_force,
     )
     from deepmd.execution.kernels.fitting.gpu.nv import (

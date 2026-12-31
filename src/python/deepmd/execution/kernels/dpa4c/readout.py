@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Compact canonical deployment of compressed DPA4C with a long-range module."""
+"""Fused long-range and composed readouts on compressed DPA4C features."""
 
 from __future__ import (
     annotations,
@@ -165,74 +165,25 @@ def dpa4c_canonical_compress_long_range_energy_force(
     )
 
 
-def dpa4c_canonical_long_range_energy_force(
-    descriptor: Any,
-    fitting: Any,
-    long_range: Any,
+def composed_energy_force(
+    atomic: Any,
+    learned: Any,
     graph: CanonicalGraph,
     atype: torch.Tensor,
-    coord: torch.Tensor,
+    ownership: torch.Tensor,
+    atom_bias: torch.Tensor | None,
+    do_atomic_virial: bool,
+    coord: torch.Tensor | None,
     communicator: torch.Tensor | None,
     box: torch.Tensor | None,
-    ownership: torch.Tensor,
-    atom_bias: torch.Tensor,
-    do_atomic_virial: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Evaluate compressed DPA4C and its long-range module from a compact graph.
+    """Contract the local and optional interaction responses through one backbone.
 
-    The descriptor operator runs once, and its output feeds both the fused
-    energy fitting and the charge network of the long-range module. The
-    derivative of the energy with respect to the descriptor collects the
-    fitting term and the response of the charges, so a single descriptor
-    backward yields the edge gradient of both; the long-range force at fixed
-    charges is added to the assembled force.
-
-    Parameters
-    ----------
-    descriptor
-        Compressed DPA4C descriptor without a spin condition.
-    fitting
-        Eligible energy fitting network.
-    long_range
-        Long-range module selected for the explicit projection whose
-        charge state, if it reads one, is folded.
-    graph
-        Canonical graph whose ``source`` has shape ``(E,)`` in ``uint32`` or
-        ``int64``, or shape ``(E, W)`` in ``uint8`` for the exported bytes of
-        those words, and whose ``destination_row_ptr`` has shape ``(N + 1,)``
-        in ``int64``. Its source CSR is complete.
-    atype
-        Flat node atom types with shape ``(N,)``.
-    coord
-        Node positions with shape ``(N, 3)`` in Å.
-    communicator
-        The address of the MPI_Comm handle of a frame decomposed into
-        domains, one per rank, as an int64 CPU tensor of one element, or zero
-        or ``None`` for a single domain. Across domains the owned nodes of
-        every rank make up the frame.
-    box
-        The cells of the frames with shape ``(nf, 9)``, float64 on the CPU,
-        a zero row marking a complete non-periodic frame, or ``None`` when no
-        frame is periodic.
-    ownership
-        Boolean mask selecting energy-contributing nodes with shape ``(N,)``.
-    atom_bias
-        Combined atomic energy bias with shape ``(ntypes,)`` in eV.
-    do_atomic_virial
-        Whether to return per-node virials.
-
-    Returns
-    -------
-    energy
-        Per-frame energy with shape ``(F, 1)`` in eV, fp64.
-    atom_energy
-        Per-node energy with shape ``(N, 1)`` in eV, fp64.
-    force
-        Per-node force with shape ``(N, 3)`` in eV/Å, fp32.
-    virial
-        Per-frame virial with shape ``(F, 3, 3)`` in eV, fp32.
-    atom_virial
-        Per-node virial with shape ``(N, 3, 3)`` in eV, or an empty tensor.
+    The fitting network and charge projection read the same invariant features.
+    Their cotangents seed one descriptor pullback. The interaction also supplies
+    a direct force and cell response at fixed charges. A fused fitting consumes
+    its combined bias and overwrites the descriptor with the local cotangent.
+    The tensor fitting applies the model's own calibration and ownership mask.
     """
     from deepmd.execution.kernels.fitting.graph import (
         fitting_energy_and_gradient,
@@ -243,6 +194,7 @@ def dpa4c_canonical_long_range_energy_force(
         frame_scalar_sum,
     )
 
+    descriptor, fitting = learned.descriptor, learned.fitting_net
     operator_args = (
         graph.source,
         graph.destination_row_ptr,
@@ -251,29 +203,35 @@ def dpa4c_canonical_long_range_energy_force(
         int(descriptor.lmax),
         *descriptor._compression_scalars,
     )
-    node_descriptor, state = torch.ops.deepmd.dpa4c_canonical_compress(
+    features, state = torch.ops.deepmd.dpa4c_canonical_compress(
         graph.edge_vec, *operator_args
     )
-    # The charge network reads the descriptor before the fused fitting
-    # overwrites it with its own cotangent.
-    (
-        long_range_energy,
-        long_range_gradient,
-        long_range_force,
-        long_range_atom_virial,
-        long_range_virial,
-    ) = long_range.energy_force_from_coord(
-        node_descriptor, atype, ownership, graph.n_node, coord, communicator, box
-    )
-    atom_energy, descriptor_gradient = fitting_energy_and_gradient(
-        fitting_operator_arguments(fitting),
-        node_descriptor,
-        atype,
-        ownership,
-        atom_bias,
-    )
+    interaction = None
+    if learned.has_long_range():
+        assert coord is not None
+        interaction = learned.long_range.energy_force_from_coord(
+            features, atype, ownership, graph.n_node, coord, communicator, box
+        )
+
+    if atom_bias is None:
+        leaf = features.detach().requires_grad_(True)
+        with torch.enable_grad():
+            value = fitting.call_graph(leaf, atype)
+            if learned is not atomic:
+                value = learned.apply_out_stat(value, atype)
+            energy = atomic._finalize_atomic_ret(value, ownership, atype)["energy"]
+            (gradient,) = torch.autograd.grad(energy.sum(), leaf)
+        atom_energy = energy.detach().double()
+    else:
+        atom_energy, gradient = fitting_energy_and_gradient(
+            fitting_operator_arguments(fitting), features, atype, ownership, atom_bias
+        )
+    if interaction is not None:
+        energy_lr, gradient_lr, direct, atom_stress, stress = interaction
+        atom_energy = atom_energy + energy_lr
+        gradient = gradient + gradient_lr
     edge_gradient, _, _ = torch.ops.deepmd.dpa4c_canonical_compress_backward_inplace(
-        descriptor_gradient + long_range_gradient,
+        gradient.contiguous(),
         state,
         graph.edge_vec,
         *operator_args,
@@ -289,12 +247,15 @@ def dpa4c_canonical_long_range_energy_force(
         atype.shape[0],
         do_atomic_virial,
     )
-    # Nodes outside the ownership carry no charge and hence no long-range
-    # energy; the halo nodes of a periodic frame are images, which the
-    # reciprocal-space sum holds itself.
-    atom_energy = atom_energy + long_range_energy
-    energy = frame_scalar_sum(atom_energy, graph.n_node)
-    virial = virial + long_range_virial.reshape(-1, 3, 3)
-    if do_atomic_virial:
-        atom_virial = atom_virial + long_range_atom_virial.reshape(-1, 3, 3)
-    return energy, atom_energy, force + long_range_force, virial, atom_virial
+    if interaction is not None:
+        force = force + direct
+        virial = virial + stress.reshape(-1, 3, 3)
+        if do_atomic_virial:
+            atom_virial = atom_virial + atom_stress.reshape(-1, 3, 3)
+    return (
+        frame_scalar_sum(atom_energy, graph.n_node),
+        atom_energy,
+        force,
+        virial,
+        atom_virial,
+    )

@@ -183,7 +183,7 @@ def _workload(
     if fingerprint is None:
         fingerprint = _fingerprint(route.device)
     largest, prepare_block = route.engine.fitting_workload(
-        route.parts[0].descriptor, node_tile(), MAX_RUN_NODES
+        route.parts.learned.descriptor, node_tile(), MAX_RUN_NODES
     )
     return _Workload(route.device, fingerprint, largest, prepare_block)
 
@@ -278,7 +278,7 @@ class _RouteBench:
         )
 
         assert route.parts is not None
-        descriptor = route.parts[0].descriptor
+        descriptor = route.parts.learned.descriptor
         device = workload.device
         self.fitting = copy.deepcopy(fitting).to(device).eval()
         self.network = fitting_operator_arguments(self.fitting)
@@ -752,7 +752,7 @@ def tune_fitting_routes(
         return
     assert route.parts is not None
     workload = _workload(route)
-    learned, _ = route.parts
+    learned = route.parts.learned
     for fitting in route.fitting_networks:
         bias = (
             fused_atom_bias(model.atomic_model, learned)

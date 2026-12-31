@@ -51,6 +51,9 @@ from deepmd.execution.kernels.dispatch import (
     fused_energy_force_enabled,
     parameter_device,
 )
+from deepmd.execution.programs.contract import (
+    ModelParts,
+)
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
 )
@@ -70,8 +73,8 @@ def _fused_energy_force_graph(
 ) -> dict[str, torch.Tensor] | None:
     """Evaluate fused inference with the atomic masks and folded reference bias."""
     am = model.atomic_model
-    parts = am.fused_decomposition()
-    if parts is None or parts[0] is None or parts[0].has_long_range():
+    parts = ModelParts.resolve(am)
+    if parts is None or parts.learned.has_long_range():
         # The descriptor pipelines evaluate no long-range module.
         return None
     learned, pair_potential = parts

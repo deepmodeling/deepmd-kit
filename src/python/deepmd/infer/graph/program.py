@@ -120,7 +120,13 @@ class LiveGraph:
         # A replacement may change the descriptor and fitting references.
         # The session retains the kernel policy selected when it opened.
         route = resolve_canonical_lower(self.model, device=self.route.device, live=True)
-        if route.engine is not self.route.engine or route.readout != self.route.readout:
+        if (
+            route.engine is not self.route.engine
+            or route.fitting != self.route.fitting
+            or route.readout != self.route.readout
+            or route.requires_source_csr != self.route.requires_source_csr
+            or route.requires_reciprocal != self.route.requires_reciprocal
+        ):
             raise ValueError("The model layout changed. Open a new inference session.")
         release()
         self.bind_weights(route, precision)
