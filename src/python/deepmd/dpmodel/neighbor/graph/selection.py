@@ -377,8 +377,6 @@ def ordered_edge_view(graph: NeighborGraph, ids: Array) -> NeighborGraph:
         destination_order=None,
         source_row_ptr=None,
         source_order=None,
-        angle_index=None,
-        angle_mask=None,
     )
 
 

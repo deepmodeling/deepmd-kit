@@ -121,17 +121,6 @@ def resolve_training(
         pretrained=source is not None,
         recorded=recorded,
     )
-    if "model_dict" in config["model"]:
-        from torch.nn import (
-            ModuleDict,
-        )
-
-        modules = ModuleDict()
-        for task in config["model"]["model_dict"]:
-            if hasattr(modules, task):
-                raise ValueError(
-                    f"model.model_dict.{task} conflicts with a PyTorch module attribute."
-                )
     return config, TrainingBindings(
         source=source,
         shared_links=shared_links,

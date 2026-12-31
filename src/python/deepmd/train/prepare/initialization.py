@@ -140,6 +140,13 @@ def prepare_task_configs(
     recorded: Mapping[str, dict[str, Any]] | None = None,
 ) -> dict[str, TrainingTaskConfig]:
     """Resolve each task once, keeping measured selections in the run script."""
+    if "model_dict" in config["model"]:
+        modules = torch.nn.ModuleDict()
+        for name in config["model"]["model_dict"]:
+            if hasattr(modules, name):
+                raise ValueError(
+                    f"model.model_dict.{name} conflicts with a PyTorch module attribute."
+                )
     tasks = {}
     for task in iter_training_task_configs(config):
         if not task.model_params.get("type_map"):
