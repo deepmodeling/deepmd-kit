@@ -200,6 +200,30 @@ class VesinNeighborList(NeighborList):
             )
         return extended_coord, extended_atype, nlist, mapping
 
+    def _candidate_edges(
+        self,
+        positions: torch.Tensor,
+        cell: torch.Tensor | None,
+        atype: torch.Tensor,
+        rcut: float,
+        frame: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return centers, owners, shifted edge IDs, and their integer shifts."""
+        # Vesin requires a non-null array of points.
+        if not positions.shape[0]:
+            empty = positions.new_empty((0,), dtype=torch.int64)
+            return empty, empty, empty, empty.new_empty((0, 3))
+        ii, jj, ss = self._search.compute(positions, cell, rcut, frame=frame)
+        # Phantom endpoints cannot contribute to the candidate width. That
+        # width participates in the backend's ordering of equidistant images.
+        (real,) = torch.where(real_atom_edge_mask(atype, jj, ii))
+        ii, jj = ii[real], jj[real]
+        if cell is None:
+            return ii, jj, jj[:0], ss[:0]
+        ss = ss[real]
+        (shifted,) = torch.where(torch.any(ss != 0, dim=1))
+        return ii, jj, shifted, ss[shifted]
+
     def candidates(
         self,
         positions: torch.Tensor,
@@ -209,21 +233,82 @@ class VesinNeighborList(NeighborList):
         frame: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return centers, owners, shifted edge IDs and their image coordinates."""
-        # Vesin requires a non-null array of points.
         if not positions.shape[0]:
             empty = positions.new_empty((0,), dtype=torch.int64)
             return empty, empty, empty, positions
-        ii, jj, ss = self._search.compute(positions, cell, rcut, frame=frame)
-        # Phantom endpoints cannot contribute to the candidate width. That
-        # width participates in the backend's ordering of equidistant images.
-        (real,) = torch.where(real_atom_edge_mask(atype, jj, ii))
-        ii, jj = ii[real], jj[real]
+        ii, jj, shifted, ghost_s = self._candidate_edges(
+            positions, cell, atype, rcut, frame
+        )
         if cell is None:
-            return ii, jj, jj[:0], positions[:0]
-        ss = ss[real]
-        (shifted,) = torch.where(torch.any(ss != 0, dim=1))
-        images = positions[jj[shifted]] + image_offsets(ss[shifted], cell)
+            return ii, jj, shifted, positions[:0]
+        images = positions[jj[shifted]] + image_offsets(ghost_s, cell)
         return ii, jj, shifted, images
+
+
+# Minimum number of periodic ghost edges required before paying the fixed
+# overhead of deduplication (bit-packing + torch.unique + index remap).
+# Because downstream neighbor-list grouping is O(nloc * nnei) rather than
+# O(nloc * nall), direct per-edge ghost materialization is faster below these
+# device-specific crossover points:
+#   - CPU: packed 1D sort overhead (~0.05-0.13 ms) breaks even around ~2,400
+#     ghosts and wins consistently above 4,096 across single- and
+#     multi-threaded runs.
+#   - CUDA / accelerators: torch.unique's radix sort and output-size host sync
+#     dominate full model evaluations through ~435k ghosts (~24k condensed
+#     atoms on high-bandwidth GPUs) and turn net faster past ~500k-635k ghosts
+#     (~35k-41k atoms), so keep the direct path below 524,288 ghost edges.
+_MIN_GHOSTS_FOR_DEDUP_CPU = 4096
+_MIN_GHOSTS_FOR_DEDUP_GPU = 524_288
+
+
+def _deduplicate_ghosts(
+    ghost_j: torch.Tensor,
+    ghost_s: torch.Tensor,
+    nloc: int,
+    max_shift: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Deduplicate periodic ghost images by unique ``(j, sx, sy, sz)``.
+
+    Returns ``(unique_j, unique_s, inverse_indices)`` where ``inverse_indices``
+    maps each periodic edge to its unique ghost index in ``[0, n_unique)``.
+    Uses 1D bit-packed ``int64`` keys when ``j`` and shifts fit within
+    ``33 + 3 * 10 = 63`` non-sign bits so ``torch.unique`` runs a 1D radix/int
+    sort rather than lexicographic 2D row sorting (which is 4-7x slower on CPU).
+
+    Callers that already synchronize another device scalar can pass a
+    pre-fetched ``max_shift`` to avoid an extra device-to-host synchronization
+    on CUDA.
+    """
+    if ghost_j.numel() == 0:
+        return ghost_j, ghost_s, torch.empty_like(ghost_j)
+
+    shift_bias = 512
+    shift_mask = 0x3FF
+    if nloc < (1 << 33):
+        if max_shift is None:
+            max_shift = int(ghost_s.abs().max())
+        if max_shift < shift_bias:
+            keys = (
+                (ghost_j << 30)
+                | ((ghost_s[:, 0] + shift_bias) << 20)
+                | ((ghost_s[:, 1] + shift_bias) << 10)
+                | (ghost_s[:, 2] + shift_bias)
+            )
+            uniq_keys, inv = torch.unique(keys, return_inverse=True)
+            out_idx = uniq_keys >> 30
+            out_shifts = torch.stack(
+                [
+                    ((uniq_keys >> 20) & shift_mask) - shift_bias,
+                    ((uniq_keys >> 10) & shift_mask) - shift_bias,
+                    (uniq_keys & shift_mask) - shift_bias,
+                ],
+                dim=1,
+            )
+            return out_idx, out_shifts, inv
+
+    ghost_js = torch.cat([ghost_j.unsqueeze(1), ghost_s], dim=1)
+    uniq_js, inv = torch.unique(ghost_js, dim=0, return_inverse=True)
+    return uniq_js[:, 0], uniq_js[:, 1:], inv
 
 
 @torch.no_grad()
@@ -233,15 +318,19 @@ def select_vesin_rows(
     source: torch.Tensor,
     rcut: float,
     limit: int,
+    *,
+    counts: torch.Tensor | None = None,
+    width: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return selected Vesin edge IDs and their slots in center order."""
     # Vesin may interleave rows. The stable grouping preserves the search
     # order within each row, including each distinct image of a single owner.
-    counts = torch.bincount(dst, minlength=positions.shape[0])
+    if counts is None:
+        counts = torch.bincount(dst, minlength=positions.shape[0])
     group = torch.argsort(dst, stable=True)
     distance = torch.linalg.vector_norm(source - positions[dst], dim=-1)
     distance = torch.where(distance <= rcut, distance, torch.inf)
-    ids, slot = rank_candidate_rows(distance[group], counts, limit, rcut)
+    ids, slot = rank_candidate_rows(distance[group], counts, limit, rcut, width=width)
     return group[ids], slot
 
 
@@ -263,12 +352,46 @@ def _build_single(
     device = positions.device
     nsel = sum(sel)
     nloc = positions.shape[0]
+    counts: torch.Tensor | None = None
+    width: int | None = None
 
-    ii, jj, shifted, out_coords = strategy.candidates(
+    ii, jj, shifted, ghost_s = strategy._candidate_edges(
         positions, cell, atype, rcut, frame
     )
-    out_idx = jj[shifted]
-    nghost = int(out_idx.shape[0])
+    if cell is None or nloc == 0:
+        out_idx = jj[:0]
+        out_coords = positions[:0]
+        neigh_idx = jj
+    else:
+        ghost_j = jj[shifted]
+        nghost = int(ghost_j.shape[0])
+        min_ghosts = (
+            _MIN_GHOSTS_FOR_DEDUP_CPU
+            if device.type == "cpu"
+            else _MIN_GHOSTS_FOR_DEDUP_GPU
+        )
+        if nghost == 0 or nghost < min_ghosts:
+            out_idx = ghost_j
+            out_shifts = ghost_s
+            if nghost == 0:
+                neigh_idx = jj
+            else:
+                neigh_idx = jj.clone()
+                neigh_idx[shifted] = torch.arange(
+                    nloc, nloc + nghost, dtype=torch.int64, device=device
+                )
+        else:
+            # Coalesce the candidate width and max shift into one D2H sync on CUDA.
+            counts = torch.bincount(ii, minlength=nloc)
+            width, max_shift = torch.stack(
+                [counts.max().to(torch.int64), ghost_s.abs().max().to(torch.int64)]
+            ).tolist()
+            out_idx, out_shifts, inv = _deduplicate_ghosts(
+                ghost_j, ghost_s, nloc, max_shift=max_shift
+            )
+            neigh_idx = jj.clone()
+            neigh_idx[shifted] = nloc + inv
+        out_coords = positions[out_idx] + image_offsets(out_shifts, cell)
 
     extended_coord = torch.cat([positions, out_coords], dim=0)
     extended_atype = torch.cat([atype, atype[out_idx]], dim=0)
@@ -276,14 +399,14 @@ def _build_single(
         [torch.arange(nloc, dtype=torch.int64, device=device), out_idx], dim=0
     )
 
-    # remap neighbor column indices: ghosts -> [nloc, nloc + nghost)
-    neigh_idx = jj.clone()
-    neigh_idx[shifted] = torch.arange(
-        nloc, nloc + nghost, dtype=torch.int64, device=device
-    )
-
     ids, slot = select_vesin_rows(
-        positions, ii, extended_coord.detach()[neigh_idx], rcut, nsel
+        positions,
+        ii,
+        extended_coord.detach()[neigh_idx],
+        rcut,
+        nsel,
+        counts=counts,
+        width=width,
     )
     nlist = torch.full((nloc, nsel), -1, dtype=torch.int64, device=device)
     nlist[ii[ids], slot] = neigh_idx[ids]
