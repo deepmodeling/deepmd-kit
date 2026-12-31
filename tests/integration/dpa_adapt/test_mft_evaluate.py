@@ -65,10 +65,8 @@ def test_joint_training_and_evaluation(
     assert tuner.type_map == ["H", "O"]
     config = json.loads((output / "mft_input.json").read_text())
     assert config["model"]["shared_dict"]["type_map"] == ["H", "O"]
-    assert config["model"]["model_dict"]["selected"]["fitting_net"]["neuron"] == [
-        16,
-        16,
-    ]
+    selected = config["model"]["model_dict"]["selected"]["fitting_net"]
+    assert selected.get("numb_fparam", 0) == selected.get("numb_aparam", 0) == 0
 
     result = tuner.evaluate([systems_npy[1], *systems_npy])
     assert result.n_frames == 3
@@ -78,7 +76,8 @@ def test_joint_training_and_evaluation(
     cells = np.tile((10 * np.eye(3)).ravel(), (3, 1))
     name = "property" if task == "property" else "DOWNSTREAM"
     with DeepEval(str(output / "model.ckpt-2.pt"), head=name) as model:
-        expected = model.eval(coords, cells, [0, 1], fparam=fparam)[0]
+        reference = model.eval(coords, cells, [0, 1], fparam=fparam)
+    expected = reference[0]
     labels = coords[:, 1, :1]
     if task == "property":
         labels = np.hstack((2 * labels, 2 * labels + 1))
@@ -115,9 +114,16 @@ def test_joint_training_and_evaluation(
         path = tuner.freeze(tmp_path / "downstream.001")
         assert path == str((tmp_path / "downstream.001.pt2").absolute())
         with DeepEval(path) as frozen:
-            np.testing.assert_allclose(frozen.eval(coords, cells, [0, 1])[0], expected)
+            actual = frozen.eval(coords, cells, [0, 1])
+        for before, after, shape in zip(
+            reference, actual, ((3, 1), (3, 2, 3), (3, 9)), strict=True
+        ):
+            assert before.shape == after.shape == shape
+            assert np.any(before != 0)
+            np.testing.assert_allclose(after, before)
 
 
+@pytest.mark.cpu_ci
 def test_evaluate_missing_checkpoint(tmp_path: Path) -> None:
     tuner = MFTFineTuner("model.pt", property_name="gap", output_dir=str(tmp_path))
     with pytest.raises(RuntimeError, match="checkpoint"):

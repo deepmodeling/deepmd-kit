@@ -20,6 +20,7 @@ from dpa_adapt.mft import (
     ("name", "width", "intensive", "embedding"),
     [("total_charge", 1, False, None), ("homo_lumo", 2, True, 17)],
 )
+@pytest.mark.cpu_ci
 def test_property_config(
     name: str, width: int, intensive: bool, embedding: int | None
 ) -> None:
@@ -79,8 +80,17 @@ def test_property_config(
     data = training["data_dict"]
     assert data["SPICE2"]["training_data"]["batch_size"] == "auto:128"
     assert data["property"]["training_data"]["batch_size"] == "auto:512"
+    tuner.aux_batch_size = 2
+    tuner.downstream_batch_size = 3
+    data = tuner._build_config(params)["training"]["data_dict"]
+    assert data["SPICE2"]["training_data"]["batch_size"] == 2
+    assert data["property"]["training_data"]["batch_size"] == 3
+    tuner.downstream_batch_size = 0
+    with pytest.raises(ValueError, match="positive integer"):
+        tuner._build_config(params)
 
 
+@pytest.mark.cpu_ci
 def test_energy_config(tmp_path: Path) -> None:
     """Both energy tasks inherit the source potential in the target element order."""
     tuner = MFTFineTuner(
@@ -161,9 +171,13 @@ def test_energy_config(tmp_path: Path) -> None:
     assert first["trainable"] and second["trainable"]
     assert first["exclude_types"] == [[0, 0]]
     assert second["exclude_types"] == [[1, 1]]
+    tuner.aux_batch_size = 0
+    with pytest.raises(ValueError, match="positive integer"):
+        tuner._build_config(params)
     assert first["moe"]["element"] == ["O", "Cu"]
 
 
+@pytest.mark.cpu_ci
 def test_energy_reference_overrides() -> None:
     """Only inherited references follow checkpoint indices in either energy head."""
     params = {
@@ -310,6 +324,7 @@ def test_auxiliary_potential(
             tuner._build_config(params)
 
 
+@pytest.mark.cpu_ci
 def test_explicit_fitting_net_params_skip_checkpoint() -> None:
     custom = {"type": "ener", "neuron": [123, 456], "resnet_dt": True}
     tuner = MFTFineTuner(
@@ -349,6 +364,7 @@ def test_check_shared_type_map(pretrained: str, systems_npy: list[str]) -> None:
 
 
 @pytest.mark.parametrize("name", [None, "homo lumo"])
+@pytest.mark.cpu_ci
 def test_property_task_requires_identifier(name: str | None) -> None:
     with pytest.raises(ValueError, match="property_name"):
         MFTFineTuner(
@@ -359,6 +375,7 @@ def test_property_task_requires_identifier(name: str | None) -> None:
         )
 
 
+@pytest.mark.cpu_ci
 def test_invalid_downstream_task_type_raises() -> None:
     with pytest.raises(ValueError, match="downstream_task_type"):
         MFTFineTuner(
@@ -369,6 +386,7 @@ def test_invalid_downstream_task_type_raises() -> None:
 
 
 @pytest.mark.parametrize("aux_prob", [-0.1, 1.2, "not-a-number"])
+@pytest.mark.cpu_ci
 def test_aux_prob_must_be_probability(aux_prob: float | str) -> None:
     """Invalid MFT branch probabilities must fail at construction time."""
     with pytest.raises(ValueError, match="aux_prob"):

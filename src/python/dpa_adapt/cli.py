@@ -6,7 +6,6 @@ from __future__ import (
 )
 
 import argparse
-import glob
 import json
 import logging
 import sys
@@ -107,6 +106,14 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
         if args.log_path:
             args.conversion.check_log(args.log_path)
         return
+    if args.command == "data" and args.data_command == "attach-labels":
+        import numpy as np
+
+        from dpa_adapt.data.conversion import (
+            label_targets,
+        )
+
+        args.targets = label_targets(Path(args.data), args.head, np.load(args.values))
     if args.command == "fit":
         for key in ("train_data", "valid_data", "aux_data"):
             setattr(args, key, _maybe_split_list(getattr(args, key)))
@@ -121,6 +128,7 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
     )
     from dpa_adapt.data.loader import (
         resolve_system_paths,
+        training_selection,
     )
 
     if hasattr(args, "pretrained"):
@@ -138,8 +146,8 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
             args.pretrained = resolve_model_path(args.pretrained)
         sources.append(args.pretrained)
     if args.command == "data" and args.data_command == "attach-labels":
-        sources.append(args.values)
-        systems = [args.data, *glob.glob(str(Path(args.data) / "*"))]
+        sources.extend([args.values, *args.targets])
+        systems = [args.data, *(str(path.parent.parent) for path in args.targets)]
     else:
         systems = []
         keys = (
@@ -149,7 +157,13 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
         )
         for key in keys:
             patterns = getattr(args, key)
-            if patterns is not None:
+            if patterns is None:
+                continue
+            if args.command == "fit" and args.strategy != "frozen_sklearn":
+                selection = training_selection(patterns, key)
+                setattr(args, key, selection)
+                systems.extend(selection.systems)
+            else:
                 paths = resolve_system_paths(patterns, key)
                 setattr(args, key, paths)
                 systems.extend(map(str, paths))
@@ -415,13 +429,11 @@ def _cmd_data_validate(args: argparse.Namespace) -> int:
 
 
 def _cmd_data_attach_labels(args: argparse.Namespace) -> int:
-    import numpy as np
-
-    from dpa_adapt import (
-        attach_labels,
+    from dpa_adapt.data.conversion import (
+        write_labels,
     )
 
-    attach_labels(args.data, head=args.head, values=np.load(args.values))
+    write_labels(Path(args.data), args.targets)
     _LOG.info("Labels attached to %s", args.data)
     return 0
 
@@ -464,7 +476,9 @@ def get_parser() -> argparse.ArgumentParser:
         "--predictor",
         default="rf",
         choices=REGRESSORS,
-        help="Scikit-learn regressor (default: rf). Both linear and ridge use Ridge.",
+        help="Scikit-learn regressor (default: rf). Both linear and ridge use Ridge. "
+        "MLP reserves 10% of each training split for early stopping. "
+        "Allow at least two validation samples in that fraction.",
     )
     regressor.add_argument("--seed", type=int, default=42, help="Random seed.")
     regressor.add_argument(

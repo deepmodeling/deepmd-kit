@@ -26,6 +26,9 @@ from deepmd.config.model import (
 from deepmd.config.output_bias import (
     normalize_preset_out_bias,
 )
+from deepmd.data.config import (
+    BatchRule,
+)
 from deepmd.dpmodel.elements.output_bias import (
     remap_preset_out_bias,
 )
@@ -40,8 +43,7 @@ from dpa_adapt._validation import (
     validate_property,
 )
 from dpa_adapt.data.loader import (
-    expand_systems,
-    training_systems,
+    training_selection,
 )
 from dpa_adapt.evaluation import (
     DotDict,
@@ -358,12 +360,14 @@ class MFTFineTuner(TrainingSchedule):
             downstream_head = copy.deepcopy(aux_head)
             downstream_loss = dict(_ENER_LOSS)
 
-        aux_batch = self.aux_batch_size or (
-            "auto:128" if is_property else self.batch_size
-        )
-        downstream_batch = self.downstream_batch_size or (
-            "auto:512" if is_property else self.batch_size
-        )
+        aux_batch = self.aux_batch_size
+        downstream_batch = self.downstream_batch_size
+        if aux_batch is None:
+            aux_batch = "auto:128" if is_property else self.batch_size
+        if downstream_batch is None:
+            downstream_batch = "auto:512" if is_property else self.batch_size
+        BatchRule.parse(aux_batch)
+        BatchRule.parse(downstream_batch)
         downstream_prob = (1.0 - self.aux_prob) if is_property else 1.0
 
         config = self.training_options(property_task=is_property)
@@ -409,13 +413,16 @@ class MFTFineTuner(TrainingSchedule):
         valid_data: str | list[str] | None = None,
     ) -> None:
         """Fit on downstream and auxiliary systems with optional downstream validation."""
-        self.train_data = training_systems(train_data, "train_data", self.fparam_dim)
-        self.aux_data = expand_systems(aux_data, "aux_data")
-        self.valid_data = (
-            training_systems(valid_data, "valid_data", self.fparam_dim)
-            if valid_data is not None
-            else None
-        )
+        train = training_selection(train_data, "train_data", self.fparam_dim)
+        aux = training_selection(aux_data, "aux_data")
+        self.train_data = train.config["systems"]
+        self.aux_data = aux.config["systems"]
+        selected = {"training_data": train.systems, "aux_data": aux.systems}
+        self.valid_data = None
+        if valid_data is not None:
+            valid = training_selection(valid_data, "valid_data", self.fparam_dim)
+            self.valid_data = valid.config["systems"]
+            selected["validation_data"] = valid.systems
         source, params, self.aux_branch = load_pretrained(
             resolve_pretrained(self.pretrained), self.aux_branch
         )
@@ -424,7 +431,7 @@ class MFTFineTuner(TrainingSchedule):
         if not self.type_map:
             self.type_map = list(params["type_map"])
         config = self._build_config(params)
-        train_model(config, source)
+        train_model(config, source, selected)
 
     @property
     def downstream_head(self) -> str:

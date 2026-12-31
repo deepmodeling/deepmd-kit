@@ -29,7 +29,11 @@ def validate_fparam_dim(fparam_dim: int) -> None:
     ``0`` means "no fparam conditioning"; any positive value is the width of
     the per-frame ``fparam.npy`` arrays.
     """
-    if not isinstance(fparam_dim, int) or fparam_dim < 0:
+    if (
+        not isinstance(fparam_dim, int)
+        or isinstance(fparam_dim, bool)
+        or fparam_dim < 0
+    ):
         raise ValueError(f"fparam_dim must be a non-negative int; got {fparam_dim!r}.")
 
 
@@ -53,7 +57,7 @@ def validate_property(property_name: str | None, task_dim: int) -> None:
             "property_name must be a valid Python identifier "
             f"(no spaces or slashes), got {property_name!r}."
         )
-    if not isinstance(task_dim, int) or task_dim < 1:
+    if not isinstance(task_dim, int) or isinstance(task_dim, bool) or task_dim < 1:
         raise ValueError(f"task_dim must be an int >= 1, got {task_dim!r}.")
 
 

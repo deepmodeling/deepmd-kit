@@ -33,6 +33,7 @@ from dpa_adapt.data.loader import (
     load_labels,
 )
 from dpa_adapt.evaluation import (
+    check_regression_values,
     regression_scores,
 )
 from dpa_adapt.predictor import (
@@ -153,12 +154,7 @@ def _fold_reader(
                 f"Cross-validation requires one scalar per frame for {label_key!r}, got {labels.shape}."
             )
         labels = labels.astype(np.float64, copy=False)
-        invalid = ~np.isfinite(labels)
-        if invalid.any():
-            raise ValueError(
-                f"Non-finite {label_key!r} in {_get_source(system) or index} "
-                f"at frame {invalid.argmax()}."
-            )
+        check_regression_values(labels, label_key, [system])
         targets.append(labels)
 
     paths = cache_descriptors(
@@ -466,8 +462,6 @@ def cross_validate(
         ("rmse", test_rmse_list),
         ("r2", test_r2_list),
     ]:
-        if name != "r2" and not np.isfinite(lst).all():
-            raise ValueError(f"Non-finite {name} in cross-validation.")
         vals = [v for v in lst if not np.isnan(v)]
         if vals:
             agg[f"{name}_mean"] = float(np.mean(vals))

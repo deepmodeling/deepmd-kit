@@ -129,12 +129,15 @@ def test_standard_energy_matches_each_set(tmp_path: Path, fmt: str | None) -> No
 
 
 @pytest.mark.parametrize("key", ["energy", "bandgap"])
-def test_missing_label_in_later_set(tmp_path: Path, key: str) -> None:
+def test_missing_label_in_one_set(tmp_path: Path, key: str) -> None:
     root = write_system(tmp_path / "sys")
     copytree(root / "set.000", root / "set.001")
-    np.save(root / "set.000" / f"{key}.npy", np.arange(3))
-    with pytest.raises(DPADataError, match=rf"set\.001.*{key}\.npy"):
-        load_labels(load_data(root), key)
+    for index in (0, 1):
+        path = root / f"set.{index:03d}" / f"{key}.npy"
+        np.save(path, np.arange(3))
+        with pytest.raises(DPADataError, match=rf"set\.00{1 - index}.*{key}\.npy"):
+            load_labels(load_data(root), key)
+        path.unlink()
 
 
 def test_custom_label_matches_each_set(tmp_path: Path) -> None:
@@ -203,3 +206,79 @@ def test_scalar_label_shapes_compatible_across_sets_and_systems(
     np.save(a / "set.001" / "gap.npy", np.zeros((3, 2)))
     with pytest.raises(DPADataError, match=r"widths.*gap"):
         load_labels(mixed, "gap")
+
+
+def test_literal_system_and_glob(tmp_path: Path) -> None:
+    """A selected directory must not become a pattern in a second decoder."""
+    from dpa_adapt.data.loader import (
+        frame_parameters,
+    )
+
+    for name, value in (("sys[01]", 10), ("sys1", 20)):
+        write_system(
+            tmp_path / name,
+            coord=np.full((3, 6), value, dtype=np.float32),
+            energy=np.arange(3) + value,
+            real_atom_types=np.array([[1, 0], [1, -1], [0, 1]]),
+            gap=np.arange(3) + value + 1,
+            fparam=np.full((3, 1), value),
+        )
+    root = tmp_path / "sys[01]"
+    literal = load_data(root)
+    matches = load_data(str(tmp_path / "sys*"))
+    copytree(root / "set.000", root / "set.001")
+    for systems, values in ((literal, [10]), (matches, [20, 10])):
+        coords = np.concatenate([system_inputs(s)[0] for s in systems])
+        expected = np.repeat(values, 3)
+        assert coords.dtype == np.float32
+        np.testing.assert_array_equal(coords[:, 0], expected)
+        np.testing.assert_array_equal(frame_parameters(systems, 1)[:, 0], expected)
+        labels = expected + np.tile(np.arange(3), len(values))
+        np.testing.assert_array_equal(
+            load_labels(systems, ["gap", "energy"]),
+            np.column_stack((labels + 1, labels)),
+        )
+    np.testing.assert_array_equal(
+        system_inputs(literal[0])[2], [[1, 0], [1, -1], [0, 1]]
+    )
+
+
+@pytest.mark.parametrize(
+    "types",
+    [
+        np.array([[1, 0], [1, -1], [0, 1]]),
+        np.array([[1, 0], [1, 1], [0, 1]], dtype=np.uint8),
+    ],
+)
+def test_isolated_mixed_system_with_static_vacancies(
+    tmp_path: Path, types: np.ndarray
+) -> None:
+    root = write_system(tmp_path / "mixed", real_atom_types=types)
+    (root / "type_map.raw").unlink()
+    (root / "type.raw").write_text("-1\n-1\n")
+    (root / "nopbc").touch()
+    second = copytree(root / "set.000", root / "set.001")
+    (second / "box.npy").unlink()
+    (system,) = load_data(root)
+    _, cells, actual = system_inputs(system)
+    assert cells is None
+    assert system.data["atom_names"] == ["Type_0", "Type_1"]
+    np.testing.assert_array_equal(actual, np.tile(types, (2, 1)))
+
+
+@pytest.mark.parametrize("periodic", [True, False])
+def test_flat_single_frame(tmp_path: Path, periodic: bool) -> None:
+    root = write_system(
+        tmp_path / "single", nframes=1, coord=np.arange(6), box=np.eye(3).ravel()
+    )
+    if not periodic:
+        (root / "nopbc").touch()
+        (root / "set.000/box.npy").unlink()
+    (system,) = load_data(root)
+    coords, cells, types = system_inputs(system)
+    np.testing.assert_array_equal(coords, np.arange(6)[None, :])
+    np.testing.assert_array_equal(types, [0, 1])
+    if periodic:
+        np.testing.assert_array_equal(cells, np.eye(3).reshape(1, 9))
+    else:
+        assert cells is None

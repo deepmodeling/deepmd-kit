@@ -16,8 +16,8 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.fields import (
-    DataRequirementItem,
+from deepmd.data.batch import (
+    frame_label,
 )
 from deepmd.evaluation.dataset import (
     ChunkContext,
@@ -33,10 +33,16 @@ from dpa_adapt.data.errors import (
     DPADataError,
 )
 from dpa_adapt.data.loader import (
-    expand_systems,
+    _get_source,
+    data_selection,
 )
 
 if TYPE_CHECKING:
+    import dpdata
+
+    from deepmd.data.fields import (
+        DataRequirementItem,
+    )
     from deepmd.data.sources import (
         TestSystem,
     )
@@ -109,8 +115,11 @@ class _ReadoutTester(ModelTester):
     labels: list[np.ndarray] = field(default_factory=list, init=False)
     variance: _R2 = field(default_factory=_R2, init=False)
 
+    def __post_init__(self) -> None:
+        self._target = frame_label(self.label, self.width)
+
     def label_requirements(self) -> list[DataRequirementItem]:
-        return [DataRequirementItem(self.label, self.width, must=True, high_prec=True)]
+        return [self._target]
 
     def evaluate_chunk(
         self,
@@ -118,16 +127,26 @@ class _ReadoutTester(ModelTester):
         test_data: dict[str, Any],
         context: ChunkContext,
     ) -> dict[str, tuple[float, float]]:
+        count = len(test_data["type"])
+        mask = test_data.get("frame_mask")
+        ref = test_data[self._target.key].reshape(count, self.width)
+        check_regression_values(ref, self.label, context, frame_mask=mask)
         output = self.predict_batch(data, test_data, output=self.label)
-        pred = output[self.label].reshape(-1, self.width)
-        ref = test_data[self.label].reshape(-1, self.width)
-        stat = compute_error_stat(pred, ref)
-        self.n_frames += len(ref)
-        if self.include_r2:
-            self.variance.add(ref, stat.squared)
+        pred = output[self.label].reshape(count, self.width)
+        check_regression_values(
+            pred, self.label, context, prediction=True, frame_mask=mask
+        )
+        # Returned arrays follow the reader's frame order. A frame mask only
+        # changes which rows contribute to the error and variance estimates.
+        self.n_frames += count
         if self.collect_arrays:
             self.predictions.append(pred)
             self.labels.append(ref)
+        if mask is not None:
+            pred, ref = pred[mask], ref[mask]
+        stat = compute_error_stat(pred, ref)
+        if self.include_r2:
+            self.variance.add(ref, stat.squared)
         return stat.totals("mae", "rmse")
 
 
@@ -171,7 +190,8 @@ class NeuralTask:
             DeepEval,
         )
 
-        systems = expand_systems(data, "test_data")
+        selection = data_selection(data, "test_data")
+        systems = list(dict.fromkeys(selection.systems))
         with DeepEval(self.checkpoint, head=self.head) as model:
             if model.output_kind not in ("property", "ener"):
                 raise ValueError("Adaptation requires a property or energy model.")
@@ -189,6 +209,10 @@ class NeuralTask:
             )
             errors = tester.evaluate(systems, type_map=model.get_type_map()).metrics
 
+        if not errors:
+            raise ValueError(f"No unmasked frames to evaluate {tester.label!r}.")
+        if not np.isfinite((errors["mae"].value, errors["rmse"].value)).all():
+            raise ValueError(f"Non-finite MAE or RMSE for {tester.label!r}.")
         result = DotDict(
             mae=errors["mae"].value,
             rmse=errors["rmse"].value,
@@ -203,18 +227,53 @@ class NeuralTask:
         return result
 
 
+def check_regression_values(
+    values: np.ndarray,
+    key: str,
+    systems: list[dpdata.System] | ChunkContext,
+    *,
+    prediction: bool = False,
+    frame_mask: np.ndarray | None = None,
+) -> None:
+    """Report the first invalid regression sample in its source system."""
+    invalid = ~np.isfinite(values)
+    if frame_mask is not None:
+        invalid[~frame_mask] = False
+    if not invalid.any():
+        return
+    frame = int(invalid.reshape(len(values), -1).any(axis=1).argmax())
+    if isinstance(systems, ChunkContext):
+        source = systems.system
+        frame += systems.frame_offset
+    else:
+        for index, system in enumerate(systems):
+            if frame < len(system):
+                source = _get_source(system) or f"system {index}"
+                break
+            frame -= len(system)
+        else:
+            raise ValueError(f"More rows for {key!r} than input frames.")
+    role = "prediction for " if prediction else ""
+    raise ValueError(f"Non-finite {role}{key!r} in {source} at frame {frame}.")
+
+
 def regression_scores(
     predicted: np.ndarray, reference: np.ndarray
 ) -> tuple[float, float, float]:
     """Compute MAE, RMSE and R² over one scalar or vector target."""
     errors = compute_error_stat(predicted, reference)
+    if not np.isfinite((errors.mae, errors.rmse)).all():
+        raise ValueError("Non-finite regression MAE or RMSE.")
     variance = _R2()
     variance.add(reference, errors.squared)
     return errors.mae, errors.rmse, variance.score()
 
 
 def evaluate_regressor(
-    predictions: np.ndarray, labels: np.ndarray, target_key: str | list[str]
+    predictions: np.ndarray,
+    labels: np.ndarray,
+    target_key: str | list[str],
+    systems: list[dpdata.System],
 ) -> DotDict:
     """Score named properties separately or one vector-valued target jointly."""
     labels = labels.reshape(len(labels), -1)
@@ -222,13 +281,19 @@ def evaluate_regressor(
         raise DPADataError(
             f"Shape mismatch: predictions {predictions.shape} vs labels {labels.shape}."
         )
+
+    def score(
+        key: str, pred: np.ndarray, ref: np.ndarray
+    ) -> tuple[float, float, float]:
+        check_regression_values(ref, key, systems)
+        check_regression_values(pred, key, systems, prediction=True)
+        return regression_scores(pred, ref)
+
     result = DotDict(predictions=predictions, labels=labels)
     if isinstance(target_key, list):
         result.update(mae={}, rmse={}, r2={})
         for key, pred, ref in zip(target_key, predictions.T, labels.T, strict=True):
-            result.mae[key], result.rmse[key], result.r2[key] = regression_scores(
-                pred, ref
-            )
+            result.mae[key], result.rmse[key], result.r2[key] = score(key, pred, ref)
     else:
-        result.mae, result.rmse, result.r2 = regression_scores(predictions, labels)
+        result.mae, result.rmse, result.r2 = score(target_key, predictions, labels)
     return result

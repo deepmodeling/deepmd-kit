@@ -29,13 +29,22 @@ def test_structure_only_no_issues(tmp_path: Path) -> None:
     assert check_data(system) == []
 
 
-@pytest.mark.parametrize(("key", "value"), [("forces", np.inf), ("cells", np.nan)])
-def test_non_finite_values(tmp_path: Path, key: str, value: float) -> None:
+@pytest.mark.parametrize(
+    ("key", "name", "width", "value"),
+    [
+        ("forces", "force", 6, np.inf),
+        ("cells", "box", 9, np.nan),
+        ("spins", "spin", 6, np.nan),
+        ("force_mags", "force_mag", 6, np.inf),
+    ],
+)
+def test_non_finite_values(
+    tmp_path: Path, key: str, name: str, width: int, value: float
+) -> None:
     from shutil import (
         copytree,
     )
 
-    name, width = ("force", 6) if key == "forces" else ("box", 9)
     path = write_system(tmp_path / "sys")
     second = copytree(path / "set.000", path / "set.001")
     np.save(

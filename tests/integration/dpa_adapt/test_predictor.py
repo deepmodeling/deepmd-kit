@@ -163,3 +163,25 @@ def test_committee_disagreement(molecules: str, tmp_path: Path) -> None:
     assert np.max(spread) > 1e-4
     np.testing.assert_allclose(result.uncertainty[:, 0], spread)
     assert predictor.uncertainty_threshold_ == pytest.approx(np.percentile(spread, 95))
+
+
+def test_committee_target_layout(molecules: str, tmp_path: Path) -> None:
+    keys = ["gap", "energy"]
+    tuner = DPAFineTuner("fake.pt", predictor="ridge")
+    tuner.fit(molecules, target_key=keys)
+    predictor = DPAPredictor(tuner.freeze(str(tmp_path / "ridge.pth")), n_committee=2)
+    predictor.fit(molecules, target_key=keys[::-1])
+    result = predictor.evaluate(molecules)
+    np.testing.assert_allclose(result.predictions, tuner.predict(molecules).predictions)
+    for invalid in (["gap"], ["gap", "other"], ["gap", "gap"]):
+        with pytest.raises(ValueError, match="saved targets"):
+            predictor.fit(molecules, target_key=invalid)
+
+    np.save(Path(molecules) / "set.000/gap.npy", np.full(50, 0.1))
+    constant = predictor.evaluate(molecules)
+    assert np.isnan(constant.r2["gap"]) and np.isfinite(constant.rmse["gap"])
+    labels = np.arange(50, dtype=float)
+    labels[4] = np.nan
+    np.save(Path(molecules) / "set.000/gap.npy", labels)
+    with pytest.raises(ValueError, match=r"Non-finite 'gap'.*molecules.*frame 4"):
+        predictor.evaluate(molecules)

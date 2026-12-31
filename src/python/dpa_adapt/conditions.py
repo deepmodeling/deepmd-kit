@@ -5,9 +5,19 @@ import pickle
 
 import numpy as np
 
+from deepmd.dpmodel.precision import (
+    is_real_dtype,
+)
+
 
 class DPAConditionError(Exception):
     """Raised when conditions are missing, mismatched, or used before fit."""
+
+
+def check_condition_values(values: np.ndarray, name: str) -> None:
+    """Require observed scalar conditions before scaling or regression."""
+    if not is_real_dtype(values.dtype) or not np.isfinite(values).all():
+        raise DPAConditionError(f"Expected finite real values for {name}.")
 
 
 class ConditionManager:
@@ -47,6 +57,7 @@ class ConditionManager:
                     f"{frames or 'a common number of'} rows, got {values.shape}."
                 )
             frames = len(values)
+            check_condition_values(values, key)
             columns[key] = values.reshape(frames, 1)
         return columns
 

@@ -40,7 +40,11 @@ from dpa_adapt._validation import (
     label_name,
 )
 from dpa_adapt.data.loader import (
+    _set_directories,
     _set_nframes,
+)
+from dpa_adapt.data.type_map import (
+    validate_type_map,
 )
 
 if TYPE_CHECKING:
@@ -48,11 +52,6 @@ if TYPE_CHECKING:
         Generator,
         Iterator,
         Sequence,
-    )
-
-    import dpdata
-    from dpdata.format import (
-        Format,
     )
 
 
@@ -444,30 +443,70 @@ class SmilesDataResult:
 
 
 def _write_partition(
-    systems: list[dpdata.System],
+    records: list[_Record],
     indices: list[int],
     directory: Path,
     property_name: str,
-    fmt: Format,
+    type_index: dict[str, int],
 ) -> list[str]:
-    """Write each scalar column in the final mixed-system frame order."""
-    import dpdata
+    """Group by atom count and first occurrence of each molecular formula."""
+    from dpdata.system import (
+        load_format,
+    )
 
-    partition = dpdata.MultiSystems(*(systems[index] for index in indices))
-    mixed = fmt.mix_system(*partition.systems.values(), type_map=partition.atom_names)
-    for name, system in mixed.items():
-        path = directory / name
-        system.to_fmt_obj(fmt, str(path))
+    groups: dict[int, dict[tuple[str, ...], list[_Record]]] = {}
+    for index in indices:
+        symbols = records[index][0]
+        formulas = groups.setdefault(len(symbols), {})
+        formulas.setdefault(tuple(sorted(symbols)), []).append(records[index])
+
+    fmt = load_format("deepmd/npy/mixed")
+    for atoms, formulas in groups.items():
+        size = sum(map(len, formulas.values()))
+        coords = np.empty((size, atoms, 3), dtype=np.float64)
+        types = np.empty((size, atoms), dtype=np.int64)
+        labels = np.empty((size, 1), dtype=np.float64)
+        rows = np.empty((size, 1), dtype=np.int64)
         start = 0
-        for folder in sorted(path.glob("set.*")):
+        for frames in formulas.values():
+            stop = start + len(frames)
+            for i, (symbols, xyz, target, row) in enumerate(frames, start):
+                coords[i] = xyz
+                types[i] = [type_index[symbol] for symbol in symbols]
+                labels[i] = target
+                rows[i] = row
+            # dpdata aligns atoms by stable type order only when the source
+            # orders of frames with the same formula disagree.
+            if np.any(types[start:stop] != types[start]):
+                order = np.argsort(types[start:stop], axis=1, kind="stable")
+                coords[start:stop] = np.take_along_axis(
+                    coords[start:stop], order[..., None], axis=1
+                )
+                types[start:stop] = np.sort(types[start])
+            start = stop
+
+        path = directory / str(atoms)
+        fmt.to_system(
+            {
+                "real_atom_names": list(type_index),
+                "real_atom_types": types,
+                "atom_types": np.zeros(atoms, dtype=np.int64),
+                "coords": coords,
+                "nopbc": True,
+                "cells": np.tile(100.0 * np.eye(3, dtype=np.float64), (size, 1, 1)),
+            },
+            str(path),
+        )
+        start = 0
+        for folder in _set_directories(path):
             count = _set_nframes(folder)
             if count is None:
                 raise FileNotFoundError(f"Missing coordinates in {folder}.")
             stop = start + count
-            np.save(folder / f"{property_name}.npy", system.data["_target"][start:stop])
-            np.save(folder / "stru_id.npy", system.data["_row"][start:stop])
+            np.save(folder / f"{property_name}.npy", labels[start:stop])
+            np.save(folder / "stru_id.npy", rows[start:stop])
             start = stop
-    return sorted(mixed)
+    return sorted(map(str, groups))
 
 
 def smiles_to_npy(
@@ -531,15 +570,6 @@ def smiles_to_npy(
     -------
     SmilesDataResult
     """
-    import dpdata
-    from dpdata.data_type import (
-        Axis,
-        DataType,
-    )
-    from dpdata.system import (
-        load_format,
-    )
-
     label_name(property_name)
     if not 0 < train_ratio < 1:
         raise ValueError(f"train_ratio must lie between 0 and 1, got {train_ratio}.")
@@ -548,7 +578,6 @@ def smiles_to_npy(
     if conformer_seed is None:
         conformer_seed = 42
 
-    fmt = load_format("deepmd/npy/mixed")
     if isinstance(data, (str, Path)) or "dataset" in data:
         molecules = _records_from_table(
             data,
@@ -578,40 +607,10 @@ def smiles_to_npy(
         raise ValueError(f"Elements absent from the type map: {sorted(missing)}.")
     if not type_map:
         raise RuntimeError("No usable elements found after filtering.")
+    validate_type_map(type_map)
     type_index = {el: i for i, el in enumerate(type_map)}
 
-    # dpdata groups frames by formula and then by atom count. Keep the row
-    # and label on each frame through both permutations, without registering
-    # application-specific fields on the process-wide System class.
-    class MolecularSystem(dpdata.System):
-        DTYPES = (
-            *dpdata.System.DTYPES,
-            DataType("_target", np.ndarray, shape=(Axis.NFRAMES, 1)),
-            DataType("_row", np.ndarray, shape=(Axis.NFRAMES, 1)),
-        )
-
-    systems: list[dpdata.System] = []
-    for symbols, coords, property_value, row_idx in records:
-        natoms = len(symbols)
-        atom_types = np.array([type_index[s] for s in symbols], dtype=np.int32)
-        frame_data = {
-            "orig": np.array([0, 0, 0], dtype=np.int32),
-            "atom_names": type_map,
-            "atom_numbs": [
-                np.count_nonzero(atom_types == i) for i in range(len(type_map))
-            ],
-            "atom_types": atom_types,
-            "cells": np.array(
-                [[[100.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 0.0, 100.0]]]
-            ),
-            "nopbc": True,
-            "coords": coords[np.newaxis, :, :],
-            "_target": np.array([[property_value]], dtype=np.float64),
-            "_row": np.array([[row_idx]], dtype=np.int64),
-        }
-        systems.append(MolecularSystem(data=frame_data, type_map=type_map))
-
-    n_total = len(systems)
+    n_total = len(records)
     if n_total < 2:
         raise RuntimeError(f"Not enough usable samples: {n_total}")
 
@@ -634,10 +633,10 @@ def smiles_to_npy(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with staged_directory(output_path) as stage:
         train = _write_partition(
-            systems, indices[:train_count], stage / "train", property_name, fmt
+            records, indices[:train_count], stage / "train", property_name, type_index
         )
         valid = _write_partition(
-            systems, indices[train_count:], stage / "valid", property_name, fmt
+            records, indices[train_count:], stage / "valid", property_name, type_index
         )
 
     return SmilesDataResult(

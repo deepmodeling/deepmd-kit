@@ -110,3 +110,42 @@ def test_mol_coordinates_for_training_and_prediction(tmp_path: Path) -> None:
     assert data.records[0][2] == -76.24
     assert [index for index, _, _ in data.failed_rows] == [1, 2]
     assert all("finite scalar" in error for _, _, error in data.failed_rows)
+
+
+def test_mixed_elements_and_labels(tmp_path: Path) -> None:
+    from dpa_adapt.data import (
+        DPADataError,
+        load_data,
+        smiles_to_npy,
+    )
+    from dpa_adapt.data.loader import (
+        load_labels,
+        system_inputs,
+    )
+
+    symbols = [["O", "H"], ["H", "H"], ["H", "O"]] * 4
+    coords = np.arange(72).reshape(12, 2, 3)
+    rows = np.arange(12)
+    data = {"atoms": symbols, "coordinates": coords, "target": rows + 0.5}
+    names = ["C", "O", "H"]
+    output = tmp_path / "out"
+    result = smiles_to_npy(data, output_dir=output, type_map=names, train_ratio=0.5)
+    for invalid in (["C N", "H", "O"], ["O", "H", "H"]):
+        with pytest.raises(DPADataError, match="distinct element names"):
+            smiles_to_npy(data, output_dir=output, type_map=invalid, overwrite=True)
+    systems = load_data(result.train_systems + result.valid_systems)
+    ids = load_labels(systems, "stru_id")
+    np.testing.assert_array_equal(np.sort(ids), rows)
+    np.testing.assert_array_equal(load_labels(systems, "Property"), ids + 0.5)
+    for system in systems:
+        assert system.data["atom_names"] == names
+        xyz, boxes, types = system_inputs(system)
+        assert boxes is None
+        for frame, row in enumerate(load_labels([system], "stru_id")):
+            order = np.argsort(
+                [names.index(symbol) for symbol in symbols[row]], kind="stable"
+            )
+            np.testing.assert_array_equal(xyz[frame].reshape(2, 3), coords[row, order])
+            np.testing.assert_array_equal(
+                np.array(names)[types[frame]], np.array(symbols[row])[order]
+            )

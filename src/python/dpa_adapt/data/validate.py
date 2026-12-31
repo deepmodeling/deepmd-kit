@@ -5,9 +5,6 @@ from __future__ import (
     annotations,
 )
 
-from pathlib import (
-    Path,
-)
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -22,7 +19,7 @@ from dpa_adapt.data.errors import (
 from dpa_adapt.data.loader import (
     BOX_DET_TOLERANCE,
     _get_source,
-    _set_nframes,
+    _system_sets,
     cell_volumes,
 )
 from dpa_adapt.data.type_map import (
@@ -49,12 +46,10 @@ class Issue(NamedTuple):
 
 def _frame_set(system: dpdata.System, frame: int) -> str:
     """Locate an invalid frame in a file-backed system."""
-    source = _get_source(system)
-    if source:
-        for path in sorted(Path(source).glob("set.*")):
-            frame -= _set_nframes(path) or 0
-            if frame < 0:
-                return path.name
+    for path, count in _system_sets(system):
+        frame -= count
+        if frame < 0:
+            return path.name
     return ""
 
 
@@ -72,7 +67,15 @@ def _check_system(
     data = system.data
     nframes = len(system)
     fields = {}
-    for key in ("coords", "energies", "forces", "virials", "cells"):
+    for key in (
+        "coords",
+        "energies",
+        "forces",
+        "virials",
+        "cells",
+        "spins",
+        "force_mags",
+    ):
         if data.get(key) is None:
             continue
         values = np.asarray(data[key])

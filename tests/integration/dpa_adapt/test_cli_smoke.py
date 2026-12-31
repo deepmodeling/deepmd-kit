@@ -16,6 +16,7 @@ from dpa_adapt.cli import (
 )
 
 
+@pytest.mark.cpu_ci
 def test_help_in_fresh_process() -> None:
     result = subprocess.run(
         [
@@ -32,6 +33,7 @@ def test_help_in_fresh_process() -> None:
     assert "subcommands" in result.stdout
 
 
+@pytest.mark.cpu_ci
 def test_invalid_options_precede_file_access(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
@@ -76,6 +78,7 @@ def test_invalid_options_precede_file_access(
     assert not output.exists()
 
 
+@pytest.mark.cpu_ci
 def test_fit_options() -> None:
     parser = get_parser()
     common = ["fit", "--pretrained", "model.pt", "--train-data", "a", "b,c"]
@@ -184,3 +187,36 @@ def test_cli_properties(
         "ridge",
     )
     assert "2 groups" in scores
+
+
+@pytest.mark.cpu_ci
+def test_nested_training_input_is_protected(tmp_path: Path) -> None:
+    from .systems import (
+        write_system,
+    )
+
+    parent = tmp_path / "data"
+    system = write_system(parent / "child")
+    source = tmp_path / "model.pt"
+    source.touch()
+    coords = system / "set.000/coord.npy"
+    original = coords.read_bytes()
+    log = tmp_path / "log"
+    log.hardlink_to(coords)
+    with pytest.raises(ValueError, match="conflicts"):
+        main(
+            [
+                "fit",
+                "--strategy",
+                "finetune",
+                "--pretrained",
+                str(source),
+                "--train-data",
+                str(parent),
+                "--target-key",
+                "",
+                "--log-path",
+                str(log),
+            ]
+        )
+    assert coords.read_bytes() == original

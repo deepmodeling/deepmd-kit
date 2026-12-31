@@ -18,6 +18,7 @@ from dpa_adapt import (
 )
 
 
+@pytest.mark.cpu_ci
 def test_strategy_validation() -> None:
     with pytest.raises(ValueError, match="strategy"):
         DPAFineTuner("model.pt", strategy="nonexistent")
@@ -102,22 +103,17 @@ def test_train_selected_descriptor(
         "loss_func": "mse",
         "metric": ["mae", "rmse"],
     }
-    # Both like-species pairs are excluded, at different levels of the model.
-    coords = np.zeros((1, 4, 3))
-    coords[0, :, 0] = [0.0, 0.8, 1.5, 2.1]
-    species = ["H", "H", "O", "O"]
-    with (
-        DeepEval(pretrained, head="selected") as source,
-        DeepEval(checkpoint) as fitted,
-    ):
-        before = source.eval_descriptor(coords, None, [0, 0, 1, 1])
-        after = fitted.eval_descriptor(
-            coords,
-            None,
-            [expected_map.index(t) for t in species],
-            fparam=np.zeros((1, 1)) if width else None,
-        )
+    with DeepEval(checkpoint) as fitted:
         if strategy == "frozen_head":
+            # Both like-species pairs are excluded, at different levels of the model.
+            coords = np.zeros((1, 4, 3))
+            coords[0, :, 0] = [0.0, 0.8, 1.5, 2.1]
+            species = ["H", "H", "O", "O"]
+            with DeepEval(pretrained, head="selected") as source:
+                before = source.eval_descriptor(coords, None, [0, 0, 1, 1])
+            after = fitted.eval_descriptor(
+                coords, None, [expected_map.index(t) for t in species]
+            )
             np.testing.assert_allclose(after, before, rtol=1e-10, atol=1e-12)
         else:
             updated = fitted.get_model().get_descriptor().repflows.edge_embd.w

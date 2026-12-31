@@ -241,7 +241,7 @@ class FittedRegressor:
         if predictions is None:
             predictions = self.predict(systems).predictions
         labels = load_labels(systems, self.target_key)
-        return evaluate_regressor(predictions, labels, self.target_key)
+        return evaluate_regressor(predictions, labels, self.target_key, systems)
 
 
 def _rf_tree_predictions(est: Any, features: np.ndarray) -> np.ndarray:
@@ -319,8 +319,8 @@ class DPAPredictor:
         of training-set standard deviations gives ``uncertainty_threshold_``
         for this committee. It does not apply to spread across trees of the
         saved random forest.
-        Supply either a label key or unnamed ``labels`` of the saved width.
-        The saved key remains the source for ``evaluate()``.
+        Named targets must match the bundle and are read in its saved order.
+        Supply unnamed ``labels`` in that same order and width.
         """
         if self.n_committee <= 1:
             raise RuntimeError(
@@ -332,6 +332,13 @@ class DPAPredictor:
             clone,
         )
 
+        if target_key is not None:
+            saved = self._result.target_key
+            expected = [saved] if isinstance(saved, str) else saved
+            keys = [target_key] if isinstance(target_key, str) else target_key
+            if len(keys) != len(expected) or set(keys) != set(expected):
+                raise ValueError(f"Expected saved targets {expected!r}, got {keys!r}.")
+            target_key = saved
         systems = load_data(data, fmt=fmt)
         values, width = regression_targets(systems, target_key, labels)
         if width != self._result.task_dim:

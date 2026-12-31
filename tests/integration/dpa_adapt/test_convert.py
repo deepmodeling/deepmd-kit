@@ -343,6 +343,8 @@ def test_multi_system_labels(
     for name in ("c", "a", "b"):
         write_system(tmp_path / name, nframes=nframes)
     (tmp_path / ".hidden").mkdir()
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs/set.000.zip").touch()
     values = np.arange(np.prod(shape), dtype=float).reshape(shape)
     attach_labels(tmp_path, key, values)
     for index, name in enumerate(("a", "b", "c")):
@@ -363,3 +365,49 @@ def test_multi_system_shape_errors(tmp_path: Path) -> None:
     # The second axis of a two-dimensional array counts frames.
     with pytest.raises(ValueError, match="frames"):
         attach_labels(tmp_path, "dos", np.ones((2, 3)))
+
+
+@pytest.mark.parametrize("pattern", [None, "*", "*/*"])
+def test_conversion_rejects_directory_link(tmp_path: Path, pattern: str | None) -> None:
+    inputs = tmp_path / "input"
+    source = inputs / ("POSCAR/structure" if pattern == "*/*" else "POSCAR")
+    _write_poscar(source)
+    output = tmp_path / "out"
+    system = write_system(output / "existing", gap=np.arange(3))
+    alias = output / "POSCAR"
+    alias.symlink_to(system, target_is_directory=True)
+    request = str(inputs / pattern) if pattern else str(source)
+    with pytest.raises(ValueError, match="must not be a link"):
+        convert(request, str(output if pattern else alias), overwrite=True)
+    np.testing.assert_array_equal(np.load(system / "set.000/gap.npy"), np.arange(3))
+
+
+def test_attach_labels_with_nested_log(tmp_path: Path) -> None:
+    from dpa_adapt.cli import (
+        main,
+    )
+
+    data = tmp_path / "parent"
+    child = write_system(data / "child")
+    labels = tmp_path / "values.npy"
+    np.save(labels, [[3, 4, 5]])
+    args = [
+        "data",
+        "attach-labels",
+        "--data",
+        str(data),
+        "--values",
+        str(labels),
+        "--head",
+        "gap",
+        "--log-path",
+    ]
+    target = child / "set.000/gap.npy"
+    with pytest.raises(ValueError, match="conflicts"):
+        main([*args, str(target)])
+    assert not target.exists()
+    for log in (data / "logs/trace.log", tmp_path / "trace.log"):
+        with pytest.raises(SystemExit) as done:
+            main([*args, str(log)])
+        assert done.value.code == 0
+        np.testing.assert_array_equal(np.load(target), [3, 4, 5])

@@ -37,6 +37,8 @@ def test_training_scale(tmp_path: Path) -> None:
     )
     with pytest.raises(DPAConditionError, match="missing from transform"):
         restored.transform({"P": values[:, 0]})
+    with pytest.raises(DPAConditionError, match=r"finite.*T"):
+        restored.transform({"P": values[:, 0], "T": np.full(3, np.nan)})
 
 
 @pytest.mark.usefixtures("descriptor_session")
@@ -59,3 +61,6 @@ def test_prediction_conditions(systems_npy: list[str], tmp_path: Path) -> None:
     assert not np.allclose(predictor.predict(system).predictions, reference)
     with pytest.raises(DPAConditionError, match="fit with fparam"):
         predictor.predict(systems_npy[1])
+    np.save(folder / "fparam.npy", [[1.0], [np.nan]])
+    with pytest.raises(DPAConditionError, match=r"finite.*fparam\.npy"):
+        predictor.predict(system)

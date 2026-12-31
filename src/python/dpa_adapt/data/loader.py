@@ -17,30 +17,41 @@ from typing import (
 import dpdata
 import numpy as np
 from dpdata.data_type import (
+    Axis,
     DataError,
 )
-from dpdata.system import (
-    load_format,
+from dpdata.plugins.deepmd import (
+    register_spin,
 )
 
 from deepmd.data.array.columns import (
     SetColumns,
+    column_path,
     frame_count,
 )
 from deepmd.data.fields import (
     validate_atom_types,
 )
+from deepmd.data.paths import (
+    is_lmdb,
+)
+from deepmd.data.sources import (
+    DataSelection,
+)
 from deepmd.files.paths import (
+    DPOSPath,
     DPPath,
 )
 from dpa_adapt.conditions import (
     DPAConditionError,
+    check_condition_values,
 )
 from dpa_adapt.data.errors import (
     DPADataError,
 )
 from dpa_adapt.data.type_map import (
     system_types,
+    validate_type_map,
 )
 
 if TYPE_CHECKING:
@@ -56,6 +67,7 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 _SOURCE_ATTR = "_dpa_source"
+_SETS_ATTR = "_dpa_sets"
 BOX_DET_TOLERANCE = 1e-10
 
 # dpdata uses plural field names for energies and forces.
@@ -69,11 +81,22 @@ _LABEL_KEY_ALIASES = {
 # Type alias covering every form the public API accepts.
 _SystemLike = str | Path | dpdata.System | dpdata.LabeledSystem
 _DataInput = _SystemLike | list[_SystemLike]
+_NpySets = tuple[tuple[DPOSPath, int], ...]
 
 
 def _get_source(system: dpdata.System) -> str | None:
     """Return the source path stored on a system, or None."""
     return getattr(system, _SOURCE_ATTR, None)
+
+
+def _system_sets(system: dpdata.System) -> _NpySets:
+    """Return the exact set order and frame counts used to load the geometry."""
+    return getattr(system, _SETS_ATTR, ())
+
+
+def _set_directories[T: (Path, DPPath)](root: T) -> list[T]:
+    """List array sets in frame order, excluding files such as archives."""
+    return sorted(folder for folder in root.glob("set.*") if folder.is_dir())
 
 
 def _set_nframes(set_dir: Path) -> int | None:
@@ -121,32 +144,52 @@ def resolve_system_paths(patterns: Sequence[str | Path], label: str) -> list[Pat
     return systems
 
 
-def expand_systems(spec: str | Sequence[str | Path], label: str) -> list[str]:
-    """Neural training and evaluation keep only the first occurrence."""
-    paths = resolve_system_paths([spec] if isinstance(spec, str) else spec, label)
-    return list(dict.fromkeys(map(str, paths)))
+def data_selection(spec: str | Sequence[str | Path], label: str) -> DataSelection:
+    """Discover systems under the same ordered input roots for all neural tasks."""
+    # A group inside an existing HDF5 file is a literal dataset path.
+    # Filesystem globbing cannot see groups and can reinterpret their names.
+    patterns = [spec] if isinstance(spec, str) else spec
+    roots = [
+        Path(p)
+        if isinstance(p, str) and "#" in p and Path(p.partition("#")[0]).is_file()
+        else p
+        for p in patterns
+    ]
+    paths = resolve_system_paths(roots, label)
+    return DataSelection({"systems": list(dict.fromkeys(map(str, paths)))})
 
 
-def training_systems(
-    spec: str | Sequence[str | Path], label: str, fparam_dim: int
-) -> list[str]:
-    """Check neural training inputs using the per-set array headers."""
-    systems = expand_systems(spec, label)
+def training_selection(
+    spec: str | Sequence[str | Path] | DataSelection, label: str, fparam_dim: int = 0
+) -> DataSelection:
+    """Use training discovery for log protection, conditions and run identity."""
+    selection = spec if isinstance(spec, DataSelection) else data_selection(spec, label)
     if not fparam_dim:
-        return systems
-    for system in systems:
-        for folder in sorted(Path(system).glob("set.*")):
-            path = folder / "fparam.npy"
-            if not path.is_file():
-                raise DPADataError(f"fparam_dim={fparam_dim} but {path} is missing.")
+        return selection
+    for system in selection.systems:
+        # LMDB stores parameters per record. The bound task validates those
+        # on decode, without opening a second cursor over all frames.
+        if is_lmdb(system):
+            continue
+        directories = _set_directories(DPPath(system))
+        if not directories:
+            raise DPADataError(f"No set.* directories in {system}.")
+        for folder in directories:
+            columns = SetColumns(folder, frame_count(folder), {})
+            column = columns.column("fparam", must=False)
+            if column is None:
+                raise DPADataError(
+                    f"fparam_dim={fparam_dim} but {folder}/fparam.npy is missing."
+                )
+            path, values = column
             _check_frame_parameters(
-                np.load(path, mmap_mode="r").shape,
-                frame_count(DPPath(str(folder))),
+                values.shape,
+                columns.nframes,
                 fparam_dim,
                 str(path),
                 DPADataError,
             )
-    return systems
+    return selection
 
 
 def _condition_batches(
@@ -167,28 +210,24 @@ def _condition_batches(
                 f"Expected {key} for {nframes} frames, got shape {values.shape}."
             )
     missing = [key for key in keys if key not in arrays]
-    source = _get_source(system)
-    folders = sorted(Path(source).glob("set.*")) if source and missing else []
+    folders = _system_sets(system) if missing else ()
     if not folders:
         yield slice(0, nframes), arrays
         return
 
     start = 0
-    for folder in folders:
-        directory = DPPath(str(folder))
-        count = frame_count(directory)
+    for directory, count in folders:
         frames = slice(start, start + count)
-        columns = SetColumns(directory, count, {})
         batch = {key: value[frames] for key, value in arrays.items()}
         for key in missing:
-            column = columns.column(key, must=False)
+            column = column_path(directory, key, must=False, names={})
             if column is not None:
-                batch[key] = column[1]
+                batch[key] = column.load_numpy()
         yield frames, batch
         start += count
     if start != nframes:
         raise DPADataError(
-            f"Expected {nframes} frames for the system, found {start} in {source}."
+            f"Expected {nframes} frames for the system, found {start} in {_get_source(system)}."
         )
 
 
@@ -204,13 +243,15 @@ def frame_parameters(systems: list[dpdata.System], width: int) -> np.ndarray:
                     f"A fit with fparam requires fparam.npy in {source} for "
                     f"frames {frames.start}:{frames.stop}."
                 )
+            name = f"fparam.npy in {source}"
             _check_frame_parameters(
                 values.shape,
                 frames.stop - frames.start,
                 width,
-                f"fparam.npy in {source}",
+                name,
                 DPAConditionError,
             )
+            check_condition_values(values, name)
             rows.append(values)
     return np.concatenate(rows)
 
@@ -266,106 +307,131 @@ def _descriptor_conditions(
                 )
 
 
-def _frame_column(path: Path, count: int) -> np.ndarray:
+def _check_frame_axis(path: Path, values: np.ndarray, count: int) -> None:
     """Check frame indices before reading or copying a set column."""
-    values = np.load(path, mmap_mode="r")
     flat = count == 1 and path.stem in {"coord", "box"}
     if not flat and values.shape[:1] != (count,):
         raise DPADataError(
             f"{path} must match the {count} coordinate frames, got shape {values.shape}"
         )
-    return values
 
 
-def _find_label_npys(source: str | Path, key: str) -> list[Path]:
+def _find_label_npys(system: dpdata.System, key: str) -> list[Path]:
     """Validate label headers against each coordinate set in loading order."""
-    paths = [
-        folder / f"{key}.npy"
-        for folder in sorted(Path(source).glob("set.*"))
-        if folder.is_dir()
-    ]
+    sets = _system_sets(system)
+    paths = [folder.path / f"{key}.npy" for folder, _ in sets]
     if not any(path.is_file() for path in paths):
         return []
-    labels = []
-    for path in paths:
-        count = _set_nframes(path.parent)
-        if count is None and not path.exists():
-            continue
-        if count is None or not path.is_file():
+    for path, (_, count) in zip(paths, sets, strict=True):
+        if not path.is_file():
             raise DPADataError(f"{path.parent} requires both coord.npy and {path.name}")
-        _frame_column(path, count)
-        labels.append(path)
-    return labels
+        _check_frame_axis(path, np.load(path, mmap_mode="r"), count)
+    return paths
 
 
 def _npy_types(path: Path) -> tuple[list[str], np.ndarray]:
     """Read the local element order without allowing dpdata to renumber types."""
     name_file = path / "type_map.raw"
-    names = name_file.read_text().split() if name_file.is_file() else []
-    if name_file.is_file() and (not names or len(set(names)) != len(names)):
-        raise DPADataError(f"Expected distinct element names in {name_file}.")
+    names = []
+    if name_file.is_file():
+        names = name_file.read_text().split()
+        validate_type_map(names)
     types = np.loadtxt(path / "type.raw", ndmin=1)
     if types.ndim != 1 or not types.size:
         raise DPADataError(f"Expected one type per atom in {path / 'type.raw'}.")
     validate_atom_types(
         types, str(path / "type.raw"), len(names) or None, dtype=np.int64
     )
-    return names, types
+    return names, types.astype(np.int64)
+
+
+def _physical_column(
+    sets: _NpySets,
+    key: str,
+    shape: tuple[int, ...],
+    ntypes: int | None,
+    *,
+    required: bool,
+) -> np.ndarray | None:
+    """A physical column, when present, must cover every coordinate set."""
+    parts = []
+    missing = None
+    for directory, count in sets:
+        file = column_path(directory, key, must=required, names={})
+        if file is None:
+            missing = directory
+            continue
+        # Eager concatenation must not hold a mapping open for every set.
+        values = file.load_numpy()
+        _check_frame_axis(Path(str(file)), values, count)
+        if key == "real_atom_types":
+            validate_atom_types(values, str(file), ntypes, dtype=np.int64)
+        expected = (count, *shape)
+        try:
+            parts.append(values.reshape(expected))
+        except ValueError as exc:
+            raise DPADataError(
+                f"Expected {file} with shape {expected}, got {values.shape}."
+            ) from exc
+    if not parts:
+        return None
+    if missing is not None:
+        raise DPADataError(f"Missing {missing}/{key}.npy.")
+    return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 
 def _read_npy(path: Path) -> dpdata.System:
-    """Validate set axes before dpdata concatenates each field independently."""
+    """Read all physical columns in the same set and atom order."""
     names, types = _npy_types(path)
     atoms = len(types)
-    widths = {
-        "coord": 3 * atoms,
-        "box": 9,
-        "real_atom_types": atoms,
-        "force": 3 * atoms,
-        "energy": 1,
-        "virial": 9,
-        "atom_pref": atoms,
-        "spin": 3 * atoms,
-        "force_mag": 3 * atoms,
-    }
-    # Conditions can default per set. Only concatenate complete physical fields.
-    folders = sorted(p for p in path.glob("set.*") if p.is_dir())
-    required = {"coord"}
-    if not (path / "nopbc").is_file():
-        required.add("box")
-    required.update(
-        key for key in widths if any((p / f"{key}.npy").is_file() for p in folders)
-    )
-    for folder in folders:
-        count = frame_count(DPPath(str(folder)))
-        for key in required:
-            file = folder / f"{key}.npy"
-            values = _frame_column(file, count)
-            if values.size != count * widths[key]:
-                raise DPADataError(
-                    f"{file} must match the {count} coordinate frames "
-                    f"with {widths[key]} values each, got {values.shape}."
-                )
-            if key == "real_atom_types":
-                validate_atom_types(
-                    values, str(file), len(names) or None, dtype=np.int64
-                )
-    # The labeled decoder returns every available physical column. Energy is
-    # mandatory only when constructing dpdata's LabeledSystem container.
-    data = load_format("deepmd/npy").from_labeled_system(str(path))
+    directories = map(DPOSPath, _set_directories(path.resolve()))
+    sets = tuple((directory, frame_count(directory)) for directory in directories)
+    if not sets:
+        raise DPADataError(f"No set.* directories in {path}.")
+
+    # Use dpdata's field definitions, including registered extensions, without
+    # handing the literal path back to a format reader for glob expansion.
+    register_spin()
+    nopbc = (path / "nopbc").is_file()
+    data = {"orig": np.zeros(3, dtype=np.float64)}
+    for field in dpdata.LabeledSystem.DTYPES:
+        if not field.shape or field.shape[0] != Axis.NFRAMES:
+            continue
+        key = field.deepmd_name
+        if nopbc and key == "box":
+            continue
+        shape = tuple(atoms if n == Axis.NATOMS else n for n in field.shape[1:])
+        values = _physical_column(
+            sets, key, shape, len(names) or None, required=key in {"coord", "box"}
+        )
+        if values is not None:
+            data[field.name] = values
+
+    if nopbc:
+        data["nopbc"] = True
+        data["cells"] = np.zeros((len(data["coords"]), 3, 3), dtype=np.float64)
+    if not names:
+        highest = int(types.max())
+        mixed = data.get("real_atom_types")
+        if mixed is not None and mixed.size:
+            highest = max(highest, int(mixed.max()))
+        names = [f"Type_{index}" for index in range(highest + 1)]
     if np.any(types < 0):
         # dpdata counts every static slot. Represent vacancies on its mixed
         # axis and use a complete placeholder population for the static axis.
-        if not data["atom_names"]:
+        if not names:
             raise DPADataError(f"System {path} has no real atoms.")
         data.setdefault(
-            "real_atom_types",
-            np.broadcast_to(data["atom_types"], data["coords"].shape[:2]),
+            "real_atom_types", np.broadcast_to(types, data["coords"].shape[:2])
         )
-        data["atom_types"] = np.zeros_like(data["atom_types"])
-        data["atom_numbs"] = [atoms] + [0] * (len(data["atom_names"]) - 1)
+        types = np.zeros_like(types)
+    data["atom_names"] = names
+    data["atom_types"] = types
+    data["atom_numbs"] = np.bincount(types, minlength=len(names)).tolist()
     reader = dpdata.LabeledSystem if "energies" in data else dpdata.System
-    return reader(data=data)
+    system = reader(data=data)
+    setattr(system, _SETS_ATTR, sets)
+    return system
 
 
 def read_system(
@@ -384,9 +450,7 @@ def read_system(
         setattr(system, _SOURCE_ATTR, str(Path(path).resolve()))
         return system
     except (DataError, OSError, ValueError, IndexError, KeyError, RuntimeError) as exc:
-        raise DPADataError(
-            f"Failed to load {path!r} via dpdata (fmt={fmt!r}): {exc}"
-        ) from exc
+        raise DPADataError(f"Failed to load {path!r} (fmt={fmt!r}): {exc}") from exc
 
 
 def load_data(
@@ -459,9 +523,8 @@ def load_data(
 
 def _label_source(system: dpdata.System, key: str) -> np.ndarray | list[Path] | None:
     """Resolve explicit file names before aliases and exclude structural metadata."""
-    source = _get_source(system)
-    if source and key not in _LABEL_KEY_ALIASES:
-        paths = _find_label_npys(source, key)
+    if key not in _LABEL_KEY_ALIASES:
+        paths = _find_label_npys(system, key)
         if paths:
             return paths
     field = _LABEL_KEY_ALIASES.get(key, key)

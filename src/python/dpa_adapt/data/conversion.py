@@ -38,8 +38,9 @@ from dpa_adapt.data.errors import (
     DPADataError,
 )
 from dpa_adapt.data.loader import (
-    _frame_column,
+    _check_frame_axis,
     _npy_types,
+    _set_directories,
     _set_nframes,
     read_system,
 )
@@ -50,6 +51,7 @@ from dpa_adapt.data.smiles import (
 )
 from dpa_adapt.data.type_map import (
     remap_atom_types,
+    validate_type_map,
 )
 from dpa_adapt.data.validate import (
     check_data,
@@ -92,7 +94,7 @@ def _structure_paths(systems: Iterable[Path]) -> Iterator[Path]:
 
 
 def convert(
-    input_path: str,
+    input_path: str | Path,
     output_dir: str,
     *,
     fmt: str | None = None,
@@ -148,7 +150,7 @@ class Conversion:
 
     def __init__(
         self,
-        input_path: str,
+        input_path: str | Path,
         output_dir: str,
         fmt: str | None,
         mol_dir: str | None,
@@ -157,6 +159,7 @@ class Conversion:
     ) -> None:
         self.input_path = str(input_path)
         self.output_dir = Path(output_dir)
+        check_directory_inputs([self.output_dir], ())
         self.root = self.output_dir.resolve()
         self.fmt = fmt or "auto"
         self.mol_dir = mol_dir
@@ -167,9 +170,7 @@ class Conversion:
             if fmt is None
             else fmt.lower() == "smiles"
         )
-        self.structures = (
-            None if table else _structure_targets(self.input_path, self.root)
-        )
+        self.structures = None if table else _structure_targets(input_path, self.root)
 
     def check_log(self, log_path: str) -> None:
         """Protect existing inputs, generated files and declared structure paths."""
@@ -262,6 +263,8 @@ class Conversion:
         targets, skipped, manifest = self.structures
         root = self.root
         fmt = self.fmt
+        if type_map is not None:
+            validate_type_map(type_map)
         _check_structure_outputs(targets, overwrite, manifest)
         workspace = root if root.is_dir() else root.parent
         workspace.mkdir(parents=True, exist_ok=True)
@@ -366,7 +369,9 @@ def _check_structure_outputs(
         )
 
 
-def _copy_npy(source: Path, stage: Path, type_map: list[str] | None) -> None:
+def _copy_npy(
+    source: Path, folders: list[Path], stage: Path, type_map: list[str] | None
+) -> None:
     """Preserve set boundaries, array precision, conditions and arbitrary labels."""
     names, static = _npy_types(source)
     stage.mkdir()
@@ -377,16 +382,9 @@ def _copy_npy(source: Path, stage: Path, type_map: list[str] | None) -> None:
         if names:
             shutil.copyfile(source / "type_map.raw", stage / "type_map.raw")
     else:
-        if (
-            not type_map
-            or len(set(type_map)) != len(type_map)
-            or any(name.split() != [name] for name in type_map)
-        ):
-            raise DPADataError(f"Expected distinct element names, got {type_map}.")
         (stage / "type_map.raw").write_text("\n".join(type_map) + "\n")
         types = remap_atom_types(static, names, type_map)
         np.savetxt(stage / "type.raw", types, fmt="%d")
-    folders = sorted(source.glob("set.*"))
     if not folders:
         raise DPADataError(f"No set.* directories in {source}.")
     for folder in folders:
@@ -396,7 +394,8 @@ def _copy_npy(source: Path, stage: Path, type_map: list[str] | None) -> None:
         if count is None:
             raise DPADataError(f"Missing coordinates in {folder}.")
         for path in folder.glob("*.npy"):
-            values = _frame_column(path, count)
+            values = np.load(path, mmap_mode="r")
+            _check_frame_axis(path, values, count)
             if path.name == "real_atom_types.npy" and type_map is not None:
                 types = remap_atom_types(values, names, type_map)
                 np.save(output / path.name, types)
@@ -413,12 +412,14 @@ def _write_structure(
     strict: bool,
 ) -> None:
     """Validate the complete on-disk system before changing any output."""
+    folders = _set_directories(source) if source.is_dir() else []
     if fmt.lower() in {"deepmd/npy", "deepmd/comp"} or (
-        fmt == "auto" and (source / "type.raw").is_file() and any(source.glob("set.*"))
+        fmt == "auto" and folders and (source / "type.raw").is_file()
     ):
-        _copy_npy(source, stage, type_map)
+        _copy_npy(source, folders, stage, type_map)
     else:
         system = read_system(str(source), fmt, type_map)
+        validate_type_map(system.data["atom_names"])
         system.to("deepmd/npy", str(stage))
     if validate:
         loaded = read_system(str(stage), "deepmd/npy")
@@ -442,10 +443,10 @@ def _glob_base(pattern: str) -> Path:
 
 
 def _structure_targets(
-    glob_pattern: str, output_root: Path
+    glob_pattern: str | Path, output_root: Path
 ) -> tuple[dict[Path, Path], list[dict[str, str]], Path | None]:
     """Select the single output or mirror a glob by relative directory and stem."""
-    if not _glob.has_magic(glob_pattern):
+    if isinstance(glob_pattern, Path) or not _glob.has_magic(glob_pattern):
         return {output_root: Path(glob_pattern)}, [], None
     base = _glob_base(glob_pattern)
     matches = sorted(_glob.glob(glob_pattern, recursive=True))
@@ -466,7 +467,9 @@ def _structure_targets(
             )
             continue
         rel = in_path.relative_to(base)
-        target = (output_root / rel.parent / in_path.stem).resolve()
+        target = output_root / rel.parent / in_path.stem
+        check_directory_inputs([target, *(output_root / p for p in rel.parents)], ())
+        target = target.resolve()
         if not target.is_relative_to(output_root):
             raise ValueError(f"Output for {in_path} escapes {output_root}.")
         if target in targets:
@@ -484,7 +487,7 @@ def _label_path(
     values: np.ndarray,
 ) -> Path:
     """Find the unique set and check the label's frame axis before writing."""
-    set_dirs = sorted(p for p in sys_path.glob("set.*") if p.is_dir())
+    set_dirs = _set_directories(sys_path)
     if not set_dirs:
         raise ValueError(
             f"No set.* directories found in {sys_path} — "
@@ -540,21 +543,37 @@ def attach_labels(
         ``(n_systems, n_frames, dim)`` for vectors. Retain the frame axis for
         single-frame vectors.
     """
+    directory = Path(data)
+    write_labels(directory, label_targets(directory, head, values))
+
+
+def label_targets(
+    data: Path,
+    head: str | dict,
+    values: np.ndarray,
+) -> dict[Path, np.ndarray]:
+    """Bind each label array to its destination before opening command outputs."""
     key = label_key(head)
-    data = Path(data)
     if not data.is_dir():
         raise ValueError(f"Data path is not a directory: {data}")
 
     sys_dirs = sorted(
         p for p in data.iterdir() if p.is_dir() and not p.name.startswith(".")
     )
+    single = any(path.name.startswith("set.") for path in sys_dirs)
+    if not single:
+        sys_dirs = [
+            path
+            for path in sys_dirs
+            if (path / "type.raw").is_file() or _set_directories(path)
+        ]
     if not sys_dirs:
         raise ValueError(
             f"No set.* directories or system subdirectories found in {data}."
         )
 
     values = np.asarray(values, dtype=np.float64)
-    if any(path.name.startswith("set.") for path in sys_dirs):
+    if single:
         arrays = [values]
         sys_dirs = [data]
     elif not values.ndim or len(values) != len(sys_dirs):
@@ -571,9 +590,14 @@ def attach_labels(
     ]
     inputs = system_files(map(str, sys_dirs))
     check_output_paths(paths, (path for path in inputs if path.name != f"{key}.npy"))
+    return dict(zip(paths, arrays, strict=True))
+
+
+def write_labels(data: Path, targets: dict[Path, np.ndarray]) -> None:
+    """Stage all selected labels before replacing any existing file."""
     with tempfile.TemporaryDirectory(dir=data) as tmp:
         entries = {}
-        for index, (path, array) in enumerate(zip(paths, arrays, strict=True)):
+        for index, (path, array) in enumerate(targets.items()):
             if path.exists() and not path.is_file():
                 raise ValueError(f"Label destination must be a file: {path}.")
             staged = Path(tmp) / f"{index}.npy"

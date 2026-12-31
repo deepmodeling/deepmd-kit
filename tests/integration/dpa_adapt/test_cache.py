@@ -19,6 +19,9 @@ from dpa_adapt import (
     DPAPredictor,
     extract_descriptors,
 )
+from dpa_adapt.cv import (
+    cross_validate,
+)
 from dpa_adapt.data import (
     DPADataError,
 )
@@ -84,8 +87,8 @@ def test_shared_cache(
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     first, second = load_data(
         [
-            write_system(tmp_path / "first", nframes=2),
-            write_system(tmp_path / "second", nframes=4),
+            write_system(tmp_path / "first", nframes=2, energy=np.arange(2.0)),
+            write_system(tmp_path / "second", nframes=4, energy=np.arange(4.0)),
         ]
     )
     checkpoint = tmp_path / "model.pt"
@@ -120,8 +123,9 @@ def test_shared_cache(
     # A truncated result must not propagate to a cross-validation fold.
     descriptor_session.reset_mock()
     updated[0].write_bytes(b"")
-    repaired = cache_descriptors([first, second], source)
-    np.testing.assert_array_equal(np.load(repaired[0]), expected[:2])
+    result = cross_validate(tuner, [first, second], group_by=None, cv=2)
+    assert len(result["test_mae"]) == 2
+    np.testing.assert_array_equal(np.load(updated[0]), expected[:2])
     descriptor_session.return_value.eval_descriptor.assert_called_once()
 
     checkpoint.write_bytes(b"replacement")

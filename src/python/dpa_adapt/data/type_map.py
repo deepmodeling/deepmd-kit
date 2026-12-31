@@ -26,6 +26,18 @@ if TYPE_CHECKING:
     import dpdata
 
 
+def validate_type_map(names: list[str]) -> None:
+    """Require unique, nonempty names that survive a whitespace-delimited file."""
+    if (
+        not names
+        or any(not isinstance(name, str) or name.split() != [name] for name in names)
+        or len(set(names)) != len(names)
+    ):
+        raise DPADataError(
+            f"Expected distinct element names without whitespace, got {names}."
+        )
+
+
 def read_checkpoint_type_map(
     pretrained: str | os.PathLike[str],
     branch: str | None = None,

@@ -22,6 +22,7 @@ from dpa_adapt.evaluation import (
 )
 
 
+@pytest.mark.cpu_ci
 def test_training_requirements(tmp_path: Path) -> None:
     systems = {"train_systems": "train", "valid_systems": "valid"}
     with pytest.raises(ValueError, match="train_systems"):
@@ -34,11 +35,14 @@ def test_training_requirements(tmp_path: Path) -> None:
         DPATrainer(**systems, type_map=["O"], freeze_backbone=True)
     with pytest.raises(ValueError, match="not found"):
         DPATrainer(**systems, pretrained=str(tmp_path / "absent.pt"))
-    for width in (-1, "3"):
+    for width in (-1, "3", True):
         with pytest.raises(ValueError, match="fparam_dim must be a non-negative"):
             DPATrainer(**systems, type_map=["O"], fparam_dim=width)
+    with pytest.raises(ValueError, match="task_dim"):
+        DPATrainer(**systems, type_map=["O"], task_dim=True)
 
 
+@pytest.mark.cpu_ci
 def test_scratch_config(systems_npy: list[str], tmp_path: Path) -> None:
     trainer = DPATrainer(
         train_systems=str(tmp_path / "system_*"),
@@ -48,7 +52,7 @@ def test_scratch_config(systems_npy: list[str], tmp_path: Path) -> None:
         seed=12345,
         output_dir=str(tmp_path / "out"),
     )
-    config = trainer._build_config()
+    config, _ = trainer._build_config()
     training = config["training"]
     assert training["training_data"]["systems"] == systems_npy
     assert training["validation_data"]["systems"] == systems_npy
@@ -68,6 +72,7 @@ def test_scratch_config(systems_npy: list[str], tmp_path: Path) -> None:
         trainer._build_config()
 
 
+@pytest.mark.cpu_ci
 def test_invalid_checkpoint(tmp_path: Path, systems_npy: list[str]) -> None:
     path = tmp_path / "model.ckpt-100.pt"
     path.touch()
@@ -83,6 +88,7 @@ def test_invalid_checkpoint(tmp_path: Path, systems_npy: list[str]) -> None:
     assert path.read_bytes() == b""
 
 
+@pytest.mark.cpu_ci
 def test_conditions_per_set(systems_npy: list[str]) -> None:
     """Reject malformed conditions even in a later set of the validation systems."""
     first, second = (Path(path) / "set.000" for path in systems_npy)
@@ -104,7 +110,32 @@ def test_conditions_per_set(systems_npy: list[str]) -> None:
         with pytest.raises(DPADataError, match=message):
             trainer._build_config()
     np.save(last / "fparam.npy", np.zeros((3, 2)))
-    assert trainer._build_config()["model"]["fitting_net"]["numb_fparam"] == 2
+    config, _ = trainer._build_config()
+    assert config["model"]["fitting_net"]["numb_fparam"] == 2
+
+
+@pytest.mark.cpu_ci
+def test_conditions_in_hdf5_groups(tmp_path: Path) -> None:
+    from tests.cases.data.columns import (
+        write_system,
+    )
+
+    path = tmp_path / "train.h5"
+    write_system(path, np.array([0]), [{"coord": np.zeros((2, 3))}], group="samples")
+    trainer = DPATrainer(
+        train_systems=str(path), valid_systems=str(path), type_map=["O"], fparam_dim=1
+    )
+    with pytest.raises(DPADataError, match=r"samples/set\.000/fparam\.npy is missing"):
+        trainer._build_config()
+    group = write_system(
+        path,
+        np.array([0]),
+        [{"coord": np.zeros((2, 3)), "fparam": np.ones((2, 1))}],
+        group="valid[0]",
+    )
+    trainer.train_systems = trainer.valid_systems = group
+    _, selected = trainer._build_config()
+    assert selected["training_data"] == selected["validation_data"] == [group]
 
 
 def test_joint_conditions(pretrained: str, systems_npy: list[str]) -> None:
@@ -152,7 +183,8 @@ def test_trainer_evaluate_streams_without_concatenation(
     offset = 1e9
     labels_a = offset + np.array([[1.0, 2.0], [3.0, 6.0], [5.0, 8.0]])
     labels_b = offset + np.array([[2.0, 4.0], [4.0, 10.0]])
-    sys_a = str(write_system(tmp_path / "sys_a", nframes=3, levels=labels_a))
+    training = tmp_path / "training"
+    sys_a = str(write_system(training / "sys_a", nframes=3, levels=labels_a))
     sys_b = str(write_system(tmp_path / "sys_b", nframes=2, levels=labels_b))
 
     trainer = DPATrainer(
@@ -161,7 +193,7 @@ def test_trainer_evaluate_streams_without_concatenation(
         freeze_backbone=True,
         property_name="levels",
         task_dim=2,
-        train_systems=sys_a,
+        train_systems=str(training),
         valid_systems=sys_b,
         fitting_net_params={"neuron": [4], "precision": "float64"},
         max_steps=1,
@@ -169,6 +201,60 @@ def test_trainer_evaluate_streams_without_concatenation(
         output_dir=str(tmp_path / "out"),
     )
     ckpt = trainer.fit()
+    manifest = Path(ckpt).with_name("manifest_train.txt")
+    assert manifest.read_text().splitlines() == [sys_a]
+    _check_checkpoint_reuse(trainer, ckpt)
+
+    # The parent and the explicit child select sys_a only once.
+    order = [sys_b, str(training), sys_a, sys_b]
+    task = NeuralTask(ckpt)
+    full = task.evaluate(order)
+    assert full.n_frames == 5
+    assert full.n_systems == 2
+    expected_labels = np.vstack((labels_b, labels_a))
+    np.testing.assert_array_equal(full.labels, expected_labels)
+    assert full.predictions.shape == expected_labels.shape
+
+    evaluate_chunk = _ReadoutTester.evaluate_chunk
+    chunks = []
+
+    def check_summary(
+        tester: _ReadoutTester, data: object, test_data: dict, context: object
+    ) -> dict:
+        chunks.append(len(test_data["levels"]))
+        totals = evaluate_chunk(tester, data, test_data, context)
+        assert not tester.predictions and not tester.labels
+        return totals
+
+    monkeypatch.setattr(_ReadoutTester, "evaluate_chunk", check_summary)
+    trainer_metrics = trainer.evaluate(order)
+    assert chunks == [2, 2, 1]
+    chunks.clear()
+    streamed = task.evaluate(order, include_arrays=False)
+    assert chunks == [2, 2, 1]
+
+    diff = full.predictions - expected_labels
+    expected_mae = float(np.mean(np.abs(diff)))
+    expected_rmse = float(np.sqrt(np.mean(diff**2)))
+    expected_r2 = 1 - np.mean(diff**2) / np.var(expected_labels - offset)
+
+    assert set(trainer_metrics) == {"mae", "rmse", "n_frames", "n_systems"}
+    assert trainer_metrics["mae"] == pytest.approx(expected_mae)
+    assert trainer_metrics["rmse"] == pytest.approx(expected_rmse)
+    assert trainer_metrics["n_frames"] == 5
+    assert trainer_metrics["n_systems"] == 2
+
+    assert set(streamed) == {"mae", "rmse", "r2", "n_frames", "n_systems"}
+    assert streamed.mae == pytest.approx(expected_mae)
+    assert streamed.rmse == pytest.approx(expected_rmse)
+    assert streamed.r2 == pytest.approx(expected_r2, rel=1e-12, abs=1e-12)
+
+    write_system(training / "sys_c", nframes=2, levels=labels_b)
+    with pytest.raises(ValueError, match="fresh output_dir"):
+        trainer.fit()
+
+
+def _check_checkpoint_reuse(trainer: DPATrainer, ckpt: str) -> None:
     original = Path(ckpt).read_bytes()
     # Checkpoint identity is independent of the editable input script.
     Path(ckpt).with_name("input.json").unlink()
@@ -190,49 +276,15 @@ def test_trainer_evaluate_streams_without_concatenation(
     with pytest.raises(ValueError, match="fresh output_dir"):
         trainer.fit()
     trainer.property_name = "levels"
-    trainer.valid_systems = sys_a
+    valid = trainer.valid_systems
+    trainer.valid_systems = trainer.train_systems
     with pytest.raises(ValueError, match="fresh output_dir"):
         trainer.fit()
+    trainer.valid_systems = valid
     assert Path(ckpt).read_bytes() == original
 
-    # Deduplication keeps first occurrence: sys_b (2 frames) then sys_a (3 frames).
-    order = [sys_b, sys_a, sys_b]
-    task = NeuralTask(ckpt)
-    full = task.evaluate(order)
-    assert full.n_frames == 5
-    assert full.n_systems == 2
-    expected_labels = np.vstack((labels_b, labels_a))
-    np.testing.assert_array_equal(full.labels, expected_labels)
-    assert full.predictions.shape == expected_labels.shape
 
-    evaluate_chunk = _ReadoutTester.evaluate_chunk
-
-    def check_summary(tester: _ReadoutTester, *args: object, **kwargs: object) -> dict:
-        totals = evaluate_chunk(tester, *args, **kwargs)
-        assert not tester.predictions and not tester.labels
-        return totals
-
-    monkeypatch.setattr(_ReadoutTester, "evaluate_chunk", check_summary)
-    trainer_metrics = trainer.evaluate(order)
-    streamed = task.evaluate(order, include_arrays=False)
-
-    diff = full.predictions - expected_labels
-    expected_mae = float(np.mean(np.abs(diff)))
-    expected_rmse = float(np.sqrt(np.mean(diff**2)))
-    expected_r2 = 1 - np.mean(diff**2) / np.var(expected_labels - offset)
-
-    assert set(trainer_metrics) == {"mae", "rmse", "n_frames", "n_systems"}
-    assert trainer_metrics["mae"] == pytest.approx(expected_mae)
-    assert trainer_metrics["rmse"] == pytest.approx(expected_rmse)
-    assert trainer_metrics["n_frames"] == 5
-    assert trainer_metrics["n_systems"] == 2
-
-    assert set(streamed) == {"mae", "rmse", "r2", "n_frames", "n_systems"}
-    assert streamed.mae == pytest.approx(expected_mae)
-    assert streamed.rmse == pytest.approx(expected_rmse)
-    assert streamed.r2 == pytest.approx(expected_r2, rel=1e-12, abs=1e-12)
-
-
+@pytest.mark.cpu_ci
 def test_summary_variance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A non-binary constant has zero variance for every evaluation chunk size."""
     from .systems import (
@@ -253,3 +305,37 @@ def test_summary_variance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     assert tester.n_frames == 3
     assert np.isnan(tester.variance.score())
     assert not tester.labels and not tester.predictions
+
+
+@pytest.mark.cpu_ci
+def test_masked_readout_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A literal type label is distinct from the atom types in each chunk."""
+    from tests.cases.data.lmdb import (
+        _array,
+        water_frame,
+        write_lmdb,
+    )
+
+    monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "4")
+    frames = [
+        {**water_frame(2), "type": _array(np.array(value)), "frame_mask": i != 1}
+        for i, value in enumerate((1.0, np.nan, 3.0))
+    ]
+    meta = {"nframes": 3, "frame_idx_fmt": "012d", "type_map": ["O", "H"]}
+    path = write_lmdb(tmp_path / "data.lmdb", meta, frames)
+    tester = _ReadoutTester(
+        predict=lambda coord, box, types, output: {output: np.zeros(len(coord))},
+        label="type",
+        width=1,
+    )
+    errors = tester.evaluate(path).metrics
+    assert errors["mae"].value == 2.0 and errors["mae"].weight == 2
+    frames[2]["type"] = _array(np.array(np.nan))
+    invalid = write_lmdb(tmp_path / "bad.lmdb", meta, frames)
+    with pytest.raises(ValueError, match=r"Non-finite 'type'.*bad\.lmdb.*frame 2"):
+        tester.evaluate(invalid)
+    tester.predict = lambda coord, box, types, output: {
+        output: np.full(len(coord), np.inf)
+    }
+    with pytest.raises(ValueError, match=r"prediction for 'type'.*data\.lmdb.*frame 0"):
+        tester.evaluate(path)

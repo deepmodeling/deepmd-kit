@@ -26,7 +26,7 @@ from dpa_adapt.data.desc_cache import (
     checkpoint_revision,
 )
 from dpa_adapt.data.loader import (
-    training_systems,
+    training_selection,
 )
 from dpa_adapt.evaluation import (
     NeuralTask,
@@ -128,7 +128,7 @@ def _check_checkpoint(path: Path, step: int, config: dict) -> None:
         )
 
 
-def _run_identity(config: dict) -> str:
+def _run_identity(config: dict, systems: dict[str, list[str]]) -> str:
     """Bind checkpoint reuse to the training inputs independently of output cadence."""
     training = {
         key: value
@@ -138,7 +138,7 @@ def _run_identity(config: dict) -> str:
     for group in ("training_data", "validation_data"):
         training[group] = {
             **training[group],
-            "systems": [os.path.realpath(path) for path in training[group]["systems"]],
+            "systems": [os.path.realpath(path) for path in systems[group]],
         }
     request = {**config, "training": training}
     return hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
@@ -276,7 +276,9 @@ class DPATrainer(TrainingSchedule):
         """Return LP for a frozen descriptor or FT for a trainable one, including scratch."""
         return "LP" if self.freeze_backbone else "FT"
 
-    def _build_config(self, params: dict | None = None) -> dict:
+    def _build_config(
+        self, params: dict | None = None
+    ) -> tuple[dict, dict[str, list[str]]]:
         config = self.training_options(property_task=True)
         fitting = property_fitting_net(
             self.property_name,
@@ -286,16 +288,21 @@ class DPATrainer(TrainingSchedule):
             fparam_dim=self.fparam_dim,
             overrides=self.fitting_net_params,
         )
+        selected = {}
         for group, systems in (
             ("training_data", self.train_systems),
             ("validation_data", self.valid_systems),
         ):
+            selection = training_selection(
+                systems, group, fitting.get("numb_fparam", 0)
+            )
+            # Keep roots in the script. Expanding an already selected parent
+            # system again would duplicate its nested systems.
             config["training"][group] = {
-                "systems": training_systems(
-                    systems, group, fitting.get("numb_fparam", 0)
-                ),
+                **selection.config,
                 "batch_size": self.batch_size,
             }
+            selected[group] = selection.systems
         if params is None:
             model = {"descriptor": copy.deepcopy(DPA3_DESCRIPTOR_DEFAULT)}
             model["descriptor"]["seed"] = self.seed
@@ -311,7 +318,7 @@ class DPATrainer(TrainingSchedule):
         model["fitting_net"] = fitting
         config["model"] = model
         config["loss"] = property_loss(self.loss_function)
-        return config
+        return config, selected
 
     def fit(self) -> str:
         """
@@ -333,7 +340,7 @@ class DPATrainer(TrainingSchedule):
             source, params, head = load_pretrained(self.pretrained, self.init_branch)
             if self.type_map is None:
                 self.type_map = list(params["type_map"])
-        config = self._build_config(params)
+        config, systems = self._build_config(params)
         if source is not None:
             # A fresh fitting head does not identify the descriptor's source task.
             # Keep the local checkpoint path out of exported model metadata.
@@ -344,7 +351,7 @@ class DPATrainer(TrainingSchedule):
                     "revision": hashlib.sha256(revision).hexdigest(),
                 }
             }
-        run = _run_identity(config)
+        run = _run_identity(config, systems)
         config["model"].setdefault("info", {})["adaptation_run"] = run
         latest, step = checkpoint_store(self.output_dir).latest()
         if latest is not None and step >= self.max_steps:
@@ -352,7 +359,9 @@ class DPATrainer(TrainingSchedule):
             _LOG.info("Using existing training checkpoint %s", latest)
             return str(latest)
 
-        train_model(config, source, preserve_descriptor_task=self.freeze_backbone)
+        train_model(
+            config, source, systems, preserve_descriptor_task=self.freeze_backbone
+        )
         return training_checkpoint(self.output_dir)
 
     def evaluate(self, test_systems: str | list[str]) -> dict:

@@ -8,6 +8,9 @@ from __future__ import (
 import copy
 import json
 import tempfile
+from contextlib import (
+    ExitStack,
+)
 from dataclasses import (
     dataclass,
 )
@@ -249,11 +252,21 @@ class TrainingSchedule:
 def train_model(
     config: dict,
     source: TrainingSource | None,
+    systems: dict[str, list[str]],
     *,
     preserve_descriptor_task: bool = False,
 ) -> None:
     """Record the input and run property or joint training on the selected source."""
+    import torch.distributed as dist
+
+    from deepmd.execution.runtime import (
+        env,
+    )
+    from deepmd.train.update.distributed import (
+        run_on_chief,
+    )
     from deepmd.train.workflow import (
+        _training_process_group,
         train_from_config,
     )
 
@@ -261,40 +274,54 @@ def train_model(
     directory = Path(training["save_ckpt"]).parent
     joint = "data_dict" in training
     input_path = directory / (_JOINT_INPUT if joint else TRAINING_INPUT)
-    records = {input_path: json.dumps(config, indent=2)}
-    if not joint:
-        for name, group in _SYSTEM_MANIFESTS.items():
-            records[directory / name] = "\n".join(training[group]["systems"]) + "\n"
+    staged = {}
 
-    # Reserve the provenance files before any training output is written.
-    store = checkpoint_store(str(directory))
-    check_checkpoint_conflicts(list(records), [store])
-    protected = [store.alias, directory / "checkpoint", Path(training["disp_file"])]
-    if source is not None:
-        protected.append(Path(source.path))
-    tasks = training["data_dict"].values() if joint else (training,)
-    systems = (
-        path
-        for task in tasks
-        for group in _SYSTEM_MANIFESTS.values()
-        for path in task.get(group, {}).get("systems", ())
-    )
-    check_output_paths(
-        records, chain(protected, system_files(systems, outputs=records))
-    )
-    directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=directory) as workspace:
-        staged = {}
+    def prepare_records() -> None:
+        records = {input_path: json.dumps(config, indent=2)}
+        if not joint:
+            for name, group in _SYSTEM_MANIFESTS.items():
+                records[directory / name] = "\n".join(systems[group]) + "\n"
+
+        store = checkpoint_store(str(directory))
+        check_checkpoint_conflicts(list(records), [store])
+        protected = [store.alias, directory / "checkpoint", Path(training["disp_file"])]
+        if source is not None:
+            protected.append(Path(source.path))
+        inputs = system_files(chain.from_iterable(systems.values()), outputs=records)
+        check_output_paths(records, chain(protected, inputs))
+        directory.mkdir(parents=True, exist_ok=True)
+        workspace = stack.enter_context(tempfile.TemporaryDirectory(dir=directory))
         for path, text in records.items():
             if path.exists() and not path.is_file():
                 raise ValueError(f"Expected a file destination for {path}.")
             target = Path(workspace) / path.name
             target.write_text(text)
             staged[path] = target
+
+    def broadcast_failure(failed: bool) -> bool:
+        status = [failed]
+        dist.broadcast_object_list(status, src=0, device=env.DEVICE)
+        return status[0]
+
+    with _training_process_group(), ExitStack() as stack:
+        distributed = dist.is_available() and dist.is_initialized()
+        chief = not distributed or dist.get_rank() == 0
+        synchronize = broadcast_failure if distributed else None
+        run_on_chief(
+            prepare_records,
+            is_chief=chief,
+            synchronize_failure=synchronize,
+            operation="staging adaptation records",
+        )
         train_from_config(
             config,
             source,
             preserve_descriptor_task=preserve_descriptor_task,
             input_file=str(input_path),
         )
-        publish_dataset(staged, directory)
+        run_on_chief(
+            lambda: publish_dataset(staged, directory),
+            is_chief=chief,
+            synchronize_failure=synchronize,
+            operation="publishing adaptation records",
+        )
