@@ -2,6 +2,7 @@
 """Format-independent configuration of training data groups."""
 
 import logging
+import math
 from collections.abc import (
     Mapping,
     Sequence,
@@ -96,6 +97,10 @@ def data_group_configs(config: DataConfig) -> list[Mapping[str, Any]]:
         )
     if any(not isinstance(group, Mapping) for group in groups):
         raise ValueError("Every data group must be a dictionary.")
+    for group in groups:
+        threshold = group.get("min_pair_dist", 0.0)
+        if not math.isfinite(float(threshold)):
+            raise ValueError(f"min_pair_dist must be finite, got {threshold!r}.")
     group_probabilities([1] * len(groups), [group.get("prob") for group in groups])
     return groups
 

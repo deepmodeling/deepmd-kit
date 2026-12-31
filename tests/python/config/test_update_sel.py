@@ -12,6 +12,9 @@ from unittest.mock import (
 import numpy as np
 import pytest
 
+from deepmd.cli.neighbor_stat import (
+    neighbor_stat,
+)
 from deepmd.config.factory import (
     get_model,
 )
@@ -20,6 +23,9 @@ from deepmd.config.input import (
 )
 from deepmd.data.array.system import (
     DeepmdDataSystem,
+)
+from deepmd.data.sources import (
+    get_neighbor_stat_data,
 )
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
@@ -113,11 +119,11 @@ def _linear_se_a(parent: list[str], child: list[str]) -> dict:
     }
 
 
-def test_selection_aligns_dataset_types_and_skips_full_neighbors(
+def test_selection_aligns_dataset_types(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Per-type counts follow dataset element maps; unmapped extras fail and full graphs skip surveys."""
+    """Per-type counts follow element maps and reject unmapped extra types."""
     # All atoms lie within 10 A, yielding distinct per-type maxima 1, 5 and 9 (sel 4, 8 and 12).
     named = DeepmdDataSystem(
         [str(_write_chain(tmp_path / "hoc", [0] + [1] * 5 + [2] * 9, ["H", "O", "C"]))],
@@ -162,6 +168,31 @@ def test_selection_aligns_dataset_types_and_skips_full_neighbors(
                 model, UpdateSel(lambda: unnamed_extra, ["O", "H"])
             )
 
+
+def test_training_survey_excludes_ineligible_frames(tmp_path: Path) -> None:
+    """Copy and distance filters select geometries without repeating source rows."""
+    root = _write_chain(tmp_path, [0] * 6, ["H"])
+    spacing = np.array([0.0, 0.25, 1.0, 2.0, 1.125])
+    positions = np.zeros((5, 6, 3))
+    positions[:, :, 0] = spacing[:, None] * np.arange(6)
+    np.save(root / "set.000/coord.npy", positions.reshape(5, 18))
+    np.save(root / "set.000/numb_copy.npy", [1, 1, 3, 1, 0])
+    config = {"systems": str(root), "min_pair_dist": 1.0}
+    data = get_neighbor_stat_data(config, ["H"])
+    ((selected, _, _, _),) = data.iter_neighbor_sets()
+    np.testing.assert_array_equal(selected, positions[2:4].reshape(2, 18))
+    selector = UpdateSel(lambda: data, ["H"])
+    model = _se_a(["H"])
+    model["descriptor"]["rcut"] = 1.5
+    resolved = BaseModel.resolve_selection(model, selector)
+    assert selector.min_nbor_dist == 1.0
+    assert resolved["descriptor"]["sel"] == [4]
+    with pytest.raises(RuntimeError, match="overlapping"):
+        neighbor_stat(system=str(root), rcut=1.5, type_map=["H"])
+
+
+def test_full_neighborhood_skips_data_scan() -> None:
+    """An explicit automatic limit leaves full neighborhoods and cutoffs intact."""
     for full in (
         {
             "type": "dpa4",

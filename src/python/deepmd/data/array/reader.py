@@ -507,7 +507,6 @@ class DeepmdData:
             assign_pair_margin(
                 data,
                 requirement,
-                max(self.get_ntypes(), self._model_ntypes),
                 types=data["type"],
                 boxes=data["box"] if self.pbc else None,
             )
@@ -600,12 +599,19 @@ class DeepmdData:
         return data
 
     def has_eligible_frame(self) -> bool:
-        """Check each retained geometry once regardless of its copy count."""
-        if "pair_margin" not in self.requirements:
-            return True
+        """Check retained geometries without consuming the training cursor."""
+        return (
+            "pair_margin" not in self.requirements
+            or next(self.iter_neighbor_sets(), None) is not None
+        )
+
+    def iter_neighbor_sets(
+        self, *, training: bool = True
+    ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None, str]]:
+        """Read each eligible geometry once, independently of its multiplicity."""
         for path in self.dirs:
             columns = self._columns(path)
-            copies = self._copy_counts(columns)
+            copies = self._copy_counts(columns) if training else None
             for start in range(0, columns.nframes, _MAX_BLOCK_FRAMES):
                 rows = np.arange(
                     start,
@@ -617,18 +623,16 @@ class DeepmdData:
                 if not rows.size:
                     continue
                 data = self._geometry(SetRows(columns, rows))
-                self._resolve_derived_fields(data)
-                if np.any(pair_margin_frame_mask(data, True)):
-                    return True
-        return False
-
-    def iter_neighbor_sets(
-        self,
-    ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None, str]]:
-        """Read geometry in set order without sampling or loading label columns."""
-        for path in self.dirs:
-            data = self._geometry(SetRows(self._columns(path)))
-            yield data["coord"], data["type"], data.get("box"), str(path)
+                coord, types, box = data["coord"], data["type"], data.get("box")
+                if training and "pair_margin" in self.requirements:
+                    self._resolve_derived_fields(data)
+                    keep = pair_margin_frame_mask(data, True)
+                    if not keep.any():
+                        continue
+                    coord, types = coord[keep], types[keep]
+                    if box is not None:
+                        box = box[keep]
+                yield coord, types, box, str(path)
 
     def _geometry(self, rows: SetRows) -> dict[str, np.ndarray]:
         types = self._mixed_frame_types(rows) if self.mixed_type else self.atom_type

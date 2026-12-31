@@ -236,6 +236,12 @@ def test_skew_cell_and_unwrapped_single_frames(stat_type: type[NeighborStat]) ->
         assert dist == pytest.approx(0.125)
         np.testing.assert_array_equal(counts, [1])
 
+    # Invalid cells and real atoms must not disappear in the minimum reduction.
+    with pytest.raises(ValueError, match="Non-finite cell in single"):
+        stat_type.minimum_distance(single_frame(coords, cubic * np.nan))
+    with pytest.raises(ValueError, match="Non-finite atom coordinates in single"):
+        stat_type.minimum_distance(single_frame(coords * np.nan, cubic))
+
     # Distinct unwrapped coordinates landing on the same periodic site overlap.
     overlap = single_frame(np.array([[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]]]), cubic)
     with pytest.raises(RuntimeError, match="overlapping"):

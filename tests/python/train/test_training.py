@@ -24,7 +24,6 @@ import torch
 
 from deepmd.data.distance import (
     compute_min_pair_margin_batch,
-    pair_half_thresholds,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
@@ -750,7 +749,7 @@ def test_min_pair_distance_filter(water: dict) -> None:
         inputs["coord"].cpu().numpy(),
         inputs["box"].cpu().numpy(),
         inputs["atype"].cpu().numpy(),
-        pair_half_thresholds(1.0, 8),
+        1.0,
     )
     threshold = float(np.median(distances))
     assert (distances < threshold).any()

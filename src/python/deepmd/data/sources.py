@@ -208,6 +208,7 @@ class NeighborStatData:
     """Geometry sources for cutoff selection and distance calibration."""
 
     sources: list["DeepmdData | LmdbDataReader"]
+    training: bool
 
     @property
     def system_dirs(self) -> list[str]:
@@ -226,27 +227,36 @@ class NeighborStatData:
         self,
     ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None, str]]:
         """Yield coordinates, atom types, optional cells and source names."""
+        found = False
         for source in self.sources:
-            yield from source.iter_neighbor_sets()
+            for geometry in source.iter_neighbor_sets(training=self.training):
+                found = True
+                yield geometry
+        if self.training and not found:
+            raise RuntimeError(
+                "No training frames remain for neighbor statistics. "
+                "Check the minimum pair distance filter and numb_copy."
+            )
 
 
 def get_neighbor_stat_data(
-    jdata: DataConfig, type_map: list[str] | None
+    jdata: DataConfig, type_map: list[str] | None, *, training: bool = True
 ) -> NeighborStatData:
-    """Apply the configured dataset and size filters to geometry sources."""
+    """Select training geometries or survey the original structures for the CLI."""
     sources = []
     for group in resolve_data_groups(jdata):
+        margin = min_pair_dist_requirement(group.min_pair_dist) if training else None
         for source in resolve_data_sources(group):
-            if source.format == "deepmd":
-                sources.extend(
-                    DeepmdData(path, type_map=type_map) for path in source.systems
-                )
-            else:
-                from deepmd.data.lmdb.reader import (
-                    LmdbDataReader,
-                )
+            for path in source.systems:
+                if source.format == "deepmd":
+                    reader = DeepmdData(path, type_map=type_map)
+                else:
+                    from deepmd.data.lmdb.reader import (
+                        LmdbDataReader,
+                    )
 
-                sources.append(
-                    LmdbDataReader(source.systems[0], type_map, source.batch_size)
-                )
-    return NeighborStatData(sources)
+                    reader = LmdbDataReader(path, type_map, source.batch_size)
+                if margin is not None:
+                    reader.add_data_requirements([margin])
+                sources.append(reader)
+    return NeighborStatData(sources, training)

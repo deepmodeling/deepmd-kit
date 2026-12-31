@@ -25,6 +25,10 @@ The first command reports per-type counts of `[35 67]`. Across centers and frame
 The second reports `[101]`, the maximum total count at any one center.
 The separate maxima can occur at different centers. Adding them can overestimate the mixed count.
 
+`dp neighbor-stat` surveys the stored structures independently of the training configuration.
+During training, the survey respects frame-size and minimum-distance filters. Each array frame with positive `numb_copy` contributes once.
+For each LMDB source, both surveys sample at most 2,000 eligible frames without replacement. The reported maxima and minimum distance apply to the sample.
+
 The minimum neighbor distance is about 0.915 Å in this sample.
 Investigate an unexpectedly small distance before training. Check the length units, cell vectors and duplicate sites.
 

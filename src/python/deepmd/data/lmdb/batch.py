@@ -39,7 +39,6 @@ from .storage import (
 def _assign_pair_margin(
     batch: dict[str, Any],
     requirement: DataRequirementItem,
-    config: LmdbDecodeConfig,
     layout: BatchLayout,
 ) -> None:
     """Apply the LMDB cell convention before computing the batch margin."""
@@ -53,7 +52,6 @@ def _assign_pair_margin(
     assign_pair_margin(
         batch,
         requirement,
-        config.ntypes,
         types=batch.get("atype"),
         boxes=boxes,
         n_node=layout.n_node if layout.ragged else None,
@@ -290,7 +288,7 @@ def decode_lmdb_batch(
         layout = layout.compact_nodes(batch)
         batch["n_node"] = layout.n_node
     if config.pair_margin is not None and config.frame_transform is None:
-        _assign_pair_margin(batch, config.pair_margin, config, layout)
+        _assign_pair_margin(batch, config.pair_margin, layout)
     _finalize_find_flags(batch)
     batch["sid"] = np.asarray([0], dtype=np.int64)
     return batch

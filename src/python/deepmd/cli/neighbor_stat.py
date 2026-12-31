@@ -60,7 +60,9 @@ def neighbor_stat(
             NeighborStat,
         )
 
-    data = get_neighbor_stat_data({"systems": system, "batch_size": 1}, type_map)
+    data = get_neighbor_stat_data(
+        {"systems": system, "batch_size": 1}, type_map, training=False
+    )
     if logs := log_destinations():
         check_output_paths(logs, system_files(data.system_dirs, outputs=logs))
     if type_map is None:

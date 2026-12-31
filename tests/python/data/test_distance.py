@@ -12,6 +12,7 @@ from unittest.mock import (
 )
 
 import numpy as np
+import pytest
 
 from deepmd.data import distance as distance_mod
 from deepmd.data.batch import (
@@ -20,7 +21,6 @@ from deepmd.data.batch import (
 from deepmd.data.distance import (
     compute_min_pair_margin_batch,
     compute_min_pair_margin_single,
-    pair_half_thresholds,
 )
 from deepmd.data.group import (
     bind_batches,
@@ -31,12 +31,8 @@ from deepmd.data.samples import (
 from deepmd.data.sources import (
     get_data,
 )
-from deepmd.dpmodel.precision import (
-    GLOBAL_NP_FLOAT_PRECISION,
-)
 
-# A unit pair threshold makes the margin equal to the distance in angstrom.
-UNIT_HALF = np.full(8, 0.5)
+from ..support.sampling import preserve_data_rng as preserve_data_rng
 
 
 class TestComputeMinPairMarginSingle(unittest.TestCase):
@@ -46,7 +42,7 @@ class TestComputeMinPairMarginSingle(unittest.TestCase):
         """The closest pair consists of the last two atoms."""
         coord = np.array([[0.0, 0, 0], [1.0, 0, 0], [1.05, 0, 0]])
         atype = np.array([0, 0, 1])
-        dist = compute_min_pair_margin_single(coord, None, atype, UNIT_HALF)
+        dist = compute_min_pair_margin_single(coord, None, atype, 1.0)
         np.testing.assert_almost_equal(dist, 0.05)
 
     def test_pbc_minimum_image(self) -> None:
@@ -57,38 +53,34 @@ class TestComputeMinPairMarginSingle(unittest.TestCase):
         coord = np.array([0.5, 5.0, 5.0, 9.5, 5.0, 5.0])
         box = np.array([10.0, 0, 0, 0, 10.0, 0, 0, 0, 10.0])
         atype = np.array([0, 0])
-        dist = compute_min_pair_margin_single(coord, box, atype, UNIT_HALF)
+        dist = compute_min_pair_margin_single(coord, box, atype, 1.0)
         np.testing.assert_almost_equal(dist, 1.0)
 
     def test_pbc_triclinic(self) -> None:
         """The nearest image differs by 0.04 times the tilted second lattice vector."""
         box = np.array([[10.0, 0, 0], [2.0, 10.0, 0], [0, 0, 10.0]])
         coord = np.array([0.02, 0.98])[:, None] * box[1]
-        dist = compute_min_pair_margin_single(
-            coord, box.ravel(), np.array([0, 0]), UNIT_HALF
-        )
+        dist = compute_min_pair_margin_single(coord, box.ravel(), np.array([0, 0]), 1.0)
         np.testing.assert_almost_equal(dist, 0.04 * np.sqrt(104), decimal=5)
 
     def test_virtual_atoms_excluded(self) -> None:
         coord = np.array([0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 2.0, 0.0, 0.0])
         atype = np.array([0, -1, 1])
-        dist = compute_min_pair_margin_single(coord, None, atype, UNIT_HALF)
+        dist = compute_min_pair_margin_single(coord, None, atype, 1.0)
         np.testing.assert_almost_equal(dist, 2.0)
 
     def test_fewer_than_two_real_atoms(self) -> None:
         coord = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
         for types in ([0, -1], [-1, -1]):
             with self.subTest(types=types):
-                dist = compute_min_pair_margin_single(
-                    coord, None, np.array(types), UNIT_HALF
-                )
+                dist = compute_min_pair_margin_single(coord, None, np.array(types), 1.0)
                 self.assertEqual(dist, np.inf)
 
     def test_a_pair_at_the_edge_of_its_window_reports_one(self) -> None:
         """A frame whose closest pair sits exactly on its window reads one."""
         coord = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0])
         atype = np.array([0, 0, 0])
-        dist = compute_min_pair_margin_single(coord, None, atype, UNIT_HALF)
+        dist = compute_min_pair_margin_single(coord, None, atype, 1.0)
         np.testing.assert_almost_equal(dist, 1.0)
 
     def test_multi_block_iteration(self) -> None:
@@ -102,16 +94,17 @@ class TestComputeMinPairMarginSingle(unittest.TestCase):
         np.fill_diagonal(dist, np.inf)
         ref = dist.min()
 
-        actual = compute_min_pair_margin_single(coord, None, atype, UNIT_HALF)
+        actual = compute_min_pair_margin_single(coord, None, atype, 1.0)
         np.testing.assert_almost_equal(actual, ref, decimal=10)
 
     def test_coincident_atoms_zero(self) -> None:
         """Coincident real atoms should return exactly zero."""
         coord = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
         atype = np.array([0, 0, 0])
-        dist = compute_min_pair_margin_single(coord, None, atype, UNIT_HALF)
+        dist = compute_min_pair_margin_single(coord, None, atype, 1.0)
         self.assertEqual(dist, 0.0)
 
+    @pytest.mark.usefixtures("preserve_data_rng")
     def test_pbc_triclinic_nearest_image_beyond_fractional_cube(self) -> None:
         """A triclinic pair inside [-1/2, 1/2]^3 can still be closer via a lattice shift."""
         box = np.array([[2.0, 0.0, 0.0], [1.0, 2.0, 0.0], [0.0, 0.0, 6.0]])
@@ -120,20 +113,24 @@ class TestComputeMinPairMarginSingle(unittest.TestCase):
         expected = float(
             np.linalg.norm(coord[1] - coord[0] + np.array([-1, 0, 0]) @ box)
         )
-        half = np.array([0.5])
         for screened in (False, True):
             with self.subTest(screened=screened):
                 single = compute_min_pair_margin_single(
-                    coord, box, atype, half, screened=screened
+                    coord, box, atype, 1.0, screened=screened
                 )
                 batch = compute_min_pair_margin_batch(
-                    coord[None], box[None], atype[None], half, screened=screened
+                    coord[None], box[None], atype[None], 1.0, screened=screened
                 )
-                np.testing.assert_allclose(single, expected, rtol=1e-12, atol=1e-12)
-                np.testing.assert_allclose(batch, [expected], rtol=1e-12, atol=1e-12)
+                if screened:
+                    self.assertLess(single, 1.0)
+                    self.assertLess(batch[0], 1.0)
+                else:
+                    np.testing.assert_allclose(single, expected, rtol=1e-12, atol=1e-12)
+                    np.testing.assert_allclose(
+                        batch, [expected], rtol=1e-12, atol=1e-12
+                    )
 
-        # Through the dataset readers, the violating frame is filtered out in
-        # training and carries its exact margin in statistics.
+        # Training and statistics apply the same threshold to skewed cells.
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             (path / "set.000").mkdir()
@@ -150,12 +147,7 @@ class TestComputeMinPairMarginSingle(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "minimum pair distance filter"):
                 make_stat_input(data, 1, filter_enabled=filtered)
             unfiltered = make_stat_input(data, 1, filter_enabled=False)
-            np.testing.assert_allclose(
-                unfiltered[0]["pair_margin"],
-                [[expected]],
-                rtol=8 * np.finfo(GLOBAL_NP_FLOAT_PRECISION).eps,
-                atol=1e-12,
-            )
+            self.assertLess(unfiltered[0]["pair_margin"].item(), 1.0)
 
     def test_skew_cell_and_unwrapped_coords(self) -> None:
         """Sheared bases with orthogonal Minkowski reductions resolve distant shifts."""
@@ -172,12 +164,12 @@ class TestComputeMinPairMarginSingle(unittest.TestCase):
             "_refine_voronoi_d2",
             wraps=distance_mod._refine_voronoi_d2,
         ) as spy:
-            single = compute_min_pair_margin_single(coord, skew, atype, UNIT_HALF)
+            single = compute_min_pair_margin_single(coord, skew, atype, 1.0)
             batch = compute_min_pair_margin_batch(
                 np.tile(coord, (10, 1, 1)),
                 np.tile(skew.ravel(), (10, 1)),
                 np.zeros((10, 2), dtype=np.int64),
-                UNIT_HALF,
+                1.0,
             )
             np.testing.assert_allclose(single, 0.0625, rtol=1e-12, atol=1e-12)
             np.testing.assert_allclose(
@@ -201,25 +193,24 @@ class TestComputeMinPairMarginSingle(unittest.TestCase):
         ) as spy:
             # Orthogonal cell skips refinement even with an exact scan.
             compute_min_pair_margin_single(
-                ortho_coord, ortho, atype, np.array([2.0]), screened=False
+                ortho_coord, ortho, atype, 4.0, screened=False
             )
             compute_min_pair_margin_batch(
                 np.tile(ortho_coord, (10, 1, 1)),
                 np.tile(ortho.ravel(), (10, 1)),
                 np.zeros((10, 2), dtype=np.int64),
-                np.array([2.0]),
+                4.0,
                 screened=False,
             )
             # Screened scan with threshold 0.5 <= h_min / 2 skips refinement.
-            small_half = pair_half_thresholds(0.5, 1)
             m_single = compute_min_pair_margin_single(
-                coord, triclinic, atype, small_half, screened=True
+                coord, triclinic, atype, 0.5, screened=True
             )
             m_batch = compute_min_pair_margin_batch(
                 np.tile(coord, (10, 1, 1)),
                 np.tile(triclinic.ravel(), (10, 1)),
                 np.zeros((10, 2), dtype=np.int64),
-                small_half,
+                0.5,
                 screened=True,
             )
             self.assertGreaterEqual(m_single, 1.0)
@@ -227,7 +218,7 @@ class TestComputeMinPairMarginSingle(unittest.TestCase):
             # Exact scan with a pair already below h_min / 2 skips refinement.
             close = np.array([[0.0, 0.0, 0.0], [0.4, 0.0, 0.0]])
             np.testing.assert_allclose(
-                compute_min_pair_margin_single(close, triclinic, atype, UNIT_HALF),
+                compute_min_pair_margin_single(close, triclinic, atype, 1.0),
                 0.4,
                 rtol=1e-12,
             )
@@ -238,39 +229,37 @@ class TestComputeMinPairMarginSingle(unittest.TestCase):
                 np.tile(coord, (10, 1, 1)),
                 np.tile(triclinic.ravel(), (10, 1)),
                 np.zeros((10, 2), dtype=np.int64),
-                pair_half_thresholds(1.0, 1),
+                1.0,
                 screened=True,
             )
             self.assertTrue((tight < 1.0).all())
             self.assertGreater(spy.call_count, 0)
 
     def test_a_screened_scan_keeps_the_side_of_the_window(self) -> None:
-        """A passing frame keeps its minimum. Any violating pair can reject a frame."""
+        """A screened scan only needs to determine which frames pass the threshold."""
         grid = np.arange(9) * 2.0
         coord = np.stack(np.meshgrid(grid, grid, grid, indexing="ij"), axis=-1)
         coord = coord.reshape(-1, 3)
         atype = np.zeros(coord.shape[0], dtype=np.int64)
-        clear = compute_min_pair_margin_single(coord, None, atype, UNIT_HALF)
+        clear = compute_min_pair_margin_single(coord, None, atype, 1.0)
         self.assertGreater(clear, 1.0)
-        self.assertEqual(
-            compute_min_pair_margin_single(
-                coord, None, atype, UNIT_HALF, screened=True
-            ),
-            clear,
+        self.assertGreaterEqual(
+            compute_min_pair_margin_single(coord, None, atype, 1.0, screened=True),
+            1.0,
         )
 
         # One pair inside the window early in the scan, a closer one late.
         coord[1] = coord[0] + np.array([0.7, 0.0, 0.0])
         coord[721] = coord[720] + np.array([0.2, 0.0, 0.0])
         np.testing.assert_allclose(
-            compute_min_pair_margin_single(coord, None, atype, UNIT_HALF),
+            compute_min_pair_margin_single(coord, None, atype, 1.0),
             0.2,
             rtol=1e-12,
         )
         screened = compute_min_pair_margin_single(
-            coord, None, atype, UNIT_HALF, screened=True
+            coord, None, atype, 1.0, screened=True
         )
-        self.assertTrue(np.isclose(screened, [0.2, 0.7], rtol=1e-12, atol=0).any())
+        self.assertLess(screened, 1.0)
 
 
 class TestComputeMinPairMarginBatch(unittest.TestCase):
@@ -314,17 +303,16 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
         coords: list[np.ndarray],
         boxes: np.ndarray | None,
         types: list[np.ndarray],
-        half: np.ndarray = UNIT_HALF,
         *,
         n_node: np.ndarray | None = None,
     ) -> None:
         expected = []
         for frame, (coord, atype) in enumerate(zip(coords, types, strict=True)):
             box = boxes[frame] if boxes is not None and boxes[frame].any() else None
-            expected.append(compute_min_pair_margin_single(coord, box, atype, half))
+            expected.append(compute_min_pair_margin_single(coord, box, atype, 1.0))
         pack = np.stack if n_node is None else np.concatenate
         got = compute_min_pair_margin_batch(
-            pack(coords), boxes, pack(types), half, n_node=n_node
+            pack(coords), boxes, pack(types), 1.0, n_node=n_node
         )
         np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-12)
 
@@ -353,7 +341,6 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
     def test_periodic_threshold_is_independent_of_batch_partition(self) -> None:
         """A pair at the threshold passes, its immediate predecessor fails."""
         cutoff = 0.8
-        half = pair_half_thresholds(cutoff, 1)
         distances = [np.nextafter(cutoff, 0.0), cutoff, np.nextafter(cutoff, 1.0)]
         for nframes in (4, 8):
             coord = np.zeros((nframes, 2, 3))
@@ -362,7 +349,7 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
                 coord.reshape(-1, 3),
                 np.tile(6.0 * np.eye(3).reshape(9), (nframes, 1)),
                 np.zeros(2 * nframes, dtype=np.int64),
-                half,
+                cutoff,
                 n_node=np.full(nframes, 2),
                 screened=True,
             )
@@ -371,7 +358,7 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
     def test_frames_without_a_pair_carry_infinity(self) -> None:
         coords, boxes, types = self._frames([1] * 3, seed=7)
         got = compute_min_pair_margin_batch(
-            np.stack(coords), boxes, np.stack(types), UNIT_HALF
+            np.stack(coords), boxes, np.stack(types), 1.0
         )
         np.testing.assert_array_equal(got, np.full(3, np.inf))
 
@@ -381,14 +368,6 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
         assert boxes is not None
         boxes[[2, 5, 6]] = 0.0
         self._assert_matches_single(coords, boxes, types)
-
-    def test_batch_matches_single_under_per_type_half_thresholds(self) -> None:
-        half = np.array([0.18, 0.31, 0.46, 0.75, 0.2, 0.2, 0.2, 0.2])
-        for clustered in (False, True):
-            with self.subTest(clustered=clustered):
-                self._assert_matches_single(
-                    *self._frames([15] * 19, seed=29, clustered=clustered), half=half
-                )
 
     def test_filler_atoms_leave_the_scan(self) -> None:
         """Padding rows share one position and must not hold up the scan.
@@ -403,10 +382,10 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
             padded_coords.append(np.concatenate([coord, np.zeros((25, 3))]))
             padded_types.append(np.concatenate([atype, np.full(25, -1)]))
         expected = compute_min_pair_margin_batch(
-            np.stack(coords), boxes, np.stack(types), UNIT_HALF
+            np.stack(coords), boxes, np.stack(types), 1.0
         )
         got = compute_min_pair_margin_batch(
-            np.stack(padded_coords), boxes, np.stack(padded_types), UNIT_HALF
+            np.stack(padded_coords), boxes, np.stack(padded_types), 1.0
         )
         np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-12)
 
@@ -422,7 +401,7 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
         self.assertEqual(positions[1] - positions[0], 9)
         box = np.diag([24.0, 14.0, 14.0]).reshape(1, 9)
         atype = np.zeros((1, len(coord)), dtype=np.int64)
-        got = compute_min_pair_margin_batch(coord[None], box, atype, UNIT_HALF)
+        got = compute_min_pair_margin_batch(coord[None], box, atype, 1.0)
         np.testing.assert_allclose(got, [0.3], rtol=1e-12, atol=1e-12)
 
     def test_the_window_closes_on_the_distance_it_has_reached(self) -> None:
@@ -460,43 +439,15 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
                 frame = np.array(coord)
                 box = np.diag([edge, edge, edge]).reshape(1, 9)
                 atype = np.zeros((1, frame.shape[0]), dtype=np.int64)
-                expected = compute_min_pair_margin_single(
-                    frame, box[0], atype[0], UNIT_HALF
-                )
-                got = compute_min_pair_margin_batch(
-                    frame[np.newaxis], box, atype, UNIT_HALF
-                )
+                expected = compute_min_pair_margin_single(frame, box[0], atype[0], 1.0)
+                got = compute_min_pair_margin_batch(frame[np.newaxis], box, atype, 1.0)
                 np.testing.assert_allclose(got, [expected], rtol=1e-12, atol=1e-12)
-
-    def test_a_screening_bound_keeps_the_side_of_every_frame(self) -> None:
-        """A bounded scan keeps the margin of every frame that fails.
-
-        Bounding the search leaves a frame that clears its window with a
-        margin it reaches rather than its minimum, so the value may grow; a
-        frame that fails keeps the exact margin, since the bound is then no
-        longer the smaller of the two.
-        """
-        for half in (UNIT_HALF, np.array([0.18, 0.31, 0.46, 0.75, 0.2, 0.2, 0.2, 0.2])):
-            with self.subTest(half=half[0]):
-                coords, boxes, types = self._frames([16] * 23, seed=11)
-                exact = compute_min_pair_margin_batch(
-                    np.stack(coords), boxes, np.stack(types), half
-                )
-                screened = compute_min_pair_margin_batch(
-                    np.stack(coords), boxes, np.stack(types), half, screened=True
-                )
-                self.assertTrue((exact < 1.0).any() and (exact >= 1.0).any())
-                np.testing.assert_array_equal(screened < 1.0, exact < 1.0)
-                np.testing.assert_allclose(
-                    screened[exact < 1.0], exact[exact < 1.0], rtol=1e-12, atol=1e-12
-                )
-                self.assertTrue((screened >= exact - 1e-12).all())
 
     def test_sheared_unwrapped_triclinic_matches_bruteforce(self) -> None:
         """Sheared triclinic cells with unwrapped coordinates match explicit image search."""
         rng = np.random.default_rng(101)
         shifts = np.array(list(itertools.product(range(-3, 4), repeat=3)))
-        half = np.array([0.25, 0.65, 0.45])
+        threshold = 0.8
         coords, boxes, types, expected = [], [], [], []
         for frame in range(16):
             base_cell = np.diag(rng.uniform(1.6, 3.5, size=3)) + rng.uniform(
@@ -521,73 +472,40 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
                     diff = pos[j] - pos[i]
                     diff -= np.rint(diff @ inv_base) @ base_cell
                     dmin = np.linalg.norm(diff + shifts @ base_cell, axis=1).min()
-                    best = min(best, dmin / (half[atype[i]] + half[atype[j]]))
+                    best = min(best, dmin / threshold)
             coords.append(pos)
             boxes.append(cell.ravel())
             types.append(atype)
             expected.append(best)
         expected_arr = np.asarray(expected)
         single = [
-            compute_min_pair_margin_single(c, b, t, half)
+            compute_min_pair_margin_single(c, b, t, threshold)
             for c, b, t in zip(coords, boxes, types, strict=True)
         ]
         batch = compute_min_pair_margin_batch(
-            np.stack(coords), np.stack(boxes), np.stack(types), half
+            np.stack(coords), np.stack(boxes), np.stack(types), threshold
         )
         screened = compute_min_pair_margin_batch(
-            np.stack(coords), np.stack(boxes), np.stack(types), half, screened=True
+            np.stack(coords), np.stack(boxes), np.stack(types), threshold, screened=True
         )
         np.testing.assert_allclose(single, expected_arr, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(batch, expected_arr, rtol=1e-12, atol=1e-12)
         np.testing.assert_array_equal(screened < 1.0, expected_arr < 1.0)
-        np.testing.assert_allclose(
-            screened[expected_arr < 1.0],
-            expected_arr[expected_arr < 1.0],
-            rtol=1e-12,
-            atol=1e-12,
-        )
-        self.assertTrue((screened >= expected_arr - 1e-12).all())
 
-
-class TestPairHalfThresholds(unittest.TestCase):
-    """The window each pair carries is the sum of its two half-thresholds."""
-
-    def test_filter_distance_is_a_plain_distance_floor(self) -> None:
-        """Every type gets half of the filter distance.
-
-        A pair's threshold is then the filter distance itself and the margin is
-        the pair distance divided by it.
-        """
-        half = pair_half_thresholds(0.5, 3)
-        np.testing.assert_allclose(half, 0.25)
-        coord = np.array([0.0, 0.0, 0.0, 0.8, 0.0, 0.0])
-        atype = np.array([0, 2])
-        margin = compute_min_pair_margin_single(coord, None, atype, half)
-        np.testing.assert_allclose(margin, 0.8 / 0.5)
-
-    def test_types_size_each_pair_separately(self) -> None:
-        """Two pairs at one distance carry different margins."""
-        half = np.array([0.1, 0.4])
-        coord = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
-        close = compute_min_pair_margin_single(coord, None, np.array([1, 1]), half)
-        wide = compute_min_pair_margin_single(coord, None, np.array([0, 0]), half)
-        np.testing.assert_allclose(close, 1.0 / 0.8)
-        np.testing.assert_allclose(wide, 1.0 / 0.2)
-
-    def test_the_minimum_margin_pair_is_not_the_minimum_distance_pair(self) -> None:
-        """The closest pair has margin 0.4 / 0.1, above the larger atoms' margin."""
-        half = np.array([0.05, 1.0])
-        coord = np.array([0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 6.0, 0.0, 0.0, 6.4, 0.0, 0.0])
-        atype = np.array([1, 1, 0, 0])
-        got = compute_min_pair_margin_single(coord, None, atype, half)
-        np.testing.assert_allclose(got, 1.5 / 2.0)
-        batched = compute_min_pair_margin_batch(
-            coord[np.newaxis], None, atype[np.newaxis], half
-        )
-        np.testing.assert_allclose(batched, [1.5 / 2.0])
-
-    def test_non_positive_distance_is_refused(self) -> None:
-        for distance in (0.0, -0.5):
-            with self.subTest(distance=distance):
-                with self.assertRaisesRegex(ValueError, "must be positive"):
-                    pair_half_thresholds(distance, 3)
+    def test_nonfinite_inputs(self) -> None:
+        """Both single-frame and vectorized scans reject invalid physical rows."""
+        for size in (7, 8):
+            types = np.zeros((size, 2), dtype=np.int64)
+            coords = np.zeros((size, 2, 3))
+            coords[:, 1, 0] = 2.0
+            for value in (np.nan, np.inf, -np.inf):
+                with self.assertRaisesRegex(ValueError, "min_pair_dist must be finite"):
+                    get_data({"systems": "unused", "min_pair_dist": value}, ["H"])
+                coords[0, 0, 0] = value
+                with self.assertRaisesRegex(ValueError, "Non-finite atom coordinates"):
+                    compute_min_pair_margin_batch(coords, None, types, 1.0)
+                types[0, 0] = -1
+                margins = compute_min_pair_margin_batch(coords, None, types, 0.5)
+                self.assertEqual(margins[0], np.inf)
+                np.testing.assert_array_equal(margins[1:], 4.0)
+                types[0, 0] = 0

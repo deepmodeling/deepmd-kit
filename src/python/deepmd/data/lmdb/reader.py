@@ -15,6 +15,9 @@ from contextlib import (
 from functools import (
     cached_property,
 )
+from itertools import (
+    islice,
+)
 from pathlib import (
     Path,
 )
@@ -46,7 +49,9 @@ from deepmd.data.lmdb.fields import (
     LmdbDecodeConfig,
     _is_periodic,
     _remap_keys,
+    assign_frame_margin,
     decode_lmdb_frame,
+    decode_lmdb_geometry,
 )
 from deepmd.data.lmdb.layout import (
     BatchLayout,
@@ -787,39 +792,54 @@ class LmdbDataReader:
         """Return the decoded type count, including unobserved elements."""
         return self._decode_config.ntypes
 
+    def _geometries(
+        self, keys: np.ndarray, *, training: bool
+    ) -> Iterator[tuple[int, dict[str, np.ndarray]]]:
+        """Decode retained keys independently of labels, transforms and sampling."""
+        margin = self._decode_config.pair_margin if training else None
+        transaction = self._transaction()
+        for key in keys:
+            index = int(key)
+            raw = self._source.read_frame(transaction, index)
+            frame = decode_lmdb_geometry(raw, index, self._decode_config)
+            if margin is not None:
+                assign_frame_margin(frame, margin)
+                if not pair_margin_frame_mask(frame, True).item():
+                    continue
+            yield index, frame
+
     def has_eligible_frame(self) -> bool:
         """Scan retained keys outside the current rank's shuffled subsample."""
-        margin = self._decode_config.pair_margin
-        if margin is None:
+        if self._decode_config.pair_margin is None:
             return bool(len(self))
-        config = self._decode_config.for_validation([margin])
-        config.frame_transform = None
-        transaction = self._transaction()
-        for index in self._retained_keys:
-            raw = self._source.read_frame(transaction, int(index))
-            frame = decode_lmdb_frame(raw, int(index), config, copy_arrays=False)
-            if np.any(pair_margin_frame_mask(frame, True)):
-                return True
-        return False
+        frames = self._geometries(self._retained_keys, training=True)
+        return next(frames, None) is not None
 
     def iter_neighbor_sets(
-        self, max_frames: int = 2000
+        self, max_frames: int = 2000, *, training: bool = True
     ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None, str]]:
-        """Sample retained geometries by atom count and periodicity.
+        """Sample eligible geometries by atom count and periodicity.
 
-        The fixed sample is independent of the training RNG. Distinct
-        descriptor cutoffs see the same source frames.
+        A fixed permutation selects the same frames at every descriptor cutoff
+        without advancing the training RNG. Rejected frames spend no budget.
         """
-        if len(self) > max_frames:
-            rng = np.random.RandomState(42)
-            indices = np.sort(rng.choice(len(self), max_frames, replace=False))
-        else:
-            indices = np.arange(len(self), dtype=np.int64)
+        keys = self._retained_keys
+        if len(keys) > max_frames:
+            keys = np.random.RandomState(42).permutation(keys)
+        geometries = self._geometries(keys, training=training)
+        sampled = sorted(islice(geometries, max_frames))
+        if len(keys) > max_frames:
+            log.info(
+                "LMDB neighbor survey of %s sampled %d frames without replacement "
+                "from %d size-selected frames. Extrema refer to this sample.",
+                self.lmdb_path,
+                len(sampled),
+                len(keys),
+            )
         groups: dict[
             tuple[int, bool], list[tuple[np.ndarray, np.ndarray, np.ndarray | None]]
         ] = {}
-        for idx in indices:
-            frame = self[int(idx)]
+        for _, frame in sampled:
             atype = frame["atype"]
             box = frame.get("box")
             groups.setdefault((len(atype), _is_periodic(box)), []).append(

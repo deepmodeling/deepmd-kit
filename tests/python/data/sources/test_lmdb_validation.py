@@ -45,9 +45,11 @@ from deepmd.dpmodel.precision import (
 )
 
 from ....cases.data.lmdb import (
+    _array,
     _create_lmdb,
     _create_mixed_nloc_lmdb,
     _make_frame,
+    write_lmdb,
 )
 from ...support.sampling import preserve_data_rng as preserve_data_rng
 
@@ -105,18 +107,44 @@ def test_test_data_shuffle_uses_global_seed(tmp_path: Path) -> None:
 
 def test_neighbor_stat_data_interface(tmp_path: Path) -> None:
     """Geometry sampling respects the model type map and the frame limit."""
-    path = _create_lmdb(str(tmp_path / "geometries.lmdb"), nframes=12)
-    names = ["O", "H", "He"]
-    data = get_neighbor_stat_data({"systems": path}, names)
-    assert data.get_type_map() == names
-    assert data.get_ntypes() == 3
-    ((coord, atype, box, source),) = data.iter_neighbor_sets()
-    assert path in source
-    assert box.shape == (12, 9)
-    assert coord.shape == (12, atype.shape[1] * 3)
-    with closing(LmdbDataReader(path, names)) as reader:
-        ((sample, _, _, _),) = reader.iter_neighbor_sets(max_frames=10)
-        assert len(np.unique(sample, axis=0)) == len(sample) == 10
+    frames = []
+    for i in range(12):
+        frame = _make_frame(seed=i)
+        coord = np.zeros((6, 3))
+        coord[:, 0] = i * 0.1 + np.arange(6)
+        if i < 2:
+            coord[1] = coord[0]
+        frame["coords"] = _array(coord)
+        frame["energies"] = _array(np.zeros(2))
+        frames.append(frame)
+    path = write_lmdb(
+        tmp_path / "geometries.lmdb",
+        {
+            "type_map": ["O", "H"],
+            "nframes": len(frames),
+            "frame_idx_fmt": "012d",
+            "system_info": {"natoms": [2, 4]},
+        },
+        frames,
+    )
+    names = ["H", "O", "He"]
+    data = get_neighbor_stat_data({"systems": path, "min_pair_dist": 0.9}, names)
+    (reader,) = data.sources
+    with closing(reader):
+        reader.set_frame_transform(
+            mock.Mock(side_effect=AssertionError("unexpected transform"))
+        )
+        assert data.get_type_map() == names
+        assert data.get_ntypes() == 3
+        ((coord, atype, box, source),) = data.iter_neighbor_sets()
+        assert path in source
+        assert box.shape == (10, 9)
+        np.testing.assert_allclose(coord[:, 0], np.arange(2, 12) * 0.1)
+        np.testing.assert_array_equal(atype, np.tile([1, 1, 0, 0, 0, 0], (10, 1)))
+        ((sample, _, _, _),) = reader.iter_neighbor_sets(max_frames=8)
+        assert len(np.unique(sample, axis=0)) == 8
+        assert np.isin(sample[:, 0], coord[:, 0]).all()
+        reader.add_data_requirements([DataRequirementItem("energy", 2)])
 
 
 def test_probe_uses_batch_precision(tmp_path: Path) -> None:

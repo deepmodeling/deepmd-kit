@@ -17,6 +17,7 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     NativeOP,
+    xp_scatter_sum,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_coord_with_ghosts,
@@ -204,9 +205,8 @@ def iter_neighbor_stat_batches(
 
     ``DP_NEIGHBOR_STAT_BATCH_SIZE`` limits the number of frames handed to a
     distance calculation (default: 8), independently of training/inference
-    batch sizes. Validate it before loading any sets. This bounds the large
-    pair-distance intermediates. A reader may still load a complete set
-    into host memory.
+    batch sizes. It bounds the pair-distance intermediates without changing
+    the frames selected by the data source.
     """
     value = os.environ.get("DP_NEIGHBOR_STAT_BATCH_SIZE", "8")
     try:
@@ -220,8 +220,25 @@ def iter_neighbor_stat_batches(
     for coord, atype, cell, set_path in data.iter_neighbor_sets():
         for start in range(0, coord.shape[0], batch_size):
             frames = slice(start, start + batch_size)
+            positions, types = coord[frames], atype[frames]
             batch_cell = cell[frames] if cell is not None else None
-            yield coord[frames], atype[frames], batch_cell, set_path
+            finite = np.isfinite(positions.reshape(*types.shape, 3)).all(axis=2)
+            invalid = (~finite & (types >= 0)).any(axis=1)
+            if invalid.any():
+                raise ValueError(
+                    f"Non-finite atom coordinates in {set_path}, "
+                    f"frame {start + invalid.argmax()}."
+                )
+            if not finite.all():
+                positions = positions.copy()
+                positions.reshape(*types.shape, 3)[~finite] = 0.0
+            if batch_cell is not None:
+                valid = np.isfinite(batch_cell.reshape(-1, 9)).all(axis=1)
+                if not valid.all():
+                    raise ValueError(
+                        f"Non-finite cell in {set_path}, frame {start + valid.argmin()}."
+                    )
+            yield positions, types, batch_cell, set_path
 
 
 class NeighborStatOP(NativeOP):
@@ -301,6 +318,12 @@ class NeighborStatOP(NativeOP):
         positions = xp.reshape(extend_coord, (nframes, nall, 3))
         ext_idx = xp.arange(nall, dtype=xp.int64, device=device)
         real_neighbor = extend_atype >= 0
+        if n_cols > 1 and not array_api_compat.is_numpy_array(extend_atype):
+            species = xp.astype(
+                xp.where(real_neighbor, extend_atype, xp.zeros_like(extend_atype)),
+                xp.int64,
+                copy=False,
+            )
         rcut_sq = self.rcut * self.rcut
         block_size = max(
             1, min(nloc, _MAX_STAT_PAIR_ELEMENTS // max(nframes * nall, 1))
@@ -325,22 +348,30 @@ class NeighborStatOP(NativeOP):
             min_rr2_blocks.append(xp.min(rr2, axis=-1))
 
             within_rcut = valid_pair & (rr2 < rcut_sq)
-            if not self.mixed_types:
-                nneis = [
-                    xp.sum(
-                        xp.astype(
-                            within_rcut & (extend_atype == ii)[:, None, :],
-                            extend_atype.dtype,
-                        ),
-                        axis=-1,
-                    )
-                    for ii in range(self.ntypes)
-                ]
-                nnei = xp.stack(nneis, axis=-1)
+            if n_cols == 1:
+                nnei = xp.sum(xp.astype(within_rcut, xp.int64), axis=-1, keepdims=True)
+            elif array_api_compat.is_numpy_array(within_rcut):
+                # NumPy can count only the selected images. Each flattened
+                # center owns one consecutive block of species bins.
+                edges = np.flatnonzero(within_rcut)
+                frame_size = (stop - start) * nall
+                labels = extend_atype[edges // frame_size, edges % nall]
+                bins = (edges // nall) * n_cols + labels
+                nnei = np.bincount(
+                    bins, minlength=nframes * (stop - start) * n_cols
+                ).reshape(nframes, stop - start, n_cols)
             else:
-                # Array API reductions accept numeric rather than boolean inputs.
-                nnei = xp.sum(xp.astype(within_rcut, extend_atype.dtype), axis=-1)
-                nnei = xp.reshape(nnei, (nframes, stop - start, 1))
+                # A fixed-size scatter avoids synchronizing to read the
+                # number of selected edges on the device.
+                index = xp.broadcast_to(species[:, None, :], within_rcut.shape)
+                nnei = xp_scatter_sum(
+                    xp.zeros(
+                        (nframes, stop - start, n_cols), dtype=xp.int64, device=device
+                    ),
+                    2,
+                    index,
+                    xp.astype(within_rcut, xp.int64),
+                )
             block_max = xp.max(nnei, axis=1)
             max_nnei = (
                 block_max if max_nnei is None else xp.maximum(max_nnei, block_max)
@@ -356,7 +387,7 @@ class NeighborStatOP(NativeOP):
 
 
 class NeighborStat:
-    """Reduce neighbor counts and distances across all frames in a data system.
+    """Reduce neighbor counts and distances over the frames supplied by the reader.
 
     Parameters
     ----------

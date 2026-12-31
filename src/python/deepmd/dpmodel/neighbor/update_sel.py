@@ -122,6 +122,16 @@ class UpdateSel:
             if not isinstance(saved, (int, list)):
                 counts = self._counts(rcut, mixed_type)
                 limits = [self.wrap_up_4(count * ratio) for count in counts]
+                if not any(limits):
+                    log.warning(
+                        "Automatic %s produced no slots at %.6g Å with counts %s "
+                        "and factor %.6g. For a descriptor requiring a positive total, "
+                        "check the data and cutoff or specify explicit capacities.",
+                        field,
+                        rcut,
+                        counts,
+                        ratio,
+                    )
                 return limits[0] if mixed_type else limits
             sel = copy(saved)
         elif isinstance(saved, (int, list)):

@@ -24,7 +24,6 @@ from deepmd.data.batch import (
 )
 from deepmd.data.distance import (
     compute_min_pair_margin_single,
-    requirement_half_thresholds,
 )
 from deepmd.data.fields import (
     DataRequirementItem,
@@ -305,10 +304,9 @@ def _raise_if_mandatory_unavailable(
     )
 
 
-def _assign_frame_margin(
+def assign_frame_margin(
     frame: dict[str, Any],
     requirement: DataRequirementItem,
-    config: LmdbDecodeConfig,
 ) -> None:
     """Compute the minimum pair margin for one directly requested frame."""
     key = requirement.key
@@ -328,7 +326,7 @@ def _assign_frame_margin(
                 coord,
                 box,
                 atype,
-                requirement_half_thresholds(float(requirement.default), config.ntypes),
+                float(requirement.default),
                 screened=True,
             )
         ],
@@ -592,7 +590,7 @@ def decode_lmdb_frame(
         frame["natoms"] = natoms
         frame["real_natoms_vec"] = natoms
     if derive and config.pair_margin is not None:
-        _assign_frame_margin(frame, config.pair_margin, config)
+        assign_frame_margin(frame, config.pair_margin)
 
     select_fields = config.select_fields and transform is not None
     if isinstance(transform, SampledFrameTransform):
