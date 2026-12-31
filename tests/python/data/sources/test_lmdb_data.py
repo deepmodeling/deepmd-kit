@@ -116,13 +116,15 @@ def test_readahead_follows_the_access_pattern(path: str, tmp_path: Path) -> None
         _read_metadata_of(path)
     assert opened.called
     assert all(call.kwargs["readahead"] for call in opened.call_args_list)
-    with closing(LmdbDataReader(train, ["O", "H"])) as reader:
-        assert not reader._env.flags()["readahead"]
-        shared = LmdbTestData(train, ["O", "H"], shuffle_test=False)
-        assert shared._env is reader._env
-    assert shared.get_test()["coord"].shape[0] == 10
-    sequential = LmdbTestData(test, ["O", "H"], shuffle_test=False)
-    assert sequential._env.flags()["readahead"]
+    with mock.patch.object(lmdb, "open", wraps=lmdb.open) as opened:
+        with closing(LmdbDataReader(train, ["O", "H"])):
+            assert not opened.call_args.kwargs["readahead"]
+            opened.reset_mock()
+            shared = LmdbTestData(train, ["O", "H"], shuffle_test=False)
+            opened.assert_not_called()
+        assert shared.get_test()["coord"].shape[0] == 10
+        LmdbTestData(test, ["O", "H"], shuffle_test=False)
+        assert opened.call_args.kwargs["readahead"]
 
 
 def test_remapping_preserves_element_identity(path: str, tmp_path: Path) -> None:
@@ -229,6 +231,25 @@ def test_element_validation_follows_batch_selection(tmp_path: Path) -> None:
             np.testing.assert_array_equal(reader[0]["atype"], [0, -1, 2])
             with pytest.raises(ValueError, match=r"frame 1.*integer indices"):
                 reader[1]
+
+
+def test_unnamed_type_indices_follow_the_model_domain(tmp_path: Path) -> None:
+    path = _subset_frames(tmp_path / "unnamed", (1, 2))
+    with lmdb.open(path) as env, env.begin(write=True) as txn:
+        meta = msgpack.unpackb(txn.get(b"__metadata__"))
+        del meta["type_map"]
+        txn.put(b"__metadata__", msgpack.packb(meta))
+    with closing(LmdbDataReader(path, None)) as reader:
+        np.testing.assert_array_equal(reader[1]["atype"], [0, -1, 2])
+    data = LmdbTestData(path, ["H", "O"], shuffle_test=False)
+    with closing(LmdbDataReader(path, ["H", "O"])) as reader:
+        for read, key in (
+            (reader.decode_batch, "atype"),
+            (data.get_test_by_indices, "type"),
+        ):
+            np.testing.assert_array_equal(read([0])[key], [[0, -1, 1]])
+            with pytest.raises(ValueError, match=r"frame 1.*integer indices"):
+                read([1])
 
 
 def test_testdata_probe_ignores_unsupported_first_frame(tmp_path: Path) -> None:

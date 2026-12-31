@@ -13,23 +13,17 @@ from pathlib import (
 )
 
 import lmdb
-import msgpack
-import numpy as np
 
 from deepmd.files import (
     check_directory_inputs,
     staged_directory,
 )
 
-from .fields import (
-    _remap_keys,
+from .source import (
+    LmdbIndex,
 )
 from .storage import (
-    _decode_array,
-    _frame_table_values,
-    _is_encoded_array,
     _is_lmdb_open,
-    _parse_metadata,
     _read_metadata,
 )
 
@@ -60,39 +54,22 @@ def _validate_destination(destination: Path, *, check_records: bool) -> None:
         env.begin() as txn,
     ):
         meta = _read_metadata(txn)
-        nframes, fmt, _ = _parse_metadata(meta, source=dst_path)
-        # Only a list of literal integer counts or an absent table permits
-        # replacement. Other encodings can be read as sources without granting
-        # permission to overwrite their directories.
-        nlocs = _frame_table_values(meta, "frame_nlocs")
-        if txn.stat()["entries"] != nframes + 1 or (
-            nlocs is not None and (not isinstance(nlocs, list) or len(nlocs) != nframes)
+        index = LmdbIndex.from_metadata(dst_path, meta)
+        source = index.source
+        # An empty database has no identifiable frames. Only an absent table
+        # or the literal integer list written by the dataset writers can grant
+        # replacement of an existing destination.
+        if (
+            not source.nframes
+            or txn.stat()["entries"] != source.nframes + 1
+            or (index.nlocs is not None and not isinstance(meta["frame_nlocs"], list))
         ):
             raise ValueError(f"Unexpected LMDB contents: {dst_path}")
-        for i in range(nframes):
-            key = format(i, fmt)
-            if not key.isdecimal() or int(key) != i:
-                raise ValueError(f"Invalid LMDB frame key: {key}")
-            payload = txn.get(key.encode())
-            if payload is None:
+        for i in range(source.nframes):
+            raw = source.read_optional_frame(txn, i)
+            if raw is None:
                 raise ValueError(f"Unexpected LMDB contents: {dst_path}")
-            try:
-                frame = msgpack.unpackb(payload, raw=False)
-                coord = _remap_keys(frame)["coord"] if isinstance(frame, dict) else None
-                array = (
-                    _decode_array(coord, copy=False)
-                    if _is_encoded_array(coord)
-                    else np.asarray(coord)
-                )
-                if array.dtype.kind not in "iuf" or not array.size:
-                    raise ValueError("Expected numeric coordinates")
-                if nlocs is not None and (
-                    type(nlocs[i]) is not int or array.size != 3 * nlocs[i]
-                ):
-                    raise ValueError("Inconsistent atom count")
-                array.reshape(-1, 3)
-            except (KeyError, TypeError, ValueError, OverflowError) as exc:
-                raise ValueError(f"Invalid LMDB frame {i}: {dst_path}") from exc
+            index.frame_structure(raw, i)
 
 
 @contextmanager

@@ -113,7 +113,8 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
             ("rank four", (NFRAMES, 1, NGRID, 3), "must have shape"),
         )
         loaders = {
-            "batch": lambda data: data.get_test(),
+            "batch": lambda data: data.get_batch(1),
+            "validation": lambda data: data.get_test(),
             "single frame": lambda data: data.get_single_frame(0),
         }
         for case, shape, message in invalid:

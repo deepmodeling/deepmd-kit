@@ -28,6 +28,9 @@ from deepmd.data.lmdb.system import (
 from deepmd.data.samples import (
     make_stat_input,
 )
+from deepmd.dpmodel.precision import (
+    GLOBAL_NP_FLOAT_PRECISION,
+)
 from deepmd.dpmodel.stats.bias import (
     compute_output_stats,
 )
@@ -225,12 +228,22 @@ def test_optional_atom_columns_across_batches(tmp_path: Path) -> None:
     types = ["O", "H"]
     with closing(LmdbDataReader(path, types)) as reader:
         assert "force" not in reader.decode_batch([0])
-        forces = {i: reader[i]["force"] for i in (1, 2)}
+        raw = {
+            i: np.frombuffer(
+                _make_frame(nloc, i)["forces"]["data"], dtype=np.float64
+            ).reshape(nloc, 3)
+            for i, nloc in ((1, 2), (2, 3))
+        }
+        forces = {
+            i: values.astype(GLOBAL_NP_FLOAT_PRECISION) for i, values in raw.items()
+        }
         padded = reader.decode_batch([2, 1])
-        np.testing.assert_array_equal(padded["force"][0], forces[2])
+        np.testing.assert_array_equal(padded["force"][0], forces[2], strict=True)
         np.testing.assert_array_equal(padded["force"][1, :2], forces[1])
         np.testing.assert_array_equal(padded["force"][1, 2], 0)
-        np.testing.assert_array_equal(padded["custom"], padded["force"])
+        np.testing.assert_array_equal(padded["custom"][0], raw[2], strict=True)
+        np.testing.assert_array_equal(padded["custom"][1, :2], raw[1], strict=True)
+        np.testing.assert_array_equal(padded["custom"][1, 2], 0)
     with closing(LmdbDataReader(path, types)) as reader:
         visits = []
 
@@ -242,7 +255,7 @@ def test_optional_atom_columns_across_batches(tmp_path: Path) -> None:
         first = reader.decode_batch([2, 1], ragged=True)
         assert visits == [2, 1]
         np.testing.assert_array_equal(
-            first["custom"], np.concatenate([forces[2], forces[1]])
+            first["custom"], np.concatenate([raw[2], raw[1]]), strict=True
         )
 
     for workers in (0, 2):
@@ -283,16 +296,25 @@ def test_ragged_batches_statistics_and_chunked_validation(tmp_path: Path) -> Non
             frame_ids.extend(data.get_batch()["fid"])
         np.testing.assert_array_equal(np.sort(frame_ids), np.arange(10))
 
+        expected = {
+            size: [
+                np.frombuffer(_make_frame(size, i)["energies"]["data"])[0] for i in rows
+            ]
+            for size, rows in ((6, range(4)), (9, range(4, 8)), (12, range(8, 10)))
+        }
         sampled = make_stat_input(data, 100)
-        assert {sample["atype"].shape[1] for sample in sampled} == {6, 9, 12}
-        assert sum(sample["coord"].shape[0] for sample in sampled) == 10
-
-        frame_count = 0
+        assert {
+            sample["atype"].shape[1]: sample["energy"].ravel().tolist()
+            for sample in sampled
+        } == expected
+        observed = {}
         for view in data.data_systems:
             for chunk in view.iter_test(chunk_atoms=24):
                 assert chunk["type"].ndim == 2
-                frame_count += chunk["type"].shape[0]
-        assert frame_count == 10
+                observed.setdefault(chunk["type"].shape[1], []).extend(
+                    chunk["energy"].ravel()
+                )
+        assert observed == expected
 
 
 def test_distributed_padding_repeats_the_first_batch_of_each_epoch(

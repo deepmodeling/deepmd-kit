@@ -4,6 +4,9 @@
 from dataclasses import (
     dataclass,
 )
+from functools import (
+    cached_property,
+)
 from typing import (
     Any,
 )
@@ -20,6 +23,8 @@ from .availability import (
 )
 from .fields import (
     LmdbDecodeConfig,
+    _is_periodic,
+    decode_lmdb_geometry,
 )
 from .storage import (
     _frame_key,
@@ -30,6 +35,16 @@ from .storage import (
     _read_optional_frame,
     _scan_frame_nlocs,
 )
+
+
+def validate_stored_types(stored: list[str] | tuple[str, ...], path: str) -> None:
+    """Validate an explicit LMDB type map for reading or publication."""
+    if not isinstance(stored, (list, tuple)) or any(
+        not isinstance(name, str) or not name for name in stored
+    ):
+        raise ValueError(
+            f"Invalid LMDB type_map in {path!r}: expected non-empty element names"
+        )
 
 
 @dataclass(frozen=True)
@@ -49,13 +64,8 @@ class LmdbSource:
         """Validate structural metadata without retaining per-frame count tables."""
         count, fmt, counts = _parse_metadata(metadata, source=path)
         stored = metadata.get("type_map")
-        if stored is not None and (
-            not isinstance(stored, (list, tuple))
-            or any(not isinstance(name, str) or not name for name in stored)
-        ):
-            raise ValueError(
-                f"Invalid LMDB type_map in {path!r}: expected non-empty element names"
-            )
+        if stored is not None:
+            validate_stored_types(stored, path)
         return cls(
             path=path,
             nframes=count,
@@ -70,7 +80,7 @@ class LmdbSource:
         """Encode one original frame index using this source's key format."""
         return _frame_key(frame_index, self.frame_format)
 
-    def get_frame(
+    def read_optional_frame(
         self, transaction: lmdb.Transaction, frame_index: int
     ) -> bytes | None:
         """Read one record from a caller-owned transaction, or ``None`` if absent."""
@@ -113,7 +123,11 @@ class LmdbIndex:
 
     @classmethod
     def read(cls, path: str) -> "LmdbIndex":
-        metadata = _read_metadata_of(path)
+        return cls.from_metadata(path, _read_metadata_of(path))
+
+    @classmethod
+    def from_metadata(cls, path: str, metadata: dict[str, Any]) -> "LmdbIndex":
+        """Validate frame tables against the source declaration."""
         source = LmdbSource.from_metadata(path, metadata)
         return cls(
             source=source,
@@ -125,6 +139,35 @@ class LmdbIndex:
                 metadata, "frame_system_ids", nframes=source.nframes, source=path
             ),
         )
+
+    @cached_property
+    def _geometry(self) -> LmdbDecodeConfig:
+        return self.source.decoder(None)
+
+    def frame_structure(self, raw: bytes, index: int) -> tuple[int, bool]:
+        """Check a stored frame before accepting it as part of an atomic dataset."""
+        path = self.source.path
+        try:
+            frame = decode_lmdb_geometry(
+                raw, index, self._geometry, for_publication=True
+            )
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid LMDB frame {index} in {path!r}: {exc}") from exc
+        count = len(frame["atype"])
+        if self.nlocs is not None and count != self.nlocs[index]:
+            raise ValueError(
+                f"Invalid LMDB frame {index} in {path!r}: expected {self.nlocs[index]} "
+                f"atoms, found {count}"
+            )
+        if not np.isfinite(frame["coord"]).all():
+            raise ValueError(
+                f"Non-finite coordinates in LMDB frame {index} of {path!r}"
+            )
+        box = frame.get("box")
+        periodic = _is_periodic(box)
+        if periodic and np.linalg.slogdet(box.reshape(3, 3))[0] == 0:
+            raise ValueError(f"Singular LMDB cell in frame {index} of {path!r}")
+        return count, periodic
 
     def atom_counts(self, env: lmdb.Environment) -> np.ndarray:
         """Use the stored counts, scanning the source only if the table is absent."""

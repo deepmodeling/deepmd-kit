@@ -185,19 +185,14 @@ class LmdbDataReader:
         # Statistics always use rectangular groups, including for mix:N.
         self._nloc_groups = _group_positions_by_value(self._frame_nlocs)
 
-        # Frames per original system id; the sid numbering is preserved (no
-        # compression) so user-facing auto_prob slices stay meaningful across
-        # filter thresholds. Fully-dropped systems count zero. The per-system
-        # index lists themselves are built only if asked for; see
-        # :attr:`system_groups`.
+        # System IDs retain their original positions for probability blocks.
+        # Sparse IDs must not allocate one counter for every absent system.
         self._system_groups: dict[int, np.ndarray] | None = None
-        if self._frame_system_ids is not None:
-            self._system_nframes: list[int] = np.bincount(
-                self._frame_system_ids, minlength=self._nsystems
-            ).tolist()
-        else:
-            self._system_nframes = [self.nframes]
-        self.sampling_nsystems = sum(count > 0 for count in self._system_nframes)
+        self.sampling_nsystems = (
+            len(np.unique(self._frame_system_ids))
+            if self._frame_system_ids is not None
+            else int(self.nframes > 0)
+        )
 
         # Nominal batch size, reported to callers that want a single number.
         # The sampler never uses it: same-nloc modes go through
@@ -369,27 +364,7 @@ class LmdbDataReader:
         return self._ragged_batches
 
     def use_ragged_batches(self, ragged: bool) -> None:
-        """Select the layout mixed-nloc training batches are delivered in.
-
-        The choice belongs to both the batching rule and the model. Only
-        ``mix:N`` may place different atom counts in one batch and therefore
-        needs a layout choice: a model reading a flat node axis takes those
-        frames concatenated, while one reading an ``(nf, nloc, ...)`` axis
-        needs them padded to a common width. Every other batching rule keeps
-        the established rectangular layout. Only the trainer sees both the
-        model and the data, so it requests the model-compatible layout once,
-        before training starts. Consumers with a layout of their own --
-        statistics, validation -- name theirs at the point of use and are
-        unaffected.
-
-        The layout also decides how the sampler packs frames, since padding is
-        what makes a batch's cost depend on its widest frame.
-
-        Parameters
-        ----------
-        ragged : bool
-            Whether the consumer accepts concatenated mixed-nloc frames.
-        """
+        """Use a flat atom axis for mix:N when the model supports it."""
         self._ragged_batches = ragged and self.mixed_nloc
 
     def per_atom_strides(self, index: int | None = None) -> dict[str, int]:
@@ -468,7 +443,9 @@ class LmdbDataReader:
 
     def _raw_fields(self, index: int) -> dict[str, Any]:
         """Inspect available shapes without transforming or requiring a frame."""
-        raw = self._source.get_frame(self._transaction(), self._original_key(index))
+        raw = self._source.read_optional_frame(
+            self._transaction(), self._original_key(index)
+        )
         return _remap_keys(msgpack.unpackb(raw, raw=False)) if raw is not None else {}
 
     def decode_batch(
@@ -715,8 +692,8 @@ class LmdbDataReader:
     def atom_budget(self) -> int | None:
         """Atom-axis budget of a ``mix:N`` batch, or ``None`` in other modes.
 
-        The axis is measured in the layout the batch will be decoded in: real
-        atoms when the frames are concatenated, padded slots when they are not.
+        The budget counts stored slots before removing vacant sites. Rectangular
+        batches also count the padding up to the largest frame.
         """
         return self.batch_rule.size if self.mixed_nloc else None
 
@@ -762,8 +739,10 @@ class LmdbDataReader:
 
     @property
     def system_nframes(self) -> list[int]:
-        """Number of frames per system."""
-        return self._system_nframes
+        """Counts in the original index space, including gaps for block weights."""
+        if self._frame_system_ids is None:
+            return [self.nframes]
+        return np.bincount(self._frame_system_ids, minlength=self._nsystems).tolist()
 
     def get_type_map(self) -> list[str]:
         """Name the element rows in the decoded geometry."""

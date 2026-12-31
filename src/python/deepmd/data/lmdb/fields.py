@@ -55,6 +55,7 @@ _KEY_REMAP = {
     "atom_types": "atype",
     "virials": "virial",
 }
+_KEY_REMAP.update({f"find_{name}": f"find_{key}" for name, key in _KEY_REMAP.items()})
 
 # Fields whose leading axis is the atom axis, and which a mixed-nloc batch must
 # therefore pad to the batch-wide atom count. Membership cannot be inferred
@@ -83,9 +84,8 @@ _FRAME_LEVEL_KEYS = frozenset(
     }
 )
 
-_STRUCTURAL_KEYS = frozenset(
-    {"coord", "box", "atype", "natoms", "real_natoms_vec", "fid"}
-)
+_GEOMETRY = frozenset({"coord", "atype", "box"})
+_STRUCTURAL_KEYS = _GEOMETRY | {"natoms", "real_natoms_vec", "fid", "frame_mask"}
 
 _RECORD_METADATA = frozenset({"atom_numbs", "atom_names", "orig", "default_mesh"})
 
@@ -95,7 +95,6 @@ _STANDARD_LABELS = frozenset({"energy", "force", "virial"})
 # Standard source fields retain their axes even for a reader without a task.
 # A stored frame can include a singleton frame axis or omit a scalar axis.
 _SOURCE_SHAPES = {
-    "coord": (-1, 3),
     "energy": (1,),
     "force": (-1, 3),
     "virial": (9,),
@@ -162,6 +161,12 @@ class LmdbDecodeConfig:
     select_fields: bool = False
 
     def __post_init__(self) -> None:
+        # A vacant site's index (-1) selects the last row and stays vacant.
+        self.type_rows = None
+        self.has_unknown = False
+        if self.type_remap is not None:
+            self.type_rows = np.append(self.type_remap, np.int64(-1))
+            self.has_unknown = bool((self.type_remap < 0).any())
         items = list(self.data_requirements.values())
         self.data_requirements = {}
         self.add_data_requirements(items)
@@ -210,10 +215,7 @@ class LmdbDecodeConfig:
             self.data_requirements
         )
         self.batch_fields = (
-            _STRUCTURAL_KEYS
-            | {"frame_mask"}
-            | self.optional_labels
-            | self.data_requirements.keys()
+            _STRUCTURAL_KEYS | self.optional_labels | self.data_requirements.keys()
         )
         self.atom_strides = dict.fromkeys(_PER_ATOM_KEYS | atomic_labels, 1)
         shapes = _SOURCE_SHAPES.copy()
@@ -237,10 +239,12 @@ class LmdbDecodeConfig:
                 self.frame_major[key] = requirement
             elif special_shape == "hessian":
                 self.hessians[key] = requirement
-            if key in {"atype", "box"} or special_shape or policy == "derived":
+            if key in _GEOMETRY or special_shape or policy == "derived":
                 shapes.pop(key, None)
             else:
                 shapes[key] = _field_shape(requirement, -1)
+        self.coord_dtype = _resolve_frame_dtype(self, "coord")
+        self.box_dtype = _resolve_frame_dtype(self, "box")
         self.source_layouts = {
             key: (shape, _resolve_frame_dtype(self, key))
             for key, shape in shapes.items()
@@ -271,11 +275,7 @@ def _frame_source_available(frame: dict[str, Any], key: str) -> bool:
         value, (np.ndarray, np.generic, int, float, bool)
     )
     find_key = f"find_{key}"
-    if find_key in frame:
-        return source_present and bool(
-            float(np.asarray(_decode_value(frame[find_key])).item())
-        )
-    return source_present
+    return source_present and bool(frame.get(find_key, True))
 
 
 def _raise_if_mandatory_unavailable(
@@ -291,7 +291,7 @@ def _raise_if_mandatory_unavailable(
         return
     find_key = f"find_{key}"
     if find_key in frame:
-        find_value = float(np.asarray(_decode_value(frame[find_key])).item())
+        find_value = float(np.asarray(frame[find_key]).item())
         reason = (
             f"explicit {find_key}=0"
             if find_value == 0.0
@@ -337,9 +337,173 @@ def _assign_frame_margin(
     frame[f"find_{key}"] = np.float32(1.0)
 
 
+def _normalize_types(
+    values: np.ndarray, index: int, config: LmdbDecodeConfig
+) -> np.ndarray:
+    """Validate stored indices, then remap occupied sites to the model order."""
+    context = f"Atom types in LMDB frame {index} of {config.dataset}"
+    if not isinstance(values, np.ndarray) or (
+        values.ndim > 1 and values.squeeze().ndim > 1
+    ):
+        raise ValueError(f"{context} must form a single vector")
+    names = config.lmdb_type_map
+    if names is None:
+        names = config.type_map or None
+    validate_atom_types(
+        values, context, len(names) if names is not None else None, dtype=np.int64
+    )
+    types = values.reshape(-1).astype(np.int64, copy=False)
+    if config.type_rows is None:
+        return types
+    mapped = config.type_rows[types]
+    if config.has_unknown and (unsupported := (mapped < 0) & (types >= 0)).any():
+        indices = np.unique(types[unsupported])
+        missing = (
+            [config.lmdb_type_map[i] for i in indices]
+            if config.lmdb_type_map is not None
+            else indices.tolist()
+        )
+        raise ValueError(
+            f"LMDB frame {index} in '{config.dataset}' uses atom "
+            f"types {missing} not found in model type_map {config.type_map}"
+        )
+    return mapped
+
+
+def _normalize_coord(
+    values: np.ndarray, index: int, config: LmdbDecodeConfig
+) -> np.ndarray:
+    """Accept Cartesian triples or a flat vector with an optional frame axis."""
+    coord = np.asarray(values)
+    if coord.ndim == 2 and coord.shape[1] == 3 and coord.dtype == config.coord_dtype:
+        return coord
+    shape = coord.shape
+    if coord.ndim > 1 and shape[0] == 1:
+        shape = shape[1:]
+    flat = len(shape) == 1 and shape[0] % 3 == 0
+    triples = len(shape) == 2 and shape[1] == 3
+    if coord.dtype.kind not in "iuf" or not (flat or triples):
+        raise ValueError(
+            f"Expected Cartesian triples in LMDB frame {index} of {config.dataset}, "
+            f"got coordinates of shape {coord.shape}"
+        )
+    return coord.reshape(-1, 3).astype(config.coord_dtype, copy=False)
+
+
 def _normalize_box(box: np.ndarray, config: LmdbDecodeConfig) -> np.ndarray:
     """Return a flat cell in the requested precision."""
-    return box.reshape(9).astype(_resolve_frame_dtype(config, "box"), copy=False)
+    if not isinstance(box, np.ndarray) or box.dtype.kind not in "iuf" or box.size != 9:
+        raise ValueError(f"Expected nine numeric cell components in {config.dataset}")
+    cell = box.reshape(9).astype(config.box_dtype, copy=False)
+    if not np.isfinite(cell).all():
+        raise ValueError(f"Non-finite LMDB cell in {config.dataset}")
+    return cell
+
+
+def _decode_flag(key: str, value: Any, index: int, dataset: str) -> bool | float:
+    """Decode one explicit availability flag or frame mask."""
+    flag = np.asarray(_decode_value(value, copy_arrays=False))
+    if (
+        flag.size != 1
+        or flag.dtype.kind not in "biuf"
+        or not math.isfinite(flag.item())
+    ):
+        raise ValueError(
+            f"LMDB {key} in frame {index} of {dataset} must contain one finite value"
+        )
+    scalar = flag.item()
+    if key == "frame_mask":
+        if scalar not in (0, 1):
+            raise ValueError(
+                f"LMDB frame_mask in frame {index} of {dataset} "
+                f"must contain one boolean value, got {scalar!r}"
+            )
+        return bool(scalar)
+    if not scalar and key in {"find_coord", "find_atype"}:
+        raise ValueError(
+            f"Required geometry marked absent by {key} in LMDB frame {index} of {dataset}"
+        )
+    return scalar
+
+
+def _decode_fields(
+    raw: bytes,
+    original_key: int,
+    config: LmdbDecodeConfig,
+    copy_arrays: bool,
+    selected: frozenset[str] | None,
+    *,
+    for_publication: bool = False,
+) -> dict[str, Any]:
+    """Unpack selected columns and map real atom indices into the model domain."""
+    record = msgpack.unpackb(raw, raw=False)
+    if not isinstance(record, dict):
+        raise ValueError(
+            f"Expected a mapping in LMDB frame {original_key} of {config.dataset}"
+        )
+    frame = {}
+    for source, value in record.items():
+        if not isinstance(source, str):
+            raise ValueError(
+                f"Invalid field name {source!r} in LMDB frame {original_key} of {config.dataset}"
+            )
+        if source in _RECORD_METADATA:
+            continue
+        key = config.source_names.get(source) or canonical_data_key(source)
+        # Publication checks fixed aliases even when the label payloads
+        # are not selected. Task decoders compare only the bound columns.
+        if key in frame or (for_publication and source in _KEY_REMAP and key in record):
+            raise ValueError(
+                f"Duplicate {key!r} in LMDB frame {original_key} of {config.dataset}"
+            )
+        if key == "frame_mask" or key.startswith("find_"):
+            keep = selected is None or key.removeprefix("find_") in selected
+            if not keep and not for_publication:
+                continue
+            flag = _decode_flag(key, value, original_key, config.dataset)
+            if keep:
+                frame[key] = flag
+        elif selected is None or key in selected:
+            frame[key] = _decode_value(value, copy_arrays=copy_arrays)
+
+    if frame.get("coord") is not None:
+        frame["coord"] = _normalize_coord(frame["coord"], original_key, config)
+    if frame.get("box") is not None:
+        frame["box"] = _normalize_box(frame["box"], config)
+    if frame.get("atype") is not None:
+        frame["atype"] = _normalize_types(frame["atype"], original_key, config)
+    return frame
+
+
+def require_geometry(
+    frame: dict[str, Any], original_key: int, config: LmdbDecodeConfig
+) -> None:
+    """Require a position and an element index for every site consumed together."""
+    for key in ("coord", "atype"):
+        if not isinstance(frame.get(key), np.ndarray):
+            raise ValueError(
+                f"Missing {key!r} in LMDB frame {original_key} of {config.dataset}"
+            )
+    if frame["coord"].size != 3 * len(frame["atype"]) or not frame["atype"].size:
+        raise ValueError(
+            f"Inconsistent coordinates and atom types in LMDB frame {original_key} "
+            f"of {config.dataset}"
+        )
+
+
+def decode_lmdb_geometry(
+    raw: bytes,
+    original_key: int,
+    config: LmdbDecodeConfig,
+    *,
+    for_publication: bool = False,
+) -> dict[str, np.ndarray]:
+    """Read physical inputs and optionally validate fixed aliases before publication."""
+    frame = _decode_fields(
+        raw, original_key, config, False, _GEOMETRY, for_publication=for_publication
+    )
+    require_geometry(frame, original_key, config)
+    return frame
 
 
 def decode_lmdb_frame(
@@ -382,46 +546,9 @@ def decode_lmdb_frame(
     # A transform may use undeclared inputs, including the Hessian used to
     # construct probes. Otherwise discard unrelated arrays before conversion.
     select = config.select_fields and bool(requirements) and transform is None
-    frame = {}
-    for source, value in msgpack.unpackb(raw, raw=False).items():
-        if source in _RECORD_METADATA:
-            continue
-        key = config.source_names.get(source) or canonical_data_key(source)
-        if select and key.removeprefix("find_") not in config.batch_fields:
-            continue
-        frame[key] = _decode_value(value, copy_arrays=copy_arrays)
-
-    if "box" in frame and isinstance(frame["box"], np.ndarray):
-        frame["box"] = _normalize_box(frame["box"], config)
-    if "atype" in frame and isinstance(frame["atype"], np.ndarray):
-        source_types = config.lmdb_type_map
-        validate_atom_types(
-            frame["atype"],
-            f"Atom types in LMDB frame {original_key} of {config.dataset}",
-            len(source_types) if source_types is not None else None,
-            dtype=np.int64,
-        )
-        frame["atype"] = frame["atype"].reshape(-1).astype(np.int64, copy=False)
-        if config.type_remap is not None:
-            atype = frame["atype"]
-            real_atom_mask = atype >= 0
-            real_types = atype[real_atom_mask]
-            mapped = config.type_remap[real_types]
-            unsupported = mapped < 0
-            if np.any(unsupported):
-                indices = np.unique(real_types[unsupported])
-                missing = (
-                    [config.lmdb_type_map[index] for index in indices]
-                    if config.lmdb_type_map is not None
-                    else indices.tolist()
-                )
-                raise ValueError(
-                    f"LMDB frame {original_key} in '{config.dataset}' uses atom "
-                    f"types {missing} not found in model type_map {config.type_map}"
-                )
-            frame["atype"] = atype.copy()
-            frame["atype"][real_atom_mask] = mapped
-
+    frame = _decode_fields(
+        raw, original_key, config, copy_arrays, config.batch_fields if select else None
+    )
     atype = frame.get("atype")
     frame_natoms = len(atype) if atype is not None else config.natoms
 
@@ -484,7 +611,12 @@ def decode_lmdb_frame(
             and key.removeprefix("find_") not in config.batch_fields
         ):
             del frame[key]
-        elif not key.startswith("find_"):
+        elif key.startswith("find_"):
+            # Registered fields resolve their own defaults below.
+            field = key.removeprefix("find_")
+            if field not in requirements:
+                frame[key] = np.float32(_frame_source_available(frame, field))
+        else:
             frame.setdefault(f"find_{key}", np.float32(1.0))
 
     for key, requirement in requirements.items():

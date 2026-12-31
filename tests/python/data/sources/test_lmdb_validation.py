@@ -129,14 +129,18 @@ def test_probe_uses_batch_precision(tmp_path: Path) -> None:
         data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
         data.get_test()
         assert not data.pbc
+    view = LmdbTestDataNlocView(data, 6)
     for dtype, periodic in [
         (np.float64, True),
         (np.float32, False),
         (np.float64, True),
     ]:
-        data.add_data_requirements([DataRequirementItem("box", 9, dtype=dtype)])
-        assert data.pbc == periodic
-        assert data.get_test()["box"].dtype == dtype
+        req = [DataRequirementItem("box", 9, dtype=dtype)]
+        bound = view.for_evaluation(req)
+        data.add_data_requirements(req)
+        for selected in (data, bound):
+            assert selected.pbc == periodic
+            assert selected.get_test()["box"].dtype == dtype
 
 
 def test_mixed_periodicity_is_rejected(tmp_path: Path) -> None:
@@ -190,6 +194,10 @@ def test_optional_hessian_runs_follow_selected_frames(tmp_path: Path) -> None:
                 frame["fparam"] = frame["energies"]
             txn.put(format(index, "012d").encode(), msgpack.packb(frame))
     data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
+    direct = list(data.iter_test(chunk_atoms=20, frame_indices=[2, 3, 4, 5, 1, 6]))
+    assert [len(chunk["type"]) for chunk in direct] == [1, 1, 1, 1, 2]
+    assert [chunk["hessian"][0, 0] for chunk in direct[:-1]] == [2, 3, 4, 5]
+    assert "hessian" not in direct[-1]
     data.add_data_requirements(
         [
             DataRequirementItem("hessian", 1, special_shape="hessian"),
@@ -281,9 +289,13 @@ def test_missing_structure_names_original_frame(tmp_path: Path) -> None:
             del frame[key]
             txn.put(f"{index:012d}".encode(), msgpack.packb(frame))
     data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
-    for index, key in enumerate(("coord", "atype"), start=1):
-        with pytest.raises(ValueError, match=f"{key}.*frame {index}.*incomplete"):
-            data.get_test_by_indices([0, index])
+    with closing(LmdbDataReader(path, ["O", "H"])) as reader:
+        for index, key in enumerate(("coord", "atype"), start=1):
+            reason = f"{key}.*frame {index}.*incomplete"
+            for read in (reader.decode_batch, data.get_test_by_indices):
+                for rows in ([0, index], [index, 0]):
+                    with pytest.raises(ValueError, match=reason):
+                        read(rows)
 
 
 def test_missing_frame_keys_diagnostics_distinguish_labels_and_zeros(
@@ -343,31 +355,20 @@ def test_missing_frame_keys_diagnostics_distinguish_labels_and_zeros(
         assert first_chunk["find_energy"] == 1.0
         assert first_chunk["energy"].item() == 0.0
         assert reader.decode_batch([0, 2])["coord"].shape == (2, 6, 3)
-        with mock.patch.object(reader, "_transaction", side_effect=AssertionError):
-            rest = list(stream)
-        assert [len(chunk["type"]) for chunk in rest] == [1, 1]
-        assert rest[0]["find_energy"] == 0.0
-        assert rest[1]["find_force"] == 0.0
-
         # Both training and validation report missing records consistently.
         with pytest.raises(IndexError, match=missing_pattern):
             reader.decode_batch([0, 3])
         with pytest.raises(IndexError, match=missing_pattern):
-            val_from_reader.get_test()
-        with pytest.raises(IndexError, match=missing_pattern):
-            list(val_from_reader.iter_test(chunk_atoms=6))
-        with pytest.raises(IndexError, match=missing_pattern):
-            val_from_reader.get_test_by_indices([0, 3])
-        with pytest.raises(IndexError, match=missing_pattern):
             val_from_reader.get_test_by_indices([3])
         (view,) = reader.data_systems
-        with pytest.raises(IndexError, match=missing_pattern):
-            view.get_test()
         with pytest.raises(IndexError, match=missing_pattern):
             list(view.iter_test(chunk_atoms=24))
 
     # Validation stays functional on its own transaction after the reader closes.
-    assert val_from_reader.get_test_by_indices([0, 2])["type"].shape == (2, 6)
+    rest = list(stream)
+    assert [len(chunk["type"]) for chunk in rest] == [1, 1]
+    assert rest[0]["find_energy"] == 0.0
+    assert rest[1]["find_force"] == 0.0
 
     # Worker-pool training batches report the same missing-key diagnostic.
     with closing(

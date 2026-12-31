@@ -6,6 +6,9 @@ import multiprocessing
 import os
 import signal
 import threading
+from collections import (
+    OrderedDict,
+)
 from concurrent.futures import (
     ProcessPoolExecutor,
 )
@@ -37,10 +40,13 @@ from .storage import (
 
 log = logging.getLogger(__name__)
 
-_WORKER_LMDB_READERS: dict[
+# A pooled decoder can outlive many input datasets. Limit resident read
+# transactions per process and retain the most recently used sources.
+_WORKER_CACHE_SIZE = 128
+_WORKER_LMDB_READERS: OrderedDict[
     str,
     tuple[tuple[int, int, int], lmdb.Transaction],
-] = {}
+] = OrderedDict()
 
 
 def get_lmdb_num_workers() -> int:
@@ -109,15 +115,18 @@ def _decode_lmdb_worker_chunk(
     process. Deriving it there rather than per chunk is what lets
     :func:`_merge_lmdb_chunks` concatenate the results.
     """
-    reader = _WORKER_LMDB_READERS.get(lmdb_path)
-    if reader is not None and reader[0] != snapshot_id:
-        # Another pool user can keep this process alive across replacement
-        # of the database at the same path, even with the same transaction ID.
-        del _WORKER_LMDB_READERS[lmdb_path]
-        reader[1].abort()
-        _close_lmdb(lmdb_path)
-        reader = None
-    if reader is None:
+    readers = _WORKER_LMDB_READERS
+    reader = readers.get(lmdb_path)
+    if reader is not None and reader[0] == snapshot_id:
+        readers.move_to_end(lmdb_path)
+        transaction = reader[1]
+    else:
+        # Reopening a replaced database must first release the old mapping,
+        # even when its transaction number matches that of the replacement.
+        if reader is not None or len(readers) >= _WORKER_CACHE_SIZE:
+            expired = lmdb_path if reader is not None else next(iter(readers))
+            readers.pop(expired)[1].abort()
+            _close_lmdb(expired)
         transaction = _open_lmdb(lmdb_path).begin()
         if _snapshot_id(lmdb_path, transaction) != snapshot_id:
             transaction.abort()
@@ -125,10 +134,9 @@ def _decode_lmdb_worker_chunk(
             raise RuntimeError(
                 f"LMDB changed while opening a worker reader: {lmdb_path}"
             )
-        reader = snapshot_id, transaction
-        _WORKER_LMDB_READERS[lmdb_path] = reader
+        readers[lmdb_path] = snapshot_id, transaction
     batch = decode_lmdb_batch(
-        reader[1],
+        transaction,
         original_keys,
         frame_format,
         config,

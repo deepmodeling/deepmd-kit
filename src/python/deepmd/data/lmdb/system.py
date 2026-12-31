@@ -94,10 +94,14 @@ class LmdbDataSystem:
 
         block_targets = None
         if auto_prob_style is not None:
-            block_targets = compute_block_targets(
-                auto_prob_style,
-                self._reader.nsystems,
-                self._reader.system_nframes,
+            block_targets = (
+                []
+                if auto_prob_style == "prob_sys_size"
+                else compute_block_targets(
+                    auto_prob_style,
+                    self._reader.nsystems,
+                    self._reader.system_nframes,
+                )
             )
             if self._reader.frame_system_ids is None:
                 # Without a system table the cursor identifies one unweighted source.

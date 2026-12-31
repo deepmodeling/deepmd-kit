@@ -6,6 +6,9 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
+from copy import (
+    copy,
+)
 from dataclasses import (
     dataclass,
 )
@@ -44,6 +47,7 @@ from .fields import (
     _remap_keys,
     _resolve_frame_dtype,
     decode_lmdb_frame,
+    require_geometry,
 )
 from .source import (
     LmdbIndex,
@@ -68,6 +72,18 @@ class LmdbSelection:
     groups: dict[int, np.ndarray]
 
 
+class _ValidationFile:
+    """Share an open environment across differently configured evaluation views."""
+
+    def __init__(self, source: LmdbSource) -> None:
+        self.source = source
+        self.env = _open_lmdb(source.path, sequential=True)
+
+    def __del__(self) -> None:
+        if hasattr(self, "env"):
+            _close_lmdb(self.source.path)
+
+
 class LmdbTestData:
     """Group LMDB frames by atom count for evaluation.
 
@@ -85,25 +101,23 @@ class LmdbTestData:
     ) -> None:
         if isinstance(lmdb_path, LmdbSelection):
             index = None
-            self._source = lmdb_path.source
-            self.source_name = self._source.path
+            source = lmdb_path.source
+            self.source_name = source.path
             self._decode_config = lmdb_path.decoder
             self._nloc_groups = lmdb_path.groups
             self.nframes = sum(len(group) for group in self._nloc_groups.values())
         else:
             self.source_name = str(lmdb_path)
             index = LmdbIndex.read(str(Path(lmdb_path).resolve()))
-            self._source = index.source
-            self._decode_config = self._source.decoder(type_map)
-            self.nframes = self._source.nframes
+            source = index.source
+            self._decode_config = source.decoder(type_map)
+            self.nframes = source.nframes
 
-        self.lmdb_path = self._source.path
-        # Sequential evaluation benefits from readahead. A shared environment
-        # retains the access mode of its first reader.
-        self._env = _open_lmdb(self.lmdb_path, sequential=True)
+        self.lmdb_path = source.path
+        self._file = _ValidationFile(source)
         if index is not None:
             self._nloc_groups = self._select_frames(
-                index.atom_counts(self._env), shuffle_test, max_frames
+                index.atom_counts(self._file.env), shuffle_test, max_frames
             )
 
         # Keep the original box precision for subsequent registrations.
@@ -113,10 +127,10 @@ class LmdbTestData:
 
     def _read_probe_box(self) -> Any:
         """Read the cell of the first present selected frame for PBC detection."""
-        with self._env.begin() as transaction:
+        with self._file.env.begin() as transaction:
             for indices in self._nloc_groups.values():
                 for index in indices:
-                    raw = self._source.get_frame(transaction, int(index))
+                    raw = self._file.source.read_optional_frame(transaction, int(index))
                     if raw is not None:
                         frame = _remap_keys(msgpack.unpackb(raw, raw=False))
                         return _decode_value(frame.get("box"), copy_arrays=True)
@@ -152,32 +166,22 @@ class LmdbTestData:
     def _iter_frames(self, frame_indices: Sequence[int]) -> Iterator[dict[str, Any]]:
         """Decode selected frames without holding a read transaction across yields."""
         for index in frame_indices:
-            with self._env.begin() as transaction:
-                raw = self._source.read_frame(transaction, int(index))
+            with self._file.env.begin() as transaction:
+                raw = self._file.source.read_frame(transaction, int(index))
             # The decoded arrays can borrow the unpacked bytes until stacking.
             frame = decode_lmdb_frame(
                 raw, int(index), self._decode_config, copy_arrays=False
             )
             del raw
-            for key in ("coord", "atype"):
-                if not isinstance(frame.get(key), np.ndarray):
-                    raise ValueError(
-                        f"Missing {key!r} in LMDB frame {index} of {self.lmdb_path}"
-                    )
+            require_geometry(frame, int(index), self._decode_config)
             yield frame
 
-    def __del__(self) -> None:
-        """Release the LMDB environment ref-count on garbage collection.
-
-        The count is released only once, and only if construction got as far
-        as taking it: an instance that failed earlier holds no reference, and
-        releasing one it never took would close the environment underneath
-        whichever reader does hold it.
-        """
-        if getattr(self, "_env", None) is None:
-            return
-        self._env = None
-        _close_lmdb(self.lmdb_path)
+    def for_evaluation(self, requirements: list[DataRequirementItem]) -> "LmdbTestData":
+        """Share selected keys and the original cell, binding a private decoder."""
+        data = copy(self)
+        data._decode_config = self._decode_config.for_validation(requirements)
+        data._refresh_pbc()
+        return data
 
     @property
     def nloc_groups(self) -> dict[int, np.ndarray]:
@@ -278,6 +282,12 @@ class LmdbTestData:
         def signature(frame: dict[str, Any]) -> tuple[tuple[str, ...], int]:
             # The decoder resolves every registered field's find flag.
             present = tuple(key for key, flag in tracked if frame[flag])
+            if (
+                "hessian" in frame
+                and "hessian" not in config.data_requirements
+                and _frame_source_available(frame, "hessian")
+            ):
+                present += ("hessian",)
             extent = frame[grid].shape[0] if grid is not None else 0
             return present, extent
 
@@ -290,6 +300,7 @@ class LmdbTestData:
                 chunk_atoms,
                 natoms,
                 has_hessian=fixed_hessian
+                or "hessian" in present
                 or not config.hessians.keys().isdisjoint(present),
                 frame_extent=extent,
             )
@@ -460,14 +471,8 @@ class LmdbTestDataNlocView:
         self, requirements: list[DataRequirementItem]
     ) -> "LmdbTestDataNlocView":
         """Bind one evaluation without editing the shared field selection."""
-        data = self._inner
-        selection = LmdbSelection(
-            data._source,
-            data._decode_config.for_validation(requirements),
-            data.nloc_groups,
-        )
         return LmdbTestDataNlocView(
-            LmdbTestData(selection), self._nloc, self._frame_indices
+            self._inner.for_evaluation(requirements), self._nloc, self._frame_indices
         )
 
     @property

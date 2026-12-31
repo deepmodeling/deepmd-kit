@@ -11,6 +11,9 @@ import pickle
 from collections.abc import (
     Iterator,
 )
+from itertools import (
+    islice,
+)
 from typing import (
     Any,
 )
@@ -25,7 +28,7 @@ log = logging.getLogger(__name__)
 def _encode_array(arr: np.ndarray) -> dict[str, Any]:
     """Encode an array with its dtype, shape and contiguous bytes."""
     return {
-        "type": str(arr.dtype),
+        "type": arr.dtype.str,
         "shape": list(arr.shape),
         "data": arr.tobytes(),
     }
@@ -62,8 +65,9 @@ def read_unimol_lmdb(path: str) -> Iterator[dict[str, Any]]:
         env.close()
 
 
-def _conformers(record: dict[str, Any], add_2d_conformer: bool) -> list[np.ndarray]:
-    conformers = [np.asarray(c, dtype=np.float32) for c in record["coordinates"]]
+def _conformers(record: dict[str, Any], add_2d_conformer: bool) -> Iterator[np.ndarray]:
+    for coord in record["coordinates"]:
+        yield np.asarray(coord, dtype=np.float32)
     if add_2d_conformer:
         from rdkit import (
             Chem,
@@ -84,8 +88,7 @@ def _conformers(record: dict[str, Any], add_2d_conformer: bool) -> list[np.ndarr
                 "elements. Check the atom order and explicit hydrogen atoms."
             )
         AllChem.Compute2DCoords(mol)
-        conformers.append(mol.GetConformer().GetPositions().astype(np.float32))
-    return conformers
+        yield mol.GetConformer().GetPositions().astype(np.float32)
 
 
 def convert_unimol_lmdb(
@@ -132,6 +135,9 @@ def convert_unimol_lmdb(
     from deepmd.data.lmdb.destination import (
         staged_lmdb,
     )
+    from deepmd.data.lmdb.source import (
+        validate_stored_types,
+    )
     from deepmd.dpmodel.descriptor.unimol import (
         UNIMOL_ELEMENTS,
     )
@@ -143,7 +149,13 @@ def convert_unimol_lmdb(
     if max_conformers is not None and max_conformers < 0:
         raise ValueError(f"max_conformers must be non-negative, got {max_conformers}")
 
+    if max_molecules == 0 or max_conformers == 0:
+        raise ValueError(
+            "A zero molecule or conformer limit produces no usable frames."
+        )
+
     names = list(type_map) if type_map is not None else list(UNIMOL_ELEMENTS)
+    validate_stored_types(names, dst)
     index_of = {sym: i for i, sym in enumerate(names)}
 
     fmt = "012d"
@@ -155,8 +167,6 @@ def convert_unimol_lmdb(
 
     with staged_lmdb([src], dst, map_size) as env, env.begin(write=True) as txn:
         for record in read_unimol_lmdb(src):
-            if max_molecules is not None and molecules >= max_molecules:
-                break
             atoms = [str(a) for a in record["atoms"]]
             if len(atoms) < 2 or any(a not in index_of for a in atoms):
                 skipped += 1
@@ -170,15 +180,15 @@ def convert_unimol_lmdb(
             atom_numbs = np.bincount(atom_types, minlength=len(names)).tolist()
             encoded_types = _encode_array(atom_types)
             pool = _conformers(record, add_2d_conformer)
-            if max_conformers is not None:
-                pool = pool[:max_conformers]
             first_frame = frame_idx
-            for coords in pool:
+            for coords in islice(pool, max_conformers):
                 # Validate before sampling. A truncated conformer can
                 # coincidentally have the size of the selected subset.
                 if coords.shape != (len(atoms), 3):
                     skipped += 1
                     continue
+                if not np.isfinite(coords).all():
+                    raise ValueError(f"Non-finite conformer coordinates in {src!r}")
                 frame = {
                     "atom_numbs": atom_numbs,
                     "atom_types": encoded_types,
@@ -193,6 +203,8 @@ def convert_unimol_lmdb(
                 frame_idx += 1
             if frame_idx > first_frame:
                 molecules += 1
+                if molecules == max_molecules:
+                    break
         metadata = {
             "nframes": frame_idx,
             "frame_idx_fmt": fmt,

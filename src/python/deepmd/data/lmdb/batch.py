@@ -25,6 +25,7 @@ from .fields import (
     _batch_hessian,
     _periodic_cells,
     decode_lmdb_frame,
+    require_geometry,
 )
 from .layout import (
     BatchLayout,
@@ -198,6 +199,7 @@ def decode_lmdb_batch(
             derive=config.frame_transform is not None,
             draw=(*layout.draw, layout.first_row + row) if layout.draw else (),
         )
+        require_geometry(frame, int(original_key), config)
         box = frame.pop("box", None)
         if box is not None:
             if boxes is None:
@@ -270,10 +272,9 @@ def decode_lmdb_batch(
     if config.frame_transform is None:
         # Transforms receive the original counts and may replace either table.
         # Without a transform, one histogram covers all frames in draw order.
-        types = batch.get("atype")
-        if types is None:
-            types = np.empty((batch_size, 0), dtype=np.int64)
-        counts = frame_type_counts(types, config.ntypes, layout.n_node, np.int64)
+        counts = frame_type_counts(
+            batch["atype"], config.ntypes, layout.n_node, np.int64
+        )
         batch["natoms"] = counts
         batch["real_natoms_vec"] = counts.copy()
     if boxes is not None:

@@ -239,6 +239,14 @@ class TestUniMolDataConversion(unittest.TestCase):
             self._convert(dst, max_molecules=0)
         self.assertEqual(self._records(dst), original)
 
+        with self.assertRaisesRegex(ValueError, "Invalid LMDB type_map"):
+            self._convert(dst, type_map=[*UNIMOL_ELEMENTS, ""])
+        self.molecules[1]["coordinates"][1][0, 0] = np.nan
+        _write_unimol_lmdb(self.src, self.molecules)
+        with self.assertRaisesRegex(ValueError, "Non-finite conformer"):
+            self._convert(dst)
+        self.assertEqual(self._records(dst), original)
+
     def test_limits_are_respected(self) -> None:
         dst = os.path.join(self.tmp, "limited")
         counts = self._convert(dst, max_molecules=1, max_conformers=2)
@@ -253,11 +261,18 @@ class TestUniMolDataConversion(unittest.TestCase):
             source,
             [
                 {"atoms": atoms, "coordinates": [coords[:2]]},
-                {"atoms": atoms, "coordinates": [coords[:2], coords]},
+                {"atoms": atoms, "coordinates": [coords[:2], coords, ["invalid"]]},
             ],
         )
+        with lmdb.open(source, subdir=False) as env, env.begin(write=True) as txn:
+            txn.put(b"2", b"")
         counts = convert_unimol_lmdb(
-            source, dst, max_molecules=1, max_atoms=2, map_size=1 << 24
+            source,
+            dst,
+            max_molecules=1,
+            max_conformers=2,
+            max_atoms=2,
+            map_size=1 << 24,
         )
         self.assertEqual(counts, {"molecules": 1, "frames": 1, "skipped": 2})
         with closing(LmdbDataReader(dst, list(UNIMOL_ELEMENTS))) as reader:

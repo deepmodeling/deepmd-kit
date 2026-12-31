@@ -47,24 +47,26 @@ def _merge_source(target: Path, *, reverse: bool = False, legacy: bool = False) 
     if reverse:
         rows.reverse()
         ids = [1, 0, 1]
-    path = _create_lmdb(str(target), nframes=len(ids))
+    natoms = 3 if reverse else 6
+    path = _create_lmdb(str(target), nframes=len(ids), natoms=natoms)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for j, index in enumerate(ids):
             key = f"{j:012d}".encode()
             if reverse and j == 0:
                 txn.delete(key)
                 continue
-            frame = _make_frame(seed=j)
+            frame = _make_frame(natoms, seed=j)
             del frame["forces" if rows[index] == ["energy"] else "energies"]
             txn.put(key, msgpack.packb(frame))
+        meta = msgpack.unpackb(txn.get(b"__metadata__"))
+        meta["type_map"] = ["O", "H"]
         if not legacy:
-            meta = msgpack.unpackb(txn.get(b"__metadata__"))
             meta["label_availability"] = {
                 "version": 1,
                 "signatures": rows,
                 "frame_ids": bytes(ids),
             }
-            txn.put(b"__metadata__", msgpack.packb(meta))
+        txn.put(b"__metadata__", msgpack.packb(meta))
     return path
 
 
@@ -98,14 +100,22 @@ def test_merge_label_availability(
             for record in caplog.records
         )
         assert ("label_availability" in storage._read_metadata_of(dst)) == (not legacy)
-        with closing(LmdbDataReader(dst, ["O", "H"])) as reader:
+        with closing(LmdbDataReader(dst, ["H", "O"])) as reader:
+            np.testing.assert_array_equal(reader.frame_nlocs, [6, 6, 3, 3])
+            np.testing.assert_array_equal(reader.frame_system_ids, [0, 0, 1, 1])
             reader.add_data_requirements([DataRequirementItem("force", 3, atomic=True)])
             groups = reader.availability_groups(np.arange(4))
             expected = [[0, 1, 2, 3]] if legacy else [[0, 3], [1, 2]]
             assert [group.tolist() for group in groups] == expected
-            np.testing.assert_array_equal(
-                reader.decode_batch([0, 1, 2, 3])["find_force"], [0, 1, 1, 0]
-            )
+            batch = reader.decode_batch([0, 1, 2, 3])
+            np.testing.assert_array_equal(batch["find_force"], [0, 1, 1, 0])
+            np.testing.assert_array_equal(batch["atype"][0], [1, 1, 0, 0, 0, 0])
+            np.testing.assert_array_equal(batch["atype"][2], [1, 0, 0, -1, -1, -1])
+        with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+            for i, (nloc, key) in enumerate(((6, 0), (6, 1), (3, 1), (3, 2))):
+                frame = _make_frame(nloc, key)
+                del frame["forces" if i in (0, 3) else "energies"]
+                assert txn.get(f"{i:012d}".encode()) == msgpack.packb(frame)
 
 
 @pytest.mark.parametrize(
@@ -186,6 +196,64 @@ def test_invalid_source_precedes_output_staging(
     )
     with pytest.raises(ValueError, match="frame_nlocs"):
         merge_lmdb([good, src], dst, map_size=1 << 22)
+    with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+        assert dict(txn.cursor()) == original
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("coords", "frame 1.*second"),
+        ("atom_types", "frame 1.*second"),
+        ("count", "frame 1.*second"),
+        ("alias", "Duplicate 'coord'"),
+        ("energy", "Duplicate 'energy'"),
+        ("singular", "Singular LMDB cell"),
+        ("axis", "Cartesian triples"),
+        ("frame_mask", "frame_mask"),
+        ("find_energy", "find_energy"),
+        ("system", "frame_system_ids"),
+        ("cells", "periodic and nonperiodic"),
+        ("unknown", "mixed type_map"),
+        ("order", "incompatible type_map"),
+    ],
+)
+def test_invalid_second_source_preserves_destination(
+    tmp_path: Path, fault: str, reason: str
+) -> None:
+    """A valid first source must not publish an unreadable or mislabelled merge."""
+    first = _merge_source(tmp_path / "first")
+    second = _merge_source(tmp_path / "second")
+    dst = _create_lmdb(str(tmp_path / "output"), nframes=3)
+    with lmdb.open(second) as env, env.begin(write=True) as txn:
+        meta = msgpack.unpackb(txn.get(b"__metadata__"))
+        meta["frame_nlocs"] = [6, 5 if fault == "count" else 6]
+        meta["frame_system_ids"] = [0, 2**31 - 1 if fault == "system" else 1]
+        if fault == "unknown":
+            del meta["type_map"]
+        elif fault == "order":
+            meta["type_map"].reverse()
+        else:
+            key = b"000000000001"
+            frame = msgpack.unpackb(txn.get(key))
+            if fault == "alias":
+                frame["coord"] = frame["coords"]
+            elif fault == "energy":
+                frame.update(energy=99.0, energies=4.0)
+            elif fault == "singular":
+                frame["cells"]["data"] = np.diag([7.0, 7.0, 0.0]).tobytes()
+            elif fault == "axis":
+                frame["coords"]["shape"] = [3, 6]
+            elif fault in ("frame_mask", "find_energy"):
+                frame[fault] = [0, 1]
+            else:
+                frame.pop(fault, None)
+            txn.put(key, msgpack.packb(frame))
+        txn.put(b"__metadata__", msgpack.packb(meta))
+    with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+        original = dict(txn.cursor())
+    with pytest.raises(ValueError, match=reason):
+        merge_lmdb([first, second], dst, map_size=1 << 22)
     with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
         assert dict(txn.cursor()) == original
 
@@ -297,17 +365,15 @@ class TestMergeDestination:
         with closing(LmdbDataReader(str(target), ["O", "H"])) as reader:
             assert len(reader) == 2
 
-    def test_reject_file_before_copy(
-        self, tmp_path: Path, lmdb_dir: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_reject_file_before_copy(self, tmp_path: Path) -> None:
         dst = tmp_path / "output"
         dst.write_bytes(b"keep")
-        monkeypatch.setattr(
-            "deepmd.data.lmdb.merge._copy_lmdb_source",
-            lambda *args, **kwargs: pytest.fail("unexpected source copy"),
-        )
+        # Malformed frame data would fail if copying began before the path check.
+        source = _create_lmdb(str(tmp_path / "source"), nframes=1)
+        with lmdb.open(source) as env, env.begin(write=True) as txn:
+            txn.put(b"000000000000", b"")
         with pytest.raises(ValueError, match="non-directory"):
-            merge_lmdb([lmdb_dir], str(dst))
+            merge_lmdb([source], str(dst))
         assert dst.read_bytes() == b"keep"
 
     @pytest.mark.parametrize("failure", ["map_full", "publish"])
@@ -523,7 +589,8 @@ class TestMergeDestination:
                 txn.delete(b"000000000001")
             else:
                 txn.put(b"__metadata__", msgpack.packb({"nframes": count}))
-            txn.put(b"notes", b"keep")
+            if count != 0:
+                txn.put(b"notes", b"keep")
             original = dict(txn.cursor())
         with pytest.raises(ValueError, match=reason):
             merge_lmdb([lmdb_dir], dst)
@@ -533,6 +600,8 @@ class TestMergeDestination:
     @pytest.mark.parametrize(
         "record",
         [
+            {"coord": [1, 2, 3], "note": "point"},
+            {"coords": _make_frame()["coords"]},
             {"notes": "keep"},
             {"coord": None},
             {"coords": "keep"},
@@ -548,10 +617,11 @@ class TestMergeDestination:
         payload = msgpack.packb(record)
         with lmdb.open(dst) as env, env.begin(write=True) as txn:
             txn.put(b"000000000000", payload)
+            original = dict(txn.cursor())
         with pytest.raises(ValueError, match="Invalid LMDB frame"):
             merge_lmdb([lmdb_dir], dst)
         with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
-            assert txn.get(b"000000000000") == payload
+            assert dict(txn.cursor()) == original
 
     @pytest.mark.parametrize("nloc", [1.0, True])
     def test_destination_requires_integer_frame_sizes(
@@ -563,7 +633,7 @@ class TestMergeDestination:
             metadata["frame_nlocs"] = [nloc]
             txn.put(b"__metadata__", msgpack.packb(metadata))
             original = dict(txn.cursor())
-        with pytest.raises(ValueError, match="Invalid LMDB frame"):
+        with pytest.raises(ValueError, match="integer entries in LMDB frame_nlocs"):
             merge_lmdb([lmdb_dir], dst)
         with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
             assert dict(txn.cursor()) == original

@@ -226,3 +226,12 @@ class TestLmdbTrainingData(unittest.TestCase):
                 [sample["atype"].shape for sample in samples],
                 [(count, 6), (count, 9)],
             )
+            for start, sample in zip((0, 5), samples, strict=True):
+                expected = [
+                    np.frombuffer(frame["coords"]["data"])[0]
+                    for frame in frames[start : start + count]
+                ]
+                actual = sample["coord"].reshape(count, -1)[:, 0]
+                np.testing.assert_array_equal(
+                    actual, np.asarray(expected, dtype=actual.dtype)
+                )
