@@ -12,10 +12,17 @@ from typing import (
     TYPE_CHECKING,
     Any,
 )
+from weakref import (
+    WeakValueDictionary,
+)
 
 import torch
 import triton
 import triton.language as tl
+
+from deepmd.cache import (
+    BoundedCache,
+)
 
 from ...muon import (
     ADAM_EPS,
@@ -382,46 +389,35 @@ class MuonBatch:
     def __init__(
         self,
         entries: list[MuonMatrix],
-        indices: dict[int, int],
         workspace: torch.Tensor,
     ) -> None:
         self.gram = entries[0].gram
         self.magma = entries[0].score is not None
         self.dtype = TRITON_DTYPES[entries[0].param.dtype]
         self.groups: dict[int, dict[int, int]] = {}
-        rows = []
+        self._slices: list[list[tuple[int, ...]]] = []
         owners = []
         scales = []
         offset = 0
-        for entry in sorted(entries, key=lambda x: sorted((x.rows, x.cols))):
-            p = entry.param
+        for entry in entries:
             nr, nc = entry.rows, entry.cols
             m, n = sorted((nr, nc))
             batch = entry.batch_size
             widths = self.groups.setdefault(m, {})
             widths[n] = widths.get(n, 0) + batch
             tiles = triton.cdiv(nr, self.TILE) * triton.cdiv(nc, self.TILE)
+            slices = []
             for j in range(batch):
-                start = j * nr * nc
-                rows.extend(
-                    (
-                        indices[id(p)],
-                        entry.momentum.data_ptr() + start * p.element_size(),
-                        p.data_ptr() + start * p.element_size(),
-                        start,
-                        nr,
-                        nc,
-                        len(owners),
-                        len(owners) + tiles,
-                        offset,
-                        entry.score[j].data_ptr() if entry.score is not None else 0,
-                    )
+                slices.append(
+                    (j * nr * nc, nr, nc, len(owners), len(owners) + tiles, offset)
                 )
                 owners.extend([len(scales)] * tiles)
                 scales.append(entry.scale)
                 offset += nr * nc
+            self._slices.append(slices)
         device = workspace.device
-        self.rows = device_table(rows, device)
+        self._bound: torch.Tensor | None = None
+        self.rows = torch.empty(len(scales) * 10, dtype=torch.int64, device=device)
         self.owners = device_table(owners, device)
         self.base = torch.tensor(scales, dtype=torch.float32, device=device)
         self.updates = workspace[:offset]
@@ -429,13 +425,39 @@ class MuonBatch:
             (4 if self.magma else 1, len(owners)), device=device, dtype=torch.float32
         )
 
+    def addresses(
+        self, entries: list[MuonMatrix], indices: dict[int, int]
+    ) -> torch.Tensor:
+        """Bind parameter-specific pointers to the fixed matrix layout."""
+        rows = []
+        for entry, slices in zip(entries, self._slices, strict=True):
+            p = entry.param
+            for j, meta in enumerate(slices):
+                start = meta[0] * p.element_size()
+                rows.extend(
+                    (
+                        indices[id(p)],
+                        entry.momentum.data_ptr() + start,
+                        p.data_ptr() + start,
+                        *meta,
+                        entry.score[j].data_ptr() if entry.score is not None else 0,
+                    )
+                )
+        return torch.tensor(rows, dtype=torch.int64, device="cpu", pin_memory=True)
+
     def prepare(
         self,
+        rows: torch.Tensor,
         grads: torch.Tensor,
         clip: torch.Tensor | None,
         momentum: float,
         skip: torch.Tensor | None,
     ) -> None:
+        # Replay reads the same device table. Switch its contents on the
+        # update stream only when a different set of owners uses the layout.
+        if self._bound is not rows:
+            self.rows.copy_(rows, non_blocking=True)
+            self._bound = rows
         _muon_prepare[(self.owners.numel(),)](
             self.rows,
             skip,
@@ -522,15 +544,23 @@ class MuonBatch:
         )
 
 
+@dataclass(slots=True, weakref_slot=True)
+class _Iteration:
+    """A fixed matrix layout shared by equivalent active parameter sets."""
+
+    batches: list[tuple[dict[str, Any], MuonBatch]]
+    warmups: int = 0
+    graph: torch.cuda.CUDAGraph | None = None
+
+
 @dataclass(slots=True)
 class _UpdatePlan:
-    """One set of gradient owners and the graph captured for their matrices."""
+    """One set of gradient owners and their address tables."""
 
     parameters: list[torch.Tensor]
     adam: list[tuple[MuonGroup, AdamBatch]]
-    muon: list[tuple[MuonGroup, MuonBatch]]
-    warmups: int = 0
-    graph: torch.cuda.CUDAGraph | None = None
+    matrices: _Iteration
+    rows: list[torch.Tensor]
 
 
 class CudaMuon:
@@ -552,7 +582,12 @@ class CudaMuon:
         self._standard = standard
         self._gram = gram
         self._use_cuda_graph = use_cuda_graph
-        self._plans: dict[tuple[int, ...], _UpdatePlan] = {}
+        # Independent task sampling can produce a distinct active subset each
+        # step. Only the derived tables and captures belong to this cache.
+        self._plans: BoundedCache[tuple[int, ...], _UpdatePlan] = BoundedCache()
+        # A layout survives while at least one resident plan uses it.
+        self._layouts: WeakValueDictionary[tuple, _Iteration] = WeakValueDictionary()
+        self._initialized: set[int] = set()
         self._workspaces: dict[int, torch.Tensor] = {}
         self._key: tuple[Any, ...] = ()
         self._graph_pool: Any | None = None
@@ -561,14 +596,47 @@ class CudaMuon:
     def clear(self) -> None:
         """Release the captures and all buffers whose addresses they use."""
         self._plans.clear()
+        self._layouts.clear()
+        self._initialized.clear()
         self._workspaces.clear()
         self._standard.buffers.clear()
-        self._key = ()
         self._graph_pool = None
         self._capture_stream = None
 
-    def ready(self, signature: tuple[int, ...]) -> bool:
-        """Whether the optimizer has initialized state for these gradient owners."""
+    def bind(
+        self,
+        parameters: tuple[torch.Tensor, ...],
+        groups: list[dict[str, Any]],
+        skip: torch.Tensor | None,
+    ) -> None:
+        """Invalidate stale plans before deciding whether a skip can stay on device."""
+        # ZeRO may reassign parameter storage without changing the active set.
+        key = (
+            parameters[0].device,
+            parameters[0].dtype,
+            skip.data_ptr() if skip is not None else None,
+            tuple(p.data_ptr() for p in parameters),
+            tuple(
+                (
+                    group["weight_decay"],
+                    group["lr_adjust"],
+                    group["lr_adjust_coeff"],
+                    group["enable_gram"],
+                    group["magma_muon"],
+                )
+                for group in groups
+            ),
+        )
+        if key != self._key:
+            self.clear()
+            self._key = key
+
+    def ready(self, signature: tuple[int, ...], *, individual_clocks: bool) -> bool:
+        """Whether a skipped update can leave all persistent state unchanged."""
+        # With individual clocks, an unseen combination of initialized
+        # owners only needs new address tables. Group clocks may have to split.
+        if individual_clocks:
+            return self._initialized.issuperset(signature)
         return signature in self._plans
 
     def _build_plan(
@@ -577,28 +645,51 @@ class CudaMuon:
         groups: list[MuonGroup],
     ) -> _UpdatePlan:
         indices = {id(p): i for i, p in enumerate(parameters)}
-        adam = []
-        muon = []
+        adam = [(group, AdamBatch(group, indices)) for group in groups if group.adam]
+        batches = []
         for index, active in enumerate(groups):
-            if active.adam:
-                adam.append((active, AdamBatch(active, indices)))
-            if not active.muon:
-                continue
-            # Mutually exclusive task signatures reuse the same storage.
+            for gram in (True, False):
+                entries = [e for e in active.muon if e.gram == gram]
+                if entries:
+                    entries.sort(key=lambda x: sorted((x.rows, x.cols)))
+                    batches.append((index, entries))
+
+        # A captured iteration uses the group's scalars and a stable table
+        # of addresses. The owners may change when the layout is identical.
+        layout = tuple(
+            (i, tuple((e.batch_size, e.rows, e.cols) for e in entries))
+            for i, entries in batches
+        )
+        iteration = self._layouts.get(layout)
+        if iteration is None:
+            iteration = self._allocate_iteration(groups, batches)
+            self._layouts[layout] = iteration
+        rows = [
+            batch.addresses(entries, indices)
+            for (_, entries), (_, batch) in zip(batches, iteration.batches, strict=True)
+        ]
+        return _UpdatePlan(parameters, adam, iteration, rows)
+
+    def _allocate_iteration(
+        self,
+        groups: list[MuonGroup],
+        batches: list[tuple[int, list[MuonMatrix]]],
+    ) -> _Iteration:
+        """Share each group's workspace across mutually exclusive layouts."""
+        iteration = _Iteration([])
+        offsets = [0] * len(groups)
+        for index, entries in batches:
+            active = groups[index]
             if index not in self._workspaces:
                 self._workspaces[index] = torch.empty(
                     active.matrix_capacity,
                     dtype=torch.float32,
-                    device=parameters[0].device,
+                    device=entries[0].param.device,
                 )
-            workspace = self._workspaces[index]
-            for gram in (True, False):
-                entries = [e for e in active.muon if e.gram == gram]
-                if entries:
-                    batch = MuonBatch(entries, indices, workspace)
-                    muon.append((active, batch))
-                    workspace = workspace[batch.updates.numel() :]
-        return _UpdatePlan(parameters, adam, muon)
+            batch = MuonBatch(entries, self._workspaces[index][offsets[index] :])
+            iteration.batches.append((active.group, batch))
+            offsets[index] += batch.updates.numel()
+        return iteration
 
     def step(
         self,
@@ -613,49 +704,31 @@ class CudaMuon:
     ) -> None:
         """Bind active state on demand and execute an update on its owning device."""
         device = grads[0].device
-        # ZeRO may reassign parameter storage without changing the active set.
-        key = (
-            device,
-            grads[0].dtype,
-            skip.data_ptr() if skip is not None else None,
-            tuple(p.data_ptr() for p in parameters),
-            tuple(
-                (
-                    group["weight_decay"],
-                    group["lr_adjust"],
-                    group["lr_adjust_coeff"],
-                    group["enable_gram"],
-                    group["magma_muon"],
-                )
-                for group in groups
-            ),
-        )
         with torch.cuda.device(device):
-            if key != self._key:
-                self.clear()
-                self._key = key
             if signature not in self._plans:
                 self._plans[signature] = self._build_plan(
                     [parameters[i] for i in signature],
                     [select(i) for i in range(len(groups))],
                 )
+                self._initialized.update(signature)
             plan = self._plans[signature]
             pointers = device_table([g.data_ptr() for g in grads], device)
             for active, adam in plan.adam:
                 advance(active, skip)
                 adam.apply(active, pointers, clip, skip)
-            for active, muon in plan.muon:
-                muon.prepare(pointers, clip, active.group["momentum"], skip)
+            iteration = plan.matrices
+            for (group, muon), rows in zip(iteration.batches, plan.rows, strict=True):
+                muon.prepare(rows, pointers, clip, group["momentum"], skip)
             torch.autograd.graph.increment_version(plan.parameters)
-            if plan.muon:
-                self._iterate(plan, device, skip)
+            if iteration.batches:
+                self._iterate(iteration, device, skip)
 
     def _iterate(
-        self, plan: _UpdatePlan, device: torch.device, skip: torch.Tensor | None
+        self, plan: _Iteration, device: torch.device, skip: torch.Tensor | None
     ) -> None:
         def apply() -> None:
-            for active, batch in plan.muon:
-                batch.apply(active.group, self._gram, self._standard, skip)
+            for group, batch in plan.batches:
+                batch.apply(group, self._gram, self._standard, skip)
 
         if not self._use_cuda_graph:
             apply()

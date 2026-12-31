@@ -991,14 +991,16 @@ class HybridMuonOptimizer(Optimizer):
                     f"Skip predicate is on {skip.device}, expected {device}"
                 )
         cuda = self._kernels.cuda(self._parameters, grads)
-        # A cold signature may create state or change the Adam clock layout.
+        if cuda is not None:
+            cuda.bind(self._parameters, self.param_groups, skip)
+        # Only a change to persistent state requires the host overflow decision.
         # The decision stays local so every ZeRO rank still joins the broadcast.
-        if (
-            skip is not None
-            and (cuda is None or not cuda.ready(signature))
-            and bool(skip)
-        ):
-            return loss
+        if skip is not None:
+            ready = cuda is not None and cuda.ready(
+                signature, individual_clocks=self._per_parameter_adam_clock
+            )
+            if not ready and bool(skip):
+                return loss
         self._prepare_adam_clock(signature)
         for group in self.param_groups:
             if group["params"]:

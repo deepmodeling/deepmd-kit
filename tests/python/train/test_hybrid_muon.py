@@ -11,6 +11,9 @@ from copy import (
 from pathlib import (
     Path,
 )
+from weakref import (
+    ref,
+)
 
 import pytest
 import torch
@@ -107,13 +110,12 @@ def test_adam_bias_correction_constraints() -> None:
         opt.load_state_dict(state)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
-def test_cuda_graph_delayed_adam_restart_and_hot_skip(
+@pytest.fixture
+def cuda_replays(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """CUDA graph capture and hot skip preserve delayed Adam restart parity."""
-    device = torch.device("cuda")
-    if not triton_available(device):
+) -> list[torch.cuda.CUDAGraph]:
+    """Record graph launches without replacing their device execution."""
+    if not torch.cuda.is_available() or not triton_available(torch.device("cuda")):
         pytest.skip("HybridMuon CUDA graphs require Triton")
     replay = torch.cuda.CUDAGraph.replay
     replays = []
@@ -123,6 +125,14 @@ def test_cuda_graph_delayed_adam_restart_and_hot_skip(
         replays.append(graph)
 
     monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", record)
+    return replays
+
+
+def test_cuda_graph_delayed_adam_restart_and_hot_skip(
+    cuda_replays: list[torch.cuda.CUDAGraph],
+) -> None:
+    """CUDA graph capture and hot skip preserve delayed Adam restart parity."""
+    device = torch.device("cuda")
     graph_p, graph_opt = _make(use_cuda_graph=True, device=device)
     eager_p, eager_opt = _make(use_cuda_graph=False, device=device)
     skip = torch.zeros((), dtype=torch.bool, device=device)
@@ -142,10 +152,10 @@ def test_cuda_graph_delayed_adam_restart_and_hot_skip(
         skip.fill_(skip_flag)
         _step(graph_p, graph_opt, slice(None), grad, skip)
         before = deepcopy(resumed_opt.state_dict()) if skip_flag else None
-        replays.clear()
+        cuda_replays.clear()
         _step(resumed_p, resumed_opt, slice(None), grad, skip)
         if step_idx >= 3:
-            assert replays
+            assert cuda_replays
         if skip_flag:
             after = resumed_opt.state_dict()
             assert after["param_groups"] == before["param_groups"]
@@ -162,6 +172,62 @@ def test_cuda_graph_delayed_adam_restart_and_hot_skip(
 
     torch.testing.assert_close(graph_p, eager_p, rtol=0.0, atol=0.0)
     torch.testing.assert_close(resumed_p, eager_p, rtol=0.0, atol=0.0)
+
+
+def test_cuda_replay_follows_active_heads(
+    cuda_replays: list[torch.cuda.CUDAGraph],
+) -> None:
+    """Every subset updates only its own weights, moments and clocks."""
+    heads = 8
+    params = [
+        torch.nn.Parameter(torch.full(shape, float(i), device="cuda"))
+        for i in range(heads)
+        for shape in ((2, 2), (2,))
+    ]
+    control = deepcopy(params)
+    opt = HybridMuonOptimizer(params)
+    reference = HybridMuonOptimizer(control, use_cuda_graph=False)
+    for optimizer, tensors in ((opt, params), (reference, control)):
+        optimizer.bind_parameters(
+            tensors, ("muon", "adam") * heads, multiple_tasks=True
+        )
+
+    for _ in range(4):
+        _step(params, opt, slice(None))
+        _step(control, reference, slice(None))
+    joint = ref(cuda_replays[-1])
+    cuda_replays.clear()
+
+    def update(
+        tensors: list[torch.nn.Parameter],
+        optimizer: HybridMuonOptimizer,
+        mask: int,
+        data: torch.Tensor,
+    ) -> None:
+        optimizer.zero_grad(set_to_none=True)
+        errors = [
+            tensors[2 * i] @ x + tensors[2 * i + 1] - y
+            for i, (x, y) in enumerate(data)
+            if mask & (1 << i)
+        ]
+        torch.stack(errors).square().sum().backward()
+        optimizer.step()
+
+    # Each proper subset and its complement update every independent head
+    # exactly once. No subset repeats, so replay must bind different owners.
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    all_heads = (1 << heads) - 1
+    for mask in range(1, 1 << (heads - 1)):
+        data = torch.randn((heads, 2, 2), device="cuda", generator=generator)
+        update(params, opt, mask, data)
+        update(params, opt, all_heads ^ mask, data)
+        update(control, reference, all_heads, data)
+        torch.testing.assert_close(params, control, rtol=0, atol=0)
+    assert cuda_replays
+    assert joint() is None
+    torch.testing.assert_close(
+        opt.state_dict()["state"], reference.state_dict()["state"], rtol=0, atol=0
+    )
 
 
 class _ShardedMuonModule(torch.nn.Module):
