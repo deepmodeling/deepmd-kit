@@ -27,9 +27,9 @@ void check_images(std::vector<std::vector<int>> rows,
   for (const auto& row : neighbors.jlist) {
     count += row.size();
   }
-  const auto graph =
-      deepmd::assembleGraph(skin, frame.coord.data(), nullptr, nullptr, 1, 10.,
-                            false, false, torch::kCPU);
+  const auto graph = deepmd::runtime::assemble_graph(skin, frame.coord.data(),
+                                                     nullptr, nullptr, 1, 10.,
+                                                     false, false, torch::kCPU);
   EXPECT_EQ(graph.destination_row_ptr[-1].template item<int64_t>(), count);
   EXPECT_LT(graph.edge_vec.sum(0).abs().max().template item<double>(), 1e-12);
 }

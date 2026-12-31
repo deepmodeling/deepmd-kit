@@ -6,7 +6,7 @@ find_path(
 
 add_library(
   deepmd_runtime SHARED
-  Runtime.cc model/NativeSpinModel.cc model/PotentialModel.cc
+  runtime_entry.cc model/NativeSpinModel.cc model/PotentialModel.cc
   model/TensorModel.cc model/VirtualSpinModel.cc session/energy.cc)
 # ATen parallelizes host graph assembly through OpenMP.
 deepmd_target_defaults(deepmd_runtime OPENMP MPI)

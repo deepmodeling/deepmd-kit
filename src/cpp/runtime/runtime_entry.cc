@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include "Runtime.h"
-
 #include <ATen/Parallel.h>
 
 #include <iostream>
 #include <mutex>
 
+#include "Runtime.h"
 #include "common.h"
 #include "model/NativeSpinModel.h"
 #include "model/PotentialModel.h"

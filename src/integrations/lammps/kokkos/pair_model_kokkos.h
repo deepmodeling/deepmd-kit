@@ -53,7 +53,7 @@ struct ModelKokkosStep {
   std::int64_t row_bound = 0;
   CanonicalDomain partition;
   int rows = 0;
-  int edges = 0;
+  int edge_count = 0;
 
   // Slabs supply their own callbacks and accumulate forces across replicas.
   // Secondary ensemble members use direct output buffers so they never scatter
@@ -543,7 +543,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
         if (deepmd::canonical_profiling()) {
           deepmd::canonical_profile(model_device())
               << "event=retry rank=" << this->comm->me
-              << " storage=" << compact_graph.storage_count << '\n';
+              << " storage=" << compact_graph.edge_storage << '\n';
         }
 #endif
         continue;
@@ -662,7 +662,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
             multi_rank && !frame.partition.halo && !requirements.long_range;
         plan.defer_fill = short_range && !frame.partition.fixed_storage &&
                           !this->domain->box_change;
-        plan.storage = frame.partition.edge_storage(frame.independent_retry);
+        plan.storage = frame.partition.storage_policy(frame.independent_retry);
         frame.rows = compact_graph.materialize(
             list, this->cutoff, this->dist_unit_cvt_factor, plan);
         if (short_range && requirements.source_csr) {
@@ -676,13 +676,13 @@ class PairModelKokkos : public HostPair, public KokkosBase {
             << " owned=" << compact_graph.nodes.owned << " nodes=" << frame.rows
             << " images=" << this->atom->nghost
             << " candidates=" << compact_graph.nodes.candidates.total
-            << " storage=" << compact_graph.storage_count
+            << " storage=" << compact_graph.edge_storage
             << " fixed=" << compact_graph.fixed_extent
             << " replicas=" << frame.replicas << '\n';
       }
 #endif
     } else if constexpr (!Magnetic) {
-      frame.edges = style.build_edges_device();
+      frame.edge_count = style.build_edges_device();
       frame.rows = compact_graph.nodes.total;
     }
     // Every rank joins the membership vote and denominator update, including
@@ -723,7 +723,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
             d_magnetic_target.data(),
             nodes.halo_mapping() ? nodes.d_model2loc.data() : nullptr,
             compact_graph.guarded_count(),
-            compact_graph.storage_count,
+            compact_graph.edge_storage,
             scatter_rows,
             this->scale[1][1] * this->force_unit_cvt_factor,
             this->scale[1][1] * this->precession_unit_cvt_factor};

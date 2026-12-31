@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include "Runtime.h"
-
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
@@ -11,6 +9,7 @@
 #include <sstream>
 #include <vector>
 
+#include "Runtime.h"
 #include "common.h"
 #include "version.h"
 

@@ -10,8 +10,8 @@
 
 #include "Runtime.h"
 #include "common.h"
+#include "program_layout.h"
 #include "session/archive.h"
-#include "session/layout.h"
 
 namespace deepmd::runtime {
 
@@ -77,7 +77,7 @@ class ModelPackage {
 
   // Virtual sites occupy a second type block. Device and host assembly use
   // the same table, with a final sentinel row and column for padding.
-  std::vector<int> load_pair_exclusions(at::Tensor& table) const {
+  std::vector<int> load_pair_keep_table(at::Tensor& table) const {
     const auto pairs = metadata.value("pair_exclude_types",
                                       std::vector<std::pair<int, int>>{});
     const int blocks = program.spin_scheme == SpinScheme::Virtual ? 2 : 1;

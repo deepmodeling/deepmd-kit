@@ -131,8 +131,9 @@ class TensorModel final : public DeepTensorBackend {
           "DeepTensor expects a dipole or polar model, got " + kind + ".");
     }
     if (program_.canonical || program_.spin_scheme != SpinScheme::None ||
-        program_.molecular || program_.main_halo || program_.dim_chg_spin ||
-        program_.long_range || read_width(metadata, "dim_fparam") ||
+        program_.molecular || program_.main_halo ||
+        program_.charge_spin_input_width || program_.long_range ||
+        read_width(metadata, "dim_fparam") ||
         read_width(metadata, "dim_aparam") ||
         (metadata.contains("has_grid") && read_flag(metadata, "has_grid"))) {
       throw deepmd_exception(
@@ -145,7 +146,7 @@ class TensorModel final : public DeepTensorBackend {
     // The fitting mask selects labels, while the SDK preserves every site.
     types.resize(program_.ntypes);
     std::iota(types.begin(), types.end(), 0);
-    host_exclusions_ = package.load_pair_exclusions(exclusions_);
+    pair_keep_host_ = package.load_pair_keep_table(pair_keep_table_);
     loader_ = bind_program(*package.source, kPrimaryProgram, device_, false);
   }
 
@@ -174,8 +175,8 @@ class TensorModel final : public DeepTensorBackend {
     require(output.virial, slots_.virial, "virial");
     require(output.atom_virial, slots_.atom_virial, "atom_virial");
     const c10::DeviceGuard guard(device_);
-    const RankedGraph ranked{program_, exclusions_};
-    const HostGraph full{program_, host_exclusions_, program_.source_csr};
+    const RankedGraph ranked{program_, pair_keep_table_};
+    const HostGraph full{program_, pair_keep_host_, program_.source_csr};
     const auto size = input.atype.size();
     if (!input.list) {
       StandaloneFrame frame(input.coord, input.atype, input.box,
@@ -291,8 +292,8 @@ class TensorModel final : public DeepTensorBackend {
   const ProgramMetadata program_;
   torch::Device device_;
   std::unique_ptr<Program> loader_;
-  std::vector<int> host_exclusions_;
-  at::Tensor exclusions_;
+  std::vector<int> pair_keep_host_;
+  at::Tensor pair_keep_table_;
   TensorOutputSlots slots_;
 };
 

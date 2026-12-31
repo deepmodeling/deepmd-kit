@@ -11,12 +11,12 @@
 #include "canonical_graph.h"
 #include "errors.h"
 
-namespace deepmd {
+namespace deepmd::runtime {
 
 inline constexpr std::int64_t kMinCanonicalEdges = 2;
 
 /// Compute displacements and the model-cutoff mask in extended atom space.
-inline std::pair<torch::Tensor, torch::Tensor> skinDisplacements(
+inline std::pair<torch::Tensor, torch::Tensor> skin_displacements(
     const torch::Tensor& src_ext,
     const torch::Tensor& dst_ext,
     const torch::Tensor& coord,
@@ -63,7 +63,7 @@ struct CanonicalGraphTensorPack {
 
 /** Expose typed canonical indices as a zero-copy byte carrier for AOTInductor.
  */
-inline torch::Tensor canonicalIndexBytes(const torch::Tensor& index) {
+inline torch::Tensor canonical_index_bytes(const torch::Tensor& index) {
   auto shape = index.sizes().vec();
   shape.push_back(index.element_size());
   return index.view(torch::kUInt8).view(shape);
@@ -71,7 +71,7 @@ inline torch::Tensor canonicalIndexBytes(const torch::Tensor& index) {
 
 /// The compact ABI reserves at least two edge slots. Padding belongs to
 /// neither CSR view, and its source permutation is the identity.
-inline CanonicalGraphTensorPack padCanonicalGraph(
+inline CanonicalGraphTensorPack pad_canonical_graph(
     CanonicalGraphTensorPack graph) {
   const auto count = graph.source.size(0);
   if (count < kMinCanonicalEdges) {
@@ -101,12 +101,12 @@ inline CanonicalGraphTensorPack padCanonicalGraph(
  * An undefined table keeps the input mask unchanged. Otherwise the flattened
  * table uses center_type * (ntypes + 1) + neighbor_type as its index.
  */
-inline torch::Tensor applyPairExclusion(const torch::Tensor& edge_index,
-                                        const torch::Tensor& edge_mask,
-                                        const torch::Tensor& atype,
-                                        const torch::Tensor& type_mask_table,
-                                        const int ntypes) {
-  if (!type_mask_table.defined()) {
+inline torch::Tensor apply_pair_mask(const torch::Tensor& edge_index,
+                                     const torch::Tensor& edge_mask,
+                                     const torch::Tensor& atype,
+                                     const torch::Tensor& keep_table,
+                                     const int ntypes) {
+  if (!keep_table.defined()) {
     return edge_mask;
   }
   const auto src = edge_index.index({0});  // (E,) neighbour
@@ -115,13 +115,9 @@ inline torch::Tensor applyPairExclusion(const torch::Tensor& edge_index,
   const auto dst_t = atype.index_select(0, dst);
   // type_ij = atype[dst] * (ntypes + 1) + atype[src]  (matches Python)
   const auto type_ij = dst_t * (ntypes + 1) + src_t;
-  const auto keep = type_mask_table.index_select(0, type_ij).to(torch::kBool);
+  const auto keep = keep_table.index_select(0, type_ij).to(torch::kBool);
   return torch::logical_and(edge_mask, keep);
 }
-
-}  // namespace deepmd
-
-namespace deepmd::runtime {
 
 // The program reads the position of each center, and image geometry only
 // when a descriptor or a strain derivative needs it in a second precision.

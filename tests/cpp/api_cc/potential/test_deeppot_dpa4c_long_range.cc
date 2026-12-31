@@ -231,7 +231,7 @@ TEST(TestInferDeepPotDpa4cLongRangeMesh, matches_python_builder) {
   for (const std::string section : {"periodic", "cluster"}) {
     const std::vector<double> box =
         section == "periodic" ? ref.get(section, "box") : std::vector<double>{};
-    const auto fields = deepmd::runtime::buildMeshTopology(
+    const auto fields = deepmd::runtime::build_mesh_topology(
         coord_tensor, box, spacing, torch::kFloat64);
     ASSERT_EQ(fields.size(), names.size());
     for (std::size_t k = 0; k < names.size(); ++k) {

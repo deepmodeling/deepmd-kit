@@ -342,7 +342,7 @@ class CanonicalSlabsKokkos : protected Pointers {
           graph.d_source.data(), DP_CANONICAL_INDEX32, graph.d_edge_vec.data(),
           graph.d_destination_row_ptr.data(), graph.d_source_row_ptr.data(),
           graph.d_source_order.data(), nullptr, nullptr, &replicas, nullptr,
-          piece.roots, selected.nodes, graph.storage_count, stream, &step);
+          piece.roots, selected.nodes, graph.edge_storage, stream, &step);
       accumulate(piece.roots, energy, virial, atomic, global, per_atom);
     }
   }
@@ -506,7 +506,7 @@ class CanonicalSlabsKokkos : protected Pointers {
     CanonicalGraphPlan plan;
     plan.source_csr = true;
     graph.materialize(list, cutoff, conversion, plan, &selected);
-    if (graph.storage_count > INT32_MAX) {
+    if (graph.edge_storage > INT32_MAX) {
       error->one(FLERR,
                  "Canonical slab edge storage exceeds the compact range");
     }

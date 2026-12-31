@@ -240,7 +240,7 @@ class CaptureElsewhere {
 /// A compact canonical graph on the device, with the owner of each node
 /// and, for the spin model, the moment of each node.
 struct Graph {
-  deepmd::CanonicalGraphTensorPack tensors;
+  deepmd::runtime::CanonicalGraphTensorPack tensors;
   torch::Tensor spin;
   std::vector<int> owner;
 };

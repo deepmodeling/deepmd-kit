@@ -69,7 +69,7 @@ struct ExternalTopology {
                   ? nodes
                   : torch::full({1}, frame.owned, options);
       if (program.canonical && device.is_cuda()) {
-        std::tie(index, images) = uploadSkinTopology(skin, device);
+        std::tie(index, images) = upload_skin_topology(skin, device);
         if (!skin.center_ext.empty()) {
           centers = torch::tensor(skin.center_ext, torch::kInt32).to(device);
         }

@@ -46,7 +46,7 @@ struct EnergySession {
 
   EnergyOutputs read_outputs(std::vector<at::Tensor> values,
                              std::int64_t nodes) const;
-  Program& select(std::int64_t nodes, std::int64_t edges);
+  Program& select(std::int64_t nodes, std::int64_t edge_storage);
 
   // A canonical program keeps the default condition at a stable address.
   // A per-call override never mutates that storage.
@@ -54,8 +54,8 @@ struct EnergySession {
     if (values.empty() && canonical_charge_spin.defined()) {
       return canonical_charge_spin;
     }
-    return make_chg_spin_tensor(values.empty() ? default_chg_spin : values,
-                                program.dim_chg_spin, device,
+    return make_chg_spin_tensor(values.empty() ? current_charge_spin : values,
+                                program.charge_spin_input_width, device,
                                 program.coord_dtype());
   }
 
@@ -80,10 +80,10 @@ struct EnergySession {
   int ntypes_spin = 0;
   std::vector<bool> use_spin;
   std::optional<double> mesh_spacing;
-  std::vector<int> pair_exclude_host;
-  at::Tensor pair_exclude_table;
+  std::vector<int> pair_keep_host;
+  at::Tensor pair_keep_table;
   // A folded condition can remain settable without an input tensor slot.
-  int condition_width;
+  int charge_spin_width;
 
  private:
   struct {
@@ -92,7 +92,7 @@ struct EnergySession {
   } slots;
   std::unique_ptr<Program> loader;
   std::unique_ptr<Program> with_comm_loader;
-  std::vector<double> default_chg_spin;
+  std::vector<double> current_charge_spin;
   std::vector<std::pair<double, double>> condition_ranges;
   std::unique_ptr<ChargeStateFold> fold;
   std::unique_ptr<CanonicalPlanner> planner;

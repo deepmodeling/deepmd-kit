@@ -61,7 +61,7 @@ EnergyOutputs VirtualSpinModel::run_graph(
   // graph carries paired sites, while conditions and exchange use atoms.
   auto moments = gather_rows(input.spin, image_rows, image_rows.size(), 3);
   const auto extended_spin = cartesian_tensor(moments, device);
-  const RankedGraph model{program, session_.pair_exclude_table};
+  const RankedGraph model{program, session_.pair_keep_table};
   auto graph = model.assemble(
       index, source_ext, cartesian_tensor(frame.coord, device),
       type_tensor(frame.types, frame.types.size(), device), count, frame.owned,

@@ -7,7 +7,7 @@ add_library(
   DeepPot.cc
   DeepSpin.cc
   DeepTensor.cc
-  Runtime.cc)
+  runtime_loader.cc)
 deepmd_target_defaults(${LIB_DEEPMD_CC})
 target_compile_features(${LIB_DEEPMD_CC} PUBLIC cxx_std_11)
 target_include_directories(${LIB_DEEPMD_CC}

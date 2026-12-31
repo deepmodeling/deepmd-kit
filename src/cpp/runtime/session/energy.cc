@@ -15,36 +15,37 @@ class CanonicalPlanner {
       : plan_([&](const char* key) { return metadata.at(key).get<double>(); }),
         source_(std::move(source)) {}
 
-  bool matches(std::int64_t nodes, std::int64_t edges) const {
-    return nodes == nodes_ && edges == edges_;
+  bool matches(std::int64_t nodes, std::int64_t edge_storage) const {
+    return nodes == nodes_ && edge_storage == edge_storage_;
   }
 
   Program& select(Program& standard,
                   const torch::Device& device,
                   std::int64_t nodes,
-                  std::int64_t edges) {
+                  std::int64_t edge_storage) {
 #ifdef DEEPMD_TORCH_HAS_CUDA
-    if (!matches(nodes, edges)) {
-      const bool use = plan_.use_checkpoint(device.index(), nodes, edges);
+    if (!matches(nodes, edge_storage)) {
+      const bool use =
+          plan_.use_checkpoint(device.index(), nodes, edge_storage);
       if (use && source_) {
         loader_ = bind_program(*source_, kCheckpointProgram, device, true);
         source_.reset();
       }
       checkpointed_ = use;
       nodes_ = nodes;
-      edges_ = edges;
+      edge_storage_ = edge_storage;
     }
 #else
     (void)device;
     (void)nodes;
-    (void)edges;
+    (void)edge_storage;
 #endif
     return checkpointed_ ? *loader_ : standard;
   }
 
  private:
   const GraphMemoryPlan plan_;
-  std::int64_t nodes_ = -1, edges_ = -1;
+  std::int64_t nodes_ = -1, edge_storage_ = -1;
   bool checkpointed_ = false;
   std::shared_ptr<PackageArchive> source_;
   std::unique_ptr<Program> loader_;
@@ -56,7 +57,7 @@ EnergySession::EnergySession(ModelPackage& package)
       dfparam(read_width(package.metadata, "dim_fparam")),
       daparam(read_width(package.metadata, "dim_aparam")),
       has_default_fparam(read_flag(package.metadata, "has_default_fparam")),
-      condition_width(program.dim_chg_spin) {
+      charge_spin_width(program.charge_spin_input_width) {
   const auto& metadata = package.metadata;
   const auto kind = metadata.at("output_kind").get<std::string>();
   if (kind != "ener") {
@@ -105,7 +106,7 @@ EnergySession::EnergySession(ModelPackage& package)
       output_slot(keys, "force_mag", program.spin_scheme != SpinScheme::None)};
   loader = bind_program(*package.source, kPrimaryProgram, device,
                         program.spin_scheme != SpinScheme::Virtual);
-  pair_exclude_host = package.load_pair_exclusions(pair_exclude_table);
+  pair_keep_host = package.load_pair_keep_table(pair_keep_table);
 
   if (program.has_comm_artifact) {
     pending_comm = package.source;
@@ -122,15 +123,17 @@ EnergySession::EnergySession(ModelPackage& package)
         device, *program.neutral_requires_count);
   }
   if (metadata.contains("charge_state_constants")) {
-    condition_width = static_cast<int>(metadata.at("default_chg_spin").size());
+    charge_spin_width =
+        static_cast<int>(metadata.at("default_chg_spin").size());
     fold = std::make_unique<ChargeStateFold>(
         metadata.at("charge_state_constants").get<std::vector<std::string>>(),
         bind_program(*package.source, kChargeProgram, device, false));
   }
-  default_chg_spin = read_default_chg_spin(metadata, condition_width);
-  condition_ranges = read_chg_spin_table_ranges(metadata, condition_width);
-  check_charge_spin_domain(default_chg_spin, condition_ranges);
-  if (program.canonical && program.dim_chg_spin && !default_chg_spin.empty()) {
+  current_charge_spin = read_default_chg_spin(metadata, charge_spin_width);
+  condition_ranges = read_chg_spin_table_ranges(metadata, charge_spin_width);
+  check_charge_spin_domain(current_charge_spin, condition_ranges);
+  if (program.canonical && program.charge_spin_input_width &&
+      !current_charge_spin.empty()) {
     canonical_charge_spin = condition_tensor({});
   }
 }
@@ -139,7 +142,7 @@ EnergySession::~EnergySession() = default;
 
 bool EnergySession::requires_global_natoms() const {
   const std::lock_guard<std::mutex> lock(mutex);
-  return global_count && global_count->required(default_chg_spin);
+  return global_count && global_count->required(current_charge_spin);
 }
 
 void EnergySession::set_global_natoms(std::int64_t count) {
@@ -162,14 +165,14 @@ void EnergySession::wait() {
 void EnergySession::check_condition(const std::vector<double>& condition,
                                     int frames) const {
   if (condition.empty()) {
-    if (condition_width && default_chg_spin.empty()) {
+    if (charge_spin_width && current_charge_spin.empty()) {
       throw deepmd_exception(
           "This model requires charge_spin. Provide a state for each frame "
           "or call set_charge_spin before inference.");
     }
     return;
   }
-  const auto width = static_cast<std::size_t>(condition_width);
+  const auto width = static_cast<std::size_t>(charge_spin_width);
   const auto expected = width * frames;
   if (!width) {
     throw deepmd_exception(
@@ -186,13 +189,13 @@ void EnergySession::check_condition(const std::vector<double>& condition,
                            " values. Expected " + lengths);
   }
   check_charge_spin_domain(condition, condition_ranges);
-  if (program.dim_chg_spin) {
+  if (program.charge_spin_input_width) {
     return;
   }
   // A folded state can be restated for any number of frames. Changing
   // it requires a synchronized update of the program constants.
   for (std::size_t i = 0; i < condition.size(); ++i) {
-    if (condition[i] != default_chg_spin[i % width]) {
+    if (condition[i] != current_charge_spin[i % width]) {
       throw deepmd_exception(
           "The requested charge or spin multiplicity differs from the current "
           "setting. Call set_charge_spin before inference to change it. "
@@ -203,15 +206,15 @@ void EnergySession::check_condition(const std::vector<double>& condition,
 
 void EnergySession::check_condition_update(
     const std::vector<double>& condition) const {
-  if (!condition_width) {
+  if (!charge_spin_width) {
     throw deepmd_exception(
         "this model was not frozen with a charge/spin condition");
   }
-  if (condition.size() != static_cast<std::size_t>(condition_width)) {
+  if (condition.size() != static_cast<std::size_t>(charge_spin_width)) {
     throw deepmd_exception("the charge/spin condition carries " +
                            std::to_string(condition.size()) +
                            " values but the model expects " +
-                           std::to_string(condition_width));
+                           std::to_string(charge_spin_width));
   }
   check_charge_spin_domain(condition, condition_ranges);
 }
@@ -231,24 +234,24 @@ void EnergySession::set_condition(const std::vector<double>& condition) {
   }
   // A blocking host copy publishes an explicit condition at the same address.
   if (canonical_charge_spin.defined()) {
-    canonical_charge_spin.copy_(
-        make_chg_spin_tensor(condition, program.dim_chg_spin, torch::kCPU));
-  } else if (program.canonical && program.dim_chg_spin) {
+    canonical_charge_spin.copy_(make_chg_spin_tensor(
+        condition, program.charge_spin_input_width, torch::kCPU));
+  } else if (program.canonical && program.charge_spin_input_width) {
     canonical_charge_spin = condition_tensor(condition);
   }
   ++condition_generation;
-  default_chg_spin.swap(next);
+  current_charge_spin.swap(next);
 }
 
-Program& EnergySession::select(std::int64_t nodes, std::int64_t edges) {
+Program& EnergySession::select(std::int64_t nodes, std::int64_t edge_storage) {
   if (!planner) {
     return *loader;
   }
   // Release obsolete graph pools before measuring available device memory.
-  if (execution && !planner->matches(nodes, edges)) {
+  if (execution && !planner->matches(nodes, edge_storage)) {
     execution->invalidate();
   }
-  return planner->select(*loader, device, nodes, edges);
+  return planner->select(*loader, device, nodes, edge_storage);
 }
 
 // A rank without ghosts can still send features. Select the same program

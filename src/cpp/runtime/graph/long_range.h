@@ -13,13 +13,12 @@
 #include "graph/cell.h"
 #include "graph/tensors.h"
 
-namespace deepmd {
-namespace runtime {
+namespace deepmd::runtime {
 
 // The exported pair axis accepts two or more entries. The Python tracing
 // sample uses four guards to distinguish this dynamic axis from axes of
 // length two and three. Periodic frames need only the guards at runtime.
-inline std::vector<torch::Tensor> buildGuardPairTopology(
+inline std::vector<torch::Tensor> build_guard_pair_topology(
     const torch::Device& device, const torch::ScalarType vec_dtype) {
   const auto options = torch::TensorOptions().device(device);
   return {torch::zeros({2, 2}, options.dtype(torch::kInt64)),
@@ -38,7 +37,7 @@ inline std::vector<torch::Tensor> buildGuardPairTopology(
  *
  * @param coord Node positions, shape ``(N, 3)``, float64, on the model device.
  * @param atype Node types, shape ``(N,)``, int64.
- * @param type_mask_table Device keep table of the pair exclusion, or an
+ * @param keep_table Device keep table of the pair exclusion, or an
  * undefined tensor when the model excludes no pair.
  * @param ntypes Number of atom types.
  * @param vec_dtype Precision of the pair vectors, that of the edge vectors of
@@ -46,10 +45,10 @@ inline std::vector<torch::Tensor> buildGuardPairTopology(
  * @return ``{pair_index (2, P + 2) int64, pair_vec (P + 2, 3), pair_mask
  * (P + 2,) bool}``.
  */
-inline std::vector<torch::Tensor> buildAllPairsTopology(
+inline std::vector<torch::Tensor> build_all_pairs_topology(
     const torch::Tensor& coord,
     const torch::Tensor& atype,
-    const torch::Tensor& type_mask_table,
+    const torch::Tensor& keep_table,
     const int ntypes,
     const torch::ScalarType vec_dtype) {
   const std::int64_t node_count = coord.size(0);
@@ -63,9 +62,9 @@ inline std::vector<torch::Tensor> buildAllPairsTopology(
                              coord.index_select(0, index.select(0, 1)))
                                 .to(vec_dtype);
   const torch::Tensor mask =
-      applyPairExclusion(index, torch::ones({index.size(1)}, mask_options),
-                         atype, type_mask_table, ntypes);
-  const auto guard = buildGuardPairTopology(coord.device(), vec_dtype);
+      apply_pair_mask(index, torch::ones({index.size(1)}, mask_options), atype,
+                      keep_table, ntypes);
+  const auto guard = build_guard_pair_topology(coord.device(), vec_dtype);
   return {torch::cat({index, guard[0]}, 1), torch::cat({vec, guard[1]}),
           torch::cat({mask, guard[2]})};
 }
@@ -79,8 +78,8 @@ inline std::vector<torch::Tensor> buildAllPairsTopology(
  * @throw deepmd::deepmd_exception If the requested size before FFT rounding
  * is not below 2^20 points per axis.
  */
-inline std::array<std::int64_t, 3> meshDims(const std::vector<double>& box,
-                                            const double spacing) {
+inline std::array<std::int64_t, 3> mesh_dims(const std::vector<double>& box,
+                                             const double spacing) {
   std::array<std::int64_t, 3> dims = {};
   for (int d = 0; d < 3; ++d) {
     dims[d] = long_range::mesh_axis_size(
@@ -95,7 +94,7 @@ inline std::array<std::int64_t, 3> meshDims(const std::vector<double>& box,
  * @brief Build the mesh topology a periodic long-range module of the graph
  * lower reads.
  *
- * ``meshDims`` sets the mesh dimensions for one periodic frame. An open
+ * ``mesh_dims`` sets the mesh dimensions for one periodic frame. An open
  * frame uses the identity cell, a minimal mesh and a false periodic mask.
  *
  * @param coord Node positions, shape ``(N, 3)``, on the model device.
@@ -106,7 +105,7 @@ inline std::array<std::int64_t, 3> meshDims(const std::vector<double>& box,
  * @return ``{box (1, 3, 3), volume (1,), coord (N, 3), strain (1, 3, 3),
  * mask (1,) bool, mode_1 (n1,), mode_2 (n2,), mode_3 (n3,)}``.
  */
-inline std::vector<torch::Tensor> buildMeshTopology(
+inline std::vector<torch::Tensor> build_mesh_topology(
     const torch::Tensor& coord,
     const std::vector<double>& box,
     const double spacing,
@@ -120,7 +119,7 @@ inline std::vector<torch::Tensor> buildMeshTopology(
     for (int k = 0; k < 9; ++k) {
       cell[k] = box[k];
     }
-    dims = meshDims(box, spacing);
+    dims = mesh_dims(box, spacing);
   }
   const double volume = std::abs(deepmd::detail::cell_determinant(cell.data()));
   // The copy detaches the tensor from the local array, which a conversion
@@ -140,5 +139,4 @@ inline std::vector<torch::Tensor> buildMeshTopology(
   return fields;
 }
 
-}  // namespace runtime
-}  // namespace deepmd
+}  // namespace deepmd::runtime

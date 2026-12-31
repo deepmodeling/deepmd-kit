@@ -125,12 +125,12 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   // The model sees a stable prefix of the backing arrays. The prefix holds
   // at least two rows, as the traced program requires. Between the physical
   // CSR end and this extent are guards with zero bond vector on node zero.
-  std::int64_t storage_count = 0;
+  std::int64_t edge_storage = 0;
   Kokkos::View<std::int64_t*, DeviceType> d_model_type;  // (model rows)
   // Source model nodes take 32 bits, since the local and ghost atoms of a rank
   // stay below 2^31; edge positions and row pointers are 64-bit.
-  Kokkos::View<std::uint32_t*, DeviceType> d_source;  // (storage_count)
-  Kokkos::View<float*, DeviceType> d_edge_vec;        // (3 * storage_count)
+  Kokkos::View<std::uint32_t*, DeviceType> d_source;  // (edge_capacity)
+  Kokkos::View<float*, DeviceType> d_edge_vec;        // (3 * edge_capacity)
   Kokkos::View<std::int64_t*, DeviceType> d_destination_row_ptr;
   // Source-major CSR, current only after a fill that asked for it.
   Kokkos::View<std::int64_t*, DeviceType> d_source_row_ptr;
@@ -172,7 +172,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     if (subset) {
       // Subsets share the allocation, but each model extent must fit
       // the candidate bound of its own domain.
-      storage_count = 0;
+      edge_storage = 0;
       nodes.select(*subset);
     }
     const auto* centers = subset ? nodes.d_model2loc.data() : nullptr;
@@ -194,7 +194,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     atomKK->sync(execution_space, TYPE_MASK | X_MASK | TAG_MASK);
     reserve_rows(model_rows, nall, source_csr);
     if (!node_count) {
-      storage_count = 0;
+      edge_storage = 0;
       return 0;
     }
 
@@ -270,7 +270,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   }
 
   const std::int64_t* guarded_count() const {
-    return check_capacity && storage_count ? d_fill_total.data() : nullptr;
+    return check_capacity && edge_storage ? d_fill_total.data() : nullptr;
   }
 
   // The producer has completed its previous reads at a measured resize
@@ -280,7 +280,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     d_edge_vec = {};
     d_source_order = {};
     edge_capacity = 0;
-    storage_count = 0;
+    edge_storage = 0;
   }
 
   // Warmup and capture share the recorder's CUDA stream. Keep its Kokkos
@@ -618,7 +618,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   void publish_rows() {
     const auto space = step_space();
     const int row_count = nodes.total;
-    const auto storage = storage_count;
+    const auto storage = edge_storage;
     const auto destination = d_destination_row_ptr;
     const auto source = d_source_row_ptr;
     const auto cursor = d_source_cursor;
@@ -662,7 +662,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     }
     const auto space = step_space();
     const int node_count_int = nodes.total;
-    const auto storage = storage_count;
+    const auto storage = edge_storage;
     const auto source_counts = d_source_counts;
     const auto source_row_ptr = d_source_row_ptr;
     const auto destination_row_ptr = d_destination_row_ptr;
@@ -855,17 +855,17 @@ class CompactCanonicalGraphKokkos : protected Pointers {
                    static_cast<std::uint64_t>(list_bound) <=
                        bounded_storage_bytes() / bytes;
     const bool compact = retry_supported && source_csr &&
-                         sizing == EdgeStorage::Retry && storage_count > 0;
+                         sizing == EdgeStorage::Retry && edge_storage > 0;
     const bool collective = retry_supported && fixed_extent &&
                             sizing == EdgeStorage::CollectiveRetry;
-    const bool measure = collective && (nodes.refreshed || !storage_count);
+    const bool measure = collective && (nodes.refreshed || !edge_storage);
     if ((fixed_extent && !collective) ||
-        (compact && list_bound < storage_count)) {
+        (compact && list_bound < edge_storage)) {
       // Both collective paths expose the same model axis when the
       // target reaches the list bound. Allocation slack must not change
       // the reduction schedule when an atomic virial is requested.
       reserve_edges(list_bound, sizing == EdgeStorage::Verlet);
-    } else if (!storage_count) {
+    } else if (!edge_storage) {
       reserve_edges(0);
     }
     // An eager producer on the caller stream leaves the model replay
@@ -894,7 +894,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       }
     }
     if constexpr (retry_supported) {
-      check_capacity = (compact || collective) && list_bound > storage_count;
+      check_capacity = (compact || collective) && list_bound > edge_storage;
       if (check_capacity) {
         validation.prepare(error);
         // A measured resize and an overflow share this pinned scalar.
@@ -1034,10 +1034,10 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       error->one(FLERR,
                  "Compact canonical graph exceeds addressable edge storage");
     }
-    if (storage <= storage_count &&
-        (collective ? storage_count <= storage + storage / 4 &&
-                          storage_count <= nodes.candidates.total
-                    : storage > storage_count / 2)) {
+    if (storage <= edge_storage &&
+        (collective ? edge_storage <= storage + storage / 4 &&
+                          edge_storage <= nodes.candidates.total
+                    : storage > edge_storage / 2)) {
       return false;
     }
     const std::size_t required = static_cast<std::size_t>(storage);
@@ -1054,7 +1054,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       // Fresh storage is zero, so no row of it needs clearing.
       Kokkos::deep_copy(d_fill_total, std::int64_t{0});
     }
-    storage_count =
+    edge_storage =
         collective ? storage
                    : static_cast<std::int64_t>(std::min(extent, edge_capacity));
     return grow;

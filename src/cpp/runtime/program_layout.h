@@ -227,7 +227,7 @@ struct ProgramMetadata {
         has_message_passing(read_flag(metadata, "has_message_passing")),
         has_comm_artifact(read_flag(metadata, "has_comm_artifact")),
         do_atomic_virial(read_flag(metadata, "do_atomic_virial")),
-        dim_chg_spin(read_width(metadata, "dim_chg_spin")),
+        charge_spin_input_width(read_width(metadata, "dim_chg_spin")),
         main_halo(read_flag(metadata, "graph_main_halo")),
         edge_fp32(read_fp32(metadata, "graph_edge_dtype")),
         bounded(read_flag(metadata, "bounded_neighbors")),
@@ -317,7 +317,7 @@ struct ProgramMetadata {
   bool do_atomic_virial;
   // Compression can fold a condition into the program constants. Its
   // positional width is then zero even if the condition remains settable.
-  int dim_chg_spin;
+  int charge_spin_input_width;
   // A missing slot differs from a slot unused for the neutral singlet.
   std::optional<bool> neutral_requires_count;
   bool main_halo;
@@ -444,7 +444,7 @@ inline void ProgramMetadata::check_layout(const JsonValue& metadata,
   };
   if (rebuild) {
     const auto& condition = metadata.at("default_chg_spin");
-    if (dim_chg_spin || !condition.is_array() || condition.empty() ||
+    if (charge_spin_input_width || !condition.is_array() || condition.empty() ||
         has_comm_artifact || metadata.contains("canonical_checkpoint")) {
       throw deepmd_exception(
           "A folded charge state requires a default condition and a single "
@@ -467,8 +467,8 @@ inline void ProgramMetadata::check_layout(const JsonValue& metadata,
       if (spin_scheme != SpinScheme::None) {
         slot("spin", "float32", 3);
       }
-      if (dim_chg_spin) {
-        slot("charge_spin", "float64", dim_chg_spin);
+      if (charge_spin_input_width) {
+        slot("charge_spin", "float64", charge_spin_input_width);
       }
       if (long_range) {
         slot("coord", "float64");
@@ -488,7 +488,7 @@ inline void ProgramMetadata::check_layout(const JsonValue& metadata,
       };
       parameter("fparam", read_width(metadata, "dim_fparam"));
       parameter("aparam", read_width(metadata, "dim_aparam"));
-      parameter("charge_spin", dim_chg_spin);
+      parameter("charge_spin", charge_spin_input_width);
       if (selection_limit >= 0) {
         slot("centers", coord);
         slot("displacements", reads_displacements ? coord : nullptr);

@@ -2,8 +2,8 @@
 #pragma once
 
 #include "execution/halo.h"
-#include "graph/external.h"
 #include "host/batch.h"
+#include "host/external.h"
 #include "session/energy.h"
 
 namespace deepmd::runtime {
@@ -75,13 +75,13 @@ struct ExternalDomain {
           positions = cartesian_tensor(frame.coord, device);
         }
         if (device.is_cuda()) {
-          compact = assembleCanonicalGraph(
+          compact = assemble_canonical_graph(
               topology.index, topology.images, positions,
               type_tensor(frame.types, nodes, device), topology.nodes,
-              topology.local, session.pair_exclude_table, program.ntypes,
+              topology.local, session.pair_keep_table, program.ntypes,
               program.rcut, source_csr, topology.centers);
         } else {
-          const HostGraph model{program, session.pair_exclude_host, source_csr};
+          const HostGraph model{program, session.pair_keep_host, source_csr};
           compact = model.assemble<CanonicalGraphTensorPack>(
               topology.host, frame.coord, frame.types, topology.nodes,
               topology.local);
@@ -138,7 +138,7 @@ class EnergyModel : public Interface {
   void get_type_map(std::string& type_map) override {
     type_map = session_.program.type_map;
   }
-  int dim_chg_spin() const override { return session_.condition_width; }
+  int dim_chg_spin() const override { return session_.charge_spin_width; }
   void check_charge_spin(const std::vector<double>& condition) const override {
     session_.check_condition_update(condition);
   }

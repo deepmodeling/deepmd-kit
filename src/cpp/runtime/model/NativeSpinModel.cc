@@ -7,7 +7,6 @@
 
 #include "common.h"
 #include "errors.h"
-#include "execution/canonical.h"
 #include "execution/halo.h"
 #include "graph/assembly.h"
 #include "graph/tensors.h"
@@ -15,6 +14,7 @@
 #include "host/frame.h"
 #include "local_node_extent.h"
 #include "neighbor_list.h"
+#include "session/canonical.h"
 
 namespace deepmd::runtime {
 
@@ -74,7 +74,7 @@ void NativeSpinModel::compute_external(FrameResults<T> output,
     values = inputs.evaluate(session_, host_tally(output.atomic.virial),
                              domain.selected);
   } else {
-    const HostGraph model{program, session_.pair_exclude_host,
+    const HostGraph model{program, session_.pair_keep_host,
                           program.needs_source_csr(output.atomic.virial)};
     const auto graph = model.assemble(topology_.host, frame.coord, frame.types,
                                       topology_.nodes, topology_.local);
@@ -103,7 +103,7 @@ void NativeSpinModel::compute_frame(FrameResults<T> output,
     check_fparam_size(fparam, session_.default_fparam, session_.dfparam);
     return FrameOutputs::zero(atype.size(), output);
   }
-  const HostGraph model{program, session_.pair_exclude_host,
+  const HostGraph model{program, session_.pair_keep_host,
                         program.needs_source_csr(output.atomic.virial)};
   const auto spin_tensor =
       torch::from_blob(const_cast<T*>(moments.data()), {nloc, 3},
@@ -152,7 +152,7 @@ void NativeSpinModel::compute_canonical_graph_gpu(
        d_spin},
       {d_atom_energy, d_force, d_virial, d_atom_virial, d_force_mag},
       {world, halo, stream, request}};
-  translate_error([&] { call.submit(session_); });
+  translate_error([&] { submit_canonical(session_, call); });
 }
 
 template class SpinModel<NativeSpinModel>;

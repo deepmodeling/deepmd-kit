@@ -11,7 +11,6 @@
 
 #include "common.h"
 #include "errors.h"
-#include "execution/canonical.h"
 #include "execution/halo.h"
 #include "graph/ranked.h"
 #include "graph/tensors.h"
@@ -19,6 +18,7 @@
 #include "host/frame.h"
 #include "local_node_extent.h"
 #include "neighbor_list.h"
+#include "session/canonical.h"
 
 namespace deepmd::runtime {
 
@@ -35,15 +35,15 @@ EnergyOutputs PotentialModel::run_model_graph(
     // A periodic frame holds no pair; the mesh describes its interactions.
     const auto vec_dtype =
         program.edge_fp32 ? torch::kFloat32 : torch::kFloat64;
-    const auto pairs = box.empty()
-                           ? buildAllPairsTopology(coord, graph.atype,
-                                                   session_.pair_exclude_table,
-                                                   program.ntypes, vec_dtype)
-                           : buildGuardPairTopology(coord.device(), vec_dtype);
+    const auto pairs =
+        box.empty() ? build_all_pairs_topology(coord, graph.atype,
+                                               session_.pair_keep_table,
+                                               program.ntypes, vec_dtype)
+                    : build_guard_pair_topology(coord.device(), vec_dtype);
     inputs.insert(inputs.end(), pairs.begin(), pairs.end());
     if (session_.mesh_spacing) {
       const auto mesh =
-          buildMeshTopology(coord, box, *session_.mesh_spacing, vec_dtype);
+          build_mesh_topology(coord, box, *session_.mesh_spacing, vec_dtype);
       inputs.insert(inputs.end(), mesh.begin(), mesh.end());
     }
   }
@@ -148,7 +148,7 @@ void PotentialModel::compute_external(FrameResults<T> output,
   };
   EnergyOutputs values;
   if (program.bounded) {
-    const RankedGraph ranked{program, session_.pair_exclude_table};
+    const RankedGraph ranked{program, session_.pair_keep_table};
     auto graph =
         ranked.assemble(topology_.index, topology_.images, positions,
                         type_tensor(frame.types, count, device), count, nloc);
@@ -166,7 +166,7 @@ void PotentialModel::compute_external(FrameResults<T> output,
     values = inputs.evaluate(session_, host_tally(output.atomic.virial),
                              domain.selected);
   } else {
-    const HostGraph model{program, session_.pair_exclude_host,
+    const HostGraph model{program, session_.pair_keep_host,
                           domain.separate || program.source_csr};
     values = evaluate(model.assemble(topology_.host, frame.coord, frame.types,
                                      topology_.nodes, topology_.local));
@@ -212,10 +212,10 @@ void PotentialModel::compute_frame(FrameResults<T> output,
   };
   EnergyOutputs values;
   if (program.bounded) {
-    const RankedGraph ranked{program, session_.pair_exclude_table};
+    const RankedGraph ranked{program, session_.pair_keep_table};
     values = evaluate(frame.ranked_graph(ranked, positions, device));
   } else {
-    const HostGraph model{program, session_.pair_exclude_host,
+    const HostGraph model{program, session_.pair_keep_host,
                           program.needs_source_csr(output.atomic.virial)};
     if (program.canonical) {
       const auto compact = frame.graph<CanonicalGraphTensorPack>(model, device);
@@ -534,17 +534,17 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
     graph_pack.edge_index = edge_index;
     graph_pack.edge_vec = edge_vec;
     graph_pack.edge_mask =
-        deepmd::applyPairExclusion(edge_index, edge_mask, graph_pack.atype,
-                                   session_.pair_exclude_table, program.ntypes);
+        apply_pair_mask(edge_index, edge_mask, graph_pack.atype,
+                        session_.pair_keep_table, program.ntypes);
 #ifdef DEEPMD_TORCH_HAS_CUDA
-    if (!session_.pair_exclude_table.defined()) {
+    if (!session_.pair_keep_table.defined()) {
       std::tie(graph_pack.destination_order, graph_pack.destination_row_ptr,
                graph_pack.source_order, graph_pack.source_row_ptr) =
-          graphCSR(edge_index, nnode, nedge);
+          build_graph_csr(edge_index, nnode, nedge);
     } else
 #endif
     {
-      canonicalizeGraphPayload(graph_pack, nnode);
+      sort_edges_and_build_csr(graph_pack, nnode);
     }
     const auto out =
         run_model_graph(graph_pack, conditions, coord_t, {}, comm.inputs());
@@ -645,7 +645,7 @@ void PotentialModel::compute_canonical_graph_gpu(
       {world, halo, stream, step},
       d_coord,
       box};
-  translate_error([&] { call.submit(session_); });
+  translate_error([&] { submit_canonical(session_, call); });
 }
 
 bool PotentialModel::uses_fp32_edge_vectors() const {

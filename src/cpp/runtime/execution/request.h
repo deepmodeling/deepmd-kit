@@ -10,11 +10,9 @@
 #include "graph/tensors.h"
 #include "graph_replay.h"
 #include "local_node_extent.h"
-#include "session/layout.h"
+#include "program_layout.h"
 
 namespace deepmd::runtime {
-
-struct EnergySession;
 
 /** Validate source width before wrapping caller buffers or replaying a graph.
  */
@@ -42,10 +40,10 @@ struct CanonicalRequest {
     const void* source;
     DP_CanonicalIndexWidth width;
     const float* edge_vec;
-    const std::int64_t* destination_rows;
-    const std::int64_t* source_rows;
+    const std::int64_t* destination_row_ptr;
+    const std::int64_t* source_row_ptr;
     const std::int64_t* source_order;
-    std::int64_t local, total, edges;
+    std::int64_t local, total, edge_storage;
     const float* spin = nullptr;
   } graph;
 
@@ -83,8 +81,8 @@ struct CanonicalRequest {
     key.insert(
         key.end(),
         {address_key(graph.atype), address_key(graph.source),
-         address_key(graph.edge_vec), address_key(graph.destination_rows),
-         address_key(graph.source_rows), address_key(graph.source_order),
+         address_key(graph.edge_vec), address_key(graph.destination_row_ptr),
+         address_key(graph.source_row_ptr), address_key(graph.source_order),
          address_key(graph.spin), address_key(long_range ? coord : nullptr),
          address_key(step ? nullptr : outputs.force),
          address_key(step ? nullptr : outputs.magnetic),
@@ -99,8 +97,6 @@ struct CanonicalRequest {
     }
     return key;
   }
-
-  void submit(EnergySession& model) const;
 };
 
 // Resolve all bindings of the physical exchange once per submission.
@@ -142,7 +138,7 @@ struct CanonicalSubmission {
           "Force folding requires a collective device step without "
           "an atomic virial.");
     }
-    if (!empty_domain || graph.local || graph.edges) {
+    if (!empty_domain || graph.local || graph.edge_storage) {
       validate(call, program);
     }
     check_canonical_halo(halo, program.main_halo, graph.local, graph.total,
@@ -170,11 +166,11 @@ struct CanonicalSubmission {
     const auto& graph = call.graph;
     const auto& out = call.outputs;
     if (graph.local < 0 || graph.total <= 0 || graph.local > graph.total ||
-        graph.edges < kMinCanonicalEdges) {
+        graph.edge_storage < kMinCanonicalEdges) {
       throw deepmd_exception(
           "Received nloc=" + std::to_string(graph.local) +
           ", nall_nodes=" + std::to_string(graph.total) +
-          ", edge_storage=" + std::to_string(graph.edges) +
+          ", edge_storage=" + std::to_string(graph.edge_storage) +
           ". Expected 0 <= nloc <= nall_nodes, nall_nodes > 0 and "
           "edge_storage >= " +
           std::to_string(kMinCanonicalEdges) + ".");
@@ -195,7 +191,7 @@ struct CanonicalSubmission {
     require(graph.atype, "d_atype");
     require(graph.source, "d_source");
     require(graph.edge_vec, "d_edge_vec");
-    require(graph.destination_rows, "d_destination_row_ptr");
+    require(graph.destination_row_ptr, "d_destination_row_ptr");
     if (program.spin_scheme == SpinScheme::Native) {
       require(graph.spin, "d_spin");
       if (!step) {
@@ -208,8 +204,8 @@ struct CanonicalSubmission {
         require(out.atom_energy, "d_atom_energy");
       }
     }
-    if ((!graph.source_rows || !graph.source_order) &&
-        (graph.source_rows || graph.source_order || out.atom_virial ||
+    if ((!graph.source_row_ptr || !graph.source_order) &&
+        (graph.source_row_ptr || graph.source_order || out.atom_virial ||
          program.source_csr)) {
       throw deepmd_exception(
           "Provide both d_source_row_ptr and d_source_order. Omit both only "

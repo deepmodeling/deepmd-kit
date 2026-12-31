@@ -222,15 +222,19 @@ class CanonicalExecution {
                          const Mesh& mesh) {
     const auto& graph = call.graph;
     const auto* halo = call.context.halo;
-    const Layout next{
-        program,     device,     replicated || (halo && halo->nswap),
-        graph.total, mesh,       graph.edge_vec,
-        rows,        graph.edges};
-    // A wider degree bound invalidates graphs even at equal edge counts.
-    const auto bound = CanonicalRowBound::lookup(graph.destination_rows);
+    const Layout next{program,
+                      device,
+                      replicated || (halo && halo->nswap),
+                      graph.total,
+                      mesh,
+                      graph.edge_vec,
+                      rows,
+                      graph.edge_storage};
+    // A wider degree bound invalidates graphs even at equal storage lengths.
+    const auto bound = CanonicalRowBound::lookup(graph.destination_row_ptr);
     const bool retain = layout_.same_capacity(next);
-    if (retain && layout_.edges == next.edges && layout_.rows == next.rows &&
-        workspace.row_bound == bound) {
+    if (retain && layout_.edge_storage == next.edge_storage &&
+        layout_.rows == next.rows && workspace.row_bound == bound) {
       return;
     }
     retire_workspace(retain ? GraphReplay::Pool::Retain
@@ -311,7 +315,7 @@ class CanonicalExecution {
     const auto local = call.graph.local;
     const auto total = call.graph.total;
     const auto stream = call.context.stream;
-    if (total && !call.graph.source_rows && !source_placeholder_.defined()) {
+    if (total && !call.graph.source_row_ptr && !source_placeholder_.defined()) {
       // Both omitted source views share a stable zero tensor across replays.
       source_placeholder_ = torch::zeros({kMinCanonicalEdges}, options);
     }
@@ -357,15 +361,16 @@ class CanonicalExecution {
     };
     CanonicalGraphTensorPack graph;
     graph.atype = view(input.atype, input.total);
-    graph.source =
-        torch::from_blob(const_cast<void*>(input.source), {input.edges}, index);
+    graph.source = torch::from_blob(const_cast<void*>(input.source),
+                                    {input.edge_storage}, index);
     graph.edge_vec =
-        torch::from_blob(const_cast<float*>(input.edge_vec), {input.edges, 3},
-                         i64.dtype(torch::kFloat32));
-    graph.destination_row_ptr = view(input.destination_rows, input.total + 1);
-    if (input.source_rows) {
-      graph.source_row_ptr = view(input.source_rows, input.total + 1);
-      graph.source_order = view(input.source_order, input.edges);
+        torch::from_blob(const_cast<float*>(input.edge_vec),
+                         {input.edge_storage, 3}, i64.dtype(torch::kFloat32));
+    graph.destination_row_ptr =
+        view(input.destination_row_ptr, input.total + 1);
+    if (input.source_row_ptr) {
+      graph.source_row_ptr = view(input.source_row_ptr, input.total + 1);
+      graph.source_order = view(input.source_order, input.edge_storage);
     } else {
       graph.source_row_ptr = source_placeholder_;
       graph.source_order = source_placeholder_;
@@ -509,14 +514,14 @@ class CanonicalExecution {
     Mesh mesh;
     const void* vectors;
     std::int64_t rows;
-    std::int64_t edges;
+    std::int64_t edge_storage;
 
     bool same_owner(const Layout& other) const {
       return program == other.program && device == other.device &&
              exchange == other.exchange;
     }
 
-    // Within a producer allocation the live edge count, row bucket and
+    // Within a producer allocation the storage length, row bucket and
     // degree bound can vary. A changed mesh needs a fresh memory budget.
     bool same_capacity(const Layout& other) const {
       return same_owner(other) && total == other.total && mesh == other.mesh &&
@@ -533,7 +538,7 @@ class CanonicalExecution {
     auto key = call.replay_inputs(submission.step, submission.long_range);
     key.insert(key.end(), {address_key(energy(call.outputs.atom_energy)),
                            address_key(layout_.program), species.generation,
-                           layout_.rows, layout_.total, layout_.edges,
+                           layout_.rows, layout_.total, layout_.edge_storage,
                            layout_.device, workspace.row_bound});
     if (submission.long_range) {
       key.push_back(address_key(cell_.data_ptr()));

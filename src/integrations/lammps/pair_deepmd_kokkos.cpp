@@ -420,7 +420,7 @@ void PairDeepMDKokkos<DeviceType>::evaluate_model(
         DP_CANONICAL_INDEX32, graph.d_edge_vec.data(),
         graph.d_destination_row_ptr.data(), source_row_ptr, source_order,
         input.positions, world, halo, cell, graph.nodes.owned, frame.rows,
-        graph.storage_count, frame.stream, step);
+        graph.edge_storage, frame.stream, step);
     return;
   }
   if (graph.nodes.owned || input.comm) {
@@ -429,7 +429,7 @@ void PairDeepMDKokkos<DeviceType>::evaluate_model(
           this->d_atom_energy.data(), this->d_out_force.data(),
           frame.atomic_virial ? this->d_atom_virial.data() : nullptr,
           input.positions, d_model_type.data(), d_edge_index.data(), edges,
-          graph.nodes.owned, frame.edges, input.parameters.frame,
+          graph.nodes.owned, frame.edge_count, input.parameters.frame,
           input.parameters.atomic, graph.nodes.total,
           input.comm ? &*input.comm : nullptr);
     };

@@ -7,7 +7,7 @@
 
 TEST(GraphAssembly, each_pack_owns_its_cpu_offsets) {
   deepmd::load_op_library();
-  deepmd::SkinTopology topology;
+  deepmd::runtime::SkinTopology topology;
   topology.node_count = 2;
   topology.row_ptr = {0, 2, 4};
   topology.source_ext = {0, 1, 0, 1};
@@ -18,8 +18,9 @@ TEST(GraphAssembly, each_pack_owns_its_cpu_offsets) {
   const auto empty = torch::zeros_like(both);
   for (bool with_source : {false, true}) {
     auto build = [&](double cutoff) {
-      return deepmd::assembleGraph(topology, coords, nullptr, nullptr, 1,
-                                   cutoff, true, with_source, torch::kCPU);
+      return deepmd::runtime::assemble_graph(topology, coords, nullptr, nullptr,
+                                             1, cutoff, true, with_source,
+                                             torch::kCPU);
     };
     auto first = build(2.);
     ASSERT_TRUE(torch::equal(first.destination_row_ptr, both));
@@ -33,7 +34,7 @@ TEST(GraphAssembly, each_pack_owns_its_cpu_offsets) {
   }
 }
 
-namespace deepmd {
+namespace deepmd::runtime {
 
 class TestEdgeTensorPack : public ::testing::TestWithParam<torch::DeviceType> {
 };
@@ -45,7 +46,7 @@ TEST_P(TestEdgeTensorPack, compact_host_payload_on_model_device) {
   }
   load_op_library();
   SkinTopology topology{{0, 1, 2}, {1, 0}, {1, 0}, 2};
-  const auto [index, source_ext] = uploadSkinTopology(topology, device);
+  const auto [index, source_ext] = upload_skin_topology(topology, device);
   const std::int64_t types[] = {0, 1};
   const auto atype = torch::tensor({0, 1}, torch::kInt64).to(device);
   const auto nodes = torch::tensor({2}, torch::kInt64).to(device);
@@ -59,10 +60,10 @@ TEST_P(TestEdgeTensorPack, compact_host_payload_on_model_device) {
             .to(device);
     for (int count : {0, 1, 2}) {
       int keep[9] = {0, count >= 1, 0, count == 2};
-      const auto host = assembleGraph<CanonicalGraphTensorPack>(
+      const auto host = assemble_graph<CanonicalGraphTensorPack>(
           topology, xyz, types, keep, 2, 1., true, true, device);
       const auto table = torch::from_blob(keep, {9}, torch::kInt32).to(device);
-      const auto compact = assembleCanonicalGraph(
+      const auto compact = assemble_canonical_graph(
           index, source_ext, coord, atype, nodes, nodes, table, 2, 1., true);
       EXPECT_EQ(host.source.scalar_type(), torch::kInt32);
       EXPECT_EQ(host.source.numel(), 2);
@@ -97,11 +98,11 @@ TEST_P(TestEdgeTensorPack, periodic_cutoff_on_cached_images) {
   deepmd_test::NeighborRows rows({{2}, {3}});
   int owners[] = {0, 1, 1, 0};
   const auto list = rows.view(owners);
-  runtime::ExternalFrame<double> frame(
+  ExternalFrame<double> frame(
       {.1, 0., 0., 9.099, 0., 0., 9.099 - 10., 0., 0., 10.1, 0., 0.},
       {0, 1, 1, 0}, {}, 2, 2, 0);
-  auto skin = frame.skin(list, 2, runtime::SourceRows::Folded, true);
-  const auto [index, source] = uploadSkinTopology(skin, device);
+  auto skin = frame.skin(list, 2, SourceRows::Folded, true);
+  const auto [index, source] = upload_skin_topology(skin, device);
   const auto centers = torch::tensor(skin.center_ext, torch::kInt32).to(device);
   // Reuse the same image rows while crossing the cutoff in both directions.
   // At 9.1 the two independently rounded image distances straddle 1.
@@ -111,10 +112,10 @@ TEST_P(TestEdgeTensorPack, periodic_cutoff_on_cached_images) {
     // Reverse the atom order in the independent cell search.
     const runtime::StandaloneFrame standalone(
         std::vector<double>{x, 0., 0., .1, 0., 0.}, {1, 0}, cell, 2, 1., false);
-    const auto host = assembleGraph<CanonicalGraphTensorPack>(
+    const auto host = assemble_graph<CanonicalGraphTensorPack>(
         standalone.skin(true), standalone.coord.data(), nullptr, nullptr, 2, 1.,
         true, true, device);
-    const auto compact = assembleCanonicalGraph(
+    const auto compact = assemble_canonical_graph(
         index, source, runtime::cartesian_tensor(frame.coord, device), types,
         nodes, nodes, {}, 2, 1., true, centers);
     const int count = x >= 9.1;
@@ -135,14 +136,14 @@ TEST(GraphAssembly, compact_rows_and_skin_reuse) {
   auto list = rows.view(mapping);
   list.ilist[0] = 2;
   list.ilist[1] = 0;
-  runtime::ExternalFrame<double> frame(
-      {0, 0, 0, 0.5, 0, 0, 2, 0, 0, 0.25, 0, 0}, {0, 0, 0, 0}, {}, 1, 1, 0);
-  const auto skin = frame.skin(list, 1, runtime::SourceRows::Folded);
+  ExternalFrame<double> frame({0, 0, 0, 0.5, 0, 0, 2, 0, 0, 0.25, 0, 0},
+                              {0, 0, 0, 0}, {}, 1, 1, 0);
+  const auto skin = frame.skin(list, 1, SourceRows::Folded);
   EXPECT_EQ(skin.source_ext, (std::vector<std::int32_t>{1, 3}));
   EXPECT_EQ(skin.source_node, (std::vector<std::int32_t>{1, 0}));
   const auto assemble = [&] {
-    return assembleGraph(skin, frame.coord.data(), nullptr, nullptr, 1, 1.0,
-                         false, true, torch::kCPU);
+    return assemble_graph(skin, frame.coord.data(), nullptr, nullptr, 1, 1.0,
+                          false, true, torch::kCPU);
   };
   const auto first = assemble();
   EXPECT_TRUE(first.edge_mask.equal(torch::tensor({true, false, false})));
@@ -161,7 +162,7 @@ TEST(GraphAssembly, compact_rows_and_skin_reuse) {
   EXPECT_TRUE(second.source_row_ptr.equal(torch::tensor({0, 1, 2, 2})));
 }
 
-TEST_P(TestEdgeTensorPack, CanonicalizeGraphPayloadIsStableWithinDestination) {
+TEST_P(TestEdgeTensorPack, sorting_preserves_order_within_each_destination) {
   if (GetParam() == torch::kCUDA && !torch::cuda::is_available()) {
     GTEST_SKIP() << "CUDA is unavailable";
   }
@@ -174,7 +175,7 @@ TEST_P(TestEdgeTensorPack, CanonicalizeGraphPayloadIsStableWithinDestination) {
   graph.edge_mask =
       torch::tensor({true, false, true, true}, options.dtype(torch::kBool));
 
-  canonicalizeGraphPayload(graph, 3);
+  sort_edges_and_build_csr(graph, 3);
 
   for (const auto& index : {graph.destination_order, graph.destination_row_ptr,
                             graph.source_order, graph.source_row_ptr}) {
@@ -202,4 +203,4 @@ INSTANTIATE_TEST_SUITE_P(Devices,
                          TestEdgeTensorPack,
                          ::testing::Values(torch::kCPU, torch::kCUDA));
 
-}  // namespace deepmd
+}  // namespace deepmd::runtime

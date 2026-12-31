@@ -9,19 +9,19 @@
 #include <vector>
 
 #include "graph/assembly.h"
-#include "session/layout.h"
+#include "program_layout.h"
 
 namespace deepmd::runtime {
 
 struct RankedGraph {
   const ProgramMetadata& program;
-  const at::Tensor& exclusions;
+  const at::Tensor& pair_keep_table;
 
   // The int64 program indices own their storage even when the CPU upload
   // borrows a temporary host vector for the extended source rows.
   static std::pair<at::Tensor, at::Tensor> upload(SkinTopology topology,
                                                   const torch::Device& device) {
-    const auto [index, images] = uploadSkinTopology(topology, device);
+    const auto [index, images] = upload_skin_topology(topology, device);
     return {index.to(at::kLong), images.to(at::kLong)};
   }
 
@@ -110,8 +110,8 @@ struct RankedGraph {
       // Virtual sites retain their slots. The descriptor determines
       // whether shorter prefixes include these masked positions.
       graph.edge_mask =
-          applyPairExclusion(graph.edge_index, graph.edge_mask, graph.atype,
-                             exclusions, 2 * program.ntypes);
+          apply_pair_mask(graph.edge_index, graph.edge_mask, graph.atype,
+                          pair_keep_table, 2 * program.ntypes);
     }
     graph.centers = sites.narrow(0, 0, count).to(coord_dtype);
     const auto source = sites.index_select(0, src).to(coord_dtype);
@@ -189,9 +189,10 @@ struct RankedGraph {
         sites.index_select(0, images) - sites.index_select(0, dst);
     const auto distance = at::linalg_vector_norm(delta, 2, {-1});
     const auto inside = distance <= program.rcut;
-    const auto valid = paired ? inside
-                              : applyPairExclusion(index, inside, types,
-                                                   exclusions, program.ntypes);
+    const auto valid = paired
+                           ? inside
+                           : apply_pair_mask(index, inside, types,
+                                             pair_keep_table, program.ntypes);
     // Excluded physical pairs consume no slots in either neighbor list.
     // Virtual sites retain their ranks and receive a mask after selection.
     distance.masked_fill_(~valid, std::numeric_limits<double>::infinity());

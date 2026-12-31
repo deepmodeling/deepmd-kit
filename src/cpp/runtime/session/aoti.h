@@ -5,8 +5,8 @@
 
 #include <memory>
 
+#include "program_layout.h"
 #include "session/archive.h"
-#include "session/layout.h"
 
 namespace deepmd::runtime {
 

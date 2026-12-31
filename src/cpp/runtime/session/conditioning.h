@@ -18,8 +18,8 @@
 #include <vector>
 
 #include "errors.h"
+#include "program_layout.h"
 #include "session/aoti.h"
-#include "session/layout.h"
 
 namespace deepmd::runtime {
 
@@ -146,28 +146,28 @@ class GlobalAtomCount {
  * @brief Build the charge/spin input of a lower that reads the condition.
  *
  * The artifact consumes the condition in its declared precision with shape
- * ``(1, dim_chg_spin)``. A zero width means the forward has no such slot --
- * either because the model carries no condition at all, or because
+ * ``(1, charge_spin_input_width)``. A zero width means the forward has no such
+ * slot -- either because the model carries no condition at all, or because
  * compression moved it into frozen tables -- so the returned tensor is
  * undefined and never marshalled.
  */
 inline torch::Tensor make_chg_spin_tensor(
     const std::vector<double>& charge_spin,
-    const int dim_chg_spin,
+    const int charge_spin_input_width,
     const torch::Device& device,
     torch::ScalarType dtype = torch::kFloat64) {
-  if (dim_chg_spin == 0) {
+  if (charge_spin_input_width == 0) {
     return torch::Tensor();
   }
-  if (static_cast<int>(charge_spin.size()) != dim_chg_spin) {
+  if (static_cast<int>(charge_spin.size()) != charge_spin_input_width) {
     throw deepmd::deepmd_exception(
         "the charge/spin condition holds " +
         std::to_string(charge_spin.size()) +
         " values but the model expects dim_chg_spin=" +
-        std::to_string(dim_chg_spin) + ".");
+        std::to_string(charge_spin_input_width) + ".");
   }
   return torch::from_blob(const_cast<double*>(charge_spin.data()),
-                          {1, dim_chg_spin},
+                          {1, charge_spin_input_width},
                           torch::TensorOptions().dtype(torch::kFloat64))
       .to(device, dtype, /*non_blocking=*/false, /*copy=*/true);
 }

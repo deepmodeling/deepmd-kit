@@ -30,7 +30,7 @@ class TestInferDeepPotDpa4cLongRangeDevice : public ::testing::Test {
   const int nloc = deeppot_atype().size();
 
   struct Graph {
-    deepmd::CanonicalGraphTensorPack tensors;
+    deepmd::runtime::CanonicalGraphTensorPack tensors;
     torch::Tensor coord;
     std::vector<int> owner;
 

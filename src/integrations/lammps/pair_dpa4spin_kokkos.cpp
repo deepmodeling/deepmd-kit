@@ -110,7 +110,7 @@ void PairDPA4SpinKokkos<DeviceType>::evaluate_model(
       DP_CANONICAL_INDEX32, graph.d_edge_vec.data(),
       graph.d_destination_row_ptr.data(), source_row_ptr, source_order, moment,
       halo ? static_cast<void*>(&this->world) : nullptr, halo,
-      graph.nodes.owned, frame.rows, graph.storage_count, frame.stream,
+      graph.nodes.owned, frame.rows, graph.edge_storage, frame.stream,
       step ? step : &mapping);
 }
 

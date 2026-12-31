@@ -54,7 +54,7 @@ struct CanonicalInputs {
     const auto i64 = torch::dtype(torch::kInt64).device(model.device);
     constexpr std::int64_t nodes = 1;
     const auto count = torch::full({1}, nodes, i64);
-    const auto empty = padCanonicalGraph(
+    const auto empty = pad_canonical_graph(
         {torch::full({nodes}, -1, i64), count, count,
          torch::empty({0}, i64.dtype(torch::kInt32)),
          torch::empty({0, 3}, i64.dtype(torch::kFloat32)),
@@ -77,7 +77,7 @@ struct CanonicalInputs {
                               const GlobalAtomCount* count) const {
     std::vector<at::Tensor> inputs = {
         graph.atype,          graph.n_node,
-        graph.n_local,        canonicalIndexBytes(graph.source),
+        graph.n_local,        canonical_index_bytes(graph.source),
         graph.edge_vec,       graph.destination_row_ptr,
         graph.source_row_ptr, graph.source_order};
     if (spin.defined()) {
@@ -110,7 +110,13 @@ struct CanonicalInputs {
   }
 };
 
-inline void CanonicalRequest::submit(EnergySession& model) const {
+inline void submit_canonical(EnergySession& model,
+                             const CanonicalRequest& call) {
+  const auto& graph = call.graph;
+  const auto& outputs = call.outputs;
+  const auto& context = call.context;
+  const auto* coord = call.coord;
+  const auto* box = call.box;
   if (!model.program.canonical) {
     throw deepmd_exception(
         "compute_canonical_graph_gpu requires a compact canonical artifact.");
@@ -119,7 +125,7 @@ inline void CanonicalRequest::submit(EnergySession& model) const {
     throw deepmd_exception(
         "compute_canonical_graph_gpu requires a CUDA device.");
   }
-  const CanonicalSubmission submission(*this, model.program);
+  const CanonicalSubmission submission(call, model.program);
   const auto* step = submission.step;
   const auto& [world, halo, stream, request] = context;
   const auto local = graph.local;
@@ -143,7 +149,7 @@ inline void CanonicalRequest::submit(EnergySession& model) const {
   Program* selected = nullptr;
   const bool reuse =
       prepare_domain(collective && !fixed ? world : nullptr, [&] {
-        submission.check(*this, model.program);
+        submission.check(call, model.program);
         check_atomic_virial(outputs.atom_virial,
                             model.program.do_atomic_virial);
         model.check_condition({}, 1);
@@ -165,12 +171,12 @@ inline void CanonicalRequest::submit(EnergySession& model) const {
         }
 #ifndef DEEPMD_TORCH_HAS_CUDA
         check_device_buffers(
-            device,
-            {graph.atype, graph.source, graph.edge_vec, graph.destination_rows,
-             graph.source_rows, graph.source_order, graph.spin,
-             submission.long_range ? coord : nullptr, outputs.magnetic,
-             outputs.atom_energy, outputs.force, outputs.virial,
-             outputs.atom_virial});
+            device, {graph.atype, graph.source, graph.edge_vec,
+                     graph.destination_row_ptr, graph.source_row_ptr,
+                     graph.source_order, graph.spin,
+                     submission.long_range ? coord : nullptr, outputs.magnetic,
+                     outputs.atom_energy, outputs.force, outputs.virial,
+                     outputs.atom_virial});
         if (halo) {
           check_device_buffers(device, {halo->d_sendlist, halo->d_required});
         }
@@ -187,20 +193,20 @@ inline void CanonicalRequest::submit(EnergySession& model) const {
         auto& execution = *model.execution;
         execution.acquire();
         execution.prepare_species(request, model.condition_generation);
-        execution.prepare(*this, submission.long_range, i64);
+        execution.prepare(call, submission.long_range, i64);
         if (halo && !submission.replicated) {
-          execution.check_halo(*this, device, cached);
+          execution.check_halo(call, device, cached);
         }
         if (!submission.empty_domain) {
           if (submission.long_range) {
             cell = execution.hold_cell(cell_values);
             if (box) {
-              mesh = meshDims(cell_values, *model.mesh_spacing);
+              mesh = mesh_dims(cell_values, *model.mesh_spacing);
             }
             allow_replay = execution.stable_mesh(mesh, context);
           }
-          selected = &model.select(total, graph.edges);
-          execution.prepare_workspace(selected, *this, gpu,
+          selected = &model.select(total, graph.edge_storage);
+          execution.prepare_workspace(selected, call, gpu,
                                       submission.replicated, mesh);
         }
         return DomainCheck{true, false, cached};
@@ -208,7 +214,7 @@ inline void CanonicalRequest::submit(EnergySession& model) const {
   auto& execution = *model.execution;
   const auto* exchange =
       halo && !submission.replicated
-          ? &execution.bind_halo(*this, device, reuse, submission.long_range)
+          ? &execution.bind_halo(call, device, reuse, submission.long_range)
           : nullptr;
 
   // Prepare every partition before an empty rank joins the long-range
@@ -258,7 +264,7 @@ inline void CanonicalRequest::submit(EnergySession& model) const {
   };
 
   if (allow_replay && execution.can_replay(local, total, halo)) {
-    execution.run(*this, submission, evaluate);
+    execution.run(call, submission, evaluate);
   } else if (!submission.retry || !submission.retry->overflow()) {
     evaluate();
   }

@@ -34,9 +34,10 @@ TEST(PairExcludeTable, filters_edges_and_preserves_masked_slots) {
   const auto keep =
       torch::tensor(deepmd::buildPairExcludeTable(2, {{0, 1}}), torch::kInt32);
   EXPECT_TRUE(torch::equal(
-      deepmd::applyPairExclusion(edges, valid, types, keep, 2), expected));
+      deepmd::runtime::apply_pair_mask(edges, valid, types, keep, 2),
+      expected));
   EXPECT_TRUE(torch::equal(
-      deepmd::applyPairExclusion(edges, valid, types, {}, 2), valid));
+      deepmd::runtime::apply_pair_mask(edges, valid, types, {}, 2), valid));
 }
 #endif
 

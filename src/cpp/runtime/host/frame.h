@@ -81,10 +81,10 @@ std::vector<T> gather_rows(const std::vector<T>& input,
 }
 
 // Both host entry points retain the neighbor list's destination grouping.
-// Apply type exclusions with the cutoff so that each CSR view is built once.
+// Apply the pair mask and cutoff before building the two CSR views.
 struct HostGraph {
   const ProgramMetadata& program;
-  const std::vector<int>& exclusions;
+  const std::vector<int>& pair_keep_host;
   bool source_csr;
 
   template <typename Graph = GraphTensorPack, typename T>
@@ -95,10 +95,10 @@ struct HostGraph {
                  const at::Tensor& owned) const {
     const auto host = type_tensor(types, topology.node_count, torch::kCPU);
     const auto device = nodes.device();
-    auto pack = assembleGraph<Graph>(
+    auto pack = assemble_graph<Graph>(
         topology, coord.data(), host.const_data_ptr<std::int64_t>(),
-        exclusions.empty() ? nullptr : exclusions.data(), program.ntypes,
-        program.rcut, program.edge_fp32, source_csr, device);
+        pair_keep_host.empty() ? nullptr : pair_keep_host.data(),
+        program.ntypes, program.rcut, program.edge_fp32, source_csr, device);
     pack.atype = host.to(device);
     pack.n_node = nodes;
     pack.n_local = owned;
@@ -310,8 +310,8 @@ struct StandaloneFrame {
   }
 
   SkinTopology skin(bool reciprocal = false) const {
-    auto topology = buildSkinTopology(neighbors, owners, owned,
-                                      static_cast<int>(types.size()), true);
+    auto topology = build_skin_topology(neighbors, owners, owned,
+                                        static_cast<int>(types.size()), true);
     if (reciprocal && types.size() > static_cast<std::size_t>(owned)) {
       return reciprocal_skin(topology, coord);
     }
@@ -426,7 +426,7 @@ struct ExternalFrame {
     const auto rows = rebuild(list, nghost);
     const auto owners =
         local ? map_owners(list.mapping) : std::vector<std::int64_t>{};
-    auto topology = buildSkinTopology(rows, owners, owned, total, local);
+    auto topology = build_skin_topology(rows, owners, owned, total, local);
     if (reciprocal && local) {
       pair_reciprocal_nlist(topology, coord);
     }

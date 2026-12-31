@@ -43,7 +43,7 @@ struct CanonicalDomain {
   bool fold = false;
   bool retry = false;
 
-  CanonicalEdgeStorage edge_storage(bool independent) const {
+  CanonicalEdgeStorage storage_policy(bool independent) const {
     using Storage = CanonicalEdgeStorage;
     if (fixed_storage) {
       return retry ? Storage::CollectiveRetry : Storage::Verlet;
