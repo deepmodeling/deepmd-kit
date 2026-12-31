@@ -4,6 +4,9 @@
 from collections.abc import (
     Iterator,
 )
+from contextlib import (
+    contextmanager,
+)
 from dataclasses import (
     replace,
 )
@@ -27,6 +30,7 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborSelection,
 )
 from deepmd.dpmodel.output_def import (
+    OutputRequest,
     get_deriv_name_mag,
 )
 from deepmd.execution.geometry.batch import (
@@ -229,6 +233,7 @@ class GraphInputs(NamedTuple):
         internal: bool = False,
         compute_virial: bool = True,
         training_call: TrainingCall | None = None,
+        fields: OutputRequest | None = None,
     ) -> dict[str, torch.Tensor]:
         """Select an implementation before applying the public output contract.
 
@@ -305,6 +310,7 @@ class GraphInputs(NamedTuple):
                 request=request,
                 comm_dict=comm_dict,
                 compute_virial=compute_virial,
+                fields=fields,
             )
         if internal:
             return result
@@ -316,6 +322,33 @@ class GraphInputs(NamedTuple):
             do_atomic_virial=do_atomic_virial,
             request=request,
         )
+
+
+@contextmanager
+def _inference_fields(
+    model: torch.nn.Module,
+    request: frozenset[str] | None,
+    spin: torch.Tensor | None,
+    do_atomic_virial: bool,
+    second_derivatives: bool,
+) -> Iterator[OutputRequest | None]:
+    """Resolve inference derivatives before creating tensors for the local tape."""
+    if not torch.is_inference_mode_enabled():
+        yield None
+        return
+    fields = model.atomic_output_def().request(
+        request,
+        model.output_kind,
+        do_atomic_virial=do_atomic_virial,
+        magnetic=spin is not None,
+        second_derivatives=second_derivatives,
+    )
+    if fields.needs_derivatives:
+        # The lower enables gradients only around the physical response.
+        with torch.inference_mode(False), torch.no_grad():
+            yield fields
+    else:
+        yield fields
 
 
 def _prepare_batch(
@@ -334,13 +367,35 @@ def _prepare_batch(
     neighbor_list: Any | None = None,
     prepared_batch: BatchGraph | None = None,
     displaced: bool = False,
-) -> tuple[BatchGraph, GraphInputs]:
+    fields: OutputRequest | None = None,
+) -> tuple[BatchGraph, GraphInputs, torch.Tensor, torch.Tensor | None, torch.dtype]:
     """Build a physical graph outside the trace and align its input fields."""
     if neighbor_list is not None and method is not None:
         raise ValueError("Specify a neighbor_list or a graph search method, not both.")
+    if fields is not None and fields.needs_derivatives:
+        # Views of inference tensors cannot be saved for backward.
+        if prepared_batch is not None and prepared_batch.graph.edge_vec.is_inference():
+            prepared_batch = None
+        coord, atype, box, n_node, fparam, aparam, charge_spin, spin, grid = (
+            value.clone() if value is not None and value.is_inference() else value
+            for value in (
+                coord,
+                atype,
+                box,
+                n_node,
+                fparam,
+                aparam,
+                charge_spin,
+                spin,
+                grid,
+            )
+        )
+    coord, local_box, fparam, aparam, charge_spin, spin, precision = (
+        model._input_type_cast(coord, box, fparam, aparam, charge_spin, spin)
+    )
     positions = coord.reshape(*atype.shape, 3)
     nframes = atype.shape[0] if n_node is None else n_node.shape[0]
-    cells = box.reshape(nframes, 9) if box is not None else None
+    cells = local_box.reshape(nframes, 9) if local_box is not None else None
     batch = prepared_batch
     # A displaced frame can change the edge set. An outer potential needs
     # the selected geometry on its autograd tape.
@@ -371,7 +426,8 @@ def _prepare_batch(
         charge_spin=charge_spin,
         spin=spin,
     )
-    return batch, inputs
+    cell = topology_cell(model.atomic_model, box, local_box)
+    return batch, inputs, coord, cell, precision
 
 
 def internal_graph_output(
@@ -399,18 +455,14 @@ def internal_graph_output(
     if hessian and n_node is not None:
         raise NotImplementedError(_HESSIAN_AXIS_ERROR)
     coord, box, grid = grid_input_coordinates(coord, box, grid, aparam)
-    coord, local_box, fparam, aparam, charge_spin, spin, precision = (
-        model._input_type_cast(coord, box, fparam, aparam, charge_spin, spin)
-    )
 
-    # Graph storage is local to evaluation. Only the restored fields need
-    # to survive until the public output precision is applied.
-    def evaluate() -> dict[str, torch.Tensor]:
-        batch, inputs = _prepare_batch(
+    # Drop graph storage before allocating outputs in the original precision.
+    def evaluate() -> tuple[dict[str, torch.Tensor], torch.dtype]:
+        batch, inputs, positions, cell, precision = _prepare_batch(
             model,
             coord,
             atype,
-            local_box,
+            box,
             n_node,
             fparam,
             aparam,
@@ -419,13 +471,14 @@ def internal_graph_output(
             grid=grid,
             method=neighbor_graph_method,
             neighbor_list=neighbor_list,
+            fields=resolved,
         )
         width = atype.shape[1] if n_node is None else 0
-        cell = topology_cell(model.atomic_model, box, local_box)
         result = inputs.evaluate(
             model,
-            batch.topologies(model.atomic_model, coord, cell),
+            batch.topologies(model.atomic_model, positions, cell),
             internal=True,
+            fields=resolved,
             request=request,
             do_atomic_virial=do_atomic_virial,
             hessian_layout=(batch.node_index, width) if hessian else None,
@@ -439,9 +492,12 @@ def internal_graph_output(
                 if field.r_differentiable
             )
         fields = model.model_output_def() if n_node is None else {}
-        return batch.restore(result, fields, width, extra_nodes=extra, grid=grid)
+        result = batch.restore(result, fields, width, extra_nodes=extra, grid=grid)
+        return result, precision
 
-    return model._output_type_cast(evaluate(), precision)
+    with _inference_fields(model, request, spin, do_atomic_virial, hessian) as resolved:
+        result, precision = evaluate()
+    return model._output_type_cast(result, precision)
 
 
 def forward_graph(
@@ -475,82 +531,86 @@ def forward_graph(
     nframes = atype.shape[0] if n_node is None else n_node.shape[0]
     nloc = atype.shape[1] if n_node is None else 0
     coord, box, grid = grid_input_coordinates(coord, box, grid, aparam)
-    input_precision = None
-    if model_uses_bounded_neighbors(model):
-        coord, box, fparam, aparam, charge_spin, spin, input_precision = (
-            model._input_type_cast(coord, box, fparam, aparam, charge_spin, spin)
-        )
-    else:
+    if not model_uses_bounded_neighbors(model):
         coord = coord.detach()
         box = box.detach() if box is not None else None
-    batch, inputs = _prepare_batch(
-        model,
-        coord,
-        atype,
-        box,
-        n_node,
-        fparam,
-        aparam,
-        charge_spin,
-        spin,
-        grid=grid,
-        prepared_batch=prepared_batch,
-        displaced=displaced,
-    )
-    graph, types, node_index = inputs.graph, inputs.atype, batch.node_index
-    # An empty public request still carries the validity of physical nodes.
-    call = None
-    if training_plan is not None:
-        call = training_plan.displaced if displaced else training_plan.center
-    mask_only = (
-        call.mask_only
-        if call is not None and call.request == request
-        else can_use_graph_mask(request, magnetic=spin is not None or model.has_spin())
-    )
-    if mask_only and probes is None and not compute_hessian:
-        _, live = model.atomic_model._prepare_graph_nodes(
-            graph.n_node, graph.n_local, types, graph.edge_vec
-        )
-        result = {"mask": live.int()}
-        if input_precision is not None:
-            result = model._output_type_cast(result, input_precision)
-        fields = model.translated_output_def() if grid is not None else {}
-        return batch.restore(result, fields, nloc, extra_nodes=("mask",), grid=grid)
-    if probes is not None:
-        probes = batch.nodes(probes.reshape(atype.numel(), 3, probes.shape[-1]))
-
-    def evaluate(
-        layout: tuple[torch.Tensor, int] | None,
-        fields: frozenset[str] | None,
-    ) -> dict[str, torch.Tensor]:
-        return inputs.evaluate(
+    with _inference_fields(
+        model, request, spin, do_atomic_virial, compute_hessian or probes is not None
+    ) as resolved:
+        batch, inputs, coord, cell, input_precision = _prepare_batch(
             model,
-            batch.topologies(model.atomic_model, coord, box),
-            probes,
-            executor=executor,
-            training_call=call,
-            request=fields,
-            hessian_layout=layout,
-            do_atomic_virial=do_atomic_virial,
-            input_precision=input_precision,
+            coord,
+            atype,
+            box,
+            n_node,
+            fparam,
+            aparam,
+            charge_spin,
+            spin,
+            grid=grid,
+            prepared_batch=prepared_batch,
+            displaced=displaced,
+            fields=resolved,
         )
+        graph, types, node_index = inputs.graph, inputs.atype, batch.node_index
+        # An empty public request still carries the validity of physical nodes.
+        call = None
+        if training_plan is not None:
+            call = training_plan.displaced if displaced else training_plan.center
+        mask_only = (
+            call.mask_only
+            if call is not None and call.request == request
+            else can_use_graph_mask(
+                request, magnetic=spin is not None or model.has_spin()
+            )
+        )
+        if mask_only and probes is None and not compute_hessian:
+            _, live = model.atomic_model._prepare_graph_nodes(
+                graph.n_node, graph.n_local, types, graph.edge_vec
+            )
+            result = {"mask": live.int()}
+            fields = model.translated_output_def() if grid is not None else {}
+            return batch.restore(result, fields, nloc, extra_nodes=("mask",), grid=grid)
+        if probes is not None:
+            if probes.is_inference():
+                probes = probes.clone()
+            probes = batch.nodes(probes.reshape(atype.numel(), 3, probes.shape[-1]))
 
-    if not compute_hessian:
-        result = evaluate(None, request)
-    elif node_index is not None and node_index.numel():
-        result = evaluate((node_index, nloc), request)
-    else:
-        # Reducing the empty atomic energy preserves the zero parameter pullback.
-        needs_energy = request is not None and "atom_energy" not in request
-        result = evaluate(None, request | {"atom_energy"} if needs_energy else request)
-        result["hessian"] = (
-            result["atom_energy"].sum().expand(nframes, 3 * nloc, 3 * nloc)
-        )
-        if needs_energy:
-            del result["atom_energy"]
-    fields = model.translated_output_def() if node_index is not None else {}
-    extra_nodes = ("hvp",) if probes is not None else ()
-    return batch.restore(result, fields, nloc, extra_nodes=extra_nodes, grid=grid)
+        def evaluate(
+            layout: tuple[torch.Tensor, int] | None,
+            fields: frozenset[str] | None,
+        ) -> dict[str, torch.Tensor]:
+            return inputs.evaluate(
+                model,
+                batch.topologies(model.atomic_model, coord, cell),
+                probes,
+                executor=executor,
+                training_call=call,
+                request=fields,
+                hessian_layout=layout,
+                do_atomic_virial=do_atomic_virial,
+                input_precision=input_precision,
+                fields=resolved if fields == request else None,
+            )
+
+        if not compute_hessian:
+            result = evaluate(None, request)
+        elif node_index is not None and node_index.numel():
+            result = evaluate((node_index, nloc), request)
+        else:
+            # Reducing the empty atomic energy preserves the zero parameter pullback.
+            needs_energy = request is not None and "atom_energy" not in request
+            result = evaluate(
+                None, request | {"atom_energy"} if needs_energy else request
+            )
+            result["hessian"] = (
+                result["atom_energy"].sum().expand(nframes, 3 * nloc, 3 * nloc)
+            )
+            if needs_energy:
+                del result["atom_energy"]
+        fields = model.translated_output_def() if node_index is not None else {}
+        extra_nodes = ("hvp",) if probes is not None else ()
+        return batch.restore(result, fields, nloc, extra_nodes=extra_nodes, grid=grid)
 
 
 def finite_difference_hvp(

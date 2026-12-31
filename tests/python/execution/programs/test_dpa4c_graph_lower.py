@@ -36,6 +36,7 @@ from ....cases.models.dpa4c import (
     _compressed_config,
     _config,
     activate_blocks,
+    native_spin_config,
 )
 from ...export.export_helpers import (
     graph_example,
@@ -393,6 +394,30 @@ def test_vacuum_descriptor_matches_reference_graph() -> None:
         graph, atype_all, type_embedding=am.descriptor.graph_type_embedding_table()
     ).invariant
     torch.testing.assert_close(vacuum, gg[3:], rtol=0.0, atol=0.0)
+
+
+def test_full_graph_preserves_precision_and_magnetic_gradients() -> None:
+    """The evaluation graph and direct inference share the physical input contract."""
+    model = get_model(native_spin_config()).to(env.DEVICE).eval()
+    with torch.no_grad():
+        model.get_descriptor().spin.spin_gate.fill_(1.0)
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.123456, 0.0, 0.0]]],
+        dtype=torch.float32,
+        device=env.DEVICE,
+    )
+    atype = torch.tensor([[0, 1]], device=env.DEVICE)
+    spin = torch.ones_like(coord)
+    expected = model(coord, atype, spin=spin)
+    prediction = forward_graph(model, coord, atype, spin=spin)
+    with torch.inference_mode():
+        direct = model(coord.clone(), atype.clone(), spin=spin.clone())
+    assert expected["force"].any()
+    assert expected["force_mag"].any()
+    for key in ("energy", "atom_energy", "force", "force_mag", "virial"):
+        assert not direct[key].requires_grad
+        torch.testing.assert_close(direct[key], expected[key])
+        torch.testing.assert_close(prediction[key], expected[key])
 
 
 def test_graph_force_loss_trains_descriptor() -> None:

@@ -189,9 +189,14 @@ class OutputRequest(NamedTuple):
         return self.force or self.virial or self.second
 
     @property
+    def needs_derivatives(self) -> bool:
+        """Whether the request needs a geometric or magnetic pullback."""
+        return self.spatial or self.magnetic
+
+    @property
     def needs_reduction(self) -> bool:
         """Whether to assemble the frame value for output or differentiation."""
-        return self.reduced or self.spatial or self.magnetic
+        return self.reduced or self.needs_derivatives
 
 
 TENSOR_OUTPUT_KINDS = frozenset({"dipole", "polar"})

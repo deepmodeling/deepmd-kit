@@ -202,6 +202,7 @@ class GraphModel(Module):
         compute_virial: bool = True,
         hessian_layout: tuple[torch.Tensor, int] | None = None,
         request: frozenset[str] | None = None,
+        fields: OutputRequest | None = None,
     ) -> dict[str, torch.Tensor]:
         """Evaluate the requested atomic fields and geometric responses.
 
@@ -243,6 +244,8 @@ class GraphModel(Module):
             original rectangular layout.
         request
             Public fields needed by the caller. The default requests all fields.
+        fields
+            Derivative selection when inference resolves it before building the graph.
 
         Returns
         -------
@@ -265,14 +268,15 @@ class GraphModel(Module):
                 topologies=topologies if graph.coord is None else None,
             )
         definition = self.atomic_output_def()
-        fields = definition.request(
-            request,
-            self.output_kind,
-            second_derivatives=hvp_probes is not None or hessian_layout is not None,
-            do_atomic_virial=do_atomic_virial,
-            compute_virial=compute_virial,
-            magnetic=spin is not None,
-        )
+        if fields is None:
+            fields = definition.request(
+                request,
+                self.output_kind,
+                second_derivatives=hvp_probes is not None or hessian_layout is not None,
+                do_atomic_virial=do_atomic_virial,
+                compute_virial=compute_virial,
+                magnetic=spin is not None,
+            )
         if (
             not self.training
             and graph.selection is None
@@ -291,7 +295,7 @@ class GraphModel(Module):
         # A geometric derivative needs a local autograd tape even when the
         # caller only consumes values. The tape must include the binding of
         # image endpoints and the displacement of virtual spin sites.
-        local_grad = not torch.is_grad_enabled() and (fields.spatial or fields.magnetic)
+        local_grad = not torch.is_grad_enabled() and fields.needs_derivatives
         with (
             torch.enable_grad() if local_grad else nullcontext(),
             MatmulPrecisionPolicy(
