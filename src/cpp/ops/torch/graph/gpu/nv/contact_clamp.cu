@@ -168,7 +168,8 @@ at::Tensor record_minima(Keys keys,
                          const at::Tensor& mask,
                          const at::Tensor& start,
                          const at::Tensor& contacts,
-                         double bin_scale) {
+                         double bin_scale,
+                         int64_t frame_rows) {
   const auto n = mask.numel();
   TORCH_CHECK(data.is_cuda() && data.is_contiguous() &&
                   (data.scalar_type() == at::kFloat ||
@@ -195,10 +196,14 @@ at::Tensor record_minima(Keys keys,
   }
   const auto stream = at::cuda::getCurrentCUDAStream();
   constexpr int threads = 256;
-  // At most one key per edge. A power of two at least twice that size
-  // bounds the load factor and gives whole blocks for the merge.
+  // A frame identifier comes from a single row of the supplied frame
+  // column. Its distinct count cannot exceed that column's length, even
+  // for sparse or unordered identifiers. Guard the product before forming it.
+  const auto pairs = stride * (stride - 1) / 2;
+  const auto entries =
+      pairs && frame_rows <= n / pairs ? frame_rows * pairs : n;
   int64_t slots = threads;
-  while (slots < 2 * n) {
+  while (slots < 2 * entries) {
     slots *= 2;
   }
   auto owners = at::full({slots}, -1, data.options().dtype(at::kLong));
@@ -237,7 +242,8 @@ at::Tensor contact_record(const at::Tensor& distance,
   const EdgeColumns keys{center.data_ptr<int64_t>(),
                          neighbor.data_ptr<int64_t>(),
                          frame.data_ptr<int64_t>()};
-  return record_minima(keys, distance, mask, start, contacts, bin_scale);
+  return record_minima(keys, distance, mask, start, contacts, bin_scale,
+                       frame.numel());
 }
 
 at::Tensor graph_contact_record(const at::Tensor& edge_vec,
@@ -260,7 +266,8 @@ at::Tensor graph_contact_record(const at::Tensor& edge_vec,
   const auto* index = edge_index.data_ptr<int64_t>();
   const GraphColumns keys{index, index + n, atype.data_ptr<int64_t>(),
                           node_frame.data_ptr<int64_t>(), atype.numel()};
-  return record_minima(keys, edge_vec, mask, start, contacts, bin_scale);
+  return record_minima(keys, edge_vec, mask, start, contacts, bin_scale,
+                       node_frame.numel());
 }
 
 }  // namespace

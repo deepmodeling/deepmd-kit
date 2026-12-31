@@ -4,6 +4,7 @@
 #include <torch/types.h>
 
 #include <cstdint>
+#include <optional>
 #include <tuple>
 
 // Source-attributed per-node virial of a canonical graph from stored edge
@@ -48,4 +49,5 @@ canonical_edge_force_virial(torch::Tensor edge_gradient,
                             torch::Tensor n_node_per_frame,
                             torch::Tensor edge_spin_gradient,
                             c10::SymInt node_capacity,
-                            bool want_atom_virial);
+                            bool want_atom_virial,
+                            std::optional<torch::Tensor> source);

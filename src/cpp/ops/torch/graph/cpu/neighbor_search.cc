@@ -106,6 +106,8 @@ CellGrid make_periodic_grid(const double* lattice,
     const double gy = grid.inverse[3 + axis];
     const double gz = grid.inverse[6 + axis];
     width[axis] = 1.0 / std::sqrt(gx * gx + gy * gy + gz * gz);
+    TORCH_CHECK(std::isfinite(width[axis]) && width[axis] > 0, op,
+                ": invalid lattice width on axis ", axis);
   }
   grid.subdivide(width, rcut, atom_count);
   for (int axis = 0; axis < 3; ++axis) {
@@ -124,20 +126,19 @@ CellGrid make_periodic_grid(const double* lattice,
  * Cells are at least the cutoff wide, so one adjacent cell in each direction
  * contains every possible neighbour.
  */
-template <typename ScalarType>
-CellGrid make_nonperiodic_grid(const ScalarType* coord,
+CellGrid make_nonperiodic_grid(const double* coord,
                                const std::int64_t atom_count,
                                const double rcut) {
   CellGrid grid;
   double lower[3];
   double upper[3];
   for (int axis = 0; axis < 3; ++axis) {
-    lower[axis] = static_cast<double>(coord[axis]);
+    lower[axis] = coord[axis];
     upper[axis] = lower[axis];
   }
   for (std::int64_t atom = 1; atom < atom_count; ++atom) {
     for (int axis = 0; axis < 3; ++axis) {
-      const double value = static_cast<double>(coord[atom * 3 + axis]);
+      const double value = coord[atom * 3 + axis];
       lower[axis] = std::min(lower[axis], value);
       upper[axis] = std::max(upper[axis], value);
     }
@@ -150,53 +151,13 @@ CellGrid make_nonperiodic_grid(const ScalarType* coord,
   }
   grid.subdivide(span, rcut, atom_count);
   for (int axis = 0; axis < 3; ++axis) {
-    if (span[axis] > 0.0) {
+    if (grid.divisions[axis] > 1) {
       grid.position_scale[axis] =
           static_cast<double>(grid.divisions[axis]) / span[axis];
     }
     grid.reach[axis] = std::min<std::int64_t>(grid.divisions[axis] - 1, 1);
   }
   return grid;
-}
-
-/// Search coordinates and the integer image each periodic atom came from.
-struct SearchCoordinates {
-  std::vector<double> position;
-  std::vector<std::int32_t> image;
-};
-
-/// Prepare fractional periodic positions or Cartesian non-periodic positions.
-template <typename ScalarType>
-SearchCoordinates prepare_coordinates(const ScalarType* coord,
-                                      const std::int64_t atom_count,
-                                      const CellGrid& grid) {
-  SearchCoordinates coordinates;
-  coordinates.position.resize(static_cast<size_t>(atom_count) * 3);
-  coordinates.image.assign(static_cast<size_t>(atom_count) * 3, 0);
-  at::parallel_for(
-      0, atom_count, 1024, [&](std::int64_t begin, std::int64_t end) {
-        for (std::int64_t atom = begin; atom < end; ++atom) {
-          const double x = static_cast<double>(coord[atom * 3]);
-          const double y = static_cast<double>(coord[atom * 3 + 1]);
-          const double z = static_cast<double>(coord[atom * 3 + 2]);
-          if (!grid.periodic) {
-            coordinates.position[atom * 3] = x;
-            coordinates.position[atom * 3 + 1] = y;
-            coordinates.position[atom * 3 + 2] = z;
-            continue;
-          }
-          for (int axis = 0; axis < 3; ++axis) {
-            const double raw = x * grid.inverse[axis] +
-                               y * grid.inverse[3 + axis] +
-                               z * grid.inverse[6 + axis];
-            const double cell = std::floor(raw);
-            coordinates.position[atom * 3 + axis] = raw - cell;
-            coordinates.image[atom * 3 + axis] =
-                -static_cast<std::int32_t>(cell);
-          }
-        }
-      });
-  return coordinates;
 }
 
 /// Map one prepared coordinate to its clamped grid-cell index.
@@ -211,10 +172,50 @@ std::int64_t cell_bin(const double position,
   return std::min(std::max<std::int64_t>(bin, 0), grid.divisions[axis] - 1);
 }
 
+/// Original Cartesian positions, search bins and lattice winding numbers.
+struct SearchCoordinates {
+  torch::Tensor position;
+  std::vector<std::int64_t> bin;
+  std::vector<std::int64_t> image;
+};
+
+SearchCoordinates prepare_coordinates(const torch::Tensor& coord,
+                                      const CellGrid& grid) {
+  SearchCoordinates coordinates;
+  coordinates.position = coord;
+  const auto* position = coordinates.position.const_data_ptr<double>();
+  const std::int64_t atoms = coord.size(0);
+  coordinates.bin.resize(atoms * 3);
+  if (grid.periodic) {
+    coordinates.image.resize(atoms * 3);
+  }
+  at::parallel_for(0, atoms, 1024, [&](std::int64_t begin, std::int64_t end) {
+    for (std::int64_t atom = begin; atom < end; ++atom) {
+      const double* xyz = position + atom * 3;
+      for (int axis = 0; axis < 3; ++axis) {
+        double value = xyz[axis];
+        if (grid.periodic) {
+          value = xyz[0] * grid.inverse[axis] +
+                  xyz[1] * grid.inverse[3 + axis] +
+                  xyz[2] * grid.inverse[6 + axis];
+          const double cell = std::floor(value);
+          TORCH_CHECK(cell >= -0x1p63 && cell < 0x1p63,
+                      "Lattice winding number outside int64 for atom ", atom);
+          coordinates.image[atom * 3 + axis] = static_cast<std::int64_t>(cell);
+          value -= cell;
+        }
+        coordinates.bin[atom * 3 + axis] = cell_bin(value, grid, axis);
+      }
+    }
+  });
+  return coordinates;
+}
+
 /// Atoms bucketed by cell, in compressed-sparse-row form.
 struct Buckets {
   std::vector<std::int64_t> start;
   std::vector<std::int32_t> atom;
+  bool uniform_image = true;
 };
 
 /// Bucket atoms by cell index with a counting sort.
@@ -222,18 +223,38 @@ Buckets bucket_atoms(const SearchCoordinates& coordinates,
                      const std::int64_t atom_count,
                      const CellGrid& grid) {
   const std::int64_t cell_count = grid.count();
+  std::int64_t lower[3], upper[3];
+  if (grid.periodic) {
+    std::copy_n(coordinates.image.begin(), 3, lower);
+    std::copy_n(lower, 3, upper);
+  }
   Buckets buckets;
   buckets.start.assign(cell_count + 1, 0);
   std::vector<std::int64_t> cell_of_atom(atom_count);
   for (std::int64_t atom = 0; atom < atom_count; ++atom) {
     std::int64_t index = 0;
     for (int axis = 0; axis < 3; ++axis) {
-      const auto bin =
-          cell_bin(coordinates.position[atom * 3 + axis], grid, axis);
+      if (grid.periodic) {
+        const auto winding = coordinates.image[atom * 3 + axis];
+        lower[axis] = std::min(lower[axis], winding);
+        upper[axis] = std::max(upper[axis], winding);
+      }
+      const auto bin = coordinates.bin[atom * 3 + axis];
       index = index * grid.divisions[axis] + bin;
     }
     cell_of_atom[atom] = index;
     ++buckets.start[index + 1];
+  }
+  if (grid.periodic) {
+    // A shift combines the winding difference with the candidate bin's wrap.
+    for (int axis = 0; axis < 3; ++axis) {
+      const auto span = static_cast<std::uint64_t>(upper[axis]) -
+                        static_cast<std::uint64_t>(lower[axis]);
+      buckets.uniform_image &= span == 0;
+      TORCH_CHECK(
+          span <= std::numeric_limits<std::int64_t>::max() - grid.reach[axis],
+          "Lattice image differences exceed int64 on axis ", axis);
+    }
   }
   for (std::int64_t cell = 0; cell < cell_count; ++cell) {
     buckets.start[cell + 1] += buckets.start[cell];
@@ -251,7 +272,7 @@ Buckets bucket_atoms(const SearchCoordinates& coordinates,
 /// Enumerated candidate cell, with the lattice image its wrap implies.
 struct CandidateCell {
   std::int64_t index;
-  std::int32_t image[3];
+  std::int64_t image[3];
 };
 
 /// Prepared search state, shared by the counting and the emitting pass.
@@ -269,9 +290,9 @@ struct PreparedSearch {
  * @brief Visit every neighbour of one destination atom within the cutoff.
  *
  * The visitor receives the neighbour index, the integer image relating the two
- * original coordinates, and the Cartesian displacement. Displacements are
- * formed in fractional space and mapped back through the lattice, which keeps
- * the periodic wrap exact for a triclinic cell.
+ * original coordinates, and the Cartesian displacement. Fractional positions
+ * select candidate bins only. Both search and differentiable reconstruction
+ * subtract Cartesian endpoints before adding the lattice translation.
  */
 template <typename Visitor>
 void visit_neighbors(const std::int64_t center,
@@ -280,14 +301,9 @@ void visit_neighbors(const std::int64_t center,
                      Visitor&& visitor) {
   const CellGrid& grid = prepared.grid;
   const SearchCoordinates& coordinates = prepared.coordinates;
-  const double* center_position = &coordinates.position[center * 3];
-  const std::int32_t* center_image = &coordinates.image[center * 3];
-
+  const double* position = coordinates.position.const_data_ptr<double>();
+  const auto* home = coordinates.bin.data() + 3 * center;
   candidates.clear();
-  std::int64_t home[3];
-  for (int axis = 0; axis < 3; ++axis) {
-    home[axis] = cell_bin(center_position[axis], grid, axis);
-  }
   for (std::int64_t da = -grid.reach[0]; da <= grid.reach[0]; ++da) {
     for (std::int64_t db = -grid.reach[1]; db <= grid.reach[1]; ++db) {
       for (std::int64_t dc = -grid.reach[2]; dc <= grid.reach[2]; ++dc) {
@@ -307,7 +323,7 @@ void visit_neighbors(const std::int64_t center,
               bin += divisions;
               --wrap;
             }
-            candidate.image[axis] = static_cast<std::int32_t>(wrap);
+            candidate.image[axis] = wrap;
           } else if (raw < 0 || raw >= divisions) {
             in_bounds = false;
             break;
@@ -322,7 +338,19 @@ void visit_neighbors(const std::int64_t center,
     }
   }
 
+  // In a wrapped frame, all neighbors in a bin share the same translation.
+  auto translate = [&](const std::int64_t* image, double* shift) {
+    for (int axis = 0; axis < 3; ++axis) {
+      shift[axis] = image[0] * grid.lattice[axis] +
+                    image[1] * grid.lattice[3 + axis] +
+                    image[2] * grid.lattice[6 + axis];
+    }
+  };
   for (const CandidateCell& candidate : candidates) {
+    double shift[3] = {};
+    if (grid.periodic && prepared.buckets.uniform_image) {
+      translate(candidate.image, shift);
+    }
     const std::int64_t begin = prepared.buckets.start[candidate.index];
     const std::int64_t end = prepared.buckets.start[candidate.index + 1];
     for (std::int64_t slot = begin; slot < end; ++slot) {
@@ -331,21 +359,21 @@ void visit_neighbors(const std::int64_t center,
           candidate.image[1] == 0 && candidate.image[2] == 0) {
         continue;
       }
-      double delta[3];
-      for (int axis = 0; axis < 3; ++axis) {
-        delta[axis] = coordinates.position[neighbor * 3 + axis] -
-                      center_position[axis] +
-                      static_cast<double>(candidate.image[axis]);
+      std::int64_t relative[3];
+      const auto* image = candidate.image;
+      if (!prepared.buckets.uniform_image) {
+        for (int axis = 0; axis < 3; ++axis) {
+          relative[axis] = coordinates.image[center * 3 + axis] -
+                           coordinates.image[neighbor * 3 + axis] +
+                           candidate.image[axis];
+        }
+        image = relative;
+        translate(image, shift);
       }
       double displacement[3];
-      if (grid.periodic) {
-        for (int axis = 0; axis < 3; ++axis) {
-          displacement[axis] = delta[0] * grid.lattice[axis] +
-                               delta[1] * grid.lattice[3 + axis] +
-                               delta[2] * grid.lattice[6 + axis];
-        }
-      } else {
-        std::copy(delta, delta + 3, displacement);
+      for (int axis = 0; axis < 3; ++axis) {
+        displacement[axis] = position[neighbor * 3 + axis] -
+                             position[center * 3 + axis] + shift[axis];
       }
       const double distance_squared = displacement[0] * displacement[0] +
                                       displacement[1] * displacement[1] +
@@ -353,14 +381,6 @@ void visit_neighbors(const std::int64_t center,
       if (distance_squared > prepared.rcut_squared) {
         continue;
       }
-      // The image relating the original coordinates absorbs the wrap that
-      // brought each atom into the primitive cell.
-      const std::int32_t image[3] = {coordinates.image[neighbor * 3] +
-                                         candidate.image[0] - center_image[0],
-                                     coordinates.image[neighbor * 3 + 1] +
-                                         candidate.image[1] - center_image[1],
-                                     coordinates.image[neighbor * 3 + 2] +
-                                         candidate.image[2] - center_image[2]};
       visitor(neighbor, image, displacement);
     }
   }
@@ -388,26 +408,33 @@ PreparedSearch prepare_search(const char* op,
   prepared.atom_count = coord.size(0);
   prepared.rcut_squared = rcut * rcut;
   prepared.row_ptr.assign(prepared.atom_count + 1, 0);
-  if (prepared.atom_count == 0) {
-    return prepared;
-  }
   TORCH_CHECK(coord.scalar_type() == torch::kFloat64 ||
                   coord.scalar_type() == torch::kFloat32,
               op, ": coord must be float32 or float64");
-  const auto contiguous = coord.contiguous();
+  if (prepared.atom_count == 0) {
+    return prepared;
+  }
+  const auto position = coord.to(torch::kFloat64).contiguous();
+  // Projecting and scaling two endpoints independently can move their bins
+  // apart at an integral cutoff-to-slab ratio. Allow for the two three-term
+  // projections in candidate selection only. The distance test is unchanged.
+  const auto* values = position.const_data_ptr<double>();
+  double scale = rcut;
+  for (std::int64_t i = 0; i < position.numel(); ++i) {
+    TORCH_CHECK(std::isfinite(values[i]), op,
+                ": non-finite coordinate for atom ", i / 3);
+    scale = std::max(scale, std::abs(values[i]));
+  }
+  const double radius =
+      rcut + 8 * std::numeric_limits<double>::epsilon() * scale;
   if (periodic) {
     const auto host_cell = cell.to(torch::kFloat64).contiguous();
     prepared.grid = make_periodic_grid(host_cell.const_data_ptr<double>(),
-                                       prepared.atom_count, rcut, op);
+                                       prepared.atom_count, radius, op);
+  } else {
+    prepared.grid = make_nonperiodic_grid(values, prepared.atom_count, radius);
   }
-  AT_DISPATCH_FLOATING_TYPES(coord.scalar_type(), "prepare_search", [&] {
-    const auto* data = contiguous.const_data_ptr<scalar_t>();
-    if (!periodic) {
-      prepared.grid = make_nonperiodic_grid(data, prepared.atom_count, rcut);
-    }
-    prepared.coordinates =
-        prepare_coordinates(data, prepared.atom_count, prepared.grid);
-  });
+  prepared.coordinates = prepare_coordinates(position, prepared.grid);
   prepared.buckets =
       bucket_atoms(prepared.coordinates, prepared.atom_count, prepared.grid);
   std::int64_t* row_ptr = prepared.row_ptr.data();
@@ -417,7 +444,7 @@ PreparedSearch prepare_search(const char* op,
                      for (std::int64_t center = begin; center < end; ++center) {
                        std::int64_t found = 0;
                        visit_neighbors(center, prepared, candidates,
-                                       [&](std::int64_t, const std::int32_t*,
+                                       [&](std::int64_t, const std::int64_t*,
                                            const double*) { ++found; });
                        row_ptr[center + 1] = found;
                      }
@@ -437,7 +464,7 @@ void emit_pairs(const PreparedSearch& prepared, Emitter&& emitter) {
         for (std::int64_t center = begin; center < end; ++center) {
           std::int64_t cursor = prepared.row_ptr[center];
           visit_neighbors(center, prepared, candidates,
-                          [&](std::int64_t neighbor, const std::int32_t* image,
+                          [&](std::int64_t neighbor, const std::int64_t* image,
                               const double* displacement) {
                             emitter(cursor, center, neighbor, image,
                                     displacement);
@@ -460,7 +487,7 @@ void emit_pairs(const PreparedSearch& prepared, Emitter&& emitter) {
  *
  * @return ``(destination, source, image)``: the center of each pair, its
  *   neighbour, and the integer lattice image such that
- *   ``coord[source] + image @ cell - coord[destination]`` is the displacement.
+ *   ``coord[source] - coord[destination] + image @ cell`` is the displacement.
  *   Pairs are grouped by destination and destinations appear in order.
  */
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> neighbor_search(
@@ -478,7 +505,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> neighbor_search(
   auto* image_data = image.data_ptr<std::int64_t>();
   emit_pairs(prepared,
              [&](std::int64_t slot, std::int64_t center, std::int64_t neighbor,
-                 const std::int32_t* shift, const double*) {
+                 const std::int64_t* shift, const double*) {
                destination_data[slot] = center;
                source_data[slot] = neighbor;
                image_data[slot * 3] = shift[0];
@@ -496,8 +523,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> neighbor_search(
  * destination permutation is the identity and its row pointers come from the
  * search's own counts. Only the source permutation costs a pass of its own.
  *
- * Two masked edges terminate the payload so that an exported graph never
- * observes an empty edge axis.
+ * Nonempty node sets have two masked guard slots. An empty node axis
+ * has no valid endpoint for a guard.
  *
  * @param coord Coordinates with shape ``(N, 3)``.
  * @param cell Lattice matrix with shape ``(3, 3)``.
@@ -525,7 +552,7 @@ neighbor_graph(torch::Tensor coord,
       prepare_search("neighbor_graph", coord, cell, periodic, rcut);
   const auto node_count = prepared.atom_count;
   const std::int64_t real_edges = prepared.row_ptr[node_count];
-  const std::int64_t edge_count = real_edges + 2;
+  const std::int64_t edge_count = node_count ? real_edges + 2 : 0;
 
   const auto index_options = torch::TensorOptions().dtype(torch::kInt64);
   torch::Tensor edge_index = torch::zeros({2, edge_count}, index_options);
@@ -542,7 +569,7 @@ neighbor_graph(torch::Tensor coord,
       edge_dtype == torch::kFloat32 ? nullptr : edge_vec.data_ptr<double>();
   emit_pairs(prepared,
              [&](std::int64_t slot, std::int64_t center, std::int64_t neighbor,
-                 const std::int32_t*, const double* displacement) {
+                 const std::int64_t*, const double* displacement) {
                source_data[slot] = neighbor;
                destination_data[slot] = center;
                mask_data[slot] = true;

@@ -658,6 +658,19 @@ struct DynamicEdges {
   int64_t* frames;
   int64_t count;
 
+  // The caller supplies the total and offsets independently. A partition
+  // must cover exactly the physical prefix, leaving both guards untouched.
+  __device__ __forceinline__ int64_t row_start(const int64_t* rows,
+                                               int i,
+                                               int atoms) const {
+    const int64_t first = rows[i];
+    const int64_t end = rows[i + 1];
+    CUDA_KERNEL_ASSERT(first >= 0 && first <= end && end <= count);
+    CUDA_KERNEL_ASSERT(i != 0 || first == 0);
+    CUDA_KERNEL_ASSERT(i + 1 != atoms || end == count);
+    return first;
+  }
+
   __device__ void guards() const {
     if (blockIdx.x == 0 && threadIdx.x < 2) {
       const int64_t slot = count + threadIdx.x;
@@ -712,6 +725,7 @@ __global__ void __launch_bounds__(SEARCH_BLOCK_THREADS, 4)
         const scalar_t* __restrict__ cell_bound,
         const int64_t* __restrict__ row_ptr,
         int n_atoms,
+        int64_t frames,
         Cutoff<scalar_t> cutoff,
         bool square_in_double,
         DynamicEdges<scalar_t, PERIODIC, WRITE_GRAD_META> out) {
@@ -723,11 +737,16 @@ __global__ void __launch_bounds__(SEARCH_BLOCK_THREADS, 4)
     return;
   }
 
-  int64_t out_pos = row_ptr[i];
+  int64_t out_pos = out.row_start(row_ptr, i, n_atoms);
   const int64_t out_end = row_ptr[i + 1];
   if (out_pos == out_end) {
     return;
   }
+  const int frame = batch_idx[i];
+  CUDA_KERNEL_ASSERT(frame >= 0 && frame < frames);
+  CUDA_KERNEL_ASSERT(batch_ptr[frame] >= 0 && batch_ptr[frame] <= i &&
+                     batch_ptr[frame + 1] > i &&
+                     batch_ptr[frame + 1] <= n_atoms);
 
   visit_neighbors<PERIODIC>(
       i, coord_norm, batch_idx, batch_ptr, cell, shift_range, cell_bound,
@@ -737,12 +756,12 @@ __global__ void __launch_bounds__(SEARCH_BLOCK_THREADS, 4)
         const unsigned mask = __ballot_sync(FULL_MASK, hit);
         if (hit) {
           const int64_t e = out_pos + __popc(mask & ((1u << lane) - 1u));
-          if (e < out_end) {
-            out.write(e, i, j, frame, dx, dy, dz, ix, iy, iz);
-          }
+          CUDA_KERNEL_ASSERT(e < out_end);
+          out.write(e, i, j, frame, dx, dy, dz, ix, iy, iz);
         }
         out_pos += __popc(mask);
       });
+  CUDA_KERNEL_ASSERT(out_pos == out_end);
 }
 
 // === Path 2: Fused warp-per-atom decode of nvalchemiops dense matrix ===
@@ -758,6 +777,7 @@ __global__ void __launch_bounds__(SEARCH_BLOCK_THREADS) decode_nv_matrix_kernel(
     const int32_t* __restrict__ batch_idx,
     int n_atoms,
     int cap,
+    int64_t frames,
     DynamicEdges<scalar_t, PERIODIC, WRITE_GRAD_META> out) {
   out.guards();
   const int warp_in_blk = threadIdx.x >> 5;
@@ -767,14 +787,17 @@ __global__ void __launch_bounds__(SEARCH_BLOCK_THREADS) decode_nv_matrix_kernel(
     return;
   }
 
-  const int cnt = min(num_neighbors[i], cap);
-  if (cnt <= 0) {
+  const int64_t out_base = out.row_start(row_ptr, i, n_atoms);
+  const int cnt = num_neighbors[i];
+  CUDA_KERNEL_ASSERT(cnt <= cap && row_ptr[i + 1] - out_base == cnt);
+  if (cnt == 0) {
     return;
   }
-
-  const int64_t out_base = row_ptr[i];
-  const int64_t row_off = static_cast<int64_t>(i) * static_cast<int64_t>(cap);
+  const int64_t row_off = static_cast<int64_t>(i) * cap;
   const int f = batch_idx[i];
+  if constexpr (PERIODIC) {
+    CUDA_KERNEL_ASSERT(f >= 0 && f < frames);
+  }
 
   scalar_t rx = 0, ry = 0, rz = 0;
   scalar_t a0x = 0, a0y = 0, a0z = 0;
@@ -799,13 +822,11 @@ __global__ void __launch_bounds__(SEARCH_BLOCK_THREADS) decode_nv_matrix_kernel(
     }
   }
 
-  for (int slot = lane; slot < cnt; slot += WARP_SIZE) {
-    const int64_t e = out_base + static_cast<int64_t>(slot);
-    if (e < 0 || e >= out.count) {
-      continue;
-    }
-    const int64_t idx = row_off + static_cast<int64_t>(slot);
+  for (int64_t slot = lane; slot < cnt; slot += WARP_SIZE) {
+    const int64_t e = out_base + slot;
+    const int64_t idx = row_off + slot;
     const int j = neighbor_matrix[idx];
+    CUDA_KERNEL_ASSERT(j >= 0 && j < n_atoms && batch_idx[j] == f);
     int ix = 0, iy = 0, iz = 0;
     if constexpr (PERIODIC) {
       ix = shifts[3 * idx];
@@ -1039,7 +1060,7 @@ prep_and_count_cuda(const at::Tensor& coord,
   auto batch_idx = at::empty({n_atoms}, i32_opts);
   auto batch_ptr = at::empty({nf + 1}, i32_opts);
   auto coord_norm =
-      periodic ? at::empty({n_atoms, 3}, coord_c.options()) : coord_c;
+      periodic ? at::empty({n_atoms, 3}, coord_c.options()) : coord_c.alias();
   auto row_ptr = at::empty({n_atoms + 1}, i64_opts);
   auto meta_dev = at::zeros({kMetaSize}, i64_opts);
 
@@ -1230,8 +1251,8 @@ EdgeTensors fill_native_cuda(const at::Tensor& coord_norm,
     ragged_fill_neighbors_kernel<<<blocks, SEARCH_BLOCK_THREADS, 0, stream>>>(
         coord, batch, ptr.data_ptr<int32_t>(), cell,
         periodic ? ranges.data_ptr<int32_t>() : nullptr,
-        periodic ? bounds.data_ptr<T>() : nullptr, rows, atoms, Cutoff<T>(rcut),
-        square_in_double, out);
+        periodic ? bounds.data_ptr<T>() : nullptr, rows, atoms, nf,
+        Cutoff<T>(rcut), square_in_double, out);
   };
   return fill_edges(coord_norm, batch_idx, row_ptr, cell_opt, e_valid,
                     write_grad_meta, launch);
@@ -1312,7 +1333,8 @@ EdgeTensors decode_nv_matrix_cuda(const at::Tensor& neighbor_matrix,
     decode_nv_matrix_kernel<<<blocks, SEARCH_BLOCK_THREADS, 0, stream>>>(
         neighbors.data_ptr<int32_t>(), counts.data_ptr<int32_t>(),
         periodic ? shifts.data_ptr<int32_t>() : nullptr, rows, coord, cell,
-        batch, atoms, static_cast<int>(neighbors.size(1)), out);
+        batch, atoms, static_cast<int>(neighbors.size(1)),
+        periodic ? cell_opt->size(0) : 0, out);
   };
   return fill_edges(coord_norm, batch_idx, row_ptr, cell_opt, e_valid,
                     write_grad_meta, launch);

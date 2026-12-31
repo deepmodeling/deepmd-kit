@@ -97,6 +97,16 @@ def test_spin_gradient_on_empty_edges() -> None:
     )
     torch.testing.assert_close(magnetic, vectors.new_zeros(2, 3))
 
+    # An empty node axis still has a typed gradient and source permutation.
+    for grad, permutation, field in (
+        (vectors.long(), order, "edge_gradient"),
+        (vectors, order.float(), "source_order"),
+    ):
+        with pytest.raises(RuntimeError, match=field):
+            canonical_edge_force_virial(
+                grad, grad, rows[:1], rows[:1], permutation, rows[:1], grad, 0, True
+            )
+
 
 def test_compact_assembly_ignores_guards() -> None:
     """A compact graph excludes the storage suffix using its row pointers alone."""
@@ -119,9 +129,20 @@ def test_compact_assembly_ignores_guards() -> None:
     gradient, vectors = torch.randn(
         2, 7, 3, generator=generator, device=DEVICE, dtype=torch.float32
     )
+    # The x derivative of a periodic self image exceeds the precision
+    # available for forces from other atoms. Its virial remains observable.
+    gradient[:, 0] = gradient.new_tensor([0.5, 0, 0, 2**27, -0.5, 0, 0])
     no_spin = vectors.new_empty(0)
-    compact = canonical_edge_force_virial(
-        gradient, vectors, dst_rows, src_rows, src_order, counts, no_spin, 3, True
+    compact = (
+        gradient,
+        vectors,
+        dst_rows,
+        src_rows,
+        src_order,
+        counts,
+        no_spin,
+        3,
+        True,
     )
     generic = edge_force_virial(
         gradient,
@@ -138,7 +159,12 @@ def test_compact_assembly_ignores_guards() -> None:
         True,
     )
     expected = scatter(gradient, vectors, index, mask, counts, node_capacity=3)
-    for actual in (compact, generic):
+    for actual in (
+        canonical_edge_force_virial(*compact),
+        canonical_edge_force_virial(*compact, source=index[0]),
+        generic,
+    ):
+        assert actual[0][:, 0].tolist() == [1.0, 0.0, -1.0]
         torch.testing.assert_close(actual[:3], expected, atol=1e-5, rtol=1e-5)
         assert actual[3].shape == (0,)
 

@@ -40,7 +40,7 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "Tensor destination_row_ptr, Tensor source_row_ptr, "
       "Tensor source_order, Tensor n_node_per_frame, "
       "Tensor edge_spin_gradient, SymInt node_capacity, "
-      "bool want_atom_virial) -> "
+      "bool want_atom_virial, Tensor? source=None) -> "
       "(Tensor force, Tensor atom_virial, Tensor virial, "
       "Tensor magnetic_force)");
   library.def(
@@ -60,10 +60,10 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "dtype) -> "
       "(Tensor vectors, Tensor keep)");
   library.def(
-      "ragged_nv_prep_and_count(Tensor coord, Tensor atype, Tensor n_node, "
+      "ragged_nv_prep_and_count(Tensor(a) coord, Tensor atype, Tensor n_node, "
       "Tensor? cell, float rcut, bool write_wrap, int cell_list_threshold=0) "
       "-> "
-      "(Tensor meta, Tensor batch_idx, Tensor batch_ptr, Tensor coord_norm, "
+      "(Tensor meta, Tensor batch_idx, Tensor batch_ptr, Tensor(a) coord_norm, "
       "Tensor wrap_shift, Tensor shift_range, Tensor num_half_shifts, "
       "Tensor cell_bound, Tensor row_ptr)");
   library.def(

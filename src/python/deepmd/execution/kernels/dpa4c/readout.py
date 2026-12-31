@@ -246,6 +246,7 @@ def composed_energy_force(
         graph.edge_vec.new_empty(0),
         atype.shape[0],
         do_atomic_virial,
+        source=graph.source,
     )
     if interaction is not None:
         force = force + direct

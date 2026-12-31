@@ -94,6 +94,32 @@ def test_cell_pair_identity() -> None:
     assert [-2, 0, 0] in shifts[(dst == 1) & (src == 0)].tolist()
     assert [1, 0, 0] in shifts[(dst == 0) & (src == 0)].tolist()
 
+    # Selection and reconstruction use the same Cartesian cutoff, even at
+    # bin boundaries and when the relative image exceeds a signed int32.
+    pair = xyz.new_zeros(2, 3)
+    for left, right, width, cutoff, distance in (
+        (1.0, 3.0, 10, 2, 2.0),
+        (4.3, np.nextafter(10.3, 0.0), 20, 6, np.nextafter(6.0, 0.0)),
+        (np.nextafter(2.0, 0.0), 4.0, 10, 2, 2.0),
+        (-(2**33), 2**33 + 0.25, 8, 1, 0.25),
+    ):
+        pair[:, 0] = pair.new_tensor([left, right])
+        cell = pair.new_tensor([width, 1.5 * cutoff, 1.5 * cutoff]).diag()
+        dst, src, shifts = cell_graph_builder.cell_search_ijs(pair, cell, cutoff)
+        vectors = pair[src] - pair[dst] + shifts.to(pair) @ cell
+        assert vectors[:, 0].tolist() == [distance, -distance]
+        fused = cell_graph_builder.build_neighbor_graph_fused(
+            pair, types[:2], cell, cutoff
+        )
+        assert torch.equal(fused.edge_vec[fused.edge_mask], vectors)
+
+    for count in (0, 1):
+        graph = cell_graph_builder.build_neighbor_graph_fused(
+            pair[:count], types[:count], None, 2.0
+        )
+        assert graph.edge_index.shape == (2, 2 * count)
+        assert not graph.edge_mask.any()
+
 
 @searches
 @pytest.mark.parametrize(

@@ -5,6 +5,7 @@
 #include <torch/library.h>
 
 #include <algorithm>
+#include <cstdint>
 
 #include "frame.h"
 #include "graph/tensor.h"
@@ -36,27 +37,29 @@ __device__ __forceinline__ void reduce_block(double* values, double sum) {
 // fp64 whatever the stored type.
 template <typename scalar_t, int kComponents>
 __global__ void reduce_frame_segment_kernel(
-    long node_count,
-    long frame_count,
+    std::int64_t node_count,
+    std::int64_t frame_count,
     int partial_count,
-    const long* __restrict__ frame_row_ptr,
+    const std::int64_t* __restrict__ frame_row_ptr,
     const scalar_t* __restrict__ node_values,
     double* __restrict__ partial) {
   __shared__ double values[kThreads];
-  const long task_count =
-      static_cast<long>(frame_count) * kComponents * partial_count;
-  for (long task = blockIdx.x; task < task_count; task += gridDim.x) {
+  const std::int64_t task_count =
+      static_cast<std::int64_t>(frame_count) * kComponents * partial_count;
+  for (std::int64_t task = blockIdx.x; task < task_count; task += gridDim.x) {
     const int partial_index = task % partial_count;
-    const long output = task / partial_count;
-    const long frame = output / kComponents;
+    const std::int64_t output = task / partial_count;
+    const std::int64_t frame = output / kComponents;
     const int component = output % kComponents;
-    const long begin = frame_row_ptr[frame];
-    const long end = frame_row_ptr[frame + 1];
+    const std::int64_t begin = frame_row_ptr[frame];
+    const std::int64_t end = frame_row_ptr[frame + 1];
     CUDA_KERNEL_ASSERT(begin >= 0 && begin <= end && end <= node_count);
     double sum = 0.0;
-    for (long node = begin + partial_index * static_cast<long>(blockDim.x) +
-                     threadIdx.x;
-         node < end; node += static_cast<long>(partial_count) * blockDim.x) {
+    for (std::int64_t node =
+             begin + partial_index * static_cast<std::int64_t>(blockDim.x) +
+             threadIdx.x;
+         node < end;
+         node += static_cast<std::int64_t>(partial_count) * blockDim.x) {
       sum += static_cast<double>(node_values[node * kComponents + component]);
     }
     reduce_block(values, sum);
@@ -70,12 +73,13 @@ __global__ void reduce_frame_segment_kernel(
 // Final pass of a segment sum: fold the per-block partials of each output.
 template <typename scalar_t>
 __global__ void finalize_frame_segment_kernel(
-    long output_count,
+    std::int64_t output_count,
     int partial_count,
     const double* __restrict__ partial,
     scalar_t* __restrict__ out) {
   __shared__ double values[kThreads];
-  for (long output = blockIdx.x; output < output_count; output += gridDim.x) {
+  for (std::int64_t output = blockIdx.x; output < output_count;
+       output += gridDim.x) {
     double sum = 0.0;
     for (int index = threadIdx.x; index < partial_count; index += blockDim.x) {
       sum += partial[output * partial_count + index];
@@ -91,60 +95,62 @@ __global__ void finalize_frame_segment_kernel(
 // Slices per frame that the partial pass reduces in parallel. Bounding it
 // keeps the partial buffer small for a single large frame, which is the
 // molecular dynamics case.
-int frame_segment_partials(long node_count, long frame_count) {
-  const long average_node_count = (node_count + frame_count - 1) / frame_count;
+int frame_segment_partials(std::int64_t node_count, std::int64_t frame_count) {
+  const std::int64_t average_node_count =
+      (node_count + frame_count - 1) / frame_count;
   return static_cast<int>(
       std::min((average_node_count + kThreads - 1) / kThreads,
-               static_cast<long>(kMaximumPartials)));
+               static_cast<std::int64_t>(kMaximumPartials)));
 }
 
 // Sum ``node_values``, laid out as (node, component), over the node segment of
 // each frame into a flat (frame * kComponents) buffer of ``output_t``.
 template <typename scalar_t, int kComponents, typename output_t = scalar_t>
-void launch_frame_segment_sum(long node_count,
-                              long frame_count,
+void launch_frame_segment_sum(std::int64_t node_count,
+                              std::int64_t frame_count,
                               const torch::Tensor& frame_row_ptr,
                               const scalar_t* node_values,
                               torch::Tensor& partial,
                               output_t* out,
                               cudaStream_t stream) {
   const int partial_count = static_cast<int>(partial.size(1));
-  const long output_count = frame_count * kComponents;
+  const std::int64_t output_count = frame_count * kComponents;
 
-  const int partial_blocks = std::min(output_count * partial_count, 65535L);
+  const int partial_blocks =
+      std::min(output_count * partial_count, std::int64_t{65535});
   reduce_frame_segment_kernel<scalar_t, kComponents>
       <<<partial_blocks, kThreads, 0, stream>>>(
           node_count, frame_count, partial_count,
-          frame_row_ptr.data_ptr<long>(), node_values,
+          frame_row_ptr.data_ptr<std::int64_t>(), node_values,
           partial.data_ptr<double>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-  const int final_blocks = std::min(output_count, 65535L);
+  const int final_blocks = std::min(output_count, std::int64_t{65535});
   finalize_frame_segment_kernel<output_t>
       <<<final_blocks, kThreads, 0, stream>>>(output_count, partial_count,
                                               partial.data_ptr<double>(), out);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-__global__ void count_owned_atoms(const long* types,
-                                  const long* offsets,
-                                  const long* local,
-                                  const long* global,
-                                  long capacity,
-                                  long* counts) {
+__global__ void count_owned_atoms(const std::int64_t* types,
+                                  const std::int64_t* offsets,
+                                  const std::int64_t* local,
+                                  const std::int64_t* global,
+                                  std::int64_t capacity,
+                                  std::int64_t* counts) {
   const auto frame = blockIdx.x;
-  const long supplied = global ? global[frame] : 0;
+  const std::int64_t supplied = global ? global[frame] : 0;
   if (supplied > 0) {
     if (!threadIdx.x) {
       counts[frame] = supplied;
     }
     return;
   }
-  const long first = offsets ? offsets[frame] : 0;
-  const long owned = local[frame];
+  const std::int64_t first = offsets ? offsets[frame] : 0;
+  const std::int64_t owned = local[frame];
   CUDA_KERNEL_ASSERT(first >= 0 && owned >= 0 && owned <= capacity - first);
-  long count = 0;
-  for (long i = threadIdx.x; i < owned; i += blockDim.x) {
+  std::int64_t count = 0;
+  for (std::int64_t i = threadIdx.x; i < owned; i += blockDim.x) {
     count += types[first + i] >= 0;
   }
   count = deepmd::block_sum(count);
@@ -153,7 +159,8 @@ __global__ void count_owned_atoms(const long* types,
   }
 }
 
-__global__ void single_row_offsets(const long* count, long* offsets) {
+__global__ void single_row_offsets(const std::int64_t* count,
+                                   std::int64_t* offsets) {
   offsets[0] = 0;
   offsets[1] = count[0];
 }
@@ -168,7 +175,7 @@ torch::Tensor counts_to_offsets(const torch::Tensor& counts,
   if (counts.is_cuda() && rows == 1 && counts.scalar_type() == torch::kInt64) {
     const c10::cuda::CUDAGuard guard(counts.device());
     single_row_offsets<<<1, 1, 0, at::cuda::getCurrentCUDAStream()>>>(
-        counts.data_ptr<long>(), offsets.data_ptr<long>());
+        counts.data_ptr<std::int64_t>(), offsets.data_ptr<std::int64_t>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   } else {
     offsets.narrow(0, 0, 1).zero_();
@@ -194,11 +201,11 @@ torch::Tensor frame_atom_counts(const torch::Tensor& types,
   if (frames) {
     count_owned_atoms<<<frames, kThreads, 0,
                         at::cuda::getCurrentCUDAStream()>>>(
-        types.data_ptr<long>(),
-        offsets.defined() ? offsets.data_ptr<long>() : nullptr,
-        local.data_ptr<long>(),
-        global.defined() ? global.data_ptr<long>() : nullptr, types.numel(),
-        counts.data_ptr<long>());
+        types.data_ptr<std::int64_t>(),
+        offsets.defined() ? offsets.data_ptr<std::int64_t>() : nullptr,
+        local.data_ptr<std::int64_t>(),
+        global.defined() ? global.data_ptr<std::int64_t>() : nullptr,
+        types.numel(), counts.data_ptr<std::int64_t>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return counts;
@@ -230,9 +237,9 @@ std::pair<torch::Tensor, torch::Tensor> frame_energy_virial(
   TORCH_CHECK(energy.is_cuda() && energy.dim() > 0 && offsets.numel() > 0, op,
               ": expected CUDA node energies and at least one offset");
   const auto device = energy.device();
-  const long nodes = energy.size(0), frames = offsets.numel() - 1;
+  const std::int64_t nodes = energy.size(0), frames = offsets.numel() - 1;
   const auto check_values = [&](const char* name, const torch::Tensor& values,
-                                long width) {
+                                std::int64_t width) {
     const auto dtype = values.scalar_type();
     TORCH_CHECK(dtype == torch::kFloat32 || dtype == torch::kFloat64, op, ": ",
                 name, " must be fp32 or fp64, got ", dtype);

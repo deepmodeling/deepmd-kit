@@ -492,21 +492,22 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
         device = env.DEVICE
         n_node = torch.tensor([3, 4], dtype=torch.int64, device=device)
         src = torch.tensor(
-            [0, 1, 2, 1, 3, 4, 5, 6, 4, 3, 0],
+            [0, 1, 2, 1, 3, 4, 5, 6, 4, 3, 4, 0],
             dtype=torch.int64,
             device=device,
         )
         dst = torch.tensor(
-            [1, 2, 0, 0, 4, 5, 6, 3, 6, 5, 0],
+            [1, 2, 0, 0, 4, 5, 6, 3, 6, 5, 4, 0],
             dtype=torch.int64,
             device=device,
         )
         edge_index = torch.stack([src, dst])
-        edge_mask = torch.tensor([True] * 10 + [False], dtype=torch.bool, device=device)
+        edge_mask = torch.tensor([True] * 11 + [False], dtype=torch.bool, device=device)
         generator = torch.Generator(device=device).manual_seed(20260820)
         edge_value = torch.randn(
             src.shape[0], 3, dtype=torch.float32, device=device, generator=generator
         )
+        edge_value[-2, 0] = 2**13  # A self image dominates the virial only.
         edge_value[-1] = 100.0
         n_nodes = 9
 

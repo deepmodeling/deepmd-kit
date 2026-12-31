@@ -173,6 +173,7 @@ def _canonical_fake(
     edge_spin_gradient: torch.Tensor,
     node_capacity: int,
     want_atom_virial: bool,
+    source: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return _force_outputs(
         g_e,
@@ -222,8 +223,8 @@ def edge_force_virial(
         Per-edge displacement with shape (E, 3), same dtype as ``g_e``.
     edge_index : torch.Tensor
         ``[src, dst]`` node endpoints with shape (2, E), int64. The CSR
-        rows determine which edges to reduce at each node. The operator
-        checks the index layout without comparing endpoint values to the rows.
+        rows determine the incidence lists. Self images contribute to the
+        virial and magnetic force but have no positional response.
     edge_mask : torch.Tensor
         Valid-edge mask with shape (E,), bool.
     destination_order, source_order : torch.Tensor
@@ -280,6 +281,7 @@ def canonical_edge_force_virial(
     edge_spin_gradient: torch.Tensor,
     node_capacity: int,
     want_atom_virial: bool,
+    source: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Assemble force and virial from a compact canonical edge stream.
 
@@ -302,6 +304,9 @@ def canonical_edge_force_virial(
         Flat node count ``N``.
     want_atom_virial
         Whether to materialize the per-node virial.
+    source
+        Source indices in edge order. If absent, the operator identifies
+        self images from the intersection of the two CSR views.
 
     Returns
     -------
@@ -320,6 +325,7 @@ def canonical_edge_force_virial(
         edge_spin_gradient.contiguous(),
         node_capacity,
         want_atom_virial,
+        source,
     )
 
 
@@ -392,6 +398,7 @@ def try_csr_force_virial(
         force, atom_virial_flat = edge_force_assembly(
             g,
             edge_vec.detach(),
+            graph.edge_index,
             destination_order,
             destination_row_ptr,
             source_order,

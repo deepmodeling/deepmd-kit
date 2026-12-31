@@ -34,40 +34,8 @@ namespace {
 
 constexpr int kThreads = 256;
 constexpr int kWarpsPerBlock = kThreads / 32;
+using deepmd::graph::check_source_inputs;
 using deepmd::graph::check_tensor;
-
-bool edge_index_type(at::ScalarType type) {
-  return type == torch::kInt32 || type == torch::kUInt32 ||
-         type == torch::kInt64;
-}
-
-// The producer owns the CSR contents. Checking only the tensor metadata
-// keeps the reduction independent of host reads of the device buffers.
-void check_source_inputs(const char* op,
-                         long node_count,
-                         const torch::Tensor& edge_gradient,
-                         const torch::Tensor& edge_vec,
-                         const torch::Tensor& source_order,
-                         const torch::Tensor& source_row_ptr) {
-  const auto device = edge_gradient.device();
-  const auto dtype = edge_gradient.scalar_type();
-  TORCH_CHECK(device.is_cuda() && edge_gradient.is_contiguous() &&
-                  (dtype == torch::kFloat32 || dtype == torch::kFloat64) &&
-                  edge_gradient.dim() == 2 && edge_gradient.size(1) == 3,
-              op,
-              ": edge_gradient must be contiguous CUDA fp32 or fp64 "
-              "with shape (E, 3)");
-  check_tensor(op, "edge_vec", edge_vec, device, dtype, edge_gradient.sizes());
-  TORCH_CHECK(edge_index_type(source_order.scalar_type()), op,
-              ": source_order must be int32, uint32, or int64");
-  check_tensor(op, "source_order", source_order, device,
-               source_order.scalar_type(), {edge_gradient.size(0)});
-  TORCH_CHECK(node_count >= 0 && source_row_ptr.numel() - 1 == node_count, op,
-              ": expected N + 1 source row pointers for N = ", node_count,
-              ", got ", source_row_ptr.numel());
-  check_tensor(op, "source_row_ptr", source_row_ptr, device, torch::kInt64,
-               {node_count + 1});
-}
 
 #define FORCE_CHECK_LAUNCH(name)                                              \
   do {                                                                        \
@@ -77,16 +45,17 @@ void check_source_inputs(const char* op,
 
 // The node extent fixes both histogram sizes. Check the physical prefix
 // while counting it, without a device-to-host read of the largest endpoint.
-__global__ void count_edges(long valid_edge_count,
-                            long node_count,
-                            const long* __restrict__ source,
-                            const long* __restrict__ destination,
+__global__ void count_edges(std::int64_t valid_edge_count,
+                            std::int64_t node_count,
+                            const std::int64_t* __restrict__ source,
+                            const std::int64_t* __restrict__ destination,
                             unsigned long long* __restrict__ counts) {
-  for (long edge = blockIdx.x * static_cast<long>(blockDim.x) + threadIdx.x;
+  for (std::int64_t edge =
+           blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
        edge < valid_edge_count;
-       edge += static_cast<long>(blockDim.x) * gridDim.x) {
-    const long src = source[edge];
-    const long dst = destination[edge];
+       edge += static_cast<std::int64_t>(blockDim.x) * gridDim.x) {
+    const std::int64_t src = source[edge];
+    const std::int64_t dst = destination[edge];
     CUDA_KERNEL_ASSERT(src >= 0 && src < node_count);
     CUDA_KERNEL_ASSERT(dst >= 0 && dst < node_count);
     CUDA_KERNEL_ASSERT(!edge || destination[edge - 1] <= dst);
@@ -95,19 +64,42 @@ __global__ void count_edges(long valid_edge_count,
   }
 }
 
-__global__ void build_source_order_kernel(long valid_edge_count,
-                                          long edge_count,
-                                          const long* __restrict__ source,
-                                          long* __restrict__ cursor,
-                                          long* __restrict__ source_order) {
-  for (long edge = blockIdx.x * static_cast<long>(blockDim.x) + threadIdx.x;
-       edge < edge_count; edge += static_cast<long>(blockDim.x) * gridDim.x) {
+__global__ void build_source_order_kernel(
+    std::int64_t valid_edge_count,
+    std::int64_t edge_count,
+    const std::int64_t* __restrict__ source,
+    std::int64_t* __restrict__ cursor,
+    std::int64_t* __restrict__ source_order) {
+  for (std::int64_t edge =
+           blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+       edge < edge_count;
+       edge += static_cast<std::int64_t>(blockDim.x) * gridDim.x) {
     if (edge < valid_edge_count) {
-      const long position = atomicAdd(
+      const std::int64_t position = atomicAdd(
           reinterpret_cast<unsigned long long*>(cursor + source[edge]), 1ULL);
       source_order[position] = edge;
     } else {
       source_order[edge] = edge;
+    }
+  }
+}
+
+// A compact graph has no explicit destination indices. Its contiguous
+// destination rows identify self images during the source traversal.
+template <typename index_t>
+__global__ void compact_force_mask(std::int64_t nodes,
+                                   const std::int64_t* __restrict__ destination,
+                                   const std::int64_t* __restrict__ source,
+                                   const index_t* __restrict__ order,
+                                   bool* __restrict__ active) {
+  const auto node =
+      static_cast<std::int64_t>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / 32;
+  if (node < nodes) {
+    const auto end = source[node + 1];
+    const auto first = destination[node], last = destination[node + 1];
+    for (auto p = source[node] + threadIdx.x % 32; p < end; p += 32) {
+      const std::int64_t edge = order[p];
+      active[edge] = edge < first || edge >= last;
     }
   }
 }
@@ -117,21 +109,22 @@ template <typename scalar_t,
           bool HasSpin,
           typename Accumulator = scalar_t>
 __global__ void edge_force_virial_kernel(
-    long node_count,
+    std::int64_t node_count,
     const scalar_t* __restrict__ edge_gradient,
     const scalar_t* __restrict__ edge_vec,
     const bool* __restrict__ edge_mask,
+    deepmd::graph::ForceEdges positional,
     const index_t* __restrict__ destination_order,
-    const long* __restrict__ destination_row_ptr,
+    const std::int64_t* __restrict__ destination_row_ptr,
     const index_t* __restrict__ source_order,
-    const long* __restrict__ source_row_ptr,
+    const std::int64_t* __restrict__ source_row_ptr,
     const scalar_t* __restrict__ edge_spin_gradient,
     Accumulator* __restrict__ force,
     Accumulator* __restrict__ node_virial,
     scalar_t* __restrict__ magnetic_force) {
   using namespace deepmd::canonical;
-  const long node =
-      static_cast<long>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / 32;
+  const std::int64_t node =
+      static_cast<std::int64_t>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / 32;
   if (node >= node_count) {
     return;
   }
@@ -141,12 +134,12 @@ __global__ void edge_force_virial_kernel(
   if (force) {
     const Row row{node, destination_row_ptr[node],
                   destination_row_ptr[node + 1]};
-    destination =
-        sum_row<Endpoint::Destination, Accumulator>(row, destination_order, in);
+    destination = sum_row<Endpoint::Destination, Accumulator>(
+        row, destination_order, in, positional);
   }
   const Row row{node, source_row_ptr[node], source_row_ptr[node + 1]};
-  const auto source =
-      sum_row<Endpoint::Source, Accumulator, HasSpin>(row, source_order, in);
+  const auto source = sum_row<Endpoint::Source, Accumulator, HasSpin>(
+      row, source_order, in, positional);
   if (threadIdx.x % 32 == 0) {
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
@@ -165,9 +158,10 @@ __global__ void edge_force_virial_kernel(
 }
 
 template <typename scalar_t, typename index_t>
-void launch_force_virial(long node_count,
+void launch_force_virial(std::int64_t node_count,
                          const torch::Tensor& edge_gradient,
                          const torch::Tensor& edge_vec,
+                         const torch::Tensor& edge_index,
                          const torch::Tensor& edge_mask,
                          const torch::Tensor& destination_order,
                          const torch::Tensor& destination_row_ptr,
@@ -181,16 +175,31 @@ void launch_force_virial(long node_count,
                          cudaStream_t stream) {
   const int node_blocks =
       static_cast<int>((node_count + kWarpsPerBlock - 1) / kWarpsPerBlock);
+  auto indices = edge_index;
+  if (!indices.defined()) {
+    indices = at::empty({edge_gradient.size(0)},
+                        edge_gradient.options().dtype(at::kBool));
+    compact_force_mask<<<node_blocks, kThreads, 0, stream>>>(
+        node_count, destination_row_ptr.const_data_ptr<std::int64_t>(),
+        source_row_ptr.const_data_ptr<std::int64_t>(),
+        source_order.const_data_ptr<index_t>(), indices.data_ptr<bool>());
+    FORCE_CHECK_LAUNCH("canonical_edge_force_virial positional mask");
+  }
+  const auto positional = deepmd::graph::force_edges(
+      indices, destination_row_ptr, destination_order);
   auto assemble = [&](auto spin_tag) {
     edge_force_virial_kernel<scalar_t, index_t, decltype(spin_tag)::value>
         <<<node_blocks, kThreads, 0, stream>>>(
             node_count, edge_gradient.data_ptr<scalar_t>(),
             edge_vec.data_ptr<scalar_t>(),
             edge_mask.defined() ? edge_mask.data_ptr<bool>() : nullptr,
-            destination_order.defined() ? destination_order.data_ptr<index_t>()
-                                        : nullptr,
-            destination_row_ptr.data_ptr<long>(),
-            source_order.data_ptr<index_t>(), source_row_ptr.data_ptr<long>(),
+            positional,
+            destination_order.defined() && destination_order.numel()
+                ? destination_order.data_ptr<index_t>()
+                : nullptr,
+            destination_row_ptr.data_ptr<std::int64_t>(),
+            source_order.data_ptr<index_t>(),
+            source_row_ptr.data_ptr<std::int64_t>(),
             has_spin ? edge_spin_gradient.data_ptr<scalar_t>() : nullptr,
             force.data_ptr<scalar_t>(), node_virial.data_ptr<scalar_t>(),
             has_spin ? magnetic_force.data_ptr<scalar_t>() : nullptr);
@@ -205,9 +214,10 @@ void launch_force_virial(long node_count,
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 assemble_force_virial(const char* op,
-                      long node_count,
+                      std::int64_t node_count,
                       const torch::Tensor& edge_gradient,
                       const torch::Tensor& edge_vec,
+                      const torch::Tensor& edge_index,
                       const torch::Tensor& edge_mask,
                       const torch::Tensor& destination_order,
                       const torch::Tensor& destination_row_ptr,
@@ -216,51 +226,30 @@ assemble_force_virial(const char* op,
                       const torch::Tensor& n_node_per_frame,
                       const torch::Tensor& edge_spin_gradient,
                       bool want_atom_virial) {
-  check_source_inputs(op, node_count, edge_gradient, edge_vec, source_order,
-                      source_row_ptr);
-  const auto device = edge_gradient.device();
-  check_tensor(op, "destination_row_ptr", destination_row_ptr, device,
-               torch::kInt64, {node_count + 1});
-  deepmd::graph::check_frame_counts(op, n_node_per_frame, device);
-  const bool has_spin =
-      deepmd::graph::check_spin_gradient(op, edge_gradient, edge_spin_gradient);
-
-  const c10::cuda::CUDAGuard guard(device);
-  const long frame_count = n_node_per_frame.size(0);
-  auto options = edge_gradient.options();
-  auto force = torch::empty({node_count, 3}, options);
-  auto atom_virial =
-      torch::empty({want_atom_virial ? node_count : 0, 3, 3}, options);
-  auto node_virial = want_atom_virial
-                         ? atom_virial
-                         : torch::empty({node_count, 3, 3}, options);
-  auto virial = torch::zeros({frame_count, 3, 3}, options);
-  auto magnetic_force = has_spin ? torch::empty({node_count, 3}, options)
-                                 : torch::empty({0}, options);
-  if (node_count == 0 || frame_count == 0) {
-    if (node_count) {
-      force.zero_();
-      atom_virial.zero_();
-      magnetic_force.zero_();
-    }
-    return {force, atom_virial, virial, magnetic_force};
+  TORCH_CHECK(edge_gradient.is_cuda(), op, ": expected CUDA tensors");
+  const c10::cuda::CUDAGuard guard(edge_gradient.device());
+  auto outputs = deepmd::graph::prepare_assembly(
+      op, node_count, edge_gradient, edge_vec, edge_index, edge_mask,
+      destination_order, destination_row_ptr, source_order, source_row_ptr,
+      n_node_per_frame, edge_spin_gradient, want_atom_virial);
+  if (node_count == 0 || !n_node_per_frame.numel()) {
+    return outputs.result();
   }
-
   auto frame_row_ptr = counts_to_offsets(n_node_per_frame);
   const auto stream = at::cuda::getCurrentCUDAStream();
   AT_DISPATCH_FLOATING_TYPES(
       edge_gradient.scalar_type(), "edge_force_virial", [&] {
         const auto launch = [&](auto index) {
           launch_force_virial<scalar_t, decltype(index)>(
-              node_count, edge_gradient, edge_vec, edge_mask, destination_order,
-              destination_row_ptr, source_order, source_row_ptr,
-              edge_spin_gradient, has_spin, force, node_virial, magnetic_force,
-              stream);
+              node_count, edge_gradient, edge_vec, edge_index, edge_mask,
+              destination_order, destination_row_ptr, source_order,
+              source_row_ptr, edge_spin_gradient, outputs.has_spin,
+              outputs.force, outputs.node_virial, outputs.magnetic, stream);
         };
         deepmd::graph::dispatch_edge_index(source_order.scalar_type(), launch);
       });
-  reduce_frame_virial(node_virial, frame_row_ptr, virial);
-  return {force, atom_virial, virial, magnetic_force};
+  reduce_frame_virial(outputs.node_virial, frame_row_ptr, outputs.virial);
+  return outputs.result();
 }
 
 }  // namespace
@@ -269,27 +258,28 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 build_graph_csr(torch::Tensor edge_index,
                 c10::SymInt node_count_symbol,
                 c10::SymInt valid_edge_count_symbol) {
-  const long node_count = node_count_symbol.expect_int();
-  const long valid_edge_count = valid_edge_count_symbol.expect_int();
+  const std::int64_t node_count = node_count_symbol.expect_int();
+  const std::int64_t valid_edge_count = valid_edge_count_symbol.expect_int();
   TORCH_CHECK(edge_index.is_cuda() && edge_index.is_contiguous() &&
                   edge_index.scalar_type() == torch::kInt64 &&
                   edge_index.dim() == 2 && edge_index.size(0) == 2,
               "build_graph_csr: edge_index must be contiguous CUDA int64 "
               "with shape (2, E)");
-  const long edge_count = edge_index.size(1);
+  const std::int64_t edge_count = edge_index.size(1);
   TORCH_CHECK(node_count > 0, "build_graph_csr: node_count must be positive");
   TORCH_CHECK(valid_edge_count >= 0 && valid_edge_count <= edge_count,
               "build_graph_csr: valid_edge_count must lie in [0, E]");
 
   const c10::cuda::CUDAGuard guard(edge_index.device());
   const auto stream = at::cuda::getCurrentCUDAStream();
-  const auto* source = edge_index.const_data_ptr<long>();
-  const int blocks = std::min((edge_count + kThreads - 1) / kThreads, 65535L);
+  const auto* source = edge_index.const_data_ptr<std::int64_t>();
+  const int blocks =
+      std::min((edge_count + kThreads - 1) / kThreads, std::int64_t{65535});
   auto counts = torch::zeros({2, node_count}, edge_index.options());
   if (valid_edge_count) {
     count_edges<<<blocks, kThreads, 0, stream>>>(
         valid_edge_count, node_count, source, source + edge_count,
-        reinterpret_cast<unsigned long long*>(counts.data_ptr<long>()));
+        reinterpret_cast<unsigned long long*>(counts.data_ptr<std::int64_t>()));
     FORCE_CHECK_LAUNCH("build_graph_csr endpoint counts");
   }
   auto source_row_ptr = counts_to_offsets(counts.select(0, 0));
@@ -300,8 +290,8 @@ build_graph_csr(torch::Tensor edge_index,
 
   if (blocks > 0) {
     build_source_order_kernel<<<blocks, kThreads, 0, stream>>>(
-        valid_edge_count, edge_count, source, cursor.data_ptr<long>(),
-        source_order.data_ptr<long>());
+        valid_edge_count, edge_count, source, cursor.data_ptr<std::int64_t>(),
+        source_order.data_ptr<std::int64_t>());
     FORCE_CHECK_LAUNCH("build_graph_csr source order");
   }
   return {destination_order, destination_row_ptr, source_order, source_row_ptr};
@@ -320,28 +310,11 @@ edge_force_virial(torch::Tensor edge_gradient,
                   torch::Tensor edge_spin_gradient,
                   c10::SymInt node_capacity,
                   bool want_atom_virial) {
-  constexpr auto op = "edge_force_virial";
-  const auto device = edge_gradient.device();
-  const long edges = edge_gradient.size(0);
-  // Only the metadata of edge_index is checked. The CSR rows determine
-  // the endpoints used in the reduction.
-  TORCH_CHECK(edge_index_type(edge_index.scalar_type()), op,
-              ": edge_index must be int32, uint32, or int64");
-  check_tensor(op, "edge_index", edge_index, device, edge_index.scalar_type(),
-               {2, edges});
-  check_tensor(op, "edge_mask", edge_mask, device, torch::kBool, {edges});
-  if (destination_order.dim() == 1 && destination_order.numel() == 0) {
-    // An empty permutation denotes destination-major storage, including
-    // empty views backed by a nonempty allocation.
-    destination_order = torch::Tensor{};
-  } else {
-    check_tensor(op, "destination_order", destination_order, device,
-                 source_order.scalar_type(), {edges});
-  }
-  return assemble_force_virial(
-      op, node_capacity.expect_int(), edge_gradient, edge_vec, edge_mask,
-      destination_order, destination_row_ptr, source_order, source_row_ptr,
-      n_node_per_frame, edge_spin_gradient, want_atom_virial);
+  return assemble_force_virial("edge_force_virial", node_capacity.expect_int(),
+                               edge_gradient, edge_vec, edge_index, edge_mask,
+                               destination_order, destination_row_ptr,
+                               source_order, source_row_ptr, n_node_per_frame,
+                               edge_spin_gradient, want_atom_virial);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
@@ -353,11 +326,13 @@ canonical_edge_force_virial(torch::Tensor edge_gradient,
                             torch::Tensor n_node_per_frame,
                             torch::Tensor edge_spin_gradient,
                             c10::SymInt node_capacity,
-                            bool want_atom_virial) {
+                            bool want_atom_virial,
+                            std::optional<torch::Tensor> source) {
   return assemble_force_virial(
       "canonical_edge_force_virial", node_capacity.expect_int(), edge_gradient,
-      edge_vec, {}, {}, destination_row_ptr, source_order, source_row_ptr,
-      n_node_per_frame, edge_spin_gradient, want_atom_virial);
+      edge_vec, deepmd::graph::compact_source(source, edge_gradient), {}, {},
+      destination_row_ptr, source_order, source_row_ptr, n_node_per_frame,
+      edge_spin_gradient, want_atom_virial);
 }
 
 void canonical_source_virial(const torch::Tensor& edge_gradient,
@@ -366,7 +341,7 @@ void canonical_source_virial(const torch::Tensor& edge_gradient,
                              const torch::Tensor& source_order,
                              torch::Tensor& atom_virial) {
   constexpr auto op = "canonical_source_virial";
-  const long node_count = atom_virial.size(0);
+  const std::int64_t node_count = atom_virial.size(0);
   check_source_inputs(op, node_count, edge_gradient, edge_vec, source_order,
                       source_row_ptr);
   TORCH_CHECK(edge_gradient.scalar_type() == torch::kFloat32 &&
@@ -386,12 +361,13 @@ void canonical_source_virial(const torch::Tensor& edge_gradient,
       static_cast<int>((node_count + kWarpsPerBlock - 1) / kWarpsPerBlock);
   AT_DISPATCH_FLOATING_TYPES(
       atom_virial.scalar_type(), "canonical_source_virial", [&] {
-        edge_force_virial_kernel<float, long, false, scalar_t>
+        edge_force_virial_kernel<float, std::int64_t, false, scalar_t>
             <<<node_blocks, kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
                 node_count, edge_gradient.data_ptr<float>(),
-                edge_vec.data_ptr<float>(), nullptr, nullptr, nullptr,
-                source_order.data_ptr<long>(), source_row_ptr.data_ptr<long>(),
-                nullptr, nullptr, atom_virial.data_ptr<scalar_t>(), nullptr);
+                edge_vec.data_ptr<float>(), nullptr, {}, nullptr, nullptr,
+                source_order.data_ptr<std::int64_t>(),
+                source_row_ptr.data_ptr<std::int64_t>(), nullptr, nullptr,
+                atom_virial.data_ptr<scalar_t>(), nullptr);
       });
   FORCE_CHECK_LAUNCH("canonical_source_virial");
 }

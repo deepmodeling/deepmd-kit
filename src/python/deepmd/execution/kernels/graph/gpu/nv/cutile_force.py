@@ -49,6 +49,7 @@ if CUTILE_AVAILABLE:
     def _force_segment(
         grad,
         edge_vec,
+        other,
         order,
         row_ptr,
         force,
@@ -89,7 +90,11 @@ if CUTILE_AVAILABLE:
                     )
                     * keep
                 )
-                acc_force = acc_force + ct.sum(g.astype(ct.float64), axis=0)
+                endpoint = ct.gather(other, entry, check_bounds=False)
+                positional = ct.where(
+                    (endpoint != base + index).reshape((BE, 1)), g, 0.0
+                )
+                acc_force = acc_force + ct.sum(positional.astype(ct.float64), axis=0)
                 if source:
                     v = (
                         ct.load_advanced_indexing(
@@ -117,6 +122,7 @@ if CUTILE_AVAILABLE:
 def _launch_forward(
     grad: Tensor,
     edge_vec: Tensor,
+    edge_index: Tensor,
     dst_order: Tensor,
     dst_row_ptr: Tensor,
     src_order: Tensor,
@@ -147,6 +153,7 @@ def _launch_forward(
             (
                 grad_pad,
                 vec_pad,
+                edge_index[source].contiguous(),
                 order.to(torch.int32),
                 row_ptr.to(torch.int32),
                 force,
@@ -167,6 +174,7 @@ def _launch_forward(
 def edge_force_assembly(
     grad: Tensor,
     edge_vec: Tensor,
+    edge_index: Tensor,
     dst_order: Tensor,
     dst_row_ptr: Tensor,
     src_order: Tensor,
@@ -180,6 +188,8 @@ def edge_force_assembly(
         Per-edge energy gradient with respect to the displacement, ``(E, 3)``.
     edge_vec : Tensor
         Per-edge displacement, ``(E, 3)``.
+    edge_index : Tensor
+        Source and destination indices with shape (2, E).
     dst_order, dst_row_ptr : Tensor
         Destination-sorted edge order and its CSR offsets over extended atoms.
         An empty order denotes destination-major edge storage.
@@ -194,6 +204,7 @@ def edge_force_assembly(
     return _launch_forward(
         grad.contiguous(),
         edge_vec.contiguous(),
+        edge_index,
         dst_order,
         dst_row_ptr,
         src_order,
@@ -202,6 +213,6 @@ def edge_force_assembly(
 
 
 @edge_force_assembly.register_fake
-def _(grad, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr):
+def _(grad, edge_vec, edge_index, dst_order, dst_row_ptr, src_order, src_row_ptr):
     n_ext = dst_row_ptr.shape[0] - 1
     return grad.new_empty((n_ext, 3)), grad.new_empty((n_ext, 9))

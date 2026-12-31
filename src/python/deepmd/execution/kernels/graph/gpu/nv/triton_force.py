@@ -48,6 +48,7 @@ except ImportError:  # pragma: no cover - exercised only without triton
 def _force_assembly_reference(
     g: Tensor,
     edge_vec: Tensor,
+    edge_index: Tensor,
     dst_order: Tensor,
     dst_row_ptr: Tensor,
     src_order: Tensor,
@@ -59,16 +60,17 @@ def _force_assembly_reference(
     dst = torch.repeat_interleave(ar, dst_row_ptr[1:] - dst_row_ptr[:-1])
     src = torch.repeat_interleave(ar, src_row_ptr[1:] - src_row_ptr[:-1])
     # The CSR rows may exclude a suffix of padded edge slots.
+    position = torch.where((edge_index[0] != edge_index[1])[:, None], g, 0.0)
     g_dst = (
-        g[: dst.shape[0]]
+        position[: dst.shape[0]]
         if dst_order.numel() == 0
-        else g.index_select(0, dst_order[: dst.shape[0]])
+        else position.index_select(0, dst_order[: dst.shape[0]])
     )
     src_order = src_order[: src.shape[0]]
     g_src = g.index_select(0, src_order)
     force = g.new_zeros((n_ext, 3))
     force.index_add_(0, dst, g_dst)
-    force.index_add_(0, src, -g_src)
+    force.index_add_(0, src, -position.index_select(0, src_order))
     w_src = -torch.einsum(
         "ek,ej->ekj", g_src, edge_vec.index_select(0, src_order)
     ).reshape(-1, 9)
@@ -86,6 +88,7 @@ if FORCE_ASSEMBLY_TRITON_AVAILABLE:
     def _force_segment_kernel(
         g_ptr,  # (E, 3) per-edge energy gradient
         ev_ptr,  # (E, 3) per-edge displacement
+        other_ptr,  # (E,) opposite endpoint in edge order
         order_ptr,  # (E,) edge ids sorted by the segment key
         row_ptr_ptr,  # (N_ext + 1,) CSR offsets into ``order``
         f_ptr,  # (N_ext, 3)
@@ -114,7 +117,7 @@ if FORCE_ASSEMBLY_TRITON_AVAILABLE:
         for i in range(beg, end):
             e = i if IDENTITY_ORDER else tl.load(order_ptr + i).to(tl.int64)
             g_vec = tl.load(g_ptr + e * 3 + kf, mask=f_mask, other=0.0).to(tl.float64)
-            acc_f += g_vec
+            acc_f += tl.where(tl.load(other_ptr + e) != node, g_vec, 0.0)
             if SOURCE:
                 v_j = tl.load(ev_ptr + e * 3 + kw % 4, mask=(kw % 4) < 3, other=0.0).to(
                     tl.float64
@@ -153,6 +156,7 @@ def _use_triton(tensor: Tensor) -> bool:
 def edge_force_assembly(
     g: Tensor,
     edge_vec: Tensor,
+    edge_index: Tensor,
     dst_order: Tensor,
     dst_row_ptr: Tensor,
     src_order: Tensor,
@@ -166,6 +170,8 @@ def edge_force_assembly(
         Per-edge energy gradient ``dE / d(edge_vec)`` with shape (E, 3).
     edge_vec : Tensor
         Per-edge displacement vectors with shape (E, 3).
+    edge_index : Tensor
+        Source and destination indices with shape (2, E).
     dst_order, src_order : Tensor
         Edge ids sorted by destination / source extended index. An empty
         ``dst_order`` denotes destination-major edge storage.
@@ -183,7 +189,7 @@ def edge_force_assembly(
     """
     if not _use_triton(g):
         return _force_assembly_reference(
-            g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr
+            g, edge_vec, edge_index, dst_order, dst_row_ptr, src_order, src_row_ptr
         )
     n_ext = dst_row_ptr.shape[0] - 1
     g, edge_vec = g.contiguous(), edge_vec.contiguous()
@@ -196,6 +202,7 @@ def edge_force_assembly(
         wrap_triton(_force_segment_kernel)[(n_ext,)](
             g,
             edge_vec,
+            edge_index[int(source)].contiguous(),
             order.contiguous(),
             row_ptr.contiguous(),
             force,
@@ -209,6 +216,6 @@ def edge_force_assembly(
 
 
 @edge_force_assembly.register_fake
-def _(g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr):
+def _(g, edge_vec, edge_index, dst_order, dst_row_ptr, src_order, src_row_ptr):
     n_ext = dst_row_ptr.shape[0] - 1
     return g.new_empty((n_ext, 3)), g.new_empty((n_ext, 9))

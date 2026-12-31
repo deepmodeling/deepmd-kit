@@ -5,6 +5,8 @@
 
 #include <cstdint>
 
+#include "graph/tensor.h"
+
 namespace deepmd::canonical {
 
 struct Row {
@@ -35,11 +37,14 @@ struct RowSum {
   __device__ __forceinline__ void add(EdgeValues<Gradient, Vector> in,
                                       std::int64_t edge,
                                       std::int64_t physical,
-                                      bool with_virial) {
+                                      bool with_virial,
+                                      bool positional = true) {
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
       const T gradient = in.gradient[3 * edge + j];
-      force[j] += gradient;
+      if (positional) {
+        force[j] += gradient;
+      }
       if constexpr (Side == Endpoint::Source) {
         if (with_virial) {
 #pragma unroll
@@ -86,15 +91,21 @@ template <Endpoint Side,
           class Order,
           class Gradient,
           class Vector>
-__device__ __forceinline__ RowSum<T> sum_row(Row row,
-                                             const Order* order,
-                                             EdgeValues<Gradient, Vector> in) {
+__device__ __forceinline__ RowSum<T> sum_row(
+    Row row,
+    const Order* order,
+    EdgeValues<Gradient, Vector> in,
+    deepmd::graph::ForceEdges positional) {
   RowSum<T> sum;
   for (auto pos = row.first + threadIdx.x % 32; pos < row.end; pos += 32) {
     const std::int64_t edge =
         (Side == Endpoint::Source || order) ? order[pos] : pos;
     if (!in.mask || in.mask[edge]) {
-      sum.template add<Side, Spin>(in, edge, edge, true);
+      const bool contributes =
+          positional.data &&
+          (Side == Endpoint::Source ? positional.outgoing(row.node, edge)
+                                    : positional.incoming(row.node, edge));
+      sum.template add<Side, Spin>(in, edge, edge, true, contributes);
     }
   }
   sum.template reduce<Side, Spin>();
