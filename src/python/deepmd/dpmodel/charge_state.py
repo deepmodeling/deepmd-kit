@@ -45,35 +45,22 @@ CHARGE_STATE_TABLE_RANGES = (CHARGE_RANGE, MULTIPLICITY_RANGE)
 CHARGE_STATE_WIDTH = len(CHARGE_STATE_FIELDS)
 
 
-def _check_states(states: np.ndarray) -> None:
-    """Check the integer indices and ranges of both embedding tables.
-
-    Each column is checked across the batch. Non-finite values fail the
-    integer check before the range check formats the invalid index.
-
-    Parameters
-    ----------
-    states : np.ndarray
-        Charge states with shape (n, CHARGE_STATE_WIDTH).
-
-    Raises
-    ------
-    ValueError
-        If any value is not an integer inside its table's row range.
-    """
-    integral = np.isfinite(states) & (states == np.floor(states))
-    for column, (name, (low, high)) in enumerate(
-        zip(CHARGE_STATE_FIELDS, CHARGE_STATE_TABLE_RANGES, strict=True)
+def charge_state_values(charge_spin: Any) -> np.ndarray:
+    """Keep boolean and complex conditions distinguishable before conversion."""
+    raw = (
+        charge_spin
+        if isinstance(charge_spin, np.ndarray)
+        else np.asarray(charge_spin, dtype=object)
+    )
+    if raw.dtype.kind in "bc" or (
+        raw.dtype.kind == "O"
+        and any(
+            isinstance(v, (bool, np.bool_, complex, np.complexfloating))
+            for v in raw.flat
+        )
     ):
-        values = states[:, column]
-        offending = values[~integral[:, column]]
-        if offending.size:
-            raise ValueError(f"The {name} must be an integer, got {offending[0]}")
-        outside = values[(values < low) | (values >= high)]
-        if outside.size:
-            raise ValueError(
-                f"The {name} must lie in [{low}, {high}), got {outside[0]:.0f}"
-            )
+        raise ValueError("Charge and multiplicity must be real integers.")
+    return np.asarray(raw, dtype=np.float64)
 
 
 def validate_charge_state(charge_spin: Any) -> list[float]:
@@ -95,18 +82,11 @@ def validate_charge_state(charge_spin: Any) -> list[float]:
         If the pair does not hold exactly two integral values within the
         representable ranges.
     """
-    raw = np.asarray(charge_spin, dtype=object)
-    if any(isinstance(v, (bool, np.bool_)) for v in raw.flat):
+    states = validate_charge_states(charge_spin)
+    if states.shape[0] != 1:
         raise ValueError(
-            f"Charge and multiplicity must be integers, got {charge_spin!r}."
+            f"Expected one [charge, multiplicity] pair, got {states.size} values."
         )
-    values = np.asarray(raw, dtype=np.float64)
-    if values.size != CHARGE_STATE_WIDTH:
-        raise ValueError(
-            f"Expected one [charge, multiplicity] pair, got {values.size} values."
-        )
-    states = values.reshape(1, CHARGE_STATE_WIDTH)
-    _check_states(states)
     return states[0].tolist()
 
 
@@ -130,14 +110,26 @@ def validate_charge_states(charge_spin: Any) -> np.ndarray:
         If the batch is empty or incomplete, or any charge or multiplicity
         is not an integer within its table's range.
     """
-    values = np.asarray(charge_spin, dtype=np.float64)
+    values = charge_state_values(charge_spin)
     if values.size == 0 or values.size % CHARGE_STATE_WIDTH:
         raise ValueError(
             "Expected one or more complete [charge, multiplicity] pairs, "
             f"got {values.size} values."
         )
     states = values.reshape(-1, CHARGE_STATE_WIDTH)
-    _check_states(states)
+    integral = np.isfinite(states) & (states == np.floor(states))
+    for column, (name, (low, high)) in enumerate(
+        zip(CHARGE_STATE_FIELDS, CHARGE_STATE_TABLE_RANGES, strict=True)
+    ):
+        values = states[:, column]
+        offending = values[~integral[:, column]]
+        if offending.size:
+            raise ValueError(f"The {name} must be an integer, got {offending[0]}")
+        outside = values[(values < low) | (values >= high)]
+        if outside.size:
+            raise ValueError(
+                f"The {name} must lie in [{low}, {high}), got {outside[0]:.0f}"
+            )
     return states
 
 

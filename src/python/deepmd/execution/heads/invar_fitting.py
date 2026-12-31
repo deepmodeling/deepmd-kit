@@ -5,6 +5,9 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.fitting.general_fitting import (
+    resolve_default_fparam,
+)
 from deepmd.dpmodel.fitting.invar_fitting import InvarFitting as InvarFittingDP
 from deepmd.dpmodel.sharing import (
     merge_statistic,
@@ -39,6 +42,16 @@ class FittingModule(Module):
     _atom_exclude_mask_cls = AtomExcludeMask
     router_cls = ConditionRouter
     parameter_roles = expert_parameter_roles
+
+    def _load_from_state_dict(
+        self, state_dict: dict, prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        """Bind the host default once when restoring the fitting buffer."""
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        if prefix + "default_fparam_tensor" in state_dict:
+            self.default_fparam = resolve_default_fparam(
+                self.default_fparam, self.default_fparam_tensor
+            )
 
 
 class InvariantFittingModule(FittingModule):

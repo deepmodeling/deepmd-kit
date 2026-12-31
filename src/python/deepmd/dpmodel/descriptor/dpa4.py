@@ -63,7 +63,6 @@ from deepmd.dpmodel.neighbor.short_range import (
     drop_retired_descriptor_options,
 )
 from deepmd.dpmodel.nn.expert_route import (
-    NO_STATE_ROUTER,
     ExpertComponent,
     UnitRoute,
 )
@@ -159,7 +158,6 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.nn.expert_route import (
         ExpertCondition,
-        ExpertScenario,
     )
 
 
@@ -2137,42 +2135,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         return self.charge_spin_embedding(
             xp.astype(charge_spin, get_xp_precision(xp, self.compute_precision))
         )
-
-    def _scenario_charge_spin(self, scenario: ExpertScenario) -> list[float] | None:
-        """
-        Charge/spin state at which the router is merged.
-
-        Returns
-        -------
-        list[float] or None
-            The state of the scenario, or the default state of the
-            descriptor; None for a router that reads none.
-
-        Raises
-        ------
-        ValueError
-            If the scenario gives a state that no router reads, or lacks one
-            without a default.
-        """
-        if not self.router_reads_state():
-            if scenario.charge_spin is not None:
-                raise ValueError(NO_STATE_ROUTER)
-            return None
-        state = (
-            self.default_chg_spin
-            if scenario.charge_spin is None
-            else scenario.charge_spin
-        )
-        if state is None:
-            raise ValueError(
-                "Provide charge_spin as [charge, multiplicity] or set default_chg_spin."
-            )
-        return validate_charge_state(state)
-
-    def _finish_merge(self, charge_spin: list[float] | None) -> None:
-        """Take the charge/spin state of the merge as the default state."""
-        if charge_spin is not None:
-            self.default_chg_spin = [float(value) for value in charge_spin]
 
     def get_default_chg_spin(self) -> list[float] | None:
         """Return default charge/spin conditions."""

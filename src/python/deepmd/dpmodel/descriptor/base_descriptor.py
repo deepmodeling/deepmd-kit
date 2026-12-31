@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import copy
 import dataclasses
 from abc import (
     abstractmethod,
@@ -11,6 +12,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
+    Self,
 )
 
 import array_api_compat
@@ -48,6 +50,9 @@ from deepmd.dpmodel.precision import (
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.update_sel import (
         UpdateSel,
+    )
+    from deepmd.dpmodel.nn.expert_route import (
+        ExpertScenario,
     )
 
 
@@ -116,6 +121,14 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
     def get_default_chg_spin(self) -> Any:
         """Returns the default charge_spin value, or None."""
         return None
+
+    def merge_experts(self, scenario: "ExpertScenario") -> Self:
+        """Bind the frame default independently of any routing or reference state."""
+        if scenario.charge_spin is None or not self.get_dim_chg_spin():
+            return self
+        result = copy.copy(self)
+        result.default_chg_spin = scenario.charge_spin.copy()
+        return result
 
     def has_chg_spin_ebd(self) -> bool:
         """Whether the model includes charge and multiplicity conditioning.

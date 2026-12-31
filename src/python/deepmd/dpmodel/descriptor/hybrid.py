@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import dataclasses
 import math
 from collections.abc import (
     Callable,
@@ -48,9 +47,6 @@ from deepmd.dpmodel.neighbor.graph.selection import (
 )
 from deepmd.dpmodel.neighbor.nlist import (
     nlist_distinguish_types,
-)
-from deepmd.dpmodel.nn.expert_route import (
-    NO_STATE_ROUTER,
 )
 from deepmd.dpmodel.precision import (
     get_xp_precision,
@@ -329,18 +325,9 @@ class DescrptHybrid(BaseDescriptor):
 
     def merge_experts(self, scenario: "ExpertScenario") -> Self:
         """Fold experts in each constituent descriptor for one scenario."""
-        if not self.has_experts():
-            return self
-        if scenario.charge_spin is not None and not self.router_reads_state():
-            raise ValueError(NO_STATE_ROUTER)
-        merged = [
-            child.merge_experts(
-                scenario
-                if scenario.charge_spin is None or child.router_reads_state()
-                else dataclasses.replace(scenario, charge_spin=None)
-            )
-            for child in self.descrpt_list
-        ]
+        if scenario.charge_spin is None and self.router_reads_state():
+            scenario = scenario.with_frame_state(self)
+        merged = [child.merge_experts(scenario) for child in self.descrpt_list]
         result = type(self)(list=merged)
         result._child_cutoffs = self._child_cutoffs
         return result

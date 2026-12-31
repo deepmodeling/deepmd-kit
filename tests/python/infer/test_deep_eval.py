@@ -526,10 +526,15 @@ def test_bounded_conditioned_inference(tmp_path: Path) -> None:
         ds.get_dim_out(),
         mixed_types=ds.mixed_types(),
         numb_fparam=1,
-        default_fparam=[0.5],
+        default_fparam=[1.0],
         numb_aparam=2,
         seed=GLOBAL_SEED,
     )
+    # The loaded state can supply a different default from the construction input.
+    state = fitting.state_dict()
+    state["default_fparam_tensor"] = fitting.default_fparam_tensor.new_full((1,), 0.5)
+    fitting.load_state_dict(state)
+    assert fitting.get_default_fparam() == [0.5]
     model = EnergyModel(ds, fitting, type_map=["foo", "bar"]).double().eval()
     coords, cells, types = _five_atoms()
     ap = np.random.default_rng(GLOBAL_SEED).random(10)

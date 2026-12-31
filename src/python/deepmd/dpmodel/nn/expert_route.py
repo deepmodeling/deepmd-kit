@@ -61,6 +61,9 @@ from deepmd.dpmodel.binding import (
     parameter_list,
     set_parameter,
 )
+from deepmd.dpmodel.charge_state import (
+    validate_charge_state,
+)
 from deepmd.dpmodel.nn.expert_linear import (
     ChunkWeights,
     ExpertWeights,
@@ -108,9 +111,6 @@ STATE_ROW_CHUNK = 32
 STATIC_GROUPS = 16
 # Value of ``ExpertScenario.elements`` that keeps every element increment.
 ALL_ELEMENTS = "all"
-NO_STATE_ROUTER = (
-    "No descriptor router uses charge or spin multiplicity. Omit the charge/spin state."
-)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -248,6 +248,23 @@ class ExpertScenario:
 
     charge_spin: list[float] | None = None
     elements: tuple[str, ...] | str = ()
+
+    def __post_init__(self) -> None:
+        if self.charge_spin is not None:
+            object.__setattr__(
+                self, "charge_spin", validate_charge_state(self.charge_spin)
+            )
+
+    def with_frame_state(self, model: Any) -> ExpertScenario:
+        """Resolve one common state for all consumers of a frame."""
+        if self.charge_spin is not None:
+            return self
+        default = model.get_default_chg_spin()
+        if default is None:
+            raise ValueError(
+                "Provide charge_spin as [charge, multiplicity] or set default_chg_spin."
+            )
+        return dataclasses.replace(self, charge_spin=default)
 
 
 def merged_elements(
@@ -804,8 +821,7 @@ class ExpertComponent:
     option with :meth:`_init_moe`, names its units in :meth:`_expert_units`,
     and builds the task and the router with :meth:`_init_task_and_router`. A
     component whose router reads the charge/spin state of the frames defines
-    :meth:`router_reads_state`, :meth:`_state_embedding` and
-    :meth:`_scenario_charge_spin`.
+    :meth:`router_reads_state` and :meth:`_state_embedding`.
     """
 
     router_cls = ConditionRouter
@@ -1012,17 +1028,6 @@ class ExpertComponent:
         """
         raise NotImplementedError
 
-    def _scenario_charge_spin(self, scenario: ExpertScenario) -> list[float] | None:
-        """
-        Charge/spin state at which the router is merged.
-
-        Returns
-        -------
-        list[float] or None
-            The state of the scenario; None for a router that reads none.
-        """
-        return None
-
     # === Forward ===
 
     def _expert_route(
@@ -1141,21 +1146,21 @@ class ExpertComponent:
         Returns
         -------
         Any
-            The merged component; this component itself without MoE.
+            The component with the selected state and merged weights.
 
         Raises
         ------
         ValueError
-            If the charge/spin state of the scenario cannot be merged (see
-            :meth:`_scenario_charge_spin`), or its elements cannot be kept or
-            dropped (see :func:`merged_elements`).
+            If the scenario's elements cannot be kept or dropped.
         """
+        if self.router_reads_state():
+            scenario = scenario.with_frame_state(self)
+        component = super().merge_experts(scenario)
         if self.moe is None:
-            return self
+            return component
         kept, keep = merged_elements(scenario, self.moe, self.type_map)
 
         # === Step 1. Coefficients of every element slot in the scenario ===
-        charge_spin = self._scenario_charge_spin(scenario)
         coeff = None
         if self.expert_router is not None:
             n_slots = 1 + self.n_elements
@@ -1164,14 +1169,14 @@ class ExpertComponent:
                     to_numpy_array(self.adam_task_embedding),
                     np.zeros((n_slots,), dtype=np.int64),
                     np.arange(n_slots, dtype=np.int64),
-                    None
-                    if charge_spin is None
-                    else self._state_embedding(np.asarray([charge_spin])),
+                    self._state_embedding(np.asarray([scenario.charge_spin]))
+                    if self.router_reads_state()
+                    else None,
                 )
             )  # (n_slots, n_units, n_experts)
 
         # === Step 2. Merge the maps of every unit ===
-        merged = copy.deepcopy(self)
+        merged = copy.deepcopy(component)
         maps, spans = self._unit_maps()
         task = pair_task_increments(maps, self.task_weight, self.task_bias)
         for index, (unit, span) in enumerate(
@@ -1186,18 +1191,11 @@ class ExpertComponent:
         # === Step 3. Rebuild the component of the merged configuration ===
         merged.moe = merged_moe(self.moe, kept)
         merged._reset_task_and_router()
-        merged._finish_merge(charge_spin)
+        merged._finish_merge()
         return type(self).deserialize(merged.serialize())
 
-    def _finish_merge(self, charge_spin: list[float] | None) -> None:
-        """
-        Complete the state of a merged component before it is rebuilt.
-
-        Parameters
-        ----------
-        charge_spin
-            The charge/spin state at which the router was merged, or None.
-        """
+    def _finish_merge(self) -> None:
+        """Complete the state of a merged component before reconstruction."""
 
     # === Serialization ===
 

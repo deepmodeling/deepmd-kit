@@ -32,6 +32,8 @@ pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 UNADDRESSABLE_STATES = (
     ([], "complete"),
     ([1.0], "complete"),
+    ([True, 2], "integers"),
+    (np.array([[1 + 2j, 2]]), "integers"),
     ([[np.nan, 1.0]], "charge must be an integer"),
     ([[0.0, np.inf]], "multiplicity must be an integer"),
     ([[0.5, 1.0]], "charge must be an integer"),

@@ -22,6 +22,7 @@ from deepmd.data.stat_file import (
 from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
+    xp_asarray_nodetach,
 )
 from deepmd.dpmodel.binding import (
     set_buffer,
@@ -62,6 +63,19 @@ from deepmd.dpmodel.stats import (
 from .base_fitting import (
     BaseFitting,
 )
+
+
+def resolve_default_fparam(
+    configured: list[float] | None, stored: Array | None
+) -> list[float] | None:
+    """Retain the configured precision when it reproduces the stored values."""
+    if stored is not None:
+        values = to_numpy_array(stored)
+        if configured is None or not np.array_equal(
+            values, np.asarray(configured, dtype=values.dtype)
+        ):
+            return values.tolist()
+    return None if configured is None else list(configured)
 
 
 def fitting_input_width(
@@ -371,7 +385,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             trainable=all(self.trainable),
         )
 
-    def _finish_merge(self, charge_spin: list[float] | None) -> None:
+    def _finish_merge(self) -> None:
         """Hold plain fitting networks after a merge that keeps no element."""
         if self.moe is None and issubclass(self.nets.network_type, ExpertFittingNet):
             self.nets.network_type = self.nets.NETWORK_TYPE_MAP["fitting_network"]
@@ -597,7 +611,11 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         return self.default_fparam is not None
 
     def get_default_fparam(self) -> list[float] | None:
-        """Get the default frame parameters."""
+        """Read portable defaults or the host values bound at weight loading."""
+        if isinstance(self.default_fparam_tensor, np.ndarray):
+            return resolve_default_fparam(
+                self.default_fparam, self.default_fparam_tensor
+            )
         return None if self.default_fparam is None else self.default_fparam.copy()
 
     def get_sel_type(self) -> list[int]:
@@ -684,7 +702,9 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             "numb_fparam": self.numb_fparam,
             "numb_aparam": self.numb_aparam,
             "dim_case_embd": self.dim_case_embd,
-            "default_fparam": self.get_default_fparam(),
+            "default_fparam": resolve_default_fparam(
+                self.default_fparam, self.default_fparam_tensor
+            ),
             "rcond": self.rcond,
             "activation_function": self.activation_function,
             "precision": self.precision,
@@ -711,16 +731,9 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         data.pop("@class")
         data.pop("type")
         variables = data.pop("@variables").copy()
-        # Some records carry a materialized default alongside its configuration.
-        # Preserve the values used by the network if the two disagree.
-        default = variables.pop("default_fparam_tensor", None)
-        if default is not None:
-            values = to_numpy_array(default)
-            configured = data.get("default_fparam")
-            if configured is None or not np.array_equal(
-                values, np.asarray(configured, dtype=values.dtype)
-            ):
-                data["default_fparam"] = values.tolist()
+        data["default_fparam"] = resolve_default_fparam(
+            data.get("default_fparam"), variables.pop("default_fparam_tensor", None)
+        )
         data["network_records"] = data.pop("nets")
         obj = cls(**data)
         variables = obj._load_task_and_router(variables)
@@ -777,54 +790,53 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             atom, normalized and concatenated, with shape (nf, nloc, ncond);
             None when the descriptor alone is the fitting input.
         """
+        if self.uniform_conditioning() and not (
+            include_case_embedding and self.dim_case_embd
+        ):
+            return None
         xp = array_api_compat.array_namespace(descriptor)
         nf, nloc, _ = descriptor.shape
         device = array_api_compat.device(descriptor)
-        # A portable fitting can hold NumPy statistics even when evaluated
-        # in another array namespace. Convert before applying normalization.
+        dtype = get_xp_precision(xp, self.precision)
+
+        def normalize(
+            values: Array, avg: Array, inv_std: Array, shape: tuple[int, ...]
+        ) -> Array:
+            # Conditions can be integers, and a portable head can hold NumPy
+            # statistics while the descriptor belongs to a different backend.
+            values = xp_asarray_nodetach(xp, values, dtype=dtype, device=device)
+            mean = xp.asarray(avg, dtype=dtype, device=device)
+            scale = xp.asarray(inv_std, dtype=dtype, device=device)
+            return (xp.reshape(values, shape) - mean) * scale
+
         columns = []
         if self.numb_fparam > 0:
+            frames = nf
             if fparam is None:
-                assert self.default_fparam_tensor is not None
-                default_fparam = xp.asarray(
-                    self.default_fparam_tensor, dtype=descriptor.dtype, device=device
-                )
-                fparam = xp.tile(
-                    xp.reshape(default_fparam, (1, self.numb_fparam)), (nf, 1)
-                )
-            try:
-                fparam = xp.reshape(fparam, (nf, 1, self.numb_fparam))
-            except (ValueError, RuntimeError) as e:
-                raise ValueError(
-                    f"input fparam: cannot reshape {fparam.shape} "
-                    f"into ({nf}, {self.numb_fparam})."
-                ) from e
-            fparam_device = array_api_compat.device(fparam)
-            fparam_avg = xp.asarray(
-                self.fparam_avg, dtype=fparam.dtype, device=fparam_device
+                fparam = self.default_fparam_tensor
+                if fparam is None:
+                    raise ValueError(
+                        "Missing fparam and no default_fparam is configured."
+                    )
+                frames = 1
+            rows = normalize(
+                fparam,
+                self.fparam_avg,
+                self.fparam_inv_std,
+                (frames, 1, self.numb_fparam),
             )
-            fparam_inv_std = xp.asarray(
-                self.fparam_inv_std, dtype=fparam.dtype, device=fparam_device
-            )
-            fparam = (fparam - fparam_avg) * fparam_inv_std
-            columns.append(xp.broadcast_to(fparam, (nf, nloc, self.numb_fparam)))
+            columns.append(xp.broadcast_to(rows, (nf, nloc, self.numb_fparam)))
         if self.numb_aparam > 0 and not self.use_aparam_as_mask:
-            assert aparam is not None, "aparam should not be None"
-            try:
-                aparam = xp.reshape(aparam, (nf, nloc, self.numb_aparam))
-            except (ValueError, RuntimeError) as e:
-                raise ValueError(
-                    f"input aparam: cannot reshape {aparam.shape} "
-                    f"into ({nf}, {nloc}, {self.numb_aparam})."
-                ) from e
-            aparam_device = array_api_compat.device(aparam)
-            aparam_avg = xp.asarray(
-                self.aparam_avg, dtype=aparam.dtype, device=aparam_device
+            if aparam is None:
+                raise ValueError("Missing aparam for the conditioned fitting network.")
+            columns.append(
+                normalize(
+                    aparam,
+                    self.aparam_avg,
+                    self.aparam_inv_std,
+                    (nf, nloc, self.numb_aparam),
+                )
             )
-            aparam_inv_std = xp.asarray(
-                self.aparam_inv_std, dtype=aparam.dtype, device=aparam_device
-            )
-            columns.append((aparam - aparam_avg) * aparam_inv_std)
         if include_case_embedding and self.dim_case_embd > 0:
             assert self.case_embd is not None
             case_embd = xp.asarray(
@@ -1325,17 +1337,16 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         # with the same network inputs, including the isolated-atom reference.
         dtype = get_xp_precision(xp, self.precision)
         descriptor = xp.astype(descriptor, dtype, copy=False)
-        if fparam is not None:
-            fparam = xp.astype(fparam, dtype, copy=False)
-        if aparam is not None:
-            aparam = xp.astype(aparam, dtype, copy=False)
-            if node_mask is not None and self.aparam_avg is not None:
-                # Mask before normalization. A zero placeholder can overflow
-                # in FP16 and contaminate weight gradients even at zero loss.
-                mean = xp.asarray(
-                    self.aparam_avg, dtype=dtype, device=array_api_compat.device(aparam)
-                )
-                aparam = xp.where(node_mask[:, None], aparam, mean)
+        if aparam is not None and node_mask is not None and self.aparam_avg is not None:
+            # Mask before normalization. A zero placeholder can overflow
+            # in FP16 and contaminate weight gradients even at zero loss.
+            device = array_api_compat.device(descriptor)
+            mean = xp.asarray(self.aparam_avg, dtype=dtype, device=device)
+            aparam = xp.where(
+                node_mask[:, None],
+                xp_asarray_nodetach(xp, aparam, dtype=dtype, device=device),
+                mean,
+            )
         kwargs: dict[str, Any] = {}
         if vacuum_descriptor is not None:
             kwargs["vacuum_descriptor"] = xp.astype(

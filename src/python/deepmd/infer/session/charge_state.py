@@ -14,14 +14,14 @@ from typing import (
     Any,
 )
 
-import numpy as np
-
 from deepmd.dpmodel.charge_state import (
     CHARGE_STATE_WIDTH,
+    charge_state_values,
     validate_charge_states,
 )
 
 if TYPE_CHECKING:
+    import numpy as np
     import torch
     from torch._inductor.package import (
         AOTICompiledModel,
@@ -161,7 +161,7 @@ class ChargeStateFold:
         if charge_spin is None:
             return self._default
         if self._applied is not None:
-            charge_spin = np.asarray(charge_spin, dtype=np.float64)
+            charge_spin = charge_state_values(charge_spin)
             if (
                 charge_spin.size == self.width
                 and tuple(charge_spin.reshape(-1).tolist()) == self._applied

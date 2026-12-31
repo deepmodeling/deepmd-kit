@@ -239,6 +239,13 @@ class TestExpertModel:
         randomize_experts(plain, 10)
         assert np.abs(isolated(plain) - unreferenced).min() > 1e-6
 
+    def test_charge_indices_checked_before_conversion(self) -> None:
+        """An invalid condition cannot alias a valid row of either embedding."""
+        model = build_model("full")
+        for pair in ([-101, 1], [0, -1], [0.5, 1], [0, 1.5]):
+            with pytest.raises(ValueError, match=r"charge|multiplicity"):
+                energy(model, charge_spin=np.array([[0, 1], pair]))
+
     @pytest.mark.parametrize("variant", ["full", "router"])
     def test_merged_charge_spin_is_the_default_input(self, variant: str) -> None:
         model = build_model(variant, jitter=True)

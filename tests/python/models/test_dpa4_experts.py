@@ -92,6 +92,7 @@ from deepmd.train.update.hybrid_muon import (
 
 from ...cases.models.dpa4 import (
     expert_model_config,
+    jitter_zero_arrays,
 )
 from ...cases.training.config import (
     minimal_input,
@@ -793,10 +794,18 @@ def test_hybrid_expert_slots() -> None:
         two_model.atomic_model.descriptor.element_banks()
 
     fixed_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
-    expected = two_model(COORD, ATYPE, BOX, charge_spin=fixed_cs)
-    dp_two = BaseModelDP.deserialize(two_model.serialize())
+    record = jitter_zero_arrays(two_model.serialize(), np.random.default_rng(11))
+    original = BaseModel.deserialize(record).to(DEVICE).eval()
+    expected = original(COORD, ATYPE, BOX, charge_spin=fixed_cs)
+    dp_two = BaseModelDP.deserialize(record)
     merge_experts(dp_two, ExpertScenario(charge_spin=[1.0, 2.0], elements=ALL_ELEMENTS))
     merged_two = BaseModel.deserialize(dp_two.serialize()).to(DEVICE).eval()
+    assert merged_two.get_default_chg_spin() == [1.0, 2.0]
+    np.testing.assert_array_equal(
+        merged_two.atomic_model.preset_out_bias["@charge_spin"],
+        original.atomic_model.preset_out_bias["@charge_spin"],
+    )
+    assert_same_output(merged_two(COORD, ATYPE, BOX), expected)
     assert_same_output(merged_two(COORD, ATYPE, BOX, charge_spin=fixed_cs), expected)
 
     swapped_leaf = copy.deepcopy(second_leaf)

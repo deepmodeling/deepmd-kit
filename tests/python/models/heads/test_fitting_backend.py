@@ -94,3 +94,23 @@ def test_runtime_buffers_follow_torch_descriptor() -> None:
     atype = np.array([[0, 1, 0]], dtype=np.int64)
     aparam = np.array([[[0.5], [0.0], [1.0]]], dtype=np.float64)
     _check_buffers(fitting, "energy", descriptor, atype, aparam=aparam)
+
+
+def test_integral_conditions_use_fitting_precision() -> None:
+    """The same statistics apply to rectangular rows and flat graph nodes."""
+    fitting = InvarFitting(
+        "energy", 1, 2, 1, neuron=[], numb_fparam=1, numb_aparam=1, seed=7
+    )
+    fitting.fparam_avg[:] = fitting.aparam_avg[:] = 0.5
+    fitting.fparam_inv_std[:] = fitting.aparam_inv_std[:] = 1.5
+    features = np.array([[[0.1, 0.2]]])
+    types = np.zeros((1, 1), dtype=np.int64)
+    fp = np.ones((1, 1), dtype=np.int32)
+    dense = fitting(
+        features, types, fparam=fp, aparam=fp[:, :, None], return_middle_output=True
+    )
+    graph = fitting.call_graph(
+        features[0], types[0], fparam=fp, aparam=fp, return_middle_output=True
+    )
+    np.testing.assert_allclose(dense["middle_output"][0, 0, -2:], [0.75, 0.75])
+    np.testing.assert_allclose(dense["energy"][0], graph["energy"])

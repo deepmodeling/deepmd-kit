@@ -29,6 +29,9 @@ from deepmd.dpmodel.atomic_model.dp_atomic_model import (
 from deepmd.dpmodel.binding import (
     set_module,
 )
+from deepmd.dpmodel.charge_state import (
+    validate_charge_states,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -196,6 +199,13 @@ class AtomicModelBinding:
         Any,
     ]:
         """Align continuous inputs before converting them to model precision."""
+        if (
+            charge_spin is not None
+            and array_api_compat.is_numpy_array(coord)
+            and self.get_dim_chg_spin()
+        ):
+            # A fractional table index can round to an integer in model precision.
+            charge_spin = validate_charge_states(charge_spin)
         xp = array_api_compat.array_namespace(coord)
         input_dtype = coordinate_dtype(xp, coord.dtype)
         global_dtype = get_xp_precision(

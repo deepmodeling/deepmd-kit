@@ -10,7 +10,6 @@ from __future__ import (
     annotations,
 )
 
-import dataclasses
 from copy import (
     deepcopy,
 )
@@ -28,10 +27,6 @@ from deepmd.dpmodel.descriptor.hybrid import (
 from deepmd.dpmodel.elements.type_map import (
     type_indices,
 )
-from deepmd.dpmodel.nn.expert_route import (
-    NO_STATE_ROUTER,
-    ExpertScenario,
-)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.atomic_model.dp_atomic_model import (
@@ -39,6 +34,9 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.binding import (
         AtomicComponent,
+    )
+    from deepmd.dpmodel.nn.expert_route import (
+        ExpertScenario,
     )
 
 
@@ -134,24 +132,21 @@ def merge_experts(model: Any, scenario: ExpertScenario) -> None:
         If the model lacks expert weights or the requested frame state
         or element selection is incompatible with a component.
     """
-    atomic_models = expert_atomic_models(model)
-    if not atomic_models:
+    atomic_models = learned_atomic_models(model.atomic_model)
+    if not any(term.has_experts() for term in atomic_models):
         raise ValueError("the model has no MoE to merge")
-    if scenario.charge_spin is not None and not any(
-        atomic_model.descriptor.router_reads_state() for atomic_model in atomic_models
-    ):
-        raise ValueError(NO_STATE_ROUTER)
+    if any(term.descriptor.router_reads_state() for term in atomic_models):
+        scenario = scenario.with_frame_state(model)
+    elif scenario.charge_spin is not None:
+        raise ValueError(
+            "No descriptor router uses charge or spin multiplicity. Omit the charge/spin state."
+        )
     merged = [
         (
-            atomic_model.descriptor.merge_experts(
-                scenario
-                if scenario.charge_spin is None
-                or atomic_model.descriptor.router_reads_state()
-                else dataclasses.replace(scenario, charge_spin=None)
-            ),
-            atomic_model.fitting_net.merge_experts(scenario),
+            term.descriptor.merge_experts(scenario),
+            term.fitting_net.merge_experts(scenario),
         )
-        for atomic_model in atomic_models
+        for term in atomic_models
     ]
     if scenario.elements and not any(
         component.has_experts() for pair in merged for component in pair
