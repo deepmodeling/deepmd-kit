@@ -35,7 +35,7 @@ def read_checkpoint_type_map(
     Accepts ``.pt``, ``.pt2`` and ``.pte`` models, registered names and
     unambiguous prefixes within those formats.
     """
-    from deepmd.infer.session.inspection import (
+    from deepmd.inspection import (
         inspect_model,
     )
     from deepmd.pretrained import (

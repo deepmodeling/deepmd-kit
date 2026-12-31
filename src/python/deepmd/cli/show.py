@@ -5,8 +5,11 @@ import argparse
 import json
 import logging
 
-from deepmd.pretrained import (
+from deepmd.inspection import (
     INSPECTION_FIELDS,
+    inspect_model,
+)
+from deepmd.pretrained import (
     resolve_model_path,
 )
 
@@ -80,10 +83,6 @@ def show(
     as_json: bool = False,
 ) -> None:
     """Display selected model attributes as text or a single JSON object."""
-    from deepmd.infer.session.inspection import (
-        inspect_model,
-    )
-
     report = inspect_model(INPUT, ATTRIBUTES, head=head)
     if as_json:
         print(json.dumps(report, allow_nan=False))  # noqa: T201

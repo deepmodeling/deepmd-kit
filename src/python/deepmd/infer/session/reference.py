@@ -40,7 +40,7 @@ from deepmd.infer.session.base import (
 from deepmd.infer.session.charge_state import (
     charge_states,
 )
-from deepmd.infer.session.inspection import (
+from deepmd.inspection import (
     observed_types,
 )
 

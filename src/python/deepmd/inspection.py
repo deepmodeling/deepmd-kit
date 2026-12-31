@@ -23,20 +23,13 @@ from typing import (
     Any,
 )
 
-import numpy as np
-
 from deepmd.config.branches import (
     resolve_checkpoint_head,
 )
 from deepmd.dpmodel.elements import (
     sort_element_type,
 )
-from deepmd.dpmodel.serialization import (
-    deserialize_model,
-    load_dp_model,
-)
 from deepmd.pretrained import (
-    INSPECTION_FIELDS,
     is_portable_model,
     resolve_model_path,
 )
@@ -60,10 +53,19 @@ _DEFINITION_FIELDS = {
     "descriptor": "descriptor",
     "fitting-net": "fitting_net",
 }
+INSPECTION_FIELDS = (
+    "model-branch",
+    *_DEFINITION_FIELDS,
+    "size",
+    "observed-type",
+    "serialization-tree",
+)
 
 
 def _variable_size(value: Any) -> int:
     """Count serialized array entries without copying or rewriting the record."""
+    import numpy as np
+
     if isinstance(value, np.ndarray):
         return value.size
     if isinstance(value, dict):
@@ -258,6 +260,11 @@ def _single_task(source: str, requested: set[str], head: str | None) -> dict[str
     """Read a portable record or an archive without loading a compiled program."""
     resolve_checkpoint_head(None, head)
     if is_portable_model(source):
+        from deepmd.dpmodel.serialization import (
+            deserialize_model,
+            load_dp_model,
+        )
+
         if "size" in requested:
             raise NotImplementedError(
                 "Parameter counts require a .pt checkpoint or a .pte or .pt2 "

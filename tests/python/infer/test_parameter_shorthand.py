@@ -161,7 +161,7 @@ def test_batch_views_and_parameter_order(
 
 def test_reordered_elements_require_a_new_session(tmp_path: Path) -> None:
     """Element indices belong to the loaded weights, independent of the script."""
-    from deepmd.infer.session.inspection import (
+    from deepmd.inspection import (
         inspect_model,
     )
 

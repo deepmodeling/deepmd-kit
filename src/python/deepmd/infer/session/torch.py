@@ -65,12 +65,12 @@ from deepmd.infer.session.charge_state import (
     charge_states_per_frame,
     single_charge_state,
 )
-from deepmd.infer.session.inspection import (
-    count_parameters,
-    observed_types,
-)
 from deepmd.infer.session.loader import (
     load_model,
+)
+from deepmd.inspection import (
+    count_parameters,
+    observed_types,
 )
 
 if TYPE_CHECKING:

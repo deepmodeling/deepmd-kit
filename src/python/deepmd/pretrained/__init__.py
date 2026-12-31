@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Supported model files, inspection fields and model name resolution."""
+"""Supported model files and model name resolution."""
 
 from pathlib import (
     Path,
@@ -12,15 +12,6 @@ from deepmd.pretrained.registry import (
 _PORTABLE = (".dp", ".yaml", ".yml")
 _TORCH = (".pt", ".pt2", ".pte")
 MODEL_SUFFIXES = (*_PORTABLE, *_TORCH)
-INSPECTION_FIELDS = (
-    "model-branch",
-    "type-map",
-    "descriptor",
-    "fitting-net",
-    "size",
-    "observed-type",
-    "serialization-tree",
-)
 
 
 def resolve_model_path(name: str, *, suffixes: tuple[str, ...] = MODEL_SUFFIXES) -> str:
