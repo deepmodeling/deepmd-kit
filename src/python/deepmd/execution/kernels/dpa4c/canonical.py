@@ -343,6 +343,16 @@ _LONG_RANGE_TAIL_COUNT = _DESCRIPTOR_TAIL_COUNT + 32
 
 # Single-contribution limit in eV/Å for the CUDA fixed-point force sums.
 _FORCE_FIXED_LIMIT = 2.0**30
+_FORCE_FIXED_TOTAL_LIMIT = 2.0**31
+
+
+def _force_out_of_range(values: torch.Tensor, limit: float) -> torch.Tensor:
+    return (~(values.abs() < limit)).any(1)
+
+
+def _total_out_of_range(total: torch.Tensor) -> torch.Tensor:
+    limit = _FORCE_FIXED_TOTAL_LIMIT
+    return ((total < -limit) | (total >= limit)).any(1)
 
 
 def _forward_fake(
@@ -527,14 +537,20 @@ def _cpu_energy_force(
         node_count, 3, dtype=torch.float64, device=device
     ).index_add_(0, destination_index, g)
     force = destination_force.clone().index_add_(0, source_index, -g)
-    # The CUDA operator marks a node energy as NaN if a destination row
-    # sum or an individual source contribution exceeds the fixed-point range.
-    # The source check also covers the magnetic contribution of each edge.
-    out_of_range = (destination_force.abs() >= _FORCE_FIXED_LIMIT).any(1)
-    out_of_range[source_index[(g.abs() >= _FORCE_FIXED_LIMIT).any(1)]] = True
+    # The fixed-point sums include edge contributions and destination
+    # row totals. The on-site spin gradient enters after conversion to fp64.
+    out_of_range = _force_out_of_range(destination_force, _FORCE_FIXED_LIMIT)
+    out_of_range |= _total_out_of_range(force)
+    out_of_range[source_index[_force_out_of_range(g, _FORCE_FIXED_LIMIT)]] = True
     if spin_gradient.ndim == 2:
-        spin_edges = (edge_spin_gradient.abs() * keep >= _FORCE_FIXED_LIMIT).any(1)
-        out_of_range[source_index[spin_edges]] = True
+        spin_edges = edge_spin_gradient.to(torch.float64) * keep
+        spin_force = torch.zeros_like(force).index_add_(0, source_index, spin_edges)
+        out_of_range |= _total_out_of_range(spin_force)
+        outside = _force_out_of_range(spin_edges, _FORCE_FIXED_LIMIT)
+        out_of_range[source_index[outside]] = True
+        force_mag = -(spin_gradient.to(torch.float64) + spin_force)
+    else:
+        force_mag = spin_gradient.new_empty((0,), dtype=torch.float32)
     atom_energy[out_of_range] = torch.nan
     node_virial = torch.zeros(
         node_count, 3, 3, dtype=torch.float64, device=device
@@ -556,13 +572,6 @@ def _cpu_energy_force(
         )
         positions = source_order[: int(source_row_ptr[-1])].to(torch.int64)
         atom_virial.index_add_(0, rows, outer[positions])
-    if spin_gradient.ndim == 2:
-        spin_force = torch.zeros(
-            node_count, 3, dtype=torch.float64, device=device
-        ).index_add_(0, source_index, edge_spin_gradient.to(torch.float64) * keep)
-        force_mag = -(spin_gradient.to(torch.float64) + spin_force)
-    else:
-        force_mag = spin_gradient.new_empty((0,), dtype=torch.float32)
     # A fixed-point force cannot carry a non-finite value through the CUDA
     # operator, which marks the forces of a broken frame instead; padding
     # nodes past the last frame belong to none.
@@ -758,10 +767,11 @@ def dpa4c_canonical_compress_energy_force(
     the node energies and forms the frame totals, so that nothing around it
     runs on the node axis.
 
-    If the magnitude of a force contribution to a fixed-point sum reaches
-    2^30 eV/Å, the affected node reports NaN energy. A nonfinite frame energy
-    or virial sets all forces in that frame to NaN, including magnetic forces.
-    The check cannot detect overflow caused by summing smaller contributions.
+    A contribution with magnitude at least 2^30 or a fixed-point total
+    outside [-2^31, 2^31) marks the node energy as NaN. These bounds apply
+    in eV/Å to spatial forces and in eV/μB to edge magnetic forces before
+    adding the on-site term. A nonfinite frame energy or virial sets all
+    forces in that frame to NaN, including magnetic forces.
 
     In each domain, halo nodes follow owned nodes. Before each subsequent
     message-passing block, the operator refreshes halo features through

@@ -105,15 +105,26 @@ inline int check_tables(const char* op,
               op, ": table must have shape (intervals, ",
               6 * (channels + modes), ") with at least one interval, got ",
               model.table.sizes());
-  TORCH_CHECK(std::isfinite(model.table_stride) && model.table_stride > 0.0, op,
-              ": table_stride must be positive and finite, got ",
-              model.table_stride);
+  // Both scans use float32 for radial distances and normalization.
+  const auto positive = [op](const char* name, double value) {
+    const float x = static_cast<float>(value);
+    TORCH_CHECK(x > 0.0f && std::isnormal(x), op, ": ", name,
+                " must be positive and finite in float32, got ", value);
+    return x;
+  };
+  positive("table_stride", model.table_stride);
+  positive("rcut", model.rcut);
+  positive("degree_floor", model.degree_floor);
+  const float eps = positive("eps", model.eps);
+  TORCH_CHECK(
+      std::isnormal(eps * eps), op,
+      ": squared eps must be representable in float32, got eps=", model.eps);
   // Clamping inside the cutoff would keep the endpoint value but propagate
   // its slope beyond the interval where the table describes the function.
   // When rcut / stride rounds to an integer, multiplying back can place
   // the last knot one representable value below rcut.
   const double extent = model.table.size(0) * model.table_stride;
-  TORCH_CHECK(std::isfinite(model.table_max) &&
+  TORCH_CHECK(std::isfinite(static_cast<float>(model.table_max)) &&
                   model.table_max >= std::nextafter(model.rcut, 0.0) &&
                   model.table_max <= extent * (1.0 + 1e-12),
               op, ": table_max must cover rcut within the ",
@@ -142,8 +153,9 @@ inline int check_tables(const char* op,
     TORCH_CHECK(model.contact_edges.scalar_type() == torch::kFloat32 &&
                     model.contact_edges.is_contiguous(),
                 op, ": contact_edges must be contiguous float32");
-    TORCH_CHECK(model.contact_inner > 0.0 && model.contact_inner < 1.0, op,
-                ": contact_inner must lie strictly between 0 and 1, got ",
+    TORCH_CHECK(static_cast<float>(model.contact_inner) > 0.0f &&
+                    static_cast<float>(model.contact_inner) < 1.0f,
+                op, ": contact_inner must lie strictly between 0 and 1, got ",
                 model.contact_inner);
   }
   return static_cast<int>(modes);

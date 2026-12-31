@@ -39,9 +39,25 @@
 #include <cuda_runtime.h>
 
 #include "graph_compress_launch.h"
-#include "scan_schedule.cuh"
 
 namespace deepmd_dpa4c {
+
+/// Candidate row counts are powers of two, smallest first.
+constexpr int kBlockRowCounts = 3;
+__host__ __device__ constexpr int rows_per_block(int choice) {
+  return 1 << choice;
+}
+constexpr int kBlockRows = rows_per_block(kBlockRowCounts - 1);
+
+/// The time of the waves of the blocks of an edge scan over the rows of the
+/// whole system for one, two, ..., kBlockRows rows per block, in a unit of
+/// the scan (scan_waves).
+struct ScanWaves {
+  long time[kBlockRowCounts] = {};
+};
+
+constexpr int kBlockThreads = 256;
+constexpr int kBlockWarps = kBlockThreads / kWarpSize;
 
 /// Attention heads and hidden width of the state encoder of a further block,
 /// widths the compiled operator specializes on.
@@ -102,7 +118,11 @@ struct BlockProfile {
   static constexpr int NodeWidth = NodeHidden + Channels;
 
   static constexpr int width_of(int degree) {
-    return degree == 0 ? P::C0 : degree == 1 ? P::C1 : degree == 2 ? P::C2 : 1;
+    constexpr int high = P::Geometry.degree_channels[3];
+    return degree == 0   ? P::C0
+           : degree == 1 ? P::C1
+           : degree == 2 ? P::C2
+                         : high;
   }
   static constexpr int moment_offset(int degree) {
     return degree == 0   ? P::ScalarOffset
@@ -124,12 +144,16 @@ struct BlockProfile {
     return degree;
   }
 
-  static constexpr int key_offset(int degree) {
-    int offset = kBlockHeader;
+  static constexpr int projection_offset(int degree) {
+    int offset = 0;
     for (int l = 1; l < degree; ++l) {
       offset += aligned4(width_of(l) * Heads);
     }
     return offset;
+  }
+
+  static constexpr int key_offset(int degree) {
+    return kBlockHeader + projection_offset(degree);
   }
 
   /// Fixed prefix offset of the node input layer ``(descriptor_stride,
@@ -164,11 +188,7 @@ struct BlockProfile {
   static constexpr int EdgeOutputT = EdgeAmplitudeT + Channels * Channels;
   static constexpr int EdgeTransport = EdgeOutputT + Channels * Channels;
   static constexpr int output_offset(int degree) {
-    int offset = EdgeTransport + Channels * Heads;
-    for (int l = 1; l < degree; ++l) {
-      offset += aligned4(Heads * width_of(l));
-    }
-    return offset;
+    return EdgeTransport + Channels * Heads + projection_offset(degree);
   }
   static constexpr int EdgeSectionWidth = output_offset(Lmax + 1);
 
@@ -184,7 +204,9 @@ struct BlockProfile {
 /// set to the run. Buffers of the whole node set are indexed by absolute node
 /// id, like ``edges.atype``, because the edges of a run read the rows of
 /// other runs; buffers of the run are offset by the caller, like
-/// ``edges.descriptor``.
+/// ``edges.descriptor``. Node maps read the preceding readout's descriptor and
+/// state directly from ``edges``. Their backward replaces the descriptor with
+/// its cotangent. Edge scans write the current block's ``edges.state_out``.
 struct BlockArguments {
   Arguments edges;
   /// Record of the block, BlockProfile layout.
@@ -211,8 +233,6 @@ struct BlockArguments {
   // === Node set ===
   /// Moments and norms of the first block, (N, StateWidth).
   const float* first_state = nullptr;
-  /// Moments of block k - 1, (N, StateWidth); the first state for k = 2.
-  const float* previous_state = nullptr;
   /// Source features, (N, SourceWidth).
   float* sources = nullptr;
   /// Null-mass logits of every centre, (N, Heads).
@@ -229,11 +249,8 @@ struct BlockArguments {
   bool accumulate_carried = false;
 
   // === Run ===
-  /// Invariants of block k - 1, (run, OutputWidth), read by the node maps.
-  const float* descriptor = nullptr;
-  /// Moments and norms of block k, (run, StateWidth).
-  float* state_out = nullptr;
-  /// Transport of every row, (run, TransportWidth).
+  /// Transport for the backward, (run, TransportWidth), null for energies
+  /// alone.
   float* transport = nullptr;
   /// Node-backward output at the moments of block k, (run, StateWidth).
   const float* moment_gradient = nullptr;
@@ -243,9 +260,6 @@ struct BlockArguments {
   float* source_gradient = nullptr;
   /// Virial of the edges every row emits, which the backward adds, (run, 9).
   float* source_virial = nullptr;
-  /// Cotangent of the invariants of block k - 1, (run, OutputWidth); it may
-  /// take the place of ``descriptor``.
-  float* descriptor_gradient = nullptr;
   /// Moment gradient of the keys of block k, in the node-backward layout of
   /// block k - 1, (run, StateWidth).
   float* keys_gradient = nullptr;

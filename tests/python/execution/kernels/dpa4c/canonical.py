@@ -179,6 +179,7 @@ def _check_fused(
         )
         reference = operator(*_to_cpu(arguments))
         kernel = operator(*arguments)
+        assert kernel[4].is_contiguous()
         variants = [kernel]
         if compare_direct:
             dense = arguments.copy()

@@ -13,7 +13,7 @@
 //
 //   1. scans its edges, evaluating the radial spline, the ordered FiLM
 //      amplitude and the Cartesian harmonics, and accumulating the two
-//      envelope masses and every degree-wise moment in registers;
+//      envelope masses and degree-wise moments in its scan workspace;
 //   2. normalizes the moments and writes the saved state;
 //   3. contracts the invariant readout and writes the calibrated descriptor.
 //

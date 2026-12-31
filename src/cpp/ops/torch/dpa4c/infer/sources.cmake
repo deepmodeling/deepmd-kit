@@ -91,6 +91,7 @@ ${_dispatch}
 ")
   set_property(
     SOURCE dpa4c/infer/gpu/nv/graph_compress.cu
+           dpa4c/infer/gpu/nv/block_scans.cu
     APPEND
     PROPERTY INCLUDE_DIRECTORIES "${_generated}")
 
@@ -108,7 +109,8 @@ ${_dispatch}
     list(APPEND _sources "${_shard}")
   endforeach()
 
-  list(APPEND _sources dpa4c/infer/gpu/nv/graph_compress.cu)
+  list(APPEND _sources dpa4c/infer/gpu/nv/graph_compress.cu
+       dpa4c/infer/gpu/nv/block_scans.cu dpa4c/infer/gpu/nv/frame_results.cu)
   target_sources(deepmd_op_pt PRIVATE ${_sources})
   set_property(
     SOURCE ${_sources}
@@ -126,21 +128,27 @@ if(DEEPMD_PT_CUDA)
   _deepmd_dpa4c_cuda_sources()
 endif()
 
-set(_dpa4c_isa_sources dpa4c/infer/cpu/scalar.cc dpa4c/infer/cpu/avx2.cc
-                       dpa4c/infer/cpu/avx512.cc)
 target_sources(
   deepmd_op_pt PRIVATE dpa4c/infer/ops.cc dpa4c/infer/cpu/graph_compress.cc
-                       ${_dpa4c_isa_sources})
+                       dpa4c/infer/cpu/scalar.cc)
 
 # Each CPUID dispatch unit must parse its headers at its own ISA level. The
 # target's native optimization flags and PCH may enable instructions that are
 # unavailable on the host selected for the scalar fallback.
 if(NOT MSVC
    AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$"
-   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$"
-   AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
-  set_source_files_properties(${_dpa4c_isa_sources}
-                              PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+   AND ((CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$"
+         AND NOT CMAKE_OSX_ARCHITECTURES) OR CMAKE_OSX_ARCHITECTURES STREQUAL
+                                             "x86_64"))
+  target_sources(deepmd_op_pt PRIVATE dpa4c/infer/cpu/avx2.cc
+                                      dpa4c/infer/cpu/avx512.cc)
+  set_property(
+    SOURCE dpa4c/infer/cpu/graph_compress.cc
+    APPEND
+    PROPERTY COMPILE_DEFINITIONS DEEPMD_DPA4C_AVX=1)
+  set_source_files_properties(
+    dpa4c/infer/cpu/scalar.cc dpa4c/infer/cpu/avx2.cc dpa4c/infer/cpu/avx512.cc
+    PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
   set_property(
     SOURCE dpa4c/infer/cpu/scalar.cc
     APPEND
@@ -163,4 +171,3 @@ if(NOT MSVC
              "-mprefer-vector-width=512"
              "-mtune=native")
 endif()
-unset(_dpa4c_isa_sources)

@@ -30,6 +30,7 @@ from .support import (
     _contact_zones,
     _cotangent,
     _descriptor_backward,
+    _empty_graph,
     _graph_slots,
 )
 
@@ -141,20 +142,23 @@ def test_uncovered_edge_slots_have_zero_gradient() -> None:
 
 @_CPU
 def test_empty_graph_produces_the_isolated_atom_descriptor() -> None:
-    """A node with no edge reduces to the moment floor rather than to a NaN.
-
-    The normalizer is ``sqrt(mass + 1/4)``, so an isolated atom is finite by
-    construction; the guard matters because a deployed system routinely
-    carries padding nodes that own no edge at all.
-    """
+    """Isolated nodes have the zero-moment readout and no edge gradients."""
     descriptor = _build_descriptor(32, device="cpu")
     graph, atype = _build_graph(descriptor, canonical=True)
-    arguments = _arguments(descriptor, graph, atype)
-    empty = list(arguments)
-    empty[_graph_slots()["destination_row_ptr"]] = torch.zeros_like(
+    arguments = list(_arguments(descriptor, graph, atype))
+    arguments[_graph_slots()["destination_row_ptr"]] = torch.zeros_like(
         graph.destination_row_ptr
     )
-    output, state = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *empty)
+    output, state = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+    empty, _ = _empty_graph("cpu", len(atype))
+    reference = from_graph(
+        empty.edge_vec, *_arguments(descriptor, empty, atype)
+    ).descriptor()
+    torch.testing.assert_close(output, reference, atol=3e-5, rtol=3e-5)
+    gradient = _descriptor_backward(
+        _cotangent(output), state, graph.edge_vec, *arguments
+    )[0]
+    assert torch.count_nonzero(gradient) == 0
     assert torch.isfinite(output).all()
     assert torch.isfinite(state).all()
     torch.testing.assert_close(state[:, 0], torch.full_like(state[:, 0], 0.5))
@@ -164,7 +168,7 @@ def test_empty_graph_produces_the_isolated_atom_descriptor() -> None:
 @_GPU
 @pytest.mark.usefixtures("deterministic_reductions")
 def test_wide_backward_is_deterministic() -> None:
-    descriptor = _build_descriptor(128)
+    descriptor = _build_descriptor(128, lmax=3)
     graph, atype = _build_graph(descriptor, canonical=True)
     arguments = _arguments(descriptor, graph, atype)
     output, state = torch.ops.deepmd.dpa4c_graph_compress(
@@ -521,28 +525,25 @@ def test_pair_potential_matches_the_portable_term(
 
 @_GPU
 @pytest.mark.parametrize(("channels", "bridged"), [(8, False), (32, True)])
-def test_padding_type_edge_has_zero_gradient(channels: int, bridged: bool) -> None:
+@pytest.mark.parametrize("sorted_rows", [False, True])
+def test_padding_type_edge_has_zero_gradient(
+    channels: int, bridged: bool, sorted_rows: bool
+) -> None:
+    """A padding endpoint removes both directions, regardless of CSR order."""
     descriptor = _build_descriptor(channels, **(_CLAMP if bridged else {}))
-    edge_vec = torch.tensor(
-        [[1.0, 0.2, -0.1]],
-        dtype=torch.float32,
-        device="cuda",
-        requires_grad=True,
-    )
-    graph = _pair_graph(edge_vec)
-    atype = torch.tensor([0, descriptor.ntypes], dtype=torch.long, device="cuda")
-
-    output, _state = torch.ops.deepmd.dpa4c_graph_compress(
-        edge_vec,
-        *_arguments(descriptor, graph, atype),
-    )
-    (gradient,) = torch.autograd.grad(output.sum(), edge_vec)
-    torch.testing.assert_close(
-        gradient,
-        torch.zeros_like(gradient),
-        atol=0.0,
-        rtol=0.0,
-    )
+    vectors = torch.tensor([[1.0, 0.2, -0.1], [-1.0, -0.2, 0.1]], device="cuda")
+    graph = _pair_graph(vectors, sorted_rows=sorted_rows)
+    atype = torch.tensor([0, descriptor.ntypes], device="cuda")
+    operator = torch.ops.deepmd.dpa4c_graph_compress
+    arguments = _arguments(descriptor, graph, atype)
+    output, state = operator(graph.edge_vec, *arguments)
+    empty, _ = _empty_graph("cuda", len(atype))
+    reference = operator(empty.edge_vec, *_arguments(descriptor, empty, atype))
+    torch.testing.assert_close((output, state), reference, rtol=0, atol=0)
+    gradient = _descriptor_backward(
+        _cotangent(output), state, graph.edge_vec, *arguments
+    )[0]
+    assert torch.count_nonzero(gradient) == 0
 
 
 @_GPU
@@ -556,10 +557,13 @@ def test_int32_edge_indices() -> None:
     )
     artifacts = build_compression_artifacts(descriptor)
     operator = torch.ops.deepmd.dpa4c_graph_compress
-    output64, _ = operator(
-        graph.edge_vec, *_arguments(descriptor, graph, atype, artifacts)
-    )
-    output32, _ = operator(
-        graph32.edge_vec, *_arguments(descriptor, graph32, atype, artifacts)
-    )
-    torch.testing.assert_close(output32, output64)
+
+    def evaluate(edges: NeighborGraph) -> tuple[torch.Tensor, ...]:
+        arguments = _arguments(descriptor, edges, atype, artifacts)
+        output, state = operator(edges.edge_vec, *arguments)
+        gradient = _descriptor_backward(
+            _cotangent(output), state, edges.edge_vec, *arguments
+        )[0]
+        return output, state, gradient
+
+    torch.testing.assert_close(evaluate(graph32), evaluate(graph))

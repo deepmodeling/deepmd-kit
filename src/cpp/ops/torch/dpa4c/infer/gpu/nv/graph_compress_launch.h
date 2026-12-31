@@ -208,27 +208,13 @@ struct Arguments {
 /// (see kForceFixedLimit).
 constexpr float kForceFixedScale = 4294967296.0f;
 
-/// Fixed-point words per node of the force sums: the three components and the
-/// range word, so that the 32 bytes of a node fill exactly one sector. The
-/// three atomics an edge adds onto its source then land in one sector and
-/// travel in one instruction, which is what bounds the source scatter of the
-/// edge backward.
-constexpr int kForceWords = 4;
+/// Each component has a low word and a signed carry count. The low bit
+/// of each carry word flags an invalid individual contribution.
+constexpr int kForceWords = 6;
+constexpr int kForceCarry = 3;
 
-/// Word of the fixed-point totals of a node that a contribution of
-/// kForceFixedLimit or more sets; the node then reports its energy as not a
-/// number, which marks the forces of its frame.
-constexpr int kForceRangeWord = 3;
-
-/// Magnitude in eV/Å from which a force contribution lies outside the range
-/// of the fixed-point totals: half the range of a node, which every
-/// contribution whose conversion would saturate reaches, while any two
-/// contributions below it sum within the range. The check covers each
-/// contribution: a total that leaves the range through three or more
-/// contributions below the limit is not detected, which takes three
-/// neighbours of one atom within 0.001 Å (carbon) to 0.01 Å (uranium) of it
-/// under the unscreened Coulomb repulsion, and closer under any screened pair
-/// term.
+/// Contributions with magnitude at least 2^30 cannot enter a force sum.
+/// The signed sum spans [-2^31, 2^31) in the corresponding force units.
 constexpr float kForceFixedLimit = 1073741824.0f;
 
 // === Compile-time descriptor profile ===
@@ -295,8 +281,7 @@ struct EdgeMap<128> {
 // layout and the descriptor width, so an instantiation that omits it would
 // silently read a spin-free layout out of a spin-conditioned buffer.
 // ``NodeLanes`` overrides the node-group width; zero selects the narrow
-// candidate. Only the node kernels instantiate the override, so the edge
-// kernels and every existing use of ``Profile`` are unaffected.
+// candidate. Only node kernels use the override.
 template <int Channels, int Lmax, int SpinMode, int NodeLanes = 0>
 struct Profile {
   static constexpr bool HasOrbit = SpinMode == 1;
@@ -331,13 +316,14 @@ struct Profile {
 
   // Flat moment layout: degree zero, degree one, degree two, the
   // single-channel high degrees in increasing order, then the spin families.
-  static constexpr int ScalarOffset = 0;
-  static constexpr int VectorOffset = C0;
-  static constexpr int TensorOffset = C0 + 3 * C1;
-  static constexpr int HighOffset = TensorOffset + 5 * C2;
-  static constexpr int High3 = Lmax >= 3 ? 7 : 0;
-  static constexpr int High4 = Lmax >= 4 ? 9 : 0;
-  static constexpr int HighCount = High3 + High4;
+  static constexpr int ScalarOffset = Geometry.degree_offset(0);
+  static constexpr int VectorOffset = Geometry.degree_offset(1);
+  static constexpr int TensorOffset = Geometry.degree_offset(2);
+  static constexpr int HighOffset = Geometry.degree_offset(3);
+  static constexpr int High3 = Geometry.degree_offset(4) - HighOffset;
+  static constexpr int High4 =
+      Geometry.moment_width - Geometry.degree_offset(4);
+  static constexpr int HighCount = Geometry.moment_width - HighOffset;
   static constexpr int SpinOffset = Geometry.moment_width;
   static constexpr int SpinMagnitude = SpinOffset;             // Cs
   static constexpr int SpinCoordination = SpinMagnitude + Cs;  // Cs
@@ -397,10 +383,6 @@ struct Profile {
   // 32-byte sector-aligned stagers apply unconditionally across every profile.
   static constexpr int OutputStride = aligned8(OutputWidth);
 
-  // The group width does not widen for the high angular degrees. Their
-  // single-channel components add one accumulator per lane and tile, but every
-  // measured widening lost more to the reduced edge concurrency than it
-  // recovered in register pressure.
   static constexpr int ForwardEdgeWidth =
       SpinMode ? EdgeMap<Channels>::SpinForward : EdgeMap<Channels>::Forward;
   static constexpr int BackwardEdgeWidth =

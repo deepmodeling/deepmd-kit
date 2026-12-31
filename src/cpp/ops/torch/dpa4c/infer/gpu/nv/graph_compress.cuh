@@ -91,20 +91,25 @@ __device__ __forceinline__ float subwarp_allsum(float value, unsigned mask) {
   return value;
 }
 
-/// Fixed-point image of one force contribution, as the unsigned word that an
-/// integer atomic adds with two's-complement wraparound.
-__device__ __forceinline__ unsigned long long fixed_point(float value) {
-  return static_cast<unsigned long long>(
-      __float2ll_rn(value * kForceFixedScale));
-}
-
-/// Set the range word of the node whose fixed-point totals start at ``words``
-/// when ``value`` reaches kForceFixedLimit in magnitude; see kForceFixedLimit
-/// for the scope of the check.
-__device__ __forceinline__ void check_force_range(float value,
-                                                  unsigned long long* words) {
-  if (fabsf(value) >= kForceFixedLimit) {
-    atomicOr(words + kForceRangeWord, 1ull);
+/// Accumulate fixed-point forces without losing signed carries. The atomic
+/// returns the preceding low word, so only equal signs followed by a sign
+/// change cross a boundary. Opposite crossings cancel independently of the
+/// order of the atomic additions. Bit zero records invalid contributions
+/// independently of the net carry in the remaining bits.
+__device__ __forceinline__ void accumulate_force(unsigned long long* words,
+                                                 int component,
+                                                 float value) {
+  auto* carry = words + kForceCarry + component;
+  if (!(fabsf(value) < kForceFixedLimit)) {
+    atomicOr(carry, 1ull);
+    return;
+  }
+  const auto delta =
+      static_cast<unsigned long long>(__float2ll_rn(value * kForceFixedScale));
+  const auto prior = atomicAdd(words + component, delta);
+  const auto sum = prior + delta;
+  if (((prior ^ sum) & (delta ^ sum)) >> 63) {
+    atomicAdd(carry, (delta >> 63) ? -2ull : 2ull);
   }
 }
 

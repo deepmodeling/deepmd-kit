@@ -126,19 +126,22 @@ PreparedTables prepare_tables(const float* table,
 
 /// Resolve the kernels of the running CPU.
 Kernels resolve_kernels(int lmax, bool has_modes, bool bridged) {
+#ifdef DEEPMD_DPA4C_AVX
   switch (deepmd_cpu::host_isa()) {
     case Isa::kAvx512:
       return avx512::kernels(lmax, has_modes, bridged);
     case Isa::kAvx2:
       return avx2::kernels(lmax, has_modes, bridged);
     default:
-      return scalar::kernels(lmax, has_modes, bridged);
+      break;
   }
+#endif
+  return scalar::kernels(lmax, has_modes, bridged);
 }
 
-/// A prepared table is bound to the source storage, the view's first
-/// address and the packing dimensions. Charge-state rebuilds replace the
-/// storage object even when a compiled program reuses the same address.
+/// A prepared table is bound to the source storage, view address, mutation
+/// version and packing dimensions. Inference tensors have no version counter
+/// and represent immutable snapshots replaced by rebinding storage.
 /// Strong tensor references keep the identities alive. Each scan retains
 /// shared ownership of its tables across concurrent cache eviction.
 class TableCache {
@@ -179,12 +182,12 @@ class TableCache {
  private:
   static constexpr size_t kCapacity = 8;
 
-  /// Storage object and address of the values of one table.
-  using Identity = std::array<const void*, 2>;
+  using Identity = std::tuple<const void*, const void*, int64_t>;
   using Key = std::tuple<Identity, Identity, Identity, int, int, int, int, int>;
 
   static Identity identify(const torch::Tensor& tensor) {
-    return {tensor.storage().unsafeGetStorageImpl(), tensor.const_data_ptr()};
+    return {tensor.storage().unsafeGetStorageImpl(), tensor.const_data_ptr(),
+            tensor.is_inference() ? -1 : tensor._version()};
   }
 
   struct Entry {
@@ -314,14 +317,24 @@ Inputs build_inputs(const char* op,
 void run_scan(ScanFunction scan,
               const Arguments& arguments,
               const Layout& layout) {
-  const int threads = std::max(1, at::get_num_threads());
-  const std::vector<deepmd_cpu::NodeRange> ranges = deepmd_cpu::balanced_ranges(
-      arguments.row_ptr, arguments.node_count, threads);
+  const int64_t nodes = arguments.node_count;
+  const int threads = std::min<int64_t>(nodes, at::get_num_threads());
+  // Isolated atoms still require the invariant readout.
+  if (threads <= 1 || arguments.row_ptr[nodes] == 0) {
+    at::parallel_for(0, nodes, 1, [&](int64_t begin, int64_t end) {
+      scan(arguments, layout, begin, end);
+    });
+    return;
+  }
+  const auto ranges =
+      deepmd_cpu::balanced_ranges(arguments.row_ptr, nodes, threads);
   at::parallel_for(0, static_cast<int64_t>(ranges.size()), 1,
                    [&](int64_t begin, int64_t end) {
                      for (int64_t part = begin; part < end; ++part) {
-                       scan(arguments, layout, ranges[part].begin,
-                            ranges[part].end);
+                       const auto range = ranges[part];
+                       if (range.begin < range.end) {
+                         scan(arguments, layout, range.begin, range.end);
+                       }
                      }
                    });
 }

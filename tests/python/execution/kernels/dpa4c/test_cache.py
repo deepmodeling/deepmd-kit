@@ -154,33 +154,25 @@ def test_reshaped_table_views_keep_their_layout(
 
 
 @_CPU
-@pytest.mark.parametrize("rewrite", ["rebound", "in_place"])
+@pytest.mark.parametrize("rewrite", ["rebound", "in_place", "rewrapped"])
 @pytest.mark.parametrize("table", ["pair_film", "pair_mixing"])
 def test_new_pair_tables_reach_the_kernel(table: str, rewrite: str) -> None:
-    """New ordered pair tables reach the kernel beside the same radial table.
-
-    A charge-state rebuild leaves the radial table bound and brings new
-    ordered pair tables in one of two ways: the eager descriptor binds new
-    tensors, while a frozen lower has its constants rewritten in place, after
-    which AOTInductor wraps the same bytes in a new tensor, as the DLPack
-    import does here. In neither case may the call be served the tables
-    prepared for the previous contents. The FiLM and mode-mixing tables
-    follow the radial and low-rank tables among the operator arguments.
-    """
+    """Rebinding, mutation and a fresh wrapper over rewritten storage invalidate packing."""
     descriptor = _build_descriptor(16, radial_modes=2, device="cpu")
     graph, atype = _build_graph(descriptor, canonical=False)
     arguments = list(_arguments(descriptor, graph, atype))
     first, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
     slot = _graph_slots()[table]
     contents = 1.5 * arguments[slot] + 0.2
-    if rewrite == "in_place":
-        arguments[slot] = torch.from_dlpack(arguments[slot].copy_(contents))
-    else:
+    if rewrite == "rebound":
         arguments[slot] = contents
+    else:
+        arguments[slot].copy_(contents)
+        if rewrite == "rewrapped":
+            arguments[slot] = torch.from_dlpack(arguments[slot])
     second, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
 
-    reference = from_graph(graph.edge_vec, *arguments).descriptor()
-    torch.testing.assert_close(second, reference, atol=3.0e-5, rtol=3.0e-5)
+    _check_cached_table_views(graph, tuple(arguments))
     assert (second - first).abs().max() > 1.0e-3
 
 

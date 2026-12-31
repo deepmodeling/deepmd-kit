@@ -104,7 +104,7 @@ def _build_block_descriptor(
     [
         (8, 2, 0, (3.0, 3.0), False),
         (32, 2, 0, (3.0, 2.5), True),
-        (64, 3, 4, (3.0, 2.5), False),
+        (64, 3, 8, (3.0, 2.5), False),
         (16, 4, 2, (3.0, 2.5, 2.0), True),
     ],
 )
@@ -172,11 +172,7 @@ def test_further_blocks_match_the_uncompressed_model(
 def test_block_scan_layout_preserves_every_output(
     channels: int, lmax: int, radial_modes: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Padding and node tiles must preserve the summation order in each panel.
-
-    Extra guard slots change the grid size without adding rows. Tiles start
-    at a multiple of four rows so both two- and four-row panels remain intact.
-    """
+    """Tiles aligned to four rows preserve the panel reduction order exactly."""
     from deepmd.execution.kernels.dpa4c.canonical import (
         dpa4c_canonical_compress_energy_force,
     )
@@ -204,6 +200,9 @@ def test_block_scan_layout_preserves_every_output(
             zip(run(graph), reference, strict=True)
         ):
             assert torch.equal(actual, expected), (tile, index)
+    # A partial panel can change the order of summation.
+    monkeypatch.setenv("DP_NODE_TILE", "17")
+    _assert_outputs_close(run(graph), reference)
 
 
 @_GPU

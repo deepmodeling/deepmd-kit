@@ -43,6 +43,7 @@ from .support import (
     _GPU,
     _WIDE_TYPE_MAP,
     _arguments,
+    _assert_close_at_scale,
     _build_descriptor,
     _build_graph,
     _canonical_cluster,
@@ -365,12 +366,14 @@ def test_canonical_halo_nodes_match_the_reference(
 
 
 def _force_case(
-    frames: int, spin: bool
+    frames: int, spin: bool, nodes: int = 40
 ) -> tuple[DescrptDPA4C, Any, Any, torch.Tensor, torch.Tensor | None]:
     """Return a compressed model and input frames for the fixed-point force checks."""
     descriptor = _build_descriptor(64, spin_mode="orbit" if spin else None)
     descriptor._set_compression(build_compression_artifacts(descriptor))
-    _, graph, atype = _canonical_cluster(descriptor, frames=frames)
+    _, graph, atype = _canonical_cluster(
+        descriptor, node_count=nodes, side=1.5 if nodes == 2 else 5.0, frames=frames
+    )
     moments = None
     if spin:
         moments = _moments(len(atype), atype.device, seed=13)
@@ -487,26 +490,26 @@ def test_an_empty_graph_has_no_energy(
         assert mask.shape == (0,)
 
 
-@pytest.mark.parametrize(("frames", "spin"), [(2, False), (1, True), (2, True)])
+@pytest.mark.parametrize(
+    ("frames", "spin", "nodes"),
+    [(2, False, 2), (2, False, 40), (1, True, 40), (2, True, 40)],
+)
 @_GPU
 def test_out_of_range_forces_mark_their_frame(
-    frames: int, spin: bool, monkeypatch: pytest.MonkeyPatch
+    frames: int, spin: bool, nodes: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A contribution at or above 2^30 eV/Å must mark only its own frame.
+    """A single contribution or a source sum can overflow in just one frame.
 
-    Bisection on the CPU reference finds the scale where the largest
-    destination row or source edge reaches this bound. The final node totals
-    have a separate 2^31 range, so the linearity check respects both limits.
-
-    For spin, divide the moments by 2^10 and multiply the conditioning gate
-    by 2^10. The conditioned moments and coordinate forces stay unchanged,
-    but magnetic cotangents grow by 2^10 and reach the limit first.
+    Reducing moments by 2^10 and multiplying the conditioning gate by 2^10
+    leaves coordinate forces unchanged but amplifies the magnetic gradients.
+    For these geometries the magnetic source sum reaches its limit before
+    any individual contribution. The on-site term partially cancels it.
     """
     from deepmd.execution.kernels.dpa4c import (
         canonical,
     )
 
-    descriptor, fitting, graph, atype, moments = _force_case(frames, spin)
+    descriptor, fitting, graph, atype, moments = _force_case(frames, spin, nodes)
     operator = torch.ops.deepmd.dpa4c_canonical_compress_energy_force
     arguments = _fused_arguments(
         monkeypatch,
@@ -526,68 +529,69 @@ def test_out_of_range_forces_mark_their_frame(
         scaled[head_slot] = values[head_slot] * scale
         return operator(*scaled)
 
-    def threshold_of(values: list[Any]) -> float:
-        """Return the weight scale that brings the largest contribution to 2^30."""
-
-        def marked_at(limit: float) -> bool:
-            with monkeypatch.context() as patch:
-                patch.setattr(canonical, "_FORCE_FIXED_LIMIT", limit)
-                energy, *_ = evaluate(values, 1.0)
-            return bool(torch.isnan(energy).any())
-
-        # The largest contribution of the unscaled weight lies between a limit
-        # that marks a frame and one that marks none; the bisection of their
-        # exponents narrows the bracket below a relative 1e-7.
-        low, high = -40.0, 30.0
-        assert marked_at(2.0**low)
-        assert not marked_at(2.0**high)
-        for _ in range(30):
-            middle = 0.5 * (low + high)
-            if marked_at(2.0**middle):
-                low = middle
-            else:
-                high = middle
-        return 2.0 ** (30.0 - high)
-
-    # === The largest contribution of the unscaled weight ===
-    threshold = threshold_of(reference)
     if spin:
-        # === The magnetic contributions reach the limit first ===
         spin_slot, type_slot = names.index("spin"), names.index("spin_type")
-
-        def rescaled(values: list[Any]) -> list[Any]:
-            values = list(values)
+        for values in (arguments, reference):
             values[spin_slot] = values[spin_slot] * 2.0**-10
             values[type_slot] = values[type_slot].clone()
             values[type_slot][:, 0] *= 2.0**10
-            return values
 
-        arguments, reference = rescaled(arguments), rescaled(reference)
-        unscaled_threshold, threshold = threshold, threshold_of(reference)
-        assert threshold < unscaled_threshold / 16
+    # Find the first overflow using the independent CPU accumulation.
+    low, high = 1.0, 2.0**60
+    baseline = evaluate(reference, low)
+    assert torch.isfinite(baseline[0]).all()
+    assert torch.isnan(evaluate(reference, high)[0]).any()
+    for _ in range(20):
+        middle = math.sqrt(low * high)
+        if torch.isnan(evaluate(reference, middle)[0]).any():
+            high = middle
+        else:
+            low = middle
 
-    for inputs in (reference, arguments):
-        # Within the range, the forces scale with the weight.
-        _, _, force, *_ = evaluate(inputs, 1.0)
-        largest_total = force.abs().max().item()
-        scale = min(threshold, 2.0**31 / largest_total) * (1.0 - 1e-3)
-        energy, _, scaled, *_ = evaluate(inputs, scale)
-        assert torch.isfinite(energy).all()
-        torch.testing.assert_close(
-            scaled, force * scale, rtol=1e-5, atol=1e-5 * scale * largest_total
-        )
+    indices = (2, 5) if spin else (2,)
+    for sign in (1, -1):
+        safe = sign * low * (1.0 - 1e-3)
+        for inputs in (reference, arguments):
+            scaled = evaluate(inputs, safe)
+            assert torch.isfinite(scaled[0]).all()
+            for index in indices:
+                _assert_close_at_scale(
+                    scaled[index].cpu(), baseline[index] * safe, atol=1e-5, rtol=1e-5
+                )
 
-        # Below the limit, no frame is marked.
-        energy, *_ = evaluate(inputs, threshold * (1.0 - 1e-3))
-        assert torch.isfinite(energy).all()
+        scale = sign * high * (1.0 + 1e-3)
+        expected = evaluate(reference, scale)
+        broken = expected[0].isnan().flatten()
+        assert broken.sum() == 1
+        # In a dimer each node has only one incoming and one outgoing edge.
+        # In the dense clusters a sum overflows before any single term.
+        with monkeypatch.context() as patch:
+            patch.setattr(canonical, "_FORCE_FIXED_TOTAL_LIMIT", math.inf)
+            unchecked = evaluate(reference, scale)
+        if nodes == 2:
+            assert torch.equal(unchecked[0].isnan(), expected[0].isnan())
+        else:
+            assert torch.isfinite(unchecked[0]).all()
+            if spin:
+                # The on-site term brings the final magnetic force back in range.
+                assert unchecked[2].abs().max() < 2.0**31
+                assert unchecked[5].abs().max() < 2.0**31
+            else:
+                assert unchecked[2].abs().max() > 2.0**31
 
-    # Above the limit, the CPU reference identifies the affected frames.
-    scale = threshold * (1.0 + 1e-3)
-    expected = evaluate(reference, scale)
-    broken = torch.isnan(expected[0]).flatten()
-    assert broken.any()
-    _assert_broken_frames(expected, broken, graph.n_node, spin)
-    _assert_broken_frames(evaluate(arguments, scale), broken, graph.n_node, spin)
+        actual = evaluate(arguments, scale)
+        for result in (expected, actual):
+            _assert_broken_frames(result, broken, graph.n_node, spin)
+        assert torch.equal(actual[1].cpu().isnan(), expected[1].isnan())
+        if frames > 1:
+            normal = torch.repeat_interleave(~broken, graph.n_node.cpu())
+            for index in indices:
+                _assert_close_at_scale(
+                    actual[index].cpu()[normal],
+                    expected[index][normal],
+                    atol=2e-5,
+                    rtol=2e-5,
+                )
 
 
 @_CANONICAL

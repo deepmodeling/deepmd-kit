@@ -24,7 +24,8 @@ constexpr int kPartialWidth =
 /// Per-thread buffers for one node range in a cache-line-aligned arena.
 class ScanWorkspace {
  public:
-  ScanWorkspace(const Layout& layout, int angular_pad, int slot_pad) {
+  ScanWorkspace(const Layout& layout, int angular_pad, int slot_pad = 0) {
+    const bool backward = slot_pad != 0;
     const int channels = layout.padded_channels;
     const int slots = angular_components(layout.lmax);
     struct Buffer {
@@ -32,11 +33,18 @@ class ScanWorkspace {
       int count;
     };
     const Buffer buffers[] = {
-        {&value, channels}, {&slope, channels}, {&amplitude, channels},
-        {&cotangent, channels}, {&scalar, channels}, {&combined, angular_pad},
-        {&projection, slot_pad}, {&angular, slots * angular_pad},
-        {&transposed, angular_pad * slot_pad}, {&moments, layout.moment_width},
-        {&mixed, 2 * layout.modes}};
+        {&value, channels},
+        {&amplitude, channels},
+        {&scalar, channels},
+        {&angular, slots * angular_pad},
+        {&moments, layout.moment_width},
+        {&mixed, (backward ? 2 : 1) * layout.modes},
+        {&slope, backward ? channels : 0},
+        {&cotangent, backward ? channels : 0},
+        {&combined, backward ? angular_pad : 0},
+        {&projection, slot_pad},
+        {&transposed, angular_pad * slot_pad},
+        {&calibrated, backward ? layout.output_width : 0}};
     size_t total = 0;
     for (const auto& buffer : buffers) {
       total += round_up(buffer.count);
@@ -60,6 +68,7 @@ class ScanWorkspace {
   float* transposed;  ///< The same, channel major, backward only.
   float* moments;     ///< Packed normalized moments.
   float* mixed;       ///< Mode values and their derivatives.
+  float* calibrated;  ///< Cotangent of the uncalibrated readout.
   ReadoutWorkspace readout;
 
  private:
@@ -158,7 +167,7 @@ void forward_scan(const Arguments& arguments,
   const int padded = layout.padded_channels;
   const int angular_pad = padded_width(layout.degree_channels[1]);
   const int slots = angular_components(LMAX);
-  ScanWorkspace work(layout, angular_pad, kBlock);
+  ScanWorkspace work(layout, angular_pad);
   float basis[angular_components(kMaxDegree)];
 
   for (int64_t node = node_begin; node < node_end; ++node) {
@@ -255,7 +264,6 @@ void backward_scan(const Arguments& arguments,
   const int slots = angular_components(LMAX);
   const int slot_pad = padded_width(slots);
   ScanWorkspace work(layout, angular_pad, slot_pad);
-  std::vector<float> calibrated(layout.output_width, 0.0f);
   float basis[angular_components(kMaxDegree)];
   float basis_cotangent[angular_components(kMaxDegree)];
   float mass_cotangent[2];
@@ -266,9 +274,9 @@ void backward_scan(const Arguments& arguments,
     const float angular_divisor = state[1];
     const float* gradient = arguments.descriptor_gradient + node * layout.output_width;
     for (int output = 0; output < layout.output_width; ++output) {
-      calibrated[output] = gradient[output] * arguments.output_inv_std[output];
+      work.calibrated[output] = gradient[output] * arguments.output_inv_std[output];
     }
-    readout_backward<LMAX>(arguments, layout, calibrated.data(), state + 2,
+    readout_backward<LMAX>(arguments, layout, work.calibrated, state + 2,
                            scalar_divisor, angular_divisor, work.readout,
                            work.moments, mass_cotangent);
 

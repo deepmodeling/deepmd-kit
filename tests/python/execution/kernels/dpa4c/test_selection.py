@@ -44,17 +44,24 @@ from .support import (
 
 @_CPU
 def test_spin_descriptor_keeps_the_reference_path() -> None:
-    """A spin-conditioned descriptor is declined rather than mis-evaluated.
-
-    The CPU kernels carry no magnetic branch, so the decline has to come from
-    the availability gate. Structural eligibility is unaffected: the tables
-    still belong to the snapshot, which a CUDA host can consume.
-    """
+    """CPU spin inference preserves the reference values and magnetic response."""
     with_spin = _build_descriptor(32, device="cpu", spin_mode="orbit")
     assert mega_eligible(with_spin)
     assert op_available()
     assert not op_available(spin=True)
     assert not ef_op_available(spin=True)
+    graph, atype = _build_graph(with_spin, canonical=True)
+    spin = _moments(len(atype), atype.device, seed=13).requires_grad_()
+
+    def evaluate() -> tuple[torch.Tensor, torch.Tensor]:
+        values = with_spin.call_graph(graph, atype, spin=spin).invariant
+        (response,) = torch.autograd.grad(values.sum(), spin)
+        return values, response
+
+    reference = evaluate()
+    assert torch.count_nonzero(reference[1]) > 0
+    with_spin.enable_compression(0.5)
+    torch.testing.assert_close(evaluate(), reference)
 
 
 @pytest.mark.parametrize(
@@ -122,7 +129,14 @@ def test_operator_rejects_invalid_launch_inputs(device: str, channels: int) -> N
     if channels == 8:
         table = arguments[slots["table"]]
         film = arguments[slots["pair_film"]]
-        reject("table_stride", math.nan, "table_stride must be positive and finite")
+        for name, value in (
+            ("table_stride", math.nan),
+            ("degree_floor", 0.0),
+            ("rcut", -1.0),
+            ("eps", 1e-60),
+        ):
+            reject(name, value, f"{name} must be positive and finite")
+        reject("eps", 1e-30, "squared eps")
         reach = 1.01 * table.shape[0] * arguments[slots["table_stride"]]
         reject("table_max", reach, "table_max must cover rcut within")
         reject("table_max", descriptor.rcut / 2, "table_max must cover rcut within")
