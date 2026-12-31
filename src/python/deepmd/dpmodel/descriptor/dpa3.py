@@ -437,7 +437,7 @@ class DescrptDPA3(BaseDescriptor):
         self.ntypes = len(type_map)
         source = (
             model_with_new_type_stat.repflows
-            if model_with_new_type_stat is not None
+            if model_with_new_type_stat is not None and any(i < 0 for i in remap_index)
             else None
         )
         self.repflows.remap_types(remap_index, pairs, source)

@@ -21,6 +21,9 @@ from deepmd.dpmodel.fitting import (
 from deepmd.dpmodel.model.ener_model import (
     EnergyModel,
 )
+from deepmd.dpmodel.neighbor.default import (
+    DefaultNeighborList,
+)
 from deepmd.dpmodel.serialization import (
     save_dp_model,
 )
@@ -115,6 +118,10 @@ def test_binding_sel_preserves_neighbor_selection(tmp_path: Path) -> None:
     bounded = atomic_energy_reference(model, coord, atype, box)
     full = model.call_common(coord, atype, box, neighbor_graph_method="dense")
     assert not np.allclose(full["energy_redu"], bounded["energy_redu"])
+    supplied = model.call_common(coord, atype, box, neighbor_list=DefaultNeighborList())
+    np.testing.assert_allclose(
+        supplied["energy"], bounded["energy"], rtol=1e-12, atol=1e-12
+    )
 
     for kind, selected, expected in (
         (None, None, bounded),
@@ -139,10 +146,6 @@ def test_binding_sel_preserves_neighbor_selection(tmp_path: Path) -> None:
 
 def test_neighbor_list_conflicts_with_graph_method() -> None:
     """An external provider and an explicit full search are mutually exclusive."""
-    from deepmd.dpmodel.neighbor.default import (
-        DefaultNeighborList,
-    )
-
     rng = np.random.default_rng(2)
     nloc = 6
     coord = rng.normal(size=(1, nloc, 3)) * 1.5
@@ -157,28 +160,6 @@ def test_neighbor_list_conflicts_with_graph_method() -> None:
             neighbor_list=DefaultNeighborList(),
             neighbor_graph_method="dense",
         )
-
-
-def test_external_neighbor_list_matches_atomic_reference() -> None:
-    """The default provider reproduces the explicit atomic neighbor slots."""
-    from deepmd.dpmodel.neighbor.default import (
-        DefaultNeighborList,
-    )
-
-    rng = np.random.default_rng(3)
-    nloc = 6
-    coord = rng.normal(size=(1, nloc, 3)) * 1.5
-    atype = np.array([[0, 1, 0, 1, 0, 1]], dtype=np.int64)
-    box = np.eye(3).reshape(1, 9) * 20.0
-    model = _make_model([200])
-
-    reference = atomic_energy_reference(model, coord, atype, box)
-    with_nlist = model.call_common(
-        coord, atype, box, neighbor_list=DefaultNeighborList()
-    )
-    np.testing.assert_allclose(
-        with_nlist["energy_redu"], reference["energy_redu"], rtol=1e-12, atol=1e-12
-    )
 
 
 def test_graph_lower_invariant_to_charge_spin() -> None:

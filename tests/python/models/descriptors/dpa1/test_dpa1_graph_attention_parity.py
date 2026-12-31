@@ -212,12 +212,14 @@ class TestGraphAttentionParity:
     def test_torch_block_matches_numpy(self) -> None:
         import torch
 
+        from deepmd.execution.descriptors.dpa1 import DescrptDPA1 as TorchDPA1
+
         dd = _make(2, dotr=True, smooth=True, normalize=True, temperature=None)
         blk = dd.se_atten
         ext_coord, ext_atype, mapping, nlist = self._quartet(dd)
         tebd = dd.type_embedding.call()
         ng = from_dense_quartet(ext_coord, nlist, mapping, compact=False)
-        ref, _ = blk.call_graph(
+        ref = blk.call_graph(
             ng,
             np.reshape(ext_atype, (-1,)),
             type_embedding=tebd,
@@ -229,13 +231,17 @@ class TestGraphAttentionParity:
             torch.from_numpy(mapping),
             compact=False,
         )
-        out, _ = blk.call_graph(
+        tensor_model = TorchDPA1.deserialize(dd.serialize()).cpu()
+        out = tensor_model.se_atten.call_graph(
             ng_t,
             torch.from_numpy(np.reshape(ext_atype, (-1,))),
-            type_embedding=torch.from_numpy(tebd),
+            type_embedding=tensor_model.type_embedding(),
             static_nnei=nlist.shape[2],
         )
-        np.testing.assert_allclose(out.numpy(), ref, rtol=1e-12, atol=1e-12)
+        for actual, expected in zip(out, ref, strict=True):
+            torch.testing.assert_close(
+                actual, torch.from_numpy(expected), rtol=1e-12, atol=1e-12
+            )
 
     def test_se_atten_v2_graph_equals_dense(self) -> None:
         """The stripped descriptor preserves smooth attention on a padded graph."""

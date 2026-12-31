@@ -20,6 +20,7 @@ from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
     xp_asarray_nodetach,
+    xp_erf,
     xp_sigmoid,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
@@ -29,7 +30,9 @@ from deepmd.dpmodel.nn.network import (
     GELU_CUBIC,
     GELU_SCALE,
     EmbeddingNet,
+    canonical_activation,
     get_activation_fn,
+    silu_transition,
 )
 from deepmd.dpmodel.precision import (
     get_promoted_dtype,
@@ -77,13 +80,22 @@ def build_tables(
         is stored as metadata. Evaluation uses endpoint tangents outside
         the table without periodic range checks.
     """
-    if stride_1 <= 0 or stride_2 <= 0 or extrapolate < 1:
-        raise ValueError(
-            "Tabulation requires positive strides and extrapolation of at least 1, "
-            f"got {stride_1}, {stride_2}, {extrapolate}."
+    if not (
+        all(
+            math.isfinite(value) and value > 0
+            for value in (min_nbor_dist, stride_1, stride_2)
         )
-    mean = to_numpy_array(block["davg"]).reshape(block.ntypes, block.nnei, -1)
-    std = to_numpy_array(block["dstd"]).reshape(mean.shape)
+        and math.isfinite(extrapolate)
+        and extrapolate >= 1
+    ):
+        raise ValueError(
+            "Tabulation requires a positive finite minimum distance and strides "
+            "and a finite extrapolation factor of at least 1, "
+            f"got {min_nbor_dist}, {stride_1}, {stride_2}, {extrapolate}."
+        )
+    avg, scale = block.get_stat_mean_and_stddev()
+    mean = to_numpy_array(avg).reshape(block.ntypes, block.nnei, -1)
+    std = to_numpy_array(scale).reshape(mean.shape)
     # The native layout and its coefficient arrays share one storage type.
     # Half precision cannot resolve the knots of a typical fine grid.
     dtype = get_promoted_dtype(mean.dtype)
@@ -265,7 +277,7 @@ def embedding_derivatives(
         if layer.b is not None:
             z = z + xp_asarray_nodetach(xp, layer.b, dtype=x.dtype, device=device)
         dz = dx @ w
-        name = layer.activation_function.lower()
+        name = layer.activation_function
         y = get_activation_fn(name)(z)
         slope, curvature = activation_derivatives(name, z, y)
         dy = slope * dz
@@ -282,12 +294,19 @@ def embedding_derivatives(
 def activation_derivatives(name: str, x: Array, y: Array) -> tuple[Array, Array]:
     """Return the first two derivatives of an activation with value y at x."""
     xp = array_api_compat.array_namespace(x)
-    if name in ("linear", "none"):
+    activation = name
+    name = canonical_activation(name)
+    if name == "linear":
         return xp.ones_like(x), xp.zeros_like(x)
     if name == "tanh":
         slope = 1 - y * y
         return slope, -2 * y * slope
-    if name in ("gelu", "gelu_tf"):
+    if name == "gelu_erf":
+        # GELU is x Phi(x), with Phi the standard normal CDF.
+        pdf = xp.exp(-0.5 * x**2) / math.sqrt(2.0 * math.pi)
+        cdf = 0.5 * (1.0 + xp_erf(x / math.sqrt(2.0)))
+        return cdf + x * pdf, (2.0 - x**2) * pdf
+    if name == "gelu":
         # GELU uses x * (1 + tanh(g(x))) / 2 with a cubic argument g.
         t = xp.tanh(GELU_SCALE * (x + GELU_CUBIC * x**3))
         dg = GELU_SCALE * (1 + 3 * GELU_CUBIC * x**2)
@@ -295,15 +314,26 @@ def activation_derivatives(name: str, x: Array, y: Array) -> tuple[Array, Array]
         d2t = (1 - t**2) * (6 * GELU_CUBIC * GELU_SCALE * x - 2 * t * dg**2)
         return 0.5 * (1 + t + x * dt), dt + 0.5 * x * d2t
     if name in ("relu", "relu6"):
-        active = x > 0 if name == "relu" else (x > 0) & (x < 6)
+        # The network uses clamp for ReLU6, retaining the input at both endpoints.
+        active = x > 0 if name == "relu" else (x >= 0) & (x <= 6)
         return xp.astype(active, x.dtype), xp.zeros_like(x)
     if name == "sigmoid":
         slope = y * (1 - y)
         return slope, slope * (1 - 2 * y)
-    if name in ("softplus", "silu"):
+    if name in ("softplus", "silu", "silut"):
         sigmoid = xp_sigmoid(x)
         slope = sigmoid * (1 - sigmoid)
         if name == "softplus":
             return sigmoid, slope
-        return sigmoid + x * slope, slope * (2 + x * (1 - 2 * sigmoid))
+        first = sigmoid + x * slope
+        second = slope * (2 + x * (1 - 2 * sigmoid))
+        if name == "silu":
+            return first, second
+        threshold, scale, _ = silu_transition(activation)
+        tail = xp.tanh(scale * (x - threshold))
+        derivative = scale * (1 - tail**2)
+        return (
+            xp.where(x < threshold, first, derivative),
+            xp.where(x < threshold, second, -2 * scale * tail * derivative),
+        )
     raise ValueError(f"Unsupported activation for tabulation: {name}")

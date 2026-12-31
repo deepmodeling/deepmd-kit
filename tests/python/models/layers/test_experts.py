@@ -187,6 +187,9 @@ class TestExpertMaps:
             record["@variables"]["element_weight"] = np.zeros((self.N_ELEMENTS, 1, 1))
             with pytest.raises(ValueError, match="element_weight"):
                 type(layer).deserialize(record)
+            del record["@variables"]["element_weight"]
+            with pytest.raises(ValueError, match="element_weight"):
+                type(layer).deserialize(record)
 
     def test_fresh_map_is_the_plain_map(self) -> None:
         rng = np.random.default_rng(0)

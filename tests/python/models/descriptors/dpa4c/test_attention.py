@@ -343,6 +343,13 @@ def test_block_attention_deserialize_rejects_malformed_dimensions() -> None:
         edit(payload)
         return payload
 
+    def change_bias(name: str, value: np.ndarray | None) -> dict[str, Any]:
+        payload = copy.deepcopy(base)
+        layer = payload["layers"][name]
+        layer["bias"] = value is not None
+        layer["@variables"]["b"] = value
+        return payload
+
     def shrink_state_encoder(payload: dict[str, Any]) -> None:
         encoder = payload["layers"]["state_encoder"]
         encoder["mlp_layers"] = [12, 16, 8]
@@ -375,28 +382,9 @@ def test_block_attention_deserialize_rejects_malformed_dimensions() -> None:
                 )
             ),
         ),
-        (
-            "hidden_state",
-            mutate(
-                lambda d: d["layers"]["hidden_state"]["@variables"].__setitem__(
-                    "b", np.zeros((8,), dtype=np.float64)
-                )
-            ),
-        ),
-        (
-            "null_mass",
-            mutate(
-                lambda d: d["layers"]["null_mass"]["@variables"].__setitem__("b", None)
-            ),
-        ),
-        (
-            "Output width",
-            mutate(
-                lambda d: d["layers"]["null_mass"]["@variables"].__setitem__(
-                    "b", np.zeros((3,), dtype=np.float64)
-                )
-            ),
-        ),
+        ("hidden_state", change_bias("hidden_state", np.zeros(8, dtype=np.float64))),
+        ("null_mass", change_bias("null_mass", None)),
+        ("Output width", change_bias("null_mass", np.zeros(3, dtype=np.float64))),
         ("mlp_layers", mutate(shrink_state_encoder)),
         (
             r"0\.matrix",

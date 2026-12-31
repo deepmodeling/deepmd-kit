@@ -59,6 +59,7 @@ from deepmd.dpmodel.array_api import (
 )
 from deepmd.dpmodel.binding import (
     parameter_list,
+    set_buffer,
     set_parameter,
 )
 from deepmd.dpmodel.charge_state import (
@@ -152,7 +153,7 @@ class ExpertCondition:
 
 
 def node_slots(
-    node_type: Array, element_slot: list[int] | None, keep: Array | None = None
+    node_type: Array, element_slot: Array | None, keep: Array | None = None
 ) -> Array | None:
     """
     Element slot of every node.
@@ -161,7 +162,7 @@ def node_slots(
     ----------
     node_type : Array
         Node types with shape (N,).
-    element_slot : list[int] or None
+    element_slot : Array or None
         Slot of each type from :func:`~deepmd.dpmodel.nn.experts.element_slots`.
     keep : Array, optional
         Whether every node uses element-specific weights, with shape (N,).
@@ -175,11 +176,7 @@ def node_slots(
         return None
     xp = array_api_compat.array_namespace(node_type)
     slot = xp.take(
-        xp.asarray(
-            element_slot,
-            dtype=node_type.dtype,
-            device=array_api_compat.device(node_type),
-        ),
+        element_slot,
         xp.maximum(node_type, xp.zeros_like(node_type)),
         axis=0,
     )
@@ -454,7 +451,7 @@ class RowLayout:
             + rows
             - xp.take(group_first, sorted_group, axis=0)
         )
-        position = xp.take(sorted_position, xp.argsort(order), axis=0)
+        position = xp_add_at(xp.zeros_like(sorted_position), order, sorted_position)
         # A layout row is filled by the row of its rank in the group of its
         # chunk; the free rows repeat the first sorted row.
         rank = (chunks - xp.take(chunk_first, chunk_group, axis=0))[
@@ -846,7 +843,7 @@ class ExpertComponent:
         """
         self.moe = normalize_moe(moe, charge_spin=charge_spin)
         # Element slot of every atom type; slot 0 takes no element increment.
-        self.element_slot = (
+        self._set_element_slots(
             None
             if self.moe is None
             else element_slots(self.moe["element"], self.ntypes, self.type_map)
@@ -856,6 +853,12 @@ class ExpertComponent:
             if self.moe is None
             else n_element_increments(self.moe["element"], self.ntypes)
         )
+
+    def _set_element_slots(self, slots: list[int] | None) -> None:
+        """Bind the device lookup table and retain the slot order for export."""
+        self.element_slot = slots
+        index = np.asarray(slots, dtype=np.int64) if slots is not None else None
+        set_buffer(self, "_element_slots", index, persistent=False)
 
     def slot_elements(self) -> list[str] | None:
         """Return the component's element names in slot order, including unused slots.
@@ -878,7 +881,9 @@ class ExpertComponent:
             if self.type_map is None:
                 raise ValueError("Remapping element slots requires a source type map.")
             self.moe = {**self.moe, "element": list(self.type_map)}
-        self.element_slot = element_slots(self.moe["element"], len(type_map), type_map)
+        self._set_element_slots(
+            element_slots(self.moe["element"], len(type_map), type_map)
+        )
 
     def _expert_counts(self) -> list[int] | None:
         """Return expert and element counts per map, or None without MoE."""
@@ -1082,7 +1087,7 @@ class ExpertComponent:
         keep = (
             None if condition is None else condition.element_keep(self.moe["mat_prob"])
         )
-        slot = node_slots(node_type, self.element_slot, keep)
+        slot = node_slots(node_type, self._element_slots, keep)
         state = state_frame = None
         n_states = 1
         if reads_state:
@@ -1245,11 +1250,17 @@ class ExpertComponent:
                 if key.startswith(prefix)
             }
             restore_parameters(self.expert_router, router_variables)
+            embedding = remaining.pop("adam_task_embedding", None)
+            if np.shape(embedding) != (self.expert_router.dim,):
+                raise ValueError(
+                    f"Expected adam_task_embedding with shape {(self.expert_router.dim,)}, "
+                    f"got {np.shape(embedding)}."
+                )
             set_parameter(
                 self,
                 "adam_task_embedding",
                 np.asarray(
-                    remaining.pop("adam_task_embedding"),
+                    embedding,
                     dtype=PRECISION_DICT[self.expert_router.precision.lower()],
                 ),
                 trainable=self._task_trainable,

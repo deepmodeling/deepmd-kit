@@ -28,6 +28,7 @@ from .features import (
 )
 from .se import (
     RadialEmbeddingSE,
+    moment_input,
     se_embedding,
     se_graph_sum,
 )
@@ -75,8 +76,7 @@ class DescrptSeA(RadialEmbeddingSE):
             Use one network per neighbor species when true, or one per ordered
             center-neighbor species pair when false.
     exclude_types : list[list[int]]
-            The excluded pairs of types which have no interaction with each other.
-            For example, `[[0, 1]]` means no interaction between type 0 and type 1.
+            Excluded pairs retain their slots with zero normalized rows.
     env_protection: float
             Protection parameter to prevent division by zero errors during environment matrix calculations.
     set_davg_zero
@@ -90,11 +90,7 @@ class DescrptSeA(RadialEmbeddingSE):
     type_map: list[str], Optional
             Element names in type-map order.
     ntypes : int
-            The number of species is inferred from ``len(sel)``.
-
-    Limitations
-    -----------
-    The descriptor requires ``spin=None``.
+            The number of species, if given, must equal ``len(sel)``.
 
     References
     ----------
@@ -124,7 +120,6 @@ class DescrptSeA(RadialEmbeddingSE):
         ntypes: int | None = None,
         seed: int | list[int] | None = None,
     ) -> None:
-        del ntypes
         if spin is not None:
             raise NotImplementedError("spin is not implemented")
 
@@ -133,6 +128,7 @@ class DescrptSeA(RadialEmbeddingSE):
             rcut=rcut,
             rcut_smth=rcut_smth,
             sel=sel,
+            ntypes=ntypes,
             neuron=neuron,
             resnet_dt=resnet_dt,
             trainable=trainable,
@@ -173,7 +169,6 @@ class DescrptSeA(RadialEmbeddingSE):
         """
         del mapping
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
-        input_dtype = coord_ext.dtype
         # nf x nloc x nnei x 4
         rr, _, ww = self.env_mat(
             coord_ext,
@@ -193,7 +188,7 @@ class DescrptSeA(RadialEmbeddingSE):
         else:
             centers = xp.reshape(atype_ext[:, :nloc], (nf * nloc,))
             gr = self._project_by_center(rr, centers)
-        descriptor, rot_mat = self._contract(xp.astype(gr, input_dtype), (nf, nloc))
+        descriptor, rot_mat = self._contract(gr, (nf, nloc))
         return descriptor, rot_mat, None, None, ww
 
     def call_graph(
@@ -215,16 +210,19 @@ class DescrptSeA(RadialEmbeddingSE):
         # Contract the four environment components to form the invariant
         # descriptor, retaining the spatial components for the rotation matrix.
         gr1 = gr[..., : self.axis_neuron, :]
-        grrg = xp.sum(gr[..., :, None, :] * gr1[..., None, :, :], axis=-1)
+        grrg = xp.matmul(gr, xp.matrix_transpose(gr1))
         grrg = xp.reshape(grrg, (*node_shape, self.get_dim_out()))
-        return grrg, gr[..., 1:]
+        dtype = self.dstd.dtype
+        return xp.astype(grrg, dtype, copy=False), xp.astype(
+            gr[..., 1:], dtype, copy=False
+        )
 
     def _project_by_center(self, rr: Array, centers: Array) -> Array:
         """Select the embedding for each center without reading device counts."""
         xp = array_api_compat.array_namespace(rr)
         gr = xp.zeros(
             (rr.shape[0], self.neuron[-1], 4),
-            dtype=rr.dtype,
+            dtype=xp.result_type(rr.dtype, xp.float32),
             device=array_api_compat.device(rr),
         )
         for ti in range(self.ntypes):
@@ -244,7 +242,9 @@ class DescrptSeA(RadialEmbeddingSE):
         xp = array_api_compat.array_namespace(rr)
         ng = self.neuron[-1]
         gr = xp.zeros(
-            (rr.shape[0], ng, 4), dtype=rr.dtype, device=array_api_compat.device(rr)
+            (rr.shape[0], ng, 4),
+            dtype=xp.result_type(rr.dtype, xp.float32),
+            device=array_api_compat.device(rr),
         )
         sec = self.sel_cumsum
         for tt in range(self.ntypes):
@@ -252,7 +252,7 @@ class DescrptSeA(RadialEmbeddingSE):
             ss = tr[..., :1]
             key = (tt,) if center is None else (center, tt)
             gg = se_embedding(self, key, ss)
-            gr += xp.matmul(xp.matrix_transpose(gg), tr)
+            gr += xp.matmul(xp.matrix_transpose(moment_input(gg)), moment_input(tr))
         return gr
 
     def serialize(self) -> dict:

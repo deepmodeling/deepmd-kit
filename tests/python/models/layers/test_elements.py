@@ -81,6 +81,10 @@ def test_standardization_is_exact() -> None:
     np.testing.assert_array_equal(selected[-1], 0)
     np.testing.assert_array_equal(mu, mean)
     np.testing.assert_array_equal(sigma, scale)
+    for values, other in zip(
+        (selected, mu, sigma), element_prior(symbols, padding=True), strict=True
+    ):
+        assert not np.shares_memory(values, other)
     # A column without spread keeps unit scale instead of dividing by zero.
     constant, _, unit = standardize_descriptors(
         np.ones((4, len(ELEMENT_PRIOR_FEATURES)))

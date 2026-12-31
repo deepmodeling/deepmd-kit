@@ -110,7 +110,8 @@ def _remap_one_hot(
     indices: list[int],
     has_new_type: bool,
     seed: list[int] | None,
-) -> Array:
+    resnet_dt: bool,
+) -> None:
     r"""Preserve the first layer's output for retained one-hot rows.
 
     For a linear activation the row-dependent contribution is
@@ -137,7 +138,8 @@ def _remap_one_hot(
         matrix = xp.concat([matrix, extension], axis=0)
     weights = remap_type_rows(matrix, indices)
     if not old_skip and not new_skip:
-        return weights
+        layer.set_weight("w", weights)
+        return
 
     def residual(width: int, copies: int) -> Array:
         eye = xp.eye(width, dtype=matrix.dtype, device=device)
@@ -153,14 +155,22 @@ def _remap_one_hot(
         delta = remap_type_rows(old, indices)
     if new_skip:
         delta = delta - residual(new_width, new_skip)
-    if layer.idt is not None:
+    if layer.idt is not None and not new_skip:
+        # A non-residual target stores the timestep in its affine parameters.
+        weights = weights * layer.idt
+        if layer.b is not None:
+            layer.set_weight("b", layer.b * layer.idt)
+        layer.set_weight("idt", None)
+    elif layer.idt is not None:
         zero = layer.idt == 0
         if xp.any(zero & (delta != 0)):
             raise ValueError(
                 "A zero timestep prevents compensating a changed type residual."
             )
         delta = delta / xp.where(zero, xp.ones_like(layer.idt), layer.idt)
-    return weights + delta
+    elif new_skip and resnet_dt:
+        layer.set_weight("idt", xp.ones(features, dtype=matrix.dtype, device=device))
+    layer.set_weight("w", weights + delta)
 
 
 class TypeEmbedNet(NativeOP):
@@ -300,6 +310,7 @@ class TypeEmbedNet(NativeOP):
             "@class": "TypeEmbedNet",
             "@version": 2,
             "ntypes": self.ntypes,
+            "seed": self.seed,
             "neuron": self.neuron,
             "resnet_dt": self.resnet_dt,
             "precision": self.precision,
@@ -321,15 +332,15 @@ class TypeEmbedNet(NativeOP):
         """
         if self.type_map is None:
             raise ValueError("Remapping types requires the source type_map.")
+        indices, has_new_type = get_index_between_two_maps(self.type_map, type_map)
         if self.use_econf_tebd:
             econf, _ = get_econf_tebd(type_map, precision=self.precision)
             set_buffer(self, "econf_tebd", econf)
         else:
-            indices, has_new_type = get_index_between_two_maps(self.type_map, type_map)
             first = self.embedding_net[0]
             # Reserve the child stream after the last initialized layer.
             seed = child_seed(self.seed, len(self.neuron))
-            first.set_weight("w", _remap_one_hot(first, indices, has_new_type, seed))
+            _remap_one_hot(first, indices, has_new_type, seed, self.resnet_dt)
             self.embedding_net.in_dim = first.dim_in()
         self.type_map = type_map
         self.ntypes = len(type_map)

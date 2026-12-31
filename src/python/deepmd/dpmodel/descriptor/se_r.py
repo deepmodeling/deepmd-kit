@@ -14,7 +14,6 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     cast_precision,
-    get_xp_precision,
 )
 
 from .base_descriptor import (
@@ -65,8 +64,8 @@ class DescrptSeR(RadialEmbeddingSE):
     type_one_side
             Must be ``True``. Each neighbor species has one embedding network.
     exclude_types : list[list[int]]
-            The excluded pairs of types which have no interaction with each other.
-            For example, `[[0, 1]]` means no interaction between type 0 and type 1.
+            Excluded pairs retain their slots with zero normalized rows.
+            The radial network still evaluates its zero input.
     env_protection : float
             Distance offset in the reciprocal radial feature, in Å.
     set_davg_zero
@@ -80,11 +79,7 @@ class DescrptSeR(RadialEmbeddingSE):
     type_map: list[str], Optional
             Element names in type-map order.
     ntypes : int
-            The number of species is inferred from ``len(sel)``.
-
-    Limitations
-    -----------
-    The descriptor requires ``type_one_side=True`` and ``spin=None``.
+            The number of species, if given, must equal ``len(sel)``.
 
     References
     ----------
@@ -115,7 +110,6 @@ class DescrptSeR(RadialEmbeddingSE):
         ntypes: int | None = None,
         seed: int | list[int] | None = None,
     ) -> None:
-        del ntypes
         if not type_one_side:
             raise NotImplementedError("type_one_side == False not implemented")
         if spin is not None:
@@ -125,6 +119,7 @@ class DescrptSeR(RadialEmbeddingSE):
             rcut=rcut,
             rcut_smth=rcut_smth,
             sel=sel,
+            ntypes=ntypes,
             neuron=neuron,
             resnet_dt=resnet_dt,
             trainable=trainable,
@@ -183,11 +178,11 @@ class DescrptSeR(RadialEmbeddingSE):
         ng = self.neuron[-1]
         xyz_scatter = xp.zeros(
             [nf, nloc, ng],
-            dtype=get_xp_precision(xp, self.precision),
+            dtype=xp.result_type(self.dstd.dtype, xp.float32),
             device=array_api_compat.device(coord_ext),
         )
         exclude_mask = self.emask(nlist, atype_ext)
-        rr = xp.astype(rr, xyz_scatter.dtype)
+        rr = xp.astype(rr, self.dstd.dtype, copy=False)
         for tt in range(self.ntypes):
             mm = exclude_mask[:, :, sec[tt] : sec[tt + 1]]
             tr = rr[:, :, sec[tt] : sec[tt + 1], :]
@@ -195,10 +190,13 @@ class DescrptSeR(RadialEmbeddingSE):
             gg = se_embedding(self, (tt,), tr)
             # Summing an empty species block preserves its zero gradients.
             # The normalization uses the total slot count across all species.
-            xyz_scatter += xp.sum(gg, axis=2)
+            xyz_scatter += xp.sum(gg, axis=2, dtype=xyz_scatter.dtype)
 
-        res = xyz_scatter / self.nnei * self._rescale
-        return res, None, None, None, ww
+        return self._normalize(xyz_scatter), None, None, None, ww
+
+    def _normalize(self, total: Array) -> Array:
+        xp = array_api_compat.array_namespace(total)
+        return xp.astype(total / self.nnei * self._rescale, self.dstd.dtype, copy=False)
 
     def call_graph(
         self,
@@ -208,8 +206,8 @@ class DescrptSeR(RadialEmbeddingSE):
         comm_dict: dict | None = None,
     ) -> GraphFeatures:
         """Return SE-R invariants on the flat node axis."""
-        mean = se_graph_sum(self, graph, atype, radial_only=True)
-        return GraphFeatures.for_fitting(mean * self._rescale)
+        total = se_graph_sum(self, graph, atype, radial_only=True)
+        return GraphFeatures.for_fitting(self._normalize(total))
 
     def serialize(self) -> dict:
         """Write the descriptor configuration, weights and normalization."""

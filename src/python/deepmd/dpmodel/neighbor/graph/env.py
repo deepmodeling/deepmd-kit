@@ -22,10 +22,8 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     xp_take_rows,
 )
-from deepmd.dpmodel.math.safe_gradient import (
-    safe_for_vector_norm,
-)
 from deepmd.dpmodel.neighbor.env_mat import (
+    edge_geometry,
     normalize_slot_rows,
     raw_edge_env_mat,
 )
@@ -91,9 +89,9 @@ def slot_env_mat(
     dst = xp_take_rows(graph.edge_index[1, :], edges)
     vec = xp_take_rows(graph.edge_vec, edges)
     vec = xp.astype(vec, get_xp_precision(xp, precision), copy=False)
-    length = safe_for_vector_norm(vec, axis=-1, keepdims=True)
+    direction, length = edge_geometry(vec)
     env, sw = raw_edge_env_mat(
-        vec,
+        direction,
         length,
         rcut,
         rcut_smth,
@@ -106,7 +104,9 @@ def slot_env_mat(
     index = centers * nnei + slot
     avg = xp_take_rows(xp.reshape(davg, (-1, dim)), index)
     std = xp_take_rows(xp.reshape(dstd, (-1, dim)), index)
-    env = normalize_slot_rows(env, avg, std)
+    env = normalize_slot_rows(xp.astype(env, vec.dtype, copy=False), avg, std)
+    sw = xp.astype(sw, vec.dtype, copy=False)
+    length = xp.astype(length, vec.dtype, copy=False)
     return SlotEnvMat(dst, env, sw, vec, length, davg, dstd)
 
 
@@ -160,13 +160,15 @@ def edge_env_mat(
     xp = array_api_compat.array_namespace(edge_vec)
     dev = array_api_compat.device(edge_vec)
 
-    length = safe_for_vector_norm(edge_vec, axis=-1, keepdims=True)
+    direction, length = edge_geometry(edge_vec)
     if edge_mask is not None:
         length = length + xp.astype(xp.logical_not(edge_mask)[:, None], length.dtype)
     else:
         length = xp.where(length < 1e-10, xp.ones_like(length), length)
 
-    em, sw = raw_edge_env_mat(edge_vec, length, rcut, rcut_smth, protection)
+    em, sw = raw_edge_env_mat(direction, length, rcut, rcut_smth, protection)
+    em = xp.astype(em, edge_vec.dtype, copy=False)
+    sw = xp.astype(sw, edge_vec.dtype, copy=False)
 
     # Place NumPy statistics on the displacement tensor's device.
     avg = xp.take(xp.asarray(davg, device=dev), center_type, axis=0)  # (E, 4)

@@ -516,7 +516,7 @@ class TestFinetuneComposition(unittest.TestCase):
             "models": [{**plain, "type_map": ["H", "O"]}],
         }
         model = get_model(plain).to(DEVICE).eval()
-        model.atomic_model.descriptor.repinit["davg"][1, :, 0] = 0.75
+        model.atomic_model.descriptor.repinit.mean[1, :, 0] = 0.75
         bias = model.atomic_model.out_bias
         bias[0, :, 0] = bias.new_tensor([3.0, 5.0])
         coords = bias.new_tensor([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]])

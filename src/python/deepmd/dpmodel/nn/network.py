@@ -37,6 +37,7 @@ from deepmd.dpmodel.nn.seed import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
+    is_half_precision,
     precision_name,
 )
 from deepmd.dpmodel.serialization import (
@@ -223,6 +224,10 @@ class NativeLayer(WeightedLayer):
         self.activation_function = (
             activation_function if activation_function is not None else "none"
         )
+        if canonical_activation(self.activation_function) not in VALID_ACTIVATION:
+            raise ValueError(
+                f"Unsupported activation function {self.activation_function!r}."
+            )
         self.resnet = resnet
         prec = PRECISION_DICT[precision.lower()]
         if _variables is not None:
@@ -274,7 +279,13 @@ class NativeLayer(WeightedLayer):
         check_version_compatibility(data.pop("@version", 1), 2, 1)
         data.pop("@class", None)
         variables = data.pop("@variables")
-        return cls(*_weight_shape(variables, 2), _variables=variables, **data)
+        layer = cls(*_weight_shape(variables, 2), _variables=variables, **data)
+        for flag, name in (("bias", "b"), ("use_timestep", "idt")):
+            if flag in data and data[flag] != (variables.get(name) is not None):
+                raise ValueError(
+                    f"Layer {flag}={data[flag]} conflicts with stored {name}."
+                )
+        return layer
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
         self.set_weight("w", variables["w"])
@@ -353,6 +364,18 @@ def silu_transition(name: str) -> tuple[float, float, float]:
     return threshold, sigmoid + value * (1.0 - sigmoid), value
 
 
+def _activation_precision(fn: Callable[[Array], Array]) -> Callable[[Array], Array]:
+    """Evaluate transcendental functions in at least FP32 and restore the input dtype."""
+
+    def apply(x: Array) -> Array:
+        if not is_half_precision(x.dtype):
+            return fn(x)
+        xp = array_api_compat.array_namespace(x)
+        return xp.astype(fn(xp.astype(x, xp.float32)), x.dtype)
+
+    return apply
+
+
 def get_activation_fn(activation_function: str) -> Callable[[Array], Array]:
     """Resolve an activation function for Array API inputs."""
     name = canonical_activation(activation_function)
@@ -377,7 +400,7 @@ def get_activation_fn(activation_function: str) -> Callable[[Array], Array]:
             xp = array_api_compat.array_namespace(x)
             return 0.5 * x * (1 + xp.tanh(GELU_SCALE * (x + GELU_CUBIC * x**3)))
 
-        return fn
+        return _activation_precision(fn)
     elif name == "gelu_erf":
 
         def fn(x: Array) -> Array:
@@ -386,7 +409,7 @@ def get_activation_fn(activation_function: str) -> Callable[[Array], Array]:
             # approximation, which differs from this by up to 4.7e-4 per element.
             return 0.5 * x * (1 + xp_erf(x / xp.sqrt(xp.asarray(2.0, dtype=x.dtype))))
 
-        return fn
+        return _activation_precision(fn)
     elif name == "relu6":
 
         def fn(x: Array) -> Array:
@@ -417,7 +440,7 @@ def get_activation_fn(activation_function: str) -> Callable[[Array], Array]:
                 xp.tanh(slope * (x - threshold)) + const,
             )
 
-        return fn
+        return _activation_precision(fn)
     elif name == "linear":
 
         def fn(x: Array) -> Array:
@@ -519,7 +542,9 @@ class LayerNorm(WeightedLayer):
 
     def check_shape_consistency(self) -> None:
         """Scale and shift use the same feature axis."""
-        if self.b is not None and self.b.shape != self.w.shape:
+        if self.b is None:
+            raise ValueError("Layer normalization requires a shift vector.")
+        if self.b.shape != self.w.shape:
             raise ValueError(
                 f"Scale shape {tuple(self.w.shape)} does not match shape of b "
                 f"{tuple(self.b.shape)}."
@@ -539,9 +564,7 @@ class LayerNorm(WeightedLayer):
             mean = xp.mean(x, axis=-1, keepdims=True)
             var = xp.var(x, axis=-1, keepdims=True)
             x_normalized = (x - mean) / xp.sqrt(var + self.eps)
-        if self.w is not None and self.b is not None:
-            x_normalized = x_normalized * self.w + self.b
-        return x_normalized
+        return x_normalized * self.w + self.b
 
 
 class NativeNet(NativeOP):
@@ -716,7 +739,21 @@ class EmbeddingNet(NativeNet):
         data = data.copy()
         check_version_compatibility(data.pop("@version", 1), cls.record_version, 1)
         data.pop("@class", None)
-        return cls(_layers=data.pop("layers"), **data)
+        layers = data.pop("layers")
+        widths = list(data["neuron"])
+        if "out_dim" in data:
+            widths.append(data["out_dim"])
+        if len(layers) != len(widths):
+            raise ValueError(f"Expected {len(widths)} layers, got {len(layers)}.")
+        network = cls(_layers=layers, **data)
+        if network.in_dim != data["in_dim"] or any(
+            layer.dim_out() != width
+            for layer, width in zip(network.layers, widths, strict=True)
+        ):
+            raise ValueError(
+                f"Stored layer widths do not match input {data['in_dim']} and outputs {widths}."
+            )
+        return network
 
 
 class FittingNet(EmbeddingNet):
@@ -823,23 +860,6 @@ class ExpertLayer(ExpertWeights, NativeLayer):
     """
 
     PLAIN = NativeLayer
-
-    def __init__(
-        self,
-        num_in: int,
-        num_out: int,
-        *,
-        n_experts: int = 0,
-        n_elements: int = 0,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(
-            n_experts=n_experts,
-            n_elements=n_elements,
-            num_in=num_in,
-            num_out=num_out,
-            **kwargs,
-        )
 
     def _set_expert_weight(self, name: str, value: Array | None) -> None:
         self.set_weight(name, value)

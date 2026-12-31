@@ -39,6 +39,12 @@ To [tabulate the radial embedding](#model-compression), set `tebd_input_mode` to
 A standard spin-free DPA-1 energy model uses all eligible neighbors within `rcut`, excluding the pairs specified by `exclude_types`.
 The [`sel`](../selection/neighbors.md) value still sets the normalization of the local moments. Keep the trained value when evaluating a checkpoint.
 
+With a full neighborhood, removing a neighbor at `rcut` can cause a jump in energy.
+A nonzero radial mean leaves a finite contribution at the cutoff, even without attention.
+For new models, set `set_davg_zero` to `true` to remove that contribution.
+Smooth attention also includes each neighbor in the softmax denominator until the neighbor leaves the cutoff.
+For molecular dynamics, check energies and forces on both sides of `rcut` with the neighborhood used in the simulation.
+
 [Freezing](../../freeze/freeze.md) preserves the checkpoint's selection by default.
 The `--lower-kind nlist` option requests a bounded neighborhood where supported.
 It limits the mixed neighbor count to `sel`. A list supplies its sum as a single capacity.

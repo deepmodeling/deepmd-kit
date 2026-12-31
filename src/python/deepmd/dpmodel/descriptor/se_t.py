@@ -27,9 +27,9 @@ from .se import (
     se_graph_env,
 )
 from .se_angular import (
+    angular_dot,
     angular_pairs,
     angular_rows,
-    angular_terms,
     has_angular_mean,
 )
 
@@ -76,8 +76,7 @@ class DescrptSeT(SpeciesSE):
     env_protection : float
             Protection parameter to prevent division by zero errors during environment matrix calculations.
     exclude_types : list[list[int]]
-            The excluded pairs of types which have no interaction with each other.
-            For example, `[[0, 1]]` means no interaction between type 0 and type 1.
+            Excluded pairs retain their slots with zero normalized rows.
     precision : str
             Precision of the embedding network parameters.
     trainable : bool
@@ -87,7 +86,7 @@ class DescrptSeT(SpeciesSE):
     type_map: list[str], Optional
             Element names in type-map order.
     ntypes : int
-            The number of species is inferred from ``len(sel)``.
+            The number of species, if given, must equal ``len(sel)``.
     """
 
     def __init__(
@@ -107,11 +106,11 @@ class DescrptSeT(SpeciesSE):
         type_map: list[str] | None = None,
         ntypes: int | None = None,
     ) -> None:
-        del ntypes
         super().__init__(
             rcut=rcut,
             rcut_smth=rcut_smth,
             sel=sel,
+            ntypes=ntypes,
             neuron=neuron,
             resnet_dt=resnet_dt,
             trainable=trainable,
@@ -183,12 +182,12 @@ class DescrptSeT(SpeciesSE):
             left = directions[:, sec[ti] : sec[ti + 1], :]
             right = directions[:, sec[tj] : sec[tj + 1], :]
             # Same-species blocks retain both orientations and the diagonal.
-            dot = xp.sum(left[:, :, None, :] * right[:, None, :, :], axis=-1)
+            dot = angular_dot(left[:, :, None, :], right[:, None, :, :])
             values = se_embedding(
                 self, (ti, tj), xp.reshape(dot, (-1, 1)), angular=True
             )
-            gg = xp.reshape(values, (*dot.shape, ng))
-            total = xp.sum(angular_terms(dot[..., None], gg), axis=(1, 2))
+            gg = xp.reshape(values, (*dot.shape[:-1], ng))
+            total = xp.sum(dot * gg, axis=(1, 2))
             result = result + total * self._pair_scale(ti, tj)
         # nf x nloc x ng
         result = xp.reshape(xp.astype(result, rr.dtype, copy=False), (nf, nloc, ng))

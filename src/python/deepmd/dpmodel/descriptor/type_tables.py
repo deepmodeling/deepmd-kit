@@ -85,10 +85,8 @@ class TypeSelection:
     """
 
     def __init__(self, source: list[str] | None, target: list[str]) -> None:
-        if not source or len(set(source)) != len(source):
+        if source is None:
             raise ValueError("A unique source type map is required for fine-tuning.")
-        if not target or len(set(target)) != len(target):
-            raise ValueError("The target type map must be nonempty and unique.")
         self.indices = type_indices(source, target)
         missing = sorted(
             name for name, i in zip(target, self.indices, strict=True) if i < 0

@@ -24,6 +24,7 @@ The Gaussian basis uses a truncated value of pi and the norm regularizers
 use float32 arithmetic to reproduce the released checkpoints.
 """
 
+import math
 from typing import (
     ClassVar,
     Self,
@@ -210,14 +211,14 @@ class GaussianLayer(_LayerGroup):
         bias = xp.astype(bias, dist.dtype)
         x = mul * dist[..., None] + bias
         # Expand before casting so distance gradients accumulate in the input dtype.
-        x = xp.repeat(x, self.k, axis=-1)
+        x = xp.broadcast_to(x, (*dist.shape, self.k))
         work = xp.float32 if self.single_precision_basis else x.dtype
-        x = xp.astype(x, work)
+        x = xp.astype(x, work, copy=False)
         mean = xp.astype(xp.reshape(self.means.w, (-1,)), work)
         std = xp.abs(xp.astype(xp.reshape(self.stds.w, (-1,)), work)) + 1e-5
         a = (2 * UNIMOL_PI) ** 0.5
         out = xp.exp(-0.5 * (((x - mean) / std) ** 2)) / (a * std)
-        return xp.astype(out, dist.dtype)
+        return xp.astype(out, dist.dtype, copy=False)
 
     def serialize(self) -> dict:
         """Serialize the basis."""
@@ -254,7 +255,14 @@ class SelfMultiheadAttention(_LayerGroup):
         *,
         _layer_records: dict | None = None,
     ) -> None:
-        assert embed_dim % num_heads == 0, "embed_dim must be divisible by num_heads"
+        if num_heads <= 0 or embed_dim <= 0 or embed_dim % num_heads:
+            raise ValueError(
+                f"Expected a positive embed_dim divisible by num_heads, got {embed_dim} and {num_heads}."
+            )
+        if not math.isfinite(scaling_factor) or scaling_factor <= 0:
+            raise ValueError(
+                f"Expected positive finite scaling_factor, got {scaling_factor}."
+            )
         self.embed_dim = embed_dim
         self.num_heads = num_heads
         self.dropout = dropout
@@ -493,6 +501,10 @@ class TransformerEncoderWithPair(NativeOP):
                 None if head_norm is None else norm.deserialize(head_norm)
             )
             blocks = _layer_records["layers"]
+            if len(blocks) != encoder_layers:
+                raise ValueError(
+                    f"Expected {encoder_layers} encoder layers, got {len(blocks)}."
+                )
             self.layers = module_list(
                 self, [self._block_cls.deserialize(block) for block in blocks]
             )

@@ -70,11 +70,14 @@ def _assert_ranked_features(
 
 
 class TestDpa1DescriptorCallGraph:
-    def _make(self, sel: list[int], exclude_types: list | None = None) -> DescrptDPA1:
+    def _make(
+        self, sel: list[int], exclude_types: list | None = None, *, lmax: int = 1
+    ) -> DescrptDPA1:
         return DescrptDPA1(
             rcut=4.0,
             rcut_smth=0.5,
             sel=sel,
+            lmax=lmax,
             exclude_types=exclude_types or [],
             ntypes=2,
             attn_layer=0,
@@ -110,14 +113,15 @@ class TestDpa1DescriptorCallGraph:
             changed = dd.call_graph(graph, self.atype.reshape(-1), type_embedding=table)
             assert not np.allclose(changed.invariant, features.invariant)
 
-    def test_periodic_mapping_and_slot_statistics(self) -> None:
+    @pytest.mark.parametrize("lmax,sel", [(1, 30), (3, 3)])
+    def test_periodic_mapping_and_slot_statistics(self, lmax: int, sel: int) -> None:
         """Periodic owners preserve types and explicit lists ignore the mapping.
 
         Slot-dependent means expose both a misplaced ghost neighbor and a
         missing normalized contribution from a vacant slot.
         """
         rng = np.random.default_rng(7)
-        dd = self._make([30])
+        dd = self._make([sel], lmax=lmax)
         shape = (2, dd.get_nsel(), 4)
         dd.set_stat_mean_and_stddev(
             rng.normal(size=shape), 0.1 + np.abs(rng.normal(size=shape))

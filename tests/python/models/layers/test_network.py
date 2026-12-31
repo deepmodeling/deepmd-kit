@@ -131,5 +131,9 @@ def test_network_collection_checkpoint_paths() -> None:
     for index, name in enumerate(names):
         assert state[f"_module_networks.{name}"] is collection[index][0].w
         assert state[f"_networks.{name}"] is collection[index][0].w
-    restored = NetworkCollection.deserialize(collection.serialize())
+    restored = NetworkCollection(1, 2, network_type="embedding_network")
+    for index in range(2):
+        restored[index] = EmbeddingNet(2, [4], bias=False, seed=index + 2)
     restored.load_state_dict(state, strict=True)
+    for index in range(2):
+        torch.testing.assert_close(restored[index][0].w, collection[index][0].w)

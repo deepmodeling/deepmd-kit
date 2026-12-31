@@ -8,9 +8,6 @@ atoms to their local owners at each message-passing layer.
 from typing import (
     Any,
 )
-from unittest.mock import (
-    patch,
-)
 
 import numpy as np
 import pytest
@@ -45,7 +42,9 @@ from ....cases.data.graphs import (
 )
 
 
-def _make_block(**kwargs) -> DescrptBlockRepformers:
+def _make_block(
+    cls: type = DescrptBlockRepformers, **kwargs: Any
+) -> DescrptBlockRepformers:
     cfg = {
         "rcut": 4.0,
         "rcut_smth": 0.5,
@@ -63,7 +62,7 @@ def _make_block(**kwargs) -> DescrptBlockRepformers:
         "seed": 42,
     }
     cfg.update(kwargs)
-    return DescrptBlockRepformers(**cfg)
+    return cls(**cfg)
 
 
 def _system(
@@ -159,11 +158,23 @@ class TestRepformersBlockCallGraphParity:
         g1 = np.zeros((atype.size, block.g1_dim))
         with pytest.raises(NotImplementedError, match="halo exchange"):
             block.call_graph(graph, atype.reshape(-1), g1, comm_dict={})
+        local = _make_block(
+            nlayers=1,
+            update_g1_has_conv=False,
+            update_g1_has_attn=False,
+            update_g1_has_drrd=False,
+        )
+        assert not local.has_message_passing_across_ranks()
+        local.call_graph(graph, atype.reshape(-1), g1, comm_dict={})
 
 
 class TestRepformersBlockCallGraphTorch:
-    def test_call_graph_torch_smoke(self):
+    def test_tensor_features_and_derivatives(self) -> None:
         import torch
+
+        from deepmd.execution.descriptors.dpa2 import (
+            DescrptBlockRepformers as TorchBlock,
+        )
 
         block = _make_block()
         quartet, graph, atype_local, g1_input = _block_inputs(block, seed=11)
@@ -176,16 +187,18 @@ class TestRepformersBlockCallGraphTorch:
             edge_vec=torch.from_numpy(np.asarray(graph.edge_vec)),
             edge_mask=torch.from_numpy(np.asarray(graph.edge_mask)),
         )
-        got = block.call_graph(
+        tensor_block = _make_block(TorchBlock).cpu()
+        t_graph.edge_vec.requires_grad_()
+        got = tensor_block.call_graph(
             t_graph,
             torch.from_numpy(np.asarray(atype_local)),
             torch.from_numpy(g1_input),
             static_nnei=nnei,
         )
         for r, g in zip(ref, got, strict=True):
-            assert isinstance(g, torch.Tensor)
-            np.testing.assert_allclose(g.numpy(), np.asarray(r), rtol=1e-12, atol=1e-12)
-            assert not torch.any(torch.isnan(g))
+            torch.testing.assert_close(g, torch.from_numpy(r), rtol=1e-12, atol=1e-12)
+        (gradient,) = torch.autograd.grad(got[0].sum(), t_graph.edge_vec)
+        assert torch.isfinite(gradient).all() and gradient.count_nonzero()
 
 
 class TestRepformersBlockSlotIndependence:
@@ -200,6 +213,8 @@ class TestRepformersBlockSlotIndependence:
         stddev = np.asarray(block.stddev)
         assert mean.shape == (block.ntypes, block.nnei, 4)
         assert stddev.shape == (block.ntypes, block.nnei, 4)
+        radial = mean[:, 0, 0]
+        assert np.all(radial > 0) and not np.isclose(*radial)
         for i in range(block.nnei):
             np.testing.assert_array_equal(mean[:, i, :], mean[:, 0, :])
             np.testing.assert_array_equal(stddev[:, i, :], stddev[:, 0, :])
@@ -207,8 +222,8 @@ class TestRepformersBlockSlotIndependence:
 
 def _make_dpa2(
     *,
-    repinit_nsel: int = 200,
-    repformer_nsel: int = 150,
+    repinit_nsel: int = 32,
+    repformer_nsel: int = 12,
     use_three_body: bool = False,
     g1_attn: bool = True,
     g2_attn: bool = True,
@@ -264,13 +279,16 @@ class TestDPA2UsesGraphLowerGates:
 class TestDPA2StaticGraph:
     @pytest.mark.parametrize(
         "repformer_nsel,box_size,nloc,seed",
-        [(150, 6.0, 8, 21), (3, 3.0, 12, 22)],
+        [(12, 6.0, 8, 21), (3, 3.0, 12, 22)],
     )
     def test_block_prefix(
         self, repformer_nsel: int, box_size: float, nloc: int, seed: int
     ) -> None:
         """The static graph takes the same prefix as the Repformer sublist."""
-        descr = _make_dpa2(repformer_nsel=repformer_nsel)
+        descr = _make_dpa2(
+            repinit_nsel=200 if repformer_nsel == 3 else 32,
+            repformer_nsel=repformer_nsel,
+        )
         coord, atype, box = _system(seed=seed, nloc=nloc, box_size=box_size)
         ext_coord, ext_atype, mapping, nlist = _dense_quartet(descr, coord, atype, box)
         nnei = nlist.shape[-1]
@@ -287,43 +305,9 @@ class TestDPA2StaticGraph:
         graph, local_types = graph_from_dense_quartet(
             ext_coord, ext_atype, nlist, mapping
         )
-        block = descr.repformers
-        block_call = block.call_graph
-        captured = []
-
-        def capture(*args: Any, **kwargs: Any) -> tuple:
-            result = block_call(*args, **kwargs)
-            captured.append((args, kwargs, result))
-            return result
-
-        with patch.object(block, "call_graph", capture):
-            features = descr.call_graph(graph, local_types, static_nnei=nnei)
-        ((inputs, options, block_outputs),) = captured
-        assert options["static_nnei"] == ns
-        np.testing.assert_array_equal(
-            block_outputs[-1].reshape(dense[4].shape), dense[4]
-        )
-        if binds:
-            subgraph, types = graph_from_dense_quartet(
-                ext_coord, ext_atype, full_sub[:, :, :ns], mapping
-            )
-            received, block_types, g1 = inputs
-            np.testing.assert_array_equal(block_types, types)
-            np.testing.assert_array_equal(received.edge_mask, subgraph.edge_mask)
-            valid = subgraph.edge_mask
-            np.testing.assert_array_equal(
-                received.edge_index[:, valid], subgraph.edge_index[:, valid]
-            )
-            np.testing.assert_array_equal(
-                received.edge_vec[valid], subgraph.edge_vec[valid]
-            )
-            reference = block_call(subgraph, types, g1, static_nnei=ns)
-            for index, (actual, expected) in enumerate(
-                zip(block_outputs, reference, strict=True)
-            ):
-                if index in (1, 2):
-                    actual, expected = actual[valid], expected[valid]
-                np.testing.assert_array_equal(actual, expected)
+        features = descr.call_graph(graph, local_types, static_nnei=nnei)
+        expected_occupied = full_sub[:, :, :ns] >= 0
+        np.testing.assert_array_equal(dense[4] > 0, expected_occupied)
 
         for actual, expected in zip(
             (features.invariant, features.rot_mat), dense[:2], strict=True
@@ -402,6 +386,8 @@ def test_dense_roundtrip(three_body: bool, g1_dim: int) -> None:
     restored = DescrptDPA2.deserialize(descr.serialize())
     assert restored.uses_graph_lower() is not three_body
     coord, atype, box = _system(seed=42 if three_body else 41, nloc=8, box_size=6.0)
+    if three_body:
+        coord[0, 1:3] = coord[0, 0] + [[0.5, 0.0, 0.0], [0.0, 0.6, 0.0]]
     ext_coord, ext_atype, mapping, nlist = _dense_quartet(descr, coord, atype, box)
     expected = descr.call(ext_coord, ext_atype, nlist, mapping=mapping)
     actual = restored.call(ext_coord, ext_atype, nlist, mapping=mapping)

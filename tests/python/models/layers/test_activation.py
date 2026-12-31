@@ -19,6 +19,9 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.nn.network import (
     get_activation_fn,
 )
+from deepmd.dpmodel.precision import (
+    PRECISION_DICT,
+)
 from deepmd.execution.layers.network import (
     _torch_activation,
 )
@@ -41,6 +44,13 @@ def test_activation(name: str) -> None:
     probe = np.arange(-15.875, 16, 0.25).reshape(8, 16)
     reference = get_activation_fn(name)
     expected = reference(probe)
+    for precision in ("float16", "bfloat16"):
+        low = probe.astype(PRECISION_DICT[precision])
+        activated = reference(low)
+        assert activated.dtype == low.dtype
+        np.testing.assert_allclose(
+            activated.astype(np.float64), expected, rtol=0.01, atol=0.01
+        )
     if INSTALLED_ARRAY_API_STRICT:
         import array_api_strict as xp
 

@@ -17,9 +17,11 @@ def type_indices(source: list[str], target: list[str]) -> list[int]:
     Quantities with no initializer, such as prescribed energies, instead
     leave those rows unassigned.
     """
-    indices = {}
-    for i, name in enumerate(source):
-        indices.setdefault(name, i)
+    indices = {name: i for i, name in enumerate(source)}
+    if not source or len(indices) != len(source):
+        raise ValueError("A unique source type map is required for fine-tuning.")
+    if not target or len(set(target)) != len(target):
+        raise ValueError("The target type map must be nonempty and unique.")
     return [indices.get(name, i - len(target)) for i, name in enumerate(target)]
 
 

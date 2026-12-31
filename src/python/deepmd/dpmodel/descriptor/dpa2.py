@@ -551,7 +551,7 @@ class DescrptDPA2(SelectableDescriptor):
         blocks = self._environment_blocks()
         sources = (
             model_with_new_type_stat._environment_blocks()
-            if model_with_new_type_stat is not None
+            if model_with_new_type_stat is not None and any(i < 0 for i in remap_index)
             else (None,) * len(blocks)
         )
         for block, source in zip(blocks, sources, strict=True):

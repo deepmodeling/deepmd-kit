@@ -56,7 +56,12 @@ class NativeLayer(_AffineModule, NativeLayerDP):
             # angles and is unknown during tracing. Give the column strides
             # (1, N) explicitly, including after an autocast dtype conversion.
             x = x.squeeze(-1).contiguous().unsqueeze(0).mT
-        y = torch.matmul(x, self.w)
+        # Products of low-precision geometric inputs may require a wider
+        # activation range than the stored weights.
+        weight = self.w
+        if weight.dtype in (torch.float16, torch.bfloat16) and x.dtype == torch.float32:
+            weight = weight.float()
+        y = torch.matmul(x, weight)
         if self.b is not None:
             y = y + self.b
         return self._activate(x, y)

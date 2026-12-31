@@ -137,6 +137,61 @@ def test_angular_half_precision_normalization(cls: type) -> None:
                 np.testing.assert_allclose(result, expected, rtol=1e-3, equal_nan=False)
 
 
+@pytest.mark.parametrize(
+    "cls,width,mean,scale",
+    [
+        (DescrptSeA, 512, 0.36, 0.025),
+        (DescrptSeR, 1024, 0.8, 0.01),
+        (DescrptSeT, 4, 0.0, 0.012),
+        (DescrptSeTTebd, 4, 0.0, 0.012),
+    ],
+)
+def test_half_precision_moments(
+    cls: type, width: int, mean: float, scale: float
+) -> None:
+    """Large slot sums and angular dot products yield finite features and forces."""
+    angular = cls in (DescrptSeT, DescrptSeTTebd)
+    options = {"axis_neuron": 1} if cls is DescrptSeA else {}
+    if cls is DescrptSeTTebd:
+        options.update(ntypes=1, tebd_input_mode="strip", concat_output_tebd=False)
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [0.3 if angular else 1.0, 0.0, 0.0]]],
+        dtype=torch.float64,
+        device=env.DEVICE,
+        requires_grad=True,
+    )
+    types = torch.zeros((1, 2), dtype=torch.long, device=env.DEVICE)
+    slots = types.new_full((1, 1, width), -1)
+    slots[0, 0, 0] = 1
+    for precision in ("float64", "float16"):
+        model = cls(
+            6.0,
+            4.0,
+            [width],
+            neuron=[4 if angular else 1],
+            seed=8,
+            precision=precision,
+            **options,
+        ).to(env.DEVICE)
+        offsets, scales = model.get_stat_mean_and_stddev()
+        offsets[..., 0] = mean
+        if angular:
+            scales[..., 1:] = scale
+        else:
+            scales[..., 0] = scale
+        direct = model(coord, types, slots)[0][0, 0]
+        graph = build_neighbor_graph(coord, types, None, 6.0)
+        compact = model.call_graph(graph, types.flatten()).invariant[0]
+        for value in (direct, compact):
+            (gradient,) = torch.autograd.grad(value.sum(), coord)
+            if precision == "float64":
+                reference = value, gradient
+            else:
+                torch.testing.assert_close(
+                    (value.double(), gradient), reference, rtol=5e-3, atol=1e-6
+                )
+
+
 def test_shared_parameters_keep_task_specific_exclusion_state() -> None:
     params = {"sel": [4], "rcut": 6.0, "rcut_smth": 0.5, "exclude_types": [[0, 0]]}
     first = DescrptSeA(**params, seed=1)

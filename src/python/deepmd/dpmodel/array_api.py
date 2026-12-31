@@ -480,7 +480,7 @@ def xp_erf(x: Array) -> Array:
     )
 
     if array_api_compat.is_numpy_array(x):
-        return erf(x)
+        return erf(x).astype(x.dtype, copy=False)
     xp = array_api_compat.array_namespace(x)
     return xp.asarray(erf(np.asarray(x)), dtype=x.dtype)
 

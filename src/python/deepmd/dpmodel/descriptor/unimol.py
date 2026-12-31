@@ -88,8 +88,17 @@ class UniMolVocabulary:
     def __init__(
         self, type_map: Sequence[str], type_map_tokens: Sequence[str] | None = None
     ) -> None:
-        self.tokens = list(type_map_tokens) if type_map_tokens else unimol_vocabulary()
+        self.tokens = (
+            unimol_vocabulary() if type_map_tokens is None else list(type_map_tokens)
+        )
         self.token_of = {symbol: i for i, symbol in enumerate(self.tokens)}
+        if len(self.token_of) != len(self.tokens):
+            raise ValueError("Uni-Mol vocabulary must contain unique tokens.")
+        missing = [
+            token for token in UNIMOL_SPECIAL_TOKENS if token not in self.token_of
+        ]
+        if missing:
+            raise ValueError(f"Missing required Uni-Mol tokens {missing}.")
         self.special_indices = tuple(self.token_of[s] for s in UNIMOL_SPECIAL_TOKENS)
         self.pad_idx, self.bos_idx, self.eos_idx, self.unk_idx = self.special_indices
         self.type_to_token = np.asarray(

@@ -38,13 +38,26 @@ class TestNativeLayer(unittest.TestCase):
             y = restored.call(x)
             self.assertEqual(y.shape, (*shape[:-1], width))
             self.assertEqual(y.dtype, x.dtype)
-            np.testing.assert_allclose(y, layer.call(x))
+            expected = x @ layer.w
+            if bias:
+                expected += layer.b
+            if activation == "tanh":
+                expected = np.tanh(expected)
+            if residual and width in (shape[-1], 2 * shape[-1]):
+                if timestep:
+                    expected *= layer.idt
+                expected += x if width == shape[-1] else np.concatenate([x, x], axis=-1)
+            np.testing.assert_allclose(y, expected)
 
     def test_shape_error(self) -> None:
         for key in ("b", "idt"):
             record = NativeLayer(2, 3).serialize()
             record["@variables"][key] = np.zeros(2)
             with self.assertRaisesRegex(ValueError, f"shape of {key}"):
+                NativeLayer.deserialize(record)
+            record = NativeLayer(2, 2, use_timestep=True).serialize()
+            del record["@variables"][key]
+            with self.assertRaisesRegex(ValueError, f"stored {key}"):
                 NativeLayer.deserialize(record)
 
 
@@ -132,6 +145,12 @@ class TestNetworkRoundtrip(unittest.TestCase):
                 self.assertEqual(y.shape, (*inputs.shape[:-1], width))
                 self.assertEqual(y.dtype, inputs.dtype)
                 np.testing.assert_allclose(y, network.call(inputs))
+
+    def test_missing_hidden_layer(self) -> None:
+        record = FittingNet(3, 2, neuron=[3, 3]).serialize()
+        del record["layers"][1]
+        with self.assertRaisesRegex(ValueError, "Expected 3 layers"):
+            FittingNet.deserialize(record)
 
     def test_empty_embedding_is_identity(self) -> None:
         net = EmbeddingNet(4, neuron=[], resnet_dt=True, precision="float64")

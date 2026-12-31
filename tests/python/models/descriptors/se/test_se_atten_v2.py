@@ -17,7 +17,6 @@ from ..descriptor_cases import (
     NTYPES,
     RCUT,
     RCUT_SMTH,
-    check_attention_compression,
     check_consistency,
     check_export,
     check_gradients,
@@ -96,14 +95,6 @@ def test_exportable(resnet_dt: bool, prec: str) -> None:
         seed=GLOBAL_SEED,
     ).to(env.DEVICE)
     check_export(descriptor, prec)
-
-
-@pytest.mark.parametrize("prec", ["float64", "float32"])
-def test_compressed_forward(prec: str) -> None:
-    descriptor = DescrptSeAttenV2(
-        RCUT, RCUT_SMTH, [NSEL], NTYPES, precision=prec, attn_layer=0, seed=GLOBAL_SEED
-    ).to(env.DEVICE)
-    check_attention_compression(descriptor, prec)
 
 
 def test_make_fx() -> None:

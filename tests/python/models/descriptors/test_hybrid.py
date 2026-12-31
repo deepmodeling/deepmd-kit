@@ -244,7 +244,7 @@ def test_hybrid_child_cutoff_matches_isolated_dpa1(
         3.0,
         1.0,
         2,
-        1,
+        2,
         neuron=[4, 8],
         axis_neuron=2,
         attn=4,
@@ -261,7 +261,7 @@ def test_hybrid_child_cutoff_matches_isolated_dpa1(
     hybrid = DPDescrptHybrid(
         list=[
             child,
-            DPDescrptSeR(5.0, 2.0, [2], neuron=[4, 8], precision="float64", seed=68),
+            DPDescrptSeR(5.0, 2.0, [1, 1], neuron=[4, 8], precision="float64", seed=68),
         ]
     )
 
@@ -269,7 +269,7 @@ def test_hybrid_child_cutoff_matches_isolated_dpa1(
         descriptor: DPDescrptDPA1 | DPDescrptHybrid, dist: float
     ) -> np.ndarray:
         coord = np.array([[[0.0, 0.0, 0.0], [dist, 0.0, 0.0]]])
-        atype = np.zeros((1, 2), dtype=np.int64)
+        atype = np.array([[0, 1]], dtype=np.int64)
         graph = build_bounded_graph(
             coord,
             atype,
@@ -370,7 +370,10 @@ def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
     coord = np.array(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0]]]
     )
-    atype = np.array([[0, 1, 0, 0]], dtype=np.int64)
+    # The first atom supplies the vacant-slot type and is excluded from
+    # the two type-zero endpoints separated by more than the child cutoff.
+    coord = coord[:, [1, 0, 2, 3]]
+    atype = np.array([[1, 0, 0, 0]], dtype=np.int64)
     excl = PairExcludeMask(2, [(0, 1)])
     graph_h = build_bounded_graph(
         coord,
@@ -391,8 +394,8 @@ def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
         distinguish_types=not hybrid.mixed_types(),
         pair_excl=excl,
     )
-    inv_graph = hybrid.call_graph(graph_h, atype.ravel()).invariant[0]
-    inv_explicit = hybrid.call(coord, atype, nlist_h)[0][0, 0]
+    inv_graph = hybrid.call_graph(graph_h, atype.ravel()).invariant
+    inv_explicit = hybrid.call(coord, atype, nlist_h)[0][0]
     np.testing.assert_allclose(inv_graph, inv_explicit, atol=2e-14)
 
     offset = 0
@@ -408,9 +411,9 @@ def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
             pair_excl=excl,
             preserve_holes=True,
         )
-        expected = child.call_graph(graph_c, atype.ravel()).invariant[0]
+        expected = child.call_graph(graph_c, atype.ravel()).invariant
         np.testing.assert_allclose(
-            inv_graph[offset : offset + width], expected, atol=2e-14
+            inv_graph[:, offset : offset + width], expected, atol=2e-14
         )
         offset += width
 

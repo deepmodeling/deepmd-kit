@@ -73,9 +73,9 @@ from .se import (
 )
 from .se_angular import (
     AngularRows,
+    angular_dot,
     angular_pairs,
     angular_rows,
-    angular_terms,
     has_angular_mean,
 )
 
@@ -117,7 +117,7 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
         The cut-off radius.
     rcut_smth : float
         Where to start smoothing.
-    sel : Union[list[int], int]
+    sel : list[int] or int
         One limit shared by all atom types, equal to the sum for a list.
     ntypes : int
         Number of element types.
@@ -136,7 +136,7 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
     resnet_dt : bool, optional
         Time-step `dt` in the resnet construction.
     exclude_types : list[tuple[int, int]], optional
-        The excluded pairs of types which have no interaction.
+        Excluded pairs retain their slots with zero normalized rows.
     env_protection : float, optional
         Protection parameter to prevent division by zero.
     smooth : bool, optional
@@ -344,11 +344,7 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
         directions = dmatrix[..., 1:] * xp.astype(keep[..., None], dmatrix.dtype)
         directions = xp.reshape(directions, (nf * nloc, nnei, 3))
         # The ordered square of a mixed neighborhood includes its diagonal.
-        dot = xp.sum(
-            directions[:, :, None, :] * directions[:, None, :, :],
-            axis=-1,
-            keepdims=True,
-        )
+        dot = angular_dot(directions[:, :, None, :], directions[:, None, :, :])
         neighbor = self._slot_type_inputs(nlist, valid, atype_ext, atype_embd_ext)
         if self.tebd_input_mode == "concat":
             shape = (nf * nloc, nnei, nnei, self.tebd_dim)
@@ -375,7 +371,7 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
                 angular_lookup,
             )
 
-        total = self._normalize_pairs(xp.sum(angular_terms(dot, gg), axis=(1, 2)))
+        total = self._normalize_pairs(xp.sum(dot * gg, axis=(1, 2)))
         result = xp.reshape(total, (nf, nloc, self.neuron[-1]))
         return result, None, None, None, sw
 
@@ -441,7 +437,7 @@ class DescrptSeTTebd(BaseDescriptor):
             The cut-off radius
     rcut_smth
             From where the environment matrix should be smoothed
-    sel : Union[list[int], int]
+    sel : list[int] or int
             Mixed neighbor capacity. A list contributes its sum across types.
     ntypes : int
             Number of element types
@@ -450,9 +446,7 @@ class DescrptSeTTebd(BaseDescriptor):
     tebd_dim : int
             Dimension of the type embedding
     tebd_input_mode : str
-            The input mode of the type embedding. Supported modes are ["concat", "strip"].
-            - "concat": Concatenate the type embedding with the smoothed angular information as the union input for the embedding network.
-            - "strip": Use a separated embedding network for the type embedding and combine the output with the angular embedding network output.
+            Combine type embeddings by ``concat`` or ``strip`` as defined above.
     resnet_dt
             Time-step `dt` in the resnet construction:
             y = x + dt * \phi (Wx + b)
@@ -463,8 +457,7 @@ class DescrptSeTTebd(BaseDescriptor):
     env_protection: float
             Protection parameter to prevent division by zero errors during environment matrix calculations.
     exclude_types : list[tuple[int, int]]
-            The excluded pairs of types which have no interaction with each other.
-            For example, `[[0, 1]]` means no interaction between type 0 and type 1.
+            Excluded pairs retain their slots with zero normalized rows.
     precision
             Precision of the embedding network parameters.
     trainable

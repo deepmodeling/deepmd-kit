@@ -31,6 +31,9 @@ TYPE_MAP = ["H", "C", "O"]
     [
         ({"rank": 4}, True),
         ({"n_experts": -1}, True),
+        ({"n_experts": -0.5}, True),
+        ({"router": {"layers": 1.5}}, True),
+        ({"element": [1]}, True),
         ({"mat_prob": 1.0}, True),
         ({"mat_prob": -0.1}, True),
         ({"element": ["H", "H"]}, True),

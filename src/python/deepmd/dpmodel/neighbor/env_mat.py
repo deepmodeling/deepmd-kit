@@ -73,6 +73,18 @@ def compute_exp_sw(
     return xp.exp(-xp.exp(slope * (distance - rmin)))
 
 
+def edge_geometry(diff: Array) -> tuple[Array, Array]:
+    """Keep displacement and norm in the same precision for the geometric pullback.
+
+    In half precision, the two derivative terms of a direction divided by
+    distance squared can overflow separately even when their sum is finite.
+    """
+    xp = array_api_compat.array_namespace(diff)
+    if diff.dtype == getattr(xp, "float16", None):
+        diff = xp.astype(diff, xp.float32)
+    return diff, safe_for_vector_norm(diff, axis=-1, keepdims=True)
+
+
 def raw_edge_env_mat(
     edge_vec: Array,
     length: Array,
@@ -202,10 +214,10 @@ class EnvMat(NativeOP):
         # A padded lookup can coincide with its center. Protect the length
         # before division and mask the geometry before normalization.
         mask = occupied[..., None]
-        length = safe_for_vector_norm(diff, axis=-1, keepdims=True)
+        vec, length = edge_geometry(diff)
         length = length + xp.astype(~mask, length.dtype)
         em, sw = raw_edge_env_mat(
-            diff,
+            vec,
             length,
             self.rcut,
             self.rcut_smth,
@@ -213,6 +225,8 @@ class EnvMat(NativeOP):
             radial_only=radial_only,
             use_exp_switch=self.use_exp_switch,
         )
+        em = xp.astype(em, diff.dtype, copy=False)
+        sw = xp.astype(sw, diff.dtype, copy=False)
         mask = xp.astype(mask, diff.dtype)
         em, diff, sw = em * mask, diff * mask, sw * mask
 

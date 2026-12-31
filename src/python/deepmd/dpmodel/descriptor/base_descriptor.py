@@ -35,6 +35,9 @@ from deepmd.dpmodel.descriptor.descriptor import (
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
 )
+from deepmd.dpmodel.elements.type_map import (
+    type_indices,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
@@ -216,14 +219,6 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
 
     def has_additive_spin_energy(self) -> bool:
         """Whether the descriptor contributes a separate magnetic site energy."""
-        return False
-
-    @property
-    def has_direct_soc(self) -> bool:
-        """Whether the site energy couples spin orientation directly to geometry.
-
-        This flag is independent of the descriptor's ``spin_mode``.
-        """
         return False
 
     def has_onsite_spin_energy(self) -> bool:
@@ -417,10 +412,11 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         current = self.get_type_map()
         if current is None:
             raise ValueError("A type_map is required to remap descriptor types.")
+        indices = type_indices(current, type_map)
         if self.use_econf_tebd:
             validate_econf_types(type_map)
         source = model_with_new_type_stat
-        if source is None or not set(type_map).difference(current):
+        if source is None or not any(i < 0 for i in indices):
             return
         names = source.get_type_map()
         if names is not None and names != type_map:
@@ -486,23 +482,12 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         table_stride_2
             Grid spacing in the extrapolation range.
         check_frequency
-            Interval between table overflow checks.
+            Stored table metadata. Values beyond a table use endpoint tangents.
         """
         self.validate_compression()
 
     def compression_needs_min_nbor_dist(self) -> bool:
-        """Whether :meth:`enable_compression` consumes ``min_nbor_dist``.
-
-        Returns
-        -------
-        bool
-            Concrete default ``True``: a tabulated embedding starts its
-            table at the shortest distance the training data contains, so
-            the caller must measure it first. ``False`` for descriptors
-            whose table domain is fixed analytically; the caller may then
-            skip the neighbor-statistics pass, which is a dense all-pairs
-            computation over the training data.
-        """
+        """Whether tabulation requires a measured minimum neighbor distance."""
         return True
 
     @abstractmethod

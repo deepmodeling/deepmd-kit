@@ -10,7 +10,6 @@ from functools import (
 from typing import (
     Any,
     NamedTuple,
-    Union,
 )
 
 import array_api_compat
@@ -38,6 +37,9 @@ from deepmd.dpmodel.math.cartesian_harmonics import (
 )
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
+)
+from deepmd.dpmodel.neighbor.env_mat import (
+    edge_geometry,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -80,6 +82,7 @@ from .descriptor import (
 )
 from .se import (
     TypeEmbeddingBlock,
+    moment_input,
     project_edges,
     vacant_neighbor_types,
 )
@@ -141,7 +144,8 @@ class _AttentionRows(NamedTuple):
     def moments(self, embedding: Array, n_nodes: int, *, bounded: bool) -> Array:
         """Sum the embedding and basis outer products at each center."""
         xp = array_api_compat.array_namespace(embedding)
-        dst, basis = self.dst, self.basis
+        dst, basis = self.dst, moment_input(self.basis)
+        embedding = moment_input(embedding)
         if self.multiplicity is not None:
             weight = xp.astype(self.multiplicity[:, None], embedding.dtype, copy=False)
             embedding = embedding * weight
@@ -280,12 +284,8 @@ def build_dpa1_moment_basis(
         return rr
 
     xp = array_api_compat.array_namespace(rr, diff, switch, radial_stddev)
-    distance_squared = xp.sum(diff * diff, axis=-1, keepdims=True)
-    direction_mask = distance_squared > 0.0
-    safe_distance = xp.sqrt(
-        xp.where(direction_mask, distance_squared, xp.ones_like(distance_squared))
-    )
-    basis_mask = valid_mask[..., None] & direction_mask
+    diff, safe_distance = edge_geometry(diff)
+    basis_mask = valid_mask[..., None] & (safe_distance > 0)
     denominator = xp.where(
         basis_mask,
         safe_distance + protection,
@@ -295,7 +295,10 @@ def build_dpa1_moment_basis(
     radial = switch / denominator / radial_stddev * xp.astype(basis_mask, switch.dtype)
 
     harmonics = harmonic_blocks(direction, lmin=2, lmax=lmax)
-    blocks = [rr, *(radial * block for block in harmonics)]
+    blocks = [
+        rr,
+        *(xp.astype(radial * block, rr.dtype, copy=False) for block in harmonics),
+    ]
     return xp.concat(blocks, axis=-1)
 
 
@@ -381,6 +384,15 @@ class GatedAttentionLayer(NativeOP):
         self.scaling_factor = scaling_factor
         self.temperature = temperature
         self.precision = precision
+        if hidden_dim <= 0:
+            raise ValueError(f"Expected positive attention width, got {hidden_dim}.")
+        if temperature is None:
+            if not np.isfinite(scaling_factor) or scaling_factor <= 0:
+                raise ValueError(
+                    f"Expected positive finite scaling_factor, got {scaling_factor}."
+                )
+        elif not np.isfinite(temperature):
+            raise ValueError(f"Expected finite temperature, got {temperature}.")
         self.scaling = (
             (self.hidden_dim * scaling_factor) ** -0.5
             if temperature is None
@@ -647,6 +659,12 @@ class NeighborGatedAttention(NativeOP):
     ) -> None:
         super().__init__()
         _validate_mask(do_mask)
+        if layer_num < 0:
+            raise ValueError(f"Expected nonnegative attention depth, got {layer_num}.")
+        if _layers is not None and len(_layers) != layer_num:
+            raise ValueError(
+                f"Expected {layer_num} attention layers, got {len(_layers)}."
+            )
         options = {
             "nnei": nnei,
             "embed_dim": embed_dim,
@@ -693,19 +711,6 @@ class NeighborGatedAttention(NativeOP):
         else:
             raise TypeError(key)
 
-    def __setitem__(
-        self, key: int, value: Union["NeighborGatedAttentionLayer", dict]
-    ) -> None:
-        if not isinstance(key, int):
-            raise TypeError(key)
-        if isinstance(value, self.network_type):
-            pass
-        elif isinstance(value, dict):
-            value = self.network_type.deserialize(value)
-        else:
-            raise TypeError(value)
-        self.attention_layers[key] = value
-
     def serialize(self) -> dict:
         """Write the common settings and each layer's individual weights."""
         children = self.attention_layers
@@ -727,25 +732,11 @@ class NeighborGatedAttention(NativeOP):
 
 
 class DescrptBlockSeAtten(TypeEmbeddingBlock):
-    r"""The attention-based descriptor block.
+    r"""Construct type-conditioned radial embeddings, attention and local moments.
 
-    This block computes an embedding matrix using attention mechanism and type embedding.
-    The descriptor is computed as:
-
-    .. math::
-        \mathcal{D}^i = \frac{1}{N_c^2}(\hat{\mathcal{G}}^i)^T \mathcal{R}^i (\mathcal{R}^i)^T \hat{\mathcal{G}}^i_<,
-
-    where :math:`\hat{\mathcal{G}}^i` is the embedding matrix after self-attention layers,
-    :math:`\mathcal{R}^i` is the coordinate matrix, and :math:`\hat{\mathcal{G}}^i_<` denotes
-    the first `axis_neuron` columns of :math:`\hat{\mathcal{G}}^i`.
-
-    The embedding matrix :math:`\mathcal{G}^i` is computed by:
-
-    .. math::
-        (\mathcal{G}^i)_j = \mathcal{N}(s(r_{ji}), \mathcal{T}_i, \mathcal{T}_j),
-
-    where :math:`\mathcal{N}` is the embedding network, :math:`s(r_{ji})` is the smoothed
-    radial distance, and :math:`\mathcal{T}` denotes type embedding.
+    The same contraction serves DPA1 and DPA2 RepInit. See
+    :class:`~deepmd.dpmodel.descriptor.dpa1.DescrptDPA1` for the invariant
+    features and :func:`build_dpa1_moment_basis` for their angular basis.
 
     Parameters
     ----------
@@ -753,7 +744,7 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
         The cut-off radius.
     rcut_smth : float
         Where to start smoothing.
-    sel : Union[list[int], int]
+    sel : list[int] or int
         One limit shared by all atom types, equal to the sum for a list.
     ntypes : int
         Number of element types.
@@ -778,7 +769,7 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
     attn_mask : bool, optional
         Only False is supported. Valid neighbors include their own key.
     exclude_types : list[tuple[int, int]], optional
-        The excluded pairs of types which have no interaction.
+        Type pairs excluded from the attention neighborhood.
     env_protection : float, optional
         Protection parameter to prevent division by zero.
     set_davg_zero : bool, optional
@@ -1067,7 +1058,9 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
             gg, nlist_mask, input_r=_attention_direction(rr), sw=sw
         )
         # Each moment sums over the neighbor slots of one center.
-        gr = xp.sum(gg[:, :, :, None] * moment_basis[:, :, None, :], axis=1)
+        gr = xp.matmul(
+            xp.matrix_transpose(moment_input(gg)), moment_input(moment_basis)
+        )
         g2 = xp.reshape(gg, (nf, nloc, self.nnei, self.neuron[-1]))
         invariant, rotation = self._contract_moments(gr, coord_ext.dtype)
         return (
@@ -1090,9 +1083,12 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
                 gr,
             )
             gr1 = gr1 * degree_weights[None, None, :]
-        invariant = xp.sum(gr[:, :, None, :] * gr1[:, None, :, :], axis=3)
+        invariant = xp.matmul(gr, xp.matrix_transpose(gr1))
         shape = (gr.shape[0], self.neuron[-1] * self.axis_neuron)
-        return xp.astype(xp.reshape(invariant, shape), dtype), gr[:, :, 1:4]
+        return (
+            xp.astype(xp.reshape(invariant, shape), dtype, copy=False),
+            xp.astype(gr[:, :, 1:4], dtype, copy=False),
+        )
 
     def _full_rows(
         self, graph: NeighborGraph, atype: Array, safe_atype: Array
@@ -1378,6 +1374,10 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
     ) -> None:
         """Restore block weights and the ordered stack of attention layers."""
         self._restore_embeddings(*embeddings)
+        if self.attn_layer != attention["layer_num"]:
+            raise ValueError(
+                f"Expected {self.attn_layer} attention layers, got {attention['layer_num']}."
+            )
         self.dpa1_attention = self._attention_cls.deserialize(attention)
 
     def _restore_embeddings(

@@ -101,8 +101,9 @@ def test_density_objective(sample: GridSample) -> None:
     model, inputs, labels = sample
     assert model.atomic_model.observed_type is not None
     assert set(model.atomic_model.observed_type) == set(model.get_type_map()[:-1])
-    for name, rows in RECORD["statistics"].items():
-        _check(model.get_descriptor()[name][:, 0], rows)
+    mean, stddev = model.get_descriptor().get_stat_mean_and_stddev()
+    _check(mean[:, 0], RECORD["statistics"]["davg"])
+    _check(stddev[:, 0], RECORD["statistics"]["dstd"])
     loss = build_loss(RECORD["loss"], model, start_lr=1.0)
     output = model(**inputs)
     density = output["density"]
@@ -140,11 +141,11 @@ def test_grid_stat_cache(
     with open_stat_file(update) as path:
         model.compute_or_load_stat(lambda: [atoms], path)
     assert "No grid data" in caplog.text
-    atom_std = model.get_descriptor()["dstd"][:-1].clone()
+    atom_std = model.get_descriptor().dstd[:-1].clone()
     original = target.read_bytes()
 
     def check_stats() -> None:
-        std = model.get_descriptor()["dstd"]
+        std = model.get_descriptor().dstd
         torch.testing.assert_close(std[:-1], atom_std)
         _check(std[-1, 0], RECORD["statistics"]["dstd"][-1])
 

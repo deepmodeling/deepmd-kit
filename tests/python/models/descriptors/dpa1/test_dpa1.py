@@ -4,6 +4,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.attention import (
+    build_dpa1_moment_basis,
+)
 from deepmd.execution.descriptors import (
     DescrptSeAttenV2,
 )
@@ -155,6 +158,35 @@ def test_exportable(resnet_dt: bool, prec: str) -> None:
     check_export(descriptor, prec)
 
 
+def test_half_precision_angular_basis() -> None:
+    """A short bond contributes higher moments while zero and padded rows do not."""
+    for dtype in (torch.float64, torch.float16):
+        diff = torch.tensor(
+            [[1e-4, 0, 0], [0, 0, 0], [1e-4, 0, 0]],
+            device=env.DEVICE,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        rows = diff.new_ones((3, 4))
+        basis = build_dpa1_moment_basis(
+            rows,
+            diff,
+            rows[:, :1],
+            rows[:, :1] * 1e4,
+            torch.tensor([True, True, False], device=env.DEVICE),
+            2,
+            1e-5,
+        )[:, 4:]
+        (gradient,) = torch.autograd.grad(basis.square().sum(), diff)
+        if dtype == torch.float64:
+            reference = basis, gradient
+            assert basis[0].count_nonzero() and not basis[1:].count_nonzero()
+        else:
+            torch.testing.assert_close(
+                (basis.double(), gradient.double()), reference, rtol=2e-3, atol=0.0
+            )
+
+
 def test_type_compression_with_empty_slots() -> None:
     """Half precision must keep the attention direction finite on empty slots."""
     descriptor = DescrptDPA1(
@@ -177,17 +209,20 @@ def test_type_compression_with_empty_slots() -> None:
     assert torch.isfinite(result.invariant).all()
 
 
-@pytest.mark.parametrize("prec", ["float64", "float32"])
-def test_compressed_forward(prec: str) -> None:
-    descriptor = DescrptDPA1(
+@pytest.mark.parametrize(
+    "cls,prec", [(DescrptDPA1, "float64"), (DescrptSeAttenV2, "float32")]
+)
+def test_compressed_forward(cls: type, prec: str) -> None:
+    options = {"tebd_input_mode": "strip"} if cls is DescrptDPA1 else {}
+    descriptor = cls(
         RCUT,
         RCUT_SMTH,
         [NSEL],
         NTYPES,
         precision=prec,
-        tebd_input_mode="strip",
         attn_layer=0,
         seed=GLOBAL_SEED,
+        **options,
     ).to(env.DEVICE)
     check_attention_compression(descriptor, prec)
 

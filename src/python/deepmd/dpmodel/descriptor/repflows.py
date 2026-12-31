@@ -94,10 +94,23 @@ if TYPE_CHECKING:
 
 
 def validate_repflow(
-    options: "RepFlowArgs | RepFlowLayer | DescrptBlockRepflows",
+    options: "RepFlowArgs | DescrptBlockRepflows",
 ) -> tuple[int, int]:
     """Check the update settings and resolve node and edge widths for angles."""
     validate_update(options.update_style, options.update_residual_init)
+    if (
+        options.n_dim <= 0
+        or options.e_dim <= 0
+        or (options.update_angle and options.a_dim <= 0)
+    ):
+        raise ValueError(
+            "Active feature widths must be positive, got "
+            f"n_dim={options.n_dim}, e_dim={options.e_dim}, a_dim={options.a_dim}."
+        )
+    if not np.isfinite(options.fix_stat_std) or options.fix_stat_std < 0:
+        raise ValueError(
+            f"Expected finite nonnegative fix_stat_std, got {options.fix_stat_std}."
+        )
     if options.sequential_update and (
         not options.update_angle or options.update_style != "res_residual"
     ):
@@ -132,6 +145,8 @@ def validate_repflow(
     edge_rate = options.a_compress_e_rate
     if not rate or not options.update_angle:
         return options.n_dim, options.e_dim
+    if edge_rate < 0:
+        raise ValueError(f"Expected nonnegative a_compress_e_rate, got {edge_rate}.")
     if rate < 0 or (options.a_dim * edge_rate) % (2 * rate):
         raise ValueError(
             "Angular compression requires a_dim * a_compress_e_rate to be "
@@ -247,12 +262,12 @@ def _cal_hg_dynamic(
     return xp.reshape(hg, (nb, nloc, 3, e_dim)) * scale_factor
 
 
-def _layer_options(owner: "RepFlowLayer | DescrptBlockRepflows") -> dict:
-    """Use the same settings for layer construction and standalone records."""
+def _layer_options(owner: "DescrptBlockRepflows") -> dict:
+    """Record the effective RepFlow settings for each layer."""
     return {
         "e_rcut": owner.e_rcut,
         "e_rcut_smth": owner.e_rcut_smth,
-        "e_sel": owner.e_sel,
+        "e_sel": owner.sel,
         "a_rcut": owner.a_rcut,
         "a_rcut_smth": owner.a_rcut_smth,
         "a_sel": owner.a_sel,
@@ -298,82 +313,38 @@ class RepFlowLayer(MessagePassingLayer):
 
     def __init__(
         self,
-        e_rcut: float,
-        e_rcut_smth: float,
-        e_sel: int | list[int],
-        a_rcut: float,
-        a_rcut_smth: float,
-        a_sel: int,
-        ntypes: int,
-        n_dim: int = 128,
-        e_dim: int = 16,
-        a_dim: int = 64,
-        a_compress_rate: int = 0,
-        a_compress_use_split: bool = False,
-        a_compress_e_rate: int = 1,
-        n_multi_edge_message: int = 1,
-        axis_neuron: int = 4,
-        update_angle: bool = True,
-        optim_update: bool = True,
-        use_dynamic_sel: bool = False,
-        sel_reduce_factor: float = 10.0,
-        sequential_update: bool = False,
-        smooth_edge_update: bool = False,
-        activation_function: str = "silu",
-        update_style: str = "res_residual",
-        update_residual: float = 0.1,
-        update_residual_init: str = "const",
-        precision: str = "float64",
+        block: "DescrptBlockRepflows",
+        *,
+        output_angles: bool,
         seed: int | list[int] | None = None,
         trainable: bool = True,
     ) -> None:
         super().__init__()
-        self.e_rcut = float(e_rcut)
-        self.e_rcut_smth = float(e_rcut_smth)
-        self.ntypes = ntypes
-        e_sel = [e_sel] if isinstance(e_sel, int) else e_sel
-        self.nnei = sum(e_sel)
-        assert len(e_sel) == 1
-        self.e_sel = e_sel
-        self.a_rcut = a_rcut
-        self.a_rcut_smth = a_rcut_smth
-        self.a_sel = a_sel
-        self.n_dim = n_dim
-        self.e_dim = e_dim
-        self.a_dim = a_dim
-        self.a_compress_rate = a_compress_rate
-        self.n_multi_edge_message = n_multi_edge_message
-        self.axis_neuron = axis_neuron
-        self.update_angle = update_angle
-        self.activation_function = activation_function
-        self.act = get_activation_fn(self.activation_function)
-        self.update_style = update_style
-        self.update_residual = update_residual
-        self.update_residual_init = update_residual_init
-        self.a_compress_e_rate = a_compress_e_rate
-        self.a_compress_use_split = a_compress_use_split
-        self.precision = precision
-        self.optim_update = optim_update
-        self.smooth_edge_update = smooth_edge_update
-        self.use_dynamic_sel = use_dynamic_sel
-        self.sel_reduce_factor = sel_reduce_factor
-        self.sequential_update = sequential_update
-        self.n_a_compress_dim, self.e_a_compress_dim = validate_repflow(self)
-        validate_axis_neuron(axis_neuron, n_dim, "n_dim")
-        validate_axis_neuron(axis_neuron, e_dim, "e_dim")
-        self.edge_norm = _effective_capacity(
-            self.nnei, use_dynamic_sel, sel_reduce_factor
-        )
-        # A zero-width prefix still contributes a biased projection of a zero sum.
-        self.angle_norm = (
-            _effective_capacity(a_sel, use_dynamic_sel, sel_reduce_factor) ** 0.5
-            if a_sel
-            else 1.0
-        )
+        self.n_dim = n_dim = block.n_dim
+        self.e_dim = e_dim = block.e_dim
+        self.a_dim = block.a_dim
+        self.a_sel = block.a_sel
+        self.axis_neuron = block.axis_neuron
+        self.n_multi_edge_message = block.n_multi_edge_message
+        self.update_angle = block.update_angle
+        self.output_angles = output_angles
+        self.act = block.act
+        self.update_style = block.update_style
+        self.a_compress_rate = block.a_compress_rate
+        self.a_compress_use_split = block.a_compress_use_split
+        self.optim_update = block.optim_update
+        self.smooth_edge_update = block.smooth_edge_update
+        self.use_dynamic_sel = block.use_dynamic_sel
+        self.sequential_update = block.sequential_update
+        self.n_a_compress_dim = block.n_a_compress_dim
+        self.e_a_compress_dim = block.e_a_compress_dim
+        self.edge_norm = block.edge_norm
+        self.angle_norm = block.angle_norm
+        precision = block.precision
         residual = partial(
             get_residual,
-            scale=update_residual,
-            mode=update_residual_init,
+            scale=block.update_residual,
+            mode=block.update_residual_init,
             precision=precision,
             trainable=trainable,
         )
@@ -434,7 +405,7 @@ class RepFlowLayer(MessagePassingLayer):
         self.a_compress_n_linear = None
         self.a_compress_e_linear = None
         if self.update_angle:
-            if a_compress_rate and not a_compress_use_split:
+            if self.a_compress_rate and not self.a_compress_use_split:
                 self.a_compress_n_linear = linear(
                     n_dim,
                     self.n_a_compress_dim,
@@ -451,7 +422,9 @@ class RepFlowLayer(MessagePassingLayer):
                     seed=child_seed(seed, 9),
                     trainable=trainable,
                 )
-            self.angle_dim = a_dim + self.n_a_compress_dim + 2 * self.e_a_compress_dim
+            self.angle_dim = (
+                self.a_dim + self.n_a_compress_dim + 2 * self.e_a_compress_dim
+            )
 
             # edge angle message
             self.edge_angle_linear1 = linear(
@@ -751,9 +724,10 @@ class RepFlowLayer(MessagePassingLayer):
                     self.update_style,
                     self.e_residual,
                 )
-                angle_ebd = self._update_angles(
-                    angle_ebd, node_input, edge_input, angle_index
-                )
+                if self.output_angles:
+                    angle_ebd = self._update_angles(
+                        angle_ebd, node_input, edge_input, angle_index
+                    )
         else:
             edge_updated = combine_updates(
                 [edge_ebd, edge_self], self.update_style, self.e_residual
@@ -977,15 +951,6 @@ class RepFlowLayer(MessagePassingLayer):
             reduced = xp.where(angular[..., None], reduced, edges)
         return self.act(self.edge_angle_linear2(reduced))
 
-    def serialize(self) -> dict:
-        """Record the layer configuration, active projections and residual weights."""
-        return {
-            "@class": "RepFlowLayer",
-            "@version": 2,
-            **_layer_options(self),
-            **self._serialize_variables(),
-        }
-
 
 class DescrptBlockRepflows(DescriptorBlock):
     """Update node and edge features with optional angular messages.
@@ -1052,7 +1017,8 @@ class DescrptBlockRepflows(DescriptorBlock):
         self.nlayers = nlayers
         sel = [e_sel] if isinstance(e_sel, int) else e_sel
         self.nnei = neighbor_capacity(sel, "e_sel")
-        assert len(sel) == 1
+        if len(sel) != 1:
+            raise ValueError(f"RepFlow requires a single mixed e_sel, got {sel}.")
         self.sel = sel
         self.rcut = e_rcut
         self.rcut_smth = e_rcut_smth
@@ -1086,7 +1052,15 @@ class DescrptBlockRepflows(DescriptorBlock):
         self.env_protection = env_protection
         self.precision = precision
 
-        validate_repflow(self)
+        self.n_a_compress_dim, self.e_a_compress_dim = validate_repflow(self)
+        validate_axis_neuron(axis_neuron, n_dim, "n_dim")
+        validate_axis_neuron(axis_neuron, e_dim, "e_dim")
+        # An empty angular prefix contributes a biased projection of a zero sum.
+        self.angle_norm = (
+            _effective_capacity(a_sel, use_dynamic_sel, sel_reduce_factor) ** 0.5
+            if a_sel
+            else 1.0
+        )
         self.edge_norm = _effective_capacity(
             self.nnei, use_dynamic_sel, sel_reduce_factor
         )
@@ -1105,12 +1079,12 @@ class DescrptBlockRepflows(DescriptorBlock):
             seed=child_seed(seed, 1),
             trainable=trainable,
         )
-        options = _layer_options(self)
         self.layers = module_list(
             self,
             [
                 self._layer_cls(
-                    **options,
+                    self,
+                    output_angles=ii + 1 < nlayers,
                     seed=child_seed(child_seed(seed, 1), ii),
                     trainable=trainable,
                 )
@@ -1131,9 +1105,10 @@ class DescrptBlockRepflows(DescriptorBlock):
             protection=self.env_protection,
             use_exp_switch=self.use_exp_switch,
         )
-        self["davg"] = np.zeros(wanted_shape, dtype=PRECISION_DICT[self.precision])
-        self["dstd"] = np.full(
-            wanted_shape, self.initial_stddev, dtype=PRECISION_DICT[self.precision]
+        dtype = PRECISION_DICT[self.precision]
+        self.set_stat_mean_and_stddev(
+            np.zeros(wanted_shape, dtype=dtype),
+            np.full(wanted_shape, self.initial_stddev, dtype=dtype),
         )
 
     def get_rcut(self) -> float:
@@ -1234,7 +1209,8 @@ class DescrptBlockRepflows(DescriptorBlock):
             Rotation matrices with shape (N, e_dim, 3).
         """
         if (
-            self.use_loc_mapping
+            self.has_message_passing()
+            and self.use_loc_mapping
             and comm_dict is not None
             and "owner_index" not in comm_dict
         ):
@@ -1347,7 +1323,7 @@ class DescrptBlockRepflows(DescriptorBlock):
         xp = array_api_compat.array_namespace(nlist, coord_ext, atype_ext)
         nframes, nloc, nnei = nlist.shape
         nall = atype_ext.shape[1]
-        mapping = local_feature_mapping(mapping, nloc, nall, self.nlayers)
+        mapping = local_feature_mapping(mapping, nloc, nall, self.has_message_passing())
         nlist_mask = (nlist >= 0) & xp.astype(self.emask(nlist, atype_ext), xp.bool)
         feature_mapping = None
         neighbors = nlist
@@ -1461,7 +1437,7 @@ class DescrptBlockRepflows(DescriptorBlock):
 
     def has_message_passing(self) -> bool:
         """Returns whether the descriptor block has message passing."""
-        return True
+        return bool(self.layers)
 
     def has_message_passing_across_ranks(self) -> bool:
         """Returns whether per-layer node embeddings need MPI ghost exchange.
@@ -1471,7 +1447,7 @@ class DescrptBlockRepflows(DescriptorBlock):
         or ``[nb, nall, n_dim]`` layout (``use_loc_mapping=False``: ghost slots
         must be filled by cross-rank exchange before each layer).
         """
-        return not self.use_loc_mapping
+        return self.has_message_passing() and not self.use_loc_mapping
 
     def need_sorted_nlist_for_lower(self) -> bool:
         """Whether the block requires neighbors sorted by distance."""
@@ -1482,7 +1458,15 @@ class DescrptBlockRepflows(DescriptorBlock):
         return {
             "edge_embd": self.edge_embd.serialize(),
             "angle_embd": self.angle_embd.serialize(),
-            "repflow_layers": [layer.serialize() for layer in self.layers],
+            "repflow_layers": [
+                {
+                    "@class": "RepFlowLayer",
+                    "@version": 2,
+                    **_layer_options(self),
+                    **layer._serialize_variables(),
+                }
+                for layer in self.layers
+            ],
             "@variables": {
                 "davg": to_numpy_array(self.mean),
                 "dstd": to_numpy_array(self.stddev),
@@ -1490,41 +1474,10 @@ class DescrptBlockRepflows(DescriptorBlock):
         }
 
     def _restore_variables(self, data: dict) -> None:
-        """Restore weights and normalization from a descriptor or standalone block."""
+        """Restore the descriptor weights and normalization arrays."""
         linear = layers(self).NativeLayer
         self.edge_embd = linear.deserialize(data["edge_embd"])
         self.angle_embd = linear.deserialize(data["angle_embd"])
-        self.layers = restore_layers(self, data["repflow_layers"])
+        restore_layers(self, data["repflow_layers"])
         variables = data["@variables"]
         self.set_stat_mean_and_stddev(variables["davg"], variables["dstd"])
-
-    @classmethod
-    def deserialize(cls, data: dict) -> "DescrptBlockRepflows":
-        """Deserialize the descriptor block."""
-        config = data.copy()
-        for key in ("edge_embd", "angle_embd", "repflow_layers", "@variables"):
-            config.pop(key)
-        env_mat_edge = config.pop("env_mat_edge")
-        env_mat_angle = config.pop("env_mat_angle")
-        obj = cls(**config)
-        obj._restore_variables(data)
-        obj.env_mat_edge = EnvMat.deserialize(env_mat_edge)
-        obj.env_mat_angle = EnvMat.deserialize(env_mat_angle)
-        return obj
-
-    def serialize(self) -> dict:
-        """Serialize the descriptor block."""
-        return {
-            **_layer_options(self),
-            "nlayers": self.nlayers,
-            "set_davg_zero": self.set_davg_zero,
-            "exclude_types": self.exclude_types,
-            "env_protection": self.env_protection,
-            "fix_stat_std": self.fix_stat_std,
-            "edge_init_use_dist": self.edge_init_use_dist,
-            "use_exp_switch": self.use_exp_switch,
-            "use_loc_mapping": self.use_loc_mapping,
-            "env_mat_edge": self.env_mat_edge.serialize(),
-            "env_mat_angle": self.env_mat_angle.serialize(),
-            **self._serialize_variables(),
-        }

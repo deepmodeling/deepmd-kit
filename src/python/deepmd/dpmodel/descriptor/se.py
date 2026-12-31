@@ -240,14 +240,17 @@ class TypeEmbeddingBlock(DescriptorBlock):
     def embedding_variables(self) -> dict:
         """Record the scalar and optional type networks with their input statistics."""
         data = {
-            "embeddings": self.embeddings.serialize(),
+            "embeddings": {**self.embeddings.serialize(), "ntypes": self.ntypes},
             "@variables": {
                 "davg": to_numpy_array(self.mean),
                 "dstd": to_numpy_array(self.stddev),
             },
         }
         if self.embeddings_strip is not None:
-            data["embeddings_strip"] = self.embeddings_strip.serialize()
+            data["embeddings_strip"] = {
+                **self.embeddings_strip.serialize(),
+                "ntypes": self.ntypes,
+            }
         return data
 
     @staticmethod
@@ -303,8 +306,10 @@ def remap_type_embedding(
 ) -> None:
     """Remap an embedding, its environment statistics and any frozen type gates."""
     descriptor.validate_type_map(type_map, source)
-    source_block = source._environment_blocks()[0] if source is not None else None
     indices = type_indices(descriptor.type_map, type_map)
+    source_block = None
+    if source is not None and any(index < 0 for index in indices):
+        source_block = source._environment_blocks()[0]
     descriptor.type_embedding.change_type_map(type_map)
     descriptor.type_map = type_map
     block.remap_types(
@@ -326,6 +331,7 @@ class SpeciesSE(BaseDescriptor):
         rcut: float,
         rcut_smth: float,
         sel: list[int],
+        ntypes: int | None,
         neuron: list[int],
         resnet_dt: bool,
         trainable: bool,
@@ -344,6 +350,14 @@ class SpeciesSE(BaseDescriptor):
         self.sel = sel
         self.nnei = neighbor_capacity(sel)
         self.ntypes = len(sel)
+        for name, count in (
+            ("ntypes", ntypes),
+            ("type_map", len(type_map) if type_map is not None else None),
+        ):
+            if count is not None and count != self.ntypes:
+                raise ValueError(
+                    f"Expected one sel entry per species ({count} from {name}), got {sel}."
+                )
         self.neuron = neuron
         self.resnet_dt = resnet_dt
         self.trainable = trainable
@@ -389,22 +403,6 @@ class SpeciesSE(BaseDescriptor):
         self, exclude_types: list[list[int]] | list[tuple[int, int]] = []
     ) -> None:
         self.emask.reinit(self.ntypes, exclude_types)
-
-    def __setitem__(self, key: str, value: Array) -> None:
-        if key in ("avg", "data_avg", "davg"):
-            set_buffer(self, "davg", value)
-        elif key in ("std", "data_std", "dstd"):
-            set_buffer(self, "dstd", value)
-        else:
-            raise KeyError(key)
-
-    def __getitem__(self, key: str) -> Array:
-        if key in ("avg", "data_avg", "davg"):
-            return self.davg
-        elif key in ("std", "data_std", "dstd"):
-            return self.dstd
-        else:
-            raise KeyError(key)
 
     @property
     def dim_out(self) -> int:
@@ -465,8 +463,8 @@ class SpeciesSE(BaseDescriptor):
 
     def set_stat_mean_and_stddev(self, mean: Array, stddev: Array) -> None:
         """Set the per-species normalization for all occupied and vacant slots."""
-        self["davg"] = mean
-        self["dstd"] = stddev
+        set_buffer(self, "davg", mean)
+        set_buffer(self, "dstd", stddev)
 
     def get_stat_mean_and_stddev(self) -> tuple[Array, Array]:
         """Return the slot offsets and scales."""
@@ -723,6 +721,12 @@ def _embed(
     return xp.stack(vacant, axis=0), real
 
 
+def moment_input(value: Array) -> Array:
+    """Accumulate products and sums in at least single precision before normalization."""
+    xp = array_api_compat.array_namespace(value)
+    return xp.astype(value, xp.result_type(value.dtype, xp.float32), copy=False)
+
+
 def _vacant_sum(vacant: Array, atype: Array, count: Array) -> Array:
     """Sum the suffix of unoccupied slots for each center."""
     xp = array_api_compat.array_namespace(vacant)
@@ -802,18 +806,13 @@ def _species_sum(
 ) -> Array:
     """Accumulate occupied rows into each center's vacant-slot contribution."""
     vacant, real = _embed(descriptor, species, group, atype)
-    width = descriptor.sel[species]
+    vacant, real = moment_input(vacant), moment_input(real)
     if radial_only:
-        missing = _vacant_sum(vacant, atype, group.count)
-        # SE-R averages each species block before weighting its share of
-        # the total capacity. Both denominators include unoccupied slots.
-        total = xp_add_at(missing, group.dst, real)
-        mean = total / width if width else total
-        return mean * (width / descriptor.nnei)
+        return xp_add_at(_vacant_sum(vacant, atype, group.count), group.dst, real)
 
-    vacant = group.vacant[..., :, None] * vacant[..., None, :]
-    missing = _vacant_sum(vacant, atype, group.count)
-    return project_edges(group.dst, group.count, group.env, real, missing)
+    product = moment_input(group.vacant)[..., :, None] * vacant[..., None, :]
+    missing = _vacant_sum(product, atype, group.count)
+    return project_edges(group.dst, group.count, moment_input(group.env), real, missing)
 
 
 def se_graph_sum(
@@ -823,7 +822,7 @@ def se_graph_sum(
     *,
     radial_only: bool,
 ) -> Array:
-    """Accumulate the mean of G for SE-R or the sum of GᵀR for SE-A."""
+    """Accumulate G for SE-R or GᵀR for SE-A before normalizing by slot count."""
     groups = se_graph_env(descriptor, graph, atype, radial_only=radial_only)
     total = sum(
         _species_sum(descriptor, tt, group, atype, radial_only)

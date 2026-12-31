@@ -146,8 +146,8 @@ class TestDpmodelElectronicConfigurationBackend(unittest.TestCase):
         (2, 2, [4], "linear", False, True),
         (2, 4, [4, 8], "linear", False, False),
         (4, 2, [4], "linear", False, False),
-        (3, 4, [4], "linear", False, False),
-        (4, 3, [4, 8], "linear", False, False),
+        (3, 4, [4], "linear", False, True),
+        (4, 3, [4, 8], "linear", False, True),
         (3, 5, [4, 8], "tanh", False, False),
         # Electronic input width is independent of the type count.
         (3, 3, [4], "tanh", True, False),
@@ -174,6 +174,7 @@ def test_change_type_map(
         neuron=hidden,
         activation_function=activation,
         resnet_dt=resnet_dt,
+        use_tebd_bias=True,
         use_econf_tebd=electronic,
         seed=GLOBAL_SEED,
     )
@@ -182,6 +183,9 @@ def test_change_type_map(
     model.change_type_map(updated)
     assert model.serialize()["embedding"]["in_dim"] == width
     actual = to_numpy_array(model())
+    if not electronic:
+        has_step = resnet_dt and hidden[0] in (new_size, 2 * new_size)
+        assert (model.embedding_net[0].idt is not None) == has_step
     assert actual.shape == (new_size, hidden[-1])
     for index, element in enumerate(initial):
         if element in updated:
@@ -208,6 +212,7 @@ def test_zero_timestep_preserves_the_original_type_map() -> None:
 def test_type_extension_follows_initialization_seed() -> None:
     def extend(seed: int) -> np.ndarray:
         model = TypeEmbedNetDP(ntypes=2, type_map=["O", "H"], neuron=[7], seed=seed)
+        model = TypeEmbedNetDP.deserialize(model.serialize())
         model.change_type_map(["O", "H", "C"])
         return model.embedding_net[0].w[2]
 

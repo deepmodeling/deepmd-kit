@@ -44,7 +44,7 @@ def test_half_precision_spline_endpoint(
 ) -> None:
     """A rounded grid must select the correct polynomial at both transitions."""
     descriptor = DescrptSeR(4.0, 3.5, [1], neuron=[2], precision=precision, seed=3)
-    descriptor["dstd"][...] = scale
+    descriptor.dstd[...] = scale
     descriptor.enable_compression(radius, 5, stride, 10 * stride)
     tables, info = descriptor.compress_data, descriptor.compress_info
     points = info[0][1:3, None].astype(PRECISION_DICT[precision])
@@ -55,7 +55,19 @@ def test_half_precision_spline_endpoint(
 
 
 @pytest.mark.parametrize(
-    "name", ["tanh", "gelu", "relu", "relu6", "softplus", "sigmoid", "silu", "linear"]
+    "name",
+    [
+        "tanh",
+        "gelu",
+        "gelu_erf",
+        "relu",
+        "relu6",
+        "softplus",
+        "sigmoid",
+        "silu",
+        "silut:2",
+        "linear",
+    ],
 )
 def test_activation_derivatives(name: str) -> None:
     """Probe the softplus branch point and avoid the ReLU kinks."""
@@ -70,6 +82,14 @@ def test_activation_derivatives(name: str) -> None:
     dy2 = (fn(x + k) - 2 * y + fn(x - k)) / k**2
     np.testing.assert_allclose(slope, dy, rtol=1e-8, atol=1e-10)
     np.testing.assert_allclose(curvature, dy2, rtol=1e-6, atol=1e-8)
+
+
+def test_relu6_endpoint_derivatives() -> None:
+    """The spline matches the clamped network at both exact boundary values."""
+    x = np.array([-1e-6, 0.0, 1e-6, 6 - 1e-6, 6.0, 6 + 1e-6])
+    slope, curvature = activation_derivatives("relu6", x, np.clip(x, 0, 6))
+    np.testing.assert_array_equal(slope, [0, 1, 1, 1, 1, 0])
+    np.testing.assert_array_equal(curvature, np.zeros_like(x))
 
 
 def test_strict_tanh_chain_rule() -> None:

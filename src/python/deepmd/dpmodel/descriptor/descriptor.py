@@ -7,7 +7,6 @@ from collections.abc import (
 )
 from typing import (
     Any,
-    ClassVar,
     NamedTuple,
 )
 
@@ -144,35 +143,16 @@ class DescriptorBlock(DescriptorOp):
     mean: Array
     stddev: Array
 
-    _stat_buffers: ClassVar[dict[str, str]] = {
-        "avg": "mean",
-        "data_avg": "mean",
-        "davg": "mean",
-        "std": "stddev",
-        "data_std": "stddev",
-        "dstd": "stddev",
-    }
-
     @property
     def initial_stddev(self) -> float:
         """Use the prescribed scale, or start at unity for fitted statistics."""
         return self.fix_stat_std or 1.0
-
-    def get_dim_in(self) -> int:
-        """Return the width of the input features."""
-        return self.dim_in
 
     def get_stats(self) -> dict[str, StatItem]:
         """Return sampled moments, independent of the normalization buffers."""
         if self.stats is None:
             raise RuntimeError("No sampled environment statistics are available.")
         return self.stats
-
-    def __setitem__(self, key: str, value: Array) -> None:
-        set_buffer(self, self._stat_buffers[key], value)
-
-    def __getitem__(self, key: str) -> Array:
-        return getattr(self, self._stat_buffers[key])
 
     def set_stat_mean_and_stddev(self, mean: Array, stddev: Array) -> None:
         """Set the per-type offsets and scales in slot order."""
@@ -222,14 +202,10 @@ class DescriptorBlock(DescriptorOp):
         self.set_stat_mean_and_stddev(
             remap_type_rows(mean, remap_index), remap_type_rows(stddev, remap_index)
         )
+        # Raw sampling moments are keyed by the original type IDs.
+        self.stats = None
         self.ntypes = ntypes
         self.reinit_exclude(exclude_types)
-
-    def share_params(
-        self, base_class: Any, shared_level: int, resume: bool = False
-    ) -> None:
-        """Share block parameters when the implementation supports it."""
-        raise NotImplementedError("This block does not implement parameter sharing.")
 
     @abstractmethod
     def call(

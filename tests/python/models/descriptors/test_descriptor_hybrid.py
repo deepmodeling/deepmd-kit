@@ -62,13 +62,19 @@ class TestDescrptHybrid(unittest.TestCase, TestCaseSingleFrameWithNlist):
 
         rng = np.random.default_rng(GLOBAL_SEED)
         mean, std = hybrid.get_stat_mean_and_stddev()
-        hybrid.set_stat_mean_and_stddev(
-            [rng.normal(size=value.shape) for value in mean],
-            [0.1 + np.abs(rng.normal(size=value.shape)) for value in std],
-        )
+        offsets = [rng.normal(size=value.shape) for value in mean]
+        scales = [0.1 + np.abs(rng.normal(size=value.shape)) for value in std]
+        hybrid.set_stat_mean_and_stddev(offsets, scales)
         expected = hybrid.call(self.coord_ext, self.atype_ext, self.nlist)
         self.assertEqual(hybrid.get_rotation_dim(), expected[1].shape[-2])
         restored = DescrptHybrid.deserialize(hybrid.serialize())
+        for model in (hybrid, restored):
+            for child, offset, scale in zip(
+                model.descrpt_list, offsets, scales, strict=True
+            ):
+                np.testing.assert_array_equal(
+                    child.get_stat_mean_and_stddev(), (offset, scale)
+                )
         actual = restored.call(self.coord_ext, self.atype_ext, self.nlist)
         for index in (0, 1):
             np.testing.assert_allclose(actual[index], expected[index])

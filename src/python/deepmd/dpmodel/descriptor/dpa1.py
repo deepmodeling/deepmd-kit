@@ -75,8 +75,10 @@ class DescrptDPA1(SelectableDescriptor):
     r"""DPA1 descriptor with a type embedding and neighbor attention [1]_.
 
     For center :math:`i`, let :math:`N_c` denote the configured capacity
-    and :math:`\mathcal{R}^i` the normalized environment matrix. The
-    descriptor contracts the attention output :math:`\hat{\mathcal{G}}^i`
+    and :math:`\mathcal{R}^i` the normalized environment matrix
+    for ``lmax=1``. Higher degrees append the weighted angular channels of
+    :func:`~deepmd.dpmodel.descriptor.attention.build_dpa1_moment_basis`.
+    The descriptor contracts the attention output :math:`\hat{\mathcal{G}}^i`
     and its first ``axis_neuron`` channels:
 
     .. math::
@@ -135,8 +137,7 @@ class DescrptDPA1(SelectableDescriptor):
             Whether to mask the diagonal of the attention weights.
             Only ``False`` is supported.
     exclude_types : list[list[int]]
-            The excluded pairs of types which have no interaction with each other.
-            For example, `[[0, 1]]` means no interaction between type 0 and type 1.
+            Type pairs excluded from the attention neighborhood.
     env_protection: float
             Protection parameter to prevent division by zero errors during environment matrix calculations.
     set_davg_zero: bool

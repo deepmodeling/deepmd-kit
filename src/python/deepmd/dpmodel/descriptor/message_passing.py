@@ -28,7 +28,6 @@ from deepmd.dpmodel.array_api import (
     xp_take_along_axis,
 )
 from deepmd.dpmodel.binding import (
-    module_list,
     parameter_list,
 )
 from deepmd.dpmodel.precision import (
@@ -89,35 +88,34 @@ class MessagePassingLayer(NativeOP):
             }
         return data
 
-    @classmethod
-    def deserialize(cls, data: dict) -> Self:
-        """Restore a layer with nested or top-level residual weights."""
-        config = data.copy()
-        check_version_compatibility(config.pop("@version"), 2, 1)
-        config.pop("@class")
-        projections = {
-            name: config.pop(name) for name in cls._projections if name in config
-        }
-        weights = {name: config.pop(name, []) for name in cls._residuals}
-        weights.update(config.pop("@variables", {}))
-        obj = cls(**config)
-        for name in cls._projections:
-            layer = getattr(obj, name)
+    def _restore_variables(self, data: dict) -> None:
+        """Load parameters in the order established by the block configuration."""
+        check_version_compatibility(data["@version"], 2, 1)
+        for name in self._projections:
+            layer = getattr(self, name)
             if layer is not None:
-                setattr(obj, name, type(layer).deserialize(projections[name]))
-        if obj.update_style == "res_residual":
-            for name in cls._residuals:
-                setattr(obj, name, parameter_list(obj, weights[name]))
-        return obj
+                setattr(self, name, type(layer).deserialize(data[name]))
+        if self.update_style != "res_residual":
+            return
+        for name in self._residuals:
+            values = data.get("@variables", {}).get(name, data.get(name, []))
+            expected = [tuple(weight.shape) for weight in getattr(self, name)]
+            actual = [np.shape(weight) for weight in values]
+            if actual != expected:
+                raise ValueError(
+                    f"{type(self).__name__}.{name} requires shapes {expected}, got {actual}."
+                )
+            setattr(self, name, parameter_list(self, values))
 
 
-def restore_layers(block: Any, records: list[dict]) -> Any:
+def restore_layers(block: Any, records: list[dict]) -> None:
     """Restore each message layer in the order declared by the block."""
-    if len(records) != block.nlayers:
+    if len(records) != len(block.layers):
         raise ValueError(
-            f"{type(block).__name__} requires {block.nlayers} layers, got {len(records)}."
+            f"{type(block).__name__} requires {len(block.layers)} layers, got {len(records)}."
         )
-    return module_list(block, [block._layer_cls.deserialize(item) for item in records])
+    for layer, data in zip(block.layers, records, strict=True):
+        layer._restore_variables(data)
 
 
 def validate_update(style: str, initialization: str) -> None:
@@ -178,10 +176,10 @@ def combine_updates(
 
 
 def local_feature_mapping(
-    mapping: Array | None, nloc: int, nall: int, nlayers: int
+    mapping: Array | None, nloc: int, nall: int, needs_neighbors: bool
 ) -> Array | None:
     """Require an owner map only for layers that may address extended rows."""
-    if not nlayers:
+    if not needs_neighbors:
         return None
     if mapping is None and nall != nloc:
         raise ValueError(

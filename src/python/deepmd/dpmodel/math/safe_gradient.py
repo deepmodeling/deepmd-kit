@@ -16,7 +16,7 @@ import array_api_compat
 def safe_for_sqrt(x: Any) -> Any:
     """Safe version of sqrt that has a gradient of 0 at x = 0."""
     xp = array_api_compat.array_namespace(x)
-    mask = x > 0.0
+    mask = x != 0.0
     return xp.where(mask, xp.sqrt(xp.where(mask, x, xp.ones_like(x))), xp.zeros_like(x))
 
 
@@ -30,7 +30,7 @@ def safe_for_vector_norm(
     promote = dtype == getattr(xp, "float16", None)
     if promote:
         x = xp.astype(x, xp.float32)
-    mask = xp.sum(xp.square(x), axis=axis, keepdims=True) > 0
+    mask = xp.any(x != 0, axis=axis, keepdims=True)
     if keepdims:
         mask_squeezed = mask
     else:

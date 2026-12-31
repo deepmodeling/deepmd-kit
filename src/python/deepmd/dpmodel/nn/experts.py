@@ -1,9 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Expert configuration and element slot assignment."""
 
+from numbers import (
+    Integral,
+)
 from typing import (
     Any,
 )
+
+
+def _count(name: str, value: Any) -> int:
+    if not isinstance(value, Integral) or isinstance(value, bool):
+        raise ValueError(f"Expected an integer for {name}, got {value!r}.")
+    return int(value)
 
 
 def normalize_moe(
@@ -56,12 +65,16 @@ def normalize_moe(
             "`moe` takes `n_experts`, `element`, `mat_prob` and `router`; "
             f"got {unknown}"
         )
-    n_experts = int(moe.get("n_experts", 8))
+    n_experts = _count("n_experts", moe.get("n_experts", 8))
     if n_experts < 0:
         raise ValueError(f"`n_experts` is non-negative; got {n_experts}")
     element = moe.get("element", True)
     if isinstance(element, (list, tuple)):
-        element = [str(name) for name in element]
+        if not all(isinstance(name, str) and name for name in element):
+            raise ValueError(
+                f"Expected element symbols in moe.element, got {element!r}."
+            )
+        element = list(element)
         if len(set(element)) != len(element):
             raise ValueError(
                 f"moe.element must not contain duplicate symbols. Got {element}."
@@ -83,8 +96,8 @@ def normalize_moe(
     unknown = sorted(set(router) - {"dim", "layers"})
     if unknown:
         raise ValueError(f"`router` takes `dim` and `layers`; got {unknown}")
-    dim = int(router.get("dim", 64))
-    layers = int(router.get("layers", 1))
+    dim = _count("router.dim", router.get("dim", 64))
+    layers = _count("router.layers", router.get("layers", 1))
     if dim < 1 or layers < 1:
         raise ValueError(
             f"router `dim` and `layers` are positive; got {dim} and {layers}"

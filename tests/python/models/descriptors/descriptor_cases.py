@@ -164,10 +164,17 @@ def check_compression(
 ) -> None:
     """Compare the tabulated and network embeddings on the same ranked edges."""
     graph, types = sample_graph(descriptor, precision)
-    reference = descriptor.call_graph(graph, types).invariant
+    reference = descriptor.call_graph(graph, types)
     descriptor.enable_compression(0.5)
-    actual = descriptor.call_graph(graph, types).invariant
-    torch.testing.assert_close(actual, reference, rtol=rtol, atol=atol)
+    actual = descriptor.call_graph(graph, types)
+    torch.testing.assert_close(actual[:2], reference[:2], rtol=rtol, atol=atol)
+    # The bounded path must depend on the frozen splines even when the
+    # uncompressed embeddings are retained for conversion.
+    with torch.no_grad():
+        for table in descriptor.compress_data:
+            table.zero_()
+        zeroed = descriptor.call_graph(graph, types)
+    assert not torch.allclose(zeroed.invariant, reference.invariant)
 
 
 def check_attention_compression(descriptor: torch.nn.Module, precision: str) -> None:

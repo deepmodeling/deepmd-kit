@@ -264,9 +264,9 @@ class ExpertWeights:
     trainable: bool
 
     def __init__(
-        self, *, n_experts: int = 0, n_elements: int = 0, **kwargs: Any
+        self, *args: Any, n_experts: int = 0, n_elements: int = 0, **kwargs: Any
     ) -> None:
-        super().__init__(**kwargs)
+        super().__init__(*args, **kwargs)
         self._init_experts(n_experts, n_elements, kwargs.get("_variables"))
 
     def _init_experts(
@@ -509,16 +509,14 @@ class ExpertWeights:
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> Any:
-        """Restore the plain map and declared expert increments.
-
-        Complete records include every active increment. Missing increments
-        retain their initial zeros, while a router requires all its parameters.
-        Training checkpoint initialization applies its own key checks when
-        transferring plain weights to an expert model.
-        """
+        """Restore a complete expert map, including every declared increment."""
         if data["@class"] != cls.__name__:
             raise ValueError(f"Invalid class for {cls.__name__}: {data['@class']}")
-        return super().deserialize({**data, "@class": cls.PLAIN.__name__})
+        layer = super().deserialize({**data, "@class": cls.PLAIN.__name__})
+        for name in MAP_EXPERT_ATTRS:
+            if getattr(layer, name) is not None and name not in data["@variables"]:
+                raise ValueError(f"Missing declared increment {cls.__name__}.{name}.")
+        return layer
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Load declared increments present in the record and leave others intact."""

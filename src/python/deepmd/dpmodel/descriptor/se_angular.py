@@ -22,6 +22,10 @@ from deepmd.dpmodel.neighbor.graph.selection import (
     vacant_rows,
 )
 
+from .se import (
+    moment_input,
+)
+
 
 class AngularRows(NamedTuple):
     """Center-grouped direction vectors and optional vacant-row multiplicities.
@@ -38,15 +42,14 @@ class AngularRows(NamedTuple):
     vacant_owner: Array | None = None
 
 
-def angular_terms(dot: Array, embedding: Array) -> Array:
-    """Weight embeddings at the precision of the unnormalized pair sum.
+def angular_dot(left: Array, right: Array) -> Array:
+    """Form a scalar angular input before multiplying by the pair embedding.
 
-    A single center with 256 slots has 65,536 ordered pairs. Products and
-    their sum can exceed the half-precision range before normalization.
+    Even a single dot product can exceed the range of half precision.
+    The embedding and the unnormalized pair sum use the wider input.
     """
-    xp = array_api_compat.array_namespace(dot)
-    dtype = xp.result_type(dot.dtype, xp.float32)
-    return xp.astype(dot, dtype, copy=False) * embedding
+    xp = array_api_compat.array_namespace(left)
+    return xp.sum(moment_input(left) * moment_input(right), axis=-1, keepdims=True)
 
 
 class AngularPairs(NamedTuple):
@@ -60,7 +63,7 @@ class AngularPairs(NamedTuple):
 
     def reduce(self, embedding: Array, n_nodes: int) -> Array:
         """Sum the dot-product weighted embeddings at each center."""
-        values = angular_terms(self.dot, embedding)
+        values = self.dot * embedding
         xp = array_api_compat.array_namespace(values)
         if self.multiplicity is not None:
             values = values * xp.astype(self.multiplicity[:, None], values.dtype)
@@ -142,7 +145,7 @@ def angular_pairs(left: AngularRows, right: AngularRows) -> AngularPairs:
     dst = xp_take_rows(left.dst, q)
     a = xp_take_rows(left.vector, q)
     b = xp_take_rows(right.vector, k)
-    dot = xp.sum(a * b, axis=-1, keepdims=True)
+    dot = angular_dot(a, b)
     weight = None
     if left.multiplicity is not None:
         weight = xp_take_rows(left.multiplicity, q)
