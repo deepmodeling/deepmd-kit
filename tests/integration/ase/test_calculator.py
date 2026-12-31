@@ -595,22 +595,28 @@ def test_automatic_freeze_single_artifact_matches_eager(
     exclude_pairs: bool,
 ) -> None:
     config = _config(kind)
-    options = {}
-    if exclude_pairs:
-        config["descriptor"]["sel"] = [1, 0]
-        config["pair_exclude_types"] = [[0, 1]]
-        options["neighbor_graph_method"] = "vesin"
-    checkpoint = _write_checkpoint(tmp_path / "model.pt", config)
-    original = checkpoint.read_bytes()
     atoms = Atoms(
         "OH2",
         positions=[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [-0.3, 0.8, 0.0]],
         cell=[8.0, 8.0, 8.0],
         pbc=True,
     )
+    if kind == "dpa2":
+        # The dimer supplies 30 directed edges. Both axes of the gradient
+        # scatter span a full vector tile on AVX2 and AVX512.
+        config["descriptor"]["repformer"]["g1_dim"] = 16
+        partner = atoms.copy()
+        partner.translate([0.1, 0.2, 2.4])
+        atoms += partner
+    options = {}
     if exclude_pairs:
+        config["descriptor"]["sel"] = [1, 0]
+        config["pair_exclude_types"] = [[0, 1]]
+        options["neighbor_graph_method"] = "vesin"
         # Each H has two H neighbors after excluding O-H, exceeding sum(sel).
         atoms += Atoms("H", positions=[[0.2, -0.85, 0.2]])
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", config)
+    original = checkpoint.read_bytes()
 
     def evaluate() -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
         return (

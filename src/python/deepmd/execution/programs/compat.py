@@ -29,6 +29,7 @@ from torch._inductor.custom_graph_pass import (
 )
 
 from deepmd.execution.runtime import (
+    TORCH_VERSION,
     torch,
 )
 
@@ -188,8 +189,42 @@ def _install_codegen() -> None:
     """Install device-specific compiler hooks once per process."""
     _force_int64_indexing()
     _symbolic_divisibility()
+    if TORCH_VERSION.release[:2] == (2, 13):
+        _tile_scatter()
     if torch.cuda.is_available():
         _synchronize_reloads()
+
+
+def _tile_scatter() -> None:
+    """Apply the inner loop offset once for parallel CPU scatter stores.
+
+    In PyTorch 2.13 the two-dimensional tile shifts an indirect store
+    index before the vector kernel emits it. Parallel atomic additions
+    emit the index through the tile's index expression, which already
+    applies the shift. Passing the unshifted index to the vector kernel
+    keeps each contribution in its original column.
+    """
+    from torch._inductor.codegen.cpp import (
+        CppTile2DKernel,
+        CppVecKernel,
+    )
+
+    store = CppTile2DKernel.store
+
+    @wraps(store)
+    def store_tile(
+        self: Any, name: str, index: Any, value: Any, mode: str | None = None
+    ) -> None:
+        if (
+            mode == "atomic_add"
+            and (config.cpp.dynamic_threads or self.num_threads != 1)
+            and _dynamic_graph()
+            and not self.need_vec_transpose(self.rename_indexing(index))
+        ):
+            return CppVecKernel.store(self, name, index, value, mode)
+        return store(self, name, index, value, mode)
+
+    CppTile2DKernel.store = store_tile
 
 
 def _synchronize_reloads() -> None:
