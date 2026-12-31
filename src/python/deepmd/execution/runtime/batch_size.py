@@ -25,13 +25,13 @@ _CUDA_ALLOCATION_ERRORS = (
 )
 
 
-def _is_cuda_oom(
+def _is_allocation_failure(
     error: BaseException | None, caller_error: BaseException | None = None
 ) -> bool:
     """Follow explicit causes and unsuppressed contexts within the call."""
     seen: set[int] = set()
     while isinstance(error, RuntimeError) and id(error) not in seen:
-        if isinstance(error, torch.cuda.OutOfMemoryError):
+        if isinstance(error, torch.OutOfMemoryError):
             return True
         message = str(error)
         if any(marker in message for marker in _CUDA_ALLOCATION_ERRORS):
@@ -47,7 +47,7 @@ def _is_cuda_oom(
 
 
 class AutoBatchSize(AutoBatchSizeBase):
-    """Adapt inference batches to recoverable CUDA allocation failures.
+    """Adapt inference batches to recoverable allocation failures.
 
     Parameters
     ----------
@@ -88,10 +88,11 @@ class AutoBatchSize(AutoBatchSizeBase):
     def is_oom_error(
         self, error: Exception, caller_error: BaseException | None = None
     ) -> bool:
-        """Clear cached CUDA allocations only after a confirmed allocation failure."""
-        if not _is_cuda_oom(error, caller_error):
+        """Retry allocation failures and release cached memory for CUDA batches."""
+        if not _is_allocation_failure(error, caller_error):
             return False
-        torch.cuda.empty_cache()
+        if self.is_gpu_available():
+            torch.cuda.empty_cache()
         return True
 
 
@@ -99,7 +100,7 @@ def batch_stat_forward(forward: Callable, device: torch.device) -> Callable:
     """Predict output statistics in bounded, gradient-free inference batches.
 
     The controller uses ``DP_INFER_BATCH_SIZE`` as an initial atom budget
-    and always evaluates at least one frame. It retries recoverable CUDA
+    and always evaluates at least one frame. It retries recoverable
     allocation failures with smaller batches and preserves frame order
     so that predictions remain aligned with labels.
 
