@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Full and projected Hessian supervision."""
 
+import numpy as np
 import pytest
 import torch
 
@@ -98,11 +99,29 @@ def test_full_hessian_excludes_both_pair_axes(loss_func: str) -> None:
     )
 
 
-def test_full_hessian_data_contract() -> None:
-    system = EXAMPLES / "datasets" / "hessian" / "H8C4N2O"
+@pytest.mark.parametrize(("name", "frames"), [("H8C4N2O", 11), ("H10C5N2O", 9)])
+def test_full_hessian_data_contract(name: str, frames: int) -> None:
+    """Check the force response to rigid rotations after sorting both axes."""
+    system = EXAMPLES / "datasets" / "hessian-rhf" / name
     data = DeepmdData(str(system), type_map=["C", "H", "N", "O"])
     data.add_data_requirements(EnergyLoss(1.0, start_pref_h=1.0).label_requirement)
-    assert data.get_batch(2)["hessian"].shape == (2, (3 * data.natoms) ** 2)
+    dim = 3 * data.natoms
+    assert data.get_batch(2)["hessian"].shape == (2, dim**2)
+    batch = data.get_test()
+    x = batch["coord"].reshape(frames, data.natoms, 3)
+    f = batch["force"].reshape(x.shape)
+    h = batch["hessian"].reshape(frames, dim, dim)
+
+    # A rigid rotation gives dF = cross(axis, F) and dx = cross(axis, x).
+    # The Hessian of the energy therefore satisfies H @ dx = -dF.
+    x = x - x.mean(axis=1, keepdims=True)
+    for axis in np.eye(3):
+        dx = np.cross(axis, x).reshape(frames, dim)
+        df = np.cross(axis, f).reshape(frames, dim)
+        residual = np.einsum("fij,fj->fi", h, dx) + df
+        assert np.all(
+            np.linalg.norm(residual, axis=1) < 2e-5 * np.linalg.norm(df, axis=1)
+        )
 
 
 def test_invalid_energy_loss_options() -> None:

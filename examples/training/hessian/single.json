@@ -34,13 +34,13 @@
   "training": {
     "training_data": {
       "systems": [
-        "datasets/hessian/H8C4N2O"
+        "datasets/hessian-rhf/H8C4N2O"
       ],
       "batch_size": 1
     },
     "validation_data": {
       "systems": [
-        "datasets/hessian/H10C5N2O"
+        "datasets/hessian-rhf/H10C5N2O"
       ],
       "batch_size": 1
     },

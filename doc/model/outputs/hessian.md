@@ -46,8 +46,15 @@ errors instead. Padding contributes neither rows nor columns to this
 average. Each frame has equal weight regardless of size. The full-matrix
 term does not support Huber loss.
 
+`dp test` pools individual Hessian entries across labeled frames.
+A frame with twice as many real atoms therefore contributes four
+times as many entries to the reported Hessian error. The training
+loss gives those two frames equal weight.
+
 Run this DPA4C Nano example from a fresh copy of the source `examples/`
-directory.
+directory. It uses energy, force and Hessian labels from the same
+isolated-molecule RHF/STO-3G calculations. See `training/hessian/README.md`
+for the calculation settings and reproduction steps.
 
 ```{include} ../../../examples/training/hessian/README.md
 ---
@@ -129,7 +136,7 @@ import numpy as np
 
 from deepmd.infer import DeepPot
 
-system = Path("datasets/hessian/H10C5N2O")
+system = Path("datasets/hessian-rhf/H10C5N2O")
 data = system / "set.000"
 types = np.loadtxt(system / "type.raw", dtype=int)
 coord = np.load(data / "coord.npy")[:1]

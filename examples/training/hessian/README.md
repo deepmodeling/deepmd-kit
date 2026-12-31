@@ -6,6 +6,12 @@ second derivatives of energy with respect to Cartesian coordinates in
 eV/Å². Each axis follows atom order, with x, y and z consecutive. Each
 matrix occupies one flat row in `hessian.npy`.
 
+Use the [RHF data](../../datasets/hessian-rhf/) supplied with these
+inputs. Each frame treats the molecule as an isolated neutral singlet.
+The 100 Å cell separates periodic copies during training. The short runs
+demonstrate derivative supervision. They do not establish chemical
+accuracy.
+
 ## Supervise energy, force and curvature
 
 The [single-task input](single.json) uses 15 atoms per training frame
@@ -15,7 +21,7 @@ and 18 per validation frame.
 
 ```bash
 dp train training/hessian/single.json -o hessian-single.out.json
-dp test -m hessian-single/model.ckpt-2.pt -s datasets/hessian/H10C5N2O -n 1 -d hessian-single/check
+dp test -m hessian-single/model.ckpt-2.pt -s datasets/hessian-rhf/H10C5N2O -n 1 -d hessian-single/check
 ```
 
 <!-- /hessian-single -->
@@ -33,8 +39,8 @@ loss, `start_pref_h` and `limit_pref_h`, to 1.
 
 ```bash
 dp train training/hessian/multitask.json -o hessian-multitask.out.json
-dp test -m hessian-multitask/model.ckpt-2.pt --task H8C4N2O -s datasets/hessian/H8C4N2O -n 1
-dp test -m hessian-multitask/model.ckpt-2.pt --task H10C5N2O -s datasets/hessian/H10C5N2O -n 1
+dp test -m hessian-multitask/model.ckpt-2.pt --task H8C4N2O -s datasets/hessian-rhf/H8C4N2O -n 1
+dp test -m hessian-multitask/model.ckpt-2.pt --task H10C5N2O -s datasets/hessian-rhf/H10C5N2O -n 1
 ```
 
 In `hessian-multitask.out`, check that each task has a finite training
@@ -42,3 +48,22 @@ error on its sampled step. The other task has `nan` in that row. Only
 `H8C4N2O` has a Hessian training column. Both tasks can predict Hessians
 from their fitted energies, so both tests can report Hessian errors on
 these training frames.
+
+## Recalculate the reference labels
+
+[recalculate.py](recalculate.py) reads the coordinates, cells and atom
+types from the [source systems](../../datasets/hessian/). It computes
+energies, forces and Hessians together with restricted Hartree–Fock
+and the STO-3G basis. It uses the negative Cartesian energy gradient
+for forces and orders both Hessian axes by atom and Cartesian component.
+
+Training uses the supplied arrays and needs no quantum chemistry software.
+To reproduce them, run these commands from `examples/` in a separate
+Python environment. Choose an unused directory for the result.
+
+```bash
+python -m pip install 'pyscf==2.15.1'
+OMP_NUM_THREADS=1 python training/hessian/recalculate.py recomputed
+```
+
+Expect 11 frames in `recomputed/H8C4N2O` and 9 in `recomputed/H10C5N2O`.
