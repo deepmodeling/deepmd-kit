@@ -34,14 +34,18 @@ the same entry point, task, atom mapping, neighborhood and conditions.
 Current checkpoints preserve model state across a round trip. Frozen
 models preserve the predictions promised by their export settings.
 Portable `.dp` models support reference evaluation with NumPy without
-importing PyTorch. Public native interfaces retain their documented
-extension points.
+importing PyTorch. The [native engine interfaces](../../../doc/development/cmake.md#add-a-cuda-training-engine)
+let extensions register a program, accept supported requests and leave
+other batches to the general implementation.
 
 ## Training and continuation
 
-A shared parameter has one identity and one optimizer state. Each update
-uses the contributions of every participating rank. A parameter absent
-from the loss remains distinct from one whose gradient is zero.
+A shared parameter has one identity and one optimizer state. Tasks retain
+their own conditions and any statistics that depend on their neighborhoods.
+Each update uses every participating rank's contribution. A parameter
+absent from the loss remains distinct from one whose gradient is zero.
+A skipped update consumes its batch without advancing the learning rate
+or the moving average of the weights.
 
 A full checkpoint restores sampling, random state, model buffers, optimizer,
 schedule and any active scaling or averaging state. With unchanged data,

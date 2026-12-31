@@ -13,20 +13,26 @@ and libraries, device, precision, model, inputs and random seeds. Verify
 that the intended path ran. Reduce the case until removing another
 condition loses the failure. Vary one condition at a time.
 
-Reproduce a defect before correcting it. Repeat the same case and a nearby
-control on the integrated build. For a reuse failure, compare a sequence
-of changing inputs with fresh sessions at the same inputs. For distributed
-work, compare ranks and their collective order across repeated steps,
-including a change confined to one rank.
+Reproduce a defect before correcting it. Repeat it and a nearby control through
+the affected user entry point with matching code, libraries and plugins.
+For a reuse failure, compare a sequence of changing inputs with fresh
+sessions at the same inputs. For distributed work, compare ranks and
+their collective order across repeated steps, including a change confined
+to one rank.
 
 ## Choose an independent reference
 
 Derive the check from the physical definition or the consumer's contract.
-Forces follow the negative energy gradient. A centered difference over
-several step sizes separates truncation error from cancellation. For a
-virial, strain the cell at fixed fractional coordinates. For force training,
-perturb a weight that affects the loss. Set tolerances from precision and
-reference error. Report the worst sample, component and error with units.
+Forces follow the negative energy gradient. Vary the centered difference
+step to separate truncation error from cancellation. Keep the contributing
+neighbors and physical branch fixed on both sides. Test distance ties,
+capacity limits and cutoff crossings separately against the model's
+selection and continuity rules.
+
+For a virial, strain the cell at fixed fractional coordinates. For force
+training, perturb a weight that affects the loss. Set tolerances from
+precision and reference error. Report the worst sample, component and
+error with units.
 
 Compare historical weights with predictions from the original implementation
 at the same entry point. For restart, let both runs select their own next

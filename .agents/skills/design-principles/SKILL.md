@@ -22,13 +22,19 @@ selection rule applies wherever that descriptor runs.
 
 In [the Python package](../../../src/python/deepmd/), the CLI parses requests,
 configuration resolves them and data readers establish sample identity,
-axes and label availability. The model defines the physics and NumPy
-reference. Execution binds tensors, evaluates derivatives and selects
-kernels. Training owns updates and restart. Metrics define reductions
-shared by validation and evaluation.
+axes and label availability. The model defines the physics, output
+dependencies and NumPy reference. A caller requests observables.
+Execution binds the inputs, derivatives and kernels needed to produce
+them. A force request needs an energy derivative even when the caller
+does not request the energy. Training owns updates and restart. Metrics
+define reductions shared by validation and evaluation. Keep the model
+definition independent of runtime selection. Execution implements the
+model contract, and clients depend on the public API.
 
-Inference sessions own live model state. Export records the program and
-its inputs. Writers and readers share the format definition. In
+Export fixes the program and its tensor layout. Writers and readers share
+the format definition. An inference session owns the weights, buffers and
+bindings it can reuse across calls. Each call supplies its own geometry,
+conditions and output request. In
 [native code](../../../src/cpp/), the API defines the caller's contract,
 the runtime manages resources and operators implement the computation.
 [Host integrations](../../../src/integrations/) adapt the host's data and

@@ -26,6 +26,9 @@ dp skills read deepmd-train
 dp skills read deepmd-train references/restart.md
 ```
 
+The links below open the guides in this checkout. For an installed
+package, pass the linked directory name to `dp skills read`.
+
 - [Prepare data](skills/deepmd-data/SKILL.md) and [choose a model](skills/deepmd-model/SKILL.md).
 - [Edit training inputs, train or resume](skills/deepmd-train/SKILL.md) or [fine-tune on new data](skills/deepmd-finetune/SKILL.md).
 - Configure [long-range interactions, spin or energy derivatives](skills/deepmd-interactions/SKILL.md) or [tensor, property and electronic outputs](skills/deepmd-properties/SKILL.md).
