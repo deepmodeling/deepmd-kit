@@ -22,8 +22,9 @@ Follow the input through the relevant modules in [deepmd](../../../src/python/de
   supplies candidates. The descriptor decides which ones contribute.
 - `pretrained/` locates named models. `execution/checkpoint.py` reads a
   checkpoint and selects its task. `train/` owns objectives, updates and
-  restart. `evaluation/` combines errors and valid counts for full
-  validation and `dp test`.
+  restart. `metrics/` defines errors and effective counts for full
+  validation and `dp test`. `evaluation/` selects labels, evaluates
+  datasets and writes reports.
 - In `infer/`, `api/` adapts user inputs and results, `session/` holds
   model state and `graph/` prepares inputs and manages replay. `export/`
   freezes and packages a model. Both workflows share the

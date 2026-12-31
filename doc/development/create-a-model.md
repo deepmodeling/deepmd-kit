@@ -42,10 +42,11 @@ section are relative to `src/python/deepmd/`.
    features have different consumers. Supply each only when the descriptor
    defines it. Call the component through its module interface so hooks run.
 1. Express shared array operations using the input array namespace and
-   device. Keep the NumPy calculation independent of PyTorch. In
-   `dpmodel/binding.py`, `layers(self)` selects network constructors,
-   `set_parameter` declares a weight and `set_buffer` stores state such
-   as DPA4C's feature means and standard deviations.
+   device. Keep the NumPy calculation independent of PyTorch. Use
+   `layers(self)` from `deepmd.dpmodel.nn` to select the component's network
+   constructors. In `dpmodel/binding.py`, `set_parameter` declares a weight
+   and `set_buffer` stores state such as DPA4C's feature means and standard
+   deviations.
 1. Bind the definition to its PyTorch class in `BaseDescriptor._implementations`
    in `execution/descriptors/__init__.py`. The PyTorch class in
    `execution/descriptors/dpa4c.py` inherits the shared equations and
