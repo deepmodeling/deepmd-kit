@@ -85,7 +85,7 @@ def _halo_prediction(rank: int) -> None:
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two CUDA devices")
-def test_domain_migration(tmp_path: Path) -> None:
-    """One partitioned trajectory reproduces a single-domain evaluation."""
+def test_repartitioned_frames_match_single_domain(tmp_path: Path) -> None:
+    """Repartitioned frames preserve forces, energy and stress across a domain boundary."""
     pytest.importorskip("nvalchemi")
     spawn_two_ranks(_halo_prediction, tmp_path, device="cuda")

@@ -19,6 +19,7 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
 from deepmd.execution.neighbor.canonical_graph import (
+    SOURCE_CSR_PLACEHOLDER_SIZE,
     CanonicalGraph,
     canonical_index_bytes,
     canonical_index_dtype,
@@ -203,7 +204,7 @@ class MatrixGraph:
             count_out.copy_(total, non_blocking=True)
         if canonical:
             if not with_source_csr:
-                src_row = order = self.types.new_zeros(2)
+                src_row = order = self.types.new_zeros(SOURCE_CSR_PLACEHOLDER_SIZE)
             return CanonicalGraph(
                 self.n_node, self.n_local, source, vectors, row, src_row, order
             )

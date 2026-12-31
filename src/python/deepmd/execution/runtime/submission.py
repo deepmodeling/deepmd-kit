@@ -5,11 +5,14 @@ from __future__ import (
     annotations,
 )
 
+from contextlib import (
+    ExitStack,
+)
 from contextvars import (
     ContextVar,
 )
-from functools import (
-    cache,
+from threading import (
+    Lock,
 )
 from typing import (
     TYPE_CHECKING,
@@ -45,8 +48,10 @@ class GraphSubmission:
     def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
         self._current.reset(self._token)
         if self._pending is not None:
-            for release in self._pending:
-                release()
+            with ExitStack() as cleanup:
+                for release in reversed(self._pending):
+                    cleanup.callback(release)
+                self._pending = None
 
     @classmethod
     def defer_release(cls, release: Callable[[], None]) -> bool:
@@ -60,12 +65,21 @@ class GraphSubmission:
         return True
 
 
-@cache
+_registration = Lock()
+_graph_session: Any = None
+
+
+def _submit(n_local: torch.Tensor, checkpoint: bool) -> None:
+    GraphSubmission._current.get().submit(checkpoint)
+
+
 def graph_session_type() -> Any:
-    """Bind the native session's submission callback on first use."""
-
-    @torch.library.impl("deepmd::_graph_submit", "CUDA")
-    def submit(n_local: torch.Tensor, checkpoint: bool) -> None:
-        GraphSubmission._current.get().submit(checkpoint)
-
-    return torch.classes.deepmd.GraphSession
+    """Bind the process-wide CUDA callback once across concurrent sessions."""
+    global _graph_session
+    if _graph_session is None:
+        with _registration:
+            if _graph_session is None:
+                session = torch.classes.deepmd.GraphSession
+                torch.library.impl("deepmd::_graph_submit", "CUDA")(_submit)
+                _graph_session = session
+    return _graph_session

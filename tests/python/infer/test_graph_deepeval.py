@@ -213,14 +213,24 @@ def test_graph_pt2_deepeval_vesin_matches_dense(
     coords, cells, atype = _build_system()
     box = cells if pbc else None
     ap = np.zeros((1, len(atype), 1)) if model.get_dim_aparam() else None
-    dense = DeepPot(str(path), neighbor_graph_method="dense")
-    vesin = DeepPot(str(path), neighbor_graph_method="vesin", neighbor_skin=1.0)
-    for _ in range(3):
-        coords[0, 0] += 0.015
-        expected = dense.eval(coords, box, atype, aparam=ap)
-        actual = vesin.eval(coords, box, atype, aparam=ap)
-        for left, right in zip(actual, expected, strict=True):
-            np.testing.assert_allclose(left, right, rtol=1e-10, atol=1e-10)
+    with (
+        DeepPot(str(path), neighbor_graph_method="dense") as dense,
+        DeepPot(str(path), neighbor_graph_method="vesin", neighbor_skin=1.0) as vesin,
+    ):
+        cache = vesin.session.graph.inputs.search.verlet
+        reference = coords[0].copy()
+        for distance in (0.0, 0.015, 0.6):
+            coords[0, 0, 0] = reference[0, 0] + distance
+            expected = dense.eval(coords, box, atype, aparam=ap)
+            actual = vesin.eval(coords, box, atype, aparam=ap)
+            for left, right in zip(actual, expected, strict=True):
+                np.testing.assert_allclose(left, right, rtol=1e-10, atol=1e-10)
+            if VerletCache.supports("vesin", DEVICE):
+                assert cache is not None and cache.pairs is not None
+                # A displacement beyond half the skin refreshes the shell.
+                np.testing.assert_array_equal(
+                    cache.reference, reference if distance < 0.5 else coords[0]
+                )
 
 
 def test_graph_pt2_single_atom_no_edges(

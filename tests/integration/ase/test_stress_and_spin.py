@@ -85,11 +85,12 @@ def test_relax_magnetic_atoms(relax_positions: bool, fix_fe: bool) -> None:
         *,
         coords: np.ndarray,
         spin: np.ndarray,
+        atom_types: np.ndarray,
         output: tuple[str, ...],
         **kwargs: object,
     ) -> dict[str, np.ndarray]:
         positions = coords.reshape(1, 3, 3)
-        mask = np.array([[[False], [True], [False]]])
+        mask = (atom_types == 0).reshape(1, -1, 1)
         delta = (spin - target) * mask
         energy = (np.sum(positions**2) + np.sum(delta**2)) / 2
         values = {
@@ -121,6 +122,10 @@ def test_relax_magnetic_atoms(relax_positions: bool, fix_fe: bool) -> None:
         np.testing.assert_allclose(
             atoms.positions, 0 if relax_positions else initial_positions, atol=1e-6
         )
+
+    atoms.numbers[[0, 1]] = atoms.numbers[[1, 0]]
+    with pytest.raises(ValueError, match="magnetic atoms changed"):
+        system.get_forces()
 
 
 def test_spin_reference_session_exposes_energy_and_mask_only() -> None:

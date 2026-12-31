@@ -232,6 +232,7 @@ class InferenceSession(ModelEvaluator):
     def _weights(self, feature: str) -> torch.nn.Module:
         """Read session-owned weights, restoring an archive only on first use."""
         if self._model is not None:
+            self.current_metadata()
             return self._model
         if self._graph is None:
             raise RuntimeError("The inference session is closed.")
@@ -251,6 +252,13 @@ class InferenceSession(ModelEvaluator):
             self._model = model.to(self.device).eval()
         return self._model
 
+    def active_charge_state(self, *, feature: bool) -> tuple[float, ...] | None:
+        """Return the condition of the tables used by the requested operation."""
+        if feature:
+            return self._feature_charge_state
+        fold = self.charge_state_fold
+        return fold.current if fold is not None else None
+
     def prepare_charge_spin(
         self,
         nframes: int,
@@ -266,11 +274,7 @@ class InferenceSession(ModelEvaluator):
         fold = self.charge_state_fold
         if fold is not None:
             state = fold.resolve(charge_spin, nframes)
-            current = (
-                self._feature_charge_state
-                if feature_model is not None
-                else fold.current
-            )
+            current = self.active_charge_state(feature=feature_model is not None)
             if state != current:
                 # The rebuilt tables persist beyond this forward and must use
                 # the same host precision as the compiled program.
@@ -382,7 +386,7 @@ class InferenceSession(ModelEvaluator):
 
     @torch.no_grad()
     def eval_typeebd(self) -> np.ndarray:
-        """Return the element embeddings in model order, excluding frame conditions.
+        """Return exposed species tables in model order, excluding frame conditions.
 
         Returns
         -------
@@ -393,7 +397,7 @@ class InferenceSession(ModelEvaluator):
         Raises
         ------
         KeyError
-            If the model has no type embedding networks.
+            If no descriptor exposes a species table through this interface.
         NotImplementedError
             If the archive was loaded in metadata-only mode.
         """
@@ -401,7 +405,9 @@ class InferenceSession(ModelEvaluator):
         with kernel_target(self.device), self.graph.precision.applied(training=False):
             tables = list(_element_tables(model.atomic_model))
         if not tables:
-            raise KeyError("The model has no type embedding networks.")
+            raise KeyError(
+                "No descriptor in this model exposes a species table through eval_typeebd()."
+            )
         return torch.cat(tables, dim=1).cpu().numpy()
 
     def eval_embedding(
@@ -424,7 +430,12 @@ class InferenceSession(ModelEvaluator):
         if dtype not in ("fp32", "fp64", "native"):
             raise ValueError("dtype must be one of 'fp32', 'fp64', or 'native'.")
         coords, cells, atom_types, fparam, aparam, nf, na = self._batch_inputs(
-            coords, cells, atom_types, fparam, aparam
+            coords,
+            cells,
+            atom_types,
+            fparam,
+            aparam,
+            descriptor_only=output == "descriptor",
         )
         charge_spin = self.prepare_embedding(nf, charge_spin, output=output)
         return self._eval_func(self._eval_embedding, nf, na)(

@@ -283,7 +283,7 @@ def test_gpu_frozen_request_sequence(
     archive, native_spin = frozen_dpa4c_archive
     dp = DeepPot(str(archive), auto_batch_size=False, neighbor_graph_method="vesin")
     evaluator = dp.session
-    assert evaluator.get_has_spin() is native_spin
+    assert evaluator.has_spin is native_spin
     assert isinstance(evaluator.graph.runner, BoxedGraph)
     evaluator.graph.inputs.search._vesin_search = VesinNeighborSearch(
         skin=1.0, sorted=True

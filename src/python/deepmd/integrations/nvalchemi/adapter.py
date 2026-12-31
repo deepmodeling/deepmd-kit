@@ -233,7 +233,11 @@ class GraphAdapter:
         device: torch.device | None,
         head: str | Literal[0] | None,
         freeze: bool,
+        compute_stress: bool,
     ) -> None:
+        self._required_outputs = (
+            ("energy", "force", "virial") if compute_stress else ("energy", "force")
+        )
         self._archive: TemporaryDirectory[str] | None = None
         self._record: dict | None = None
         self._evaluator: InferenceSession | None = None
@@ -334,6 +338,15 @@ class GraphAdapter:
 
     def _bind(self, potential: DeepPot) -> None:
         model = potential.session
+        model.require_outputs(self._required_outputs)
+        pair = model.graph.inputs.pair_excl
+        keep = (
+            torch.as_tensor(pair.table, dtype=torch.bool, device=model.device)
+            if pair is not None
+            else None
+        )
+        self._keep = keep
+        self.available_outputs = model.available_outputs
         self._partition: _Partition | None = None
         self._evaluator = model
         self.device = model.device
@@ -341,7 +354,6 @@ class GraphAdapter:
         self.type_map = model.get_type_map()
         self.dim_fparam = model.get_dim_fparam()
         self.dim_aparam = model.get_dim_aparam()
-        self.default_fparam = model.metadata.get("default_fparam")
         self.has_spin = model.has_spin
         fold = model.charge_state_fold
         self.condition_width = (
@@ -353,12 +365,13 @@ class GraphAdapter:
             if self.condition_width and state is not None
             else None
         )
-        pair = model.graph.inputs.pair_excl
-        self._keep = (
-            torch.as_tensor(pair.table, dtype=torch.bool, device=self.device)
-            if pair is not None
-            else None
-        )
+
+    @property
+    def default_fparam(self) -> torch.Tensor | None:
+        """Share the current default row with the prediction session."""
+        model = self._model
+        model.current_metadata()
+        return model.graph.inputs.default_fparam()
 
     @property
     def _model(self) -> InferenceSession:
@@ -377,9 +390,7 @@ class GraphAdapter:
                 "to move the wrapper independently."
             )
         current = self._model
-        if current.eager:
-            self._bind(_load(current.eager_record(), device=device))
-        elif (
+        if (
             isinstance(current.graph.runner, BoxedGraph)
             and device.type != self.device.type
         ):
@@ -393,7 +404,12 @@ class GraphAdapter:
             with ExitStack() as startup:
                 self._open(self._record, device, startup, freeze=True)
         else:
-            self._bind(_load(current.model_path, device=device))
+            source = current.eager_record() if current.eager else current.model_path
+            with ExitStack() as cleanup:
+                candidate = _load(source, device=device)
+                cleanup.callback(candidate.close)
+                self._bind(candidate)
+                cleanup.pop_all()
         current.close()
 
     def close(self) -> None:
@@ -461,8 +477,9 @@ class GraphAdapter:
         Folded charge states require separate passes for both operations.
         Only predictions with long-range interactions supply host cell data.
         """
-        fold = self._model.charge_state_fold
-        states = batch.charge_spin if fold is not None else None
+        model = self._model
+        model.current_metadata()
+        states = batch.charge_spin if model.charge_state_fold is not None else None
         if states is not None and (batch.frames <= 1 or np.all(states == states[0])):
             states = None
 
@@ -491,10 +508,11 @@ class GraphAdapter:
         if states is not None:
             # Keep equal electronic states adjacent and start with the tables
             # already bound to the program, including across MD steps.
+            current = model.active_charge_state(feature=request is None)
             groups = sorted(
                 groups,
                 key=lambda group: (
-                    tuple(states[group.frames[0]]) != fold.current,
+                    tuple(states[group.frames[0]]) != current,
                     tuple(states[group.frames[0]]),
                 ),
             )
@@ -543,7 +561,7 @@ class GraphAdapter:
                 result["mask_mag"] = batch.types.new_empty((0,), dtype=torch.bool)
             return result
         model = self._model
-        replay = model.graph.replay(device_outputs=True)
+        replay = model.graph.acquire_replay_session(device_outputs=True)
         source = MatrixGraph(batch, self.cutoff, self._keep, replay)
         state = batch.charge_spin
         if model.charge_state_fold is not None:
@@ -587,6 +605,10 @@ class GraphAdapter:
     @torch.inference_mode(False)
     @torch.no_grad()
     def embeddings(self, batch: GraphBatch) -> torch.Tensor:
+        if batch.domain is not None:
+            raise NotImplementedError(
+                "Compute embeddings on a complete, unsharded batch."
+            )
         with kernel_target(self.device):
             return self._run(batch)["descriptor"]
 

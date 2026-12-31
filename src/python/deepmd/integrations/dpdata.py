@@ -6,6 +6,9 @@
 from contextlib import (
     ExitStack,
 )
+from copy import (
+    deepcopy,
+)
 from typing import (
     TYPE_CHECKING,
 )
@@ -27,6 +30,8 @@ _REQUIRED_OUTPUTS = ("energy", "force", "virial")
 _UNSUPPORTED_INPUTS = (
     "real_atom_types",
     "charge_spin",
+    "charge",
+    "multiplicity",
     "fparam",
     "aparam",
     "spin",
@@ -80,13 +85,26 @@ class DPDriver(dpdata.driver.Driver):
             type_remap,
         )
 
-        for name in _UNSUPPORTED_INPUTS:
-            if data.get(name) is not None:
-                raise ValueError(
-                    "The dpdata driver requires fixed atom types and geometry only. "
-                    f"Use DeepPot.predict for systems with {name}."
-                )
         nframes, natoms = data["coords"].shape[:2]
+        for name in _UNSUPPORTED_INPUTS:
+            value = data.get(name)
+            if value is None:
+                continue
+            if name == "charge":
+                # Atomic labels have an unambiguous site axis. A single
+                # value per frame can denote the total charge.
+                shape = np.shape(value)
+                if shape == (nframes, natoms, 1) or (
+                    natoms > 1 and shape == (nframes, natoms)
+                ):
+                    continue
+            condition = (
+                " with charge_spin" if name in ("charge", "multiplicity") else ""
+            )
+            raise ValueError(
+                "The dpdata driver requires fixed atom types and geometry only. "
+                f"Use DeepPot.predict{condition} for systems with {name}."
+            )
         names = data["atom_names"]
         types = np.asarray(data["atom_types"])
         if (
@@ -111,9 +129,10 @@ class DPDriver(dpdata.driver.Driver):
             atom_types=types,
             output=_REQUIRED_OUTPUTS,
         )
-        return {
-            **data,
+        labels = {
             "energies": outputs["energy"].reshape(nframes),
             "forces": outputs["force"].reshape(nframes, natoms, 3),
             "virials": outputs["virial"].reshape(nframes, 3, 3),
         }
+        structure = deepcopy({k: v for k, v in data.items() if k not in labels})
+        return structure | labels

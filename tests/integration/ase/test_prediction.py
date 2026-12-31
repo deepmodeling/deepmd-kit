@@ -78,7 +78,10 @@ def _dpdata_system(case: Case, frame: Result) -> tuple[dpdata.System, np.ndarray
 
 def _check_labels(case: Case, frame: Result, potential: DeepPot) -> None:
     system, types = _dpdata_system(case, frame)
+    system.data["charge"] = np.zeros((1, len(types)))
     labels = system.predict(potential, driver="dp")
+    for name in ("coords", "cells", "atom_types"):
+        assert not np.shares_memory(labels[name], system[name])
     for data in (labels, system):
         assert data["atom_names"] == case.type_map[::-1]
         np.testing.assert_array_equal(data["atom_types"], types)
@@ -122,6 +125,8 @@ def test_dpdata_frame_conditions() -> None:
     with DeepPot(case.get_model(".pte")) as potential:
         for field, values in (
             ("charge_spin", np.array([[0, 1], [1, 2]])),
+            ("charge", 1),
+            ("multiplicity", np.array([1, 2])),
             ("real_atom_types", np.stack((types, 1 - types))),
         ):
             pair.data[field] = values
@@ -143,6 +148,7 @@ def test_dpdata_frame_conditions() -> None:
         np.testing.assert_allclose(labels["energies"], expected["energy"].ravel())
 
         hydrogen["atom_names"][0] = "C"
+        assert labels["atom_names"] == ["H"]
         with pytest.raises(ValueError, match="Atom type 'C'"):
             hydrogen.predict(potential, driver="dp")
 

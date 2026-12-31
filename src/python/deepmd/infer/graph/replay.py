@@ -182,6 +182,7 @@ class GraphSession:
         self._outputs: dict[str, torch.Tensor] = {}
         self._host_outputs: dict[str, tuple[torch.Tensor, np.ndarray]] = {}
         self._condition: np.ndarray | None = None
+        self._default_row: torch.Tensor | None = None
         self._epoch = 0
         self._generation: object | None = None
         self._layout = None
@@ -317,6 +318,7 @@ class GraphSession:
         self._types = None
         self.types = None
         self._condition = None
+        self._default_row = None
 
     def long_range_cell(
         self, frames: int, cells: np.ndarray | None, spacing: float | None
@@ -416,6 +418,13 @@ class GraphSession:
             grid.box.copy_(box)
             grid.volume.copy_(cell_volume(box))
         return self._grid_inputs
+
+    def frame_parameters(self, value: torch.Tensor, *, default: bool) -> torch.Tensor:
+        """Keep a stable replay address across explicit and default frames."""
+        if value is not self._default_row:
+            self.upload("fparam", value)
+            self._default_row = value if default else None
+        return self._inputs["fparam"]
 
     def condition(self, value: np.ndarray) -> torch.Tensor:
         """Keep the last validated frame conditions at a stable device address."""

@@ -433,6 +433,19 @@ def test_dynamic_shapes(sea: EnergyArchive) -> None:
     )
 
 
+def test_metadata_only_pte(
+    sea: EnergyArchive, tmp_path: Path, deterministic_reductions: None
+) -> None:
+    """Inference requires program metadata but not the portable weights."""
+    stripped = tmp_path / "stripped.pte"
+    strip_extra(sea.path, stripped)
+    check_metadata_only(sea.path, stripped, sea.model, _five_atoms(GLOBAL_SEED + 29))
+    broken = tmp_path / "no_metadata.pte"
+    strip_extra(sea.path, broken, "metadata.json")
+    with pytest.raises(ValueError, match=r"missing 'metadata\.json'"):
+        DeepPot(broken)
+
+
 def test_metadata_only_pt2(
     compiled_sea: Path,
     sea: EnergyArchive,
@@ -449,9 +462,6 @@ def test_metadata_only_pt2(
         assert "model/extra/model.json" in names
         assert "model/extra/output_keys.json" not in names
         assert "model/extra/model_params.json" not in names
-    with zipfile.ZipFile(stripped) as archive:
-        assert "model/extra/metadata.json" in archive.namelist()
-        assert "model/extra/model.json" not in archive.namelist()
     check_metadata_only(
         compiled_sea, stripped, sea.model, _five_atoms(GLOBAL_SEED + 29)
     )

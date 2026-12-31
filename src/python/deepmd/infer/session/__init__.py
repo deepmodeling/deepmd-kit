@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import math
 import sys
 from os import (
     PathLike,
@@ -52,7 +53,10 @@ def open_session(
     head: CheckpointHead = None,
     auto_batch_size: bool | int | AutoBatchSize = True,
     neighbor_list: ase.neighborlist.NewPrimitiveNeighborList | None = None,
-    **torch_options: Any,
+    device: str | torch.device | None = None,
+    nlist_backend: str = "auto",
+    neighbor_graph_method: str = "auto",
+    neighbor_skin: float = 0.0,
 ) -> ModelEvaluator:
     """Resolve a model name or path and load only the required execution engine."""
     if isinstance(model, (str, PathLike)):
@@ -64,6 +68,19 @@ def open_session(
             ReferenceSession,
         )
 
+        if device is not None:
+            kind, separator, index = str(device).partition(":")
+            if kind != "cpu" or (separator and not index.isdecimal()):
+                raise ValueError(
+                    "NumPy models run on the CPU. Omit device or load a PyTorch model."
+                )
+        if nlist_backend != "auto" or neighbor_graph_method != "auto":
+            raise ValueError(
+                "NumPy models require nlist_backend='auto' and "
+                "neighbor_graph_method='auto'."
+            )
+        if not math.isfinite(neighbor_skin) or neighbor_skin < 0:
+            raise ValueError("neighbor_skin must be finite and non-negative.")
         return ReferenceSession(
             model,
             head=head,
@@ -80,7 +97,10 @@ def open_session(
         head=head,
         auto_batch_size=auto_batch_size,
         neighbor_list=neighbor_list,
-        **torch_options,
+        device=device,
+        nlist_backend=nlist_backend,
+        neighbor_graph_method=neighbor_graph_method,
+        neighbor_skin=neighbor_skin,
     )
 
 

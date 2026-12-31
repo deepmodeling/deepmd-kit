@@ -25,6 +25,24 @@ class InputVersions(NamedTuple):
     cell_version: object | None = None
 
 
+def _frame_vectors(
+    values: np.ndarray, name: str, rows: int, nframes: int | None = None
+) -> np.ndarray:
+    """Accept flat vectors, three-column rows or complete frames."""
+    array = np.asarray(values)
+    if nframes is None:
+        if rows:
+            nframes = array.size // (3 * rows)
+        else:
+            nframes = array.shape[0] if array.ndim else 0
+    shape = (nframes, rows, 3)
+    if array.shape == shape:
+        return array
+    if array.shape in ((nframes * rows * 3,), (nframes, rows * 3), (nframes * rows, 3)):
+        return array.reshape(shape)
+    raise ValueError(f"Expected {name} with shape {shape}, got {array.shape}.")
+
+
 def standardize_geometry(
     coords: np.ndarray,
     cells: np.ndarray | None,
@@ -40,26 +58,8 @@ def standardize_geometry(
     if types.ndim not in (1, 2):
         raise ValueError(f"Expected one or more rows of atom types, got {types.shape}.")
     natoms = types.shape[-1]
-    positions = np.asarray(coords)
-    if positions.ndim == 3:
-        if positions.shape[1:] != (natoms, 3):
-            raise ValueError(
-                f"Expected coordinates with shape (nframes, {natoms}, 3), "
-                f"got {positions.shape}."
-            )
-        nframes = positions.shape[0]
-    elif positions.ndim in (1, 2):
-        # Flat positions omit one or both of the frame and atom axes.
-        nframes = positions.size // (3 * natoms) if natoms else positions.shape[0]
-        if positions.size != nframes * natoms * 3:
-            raise ValueError(
-                f"Cannot reshape {positions.size} coordinates for {natoms} atoms."
-            )
-        positions = positions.reshape(nframes, natoms, 3)
-    else:
-        raise ValueError(
-            f"Expected flat or frame-major coordinates, got {positions.shape}."
-        )
+    positions = _frame_vectors(coords, "coordinates", natoms)
+    nframes = positions.shape[0]
     if nframes == 0:
         raise ValueError("Inference requires at least one frame, got 0")
     if types.shape == (1, natoms):
@@ -85,7 +85,7 @@ def standardize_geometry(
     if types.dtype.kind == "f" and not np.array_equal(indices, types):
         raise ValueError("Atom types must be integer indices.")
     if cells is not None:
-        cells = np.asarray(cells).reshape(nframes, 3, 3)
+        cells = _frame_vectors(cells, "cells", 3, nframes)
     return positions, cells, indices
 
 
@@ -99,11 +99,7 @@ def standardize_spin(
         return None
     if not required:
         raise ValueError("This model does not accept spin vectors.")
-    spin = np.asarray(spin)
-    shape = (nframes, natoms, 3)
-    if spin.size != nframes * natoms * 3 or (spin.ndim == 3 and spin.shape != shape):
-        raise ValueError(f"Expected spin with shape {shape}, got {spin.shape}.")
-    return spin.reshape(shape)
+    return _frame_vectors(spin, "spin", natoms, nframes)
 
 
 def frame_types(atype: np.ndarray, nframes: int) -> np.ndarray:

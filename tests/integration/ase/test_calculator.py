@@ -411,10 +411,16 @@ def test_failed_structure_switch(periodic: Atoms) -> None:
         )
     assert "numbers" in calc.check_state(periodic)
 
-    for invalid in (-1, 0.5, 2):
+    calc.type_dict["O"] = 0
+    changed = calc.get_potential_energy()
+    assert changed != periodic_energy
+    assert periodic.get_potential_energy() == changed
+    for invalid in (False, 0.0, -1, 0.5, 2):
         calc.type_dict["H"] = invalid
         with pytest.raises(ValueError, match="type index"):
-            periodic.get_potential_energy()
+            calc.get_potential_energy()
+        calc.type_dict["H"] = 0
+        assert periodic.get_potential_energy() == changed
     calc.type_dict.update(O=0, H=np.int32(1))
     assert periodic.get_potential_energy() == periodic_energy
 

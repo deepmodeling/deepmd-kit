@@ -734,6 +734,15 @@ def test_parameters_and_species(tmp_path: Path) -> None:
         pair.state = pair.positions.new_tensor([[1.0], [2.0]])
         with pytest.raises(ValueError, match="state"):
             model.adapt_input(pair)
+        # Node rows with the correct channel width are not system rows.
+        pair = _batch(model, 1, 2)
+        pair.add_key(
+            "state",
+            [pair.positions.new_zeros((n, 2)) for n in (1, 2)],
+            level="node",
+        )
+        with pytest.raises(ValueError, match="state"):
+            model.adapt_input(pair)
         b = _batch(model, 4)
         e = model(b)["energy"]
         b.state = b.positions.new_tensor([[3.0, 4.0]])
@@ -783,9 +792,9 @@ def test_stress_and_periodic_cell() -> None:
     live = get_model(copy.deepcopy(SMALL_DPA1_CONFIG))
     with DeePMDModelWrapper(live, device=_TEST_DEVICE, compute_stress=True) as model:
         b = _batch(model, 3, 4, cluster=1)
-        b.cell.zero_()
+        b.cell[1].zero_()
         s = model(b)["stress"]
-        assert not torch.isfinite(s[0]).all() and not s[1].any()
+        assert torch.isfinite(s[0]).all() and not s[1].any()
         b = Batch.from_data_list(
             [
                 AtomicData.from_atoms(

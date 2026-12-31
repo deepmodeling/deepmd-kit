@@ -77,10 +77,10 @@ def check_metadata_only(
             "get_dim_aparam",
             "has_default_fparam",
             "get_sel_type",
-            "get_has_spin",
-            "get_use_spin",
         ):
             assert getattr(full.session, method)() == getattr(meta.session, method)()
+        assert full.session.has_spin == meta.session.has_spin
+        assert full.session.use_spin == meta.session.use_spin
         assert full.output_kind == meta.output_kind
         for atomic in (False, True):
             expected = full.eval(*inputs, atomic=atomic)

@@ -220,6 +220,7 @@ class SO2Convolution(Module, SO2ConvolutionDP):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._packed_weight_names: set[str] = set()
+        self._export_cuda: bool | None = None
         self.triton_infer_level = triton_infer_level()
         self.triton_train_level = triton_train_level()
         self.use_triton_infer = self.triton_infer_level >= 1
@@ -414,10 +415,22 @@ class SO2Convolution(Module, SO2ConvolutionDP):
         )
         return source, self._flash_atten_fn is not None
 
+    def set_export_device(self, device: torch.device) -> None:
+        """Select the deployment device when tracing with CPU tensors."""
+        self._export_cuda = device.type == "cuda"
+
+    def _block_kernels_active(self, value: torch.Tensor) -> bool:
+        cuda = value.is_cuda if self._export_cuda is None else self._export_cuda
+        return cuda and supports_block_kernels(self.training)
+
     def wigner_provider(self) -> Any:
         """Return the packed rotation provider for the active value path."""
         if self.training:
             return self._cuda_value_train
+        if self._inference_runs is None or not self._block_kernels_active(
+            self.coeff_index_m
+        ):
+            return None
         return self._inference_runs
 
     @property
@@ -441,7 +454,9 @@ class SO2Convolution(Module, SO2ConvolutionDP):
 
     def prepare_checkpoint_runs(self, edge_cache: EdgeCache) -> None:
         """Materialize shared rotation runs before activation recomputation."""
-        if edge_cache.wigner_runs is None or not supports_block_kernels(self.training):
+        if edge_cache.wigner_runs is None or not self._block_kernels_active(
+            edge_cache.src
+        ):
             return
         if not self.training and self._cuda_conv_fn is not None:
             provider = self._cuda_conv_fn.runs
@@ -455,7 +470,7 @@ class SO2Convolution(Module, SO2ConvolutionDP):
     def _forward_attention(
         self, x: torch.Tensor, edge_cache: EdgeCache, radial_feat: torch.Tensor
     ) -> torch.Tensor:
-        if supports_block_kernels(self.training):
+        if self._block_kernels_active(x):
             if not self.training and self._cuda_conv_fn is not None:
                 return self._forward_attention_cuda(x, edge_cache, radial_feat)
             aggregate = (
@@ -511,9 +526,9 @@ class SO2Convolution(Module, SO2ConvolutionDP):
         self, x: torch.Tensor, edge_cache: EdgeCache, radial_feat: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select a value path with the derivatives required by the current mode."""
-        if supports_block_kernels(self.training):
+        if self._block_kernels_active(x):
             if self.training:
-                if self._cuda_value_train is not None and x.is_cuda:
+                if self._cuda_value_train is not None:
                     return self._cuda_value_train(x, edge_cache, radial_feat)
             elif self._triton_value_path is not None:
                 return self._triton_value_path(x, edge_cache, radial_feat)

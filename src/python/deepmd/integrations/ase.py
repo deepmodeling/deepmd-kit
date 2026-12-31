@@ -83,7 +83,13 @@ class DP(Calculator):
     """Evaluate a DeePMD-kit potential on an ASE structure.
 
     The calculator accepts fully periodic or non-periodic structures.
-    Stress is available only for fully periodic structures.
+    Stress is available only for fully periodic structures. Use a PyTorch
+    checkpoint or program for forces and stress. Portable files use the
+    NumPy reference. Call ``calc.reset()`` after editing live model weights.
+
+    Set ``charge_spin``, ``fparam`` and ``aparam`` in ``atoms.info`` when
+    required. Spin models take one three-component initial magnetic moment
+    per atom.
 
     Parameters
     ----------
@@ -119,7 +125,8 @@ class DP(Calculator):
         Each evaluator keeps a private copy for its selected head. The
         export replaces ``<checkpoint-stem>-ase_single.pt2`` beside the
         checkpoint without affecting any private copies. The package omits
-        multi-rank communication and uses DPA4C compression when supported.
+        the separate communication program and uses DPA4C compression when
+        supported.
 
     Examples
     --------
@@ -246,6 +253,22 @@ class DP(Calculator):
         super().reset()
         self._repeated_requests.clear()
 
+    def _same_type_map(self) -> bool:
+        """Distinguish integer indices from equal-valued floats and booleans."""
+        cached = self._cached_type_dict
+        return self.type_dict.keys() == cached.keys() and all(
+            type(index) is type(cached[name]) and index == cached[name]
+            for name, index in self.type_dict.items()
+        )
+
+    def get_property(
+        self, name: str, atoms: Atoms | None = None, allow_calculation: bool = True
+    ) -> Any:
+        """Check the type map even when ASE requests the stored structure."""
+        if atoms is None and not self._same_type_map():
+            atoms = self.atoms
+        return super().get_property(name, atoms, allow_calculation)
+
     def check_state(self, atoms: Atoms, tol: float = 1e-15) -> list[str]:
         """Compare the physical inputs, including frame and atomic parameters."""
         previous = self.atoms
@@ -275,7 +298,7 @@ class DP(Calculator):
                 or not equal(old, new, atol=tol)
             ):
                 changes.append(name)
-        if self.type_dict != self._cached_type_dict and "numbers" not in changes:
+        if not self._same_type_map() and "numbers" not in changes:
             changes.append("numbers")
         if not atoms.info and not previous.info:
             return changes
@@ -362,6 +385,8 @@ class DP(Calculator):
             )
 
         target = self.atoms if atoms is None else atoms
+        if target is None:
+            raise ValueError("Supply atoms before requesting calculator properties.")
         pbc = target.pbc
         periodic_axes = np.count_nonzero(pbc)
         if periodic_axes not in (0, 3):
@@ -398,7 +423,7 @@ class DP(Calculator):
         if (
             self._cached_types is not None
             and np.array_equal(numbers, self._cached_numbers)
-            and self.type_dict == self._cached_type_dict
+            and self._same_type_map()
         ):
             atype = self._cached_types
         else:
@@ -474,7 +499,8 @@ class SpinFilter(Filter):
     """Relax magnetic moments and optionally atomic positions at fixed cell.
 
     In joint mode, fmax bounds both maximum vector norms: atomic force in
-    eV/angstrom and magnetic force in eV per model spin unit.
+    eV/angstrom and magnetic force in eV per model spin unit. Rebuild the
+    filter and optimizer whenever the set of magnetic atoms changes.
     """
 
     def __init__(self, atoms: Atoms, *, relax_positions: bool = False) -> None:
@@ -520,4 +546,9 @@ class SpinFilter(Filter):
 
     def get_forces(self, **kwargs: Any) -> np.ndarray:
         magnetic = self.atoms.calc.get_property("magnetic_forces", self.atoms)
+        mask = self.atoms.calc.get_property("magnetic_mask", self.atoms)
+        if not np.array_equal(mask, self.index):
+            raise ValueError(
+                "The magnetic atoms changed. Rebuild the SpinFilter and optimizer."
+            )
         return self._pack(self.atoms.get_forces, magnetic[self.index], **kwargs)

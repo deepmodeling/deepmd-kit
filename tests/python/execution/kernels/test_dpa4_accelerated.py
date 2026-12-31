@@ -489,6 +489,15 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
         assert binding in calls
         torch.testing.assert_close(actual, (output_ref, grad_ref), rtol=2e-4, atol=2e-5)
 
+        # Moving a bound model to the CPU restores dense rotations and messages.
+        self.device = torch.device("cpu")
+        torch.testing.assert_close(
+            self._step(accelerated.cpu()),
+            (output_ref.cpu(), grad_ref.cpu()),
+            rtol=2e-4,
+            atol=2e-5,
+        )
+
 
 def test_launch_tables_follow_the_current_device(
     monkeypatch: pytest.MonkeyPatch,

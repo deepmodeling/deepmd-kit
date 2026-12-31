@@ -100,6 +100,16 @@ def test_batch_views_and_parameter_order(
     fparam = np.stack((_FPARAM, -_FPARAM))
     aparam = np.stack((site, site + 0.35))
     with DeepEval(path, auto_batch_size=False) as full:
+        with pytest.raises(ValueError, match="dim_fparam=2"):
+            full.predict(*inputs, aparam=aparam)
+        with pytest.raises(ValueError, match="dim_aparam=2"):
+            full.predict(*inputs, fparam=fparam)
+        for axis, name in enumerate(("coordinates", "cells")):
+            invalid_inputs = list(inputs)
+            invalid_inputs[axis] = inputs[axis].reshape(2, -1).T
+            with pytest.raises(ValueError, match=name):
+                full.predict(*invalid_inputs, fparam=fparam, aparam=aparam)
+
         # A wrong channel width can have the same size as a valid shared input.
         for invalid, values in (
             ("fparam", fparam[:, :1]),
@@ -152,6 +162,36 @@ def test_batch_views_and_parameter_order(
                     assert np.shares_memory(atomic, ap) and not atomic.flags.writeable
 
 
+def test_reordered_elements_require_a_new_session(tmp_path: Path) -> None:
+    """Element indices belong to the loaded weights, independent of the script."""
+    from deepmd.infer.session.inspection import (
+        inspect_model,
+    )
+
+    config = _config("dpa1", 0, 0)
+    path = str(tmp_path / "reordered.dp")
+    with DeepEval(get_reference_model(config)) as dp:
+        original = dp.eval(_COORDS, None, _TYPES)[0]
+        model = dp.get_model()
+        model.change_type_map(["O", "Ni"])
+        with pytest.raises(ValueError, match="type map changed"):
+            dp.predict(_COORDS, None, _TYPES)
+        save_dp_model(path, {"model": model.serialize(), "model_def_script": config})
+    with DeepEval(path) as dp:
+        task = inspect_model(path, ["type-map"])["tasks"]["Default"]
+        assert task["type-map"] == dp.get_type_map() == ["O", "Ni"]
+        assert inspect_model(path)["tasks"]["Default"]["type_map"] == ["Ni", "O"]
+        np.testing.assert_allclose(dp.eval(_COORDS, None, 1 - _TYPES)[0], original)
+
+    with _backend("dpa1", dim_aparam=0, dim_fparam=0) as dp:
+        dp.get_model().change_type_map(["O", "Ni"])
+        for evaluate in (dp.predict, dp.eval_descriptor):
+            with pytest.raises(ValueError, match="type map changed"):
+                evaluate(_COORDS, None, _TYPES)
+        with pytest.raises(ValueError, match="type map changed"):
+            dp.eval_typeebd()
+
+
 def test_integral_positions_preserve_fractional_inputs() -> None:
     """Integral positions leave cell vectors and conditioning values unrounded."""
     coords = _COORDS[:1].astype(np.int32)
@@ -169,6 +209,27 @@ def test_integral_positions_preserve_fractional_inputs() -> None:
         for name in reference:
             np.testing.assert_array_equal(actual[name], reference[name])
         np.testing.assert_allclose(actual["atom_energy"].sum(1), actual["energy"])
+
+
+def test_live_frame_default_follows_loaded_weights() -> None:
+    """Loading weights updates an open session without changing explicit inputs."""
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+
+    config = _config("se_e2_a", dim_aparam=0)
+    config["fitting_net"]["default_fparam"] = _FPARAM.tolist()
+    args = _COORDS, None, _TYPES
+    with DeepEval(get_model(config), device="cpu") as evaluator:
+        original = evaluator.predict(*args)
+        config["fitting_net"]["default_fparam"] = (-_FPARAM).tolist()
+        evaluator.get_model().load_state_dict(get_model(config).state_dict())
+        expected = evaluator.predict(*args, fparam=-_FPARAM)
+        assert not np.allclose(original["energy"], expected["energy"])
+        for params, reference in (({}, expected), ({"fparam": _FPARAM}, original)):
+            actual = evaluator.predict(*args, **params)
+            for name, value in reference.items():
+                np.testing.assert_allclose(actual[name], value)
 
 
 def test_eval_parameter_shorthand() -> None:

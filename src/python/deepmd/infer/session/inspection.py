@@ -265,11 +265,13 @@ def _single_task(source: str, requested: set[str], head: str | None) -> dict[str
             )
         record = load_dp_model(source)
         params = dict(record.get("model_def_script") or {})
-        if not requested and "type_map" not in params:
-            params["type_map"] = deserialize_model(record).get_type_map()
-        return _fields(
-            params, requested, partial(deserialize_model, record), lambda: record
-        )
+        restore = cache(partial(deserialize_model, record))
+        if "type-map" in requested or (not requested and "type_map" not in params):
+            mapping = record["model"].get("type_map")
+            params["type_map"] = (
+                mapping if mapping is not None else restore().get_type_map()
+            )
+        return _fields(params, requested, restore, lambda: record)
 
     from deepmd.execution.bindings.records import (
         deserialize_export_model,
@@ -287,10 +289,9 @@ def _single_task(source: str, requested: set[str], head: str | None) -> dict[str
         )
 
     archive = read_archive(source, metadata_only=metadata_only)
-    params = {
-        "type_map": archive.metadata["type_map"],
-        **(archive.model_def_script or {}),
-    }
+    params = dict(archive.model_def_script or {})
+    if "type-map" in requested or "type_map" not in params:
+        params["type_map"] = archive.metadata["type_map"]
     # The serialized tree and parameter counts can share the decoded record.
     load_record = cache(archive.model_record)
     return _fields(

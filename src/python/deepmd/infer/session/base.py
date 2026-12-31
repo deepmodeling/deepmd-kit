@@ -166,6 +166,8 @@ class ModelInfo:
 class ModelEvaluator(ModelInfo, ABC):
     """Evaluate a loaded model with frame-major inputs and named outputs."""
 
+    eager: bool = True
+    _model: Any | None
     model_path: str | None
     source_file: InputFile | None
     auto_batch_size: AutoBatchSize | None
@@ -202,13 +204,13 @@ class ModelEvaluator(ModelInfo, ABC):
             self.output_kind, hessian=hessian
         )
         self._available_outputs = self._supported_outputs()
-        self._has_hessian = self.get_supports_hessian() and any(
+        self.returns_hessian_by_default = self.supports_hessian and any(
             field.r_hessian for field in self.output_def.def_outp.values()
         )
         self._atomic_keys = tuple(
             key
             for key, field in self.graph_outputs.items()
-            if self._has_hessian
+            if self.returns_hessian_by_default
             or field.category != OutputVariableCategory.DERV_R_DERV_R
         )
         self._default_keys = tuple(
@@ -344,7 +346,7 @@ class ModelEvaluator(ModelInfo, ABC):
                 keys = self._default_keys
             else:
                 keys = self._default_keys_without_virial
-            if hessian and not self.get_has_hessian():
+            if hessian and not self.returns_hessian_by_default:
                 self._check_hessian()
                 keys = (*keys, "hessian")
             if keys in self._standard_requests:
@@ -353,7 +355,7 @@ class ModelEvaluator(ModelInfo, ABC):
         return keys
 
     def _check_hessian(self) -> None:
-        if not self.get_supports_hessian():
+        if not self.supports_hessian:
             raise NotImplementedError(
                 "This model does not support a coordinate Hessian. "
                 "Use a differentiable energy checkpoint or a model "
@@ -407,6 +409,21 @@ class ModelEvaluator(ModelInfo, ABC):
             outputs[key] = array
         return outputs
 
+    def current_metadata(self) -> dict[str, Any]:
+        """Read the current physical defaults under the session's fixed layout."""
+        model = self._model
+        metadata = self.metadata
+        if model is None:
+            return metadata
+        if model.get_type_map() != metadata["type_map"]:
+            raise ValueError("The type map changed. Open a new inference session.")
+        if self.eager and metadata["dim_fparam"]:
+            default = model.get_default_fparam()
+            if default != metadata["default_fparam"]:
+                metadata["default_fparam"] = default
+                metadata["has_default_fparam"] = default is not None
+        return metadata
+
     def _batch_inputs(
         self,
         coords: np.ndarray,
@@ -414,6 +431,8 @@ class ModelEvaluator(ModelInfo, ABC):
         atom_types: np.ndarray,
         fparam: np.ndarray | None,
         aparam: np.ndarray | None,
+        *,
+        descriptor_only: bool = False,
     ) -> tuple[
         np.ndarray,
         np.ndarray | None,
@@ -424,6 +443,7 @@ class ModelEvaluator(ModelInfo, ABC):
         int,
     ]:
         """Bind every frame axis before batching, preserving coordinate precision."""
+        self.current_metadata()
         positions, cells, types = standardize_geometry(
             coords,
             cells,
@@ -431,13 +451,19 @@ class ModelEvaluator(ModelInfo, ABC):
             self.get_ntypes() - int(self.metadata["has_grid"]),
         )
         nframes, natoms = positions.shape[:2]
+        dim_fparam = self.get_dim_fparam()
+        dim_aparam = self.get_dim_aparam()
+        if not descriptor_only or self.metadata["bounded_neighbors"]:
+            if dim_fparam and fparam is None and not self.has_default_fparam():
+                raise ValueError(
+                    f"fparam is required for this model (dim_fparam={dim_fparam})."
+                )
+            if dim_aparam and aparam is None:
+                raise ValueError(
+                    f"aparam is required for this model (dim_aparam={dim_aparam})."
+                )
         fparam, aparam = standardize_fparam_aparam(
-            fparam,
-            aparam,
-            nframes,
-            natoms,
-            self.get_dim_fparam(),
-            self.get_dim_aparam(),
+            fparam, aparam, nframes, natoms, dim_fparam, dim_aparam
         )
         return positions, cells, types, fparam, aparam, nframes, natoms
 
@@ -513,15 +539,17 @@ class ModelEvaluator(ModelInfo, ABC):
         if len(starts) == 1:
             return evaluate(grid)
 
-        # The last block can fit more frames. Restore all frame axes before
-        # joining its point values and validity mask to the preceding blocks.
-        blocks = [
-            evaluate(grid[:, start : start + grid_batch_size]) for start in starts
-        ]
-        return {
-            key: np.concatenate([block[key] for block in blocks], axis=1)
-            for key in keys
-        }
+        # Each block restores its frame axes independently, including a shorter
+        # final block that can fit more frames per evaluation.
+        outputs: dict[str, np.ndarray] = {}
+        for start in starts:
+            points = slice(start, start + grid_batch_size)
+            for key, values in evaluate(grid[:, points]).items():
+                if start == 0:
+                    shape = (nframes, grid.shape[1], *values.shape[2:])
+                    outputs[key] = np.empty(shape, dtype=values.dtype)
+                outputs[key][:, points] = values
+        return outputs
 
     @abstractmethod
     def prepare_charge_spin(
@@ -546,19 +574,8 @@ class ModelEvaluator(ModelInfo, ABC):
     ) -> dict[str, np.ndarray]:
         """Evaluate one batch and restore the public output axes."""
 
-    def get_has_spin(self) -> bool:
-        """Whether the model requires a spin vector for each atom."""
-        return self.has_spin
-
-    def get_use_spin(self) -> list[bool]:
-        """Return one spin flag per element for a magnetic model."""
-        return self.use_spin
-
-    def get_has_hessian(self) -> bool:
-        """Whether the model returns the energy Hessian by default."""
-        return self._has_hessian
-
-    def get_supports_hessian(self) -> bool:
+    @property
+    def supports_hessian(self) -> bool:
         """Whether a request for the energy Hessian can be satisfied."""
         return self.output_kind == "ener" and "hessian" in self._available_outputs
 

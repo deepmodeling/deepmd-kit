@@ -144,7 +144,7 @@ class GraphEvaluator:
         if verlet is not None:
             verlet.release_pairs()
 
-    def replay(self, *, device_outputs: bool) -> GraphSession | None:
+    def acquire_replay_session(self, *, device_outputs: bool) -> GraphSession | None:
         """Bind a graph source to the evaluator's persistent CUDA storage."""
         if not self._native_session:
             return None
@@ -259,7 +259,7 @@ class GraphEvaluator:
             if batch is not None and batch.node_index is not None:
                 result = batch.restore(result, self.outputs, natoms, grid=grid)
         else:
-            session = self.replay(device_outputs=False)
+            session = self.acquire_replay_session(device_outputs=False)
             types = atom_types.reshape(-1)
             atype = (
                 session.stage_types(types, versions.types_version)

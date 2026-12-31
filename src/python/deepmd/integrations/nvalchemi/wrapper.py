@@ -263,6 +263,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
                 os.fspath(model) if isinstance(model, os.PathLike) else model,
                 device=resolve_device(device) if device is not None else None,
                 startup=startup,
+                compute_stress=compute_stress,
                 head=head,
                 freeze=freeze,
             )
@@ -276,8 +277,6 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             )
             self.fparam_key = fparam_key
             self.aparam_key = aparam_key
-            if default_fparam is None:
-                default_fparam = self.adapter.default_fparam
             for name, value, width in (
                 ("_default_fparam", default_fparam, self.adapter.dim_fparam),
                 ("_default_aparam", default_aparam, self.adapter.dim_aparam),
@@ -297,12 +296,12 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             outputs = {
                 name
                 for name, field in _OUTPUT_FIELDS.items()
-                if self.adapter.has_spin or field not in {"force_mag", "mask_mag"}
+                if field in self.adapter.available_outputs
             }
             required = {"magnetic_moments"} if self.adapter.has_spin else set()
             active = outputs.copy()
             if not compute_stress:
-                active.remove("stress")
+                active.discard("stress")
             self.model_config = ModelConfig(
                 outputs=frozenset(outputs),
                 active_outputs=active,
@@ -389,11 +388,16 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
     def _apply(
         self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
     ) -> Self:
-        target = fn(self._lut)
-        if target.device != self.device:
-            self.adapter.to(target.device)
-            self._clear_metadata()
-        return super()._apply(fn, recurse=recurse)
+        # The wrapper owns only buffers. Retain their original storage until
+        # the target device has accepted both the inputs and the program.
+        with ExitStack() as rollback:
+            rollback.callback(self._buffers.update, self._buffers.copy())
+            super()._apply(fn, recurse=recurse)
+            if self.device != self.adapter.device:
+                self.adapter.to(self.device)
+                self._clear_metadata()
+            rollback.pop_all()
+        return self
 
     def close(self) -> None:
         """Release graph and device resources."""
@@ -450,7 +454,8 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
                         "Both charge and spin are required without a default electronic state."
                     )
                 continue
-            column = _prefix(column, n)
+            if column.ndim and column.shape[0] == batch.system_capacity:
+                column = _prefix(column, n)
             if column.numel() != n:
                 raise ValueError("charge and spin require one value per graph")
             columns.append(column.detach().reshape(n).double())
@@ -473,12 +478,15 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         *,
         width: int,
         length: int,
+        capacity: int,
     ) -> torch.Tensor | None:
         value = getattr(batch, key, None)
         if value is not None:
             # A vector may contain a flattened batch or a shared row. Only
             # tensors with an entry axis have unused capacity on that axis.
-            if value.ndim > 1 or (value.ndim == 1 and width == 1):
+            if (value.ndim > 1 or (value.ndim == 1 and width == 1)) and value.shape[
+                0
+            ] == capacity:
                 value = _prefix(value, length)
             rows = _parameter_rows(value, key, width, self.device)
         elif default is not None:
@@ -550,12 +558,16 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             moments = moments[:n]
         fparam = aparam = None
         if active:
+            default = self._default_fparam
+            if default is None and self.adapter.dim_fparam:
+                default = self.adapter.default_fparam
             fparam = self._parameters_for(
                 batch,
                 self.fparam_key,
-                self._default_fparam,
+                default,
                 width=self.adapter.dim_fparam,
                 length=nf,
+                capacity=batch.system_capacity,
             )
             aparam = self._parameters_for(
                 batch,
@@ -563,6 +575,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
                 self._default_aparam,
                 width=self.adapter.dim_aparam,
                 length=n,
+                capacity=batch.positions.shape[0],
             )
         domain = None
         if self._dist_ctx is not None:

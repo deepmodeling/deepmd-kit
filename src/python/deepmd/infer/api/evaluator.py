@@ -131,8 +131,12 @@ class DeepEval(ModelInfo):
         evaluator.session = session
         evaluator.model_path = session.model_path
         evaluator.output_def = session.output_def
-        evaluator.metadata = session.metadata
         return evaluator
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        """Return the current inputs and outputs of the selected model."""
+        return self.session.current_metadata()
 
     @property
     def head(self) -> str | None:
@@ -385,7 +389,9 @@ class DeepEval(ModelInfo):
         )
 
     def eval_typeebd(self) -> np.ndarray:
-        """Return the complete type embedding table of the source network.
+        """Return the species tables exposed by supported descriptors.
+
+        Tables are concatenated along the feature axis.
 
         Returns
         -------
@@ -397,7 +403,7 @@ class DeepEval(ModelInfo):
         Raises
         ------
         KeyError
-            If the model does not enable type embedding.
+            If no descriptor exposes a species table through this interface.
 
         Examples
         --------
@@ -410,12 +416,12 @@ class DeepEval(ModelInfo):
     @property
     def has_hessian(self) -> bool:
         """Whether the model returns the energy Hessian by default."""
-        return self.session.get_has_hessian()
+        return self.session.returns_hessian_by_default
 
     @property
     def supports_hessian(self) -> bool:
         """Whether the model can return the energy Hessian on request."""
-        return self.session.get_supports_hessian()
+        return self.session.supports_hessian
 
     def get_model_def_script(self) -> dict:
         """Get model definition script."""
@@ -435,5 +441,8 @@ class DeepEval(ModelInfo):
         return self.session.get_observed_types()
 
     def get_model(self) -> Any:
-        """Return the live model or the program bound to this session."""
+        """Return the live model or the program bound to this session.
+
+        Open a new session after changing the element order of a live model.
+        """
         return self.session.get_model()

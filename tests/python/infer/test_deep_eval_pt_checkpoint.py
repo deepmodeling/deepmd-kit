@@ -151,7 +151,7 @@ class TestTorchLoadPt(unittest.TestCase):
         self.assertEqual(de.get_dim_aparam(), 0)
         self.assertEqual(de.metadata["lower_input_kind"], "graph")
         self.assertTrue(de.metadata["bounded_neighbors"])
-        self.assertFalse(de.get_has_spin())
+        self.assertFalse(de.has_spin)
 
     def test_single_task_rejects_unknown_head(self) -> None:
         with self.assertRaisesRegex(ValueError, "Unknown task 'missing'"):

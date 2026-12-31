@@ -375,15 +375,10 @@ def test_virtual_atom_metrics(types: list[list[int]], padding_error: float) -> N
             np.testing.assert_allclose(actual[key], value)
     if types[-1] == [-1, -1]:
         assert chunks[-1] == {}
+        assert merge_weighted_errors([chunks[-1]]) == {}
         assert weighted_average(chunks) == pytest.approx(
             {key: value for key, (value, _) in expected.items()}
         )
-
-
-def test_all_virtual_chunk_has_no_atom_metrics() -> None:
-    """An all-padding chunk contributes no atom metrics or zero-weight values."""
-    errors, *_ = _evaluate([[-1, -1]], np.nan)
-    assert errors == {}
 
 
 def test_only_virtual_atoms_have_force_weights() -> None:

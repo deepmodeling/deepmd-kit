@@ -101,6 +101,8 @@ class InputBuilder:
         self._periodic = has_periodic_topology(self._topologies)
         self._validated_cells: bytes | None = None
         self._model = model
+        self._default_values: list[float] | None = None
+        self._default_row: torch.Tensor | None = None
 
     def _topology_params(self, boxes: np.ndarray | None) -> dict[str, dict[str, Any]]:
         """Resolve the grid from the current model or the frozen program."""
@@ -134,6 +136,18 @@ class InputBuilder:
             )
         )
 
+    def default_fparam(self) -> torch.Tensor | None:
+        """Materialize one immutable row per declaration on the program device."""
+        default = self.metadata["default_fparam"]
+        if default is not self._default_values:
+            self._default_row = (
+                None
+                if default is None
+                else torch.tensor([default], dtype=torch.float64, device=self.device)
+            )
+            self._default_values = default
+        return self._default_row
+
     def parameters(
         self,
         fparam: np.ndarray | None,
@@ -142,36 +156,17 @@ class InputBuilder:
         device: torch.device,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Stage normalized frame and atomic parameters for the selected model."""
-        dim_fparam = self.metadata["dim_fparam"]
-        dim_aparam = self.metadata["dim_aparam"]
         fparam_t = None
         if fparam is not None:
             fparam_t = host_tensor(fparam, dtype=torch.float64, device=device)
-        elif dim_fparam:
-            # Compiled lower interfaces require a tensor for frame parameters;
-            # omitted values use the defaults stored in the model metadata.
-            default_fp = self.metadata.get("default_fparam")
-            if default_fp is None:
-                raise ValueError(
-                    f"fparam is required for this model (dim_fparam={dim_fparam}) "
-                    "but was not provided, and no default_fparam is stored in the model."
-                )
-            fparam_t = (
-                torch.tensor(default_fp, dtype=torch.float64, device=device)
-                .unsqueeze(0)
-                .expand(nframes, -1)
-                .contiguous()
-            )
+        elif self.metadata["dim_fparam"]:
+            fparam_t = self.default_fparam()
+            if fparam_t is not None and nframes != 1:
+                fparam_t = fparam_t.expand(nframes, -1).contiguous()
 
         aparam_t = None
         if aparam is not None:
             aparam_t = host_tensor(aparam, dtype=torch.float64, device=device)
-        elif dim_aparam:
-            # Atomic parameters have no model-level default.
-            raise ValueError(
-                f"aparam is required for this model (dim_aparam={dim_aparam}) "
-                "but was not provided."
-            )
         return fparam_t, aparam_t
 
     def prepare_batch(
@@ -413,7 +408,9 @@ class InputBuilder:
 
         if session is not None:
             if fparam is not None:
-                fparam = session.upload("fparam", fparam)
+                fparam = session.frame_parameters(
+                    fparam, default=fparam is self._default_row
+                )
             if aparam is not None:
                 aparam = session.upload("aparam", aparam)
         tail = self._graph_tail(
