@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "canonical_nodes_kokkos.h"
 #include "kokkos_type.h"
 
 #ifdef KOKKOS_ENABLE_CUDA
@@ -148,15 +149,6 @@ struct CompactCanonicalOutput {
 };
 
 #if defined(KOKKOS_ENABLE_CUDA)
-// Read the packed record of one atom: its fixed-point coordinates and, in the
-// fourth slot, the model node it resolves to as a candidate. A record is 16
-// bytes and aligned to them, so it arrives in one 128-bit load.
-template <class Packed>
-__device__ __forceinline__ int4 compact_canonical_record(const Packed& packed,
-                                                         const int atom) {
-  return __ldg(reinterpret_cast<const int4*>(&packed(atom, 0)));
-}
-
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 // Copy one neighbor slot to shared memory and request a 128-byte L2
 // prefetch for nearby centers. Call
@@ -175,17 +167,6 @@ __device__ __forceinline__ void compact_canonical_await_copies() {
   asm volatile("cp.async.wait_all;\n" ::: "memory");
 }
 #endif
-
-// One component of the displacement between two fixed-point coordinates, in
-// fixed-point steps. A coordinate is held modulo 2^32, so the unsigned
-// difference wraps to the exact displacement whenever that displacement is
-// shorter than 2^31 steps, which the step of the fill guarantees for every
-// candidate.
-__device__ __forceinline__ float compact_canonical_displacement(const int qj,
-                                                                const int qi) {
-  return static_cast<float>(
-      static_cast<int>(static_cast<unsigned>(qj) - static_cast<unsigned>(qi)));
-}
 
 // Each atomic word holds the complete state of a block. Zero is unpublished,
 // a partial count is stored plus one, and the high bit marks an inclusive
@@ -248,7 +229,7 @@ __device__ __forceinline__ void compact_canonical_finish_row(
     int* slot_atom,
     const int center,
     const int mi,
-    const int4 position_i) {
+    const int i) {
   constexpr unsigned kFull = 0xffffffffu;
   constexpr std::uint32_t kRejected = ~std::uint32_t{0};
   constexpr int kSlot = compact_canonical_slot_bits(K);
@@ -371,37 +352,20 @@ __device__ __forceinline__ void compact_canonical_finish_row(
   }
 
   // === Emit the row in key order ===
-  // The records of four survivors are requested before the first of them is
-  // used, as in the key pass.
-  constexpr int kBatch = 4;
-  static_assert(KS % kBatch == 0, "the slots split into whole batches");
+  // Subtract physical image coordinates before converting to the graph
+  // precision. Quantization only orders neighbors within a row.
 #pragma unroll
-  for (int first = 0; first < KS; first += kBatch) {
-    int4 record[kBatch];
-#pragma unroll
-    for (int u = 0; u < kBatch; ++u) {
-      record[u] = atom[first + u] >= 0
-                      ? compact_canonical_record(input.packed, atom[first + u])
-                      : make_int4(0, 0, 0, 0);
-    }
-#pragma unroll
-    for (int u = 0; u < kBatch; ++u) {
-      const std::int64_t position = prefix + (first + u) * 32 + lane;
-      if (atom[first + u] >= 0 && position < output.capacity) {
-        output.source(position) = static_cast<std::uint32_t>(record[u].w);
-        output.edge_vec(3 * position + 0) =
-            compact_canonical_displacement(record[u].x, position_i.x) *
-            input.vector_scale;
-        output.edge_vec(3 * position + 1) =
-            compact_canonical_displacement(record[u].y, position_i.y) *
-            input.vector_scale;
-        output.edge_vec(3 * position + 2) =
-            compact_canonical_displacement(record[u].z, position_i.z) *
-            input.vector_scale;
-        if (input.source_csr) {
-          Kokkos::atomic_fetch_add(&output.source_counts(record[u].w),
-                                   std::int64_t{1});
-        }
+  for (int k = 0; k < KS; ++k) {
+    const std::int64_t position = prefix + k * 32 + lane;
+    const int j = atom[k];
+    if (j >= 0 && position < output.capacity) {
+      const auto bond = input.geometry(i, j);
+      const int source = bond.source;
+      output.source(position) = static_cast<std::uint32_t>(source);
+      bond.write(output.edge_vec, position, input.inv_dist);
+      if (input.source_csr) {
+        Kokkos::atomic_fetch_add(&output.source_counts(source),
+                                 std::int64_t{1});
       }
     }
   }
@@ -415,8 +379,9 @@ __device__ __forceinline__ void compact_canonical_finish_row(
 // After all warps count their survivors, the first warp publishes the
 // block total, looks back over earlier tickets, then publishes the inclusive
 // prefix. A block can only wait for blocks already running or finished.
-// Packing clears the status words and ticket counter before each attempt.
-// Rows beyond capacity contribute to the count but cannot write edge data.
+// The reset kernel clears the status words and ticket counter before each
+// attempt. Rows beyond capacity contribute to the count but cannot write edge
+// data.
 //
 // Sort by quantized squared distance, with 23 or 22 bits above the nine or
 // ten slot bits. The largest key is reserved for rejected candidates. If
@@ -524,7 +489,8 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(const int rank,
   if (active) {
     for (std::int64_t m = input.tail_begin + std::int64_t{32} * center + lane;
          m < input.tail_end; m += std::int64_t{32} * input.inum) {
-      output.model_type(m) = input.type_map(input.type(input.model2loc(m)) - 1);
+      output.model_type(m) =
+          input.type_map(input.type(input.geometry.owners[m]) - 1);
     }
   }
 #if __CUDA_ARCH__ >= 800
@@ -532,46 +498,24 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(const int rank,
 #endif
   __syncthreads();
   const int* const row_atom = slot_atom[warp];
-  const int4 position_i = compact_canonical_record(input.packed, i);
 
   // === Key every candidate and count the survivors ===
-  // The records of four slots are requested before the first of them is
-  // used, so the gathers of a lane overlap.
-  constexpr int kBatch = 4;
-  static_assert(K % kBatch == 0, "the slots split into whole batches");
   std::uint32_t key[K];
   unsigned count = 0;
 #pragma unroll
-  for (int first_slot = 0; first_slot < K; first_slot += kBatch) {
-    int4 record[kBatch];
-#pragma unroll
-    for (int u = 0; u < kBatch; ++u) {
-      const int slot = (first_slot + u) * 32 + lane;
-      record[u] = slot < candidates
-                      ? compact_canonical_record(input.packed,
-                                                 row_atom[slot] & NEIGHMASK)
-                      : make_int4(0, 0, 0, -1);
-    }
-#pragma unroll
-    for (int u = 0; u < kBatch; ++u) {
-      const int k = first_slot + u;
-      const float dx =
-          compact_canonical_displacement(record[u].x, position_i.x);
-      const float dy =
-          compact_canonical_displacement(record[u].y, position_i.y);
-      const float dz =
-          compact_canonical_displacement(record[u].z, position_i.z);
-      const float length2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-      // Only distances inside the cutoff have a representable key. Reserve
-      // the highest level for rejection even if the scale rounds upward.
-      key[k] = kRejected;
-      if (record[u].w >= 0 && length2 < input.cutsq) {
-        const auto level = min(
-            static_cast<std::uint32_t>(length2 * input.key_scale), kTopLevel);
-        key[k] = (level << kSlot) | static_cast<std::uint32_t>(k * 32 + lane);
+  for (int k = 0; k < K; ++k) {
+    const int slot = k * 32 + lane;
+    key[k] = kRejected;
+    if (slot < candidates) {
+      const auto bond = input.geometry(i, row_atom[slot]);
+      if (bond.inside(input.cutsq)) {
+        const auto level =
+            min(static_cast<std::uint32_t>(bond.length2 * input.key_scale),
+                kTopLevel);
+        key[k] = (level << kSlot) | static_cast<std::uint32_t>(slot);
       }
-      count += __popc(__ballot_sync(kFull, key[k] != kRejected));
     }
+    count += __popc(__ballot_sync(kFull, key[k] != kRejected));
   }
   if (lane == 0) {
     center_count[warp] = count;
@@ -612,7 +556,7 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(const int rank,
   const auto finish = [&](auto width) {
     compact_canonical_finish_row<decltype(width)::value>(
         input, output, key, count, prefix, lane, staging[warp], slot_atom[warp],
-        center, mi, position_i);
+        center, mi, i);
   };
   if (count <= 128u) {
     finish(std::integral_constant<int, 4>{});

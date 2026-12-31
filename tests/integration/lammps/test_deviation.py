@@ -30,6 +30,7 @@ from .pair import (
     WATER_UNITS,
     Lammps,
     atomic_lammps_commands,
+    centroid_virials,
     deviation_option,
     deviation_row,
     read_deviation,
@@ -40,16 +41,12 @@ from .systems import (
 
 models = [MODEL_DIR / f"model_devi_md{i}.pt2" for i in range(2)]
 # The parameterized oxygen model maps every site to LAMMPS type 1.
-type_all = np.array([1, 1, 1, 1, 1, 1])
-
-# fparam/aparam for the model_devi models (numb_fparam=1, numb_aparam=1)
-fparam_val = 0.25852028
-aparam_val = 0.25852028
+type_all = np.ones(len(water.COORD), dtype=int)
 
 
 @pytest.fixture(scope="module")
-def reference() -> dict[str, np.ndarray]:
-    return read_expected_ref(MODEL_DIR / "model_devi.expected")["lammps"]
+def references() -> dict[str, dict[str, np.ndarray]]:
+    return read_expected_ref(MODEL_DIR / "model_devi.expected")
 
 
 @pytest.mark.parametrize(
@@ -64,7 +61,7 @@ def reference() -> dict[str, np.ndarray]:
 )
 def test_pair_deepmd_model_devi(
     tmp_path: Path,
-    reference: dict[str, np.ndarray],
+    references: dict[str, dict[str, np.ndarray]],
     units: str,
     mode: str,
     explicit_frame: bool,
@@ -74,22 +71,23 @@ def test_pair_deepmd_model_devi(
     data = tmp_path / "water.lmp"
     output = tmp_path / "deviation.out"
     distance_scale = constants.dist_metal2si if units == "si" else 1.0
-    energy_scale, force_scale, pressure_scale = WATER_UNITS[units]
+    energy_scale, force_scale = WATER_UNITS[units]
     write_lmp_data(
         water.BOX * distance_scale, water.COORD * distance_scale, type_all, data
     )
 
+    reference = references["override" if explicit_frame else "lammps"]
     forces = np.stack((reference["f"], reference["f2"])).reshape(2, -1, 3)
     atomic = np.stack((reference["av"], reference["av2"])).reshape(2, -1, 9)
     options = deviation_option(units, mode)
     if explicit_frame:
-        options += f" fparam {fparam_val}"
+        options += " fparam 0.5"
 
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
         lmp.commands_list(atomic_lammps_commands(data, units, masses=(16,)))
         lmp.command(
             f"pair_style deepmd {models[0]} {models[1]} "
-            f"out_file {output} out_freq 1 atomic {options} aparam {aparam_val}"
+            f"out_file {output} out_freq 1 atomic {options} aparam {water.DEFAULT_FPARAM}"
         )
         lmp.command("pair_coeff * *")
         if centroid:
@@ -100,9 +98,8 @@ def test_pair_deepmd_model_devi(
         force = np.array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3)
         assert force / force_scale == pytest.approx(forces[0])
         if centroid:
-            stress = np.array(lmp.gather("c_v", 1, 9)).reshape(-1, 9)
-            assert stress / (pressure_scale * energy_scale) == pytest.approx(
-                -atomic[0][:, CENTROID_ORDER]
+            assert centroid_virials(lmp) / energy_scale == pytest.approx(
+                atomic[0][:, CENTROID_ORDER]
             )
 
     expected = deviation_row(forces, atomic.sum(axis=1), mode=mode)

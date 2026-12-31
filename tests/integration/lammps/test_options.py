@@ -6,15 +6,8 @@ from pathlib import (
     Path,
 )
 
-import numpy as np
 import pytest
 
-from ...cases.data import (
-    water,
-)
-from . import (
-    driver,
-)
 from .launch import (
     kokkos_options,
     run_command,
@@ -26,9 +19,6 @@ from .models import (
 from .pair import (
     atomic_lammps_commands,
 )
-from .systems import (
-    write_lmp_data,
-)
 
 MODELS = {
     "deepmd": MODEL_DIR / "deeppot_sea.pt2",
@@ -39,11 +29,12 @@ MODELS = {
 def _run_lammps(
     *commands: str,
     diagnostic: str | None = None,
-    extract_scalar: str | None = None,
+    extract: tuple[str, int, int] = ("", 0, 0),
 ) -> None:
     """Run the Python binding with the plugin selected by the test environment."""
+    driver = Path(__file__).with_name("driver.py")
     run_command(
-        [sys.executable, driver.__file__, extract_scalar or "", *commands],
+        [sys.executable, str(driver), *map(str, extract), *commands],
         cwd=Path.cwd(),
         ranks=None,
         timeout=60,
@@ -69,6 +60,7 @@ def test_deviation_preserves_model(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("style", "options", "message"),
     [
+        ("deepmd", "relative -1", "relative requires a finite nonnegative level."),
         ("deepmd", "relative", "relative requires a force level."),
         ("deepspin", "relative_v atomic", "relative_v requires a virial level."),
         (
@@ -151,12 +143,10 @@ def test_deepspin_accepts_complete_option_values() -> None:
     ],
 )
 def test_invalid_compute_sources_report_controlled_error(
-    tmp_path: Path, compute: str, options: str, message: str
+    oxygen_data: Path, compute: str, options: str, message: str
 ) -> None:
     """Exercise invalid compute outputs outside the test runner process."""
-    data = tmp_path / "data.lmp"
-    write_lmp_data(water.BOX, water.COORD, np.ones(len(water.COORD), dtype=int), data)
-    commands = atomic_lammps_commands(data, masses=(16,))
+    commands = atomic_lammps_commands(oxygen_data, masses=(16,))
     if compute:
         commands.append(compute)
     _run_lammps(
@@ -235,13 +225,11 @@ def test_pair_deepmd_rejects_spin_atoms(tmp_path: Path, kokkos: bool) -> None:
     ids=["non-equal-variable", "self-reference", "cycle", "rounded-delta"],
 )
 def test_dedn_rejects_invalid_source(
-    tmp_path: Path, tail: list[str], message: str
+    oxygen_data: Path, tail: list[str], message: str
 ) -> None:
     """Reject invalid sources and unrepresentable finite differences."""
-    data = tmp_path / "data.lmp"
-    write_lmp_data(water.BOX, water.COORD, np.ones(len(water.COORD), dtype=int), data)
     _run_lammps(
-        *atomic_lammps_commands(data, masses=(16,)),
+        *atomic_lammps_commands(oxygen_data, masses=(16,)),
         f"pair_style deepmd {MODEL_DIR / 'fparam_aparam.pt2'} fparam 0.5 aparam 0.25",
         "pair_coeff * *",
         *tail,
@@ -249,33 +237,58 @@ def test_dedn_rejects_invalid_source(
     )
 
 
-@pytest.mark.parametrize("replaced", [False, True], ids=["pre-init", "replaced-pair"])
-def test_dedn_rejects_inactive_pair_on_extract(tmp_path: Path, replaced: bool) -> None:
-    """Reject extract_compute before init and after replacing pair_style."""
-    data = tmp_path / "data.lmp"
-    write_lmp_data(water.BOX, water.COORD, np.ones(len(water.COORD), dtype=int), data)
+@pytest.mark.parametrize("reset", ["pre-init", "replace", "reload", "coeff"])
+def test_dedn_rejects_inactive_pair_on_extract(oxygen_data: Path, reset: str) -> None:
+    """The pair and its neighbor list must belong to the current model."""
+    style = (
+        f"pair_style deepmd {MODEL_DIR / 'fparam_aparam.pt2'} fparam 0.5 aparam 0.25"
+    )
     commands = [
-        *atomic_lammps_commands(data, masses=(16,)),
-        f"pair_style deepmd {MODEL_DIR / 'fparam_aparam.pt2'} fparam 0.5 aparam 0.25",
+        *atomic_lammps_commands(oxygen_data, masses=(16,)),
+        style,
         "pair_coeff * *",
         "variable x equal 0.5",
         "compute dedn all deepmd/fparam/dedn v_x",
     ]
-    if replaced:
-        commands.extend(
-            [
-                "thermo_style custom step c_dedn",
-                "run 0",
-                "pair_style zero 4.0",
-                "pair_coeff * *",
-                "reset_timestep 1",
-            ]
-        )
+    if reset != "pre-init":
+        commands.extend(["thermo_style custom step c_dedn", "run 0"])
+        if reset == "replace":
+            commands.append("pair_style zero 4.0")
+        elif reset == "reload":
+            commands.append(style)
+        if reset != "reload":
+            commands.append("pair_coeff * *")
+        commands.append("reset_timestep 1")
+    message = (
+        "deepmd/fparam/dedn requires run 0 after pair_style or pair_coeff"
+        if reset in ("reload", "coeff")
+        else "compute deepmd/fparam/dedn must be initialized with an active "
+        "pair_style deepmd before evaluation."
+    )
+    _run_lammps(*commands, extract=("dedn", 0, 0), diagnostic=f"ERROR: {message} (")
+
+
+def test_deeptensor_requires_neighbor_list(water_data: dict[str, Path]) -> None:
     _run_lammps(
-        *commands,
-        extract_scalar="dedn",
-        diagnostic=(
-            "ERROR: compute deepmd/fparam/dedn must be initialized with an active "
-            "pair_style deepmd before evaluation. ("
-        ),
+        *atomic_lammps_commands(water_data["metal"]),
+        "pair_style zero 4",
+        "pair_coeff * *",
+        f"compute tensor all deeptensor/atom {MODEL_DIR / 'deeptensor_dipole.pt2'}",
+        extract=("tensor", 1, 2),
+        diagnostic="Compute deeptensor/atom requires run 0 before extraction",
+    )
+
+
+def test_relative_deviation_zero_denominator(tmp_path: Path) -> None:
+    model = MODELS["deepmd"]
+    _run_lammps(
+        "units metal",
+        "region box block 0 20 0 20 0 20",
+        "create_box 2 box",
+        "create_atoms 1 single 5 5 5",
+        "mass * 16",
+        f"pair_style deepmd {model} {model} relative 0 out_freq 1 out_file {tmp_path / 'md.out'}",
+        "pair_coeff * *",
+        "run 0",
+        diagnostic="Zero denominator in relative model deviation.",
     )

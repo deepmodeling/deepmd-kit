@@ -22,9 +22,11 @@ from .models import (
     MODEL_DIR,
 )
 from .pair import (
+    CENTROID_COMMANDS,
     CENTROID_ORDER,
     Lammps,
     atomic_lammps_commands,
+    centroid_virials,
 )
 from .systems import (
     write_lmp_data,
@@ -52,7 +54,7 @@ def _write_cell(path: Path, triclinic: bool, *, translated: bool = False) -> Non
 @pytest.fixture(scope="module")
 def triclinic_data(tmp_path_factory: pytest.TempPathFactory) -> Path:
     path = tmp_path_factory.mktemp("triclinic") / "water.lmp"
-    _write_cell(path, True)
+    _write_cell(path, True, translated=True)
     return path
 
 
@@ -66,7 +68,11 @@ def _check_reference(
     lmp: Lammps, model: Path, section: str, *, atol: float | None = None
 ) -> None:
     ref = read_expected_ref(model.with_suffix(".expected"))[section]
+    lmp.commands_list(CENTROID_COMMANDS)
     lmp.command("run 0")
+    assert centroid_virials(lmp) == pytest.approx(
+        ref["expected_v"].reshape(-1, 9)[:, CENTROID_ORDER], abs=atol
+    )
     assert lmp.get_thermo("pe") == pytest.approx(np.sum(ref["expected_e"]))
     forces = np.array(lmp.gather_atoms("f", 1, 3))
     assert forces == pytest.approx(ref["expected_f"].reshape(-1), abs=atol)

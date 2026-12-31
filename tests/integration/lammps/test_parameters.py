@@ -30,28 +30,15 @@ from .pair import (
     atomic_lammps_commands,
     check_water_outputs,
 )
-from .systems import (
-    write_lmp_data,
-)
 
 pt2_file = MODEL_DIR / "fparam_aparam_default.pt2"
 pt2_file_no_default = MODEL_DIR / "fparam_aparam.pt2"
 
-# gen_fparam_aparam checks the atomic reference against inference_reference.yaml.
-type_all = np.ones(len(water.COORD), dtype=int)
-
 
 @pytest.fixture
-def data_file(tmp_path: Path) -> Path:
-    data_file = tmp_path / "data.lmp"
-    write_lmp_data(water.BOX, water.COORD, type_all, data_file)
-    return data_file
-
-
-@pytest.fixture
-def lmp(data_file: Path) -> Iterator[Lammps]:
+def lmp(oxygen_data: Path) -> Iterator[Lammps]:
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as instance:
-        instance.commands_list(atomic_lammps_commands(data_file, masses=(16,)))
+        instance.commands_list(atomic_lammps_commands(oxygen_data, masses=(16,)))
         yield instance
 
 
@@ -129,13 +116,14 @@ def _check_parameters(
     derivative: bool = False,
 ) -> None:
     """Compare LAMMPS with direct model evaluation on the initial coordinates."""
+    coord, cell, types, _, _ = water.oxygen_inputs()
 
     def evaluate(frame_parameter: float) -> tuple[np.ndarray, ...]:
         return reference_eval(
             model,
-            water.COORD.reshape(1, -1),
-            np.diag(water.BOX[1:6:2]).reshape(1, -1),
-            type_all - 1,
+            coord.reshape(1, -1),
+            cell.reshape(1, -1),
+            types,
             fparam=np.array([[frame_parameter]]),
             aparam=aparam.reshape(1, -1),
         )
@@ -165,7 +153,7 @@ def test_parameter_source_lookup(
     # A missing global source must not silently pass via default_fparam.
     model = pt2_file_no_default if source == "fix_vector" else pt2_file
     fparam = 0.5
-    aparam = np.full(len(water.COORD), 0.25852028)
+    aparam = np.full(len(water.COORD), water.DEFAULT_FPARAM)
     # Keep coordinates fixed while ave/time samples its input.
     lmp.command("unfix 1")
     if source == "compute":
@@ -216,9 +204,9 @@ def test_compute_sources_match_explicit_parameters(
     """Use zero temperature and the atom type as the frame and atom inputs."""
     lmp.commands_list(
         [
-            "compute frame_value all temp",
+            "compute fparam all temp",
             "compute atom_value all property/atom type",
-            f"pair_style deepmd {pt2_file_no_default} fparam_from_compute frame_value "
+            f"pair_style deepmd {pt2_file_no_default} fparam_from_compute fparam "
             "aparam_from_compute atom_value",
             "pair_coeff * *",
             "run 0",

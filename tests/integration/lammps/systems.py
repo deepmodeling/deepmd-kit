@@ -19,9 +19,8 @@ from . import (
 )
 
 # Four physical atoms in the virtual-spin NiO reference system.
-NIO_COORD = water.COORD[[0, 1, 4, 5]]
-NIO_SPIN = np.array([[0, 0, 1.2737], [0, 0, 1.2737], [0, 0, 0], [0, 0, 0]])
-NIO_TYPES = np.array([1, 1, 2, 2])
+NIO_COORD, NIO_SPIN, _NIO_TYPES = nio.four_sites()
+NIO_TYPES = _NIO_TYPES + 1
 
 
 def write_lmp_data(

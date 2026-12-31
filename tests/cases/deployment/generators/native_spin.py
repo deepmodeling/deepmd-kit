@@ -13,7 +13,6 @@ import numpy as np
 
 from ...data import (
     nio,
-    water,
 )
 from .gen_common import (
     archive_entries,
@@ -54,10 +53,7 @@ def check_native_spin_metadata(
 
 def lammps_reference(dp: DeepPot) -> dict[str, np.ndarray]:
     """Evaluate the four-atom NiO system used for LAMMPS domain splits."""
-    coord = water.COORD[[0, 1, 4, 5]]
-    spin = np.zeros_like(coord)
-    spin[:2, 2] = 1.2737
-    types = np.array([0, 0, 1, 1], dtype=np.int32)
+    coord, spin, types = nio.four_sites()
     box = np.eye(3) * 13.0
     e, f, _, ae, av, fm, _ = dp.eval(
         coord[None], box.reshape(1, 9), types, atomic=True, spin=spin[None]

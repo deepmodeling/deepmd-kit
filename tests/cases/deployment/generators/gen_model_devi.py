@@ -71,6 +71,7 @@ def main() -> None:
     directory = model_dir(create=True)
     coord, box, atype, fparam, aparam = oxygen_inputs()
     predictions = []
+    override = []
     for index, (seed, width) in enumerate(((1, 5), (2, 10))):
         cfg = copy.deepcopy(config)
         cfg["descriptor"]["seed"] = seed
@@ -82,15 +83,31 @@ def main() -> None:
             predictions.append(
                 dp.eval(coord, box, atype, fparam=fparam, aparam=aparam, atomic=True)
             )
+            override.append(
+                dp.eval(
+                    coord,
+                    box,
+                    atype,
+                    fparam=np.array([0.5]),
+                    aparam=aparam,
+                    atomic=True,
+                )
+            )
 
-    (e0, f0, v0, _, av0), (_, f1, v1, _, av1) = predictions
+    def members(values: list) -> dict[str, np.ndarray]:
+        (e, f, _, _, av), (_, f2, _, _, av2) = values
+        return {"e": e, "f": f, "av": av, "f2": f2, "av2": av2}
+
+    assert not np.allclose(predictions[1][1], override[1][1])
+    (_, f0, v0, _, _), (_, f1, v1, _, _) = predictions
     statistics, _ = deviation_statistics(
         np.stack((f0[0], f1[0])), np.stack((v0[0], v1[0]))
     )
     write_expected_ref(
         directory / "model_devi.expected",
         sections={
-            "lammps": {"e": e0, "f": f0, "av": av0, "f2": f1, "av2": av1},
+            "lammps": members(predictions),
+            "override": members(override),
             "default": {
                 "expected_md_f": statistics[3:],
                 "expected_md_v": statistics[:3],

@@ -87,28 +87,31 @@ class _Session:
         ):
             lmp.command(command)
         assert lmp.extract_global("pair_style") == self.args.style
+        if self.magnetic:
+            lmp.command("compute fmprop all property/atom fmx fmy fmz")
+            lmp.command("compute moment all property/atom sp")
+
+    def _forces(self, lmp: lammps) -> dict:
+        result = {"force": gather(lmp, "f", 3).tolist()}
+        if self.magnetic:
+            # The pair style stores |m|/hbar times -dE/dS, whereas the
+            # deviation is that of -dE/dS, the output of the models.
+            moment = gather(lmp, "c_moment", 1)[:, 0]
+            assert np.all(moment > 0), "every atom of the fixture is magnetic"
+            magnetic = gather(lmp, "c_fmprop", 3)
+            gradient = magnetic * (HBAR_METAL / moment)[:, None]
+            result["magnetic_force"] = gradient.tolist()
+        return result
 
     def single(self, model: Path) -> dict:
         """Outputs of one model alone at step 0."""
         with self.open(str(model.resolve())) as lmp:
             lmp.command("compute vatom all centroid/stress/atom NULL pair")
-            if self.magnetic:
-                lmp.command("compute fmprop all property/atom fmx fmy fmz")
-                lmp.command("compute moment all property/atom sp")
             lmp.command("run 0")
-            result = {
-                "force": gather(lmp, "f", 3).tolist(),
+            return {
+                **self._forces(lmp),
                 "virial": centroid_virials(lmp, "c_vatom").sum(axis=0).tolist(),
             }
-            if self.magnetic:
-                # The pair style stores |m|/hbar times -dE/dS, whereas the
-                # deviation is that of -dE/dS, the output of the models.
-                moment = gather(lmp, "c_moment", 1)[:, 0]
-                assert np.all(moment > 0), "every atom of the fixture is magnetic"
-                magnetic = gather(lmp, "c_fmprop", 3)
-                gradient = magnetic * (HBAR_METAL / moment)[:, None]
-                result["magnetic_force"] = gradient.tolist()
-            return result
 
     def ensemble(self, out_file: Path, out_freq: int, nsteps: int) -> dict:
         """Run the ensemble of both models and read its deviation file."""
@@ -129,7 +132,7 @@ class _Session:
             if not nsteps:
                 atoms = lmp.extract_setting("nlocal") + lmp.extract_setting("nghost")
                 result["atom_counts"] = comm.allgather(atoms)
-                result["force"] = gather(lmp, "f", 3).tolist()
+                result.update(self._forces(lmp))
             else:
                 if out_freq == 1:
                     result["local_counts"].append(
@@ -172,7 +175,7 @@ def main() -> None:
                 work / "md_every_second.out", 2, 6
             )
         if MPI.COMM_WORLD.rank == 0:
-            args.output.write_text(json.dumps(results))
+            args.output.write_text(json.dumps(results, allow_nan=False))
 
 
 if __name__ == "__main__":

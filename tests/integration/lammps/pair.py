@@ -69,13 +69,9 @@ def atomic_lammps_commands(
 
 
 WATER_UNITS = {
-    "metal": (1.0, 1.0, constants.nktv2p),
-    "real": (
-        constants.ener_metal2real,
-        constants.force_metal2real,
-        constants.nktv2p_real,
-    ),
-    "si": (constants.ener_metal2si, constants.force_metal2si, None),
+    "metal": (1.0, 1.0),
+    "real": (constants.ener_metal2real, constants.force_metal2real),
+    "si": (constants.ener_metal2si, constants.force_metal2si),
 }
 
 # DeepPot row-major indices in LAMMPS centroid/stress/atom column order.
@@ -93,7 +89,7 @@ def gather(lmp: Lammps, name: str, columns: int) -> np.ndarray:
 
 
 def centroid_virials(lmp: Lammps, compute: str = "c_v") -> np.ndarray:
-    """Convert negative centroid stress times volume to virials in eV."""
+    """Convert negative centroid stress times volume to virials in LAMMPS energy units."""
     return -gather(lmp, compute, 9) / lmp.extract_global("nktv2p")
 
 
@@ -121,7 +117,7 @@ def check_water_outputs(
     centroid: bool,
 ) -> tuple[float, np.ndarray]:
     """Compare energy and ID-ordered atomic outputs on the current frame."""
-    energy_scale, force_scale, pressure_scale = WATER_UNITS[units]
+    energy_scale, force_scale = WATER_UNITS[units]
     energy = lmp.get_thermo("pe")
     forces = np.array(lmp.gather_atoms("f", 1, 3))
     # The absolute tolerance is expressed in metal units for SI quantities.
@@ -136,11 +132,9 @@ def check_water_outputs(
         abs=1e-12 * min(1.0, force_scale),
     )
     if centroid:
-        # LAMMPS centroid stress has the opposite sign to the DeepPot virial.
-        stress = np.array(lmp.gather("c_v", 1, 9)).reshape(-1, 9)
         virial = reference["expected_v"].reshape(-1, 9)[:, CENTROID_ORDER]
-        assert -stress / pressure_scale == pytest.approx(
-            virial * energy_scale, rel=1e-6, abs=1e-12
+        assert centroid_virials(lmp) / energy_scale == pytest.approx(
+            virial, rel=1e-6, abs=1e-12
         )
     return energy, forces
 
@@ -158,7 +152,6 @@ def check_water(
     centroid: bool = True,
 ) -> tuple[float, np.ndarray]:
     """Check initial water outputs and advance one step with the same model."""
-    centroid = centroid and WATER_UNITS[units][2] is not None and coeff == "* *"
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
         lmp.commands_list(
             atomic_lammps_commands(
@@ -177,7 +170,7 @@ def check_water(
 
 def deviation_option(units: str, mode: str) -> str:
     """Express a relative deviation offset of one model unit in LAMMPS units."""
-    energy, force, _ = WATER_UNITS[units]
+    energy, force = WATER_UNITS[units]
     return {
         "absolute": "",
         "relative": f"relative {force}",
@@ -187,7 +180,7 @@ def deviation_option(units: str, mode: str) -> str:
 
 def read_deviation(output: Path, units: str) -> np.ndarray:
     """Restore even relative deviation columns to model units before comparison."""
-    energy, force, _ = WATER_UNITS[units]
+    energy, force = WATER_UNITS[units]
     values = np.loadtxt(output)[1:]
     values[:3] /= energy
     values[3:] /= force

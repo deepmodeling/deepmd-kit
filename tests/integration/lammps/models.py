@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Generated deployment archives and sidecar references shared with the SDK."""
 
-import json
 import os
-import zipfile
 from pathlib import (
     Path,
 )
 
 import pytest
 
+from ...cases.deployment.generators.gen_common import (
+    archive_entries,
+)
 from ...cases.paths import (
     model_dir,
 )
@@ -24,13 +25,13 @@ MODEL_DIR = model_dir()
 
 def model_metadata(path: Path) -> dict:
     """Read deployment metadata without loading the Python inference runtime."""
-    with zipfile.ZipFile(path) as archive:
-        return json.loads(archive.read("model/extra/metadata.json"))
+    return archive_entries(path)[0]
 
 
 def check_halo_model(path: Path, *, graph: bool = False) -> None:
-    """Graph models carry a separate communication program for halo exchange."""
+    """Verify which program exchanges halo features for this fixture."""
     metadata = model_metadata(path)
     assert metadata["lower_input_kind"] == ("graph" if graph else "dpa_canonical")
     assert metadata["has_message_passing"]
+    assert metadata["graph_main_halo"] == (not graph)
     assert metadata["has_comm_artifact"] == graph

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Share one Kokkos runtime across a sequence of MPI LAMMPS instances."""
+"""MPI LAMMPS sessions, partition checks and ID-ordered snapshots."""
 
 from __future__ import (
     annotations,
@@ -13,6 +13,7 @@ from typing import (
     TYPE_CHECKING,
 )
 
+import numpy as np
 from lammps import (
     lammps,
 )
@@ -22,6 +23,10 @@ from mpi4py import (
 
 from ..launch import (
     kokkos_options,
+)
+from ..pair import (
+    centroid_virials,
+    gather,
 )
 
 if TYPE_CHECKING:
@@ -54,3 +59,39 @@ class LammpsRuntime(AbstractContextManager):
     def __exit__(self, *exc: object) -> None:
         if self.library is not None:
             self.library.lammps_kokkos_finalize()
+
+
+def snapshot(
+    lmp: lammps, *, spin: bool = False, virial: bool = True
+) -> dict[str, np.ndarray]:
+    """Gather finite global and atomic outputs in atom ID order."""
+    ids = np.array(lmp.gather_atoms("id", 0, 1))
+    np.testing.assert_array_equal(ids, np.arange(1, lmp.get_natoms() + 1))
+    fields = {
+        "pe": np.asarray(lmp.get_thermo("pe")),
+        "forces": np.array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3),
+    }
+    if virial:
+        fields["virials"] = centroid_virials(lmp, "c_virial")
+    if spin:
+        fields["force_mag"] = gather(lmp, "c_fmprop", 3)
+    for name, values in fields.items():
+        assert np.isfinite(values).all(), name
+    return fields
+
+
+def check_partition(lmp: lammps, expected: str | None) -> None:
+    """Distinguish empty domains from ranks holding ghosts or only NULL centers."""
+    comm = MPI.COMM_WORLD
+    if expected is None or comm.size == 1:
+        return
+    local = lmp.extract_setting("nlocal")
+    ghosts = lmp.extract_setting("nghost")
+    types = lmp.numpy.extract_atom("type")[:local]
+    counts = comm.allgather((local, ghosts, np.count_nonzero(types != 3)))
+    if expected == "excluded":
+        assert any(n > 0 and active == 0 for n, _, active in counts), counts
+    else:
+        assert any(
+            n == 0 and (g > 0) == (expected == "ghosts") for n, g, _ in counts
+        ), counts

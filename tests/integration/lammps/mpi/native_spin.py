@@ -16,6 +16,10 @@ from lammps import lammps as Lammps
 from ..spin import (
     spin_commands,
 )
+from .session import (
+    check_partition,
+    snapshot,
+)
 
 
 def main() -> None:
@@ -29,6 +33,8 @@ def main() -> None:
     parser.add_argument("DATAFILE", type=Path)
     parser.add_argument("MODEL", type=Path)
     parser.add_argument("OUTPUT", type=Path)
+    parser.add_argument("--virial", action="store_true")
+    parser.add_argument("--partition", choices=["empty"])
     parser.add_argument("--processors", required=True)
     parser.add_argument("--pair-style", choices=("deepspin", "dpa4spin"), required=True)
     args = parser.parse_args()
@@ -39,12 +45,13 @@ def main() -> None:
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
         lmp.command(f"processors {args.processors}")
         lmp.commands_list(spin_commands(args.DATAFILE, args.MODEL, args.pair_style))
+        if args.virial:
+            lmp.command("compute virial all centroid/stress/atom NULL pair")
         lmp.command("run 0")
-        forces = np.array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3)
-        magnetic = np.array(lmp.gather("c_fmprop", 1, 3)).reshape(-1, 3)
-        energy = lmp.get_thermo("pe")
+        check_partition(lmp, args.partition)
+        fields = snapshot(lmp, spin=True, virial=args.virial)
         if rank == 0:
-            np.savez(args.OUTPUT, pe=energy, forces=forces, force_mag=magnetic)
+            np.savez(args.OUTPUT, **fields)
 
     MPI.Finalize()
 

@@ -88,7 +88,8 @@ class PairModelKokkos : public HostPair, public KokkosBase {
  public:
   using device_type = DeviceType;
 
-  explicit PairModelKokkos(LAMMPS* lmp) : HostPair(lmp), compact_graph(lmp) {
+  explicit PairModelKokkos(LAMMPS* lmp)
+      : HostPair(lmp), compact_graph(lmp), ghost_fold(lmp->error) {
     this->respa_enable = 0;
     this->kokkosable = 1;
     this->atomKK = dynamic_cast<AtomKokkos*>(this->atom);
@@ -110,7 +111,8 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     if (!n) {
       return 0;
     }
-    Buffer packet("deepmd/kk:send", n * width);
+    Buffer packet("deepmd/kk:send",
+                  reverse_message_size(this->error, n, width));
     const int count = pack_reverse_comm_kokkos(n, first, packet);
     packet.template modify<DeviceType>();
     packet.sync_host();
@@ -127,9 +129,10 @@ class PairModelKokkos : public HostPair, public KokkosBase {
       return;
     }
     DAT::tdual_int_1d indices("deepmd/kk:indices", n);
-    Buffer packet("deepmd/kk:receive", n * width);
+    const int count = reverse_message_size(this->error, n, width);
+    Buffer packet("deepmd/kk:receive", count);
     std::copy_n(list, n, indices.view_host().data());
-    std::copy_n(buf, n * width, packet.view_host().data());
+    std::copy_n(buf, count, packet.view_host().data());
     indices.modify_host();
     packet.modify_host();
     indices.template sync<DeviceType>();
@@ -141,6 +144,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     if (ghost_fold.folds_rows()) {
       return ghost_fold.pack_rows(n, first, buf);
     }
+    const int count = reverse_message_size(this->error, n, width);
     auto data = buf.template view<DeviceType>();
     auto f = this->atomKK->k_f.template view<DeviceType>();
     auto fm = this->atomKK->k_fm.template view<DeviceType>();
@@ -148,7 +152,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
         "deepmd/kk:pack_rev", Kokkos::RangePolicy<DeviceType>(0, n),
         KOKKOS_LAMBDA(const int i) {
           const int j = first + i;
-          const int offset = width * i;
+          const auto offset = static_cast<std::size_t>(i) * width;
           for (int d = 0; d < 3; ++d) {
             data(offset + d) = f(j, d);
             if (Magnetic) {
@@ -156,7 +160,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
             }
           }
         });
-    return n * width;
+    return count;
   }
 
   void unpack_reverse_comm_kokkos(int n,
@@ -174,7 +178,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
         "deepmd/kk:unpack_rev", Kokkos::RangePolicy<DeviceType>(0, n),
         KOKKOS_LAMBDA(const int i) {
           const int j = indices(i);
-          const int offset = width * i;
+          const auto offset = static_cast<std::size_t>(i) * width;
           for (int d = 0; d < 3; ++d) {
             f(j, d) += data(offset + d);
             if (Magnetic) {
@@ -507,13 +511,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     DP_CanonicalStep step{};
     auto* callbacks = frame.use_callbacks() ? &step : nullptr;
     const auto evaluate = [&] {
-      if (!canonical_graph) {
-        Kokkos::deep_copy(d_out_force, 0.);
-        Kokkos::deep_copy(d_atom_energy, 0.);
-        if (frame.atomic_virial) {
-          Kokkos::deep_copy(d_atom_virial, 0.);
-        }
-      } else if (!frame.rows) {
+      if (canonical_graph && !frame.rows) {
         // No per-node output is read on this rank. A long-range solver
         // still participates in its partition-wide evaluation.
         if (frame.global_virial) {

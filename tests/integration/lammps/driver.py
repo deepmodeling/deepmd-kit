@@ -26,7 +26,7 @@ def open_lammps() -> Iterator[lammps]:
 
 if __name__ == "__main__":
     with open_lammps() as lmp:
-        for command in sys.argv[2:]:
+        for command in sys.argv[4:]:
             lmp.command(command)
         if sys.argv[1]:
-            lmp.extract_compute(sys.argv[1], 0, 0)
+            lmp.extract_compute(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]))

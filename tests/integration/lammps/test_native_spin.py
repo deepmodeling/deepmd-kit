@@ -119,18 +119,23 @@ def test_pair_deepspin_mpi_matches_single_rank(
     model: Path, data_files: tuple[Path, Path], pair_style: str, split: bool
 ) -> None:
     nprocs = 4 if split and "zbl" not in model.stem else 2
+    args = ["--pair-style", pair_style]
+    if split:
+        args.append("--virial")
+    if nprocs == 4:
+        args.extend(["--partition", "empty"])
     single, multi = [
         run_pair(
             data_files[split],
             model,
             nprocs=ranks,
             runner="native_spin",
-            args=["--pair-style", pair_style],
+            args=args,
             timeout=120,
         )
         for ranks in (1, nprocs)
     ]
-    for key in ("pe", "forces", "force_mag"):
+    for key in single:
         if key != "pe":
             assert np.abs(multi[key]).max() > 1e-6
         np.testing.assert_allclose(

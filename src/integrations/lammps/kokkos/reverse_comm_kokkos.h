@@ -20,6 +20,8 @@ class ModelGhostFold {
  public:
   using Buffer = DAT::tdual_double_1d;
 
+  explicit ModelGhostFold(Error* error) : error_(error) {}
+
   // The reverse exchange addresses physical slots. Rows without model
   // nodes, including NULL atoms and folded images, contribute zero.
   void begin_rows(LAMMPS* lmp,
@@ -120,14 +122,15 @@ class ModelGhostFold {
         KOKKOS_LAMBDA(const int m) {
           const int atom = model2loc(m);
           for (int k = 0; k < 9; ++k) {
-            rows(9 * atom + k) = scale * values(9 * m + components[k]);
+            rows(9 * static_cast<std::size_t>(atom) + k) =
+                scale * values(9 * static_cast<std::size_t>(m) + components[k]);
           }
         });
     auto host = k_rows.view_host();
     collect_rows(lmp, pair, 9, host.data());
     for (int i = 0; i < local; ++i) {
       for (int k = 0; k < 9; ++k) {
-        tally[i][k] += host(9 * i + k);
+        tally[i][k] += host(9 * static_cast<std::size_t>(i) + k);
       }
     }
   }
@@ -138,10 +141,11 @@ class ModelGhostFold {
   // Pack and unpack the rows: on the host for a communication style other
   // than the Kokkos brick communication, on the device otherwise.
   int pack_rows(const int n, const int first, double* buf) const {
+    const int count = reverse_message_size(error_, n, row_width);
     const auto h_rows = k_rows.view_host();
     std::copy_n(h_rows.data() + static_cast<std::size_t>(first) * row_width,
-                static_cast<std::size_t>(n) * row_width, buf);
-    return n * row_width;
+                count, buf);
+    return count;
   }
   void unpack_rows(const int n, const int* list, const double* buf) {
     k_rows.modify_host();
@@ -149,7 +153,7 @@ class ModelGhostFold {
     for (int i = 0; i < n; ++i) {
       for (int k = 0; k < row_width; ++k) {
         h_rows(static_cast<std::size_t>(list[i]) * row_width + k) +=
-            buf[i * row_width + k];
+            buf[static_cast<std::size_t>(i) * row_width + k];
       }
     }
   }
@@ -157,14 +161,16 @@ class ModelGhostFold {
     auto d_buf = buf.template view<DeviceType>();
     auto d_rows = k_rows.template view<DeviceType>();
     const int width = row_width;
+    const int count = reverse_message_size(error_, n, width);
     Kokkos::parallel_for(
         "compact_canonical:pack_rows", Kokkos::RangePolicy<DeviceType>(0, n),
         KOKKOS_LAMBDA(const int i) {
           for (int k = 0; k < width; ++k) {
-            d_buf(width * i + k) = d_rows(width * (first + i) + k);
+            d_buf(width * i + k) =
+                d_rows(static_cast<std::size_t>(first + i) * width + k);
           }
         });
-    return n * width;
+    return count;
   }
   void unpack_rows(const int n, DAT::tdual_int_1d list, Buffer& buf) {
     k_rows.template modify<DeviceType>();
@@ -177,7 +183,8 @@ class ModelGhostFold {
         KOKKOS_LAMBDA(const int i) {
           const int j = d_list(i);
           for (int k = 0; k < width; ++k) {
-            d_rows(width * j + k) += d_buf(width * i + k);
+            d_rows(static_cast<std::size_t>(j) * width + k) +=
+                d_buf(static_cast<std::size_t>(i) * width + k);
           }
         });
   }
@@ -195,10 +202,9 @@ class ModelGhostFold {
                 sendlists] = KokkosBrickPlan::read(*kokkos_comm);
     int capacity = 0;
     for (int iswap = 0; iswap < nswap; ++iswap) {
-      capacity =
-          std::max(capacity, size * std::max(sendnum[iswap], recvnum[iswap]));
+      capacity = std::max({capacity, sendnum[iswap], recvnum[iswap]});
     }
-    reserve(capacity);
+    reserve(reverse_message_size(error_, capacity, size));
     sendlists.sync_device();
     auto d_send = send.template view<DeviceType>();
     auto d_recv = recv.template view<DeviceType>();
@@ -258,7 +264,8 @@ class ModelGhostFold {
     Kokkos::deep_copy(host, Kokkos::subview(values, rows));
     for (int m = 0; m < nodes.owned; ++m) {
       const int i = nodes.has_null_types ? model2loc(m) : m;
-      add_model_virial(tally[i], host.data() + 9 * m, scale, 1., 9);
+      add_model_virial(tally[i], host.data() + 9 * static_cast<std::size_t>(m),
+                       scale, 1., 9);
     }
   }
 
@@ -274,6 +281,7 @@ class ModelGhostFold {
 
   // The pair packs into and unpacks from the device views of the buffers;
   // only the packed values of a swap are staged in the pinned host views.
+  Error* error_;
   Buffer send, recv;
   Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> h_send, h_recv,
       h_local_virial;

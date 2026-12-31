@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Six NiO sites in a cubic 6 Å cell for short-range deployment tests.
+"""NiO systems for short-range deployment and domain decomposition tests.
 
 Nickel carries spin. Nonzero input moments on oxygen probe the model's
 type mask in both periodic and isolated systems.
 """
 
 import numpy as np
+
+from . import (
+    water,
+)
 
 NATOMS = 6
 ATYPES = np.array([0, 0, 0, 1, 1, 1], dtype=np.int32)  # Ni, Ni, Ni, O, O, O
@@ -36,6 +40,14 @@ SPINS = np.array(
 # A 0.9 Å Ni-Ni pair activates both analytical repulsion and magnetic forces.
 ZBL_COORDS = COORDS.copy()
 ZBL_COORDS[0, 1] = [1.9, 1.0, 1.0]
+
+
+def four_sites() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return coordinates, spins and zero-based types for two Ni and two O."""
+    coord = water.COORD[[0, 1, 4, 5]]
+    spin = np.zeros_like(coord)
+    spin[:2, 2] = 1.2737
+    return coord, spin, np.array([0, 0, 1, 1], dtype=np.int32)
 
 
 def system(coord: np.ndarray, *, spin: bool = True) -> dict[str, np.ndarray]:

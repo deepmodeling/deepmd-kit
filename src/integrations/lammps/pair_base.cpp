@@ -2,6 +2,7 @@
 #include "pair_base.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <sstream>
@@ -28,7 +29,7 @@ int LAMMPS_NS::deepmd_node_rank(MPI_Comm world) {
   int rank = 0;
   MPI_Comm_rank(world, &rank);
 
-#ifdef MPI_COMM_TYPE_SHARED
+#if defined(MPI_VERSION) && MPI_VERSION >= 3
   // LAMMPS may run on a partition or an embedding-provided subcommunicator.
   // Split that communicator by shared-memory domain so independent LAMMPS
   // instances never enter collectives on MPI_COMM_WORLD.
@@ -154,6 +155,13 @@ ModelDeviation::Options PairDeepBaseModel::parse_options(int narg,
     }
     return arg[iarg++];
   };
+  const auto identifier = [&](const string& message) {
+    // A file path, compute ID or fix ID may coincide with a keyword.
+    if (iarg == narg) {
+      error->all(FLERR, message);
+    }
+    return arg[iarg++];
+  };
   const auto numbers = [&](const string& key, int count, bool spin = false) {
     vector<double> values;
     values.reserve(count);
@@ -194,11 +202,7 @@ ModelDeviation::Options PairDeepBaseModel::parse_options(int narg,
         output.atomic = true;
         break;
       case Option::OutFile:
-        // A path may coincide with a keyword.
-        if (iarg == narg) {
-          error->all(FLERR, "out_file requires a path.");
-        }
-        output.out_file = arg[iarg++];
+        output.out_file = identifier("out_file requires a path.");
         break;
       case Option::OutFreq: {
         const string message =
@@ -211,13 +215,17 @@ ModelDeviation::Options PairDeepBaseModel::parse_options(int narg,
         break;
       }
       case Option::Relative:
-        output.relative = utils::numeric(
-            FLERR, value("relative requires a force level."), false, lmp);
+      case Option::RelativeV: {
+        const bool force_level = option == Option::Relative;
+        const auto message = key + (force_level ? " requires a force level."
+                                                : " requires a virial level.");
+        const double level = utils::numeric(FLERR, value(message), false, lmp);
+        if (!std::isfinite(level) || level < 0.) {
+          error->all(FLERR, key + " requires a finite nonnegative level.");
+        }
+        (force_level ? output.relative : output.relative_v) = level;
         break;
-      case Option::RelativeV:
-        output.relative_v = utils::numeric(
-            FLERR, value("relative_v requires a virial level."), false, lmp);
-        break;
+      }
       case Option::ChargeSpin:
         if (!dim_chg_spin) {
           error->all(FLERR, "The model has no charge/spin condition");
@@ -260,8 +268,8 @@ ModelDeviation::Options PairDeepBaseModel::parse_options(int narg,
             option == Option::FrameCompute || option == Option::FrameFix;
         const bool fix =
             option == Option::FrameFix || option == Option::AtomFix;
-        const auto* id =
-            value(key + (fix ? " expects a fix ID" : " expects a compute ID"));
+        const auto* id = identifier(
+            key + (fix ? " expects a fix ID" : " expects a compute ID"));
         auto& source = select(frame, key);
         // A multi-value compute supplies the vector prefix. Only fixes
         // accept an explicit start column or broadcast a scalar.
@@ -287,7 +295,7 @@ ModelDeviation::Options PairDeepBaseModel::parse_options(int narg,
         }
 #ifdef DEEPMD_LMP_TTM
         const auto* id =
-            value("The ttm option requires the ID of a fix ttm command.");
+            identifier("The ttm option requires the ID of a fix ttm command.");
         // The electron temperature supplies one value per atom, or one per
         // frame when the model has no atom parameters.
         if ((dim_aparam > 0 ? dim_aparam : dim_fparam) != 1) {
@@ -398,7 +406,7 @@ void PairDeepBaseModel::read_type_names(int narg, char** arg) {
     error->warning(FLERR, "pair_coeff ignores elements beyond the " +
                               to_string(n) + " atom types.");
   }
-  type_names.assign(arg + 2, arg + narg);
+  type_names.assign(arg + 2, arg + 2 + std::min(narg - 2, n));
 }
 
 void PairDeepBaseModel::assign_type_pairs() {
@@ -467,9 +475,7 @@ void PairDeepBaseModel::map_types(const vector<string>& model_types) {
       error->all(FLERR,
                  "pair_coeff: element " + name + " not found in the model");
     }
-    if (i < type_idx_map.size()) {
-      type_idx_map[i] = static_cast<int>(found - model_types.begin());
-    }
+    type_idx_map[i] = static_cast<int>(found - model_types.begin());
   }
 }
 

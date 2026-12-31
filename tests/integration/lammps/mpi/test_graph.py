@@ -146,9 +146,9 @@ def test_ghost_only_rank(
     write_lmp_data(box, water.COORD, water.TYPE_OH, data)
     if stem == "dpa1_graph":
         monkeypatch.setenv("AOTI_RUNTIME_CHECK_INPUTS", "1")
-        _compare_domains(data, stem)
+        _compare_domains(data, stem, args=["--partition", "ghosts"])
     else:
-        args = ["--nsteps", "5", "--neigh-every", "100"]
+        args = ["--nsteps", "5", "--neigh-every", "100", "--partition", "ghosts"]
         if stem.endswith("_aparam"):
             args.extend(["--pair-extra", "aparam 0.25"])
         _compare_domains(data, stem, args=args)
@@ -253,12 +253,13 @@ def test_empty_partition(
     data = tmp_path / "empty.lmp"
     cell = water.BOX.copy()
     cell[1] = 30 if ghosts else 64
-    # Without ghosts every atom is farther than the 8 Å cutoff from each face.
+    # The 6 Å cutoff and 2 Å skin leave the second slab empty after the shift.
     positions = water.COORD if ghosts else water.COORD + np.array([10.0, 0.0, 0.0])
     write_lmp_data(cell, positions, water.TYPE_OH, data)
     args = ["--nsteps", "5", "--neigh-every", "100"]
     single = run_pair(data, DPA3, nprocs=1, args=args)
     monkeypatch.setenv("AOTI_RUNTIME_CHECK_INPUTS", "1")
+    args.extend(["--partition", "ghosts" if ghosts else "empty"])
     multi = run_pair(data, DPA3, args=args)
     for key, atol in (("forces", 1e-6), ("virials", 1e-6 / constants.nktv2p)):
         np.testing.assert_allclose(multi[key], single[key], atol=atol, rtol=1e-6)
@@ -277,7 +278,7 @@ def test_null_partition(tmp_path: Path, isolated: bool) -> None:
     else:
         cell = [0, 30, 0, 13, 0, 13, 0, 0, 0]
         padding = [[20.0, 6.5, 6.5], [25.0, 6.5, 6.5]]
-        checks = []
+        checks = ["--partition", "excluded"]
     types = np.append(water.TYPE_OH, [3] * len(padding))
     write_lmp_data(cell, np.vstack([water.COORD, padding]), types, data)
     multi = run_pair(data, DPA3, args=[*NULL_ARGS, *checks])

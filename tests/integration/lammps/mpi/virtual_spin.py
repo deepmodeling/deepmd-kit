@@ -19,8 +19,9 @@ from mpi4py import (
     MPI,
 )
 
-from ..pair import (
-    centroid_virials,
+from .session import (
+    check_partition,
+    snapshot,
 )
 
 
@@ -61,17 +62,10 @@ def _evaluate(lmp: lammps, args: argparse.Namespace) -> None:
         commands.run("1 pre no post no")
         assert lmp.extract_setting("neigh_ago") == 1
 
-    # The instance communicator gathers ID-ordered atomic outputs before close.
-    forces = np.array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3)
-    ids = np.array(lmp.gather_atoms("id", 0, 1))
-    np.testing.assert_array_equal(ids, np.arange(1, lmp.get_natoms() + 1))
-    virials = centroid_virials(lmp, "c_virial")
-    magnetic = np.array(lmp.gather("c_fmprop", 1, 3)).reshape(-1, 3)
-    energy = lmp.get_thermo("pe")
+    check_partition(lmp, args.partition)
+    fields = snapshot(lmp, spin=True)
     if MPI.COMM_WORLD.rank == 0:
-        np.savez(
-            args.OUTPUT, pe=energy, forces=forces, force_mag=magnetic, virials=virials
-        )
+        np.savez(args.OUTPUT, **fields)
 
 
 def main() -> None:
@@ -82,6 +76,7 @@ def main() -> None:
     parser.add_argument("OUTPUT")
     parser.add_argument("--processors", required=True)
     parser.add_argument("--pair-coeff", default="* *")
+    parser.add_argument("--partition", choices=["excluded", "ghosts", "empty"])
     parser.add_argument("--mass3", type=float)
     parser.add_argument("--newton-off", action="store_true")
     parser.add_argument("--skin", type=float, default=2.0)

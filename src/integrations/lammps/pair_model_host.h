@@ -26,6 +26,7 @@ class PairModelHost : public PairDeepBaseModel {
   using PairDeepBaseModel::PairDeepBaseModel;
 
   void settings(int narg, char** arg) override {
+    initialized = false;
     const auto paths = model_paths(narg, arg);
     if (primary) {
       retire_models();
@@ -65,6 +66,7 @@ class PairModelHost : public PairDeepBaseModel {
   }
 
   void coeff(int narg, char** arg) override {
+    initialized = false;
     read_type_names(narg, arg);
     resolve_types();
     assign_type_pairs();
@@ -79,6 +81,7 @@ class PairModelHost : public PairDeepBaseModel {
     PairDeepBaseModel::init_style();
     global_atoms.setup(type_idx_map, *primary, ensemble);
     primary_build = ensemble_build = -1;
+    initialized = true;
   }
 
   void compute(int eflag, int vflag) override {
@@ -106,6 +109,11 @@ class PairModelHost : public PairDeepBaseModel {
     if (n == 0) {
       return 0;
     }
+    int columns = 0;
+    for (int i = 0; i < field_count; ++i) {
+      columns += fields[i].width;
+    }
+    reverse_message_size(error, n, columns);
     int offset = 0;
     for (int i = 0; i < field_count; ++i) {
       const auto& field = fields[i];
@@ -130,6 +138,10 @@ class PairModelHost : public PairDeepBaseModel {
   }
 
  protected:
+  // LAMMPS reuses the neighbor list across runs, even when settings or
+  // coefficients have changed. Its address alone cannot validate the model.
+  bool initialized = false;
+
   HostModelFrame host_frame() {
     return {lmp, list, type_idx_map, dist_unit_cvt_factor, long_range};
   }

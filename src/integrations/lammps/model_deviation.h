@@ -59,9 +59,12 @@ class ModelDeviation : protected Pointers {
 
  private:
   int model_width() const { return magnetic ? 6 : 3; }
-  std::vector<double> atom_deviation(int offset, double level) const;
+  std::vector<double> atom_deviation(int offset,
+                                     double level,
+                                     int& undefined) const;
   std::array<double, 3> virial_statistics(const std::vector<double>& values,
-                                          double level) const;
+                                          double level,
+                                          int& undefined) const;
   void write_atoms(std::vector<double>& local, double force_unit);
   void finish_row();
 

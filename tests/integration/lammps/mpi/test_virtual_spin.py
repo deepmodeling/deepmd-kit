@@ -152,7 +152,7 @@ def test_pair_deepmd_mpi_dpa3_spin_empty_subdomain(
     out_ref = _evaluate(data, 1, args=args)
     # The MPI program requires nonempty inputs even on a rank with no atoms.
     monkeypatch.setenv("AOTI_RUNTIME_CHECK_INPUTS", "1")
-    out_mpi = _evaluate(data, 2, args=args)
+    out_mpi = _evaluate(data, 2, args=[*args, "--partition", partition])
 
     _check_spin_outputs(out_mpi, out_ref)
 

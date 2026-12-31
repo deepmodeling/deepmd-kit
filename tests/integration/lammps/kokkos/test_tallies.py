@@ -51,14 +51,16 @@ def _check_growth(style: str, model: Path, options: list[str]) -> None:
                 "units metal",
                 f"atom_style {'spin' if spin else 'atomic'}/kk",
                 "atom_modify map yes",
-                "region box block 0 20 0 20 0 20 units box",
+                "region box block 0 20.1 0 20 0 20 units box",
                 "create_box 2 box",
-                # An off-axis pair exercises all nine centroid components.
+                # The pair spans x with a displacement near a float32
+                # rounding boundary. Both orientations must be independent
+                # of the neighbor skin.
                 # Keep one neighbor per interacting atom so that changing
                 # capacity cannot change the order of a force reduction.
-                "create_atoms 1 single 4 4 4 units box",
+                "create_atoms 1 single 19.600000062 4 4 units box",
                 "create_atoms 2 single 12 12 12 units box",
-                "create_atoms 1 single 4.8 4.6 4.7 units box",
+                "create_atoms 1 single 1.0 4.6 4.7 units box",
                 "mass * 1",
                 "run_style verlet/kk",
                 f"pair_style {style} {model}",
@@ -103,6 +105,7 @@ def _check_growth(style: str, model: Path, options: list[str]) -> None:
             return rows
 
         original = tallies()
+        assert lmp.extract_setting("newton_pair") == int(not spin)
         capacity = lmp.extract_setting("nmax")
         # Grow the backing arrays while keeping the evaluated system unchanged.
         lmp.command("group transient empty")

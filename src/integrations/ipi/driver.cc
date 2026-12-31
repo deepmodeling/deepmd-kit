@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <algorithm>
+#include <csignal>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
@@ -258,6 +259,8 @@ int main(int argc, char* argv[]) {
     std::cout << "Usage: " << argv[0] << " input.json\n";
     return 0;
   }
+  // A disconnected peer must reach the same diagnostic as other I/O errors.
+  std::signal(SIGPIPE, SIG_IGN);
   std::ifstream input(argv[1]);
   if (!input) {
     std::cerr << "dp_ipi: cannot open file " << argv[1] << '\n';

@@ -88,6 +88,35 @@ def test_multiblock_halo_survives_neighbor_rebuild(
     )
 
 
+def test_collective_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both ranks repeat the step when only the first outgrows its edge storage."""
+    model = MODEL_DIR / "deeppot_dpa4c_canonical_multiblock.pt2"
+    # Closing the gap from 4.25 to 3.65 Å adds 576 directed edges within
+    # the 4 Å cutoff on rank zero. Only the final pair spans the rank boundary.
+    sheets = [
+        [x, 3 + 1.3 * y, 3 + 1.3 * z]
+        for x in (5.875, 10.125)
+        for y in range(8)
+        for z in range(8)
+    ]
+    data = tmp_path / "sheets.lmp"
+    write_lmp_data(
+        [0, 32, 0, 16, 0, 16, 0, 0, 0],
+        np.array([*sheets, [15.4, 7, 7], [16.6, 7, 7]]),
+        [1] * len(sheets) + [1, 2],
+        data,
+    )
+    monkeypatch.setenv("DP_PROFILER", str(tmp_path / "trace"))
+    run_mpi("domains", 2, data, model, "--retry", timeout=180)
+    retries = [
+        line.split()[1]
+        for trace in tmp_path.glob("trace.*.log")
+        for line in trace.read_text().splitlines()
+        if line.startswith("event=retry ")
+    ]
+    assert sorted(retries) == ["rank=0", "rank=1"]
+
+
 @pytest.mark.parametrize("every", [1, 2])
 def test_single_block_force_return(tmp_path: Path, every: int) -> None:
     model = MODEL_DIR / "deeppot_dpa4c_canonical.pt2"

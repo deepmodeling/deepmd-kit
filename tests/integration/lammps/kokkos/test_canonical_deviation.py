@@ -89,6 +89,11 @@ def _check_single_point(result: dict, style: str) -> None:
     )
     assert np.max(expected[3:6]) > 1e-3, "the fixtures must disagree"
     ensemble = result["ensemble"]
+    if magnetic is not None:
+        assert np.max(np.abs(magnetic[1] - magnetic[0])) > 1e-6
+        np.testing.assert_allclose(
+            ensemble["magnetic_force"], magnetic[0], rtol=1e-5, atol=1e-6
+        )
     rows = np.array(ensemble["rows"])
     assert rows.shape == (1, 1 + len(expected))
     assert rows[0, 0] == 0

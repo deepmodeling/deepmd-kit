@@ -138,12 +138,15 @@ class CanonicalSlabsKokkos : protected Pointers {
     // Global outputs hold an energy, a force and a nine-component virial.
     constexpr std::int64_t outputs = (1 + 3 + 9) * sizeof(double);
     constexpr auto per_node = planning + sort_scratch + outputs;
-    // Each physical slot needs an inverse map, four packed words and
-    // capacity for one model type, including periodic images.
-    constexpr std::int64_t per_image =
-        (1 + 4) * sizeof(int) + sizeof(std::int64_t);
+    // Each physical slot needs an inverse map and capacity for one model
+    // type. Images hold lattice indices and, at a triclinic rebuild,
+    // Cartesian coordinates projected from the owner.
+    constexpr std::int64_t per_slot = sizeof(int) + sizeof(std::int64_t);
+    const std::int64_t per_image = sizeof(ModelPeriodicImage) +
+                                   (domain->triclinic ? 3 * sizeof(double) : 0);
     const auto available = std::min(budget, memory_limit()) - n * per_node -
-                           (atom->nlocal + atom->nghost) * per_image;
+                           (atom->nlocal + atom->nghost) * per_slot -
+                           atom->nghost * per_image;
     if (available <= profile.fixed_bytes) {
       error->one(FLERR,
                  "The GPU memory budget after reserving atom buffers is {} "

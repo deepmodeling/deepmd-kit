@@ -169,7 +169,7 @@ def main() -> None:
             with runtime.open(newton=newton) as lmp:
                 results[name] = _run(lmp, args, overlay)
         if MPI.COMM_WORLD.rank == 0:
-            args.output.write_text(json.dumps(results))
+            args.output.write_text(json.dumps(results, allow_nan=False))
 
 
 if __name__ == "__main__":

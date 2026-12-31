@@ -27,6 +27,16 @@ namespace {
 // Width of a column of the output file.
 constexpr int kColumn = 18;
 
+// A zero denominator invalidates the entire report. All ranks finish their
+// reductions before diagnosing it, even if a single atom has zero mean force.
+double relative_deviation(double value, double divisor, int& undefined) {
+  if (divisor == 0.) {
+    undefined = 1;
+    return 0.;
+  }
+  return value / divisor;
+}
+
 // Maximum, minimum and average over all atoms of a per-atom deviation, on
 // rank 0. A rank without atoms contributes no extremum.
 void reduce_deviation(const std::vector<double>& deviation,
@@ -55,6 +65,10 @@ void ModelDeviation::setup(Options options_,
                            bool magnetic_,
                            bool append) {
   options = std::move(options_);
+  // The virial reduction sends nine components per model in one message.
+  if (models.size() > std::numeric_limits<int>::max() / 9) {
+    error->all(FLERR, "Model ensemble exceeds the MPI count range");
+  }
   nmodels = static_cast<int>(models.size());
   magnetic = magnetic_;
   rows_.clear();
@@ -164,7 +178,8 @@ void ModelDeviation::driving_forces(std::vector<double>& force,
 // The deviation of a three-vector is the RMS distance from its mean over
 // models. Relative deviations divide by the norm of that mean plus the level.
 std::vector<double> ModelDeviation::atom_deviation(int offset,
-                                                   double level) const {
+                                                   double level,
+                                                   int& undefined) const {
   std::vector<double> deviation(atom->nlocal);
   for (std::size_t i = 0; i < deviation.size(); ++i) {
     const double* row = rows_.data() + i * width() + offset;
@@ -183,17 +198,15 @@ std::vector<double> ModelDeviation::atom_deviation(int offset,
     }
     deviation[i] = std::sqrt(variance / nmodels);
     if (options.relative) {
-      deviation[i] /=
-          std::sqrt(average[0] * average[0] + average[1] * average[1] +
-                    average[2] * average[2]) +
-          level;
+      const double norm = std::hypot(average[0], average[1], average[2]);
+      deviation[i] = relative_deviation(deviation[i], norm + level, undefined);
     }
   }
   return deviation;
 }
 
 std::array<double, 3> ModelDeviation::virial_statistics(
-    const std::vector<double>& values, double level) const {
+    const std::vector<double>& values, double level, int& undefined) const {
   std::array<double, 3> stats = {0.0, std::numeric_limits<double>::max(), 0.0};
   for (int i = 0; i < 9; ++i) {
     double average = 0.0;
@@ -207,7 +220,8 @@ std::array<double, 3> ModelDeviation::virial_statistics(
     }
     double deviation = std::sqrt(variance / nmodels);
     if (options.relative_v) {
-      deviation /= std::abs(average) + level;
+      deviation =
+          relative_deviation(deviation, std::abs(average) + level, undefined);
     }
     stats[0] = std::max(stats[0], deviation);
     stats[1] = std::min(stats[1], deviation);
@@ -270,12 +284,13 @@ void ModelDeviation::write(double ener_unit, double force_unit) {
     error->all(FLERR, "Atomic model deviation requires atom IDs");
   }
   const double force_level = options.relative.value_or(0.) / force_unit;
-  auto force_deviation = atom_deviation(0, force_level);
+  int undefined = 0;
+  auto force_deviation = atom_deviation(0, force_level, undefined);
   double force_stats[3] = {};
   reduce_deviation(force_deviation, natoms, world, force_stats);
   double magnetic_stats[3] = {};
   if (magnetic) {
-    reduce_deviation(atom_deviation(3, force_level), natoms, world,
+    reduce_deviation(atom_deviation(3, force_level, undefined), natoms, world,
                      magnetic_stats);
   }
 
@@ -286,6 +301,20 @@ void ModelDeviation::write(double ener_unit, double force_unit) {
   }
   MPI_Reduce(send.data(), recv.data(), static_cast<int>(send.size()),
              MPI_DOUBLE, MPI_SUM, 0, world);
+  const double level = options.relative_v.value_or(0.) / ener_unit;
+  std::array<double, 3> virial_stats;
+  if (comm->me == 0) {
+    virial_stats = virial_statistics(recv, level, undefined);
+  }
+  if ((options.relative && force_level == 0.) ||
+      (options.relative_v && level == 0.)) {
+    MPI_Allreduce(MPI_IN_PLACE, &undefined, 1, MPI_INT, MPI_MAX, world);
+    if (undefined) {
+      error->all(FLERR,
+                 "Zero denominator in relative model deviation. Specify a "
+                 "positive relative or relative_v level.");
+    }
+  }
   if (comm->me == 0) {
     fp << std::setw(12) << update->ntimestep;
     const auto write_stats = [&](const auto& stats, double unit) {
@@ -293,8 +322,7 @@ void ModelDeviation::write(double ener_unit, double force_unit) {
         fp << " " << std::setw(kColumn) << value * unit;
       }
     };
-    const double level = options.relative_v.value_or(0.) / ener_unit;
-    write_stats(virial_statistics(recv, level), ener_unit);
+    write_stats(virial_stats, ener_unit);
     write_stats(force_stats, force_unit);
     if (magnetic) {
       // The magnetic force is an energy per unit of the moment.

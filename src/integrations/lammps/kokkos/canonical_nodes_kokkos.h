@@ -4,12 +4,16 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "atom.h"
 #include "atom_kokkos.h"
 #include "atom_masks.h"
+#include "comm.h"
 #include "deepmd/canonical_graph.h"
+#include "domain.h"
 #include "error.h"
 #include "kokkos_type.h"
 #include "neigh_list_kokkos.h"
@@ -33,31 +37,75 @@ size_t compact_dual_bytes(const Dual& view) {
          (host.data() == device.data() ? 0 : compact_view_bytes(device));
 }
 
-// Both passes of the explicit and counted CSR builds select the same
-// physical image in LAMMPS units. Only accepted bonds are converted to
-// model units, even when the output vector has single precision.
+struct ModelPeriodicImage {
+  int a, b, c;
+};
+
 struct ModelNeighborBond {
   int atom, source;
   double dx, dy, dz, length2;
 
-  template <class Coordinates, class Mapping>
-  KOKKOS_INLINE_FUNCTION bool select(int entry,
-                                     const Mapping& nodes,
-                                     const Coordinates& x,
-                                     double xi,
-                                     double yi,
-                                     double zi,
-                                     double cutsq) {
-    atom = entry & NEIGHMASK;
-    source = nodes(atom);
-    if (source < 0) {
-      return false;
+  KOKKOS_INLINE_FUNCTION
+  bool inside(double cutsq) const { return source >= 0 && length2 < cutsq; }
+
+  template <class View>
+  KOKKOS_INLINE_FUNCTION void write(const View& edge_vec,
+                                    std::int64_t edge,
+                                    double inv_dist) const {
+    edge_vec(3 * edge + 0) = dx * inv_dist;
+    edge_vec(3 * edge + 1) = dy * inv_dist;
+    edge_vec(3 * edge + 2) = dz * inv_dist;
+  }
+};
+
+// For an image of j at xj + t, the reverse row uses the image of i at
+// xi - t. Translate both images to the same half-cell before subtraction.
+// Cartesian communication applies translations in lattice-axis order.
+// Reproducing that order avoids rounding the two directions differently
+// at a corner of a triclinic cell.
+template <class DeviceType>
+struct ModelNeighborGeometry {
+  using Coordinates = std::decay_t<
+      decltype(std::declval<AtomKokkos&>().k_x.template view<DeviceType>())>;
+  Kokkos::View<typename Coordinates::data_type,
+               typename Coordinates::array_layout,
+               typename Coordinates::device_type,
+               Kokkos::MemoryUnmanaged>
+      x;
+  const int *sources, *owners;
+  const ModelPeriodicImage* shifts;
+  const double* projected;
+  int first_image;
+  Kokkos::Array<double, 6> h;
+
+  KOKKOS_INLINE_FUNCTION
+  static double displacement(
+      double center, double image, double u, double v = 0., double w = 0.) {
+    const double opposite = center + u + v + w;
+    const double half = 0.5 * (u + v + w);
+    return (image + half) - (opposite - half);
+  }
+
+  KOKKOS_INLINE_FUNCTION
+  ModelNeighborBond operator()(int i, int entry) const {
+    const int atom = entry & NEIGHMASK;
+    const int source = sources[atom];
+    double dx, dy, dz;
+    if (atom < first_image) {
+      dx = static_cast<double>(x(atom, 0)) - x(i, 0);
+      dy = static_cast<double>(x(atom, 1)) - x(i, 1);
+      dz = static_cast<double>(x(atom, 2)) - x(i, 2);
+    } else {
+      const auto k = static_cast<std::size_t>(atom - first_image);
+      const auto shift = shifts[k];
+      const auto* point = projected ? projected + 3 * k : nullptr;
+      dx = displacement(x(i, 0), point ? point[0] : x(atom, 0), shift.a * h[0],
+                        shift.b * h[5], shift.c * h[4]);
+      dy = displacement(x(i, 1), point ? point[1] : x(atom, 1), shift.b * h[1],
+                        shift.c * h[3]);
+      dz = displacement(x(i, 2), point ? point[2] : x(atom, 2), shift.c * h[2]);
     }
-    dx = x(atom, 0) - xi;
-    dy = x(atom, 1) - yi;
-    dz = x(atom, 2) - zi;
-    length2 = dx * dx + dy * dy + dz * dz;
-    return length2 < cutsq;
+    return {atom, source, dx, dy, dz, dx * dx + dy * dy + dz * dz};
   }
 };
 
@@ -101,6 +149,7 @@ class CanonicalNodesKokkos : protected Pointers {
   // The physical slots of a replica are borrowed until its evaluation
   // completes. Its center prefix can be shorter than the local atom list.
   void select(const Selection& subset) {
+    refreshed = true;
     owned = subset.centers;
     total = subset.nodes;
     d_model2loc = subset.model2loc;
@@ -237,6 +286,9 @@ class CanonicalNodesKokkos : protected Pointers {
     } else {
       fold_images(nlocal, nall);
     }
+    if (extended && fractional_borders()) {
+      exchange_positions();
+    }
     cached_nlocal_ = nlocal;
     cached_nghost_ = atom->nghost;
     cached_build_ = neighbor->ncalls;
@@ -268,16 +320,135 @@ class CanonicalNodesKokkos : protected Pointers {
     d_loc2model = d_model2loc = d_identity;
   }
 
+  ModelNeighborGeometry<DeviceType> geometry() {
+    const auto x = atomKK->k_x.template view<DeviceType>();
+    const auto sources = d_candidate_to_model;
+    const auto owners = d_model2loc;
+    const int local = atom->nlocal;
+    const int ghosts = atom->nghost;
+    const bool project = fractional_borders();
+    Kokkos::Array<double, 6> h;
+    std::copy_n(domain->h, 6, h.data());
+    if (ghosts && refreshed) {
+      if (d_shifts.extent(0) < std::size_t(ghosts)) {
+        d_shifts = Shifts(Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                                             "compact_canonical:shifts"),
+                          ghosts);
+      }
+      // Integer image indices remain valid until the next neighbor rebuild,
+      // including when a particle crosses a face or the cell deforms.
+      const auto shifts = d_shifts;
+      const bool remote = extended && !project;
+      const bool exchanged = project && extended;
+      if (project) {
+        reserve_positions();
+      }
+      const auto positions = d_positions;
+      Kokkos::Array<double, 3> origin;
+      Kokkos::Array<int, 3> periodic;
+      std::copy_n(domain->boxlo, 3, origin.data());
+      std::copy_n(domain->periodicity, 3, periodic.data());
+      Kokkos::parallel_for(
+          "compact_canonical:shifts",
+          Kokkos::RangePolicy<DeviceType>(0, ghosts), KOKKOS_LAMBDA(int k) {
+            const int j = local + k;
+            if (sources(j) < 0) {
+              shifts(k) = {};
+              if (project) {
+                for (int d = 0; d < 3; ++d) {
+                  positions(k, d) = 0.;
+                }
+              }
+              return;
+            }
+            // The difference from an owner is a lattice vector. Without
+            // an owner, identify the translated cell containing the image.
+            double delta[3];
+            for (int d = 0; d < 3; ++d) {
+              const double base = remote      ? origin[d]
+                                  : exchanged ? positions(k, d)
+                                              : x(owners(sources(j)), d);
+              delta[d] = x(j, d) - base;
+              if (project) {
+                positions(k, d) = base;
+              }
+            }
+            const double z = delta[2] / h[2];
+            const double y = (delta[1] - z * h[3]) / h[1];
+            const double xrel = (delta[0] - y * h[5] - z * h[4]) / h[0];
+            const auto period = [&](int d, double value) {
+              if (!periodic[d]) {
+                return 0;
+              }
+              return -static_cast<int>(remote ? Kokkos::floor(value)
+                                              : Kokkos::round(value));
+            };
+            const int a = period(0, xrel);
+            const int b = period(1, y);
+            const int c = period(2, z);
+            shifts(k) = {a, b, c};
+            if (project) {
+              positions(k, 0) =
+                  positions(k, 0) - a * h[0] - b * h[5] - c * h[4];
+              positions(k, 1) = positions(k, 1) - b * h[1] - c * h[3];
+              positions(k, 2) -= c * h[2];
+            }
+          });
+    }
+    return {x,
+            sources.data(),
+            owners.data(),
+            d_shifts.data(),
+            project ? d_positions.data() : nullptr,
+            local,
+            h};
+  }
+
   size_t memory_usage() const {
     const auto slots = host_type_map.capacity() + representatives.capacity();
     return slots * sizeof(int) + compact_view_bytes(d_identity) +
+           compact_view_bytes(d_shifts) + compact_view_bytes(d_positions) +
            compact_dual_bytes(k_loc2model) + compact_dual_bytes(k_model2loc) +
            compact_dual_bytes(k_candidate_to_model) +
            compact_view_bytes(d_type_map) +
            mapped_types.capacity() * sizeof(std::int64_t);
   }
 
+  bool fractional_borders() const {
+    return domain->triclinic && neighbor->ago == 0 &&
+           (domain->xperiodic || domain->yperiodic || domain->zperiodic);
+  }
+
  private:
+  void reserve_positions() {
+    if (d_positions.extent(0) < static_cast<std::size_t>(atom->nghost)) {
+      d_positions = Positions(Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                                                 "compact_canonical:images"),
+                              atom->nghost);
+    }
+  }
+
+  // Triclinic borders are exchanged in fractional coordinates. Back in
+  // Cartesian space a ghost need not equal its owner plus a lattice vector.
+  // Exchange untranslated owners at a rebuild, including on empty ranks.
+  // Ordinary forward communication already sends Cartesian images.
+  void exchange_positions() {
+    reserve_positions();
+    atomKK->sync(Host, X_MASK);
+    const int local = atom->nlocal;
+    const int ghosts = atom->nghost;
+    auto positions =
+        Kokkos::subview(d_positions, Kokkos::make_pair(0, ghosts), Kokkos::ALL);
+    auto host = Kokkos::create_mirror_view(positions);
+    std::vector<double*> rows(local + ghosts);
+    std::copy_n(atom->x, local, rows.begin());
+    for (int k = 0; k < ghosts; ++k) {
+      rows[local + k] = &host(k, 0);
+    }
+    comm->forward_comm_array(3, rows.data());
+    Kokkos::deep_copy(positions, host);
+  }
+
   // A host projection is shared by the device kernels and brick swaps.
   static typename AT::t_int_1d publish(DAT::tdual_int_1d& mapping) {
     mapping.template modify<LMPHostType>();
@@ -298,9 +469,11 @@ class CanonicalNodesKokkos : protected Pointers {
     }
     for (int j = nlocal; j < nall; ++j) {
       const int owner = atom->map(atom->tag[j]);
-      images(j) = owner < 0 || owner >= nlocal
-                      ? -1
-                      : (has_null_types ? local(owner) : owner);
+      if (owner < 0 || owner >= nlocal) {
+        error->one(FLERR, "Missing local owner for ghost atom {} at slot {}",
+                   atom->tag[j], j);
+      }
+      images(j) = images(owner);
     }
     d_candidate_to_model = publish(k_candidate_to_model);
   }
@@ -360,6 +533,10 @@ class CanonicalNodesKokkos : protected Pointers {
     d_model2loc = publish(k_model2loc);
   }
 
+  using Shifts = Kokkos::View<ModelPeriodicImage*, DeviceType>;
+  Shifts d_shifts;
+  using Positions = Kokkos::View<double* [3], Kokkos::LayoutRight, DeviceType>;
+  Positions d_positions;
   bigint cached_build_ = -1;
   int cached_nlocal_ = -1, cached_nghost_ = -1;
   std::vector<int> host_type_map;

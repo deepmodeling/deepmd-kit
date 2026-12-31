@@ -59,3 +59,18 @@ def water_data(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     )
 
     return write_water(tmp_path_factory.mktemp("water"), extra_type=False)
+
+
+@pytest.fixture(scope="module")
+def oxygen_data(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Write the six oxygen sites used by the parameterized models."""
+    from ...cases.data import (
+        water,
+    )
+    from .systems import (
+        write_lmp_data,
+    )
+
+    path = tmp_path_factory.mktemp("oxygen") / "data.lmp"
+    write_lmp_data(water.BOX, water.COORD, np.ones(len(water.COORD), dtype=int), path)
+    return path

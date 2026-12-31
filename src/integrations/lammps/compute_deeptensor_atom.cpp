@@ -107,7 +107,10 @@ void ComputeDeeptensorAtom::init() {
 void ComputeDeeptensorAtom::init_list(int, NeighList* ptr) { list = ptr; }
 
 void ComputeDeeptensorAtom::compute_peratom() {
-  invoked_peratom = update->ntimestep;
+  if (!list) {
+    error->all(FLERR,
+               "Compute deeptensor/atom requires run 0 before extraction");
+  }
   if (atom->nmax > nmax) {
     nmax = atom->nmax;
     memory->destroy(array_atom);
@@ -132,6 +135,7 @@ void ComputeDeeptensorAtom::compute_peratom() {
       array_atom[i][j] = selected ? atomic[offset + j] * force->angstrom : 0.;
     }
   }
+  invoked_peratom = update->ntimestep;
 }
 
 double ComputeDeeptensorAtom::memory_usage() {

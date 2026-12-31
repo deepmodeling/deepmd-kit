@@ -36,6 +36,10 @@ else()
          "-DDP_USE_CXX_API -D_GLIBCXX_USE_CXX11_ABI=${OP_CXX_ABI} ")
 endif()
 
+if(NOT APPLE)
+  set(lmp_link_flags "-Wl,--no-as-needed ")
+endif()
+
 # The wheel's staging prefix is unrelated to the SDK. Resolve the prefix at SDK
 # installation and retain it across editable rebuilds.
 set(lmp_env "${CMAKE_CURRENT_BINARY_DIR}/env.sh")

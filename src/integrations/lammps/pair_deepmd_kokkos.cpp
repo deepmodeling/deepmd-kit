@@ -47,7 +47,7 @@ struct NodeVirialSum {
   }
   KOKKOS_INLINE_FUNCTION void operator()(const int m, double sum[]) const {
     for (unsigned k = 0; k < value_count; ++k) {
-      sum[k] += atom_virial(9 * m + k);
+      sum[k] += atom_virial(9 * static_cast<std::size_t>(m) + k);
     }
   }
 };
@@ -121,13 +121,13 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
           FLERR, "Model {} differs from model 1 in long-range support.", index);
     }
   });
-  // The explicit edge interface has no cell input.
+  // The explicit edge interface has no cell or long-range communicator.
   if (this->long_range && !this->canonical_graph &&
-      !this->domain->nonperiodic) {
+      (!this->domain->nonperiodic || this->comm->nprocs > 1)) {
     this->error->all(
         FLERR,
-        "Periodic long-range models require a compact canonical graph with "
-        "deepmd/kk. Use pair_style deepmd for this model.");
+        "Long-range models with deepmd/kk require a compact canonical graph "
+        "for periodic systems or multiple MPI ranks.");
   }
 }
 
@@ -147,12 +147,11 @@ int PairDeepMDKokkos<DeviceType>::build_edges_device() {
   auto d_ilist = k_list->d_ilist;
 
   this->atomKK->sync(this->execution_space, X_MASK | TYPE_MASK);
-  auto x = this->atomKK->k_x.template view<DeviceType>();
+  const auto geometry = this->compact_graph.nodes.geometry();
 
   const double cut = this->cutoff;
   const double cutsq = cut * cut;
   auto loc2model = this->compact_graph.nodes.d_loc2model;
-  auto candidate_to_model = this->compact_graph.nodes.d_candidate_to_model;
   auto model2loc = this->compact_graph.nodes.d_model2loc;
 
   // === Node types in the explicit graph's index layout ===
@@ -191,13 +190,11 @@ int PairDeepMDKokkos<DeviceType>::build_edges_device() {
           edge_offset(i) = 0;
           return;
         }
-        const double xi = x(i, 0), yi = x(i, 1), zi = x(i, 2);
         const int jnum = d_numneigh(i);
         int c = 0;
         for (int jj = 0; jj < jnum; ++jj) {
-          ModelNeighborBond bond{};
-          if (bond.select(d_neighbors(i, jj), candidate_to_model, x, xi, yi, zi,
-                          cutsq)) {
+          const auto bond = geometry(i, d_neighbors(i, jj));
+          if (bond.inside(cutsq)) {
             ++c;
           }
         }
@@ -270,25 +267,19 @@ int PairDeepMDKokkos<DeviceType>::build_edges_device() {
         if (mi < 0) {
           return;
         }
-        const double xi = x(i, 0), yi = x(i, 1), zi = x(i, 2);
         const int jnum = d_numneigh(i);
         std::int64_t e = edge_offset(i);
         for (int jj = 0; jj < jnum; ++jj) {
-          ModelNeighborBond bond{};
-          if (!bond.select(d_neighbors(i, jj), candidate_to_model, x, xi, yi,
-                           zi, cutsq)) {
+          const auto bond = geometry(i, d_neighbors(i, jj));
+          if (!bond.inside(cutsq)) {
             continue;
           }
           edge_index(e) = bond.source;
           edge_index(nedge_l + e) = mi;
           if (write_fp32_edge) {
-            edge_vec_float(3 * e + 0) = static_cast<float>(bond.dx * inv_dist);
-            edge_vec_float(3 * e + 1) = static_cast<float>(bond.dy * inv_dist);
-            edge_vec_float(3 * e + 2) = static_cast<float>(bond.dz * inv_dist);
+            bond.write(edge_vec_float, e, inv_dist);
           } else {
-            edge_vec(3 * e + 0) = bond.dx * inv_dist;
-            edge_vec(3 * e + 1) = bond.dy * inv_dist;
-            edge_vec(3 * e + 2) = bond.dz * inv_dist;
+            bond.write(edge_vec, e, inv_dist);
           }
           ++e;
         }

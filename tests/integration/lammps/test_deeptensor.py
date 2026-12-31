@@ -88,9 +88,21 @@ def test_compute_deeptensor_atom(
                     "fix lx left move wiggle -0.9 0 0 0.002 units box",
                     "fix rx right move wiggle 0.9 0 0 0.002 units box",
                     f"dump moments all custom 2 {tmp_path / 'moments'} id c_tensor[*]",
+                    "dump_modify moments sort id format float %.17g",
                     "run 3",
+                    "undump moments",
                 ]
             )
+            assert lmp.get_thermo("nbuild") == 0
+            frames = (tmp_path / "moments").read_text().split("ITEM: TIMESTEP\n")[1:]
+            assert [int(frame.splitlines()[0]) for frame in frames] == [2, 4]
+            first, last = (np.loadtxt(frame.splitlines()[8:]) for frame in frames)
+            for frame in (first, last):
+                np.testing.assert_array_equal(
+                    frame[:, 0], np.arange(1, len(expected) + 1)
+                )
+            assert not np.allclose(first[:, 1:], last[:, 1:])
+            np.testing.assert_allclose(last[:, 1:], expected, rtol=0, atol=1e-11)
         else:
             lmp.commands_list(
                 [

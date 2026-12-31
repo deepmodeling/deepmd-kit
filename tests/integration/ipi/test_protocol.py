@@ -28,6 +28,15 @@ def test_initialization_and_clean_exit() -> None:
     assert session.returncode == 0, session.output
 
 
+def test_disconnected_reader() -> None:
+    """A failed STATUS reply reports a write error even with default signals."""
+    with driver_session() as session:
+        session.connection.shutdown(socket.SHUT_RD)
+        session.connection.sendall(b"STATUS      ")
+    assert session.returncode == 255, session.output
+    assert "Error writing to socket" in session.stderr
+
+
 def test_truncated_init_payload() -> None:
     payload = b"partial-init-marker"
     with driver_session(verbose=True) as session:

@@ -85,7 +85,7 @@ def test_pair_style_reload(lammps: Lammps, water_data: dict[str, Path]) -> None:
     other = MODEL_DIR / "deeppot_sea.pt2"
     lammps.commands_list(atomic_lammps_commands(water_data["type-map"], atom_map="yes"))
     lammps.command(f"pair_style deepmd {other} {model} out_freq 0")
-    lammps.command("pair_coeff * * H O")
+    lammps.command("pair_coeff * * H O unused")
     lammps.command("run 0")
     first = lammps.get_thermo("pe")
     lammps.command(f"pair_style deepmd {model}")

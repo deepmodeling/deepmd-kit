@@ -2,9 +2,11 @@
 #pragma once
 
 #include <array>
+#include <limits>
 #include <string>
 
 #include "domain.h"
+#include "error.h"
 #ifdef DP_USE_CXX_API
 #include "deepmd/common.h"
 namespace deepmd_compat = deepmd;
@@ -17,6 +19,15 @@ namespace LAMMPS_NS {
 
 int deepmd_node_rank(MPI_Comm world);
 void cite_deepmd(CiteMe* citeme, const std::string& key);
+
+// LAMMPS and MPI count scalars in each reverse message with an int.
+// A source or destination row can start beyond that range in a wider array.
+inline int reverse_message_size(Error* error, int n, int width) {
+  if (width && n > std::numeric_limits<int>::max() / width) {
+    error->one(FLERR, "Reverse message exceeds the MPI count range");
+  }
+  return n * width;
+}
 
 // LAMMPS stores the tilt factors in yz, xz, xy order. The model reads
 // lattice vectors as rows and positions relative to the cell origin.

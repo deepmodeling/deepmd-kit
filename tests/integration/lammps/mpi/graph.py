@@ -28,10 +28,11 @@ from mpi4py import (
 
 from ..pair import (
     atomic_lammps_commands,
-    centroid_virials,
 )
 from .session import (
     LammpsRuntime,
+    check_partition,
+    snapshot,
 )
 
 if TYPE_CHECKING:
@@ -117,17 +118,6 @@ def _mesh_reentry(lmp: lammps) -> np.ndarray:
     return np.array(lmp.gather_atoms("f", 1, 3))
 
 
-def _snapshot(lmp: lammps) -> dict[str, np.ndarray]:
-    """Collect results before a subsequent step can replace the atom layout."""
-    ids = np.array(lmp.gather_atoms("id", 0, 1))
-    np.testing.assert_array_equal(ids, np.arange(1, lmp.get_natoms() + 1))
-    return {
-        "pe": np.asarray(lmp.get_thermo("pe")),
-        "forces": np.array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3),
-        "virials": centroid_virials(lmp, "c_virial"),
-    }
-
-
 def _halo_trajectory(lmp: lammps, nsteps: int) -> dict[str, np.ndarray]:
     assert lmp.extract_global("pair_style") == "deepmd/kk"
     assert lmp.extract_setting("kokkos_active") == 1
@@ -136,12 +126,12 @@ def _halo_trajectory(lmp: lammps, nsteps: int) -> dict[str, np.ndarray]:
     if comm.size > 1:
         assert min(comm.allgather(lmp.extract_setting("nghost"))) > 0
     ages = [lmp.extract_setting("neigh_ago")]
-    frames = [_snapshot(lmp)]
+    frames = [snapshot(lmp)]
     for _ in range(nsteps):
         lmp.command("run 1 pre no post no")
         ages.append(lmp.extract_setting("neigh_ago"))
         counts.append(comm.allgather(lmp.extract_setting("nlocal")))
-        frames.append(_snapshot(lmp))
+        frames.append(snapshot(lmp))
     assert ages == [0, 1, 0, 1], ages
     assert counts[0] == counts[1] and counts[2] == counts[3], counts
     if comm.size > 1:
@@ -174,7 +164,8 @@ def _evaluate(lmp: lammps, args: argparse.Namespace) -> dict[str, np.ndarray]:
     elif args.nsteps > 0:
         lmp.command(f"run {args.nsteps}")
 
-    result = _snapshot(lmp)
+    check_partition(lmp, args.partition)
+    result = snapshot(lmp)
     if replay_force is not None:
         np.testing.assert_allclose(
             replay_force, result["forces"].ravel(), atol=1e-5, rtol=0
@@ -187,6 +178,7 @@ def main() -> None:
     parser.add_argument("DATAFILE", type=Path)
     parser.add_argument("MODEL")
     parser.add_argument("OUTPUT", type=Path)
+    parser.add_argument("--partition", choices=["excluded", "ghosts", "empty"])
     parser.add_argument("--nsteps", type=int, default=0)
     parser.add_argument("--processors", default="2 1 1")
     parser.add_argument("--boundary", default="p p p")

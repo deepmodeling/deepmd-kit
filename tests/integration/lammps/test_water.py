@@ -292,17 +292,28 @@ def test_pair_deepmd_type_map_with_null(
 def test_pair_deepmd_model_devi_atomic_reinit_clear(
     model: WaterModel, second_model: WaterModel, data: dict[str, Path], tmp_path: Path
 ) -> None:
-    """Re-enter init_style on one pair before releasing its atomic buffers."""
+    """Restart appends ID-ordered rows, while a fresh run replaces the file."""
+    output = tmp_path / "md.out"
+    restart = tmp_path / "water.restart"
+    setup = atomic_lammps_commands(data["metal"])
+    sample = [
+        f"pair_style deepmd {model.path} {second_model.path} "
+        f"out_file {output} out_freq 1 atomic",
+        "pair_coeff * *",
+        "run 0",
+    ]
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
-        lmp.commands_list(atomic_lammps_commands(data["metal"]))
-        lmp.command(
-            f"pair_style deepmd {model.path} {second_model.path} "
-            f"out_file {tmp_path / 'md.out'} out_freq 1 atomic"
+        lmp.commands_list(
+            [*setup, *sample, "run 0", f"write_restart {restart}", "clear"]
         )
-        lmp.command("pair_coeff * *")
-        lmp.command("run 0")
-        lmp.command("run 0")
-        lmp.command("clear")
+        before = output.read_text().splitlines()
+        assert len(before) == 3 and before[0].startswith("#")
+        assert before[1] == before[2]
+        lmp.commands_list([f"read_restart {restart}", *sample, "clear"])
+        assert output.read_text().splitlines() == [*before, before[1]]
+        lmp.commands_list([*setup, *sample])
+    assert output.read_text().splitlines() == before[:2]
+    _check_deviation(output, model, second_model, "metal", "absolute")
 
 
 @pytest.mark.mpi

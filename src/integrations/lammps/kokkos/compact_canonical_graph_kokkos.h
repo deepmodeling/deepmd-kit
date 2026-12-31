@@ -72,37 +72,37 @@ class CompactCanonicalGraphKokkos : protected Pointers {
                                 typename View::array_layout,
                                 typename View::device_type,
                                 Kokkos::MemoryUnmanaged>;
-  using Coordinates = std::decay_t<
-      decltype(std::declval<AtomKokkos&>().k_x.template view<DeviceType>())>;
   using AT = ArrayTypes<DeviceType>;
   struct Fill {
-    int nall, teams, keys;
-    double position_scale;
-    float cutsq, key_scale, vector_scale;
+    int teams, keys;
+    double cutsq, key_scale, inv_dist;
     bool source_csr;
     int inum;
     const int* centers;
     int tail_begin, tail_end;
-    Borrowed<Coordinates> x;
+    ModelNeighborGeometry<DeviceType> geometry;
     Borrowed<typename AT::t_tagint_1d> tag;
     Borrowed<typename AT::t_neighbors_2d> neighbors;
-    Borrowed<typename AT::t_int_1d> type, numneigh, loc2model, model2loc,
-        candidate_to_model;
+    Borrowed<typename AT::t_int_1d> type, numneigh, loc2model;
     Borrowed<Kokkos::View<int*, DeviceType>> type_map;
-    Borrowed<Kokkos::View<int* [4], Kokkos::LayoutRight, DeviceType>> packed;
     unsigned long long *status, *ticket_counter;
 
     void append_layout(std::vector<std::int64_t>& layout) const {
-      append(layout, x.data());
-      layout.push_back(x.stride(0));
-      layout.push_back(x.stride(1));
+      append(layout, geometry.x.data());
+      layout.push_back(geometry.x.stride(0));
+      layout.push_back(geometry.x.stride(1));
       append(layout, tag.data());
       append(layout, type.data());
       append(layout, type_map.data());
-      append(layout, candidate_to_model.data());
+      append(layout, geometry.sources);
+      append(layout, geometry.shifts);
+      append(layout, geometry.projected);
+      layout.push_back(geometry.first_image);
+      for (int d = 0; d < 6; ++d) {
+        append(layout, geometry.h[d]);
+      }
       append(layout, loc2model.data());
-      append(layout, model2loc.data());
-      append(layout, packed.data());
+      append(layout, geometry.owners);
       append(layout, status);
       append(layout, ticket_counter);
       append(layout, numneigh.data());
@@ -113,13 +113,11 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       layout.push_back(inum);
       layout.push_back(tail_begin);
       layout.push_back(tail_end);
-      layout.push_back(nall);
       layout.push_back(teams);
       layout.push_back(keys);
-      append(layout, position_scale);
       append(layout, cutsq);
       append(layout, key_scale);
-      append(layout, vector_scale);
+      append(layout, inv_dist);
       append(layout, source_csr);
     }
   };
@@ -205,8 +203,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     // Partial lists and wider rows require an explicit count and scan.
     const int keys = keys_per_lane(inum, subset != nullptr);
     if (keys) {
-      prepare_fill(list, nall, inum, centers, keys, cutsq, inv_dist,
-                   source_csr);
+      prepare_fill(list, inum, centers, keys, cutsq, inv_dist, source_csr);
       build_rows(plan.storage, plan.defer_fill && model_rows == node_count);
     } else {
       count_and_fill(list, inum, centers, cutsq, inv_dist, source_csr);
@@ -358,7 +355,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
            compact_view_bytes(d_destination_row_ptr) +
            compact_view_bytes(d_source_row_ptr) +
            compact_view_bytes(d_source_order) + compact_view_bytes(d_scan) +
-           compact_view_bytes(h_edge_count) + compact_view_bytes(d_packed) +
+           compact_view_bytes(h_edge_count) +
            compact_view_bytes(d_fill_status) +
            compact_view_bytes(d_fill_ticket) +
            compact_view_bytes(d_fill_total) +
@@ -391,12 +388,11 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     auto d_neighbors = list.d_neighbors;
     auto d_ilist = list.d_ilist;
     auto loc2model = nodes.d_loc2model;
-    auto candidate_to_model = nodes.d_candidate_to_model;
+    const auto geometry = nodes.geometry();
     auto model2loc = nodes.d_model2loc;
     auto type = atomKK->k_type.template view<DeviceType>();
     auto type_map = nodes.d_type_map;
     auto model_type = d_model_type;
-    auto x = atomKK->k_x.template view<DeviceType>();
     auto tag = atomKK->k_tag.template view<DeviceType>();
     auto destination_row_ptr = d_destination_row_ptr;
     auto source_counts = d_source_counts;
@@ -422,15 +418,10 @@ class CompactCanonicalGraphKokkos : protected Pointers {
           if (mi < 0) {
             return;
           }
-          const double xi = x(i, 0);
-          const double yi = x(i, 1);
-          const double zi = x(i, 2);
           const int jnum = d_numneigh(i);
           std::int64_t count = 0;
           for (int jj = 0; jj < jnum; ++jj) {
-            ModelNeighborBond bond{};
-            if (bond.select(d_neighbors(i, jj), candidate_to_model, x, xi, yi,
-                            zi, cutsq)) {
+            if (geometry(i, d_neighbors(i, jj)).inside(cutsq)) {
               ++count;
             }
           }
@@ -482,9 +473,6 @@ class CompactCanonicalGraphKokkos : protected Pointers {
                                neighbor_lanes);
           key_scratch keys(team.team_scratch(scratch_level), key_capacity);
 
-          const double xi = x(i, 0);
-          const double yi = x(i, 1);
-          const double zi = x(i, 2);
           const int jnum = d_numneigh(i);
           const int lane = team.team_rank();
           const std::int64_t edge = destination_row_ptr(mi);
@@ -495,13 +483,14 @@ class CompactCanonicalGraphKokkos : protected Pointers {
           for (int base = 0; base < jnum; base += neighbor_lanes) {
             const int jj = base + lane;
             Key key = Order::make(kRejected, 0);
-            ModelNeighborBond bond{};
-            if (jj < jnum && bond.select(d_neighbors(i, jj), candidate_to_model,
-                                         x, xi, yi, zi, cutsq)) {
-              const auto level =
-                  static_cast<std::uint32_t>(bond.length2 * key_scale);
-              key = Order::make((level << counted_slot_bits) | jj,
-                                tag(bond.atom));
+            if (jj < jnum) {
+              const auto bond = geometry(i, d_neighbors(i, jj));
+              if (bond.inside(cutsq)) {
+                const auto level =
+                    static_cast<std::uint32_t>(bond.length2 * key_scale);
+                key = Order::make((level << counted_slot_bits) | jj,
+                                  tag(bond.atom));
+              }
             }
             lane_key(lane) = key;
             team.team_barrier();
@@ -526,16 +515,11 @@ class CompactCanonicalGraphKokkos : protected Pointers {
           // === Emit the row in key order ===
           for (int slot = lane; slot < count; slot += neighbor_lanes) {
             const int jj = Order::position(keys(slot)) & Order::mask;
-            const int j = d_neighbors(i, jj) & NEIGHMASK;
-            const int mj = candidate_to_model(j);
+            const auto bond = geometry(i, d_neighbors(i, jj));
+            const int mj = bond.source;
             const std::int64_t position = edge + slot;
             source(position) = static_cast<std::uint32_t>(mj);
-            edge_vec(3 * position + 0) =
-                static_cast<float>((x(j, 0) - xi) * inv_dist);
-            edge_vec(3 * position + 1) =
-                static_cast<float>((x(j, 1) - yi) * inv_dist);
-            edge_vec(3 * position + 2) =
-                static_cast<float>((x(j, 2) - zi) * inv_dist);
+            bond.write(edge_vec, position, inv_dist);
             if (source_csr) {
               Kokkos::atomic_fetch_add(&source_counts(mj), std::int64_t{1});
             }
@@ -561,25 +545,18 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     Kokkos::deep_copy(d_fill_total, edge_count);
   }
 
-  // Packing and the single-pass fill share the execution space selected
-  // for this submission, including capture and overflow retries.
+  // Initialize the scan on the submission stream before every fill,
+  // including captured calls and retries after an edge buffer grows.
   void launch_rows() {
     const auto space = step_space();
     const auto input = fill;
     const auto counts = d_source_counts;
-    // Packing initializes the scan before each fill attempt, including a
-    // retry after growing edge storage. Every block owns at least one
-    // center, so the atom axis covers every active status word.
+    const int extent =
+        input.source_csr ? std::max(input.teams, input.tail_end) : input.teams;
     Kokkos::parallel_for(
-        "compact_canonical:pack",
-        Kokkos::RangePolicy<DeviceType>(space, 0, input.nall),
+        "compact_canonical:reset",
+        Kokkos::RangePolicy<DeviceType>(space, 0, extent),
         KOKKOS_LAMBDA(const int a) {
-          for (int d = 0; d < 3; ++d) {
-            input.packed(a, d) = static_cast<int>(
-                static_cast<std::uint32_t>(static_cast<std::int64_t>(
-                    Kokkos::nearbyint(input.x(a, d) * input.position_scale))));
-          }
-          input.packed(a, 3) = input.candidate_to_model(a);
           if (input.source_csr && a < input.tail_end) {
             counts(a) = 0;
           }
@@ -822,13 +799,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     }
   }
 
-  // The single-pass fill keeps one aligned fixed-point record per atom.
-  // The finest power-of-two step for which 2^31 steps span four neighbor
-  // cutoffs makes the wrapped difference exact for all candidate pairs.
-  // The displacement error from rounding both coordinates is at most one
-  // step, about 1.5e-8 length units for a neighbor cutoff of eight.
   void prepare_fill(const List& list,
-                    int nall,
                     int inum,
                     const int* centers,
                     int fill_keys,
@@ -840,22 +811,6 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     const int fill_slot_bits = compact_canonical_slot_bits(fill_keys);
     const double fill_key_levels =
         static_cast<double>((1u << (32 - fill_slot_bits)) - 1u);
-    const int position_bits =
-        std::ilogb(std::ldexp(1.0, 29) / neighbor->cutneighmax);
-    const double position_scale = std::ldexp(1.0, position_bits);
-    const double step = std::ldexp(1.0, -position_bits);
-    const float vector_scale = static_cast<float>(step * inv_dist);
-    if ((int)d_packed.extent(0) < nall) {
-      d_packed = Kokkos::View<int* [4], Kokkos::LayoutRight, DeviceType>(
-          "compact_canonical:packed", nall);
-    }
-    // The cutoff and the key scale in squared fixed-point steps. The scale
-    // derives from the rounded cutoff, which keeps every key of a squared
-    // length below that cutoff within the key bits.
-    const float fill_cutsq =
-        static_cast<float>(cutsq * position_scale * position_scale);
-    const float fill_key_scale =
-        static_cast<float>(fill_key_levels / fill_cutsq);
     const int teams = (inum + fill_warps - 1) / fill_warps;
     if ((int)d_fill_status.extent(0) < teams) {
       d_fill_status = Kokkos::View<unsigned long long*, DeviceType>(
@@ -865,28 +820,23 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       d_fill_ticket = Kokkos::View<unsigned long long*, DeviceType>(
           "compact_canonical:fill_ticket", 1);
     }
-    fill.nall = nall;
     fill.teams = teams;
     fill.keys = fill_keys;
-    fill.position_scale = position_scale;
-    fill.cutsq = fill_cutsq;
-    fill.key_scale = fill_key_scale;
-    fill.vector_scale = vector_scale;
+    fill.cutsq = cutsq;
+    fill.key_scale = fill_key_levels / cutsq;
+    fill.inv_dist = inv_dist;
     fill.source_csr = source_csr;
     fill.inum = inum;
     fill.centers = centers;
     fill.tail_begin = nodes.owned;
     fill.tail_end = nodes.total;
-    fill.x = atomKK->k_x.template view<DeviceType>();
+    fill.geometry = nodes.geometry();
     fill.tag = atomKK->k_tag.template view<DeviceType>();
     fill.type = atomKK->k_type.template view<DeviceType>();
     fill.neighbors = list.d_neighbors;
     fill.numneigh = list.d_numneigh;
     fill.type_map = nodes.d_type_map;
     fill.loc2model = nodes.d_loc2model;
-    fill.model2loc = nodes.d_model2loc;
-    fill.candidate_to_model = nodes.d_candidate_to_model;
-    fill.packed = d_packed;
     fill.status = d_fill_status.data();
     fill.ticket_counter = d_fill_ticket.data();
   }
@@ -1125,9 +1075,6 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   // kernel clears both before every fill attempt.
   Kokkos::View<unsigned long long*, DeviceType> d_fill_status;
   Kokkos::View<unsigned long long*, DeviceType> d_fill_ticket;
-  // Fixed-point coordinates and candidate model node of every atom, one
-  // 16-byte record per atom consumed by the fill.
-  Kokkos::View<int* [4], Kokkos::LayoutRight, DeviceType> d_packed;
   // The full physical count, including rows that exceeded the current
   // allocation. The next fill clamps this watermark before clearing guards.
   Kokkos::View<std::int64_t, DeviceType> d_fill_total;

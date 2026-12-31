@@ -17,9 +17,10 @@ double PairDeepMD::fparam_energy_difference(double upper, double lower) {
                "compute deepmd/fparam/dedn requires one model in pair_style "
                "deepmd.");
   }
-  if (!list) {
-    error->all(FLERR,
-               "deepmd/fparam/dedn requires an available pair neighbor list");
+  if (!initialized || !list) {
+    error->all(
+        FLERR,
+        "deepmd/fparam/dedn requires run 0 after pair_style or pair_coeff");
   }
   // A partial derivative holds positions and all atomic conditions fixed.
   auto params = step_parameters({upper});
