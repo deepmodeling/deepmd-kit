@@ -79,15 +79,18 @@ def test_element_counts_in_one_frame() -> None:
 
 @pytest.mark.cpu_ci
 def test_graph_export_sort_compaction_large_axis(tmp_path: Path) -> None:
-    """Sort profitability cannot cap a subsequent compact graph axis at int16."""
+    """Sorting and compact BF16 reductions retain the full dynamic edge axis."""
 
     class SortedCompact(torch.nn.Module):
-        def forward(self, values: torch.Tensor) -> tuple[torch.Tensor]:
+        def forward(self, values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             order = torch.argsort(values[:, 0], stable=True)
             ordered = values.index_select(0, order)
             indices = torch.nonzero(ordered[:, 1] > 0).flatten()
             compact = ordered.index_select(0, indices)
-            return (compact.square().sum().reshape(1),)
+            rows = torch.zeros_like(values, dtype=torch.bfloat16).index_add(
+                0, indices, compact.bfloat16()
+            )
+            return compact.square().sum().reshape(1), rows
 
     module = SortedCompact()
     sample = torch.ones((31, 2))
@@ -102,4 +105,4 @@ def test_graph_export_sort_compaction_large_axis(tmp_path: Path) -> None:
     loaded = torch._inductor.aoti_load_package(package)
     for size in (17, 40_000):
         values = torch.ones((size, 2))
-        torch.testing.assert_close(loaded(values)[0], module(values)[0])
+        torch.testing.assert_close(loaded(values), module(values))

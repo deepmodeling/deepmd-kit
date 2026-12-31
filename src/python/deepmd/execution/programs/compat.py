@@ -219,22 +219,34 @@ live_graph_tracing = torch._dynamo.config.patch(
 
 
 class _DynamicGraphPass(CustomGraphPass):
-    """Keep stable sorts on ATen without bounding dynamic edges at int16.
+    """Preserve index semantics across compilation and native execution.
 
     Inductor tests Triton sort eligibility before falling back to ATen.
     This can constrain the edge count to 32766 during symbolic tracing and
     invalidate a subsequent compaction on larger graphs.
     """
 
+    def __init__(self, *, aoti: bool) -> None:
+        self.aoti = aoti
+
     def __call__(self, graph: torch.fx.Graph) -> None:
         for node in graph.find_nodes(
             op="call_function", target=torch.ops.aten.sort.stable
         ):
             node.meta["should_fallback"] = True
+        if self.aoti:
+            # The native proxy counts scalar arguments in its generated call
+            # but omits the implicit integer scale from the serialized schema.
+            # An explicit floating unit preserves the index reduction and ABI.
+            for node in graph.find_nodes(
+                op="call_function", target=torch.ops.aten.index_add.default
+            ):
+                if "alpha" not in node.kwargs and node.meta["val"].is_floating_point():
+                    node.update_kwarg("alpha", 1.0)
 
     def uuid(self) -> bytes:
         # The cache also depends on the indexing and reduction rules below.
-        return get_hash_for_files((__file__,))
+        return get_hash_for_files((__file__,), extra="aoti" if self.aoti else "")
 
 
 def _dynamic_graph() -> bool:
@@ -331,7 +343,7 @@ def _inductor_options(aoti: bool, tune_train: int) -> dict[str, Any]:
         **_inductor_autotune_log_options(),
         "post_grad_custom_post_pass": (
             *get_custom_graph_passes(config.post_grad_custom_post_pass),
-            _DynamicGraphPass(),
+            _DynamicGraphPass(aoti=aoti),
         ),
         "shape_padding": True,
         "epilogue_fusion": False,
