@@ -223,6 +223,7 @@ sdist.exclude = [
 ]
 wheel.packages = {deepmd = "src/python/deepmd", dpa_adapt = "src/python/dpa_adapt"}
 wheel.exclude = ["deepmd/_skills/**", "!deepmd/_skills/**/*.md", "!deepmd/_skills/**/*.lammps", "!deepmd/_skills/**/assets/*.py"]
+install.components = ["python"]
 build-dir = "build/{wheel_tag}"
 
 [tool.scikit-build.wheel.force-include]
@@ -281,7 +282,7 @@ replacement = '\1="https://github.com/deepmodeling/deepmd-kit/raw/master/\g<2>"'
 [tool.cibuildwheel]
 test-command = [
     "python -m deepmd -h",
-    """python -c "from deepmd.execution.runtime.cxx_op import ENABLE_CUSTOMIZED_OP; assert ENABLE_CUSTOMIZED_OP" """,
+    "python {project}/tools/ci/verify_runtime.py release",
     "dp -h",
     "dpa-adapt -h",
     "dpaad -h",
@@ -303,6 +304,14 @@ test-command = [
     "dp_ipi",
     "pytest --junitxml=plugin.xml {project}/tests/integration/packaging/test_lammps.py",
     "python {project}/tools/ci/check_reports.py --strict plugin.xml",
+]
+
+[[tool.cibuildwheel.overrides]]
+select = "*-macosx*"
+inherit.test-command = "append"
+test-command = [
+    "pytest --junitxml=build.xml {project}/tests/integration/packaging/test_build_cc_lammps_args.py",
+    "python {project}/tools/ci/check_reports.py --strict build.xml",
 ]
 
 [[tool.cibuildwheel.overrides]]

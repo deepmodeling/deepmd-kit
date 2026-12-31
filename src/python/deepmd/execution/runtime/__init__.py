@@ -10,7 +10,7 @@ from packaging.version import (
 )
 
 TORCH_VERSION = Version(torch.__version__)
-if TORCH_VERSION not in SpecifierSet(">=2.13,<2.15"):
+if TORCH_VERSION not in SpecifierSet(">=2.13,<2.15", prereleases=False):
     raise RuntimeError(
         f"DeePMD-kit requires PyTorch 2.13.x or 2.14.x, found {TORCH_VERSION}."
     )

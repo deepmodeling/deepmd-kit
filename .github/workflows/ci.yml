@@ -1,4 +1,4 @@
-name: Validate DeePMD-kit
+name: CI
 
 on:
   push:
@@ -19,6 +19,7 @@ concurrency:
 
 jobs:
   plan:
+    name: Select checks
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -34,7 +35,7 @@ jobs:
         id: plan
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          GPU_EVENT: ${{ github.repository_owner == 'deepmodeling' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') }}
+          GPU_EVENT: ${{ github.repository_owner == 'deepmodeling' && github.event_name == 'workflow_dispatch' }}
         run: |
           selection=$(python3 tools/ci/changes.py "$BASE" "$GITHUB_SHA")
           cuda=false
@@ -43,128 +44,88 @@ jobs:
           echo "Candidate $GITHUB_SHA, $selection, cuda=$cuda" >> "$GITHUB_STEP_SUMMARY"
 
   python:
+    name: Python
     needs: plan
-    if: needs.plan.outputs.full == 'true'
-    permissions:
+    if: &full needs.plan.outputs.full == 'true'
+    permissions: &tests
       contents: read
       id-token: write
-    uses: ./.github/workflows/test_python.yml
+    uses: ./.github/workflows/python.yml
 
   native:
+    name: Native
     needs: plan
-    if: needs.plan.outputs.full == 'true'
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/test_cc.yml
+    if: *full
+    permissions: *tests
+    uses: ./.github/workflows/native.yml
 
   sdk:
+    name: SDK
     needs: plan
-    if: needs.plan.outputs.full == 'true'
-    uses: ./.github/workflows/build_cc.yml
+    if: *full
+    permissions:
+      contents: read
+    uses: ./.github/workflows/sdk.yml
 
   library:
+    name: C package
     needs: plan
-    if: needs.plan.outputs.full == 'true'
+    if: *full
     permissions:
       contents: read
     uses: ./.github/workflows/package_c.yml
 
   wheels:
+    name: Wheels
     needs: plan
-    if: needs.plan.outputs.full == 'true'
+    if: *full
     permissions:
       contents: read
-    uses: ./.github/workflows/build_wheel.yml
+    uses: ./.github/workflows/wheels.yml
 
-  cuda:
+  manual_cuda:
+    name: CUDA
     needs: plan
     if: needs.plan.outputs.cuda == 'true'
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/test_cuda.yml
+    permissions: *tests
+    uses: ./.github/workflows/cuda.yml
 
-  pass_python:
-    name: Pass testing Python
-    needs: [plan, python]
+  validation:
+    name: Validation summary
+    needs: [plan, python, native, sdk, library, wheels, manual_cuda]
     runs-on: ubuntu-slim
     if: always()
-    steps: &check
-      - name: Verify the selected job
+    steps:
+      - name: Check each result against the selection
         env:
-          PLAN: ${{ needs.plan.result }}
           RESULTS: ${{ toJSON(needs) }}
+        shell: python3 {0}
         run: |
-          test "$PLAN" = success
-          python3 - <<'PY'
           import json
           import os
 
           results = json.loads(os.environ["RESULTS"])
-          plan = results.pop("plan")["outputs"]
-          for job, result in results.items():
-              required = plan["cuda" if job == "cuda" else "full"]
-              status = result["result"]
-              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-                  print(f"{os.environ['GITHUB_SHA']} {job}, required={required}, status={status}", file=summary)
-              if (required, status) not in {("true", "success"), ("false", "skipped")}:
-                  raise SystemExit(f"Unexpected {job} result: {status}")
-          PY
-
-  pass_native:
-    name: Pass testing C++
-    needs: [plan, native]
-    runs-on: ubuntu-slim
-    if: always()
-    steps: *check
-
-  pass_sdk:
-    name: Pass building C++
-    needs: [plan, sdk]
-    runs-on: ubuntu-slim
-    if: always()
-    steps: *check
-
-  pass_library:
-    name: Pass building c library
-    needs: [plan, library]
-    runs-on: ubuntu-slim
-    if: always()
-    steps: *check
-
-  pass_wheels:
-    name: Pass testing build wheels
-    needs: [plan, wheels, image]
-    runs-on: ubuntu-slim
-    if: always()
-    steps: *check
-
-  pass_cuda:
-    name: Check CUDA selection
-    needs: [plan, cuda]
-    runs-on: ubuntu-slim
-    if: always()
-    steps: *check
+          plan = results.pop("plan")
+          if plan["result"] != "success":
+              raise SystemExit(f"Check selection failed ({plan['result']})")
+          failed = []
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"Candidate {os.environ['GITHUB_SHA']}\n", file=summary)
+              for job, result in results.items():
+                  required = plan["outputs"]["cuda" if job == "manual_cuda" else "full"]
+                  status = result["result"]
+                  print(f"- {job} — selected={required}, status={status}", file=summary)
+                  if (required, status) not in {("true", "success"), ("false", "skipped")}:
+                      failed.append(f"{job} ({status})")
+          if failed:
+              raise SystemExit("Unexpected results for " + ", ".join(failed))
 
   image:
-    needs:
-      [
-        plan,
-        wheels,
-        pass_python,
-        pass_native,
-        pass_sdk,
-        pass_library,
-        pass_cuda,
-      ]
-    # The CUDA suite can be skipped by design. Its selection check still
-    # runs, so downstream jobs must distinguish a skip from a failed check.
+    name: Container image
+    needs: [plan, validation]
     if: >-
-      needs.plan.outputs.full == 'true' && needs.wheels.result == 'success' &&
-      needs.pass_python.result == 'success' && needs.pass_native.result == 'success' &&
-      needs.pass_sdk.result == 'success' && needs.pass_library.result == 'success' &&
-      needs.pass_cuda.result == 'success' && !cancelled()
+      needs.plan.outputs.full == 'true' && needs.validation.result == 'success' &&
+      !cancelled()
     permissions:
       contents: read
       packages: write
@@ -189,7 +150,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: build/docker/dist
-          name: cibw-cp${{ steps.versions.outputs.abi }}-manylinux_x86_64-cuda
+          name: dist-cp${{ steps.versions.outputs.abi }}-manylinux_x86_64-cuda
       - name: Log in to the Container registry
         if: &push-image ${{ github.repository_owner == 'deepmodeling' && github.event_name == 'push' && github.actor != 'dependabot[bot]' }}
         uses: docker/login-action@v4
@@ -218,19 +179,11 @@ jobs:
             UV_VERSION=${{ env.UV_VERSION }}
 
   release_c:
-    needs:
-      &validated [
-        library,
-        pass_python,
-        pass_native,
-        pass_sdk,
-        pass_library,
-        pass_wheels,
-        pass_cuda,
-      ]
+    name: Publish C archive
+    needs: [library, image]
     if: &release-tag >-
       github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
-      needs.pass_wheels.result == 'success' && !failure() && !cancelled()
+      needs.image.result == 'success' && !failure() && !cancelled()
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -245,7 +198,8 @@ jobs:
           fail_on_unmatched_files: true
 
   upload_pypi:
-    needs: *validated
+    name: Publish Python distributions
+    needs: image
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -253,13 +207,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: cibw-*
+          pattern: dist-*
           path: dist
           merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@release/v1
 
   deploy_pypi_index:
-    needs: *validated
+    name: Publish development package index
+    needs: image
     permissions:
       pages: write
       id-token: write
@@ -270,8 +225,20 @@ jobs:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/master' &&
       github.repository_owner == 'deepmodeling' &&
-      needs.pass_wheels.result == 'success' && !failure() && !cancelled()
+      needs.image.result == 'success' && !failure() && !cancelled()
     steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist/packages
+          pattern: dist-*
+          merge-multiple: true
+      - name: Generate the package index
+        run: |
+          ls dist/packages > package_list.txt
+          pipx run dumb-pypi --output-dir dist --packages-url ../../packages --package-list package_list.txt --title "DeePMD-kit Development Builds"
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5

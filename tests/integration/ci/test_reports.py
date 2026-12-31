@@ -52,12 +52,37 @@ def test_native_reports(tmp_path: Path) -> None:
     for name in suites:
         (tmp_path / f"{name}.json").write_text(json.dumps(results))
     check(report, native="cpu")
-    with pytest.raises(ValueError, match="missing CUDA cases"):
-        check(report, native="cuda")
     first = tmp_path / "runUnitTests_lib.json"
+    with pytest.raises(ValueError, match=r"TestEnvMatA\.prod_gpu"):
+        check(report, native="cuda")
+    suite["name"] = "TestEnvMatA"
+    case["name"] = "prod_gpu"
+    first.write_text(json.dumps(results))
+    with pytest.raises(ValueError, match="output_layouts_and_replay"):
+        check(report, native="cuda")
+    first.write_text(json.dumps({**results, "disabled": 1}))
+    with pytest.raises(ValueError, match="disabled"):
+        check(report, native="cpu")
+    other = {**case, "name": "other", "status": "NOTRUN"}
+    suite["testsuite"].append(other)
+    results["tests"] = 2
+    first.write_text(json.dumps(results))
+    with pytest.raises(ValueError, match="NOTRUN"):
+        check(report, native="cpu")
+    other.update(status="RUN", result="SKIPPED")
+    first.write_text(json.dumps(results))
+    with pytest.raises(ValueError, match="SKIPPED"):
+        check(report, native="cpu")
+    (tmp_path / "runUnitTests_c.json").write_text(json.dumps(results))
+    suite["testsuite"].pop()
+    results["tests"] = 1
+    first.write_text(json.dumps(results))
+    check(report, native="cpu")
+    with pytest.raises(ValueError, match="SKIPPED"):
+        check(report, native="cuda")
     case["result"] = "SKIPPED"
     first.write_text(json.dumps(results))
-    with pytest.raises(ValueError, match="no GoogleTest cases passed"):
+    with pytest.raises(ValueError, match="SKIPPED"):
         check(report, native="cpu")
     first.write_text(json.dumps({**results, "tests": 0, "testsuites": []}))
     with pytest.raises(ValueError, match="no GoogleTest cases passed"):
@@ -89,6 +114,17 @@ def test_rocm_registrations(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(AssertionError):
         verify_runtime._check_registrations("cpu")
     with pytest.raises(AssertionError):
+        verify_runtime._check_registrations("cuda")
+
+
+def test_missing_training_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing node preparation must fail before the CUDA graph test can skip."""
+    monkeypatch.setattr(
+        verify_runtime,
+        "_has_dispatch_kernel",
+        lambda op, key: (op, key) != ("deepmd_train::nodes", "CUDA"),
+    )
+    with pytest.raises(AssertionError, match="deepmd_train::nodes"):
         verify_runtime._check_registrations("cuda")
 
 

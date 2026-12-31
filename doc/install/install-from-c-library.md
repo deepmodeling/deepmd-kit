@@ -45,7 +45,9 @@ If you already have the matching LibTorch, add its `lib` directory to
 ## Build a client
 
 From the DeePMD-kit repository root, install the i-PI client to a separate
-prefix. Keep this prefix distinct from the existing C library.
+prefix. Keep this prefix distinct from the existing C library. Use a separate
+build directory for each installation prefix so that each client has its own
+uninstall manifest.
 
 ```bash
 cmake -S . -B build/client \

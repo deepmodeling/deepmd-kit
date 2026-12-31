@@ -1,4 +1,4 @@
-name: Test Python
+name: Python tests
 
 on:
   workflow_call:
@@ -13,20 +13,40 @@ env:
 
 jobs:
   build:
-    name: Build and collect ${{ inputs.device }} Python tests
+    name: Build ${{ inputs.device }} wheel and collect tests
     runs-on: &runner ${{ fromJSON(inputs.device == 'cuda' && '["self-hosted","gpu","linux-x64"]' || '["ubuntu-22.04"]') }}
     outputs:
       groups: ${{ steps.collect.outputs.groups }}
       python: ${{ steps.setup.outputs.python }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The source distribution uses the release version from Git tags.
+          fetch-depth: ${{ inputs.device == 'cpu' && '0' || '1' }}
       - id: setup
         uses: ./.github/actions/setup-tests
         with:
           device: ${{ inputs.device }}
           toolkit: ${{ inputs.device == 'cuda' }}
+      - name: Build the source distribution and verify NumPy evaluation without PyTorch
+        if: inputs.device == 'cpu'
+        env:
+          DP_ENABLE_PYTORCH: "0"
+        run: |
+          uv venv --python "$(command -v python)" "$RUNNER_TEMP/numpy"
+          source "$RUNNER_TEMP/numpy/bin/activate"
+          uv build --sdist
+          uv pip install --group numpy-reference pytest pytest-timeout
+          uv pip install --no-deps dist/*.tar.gz
+          tools/ci/python_tests.sh numpy
       - name: Build test wheel
         run: tools/ci/wheel.sh python
+      - uses: actions/upload-artifact@v7
+        if: inputs.device == 'cpu'
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: always() && inputs.device == 'cuda'
         with:
@@ -63,6 +83,7 @@ jobs:
           if-no-files-found: error
 
   shard:
+    name: ${{ inputs.device }} shard ${{ matrix.group }}
     needs: build
     runs-on: *runner
     timeout-minutes: 480
@@ -100,6 +121,7 @@ jobs:
           if-no-files-found: error
 
   reports:
+    name: ${{ inputs.device }} results
     needs: [build, shard]
     runs-on: ubuntu-22.04
     permissions:

@@ -90,7 +90,7 @@ def test_partition_reports(tmp_path: Path) -> None:
         "def test_zero(): pytest.skip('no device')\n"
     )
 
-    def invoke(mode: str, number: int) -> int:
+    def invoke(mode: str, number: int, *args: str) -> int:
         return subprocess.run(
             [
                 sys.executable,
@@ -102,6 +102,7 @@ def test_partition_reports(tmp_path: Path) -> None:
                 tmp_path,
                 "-q",
                 suite,
+                *args,
             ],
             cwd=tmp_path,
             env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
@@ -132,8 +133,18 @@ def test_partition_reports(tmp_path: Path) -> None:
         _merge(tmp_path)
     second.write_bytes(original)
 
+    # Neither an empty selection nor a partially imported suite defines a plan.
+    assert invoke("collect", 2, "-k", "absent") == pytest.ExitCode.USAGE_ERROR
+    with pytest.raises(FileNotFoundError, match=r"plan\.json"):
+        _merge(tmp_path)
+    broken = tmp_path / "test_broken.py"
+    broken.write_text("raise ImportError('missing dependency')\n")
+    assert invoke("collect", 2, str(broken)) == pytest.ExitCode.INTERRUPTED
+    with pytest.raises(FileNotFoundError, match=r"plan\.json"):
+        _merge(tmp_path)
+    assert json.loads((tmp_path / "durations.json").read_text()) == timings
+
     # The same IDs and assignments still require fresh execution after collection.
-    (tmp_path / "durations.json").unlink()
     assert invoke("collect", 2) == 0
     with pytest.raises(ValueError, match="different plan"):
         _merge(tmp_path)

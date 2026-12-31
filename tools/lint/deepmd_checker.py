@@ -55,6 +55,7 @@ class DPChecker(BaseChecker):
             "linspace",
             "ones",
             "rand",
+            "randn",
             "range",
             "tensor",
             "zeros",

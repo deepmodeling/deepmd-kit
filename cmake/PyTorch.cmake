@@ -85,7 +85,25 @@ endif()
 # TorchConfig caches library paths independently of Torch_DIR and can probe GPU
 # architectures even for host-only builds. Keep explicit cache entries and limit
 # automatic results to the current configuration.
-get_cmake_property(_cache_before_torch CACHE_VARIABLES)
+set(_torch_search)
+foreach(
+  _entry IN
+  ITEMS Torch_DIR
+        Caffe2_DIR
+        TORCH_LIBRARY
+        c10_LIBRARY
+        C10_CUDA_LIBRARY
+        CAFFE2_NVRTC_LIBRARY
+        kineto_LIBRARY
+        CUDA_NVRTC_LIB
+        CUDA_GPU_DETECT_OUTPUT
+        CMAKE_CUDA_ARCHITECTURES)
+  # A failed search can leave an empty or NOTFOUND cache entry.
+  if(NOT DEFINED CACHE{${_entry}} OR "$CACHE{${_entry}}" MATCHES
+                                     "^$|(^|-)NOTFOUND$")
+    list(APPEND _torch_search "${_entry}")
+  endif()
+endforeach()
 if(Torch_DIR)
   find_package(Torch REQUIRED CONFIG PATHS "${Torch_DIR}" NO_DEFAULT_PATH)
 elseif(Torch_ROOT)
@@ -93,6 +111,13 @@ elseif(Torch_ROOT)
 else()
   find_package(Torch REQUIRED CONFIG)
 endif()
+foreach(_entry IN LISTS _torch_search)
+  if(DEFINED CACHE{${_entry}})
+    set(${_entry} "${${_entry}}")
+    unset(${_entry} CACHE)
+  endif()
+endforeach()
+unset(_torch_search)
 if(NOT Torch_VERSION MATCHES "^2[.](13|14)[.][0-9]+([+].*)?$")
   message(
     FATAL_ERROR
@@ -111,24 +136,6 @@ endif()
 if(CMAKE_CUDA_COMPILER_LOADED AND NOT USE_CUDA_TOOLKIT)
   _deepmd_record_cuda_compiler()
 endif()
-foreach(
-  _entry IN
-  ITEMS Torch_DIR
-        Caffe2_DIR
-        TORCH_LIBRARY
-        c10_LIBRARY
-        C10_CUDA_LIBRARY
-        CAFFE2_NVRTC_LIBRARY
-        kineto_LIBRARY
-        CUDA_NVRTC_LIB
-        CUDA_GPU_DETECT_OUTPUT
-        CMAKE_CUDA_ARCHITECTURES)
-  if(DEFINED CACHE{${_entry}} AND NOT _entry IN_LIST _cache_before_torch)
-    set(${_entry} "${${_entry}}")
-    unset(${_entry} CACHE)
-  endif()
-endforeach()
-unset(_cache_before_torch)
 
 # MSVC requires C++20 for the designated initializers and bit-field defaults in
 # the PyTorch 2.13 headers. ATen 2.14 requires C++20 on every platform.

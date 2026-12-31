@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Exercise the pytest report and SIGTERM retry scripts together."""
+"""Check host reports and SIGTERM retries through the CI entry point."""
 
 import os
 import shutil
-import signal
 import subprocess
 import sys
 from pathlib import (
@@ -21,20 +20,22 @@ INSTALL = REPO_ROOT / "tools/ci"
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires GNU/Linux shell tools")
 @pytest.mark.parametrize(
-    ("retry", "statuses", "returncode"),
+    ("suite", "statuses", "returncode"),
     [
-        (False, "SIGTERM", -signal.SIGTERM),
-        (True, "17", 17),
-        (True, "SIGTERM,0", 0),
-        (True, "SIGTERM,SIGTERM,SIGTERM", 143),
+        ("ipi", "SIGTERM", 143),
+        ("lammps", "17", 17),
+        ("lammps", "SIGTERM,0", 0),
+        ("lammps", "SIGTERM,SIGTERM,SIGTERM", 143),
+        ("kokkos", "skipped", 1),
     ],
 )
 def test_pytest_reports_preserve_exit_status(
-    tmp_path: Path, retry: bool, statuses: str, returncode: int
+    tmp_path: Path, suite: str, statuses: str, returncode: int
 ) -> None:
     install = tmp_path / "tools/ci"
     install.mkdir(parents=True)
     helper = shutil.copy2(INSTALL / "pytest_with_junit.sh", install)
+    shutil.copy2(INSTALL / "check_reports.py", install)
     command = tmp_path / "pytest.py"
     command.write_text(
         "import os, signal, sys\n"
@@ -45,15 +46,16 @@ def test_pytest_reports_preserve_exit_status(
         "with calls.open('a') as stream: stream.write('pytest\\n')\n"
         "index = len(calls.read_text().splitlines()) - 1\n"
         "status = os.environ['STATUSES'].split(',')[index]\n"
+        "report.write_text('<testsuite>')\n"
         "if status == 'SIGTERM': os.kill(os.getpid(), signal.SIGTERM)\n"
-        "report.touch(exist_ok=False)\n"
+        "extra = '<testcase><skipped/></testcase>' if status == 'skipped' else ''\n"
+        "report.write_text(f'<testsuite><testcase/>{extra}</testsuite>')\n"
+        "if status == 'skipped': sys.exit(0)\n"
         "sys.exit(int(status))\n"
     )
-    args = [helper, "lammps", sys.executable, command, "-k", "one or two"]
-    if retry:
-        # Skip the retry delay while exercising the real signal handling.
-        (tmp_path / "sleep").symlink_to(shutil.which("true"))
-        args = [INSTALL / "retry_on_sigterm.sh", "3", *args]
+    args = [helper, suite, sys.executable, command, "-k", "one or two"]
+    # Skip the retry delay while exercising the real signal handling.
+    (tmp_path / "sleep").symlink_to(shutil.which("true"))
     result = subprocess.run(
         args,
         cwd=tmp_path,
@@ -70,8 +72,8 @@ def test_pytest_reports_preserve_exit_status(
     attempts = len(statuses.split(","))
     assert (tmp_path / "calls").read_text().splitlines() == ["pytest"] * attempts
     reports = tmp_path / "build/reports"
-    assert len(list(reports.glob("run.*"))) == attempts
-    # Only processes that finish can write their reports.
-    assert len(list(reports.glob("run.*/lammps.xml"))) == sum(
-        status != "SIGTERM" for status in statuses.split(",")
-    )
+    (run,) = reports.glob("run.*")
+    assert (run / f"{suite}.xml").exists() == (returncode == 0)
+    assert len(list(run.glob(f"{suite}.attempt-*.xml"))) == attempts - (returncode == 0)
+    if statuses == "skipped":
+        assert "required case skipped" in result.stderr

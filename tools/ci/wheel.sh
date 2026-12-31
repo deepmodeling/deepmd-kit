@@ -32,17 +32,19 @@ if [[ $mode == shard ]]; then
 	wheel_manifest | diff -u "$wheelhouse/SHA256SUMS" -
 fi
 
-extras=test,mpi
+extras=test
 settings=()
 torch=(--group pin_pytorch)
 if [[ $DEVICE == cuda ]]; then
 	if [[ $mode == shard ]]; then
 		toolkit=$(cat "$wheelhouse/cuda-version.txt")
-	else
+	elif [[ $mode == compile ]]; then
 		toolkit=$("$ci/cuda_version.sh")
+	else
+		toolkit=${CUDA_VERSION:?Set CUDA_VERSION to the installed toolkit version}
 	fi
 	torch+=(--torch-backend "cu${toolkit/./}")
-	extras+=",cu${toolkit%%.*},nvalchemi"
+	extras+=",cu${toolkit%%.*}"
 else
 	torch+=(--torch-backend cpu)
 fi
@@ -62,6 +64,8 @@ else
 				-Ccmake.define.DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON
 			)
 		else
+			# Exercise the native build from the same archive as the NumPy install.
+			settings+=("$root"/dist/*.tar.gz)
 			extras+=,dpa-adapt
 		fi
 		;;
@@ -73,31 +77,32 @@ else
 			"-Ccmake.define.Python_EXECUTABLE=$(command -v python)"
 			-Ccmake.define.BUILD_CPP_IF=ON
 			-Ccmake.define.DEEPMD_INSTALL_SDK=ON
-			-Cinstall.components=python
 		)
 		if [[ $DEVICE == cpu && ${CXXFLAGS:-} != *-fsanitize=leak* ]]; then
-			settings+=(-Ccmake.define.DEEPMD_ENABLE_COVERAGE=ON)
+			settings+=(-Ccmake.define.DEEPMD_ENABLE_COVERAGE=ON -Ccmake.define.PACKAGE_C=ON)
 		fi
 		;;
 	compile)
 		export DP_ENABLE_PYTORCH=0 DP_VARIANT=cpu
-		extras="test,cu${toolkit%%.*}"
 		;;
 	*)
 		echo "Unknown wheel mode: $mode" >&2
 		exit 2
 		;;
 	esac
-	"$ci/uv_with_retry.sh" pip install mpich "${torch[@]}"
-	PYTORCH_ROOT=$(python -c 'import torch; print(torch.__path__[0])')
-	export PYTORCH_ROOT
-	if [[ $DEVICE == cuda && $mode != compile ]]; then
-		nvcc --version
-		TORCH_CUDA_ARCH_LIST=$(cuda_architecture)
-		export TORCH_CUDA_ARCH_LIST CUDAARCHS="${TORCH_CUDA_ARCH_LIST/./}"
-		mkdir -p "$wheelhouse"
-		echo "$TORCH_CUDA_ARCH_LIST" >"$wheelhouse/architecture.txt"
-		echo "$toolkit" >"$wheelhouse/cuda-version.txt"
+	if [[ $mode != compile ]]; then
+		extras+=,mpi
+		"$ci/uv_with_retry.sh" pip install mpich "${torch[@]}"
+		PYTORCH_ROOT=$(python -c 'import torch; print(torch.__path__[0])')
+		export PYTORCH_ROOT
+		if [[ $DEVICE == cuda ]]; then
+			extras+=,nvalchemi
+			TORCH_CUDA_ARCH_LIST=$(cuda_architecture)
+			export TORCH_CUDA_ARCH_LIST CUDAARCHS="${TORCH_CUDA_ARCH_LIST/./}"
+			mkdir -p "$wheelhouse"
+			echo "$TORCH_CUDA_ARCH_LIST" >"$wheelhouse/architecture.txt"
+			echo "$toolkit" >"$wheelhouse/cuda-version.txt"
+		fi
 	fi
 	"$ci/uv_with_retry.sh" build --wheel --python "$(command -v python)" -o "$wheelhouse" "${settings[@]}"
 	wheels=("$wheelhouse"/*.whl)

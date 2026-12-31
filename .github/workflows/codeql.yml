@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   analyze:
-    name: Analyze
+    name: Analyze ${{ matrix.language }}
     runs-on: ubuntu-22.04
     timeout-minutes: 360
     permissions:
@@ -38,10 +38,10 @@ jobs:
           python-version: ${{ steps.versions.outputs.PYTHON_VERSION }}
           cache: "pip"
         if: matrix.language == 'c-cpp'
-      - uses: ./.github/actions/setup-cuda-compiler
+      - uses: ./.github/actions/setup-cuda
         if: matrix.language == 'c-cpp'
         with:
-          version: ${{ steps.versions.outputs.CUDA_VERSION }}
+          compiler: ${{ steps.versions.outputs.CUDA_VERSION }}
       - name: Install CPU PyTorch
         if: matrix.language == 'c-cpp'
         run: |

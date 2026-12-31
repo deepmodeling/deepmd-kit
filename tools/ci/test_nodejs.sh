@@ -5,8 +5,9 @@ set -euo pipefail
 
 root=$(realpath "$(dirname "$0")/../..")
 sdk=$(realpath -e -- "${INSTALL_PREFIX:-$root/build/install}")
+native=$(realpath -e -- "${BUILD_TMP_DIR:-$root/build/native}")
 . "$root/tools/ci/model_dir.sh"
-models=$(test_model_directory "${BUILD_TMP_DIR:-$root/build/native}" "${DEEPMD_TEST_MODEL_DIR:-}")
+models=$(test_model_directory "$native" "${DEEPMD_TEST_MODEL_DIR:-}")
 build="$root/build/nodejs"
 report="$root/build/reports/nodejs.xml"
 headers=$(node -p 'require("node:path").resolve(process.execPath, "../../include/node")')
@@ -26,19 +27,28 @@ trap 'rm -rf "$app"' EXIT
 export npm_package_config_node_gyp_nodedir="${headers%/include/node}"
 pkg="$build/integrations/nodejs"
 python "$pkg/package/prepublish.py" 4.0.0
+# CMake accepts unknown install components. Stage the package in an empty
+# directory so an earlier archive cannot satisfy the release installer.
+DESTDIR="$app" cmake --install "$native" --component package_c
+if [[ ! -f $app$native/libdeepmd_c/lib/libdeepmd_c.so ]]; then
+	echo "Missing C package. Configure $native with -DPACKAGE_C=ON." >&2
+	exit 1
+fi
+tar -czf "$app/libdeepmd_c.tar.gz" --exclude=.deepmd-package -C "$app$native" libdeepmd_c
+cat >"$app/curl" <<'SH'
+#!/bin/bash
+set -eu
+test "$*" = "-fL https://github.com/deepmodeling/deepmd-kit/releases/download/v4.0.0/libdeepmd_c.tar.gz -o libdeepmd_c.tar.gz"
+cp "$(dirname "$0")/libdeepmd_c.tar.gz" libdeepmd_c.tar.gz
+SH
+chmod +x "$app/curl"
 for variant in package release; do
 	mkdir "$app/$variant"
 	cd "$app/$variant"
 	echo '{"private":true}' >package.json
 	module="$PWD/node_modules/deepmd-kit"
-	if [[ $variant == package ]]; then
-		npm install --offline --prefix . --install-links "$pkg/package"
-	else
-		# Use the matching local SDK in place of the release download.
-		npm install --offline --prefix . --install-links --ignore-scripts "$pkg/release"
-		mkdir "$module/libdeepmd_c"
-		cp -a "$sdk/include" "$sdk/lib" "$module/libdeepmd_c/"
-		(cd "$module" && npm exec --offline -c 'node-gyp rebuild')
+	PATH="$app:$PATH" npm install --offline --prefix . --install-links "$pkg/$variant"
+	if [[ $variant == release ]]; then
 		mv "$module" "$app/relocated"
 		module="$app/relocated"
 		ldd "$module/build/Release/deepmd-kit.node" | grep -F "libdeepmd_c.so => $module/"

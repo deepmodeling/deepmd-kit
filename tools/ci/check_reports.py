@@ -9,36 +9,44 @@ from pathlib import (
     Path,
 )
 
+_CUDA_CASES = {
+    "runUnitTests_lib": {"TestEnvMatA.prod_gpu"},
+    "runUnitTests_c": {"C/TestInferDpa4cCanonical/Potential.output_layouts_and_replay"},
+    "runUnitTests_cc": {
+        "CXX/TestInferDpa4cCanonical/Potential.output_layouts_and_replay",
+        "GraphReplay.ProducerRecapturesChangedOutputs",
+    },
+}
+
 
 def _check_native(path: Path, device: str, programs: set[str]) -> None:
     """Verify the test processes and their individual GoogleTest results."""
-    executables = ("runUnitTests_lib", "runUnitTests_c", "runUnitTests_cc")
-    missing = {*executables, "test_ipi_sockets"} - programs
+    missing = {*_CUDA_CASES, "test_ipi_sockets"} - programs
     if missing:
         raise ValueError(f"{path}: missing native programs {sorted(missing)}")
 
-    for name in executables:
+    for name, required in _CUDA_CASES.items():
         report = path.with_name(f"{name}.json")
         data = json.loads(report.read_bytes())
         if data["failures"] or data["errors"]:
             raise ValueError(f"{report}: GoogleTest reported failures or errors")
-        passed = {
-            f"{suite['name']}.{case['name']}"
-            for suite in data["testsuites"]
-            for case in suite["testsuite"]
-            if case["status"] == "RUN" and case["result"] == "COMPLETED"
-        }
+        if data.get("disabled"):
+            raise ValueError(f"{report}: disabled GoogleTest cases")
+        # CPU API binaries also register tests requiring a CUDA model.
+        allow_skip = device == "cpu" and name != "runUnitTests_lib"
+        passed = set()
+        for suite in data["testsuites"]:
+            for case in suite["testsuite"]:
+                test = f"{suite['name']}.{case['name']}"
+                status, result = case["status"], case["result"]
+                if status == "RUN" and result == "COMPLETED":
+                    passed.add(test)
+                elif not (allow_skip and status == "RUN" and result == "SKIPPED"):
+                    raise ValueError(f"{report}: {test} was {status}/{result}")
         if not passed:
             raise ValueError(f"{report}: no GoogleTest cases passed")
-        if device == "cuda" and name != "runUnitTests_lib":
-            api = "C" if name == "runUnitTests_c" else "CXX"
-            required = {
-                f"{api}/TestInferDpa4cCanonical/Potential.output_layouts_and_replay"
-            }
-            if api == "CXX":
-                required.add("GraphReplay.ProducerRecapturesChangedOutputs")
-            if missing := required - passed:
-                raise ValueError(f"{report}: missing CUDA cases {sorted(missing)}")
+        if device == "cuda" and (missing := required - passed):
+            raise ValueError(f"{report}: missing CUDA cases {sorted(missing)}")
         sys.stdout.write(f"{report}: {len(passed)} passed of {data['tests']} cases\n")
 
 

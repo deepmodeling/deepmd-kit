@@ -1,4 +1,4 @@
-name: Build C library
+name: C package
 
 on:
   workflow_call:
@@ -9,7 +9,7 @@ on:
 
 jobs:
   build_c:
-    name: Build C library
+    name: Package and run with CPU LibTorch
     outputs:
       artifact_id: ${{ steps.archive.outputs.artifact-id }}
     runs-on: ubuntu-22.04
@@ -44,10 +44,10 @@ jobs:
         run: |
           libtorch_url=$(tar -xOf build/release/libdeepmd_c.tar.gz libdeepmd_c/libtorch.url)
           {
-            echo "Model inference requires a separately installed PyTorch runtime."
-            echo "Download matching libtorch from ${libtorch_url}"
-            echo "Or run ./download_libtorch.sh after extracting libdeepmd_c.tar.gz."
-            echo "Use the exact PyTorch build version and a compatible CUDA variant."
+            echo "This archive runs CPU .pt2 models in a single process."
+            echo "After extraction, run ./download_libtorch.sh to install ${libtorch_url}."
+            echo "Source ./libtorch_env.sh in each client shell."
+            echo "For CUDA or MPI inference, build the SDK from source."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Test the archived C library with the supplied runtime installer
         run: ./tools/release/docker_package_c.sh test
@@ -61,7 +61,7 @@ jobs:
           if-no-files-found: error
 
   test_c:
-    name: Test building from C library
+    name: Build external clients
     needs: [build_c]
     runs-on: ubuntu-22.04
     steps:

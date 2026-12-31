@@ -126,6 +126,7 @@ class _Partition:
         self.group = group
         self.collect = collect
         self.plan_path = self.directory / "plan.json"
+        self.groups: list[list[str]] = []
         if not collect:
             self.plan_bytes = self.plan_path.read_bytes()
             self.plan_digest = hashlib.sha256(self.plan_bytes).hexdigest()
@@ -152,19 +153,7 @@ class _Partition:
             groups = _split_items(items, timings, self.group)
             if not groups:
                 raise pytest.UsageError("no tests selected for the CI plan")
-            self.plan_path.write_text(
-                json.dumps(
-                    {
-                        "collection": uuid4().hex,
-                        "commit": os.environ.get("GITHUB_SHA"),
-                        "wheel": os.environ.get("CI_WHEEL_ID"),
-                        "groups": [
-                            [item.nodeid for item in group.items] for group in groups
-                        ],
-                        "skipped_modules": self.skipped_modules,
-                    }
-                )
-            )
+            self.groups = [[item.nodeid for item in group.items] for group in groups]
             return
 
         data = json.loads(self.plan_bytes)
@@ -223,20 +212,40 @@ class _Partition:
         elif report.when == "call" and report.passed:
             self.passed.add(report.nodeid)
 
-    @pytest.hookimpl(trylast=True)
-    def pytest_sessionfinish(self, session: pytest.Session) -> None:
+    def run(self, args: list[str]) -> int:
+        """Invalidate the previous result before pytest and publish its final status."""
         if self.collect:
-            return
-        if session.exitstatus == pytest.ExitCode.OK and not self.passed:
-            session.exitstatus = pytest.ExitCode.NO_TESTS_COLLECTED
+            self.plan_path.unlink(missing_ok=True)
+            status = pytest.main([*args, "--collect-only"], plugins=[self])
+            # Collection hooks can see a partial set of items after an import error.
+            if status != pytest.ExitCode.OK:
+                return status
+            if not self.groups:
+                return pytest.ExitCode.NO_TESTS_COLLECTED
+            plan = {
+                "collection": uuid4().hex,
+                "commit": os.environ.get("GITHUB_SHA"),
+                "wheel": os.environ.get("CI_WHEEL_ID"),
+                "groups": self.groups,
+                "skipped_modules": self.skipped_modules,
+            }
+            self.plan_path.write_text(json.dumps(plan))
+            return status
+
+        path = self.directory / f"shard-{self.group}.json"
+        path.unlink(missing_ok=True)
+        status = pytest.main(args, plugins=[self])
+        if status == pytest.ExitCode.OK and not self.passed:
+            status = pytest.ExitCode.NO_TESTS_COLLECTED
         report = {
-            "exitstatus": int(session.exitstatus),
+            "exitstatus": int(status),
             "plan": self.plan_digest,
             "skipped": self.skips,
             "passed": sorted(self.passed),
             "durations": self.durations,
         }
-        (self.directory / f"shard-{self.group}.json").write_text(json.dumps(report))
+        path.write_text(json.dumps(report))
+        return status
 
 
 def _merge(directory: Path) -> None:
@@ -270,6 +279,8 @@ def _merge(directory: Path) -> None:
         f"{data['commit'] or 'local'}: {len(durations)} tests, "
         f"{len(data['skipped_modules'])} skipped modules\n"
     )
+    for module, reason in data["skipped_modules"].items():
+        sys.stdout.write(f"- {module}: {reason}\n")
     if data["wheel"]:
         sys.stdout.write(f"Wheel and dependency manifest: {data['wheel']}\n")
     (directory / "durations.json").write_text(json.dumps(durations))
@@ -292,6 +303,4 @@ if __name__ == "__main__":
         plugin = _Partition(
             args.directory.resolve(), args.number, collect=args.mode == "collect"
         )
-        if plugin.collect:
-            args.pytest_args.append("--collect-only")
-        raise SystemExit(pytest.main(args.pytest_args, plugins=[plugin]))
+        raise SystemExit(plugin.run(args.pytest_args))

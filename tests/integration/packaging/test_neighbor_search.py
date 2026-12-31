@@ -30,10 +30,17 @@ def test_periodic_neighbor_search() -> None:
     width = 21
     axis = torch.arange(width, dtype=torch.float64, device=DEVICE)
     coords = torch.cartesian_prod(axis, axis, axis).repeat(2, 1, 1)
-    cell = (torch.eye(3, dtype=coords.dtype, device=DEVICE) * width).repeat(2, 1, 1)
+    basis = torch.eye(3, dtype=coords.dtype, device=DEVICE)
+    cell = (basis * width).repeat(2, 1, 1)
     types = torch.zeros(coords.shape[:2], dtype=torch.long, device=DEVICE)
     search = make_neighbor_list("auto", coords.device)
     assert isinstance(search, AdaptiveNeighborList), search
+    # The origin has six unit displacements. Its three negative neighbors
+    # are owned by sites on the opposite faces of the periodic box.
+    directions = torch.cat((basis, -basis))
+    strides = torch.tensor([width**2, width, 1], device=DEVICE)
+    owners, order = torch.cat((strides, (width - 1) * strides)).sort()
+    nloc = coords.shape[1]
     for frames, expected in ((1, VesinNeighborList), (2, NvNeighborList)):
         active = search.resolve(coords[:frames], types[:frames])
         assert isinstance(active, expected), (frames, active)
@@ -51,6 +58,14 @@ def test_periodic_neighbor_search() -> None:
         )
         # Each site of the simple cubic lattice has six images in this shell.
         assert graph.edge_vec.device == coords.device
-        centers = graph.edge_index[1, graph.edge_mask]
-        counts = torch.bincount(centers, minlength=frames * coords.shape[1])
+        neighbors, centers = graph.edge_index[:, graph.edge_mask]
+        counts = torch.bincount(centers, minlength=frames * nloc)
         assert torch.all(counts == 6)
+        assert torch.equal(neighbors // nloc, centers // nloc)
+
+        vectors = graph.edge_vec[graph.edge_mask]
+        for frame in range(frames):
+            corner = centers == frame * nloc
+            ids, indices = neighbors[corner].sort()
+            assert torch.equal(ids, owners + frame * nloc)
+            torch.testing.assert_close(vectors[corner][indices], directions[order])

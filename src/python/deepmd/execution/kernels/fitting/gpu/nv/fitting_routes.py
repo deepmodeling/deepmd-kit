@@ -508,7 +508,11 @@ class _BlockBench(_RouteBench):
         self.spin = None
         if workload.spin:
             moments = torch.randn(
-                workload.largest, 3, device=device, generator=self.generator
+                workload.largest,
+                3,
+                dtype=torch.float32,
+                device=device,
+                generator=self.generator,
             )
             self.spin = moments / torch.linalg.vector_norm(
                 moments, dim=-1, keepdim=True

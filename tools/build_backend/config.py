@@ -165,7 +165,7 @@ def resolve_torch(root: Path | None) -> Version | None:
             "__version__"
         ]
     release = Version(version)
-    if not Requirement(default).specifier.contains(release, prereleases=True):
+    if not Requirement(default).specifier.contains(release, prereleases=False):
         raise RuntimeError(f"Expected {default}, found torch {version}.")
     return release
 
@@ -230,6 +230,20 @@ def _cmake_overrides(
 ) -> tuple[dict[str, str], bool | None]:
     """Resolve frontend definitions and ordered -D arguments as passed to CMake."""
     effective = SettingsReader(read_pyproject(), settings, state=state).settings
+    # Even a compiler-free wheel needs the generated deepmd.lib metadata.
+    install = effective.install
+    if not effective.wheel.cmake or (
+        (install.components or install.targets) and "python" not in install.components
+    ):
+        raise ValueError(
+            "DeePMD-kit requires wheel.cmake=true and the python install component. "
+            "Use DP_ENABLE_PYTORCH=0 to disable the native PyTorch operators."
+        )
+    if Path(effective.wheel.install_dir) != Path("."):
+        raise ValueError(
+            "CMake installs deepmd/lib relative to the wheel root. "
+            "Remove the wheel.install-dir override."
+        )
     env = os.environ.copy()
     set_environment_from_settings(env, effective)
     args = get_cmake_args_from_settings(effective, env)
@@ -300,6 +314,11 @@ def resolve_build_config(
                 UserWarning,
                 stacklevel=2,
             )
+        # A reused build directory must not supply a higher-priority package
+        # selector from a different wheel. Direct CMake builds retain their cache.
+        for name in ("Torch_DIR", "Torch_ROOT"):
+            if name not in overrides:
+                defaults[name] = ""
         pt_root = find_torch(overrides)
         torch_version = resolve_torch(pt_root)
     elif platlib is None and not _cmake_enabled(build_cpp):

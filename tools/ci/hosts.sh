@@ -88,7 +88,7 @@ if [[ $DEVICE == cpu ]]; then
 	export COVERAGE_FILE="$root/build/reports/.coverage.hosts"
 	coverage=(--cov=deepmd --cov-append --cov-config="$root/pyproject.toml" --cov-report=)
 fi
-"$ci/retry_on_sigterm.sh" 3 "$ci/pytest_with_junit.sh" lammps \
+"$ci/pytest_with_junit.sh" lammps \
 	"$python" -m pytest -rs "${coverage[@]}" -m "$markers" "$root/tests/integration/lammps"
 "$ci/pytest_with_junit.sh" ipi "$python" -m pytest -rs "${coverage[@]}" "$root/tests/integration/ipi"
 if [[ $DEVICE == cuda ]]; then

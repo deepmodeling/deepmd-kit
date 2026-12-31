@@ -50,6 +50,10 @@ def build_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "SKBUILD_CMAKE_ARGS",
         "SKBUILD_CMAKE_DEFINE",
         "SKBUILD_WHEEL_PLATLIB",
+        "SKBUILD_WHEEL_CMAKE",
+        "SKBUILD_INSTALL_COMPONENTS",
+        "SKBUILD_INSTALL_TARGETS",
+        "SKBUILD_WHEEL_INSTALL_DIR",
         "DP_VARIANT",
         "DP_ENABLE_IPI",
         "DP_LAMMPS_VERSION",
@@ -170,7 +174,7 @@ def test_supported_releases() -> None:
     assert project["tool"]["deepmd_build_backend"]["torch"] == _TORCH_REQUIREMENT
 
 
-@pytest.mark.parametrize("version", ["2.12.1", "2.15.0"])
+@pytest.mark.parametrize("version", ["2.12.1", "2.14.0rc1", "2.15.0"])
 def test_unsupported_torch_build(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
 ) -> None:
@@ -255,6 +259,11 @@ def test_python_only_build(
     monkeypatch.setenv("DP_ENABLE_PYTORCH", "0")
     monkeypatch.setenv("PYTORCH_ROOT", str(tmp_path / "missing"))
     monkeypatch.setenv("PYTORCH_VERSION", "2.15.0")
+    for settings in ({"wheel.cmake": "false"}, {"install.components": "sdk"}):
+        with pytest.raises(ValueError, match="python install component"):
+            backend.get_requires_for_build_wheel(settings)
+    with pytest.raises(ValueError, match=r"wheel\.install-dir"):
+        backend.get_requires_for_build_editable({"wheel.install-dir": "deepmd"})
     for requires in (
         backend.get_requires_for_build_wheel(),
         backend.get_requires_for_build_editable(),
@@ -398,8 +407,17 @@ def test_explicit_torch_root_and_version(
     directory.mkdir(parents=True)
     for name, path in (("Torch_DIR", directory), ("Torch_ROOT", package)):
         build = config.resolve_build_config({f"cmake.define.{name}": str(path)})
+        assert build.settings[f"cmake.define.{name}"] == str(path)
         assert build.settings["cmake.define.DEEPMD_TORCH_VERSION"] == "2.13.2"
         assert build.runtime_requires == ("torch==2.13.2.*", *_vesin_requirements())
+
+    # Reusing the build directory must clear higher-priority selectors from
+    # the preceding build when only the environment supplies a package.
+    settings = config.resolve_build_config().settings
+    assert (
+        settings["cmake.define.Torch_DIR"] == settings["cmake.define.Torch_ROOT"] == ""
+    )
+    assert settings["cmake.define.PYTORCH_ROOT"] == str(selected)
 
     # pip isolates imports while retaining the target interpreter's platlib.
     monkeypatch.delenv("PYTORCH_ROOT")

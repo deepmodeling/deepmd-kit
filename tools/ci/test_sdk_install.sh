@@ -43,10 +43,21 @@ cmake --install "$build" --prefix "$sdk"
 cmake --build "$build" --target uninstall
 sha256sum --check --quiet "$work/original"
 
+# Partial SDK components must fail before any client file is installed.
+for file in "$sdk/lib/libdeepmd_ipi.so" "$sdk/lib/cmake/DeePMD/DeePMDConfig.cmake"; do
+	mv "$file" "$work/missing"
+	if cmake --install "$build" --prefix "$sdk" >"$work/conflict.log" 2>&1; then
+		exit 1
+	fi
+	grep -q "Incomplete" "$work/conflict.log"
+	mv "$work/missing" "$file"
+done
+sha256sum --check --quiet "$work/original"
+
 # Validate both files and their parent directories before installing a client.
 other="$work/standalone"
-mkdir -p "$other/lib/cmake/DeePMD"
-for conflict in "$other/lib/cmake/DeePMD/DeePMDTargets.cmake" "$other/bin"; do
+mkdir -p "$other/lib/cmake/DeePMD" "$other/share/licenses/DeePMD"
+for conflict in "$other/lib/cmake/DeePMD/DeePMDTargets.cmake" "$other/share/licenses/DeePMD/LICENSE" "$other/bin"; do
 	echo user >"$conflict"
 	if cmake --install "$build" --prefix "$other" >"$work/conflict.log" 2>&1; then
 		exit 1
@@ -61,6 +72,15 @@ ln -s "$other" "$work/alias"
 cmake --install "$build" --prefix "$work/alias"
 test -f "$other/bin/dp_ipi"
 test -f "$other/lib/libdeepmd_ipi.so"
+for license in LICENSE json.LICENSE; do
+	cmp "$sdk/share/licenses/DeePMD/$license" "$other/share/licenses/DeePMD/$license"
+done
+cmake --install "$build" --prefix "$sdk"
+cmake --install "$build" --prefix "$other"
+if cmake --install "$build" --prefix "$work/second" >"$work/conflict.log" 2>&1; then
+	exit 1
+fi
+test -z "$(find "$work/second" ! -type d)"
 ln -sfn "$sdk" "$work/alias"
 mv "$other" "$work/saved"
 ln -s "$sdk" "$other"

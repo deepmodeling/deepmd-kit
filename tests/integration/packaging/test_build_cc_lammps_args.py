@@ -15,11 +15,12 @@ from ...cases.paths import (
     REPO_ROOT,
 )
 
-
-@pytest.mark.skipif(
-    sys.platform != "linux" or not shutil.which("cmake"),
-    reason="Requires GNU/Linux and CMake",
+pytestmark = pytest.mark.skipif(
+    sys.platform not in {"linux", "darwin"} or not shutil.which("cmake"),
+    reason="Requires Linux or macOS and CMake",
 )
+
+
 def test_source_build_selection(tmp_path: Path) -> None:
     source = tmp_path / "project"
     scripts = REPO_ROOT / "tools" / "build"
@@ -89,3 +90,27 @@ def test_source_build_selection(tmp_path: Path) -> None:
     assert package["ENABLE_PYTORCH"] == "0"
     assert not package.get("LAMMPS_VERSION")
     assert not package.get("LAMMPS_SOURCE_ROOT")
+
+
+def test_torch_package_after_failed_lookup(tmp_path: Path) -> None:
+    """A failed configuration must not pin the next automatic Torch lookup."""
+    (tmp_path / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\nproject(selection NONE)\n"
+        f'include("{REPO_ROOT}/cmake/PyTorch.cmake")\n'
+        'file(WRITE "${CMAKE_BINARY_DIR}/linked" "${PyTorch_LIBRARY_PATH}")\n'
+    )
+    build = tmp_path / "build"
+    configure = ["cmake", "-S", tmp_path, "-B", build]
+    with pytest.raises(subprocess.CalledProcessError):
+        subprocess.run([*configure, f"-DPYTORCH_ROOT={tmp_path}/missing"], check=True)
+
+    for name in ("first", "second"):
+        root = tmp_path.resolve() / name
+        config = root / "share/cmake/Torch"
+        config.mkdir(parents=True)
+        (config / "TorchConfig.cmake").write_text(
+            "set(Torch_VERSION 2.13.1)\nadd_library(torch SHARED IMPORTED)\n"
+            f'set_property(TARGET torch PROPERTY IMPORTED_LOCATION "{root}/lib/torch")\n'
+        )
+        subprocess.run([*configure, f"-DPYTORCH_ROOT={root}"], check=True)
+        assert Path((build / "linked").read_text()) == root / "lib"

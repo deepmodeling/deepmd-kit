@@ -8,3 +8,7 @@ RUN . /tmp/versions.env \
     && /opt/uv/bin/pip install --no-cache-dir "uv==$UV_VERSION" \
     && ln -s /opt/uv/bin/uv /usr/local/bin/uv \
     && ln -s /opt/uv/bin/uvx /usr/local/bin/uvx
+
+ENV DEEPMD_DEV=/home/vscode/.local/share/deepmd
+ENV VIRTUAL_ENV=${DEEPMD_DEV}/venv UV_TORCH_BACKEND=cpu
+ENV PATH=${VIRTUAL_ENV}/bin:${PATH}

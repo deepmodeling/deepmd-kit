@@ -7,9 +7,6 @@
   "features": {
     "ghcr.io/devcontainers/features/github-cli:1": {}
   },
-  "postCreateCommand": ".devcontainer/setup.sh && .venv/bin/prek install --install-hooks",
-  "remoteEnv": {
-    "PATH": "${containerWorkspaceFolder}/.venv/bin:${containerEnv:PATH}",
-    "UV_TORCH_BACKEND": "cpu"
-  }
+  "remoteUser": "vscode",
+  "postCreateCommand": ".devcontainer/setup.sh && prek install --install-hooks"
 }

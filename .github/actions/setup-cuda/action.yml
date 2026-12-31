@@ -1,23 +1,39 @@
-name: Set up the CUDA test toolchain
-description: Install the toolkit selected for the runner GPU and driver.
+name: Set up CUDA
+description: Install the CUDA compiler for CPU builds or the full toolkit for GPU tests.
+inputs:
+  compiler:
+    description: Compiler-only version for Ubuntu 22.04. Leave empty to select a toolkit for the runner GPU.
+    default: ""
 runs:
   using: composite
   steps:
-    - uses: lukka/get-cmake@latest
-      with:
-        useLocalCache: true
-        useCloudCache: false
-    - name: Install the CUDA toolkit
+    - name: Install CUDA
       shell: bash
+      env:
+        DEBIAN_FRONTEND: noninteractive
+        COMPILER: ${{ inputs.compiler }}
       run: |
-        sudo apt-get install -y wget unzip
-        os_name="ubuntu$(lsb_release -rs | tr -d '.')"
-        wget "https://developer.download.nvidia.com/compute/cuda/repos/${os_name}/x86_64/cuda-keyring_1.1-1_all.deb"
-        sudo dpkg -i cuda-keyring_1.1-1_all.deb
+        if [[ -n $COMPILER ]]; then
+          os_name=ubuntu2204
+          toolkit=$COMPILER
+          version=${toolkit/./-}
+          packages=("cuda-cudart-dev-$version" "cuda-nvcc-$version" "cuda-cccl-$version")
+        else
+          sudo apt-get install -y wget unzip
+          os_name="ubuntu$(lsb_release -rs | tr -d '.')"
+          toolkit=$(tools/ci/cuda_version.sh)
+          packages=("cuda-toolkit-${toolkit/./-}" "cudnn9-cuda-${toolkit%%.*}")
+        fi
+        keyring="$RUNNER_TEMP/cuda-keyring.deb"
+        wget -O "$keyring" "https://developer.download.nvidia.com/compute/cuda/repos/${os_name}/x86_64/cuda-keyring_1.1-1_all.deb"
+        sudo dpkg -i "$keyring"
         sudo apt-get update
-        toolkit=$(tools/ci/cuda_version.sh)
+        sudo apt-get -y install "${packages[@]}"
         cuda="/usr/local/cuda-$toolkit"
-        sudo apt-get -y install "cuda-toolkit-${toolkit/./-}" "cudnn9-cuda-${toolkit%%.*}"
+        "$cuda/bin/nvcc" --version
         echo "CUDA_HOME=$cuda" >> "$GITHUB_ENV"
+        echo "CUDA_VERSION=$toolkit" >> "$GITHUB_ENV"
         echo "$cuda/bin" >> "$GITHUB_PATH"
-        echo "LD_LIBRARY_PATH=$cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+        if [[ -z $COMPILER ]]; then
+          echo "LD_LIBRARY_PATH=$cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+        fi

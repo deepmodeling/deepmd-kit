@@ -23,8 +23,8 @@ build:
           - tools/{build,build_backend,release}/**/*
           - tools/ci/wheel.sh
           - .devcontainer/**/*
-          - .github/actions/setup-cuda*/action.yml
-          - .github/workflows/{build_cc,build_wheel,ci,package_c}.yml
+          - .github/actions/setup-cuda/action.yml
+          - .github/workflows/{ci,native,package_c,python,sdk,wheels}.yml
 
 # The C SDK includes the header-only C++ client.
 C:

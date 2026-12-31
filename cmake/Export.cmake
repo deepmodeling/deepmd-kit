@@ -5,6 +5,7 @@ set(cmake_files_install_dir "lib/cmake/${PROJECT_NAME}")
 set(version_name "${PROJECT_NAME}ConfigVersion.cmake")
 set(version_file "${generated_dir}/${version_name}")
 set(config_file "${generated_dir}/${PROJECT_NAME}Config.cmake")
+set(licenses_dir "share/licenses/DeePMD")
 set(licenses "${PROJECT_SOURCE_DIR}/LICENSE"
              "${DEEPMD_CPP_SOURCE_DIR}/third_party/json.LICENSE")
 configure_package_config_file(cmake/Config.cmake.in "${config_file}"
@@ -44,17 +45,16 @@ if(DEEPMD_INSTALL_SDK)
       GENERATE
       OUTPUT "${client_check}"
       INPUT "${generated_dir}/client.cmake.in")
-    string(
-      CONFIGURE
-        [[
-      if(NOT deepmd_preserve_exports)
-        file(INSTALL DESTINATION "${CMAKE_INSTALL_PREFIX}/@cmake_files_install_dir@"
-             TYPE FILE FILES "@version_file@" "@config_file@" "@imported_targets@")
-      endif()
-    ]]
-        install_client_config
-      @ONLY)
-    install(CODE "${install_client_config}" ${DEEPMD_SDK_COMPONENT})
+    install(
+      CODE [[
+        foreach(component IN ITEMS exports licenses)
+          if(NOT deepmd_preserve_${component})
+            file(INSTALL DESTINATION "${CMAKE_INSTALL_PREFIX}/${${component}_dir}"
+                 TYPE FILE FILES ${${component}})
+          endif()
+        endforeach()
+      ]]
+      ${DEEPMD_SDK_COMPONENT})
   else()
     install(
       FILES "${version_file}" "${config_file}"
@@ -67,7 +67,7 @@ if(DEEPMD_INSTALL_SDK)
       ${DEEPMD_SDK_COMPONENT})
     install(
       FILES ${licenses}
-      DESTINATION share/licenses/DeePMD
+      DESTINATION "${licenses_dir}"
       ${DEEPMD_SDK_COMPONENT})
     install(
       DIRECTORY "${DEEPMD_PUBLIC_HEADERS_DIR}"
@@ -90,7 +90,9 @@ if(DEEPMD_INSTALL_SDK)
         deepmd_installed_path("${path}" output)
         string(APPEND contents "${output}\n")
       endforeach()
-      file(WRITE "${deepmd_manifest}" "${contents}")
+      if(sdk_files OR NOT EXISTS "${deepmd_manifest}")
+        file(WRITE "${deepmd_manifest}" "${contents}")
+      endif()
     ]]
     ${DEEPMD_SDK_COMPONENT})
   configure_file(cmake/cmake_uninstall.cmake.in cmake_uninstall.cmake @ONLY)

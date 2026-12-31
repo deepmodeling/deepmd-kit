@@ -1,11 +1,11 @@
-name: Build C++
+name: Native SDK
 
 on:
   workflow_call:
 
 jobs:
-  buildcc:
-    name: Build C++
+  build:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-22.04
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -14,22 +14,18 @@ jobs:
       CCACHE_MAXSIZE: 1G
       CCACHE_COMPRESS: "true"
       CCACHE_VERSION: "4.14"
-      DP_VARIANT: ${{ matrix.dp_variant }}
+      DP_VARIANT: ${{ matrix.variant }}
       LAMMPS_SOURCE_DIR: build/lammps
     strategy:
       matrix:
         include:
           - variant: cpu
-            dp_variant: cpu
+            name: CPU with Clang
+          # The older toolkit builds all architectures, the release toolkit builds all-major.
           - variant: cuda
-            dp_variant: cuda
-          - variant: cuda12
-            dp_variant: cuda
-            toolkit: "12.8"
+            name: CUDA 12.8
           - variant: rocm
-            dp_variant: rocm
-          - variant: clang
-            dp_variant: cpu
+            name: ROCm
     steps:
       - uses: actions/checkout@v7
       - id: versions
@@ -40,10 +36,10 @@ jobs:
       - uses: lukka/get-cmake@latest
       - run: python -m pip install uv==${{ steps.versions.outputs.UV_VERSION }}
       - run: tools/ci/uv_with_retry.sh pip install --system --group pin_pytorch --torch-backend cpu
-      - uses: ./.github/actions/setup-cuda-compiler
-        if: matrix.dp_variant == 'cuda'
+      - uses: ./.github/actions/setup-cuda
+        if: matrix.variant == 'cuda'
         with:
-          version: ${{ matrix.toolkit || steps.versions.outputs.CUDA_VERSION }}
+          compiler: "12.8"
       - run: |
           echo 'deb [arch=amd64] https://repo.radeon.com/rocm/apt/6.3/ jammy main' | sudo tee /etc/apt/sources.list.d/rocm.list \
           && printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600' | sudo tee /etc/apt/preferences.d/rocm-pin-600 \
@@ -89,7 +85,7 @@ jobs:
           ccache --zero-stats
       - name: Build and install the native SDK
         run: |
-          if [[ "${{ matrix.variant }}" == clang ]]; then
+          if [[ $DP_VARIANT == cpu ]]; then
             export CC=clang CXX=clang++
           fi
           tools/build/build_cc.sh

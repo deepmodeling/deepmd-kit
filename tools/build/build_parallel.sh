@@ -1,13 +1,13 @@
 # Source this file before configuring and building. CMake propagates the
 # exported limit to nested builds as well as the selected build tool.
-CMAKE_BUILD_PARALLEL_LEVEL=$(
-	case ${CMAKE_BUILD_PARALLEL_LEVEL:-} in
-	0* | *[!0-9]*)
-		echo "CMAKE_BUILD_PARALLEL_LEVEL must be a positive integer, got '${CMAKE_BUILD_PARALLEL_LEVEL}'." >&2
-		exit 1
-		;;
-	esac
+case ${CMAKE_BUILD_PARALLEL_LEVEL:-} in
+0* | *[!0-9]*)
+	echo "CMAKE_BUILD_PARALLEL_LEVEL must be a positive integer, got '${CMAKE_BUILD_PARALLEL_LEVEL}'." >&2
+	return 1
+	;;
+esac
 
+CMAKE_BUILD_PARALLEL_LEVEL=$(
 	# Thread limits for the test executables do not constrain the build.
 	unset OMP_NUM_THREADS OMP_THREAD_LIMIT
 	if command -v nproc >/dev/null 2>&1; then

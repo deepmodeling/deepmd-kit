@@ -1,17 +1,28 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# Validate the completed host run. Interrupted attempts remain available for diagnosis.
 set -euo pipefail
 
-# Keep every pytest process separate, including retry_on_sigterm.sh attempts.
-# exec preserves the test command's exit status and signal handling.
-if [[ $# -lt 2 ]]; then
-	echo "Usage: $0 REPORT_NAME COMMAND [ARG ...]" >&2
-	exit 2
-fi
-REPORT_NAME=$1
+ci=$(realpath "$(dirname "$0")")
+reports=$(realpath -m "$ci/../../build/reports")
+mkdir -p "$reports"
+suite=$1
 shift
-SCRIPT_PATH=$(dirname "$(realpath -s "$0")")
-REPO_ROOT=$(realpath "${SCRIPT_PATH}/../..")
-REPORT_ROOT=${REPO_ROOT}/build/reports
-mkdir -p "${REPORT_ROOT}"
-REPORT_DIR=$(mktemp -d "${REPORT_ROOT}/run.XXXXXX")
-exec "$@" --junitxml="${REPORT_DIR}/${REPORT_NAME}.xml"
+run=$(mktemp -d "$reports/run.XXXXXX")
+attempts=1
+if [[ $suite == lammps ]]; then attempts=3; fi
+
+for ((attempt = 1; attempt <= attempts; attempt++)); do
+	report="$run/$suite.attempt-$attempt.xml"
+	echo "Running $suite (attempt $attempt/$attempts), report $report"
+	if "$@" --junitxml="$report"; then
+		python "$ci/check_reports.py" --strict "$report"
+		mv "$report" "$run/$suite.xml"
+		exit 0
+	else
+		status=$?
+	fi
+	if [[ $status != 143 || $attempt == "$attempts" ]]; then exit "$status"; fi
+	echo "LAMMPS exited with status 143. Retrying in 2 seconds." >&2
+	sleep 2
+done

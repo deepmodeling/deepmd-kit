@@ -1,4 +1,4 @@
-name: Test C++
+name: Native and client tests
 
 on:
   workflow_call:
@@ -9,7 +9,7 @@ on:
 
 jobs:
   native:
-    name: Native ${{ inputs.device }} (${{ matrix.variant }})
+    name: ${{ inputs.device }} ${{ matrix.variant == 'lsan' && 'LeakSanitizer' || 'native and client tests' }}
     runs-on: ${{ fromJSON(inputs.device == 'cuda' && '["self-hosted","gpu","linux-x64"]' || (matrix.variant == 'regular' && github.repository_owner == 'deepmodeling' && '["cpu"]' || '["ubuntu-22.04"]')) }}
     timeout-minutes: 480
     strategy:
@@ -32,7 +32,9 @@ jobs:
           device: ${{ inputs.device }}
           toolkit: ${{ inputs.device == 'cuda' }}
       - uses: lukka/get-cmake@latest
-        if: inputs.device == 'cpu'
+        with:
+          useLocalCache: true
+          useCloudCache: false
       - name: Install the host compiler
         if: inputs.device == 'cpu' && matrix.variant == 'regular' && github.repository_owner == 'deepmodeling'
         run: sudo apt-get update && sudo apt-get install --yes build-essential
@@ -101,15 +103,9 @@ jobs:
       - name: Check SDK uninstall ownership
         if: matrix.variant == 'regular' && inputs.device == 'cpu'
         run: tools/ci/test_sdk_install.sh build/install
-      - name: Verify host test reports
-        if: matrix.variant == 'regular'
-        run: |
-          python tools/ci/check_reports.py --strict build/reports/run.*/{ipi,lammps}.xml
-          if [[ $DEVICE == cuda ]]; then
-            python tools/ci/check_reports.py --strict build/reports/run.*/kokkos.xml
-          else
-            tools/ci/coverage.sh
-          fi
+      - name: Collect native and client coverage
+        if: inputs.device == 'cpu' && matrix.variant == 'regular'
+        run: tools/ci/coverage.sh
       - uses: codecov/codecov-action@v7
         if: inputs.device == 'cpu' && matrix.variant == 'regular'
         continue-on-error: true

@@ -8,6 +8,7 @@ from pathlib import (
     Path,
 )
 
+import numpy as np
 import pytest
 
 from ...cases.paths import (
@@ -28,6 +29,9 @@ def test_lammps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from deepmd.export.serialization import (
         export_model_record,
     )
+    from deepmd.infer import (
+        DeepPot,
+    )
     from deepmd.resources import (
         resource,
     )
@@ -47,6 +51,8 @@ def test_lammps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             "fix integrate all nve\n"
             "timestep 0.0005\n"
             "run 1\n"
+            "write_dump all custom moved.dump id type x y z fx fy fz "
+            "modify sort id format float %.17g\n"
         ),
         text=True,
         check=True,
@@ -54,4 +60,18 @@ def test_lammps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     checker = resource("_skills") / "lammps-deepmd/assets/check_water.py"
     subprocess.run(
         [sys.executable, checker, "model.pt2", "static"], cwd=water, check=True
+    )
+
+    # NVE keeps the box fixed. Check forces in atom ID order after the atoms
+    # move, when the pressure also includes a kinetic contribution.
+    static = np.loadtxt(water / "static.dump", skiprows=9)
+    moved = np.loadtxt(water / "moved.dump", skiprows=9)
+    np.testing.assert_array_equal(moved[:, :2], static[:, :2])
+    assert not np.allclose(moved[:, 2:5], static[:, 2:5])
+    cell = np.load(water / "datasets/water/tiny/set.000/box.npy")[:1]
+    with DeepPot(str(water / "model.pt2")) as model:
+        _, forces, _ = model.eval(moved[:, 2:5], cell, moved[:, 1].astype(int) - 1)
+    assert np.max(np.abs(static[:, 5:] - forces[0])) > 1e-5
+    np.testing.assert_allclose(
+        moved[:, 5:], forces[0], rtol=0, atol=1e-5, equal_nan=False
     )
