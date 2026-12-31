@@ -72,7 +72,6 @@ class GraphSource(Protocol):
     """Device-resident geometry producer with a bounded edge axis."""
 
     count: torch.Tensor
-    positions: torch.Tensor
     generation: object
     capacity: int
 

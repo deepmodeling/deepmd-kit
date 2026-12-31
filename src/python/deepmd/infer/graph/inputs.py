@@ -89,6 +89,7 @@ class InputBuilder:
         self.pair_excl = search.pair_excl
         self.eager = model is not None
         self.canonical = metadata["lower_input_kind"] == CANONICAL_LOWER_KIND
+        self._moment_dtype = torch.float32 if self.canonical else torch.float64
         self._topologies = tuple(metadata.get("topologies", ()))
         self._frame_geometry = (
             metadata["canonical_has_long_range"]
@@ -182,7 +183,6 @@ class InputBuilder:
         grid: np.ndarray | None = None,
         positions: torch.Tensor | None = None,
         descriptor_only: bool = False,
-        with_source_csr: bool = True,
     ) -> tuple[BatchGraph, GraphInputs]:
         """Bind predictions and hidden features to the same physical nodes."""
         moments = (
@@ -207,7 +207,6 @@ class InputBuilder:
                 atom_types,
                 canonical=False,
                 device_coords=positions,
-                with_source_csr=with_source_csr,
             )
             batch = BatchGraph(graph, types, None)
 
@@ -258,7 +257,7 @@ class InputBuilder:
             if self._frame_geometry
             else None
         )
-        if not self.canonical:
+        if self.metadata["bounded_neighbors"]:
             batch, inputs = self.prepare_batch(
                 coords,
                 cells,
@@ -269,7 +268,6 @@ class InputBuilder:
                 spins=spins,
                 grid=grid,
                 positions=device_coords,
-                with_source_csr=self.wants_source_csr(do_atomic_virial),
             )
             tail = self._graph_tail(
                 batch.atype,
@@ -295,21 +293,17 @@ class InputBuilder:
             coords,
             cells,
             atom_types,
-            canonical=True,
+            canonical=self.canonical,
             with_source_csr=self.wants_source_csr(do_atomic_virial),
             device_coords=device_coords,
         )
-        fp, ap, moments = self.host_parameters(nframes, fparam, aparam, spins)
         bind = self.graph_arguments(
             atype_t,
             graph.n_node,
-            device_coords,
-            cells,
-            fp,
-            ap,
-            charge_spin,
-            moments,
-            None,
+            *self.host_parameters(nframes, fparam, aparam, spins),
+            charge_spin=charge_spin,
+            positions=device_coords,
+            cells=cells,
             atom_types=atom_types,
         )
         return bind(graph), None
@@ -336,47 +330,56 @@ class InputBuilder:
         fparam: np.ndarray | None,
         aparam: np.ndarray | None,
         spins: np.ndarray | None,
+        *,
+        session: GraphSession | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        """Flatten the node axes of the rectangular host inputs."""
+        """Transfer host fields directly or leave their upload to replay storage."""
+        device = self.device if session is None else torch.device("cpu")
         moments = (
-            None if spins is None else host_tensor(spins, device="cpu").reshape(-1, 3)
+            host_tensor(
+                spins,
+                device=device,
+                dtype=self._moment_dtype if session is None else None,
+            ).reshape(-1, 3)
+            if spins is not None
+            else None
         )
         if self.canonical:
             return None, None, moments
-        fp, ap = self.parameters(fparam, aparam, frames, torch.device("cpu"))
+        fp, ap = self.parameters(fparam, aparam, frames, device)
         return fp, None if ap is None else ap.flatten(0, 1), moments
 
     def graph_arguments(
         self,
         atype: torch.Tensor,
         counts: torch.Tensor,
-        positions: torch.Tensor | None,
-        cells: np.ndarray | None,
-        fparam: torch.Tensor | None,
-        aparam: torch.Tensor | None,
-        charge_spin: np.ndarray | None,
-        moments: torch.Tensor | None,
-        session: GraphSession | None,
+        fparam: torch.Tensor | None = None,
+        aparam: torch.Tensor | None = None,
+        moments: torch.Tensor | None = None,
         *,
+        charge_spin: np.ndarray | None = None,
+        positions: torch.Tensor | None = None,
+        cells: np.ndarray | None = None,
         atom_types: np.ndarray | None = None,
+        session: GraphSession | None = None,
     ) -> Callable[[NeighborGraph | CanonicalGraph], tuple]:
-        """Stage frame and atom inputs once for each search or replay attempt."""
+        """Bind complete frames to a graph carrying neighbor-image displacements.
+
+        The graph supplies all short-range geometry. Long-range topologies
+        additionally read the physical coordinates and any periodic cells.
+        Direct calls supply tensor fields on the model device. A replay
+        session stages mutable host or device fields at stable addresses.
+        """
+        if self._frame_geometry and positions is None:
+            raise ValueError("Long-range graph evaluation requires atom positions.")
         if moments is not None:
-            dtype = torch.float32 if self.canonical else torch.float64
             if session is not None:
-                moments = session.upload("spin", moments, dtype=dtype)
+                moments = session.upload("spin", moments, dtype=self._moment_dtype)
             else:
                 # Eager magnetic forces differentiate with respect to moments.
                 moments = moments.to(
-                    device=self.device, dtype=dtype, copy=moments.is_inference()
+                    dtype=self._moment_dtype, copy=self.eager and moments.is_inference()
                 ).contiguous()
-
-        def stage(name: str, value: torch.Tensor | None) -> torch.Tensor | None:
-            if value is None:
-                return None
-            if session is None:
-                return value.to(self.device)
-            return session.upload(name, value)
 
         condition = self.charge_spin(charge_spin, session)
         if self.canonical:
@@ -401,8 +404,11 @@ class InputBuilder:
                 n_global=self._global_count(counts, atom_types),
             )
 
-        fp = stage("fparam", fparam)
-        ap = stage("aparam", aparam)
+        if session is not None:
+            if fparam is not None:
+                fparam = session.upload("fparam", fparam)
+            if aparam is not None:
+                aparam = session.upload("aparam", aparam)
         tail = self._graph_tail(
             atype, counts, positions, cells, session, atom_types=atom_types
         )
@@ -413,8 +419,8 @@ class InputBuilder:
                 graph,
                 atype,
                 spin=moments,
-                fparam=fp,
-                aparam=ap,
+                fparam=fparam,
+                aparam=aparam,
                 charge_spin=condition,
             )
             return graph_inputs(inputs, tail, eager=self.eager)

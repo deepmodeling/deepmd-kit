@@ -533,12 +533,13 @@ class GraphAdapter:
         outputs = model.graph.evaluate_graph(
             source,
             source.types,
-            cells,
+            request,
             batch.fparam,
             batch.aparam,
             batch.moments,
-            state,
-            request,
+            charge_spin=state,
+            positions=source.positions,
+            cells=cells,
         )
         return {key: outputs[key].detach() for key in request.keys}
 

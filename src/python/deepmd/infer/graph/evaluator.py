@@ -262,10 +262,13 @@ class GraphEvaluator:
             result = self.evaluate_graph(
                 pairs,
                 atype,
-                cells,
-                *self.inputs.host_parameters(nframes, fparam, aparam, spins),
+                request,
+                *self.inputs.host_parameters(
+                    nframes, fparam, aparam, spins, session=session
+                ),
                 charge_spin=charge_spin,
-                request=request,
+                positions=pairs.positions,
+                cells=cells,
             )
         return result
 
@@ -273,25 +276,27 @@ class GraphEvaluator:
         self,
         source: GraphSource,
         types: torch.Tensor,
-        cells: np.ndarray | None,
-        fparam: torch.Tensor | None,
-        aparam: torch.Tensor | None,
-        moments: torch.Tensor | None,
-        charge_spin: np.ndarray | None,
         request: GraphRequest,
+        fparam: torch.Tensor | None = None,
+        aparam: torch.Tensor | None = None,
+        moments: torch.Tensor | None = None,
+        *,
+        charge_spin: np.ndarray | None = None,
+        positions: torch.Tensor | None = None,
+        cells: np.ndarray | None = None,
     ) -> dict[str, np.ndarray] | dict[str, torch.Tensor]:
-        """Evaluate complete frames from a bounded matrix or Verlet search."""
+        """Evaluate a device graph with the requested physical outputs."""
         session = self._session
         bind = self.inputs.graph_arguments(
             types,
             source.count,
-            source.positions,
-            cells,
             fparam,
             aparam,
-            charge_spin,
             moments,
-            session,
+            charge_spin=charge_spin,
+            positions=positions,
+            cells=cells,
+            session=session,
         )
         csr = self.inputs.wants_source_csr(request.atomic_virial)
         if session is not None:
