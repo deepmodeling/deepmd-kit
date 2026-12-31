@@ -10,6 +10,12 @@
 
 using deepmd::environment::NeighborInfo;
 
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
+// Out-of-class definition preserves ODR-use compatibility for C++11/14 SDK
+// consumers while retaining the in-class constexpr declaration.
+constexpr int deepmd::NeighborSortWorkspace::capacities[];
+#endif
+
 namespace {
 
 void check_center(int center, std::size_t atoms, std::size_t coordinates) {

@@ -157,12 +157,11 @@ struct TableLocation {
 template <bool Canonical>
 __device__ __forceinline__ TableLocation
 locate_table(float radius, float stride, float table_max, int interval_count) {
-  const float coordinate =
-      Canonical ? radius : fminf(fmaxf(radius, 0.0f), table_max);
+  const float coordinate = fminf(fmaxf(radius, 0.0f), table_max);
   int index = static_cast<int>(__fdividef(coordinate, stride));
   index = min(index, interval_count - 1);
   return {index, coordinate - static_cast<float>(index) * stride,
-          !Canonical && radius >= table_max};
+          radius >= table_max};
 }
 
 /// Each even-width interval starts on a 16-byte boundary. Quartets for

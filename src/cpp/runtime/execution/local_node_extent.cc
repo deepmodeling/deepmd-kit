@@ -2,6 +2,7 @@
 #include "local_node_extent.h"
 
 #include <algorithm>
+#include <mutex>
 
 namespace deepmd {
 namespace detail {
@@ -72,5 +73,24 @@ template class CanonicalBinding<bool>;
 template class CanonicalBinding<double*>;
 template class CanonicalBinding<CanonicalRetry*>;
 template class CanonicalBinding<CanonicalWorkspace*>;
+
+namespace runtime {
+
+std::mutex& device_wide_mutex() {
+  static auto* const mutex = new std::mutex;
+  return *mutex;
+}
+
+namespace {
+thread_local int public_pool_depth = 0;
+}  // namespace
+
+bool public_pool_active() noexcept { return public_pool_depth > 0; }
+
+void push_public_pool() noexcept { ++public_pool_depth; }
+
+void pop_public_pool() noexcept { --public_pool_depth; }
+
+}  // namespace runtime
 
 }  // namespace deepmd

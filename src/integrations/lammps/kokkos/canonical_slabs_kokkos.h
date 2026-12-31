@@ -100,6 +100,27 @@ class CanonicalSlabsKokkos : protected Pointers {
 #endif
   }
 
+  // Measure host-managed device views that already exist before model
+  // evaluation and are not budgeted separately in prepare_plan.
+  std::int64_t host_view_bytes(const List& list) const {
+    return static_cast<std::int64_t>(
+        compact_view_bytes(list.d_neighbors) +
+        compact_view_bytes(list.d_numneigh) + compact_view_bytes(list.d_ilist) +
+        compact_view_bytes(atomKK->k_x.template view<DeviceType>()) +
+        compact_view_bytes(atomKK->k_f.template view<DeviceType>()) +
+        compact_view_bytes(atomKK->k_type.template view<DeviceType>()) +
+        compact_view_bytes(atomKK->k_tag.template view<DeviceType>()));
+  }
+
+  // Reusable model workspaces and caching-allocator pools remain reserved
+  // across neighbor rebuilds. Keep the initial pre-model budget as the
+  // reusable ceiling and deduct only growth in LAMMPS-owned device views.
+  std::int64_t effective_budget(const List& list) const {
+    const auto growth =
+        std::max<std::int64_t>(0, host_view_bytes(list) - baseline_host_bytes);
+    return budget > growth ? budget - growth : 0;
+  }
+
   bool prepare_plan(Graph& global,
                     const List& list,
                     const std::vector<int>& type_map) {
@@ -107,21 +128,23 @@ class CanonicalSlabsKokkos : protected Pointers {
     // ordinary graph handles a partial list through its explicit indices.
     const int n = global.nodes.total;
     if (!n || n != global.nodes.owned || list.inum != atom->nlocal) {
-      release_borrowed();
-      pieces.clear();
-      order = {};
-      distance = {};
+      release_plan();
       return false;
     }
     if (!budget) {
       budget = memory_limit();
-    }
-    const auto extent = Graph::edge_bound(global.nodes.candidates.total);
-    if (pieces.empty() && !Footprint{}.shortfall(profile, budget, n, extent)) {
-      return false;
+      baseline_host_bytes = host_view_bytes(list);
     }
     if (!global.nodes.refreshed && !pieces.empty()) {
       return true;
+    }
+    const auto current_budget = effective_budget(list);
+    const auto extent = Graph::edge_bound(global.nodes.candidates.total);
+    if (!Footprint{}.shortfall(profile, current_budget, n, extent)) {
+      if (!pieces.empty()) {
+        release_plan();
+      }
+      return false;
     }
 
     // The shared list inspection has completed the preceding step. Its
@@ -144,7 +167,7 @@ class CanonicalSlabsKokkos : protected Pointers {
     constexpr std::int64_t per_slot = sizeof(int) + sizeof(std::int64_t);
     const std::int64_t per_image = sizeof(ModelPeriodicImage) +
                                    (domain->triclinic ? 3 * sizeof(double) : 0);
-    const auto available = std::min(budget, memory_limit()) - n * per_node -
+    const auto available = current_budget - n * per_node -
                            (atom->nlocal + atom->nghost) * per_slot -
                            atom->nghost * per_image;
     if (available <= profile.fixed_bytes) {
@@ -552,11 +575,24 @@ class CanonicalSlabsKokkos : protected Pointers {
     full_index = {};
   }
 
+  void release_plan() {
+    release_borrowed();
+    pieces.clear();
+    graph.release_edges();
+    selected.candidate_to_model = {};
+    local_energy = {};
+    local_atomic = {};
+    local_virial = {};
+    order = {};
+    distance = {};
+  }
+
   Graph graph;
   typename CanonicalNodesKokkos<DeviceType>::Selection selected{};
   const DP_CanonicalSlab profile;
   std::vector<Piece> pieces;
   std::int64_t budget = 0;
+  std::int64_t baseline_host_bytes = 0;
   Values forces, local_energy, local_atomic;
   Tensor local_virial;
   Indices full_index;

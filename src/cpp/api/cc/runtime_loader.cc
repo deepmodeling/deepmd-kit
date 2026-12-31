@@ -142,8 +142,10 @@ bool reuse_pt_operator(std::string name, const std::string& path) {
   if (handle != nullptr) {
     const auto same_build = reinterpret_cast<int (*)(const char*)>(
         dlsym(handle, "deepmd_pt_same_build"));
+    // A bare library name cannot identify an on-disk installation to compare
+    // build IDs against; refuse to reuse an unverified operator library.
     const bool compatible =
-        same_build && (path == name || same_build(path.c_str()));
+        same_build && path != name && same_build(path.c_str());
     dlclose(handle);
     if (compatible) {
       return true;

@@ -67,16 +67,13 @@ class ModelGhostFold {
   }
 
   // Return ghost contributions to their owners before staging the local
-  // prefix. Non-Kokkos communicators read and update the host view.
+  // prefix. Host callbacks synchronize k_rows on demand.
   template <class PairKokkos>
   void collect_rows(LAMMPS* lmp,
                     PairKokkos* pair,
                     int columns,
                     double* destination) {
     if (lmp->comm->nprocs > 1) {
-      if (!dynamic_cast<CommKokkos*>(lmp->comm)) {
-        k_rows.sync_host();
-      }
       row_width = columns;
       fold(lmp->comm, lmp->world, pair, columns);
       row_width = 0;
@@ -138,9 +135,13 @@ class ModelGhostFold {
   // Whether the fold runs on rows rather than on the outputs of the pair.
   bool folds_rows() const { return row_width > 0; }
 
-  // Pack and unpack the rows: on the host for a communication style other
-  // than the Kokkos brick communication, on the device otherwise.
-  int pack_rows(const int n, const int first, double* buf) const {
+  // Pack and unpack the rows: on the host when LAMMPS uses host reverse
+  // communication, and on the device otherwise.
+  int pack_rows(const int n, const int first, double* buf) {
+    if (!n) {
+      return 0;
+    }
+    k_rows.sync_host();
     const int count = reverse_message_size(error_, n, row_width);
     const auto h_rows = k_rows.view_host();
     std::copy_n(h_rows.data() + static_cast<std::size_t>(first) * row_width,
@@ -148,6 +149,10 @@ class ModelGhostFold {
     return count;
   }
   void unpack_rows(const int n, const int* list, const double* buf) {
+    if (!n) {
+      return;
+    }
+    k_rows.sync_host();
     k_rows.modify_host();
     auto h_rows = k_rows.view_host();
     for (int i = 0; i < n; ++i) {

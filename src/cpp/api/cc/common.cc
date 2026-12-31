@@ -161,37 +161,53 @@ void deepmd::select_real_atoms_coord(std::vector<VALUETYPE>& dcoord,
     throw deepmd_exception(
         "Expected a complete coordinate triplet for every atom in each frame.");
   }
-  select_real_atoms(fwd_map, bkw_map, nghost_real, datype_, nghost, ntypes);
-  nall_real = bkw_map.size();
-  nloc_real = nall_real - nghost_real;
-  dcoord.resize(frames * nall_real * 3);
-  datype.resize(nall_real);
-  // Untyped trailing sites contribute to the frame stride only.
-  select_map<VALUETYPE>(dcoord.begin(), dcoord_.begin(), fwd_map, 3, nframes,
-                        nall_real, static_cast<int>(coord_nall));
-  select_map<int>(datype, datype_, fwd_map, 1);
+  std::vector<int> fwd, bkw;
+  int ghosts = 0;
+  select_real_atoms(fwd, bkw, ghosts, datype_, nghost, ntypes);
+  const int real_all = static_cast<int>(bkw.size());
+  const int real_loc = real_all - ghosts;
+  int input_sites = 0;
+  int selected_sites = 0;
   if (daparam > 0) {
     if (nall < nghost || static_cast<std::size_t>(nall) > datype_.size()) {
       throw deepmd_exception(
           "Expected an atom count between the ghost count "
           "and the number of typed sites.");
     }
-    const int input_sites = aparam_nall ? nall : nall - nghost;
-    const int selected_sites = aparam_nall ? nall_real : nloc_real;
+    input_sites = aparam_nall ? nall : nall - nghost;
+    selected_sites = aparam_nall ? real_all : real_loc;
     // Selection preserves input order. The last selected index therefore
     // determines whether the parameter rows cover the full selection.
     if (aparam_.size() % daparam ||
         aparam_.size() / daparam != frames * input_sites ||
-        (selected_sites && bkw_map[selected_sites - 1] >= input_sites)) {
+        (selected_sites && bkw[selected_sites - 1] >= input_sites)) {
       throw deepmd_exception(
           "Atomic parameter rows must cover all selected sites in each frame.");
     }
-    aparam.resize(frames * selected_sites * daparam);
-    select_map<VALUETYPE>(aparam, aparam_, fwd_map, daparam, nframes,
-                          selected_sites, input_sites);
-  } else {
-    aparam.clear();
   }
+
+  // Write into fresh output buffers before swapping so in-place aliasing and
+  // exception safety both hold when virtual atoms are filtered out.
+  std::vector<VALUETYPE> coord_out(frames * real_all * 3);
+  std::vector<int> type_out(real_all);
+  // Untyped trailing sites contribute to the frame stride only.
+  select_map<VALUETYPE>(coord_out.begin(), dcoord_.begin(), fwd, 3, nframes,
+                        real_all, static_cast<int>(coord_nall));
+  select_map<int>(type_out, datype_, fwd, 1);
+  std::vector<VALUETYPE> aparam_out;
+  if (daparam > 0) {
+    aparam_out.resize(frames * selected_sites * daparam);
+    select_map<VALUETYPE>(aparam_out, aparam_, fwd, daparam, nframes,
+                          selected_sites, input_sites);
+  }
+  dcoord.swap(coord_out);
+  datype.swap(type_out);
+  aparam.swap(aparam_out);
+  fwd_map.swap(fwd);
+  bkw_map.swap(bkw);
+  nghost_real = ghosts;
+  nall_real = real_all;
+  nloc_real = real_loc;
 }
 
 template void deepmd::select_real_atoms_coord<double>(
@@ -382,11 +398,8 @@ void deepmd::NeighborListData::make_inlist(InputNlist& inlist) {
     numneigh[ii] = static_cast<int>(jlist[ii].size());
     firstneigh[ii] = jlist[ii].data();
   }
+  inlist = InputNlist(nloc, ilist.data(), numneigh.data(), firstneigh.data());
   inlist.mask = ~0;
-  inlist.inum = nloc;
-  inlist.ilist = ilist.data();
-  inlist.numneigh = numneigh.data();
-  inlist.firstneigh = firstneigh.data();
 }
 
 template void deepmd::select_map<int>(std::vector<int>& out,

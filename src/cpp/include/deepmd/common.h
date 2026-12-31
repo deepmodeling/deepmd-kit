@@ -33,7 +33,8 @@ struct NeighborListData {
   void shuffle(const deepmd::AtomMap& map);
   /// Drop excluded centers and neighbors, retaining valid empty rows.
   void shuffle_exclude_empty(const std::vector<int>& fwd_map);
-  /// Rebuild this borrowed view after changing row lengths or addresses.
+  /// Rebuild this borrowed view and clear any prior communication plan or
+  /// owner map.
   void make_inlist(InputNlist& inlist);
   void padding();
 };

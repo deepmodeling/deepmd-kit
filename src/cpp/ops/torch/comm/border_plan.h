@@ -16,6 +16,7 @@
 #include "canonical_profile.h"
 #include "communicator.h"
 #ifdef DEEPMD_TORCH_HAS_CUDA
+#include "graph_resources.h"
 #include "workspace/gpu/nv/branch.h"
 #endif
 #ifdef DEEPMD_HAS_NCCL
@@ -170,6 +171,11 @@ struct BufferPool {
     }
 #endif
     if (!storage.send.defined() || storage.send.numel() < bytes) {
+#ifdef DEEPMD_TORCH_HAS_CUDA
+      // Plan-owned packet storage persists across generations; keep eager
+      // warmup allocations out of a transient CapturePool.
+      const runtime::PublicPoolScope public_pool;
+#endif
       auto send = at::empty({bytes}, options);
       storage.receive = at::empty({bytes}, options);
       storage.send = std::move(send);

@@ -1,4 +1,4 @@
-if(USE_CUDA_TOOLKIT)
+if(USE_CUDA_TOOLKIT AND NOT WIN32)
   add_subdirectory(ops/runtime/gpu/nv)
 endif()
 add_subdirectory(ops/core)

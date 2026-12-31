@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 
 #include "atom.h"
 #ifdef LMP_KOKKOS
@@ -39,6 +40,39 @@ int LAMMPS_NS::parameter_column(const std::string& token, long long upper) {
   }
   return static_cast<int>(value - 1);
 }
+
+// Restore compute invocation records after mid-step Pair::compute() lookups so
+// post-final_integrate consumers (including pressure/stress computes and
+// lammps_extract_compute, which inspect invoked_* timestamps directly, and
+// dumps/fixes that omit clearstep_compute) recompute from full-step state.
+class ComputeInvocationGuard {
+ public:
+  explicit ComputeInvocationGuard(LAMMPS* lmp) {
+    for (int i = 0; auto* c = lmp->modify->get_compute_by_index(i); ++i) {
+      saved.push_back({c, c->invoked_flag, c->invoked_scalar, c->invoked_vector,
+                       c->invoked_array, c->invoked_peratom, c->invoked_local});
+    }
+  }
+
+  ~ComputeInvocationGuard() {
+    for (const auto& entry : saved) {
+      entry.compute->invoked_flag = entry.flag;
+      entry.compute->invoked_scalar = entry.scalar;
+      entry.compute->invoked_vector = entry.vector;
+      entry.compute->invoked_array = entry.array;
+      entry.compute->invoked_peratom = entry.peratom;
+      entry.compute->invoked_local = entry.local;
+    }
+  }
+
+ private:
+  struct Record {
+    Compute* compute;
+    int flag;
+    bigint scalar, vector, array, peratom, local;
+  };
+  std::vector<Record> saved;
+};
 
 // Inner rRESPA substeps can change positions without advancing ntimestep.
 static void prepare_parameter_computes(LAMMPS* lmp) {
@@ -155,11 +189,25 @@ void ParameterReference::read_frame(LAMMPS* lmp,
   if (!fix) {
     lmp->error->all(FLERR, "Unknown fix ID '" + id + "' for fparam.");
   }
+  const auto check_fix_step = [&] {
+    if (fix->global_freq <= 0) {
+      lmp->error->all(FLERR, "Fix '" + id +
+                                 "' has an invalid global frequency of " +
+                                 to_string(fix->global_freq) + ".");
+    }
+    const auto step = lmp->update->ntimestep;
+    if (step % fix->global_freq != 0) {
+      lmp->error->all(FLERR, "Fix '" + id +
+                                 "' does not provide fparam at step " +
+                                 to_string(step) + ".");
+    }
+  };
   if (column < 0) {
     if (!fix->scalar_flag) {
       lmp->error->all(FLERR,
                       "fix " + id + " does not provide a scalar for fparam");
     }
+    check_fix_step();
     std::fill_n(values, width, fix->compute_scalar());
     return;
   }
@@ -168,6 +216,7 @@ void ParameterReference::read_frame(LAMMPS* lmp,
                     "fix " + id + " does not provide a vector for fparam");
   }
   check_slice("Fix", fix->size_vector);
+  check_fix_step();
   for (int j = 0; j < width; ++j) {
     values[j] = fix->compute_vector(column + j);
   }
@@ -345,8 +394,12 @@ StepParameters PairDeepBaseModel::step_parameters(
   }
   // An equal-style variable can itself read a compute. Refresh its dependencies
   // and those of the atomic parameters once for the entire pair of evaluations.
+  std::optional<ComputeInvocationGuard> guard;
   if (uses_compute || (frame && frame->kind == Kind::Variable)) {
     prepare_parameter_computes(lmp);
+    if (!frame_override) {
+      guard.emplace(lmp);
+    }
   }
   if (local) {
     read_atomic_parameters(lmp, *local, dim_aparam, params.atomic);

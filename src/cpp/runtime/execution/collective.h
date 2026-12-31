@@ -103,7 +103,7 @@ class CollectiveReplay {
     }
     const auto stream = c10::cuda::getCurrentCUDAStream(device);
     const auto producer = replay_producer(step);
-    const auto warmup = [&] { graph_.warmup(evaluate, producer); };
+    const auto warmup = [&] { graph_.warmup(device, evaluate, producer); };
     if (capture_epoch()) {
       const bool ready =
           phase_ == Phase::Captured && previous_ == key && replayable;
@@ -148,7 +148,7 @@ class CollectiveReplay {
       return;
     }
     int vote[] = {previous_ == key,
-                  replayable && graph_.can_capture(step != nullptr)};
+                  replayable && graph_.can_capture(device, step != nullptr)};
     MPI_Allreduce(MPI_IN_PLACE, vote, 2, MPI_INT, MPI_LAND, comm_);
     if (canonical_profiling()) {
       canonical_profile(device)

@@ -101,6 +101,7 @@ __device__ void add_stress(const Mode& mode,
 
 template <bool Tangent>
 __global__ void propagate(Spectrum spec,
+                          const bool* periodic,
                           const Mode* geometry,
                           const double2* metric,
                           int modes,
@@ -108,11 +109,14 @@ __global__ void propagate(Spectrum spec,
                           Grid primal,
                           bool forces,
                           double* virial) {
+  const int f = blockIdx.x;
+  if (!periodic[f]) {
+    return;
+  }
   __shared__ KernelTerms<double> terms;
   if (metric && primal.v) {
     spec.load(terms);
   }
-  const int f = blockIdx.x;
   double stress[9] = {};
   for (int64_t i = int64_t{blockIdx.y} * blockDim.x + threadIdx.x; i < modes;
        i += int64_t{gridDim.y} * blockDim.x) {
@@ -319,12 +323,12 @@ class MeshField final : public Field {
       const dim3 blocks(nodes_.frames, blocks_for(modes_));
       if (tangent) {
         propagate<true><<<blocks, kThreads, 0, stream>>>(
-            spec_, geometry_.modes, geometry_.metric, modes_, a, b,
-            force != nullptr, virial);
+            spec_, nodes_.mask.periodic, geometry_.modes, geometry_.metric,
+            modes_, a, b, force != nullptr, virial);
       } else {
         propagate<false><<<blocks, kThreads, 0, stream>>>(
-            spec_, geometry_.modes, geometry_.metric, modes_, a, b,
-            force != nullptr, virial);
+            spec_, nodes_.mask.periodic, geometry_.modes, geometry_.metric,
+            modes_, a, b, force != nullptr, virial);
       }
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       sample_grid(a.v, work, out.v, samples);

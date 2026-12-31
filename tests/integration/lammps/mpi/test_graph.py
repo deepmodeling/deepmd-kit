@@ -18,9 +18,6 @@ from ....cases.data import (
 from ....cases.deployment.expected import (
     read_expected_ref,
 )
-from .. import (
-    constants,
-)
 from ..launch import (
     run_pair,
 )
@@ -87,7 +84,7 @@ def _compare_domains(
             multi["forces"], single["forces"], atol=1e-4, rtol=1e-3
         )
         np.testing.assert_allclose(
-            multi["virials"], single["virials"], atol=5e-4 / constants.nktv2p, rtol=1e-3
+            multi["virials"], single["virials"], atol=5e-4, rtol=1e-3
         )
     else:
         if virial_rtol is None:
@@ -98,7 +95,7 @@ def _compare_domains(
         np.testing.assert_allclose(
             multi["virials"],
             single["virials"],
-            atol=1e-8 / constants.nktv2p,
+            atol=1e-8,
             rtol=virial_rtol,
         )
     return multi
@@ -257,9 +254,9 @@ def test_neighbor_rebuild(
         null_data if exchange else data, DPA3, args=[*trajectory, *options]
     )
     single = run_pair(data, DPA3, nprocs=1, args=trajectory)
-    for key, atol in (("forces", 1e-6), ("virials", 1e-6 / constants.nktv2p)):
+    for key in ("forces", "virials"):
         np.testing.assert_allclose(
-            multi[key][: len(water.COORD)], single[key], atol=atol, rtol=1e-6
+            multi[key][: len(water.COORD)], single[key], atol=1e-6, rtol=1e-6
         )
     assert multi["pe"] == pytest.approx(single["pe"], rel=1e-8, abs=1e-10)
     _check_atomic_rows(multi, 2 if exchange else 0)
@@ -281,8 +278,8 @@ def test_empty_partition(
     monkeypatch.setenv("AOTI_RUNTIME_CHECK_INPUTS", "1")
     args.extend(["--partition", "ghosts" if ghosts else "empty"])
     multi = run_pair(data, DPA3, args=args)
-    for key, atol in (("forces", 1e-6), ("virials", 1e-6 / constants.nktv2p)):
-        np.testing.assert_allclose(multi[key], single[key], atol=atol, rtol=1e-6)
+    for key in ("forces", "virials"):
+        np.testing.assert_allclose(multi[key], single[key], atol=1e-6, rtol=1e-6)
     assert multi["pe"] == pytest.approx(single["pe"], rel=1e-8, abs=1e-10)
 
 
@@ -304,6 +301,6 @@ def test_null_partition(tmp_path: Path, isolated: bool) -> None:
     multi = run_pair(data, DPA3, args=[*NULL_ARGS, *checks])
     single = run_pair(data, DPA3, nprocs=1, args=NULL_ARGS)
     _check_atomic_rows(multi, len(padding))
-    for key, atol in (("forces", 1e-8), ("virials", 1e-8 / constants.nktv2p)):
-        np.testing.assert_allclose(multi[key], single[key], atol=atol, rtol=0)
+    for key in ("forces", "virials"):
+        np.testing.assert_allclose(multi[key], single[key], atol=1e-8, rtol=0)
     assert multi["pe"] == pytest.approx(single["pe"], rel=0, abs=1e-8)

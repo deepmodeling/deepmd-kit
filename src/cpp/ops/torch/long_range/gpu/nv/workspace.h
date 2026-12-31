@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
+#include "graph_resources.h"
 #include "local_node_extent.h"
 
 namespace deepmd::long_range {
@@ -55,11 +57,20 @@ class Workspace {
         return nullptr;
       }
     }
-    storage_ = torch::empty(
-        {bytes}, torch::TensorOptions().dtype(torch::kUInt8).device(device));
-    if (owner && !owner->field &&
-        c10::cuda::currentStreamCaptureStatusMayInitCtx() ==
-            c10::cuda::CaptureStatus::None) {
+    const bool persist = owner && !owner->field &&
+                         c10::cuda::currentStreamCaptureStatusMayInitCtx() ==
+                             c10::cuda::CaptureStatus::None;
+    {
+      // Session-owned field buffers survive Pool::Retain and must allocate
+      // from the public pool rather than a transient warmup CapturePool.
+      std::optional<runtime::PublicPoolScope> public_pool;
+      if (persist) {
+        public_pool.emplace();
+      }
+      storage_ = torch::empty(
+          {bytes}, torch::TensorOptions().dtype(torch::kUInt8).device(device));
+    }
+    if (persist) {
       owner->field = std::make_unique<Field>(storage_);
       return static_cast<Field*>(owner->field.get());
     }

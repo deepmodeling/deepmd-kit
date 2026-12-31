@@ -463,8 +463,9 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     request->set_kokkos_device(true);
     request->set_kokkos_host(false);
     request->enable_full();
-    this->comm_reverse = width;
-    this->comm_reverse_off = std::max(9, this->model_deviation.width());
+    const int reverse_width = std::max(9, this->model_deviation.width());
+    this->comm_reverse = reverse_width;
+    this->comm_reverse_off = reverse_width;
     // Allocation follows Kokkos initialization. The address persists over
     // run boundaries so a frame tally can replay the same graph.
     if (!d_graph_virial.is_allocated()) {

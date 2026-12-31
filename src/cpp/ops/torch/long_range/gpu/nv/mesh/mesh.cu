@@ -157,7 +157,12 @@ std::shared_ptr<MeshPlans> create_mesh_plans(const MeshShape& mesh,
   auto options = torch::TensorOptions()
                      .dtype(packed ? torch::kFloat64 : torch::kFloat32)
                      .device(torch::kCUDA, plans->device);
-  plans->factor = torch::empty({factor_count}, options);
+  {
+    // Cached FFT plans live in the process-wide LRU cache and must never bind
+    // into a session's transient warmup pool.
+    const runtime::PublicPoolScope public_pool;
+    plans->factor = torch::empty({factor_count}, options);
+  }
   const Float64Launch launch = float64_launch(factor_count);
   const auto weights = integer_bspline_weights(order);
   if (packed) {

@@ -8,6 +8,19 @@
 
 using namespace deepmd;
 
+// Out-of-class definitions preserve ODR-use compatibility for C++11/14 SDK
+// consumers while retaining the in-class constexpr declarations.
+constexpr int deepmd::CellInfo::local_begin;
+constexpr int deepmd::CellInfo::local_end;
+constexpr int deepmd::CellInfo::extended_begin;
+constexpr int deepmd::CellInfo::extended_end;
+constexpr int deepmd::CellInfo::halo;
+constexpr int deepmd::CellInfo::origin_shift;
+constexpr int deepmd::CellInfo::search_radius;
+constexpr int deepmd::CellInfo::local_count;
+constexpr int deepmd::CellInfo::total_count;
+constexpr int deepmd::CellInfo::size;
+
 template <typename FPTYPE>
 void deepmd::normalize_coord_cpu(FPTYPE* coord,
                                  const int natom,

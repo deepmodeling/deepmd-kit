@@ -78,7 +78,6 @@ def test_ttm_periodic_cell(
     # Atom 3 moves from x = 0.25 to -0.05 before the next neighbor rebuild.
     lmp.commands_list(
         [
-            "change_box all ortho",
             "unfix 1",
             "group moving id 3",
             "fix drift moving move linear -600 0 0 units box",
@@ -267,3 +266,83 @@ def test_minimize_parameter_source(tmp_path: Path, use_compute: bool) -> None:
     diagnostic = "Compute-derived model parameters are unsupported during minimization"
     output = run_lmp(tmp_path, commands, diagnostic=diagnostic if use_compute else None)
     assert "RUN_COMPLETED" in output.splitlines(), output
+
+
+def test_midstep_compute_does_not_taint_post_integrate_consumers(
+    lmp: Lammps,
+) -> None:
+    """Mid-step Pair::compute lookups must not leave half-step compute caches."""
+    lmp.commands_list(
+        [
+            "velocity all create 300.0 12345 dist gaussian",
+            "compute bath all temp",
+            "compute ref all temp",
+            "compute ke_used all ke/atom",
+            "compute ke_ref all ke/atom",
+            "compute p_bath all pressure bath",
+            "compute p_ref all pressure ref",
+            f"pair_style deepmd {pt2_file_no_default.resolve()} "
+            "fparam_from_compute bath aparam_from_compute ke_used",
+            "pair_coeff * *",
+            "thermo 1",
+            "thermo_style custom step c_p_bath c_p_ref",
+            "run 1",
+        ]
+    )
+    assert lmp.get_thermo("c_p_bath") == pytest.approx(
+        lmp.get_thermo("c_p_ref"), rel=0, abs=1e-12
+    )
+    # Without thermo on step 2, extract_compute reads invoked_* directly.
+    lmp.command("thermo 0")
+    lmp.command("run 1")
+    assert lmp.extract_compute("bath", 0, 0) == pytest.approx(
+        lmp.extract_compute("ref", 0, 0), rel=0, abs=1e-12
+    )
+    np.testing.assert_allclose(
+        np.array(lmp.numpy.extract_compute("ke_used", 1, 1), copy=True),
+        np.array(lmp.numpy.extract_compute("ke_ref", 1, 1), copy=True),
+        rtol=0,
+        atol=1e-12,
+    )
+
+
+@pytest.mark.parametrize("consumer", ["pair", "dedn"])
+def test_fix_frame_parameter_checks_global_freq(tmp_path: Path, consumer: str) -> None:
+    """Reject global fix reads on steps that are not multiples of global_freq."""
+    commands = [
+        "units metal",
+        "atom_style atomic",
+        "atom_modify map yes",
+        "region box block 0 12 0 12 0 12",
+        "create_box 1 box",
+        "create_atoms 1 single 5 5 5",
+        "create_atoms 1 single 6 5 5",
+        "mass 1 16",
+        "fix int all nve",
+        "variable param equal step+0.5",
+        "fix avg all ave/time 1 1 5 v_param",
+    ]
+    if consumer == "pair":
+        commands.extend(
+            [
+                f'pair_style deepmd "{pt2_file}" fparam_from_fix avg aparam 0.25852028',
+                "pair_coeff * *",
+                "run 2",
+            ]
+        )
+    else:
+        commands.extend(
+            [
+                f'pair_style deepmd "{pt2_file}" fparam 0.5 aparam 0.25852028',
+                "pair_coeff * *",
+                "compute dedn all deepmd/fparam/dedn f_avg",
+                "thermo 1",
+                "thermo_style custom step pe c_dedn",
+                "run 2",
+            ]
+        )
+    run_lmp(
+        tmp_path,
+        commands,
+        diagnostic="Fix 'avg' does not provide fparam at step 1.",
+    )

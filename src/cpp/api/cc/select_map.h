@@ -82,13 +82,14 @@ void select_map(std::vector<VT>& out,
                 const int& nframes,
                 const int& out_atoms,
                 const int& in_atoms) {
+  if (stride <= 0 || nframes < 0 || in.size() % stride || out.size() % stride ||
+      (nframes > 0 && in.size() / stride % nframes)) {
+    throw deepmd_exception(
+        "Expected complete rows, a positive stride and a nonnegative frame "
+        "count.");
+  }
   if (nframes == 0) {
     return;
-  }
-  if (stride <= 0 || nframes < 0 || in.size() % stride ||
-      in.size() / stride % nframes) {
-    throw deepmd_exception(
-        "Expected complete input rows and a positive stride and frame count.");
   }
   const auto rows = in.size() / stride / nframes;
   auto capacity = out.size() / stride;

@@ -365,6 +365,7 @@ struct __align__(16) PanelEdges {
   /// true one: the smootherstep inside the contact clamp window of the pair,
   /// one elsewhere.
   float seen_slope[BackwardEdges];
+  bool clamped[BackwardEdges];
   long source[Edges];
   float vector[3][BackwardEdges];
   float basis[L::BasisWidth][Edges];
@@ -694,6 +695,9 @@ __device__ __forceinline__ void load_panel_edges(
                              args.interval_count);
       edges.interval[e] = location.index;
       edges.coordinate[e] = location.coordinate;
+      if constexpr (Reverse) {
+        edges.clamped[e] = location.clamped;
+      }
       fill_block_basis<L::Lmax>(geometry, basis);
       with_mode_rank<L::HasModes>(args.radial_modes, [&](auto rank) {
         constexpr int Modes = decltype(rank)::value;
@@ -702,7 +706,7 @@ __device__ __forceinline__ void load_panel_edges(
 #pragma unroll
         for (int mode = 0; mode < Modes; ++mode) {
           const float2 value = evaluate_table_with_derivative(
-              table, L::Channels + mode, location.coordinate, false);
+              table, L::Channels + mode, location.coordinate, location.clamped);
           edges.modes[e][mode] = value.x;
           if constexpr (Reverse) {
             edges.mode_slopes[e][mode] = value.y;
@@ -716,6 +720,7 @@ __device__ __forceinline__ void load_panel_edges(
       }
       if constexpr (Reverse) {
         edges.node[e] = 0;
+        edges.clamped[e] = false;
       }
       edges.source[e] = -1;
       edges.pair[e] = 0;
@@ -823,8 +828,8 @@ __device__ __forceinline__ void panel_radial(
                 Modes;
         float value;
         if constexpr (L::Reverse) {
-          const float2 radial =
-              spline_value_with_derivative(coefficients[b], x, false);
+          const float2 radial = spline_value_with_derivative(coefficients[b], x,
+                                                             edges.clamped[e]);
           value = fmaf(radial.x, film[b].x, film[b].y);
           float derivative = radial.y * film[b].x;
           if constexpr (Modes > 0) {

@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "../../node_type_summary.h"
+#include "graph_resources.h"
 
 namespace deepmd {
 namespace {
@@ -75,6 +76,9 @@ SpeciesTables::SpeciesTables(const std::vector<Index>& types,
     remap[types[i]] = i;
   }
   const auto options = at::TensorOptions().device(device_).dtype(at::kLong);
+  // Species tables persist across generations on the session and must not
+  // bind into a transient warmup CapturePool.
+  const runtime::PublicPoolScope public_pool;
   padded_ = at::tensor(selected, options);
   real_ = padded_.narrow(0, 0, size_);
   remap_ = at::tensor(remap, options);
@@ -127,6 +131,7 @@ at::Tensor SpeciesTables::select(const at::Tensor& table,
   }
   const c10::cuda::CUDAGuard guard(device_);
   require_warmup();
+  const runtime::PublicPoolScope public_pool;
   if (rows == Rows::OrderedPair && !pairs_.defined()) {
     pairs_ = (padded_.unsqueeze(1) * full + padded_).flatten();
   }

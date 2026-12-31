@@ -53,7 +53,11 @@ add_library(
 deepmd_configure_numerics(${LIB_DEEPMD} OPENMP)
 deepmd_install_runtime(${LIB_DEEPMD} EXPORT)
 if(USE_CUDA_TOOLKIT)
-  target_link_libraries(${LIB_DEEPMD} PUBLIC deepmd_dyn_cudart)
+  if(WIN32)
+    target_link_libraries(${LIB_DEEPMD} PUBLIC $<BUILD_INTERFACE:CUDA::cudart>)
+  else()
+    target_link_libraries(${LIB_DEEPMD} PUBLIC deepmd_dyn_cudart)
+  endif()
 endif()
 
 if(USE_CUDA_TOOLKIT OR USE_ROCM_TOOLKIT)

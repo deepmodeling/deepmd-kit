@@ -1225,10 +1225,12 @@ EnergyOutputs evaluate_energy_force(
         base.spin, has_spin ? node_spin.data_ptr<float>() : nullptr,
         seed.data_ptr<double>(), mask.data_ptr<int>(),
         charge ? charged.data_ptr<bool>() : nullptr,
-        reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
-        has_spin ? reinterpret_cast<unsigned long long*>(
-                       spin_fixed.data_ptr<int64_t>())
-                 : nullptr,
+        gradients ? reinterpret_cast<unsigned long long*>(
+                        force_fixed.data_ptr<int64_t>())
+                  : nullptr,
+        has_spin && gradients ? reinterpret_cast<unsigned long long*>(
+                                    spin_fixed.data_ptr<int64_t>())
+                              : nullptr,
         evaluation_words);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (has_spin) {
@@ -1254,19 +1256,20 @@ EnergyOutputs evaluate_energy_force(
                          gradients ? Derivative::Immediate : Derivative::None);
 
   // Runs aligned to complete row groups preserve the panel reduction order.
-  const GraphRuns graph_runs{
-      base,
-      descriptor,
-      charge ? stride : 0,
-      state,
-      reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
-      node_virial,
-      edge_gradient,
-      spin_gradient,
-      spin_fixed,
-      pair_table,
-      seed,
-      raw_energy};
+  const GraphRuns graph_runs{base,
+                             descriptor,
+                             charge ? stride : 0,
+                             state,
+                             gradients ? reinterpret_cast<unsigned long long*>(
+                                             force_fixed.data_ptr<int64_t>())
+                                       : nullptr,
+                             node_virial,
+                             edge_gradient,
+                             spin_gradient,
+                             spin_fixed,
+                             pair_table,
+                             seed,
+                             raw_energy};
   const EnergyFitting energy_fitting{
       runs,
       stream,
@@ -1352,7 +1355,7 @@ EnergyOutputs evaluate_energy_force(
   const SourceVirialTerms source_terms{edge_gradient, edge_vec_float,
                                        source_row_ptr, source_order};
   finish_energy_force(stream, node_count, blocks_of_epilogue, step,
-                      has_spin ? &spin_terms : nullptr,
+                      has_spin && gradients ? &spin_terms : nullptr,
                       atom_virial ? &source_terms : nullptr,
                       charge ? &terms : nullptr, energy, atom_energy, force,
                       virial, atom_virial_output);

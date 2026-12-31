@@ -26,7 +26,12 @@ TEST(TestSelectMap, integer_rows) {
   EXPECT_EQ(selected, (std::vector<int>{1, 3}));
   EXPECT_THROW(deepmd::select_map(selected, values, map, 0),
                deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::select_map(selected, values, map, 0, 0),
+               deepmd::deepmd_exception);
   EXPECT_THROW(deepmd::select_map(selected, values, map, 3),
+               deepmd::deepmd_exception);
+  std::vector<int> odd_out(3);
+  EXPECT_THROW(deepmd::select_map(odd_out, {10, 20}, {0}, 2),
                deepmd::deepmd_exception);
   EXPECT_THROW(deepmd::select_map(selected, values, map, 1),
                deepmd::deepmd_exception);
@@ -141,5 +146,31 @@ TYPED_TEST(TestSelectCoordinates,
                                     types, {}, ghosts, ntypes, frames, 0, nall,
                                     include_ghosts);
     EXPECT_TRUE(parameters.empty());
+
+    // In-place aliasing preserves values across virtual-atom filtering and
+    // leaves inputs untouched when parameter validation fails.
+    auto inplace_coord = coord;
+    auto inplace_types = types;
+    auto inplace_param = input;
+    deepmd::select_real_atoms_coord(
+        inplace_coord, inplace_types, inplace_param, nimages, forward, backward,
+        count, local, inplace_coord, inplace_types, inplace_param, ghosts,
+        ntypes, frames, width, nall, include_ghosts);
+    EXPECT_EQ(inplace_coord, positions);
+    EXPECT_EQ(inplace_types, selected);
+    EXPECT_EQ(inplace_param, expected);
+
+    auto untouched_coord = coord;
+    auto untouched_types = types;
+    std::vector<TypeParam> bad_param{TypeParam(1)};
+    EXPECT_THROW(
+        deepmd::select_real_atoms_coord(
+            untouched_coord, untouched_types, bad_param, nimages, forward,
+            backward, count, local, untouched_coord, untouched_types, bad_param,
+            ghosts, ntypes, frames, width, nall, include_ghosts),
+        deepmd::deepmd_exception);
+    EXPECT_EQ(untouched_coord, coord);
+    EXPECT_EQ(untouched_types, types);
+    EXPECT_EQ(bad_param, (std::vector<TypeParam>{TypeParam(1)}));
   }
 }

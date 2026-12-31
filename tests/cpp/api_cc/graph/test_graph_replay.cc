@@ -97,4 +97,114 @@ TEST(GraphReplay, ProducerRecapturesChangedOutputs) {
   replay.invalidate();
   EXPECT_TRUE(torch::equal(output.cpu(), torch::tensor({2.0f, 2.0f, 6.0f})));
 }
+
+TEST(GraphReplay,
+     PersistentAllocationsEscapeCapturePoolAndStreamSwitchReclaims) {
+  if (!torch::cuda::is_available()) {
+    GTEST_SKIP() << "CUDA is required";
+  }
+  using Replay = deepmd::runtime::GraphReplay;
+  auto output = torch::zeros({1}, torch::TensorOptions().device(torch::kCUDA));
+  const auto device = output.get_device();
+  const auto private_reserved = [device]() -> std::size_t {
+    const auto stats = c10::cuda::CUDACachingAllocator::getDeviceStats(device);
+    std::size_t total = 0;
+    for (const auto& entry : stats.reserved_bytes_by_private_pools) {
+      total += entry.second[0].current;
+    }
+    return total;
+  };
+  const auto baseline_private = private_reserved();
+
+  at::Tensor cold_persistent;
+  at::Tensor warm_persistent;
+  int dummy = 0;
+  const Replay::Producer producer{&dummy, [](void*, void*) {}};
+  auto s1 = c10::cuda::getStreamFromPool(false, device);
+  auto s2 = c10::cuda::getStreamFromPool(false, device);
+
+  {
+    Replay replay;
+    auto eval_cold = [&] {
+      if (!cold_persistent.defined()) {
+        cold_persistent =
+            torch::empty({4 << 20}, torch::TensorOptions()
+                                        .dtype(torch::kByte)
+                                        .device(torch::kCUDA, device));
+      }
+      auto scratch = torch::empty({4 << 20}, torch::TensorOptions()
+                                                 .dtype(torch::kByte)
+                                                 .device(torch::kCUDA, device));
+      output.add_(1.0f);
+    };
+    auto eval_warm = [&] {
+      if (!warm_persistent.defined()) {
+        const deepmd::runtime::PublicPoolScope public_pool;
+        warm_persistent =
+            torch::empty({4 << 20}, torch::TensorOptions()
+                                        .dtype(torch::kByte)
+                                        .device(torch::kCUDA, device));
+      }
+      auto scratch = torch::empty({4 << 20}, torch::TensorOptions()
+                                                 .dtype(torch::kByte)
+                                                 .device(torch::kCUDA, device));
+      output.add_(1.0f);
+    };
+
+    {
+      const c10::cuda::CUDAStreamGuard g1(s1);
+      // Cold warmup + capture creates the reusable CapturePool after one-time
+      // persistent allocations have landed in the public pool.
+      replay.run({1}, device, eval_cold, producer);
+      replay.run({1}, device, eval_cold, producer);
+      // Retaining the pool across a generation exercises warm warmup with
+      // PublicPoolScope escaping back to the public allocator.
+      replay.invalidate(Replay::Pool::Retain);
+      replay.warmup(device, eval_warm, producer);
+    }
+    // Switching streams before capture must drain and reclaim s1's pool.
+    {
+      const c10::cuda::CUDAStreamGuard g2(s2);
+      ASSERT_TRUE(replay.capture(device, eval_warm, producer));
+      replay.replay();
+      s2.synchronize();
+    }
+    replay.invalidate(Replay::Pool::Release);
+    EXPECT_EQ(private_reserved(), baseline_private);
+  }
+  EXPECT_TRUE(cold_persistent.defined());
+  EXPECT_TRUE(warm_persistent.defined());
+  EXPECT_EQ(private_reserved(), baseline_private);
+  EXPECT_EQ(output.item<float>(), 4.0f);
+}
+
+TEST(GraphReplay, PreCaptureExceptionDoesNotAbandonReplay) {
+  if (!torch::cuda::is_available()) {
+    GTEST_SKIP() << "CUDA is required";
+  }
+  using Replay = deepmd::runtime::GraphReplay;
+  auto output = torch::zeros({1}, torch::TensorOptions().device(torch::kCUDA));
+  const auto device = output.get_device();
+  bool fail_bind = false;
+  const Replay::Producer producer{
+      &fail_bind, [](void* context, void* stream) {
+        if (stream && *static_cast<bool*>(context)) {
+          throw std::runtime_error("injected bind_stream failure");
+        }
+      }};
+  auto evaluate = [&] { output.add_(1.0f); };
+
+  Replay replay;
+  replay.run({1}, device, evaluate, producer);
+  fail_bind = true;
+  EXPECT_FALSE(replay.capture(device, evaluate, producer));
+  EXPECT_TRUE(replay.can_capture(device, true));
+
+  fail_bind = false;
+  replay.run({2}, device, evaluate, producer);
+  ASSERT_TRUE(replay.capture(device, evaluate, producer));
+  replay.replay();
+  replay.invalidate();
+  EXPECT_EQ(output.item<float>(), 3.0f);
+}
 #endif

@@ -32,7 +32,7 @@ def write_lmp_data(
     spin: np.ndarray | None = None,
     migrating_atom: int | None = None,
 ) -> None:
-    """Write a restricted triclinic cell and atomic or spin coordinates."""
+    """Write an orthogonal or restricted triclinic cell and atomic or spin coordinates."""
     cell = np.asarray(box)
     types = np.asarray(type_list)
     rows = coord
@@ -47,12 +47,12 @@ def write_lmp_data(
         stream.write("# DeePMD LAMMPS test system\n")
         stream.write(f"{len(coord)} atoms\n{types.max()} atom types\n")
         for axis, (lo, hi) in zip("xyz", cell[:6].reshape(3, 2), strict=True):
-            stream.write(f"{lo:.10e} {hi:.10e} {axis}lo {axis}hi\n")
-        stream.write(
-            f"{cell[6]:.10e} {cell[7]:.10e} {cell[8]:.10e} xy xz yz\n\nAtoms\n\n"
-        )
+            stream.write(f"{lo:.17g} {hi:.17g} {axis}lo {axis}hi\n")
+        if np.any(cell[6:]):
+            stream.write(f"{cell[6]:.17g} {cell[7]:.17g} {cell[8]:.17g} xy xz yz\n")
+        stream.write("\nAtoms\n\n")
         for index, (atype, row) in enumerate(zip(types, rows, strict=True), start=1):
-            values = " ".join(f"{value:.10e}" for value in row)
+            values = " ".join(f"{value:.17g}" for value in row)
             stream.write(f"{index} {atype} {values}\n")
         stream.write("\n")
         if migrating_atom is not None:

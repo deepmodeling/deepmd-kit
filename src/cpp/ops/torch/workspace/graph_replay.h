@@ -84,22 +84,24 @@ class GraphReplay {
            Evaluate&& evaluate,
            Producer producer = {}) {
 #ifdef DEEPMD_TORCH_HAS_CUDA
-    if (graph_ && key == key_) {
+    const c10::cuda::CUDAGuard device_guard(
+        static_cast<c10::DeviceIndex>(device));
+    if (graph_ && device == device_ && key == key_) {
       misses_ = 0;
-      replay();
+      replay_current_device();
       return;
     }
     // The final tally of a run and the initial tally of the next may
     // both request extra outputs. Retain the steady graph through this
     // boundary if a second workspace fits.
-    if (graph_ && producer.bind_stream && misses_ < 2 &&
+    if (graph_ && device == device_ && producer.bind_stream && misses_ < 2 &&
         GraphMemoryBudget(device).has_headroom(pool_bytes_)) {
       ++misses_;
       evaluate();
       return;
     }
     misses_ = 0;
-    if (key != key_) {
+    if (key != key_ || device != device_) {
       // The key is recorded once the evaluation has completed, so that a
       // capture always follows an eager evaluation under the same key, which
       // has run every one-time step of the program (such as the folding of
@@ -107,7 +109,7 @@ class GraphReplay {
       release(Pool::Retain);
       key_.clear();
       failed_key_ = false;
-      warmup(evaluate, producer);
+      warmup(device, evaluate, producer);
       key_ = key;
       if (canonical_profiling()) {
         canonical_profile(device)
@@ -117,13 +119,13 @@ class GraphReplay {
     }
     // A failed instantiation can hold graph memory past capture. Check
     // headroom before committing storage to this layout.
-    if (!failed_key_ && can_capture(producer.bind_stream != nullptr) &&
+    if (!failed_key_ && can_capture(device, producer.bind_stream != nullptr) &&
         capture(device, evaluate, producer)) {
       if (canonical_profiling()) {
         canonical_profile(device) << "event=replay scope=local state=graph"
                                   << " pool_bytes=" << pool_bytes_ << '\n';
       }
-      replay();
+      replay_current_device();
     } else {
       if (!failed_key_ && canonical_profiling()) {
         canonical_profile(device) << "event=replay scope=local state=eager "
@@ -248,24 +250,46 @@ class GraphReplay {
     c10::cuda::CUDACachingAllocator::emptyCache(id);
   }
 
-  void retire_pool() {
-    if (pool_) {
-      const auto id = pool_->id;
-      pool_.reset();
-      reclaim(id);
+  // Caller holds device_wide_mutex() and has already synchronized pending work.
+  void discard_pool_locked() noexcept {
+    if (!pool_) {
+      return;
+    }
+    const auto id = pool_->id;
+    const auto pool_device = pool_->caller.device_index();
+    pool_.reset();
+    if (c10::cuda::CUDACachingAllocator::name() == "native") {
+      const CleanupDeviceGuard cleanup(pool_device);
+      c10::cuda::CUDACachingAllocator::emptyCache(id);
     }
   }
 
+  void retire_pool() {
+    if (!pool_) {
+      return;
+    }
+    const c10::cuda::CUDAGuard device_guard(
+        static_cast<c10::DeviceIndex>(device_));
+    local_done_.synchronize();
+    const auto id = pool_->id;
+    pool_.reset();
+    reclaim(id);
+  }
+
   void release(Pool pool = Pool::Release) {
-    if (!graph_ && !pool_) {
+    if (!graph_ && !pool_ && !local_done_.isCreated()) {
       return;
     }
     const c10::cuda::CUDAGuard device_guard(
         static_cast<c10::DeviceIndex>(device_));
     if (graph_) {
-      // The last launch covers all uses of this executable's private pool,
-      // even if the caller changed streams or destroyed the launch stream.
-      (shared_done_ ? *shared_done_ : local_done_).synchronize();
+      // Wait for both any un-replayed upload (local_done_) and the last
+      // replay (shared_done_ or local_done_), even if the caller changed
+      // streams or destroyed the launch stream.
+      local_done_.synchronize();
+      if (shared_done_) {
+        shared_done_->synchronize();
+      }
       const auto id = graph_->pool();
       graph_.reset();
       // Only an explicitly retained pool can serve a later capture. A
@@ -280,51 +304,14 @@ class GraphReplay {
                   pool_->caller != c10::cuda::getCurrentCUDAStream(device_) ||
                   !measure_pool(pool_->id))) {
       retire_pool();
+    } else if (pool == Pool::Release) {
+      // Drain any pending async warmup on recorder_ before destruction can
+      // return the stream to ExecutionStream's global pool.
+      local_done_.synchronize();
     }
   }
 
- public:
-  // Reuse free blocks only between incarnations of the executable. The
-  // caller owns the results and the producer has its own input allocation.
-  // Wait in both directions to preserve caller ordering without a host fence.
-  template <class Evaluate>
-  void warmup(Evaluate& evaluate, Producer producer) {
-    const auto caller = c10::cuda::getCurrentCUDAStream();
-    if (pool_ && !graph_ &&
-        (!producer.bind_stream || pool_->caller != caller)) {
-      retire_pool();
-    }
-    if (producer.bind_stream && !graph_ && !pool_ && !abandoned_ &&
-        c10::cuda::CUDACachingAllocator::name() == "native" &&
-        GraphMemoryBudget(caller.device_index()).has_headroom(0)) {
-      if (caller.device_index() != device_) {
-        local_done_ = at::cuda::CUDAEvent{};
-        device_ = caller.device_index();
-      }
-      pool_.emplace(caller);
-    }
-    if (pool_ && !graph_) {
-      const auto stream = recording_stream(caller.device_index());
-      at::cuda::CUDAEvent ready, finished;
-      ready.record(pool_->caller);
-      ready.block(stream);
-      const ProducerStream binding(producer, stream);
-      const PrivatePoolScope scope(pool_->id, stream);
-      const DrainOnError drain(stream.stream());
-      evaluate();
-      finished.record(stream);
-      finished.block(pool_->caller);
-      return;
-    }
-    evaluate();
-  }
-
-  bool can_capture(bool has_producer) const {
-    return !abandoned_ &&
-           (!has_producer || GraphMemoryBudget().has_headroom(0));
-  }
-
-  void replay() {
+  void replay_current_device() {
     RECORD_USER_SCOPE("deepmd::canonical_graph_replay");
     if (shared_done_) {
       graph_->replay();
@@ -334,6 +321,68 @@ class GraphReplay {
     const DrainOnError drain(stream.stream());
     graph_->replay();
     local_done_.record(stream);
+  }
+
+ public:
+  // Reuse free blocks only between incarnations of the executable. A cold
+  // warmup without a retained pool runs on the public allocator so one-time
+  // setup (such as AOTInductor constant folding and initial caches) never
+  // binds into a transient CapturePool. When reusing a retained pool, wait
+  // in both directions to preserve caller ordering without a host fence.
+  template <class Evaluate>
+  void warmup(const int device, Evaluate& evaluate, Producer producer) {
+    const auto index = static_cast<c10::DeviceIndex>(device);
+    if (!graph_ && device_ >= 0 && device != device_) {
+      const c10::cuda::CUDAGuard old_guard(
+          static_cast<c10::DeviceIndex>(device_));
+      retire_pool();
+      local_done_.synchronize();
+      ready_ = at::cuda::CUDAEvent{};
+      local_done_ = at::cuda::CUDAEvent{};
+    }
+    if (!graph_) {
+      device_ = device;
+    }
+    const c10::cuda::CUDAGuard device_guard(index);
+    const auto caller = c10::cuda::getCurrentCUDAStream(index);
+    if (pool_ && !graph_ &&
+        (!producer.bind_stream || pool_->caller != caller)) {
+      retire_pool();
+    }
+    if (pool_ && !graph_) {
+      const auto stream = recording_stream(index);
+      ready_.record(pool_->caller);
+      ready_.block(stream);
+      const ProducerStream binding(producer, stream);
+      const PrivatePoolScope scope(pool_->id, stream,
+                                   /*allow_public_escape=*/true);
+      const DrainOnError drain(stream.stream());
+      evaluate();
+      local_done_.record(stream);
+      local_done_.block(pool_->caller);
+      return;
+    }
+    evaluate();
+  }
+
+  template <class Evaluate>
+  void warmup(Evaluate& evaluate, Producer producer) {
+    warmup(c10::cuda::current_device(), evaluate, producer);
+  }
+
+  bool can_capture(const int device, bool has_producer) const {
+    return !abandoned_ &&
+           (!has_producer || GraphMemoryBudget(device).has_headroom(0));
+  }
+
+  bool can_capture(bool has_producer) const {
+    return can_capture(c10::cuda::current_device(), has_producer);
+  }
+
+  void replay() {
+    const c10::cuda::CUDAGuard device_guard(
+        static_cast<c10::DeviceIndex>(device_));
+    replay_current_device();
   }
 
   /**
@@ -351,55 +400,96 @@ class GraphReplay {
   bool capture(const int device, Evaluate& evaluate, Producer producer) {
     const std::lock_guard<std::mutex> device_wide(device_wide_mutex());
     std::unique_ptr<at::cuda::CUDAGraph> graph;
+    bool capture_started = false;
     bool partial_graph_ended = false;
     try {
       const auto index = static_cast<c10::DeviceIndex>(device);
-      const c10::cuda::CUDAGuard device_guard(index);
-      if (device != device_) {
+      if (device_ >= 0 && device != device_) {
+        const c10::cuda::CUDAGuard old_guard(
+            static_cast<c10::DeviceIndex>(device_));
+        local_done_.synchronize();
+        discard_pool_locked();
+        ready_ = at::cuda::CUDAEvent{};
         local_done_ = at::cuda::CUDAEvent{};
-        device_ = device;
       }
+      device_ = device;
+      const c10::cuda::CUDAGuard device_guard(index);
       const auto caller = c10::cuda::getCurrentCUDAStream(index);
-      // Complete the caller's warmup before recording on a separate stream.
-      caller.synchronize();
       const bool has_producer = producer.bind_stream != nullptr;
       if (!has_producer || (pool_ && pool_->caller != caller)) {
-        pool_.reset();
+        local_done_.synchronize();
+        discard_pool_locked();
       }
-      // The allocator's public cache spans devices. Other streams can still
-      // use its expandable segments while this device records a private graph.
-      graph = std::make_unique<at::cuda::CUDAGraph>();
+      // Complete the caller's warmup before recording on a separate stream.
+      caller.synchronize();
+      // Create the reusable pool on the first capture, after the cold warmup
+      // has completed any one-time allocations in the public pool.
+      if (has_producer && !pool_ && !abandoned_ &&
+          c10::cuda::CUDACachingAllocator::name() == "native") {
+        const auto stats =
+            c10::cuda::CUDACachingAllocator::getDeviceStats(device);
+        const GraphMemoryBudget budget(device, stats);
+        if (budget.has_headroom(0)) {
+          const auto reusable = static_cast<std::size_t>(
+              GraphMemoryBudget::reusable_bytes(stats));
+          // Reclaim idle public blocks from cold warmup when the remaining
+          // free and fraction-capped headroom cannot hold a second workspace
+          // during capture, where cudaFree is not permitted.
+          if (reusable > 0 &&
+              (budget.available <= reusable ||
+               budget.available - reusable < reusable + budget.margin)) {
+            c10::cuda::CUDACachingAllocator::emptyCache();
+          }
+          pool_.emplace(caller);
+        }
+      }
       // Kokkos can supply a blocking stream. Capturing there would make
       // the allocator's legacy-stream operations depend on the capture.
       // Record the producer, evaluator and consumer on one nonblocking
       // stream and replay the resulting graph on the caller's stream.
       const auto stream = recording_stream(index);
       const ProducerStream capture_stream(producer, stream);
+      // Allocate the graph only after recording stream setup succeeds so
+      // pre-capture failures never populate abandoned_.
+      graph = std::make_unique<at::cuda::CUDAGraph>();
+      capture_started = true;
       capture_graph(*graph, pool_ ? pool_->id : CapturePool::Id{},
                     partial_graph_ended, evaluate);
-      C10_CUDA_CHECK(
-          cudaGraphUpload(graph->raw_cuda_graph_exec(), stream.stream()));
-      measure_pool(graph->pool());
+      {
+        // Upload on the caller stream so subsequent replay or retirement on
+        // the caller stream observes strict CUDA stream order.
+        const DrainOnError drain(caller.stream());
+        C10_CUDA_CHECK(
+            cudaGraphUpload(graph->raw_cuda_graph_exec(), caller.stream()));
+        local_done_.record(caller);
+        measure_pool(graph->pool());
+      }
     } catch (const std::exception& error) {
-      pool_.reset();
-      if (partial_graph_ended) {
+      const bool abandoned = capture_started && !partial_graph_ended;
+      if (abandoned) {
+        pool_.reset();
+        abandoned_ = std::move(graph);
+      } else if (partial_graph_ended) {
         // No replay of this graph was enqueued. Its pool can be released
         // immediately; holding it alongside the eager buffers doubles the
         // live allocation near the capacity limit.
         const auto id = graph->pool();
+        const bool same_pool = pool_ && pool_->id == id;
         graph.reset();
-        if (c10::cuda::CUDACachingAllocator::name() == "native") {
+        discard_pool_locked();
+        if (!same_pool && c10::cuda::CUDACachingAllocator::name() == "native") {
           c10::cuda::CUDACachingAllocator::emptyCache(id);
         }
       } else {
-        abandoned_ = std::move(graph);
+        graph.reset();
+        discard_pool_locked();
       }
       const auto* const c10_error = dynamic_cast<const c10::Error*>(&error);
       std::cerr << "WARNING: deepmd-kit could not capture the evaluation into "
                    "a CUDA graph ("
                 << (c10_error != nullptr ? c10_error->what_without_backtrace()
                                          : error.what())
-                << (partial_graph_ended
+                << (!abandoned
                         ? "); evaluating this buffer layout without replay."
                         : "); later evaluations run without graph replay.")
                 << std::endl;
@@ -411,12 +501,13 @@ class GraphReplay {
 
  private:
   Key key_;
-  int device_ = 0;
+  int device_ = -1;
   bool failed_key_ = false;
   int misses_ = 0;
   std::size_t pool_bytes_ = 0;
   std::optional<ExecutionStream> recorder_;
   std::optional<CapturePool> pool_;
+  at::cuda::CUDAEvent ready_;
   at::cuda::CUDAEvent local_done_;
   const at::cuda::CUDAEvent* const shared_done_ = nullptr;
   std::unique_ptr<at::cuda::CUDAGraph> graph_;

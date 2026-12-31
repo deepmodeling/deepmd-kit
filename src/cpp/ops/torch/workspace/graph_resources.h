@@ -31,26 +31,48 @@ namespace runtime {
  * @brief Serialize CUDA graph capture and device-wide waits.
  *
  * Reclaiming a private memory pool can synchronize the device and invalidate
- * a concurrent capture. The lock outlives every model, including instances
+ * a concurrent capture. Defined in the shared core library so separately
+ * loaded runtime and operator libraries share one lock across RTLD_LOCAL
+ * and DLL boundaries. The lock outlives every model, including instances
  * destroyed during static teardown.
  */
-inline std::mutex& device_wide_mutex() {
-  static auto* const mutex = new std::mutex;
-  return *mutex;
-}
+std::mutex& device_wide_mutex();
+
+// Route persistent allocations inside an eager warmup back to the public
+// allocator pool rather than the transient CapturePool. Defined in the shared
+// core library so operator libraries and the runtime share one thread-local
+// scope across RTLD_LOCAL and DLL boundaries.
+bool public_pool_active() noexcept;
+void push_public_pool() noexcept;
+void pop_public_pool() noexcept;
+
+class PublicPoolScope {
+ public:
+  PublicPoolScope() noexcept { push_public_pool(); }
+  ~PublicPoolScope() noexcept { pop_public_pool(); }
+
+  PublicPoolScope(const PublicPoolScope&) = delete;
+  PublicPoolScope& operator=(const PublicPoolScope&) = delete;
+};
 
 #ifdef DEEPMD_TORCH_HAS_CUDA
 // Route only the requested stream. Nested scopes let a persistent allocation
-// escape the transient pool used for graph warmup on the same stream.
+// escape the transient pool used for graph warmup on the same stream, either
+// to its own pool or, when allow_public_escape is set, back to the public pool
+// via PublicPoolScope.
 class PrivatePoolScope {
  public:
   using Id = decltype(at::cuda::graph_pool_handle());
 
-  PrivatePoolScope(Id id, c10::cuda::CUDAStream stream)
+  PrivatePoolScope(Id id,
+                   c10::cuda::CUDAStream stream,
+                   bool allow_public_escape = false)
       : device_(stream.device_index()), id_(id) {
     c10::cuda::CUDACachingAllocator::beginAllocateToPool(
-        device_, id_,
-        [stream](cudaStream_t s) { return s == stream.stream(); });
+        device_, id_, [stream, allow_public_escape](cudaStream_t s) {
+          return s == stream.stream() &&
+                 (!allow_public_escape || !public_pool_active());
+        });
   }
   ~PrivatePoolScope() {
     namespace alloc = c10::cuda::CUDACachingAllocator;
@@ -76,7 +98,17 @@ struct PersistentAllocation {
       pool.emplace();
       scope.emplace(pool->id(), stream);
     }
-    data = at::empty({bytes}, at::device(at::kCUDA).dtype(at::kByte));
+    try {
+      data = at::empty({bytes}, at::device(at::kCUDA).dtype(at::kByte));
+    } catch (...) {
+      scope.reset();
+      if (pool) {
+        const std::lock_guard<std::mutex> device_wide(device_wide_mutex());
+        const CleanupDeviceGuard guard(pool->device());
+        pool.reset();
+      }
+      throw;
+    }
   }
 
   ~PersistentAllocation() {

@@ -280,14 +280,16 @@ void finish_energy_force(cudaStream_t stream,
                                 ? reinterpret_cast<const unsigned long long*>(
                                       step.force_fixed.data_ptr<int64_t>())
                                 : nullptr;
-  const auto* spin_words = spin != nullptr
+  const auto* spin_words = spin != nullptr && spin->fixed.numel()
                                ? reinterpret_cast<const unsigned long long*>(
                                      spin->fixed.data_ptr<int64_t>())
                                : nullptr;
-  const float* spin_gradient =
-      spin != nullptr ? spin->gradient.data_ptr<float>() : nullptr;
-  double* force_mag =
-      spin != nullptr ? spin->force_mag.data_ptr<double>() : nullptr;
+  const float* spin_gradient = spin != nullptr && spin->gradient.numel()
+                                   ? spin->gradient.data_ptr<float>()
+                                   : nullptr;
+  double* force_mag = spin != nullptr && spin->force_mag.numel()
+                          ? spin->force_mag.data_ptr<double>()
+                          : nullptr;
   ExplicitTerms extra{};
   if (long_range) {
     extra.count = long_range->atom_energy.size(0);

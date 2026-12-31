@@ -84,4 +84,35 @@ TEST(TestNeighborListData, CopyFromNlistInumZero) {
   EXPECT_THROW(data.shuffle_exclude_empty({0}), deepmd_exception);
 }
 
+TEST(TestNeighborListData, MakeInlistClearsPriorPlanAndMapping) {
+  std::vector<int> centers{0, 1}, counts{1, 1}, r0{1}, r1{0};
+  std::vector<int*> first{r0.data(), r1.data()};
+  int owners[2] = {0, 1};
+  int swap_data[1] = {1};
+  int* sendlist[1] = {swap_data};
+  int comm = 0;
+  InputNlist list(2, centers.data(), counts.data(), first.data(), 1, swap_data,
+                  swap_data, swap_data, sendlist, swap_data, swap_data, &comm,
+                  2);
+  list.set_mapping(owners);
+
+  NeighborListData data;
+  data.copy_from_nlist(list);
+  data.shuffle_exclude_empty({-1, 0});
+  data.make_inlist(list);
+
+  EXPECT_EQ(list.inum, 1);
+  EXPECT_EQ(list.mask, ~0);
+  EXPECT_EQ(list.mapping, nullptr);
+  EXPECT_EQ(list.nswap, 0);
+  EXPECT_EQ(list.sendnum, nullptr);
+  EXPECT_EQ(list.recvnum, nullptr);
+  EXPECT_EQ(list.firstrecv, nullptr);
+  EXPECT_EQ(list.sendlist, nullptr);
+  EXPECT_EQ(list.sendproc, nullptr);
+  EXPECT_EQ(list.recvproc, nullptr);
+  EXPECT_EQ(list.world, nullptr);
+  EXPECT_EQ(list.nprocs, 1);
+}
+
 }  // namespace deepmd

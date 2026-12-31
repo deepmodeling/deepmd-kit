@@ -15,9 +15,6 @@ import pytest
 from ....cases.data import (
     water,
 )
-from .. import (
-    constants,
-)
 from ..launch import (
     run_pair,
 )
@@ -69,11 +66,8 @@ def _evaluate(
 
 def _check_spin_outputs(actual: dict, reference: dict) -> None:
     assert actual["pe"] == pytest.approx(reference["pe"], rel=1e-10, abs=1e-12)
-    for name in ("forces", "force_mag"):
+    for name in ("forces", "force_mag", "virials"):
         np.testing.assert_allclose(actual[name], reference[name], atol=1e-8, rtol=0)
-    np.testing.assert_allclose(
-        actual["virials"], reference["virials"], atol=1e-8 / constants.nktv2p, rtol=0
-    )
 
 
 @pytest.fixture(scope="module")
