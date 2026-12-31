@@ -60,6 +60,7 @@ from deepmd.loggers import (
     log_destinations,
 )
 from deepmd.pretrained import (
+    TORCH_MODEL_SUFFIXES,
     resolve_model_path,
 )
 from deepmd.train.progress import (
@@ -102,7 +103,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-FINETUNE_SUFFIXES = (".pt", ".pt2", ".pte")
 type TrainingMode = Literal["init", "restart", "finetune"]
 
 
@@ -391,7 +391,7 @@ class TrainingSource:
                 "init_model, restart_model and finetune_model are mutually exclusive."
             )
         mode, path = requests[0]
-        suffixes = FINETUNE_SUFFIXES if mode == "finetune" else (".pt",)
+        suffixes = TORCH_MODEL_SUFFIXES if mode == "finetune" else (".pt",)
         source = resolve_model_path(path, suffixes=suffixes)
         if logs := log_destinations():
             check_output_paths(logs, [source])
@@ -407,7 +407,7 @@ class TrainingSource:
             if mode != "finetune":
                 option = "--init-model" if mode == "init" else "--restart"
                 raise ValueError(f"{option} requires a .pt checkpoint. Got {path!r}.")
-            if not path.endswith(FINETUNE_SUFFIXES):
+            if not path.endswith(TORCH_MODEL_SUFFIXES):
                 raise ValueError(
                     f"--finetune accepts .pt, .pt2 or .pte files. Got {path!r}."
                 )

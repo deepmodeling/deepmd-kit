@@ -10,8 +10,8 @@ from deepmd.pretrained.registry import (
 )
 
 _PORTABLE = (".dp", ".yaml", ".yml")
-_TORCH = (".pt", ".pt2", ".pte")
-MODEL_SUFFIXES = (*_PORTABLE, *_TORCH)
+TORCH_MODEL_SUFFIXES = (".pt", ".pt2", ".pte")
+MODEL_SUFFIXES = (*_PORTABLE, *TORCH_MODEL_SUFFIXES)
 
 
 def resolve_model_path(name: str, *, suffixes: tuple[str, ...] = MODEL_SUFFIXES) -> str:
@@ -46,7 +46,7 @@ def is_portable_model(filename: str) -> bool:
     """Validate the suffix and identify files readable directly with NumPy."""
     if filename.endswith(_PORTABLE):
         return True
-    if filename.endswith(_TORCH):
+    if filename.endswith(TORCH_MODEL_SUFFIXES):
         return False
     raise ValueError(
         f"Unsupported model file {filename!r}. "

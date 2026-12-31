@@ -39,14 +39,12 @@ def read_checkpoint_type_map(
         inspect_model,
     )
     from deepmd.pretrained import (
+        TORCH_MODEL_SUFFIXES,
         resolve_model_path,
     )
-    from deepmd.train.progress.checkpoint import (
-        FINETUNE_SUFFIXES,
-    )
 
-    path = resolve_model_path(os.fspath(pretrained), suffixes=FINETUNE_SUFFIXES)
-    if not path.endswith(FINETUNE_SUFFIXES):
+    path = resolve_model_path(os.fspath(pretrained), suffixes=TORCH_MODEL_SUFFIXES)
+    if not path.endswith(TORCH_MODEL_SUFFIXES):
         raise ValueError(
             f"Unsupported model file {path!r}. Expected a .pt, .pt2 or .pte file."
         )

@@ -29,6 +29,7 @@ from deepmd.files import (
     staged_file_path,
 )
 from deepmd.pretrained import (
+    TORCH_MODEL_SUFFIXES,
     resolve_model_path,
 )
 
@@ -64,7 +65,7 @@ def serialize_from_file(model_file: str) -> dict:
     neighborhood and atomic virial flags, without replacing source reciprocal
     evaluation settings with deployment-only mesh overrides.
     """
-    model_file = resolve_model_path(model_file, suffixes=(".pt", ".pt2", ".pte"))
+    model_file = resolve_model_path(model_file, suffixes=TORCH_MODEL_SUFFIXES)
     if model_file.endswith(".pt"):
         model, params = restore_export_head(model_file)
         return serialize_model(model, params)

@@ -42,13 +42,13 @@ from deepmd.files import (
     publish_dataset,
 )
 from deepmd.pretrained import (
+    TORCH_MODEL_SUFFIXES,
     resolve_model_path,
 )
 from deepmd.train.prepare.inheritance import (
     project_network,
 )
 from deepmd.train.progress.checkpoint import (
-    FINETUNE_SUFFIXES,
     TrainingSource,
 )
 from deepmd.train.progress.storage import (
@@ -141,7 +141,7 @@ def _adaptation_model(params: dict) -> dict:
 
 def resolve_pretrained(path: str) -> str:
     """Resolve registered names and prefixes within the training input formats."""
-    return resolve_model_path(path, suffixes=FINETUNE_SUFFIXES)
+    return resolve_model_path(path, suffixes=TORCH_MODEL_SUFFIXES)
 
 
 def load_pretrained(path: str, branch: str | None) -> tuple[TrainingSource, dict, str]:
