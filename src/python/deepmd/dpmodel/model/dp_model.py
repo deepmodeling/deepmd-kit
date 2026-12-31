@@ -86,8 +86,11 @@ class DPModelBase:
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         atomic = self.atomic_model
-        if self.output_kind is None and isinstance(atomic, DPAtomicModel):
-            self.output_kind = atomic.fitting_net.output_kind
+        if isinstance(atomic, DPAtomicModel):
+            if self.output_kind is None:
+                self.output_kind = atomic.fitting_net.output_kind
+            if not self.full_graph_head:
+                self.full_graph_head = atomic.fitting_net.full_graph_head
         # A full neighbor search uses the shared cutoff. A molecular descriptor
         # reports a nominal radius for its complete frame of coordinates.
         requires_full = atomic.requires_full_neighbor_list()
@@ -427,8 +430,8 @@ class DPModel(DPModelBase, ArrayModel):
             An optional provider of bounded neighbor rows.
         neighbor_graph_method
             "dense" and "ase" request all neighbors inside the cutoff.
-            When omitted, the model uses its recorded neighborhood or
-            bounded selection unless a component needs the full cutoff.
+            When omitted, the model uses the supplied neighbor list, its
+            recorded neighborhood or the selection of the active head.
         embedding_output
             Select "descriptor", "atomic_feature" or "all" to return
             embeddings at their native precision instead of predictions.
@@ -449,7 +452,9 @@ class DPModel(DPModelBase, ArrayModel):
         atomic = self.atomic_model
         if spin is not None and atomic.requires_complete_frames():
             raise ValueError("Molecular frames do not support spin.")
-        bounded = neighbor_graph_method is None and model_uses_bounded_neighbors(self)
+        bounded = neighbor_graph_method is None and (
+            neighbor_list is not None or model_uses_bounded_neighbors(self)
+        )
         graph, types, index = build_batch_graph(
             atomic,
             coord,

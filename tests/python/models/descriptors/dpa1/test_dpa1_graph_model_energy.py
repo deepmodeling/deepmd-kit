@@ -118,6 +118,7 @@ def test_binding_sel_preserves_neighbor_selection(tmp_path: Path) -> None:
     bounded = atomic_energy_reference(model, coord, atype, box)
     full = model.call_common(coord, atype, box, neighbor_graph_method="dense")
     assert not np.allclose(full["energy_redu"], bounded["energy_redu"])
+    np.testing.assert_allclose(model(coord, atype)["energy"], full["energy_redu"])
     supplied = model.call_common(coord, atype, box, neighbor_list=DefaultNeighborList())
     np.testing.assert_allclose(
         supplied["energy"], bounded["energy"], rtol=1e-12, atol=1e-12

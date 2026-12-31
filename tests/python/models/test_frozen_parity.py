@@ -16,7 +16,8 @@ from ..support.serialization import (
 
 @pytest.mark.skipif(not INSTALLED_TORCH, reason="PyTorch is not installed")
 @pytest.mark.parametrize(
-    ("bounded", "kind"), [(False, "ener"), (True, "ener"), (True, "property")]
+    ("bounded", "kind"),
+    [(False, "ener"), (True, "ener"), (True, "property"), (True, "population")],
 )
 def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
     """Portable records and checkpoints preserve the source neighborhood and outputs."""
@@ -64,7 +65,24 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
             "task_dim": 2,
             "intensive": True,
         }
+    elif kind == "population":
+        config["fitting_net"] = {**config["fitting_net"], "type": kind}
+
+    # Two neighbors compete for the single slot at each center. The head
+    # selects the full neighborhood until a bounded record is loaded.
+    coord = torch.tensor(
+        [[[0, 0, 0], [1, 0, 0], [0, 1.5, 0]]], dtype=torch.float64, device=DEVICE
+    )
+    atype = torch.tensor([[0, 1, 1]], device=DEVICE)
+    coords = coord.cpu().numpy()
+    types = atype.cpu().numpy()
+    field = {"ener": "energy", "property": "foo", "population": "population"}[kind]
     model = get_model(config).eval()
+    initial = reference_model(config)
+    assert not model_uses_bounded_neighbors(initial)
+    np.testing.assert_allclose(
+        initial(coords, types)[field], model(coord, atype)[field].detach().cpu().numpy()
+    )
     model.min_nbor_dist = 0.5
     # Hydrogen is observed but has zero bias, so only the recorded metadata
     # distinguishes it from an unobserved type.
@@ -85,18 +103,10 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
     checkpoint = tmp_path / "model.pt"
     torch.save(ModelState(model, config).state_dict(), checkpoint)
 
-    # Each site has two neighbors within the cutoff, exceeding the single slot.
-    coord = torch.tensor(
-        [[[0, 0, 0], [1, 0, 0], [0, 1.5, 0]]], dtype=torch.float64, device=DEVICE
-    )
-    atype = torch.tensor([[0, 1, 1]], device=DEVICE)
     expected = model(coord, atype, do_atomic_virial=True)
     numpy_model = reference_model({"type": "frozen", "model_file": str(portable)})
     assert numpy_model.get_min_nbor_dist() == model.get_min_nbor_dist()
     assert json.loads(numpy_model.get_model_def_script()) == config
-    field = "energy" if kind == "ener" else "foo"
-    coords = coord.detach().cpu().numpy()
-    types = atype.cpu().numpy()
     numpy_result = numpy_model(coords, types)
     np.testing.assert_allclose(
         numpy_result[field], expected[field].detach().cpu().numpy()

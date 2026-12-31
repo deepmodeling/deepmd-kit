@@ -19,6 +19,7 @@
           ],
           "axis_neuron": 4,
           "attn_layer": 0,
+          "set_davg_zero": true,
           "seed": 1
         },
         "fitting_net": {
@@ -41,6 +42,7 @@
             16
           ],
           "attn_layer": 0,
+          "set_davg_zero": true,
           "seed": 3
         },
         "fitting_net": {

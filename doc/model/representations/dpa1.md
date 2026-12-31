@@ -19,6 +19,7 @@ The example uses one attention layer and a 4 Å cutoff.
   "axis_neuron": 4,
   "attn": 16,
   "attn_layer": 1,
+  "set_davg_zero": true,
   "seed": 1
 }
 ```
@@ -40,10 +41,10 @@ A standard spin-free DPA-1 energy model uses all eligible neighbors within `rcut
 The [`sel`](../selection/neighbors.md) value still sets the normalization of the local moments. Keep the trained value when evaluating a checkpoint.
 
 With a full neighborhood, removing a neighbor at `rcut` can cause a jump in energy.
-A nonzero radial mean leaves a finite contribution at the cutoff, even without attention.
-For new models, set `set_davg_zero` to `true` to remove that contribution.
-Smooth attention also includes each neighbor in the softmax denominator until the neighbor leaves the cutoff.
-For molecular dynamics, check energies and forces on both sides of `rcut` with the neighborhood used in the simulation.
+A nonzero radial mean leaves a finite contribution at the cutoff. Smooth attention also includes each neighbor in the softmax denominator until it leaves the cutoff.
+For a continuous full-neighborhood cutoff, train with `set_davg_zero` set to `true` and `attn_layer` set to 0.
+Specify both explicitly for `se_atten_v2`, which otherwise fits the mean and uses two attention layers.
+For molecular dynamics with attention, check energies and forces on both sides of `rcut` with the neighborhood used in the simulation.
 
 [Freezing](../../freeze/freeze.md) preserves the checkpoint's selection by default.
 The `--lower-kind nlist` option requests a bounded neighborhood where supported.

@@ -29,6 +29,12 @@ from . import (
     fields,
 )
 
+_ATTENTION_MEAN = (
+    fields.SET_DAVG_ZERO
+    + " For a continuous full-neighborhood cutoff, set this to true and "
+    "``attn_layer`` to zero."
+)
+
 
 def _embedding(*, mixed_types: bool) -> list[Argument]:
     """Declare the input-level geometry and training widths of smooth models."""
@@ -242,7 +248,7 @@ def descrpt_se_atten_args() -> list[Argument]:
             doc="Apply the smooth cutoff to attention weights and stripped type embeddings.",
         ),
         Argument(
-            "set_davg_zero", bool, optional=True, default=True, doc=fields.SET_DAVG_ZERO
+            "set_davg_zero", bool, optional=True, default=True, doc=_ATTENTION_MEAN
         ),
         *_attention_embedding(field),
         *_attention_output(field),
@@ -285,7 +291,7 @@ def descrpt_se_atten_v2_args() -> list[Argument]:
     field = component_field(DescrptSeAttenV2)
     return [
         *_attention(field, "se_atten_v2"),
-        field("set_davg_zero", bool, doc=fields.SET_DAVG_ZERO),
+        field("set_davg_zero", bool, doc=_ATTENTION_MEAN),
         *_attention_embedding(field),
         *_attention_output(field),
     ]

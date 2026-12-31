@@ -83,8 +83,8 @@ class DPModel(DPModelBase, TorchModel, BaseModel):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        if not self.full_graph_head and isinstance(self.atomic_model, DPAtomicModel):
-            self.full_graph_head = self.atomic_model.fitting_net.full_graph_head
+        # A saved neighborhood may override selection without changing the
+        # head's support for training on frame-segmented batches.
         self.ragged_batches = self.full_graph_head
 
     def forward_ragged(

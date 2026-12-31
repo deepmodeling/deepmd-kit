@@ -29,6 +29,7 @@ class EnergyOutput:
     """Energy derivatives requested from an instance of a model."""
 
     output_kind: ClassVar[str] = "ener"
+    full_graph_head: ClassVar[bool] = True
     fitting_type = InvarFitting
     hess_fitting_def: FittingOutputDef | None = None
 

@@ -3,7 +3,6 @@
 
 from typing import (
     Any,
-    ClassVar,
 )
 
 import torch
@@ -40,8 +39,6 @@ from deepmd.execution.programs.contract import (
 
 class CanonicalEnergy(EnergyOutput):
     """Energy evaluation and deployment on compact canonical graphs."""
-
-    full_graph_head: ClassVar[bool] = True
 
     def forward_lower_canonical_graph(
         self,
