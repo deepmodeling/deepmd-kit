@@ -1860,7 +1860,7 @@ class BlockScans {
               ? select_block_edges(before, pass.further.cutoffs[b], pass.stream)
               : before);
     }
-    if (!halo_.owned || !halo_.crosses_processes()) {
+    if (!halo_.owned || !halo_.can_overlap()) {
       return;
     }
     const long count = std::min(pass.run, halo_.owned);

@@ -20,6 +20,9 @@ struct ExternalDomain {
   ExternalFrame<T> frame;
   int nodes = 0;
   HostExchange exchange;
+  at::Tensor positions;
+  std::optional<CanonicalGraphTensorPack> compact;
+  Program* selected = nullptr;
 
   template <class Validate>
   ExternalDomain(EnergySession& session,
@@ -28,6 +31,7 @@ struct ExternalDomain {
                  const InputNlist& list,
                  int nghost,
                  int ago,
+                 bool atomic_virial,
                  Validate validate)
       : separate(session.host_exchange(list)),
         world(list.nprocs > 1 && (separate || session.program.main_halo ||
@@ -37,7 +41,7 @@ struct ExternalDomain {
         reduce_owned(list.nprocs > 1 && !session.program.bounded) {
     const auto& program = session.program;
     const auto layout = source_rows(program, list.nprocs);
-    prepare_domain(world, [&] {
+    const bool cached = prepare_domain(world, [&] {
       // A selection or input error on one rank must participate in the
       // same vote as its peers, including ranks with no owned atoms.
       frame =
@@ -54,7 +58,7 @@ struct ExternalDomain {
         }
         session.check_exchange(list);
       }
-      const bool main = list.nprocs > 1 && program.main_halo && nodes;
+      const bool main = list.nprocs > 1 && program.main_halo;
       if (separate || main) {
         exchange.prepare(list, frame.owned, frame.ghosts,
                          main ? &session.device : nullptr, &frame.selected,
@@ -62,8 +66,25 @@ struct ExternalDomain {
       }
       topology.prepare(frame, list, nghost, ago, program, session.device,
                        layout, separate);
-      return DomainCheck{frame.finite, separate && !program.bounded && !nodes};
+      // Checkpoint selection depends on the actual edge extent. Bind the
+      // selected program before peers can enter a feature exchange.
+      if (program.canonical && session.device.is_cuda() && nodes) {
+        positions = cartesian_tensor(frame.coord, session.device);
+        compact = assembleCanonicalGraph(
+            topology.index, topology.images, positions,
+            type_tensor(frame.types, nodes, session.device), topology.nodes,
+            topology.local, session.pair_exclude_table, program.ntypes,
+            program.rcut, program.needs_source_csr(atomic_virial));
+        selected = &session.select(nodes, compact->source.size(0));
+      }
+      return DomainCheck{
+          frame.finite, separate && !program.bounded && !nodes,
+          ago != 0 && exchange.packets.matches(topology.packets)};
     });
+    if (!cached) {
+      exchange.packets.check("host border exchange");
+      topology.packets = std::move(exchange.packets);
+    }
   }
 
   // A ranked communication program may have swaps even on an empty domain.

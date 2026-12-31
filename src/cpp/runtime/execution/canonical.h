@@ -34,10 +34,12 @@ struct CanonicalInputs {
   at::Tensor spin, coord, cell;
 
   EnergyOutputs evaluate(EnergySession& model,
-                         LocalNodeExtent::Tally tally) const {
+                         LocalNodeExtent::Tally tally,
+                         Program* selected = nullptr) const {
     const auto nodes = graph.atype.size(0);
     const LocalNodeExtent extent(graph.n_local.data_ptr(), nodes, tally);
-    auto& program = model.select(nodes, graph.source.size(0));
+    auto& program =
+        selected ? *selected : model.select(nodes, graph.source.size(0));
     return model.read_outputs(
         run(program, model.program.main_halo, model.global_count.get()));
   }
@@ -66,7 +68,8 @@ struct CanonicalInputs {
         {},
         torch::zeros({nodes, 3}, i64.dtype(torch::kFloat64)),
         cell_tensor(box)};
-    inputs.evaluate(model, tally);
+    // An empty participant needs no activation workspace.
+    inputs.evaluate(model, tally, &model.select(0, 0));
   }
 
   std::vector<at::Tensor> run(Program& program,
@@ -122,58 +125,90 @@ inline void CanonicalRequest::submit(EnergySession& model) const {
   const auto local = graph.local;
   const auto total = graph.total;
   const bool reads_halo = model.program.main_halo;
-  check_atomic_virial(outputs.atom_virial, model.program.do_atomic_virial);
-  std::vector<double> cell_values;
-  if (submission.long_range) {
-    if (box) {
-      cell_values.assign(box, box + 9);
-    }
-    check_long_range_box(cell_values, model.mesh_spacing.has_value());
-    if (total > 0 && !coord) {
-      throw deepmd_exception(
-          "Long-range inference requires node positions in d_coord.");
-    }
-    if (!world && !box && total != local) {
-      throw deepmd_exception(
-          "A non-periodic long-range frame requires a complete system "
-          "(nall_nodes == nloc) or a partition communicator.");
-    }
-  }
-
   const std::lock_guard<std::mutex> lock(model.mutex);
-  model.check_condition({}, 1);
   const auto& device = model.device;
   const int gpu = device.index();
   const c10::DeviceGuard guard(device);
-  const CallerStreamScope stream_scope(stream, gpu);
-#ifndef DEEPMD_TORCH_HAS_CUDA
-  check_device_buffers(
-      device, {graph.atype, graph.source, graph.edge_vec,
-               graph.destination_rows, graph.source_rows, graph.source_order,
-               graph.spin, submission.long_range ? coord : nullptr,
-               outputs.magnetic, outputs.atom_energy, outputs.force,
-               outputs.virial, outputs.atom_virial});
-  if (halo) {
-    check_device_buffers(device, {halo->d_sendlist, halo->d_required});
-  }
-#endif
+  std::optional<CallerStreamScope> stream_scope;
   const auto i64 = torch::TensorOptions().dtype(torch::kInt64).device(device);
-  if (submission.replicated &&
-      (!model.global_count || model.global_count->value() < total)) {
-    throw deepmd_exception(
-        "A replicated canonical domain requires the full frame atom count.");
-  }
-  if (!model.execution) {
-    model.execution = std::make_unique<CanonicalExecution>();
-  }
+  const bool cached = model.execution && model.execution->has_halo(halo, world);
+  // Fixed-layout producers guarantee stable pointers on every participating
+  // rank until their next collective transition.
+  const bool fixed = cached && submission.epoch == halo->plan_generation;
+  const bool collective = submission.long_range || (halo && halo->collective);
+  std::vector<double> cell_values;
+  at::Tensor cell;
+  CanonicalExecution::Mesh mesh{};
+  bool allow_replay = !submission.replicated;
+  Program* selected = nullptr;
+  const bool reuse =
+      prepare_domain(collective && !fixed ? world : nullptr, [&] {
+        submission.check(*this, model.program);
+        check_atomic_virial(outputs.atom_virial,
+                            model.program.do_atomic_virial);
+        model.check_condition({}, 1);
+        stream_scope.emplace(stream, gpu);
+        if (submission.long_range) {
+          if (box) {
+            cell_values.assign(box, box + 9);
+          }
+          check_long_range_box(cell_values, model.mesh_spacing.has_value());
+          if (total > 0 && !coord) {
+            throw deepmd_exception(
+                "Long-range inference requires node positions in d_coord.");
+          }
+          if (!world && !box && total != local) {
+            throw deepmd_exception(
+                "A non-periodic long-range frame requires a complete system "
+                "(nall_nodes == nloc) or a partition communicator.");
+          }
+        }
+#ifndef DEEPMD_TORCH_HAS_CUDA
+        check_device_buffers(
+            device,
+            {graph.atype, graph.source, graph.edge_vec, graph.destination_rows,
+             graph.source_rows, graph.source_order, graph.spin,
+             submission.long_range ? coord : nullptr, outputs.magnetic,
+             outputs.atom_energy, outputs.force, outputs.virial,
+             outputs.atom_virial});
+        if (halo) {
+          check_device_buffers(device, {halo->d_sendlist, halo->d_required});
+        }
+#endif
+        if (submission.replicated &&
+            (!model.global_count || model.global_count->value() < total)) {
+          throw deepmd_exception(
+              "A replicated canonical domain requires the full frame atom "
+              "count.");
+        }
+        if (!model.execution) {
+          model.execution = std::make_unique<CanonicalExecution>();
+        }
+        auto& execution = *model.execution;
+        execution.acquire();
+        execution.prepare_species(request, model.condition_generation);
+        execution.prepare(*this, submission.long_range, i64);
+        if (halo && !submission.replicated) {
+          execution.check_halo(*this, device, cached);
+        }
+        if (!submission.empty_domain) {
+          if (submission.long_range) {
+            cell = execution.hold_cell(cell_values);
+            if (box) {
+              mesh = meshDims(cell_values, *model.mesh_spacing);
+            }
+            allow_replay = execution.stable_mesh(mesh, context);
+          }
+          selected = &model.select(total, graph.edges);
+          execution.prepare_workspace(selected, *this, gpu,
+                                      submission.replicated, mesh);
+        }
+        return DomainCheck{true, false, cached};
+      });
   auto& execution = *model.execution;
-  execution.acquire();
-  execution.prepare_species(request, model.condition_generation);
-  execution.prepare(*this, submission.long_range, i64);
   const auto* exchange =
       halo && !submission.replicated
-          ? &execution.prepare_halo(*halo, device, world, local, total,
-                                    submission.long_range)
+          ? &execution.bind_halo(*this, device, reuse, submission.long_range)
           : nullptr;
 
   // Prepare every partition before an empty rank joins the long-range
@@ -191,19 +226,6 @@ inline void CanonicalRequest::submit(EnergySession& model) const {
     return;
   }
 
-  at::Tensor cell;
-  CanonicalExecution::Mesh mesh{};
-  bool allow_replay = !submission.replicated;
-  if (submission.long_range) {
-    cell = execution.hold_cell(cell_values);
-    if (box) {
-      mesh = meshDims(cell_values, *model.mesh_spacing);
-    }
-    allow_replay = execution.stable_mesh(mesh, context);
-  }
-  auto& program = model.select(total, graph.edges);
-  execution.prepare_workspace(&program, *this, gpu, submission.replicated,
-                              mesh);
   CanonicalWorkspace piece;
   piece.replicated = true;
   piece.panel_bytes = execution.replica_panel_bytes;
@@ -230,7 +252,7 @@ inline void CanonicalRequest::submit(EnergySession& model) const {
                                       i64.dtype(torch::kFloat64));
     }
     const auto output = model.read_outputs(
-        inputs.run(program, reads_halo, model.global_count.get()));
+        inputs.run(*selected, reads_halo, model.global_count.get()));
     execution.deliver(step, output, total, outputs,
                       submission.fold_force ? exchange : nullptr);
   };

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
-target_sources(deepmd_op_pt PRIVATE comm/mpi.cc comm/ops.cc
-                                    comm/border_exchange.cc)
+target_sources(deepmd_op_pt PRIVATE comm/mpi.cc comm/border_exchange.cc
+                                    comm/border_plan.cc)
 if(DEEPMD_PT_CUDA)
   target_sources(deepmd_op_pt PRIVATE comm/gpu/nv/border_exchange.cu)
 endif()
@@ -19,7 +19,8 @@ if(DEEPMD_PT_CUDA AND MPI_FOUND)
   if(NCCL_INCLUDE_DIR AND NCCL_LIBRARY)
     target_sources(deepmd_op_pt PRIVATE comm/gpu/nv/border_transport.cc)
     set_source_files_properties(
-      comm/border_exchange.cc comm/gpu/nv/border_transport.cc
+      comm/border_exchange.cc comm/border_plan.cc
+      comm/gpu/nv/border_transport.cc
       PROPERTIES COMPILE_DEFINITIONS DEEPMD_HAS_NCCL INCLUDE_DIRECTORIES
                                                      "${NCCL_INCLUDE_DIR}")
     target_link_libraries(deepmd_op_pt PRIVATE "${NCCL_LIBRARY}")

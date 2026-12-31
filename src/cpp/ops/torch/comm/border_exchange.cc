@@ -11,7 +11,6 @@
 
 #include "comm/gpu/nv/halo_plan.h"
 #endif
-#include <ATen/ops/_assert_async.h>
 #include <c10/util/Exception.h>
 #include <torch/library.h>
 
@@ -27,8 +26,7 @@
 #include "canonical_profile.h"
 
 namespace deepmd {
-namespace {
-using namespace border;
+namespace border {
 
 void delete_plan(void* plan) { delete static_cast<Plan*>(plan); }
 
@@ -39,6 +37,10 @@ Plan* prepared(const Tensor& swaps) {
               "border_exchange: a prepared table must be used in full");
   return plan;
 }
+
+}  // namespace border
+namespace {
+using namespace border;
 
 /// The execution epoch selects the same backend on all ranks after draining
 /// the previous stream. Both transports share the validated swap schedule.
@@ -61,7 +63,7 @@ void select_border_transport(const Tensor& swaps, bool use_nccl, bool settled) {
   }
   if (use_nccl) {
 #ifdef DEEPMD_NCCL_REGISTRATION
-    if (pool.registration.limit) {
+    if (pool.registration.max_row_bytes) {
       pool.storage = {};
     }
 #endif
@@ -92,441 +94,14 @@ Count activate_border_transport(const Tensor& swaps) {
   TORCH_CHECK(plan && plan->can_activate,
               "activate_border_transport requires an eligible partition");
   const c10::cuda::CUDAGuard guard(plan->device);
-  int warm = 0;
-  {
-    const std::lock_guard<std::mutex> lock(plan->pool.workspace->mutex);
-    if (!plan->transport) {
-      plan->transport = create_transport(plan->partition, plan->device.index());
-      if (!plan->transport) {
-        return static_cast<Count>(BorderActivation::Mpi);
-      }
-    }
-#ifdef DEEPMD_NCCL_REGISTRATION
-    warm = plan->transport->activate(*plan);
-    MPI_Allreduce(MPI_IN_PLACE, &warm, 1, MPI_INT, MPI_LAND,
-                  plan->partition.comm);
-#endif
+  const auto activation = activate_transport(*plan);
+  if (activation != BorderActivation::Mpi) {
+    select_border_transport(swaps, true, false);
   }
-  select_border_transport(swaps, true, false);
-  return static_cast<Count>(warm ? BorderActivation::Warm
-                                 : BorderActivation::Cold);
+  return static_cast<Count>(activation);
 #else
   return static_cast<Count>(BorderActivation::Mpi);
 #endif
-}
-
-const int* swap_at(const Tensor& swaps, int index) {
-  return swaps.data_ptr<int>() + static_cast<Count>(index) * kBorderSwapColumns;
-}
-
-Count validate(const Tensor& send_nodes,
-               const Tensor& swaps,
-               Count node_count,
-               const char* op) {
-  TORCH_CHECK(swaps.device().is_cpu() && swaps.scalar_type() == at::kInt &&
-                  swaps.dim() == 2 && swaps.size(1) == kBorderSwapColumns &&
-                  swaps.is_contiguous() &&
-                  swaps.size(0) <= std::numeric_limits<int>::max(),
-              op, ": expected contiguous int32 CPU swaps of shape (nswap, ",
-              static_cast<int>(kBorderSwapColumns), ")");
-  TORCH_CHECK(send_nodes.dim() == 1 && send_nodes.scalar_type() == at::kInt &&
-                  send_nodes.is_contiguous(),
-              op, ": the border send list must be a contiguous int32 vector");
-  TORCH_CHECK(node_count >= 0 && node_count <= std::numeric_limits<int>::max(),
-              op, ": invalid node count for int32 indexing: ", node_count);
-  const Count owned =
-      swaps.size(0) == 0 ? node_count : swap_at(swaps, 0)[kBorderFirstReceive];
-  Count next = owned;
-  Count sent = 0;
-  for (int s = 0; s < swaps.size(0); ++s) {
-    const int* row = swap_at(swaps, s);
-    TORCH_CHECK(row[kBorderSendCount] >= 0 && row[kBorderReceiveCount] >= 0, op,
-                ": swap ", s, " has a negative row count");
-    TORCH_CHECK(row[kBorderFirstReceive] == next, op, ": swap ", s,
-                " must receive starting at row ", next, ", got ",
-                row[kBorderFirstReceive]);
-    next += row[kBorderReceiveCount];
-    sent += row[kBorderSendCount];
-  }
-  TORCH_CHECK(owned >= 0 && next == node_count, op,
-              ": border swaps fill rows [", owned, ", ", next, ") of ",
-              node_count, " rows");
-  TORCH_CHECK(send_nodes.numel() >= sent, op, ": expected ", sent,
-              " send indices, got ", send_nodes.numel());
-  return owned;
-}
-
-void read_table(Plan& plan, const Tensor& send_nodes, const Tensor& swaps) {
-  Count offset = 0;
-  for (int s = 0; s < swaps.size(0); ++s) {
-    const int* row = swap_at(swaps, s);
-    const int dst = row[kBorderSendRank];
-    const int src = row[kBorderReceiveRank];
-    const int sent = row[kBorderSendCount];
-    const int received = row[kBorderReceiveCount];
-    const bool self_send = sent > 0 && dst == plan.partition.rank;
-    const bool self_recv = received > 0 && src == plan.partition.rank;
-    TORCH_CHECK(self_send == self_recv, "border_exchange: self swap ", s,
-                " sends ", sent, " rows to rank ", dst, " and receives ",
-                received, " rows from rank ", src);
-    const bool self = (self_send && self_recv) || (!sent && !received);
-    TORCH_CHECK((!sent || (dst >= 0 && dst < plan.partition.size)) &&
-                    (!received || (src >= 0 && src < plan.partition.size)),
-                "border_exchange: invalid partners of swap ", s, " (", dst,
-                ", ", src, ") for ", plan.partition.size, " ranks");
-    TORCH_CHECK(!self || sent == received, "border_exchange: self swap ", s,
-                " sends ", sent, " rows but receives ", received);
-    plan.swaps.push_back({{dst, sent, 0, send_nodes.narrow(0, offset, sent)},
-                          {src, received, row[kBorderFirstReceive], {}},
-                          self});
-    offset += sent;
-  }
-}
-
-/// Propagate demand through the transpose of the brick communication. Each
-/// swap transmits the demand of the original receive interval back to the
-/// sender. Marking a source before visiting its own incoming swap preserves
-/// intermediate images even on ranks with no local edges.
-void prune(Plan& plan, std::vector<unsigned char>& needed) {
-  for (auto it = plan.swaps.rbegin(); it != plan.swaps.rend(); ++it) {
-    auto& s = *it;
-    auto& send = s.send;
-    auto& recv = s.receive;
-    if (!send.count && !recv.count) {
-      continue;
-    }
-    const auto* demand = needed.data() + recv.first;
-    std::vector<unsigned char> keep(send.count);
-    if (s.self) {
-      std::copy_n(demand, send.count, keep.data());
-    } else {
-#ifdef USE_MPI
-      MPI_Sendrecv(demand, recv.count, MPI_UNSIGNED_CHAR,
-                   recv.count ? recv.peer : MPI_PROC_NULL, 0x4451, keep.data(),
-                   send.count, MPI_UNSIGNED_CHAR,
-                   send.count ? send.peer : MPI_PROC_NULL, 0x4451,
-                   plan.partition.comm, MPI_STATUS_IGNORE);
-#endif
-    }
-    auto* indices = send.indices.data_ptr<int>();
-    int count = 0;
-    for (int k = 0; k < send.count; ++k) {
-      if (keep[k]) {
-        const int node = indices[k];
-        indices[count++] = node;
-        needed[node] = 1;
-      }
-    }
-    send.count = count;
-    send.indices = send.indices.narrow(0, 0, count);
-    if (std::count(demand, demand + recv.count, 1) != recv.count) {
-      recv.indices = at::empty({recv.count}, send.indices.options());
-      auto* rows = recv.indices.data_ptr<int>();
-      count = 0;
-      for (int k = 0; k < recv.count; ++k) {
-        if (demand[k]) {
-          rows[count++] = recv.first + k;
-        }
-      }
-      recv.count = count;
-      recv.indices = recv.indices.narrow(0, 0, count);
-    }
-  }
-}
-
-void schedule(Plan& plan, const std::vector<int>& dependencies) {
-  // Four rows place every packet on a 16-byte boundary for either scalar
-  // type at any width. The gaps are local and never enter a message count.
-  const auto place = [](Side& side, Count& used) {
-    if (side.count) {
-      side.slot = (used + 3) / 4 * 4;
-      used = side.slot + side.count;
-    }
-  };
-  for (int i = 0; i < static_cast<int>(plan.swaps.size()); ++i) {
-    if (i == 0 || dependencies[i] >= plan.groups.back().begin) {
-      plan.groups.push_back({i, i});
-    }
-    auto& group = plan.groups.back();
-    ++group.end;
-    auto& swap = plan.swaps[i];
-    if (!swap.self) {
-      place(swap.send, group.sent);
-      place(swap.receive, group.received);
-      plan.max_sent = std::max(plan.max_sent, group.sent);
-      plan.max_received = std::max(plan.max_received, group.received);
-    }
-  }
-}
-
-/// A stable permutation groups all contributions to a row without changing
-/// their order. It also applies to the matching sparse receive list.
-Tensor reverse_order(const Side& send) {
-  return at::argsort(send.indices, /*stable=*/true, /*dim=*/0,
-                     /*descending=*/false)
-      .to(at::kInt);
-}
-
-/// Demand propagation marks every source that receives a reverse addition,
-/// including forwarded images. The unmarked owned rows therefore satisfy
-/// both the forward and reverse independence conditions for the entire plan.
-void prepare_rows(Plan& plan, const std::vector<unsigned char>& needed) {
-  if (plan.inner_rows < 0) {
-    return;
-  }
-  const int inner = std::count(needed.begin(), needed.begin() + plan.owned, 0);
-  plan.inner_rows = inner;
-  // A small interior exposes little work to hide the transfer.
-  constexpr int kMinInteriorPercent = 12;
-  if (100 * Count(inner) < kMinInteriorPercent * plan.owned) {
-    return;
-  }
-  plan.row_order = at::empty({plan.owned + 2}, plan.table.options());
-  auto* order = plan.row_order.data_ptr<int>();
-  order[0] = inner;
-  order[1] = static_cast<int>(plan.owned) - inner;
-  Count next[] = {2, 2 + Count(inner)};
-  for (int i = 0; i < plan.owned; ++i) {
-    order[next[needed[i]]++] = i;
-  }
-}
-
-/// Group independent transfers using the union of dependencies over ranks.
-/// Multiple swaps may read one row together. Their reverse updates execute
-/// in descending swap order on the same stream after the group completes.
-void prepare_groups(Plan& plan) {
-  std::vector<int> dependencies(plan.swaps.size(), -1);
-  std::vector<int> last(plan.nodes, -1);
-  for (int i = 0; i < static_cast<int>(plan.swaps.size()); ++i) {
-    auto& s = plan.swaps[i];
-    const auto* sent = s.send.indices.data_ptr<int>();
-    bool repeated = false;
-    for (int k = 0; k < s.send.count; ++k) {
-      int& prior = last[sent[k]];
-      // Only the first send of a ghost depends on its incoming swap.
-      // Every later send is in the same group or a subsequent one.
-      if (prior >= 0 && sent[k] >= plan.swaps[prior].receive.first) {
-        dependencies[i] = std::max(dependencies[i], prior);
-      }
-      repeated |= prior == i;
-      prior = i;
-    }
-    auto& recv = s.receive;
-    const int* indices =
-        recv.indices.defined() ? recv.indices.data_ptr<int>() : nullptr;
-    for (int k = 0; k < recv.count; ++k) {
-      last[indices ? indices[k] : recv.first + k] = i;
-    }
-    if (repeated && plan.device.is_cuda()) {
-      s.reverse_order = reverse_order(s.send);
-    }
-  }
-#ifdef USE_MPI
-  if (plan.partition.size > 1 && !dependencies.empty()) {
-    MPI_Allreduce(MPI_IN_PLACE, dependencies.data(), dependencies.size(),
-                  MPI_INT, MPI_MAX, plan.partition.comm);
-  }
-#endif
-  schedule(plan, dependencies);
-  if (plan.device.is_cuda() &&
-      (!plan.swaps.empty() || plan.row_order.defined())) {
-    // One host-to-device copy for all index vectors, including sparse
-    // receive rows. The slices retain the shared allocation.
-    std::vector<Tensor> lists;
-    std::vector<Tensor*> targets;
-    if (plan.row_order.defined()) {
-      lists.push_back(plan.row_order);
-      targets.push_back(&plan.row_order);
-    }
-    for (auto& s : plan.swaps) {
-      for (auto* indices :
-           {&s.send.indices, &s.receive.indices, &s.reverse_order}) {
-        if (indices->defined()) {
-          lists.push_back(*indices);
-          targets.push_back(indices);
-        }
-      }
-    }
-    const auto packed = at::cat(lists).to(plan.device);
-    Count offset = 0;
-    for (auto* indices : targets) {
-      *indices = packed.narrow(0, offset, indices->numel());
-      offset += indices->numel();
-    }
-  }
-}
-
-// Workspace addresses and the channel can be shared locally. Reusing
-// placement and a live transport additionally requires agreement by all ranks.
-const Plan* prepare_workspace(Plan& plan,
-                              const std::optional<Tensor>& previous) {
-  const Plan* prior = nullptr;
-#ifdef USE_MPI
-  prior = previous ? prepared(*previous) : nullptr;
-  if (prior && (prior->partition.comm != plan.partition.comm ||
-                prior->device != plan.device)) {
-    prior = nullptr;
-  }
-  if (prior) {
-    plan.pool.workspace = prior->pool.workspace;
-#ifdef DEEPMD_TORCH_HAS_CUDA
-    plan.channel = prior->channel;
-#endif
-  }
-#endif
-  if (!plan.pool.workspace) {
-    plan.pool.workspace = std::make_shared<PacketWorkspace>();
-  }
-#ifdef DEEPMD_TORCH_HAS_CUDA
-  if (!plan.channel && plan.device.is_cuda()) {
-    plan.channel = std::make_shared<ExecutionStream>(plan.device.index(), true);
-  }
-#endif
-  return prior;
-}
-
-#ifdef USE_MPI
-void prepare_placement(Plan& plan,
-                       const Plan* prior,
-                       bool& prune_rows,
-                       bool& allow_nccl) {
-  const auto& partition = plan.partition;
-  if (partition.size > 1) {
-    // Registered and ordinary NCCL builds enter different activation
-    // collectives. A partition with mixed capabilities uses MPI throughout.
-#if defined(DEEPMD_NCCL_REGISTRATION)
-    constexpr int protocol = 2;
-#elif defined(DEEPMD_HAS_NCCL)
-    constexpr int protocol = 1;
-#else
-    constexpr int protocol = 0;
-#endif
-    const int transport = allow_nccl && plan.device.is_cuda() ? protocol : 0;
-    const int nswap = static_cast<int>(plan.swaps.size());
-    // Direct transfers require support and mutual visibility on every rank.
-    // Empty participants use compacted long-range rows on every rank.
-    int vote[] = {nswap,
-                  -nswap,
-                  !prune_rows,
-                  transport,
-                  -transport,
-                  prior != nullptr,
-                  plan.device.is_cuda() && mpi_reads_device_memory(),
-                  plan.nodes > 0};
-    MPI_Allreduce(MPI_IN_PLACE, vote, 8, MPI_INT, MPI_MIN, partition.comm);
-    plan.fixed_domain = vote[7];
-    TORCH_CHECK(vote[0] == -vote[1],
-                "prepare_border_exchange: ranks disagree on the swap count");
-    // A rank that needs every ghost still propagates its peers' demand.
-    prune_rows = !vote[2];
-    allow_nccl = vote[3] && vote[3] == -vote[4];
-    if (vote[5]) {
-      plan.placement = prior->placement;
-    } else {
-      plan.placement.discover(partition, plan.device);
-    }
-#if defined(DEEPMD_TORCH_HAS_CUDA)
-    plan.pool.workspace->direct = vote[6] && plan.placement.visible;
-    plan.staged = plan.device.is_cuda() && !plan.pool.workspace->direct;
-#endif
-  }
-}
-#endif
-
-std::tuple<Tensor, bool> prepare_border_exchange(
-    const Tensor& send_nodes,
-    const Tensor& swaps,
-    const Tensor& communicator,
-    Count node_count,
-    const std::optional<Tensor>& required,
-    const std::optional<Tensor>& previous,
-    bool allow_nccl) {
-  const c10::DeviceGuard guard(send_nodes.device());
-  auto plan = std::make_unique<Plan>(communicator, send_nodes.device());
-  std::vector<unsigned char> needed;
-  const Plan* prior = nullptr;
-  prepare_collectively(plan->partition, [&] {
-    plan->owned =
-        validate(send_nodes, swaps, node_count, "prepare_border_exchange");
-    plan->nodes = node_count;
-    plan->table = swaps.clone();
-    // Take a private snapshot, including for host plans. Compaction must never
-    // mutate the caller's list, which subsequent generations may reuse.
-    const auto host = send_nodes.to(at::kCPU, at::kInt, false, true);
-    read_table(*plan, host, swaps);
-    for (const auto& s : plan->swaps) {
-      const auto* indices = s.send.indices.data_ptr<int>();
-      for (int k = 0; k < s.send.count; ++k) {
-        TORCH_CHECK(
-            indices[k] >= 0 && indices[k] < s.receive.first,
-            "a border swap must send only owned or earlier-received rows");
-      }
-    }
-    if (required) {
-      needed.assign(node_count + 1, 1);
-      TORCH_CHECK(required->numel() == node_count &&
-                      required->scalar_type() == at::kInt &&
-                      required->is_contiguous(),
-                  "prepare_border_exchange: expected an int32 node mask of ",
-                  node_count, " entries");
-      const auto mask = required->cpu();
-      const auto* data = mask.data_ptr<int>();
-      // Only a producer bound to this exact mask supplies owned receiver
-      // information. Other callers may put arbitrary data in that prefix.
-      if (plan->owned > 0 &&
-          CanonicalInterior::lookup(required->data_ptr()) == plan->owned) {
-        plan->inner_rows = 0;
-        for (Count i = 0; i < plan->owned; ++i) {
-          needed[i] = data[i] != -1;
-        }
-      }
-      for (Count i = plan->owned; i < node_count; ++i) {
-        needed[i] = data[i] != 0;
-      }
-    }
-    prior = prepare_workspace(*plan, previous);
-  });
-  bool prune_rows = required.has_value();
-#ifdef USE_MPI
-  prepare_placement(*plan, prior, prune_rows, allow_nccl);
-#endif
-  if (prune_rows) {
-    if (!required) {
-      needed.assign(node_count + 1, 1);
-    }
-    prune(*plan, needed);
-    prepare_rows(*plan, needed);
-    // Reverse demand includes intermediate images. Unrequested rows keep
-    // their input values and therefore have the identity derivative.
-    const Count ghosts = node_count - plan->owned;
-    if (std::find(needed.begin() + plan->owned, needed.end(), 0) !=
-        needed.end()) {
-      plan->overwritten =
-          at::from_blob(needed.data() + plan->owned, {ghosts, 1}, at::kByte)
-              .to(plan->device, at::kBool, false, true);
-    }
-  }
-  prepare_groups(*plan);
-  if (plan->inner_rows >= 0 && canonical_profiling()) {
-    canonical_profile(plan->device.index())
-        << "event=rows owned=" << plan->owned << " inner=" << plan->inner_rows
-        << " border=" << plan->owned - plan->inner_rows
-        << " enabled=" << plan->row_order.defined() << '\n';
-  }
-  bool nccl = false;
-#ifdef DEEPMD_HAS_NCCL
-  nccl = allow_nccl && plan->partition.size > 1 && plan->placement.distinct;
-  plan->can_activate = nccl;
-  if (nccl) {
-    reuse_transport(*plan, prior);
-  }
-#endif
-  auto* data = plan->table.data_ptr<int>();
-  auto table = at::for_blob(data, swaps.sizes())
-                   .context(plan.release(), delete_plan)
-                   .options(swaps.options())
-                   .make_tensor();
-  return {table, nccl};
 }
 
 #ifdef USE_MPI
@@ -606,19 +181,30 @@ void mpi_exchange(Plan& plan,
 }
 #endif
 
-template <class T>
-void exchange(Plan& plan, BorderRows<T> rows, Count width, bool reverse) {
+Buffers packet_buffers(Plan& plan, Count width, Count bytes) {
   Buffers buffers;
   if (plan.capacity()) {
-    buffers = plan.pool.view(plan.device, c10::CppTypeToScalarType<T>::value,
+    buffers = plan.pool.view(plan.device,
+                             bytes == sizeof(float) ? at::kFloat : at::kDouble,
                              plan.capacity(), width, plan.staged);
 #ifdef DEEPMD_NCCL_REGISTRATION
-    const Count stride = width * sizeof(T);
-    if (plan.use_nccl && stride <= plan.pool.registration.limit) {
+    const Count stride = width * bytes;
+    if (plan.use_nccl && stride <= plan.pool.registration.max_row_bytes) {
       buffers.peer_stride = stride;
     }
 #endif
   }
+  return buffers;
+}
+
+template <class T>
+void exchange(Plan& plan,
+              BorderRows<T> rows,
+              Count width,
+              bool reverse,
+              Buffers* storage = nullptr) {
+  auto allocated = storage ? Buffers{} : packet_buffers(plan, width, sizeof(T));
+  auto& buffers = storage ? *storage : allocated;
   for (std::size_t g = 0; g < plan.groups.size(); ++g) {
     const auto& group = plan.groups[reverse ? plan.groups.size() - 1 - g : g];
     for (int i = group.begin; i < group.end; ++i) {
@@ -654,6 +240,77 @@ void exchange(Plan& plan, BorderRows<T> rows, Count width, bool reverse) {
 #ifdef DEEPMD_NCCL_REGISTRATION
   record_packet(plan, rows, width, reverse);
 #endif
+}
+
+// The host ABI stores each swap's send indices behind an independent pointer.
+// Only the physical prefix participates. Vacuum reference rows are unchanged.
+template <bool Reverse>
+Tensor border_op(const Tensor& sendlist,
+                 const Tensor& sendproc,
+                 const Tensor& recvproc,
+                 const Tensor& sendnum,
+                 const Tensor& recvnum,
+                 const Tensor& rows,
+                 const Tensor& communicator,
+                 const Tensor& nlocal,
+                 const Tensor& nghost) {
+  const auto partition = Partition::host(communicator);
+  const c10::DeviceGuard guard(rows.device());
+#ifdef DEEPMD_TORCH_HAS_CUDA
+  const auto device = rows.device();
+#else
+  // Host exchange is also available to ROCm builds without a device packer.
+  const auto device = at::Device(at::kCPU);
+#endif
+  Plan plan(partition, device);
+  Tensor packed;
+  Buffers buffers;
+  prepare_collectively(
+      partition,
+      [&] {
+        TORCH_CHECK(rows.dim() == 2 && (rows.scalar_type() == at::kFloat ||
+                                        rows.scalar_type() == at::kDouble),
+                    "border_op expects a float32 or float64 matrix");
+        TORCH_CHECK(nlocal.device().is_cpu() && nghost.device().is_cpu(),
+                    "border_op expects local and ghost counts on the CPU");
+        prepare_host(plan, sendlist, sendproc, recvproc, sendnum, recvnum,
+                     nlocal.item<Count>(), nghost.item<Count>(), rows.size(0),
+                     Reverse);
+        packed = rows.to(device, rows.scalar_type(), false, true,
+                         at::MemoryFormat::Contiguous);
+        if (rows.size(1)) {
+          buffers = packet_buffers(plan, rows.size(1), rows.element_size());
+#ifdef USE_MPI
+          if (plan.capacity()) {
+            const auto chunks = plan.capacity() * rows.size(1) /
+                                    std::numeric_limits<int>::max() +
+                                1;
+            plan.pool.requests.reserve(2 * chunks);
+          }
+#endif
+        }
+      },
+      "border_op");
+  if (!plan.swaps.empty() && rows.size(1)) {
+    const auto width = rows.size(1);
+    if (rows.scalar_type() == at::kFloat) {
+      exchange(plan, BorderRows<float>{{{packed.data_ptr<float>(), width}}},
+               width, Reverse, &buffers);
+    } else {
+      exchange(plan, BorderRows<double>{{{packed.data_ptr<double>(), width}}},
+               width, Reverse, &buffers);
+    }
+    if constexpr (Reverse) {
+      packed.slice(0, plan.owned, plan.nodes).zero_();
+    }
+  }
+#ifdef USE_MPI
+  // A receive-free rank can still have outstanding eager-send acknowledgements.
+  if (partition.size > 1) {
+    MPI_Barrier(partition.comm);
+  }
+#endif
+  return packed.to(rows.device());
 }
 
 template <class T>
@@ -702,17 +359,8 @@ void execute(BorderRows<T> rows,
   }
   // An unprepared plan has no collective rebuild. Only peers with messages
   // participate, and swaps run one at a time in the supplied order.
-  Plan plan(communicator, device);
-  read_table(plan, send_nodes, swaps);
-  std::vector<int> dependencies(plan.swaps.size());
-  for (int i = 0; i < static_cast<int>(dependencies.size()); ++i) {
-    dependencies[i] = i - 1;
-    auto& s = plan.swaps[i];
-    if (reverse && device.is_cuda() && s.send.count > 1) {
-      s.reverse_order = reverse_order(s.send);
-    }
-  }
-  schedule(plan, dependencies);
+  Plan plan(Partition::canonical(communicator), device);
+  prepare_immediate(plan, send_nodes, swaps, reverse);
   exchange(plan, rows, width, reverse);
 }
 
@@ -733,8 +381,8 @@ void execute(const Tensor& rows,
               "border_exchange: expected a contiguous float32 or float64 "
               "matrix on the device of the send list");
   if (rows.scalar_type() == at::kFloat) {
-    execute(BorderFields{{{rows.data_ptr<float>(), rows.size(1)}}}, send_nodes,
-            swaps, communicator, reverse);
+    execute(BorderRows<float>{{{rows.data_ptr<float>(), rows.size(1)}}},
+            send_nodes, swaps, communicator, reverse);
   } else {
     execute(BorderRows<double>{{{rows.data_ptr<double>(), rows.size(1)}}},
             send_nodes, swaps, communicator, reverse);
@@ -806,8 +454,7 @@ bool border_exchange_rows(const Tensor& swaps,
 #ifdef DEEPMD_NCCL_REGISTRATION
     plan->warmup.gathered_rows = plan->owned;
 #endif
-    plan->transport->exchange_rows(plan->partition, send, receive, offsets,
-                                   width, direction);
+    nccl_exchange_rows(*plan, send, receive, offsets, width, direction);
     return true;
   }
 #endif
@@ -821,14 +468,14 @@ bool border_sum(const Tensor& swaps,
 #ifdef DEEPMD_HAS_NCCL
   const auto* plan = prepared(swaps);
   if (plan && plan->use_nccl) {
-    plan->transport->sum(local, total, count);
+    nccl_sum(*plan, local, total, count);
     return true;
   }
 #endif
   return false;
 }
 
-void border_exchange(BorderFields rows,
+void border_exchange(BorderRows<float> rows,
                      const Tensor& send_nodes,
                      const Tensor& swaps,
                      const Tensor& communicator,
@@ -836,12 +483,9 @@ void border_exchange(BorderFields rows,
   execute(rows, send_nodes, swaps, communicator, reverse);
 }
 
-void border_exchange(BorderRows<double> rows,
-                     const Tensor& send_nodes,
-                     const Tensor& swaps,
-                     const Tensor& communicator,
-                     bool reverse) {
-  execute(rows, send_nodes, swaps, communicator, reverse);
+bool border_can_overlap(const Tensor& swaps) {
+  const auto* plan = prepared(swaps);
+  return plan && plan->capacity() != 0;
 }
 
 std::int64_t check_border_plan(const Tensor& send_nodes,
@@ -850,6 +494,7 @@ std::int64_t check_border_plan(const Tensor& send_nodes,
                                std::int64_t node_count,
                                const char* op) {
   if (auto* plan = prepared(swaps)) {
+    plan->partition.check(communicator, op);
     TORCH_CHECK(plan->device == send_nodes.device(), op,
                 ": prepared plan and send list must use the same device");
     TORCH_CHECK(plan->nodes == node_count, op, ": prepared plan expects ",
@@ -857,17 +502,7 @@ std::int64_t check_border_plan(const Tensor& send_nodes,
     return plan->owned;
   }
   communicator_address(communicator, op);
-  const auto owned = validate(send_nodes, swaps, node_count, op);
-  Count offset = 0;
-  for (int s = 0; s < swaps.size(0); ++s) {
-    const auto* row = swap_at(swaps, s);
-    const auto indices = send_nodes.narrow(0, offset, row[kBorderSendCount]);
-    at::_assert_async(
-        ((indices >= 0) & (indices < row[kBorderFirstReceive])).all(),
-        "a border swap must send only owned or earlier-received rows");
-    offset += row[kBorderSendCount];
-  }
-  return owned;
+  return check_immediate(send_nodes, swaps, node_count, op);
 }
 
 void border_exchange(const Tensor& rows,
@@ -875,13 +510,6 @@ void border_exchange(const Tensor& rows,
                      const Tensor& swaps,
                      const Tensor& communicator) {
   execute(rows, send_nodes, swaps, communicator, false);
-}
-
-void border_accumulate(const Tensor& rows,
-                       const Tensor& send_nodes,
-                       const Tensor& swaps,
-                       const Tensor& communicator) {
-  execute(rows, send_nodes, swaps, communicator, true);
 }
 
 namespace {
@@ -915,7 +543,7 @@ void border_accumulate_op(const Tensor& rows,
                           const Tensor& swaps,
                           const Tensor& communicator) {
   plan_rows(rows, send_nodes, swaps, communicator, "border_accumulate_");
-  border_accumulate(rows, send_nodes, swaps, communicator);
+  execute(rows, send_nodes, swaps, communicator, true);
 }
 
 /// Two physical fields share one reverse packet and the same owner indices.
@@ -934,7 +562,7 @@ void border_accumulate_fields(const Tensor& force,
               "Expected two contiguous FP64 force fields with shape (N, 3)");
   const BorderRows<double> rows{
       {{force.data_ptr<double>(), 3}, {magnetic.data_ptr<double>(), 3}}};
-  border_exchange(rows, send_nodes, swaps, communicator, true);
+  execute(rows, send_nodes, swaps, communicator, true);
 }
 
 /// Add cotangents of refreshed rows to their owners and clear only the
@@ -946,7 +574,7 @@ torch::Tensor border_exchange_backward_op(const torch::Tensor& gradient,
   const std::int64_t owned = plan_rows(
       gradient, send_nodes, swaps, communicator, "border_exchange_backward");
   auto accumulated = gradient.clone(at::MemoryFormat::Contiguous);
-  border_accumulate(accumulated, send_nodes, swaps, communicator);
+  execute(accumulated, send_nodes, swaps, communicator, true);
   auto halo = accumulated.narrow(0, owned, accumulated.size(0) - owned);
   const auto* plan = prepared(swaps);
   if (plan && plan->overwritten.defined()) {
@@ -959,6 +587,17 @@ torch::Tensor border_exchange_backward_op(const torch::Tensor& gradient,
 
 }  // namespace
 }  // namespace deepmd
+
+TORCH_LIBRARY_FRAGMENT(deepmd_export, m) {
+  m.def(
+      "border_op(Tensor sendlist, Tensor sendproc, Tensor recvproc, "
+      "Tensor sendnum, Tensor recvnum, Tensor g1, Tensor communicator, "
+      "Tensor nlocal, Tensor nghost) -> Tensor");
+  m.def(
+      "border_op_backward(Tensor sendlist, Tensor sendproc, Tensor recvproc, "
+      "Tensor sendnum, Tensor recvnum, Tensor grad_g1, Tensor communicator, "
+      "Tensor nlocal, Tensor nghost) -> Tensor");
+}
 
 TORCH_LIBRARY_FRAGMENT(deepmd, m) {
   m.def("activate_border_transport(Tensor swaps) -> int");
@@ -985,13 +624,22 @@ TORCH_LIBRARY_FRAGMENT(deepmd, m) {
 
 namespace {
 void register_exchange(torch::Library& m) {
-  m.impl("prepare_border_exchange", &deepmd::prepare_border_exchange);
+  m.impl("prepare_border_exchange", &deepmd::border::prepare_border_exchange);
   m.impl("border_exchange", &deepmd::border_exchange_op);
   m.impl("border_accumulate_", &deepmd::border_accumulate_op);
   m.impl("border_accumulate_.fields", &deepmd::border_accumulate_fields);
   m.impl("border_exchange_backward", &deepmd::border_exchange_backward_op);
 }
+void register_host(torch::Library& m) {
+  m.impl("border_op", deepmd::border_op<false>);
+  m.impl("border_op_backward", deepmd::border_op<true>);
+}
 }  // namespace
+
+TORCH_LIBRARY_IMPL(deepmd_export, CPU, m) { register_host(m); }
+#if defined(DEEPMD_TORCH_HAS_CUDA) || defined(DEEPMD_TORCH_HAS_ROCM)
+TORCH_LIBRARY_IMPL(deepmd_export, CUDA, m) { register_host(m); }
+#endif
 
 TORCH_LIBRARY_IMPL(deepmd, CPU, m) {
   m.impl("activate_border_transport", &deepmd::activate_border_transport);

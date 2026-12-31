@@ -48,12 +48,12 @@ const Domain* prepared(const torch::Tensor& communicator) {
 }
 
 #ifdef USE_MPI
-std::vector<int64_t> row_offsets(MPI_Comm comm, int size, int64_t local) {
-  std::vector<int64_t> offsets(size + 1);
+void gather_offsets(MPI_Comm comm,
+                    int64_t local,
+                    std::vector<int64_t>& offsets) {
   MPI_Allgather(&local, 1, MPI_INT64_T, offsets.data() + 1, 1, MPI_INT64_T,
                 comm);
   std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
-  return offsets;
 }
 #endif
 
@@ -65,19 +65,26 @@ torch::Tensor prepare(const torch::Tensor& communicator,
   }
 #ifdef USE_MPI
   const auto address = communicator_address(communicator, kOperator);
-  const auto comm = communicator_from_address(address, kOperator);
-  auto domain = std::make_unique<Domain>();
-  domain->address = address;
-  domain->swaps = swaps;
-  MPI_Comm_rank(comm, &domain->rank);
-  int size;
-  MPI_Comm_size(comm, &size);
-  domain->offsets = row_offsets(comm, size, local);
-  auto* data = &domain->address;
-  return at::for_blob(data, {1})
-      .context(domain.release(), delete_domain)
-      .options(communicator.options())
-      .make_tensor();
+  const border::Partition part(communicator_from_address(address, kOperator));
+  torch::Tensor result;
+  Domain* stored = nullptr;
+  border::prepare_collectively(
+      part,
+      [&] {
+        auto domain = std::make_unique<Domain>();
+        domain->address = address;
+        domain->swaps = swaps;
+        domain->rank = part.rank;
+        domain->offsets.resize(part.size + 1);
+        stored = domain.get();
+        result = at::for_blob(&stored->address, {1})
+                     .context(domain.release(), delete_domain)
+                     .options(communicator.options())
+                     .make_tensor();
+      },
+      kOperator);
+  gather_offsets(part.comm, local, stored->offsets);
+  return result;
 #else
   TORCH_CHECK(false, "A domain plan requires an MPI-enabled build.");
 #endif
@@ -164,7 +171,8 @@ std::pair<torch::Tensor, std::int64_t> gather_domain_rows(
     int size;
     MPI_Comm_size(comm, &size);
     MPI_Comm_rank(comm, &rank);
-    dynamic = row_offsets(comm, size, local);
+    dynamic.resize(size + 1);
+    gather_offsets(comm, local, dynamic);
   }
   const auto& offsets = plan ? plan->offsets : dynamic;
   const int size = static_cast<int>(offsets.size() - 1);

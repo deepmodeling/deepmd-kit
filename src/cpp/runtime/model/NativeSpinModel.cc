@@ -64,23 +64,21 @@ void NativeSpinModel::compute_external(FrameResults<T> output,
   // Only the geometry uses image rows on a single rank. Types and moments
   // follow the model node axis, which also includes ghosts across ranks.
   const std::int64_t node_count = domain.nodes;
-  const bool device_compact = program.canonical && device.is_cuda();
   auto moments = gather_rows(input.spin, frame.original, node_count, 3);
   const auto spin_tensor = cartesian_tensor(
       moments, device, program.canonical ? torch::kFloat32 : torch::kFloat64);
   EnergyOutputs values;
-  if (device_compact) {
-    const auto graph = assembleCanonicalGraph(
-        topology_.index, topology_.images,
-        cartesian_tensor(frame.coord, device),
-        type_tensor(frame.types, node_count, device), topology_.nodes,
-        topology_.local, session_.pair_exclude_table, program.ntypes,
-        program.rcut, program.needs_source_csr(output.atomic.virial));
+  if (domain.compact) {
     const auto condition = session_.condition_tensor(input.charge_spin);
-    const CanonicalInputs inputs{
-        graph, condition, domain.world, domain.exchange.halo(), spin_tensor,
-        {},    {}};
-    values = inputs.evaluate(session_, host_tally(output.atomic.virial));
+    const CanonicalInputs inputs{*domain.compact,
+                                 condition,
+                                 domain.world,
+                                 domain.exchange.halo(),
+                                 spin_tensor,
+                                 {},
+                                 {}};
+    values = inputs.evaluate(session_, host_tally(output.atomic.virial),
+                             domain.selected);
   } else {
     const HostGraph model{program, session_.pair_exclude_host,
                           program.needs_source_csr(output.atomic.virial)};

@@ -130,7 +130,10 @@ struct CanonicalSubmission {
                                 : 0),
         retry(call.context.halo
                   ? CanonicalRetry::Binding::lookup(call.context.halo)
-                  : nullptr) {
+                  : nullptr) {}
+
+  void check(const CanonicalRequest& call,
+             const ProgramMetadata& program) const {
     const auto* halo = call.context.halo;
     const auto& graph = call.graph;
     if (fold_force && (!step || call.outputs.atom_virial || !halo->collective ||

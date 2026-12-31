@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../ops/torch/comm/communicator.h"
 #include "graph/ranked.h"
 #include "host/frame.h"
 
@@ -16,6 +17,7 @@ namespace deepmd::runtime {
 // whenever a type enters or leaves the model's set of elements.
 struct ExternalTopology {
   SkinTopology host;
+  border::PacketCounts packets;
   at::Tensor index, images, owners;
   at::Tensor nodes, local;
 

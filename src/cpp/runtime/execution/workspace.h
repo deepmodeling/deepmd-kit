@@ -246,61 +246,63 @@ class CanonicalExecution {
     layout_ = next;
   }
 
-  const HaloTensors& prepare_halo(const DP_HaloExchange& plan,
-                                  const torch::Device& device,
-                                  void* world,
-                                  std::int64_t local,
-                                  std::int64_t total,
-                                  bool long_range = false) {
-    const bool collective = plan.collective && plan.plan_generation != 0;
-    if (collective && !world) {
-      throw deepmd_exception(
-          "a collective halo requires a partition communicator");
+  bool has_halo(const DP_HaloExchange* plan, const void* world) const {
+    return plan && halo_ && halo_->matches(*plan, world);
+  }
+
+  void check_halo(const CanonicalRequest& call,
+                  const torch::Device& device,
+                  bool cached) {
+    if (cached) {
+      halo_->check_layout(device, call.graph.local, call.graph.total);
+    } else if (halo_ && !halo_->same_partition(call.context.world)) {
+      // Per-device workspace budgets can differ between partitions of
+      // identical local extent.
+      retire_workspace();
+      workspace = {};
     }
-#ifdef USE_MPI
-    const auto comm =
-        collective ? *static_cast<MPI_Comm*>(world) : MPI_COMM_NULL;
-    const bool changed = comm != comm_;
-#else
-    const bool changed = false;
-#endif
-    const bool rebuild = changed || !halo_.matches(plan, device, local, total);
-    if (rebuild) {
-      // A rebuild may recycle device and pinned staging buffers.
+  }
+
+  const HaloTensors& bind_halo(const CanonicalRequest& call,
+                               const torch::Device& device,
+                               bool reuse,
+                               bool long_range) {
+    if (reuse) {
+      return halo_->tensors();
+    }
+    const auto& plan = *call.context.halo;
+    const auto& graph = call.graph;
+    auto* world = call.context.world;
+    std::unique_ptr<CanonicalHalo> next;
+    // A rank with a local hit must join a rebuild requested by a peer.
+    // Stage all borrowed buffers before any rank enters plan preparation.
+    prepare_domain(plan.collective ? world : nullptr, [&] {
       wait();
-      // A new partition generation replaces every recorded pointer. The
-      // subsequent layout check decides whether its scratch still fits.
-      invalidate(changed ? GraphReplay::Pool::Release
-                         : GraphReplay::Pool::Retain);
-#ifdef USE_MPI
-      // A host-backed workspace budgets memory across local participants.
-      // A new partition can change that budget even at identical extents.
-      if (changed) {
-        workspace = {};
-      }
-      comm_ = comm;
-      // The caller's handle may reside on the stack. Keep a stable address
-      // for the communicator tensor of the entire prepared generation.
-      if (collective) {
-        world = &comm_;
-      }
-#endif
-      halo_.prepare(plan, device, world, local, total, long_range);
+      invalidate(GraphReplay::Pool::Retain);
+      next = std::make_unique<CanonicalHalo>(plan, device, world, graph.local,
+                                             graph.total);
+      return DomainCheck{};
+    });
+    if (next->collective()) {
+      next->prepare(previous_, long_range);
 #if defined(DEEPMD_TORCH_HAS_CUDA) && defined(USE_MPI)
-      if (halo_.can_activate()) {
-        epoch_.begin(comm, halo_.tensors().swaps, local, total);
+      if (next->can_activate()) {
+        epoch_.begin(next->communicator(), next->tensors().swaps, graph.local,
+                     graph.total);
       }
 #endif
-      generation_ = plan.plan_generation;
-      if (canonical_profiling()) {
-        canonical_profile(device.index())
-            << "event=replay scope=halo state=rebuild generation="
-            << generation_ << " owned=" << local << " nodes=" << total
-            << " collective=" << collective
-            << " graph_capable=" << halo_.can_activate() << '\n';
-      }
+      // Retain the last collective transport until all ranks rebuild.
+      previous_ = next->tensors().swaps;
     }
-    return halo_.tensors();
+    halo_ = std::move(next);
+    if (canonical_profiling()) {
+      canonical_profile(device.index())
+          << "event=replay scope=halo state=rebuild generation="
+          << halo_->generation() << " owned=" << graph.local
+          << " nodes=" << graph.total << " collective=" << halo_->collective()
+          << " graph_capable=" << halo_->can_activate() << '\n';
+    }
+    return halo_->tensors();
   }
 
   void prepare(const CanonicalRequest& call,
@@ -475,7 +477,7 @@ class CanonicalExecution {
                   const DP_HaloExchange* halo) const {
     // A prepared transport enters the collective decision on every rank.
     // The workspace vote follows eager initialization inside that decision.
-    return halo ? halo_.can_activate()
+    return halo ? halo_ && halo_->can_activate()
                 : workspace.replayable && (domain_ || local == total);
   }
 
@@ -485,9 +487,9 @@ class CanonicalExecution {
            Evaluate&& evaluate) {
     const auto key = replay_key(call, submission);
 #if defined(DEEPMD_TORCH_HAS_CUDA) && defined(USE_MPI)
-    if (call.context.halo && halo_.can_activate()) {
-      epoch_.run(key, layout_.device, submission.step, halo_.tensors().swaps,
-                 workspace.replayable, submission.epoch == generation_,
+    if (call.context.halo && halo_->can_activate()) {
+      epoch_.run(key, layout_.device, submission.step, halo_->tensors().swaps,
+                 workspace.replayable, submission.epoch == halo_->generation(),
                  submission.retry, evaluate);
       return;
     }
@@ -539,9 +541,10 @@ class CanonicalExecution {
     }
     if (call.context.halo) {
       key.insert(key.end(),
-                 {submission.fold_force, static_cast<std::int64_t>(generation_),
-                  address_key(halo_.tensors().swaps.data_ptr()),
-                  address_key(halo_.tensors().send_nodes.data_ptr())});
+                 {submission.fold_force,
+                  static_cast<std::int64_t>(halo_->generation()),
+                  address_key(halo_->tensors().swaps.data_ptr()),
+                  address_key(halo_->tensors().send_nodes.data_ptr())});
     }
     return key;
   }
@@ -570,14 +573,11 @@ class CanonicalExecution {
   torch::Tensor count_, energy_, cell_;
   // Destruction is in reverse declaration order. Captured launches own
   // references to the prepared swap buffers and transport until retirement.
-  CanonicalHalo halo_;
+  std::optional<at::Tensor> previous_;
+  std::unique_ptr<CanonicalHalo> halo_;
 #ifdef DEEPMD_TORCH_HAS_CUDA
   std::optional<c10::cuda::CUDAStream> cache_stream_;
   at::cuda::CUDAEvent cache_done_;
-#endif
-  std::uint64_t generation_ = 0;
-#ifdef USE_MPI
-  MPI_Comm comm_ = MPI_COMM_NULL;
 #endif
 #if defined(DEEPMD_TORCH_HAS_CUDA) && defined(USE_MPI)
   CollectiveReplay epoch_{cache_done_};

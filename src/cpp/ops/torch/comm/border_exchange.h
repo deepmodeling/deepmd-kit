@@ -26,7 +26,8 @@
 // A self swap, whose two ranks are this rank, copies the rows in place. The
 // swaps run in order, so the halo rows of an image of an image are filled
 // after the rows they copy. Messages of zero rows are never posted, so a rank
-// whose swaps carry no rows need not take part.
+// whose swaps carry no rows skips point-to-point traffic. Every rank takes
+// part in collective plan preparation and transport activation.
 //
 // For immutable plans, deepmd::prepare_border_exchange returns a swap tensor
 // whose storage owns the validated schedule and packed buffers. The second
@@ -74,9 +75,6 @@ struct BorderRows {
   BorderMatrix<T> fields[kBorderFieldCount];
 };
 
-using BorderField = BorderMatrix<float>;
-using BorderFields = BorderRows<float>;
-
 /// The prepared receiver order on the model device. Inner rows read only
 /// owned sources and receive no reverse additions. Each part is ascending.
 /// A known split with null rows has too little independent work to overlap.
@@ -123,24 +121,23 @@ bool border_sum(const at::Tensor& swaps,
 
 /// Exchange the fields in place on the device of the send list. A reverse
 /// exchange accumulates every received contribution into its original row.
-void border_exchange(BorderFields rows,
+void border_exchange(BorderRows<float> rows,
                      const at::Tensor& send_nodes,
                      const at::Tensor& swaps,
                      const at::Tensor& communicator,
                      bool reverse);
 
-void border_exchange(BorderRows<double> rows,
-                     const at::Tensor& send_nodes,
-                     const at::Tensor& swaps,
-                     const at::Tensor& communicator,
-                     bool reverse);
+/// Whether independent row work can overlap a prepared transfer channel.
+bool border_can_overlap(const at::Tensor& swaps);
 
 /// Check that a border plan fills the halo rows of a node set of
 /// ``node_count`` rows, that its send list holds the rows of every swap and
 /// that its communicator is well formed, and return the owned row count of
 /// the node set: the first row the first swap receives into, or
 /// ``node_count`` for a plan without swaps. ``op`` names the caller in the
-/// error messages.
+/// error messages. A prepared plan owns its send indices. Subsequent
+/// submissions check the device, node extent and partition without reading
+/// the caller's device list.
 std::int64_t check_border_plan(const at::Tensor& send_nodes,
                                const at::Tensor& swaps,
                                const at::Tensor& communicator,
@@ -155,14 +152,5 @@ void border_exchange(const at::Tensor& rows,
                      const at::Tensor& send_nodes,
                      const at::Tensor& swaps,
                      const at::Tensor& communicator);
-
-/// Process swaps in reverse order so that intermediate halo rows receive
-/// contributions before forwarding them to their owners. Within each swap,
-/// add contributions to the same row in send-list order. Only owned rows
-/// hold final totals. This operation does not clear halo rows.
-void border_accumulate(const at::Tensor& rows,
-                       const at::Tensor& send_nodes,
-                       const at::Tensor& swaps,
-                       const at::Tensor& communicator);
 
 }  // namespace deepmd

@@ -106,7 +106,7 @@ void PotentialModel::compute_external(FrameResults<T> output,
   const auto& device = session_.device;
   const std::vector<double> long_range_box(box.begin(), box.end());
   ExternalDomain domain(session_, topology_, input, list, nghost, ago,
-                        [&](const auto& domain_frame) {
+                        output.atomic.virial, [&](const auto& domain_frame) {
                           check_inputs(input, output, 1);
                           check_frame_domain(long_range_box, domain_frame.types,
                                              domain_frame.ghosts, list.nprocs);
@@ -127,7 +127,6 @@ void PotentialModel::compute_external(FrameResults<T> output,
     return FrameOutputs::zero(atype.size(), output);
   }
 
-  const bool device_compact = program.canonical && device.is_cuda();
   const auto dtype = program.coord_dtype();
   const auto fparam_tensor = make_fparam_tensor(
       fparam, session_.default_fparam, session_.dfparam, device, dtype);
@@ -135,7 +134,8 @@ void PotentialModel::compute_external(FrameResults<T> output,
   const auto aparam_tensor = make_aparam_tensor(
       frame.aparam, nloc, count, session_.daparam, device, dtype);
   const auto condition = session_.condition_tensor(charge_spin);
-  const auto positions = program.bounded || device_compact || program.long_range
+  const auto positions = domain.compact ? domain.positions
+                         : program.bounded || program.long_range
                              ? cartesian_tensor(frame.coord, device)
                              : at::Tensor();
   const auto node_coord =
@@ -162,15 +162,9 @@ void PotentialModel::compute_external(FrameResults<T> output,
                             topology_.nodes, topology_.local);
     };
     if (program.canonical) {
-      const auto compact =
-          device_compact
-              ? assembleCanonicalGraph(
-                    topology_.index, topology_.images, positions,
-                    type_tensor(frame.types, count, device), topology_.nodes,
-                    topology_.local, session_.pair_exclude_table,
-                    program.ntypes, program.rcut,
-                    program.needs_source_csr(output.atomic.virial))
-              : compactCanonicalGraph(assemble_host());
+      const auto compact = domain.compact
+                               ? std::move(*domain.compact)
+                               : compactCanonicalGraph(assemble_host());
       const CanonicalInputs inputs{
           compact,
           condition,
@@ -179,7 +173,8 @@ void PotentialModel::compute_external(FrameResults<T> output,
           {},
           node_coord,
           program.long_range ? cell_tensor(long_range_box) : at::Tensor()};
-      values = inputs.evaluate(session_, host_tally(output.atomic.virial));
+      values = inputs.evaluate(session_, host_tally(output.atomic.virial),
+                               domain.selected);
     } else {
       values = evaluate(assemble_host());
     }
@@ -502,6 +497,7 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
       }
       return DomainCheck{true, !nnode};
     });
+    comm.packets.check("device border exchange");
     if (!nnode) {
       return;
     }

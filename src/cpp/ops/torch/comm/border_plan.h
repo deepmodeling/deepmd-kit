@@ -40,31 +40,6 @@ namespace border {
 using Tensor = at::Tensor;
 using Count = std::int64_t;
 
-struct Partition {
-  int rank = 0;
-  int size = 1;
-#ifdef USE_MPI
-  MPI_Comm comm = MPI_COMM_NULL;
-#endif
-
-  explicit Partition(const Tensor& communicator) {
-#ifdef USE_MPI
-    const auto address = communicator_address(communicator, "border_exchange");
-    if (address != 0) {
-      comm = communicator_from_address(address, "border_exchange");
-      if (comm != MPI_COMM_NULL) {
-        MPI_Comm_rank(comm, &rank);
-        MPI_Comm_size(comm, &size);
-      }
-    }
-#else
-    // A single-process program can still supply a communicator for self
-    // swaps. The partner check rejects any nonlocal messages.
-    communicator_address(communicator, "border_exchange");
-#endif
-  }
-};
-
 // CUDA-aware MPI can import a local allocation through a CUDA device
 // ordinal. A rank-specific visibility mask can hide that device, even
 // when an explicit virtual memory mapping between the same GPUs works.
@@ -74,44 +49,7 @@ struct Placement {
   bool visible = true;
 
 #ifdef USE_MPI
-  void discover(const Partition& partition, const at::Device& device) {
-    using Id = std::array<char, 16>;
-    std::vector<Id> visible_devices;
-    Id mine{};
-    prepare_collectively(partition, [&] {
-#ifdef DEEPMD_TORCH_HAS_CUDA
-      if (device.is_cuda()) {
-        int n = 0;
-        C10_CUDA_CHECK(cudaGetDeviceCount(&n));
-        visible_devices.resize(n);
-        for (int i = 0; i < n; ++i) {
-          cudaDeviceProp properties{};
-          C10_CUDA_CHECK(cudaGetDeviceProperties(&properties, i));
-          static_assert(sizeof(properties.uuid) == sizeof(Id));
-          std::memcpy(visible_devices[i].data(), &properties.uuid, sizeof(Id));
-        }
-        mine = visible_devices.at(device.index());
-      }
-#endif
-    });
-    MPI_Comm local;
-    MPI_Comm_split_type(partition.comm, MPI_COMM_TYPE_SHARED, partition.rank,
-                        MPI_INFO_NULL, &local);
-    MPI_Comm_size(local, &local_ranks);
-    std::vector<Id> ids(local_ranks);
-    MPI_Allgather(mine.data(), sizeof(Id), MPI_BYTE, ids.data(), sizeof(Id),
-                  MPI_BYTE, local);
-    MPI_Comm_free(&local);
-    std::sort(ids.begin(), ids.end());
-    std::sort(visible_devices.begin(), visible_devices.end());
-    const bool unique = std::adjacent_find(ids.begin(), ids.end()) == ids.end();
-    int status[] = {
-        unique, std::includes(visible_devices.begin(), visible_devices.end(),
-                              ids.begin(), ids.end())};
-    MPI_Allreduce(MPI_IN_PLACE, status, 2, MPI_INT, MPI_LAND, partition.comm);
-    distinct = status[0];
-    visible = status[1];
-  }
+  void discover(const Partition& partition, const at::Device& device);
 #endif
 };
 
@@ -178,44 +116,7 @@ struct PacketWorkspace {
   bool direct = false;
   Tensor slab;
 
-  bool bind(const at::Device& device, Count bytes, Buffers& storage) {
-    if (!slab.defined() || slab.numel() / 2 < bytes) {
-      // A tensor caller may capture NCCL on its first submission. Only
-      // eager MPI needs a private allocation. A captured first use takes
-      // its storage from the graph's allocator.
-      cudaStreamCaptureStatus status;
-      C10_CUDA_CHECK(
-          cudaStreamIsCapturing(at::cuda::getCurrentCUDAStream(), &status));
-      if (status == cudaStreamCaptureStatusActive) {
-        return false;
-      }
-      // Round growth to whole MiB per half. The old allocation remains
-      // live until the replacement has a distinct address and all graphs
-      // holding the old storage have retired.
-      constexpr Count quantum = 1 << 20;
-      TORCH_CHECK(bytes <= std::numeric_limits<Count>::max() / 2 - quantum,
-                  "border_exchange: MPI packet storage exceeds address space");
-      const Count size = 2 * ((bytes + quantum - 1) / quantum) * quantum;
-      void* data = nullptr;
-      C10_CUDA_CHECK(cudaMalloc(&data, size));
-      const auto options = at::TensorOptions().device(device).dtype(at::kByte);
-      auto release = [device](void* ptr) noexcept {
-        const CleanupDeviceGuard guard(device.index());
-        cudaFree(ptr);
-      };
-      slab = at::from_blob(data, {size}, release, options);
-      if (canonical_profiling()) {
-        canonical_profile(device.index())
-            << "event=mpi_buffer bytes=" << size << '\n';
-      }
-    }
-    if (!storage.send.defined() || storage.send.data_ptr() != slab.data_ptr()) {
-      const auto half = slab.numel() / 2;
-      storage.send = slab.narrow(0, 0, half);
-      storage.receive = slab.narrow(0, half, half);
-    }
-    return true;
-  }
+  bool bind(const at::Device& device, Count bytes, Buffers& storage);
 #endif
 };
 
@@ -225,7 +126,7 @@ struct PacketWorkspace {
 struct BufferPool {
   std::shared_ptr<PacketWorkspace> workspace;
   Buffers storage;
-  Count peak = 0;
+  Count peak_row_bytes = 0;
 #ifdef DEEPMD_NCCL_REGISTRATION
   PacketRegistration registration;
 #endif
@@ -244,7 +145,7 @@ struct BufferPool {
     TORCH_CHECK(row_bytes > 0 &&
                     capacity <= std::numeric_limits<Count>::max() / row_bytes,
                 "border_exchange: packet exceeds the addressable extent");
-    peak = std::max(peak, row_bytes);
+    peak_row_bytes = std::max(peak_row_bytes, row_bytes);
     if (!capacity) {
       return;
     }
@@ -278,13 +179,13 @@ struct BufferPool {
   Buffers view(const at::Device& device,
                at::ScalarType dtype,
                Count capacity,
-               Count width,
+               Count columns,
                bool staged) {
-    const Count row_bytes = width * c10::elementSize(dtype);
+    const Count row_bytes = columns * c10::elementSize(dtype);
     reserve(device, capacity, row_bytes, staged);
     const Count bytes = capacity * row_bytes;
     auto rows = [&](const Tensor& buffer) {
-      return buffer.narrow(0, 0, bytes).view(dtype).view({capacity, width});
+      return buffer.narrow(0, 0, bytes).view(dtype).view({capacity, columns});
     };
     Buffers result;
     if (staged) {
@@ -322,8 +223,8 @@ struct BufferPool {
 struct Plan {
   // Only a collective plan can prove mutual device visibility and retain
   // the MPI allocation across submissions. Other ranks may skip this call.
-  Plan(const Tensor& communicator, const at::Device& device)
-      : partition(communicator),
+  Plan(const Partition& partition, const at::Device& device)
+      : partition(partition),
         device(device),
         staged(partition.size > 1 && device.is_cuda()) {}
 
@@ -358,6 +259,35 @@ struct Plan {
 #endif
   BufferPool pool;
 };
+
+void delete_plan(void* plan);
+Plan* prepared(const Tensor& swaps);
+void prepare_host(Plan& plan,
+                  const Tensor& sendlist,
+                  const Tensor& sendproc,
+                  const Tensor& recvproc,
+                  const Tensor& sendnum,
+                  const Tensor& recvnum,
+                  Count owned,
+                  Count ghosts,
+                  Count rows,
+                  bool reverse);
+Count check_immediate(const Tensor& send_nodes,
+                      const Tensor& swaps,
+                      Count node_count,
+                      const char* op);
+void prepare_immediate(Plan& plan,
+                       const Tensor& send_nodes,
+                       const Tensor& swaps,
+                       bool reverse);
+std::tuple<Tensor, bool> prepare_border_exchange(
+    const Tensor& send_nodes,
+    const Tensor& swaps,
+    const Tensor& communicator,
+    Count node_count,
+    const std::optional<Tensor>& required,
+    const std::optional<Tensor>& previous,
+    bool allow_nccl);
 
 template <class T>
 struct RowSpan {

@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Halo exchange, reverse accumulation and partition-local communication."""
 
-import os
-import sys
-
 import pytest
 import torch
 
@@ -14,9 +11,6 @@ from deepmd.execution.geometry.communication import (
 )
 from deepmd.execution.runtime import (
     env,
-)
-from deepmd.execution.runtime.cxx_op import (
-    has_op,
 )
 
 from ...cases.data.exchange import (
@@ -168,14 +162,31 @@ def test_border_repeated_indices_and_reverse_order(device: str) -> None:
     prepared, _ = torch.ops.deepmd.prepare_border_exchange(
         send, table, comm, 8, None, None, False
     )
+    expected = torch.zeros_like(cotangent)
+    expected[0] = 3
+    expected[1] = 1
     for swaps in (table, prepared):
         plan = BorderPlan(send_nodes=send, swaps=swaps, communicator=comm)
         source = torch.zeros_like(cotangent, requires_grad=True)
         (gradient,) = torch.autograd.grad(plan.exchange(source), source, cotangent)
-        expected = torch.zeros_like(cotangent)
-        expected[0] = 3
-        expected[1] = 1
         torch.testing.assert_close(gradient, expected, rtol=0, atol=0)
+
+    # The host pointer layout borrows separate send lists and leaves the
+    # vacuum reference row outside the exchanged prefix.
+    indices = send.cpu()
+    pointers = torch.tensor([part.data_ptr() for part in indices.split([4, 1, 1])])
+    reference = torch.full_like(cotangent[:1], 7)
+    gradient = torch.ops.deepmd_export.border_op_backward(
+        pointers,
+        *table[:, :4].unbind(1),
+        torch.cat([cotangent, reference]),
+        comm,
+        torch.tensor(2, dtype=torch.int32),
+        torch.tensor(6, dtype=torch.int32),
+    )
+    torch.testing.assert_close(
+        gradient, torch.cat([expected, reference]), rtol=0, atol=0
+    )
 
 
 def test_local_exchange_guards() -> None:
@@ -235,33 +246,4 @@ def test_border_op_rejects_invalid_swaps() -> None:
                 zero_comm,
                 torch.tensor(nl, dtype=torch.int32),
                 torch.tensor(ng, dtype=torch.int32),
-            )
-
-
-def test_local_allreduce_guards() -> None:
-    """Local reduction accepts one int64 value and a null communicator."""
-    if not has_op("allreduce_min_int", namespace="deepmd_export"):
-        pytest.skip("allreduce_min_int is unavailable on CPU")
-    zero_comm = torch.zeros(1, dtype=torch.int64)
-    local = torch.tensor([7], dtype=torch.int64)
-    torch.testing.assert_close(
-        torch.ops.deepmd_export.allreduce_min_int(local, zero_comm), local
-    )
-    for bad in (
-        torch.empty(0, dtype=torch.int64),
-        torch.tensor([1, 2], dtype=torch.int64),
-        torch.tensor([7], dtype=torch.int32),
-    ):
-        with pytest.raises(RuntimeError, match="allreduce_min_int"):
-            torch.ops.deepmd_export.allreduce_min_int(bad, zero_comm)
-
-    # Without an active MPI runtime, a non-zero communicator must fail cleanly.
-    mpi_mod = sys.modules.get("mpi4py.MPI")
-    mpi_active = bool(mpi_mod is not None and mpi_mod.Is_initialized())
-    if not mpi_active and not any(
-        k in os.environ for k in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_RANK")
-    ):
-        with pytest.raises(RuntimeError, match="MPI"):
-            torch.ops.deepmd_export.allreduce_min_int(
-                local, torch.tensor([1], dtype=torch.int64)
             )

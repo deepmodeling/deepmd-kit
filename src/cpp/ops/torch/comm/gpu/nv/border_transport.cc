@@ -4,23 +4,168 @@
 
 #include "comm/border_plan.h"
 
+#ifdef DEEPMD_NCCL_REGISTRATION
+#if defined(__GNUC__)
+#pragma weak ncclMemAlloc
+#pragma weak ncclMemFree
+#pragma weak ncclCommRegister
+#pragma weak ncclCommDeregister
+#endif
+#include "comm/gpu/nv/border_ipc.h"
+#endif
+
 namespace deepmd::border {
+
+#ifdef DEEPMD_NCCL_REGISTRATION
+// Opposite directions can use different peers at the same swap index.
+// Each direction owns two 32-bit signals for the credit and completion.
+constexpr Count kSignalBytes = 4 * sizeof(std::uint32_t);
+
+// Local registration and graph registration can both cache a peer mapping
+// by virtual address. The mapping must name the same physical allocation
+// for the lifetime of the communicator, across all of its captured graphs.
+struct RegisteredPackets {
+  void* data = nullptr;
+  void* registration = nullptr;
+  Count bytes = 0;
+  Count row_bytes = 0;
+  Count slots = 0;
+  Count extent = 0;
+
+  bool allocate(int device, Count rows, Count bytes_per_row, Count swaps) {
+    if (!ncclMemAlloc || !ncclMemFree) {
+      return false;
+    }
+    slots = std::max<Count>(16, swaps);
+    if (!rows) {
+      return true;
+    }
+    // Both signal arrays and packet halves fit under the registration
+    // allowance. Preserve the same amount of free memory for graph setup.
+    const Count unit = border_ipc::allocation_granularity(device);
+    constexpr Count alignment = 256;
+    const Count control = kSignalBytes * slots;
+    std::size_t free, total;
+    if (!unit || cudaMemGetInfo(&free, &total) != cudaSuccess ||
+        free <= total / 20) {
+      return false;
+    }
+    const Count budget = std::min(free - total / 20, total / 20);
+    const Count usable = budget / unit * unit - control;
+    const Count max_rows = usable / (2 * alignment) * alignment / bytes_per_row;
+    if (rows > max_rows) {
+      return false;
+    }
+    // Provide 25% headroom for changes in border population whenever the
+    // allowance admits it. Otherwise reserve only the required rows.
+    const Count extra = (rows + 3) / 4;
+    if (extra <= max_rows - rows) {
+      rows += extra;
+    }
+    const Count slab =
+        (rows * bytes_per_row + alignment - 1) / alignment * alignment;
+    extent = (2 * slab + control + unit - 1) / unit * unit;
+    bytes = (extent - control) / (2 * alignment) * alignment;
+    void* address = nullptr;
+    if (ncclMemAlloc(&address, extent) != ncclSuccess) {
+      return false;
+    }
+    if (!border_ipc::supports_registration(address)) {
+      ncclMemFree(address);
+      return false;
+    }
+    data = address;
+    return true;
+  }
+};
+
+// Independent peers use disjoint packet ranges. A dedicated stream lets
+// NCCL progress while the halo stream processes the local copy handshakes.
+struct NetworkBranch {
+  explicit NetworkBranch(c10::DeviceIndex device) : stream(device) {
+    // Allocate both events during collective preparation, before any traffic.
+    packed.record(stream.get());
+    complete.record(stream.get());
+  }
+
+  ExecutionStream stream;
+  at::cuda::CUDAEvent packed, complete;
+};
+#endif
+
+/// A collective generation may share its transport with the next generation.
+/// Only the enclosing model owns these references, including during replay.
+struct Transport {
+  explicit Transport(int device) : device(device) {}
+
+  ncclComm_t handle = nullptr;
+  const int device;
+
+#ifdef DEEPMD_NCCL_REGISTRATION
+  RegisteredPackets packets;
+  border_ipc::Links links;
+  std::optional<NetworkBranch> network;
+
+  bool activate(Plan& plan);
+  void prepare_links(Plan& plan, bool fresh);
+  bool prepare_routes(Plan& plan);
+#endif
+  ~Transport() {
+    if (handle) {
+#ifdef DEEPMD_NCCL_REGISTRATION
+      const CleanupDeviceGuard guard(device);
+      if (!links.peers.empty()) {
+        cudaStreamSynchronize(links.stream);
+        links.peers.clear();
+      }
+      if (packets.registration) {
+        ncclCommDeregister(handle, packets.registration);
+      }
+#endif
+      ncclCommDestroy(handle);
+#ifdef DEEPMD_NCCL_REGISTRATION
+      if (packets.data) {
+        ncclMemFree(packets.data);
+      }
+#endif
+    }
+  }
+};
+
+#ifdef DEEPMD_NCCL_REGISTRATION
+void PacketRegistration::bind(const RegisteredPackets& packets,
+                              const at::Device& device,
+                              Count max_bytes) {
+  max_row_bytes = max_bytes;
+  if (!packets.data) {
+    return;
+  }
+  auto options = at::TensorOptions().device(device).dtype(at::kByte);
+  auto* data = static_cast<char*>(packets.data);
+  send = at::from_blob(data, {packets.bytes}, options);
+  receive = at::from_blob(data + packets.bytes, {packets.bytes}, options);
+  enabled = true;
+}
+
+#endif
 
 static void check_nccl(ncclResult_t result) {
   TORCH_CHECK(result == ncclSuccess,
               "border_exchange: ", ncclGetErrorString(result));
 }
 
-void Transport::exchange_rows(const Partition& part,
-                              const double* send,
-                              double* receive,
-                              const Count* offsets,
-                              Count width,
-                              RowExchange direction) const {
-  const auto stream = at::cuda::getCurrentCUDAStream(device);
+void nccl_exchange_rows(const Plan& plan,
+                        const double* send,
+                        double* receive,
+                        const Count* offsets,
+                        Count columns,
+                        RowExchange direction) {
+  const auto& part = plan.partition;
+  const auto handle = plan.transport->handle;
+  const auto stream = at::cuda::getCurrentCUDAStream(plan.device.index());
   const bool transpose = direction == RowExchange::Transpose;
   const auto count = [&](int i) {
-    return (offsets[i + 1] - offsets[i]) * width;
+    return (offsets[i + 1] - offsets[i]) * columns;
   };
   const Count size = count(part.rank);
   if (!transpose) {
@@ -36,9 +181,11 @@ void Transport::exchange_rows(const Partition& part,
       return;
     }
   }
-  const auto input = [&](int r) { return transpose ? offsets[r] * width : 0; };
+  const auto input = [&](int r) {
+    return transpose ? offsets[r] * columns : 0;
+  };
   const auto output = [&](int r) {
-    return transpose ? r * size : offsets[r] * width;
+    return transpose ? r * size : offsets[r] * columns;
   };
   if (size) {
     C10_CUDA_CHECK(cudaMemcpyAsync(
@@ -67,9 +214,13 @@ void Transport::exchange_rows(const Partition& part,
   check_nccl(end);
 }
 
-void Transport::sum(const double* local, double* total, Count count) const {
-  check_nccl(ncclAllReduce(local, total, count, ncclDouble, ncclSum, handle,
-                           at::cuda::getCurrentCUDAStream(device)));
+void nccl_sum(const Plan& plan,
+              const double* local,
+              double* total,
+              Count count) {
+  check_nccl(ncclAllReduce(
+      local, total, count, ncclDouble, ncclSum, plan.transport->handle,
+      at::cuda::getCurrentCUDAStream(plan.device.index())));
 }
 
 std::shared_ptr<Transport> create_transport(const Partition& partition,
@@ -100,6 +251,22 @@ std::shared_ptr<Transport> create_transport(const Partition& partition,
     return nullptr;
   }
   return transport;
+}
+
+BorderActivation activate_transport(Plan& plan) {
+  int warm = 0;
+  const std::lock_guard<std::mutex> lock(plan.pool.workspace->mutex);
+  if (!plan.transport) {
+    plan.transport = create_transport(plan.partition, plan.device.index());
+    if (!plan.transport) {
+      return BorderActivation::Mpi;
+    }
+  }
+#ifdef DEEPMD_NCCL_REGISTRATION
+  warm = plan.transport->activate(plan);
+  MPI_Allreduce(MPI_IN_PLACE, &warm, 1, MPI_INT, MPI_LAND, plan.partition.comm);
+#endif
+  return warm ? BorderActivation::Warm : BorderActivation::Cold;
 }
 
 void reuse_transport(Plan& plan, const Plan* prior) {
@@ -222,24 +389,24 @@ bool Transport::prepare_routes(Plan& plan) {
 /// registration decision for every peer, including ranks with zero traffic.
 bool Transport::activate(Plan& plan) {
   auto& pool = plan.pool;
-  Count width = pool.peak;
-  MPI_Allreduce(MPI_IN_PLACE, &width, 1, MPI_INT64_T, MPI_MAX,
+  Count row_bytes = pool.peak_row_bytes;
+  MPI_Allreduce(MPI_IN_PLACE, &row_bytes, 1, MPI_INT64_T, MPI_MAX,
                 plan.partition.comm);
-  if (!width) {
+  if (!row_bytes) {
     return false;
   }
   const c10::cuda::CUDAGuard guard(plan.device);
   const auto rows = plan.capacity();
   const bool fresh = !packets.row_bytes;
   const bool available =
-      !fresh || packets.allocate(device, rows, width, plan.swaps.size());
+      !fresh || packets.allocate(device, rows, row_bytes, plan.swaps.size());
   Count limit = rows ? packets.bytes / rows : std::numeric_limits<Count>::max();
   if (!available) {
     limit = 0;
   }
   MPI_Allreduce(MPI_IN_PLACE, &limit, 1, MPI_INT64_T, MPI_MIN,
                 plan.partition.comm);
-  if (limit < width) {
+  if (limit < row_bytes) {
     if (fresh && packets.data) {
       ncclMemFree(packets.data);
       packets = {};
@@ -261,7 +428,7 @@ bool Transport::activate(Plan& plan) {
       packets.registration = nullptr;
     }
   }
-  packets.row_bytes = width;
+  packets.row_bytes = row_bytes;
   prepare_collectively(plan.partition, [&] {
     pool.registration.bind(packets, plan.device, limit);
     if (plan.staged) {
@@ -302,7 +469,10 @@ bool Transport::activate(Plan& plan) {
 }
 
 template <class T>
-void record_packet(Plan& plan, BorderRows<T> rows, Count width, bool reverse) {
+void record_packet(Plan& plan,
+                   BorderRows<T> rows,
+                   Count columns,
+                   bool reverse) {
   if (plan.can_activate && plan.capacity()) {
     std::array<Count, kBorderFieldCount> widths;
     std::transform(std::begin(rows.fields), std::end(rows.fields),
@@ -312,7 +482,8 @@ void record_packet(Plan& plan, BorderRows<T> rows, Count width, bool reverse) {
                               widths};
     if (!plan.use_nccl) {
       plan.requested.insert(format);
-    } else if (width * Count(sizeof(T)) <= plan.pool.registration.limit &&
+    } else if (columns * Count(sizeof(T)) <=
+                   plan.pool.registration.max_row_bytes &&
                !plan.warmup.completed.count(format)) {
       // Only an eager launch can establish a connection. Capture records
       // commands without submitting a packet to a peer.
@@ -398,8 +569,8 @@ void exchange_network(const Plan& plan,
                       bool local,
                       cudaStream_t stream) {
   const auto comm = plan.transport->handle;
-  const auto width = buffers.send.size(1);
-  const auto stride = width * buffers.send.element_size();
+  const auto columns = buffers.send.size(1);
+  const auto stride = columns * buffers.send.element_size();
   const auto type =
       buffers.send.scalar_type() == at::kFloat ? ncclFloat : ncclDouble;
   auto* outbound = static_cast<char*>(buffers.send.data_ptr());
@@ -422,12 +593,12 @@ void exchange_network(const Plan& plan,
     const auto& send = s.outbound(reverse);
     const auto& recv = s.inbound(reverse);
     if (on_network(recv)) {
-      result = ncclRecv(inbound + recv.slot * stride, recv.count * width, type,
-                        recv.peer, comm, stream);
+      result = ncclRecv(inbound + recv.slot * stride, recv.count * columns,
+                        type, recv.peer, comm, stream);
     }
     if (on_network(send) && result == ncclSuccess) {
-      result = ncclSend(outbound + send.slot * stride, send.count * width, type,
-                        send.peer, comm, stream);
+      result = ncclSend(outbound + send.slot * stride, send.count * columns,
+                        type, send.peer, comm, stream);
     }
   }
   const auto end = ncclGroupEnd();

@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "../../ops/torch/comm/border_protocol.h"
+#include "../../ops/torch/comm/communicator.h"
 #include "canonical_graph.h"
 #include "common.h"
 #include "errors.h"
@@ -197,13 +198,13 @@ inline at::Tensor border_communicator(const void* world) {
 struct DomainCheck {
   bool finite = true;
   bool reject_empty = false;
+  bool cached = false;
 };
 
 template <class Prepare>
-void prepare_domain(const void* world, Prepare prepare) {
+bool prepare_domain(const void* world, Prepare prepare) {
   if (!world) {
-    prepare();
-    return;
+    return prepare().cached;
   }
   DomainCheck check;
   std::exception_ptr failure;
@@ -212,17 +213,24 @@ void prepare_domain(const void* world, Prepare prepare) {
   } catch (const std::exception&) {
     failure = std::current_exception();
   }
-  static const auto minimum =
-      c10::Dispatcher::singleton()
-          .findSchemaOrThrow("deepmd_export::allreduce_min_int", "")
-          .typed<at::Tensor(const at::Tensor&, const at::Tensor&)>();
-  const std::int64_t vote = failure              ? -2
-                            : !check.finite      ? -1
-                            : check.reject_empty ? 0
-                                                 : 1;
-  const auto local = torch::full({1}, vote, torch::kInt64);
-  const auto agreed =
-      minimum.call(local, border_communicator(world)).item<std::int64_t>();
+  // A schedule can be reused only when every rank retains it. A
+  // participant may also have evaluated a different domain locally.
+  const int vote = failure              ? -2
+                   : !check.finite      ? -1
+                   : check.reject_empty ? 0
+                   : check.cached       ? 2
+                                        : 1;
+  int agreed = vote;
+#ifdef USE_MPI
+  const auto comm = *static_cast<const MPI_Comm*>(world);
+  if (comm != MPI_COMM_NULL) {
+    if (!mpi_active()) {
+      throw deepmd_exception(
+          "Domain preparation requires an active MPI runtime.");
+    }
+    MPI_Allreduce(&vote, &agreed, 1, MPI_INT, MPI_MIN, comm);
+  }
+#endif
   if (failure) {
     std::rethrow_exception(failure);
   }
@@ -237,6 +245,7 @@ void prepare_domain(const void* world, Prepare prepare) {
         "Multi-rank message-passing graph inference cannot run with "
         "zero owned+ghost atoms on any rank.");
   }
+  return agreed == 2;
 }
 
 /**
@@ -246,90 +255,114 @@ void prepare_domain(const void* world, Prepare prepare) {
  */
 class CanonicalHalo {
  public:
-  bool matches(const DP_HaloExchange& halo,
-               const torch::Device& device,
-               std::int64_t local,
-               std::int64_t total) const {
-    if (generation_ == 0 || generation_ != halo.plan_generation) {
-      return false;
+  CanonicalHalo(const DP_HaloExchange& halo,
+                const torch::Device& device,
+                const void* world,
+                std::int64_t local,
+                std::int64_t total)
+      : tensors_(halo_tensors(halo, device, local, total)),
+        generation_(halo.plan_generation),
+        local_(local),
+        total_(total),
+        collective_(halo.collective && generation_) {
+#ifdef USE_MPI
+    comm_ = world ? *static_cast<const MPI_Comm*>(world) : MPI_COMM_NULL;
+#endif
+    const auto options = tensors_.send_nodes.options().dtype(torch::kInt64);
+    tensors_.n_node = torch::full({1}, total, options);
+    tensors_.n_local = torch::full({1}, local, options);
+    if (collective_) {
+      if (!world) {
+        throw deepmd_exception(
+            "a collective halo requires a partition communicator");
+      }
+#ifdef USE_MPI
+      // The caller may supply a stack address. All captured programs borrow
+      // this handle from the same immutable partition generation.
+      tensors_.communicator = communicator_tensor(&comm_);
+#else
+      tensors_.communicator = communicator_tensor(world);
+#endif
+      if (halo.d_required) {
+        required_ = torch::from_blob(const_cast<int*>(halo.d_required), {total},
+                                     tensors_.send_nodes.options());
+      }
     }
+  }
+
+  CanonicalHalo(const CanonicalHalo&) = delete;
+  CanonicalHalo& operator=(const CanonicalHalo&) = delete;
+
+  bool same_partition(const void* world) const {
+#ifdef USE_MPI
+    return comm_ ==
+           (world ? *static_cast<const MPI_Comm*>(world) : MPI_COMM_NULL);
+#else
+    return true;
+#endif
+  }
+
+  bool matches(const DP_HaloExchange& halo, const void* world) const {
+    return generation_ && generation_ == halo.plan_generation &&
+           collective_ == (halo.collective != 0) && same_partition(world);
+  }
+
+  void check_layout(const torch::Device& device,
+                    std::int64_t local,
+                    std::int64_t total) const {
     if (local != local_ || total != total_ ||
         tensors_.send_nodes.device() != device) {
       throw deepmd_exception(
           "A changed halo domain requires a new plan generation");
     }
-    return true;
   }
 
-  void prepare(const DP_HaloExchange& halo,
-               const torch::Device& device,
-               const void* world,
-               std::int64_t nloc,
-               std::int64_t nall_nodes,
-               bool long_range) {
-    const bool collective = halo.collective && halo.plan_generation != 0;
-    HaloTensors next;
-    std::optional<at::Tensor> required;
-    prepare_domain(collective ? world : nullptr, [&] {
-      next = halo_tensors(halo, device, nloc, nall_nodes);
-      const auto options = next.send_nodes.options().dtype(torch::kInt64);
-      next.n_node = torch::full({1}, nall_nodes, options);
-      next.n_local = torch::full({1}, nloc, options);
-      if (collective) {
-        next.communicator = communicator_tensor(world);
-        if (halo.d_required) {
-          required = torch::from_blob(const_cast<int*>(halo.d_required),
-                                      {nall_nodes}, next.send_nodes.options());
-        }
-      }
-      return DomainCheck{};
-    });
-    bool can_activate = false;
-    if (collective) {
-      using Prepare = std::tuple<at::Tensor, bool>(
-          const at::Tensor&, const at::Tensor&, const at::Tensor&, std::int64_t,
-          const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
-          bool);
-      static const auto prepare_plan =
+  // Finish collective preparation before publishing this generation.
+  void prepare(const std::optional<at::Tensor>& previous, bool long_range) {
+    using Prepare = std::tuple<at::Tensor, bool>(
+        const at::Tensor&, const at::Tensor&, const at::Tensor&, std::int64_t,
+        const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+        bool);
+    static const auto prepare_plan =
+        c10::Dispatcher::singleton()
+            .findSchemaOrThrow("deepmd::prepare_border_exchange", "")
+            .typed<Prepare>();
+    auto& next = tensors_;
+    std::tie(next.swaps, can_activate_) =
+        prepare_plan.call(next.send_nodes, next.swaps, next.communicator,
+                          total_, required_, previous, total_ > 0);
+    required_.reset();
+    if (long_range && next.send_nodes.is_cuda()) {
+      using Domains =
+          at::Tensor(const at::Tensor&, const at::Tensor&, std::int64_t);
+      static const auto prepare_domains =
           c10::Dispatcher::singleton()
-              .findSchemaOrThrow("deepmd::prepare_border_exchange", "")
-              .typed<Prepare>();
-      // An empty domain uses the eager exchange. The transport vote applies
-      // that choice to every rank before a collective replay can begin.
-      std::tie(next.swaps, can_activate) =
-          prepare_plan.call(next.send_nodes, next.swaps, next.communicator,
-                            nall_nodes, required, previous_, nall_nodes > 0);
-      if (long_range && device.is_cuda()) {
-        using Domains =
-            at::Tensor(const at::Tensor&, const at::Tensor&, std::int64_t);
-        static const auto prepare_domains =
-            c10::Dispatcher::singleton()
-                .findSchemaOrThrow("deepmd::prepare_domain_exchange", "")
-                .typed<Domains>();
-        next.communicator =
-            prepare_domains.call(next.communicator, next.swaps, nloc);
-      }
-      // Ranks without nodes skip the model. Keep the transport of the last
-      // collective generation until all ranks participate in another one.
-      previous_ = next.swaps;
+              .findSchemaOrThrow("deepmd::prepare_domain_exchange", "")
+              .typed<Domains>();
+      next.communicator =
+          prepare_domains.call(next.communicator, next.swaps, local_);
     }
-    tensors_ = std::move(next);
-    generation_ = halo.plan_generation;
-    local_ = nloc;
-    total_ = nall_nodes;
-    can_activate_ = can_activate;
   }
 
+  bool collective() const { return collective_; }
+  std::uint64_t generation() const { return generation_; }
+#ifdef USE_MPI
+  MPI_Comm communicator() const { return comm_; }
+#endif
   bool can_activate() const { return can_activate_; }
   const HaloTensors& tensors() const { return tensors_; }
 
  private:
   HaloTensors tensors_;
-  std::optional<at::Tensor> previous_;
+  std::optional<at::Tensor> required_;
   std::uint64_t generation_ = 0;
   std::int64_t local_ = 0;
   std::int64_t total_ = 0;
+  bool collective_;
   bool can_activate_ = false;
+#ifdef USE_MPI
+  MPI_Comm comm_ = MPI_COMM_NULL;
+#endif
 };
 
 // The receiving prefix grows in swap order. A later send may forward a
@@ -410,12 +443,25 @@ class HostExchange {
       sent = send_counts.data();
       received = receive_counts.data();
     }
+#ifdef USE_MPI
+    if (list.world) {
+      packets.reserve(
+          border::Partition(*static_cast<const MPI_Comm*>(list.world)),
+          list.nswap);
+      for (int i = 0; i < list.nswap; ++i) {
+        packets.append(list.sendproc[i], list.recvproc[i], sent[i],
+                       received[i]);
+      }
+    }
+#endif
     if (halo_device) {
       halo_ = upload(list, rows, sent, received, owned, *halo_device);
     } else {
       pack(list, rows, sent, received, owned, ghosts);
     }
   }
+
+  border::PacketCounts packets;
 
   const std::vector<at::Tensor>& inputs() const { return inputs_; }
   const HaloTensors* halo() const { return halo_ ? &*halo_ : nullptr; }

@@ -13,9 +13,6 @@ from deepmd.execution.geometry.communication import (
     BorderPlan,
     supports_exchange,
 )
-from deepmd.execution.runtime.cxx_op import (
-    has_op,
-)
 
 pytestmark = pytest.mark.mpi
 
@@ -144,8 +141,8 @@ def test_partition_border_on_empty_and_ghost_only_ranks(accelerator: bool) -> No
 
 
 @pytest.mark.mpi_cpu
-def test_partition_rejects_one_invalid_border_mask() -> None:
-    """A local input error must reach all ranks before demand propagation."""
+def test_partition_validates_border_before_exchange() -> None:
+    """The partition rejects a bad mask, a short packet and a stale plan."""
     mpi = _require_mpi(supports_exchange(torch.device("cpu"), compact=True))
     world = mpi.COMM_WORLD
     rank = world.rank
@@ -153,17 +150,27 @@ def test_partition_rejects_one_invalid_border_mask() -> None:
         [[(rank + 1) % world.size, (rank - 1) % world.size, 2, 2, 2]],
         dtype=torch.int32,
     )
+    send = torch.arange(2, dtype=torch.int32)
+    comm = torch.tensor([mpi._addressof(world)], dtype=torch.int64)
+    ops = torch.ops.deepmd
     mask = torch.ones(3 if rank == 1 else 4, dtype=torch.int32)
     with pytest.raises(RuntimeError, match="prepare_border_exchange"):
-        torch.ops.deepmd.prepare_border_exchange(
-            torch.arange(2, dtype=torch.int32),
-            table,
-            torch.tensor([mpi._addressof(world)], dtype=torch.int64),
-            4,
-            mask,
-            None,
-            False,
-        )
+        ops.prepare_border_exchange(send, table, comm, 4, mask, None, False)
+    for sent in (1, 0):
+        short = table.clone()
+        if rank == 1:
+            short[0, 2] = sent
+        with pytest.raises(RuntimeError, match="prepare_border_exchange"):
+            ops.prepare_border_exchange(send, short, comm, 4, None, None, False)
+
+    swaps, _ = ops.prepare_border_exchange(send, table, comm, 4, None, None, False)
+    other = world.Dup()
+    try:
+        wrong = torch.tensor([mpi._addressof(other)], dtype=torch.int64)
+        with pytest.raises(RuntimeError, match="different partition"):
+            ops.border_exchange(torch.zeros(4, 1), send, swaps, wrong)
+    finally:
+        other.Free()
 
 
 def _mpi_comm_value(mpi: object, comm: object) -> torch.Tensor:
@@ -249,19 +256,3 @@ def test_border_op_asymmetric_mpi_and_self_swap() -> None:
         send1.fill_(nlocal + nghost - 1)
     with pytest.raises(RuntimeError, match="border_op"):
         torch.ops.deepmd_export.border_op(*plan, rows, *partition)
-
-
-@pytest.mark.mpi_cpu
-def test_allreduce_min_int_rejects_asymmetric_invalid_value() -> None:
-    """An invalid scalar on one rank fails every rank without collective deadlock."""
-    mpi = _require_mpi(has_op("allreduce_min_int", namespace="deepmd_export"))
-    world = mpi.COMM_WORLD
-    comm_val = _mpi_comm_value(mpi, world)
-    local = torch.tensor([world.rank + 3], dtype=torch.int64)
-    torch.testing.assert_close(
-        torch.ops.deepmd_export.allreduce_min_int(local, comm_val),
-        torch.tensor([3], dtype=torch.int64),
-    )
-    bad = torch.empty(0, dtype=torch.int64) if world.rank == 1 else local
-    with pytest.raises(RuntimeError, match="allreduce_min_int"):
-        torch.ops.deepmd_export.allreduce_min_int(bad, comm_val)
