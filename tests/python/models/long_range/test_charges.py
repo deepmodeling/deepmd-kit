@@ -448,10 +448,10 @@ def test_serialization_round_trip() -> None:
     assert record["@version"] == 3
     assert "long_range" in record and model.atomic_model.has_long_range()
     restored = type(model).deserialize(copy.deepcopy(record)).to(env.DEVICE).eval()
-    torch.testing.assert_close(restored(coord, atype)["energy"], expected["energy"])
     rebuilt = _model("sog")
     rebuilt.load_state_dict(model.state_dict())
-    torch.testing.assert_close(rebuilt(coord, atype)["force"], expected["force"])
+    for candidate in (restored, rebuilt):
+        torch.testing.assert_close(candidate(coord, atype), expected)
 
     reference = BaseModelDP.deserialize(record)
     ret = reference.call_common(

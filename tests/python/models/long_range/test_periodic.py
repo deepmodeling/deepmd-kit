@@ -27,6 +27,7 @@ from ....cases.models.long_range import (
 )
 from ...support.long_range import (
     _batch,
+    _interaction_gradients,
     _model,
     _periodic_model,
     _set_constant_charges,
@@ -200,16 +201,6 @@ def test_periodic_serialization_round_trip(kernel: str, mode: str) -> None:
         rtol=1e-9,
         atol=1e-9,
     )
-
-
-def _interaction_gradients(
-    model: torch.nn.Module, outputs: dict[str, torch.Tensor]
-) -> tuple[torch.Tensor, ...]:
-    """Differentiate an energy and force loss through every charge and kernel weight."""
-    loss = outputs["energy"].square().sum() + outputs["force"].square().sum()
-    grads = torch.autograd.grad(loss, tuple(model.atomic_model.long_range.parameters()))
-    assert grads and all(torch.isfinite(grad).all() for grad in grads)
-    return grads
 
 
 @pytest.mark.parametrize("kernel", ["les", "sog"])

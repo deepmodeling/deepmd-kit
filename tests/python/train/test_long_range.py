@@ -26,6 +26,7 @@ from ...cases.models.long_range import (
 )
 from ..support.long_range import (
     _batch,
+    _interaction_gradients,
     _model,
 )
 
@@ -66,25 +67,7 @@ def test_parameter_gradients_and_freezing(kernel: str) -> None:
     coord, atype = _batch()
     for constraint in (None, NEUTRAL):
         model = _model(kernel, constraint=constraint).train()
-        out = model(coord, atype)
-        long_range = model.atomic_model.long_range
-        bias = long_range.charge_net.nets[0].layers[-1].b
-        params = dict(long_range.named_parameters())
-        for key in ("energy", "force"):
-            gradients = torch.autograd.grad(
-                out[key].square().sum(),
-                tuple(params.values()),
-                retain_graph=key == "energy",
-            )
-            for (name, parameter), gradient in zip(
-                params.items(), gradients, strict=True
-            ):
-                assert torch.isfinite(gradient).all(), (key, name)
-                if constraint is not None and parameter is bias:
-                    # The neutral projection removes a common bias on channel zero.
-                    gradient = gradient[..., 1:]
-                if gradient.numel():
-                    assert gradient.abs().max() > 0, (key, name)
+        _interaction_gradients(model, model(coord, atype))
 
     for frozen, active in (("kernel", "charge_net"), ("charge_net", "kernel")):
         config = _config(kernel)

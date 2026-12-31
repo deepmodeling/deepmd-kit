@@ -128,6 +128,30 @@ def _perturbed_model(config: dict) -> torch.nn.Module:
     return model
 
 
+def _interaction_gradients(
+    model: torch.nn.Module, outputs: dict[str, torch.Tensor]
+) -> dict[str, tuple[torch.Tensor, ...]]:
+    """Check energy and force losses separately for every active interaction weight."""
+    interaction = model.atomic_model.long_range
+    bias = interaction.charge_net.nets[0].layers[-1].b
+    params = dict(interaction.named_parameters())
+    gradients = {}
+    for key in ("energy", "force"):
+        gradients[key] = torch.autograd.grad(
+            outputs[key].square().sum(),
+            tuple(params.values()),
+            retain_graph=key == "energy",
+        )
+        for (name, parameter), grad in zip(params.items(), gradients[key], strict=True):
+            assert torch.isfinite(grad).all(), (key, name)
+            if parameter is bias and interaction.charge_constraint is not None:
+                # The neutral projection removes a common bias on channel zero.
+                grad = grad[..., 1:]
+            if grad.numel():
+                assert grad.abs().max() > 0, (key, name)
+    return gradients
+
+
 def _assert_energy_derivatives(
     model: torch.nn.Module,
     coord: np.ndarray,
