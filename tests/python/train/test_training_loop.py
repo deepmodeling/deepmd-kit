@@ -306,7 +306,7 @@ def test_reader_closed_when_validation_setup_fails(training_config: dict) -> Non
     reader = Mock()
     with (
         patch(
-            "deepmd.data.sources.get_data",
+            "deepmd.data.sources.DataSelection.open",
             side_effect=[reader, OSError("reader failed")],
         ),
         pytest.raises(OSError, match="reader failed"),

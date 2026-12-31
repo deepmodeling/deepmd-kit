@@ -187,7 +187,7 @@ def test_full_neighbor_presets_need_no_survey(
     original = deepcopy(config)
     with (
         caplog.at_level(logging.INFO),
-        patch("deepmd.train.prepare.initialization.get_neighbor_stat_data") as reader,
+        patch("deepmd.data.sources.DataSelection.neighbor_data") as reader,
     ):
         tasks = prepare_task_configs(config, compute_neighbor_stats=True)
     reader.assert_not_called()

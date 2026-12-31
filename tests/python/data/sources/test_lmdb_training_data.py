@@ -25,8 +25,7 @@ from deepmd.data.samples import (
     make_stat_input,
 )
 from deepmd.data.sources import (
-    get_data,
-    get_neighbor_stat_data,
+    DataSelection,
 )
 from deepmd.evaluation.inputs import (
     condition_fields,
@@ -188,8 +187,8 @@ class TestLmdbTrainingData(unittest.TestCase):
             else:
                 del frame["cells"]
         write_mixed_lmdb(path, nlocs, frames)
-        config = {"systems": path, "batch_size": "filter:3"}
-        data = get_data(config, ["O", "H"])
+        selection = DataSelection({"systems": path, "batch_size": "filter:3"})
+        data = selection.open(["O", "H"])
         self.addCleanup(data.close)
         data.add_data_requirements(
             [DataRequirementItem("hessian", 1, must=True, special_shape="hessian")]
@@ -197,7 +196,7 @@ class TestLmdbTrainingData(unittest.TestCase):
         (view,) = data.data_systems
         self.assertTrue(view.pbc)
         np.testing.assert_array_equal(view.get_test()["hessian"][:, 0], [1, 3, 5])
-        stats = get_neighbor_stat_data(config, ["O", "H"])
+        stats = selection.neighbor_data(["O", "H"])
         for source in stats.sources:
             self.addCleanup(source.close)
         self.assertEqual(

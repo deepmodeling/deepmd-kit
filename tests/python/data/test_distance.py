@@ -29,7 +29,7 @@ from deepmd.data.samples import (
     make_stat_input,
 )
 from deepmd.data.sources import (
-    get_data,
+    DataSelection,
 )
 
 
@@ -137,7 +137,7 @@ class TestComputeMinPairMarginSingle(unittest.TestCase):
             np.save(path / "set.000/coord.npy", coord.reshape(1, -1))
             np.save(path / "set.000/box.npy", box.reshape(1, -1))
             config = {"systems": str(path), "batch_size": 1, "min_pair_dist": 1.0}
-            data = get_data(config, ["H"], seed=6)
+            data = DataSelection(config).open(["H"], seed=6)
             filtered = bind_batches(data, [], ragged=False, transform=None)
             self.assertTrue(filtered)
             with self.assertRaisesRegex(RuntimeError, "minimum pair distance filter"):
@@ -498,7 +498,8 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
             coords[:, 1, 0] = 2.0
             for value in (np.nan, np.inf, -np.inf):
                 with self.assertRaisesRegex(ValueError, "min_pair_dist must be finite"):
-                    get_data({"systems": "unused", "min_pair_dist": value}, ["H"])
+                    config = {"systems": "unused", "min_pair_dist": value}
+                    DataSelection(config).open(["H"])
                 coords[0, 0, 0] = value
                 with self.assertRaisesRegex(ValueError, "Non-finite atom coordinates"):
                     compute_min_pair_margin_batch(coords, None, types, 1.0)

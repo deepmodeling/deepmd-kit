@@ -19,7 +19,7 @@ from deepmd.data.sampling import (
     system_probabilities,
 )
 from deepmd.data.sources import (
-    get_data,
+    DataSelection,
 )
 
 from ...cases.paths import (
@@ -103,7 +103,7 @@ def test_numpy_groups_follow_the_training_seed() -> None:
     sequences = []
     for _ in range(2):
         sampling_rng.seed(123)
-        data = get_data(config, None)
+        data = DataSelection(config).open(None)
         sequences.append([data.get_batch()["coord"].shape[0] for _ in range(24)])
     assert sequences[0] == sequences[1]
     assert set(sequences[0]) == {1, 2}

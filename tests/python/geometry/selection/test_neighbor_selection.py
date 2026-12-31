@@ -16,7 +16,7 @@ from deepmd.config.input import (
     normalize,
 )
 from deepmd.data.sources import (
-    get_neighbor_stat_data,
+    DataSelection,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
@@ -84,9 +84,8 @@ def test_model_prepares_bounded_neighbors(
 
     training_data = {"systems": [str(tmp_path)], "batch_size": 1}
     type_map = ["H", "O"]
-    selector = UpdateSel(
-        lambda: get_neighbor_stat_data(training_data, type_map), type_map
-    )
+    selection = DataSelection(training_data)
+    selector = UpdateSel(lambda: selection.neighbor_data(type_map), type_map)
     model = normalize(
         {
             "model": {

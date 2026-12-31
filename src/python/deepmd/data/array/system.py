@@ -156,11 +156,6 @@ class DeepmdDataSystem:
                         f"requested batch size ({size})."
                     )
 
-    @property
-    def system_dirs(self) -> list[str]:
-        """Return the physical sources in sampling order."""
-        return [path for system in self.data_systems for path in system.system_dirs]
-
     @cached_property
     def natoms_vec(self) -> list[np.ndarray]:
         """Count atoms after the group has fixed the common type axis."""

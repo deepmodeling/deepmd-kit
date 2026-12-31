@@ -416,7 +416,14 @@ class Trainer:
         progress = source.progress if source is not None else TrainingProgress()
 
         # === Step 1. Restore task state and resolve data-dependent schedules ===
-        protected = self._check_statistics_paths(bindings, configs)
+        systems = [
+            path
+            for config in configs.values()
+            for split in (config.training_data, config.validation_data)
+            if split is not None
+            for path in split.systems
+        ]
+        protected = self._check_statistics_paths(bindings, configs, systems)
         self.wrapper = TrainingObjective(
             self.tasks,
             model_params=self._config["model"],
@@ -472,7 +479,7 @@ class Trainer:
         self._bind_execution(compile_infer=compile_infer)
         self._resolved_input_path = bindings.output
         self._run_on_chief(
-            partial(self._prepare_outputs, bindings, protected),
+            partial(self._prepare_outputs, bindings, protected, systems),
             operation="preparing training outputs",
         )
         activate_file_logging()
@@ -498,19 +505,11 @@ class Trainer:
             world_size=self.world_size,
         )
 
-    def _data_files(self, outputs: list[Path]) -> Iterator[Path]:
-        """Identify the data containers of all active readers on the chief."""
-        systems = (
-            path
-            for task in self.tasks.values()
-            for reader in (task.training_data, task.validation_data)
-            if reader is not None
-            for path in reader.system_dirs
-        )
-        return system_files(systems, outputs=outputs)
-
     def _check_statistics_paths(
-        self, bindings: TrainingBindings, configs: Mapping[str, TrainingTaskConfig]
+        self,
+        bindings: TrainingBindings,
+        configs: Mapping[str, TrainingTaskConfig],
+        systems: list[str],
     ) -> list[Path]:
         """Protect data before calibration and retain each cache as an input."""
         protected = [] if bindings.input_file is None else [Path(bindings.input_file)]
@@ -534,14 +533,14 @@ class Trainer:
                 partial(
                     check_output_paths,
                     writable,
-                    chain(protected, self._data_files(writable)),
+                    chain(protected, system_files(systems, outputs=writable)),
                 ),
                 operation="checking statistics caches",
             )
         return protected + caches
 
     def _prepare_outputs(
-        self, bindings: TrainingBindings, protected: list[Path]
+        self, bindings: TrainingBindings, protected: list[Path], systems: list[str]
     ) -> None:
         """Validate the complete layout before creating checkpoint directories."""
         stores = [self.ckpt_store]
@@ -588,7 +587,7 @@ class Trainer:
         def data_inputs() -> Iterator[Path]:
             # A column link may point at any step subject to replacement or pruning.
             links = []
-            for path in self._data_files(files + new_dirs):
+            for path in system_files(systems, outputs=files + new_dirs):
                 if path.is_symlink() or path.suffix == ".pt":
                     links.append(path)
                 yield path
@@ -707,9 +706,9 @@ class Trainer:
             and not self.sharding.shards_parameters
         ):
             validation_readers = {
-                key: (configs[key].validation_data_params, task.validation_data)
-                for key, task in self.tasks.items()
-                if task.validation_data is not None
+                key: (config.validation_data.config, self.tasks[key].validation_data)
+                for key, config in configs.items()
+                if config.validation_data is not None
             }
         if progress.has_display:
             self._run_on_chief(

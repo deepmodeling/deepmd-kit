@@ -34,6 +34,9 @@ from deepmd.data.fields import (
     availability_requirement_keys,
     batch_find_flag,
 )
+from deepmd.data.paths import (
+    SystemPath,
+)
 from deepmd.data.sampling import (
     frames_per_test_chunk,
 )
@@ -470,9 +473,9 @@ class LmdbTestDataNlocView:
         return self._inner._decode_config.type_map
 
     @property
-    def system_dirs(self) -> list[str]:
-        """Return the database path shared by all atom-count groups."""
-        return [self._inner.lmdb_path]
+    def system_path(self) -> SystemPath:
+        """Return the database shared by all atom-count groups."""
+        return SystemPath(self._inner.lmdb_path)
 
     def for_evaluation(
         self, requirements: list[DataRequirementItem]

@@ -40,7 +40,7 @@ from deepmd.data.lmdb.validation import (
     LmdbTestDataNlocView,
 )
 from deepmd.data.sources import (
-    get_neighbor_stat_data,
+    DataSelection,
 )
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
@@ -129,7 +129,7 @@ def test_neighbor_stat_data_interface(tmp_path: Path) -> None:
         frames,
     )
     names = ["H", "O", "He"]
-    data = get_neighbor_stat_data({"systems": path, "min_pair_dist": 0.9}, names)
+    data = DataSelection({"systems": path, "min_pair_dist": 0.9}).neighbor_data(names)
     (reader,) = data.sources
     with closing(reader):
         reader.set_frame_transform(
@@ -185,9 +185,8 @@ def test_mixed_periodicity_is_rejected(tmp_path: Path) -> None:
                 format(missing, "012d").encode(),
                 msgpack.packb(frame, use_bin_type=True),
             )
-        groups = list(
-            get_neighbor_stat_data({"systems": path}, ["O", "H"]).iter_neighbor_sets()
-        )
+        data = DataSelection({"systems": path}).neighbor_data(["O", "H"])
+        groups = list(data.iter_neighbor_sets())
         periodic = [box is not None for _, _, box, _ in groups]
         assert periodic == [missing != 0, missing != 1]
         for coord, _, _, _ in groups:

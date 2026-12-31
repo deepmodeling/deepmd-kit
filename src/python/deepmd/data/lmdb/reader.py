@@ -494,11 +494,6 @@ class LmdbDataReader:
         )
 
     @property
-    def system_dirs(self) -> list[str]:
-        """Return the physical LMDB source used for this selection."""
-        return [self.lmdb_path]
-
-    @property
     def frame_format(self) -> str:
         """Format specification used for integer LMDB frame keys."""
         return self._source.frame_format

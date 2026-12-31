@@ -27,9 +27,6 @@ from deepmd.config.branches import (
 from deepmd.config.multi_task import (
     parse_shared_type,
 )
-from deepmd.data.sources import (
-    get_neighbor_stat_data,
-)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -128,9 +125,7 @@ log = logging.getLogger(__name__)
 
 def _neighbor_data(task: TrainingTaskConfig) -> NeighborStatData:
     log.info("Calculating neighbor statistics for task %r.", task.key)
-    return get_neighbor_stat_data(
-        task.training_data_params, task.model_params.get("type_map")
-    )
+    return task.training_data.neighbor_data(task.model_params.get("type_map"))
 
 
 def prepare_task_configs(

@@ -47,7 +47,7 @@ def test_relative_readers_hold_distinct_files(tmp_path: Path, name: str) -> None
         with chdir(root):
             readers.append(DeepmdData(name))
     assert [reader.get_test()["coord"][0, 0] for reader in readers] == [1, 2]
-    assert readers[0].system_dirs == [str(tmp_path / "1" / name)]
+    assert readers[0].system_path.path == str(tmp_path / "1" / name)
     separator = "#/" if name.endswith(".h5") else "/"
     assert readers[0].state_dict()["identity"]["sets"] == [f"{name}{separator}set.000"]
 

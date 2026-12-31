@@ -367,10 +367,6 @@ class GroupedDataSystem:
     def data_systems(self) -> list[Any]:
         return [system for child in self.children for system in child.data_systems]
 
-    @property
-    def system_dirs(self) -> list[str]:
-        return [path for child in self.children for path in child.system_dirs]
-
     def print_summary(self, name: str) -> None:
         for index, (child, probability) in enumerate(
             zip(self.children, self.component_probabilities, strict=True)

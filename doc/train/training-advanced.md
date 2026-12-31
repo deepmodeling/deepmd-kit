@@ -49,6 +49,8 @@ Choose {ref}`batch_size <training/training_data/batch_size>` for each process. L
 | `"mixed:N"`      | NumPy and HDF5 only. Draw $N$ frames, choosing a system for each frame.                            |
 | `"mix:N"`        | LMDB only. Pack frames of different sizes up to $N$ atoms. A larger frame forms its own batch.     |
 
+Keep logs, statistics caches and checkpoints separate from dataset files. Training rejects output paths that refer to these files, even for systems excluded by `"filter:N"`.
+
 For `"mixed:N"`, the same system can be drawn more than once. If $N>1$, all systems with positive probability must have the same boundary conditions. The [mixed-type storage rules](../data/system.md#mixed-type) apply independently of batching.
 
 For `"mix:N"`, concatenated batches count the sum of the stored frame widths (`frame_nlocs`), including existing `-1` padding. Rectangular batches count the number of frames times the largest stored width in the batch. Padding contributes no labels. An atom budget alone cannot bound memory for systems with very different neighbor counts.

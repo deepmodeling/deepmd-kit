@@ -10,6 +10,9 @@ from collections.abc import (
 from dataclasses import (
     dataclass,
 )
+from functools import (
+    cached_property,
+)
 from typing import (
     Any,
 )
@@ -108,6 +111,15 @@ def data_group_configs(config: DataConfig) -> list[Mapping[str, Any]]:
 
 
 @dataclass(frozen=True)
+class DataSourceConfig:
+    """One native batch stream within a configured group."""
+
+    format: DatasetFormat
+    systems: tuple[str, ...]
+    batch_size: BatchSize
+
+
+@dataclass(frozen=True)
 class DataGroupConfig:
     """One configured group after recursive dataset discovery.
 
@@ -124,14 +136,35 @@ class DataGroupConfig:
     prob: float | None
     min_pair_dist: float
 
+    @cached_property
+    def sources(self) -> list[DataSourceConfig]:
+        """Group array systems into one stream and keep each LMDB independent.
 
-@dataclass(frozen=True)
-class DataSourceConfig:
-    """One native batch stream within a configured group."""
-
-    format: DatasetFormat
-    systems: tuple[str, ...]
-    batch_size: BatchSize
+        LMDB filters individual frames and can remain available even when the
+        atom limit excludes every array system.
+        """
+        arrays = []
+        sources = []
+        for index, path in enumerate(self.systems):
+            if not is_lmdb(path):
+                arrays.append(index)
+                continue
+            size = self.batch_size
+            if isinstance(size, list):
+                size = size[index]
+            sources.append(DataSourceConfig("lmdb", (path,), size))
+        if arrays:
+            sizes = self.batch_size
+            if isinstance(sizes, list):
+                sizes = [sizes[index] for index in arrays]
+            source = array_source([self.systems[index] for index in arrays], sizes)
+            if source.systems:
+                sources.insert(0, source)
+        if not sources:
+            raise ValueError(
+                f"No system left in data group after applying {self.batch_size!r}."
+            )
+        return sources
 
 
 def array_source(systems: Sequence[str], batch_size: BatchSize) -> DataSourceConfig:
@@ -154,36 +187,6 @@ def array_source(systems: Sequence[str], batch_size: BatchSize) -> DataSourceCon
     if removed:
         log.warning("Removed %d systems with more than %d atoms.", removed, rule.size)
     return DataSourceConfig("deepmd", tuple(retained), sizes)
-
-
-def resolve_data_sources(group: DataGroupConfig) -> list[DataSourceConfig]:
-    """Group array systems into one stream and keep each LMDB independent.
-
-    LMDB filters individual frames and can remain available even when the
-    atom limit excludes every array system.
-    """
-    arrays = []
-    sources = []
-    for index, path in enumerate(group.systems):
-        if not is_lmdb(path):
-            arrays.append(index)
-            continue
-        size = group.batch_size
-        if isinstance(size, list):
-            size = size[index]
-        sources.append(DataSourceConfig("lmdb", (path,), size))
-    if arrays:
-        sizes = group.batch_size
-        if isinstance(sizes, list):
-            sizes = [sizes[index] for index in arrays]
-        source = array_source([group.systems[index] for index in arrays], sizes)
-        if source.systems:
-            sources.insert(0, source)
-    if not sources:
-        raise ValueError(
-            f"No system left in data group after applying {group.batch_size!r}."
-        )
-    return sources
 
 
 def resolve_data_groups(

@@ -86,8 +86,8 @@ def _configured_systems(
     from deepmd.config.multi_task import (
         cascade_top_level_defaults,
     )
-    from deepmd.data.config import (
-        resolve_data_groups,
+    from deepmd.data.sources import (
+        DataSelection,
     )
 
     config = data_sections(j_loader(source))
@@ -110,8 +110,7 @@ def _configured_systems(
     if params is None:
         task = f" for task {selected.name!r}" if selected is not None else ""
         raise RuntimeError(f"No {key} configuration{task} in {source!r}.")
-    systems = [path for group in resolve_data_groups(params) for path in group.systems]
-    return systems, model_head
+    return DataSelection(params).systems, model_head
 
 
 def _test(args: argparse.Namespace) -> None:

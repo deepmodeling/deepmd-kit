@@ -516,11 +516,6 @@ class DeepmdData:
                 boxes=data["box"] if self.pbc else None,
             )
 
-    @property
-    def system_dirs(self) -> list[str]:
-        """Return the directory or HDF5 group backing this reader."""
-        return [self.system_path.path]
-
     def for_evaluation(self, requirements: list[DataRequirementItem]) -> "DeepmdData":
         """Reuse the selected rows with a private set of model fields."""
         self._sample_test_rows()

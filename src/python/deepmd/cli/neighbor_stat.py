@@ -12,7 +12,7 @@ from deepmd.data.paths import (
     system_files,
 )
 from deepmd.data.sources import (
-    get_neighbor_stat_data,
+    DataSelection,
 )
 from deepmd.files import (
     check_output_paths,
@@ -60,11 +60,10 @@ def neighbor_stat(
             NeighborStat,
         )
 
-    data = get_neighbor_stat_data(
-        {"systems": system, "batch_size": 1}, type_map, training=False
-    )
+    selection = DataSelection({"systems": system, "batch_size": 1})
     if logs := log_destinations():
-        check_output_paths(logs, system_files(data.system_dirs, outputs=logs))
+        check_output_paths(logs, system_files(selection.systems, outputs=logs))
+    data = selection.neighbor_data(type_map, training=False)
     if type_map is None:
         log.info("Type map: %s", data.get_type_map())
     return NeighborStat.measure(data, type_map, rcut, mixed_type)

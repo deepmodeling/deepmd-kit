@@ -45,7 +45,7 @@ from deepmd.data.progress import (
     preserve_training_data_progress,
 )
 from deepmd.data.sources import (
-    get_data,
+    DataSelection,
 )
 from deepmd.train.loss.ener import (
     EnergyLoss,
@@ -316,7 +316,9 @@ def _bind_ragged_group(
     rank: int = 0,
     world_size: int = 1,
 ) -> GroupedDataSystem:
-    data = get_data(configs, ["O", "H"], seed=seed, rank=rank, world_size=world_size)
+    data = DataSelection(configs).open(
+        ["O", "H"], seed=seed, rank=rank, world_size=world_size
+    )
     assert isinstance(data, GroupedDataSystem)
     bind_batches(data, [DataRequirementItem("energy", 1)], ragged=True, transform=None)
     return data

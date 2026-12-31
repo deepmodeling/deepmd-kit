@@ -25,7 +25,7 @@ from deepmd.data.array.system import (
     DeepmdDataSystem,
 )
 from deepmd.data.sources import (
-    get_neighbor_stat_data,
+    DataSelection,
 )
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
@@ -178,7 +178,7 @@ def test_training_survey_excludes_ineligible_frames(tmp_path: Path) -> None:
     np.save(root / "set.000/coord.npy", positions.reshape(5, 18))
     np.save(root / "set.000/numb_copy.npy", [1, 1, 3, 1, 0])
     config = {"systems": str(root), "min_pair_dist": 1.0}
-    data = get_neighbor_stat_data(config, ["H"])
+    data = DataSelection(config).neighbor_data(["H"])
     ((selected, _, _, _),) = data.iter_neighbor_sets()
     np.testing.assert_array_equal(selected, positions[2:4].reshape(2, 18))
     selector = UpdateSel(lambda: data, ["H"])

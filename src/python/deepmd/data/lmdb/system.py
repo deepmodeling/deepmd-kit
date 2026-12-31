@@ -200,10 +200,6 @@ class LmdbDataSystem:
     def get_type_map(self) -> list[str]:
         return self._reader.get_type_map()
 
-    @property
-    def system_dirs(self) -> list[str]:
-        return self._reader.system_dirs
-
     @cached_property
     def _stat_groups(self) -> list[tuple[int, np.ndarray]]:
         """Split only at physical system and atom-count boundaries."""

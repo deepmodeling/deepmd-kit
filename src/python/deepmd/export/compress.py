@@ -357,7 +357,7 @@ def _measure_min_nbor_dist(
         system_files,
     )
     from deepmd.data.sources import (
-        get_neighbor_stat_data,
+        DataSelection,
     )
 
     config = data_sections(j_loader(training_script))
@@ -368,7 +368,8 @@ def _measure_min_nbor_dist(
             "training data and type map of the exported head."
         )
     model = expand_model_preset(config.get("model", {}))
-    data = get_neighbor_stat_data(training["training_data"], model.get("type_map"))
+    selection = DataSelection(training["training_data"])
     outputs = [output, *log_destinations()]
-    check_output_paths(outputs, system_files(data.system_dirs, outputs=outputs))
+    check_output_paths(outputs, system_files(selection.systems, outputs=outputs))
+    data = selection.neighbor_data(model.get("type_map"))
     return float(statistics.minimum_distance(data))

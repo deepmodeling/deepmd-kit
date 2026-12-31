@@ -119,7 +119,7 @@ def test_unused_statistic(
 
 @pytest.fixture
 def pair_script(tmp_path: Path) -> Path:
-    """Two atoms at 0.5 Å define the observed lower distance."""
+    """The 0.5 Å pair is eligible. A closer contact exceeds the atom budget."""
     pair = {
         "coord": np.array([[0, 0, 0, 0.5, 0, 0]]),
         "box": np.eye(3).reshape(1, 9) * 10,
@@ -127,17 +127,22 @@ def pair_script(tmp_path: Path) -> Path:
     system = write_system(
         tmp_path / "pair", np.array([0, 1]), [pair], type_map=["O", "H"]
     )
+    triple = write_system(
+        tmp_path / "triple",
+        np.array([0, 1, 1]),
+        [{**pair, "coord": np.array([[0, 0, 0, 0.5, 0, 0, 0.25, 0, 0]])}],
+        type_map=["O", "H"],
+    )
     script = tmp_path / "train.json"
-    config = {
-        "model": SMALL_DPA1_CONFIG,
-        "training": {"training_data": {"systems": [system]}},
-    }
+    data = {"systems": [system, triple], "batch_size": "filter:2"}
+    config = {"model": SMALL_DPA1_CONFIG, "training": {"training_data": data}}
     script.write_text(json.dumps(config))
     return script
 
 
+@pytest.mark.parametrize("system", ["pair", "triple"])
 def test_scan_protects_coordinates(
-    pair_script: Path, monkeypatch: pytest.MonkeyPatch
+    pair_script: Path, monkeypatch: pytest.MonkeyPatch, system: str
 ) -> None:
     """A log cannot replace a coordinate file discovered through the input script."""
     monkeypatch.chdir(pair_script.parent)
@@ -145,7 +150,7 @@ def test_scan_protects_coordinates(
     config = copy.deepcopy(SMALL_DPA1_CONFIG)
     config["descriptor"]["tebd_input_mode"] = "strip"
     save_dp_model("model.dp", {"model": get_model(config).serialize()})
-    coordinates = Path("pair/set.000/coord.npy")
+    coordinates = Path(system) / "set.000/coord.npy"
     original = coordinates.read_bytes()
     with pytest.raises(ValueError, match="conflicts with input"):
         main(

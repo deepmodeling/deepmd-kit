@@ -45,9 +45,6 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.array.reader import (
-    DeepmdData,
-)
 from deepmd.data.paths import (
     SystemPath,
     system_files,
@@ -208,11 +205,7 @@ class DetailFiles:
             if isinstance(source, (str, PathLike)):
                 paths.append(fspath(source))
                 continue
-            for reader, _ in iter_test_systems(source):
-                if isinstance(reader, DeepmdData):
-                    paths.append(reader.system_path)
-                else:
-                    paths.extend(reader.system_dirs)
+            paths.extend(reader.system_path for reader, _ in iter_test_systems(source))
         inputs = chain(self.reserved, (model,) if model else ())
         with staged_results(self.prefix.parent, inputs, systems=paths) as directory:
             yield directory / self.prefix.name

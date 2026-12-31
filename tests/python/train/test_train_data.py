@@ -106,6 +106,25 @@ def test_checkpoint_directory_preserves_input_sets(training_config: dict) -> Non
     assert not Path("work").exists()
 
 
+@pytest.mark.parametrize("split", ["training_data", "validation_data"])
+def test_filtered_system_remains_an_input(training_config: dict, split: str) -> None:
+    """The atom budget limits the sample without granting write access."""
+    system = Path("large")
+    write_system(
+        system,
+        np.array([0, 1, 1, 1]),
+        [{"coord": np.arange(12).reshape(1, 12), "box": np.eye(3).reshape(1, 9)}],
+    )
+    training = training_config["training"]
+    training[split]["systems"].append(str(system))
+    training[split]["batch_size"] = "filter:3"
+    curve = Path("lcurve.out")
+    curve.hardlink_to(system / "type.raw")
+    training["disp_file"] = str(curve)
+    with pytest.raises(ValueError, match="conflicts with input"):
+        Trainer(training_config)
+
+
 def test_input_link_protects_an_intermediate_checkpoint(training_config: dict) -> None:
     """Replacing a named link must not redirect a force column."""
     training = training_config["training"]

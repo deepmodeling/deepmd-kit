@@ -42,6 +42,9 @@ from deepmd.data.group import (
 from deepmd.data.samples import (
     make_stat_sampler,
 )
+from deepmd.data.sources import (
+    DataSelection,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -73,9 +76,6 @@ if TYPE_CHECKING:
     import numpy as np
     import torch
 
-    from deepmd.data.config import (
-        DataConfig,
-    )
     from deepmd.data.fields import (
         DataRequirementItem,
     )
@@ -136,8 +136,8 @@ class TrainingTaskConfig:
     key: str
     model_params: Mapping[str, Any]
     loss_params: Mapping[str, Any]
-    training_data_params: DataConfig
-    validation_data_params: Mapping[str, Any] | None
+    training_data: DataSelection
+    validation_data: DataSelection | None
     stat_file_spec: StatFileSpec
     valid_numb_batch: int
     min_nbor_dist: float | None = None
@@ -206,8 +206,12 @@ def iter_training_task_configs(
             key=task_key,
             model_params=task_model_params,
             loss_params=loss_params,
-            training_data_params=training_data_params,
-            validation_data_params=validation_data_params,
+            training_data=DataSelection(training_data_params),
+            validation_data=(
+                DataSelection(validation_data_params)
+                if validation_data_params is not None
+                else None
+            ),
             stat_file_spec=cache,
             valid_numb_batch=_valid_numb_batch(validation_data_params),
         )
@@ -272,9 +276,6 @@ def load_readers(
     from deepmd import (
         sampling_rng,
     )
-    from deepmd.data.sources import (
-        get_data,
-    )
 
     if seed is not None:
         seed32 = seed % (2**32)
@@ -282,8 +283,7 @@ def load_readers(
     readers = {}
     for config in configs:
         type_map = list(config.model_params["type_map"])
-        training = get_data(
-            config.training_data_params,
+        training = config.training_data.open(
             type_map,
             seed=seed,
             rank=rank,
@@ -291,9 +291,9 @@ def load_readers(
         )
         register_reader(training)
         validation = None
-        if config.validation_data_params is not None:
-            validation = get_data(
-                dict(config.validation_data_params), type_map, seed=seed, training=False
+        if config.validation_data is not None:
+            validation = config.validation_data.open(
+                type_map, seed=seed, training=False
             )
             register_reader(validation)
         readers[config.key] = training, validation

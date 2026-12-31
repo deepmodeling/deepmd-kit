@@ -25,8 +25,7 @@ from deepmd.data.sampling import (
     compute_total_numb_batch,
 )
 from deepmd.data.sources import (
-    get_data,
-    get_neighbor_stat_data,
+    DataSelection,
 )
 
 from ....cases.data.lmdb import (
@@ -50,18 +49,16 @@ class TestLmdbDatasetGroups(unittest.TestCase):
 
     def test_unseeded_distributed_groups_share_source_choices(self) -> None:
         sequences = []
+        selection = DataSelection(
+            {
+                "systems": [self.first, self.second],
+                "batch_size": 1,
+                "auto_prob": "prob_uniform",
+            }
+        )
         for rank in range(2):
             sampling_rng.seed(17 + rank)
-            data = get_data(
-                {
-                    "systems": [self.first, self.second],
-                    "batch_size": 1,
-                    "auto_prob": "prob_uniform",
-                },
-                ["O", "H"],
-                rank=rank,
-                world_size=2,
-            )
+            data = selection.open(["O", "H"], rank=rank, world_size=2)
             self.addCleanup(data.close)
             sequences.append([data.get_batch()["coord"].shape[1] for _ in range(24)])
         self.assertEqual(sequences[0], sequences[1])
@@ -70,11 +67,10 @@ class TestLmdbDatasetGroups(unittest.TestCase):
     def test_multiple_paths_and_recursive_parent_use_flat_sampling(self) -> None:
         for systems in ([self.first, self.parent], self.directory):
             with self.subTest(systems=systems):
-                data = get_data(
-                    {"systems": systems, "batch_size": 1, "auto_prob": "prob_sys_size"},
-                    ["O", "H"],
-                    seed=0,
+                selection = DataSelection(
+                    {"systems": systems, "batch_size": 1, "auto_prob": "prob_sys_size"}
                 )
+                data = selection.open(["O", "H"], seed=0)
                 self.addCleanup(data.close)
                 self.assertIsInstance(data, GroupedDataSystem)
                 np.testing.assert_allclose(data.sys_probs, [0.2, 0.8])
@@ -82,14 +78,13 @@ class TestLmdbDatasetGroups(unittest.TestCase):
                 self.assertEqual(shapes, {6, 8})
 
     def test_group_probability_and_statistics_keep_sources_separate(self) -> None:
-        data = get_data(
+        selection = DataSelection(
             [
                 {"systems": self.first, "batch_size": 1, "prob": 0.6},
                 {"systems": self.parent, "batch_size": 2, "prob": 0.4},
-            ],
-            ["O", "H"],
-            seed=0,
+            ]
         )
+        data = selection.open(["O", "H"], seed=0)
         self.addCleanup(data.close)
         np.testing.assert_allclose(data.sys_probs, [0.6, 0.4])
         samples = make_stat_input(data, 1)
@@ -98,9 +93,8 @@ class TestLmdbDatasetGroups(unittest.TestCase):
         self.assertEqual([sample["coord"].shape[0] for sample in samples], [1, 2])
 
     def test_full_validation_caches_each_lmdb_separately(self) -> None:
-        data = get_data(
-            {"systems": [self.first, self.second], "batch_size": 1}, ["O", "H"]
-        )
+        config = {"systems": [self.first, self.second], "batch_size": 1}
+        data = DataSelection(config).open(["O", "H"])
         self.addCleanup(data.close)
         sources = list(iter_data_sources(data))
         first = [view for source in sources for view in source.data_systems]
@@ -118,23 +112,17 @@ class TestLmdbDatasetGroups(unittest.TestCase):
         ]
         for path in paths:
             write_training_lmdb(path, nframes=1, natoms=6)
+        selection = DataSelection({"systems": paths, "batch_size": 1})
         for rank in (0, 1):
-            data = get_data(
-                {"systems": paths, "batch_size": 1},
-                ["O", "H"],
-                seed=0,
-                rank=rank,
-                world_size=2,
-            )
+            data = selection.open(["O", "H"], seed=0, rank=rank, world_size=2)
             self.addCleanup(data.close)
             counts = data.get_epoch_batch_counts(world_size=2)
             np.testing.assert_array_equal(counts, [1, 1])
             self.assertEqual(compute_total_numb_batch(counts, data.sys_probs), 2)
 
     def test_neighbor_statistics_visit_both_lmdbs(self) -> None:
-        data = get_neighbor_stat_data(
-            {"systems": [self.first, self.parent], "batch_size": 1}, ["O", "H"]
-        )
+        config = {"systems": [self.first, self.parent], "batch_size": 1}
+        data = DataSelection(config).neighbor_data(["O", "H"])
         for source in data.sources:
             self.addCleanup(source.close)
         self.assertEqual(data.get_ntypes(), 2)
