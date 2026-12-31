@@ -33,50 +33,52 @@ TYPED_TEST(TestInferDeepSpinDpa4ChgSpin, Inference) {
   ExpectedRef file;
   file.load(kRefPath);
   const auto frame = native_frame<T>(file);
-  const auto& [coord, spin, box, types] = frame;
   const auto state = file.get("system", "charge_spin");
   const auto other = file.get("system", "other_charge_spin");
   const auto check = [&](const std::string& boundary,
                          const std::vector<T>& cell, const auto&... list) {
     SCOPED_TRACE(boundary);
     SpinOutput<T> stored, explicit_ref;
-    ASSERT_NO_FATAL_FAILURE(
-        read_spin_reference(stored, file, boundary + "_default", types.size()));
     ASSERT_NO_FATAL_FAILURE(read_spin_reference(
-        explicit_ref, file, boundary + "_explicit", types.size()));
+        stored, file, boundary + "_default", frame.types.size()));
+    ASSERT_NO_FATAL_FAILURE(read_spin_reference(
+        explicit_ref, file, boundary + "_explicit", frame.types.size()));
     ASSERT_GT(std::abs(explicit_ref.energy - stored.energy), kMinChgSpinGap);
 
     SpinOutput<T> initial, changed, omitted, atomic;
     if (!cell.empty()) {
       dp.compute(initial.energy, initial.force, initial.magnetic,
-                 initial.virial, coord, spin, types, cell, {}, {}, state);
+                 initial.virial, frame.coord, frame.spin, frame.types, cell, {},
+                 {}, state);
     } else {
       dp.compute(initial.energy, initial.force, initial.magnetic,
-                 initial.virial, coord, spin, types, cell, list...);
+                 initial.virial, frame.coord, frame.spin, frame.types, cell,
+                 list...);
     }
     initial.check(stored);
     dp.compute(changed.energy, changed.force, changed.magnetic, changed.virial,
-               coord, spin, types, cell, list..., {}, {}, other);
+               frame.coord, frame.spin, frame.types, cell, list..., {}, {},
+               other);
     changed.check(explicit_ref);
     EXPECT_GT(std::abs(changed.energy - initial.energy), kMinChgSpinGap);
     // A per-call condition leaves the stored default intact.
     dp.compute(omitted.energy, omitted.force, omitted.magnetic, omitted.virial,
-               coord, spin, types, cell, list...);
+               frame.coord, frame.spin, frame.types, cell, list...);
     omitted.check(stored);
     dp.compute(atomic.energy, atomic.force, atomic.magnetic, atomic.virial,
-               atomic.sites, atomic.tensors, coord, spin, types, cell, list...,
-               {}, {}, other);
+               atomic.sites, atomic.tensors, frame.coord, frame.spin,
+               frame.types, cell, list..., {}, {}, other);
     atomic.check(explicit_ref);
     atomic.check_atomic(explicit_ref);
   };
-  check("pbc", box);
-  NeighborRows rows(full_neighbors(types.size()));
+  check("pbc", frame.box);
+  NeighborRows rows(full_neighbors(frame.types.size()));
   const auto list = rows.view();
   check("nopbc", {}, 0, list, 0);
   SpinOutput<T> invalid;
-  EXPECT_THROW(
-      dp.compute(invalid.energy, invalid.force, invalid.magnetic,
-                 invalid.virial, coord, spin, types, box, {}, {}, {1., 2., 3.}),
-      deepmd::deepmd_exception);
+  EXPECT_THROW(dp.compute(invalid.energy, invalid.force, invalid.magnetic,
+                          invalid.virial, frame.coord, frame.spin, frame.types,
+                          frame.box, {}, {}, {1., 2., 3.}),
+               deepmd::deepmd_exception);
 }
 }  // namespace

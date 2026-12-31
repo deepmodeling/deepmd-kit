@@ -186,16 +186,16 @@ void check_spin(deepmd::DeepSpin& dp,
   const bool native = model != SpinModel::Virtual;
   const bool zbl = model == SpinModel::NativeZbl;
   auto frame = native ? native_frame<T>(file) : virtual_frame<T>();
-  auto& [coord, spin, box, types] = frame;
   SCOPED_TRACE((std::is_same_v<T, float> ? "float" : "double"));
   const Tolerance tolerance = zbl ? zbl_tolerance<T> : Tolerance{epsilon<T>};
   const auto check = [&](const SpinOutput<T>& ref, SpinOutput<T>& totals,
                          SpinOutput<T>& atomic, const auto&... list) {
     dp.compute(totals.energy, totals.force, totals.magnetic, totals.virial,
-               coord, spin, types, box, list...);
+               frame.coord, frame.spin, frame.types, frame.box, list...);
     ASSERT_NO_FATAL_FAILURE(totals.check(ref, tolerance));
     dp.compute(atomic.energy, atomic.force, atomic.magnetic, atomic.virial,
-               atomic.sites, atomic.tensors, coord, spin, types, box, list...);
+               atomic.sites, atomic.tensors, frame.coord, frame.spin,
+               frame.types, frame.box, list...);
     ASSERT_NO_FATAL_FAILURE(atomic.check(ref, tolerance));
     atomic.check_atomic(ref, tolerance);
   };
@@ -203,21 +203,21 @@ void check_spin(deepmd::DeepSpin& dp,
     SCOPED_TRACE("periodic");
     SpinOutput<T> ref, totals, atomic;
     ASSERT_NO_FATAL_FAILURE(
-        read_spin_reference(ref, file, "pbc", types.size()));
+        read_spin_reference(ref, file, "pbc", frame.types.size()));
     ASSERT_NO_FATAL_FAILURE(check(ref, totals, atomic));
     if (zbl) {
-      check_zbl_response(totals.force, totals.magnetic, types);
+      check_zbl_response(totals.force, totals.magnetic, frame.types);
     } else {
       check_periodic_images(dp, frame, atomic, native);
     }
   }
   SCOPED_TRACE("isolated cluster");
-  box.clear();
+  frame.box.clear();
   SpinOutput<T> ref, totals, atomic;
   ASSERT_NO_FATAL_FAILURE(
-      read_spin_reference(ref, file, "nopbc", types.size()));
+      read_spin_reference(ref, file, "nopbc", frame.types.size()));
   ASSERT_NO_FATAL_FAILURE(check(ref, totals, atomic));
-  NeighborRows rows(full_neighbors(types.size()));
+  NeighborRows rows(full_neighbors(frame.types.size()));
   auto list = rows.view();
   SpinOutput<T> external, external_atomic;
   ASSERT_NO_FATAL_FAILURE(check(ref, external, external_atomic, 0, list, 0));

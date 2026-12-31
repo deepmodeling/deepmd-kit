@@ -23,13 +23,12 @@ void check_spin(DP_DeepSpin* handle,
                 double tolerance,
                 double atomic_tolerance) {
   auto frame = virtual_frame<T>();
-  auto& [coord, spin, box, types] = frame;
-  const int n = types.size();
+  const int n = frame.types.size();
   const auto nan = std::numeric_limits<T>::quiet_NaN();
   for (const std::string section : {"pbc", "nopbc"}) {
     SCOPED_TRACE(section);
     if (section == "nopbc") {
-      box.clear();
+      frame.box.clear();
     }
     SpinOutput<double> ref;
     ASSERT_NO_FATAL_FAILURE(read_spin_reference(ref, reference, section, n));
@@ -39,10 +38,11 @@ void check_spin(DP_DeepSpin* handle,
     raw.virial.assign(9, nan);
     raw.sites.assign(n, nan);
     raw.tensors.assign(n * 9, nan);
-    compute(handle, 1, n, coord.data(), spin.data(), types.data(),
-            box.empty() ? nullptr : box.data(), nullptr, nullptr, &raw.energy,
-            raw.force.data(), raw.magnetic.data(), raw.virial.data(),
-            raw.sites.data(), raw.tensors.data());
+    compute(handle, 1, n, frame.coord.data(), frame.spin.data(),
+            frame.types.data(), frame.box.empty() ? nullptr : frame.box.data(),
+            nullptr, nullptr, &raw.energy, raw.force.data(),
+            raw.magnetic.data(), raw.virial.data(), raw.sites.data(),
+            raw.tensors.data());
     ASSERT_EQ(read_string(DP_DeepSpinCheckOK(handle)), "");
     raw.check(ref, {tolerance});
     raw.check_atomic(ref, {atomic_tolerance});
@@ -50,27 +50,29 @@ void check_spin(DP_DeepSpin* handle,
     const auto check_wrapper = [&](const auto&... list) {
       SpinOutput<T> totals, atomic;
       wrapper.compute(totals.energy, totals.force, totals.magnetic,
-                      totals.virial, coord, spin, types, box, list...);
+                      totals.virial, frame.coord, frame.spin, frame.types,
+                      frame.box, list...);
       totals.check(ref);
       wrapper.compute(atomic.energy, atomic.force, atomic.magnetic,
-                      atomic.virial, atomic.sites, atomic.tensors, coord, spin,
-                      types, box, list...);
+                      atomic.virial, atomic.sites, atomic.tensors, frame.coord,
+                      frame.spin, frame.types, frame.box, list...);
       atomic.check(ref);
       atomic.check_atomic(ref);
     };
     check_wrapper();
-    if (box.empty()) {
+    if (frame.box.empty()) {
       NeighborRows rows(full_neighbors(n));
       const auto list = rows.view<deepmd::hpp::InputNlist>();
       check_wrapper(0, list, 0);
     }
   }
-  spin.pop_back();
+  frame.spin.pop_back();
   SpinOutput<T> invalid;
-  EXPECT_THROW(wrapper.compute(invalid.energy, invalid.force, invalid.magnetic,
-                               invalid.virial, coord, spin, types,
-                               universal::cast_values<T>(deeppot_box())),
-               deepmd::hpp::deepmd_exception);
+  EXPECT_THROW(
+      wrapper.compute(invalid.energy, invalid.force, invalid.magnetic,
+                      invalid.virial, frame.coord, frame.spin, frame.types,
+                      universal::cast_values<T>(deeppot_box())),
+      deepmd::hpp::deepmd_exception);
 }
 
 TEST(DeepSpinC, virtual_spin_with_and_without_periodic_images) {

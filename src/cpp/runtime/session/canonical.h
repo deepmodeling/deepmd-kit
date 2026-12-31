@@ -127,7 +127,7 @@ inline void submit_canonical(EnergySession& model,
   }
   const CanonicalSubmission submission(call, model.program);
   const auto* step = submission.step;
-  const auto& [world, halo, stream, request] = context;
+  const auto* halo = context.halo;
   const auto local = graph.local;
   const auto total = graph.total;
   const bool reads_halo = model.program.main_halo;
@@ -137,7 +137,8 @@ inline void submit_canonical(EnergySession& model,
   const c10::DeviceGuard guard(device);
   std::optional<CallerStreamScope> stream_scope;
   const auto i64 = torch::TensorOptions().dtype(torch::kInt64).device(device);
-  const bool cached = model.execution && model.execution->has_halo(halo, world);
+  const bool cached =
+      model.execution && model.execution->has_halo(halo, context.world);
   // Fixed-layout producers guarantee stable pointers on every participating
   // rank until their next collective transition.
   const bool fixed = cached && submission.epoch == halo->plan_generation;
@@ -148,12 +149,12 @@ inline void submit_canonical(EnergySession& model,
   bool allow_replay = !submission.replicated;
   Program* selected = nullptr;
   const bool reuse =
-      prepare_domain(collective && !fixed ? world : nullptr, [&] {
+      prepare_domain(collective && !fixed ? context.world : nullptr, [&] {
         submission.check(call, model.program);
         check_atomic_virial(outputs.atom_virial,
                             model.program.do_atomic_virial);
         model.check_condition({}, 1);
-        stream_scope.emplace(stream, gpu);
+        stream_scope.emplace(context.stream, gpu);
         if (submission.long_range) {
           if (box) {
             cell_values.assign(box, box + 9);
@@ -163,7 +164,7 @@ inline void submit_canonical(EnergySession& model,
             throw deepmd_exception(
                 "Long-range inference requires node positions in d_coord.");
           }
-          if (!world && !box && total != local) {
+          if (!context.world && !box && total != local) {
             throw deepmd_exception(
                 "A non-periodic long-range frame requires a complete system "
                 "(nall_nodes == nloc) or a partition communicator.");
@@ -192,7 +193,7 @@ inline void submit_canonical(EnergySession& model,
         }
         auto& execution = *model.execution;
         execution.acquire();
-        execution.prepare_species(request, model.condition_generation);
+        execution.prepare_species(context.request, model.condition_generation);
         execution.prepare(call, submission.long_range, i64);
         if (halo && !submission.replicated) {
           execution.check_halo(call, device, cached);
@@ -221,14 +222,14 @@ inline void submit_canonical(EnergySession& model,
   // collective with a masked node.
   if (submission.empty_domain) {
     if (!submission.retry || !submission.retry->overflow()) {
-      CanonicalInputs::join(model, world, model.canonical_charge_spin,
+      CanonicalInputs::join(model, context.world, model.canonical_charge_spin,
                             cell_values, outputs.tally());
       if (outputs.virial) {
         torch::from_blob(outputs.virial, {9}, i64.dtype(torch::kFloat64))
             .zero_();
       }
     }
-    execution.finish(stream, gpu);
+    execution.finish(context.stream, gpu);
     return;
   }
 
@@ -273,7 +274,7 @@ inline void submit_canonical(EnergySession& model,
     // All pieces use the same panel sizes and CSR reduction order.
     execution.replica_panel_bytes = piece.panel_bytes;
   }
-  execution.finish(stream, gpu);
+  execution.finish(context.stream, gpu);
 }
 
 }  // namespace deepmd::runtime
