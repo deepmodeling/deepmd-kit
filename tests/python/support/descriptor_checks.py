@@ -49,7 +49,7 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
         offset, scale = module.get_stat_mean_and_stddev()
         mean, std = draw(offset, positive=False), draw(scale, positive=True)
         module.set_stat_mean_and_stddev(mean, std)
-        return mean, std
+        return deepcopy((mean, std))
 
     def _assert_type_rows(self, actual: Any, original: Any, donor: Any) -> None:
         if isinstance(actual, (tuple, list)):
@@ -104,15 +104,15 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
                 self.atype_ext,
                 np.where(excluded, -1, self.nlist),
                 mapping=self.mapping,
-            )[0]
+            )[:2]
             filtered = _descriptor_options(
                 self.module.serialize(), exclude_types=[[left, right]]
             )
             configured = self.forward_wrapper(self.module.deserialize(filtered))
             actual = configured(
                 self.coord_ext, self.atype_ext, self.nlist, mapping=self.mapping
-            )[0]
-            np.testing.assert_allclose(actual, expected)
+            )[:2]
+            self._assert_predictions(expected, actual)
 
     def _check_type_map(self) -> None:
         """Vary the element table only for descriptors without fixed type slots."""
@@ -124,7 +124,7 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
             predict = self.forward_wrapper(module)
             expected = predict(
                 self.coord_ext, self.atype_ext, self.nlist, mapping=self.mapping
-            )[0]
+            )[:2]
             for elements in (["H", "O"], ["C", "O", "N", "H"], ["O", "H"]):
                 module.change_type_map(elements)
                 indices = np.array([elements.index("O"), elements.index("H")])
@@ -133,5 +133,5 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
                     indices[self.atype_ext],
                     self.nlist,
                     mapping=self.mapping,
-                )[0]
-                np.testing.assert_allclose(actual, expected)
+                )[:2]
+                self._assert_predictions(expected, actual)

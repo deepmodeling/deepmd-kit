@@ -32,11 +32,13 @@ from ...models.dpa4 import (
 from ...paths import (
     model_dir,
 )
-from .gen_common import (
+from ..expected import (
     atomic_reference,
+    write_expected_ref,
+)
+from .gen_common import (
     model_record,
     prepare_runtime,
-    write_expected_ref,
 )
 
 LONG_RANGE = {
@@ -108,7 +110,7 @@ def _model_dict(config: dict) -> dict:
     return jitter_zero_arrays(weights, np.random.default_rng(_JITTER_SEED))
 
 
-def _check_metadata(pt2_path: str, lower: str) -> bool:
+def _check_metadata(pt2_path: str, lower: str, config: dict) -> bool:
     """Verify the requested deployment and return its periodicity."""
     from deepmd.execution.programs.archive import (
         read_archive,
@@ -117,13 +119,12 @@ def _check_metadata(pt2_path: str, lower: str) -> bool:
     archive = read_archive(pt2_path, for_inference=True)
     md = archive.metadata
     assert md["lower_input_kind"] == lower, md["lower_input_kind"]
-    stem = Path(pt2_path).stem
-    periodic = "_periodic" in stem
+    periodic = config["long_range"].get("periodic", False)
     assert md["do_atomic_virial"]
-    assert md["has_message_passing"] is stem.startswith("deeppot_dpa4_")
+    assert md["has_message_passing"] is (config["descriptor"].get("n_blocks", 1) > 1)
     assert archive.model_def_script is not None
-    assert archive.model_def_script.get("bridging_method") == (
-        "ZBL" if "_bridged" in stem else None
+    assert archive.model_def_script.get("bridging_method") == config.get(
+        "bridging_method"
     )
     expected = ["all_pairs", "pme_mesh"] if periodic else ["all_pairs"]
     assert md["topologies"] == expected, md["topologies"]
@@ -140,13 +141,13 @@ def _check_metadata(pt2_path: str, lower: str) -> bool:
     return periodic
 
 
-def _write_ref(pt2_path: str, lower: str) -> None:
+def _write_ref(pt2_path: str, lower: str, config: dict) -> None:
     """Verify the archive and compare both geometries or both charge states."""
     from deepmd.infer import (
         DeepPot,
     )
 
-    if _check_metadata(pt2_path, lower):
+    if _check_metadata(pt2_path, lower, config):
         cases = (("periodic", BOX, None), ("cluster", None, None))
     else:
         cases = (("default", None, None), ("explicit", None, _OTHER_CHG_SPIN))
@@ -251,7 +252,7 @@ def _export_graph(stem: str, config: dict) -> None:
     }
     print(f"Exporting to {stem}.pt2 (lower_kind='graph') ...")  # noqa: T201
     deserialize_to_file(f"{stem}.pt2", data, do_atomic_virial=True, lower_kind="graph")
-    _write_ref(f"{stem}.pt2", "graph")
+    _write_ref(f"{stem}.pt2", "graph", config)
 
 
 def _graph_models(directory: Path) -> None:
@@ -279,7 +280,7 @@ def _compressed_models(directory: Path) -> None:
     ):
         archive = str(directory / f"deeppot_dpa4c_long_range{suffix}_compressed.pt2")
         _export_compressed(archive, config)
-        _write_ref(archive, "dpa_canonical")
+        _write_ref(archive, "dpa_canonical", config)
 
 
 TASKS = {"graph": _graph_models, "compressed": _compressed_models}

@@ -32,8 +32,6 @@ from deepmd.data.sources import (
     get_data,
 )
 
-from ..support.sampling import preserve_data_rng as preserve_data_rng
-
 
 class TestComputeMinPairMarginSingle(unittest.TestCase):
     """Test minimum pair margin computation on a unit length scale."""

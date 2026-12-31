@@ -257,6 +257,17 @@ class TestChangeBias(unittest.TestCase):
         user_bias = [0.1, 3.2]
         main(["change-bias", alias_path, "-b", *map(str, user_bias), "-o", output_path])
         updated = torch.load(output_path, weights_only=True)
+        self.assertTrue(state_dict["optimizer"]["state"])
+        self.assertEqual(
+            updated["optimizer_parameters"], state_dict["optimizer_parameters"]
+        )
+        torch.testing.assert_close(
+            updated["optimizer"],
+            state_dict["optimizer"],
+            atol=0,
+            rtol=0,
+            check_device=False,
+        )
         updated_state = updated["model"]
         self.assertEqual(
             updated_state[key].untyped_storage().data_ptr(),

@@ -95,9 +95,9 @@ struct PairOutput {
       ASSERT_EQ(tensors[i].size(), 9u * nall);
       std::vector<T> force, atomic_virial;
       ASSERT_NO_FATAL_FAILURE(
-          _fold_back(force, forces[i], mapping, nloc, nall, 3));
+          fold_back(force, forces[i], mapping, nloc, nall, 3));
       ASSERT_NO_FATAL_FAILURE(
-          _fold_back(atomic_virial, tensors[i], mapping, nloc, nall, 9));
+          fold_back(atomic_virial, tensors[i], mapping, nloc, nall, 9));
       forces[i] = std::move(force);
       tensors[i] = std::move(atomic_virial);
       for (int ghost = nloc; ghost < nall; ++ghost) {

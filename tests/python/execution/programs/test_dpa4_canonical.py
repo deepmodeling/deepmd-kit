@@ -6,7 +6,6 @@ from __future__ import (
 )
 
 import copy
-import dataclasses
 from typing import (
     TYPE_CHECKING,
 )
@@ -15,10 +14,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor.graph import (
-    NeighborGraph,
-    attach_edge_csr,
-)
 from deepmd.execution.geometry.communication import (
     BorderPlan,
 )
@@ -49,6 +44,12 @@ from ....cases.models.canonical import (
     _CONFIG,
     _model,
 )
+from ..periodic import (
+    compact_graph,
+    neighbor_graph,
+    periodic_images,
+    with_guards,
+)
 
 if TYPE_CHECKING:
     from pathlib import (
@@ -70,140 +71,6 @@ def _frame(owned: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
     generator = torch.Generator(device="cpu").manual_seed(seed)
     points = _SIDE * torch.rand(owned, 3, dtype=torch.float64, generator=generator)
     return points.to(env.DEVICE), (torch.arange(owned) % 3).to(env.DEVICE)
-
-
-def _images(
-    points: torch.Tensor, cut: float, swaps: str
-) -> tuple[torch.Tensor, torch.Tensor, BorderPlan]:
-    """Append the periodic images within reach of a frame as halo rows.
-
-    ``"self"`` receives every image in one swap. ``"lammps"`` emulates the six
-    border swaps of one process of a LAMMPS brick decomposition: the atoms
-    within ``cut`` of the lower face of a dimension travel as images beyond its
-    upper face, then those within ``cut`` of the upper face below the lower
-    face, both chosen among the atoms present before the first swap of the
-    dimension, owned or received in an earlier dimension.
-
-    Returns the positions of every row, owned first, the owner of every row
-    and the border plan that refreshes the halo rows.
-    """
-    owned = points.shape[0]
-    if swaps == "self":
-        shifts = torch.cartesian_prod(*[torch.tensor([-1.0, 0.0, 1.0])] * 3)
-        shifts = _SIDE * shifts[shifts.abs().sum(-1) > 0].to(points)
-        images = (points[None] + shifts[:, None]).reshape(-1, 3)
-        near = (
-            torch.cdist(images, points, compute_mode="donot_use_mm_for_euclid_dist")
-            .amin(-1)
-            .lt(cut)
-        )
-        local = torch.arange(owned, device=points.device)
-        owner = torch.cat((local, local.repeat(shifts.shape[0])[near]))
-        halo = int(near.sum())
-        plan = BorderPlan(
-            send_nodes=owner[owned:].to(torch.int32).contiguous(),
-            swaps=torch.tensor([[0, 0, halo, halo, owned]], dtype=torch.int32),
-            communicator=torch.zeros(1, dtype=torch.int64),
-        )
-        return torch.cat((points, images[near])), owner, plan
-    rows = list(points.cpu().numpy())
-    owner = list(range(owned))
-    table, send = [], []
-    for dimension in range(3):
-        present = len(rows)
-        for shift in (_SIDE, -_SIDE):
-            chosen = [
-                i
-                for i in range(present)
-                if (
-                    rows[i][dimension] < cut
-                    if shift > 0
-                    else rows[i][dimension] >= _SIDE - cut
-                )
-            ]
-            first = len(rows)
-            for i in chosen:
-                image = rows[i].copy()
-                image[dimension] += shift
-                rows.append(image)
-                owner.append(owner[i])
-            table.append([0, 0, len(chosen), len(chosen), first])
-            send.extend(chosen)
-    plan = BorderPlan(
-        send_nodes=torch.tensor(send, dtype=torch.int32, device=points.device),
-        swaps=torch.tensor(table, dtype=torch.int32),
-        communicator=torch.zeros(1, dtype=torch.int64),
-    )
-    return (
-        torch.as_tensor(np.array(rows), device=points.device),
-        torch.tensor(owner, device=points.device),
-        plan,
-    )
-
-
-def _neighbor_graph(
-    points: torch.Tensor, owned: int, cut: float, owner: torch.Tensor | None
-) -> NeighborGraph:
-    """The destination-major graph of the rows of the first ``owned`` atoms.
-
-    Every atom within ``cut`` of an owned atom is the source of one of its
-    edges. The node set holds every atom, the rows of the others without
-    edges, or, given the ``owner`` of every atom, the owned atoms alone, every
-    edge then leading from the owner of its source.
-    """
-    # The direct distance keeps the separation of an atom from itself exact,
-    # which the matrix-product form rounds to a small positive value.
-    distance = torch.cdist(
-        points[:owned], points, compute_mode="donot_use_mm_for_euclid_dist"
-    )
-    destination, source = torch.nonzero(
-        (distance < cut) & (distance > 1e-8), as_tuple=True
-    )
-    edge_vec = (points[source] - points[destination]).to(torch.float32)
-    node_count = points.shape[0]
-    if owner is not None:
-        source = owner[source]
-        node_count = owned
-    graph = NeighborGraph(
-        n_node=torch.tensor([node_count], device=points.device),
-        edge_index=torch.stack((source, destination)),
-        edge_vec=edge_vec,
-        edge_mask=torch.ones(source.shape[0], dtype=torch.bool, device=points.device),
-        n_local=torch.tensor([owned], device=points.device),
-    )
-    return attach_edge_csr(graph, node_count, canonicalize=True)
-
-
-def _compact_graph(
-    points: torch.Tensor, owned: int, cut: float, owner: torch.Tensor | None
-) -> CanonicalGraph:
-    """The compact graph of :func:`_neighbor_graph`."""
-    return canonical_graph_from_neighbor_graph(
-        _neighbor_graph(points, owned, cut, owner)
-    )
-
-
-def _with_guards(graph: CanonicalGraph, count: int) -> CanonicalGraph:
-    """The graph with ``count`` guard slots past its physical edges.
-
-    The Kokkos builder hands over its edge arrays at their reserved extent: a
-    guard slot carries a zero bond vector on node zero and lies outside every
-    CSR row, the source order mapping it to itself.
-    """
-    storage = graph.source.shape[0]
-    return dataclasses.replace(
-        graph,
-        source=torch.cat((graph.source, graph.source.new_zeros(count))),
-        edge_vec=torch.cat((graph.edge_vec, graph.edge_vec.new_zeros(count, 3))),
-        source_order=torch.cat(
-            (
-                graph.source_order,
-                torch.arange(
-                    storage, storage + count, device=graph.source_order.device
-                ),
-            )
-        ),
-    )
 
 
 def _evaluate(
@@ -254,8 +121,8 @@ def test_compact_lower_matches_graph_lower(variant: str) -> None:
     """The compact lower reproduces the graph lower on the same edges."""
     model = _model(variant)
     points, atype = _frame(40, seed=7)
-    images, owner, _ = _images(points, model.get_rcut(), "self")
-    neighbor = _neighbor_graph(images, 40, model.get_rcut(), owner)
+    images, owner, _ = periodic_images(points, _SIDE, model.get_rcut(), "self")
+    neighbor = neighbor_graph(images, 40, model.get_rcut(), owner)
     moment = None
     if variant == "spin":
         generator = torch.Generator(device="cpu").manual_seed(13)
@@ -291,17 +158,17 @@ def test_halo_rows_match_the_folded_frame(variant: str, swaps: str) -> None:
     owned = 48
     points, atype = _frame(owned, seed=17)
     cut = model.get_rcut()
-    rows, owner, plan = _images(points, cut, swaps)
+    rows, owner, plan = periodic_images(points, _SIDE, cut, swaps)
     assert rows.shape[0] > owned
     moment = halo_moment = None
     if variant == "spin":
         generator = torch.Generator(device="cpu").manual_seed(19)
         moment = torch.randn(owned, 3, generator=generator).to(env.DEVICE)
         halo_moment = moment[owner]
-    reference = _evaluate(model, _compact_graph(rows, owned, cut, owner), atype, moment)
+    reference = _evaluate(model, compact_graph(rows, owned, cut, owner), atype, moment)
     result = _evaluate(
         model,
-        _with_guards(_compact_graph(rows, owned, cut, None), 5),
+        with_guards(compact_graph(rows, owned, cut), 5),
         atype[owner],
         halo_moment,
         plan,
@@ -336,7 +203,7 @@ def test_canonical_csr_reuses_endpoint_orders(monkeypatch: pytest.MonkeyPatch) -
     )
     model = _model("plain", config)
     points, atype = _frame(24, seed=7)
-    graph = _with_guards(_compact_graph(points, 24, model.get_rcut(), None), 53)
+    graph = with_guards(compact_graph(points, 24, model.get_rcut()), 53)
     descriptor = model.get_descriptor()
     geometry = descriptor._edge_geometry
     endpoints = []
@@ -439,8 +306,8 @@ def test_checkpointed_block_history(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DP_ACT_INFER", "0")
     model = _model("plain", config)
     points, atype = _frame(36, seed=47)
-    rows, owner, plan = _images(points, model.get_rcut(), "lammps")
-    graph = _with_guards(_compact_graph(rows, 36, model.get_rcut(), None), 3)
+    rows, owner, plan = periodic_images(points, _SIDE, model.get_rcut(), "lammps")
+    graph = with_guards(compact_graph(rows, 36, model.get_rcut()), 3)
     with patch.object(block, "checkpoint", wraps=block.checkpoint) as checkpoint:
         expected = _evaluate(model, graph, atype[owner], None, plan)
         checkpoint.assert_not_called()
@@ -527,8 +394,8 @@ def test_compact_canonical_freeze(
     assert metadata["has_message_passing"]
     assert metadata["dim_chg_spin"] == 2
     assert not metadata["has_comm_artifact"]
-    images, owner, _ = _images(points, model.get_rcut(), "self")
-    graph = _with_guards(_compact_graph(images, 40, model.get_rcut(), owner), 3)
+    images, owner, _ = periodic_images(points, _SIDE, model.get_rcut(), "self")
+    graph = with_guards(compact_graph(images, 40, model.get_rcut(), owner), 3)
     plan = BorderPlan.single_domain(env.DEVICE)
     inputs = CanonicalInputs.from_graph(
         graph,

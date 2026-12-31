@@ -175,6 +175,7 @@ def _assert_energy_derivatives(
             box=None if box is None else _tensor(box @ transform),
         )
         virial_fd = negative_slope(samples["energy"], step)
+        assert np.isfinite(virial_fd).all() and np.any(virial_fd)
         np.testing.assert_allclose(
             out["virial"].detach().cpu().numpy().reshape(3, 3),
             virial_fd.reshape(3, 3),
@@ -191,5 +192,6 @@ def _assert_energy_derivatives(
             displaced = displace(step)
         hessian_fd = negative_slope(displaced["force"], step)
         hessian_fd = hessian_fd.reshape(coord.size, coord.size).T
+        assert np.isfinite(hessian_fd).all() and np.any(hessian_fd)
         np.testing.assert_allclose(hessian, hessian_fd, atol=hessian_atol)
         np.testing.assert_allclose(hessian, hessian.T, atol=1e-10)

@@ -25,9 +25,11 @@ from ...models.dpa4c import (
 from ...paths import (
     model_dir,
 )
+from ..expected import (
+    write_expected_ref,
+)
 from .gen_common import (
     prepare_runtime,
-    write_expected_ref,
 )
 from .native_spin import (
     check_native_spin_metadata,

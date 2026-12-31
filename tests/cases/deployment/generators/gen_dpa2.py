@@ -19,14 +19,16 @@ from ...data.water import (
 from ...paths import (
     model_dir,
 )
-from .gen_common import (
+from ..expected import (
     atomic_reference,
     check_reference,
+    write_expected_ref,
+)
+from .gen_common import (
     model_record,
     prepare_runtime,
     under_lsan,
     write_dpa_reference,
-    write_expected_ref,
 )
 
 if TYPE_CHECKING:
@@ -60,7 +62,8 @@ def _export_bounded_reference(path: str, data: dict) -> None:
 
 
 def main(*, base_only: bool = False) -> None:
-    base_only = base_only or under_lsan()
+    if not base_only and under_lsan():
+        raise RuntimeError("DPA2 graph export is incompatible with LeakSanitizer.")
     prepare_runtime()
 
     from deepmd.export.serialization import (

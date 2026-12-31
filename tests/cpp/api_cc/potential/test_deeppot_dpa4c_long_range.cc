@@ -164,7 +164,8 @@ void check_periodic_model(deepmd::DeepPot& model,
   std::vector<T> extended, force, virial;
   model.compute(energy, extended, virial, input.coord, input.types, frame.box,
                 input.nall - input.nloc, list, 0);
-  _fold_back(force, extended, input.mapping, input.nloc, input.nall, 3);
+  deepmd_test::fold_back(force, extended, input.mapping, input.nloc, input.nall,
+                         3);
   universal::expect_reference(energy, force, virial, periodic, tol);
   frame.box.clear();
   frame.check(model, read_reference(file, "cluster"), tol, false);

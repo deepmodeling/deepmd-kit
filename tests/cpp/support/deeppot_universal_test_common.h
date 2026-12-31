@@ -135,13 +135,13 @@ struct Frame {
           EXPECT_EQ(sites[ghost], 0) << "ghost atom " << ghost;
         }
         sites.resize(nloc);
-        _fold_back(v, tensors, input.mapping, nloc, nall, 9);
+        fold_back(v, tensors, input.mapping, nloc, nall, 9);
       } else {
         dp.compute(energy, force, virial, input.coord, input.types, box,
                    nall - nloc, list, ago, fparam, aparam, charge_spin...);
       }
       ASSERT_EQ(force.size(), static_cast<size_t>(nall * 3));
-      _fold_back(f, force, input.mapping, nloc, nall, 3);
+      fold_back(f, force, input.mapping, nloc, nall, 3);
       if (atomic) {
         expect_atomic_reference(energy, f, virial, sites, v, ref, tol);
       } else {

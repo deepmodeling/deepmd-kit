@@ -37,7 +37,8 @@ void check_parameters(deepmd::DeepPot& dp, const DeepPotRef& ref) {
                deepmd::deepmd_exception);
   dp.compute(energy, extended, virial, input.coord, input.types, frame.box,
              ghosts, list, 0, frame.fparam, frame.aparam);
-  _fold_back(force, extended, input.mapping, input.nloc, input.nall, 3);
+  deepmd_test::fold_back(force, extended, input.mapping, input.nloc, input.nall,
+                         3);
   universal::expect_reference(energy, force, virial, ref, epsilon<T>);
 }
 

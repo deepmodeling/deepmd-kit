@@ -51,7 +51,6 @@ from ....cases.data.lmdb import (
     _make_frame,
     write_lmdb,
 )
-from ...support.sampling import preserve_data_rng as preserve_data_rng
 
 pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 

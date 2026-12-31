@@ -4,6 +4,7 @@
 #include <cfenv>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 #include "periodic_environment.h"
@@ -222,21 +223,7 @@ TEST(TestSoftMinSwitchForce, cpu) {
   expect_components(force, expected_force, 1e-5, 3);
 }
 
-TEST(TestSoftMinSwitchForceGrad, cpu) {
-  const std::vector<double> expected_grad_net = {
-      -0.62289, -0.08638, -1.94404, 0.01995, 0.04023, 0.01040,
-  };
-
-  const SwitchInput input;
-  const auto& e = input.environment;
-  auto incoming = decreasing_values(e.nloc, 1., 0.1);
-  incoming.resize(3 * e.nloc, 0.);
-  std::vector<double> grad_net(e.nloc);
-  deepmd::soft_min_switch_force_grad_cpu(grad_net.data(), incoming.data(),
-                                         input.derivative.data(),
-                                         e.nlist.data(), e.nloc, e.nnei);
-  expect_components(grad_net, expected_grad_net);
-
+TEST(TestSoftMinSwitchForceGrad, periodic_self_image) {
   const float upstream[] = {1e8f, 1.f, 0.f}, derivative[] = {1.f, 1.f, 0.f};
   const int image = 1;
   float self;
@@ -290,20 +277,47 @@ TEST(TestSoftMinSwitchVirial, cpu) {
   expect_components(atom_virial, expected_atom_virial, 1e-5, 9);
 }
 
-TEST(TestSoftMinSwitchVirialGrad, cpu) {
-  const std::vector<double> expected_grad_net = {
-      0.42208, -0.12835, 1.44546, 0.53673, -0.31928, 2.41220,
-  };
-
+TEST(TestSoftMinSwitch, force_and_virial_adjoints) {
   const SwitchInput input;
   const auto& e = input.environment;
-  auto incoming = decreasing_values(e.nloc, 1., 0.1);
-  incoming.resize(9, 0.);
-  std::vector<double> grad_net(e.nloc);
-  deepmd::soft_min_switch_virial_grad_cpu(grad_net.data(), incoming.data(),
+  auto weight = decreasing_values(e.nloc * 3, 2., 0.1);
+  for (double& value : weight) {
+    value *= value;
+  }
+  const auto tensor = decreasing_values(9, 1., 0.1);
+  std::vector<double> df(e.nloc), dv(e.nloc);
+  deepmd::soft_min_switch_force_grad_cpu(df.data(), weight.data(),
+                                         input.derivative.data(),
+                                         e.nlist.data(), e.nloc, e.nnei);
+  deepmd::soft_min_switch_virial_grad_cpu(dv.data(), tensor.data(),
                                           input.derivative.data(), e.rij.data(),
                                           e.nlist.data(), e.nloc, e.nnei);
-  expect_components(grad_net, expected_grad_net);
+
+  // Each basis vector gives one exact column of both linear maps.
+  std::vector<double> basis(e.nloc), force(e.nall * 3), virial(9),
+      sites(e.nall * 9);
+  for (int i = 0; i < e.nloc; ++i) {
+    basis[i] = 1.;
+    deepmd::soft_min_switch_force_cpu(force.data(), basis.data(),
+                                      input.derivative.data(), e.nlist.data(),
+                                      e.nloc, e.nall, e.nnei);
+    deepmd::soft_min_switch_virial_cpu(
+        virial.data(), sites.data(), basis.data(), input.derivative.data(),
+        e.rij.data(), e.nlist.data(), e.nloc, e.nall, e.nnei);
+    basis[i] = 0.;
+    double work = 0.;
+    for (int j = 0; j < e.nall; ++j) {
+      const int owner = deepmd_test::two_cells.expected_owners[j];
+      for (int d = 0; d < 3; ++d) {
+        work += force[3 * j + d] * weight[3 * owner + d];
+      }
+    }
+    EXPECT_NEAR(df[i], work, 1e-12);
+    EXPECT_NEAR(
+        dv[i],
+        std::inner_product(virial.begin(), virial.end(), tensor.begin(), 0.),
+        1e-12);
+  }
 }
 
 }  // namespace

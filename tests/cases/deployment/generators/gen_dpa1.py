@@ -21,13 +21,15 @@ from ...models.dpa1 import (
 from ...paths import (
     model_dir,
 )
-from .gen_common import (
+from ..expected import (
     atomic_reference,
     check_reference,
+    write_expected_ref,
+)
+from .gen_common import (
     model_record,
     prepare_runtime,
     write_dpa_reference,
-    write_expected_ref,
 )
 
 

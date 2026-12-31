@@ -24,8 +24,6 @@ from deepmd.evaluation.inputs import (
     condition_fields,
 )
 
-from ...support.sampling import preserve_data_rng as preserve_data_rng
-
 pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 #: Conditions that address no table row, with the value each one violates.

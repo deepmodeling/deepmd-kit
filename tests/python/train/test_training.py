@@ -635,7 +635,7 @@ def test_compiled_bridge_records_contacts(water: dict) -> None:
 
 
 def test_compiled_zbl(water: dict) -> None:
-    """The learned and tabulated potentials share a bounded graph."""
+    """Compiled switching derivatives and continuation use the archived table."""
     table = Path("water.table")
     table.write_bytes(Path(SYNTHETIC_THREE_TYPE_TABLE).read_bytes())
     water["model"].update(
@@ -643,25 +643,32 @@ def test_compiled_zbl(water: dict) -> None:
         use_srtab=str(table),
         smin_alpha=0.1,
         sw_rmin=0.2,
-        sw_rmax=1.0,
+        sw_rmax=1.3,
         descriptor=copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN),
     )
-    water["training"]["enable_compile"] = True
-    config, _ = resolve_training(water)
-    trainer = get_trainer(copy.deepcopy(config))
-    trainer.run()
-    assert trainer.tasks["Default"].executor._graphs
+    water["loss"].update(start_pref_v=1.0, limit_pref_v=1.0)
+    water["training"].update(numb_steps=2, save_freq=1)
+    with paired_trainers(water) as (eager, compiled):
+        assert_compiled_training_matches_eager(
+            compiled, eager, *eager.get_data(), outputs=("energy", "force", "virial")
+        )
+        compiled.run()
 
-    # Continuation uses the archived table even if the input file is absent.
     table.unlink()
+    water["training"].update(
+        enable_compile=True, save_ckpt="resume", disp_file="resume.out"
+    )
     source = TrainingSource.load(restart_model="model.ckpt-1.pt")
-    with closing(get_trainer(*resolve_training(config, source))) as resumed:
+    with closing(get_trainer(*resolve_training(water, source))) as resumed:
         assert resumed.start_step == 1
+        resumed.run()
         torch.testing.assert_close(
             resumed.tasks["Default"].model.state_dict(),
-            trainer.tasks["Default"].model.state_dict(),
-            rtol=0,
-            atol=0,
+            compiled.tasks["Default"].model.state_dict(),
+        )
+        torch.testing.assert_close(
+            resumed.optimizer.state_dict()["state"],
+            compiled.optimizer.state_dict()["state"],
         )
 
 
@@ -806,8 +813,8 @@ def test_bounded_neighbors_persist_across_restart(water: dict) -> None:
     assert Path("model.ckpt-2.pt").is_file()
 
 
-def _logged_steps() -> list[int]:
-    with open("lcurve.out") as curve:
+def _logged_steps(path: str = "lcurve.out") -> list[int]:
+    with open(path) as curve:
         return [int(line.split()[0]) for line in curve if not line.startswith("#")]
 
 
@@ -891,7 +898,9 @@ def test_compiled_restart(water: dict) -> None:
     reference["training"].update(save_ckpt="eager", disp_file="eager.out")
     get_trainer(reference).run()
     config["training"]["enable_compile"] = True
-    for step, checkpoint in enumerate(("eager-1.pt", "model.ckpt-2.pt"), start=1):
+    for step, checkpoint in enumerate(("eager-1.pt", "first-2.pt"), start=1):
+        prefix = "first" if step == 1 else "second"
+        config["training"].update(save_ckpt=prefix, disp_file=f"{prefix}.out")
         source = TrainingSource.load(restart_model=checkpoint)
         trainer = get_trainer(*resolve_training(copy.deepcopy(config), source))
         task = trainer.tasks["Default"]
@@ -902,12 +911,12 @@ def test_compiled_restart(water: dict) -> None:
         )
         trainer.run()
         assert task.executor._graphs
-        assert _logged_steps()[-1] == 3
+        assert _logged_steps(f"{prefix}.out") == list(range(step + 1, 4))
         expected = torch.load(
             f"eager-{step + 1}.pt", map_location="cpu", weights_only=True
         )
         actual = torch.load(
-            f"model.ckpt-{step + 1}.pt", map_location="cpu", weights_only=True
+            f"{prefix}-{step + 1}.pt", map_location="cpu", weights_only=True
         )
         for key, tensor in expected["model"].items():
             if isinstance(tensor, torch.Tensor):

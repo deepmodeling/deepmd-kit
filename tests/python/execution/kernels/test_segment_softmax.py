@@ -29,8 +29,6 @@ from .conditioning import (
     DRAW_SEEDS,
     assert_conditioned,
     deviations,
-    grad_chain,
-    median_deviations,
 )
 
 pytestmark = [
@@ -70,17 +68,20 @@ class _SegmentSoftmaxCase:
         self.n_node, self.n_edge = n_node, n_edge
         draw = {"device": device, "generator": generator}
         self.dst = torch.randint(0, n_node, (n_edge,), **draw)
-        self.logits = torch.randn(n_edge, n_channel, dtype=torch.float64, **draw)
-        envelope = torch.rand(n_edge, dtype=torch.float64, **draw)
+        # Both references evaluate the same representable operands.
+        draw["dtype"] = torch.float32
+        self.logits = torch.randn(n_edge, n_channel, **draw)
+        envelope = torch.rand(n_edge, **draw)
         # A muted edge (non-positive envelope) must leave the normalization
         # entirely, not merely be scaled to zero afterwards; the frozen-zone
         # invariance of the model depends on it.
         muted = torch.rand(n_edge, **draw) < muted_fraction
         self.envelope = envelope.masked_fill(muted, 0.0)
-        self.null_logit = torch.randn(n_channel, dtype=torch.float64, **draw)
-        self.cotangent = torch.randn(self.logits.shape, dtype=torch.float64, **draw)
-        self.second_cotangents = (
-            (0, torch.randn(self.logits.shape, dtype=torch.float64, **draw)),
+        self.null_logit = torch.randn(n_channel, **draw)
+        self.cotangent = torch.randn(self.logits.shape, **draw)
+        self.second_cotangents = tuple(
+            torch.randn(value.shape, **draw)
+            for value in (self.logits, self.envelope, self.null_logit)
         )
 
         self.csr = edge_csr(self.dst, n_node)
@@ -88,7 +89,12 @@ class _SegmentSoftmaxCase:
     @staticmethod
     def quantity_names() -> list[str]:
         """Labels of every quantity the evaluation reports."""
-        return ["fwd", "d/d logits", "d2/d logits"]
+        return ["fwd"] + [
+            f"{order}/d {name}"
+            for order in ("d", "d2")
+            for name in ("logits", "envelope", "null", "cotangent")
+            if order == "d2" or name != "cotangent"
+        ]
 
     def evaluate(self, *, fused: bool, dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
         """
@@ -106,18 +112,24 @@ class _SegmentSoftmaxCase:
         tuple of torch.Tensor
             The weights and their first and second order gradients.
         """
-        logits = self.logits.to(dtype).clone().requires_grad_(True)
-        envelope = self.envelope.to(dtype)
-        null_logit = self.null_logit.to(dtype)
+        logits, envelope, null_logit, seed = (
+            value.to(dtype).detach().requires_grad_()
+            for value in (self.logits, self.envelope, self.null_logit, self.cotangent)
+        )
         if fused:
             alpha = segment_softmax(logits, envelope, null_logit, *self.csr, self.dst)
         else:
             alpha, _ = _segment_softmax_reference(
                 logits, envelope, null_logit, self.dst, self.n_node
             )
-        return grad_chain(alpha, [logits], self.cotangent, self.second_cotangents)
+        leaves = (logits, envelope, null_logit)
+        first = torch.autograd.grad(alpha, leaves, seed, create_graph=True)
+        probe = tuple(direction.to(dtype) for direction in self.second_cotangents)
+        second = torch.autograd.grad(first, (*leaves, seed), probe)
+        return tuple(x.double() for x in (alpha, *first, *second))
 
 
+@pytest.mark.usefixtures("deterministic_reductions")
 @pytest.mark.parametrize(("n_node", "n_edge", "n_channel"), SOFTMAX_SHAPES)
 def test_float32_matches_eager_conditioning(
     n_node: int, n_edge: int, n_channel: int, monkeypatch: pytest.MonkeyPatch
@@ -131,13 +143,12 @@ def test_float32_matches_eager_conditioning(
         pytest.fail("NVIDIA float32 forward fell back to the eager reference")
 
     monkeypatch.setattr(implementation, "_segment_softmax_reference", reject_fallback)
-    runs = []
     for seed in DRAW_SEEDS:
         case = _SegmentSoftmaxCase(n_node, n_edge, n_channel, seed=seed)
         fused = case.evaluate(fused=True, dtype=torch.float32)
         if seed == DRAW_SEEDS[0]:
             _assert_normalization(case, fused[0])
-        runs.append(
+        assert_conditioned(
             deviations(
                 case.quantity_names(),
                 case.evaluate(fused=False, dtype=torch.float64),
@@ -148,9 +159,9 @@ def test_float32_matches_eager_conditioning(
                 # differ by the order of one summation over the segment.
                 factor=4.0,
                 working_dtype=torch.float32,
-            )
+            ),
+            seed=seed,
         )
-    assert_conditioned(median_deviations(runs))
 
 
 def _assert_normalization(case: _SegmentSoftmaxCase, alpha: torch.Tensor) -> None:

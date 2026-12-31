@@ -48,7 +48,6 @@ from .conditioning import (
     assert_conditioned,
     deviations,
     grad_chain,
-    median_deviations,
 )
 
 if TYPE_CHECKING:
@@ -423,10 +422,9 @@ def _compare_grid_pair(
     fused_strided: bool,
 ) -> None:
     working = torch.bfloat16 if amp else torch.float32
-    runs = []
     for seed in DRAW_SEEDS:
         case = _GridPairCase(*shape, seed=seed, n_node=n_node, parity=parity)
-        runs.append(
+        assert_conditioned(
             deviations(
                 case.quantity_names(),
                 case.evaluate(
@@ -446,9 +444,9 @@ def _compare_grid_pair(
                 # the truth than the reference does.
                 factor=5.0,
                 working_dtype=working,
-            )
+            ),
+            seed=seed,
         )
-    assert_conditioned(median_deviations(runs))
 
 
 @pytest.mark.parametrize(

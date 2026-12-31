@@ -62,41 +62,43 @@ def test_self_label_bias_adjustment_is_invariant() -> None:
 
 @pytest.mark.parametrize("kernel", ["les", "sog"])
 def test_parameter_gradients_and_freezing(kernel: str) -> None:
-    """Energy and force losses reach the charge network and the kernel; frozen parts stay out.
-
-    Every parameter of the module moves the losses, except under a constraint
-    the common charge bias of the constrained channel, whose gradient
-    vanishes (see test_constraint_removes_the_common_charge_bias).
-    """
+    """Each loss reaches all active parameters of the charge model and kernel."""
     coord, atype = _batch()
     for constraint in (None, NEUTRAL):
         model = _model(kernel, constraint=constraint).train()
         out = model(coord, atype)
-        loss = out["energy"].square().sum() + out["force"].square().sum()
-        loss.backward()
         long_range = model.atomic_model.long_range
         bias = long_range.charge_net.nets[0].layers[-1].b
-        for name, parameter in long_range.named_parameters():
-            assert parameter.grad is not None, name
-            assert torch.isfinite(parameter.grad).all(), name
-            gradient = parameter.grad
-            if constraint is not None and parameter is bias:
-                # Channel 0 is the constrained channel.
-                gradient = gradient[..., 1:]
-            if gradient.numel():
-                assert gradient.abs().max() > 0, name
+        params = dict(long_range.named_parameters())
+        for key in ("energy", "force"):
+            gradients = torch.autograd.grad(
+                out[key].square().sum(),
+                tuple(params.values()),
+                retain_graph=key == "energy",
+            )
+            for (name, parameter), gradient in zip(
+                params.items(), gradients, strict=True
+            ):
+                assert torch.isfinite(gradient).all(), (key, name)
+                if constraint is not None and parameter is bias:
+                    # The neutral projection removes a common bias on channel zero.
+                    gradient = gradient[..., 1:]
+                if gradient.numel():
+                    assert gradient.abs().max() > 0, (key, name)
 
-    config = _config(kernel)
-    config["long_range"]["kernel"]["trainable"] = False
-    config["long_range"]["charge_net"]["trainable"] = False
-    frozen = get_model(config).to(env.DEVICE).train()
-    names = [
-        name
-        for name, parameter in frozen.named_parameters()
-        if parameter.requires_grad and "long_range" in name
-    ]
-    assert names == []
-    frozen(coord, atype)["energy"].sum().backward()
+    for frozen, active in (("kernel", "charge_net"), ("charge_net", "kernel")):
+        config = _config(kernel)
+        config["long_range"][frozen]["trainable"] = False
+        model = get_model(config).to(env.DEVICE).train()
+        model(coord, atype)["energy"].sum().backward()
+        interaction = model.atomic_model.long_range
+        assert not any(
+            p.requires_grad for p in getattr(interaction, frozen).parameters()
+        )
+        assert any(
+            p.grad is not None and p.grad.abs().max() > 0
+            for p in getattr(interaction, active).parameters()
+        )
 
 
 def _reference_les_hvp(

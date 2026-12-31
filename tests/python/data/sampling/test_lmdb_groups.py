@@ -30,7 +30,6 @@ from deepmd.data.sources import (
 from ....cases.training.lmdb_training import (
     _create_test_lmdb,
 )
-from ...support.sampling import preserve_data_rng as preserve_data_rng
 
 
 @pytest.mark.usefixtures("preserve_data_rng")

@@ -539,21 +539,19 @@ def test_change_type_map_stat(descriptor: dict) -> None:
     new_types = [*old_types, "B"]
     source = model_with_stats(old_types)
     extended = model_with_stats(new_types)
-    suffixes = ("mean", "stddev", "davg", "dstd", "out_bias", "out_std")
+    suffixes = ("mean", "stddev", "out_bias", "out_std")
     for reference in (None, extended):
         model = deepcopy(source)
         model.change_type_map(new_types, model_with_new_type_stat=reference)
         after = model.state_dict()
-        checked = 0
+        checked = set()
         for key, old in source.state_dict().items():
-            if not key.endswith(suffixes) or old.shape == after[key].shape:
+            if not key.endswith(suffixes):
                 continue
             new = after[key]
-            (axis,) = [
-                i
-                for i, size in enumerate(old.shape)
-                if size == len(old_types) and new.shape[i] == len(new_types)
-            ]
+            axis = int(key.endswith(("out_bias", "out_std")))
+            assert old.size(axis) == len(old_types), key
+            assert new.size(axis) == len(new_types), key
             torch.testing.assert_close(
                 new.narrow(axis, 0, len(old_types)), old, msg=key
             )
@@ -561,21 +559,21 @@ def test_change_type_map_stat(descriptor: dict) -> None:
             if reference is None:
                 # Fixed scales apply to every element, even without samples.
                 scale = descriptor.get("repflow", {}).get("fix_stat_std", 1.0)
-                if key.endswith(("stddev", "dstd")):
+                if key.endswith("stddev"):
                     expected = torch.full_like(added, scale)
                 elif key.endswith("out_std"):
                     expected = torch.ones_like(added)
                 else:
                     expected = torch.zeros_like(added)
                 torch.testing.assert_close(added, expected, msg=key)
-            elif key.endswith(("stddev", "dstd")):
+            elif key.endswith("stddev"):
                 # The water data have no B atoms. The reference still supplies
                 # a descriptor scale for an unobserved type.
                 expected = reference.state_dict()[key].select(axis, len(old_types))
                 assert not torch.allclose(added, torch.ones_like(added)), key
                 torch.testing.assert_close(added, expected, msg=key)
-            checked += 1
-        assert checked > 0
+            checked.add(key.rsplit(".", 1)[-1])
+        assert checked == set(suffixes)
 
 
 def test_steps_and_prob_follow_epoch_targets(

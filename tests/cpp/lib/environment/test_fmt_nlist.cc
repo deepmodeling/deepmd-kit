@@ -171,7 +171,9 @@ TEST(FormatNlistGpu, preserves_exact_capacity_rows) {
   }
 }
 
-TEST(FormatNlistGpu, close_distances) {
+#endif
+
+TEST(TestFormatNlist, close_distances) {
   const std::vector<double> coord = {0.,         0., 0., 1.00000005, 0., 0.,
                                      1.00000001, 0., 0., 1.5,        0., 0.};
   const std::vector<int> types = {0, 0, 0, -1};
@@ -179,7 +181,9 @@ TEST(FormatNlistGpu, close_distances) {
   int candidates[] = {1, 3, 2};
   int* row = candidates;
   deepmd::InputNlist input(1, &center, &count, &row);
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
   check_gpu(input, coord, types, deepmd_test::kRowCapacity, 2.f, {0, 1}, {2});
+#endif
   // CPU single-precision coordinates round both candidates to the same value.
   int selected = -1;
   deepmd::format_nlist_cpu(&selected, input, coord.data(), types.data(), 1,
@@ -187,6 +191,7 @@ TEST(FormatNlistGpu, close_distances) {
   EXPECT_EQ(selected, 1);
 }
 
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST(FormatNlistGpu, distinguishes_full_key_from_padding) {
   constexpr int capacity = deepmd_test::kRowCapacity;
   constexpr int nall = 1 << 24;

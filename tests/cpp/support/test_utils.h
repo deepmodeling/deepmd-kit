@@ -40,15 +40,13 @@ struct NeighborRows : deepmd::NeighborListData {
   }
 };
 
-}  // namespace deepmd_test
-
 template <typename T>
-void _fold_back(std::vector<T>& out,
-                const std::vector<T>& in,
-                const std::vector<int>& mapping,
-                int nloc,
-                int nall,
-                int width) {
+void fold_back(std::vector<T>& out,
+               const std::vector<T>& in,
+               const std::vector<int>& mapping,
+               int nloc,
+               int nall,
+               int width) {
   ASSERT_EQ(mapping.size(), static_cast<std::size_t>(nall));
   ASSERT_EQ(in.size(), mapping.size() * width);
   out.assign(static_cast<std::size_t>(nloc) * width, T{});
@@ -61,3 +59,5 @@ void _fold_back(std::vector<T>& out,
     }
   }
 }
+
+}  // namespace deepmd_test

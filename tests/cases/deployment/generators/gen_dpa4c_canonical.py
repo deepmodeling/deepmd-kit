@@ -37,10 +37,13 @@ if TYPE_CHECKING:
 from ...paths import (
     model_dir,
 )
+from ..expected import (
+    energy_reference,
+    write_expected_ref,
+)
 from .gen_common import (
     archive_entries,
     prepare_runtime,
-    write_expected_ref,
 )
 
 # Small fp32 DPA4C with the width set by the block count.
@@ -250,12 +253,7 @@ def _write_ref(archive: Path, spin: bool, charge_conditioned: bool) -> None:
             e, f, v, ae, av = result[:5]
             assert np.isfinite(e).all() and np.isfinite(f).all()
             energies[name] = float(e[0, 0])
-            sections[name] = {
-                "expected_e": ae[0, :, 0],
-                "expected_f": f[0],
-                "expected_tot_v": v[0],
-                "expected_atom_v": av[0],
-            }
+            sections[name] = energy_reference(ae, f, v, av)
             if spin:
                 magnetic = result[5][0].reshape(_NATOMS, 3)
                 assert np.abs(magnetic[_ATYPES == 0]).max() > 1e-6

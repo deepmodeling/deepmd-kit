@@ -458,6 +458,7 @@ def test_canonical_atom_virial_sums_to_frame(
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     model = get_model(_compressed_config(64)).to(env.DEVICE).eval()
     inputs, graph = compact_sample(model)
+    reference = inputs.evaluate(model, {}, do_atomic_virial=True)
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     result = model.forward_lower_canonical_graph(
         inputs.atype,
@@ -470,7 +471,13 @@ def test_canonical_atom_virial_sums_to_frame(
         graph.source_order,
         do_atomic_virial=True,
     )
-    assert torch.isfinite(result["atom_virial"]).all()
+    torch.testing.assert_close(
+        result["atom_virial"],
+        reference["atom_virial"].unflatten(-1, (3, 3)),
+        atol=8e-6,
+        rtol=1e-4,
+        check_dtype=False,
+    )
     assert result["atom_virial"].any()
     torch.testing.assert_close(
         result["atom_virial"].reshape(-1, 3, 3).sum(0),

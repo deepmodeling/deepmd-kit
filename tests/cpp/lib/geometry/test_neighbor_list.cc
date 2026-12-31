@@ -339,7 +339,14 @@ TEST(TestNeighborListStandalone, gpu_tail_segment_prefix_scan) {
   for (int i = 0; i < nall; ++i) {
     coordinates[3 * i] = i * 10.0;
   }
-  check_gpu(coordinates, nloc, nall, 1.0, nall, Rows(nloc), 0);
+  // The first row carries a count across the block boundary. The second
+  // has a single neighbor in the last position of the partial block.
+  coordinates[3 * (TPB - 1)] = -0.25;
+  coordinates[3 * TPB] = 0.25;
+  coordinates[3 * (nall - 2)] = 0.5;
+  coordinates[3 * (nall - 1)] = 10.5;
+  const Rows expected = {{TPB - 1, TPB, nall - 2}, {nall - 1}};
+  check_gpu(coordinates, nloc, nall, 1.0, nall, expected, 3);
 }
 
 TEST(TestNeighborListStandalone, gpu_empty_axes_skip_zero_block_launches) {

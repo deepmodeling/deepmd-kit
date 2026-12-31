@@ -80,7 +80,8 @@ void check_lmp_nlist_skin_below_model_width(deepmd::DeepPot& dp,
                nall - nloc, inlist, ago);
 
     std::vector<ValueType> force;
-    _fold_back<ValueType>(force, force_all, input.mapping, nloc, nall, 3);
+    deepmd_test::fold_back<ValueType>(force, force_all, input.mapping, nloc,
+                                      nall, 3);
     expect_reference(energy, force, virial, ref, tol);
   }
 }

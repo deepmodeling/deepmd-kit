@@ -2,7 +2,7 @@
 # generated archive and its reference arrays belong to a single command.
 find_package(Python ${DEEPMD_PYTHON_VERSION} REQUIRED COMPONENTS Interpreter)
 set(model_env
-    "DEEPMD_TEST_MODEL_DIR=${DEEPMD_TEST_MODEL_DIR}"
+    "PYTHONOPTIMIZE=0" "DEEPMD_TEST_MODEL_DIR=${DEEPMD_TEST_MODEL_DIR}"
     "DEEPMD_TEST_OP_LIBRARY=$<TARGET_FILE:deepmd_op_pt>"
     "DP_VARIANT=${DP_VARIANT}" "CXX=${CMAKE_CXX_COMPILER}")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -70,6 +70,7 @@ list(
   "${package}/resources.py"
   "${test_cases}/paths.py"
   "${test_cases}/data/water.py"
+  expected.py
   generators/gen_common.py)
 
 function(deepmd_test_model name)
@@ -259,6 +260,11 @@ deepmd_test_model(
   chg_spin)
 deepmd_test_model(
   spin_model_devi
+  SCRIPT
+  spin
+  ARGS
+  --task
+  deviation
   SUITES
   c
   cc
@@ -269,7 +275,6 @@ deepmd_test_model(
 deepmd_test_model(
   spin_dpa3
   SUITES
-  c
   cc
   SCRIPT
   spin
@@ -331,6 +336,7 @@ deepmd_test_model(
   SUITES
   cc
   INPUTS
+  "${test_cases}/reference/zbl.py"
   "${test_cases}/data/nio.py"
   "${test_cases}/models/dpa4.py"
   PAIRS
@@ -340,6 +346,7 @@ deepmd_test_model(
   SUITES
   cc
   INPUTS
+  generators/gen_dpa4_zbl.py
   "${test_cases}/data/nio.py"
   generators/native_spin.py
   "${test_cases}/models/dpa4.py"

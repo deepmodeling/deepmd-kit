@@ -15,13 +15,15 @@ from ...data.water import (
 from ...paths import (
     model_dir,
 )
-from .gen_common import (
-    _inference_reference,
-    check_baseline,
+from ..expected import (
     check_reference,
+    inference_reference,
+    write_expected_ref,
+)
+from .gen_common import (
+    check_baseline,
     derive_pair_exclude_pt2,
     prepare_runtime,
-    write_expected_ref,
 )
 from .gen_dpa1 import (
     dpa1_data,
@@ -59,7 +61,7 @@ def main() -> None:
                         f"Invalid {tag} pair exclusion energy delta {delta:.2e}."
                     )
 
-    reference = _inference_reference()["dpa1_pairexcl"]["pbc"]
+    reference = inference_reference()["dpa1_pairexcl"]["pbc"]
     write_expected_ref(
         directory / "deeppot_dpa1_pairexcl_graph.expected",
         {"pbc": {key: np.asarray(value) for key, value in reference.items()}},

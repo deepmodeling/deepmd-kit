@@ -57,7 +57,6 @@ from ....cases.paths import (
     EXAMPLES,
     WATER_TRAIN,
 )
-from ...support.sampling import preserve_data_rng as preserve_data_rng
 
 pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 

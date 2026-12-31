@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Reference comparisons for fused canonical energy, forces and virials."""
 
-import dataclasses
 from collections.abc import (
     Sequence,
 )
@@ -12,15 +11,8 @@ from typing import (
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor.graph import (
-    NeighborGraph,
-    attach_edge_csr,
-)
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
-)
-from deepmd.execution.geometry.communication import (
-    BorderPlan,
 )
 
 from .support import (
@@ -30,27 +22,6 @@ from .support import (
     _fused_arguments,
     _moments,
 )
-
-
-def _padded_storage(graph: Any, slots: int) -> Any:
-    """Return ``graph`` with ``slots`` guard slots past its edge storage.
-
-    The guard slots hold zero bond vectors and the identity entries of the
-    source order, and belong to no row of either CSR, as the guard slots of a
-    storage that a candidate count sizes do.
-    """
-    storage = graph.source.shape[0]
-    order = torch.arange(
-        storage, storage + slots, dtype=torch.int64, device=graph.source.device
-    )
-    return dataclasses.replace(
-        graph,
-        source=torch.cat([graph.source, graph.source.new_zeros(slots)]),
-        edge_vec=torch.cat([graph.edge_vec, graph.edge_vec.new_zeros(slots, 3)]),
-        source_order=torch.cat(
-            [graph.source_order, order.to(graph.source_order.dtype)]
-        ),
-    )
 
 
 def _to_cpu(value: Any) -> Any:
@@ -166,6 +137,7 @@ def _check_fused(
         else None
     )
     operator = torch.ops.deepmd.dpa4c_canonical_compress_energy_force
+    counts = graph.n_node.tolist()
     for table in (pair_table, None) if bridged else (None,):
         arguments = _fused_arguments(
             monkeypatch,
@@ -195,8 +167,18 @@ def _check_fused(
                     descriptor, arguments, dense, (kernel[1], direct[1])
                 )
         for variant in variants:
-            for actual, expected in zip(variant, reference, strict=True):
-                _assert_close_at_scale(actual.cpu(), expected, atol=2e-5, rtol=2e-5)
+            for index, (actual, expected) in enumerate(
+                zip(variant, reference, strict=True)
+            ):
+                # Frame totals and node rows have distinct leading axes.
+                rows = [1] * len(counts) if index in (0, 3) else counts
+                if index == 5 and descriptor.spin is None:
+                    torch.testing.assert_close(actual.cpu(), expected)
+                    continue
+                for got, ref in zip(
+                    actual.cpu().split(rows), expected.split(rows), strict=True
+                ):
+                    _assert_close_at_scale(got, ref, atol=2e-5, rtol=2e-5)
     return kernel
 
 
@@ -224,68 +206,3 @@ def _energy_derivatives(
         True,
     )
     return force, virial, atom_virial
-
-
-def _frame_graph(
-    points: torch.Tensor,
-    owned: int,
-    rcut: float,
-    owner: torch.Tensor | None = None,
-) -> Any:
-    """Return the compact canonical graph of the rows of the first ``owned`` atoms.
-
-    Every atom within ``rcut`` of an owned atom is the source of one of its
-    edges. The node set holds every atom, the rows of the others without
-    edges, or, given the ``owner`` of every atom, the owned atoms alone, every
-    edge then leading from the owner of its source.
-    """
-    from deepmd.execution.neighbor.canonical_graph import (
-        canonical_graph_from_neighbor_graph,
-    )
-
-    distance = torch.cdist(
-        points[:owned], points, compute_mode="donot_use_mm_for_euclid_dist"
-    )
-    destination, source = torch.nonzero(
-        (distance < rcut) & (distance > 1e-8), as_tuple=True
-    )
-    edge_vec = (points[source] - points[destination]).to(torch.float32)
-    node_count = points.shape[0]
-    if owner is not None:
-        source = owner[source]
-        node_count = owned
-    graph = NeighborGraph(
-        n_node=torch.tensor([node_count], device=points.device),
-        edge_index=torch.stack((source, destination)),
-        edge_vec=edge_vec,
-        edge_mask=torch.ones(source.shape[0], dtype=torch.bool, device=points.device),
-        n_local=torch.tensor([owned], device=points.device),
-    )
-    return canonical_graph_from_neighbor_graph(
-        attach_edge_csr(graph, node_count, canonicalize=True)
-    )
-
-
-def _self_images(
-    local: torch.Tensor, side: float, cut: float
-) -> tuple[torch.Tensor, torch.Tensor, BorderPlan]:
-    """Collect nearby periodic images and their owners for a single self exchange."""
-    owned = local.shape[0]
-    shifts = torch.cartesian_prod(*[local.new_tensor([-1.0, 0.0, 1.0])] * 3)
-    shifts = side * shifts[shifts.abs().sum(-1) > 0]
-    images = (local[None] + shifts[:, None]).reshape(-1, 3)
-    near = (
-        torch.cdist(images, local, compute_mode="donot_use_mm_for_euclid_dist")
-        .amin(-1)
-        .lt(cut)
-    )
-    points = torch.cat((local, images[near]))
-    local_index = torch.arange(owned, device=local.device)
-    owner = torch.cat((local_index, local_index.repeat(shifts.shape[0])[near]))
-    halo = points.shape[0] - owned
-    plan = BorderPlan(
-        send_nodes=owner[owned:].to(torch.int32).contiguous(),
-        swaps=torch.tensor([[0, 0, halo, halo, owned]], dtype=torch.int32),
-        communicator=torch.zeros(1, dtype=torch.int64),
-    )
-    return points, owner, plan

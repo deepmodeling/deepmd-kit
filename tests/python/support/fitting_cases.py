@@ -122,6 +122,7 @@ class FittingTest(TestCaseSingleFrameWithNlist):
         expected = self.assert_round_trip(self.mock_descriptor, types, gr=self.mock_gr)[
             key
         ]
+        np.testing.assert_allclose(expected[1], expected[0, self.perm[: self.nloc]])
         predict = self.forward_wrapper(self.module)
         for excluded in (0, 1):
             masked = expected.copy()

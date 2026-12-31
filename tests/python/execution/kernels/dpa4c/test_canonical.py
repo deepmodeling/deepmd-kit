@@ -694,7 +694,12 @@ def test_gpu_multinode_request_sequence(
     source_one = torch.tensor([0, 2, 1, 2, 1, 0], device="cuda")
     center = torch.cat([center_one + 4 * frame for frame in range(frames)])
     source = torch.cat([source_one + 4 * frame for frame in range(frames)])
-    edge_vec = (position[source_one] - position[center_one]).repeat(frames, 1)
+    edge_vec = torch.cat(
+        [
+            (position[source_one] - position[center_one]) * (1.0 + 0.1 * frame)
+            for frame in range(frames)
+        ]
+    )
     n_node = torch.full((frames,), 4, dtype=torch.int64, device="cuda")
     atype = torch.tensor([0, 1, 0, 1], device="cuda").repeat(frames)
     full = canonical_graph_from_pairs(center, source, edge_vec, n_node, 4 * frames)
@@ -715,6 +720,8 @@ def test_gpu_multinode_request_sequence(
             results.append(tuple(value.clone() for value in outputs))
 
     assert torch.count_nonzero(results[0][3]) > 0
+    if frames > 1:
+        assert not torch.equal(results[0][0][0], results[0][0][1])
     torch.testing.assert_close(
         results[0][4].double().reshape(frames, 4, 3, 3).sum(1),
         results[0][3],

@@ -9,18 +9,18 @@ import numpy as np
 import pytest
 
 from ...cases.deployment.expected import (
+    inference_reference,
     read_expected_ref,
+    write_expected_ref,
 )
 from ...cases.deployment.generators import (
     gen_dpa4c_long_range,
     gen_spin,
 )
-from ...cases.deployment.generators.gen_common import (
-    _inference_reference,
-)
 
 _DPA3 = ("deeppot_dpa3_spin.pt2", "deeppot_dpa3_spin_mpi.pt2")
 _BASE = "deeppot_dpa_spin.pt2"
+_DEVIATION = "deeppot_dpa_spin_md1.pt2"
 
 
 def test_spin_artifacts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -67,7 +67,9 @@ def test_spin_artifacts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     assert {path.name for path in tmp_path.iterdir()} == set(_DPA3)
     gen_spin.main(task="base")
     assert {path.name for path in tmp_path.glob("*.pt2")} == {_BASE, *_DPA3}
-    for name in (_BASE, *_DPA3):
+    gen_spin.main(task="deviation")
+    assert {path.name for path in tmp_path.glob("*.pt2")} == {_BASE, _DEVIATION, *_DPA3}
+    for name in (_BASE, _DEVIATION, *_DPA3):
         records = read_archive(str(tmp_path / name))
         assert records.metadata["do_atomic_virial"]
         assert records.metadata["spin_scheme"] == "deepspin"
@@ -78,7 +80,7 @@ def test_spin_artifacts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     sections = read_expected_ref(tmp_path / "deeppot_dpa_spin.expected")
     assert set(sections) == {"pbc", "nopbc"}
     for section, fields in sections.items():
-        expected = _inference_reference()["spin"][section]
+        expected = inference_reference()["spin"][section]
         for field, output in (
             ("expected_e", "atomic_energy"),
             ("expected_f", "force"),
@@ -95,3 +97,15 @@ def test_compressed_fixtures_require_cuda(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("DP_VARIANT", "cpu")
     with pytest.raises(ValueError, match="requires DP_VARIANT=cuda"):
         gen_dpa4c_long_range.main(task="compressed")
+
+
+def test_reference_rejects_nonfinite_fields(tmp_path: Path) -> None:
+    path = tmp_path / "model.expected"
+    fields = {"zero": np.zeros(1), "empty": np.empty(0)}
+    write_expected_ref(path, {"gas": fields}, __file__)
+    for invalid in (np.inf, np.nan):
+        with pytest.raises(ValueError, match=r"gas.*virial\[1\]"):
+            write_expected_ref(
+                path, {"gas": {"virial": np.array([0.0, invalid])}}, __file__
+            )
+    np.testing.assert_equal(read_expected_ref(path), {"gas": fields})

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Compressed embeddings retain shape and precision during export tracing."""
+"""The tabulation entry point preserves symbolic shapes and current grid bounds."""
 
+import pytest
 import torch
 from torch._subclasses.fake_tensor import (
     FakeTensorMode,
@@ -8,6 +9,12 @@ from torch._subclasses.fake_tensor import (
 
 from deepmd.execution.kernels.tabulation import (
     tabulate_points,
+)
+from deepmd.execution.runtime.cxx_op import (
+    has_op,
+)
+from deepmd.execution.runtime.env import (
+    DEVICE,
 )
 
 
@@ -23,3 +30,36 @@ def test_fake_tabulation_preserves_embedding_shape() -> None:
         assert result.shape == (3, 2)
         assert result.dtype == values.dtype
         assert result.device == values.device
+
+
+@pytest.mark.skipif(
+    DEVICE.type != "cuda" or not has_op("tabulate_points", DEVICE),
+    reason="Requires native GPU tabulation",
+)
+def test_grid_updates_after_inference() -> None:
+    """An in-place grid shift and a storage replacement change the active spline."""
+    x = torch.tensor([0.75], device=DEVICE, dtype=torch.float64, requires_grad=True)
+    # The two unit intervals have distinct values and slopes.
+    coefficients = x.new_tensor(
+        [[1.0, 2.0, 0.0, 0.0, 0.0, 0.0], [3.0, -1.0, 0.0, 0.0, 0.0, 0.0]]
+    )
+    tables = torch.nn.ParameterList([coefficients]).eval()
+    info = x.new_tensor([0.0, 2.0, 2.0, 1.0, 1.0])
+    grid = torch.nn.ParameterList([info.clone()]).eval()
+    with torch.inference_mode():
+        expected = tabulate_points(tables, grid, x)
+        torch.testing.assert_close(expected, x.new_tensor([[2.5]]))
+
+    def check(value: float, slope: float) -> None:
+        result = tabulate_points(tables, grid, x)
+        torch.testing.assert_close(result, x.new_tensor([[value]]))
+        (gradient,) = torch.autograd.grad(result.sum(), x)
+        torch.testing.assert_close(gradient, x.new_tensor([slope]))
+
+    check(2.5, 2.0)
+    with torch.no_grad():
+        grid[0][:3].sub_(1.0)
+    check(2.25, -1.0)
+    # Module transfers can replace storage without bumping the version.
+    grid[0].data = info
+    check(2.5, 2.0)

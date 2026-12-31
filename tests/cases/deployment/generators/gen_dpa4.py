@@ -24,11 +24,13 @@ from ...models.dpa4 import (
 from ...paths import (
     model_dir,
 )
-from .gen_common import (
+from ..expected import (
     atomic_reference,
+    write_expected_ref,
+)
+from .gen_common import (
     prepare_runtime,
     under_lsan,
-    write_expected_ref,
 )
 
 if TYPE_CHECKING:

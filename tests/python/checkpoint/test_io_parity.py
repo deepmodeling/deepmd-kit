@@ -111,9 +111,11 @@ class TestDeepPot(unittest.TestCase):
                     model.get_model_def_script(), self.data["model_def_script"]
                 )
             if nf := reference.get_dim_fparam():
-                params["fparam"] = np.ones((1, nf))
+                params["fparam"] = np.arange(1, nf + 1, dtype=np.float64)[None]
             if na := reference.get_dim_aparam():
-                params["aparam"] = np.ones((1, self.atype.shape[1], na))
+                params["aparam"] = np.arange(
+                    self.atype.shape[1] * na, dtype=np.float64
+                ).reshape(1, -1, na)
             for box in (self.box, None):
                 inputs = (self.coords, box, self.atype)
                 with self.subTest(periodic=box is not None):

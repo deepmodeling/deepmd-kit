@@ -107,11 +107,17 @@ def _check_outputs(
     torch.testing.assert_close(
         actual["energy"], reference["energy"], rtol=1e-12, atol=1e-12
     )
-    for key in ("force", "force_mag") if "force_mag" in reference else ("force",):
-        expected = reference[key].reshape(-1, 3)
-        folded = torch.zeros_like(expected).index_add_(
-            0, owner, actual[key].reshape(-1, 3)
-        )
+    torch.testing.assert_close(
+        actual["virial"],
+        reference["virial"],
+        rtol=force_tolerance,
+        atol=force_tolerance,
+    )
+    for key in ("force", "force_mag", "atom_virial"):
+        if key == "force_mag" and key not in reference:
+            continue
+        expected = reference[key]
+        folded = torch.zeros_like(expected).index_add_(0, owner, actual[key])
         torch.testing.assert_close(
             folded, expected, rtol=force_tolerance, atol=force_tolerance
         )
@@ -132,11 +138,15 @@ def test_bridged_exchange(gap: float, monkeypatch: pytest.MonkeyPatch) -> None:
 
     model = _bridged_model()
     folded, images, owner = _graphs(_contact(gap))
-    reference = folded.evaluate(model, {})
+    reference = folded.evaluate(model, {}, do_atomic_virial=True)
     # The host table borrows the owner buffer for both exchange directions.
     send = owner[4:].int()
     comm = _self_comm_dict(send, 4)
-    _check_outputs(reference, images.evaluate(model, {}, comm_dict=comm), owner)
+    _check_outputs(
+        reference,
+        images.evaluate(model, {}, comm_dict=comm, do_atomic_virial=True),
+        owner,
+    )
     monkeypatch.setattr(block, "exchange_ghost_features", lambda x, comm_dict: x)
     stale = images.evaluate(model, {}, comm_dict=comm)
     assert (stale["energy"] - reference["energy"]).abs().max() > 1e-6
@@ -150,10 +160,14 @@ def test_bridged_spin_exchange() -> None:
     traced = None
     for gap in (0.4, 1.9):
         folded, images, owner = _graphs(_contact(gap), spin)
-        reference = folded.evaluate(model, {})
+        reference = folded.evaluate(model, {}, do_atomic_virial=True)
         assert reference["force_mag"].abs().max() > 0
         plan = _border_plan(owner[4:].int(), 4)
-        _check_outputs(reference, images.evaluate(model, {}, comm_dict=plan), owner)
+        _check_outputs(
+            reference,
+            images.evaluate(model, {}, comm_dict=plan, do_atomic_virial=True),
+            owner,
+        )
         graph = attach_edge_csr(images.graph, len(owner), canonicalize=True)
         inputs = graph_inputs(
             images._replace(graph=graph),
@@ -164,7 +178,7 @@ def test_bridged_spin_exchange() -> None:
             },
         )
         if traced is None:
-            traced = trace_graph(model, inputs)
+            traced = trace_graph(model, inputs, do_atomic_virial=True)
         _check_outputs(reference, traced(*inputs.args), owner)
 
 
@@ -185,12 +199,12 @@ def test_dpa4c_exchange(
         [[[0.3, 3, 3], [5.4, 3.1, 2.8], [2.5, 3, 3.2], [3.6, 4.2, 3], [1.4, 1.1, 4.7]]]
     )
     folded, images, owner = _graphs(coord)
-    reference = folded.evaluate(model, {})
+    reference = folded.evaluate(model, {}, do_atomic_virial=True)
     send = owner[5:].int()
     comm = _border_plan(send, 5) if plan else _self_comm_dict(send, 5)
     _check_outputs(
         reference,
-        images.evaluate(model, {}, comm_dict=comm),
+        images.evaluate(model, {}, comm_dict=comm, do_atomic_virial=True),
         owner,
         force_tolerance=1e-11,
     )

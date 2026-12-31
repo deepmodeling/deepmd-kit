@@ -35,22 +35,17 @@ from deepmd.data.lmdb.validation import (
 
 from ....cases.data.lmdb import (
     _create_lmdb_with_system_ids,
-    _create_mixed_nloc_lmdb,
 )
-from ...support.sampling import preserve_data_rng as preserve_data_rng
 
 pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 
-@pytest.fixture(scope="module")
-def mixed(tmp_path_factory: pytest.TempPathFactory) -> str:
-    return _create_mixed_nloc_lmdb(str(tmp_path_factory.mktemp("groups") / "mixed"))
-
-
-def test_batch_coverage_and_epoch_order(mixed: str) -> None:
+def test_batch_coverage_and_epoch_order(mixed_nloc_lmdb: str) -> None:
     """Shuffling a pass preserves the reader's index and every input frame."""
     for rule in (2, "mix:36"):
-        with closing(LmdbDataReader(mixed, ["O", "H"], batch_size=rule)) as reader:
+        with closing(
+            LmdbDataReader(mixed_nloc_lmdb, ["O", "H"], batch_size=rule)
+        ) as reader:
             groups = {n: idx.copy() for n, idx in reader.nloc_groups.items()}
             sampler = LmdbBatchSampler(reader, shuffle=True, seed=5)
             replay = LmdbBatchSampler(reader, shuffle=True, seed=5)
@@ -76,12 +71,14 @@ def test_batch_coverage_and_epoch_order(mixed: str) -> None:
                 previous = batches
 
 
-def test_mixed_packing(mixed: str) -> None:
+def test_mixed_packing(mixed_nloc_lmdb: str) -> None:
     """Padded batches minimize step count. Ragged batches keep draw order."""
     order = list(reversed(range(10)))
     for budget in (18, 36, 72):
         rule = f"mix:{budget}"
-        with closing(LmdbDataReader(mixed, ["O", "H"], batch_size=rule)) as reader:
+        with closing(
+            LmdbDataReader(mixed_nloc_lmdb, ["O", "H"], batch_size=rule)
+        ) as reader:
             assert reader.mixed_nloc
             nlocs = reader.frame_nlocs
             indices, stops = _chop_mixed_nloc(reader, order)
@@ -143,9 +140,11 @@ def test_mix_tracks_the_atom_proportional_weighting(tmp_path: Path) -> None:
     assert mix_worst < 0.5 * same_worst
 
 
-def test_divisible_mix_partition_is_disjoint_and_complete(mixed: str) -> None:
+def test_divisible_mix_partition_is_disjoint_and_complete(mixed_nloc_lmdb: str) -> None:
     """No rank needs padding when the number of batches is divisible by two."""
-    with closing(LmdbDataReader(mixed, ["O", "H"], batch_size="mix:24")) as reader:
+    with closing(
+        LmdbDataReader(mixed_nloc_lmdb, ["O", "H"], batch_size="mix:24")
+    ) as reader:
         indices = []
         for rank in range(2):
             sampler = DistributedLmdbBatchSampler(
@@ -157,21 +156,25 @@ def test_divisible_mix_partition_is_disjoint_and_complete(mixed: str) -> None:
         assert sorted(indices) == list(range(len(reader)))
 
 
-def test_batch_size_rules(mixed: str) -> None:
+def test_batch_size_rules(mixed_nloc_lmdb: str) -> None:
     """Auto rounds up, max rounds down and an oversized frame still fits."""
     for rule, expected in (("auto:32", [6, 4, 3, 1]), ("max:32", [5, 3, 2, 1])):
-        with closing(LmdbDataReader(mixed, ["O", "H"], batch_size=rule)) as reader:
+        with closing(
+            LmdbDataReader(mixed_nloc_lmdb, ["O", "H"], batch_size=rule)
+        ) as reader:
             sizes = [reader.get_batch_size_for_nloc(n) for n in (6, 9, 12, 33)]
             assert sizes == expected
     for spec in ("filter:", "filter:0", "max:-1"):
         with pytest.raises(ValueError, match="positive"):
-            LmdbDataReader(mixed, ["O", "H"], batch_size=spec)
+            LmdbDataReader(mixed_nloc_lmdb, ["O", "H"], batch_size=spec)
 
 
-def test_filter_drops_large_nloc_groups(mixed: str) -> None:
+def test_filter_drops_large_nloc_groups(mixed_nloc_lmdb: str) -> None:
     """An inclusive threshold keeps whole size groups without system metadata."""
     for limit, sizes, count in ((6, {6}, 4), (10, {6, 9}, 8), (100, {6, 9, 12}, 10)):
-        with closing(LmdbDataReader(mixed, ["O", "H"], f"filter:{limit}")) as reader:
+        with closing(
+            LmdbDataReader(mixed_nloc_lmdb, ["O", "H"], f"filter:{limit}")
+        ) as reader:
             assert set(reader.nloc_groups) == sizes
             assert len(reader) == count
             assert reader.get_batch_size_for_nloc(6) == max(1, limit // 6)

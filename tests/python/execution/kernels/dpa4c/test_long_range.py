@@ -19,9 +19,9 @@ from ....support.long_range import (
     _fused_config,
     _perturbed_model,
 )
-from .canonical import (
-    _frame_graph,
-    _self_images,
+from ...periodic import (
+    compact_graph,
+    periodic_images,
 )
 from .long_range import (
     REQUIRES_CANONICAL,
@@ -39,11 +39,14 @@ def _assert_outputs(
     actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]
 ) -> None:
     """FP32 accumulation orders differ for tiled and halo reductions."""
+    assert actual.keys() == expected.keys()
+    frames = len(expected["energy"])
     for key, value in actual.items():
-        reference = expected[key].detach().to(torch.float64).reshape(value.shape)
-        error = (value.detach().to(torch.float64) - reference).abs().max()
-        scale = reference.abs().max()
-        assert error <= 1e-5 * scale + 1e-6, (key, error.item(), scale.item())
+        assert value.shape == expected[key].shape, key
+        reference = expected[key].double().reshape(frames, -1)
+        error = (value.double().reshape(frames, -1) - reference).abs().amax(dim=1)
+        scale = reference.abs().amax(dim=1)
+        assert (error <= 1e-5 * scale + 1e-6).all(), (key, error, scale)
 
 
 def _evaluate(
@@ -145,8 +148,8 @@ def test_further_blocks_with_long_range_read_halo_rows(
     expected = _evaluate(model, graph, atype_t, coord_t, box_t)
     monkeypatch.setenv("DP_NODE_TILE", str(tile))
 
-    points, owner, plan = _self_images(coord_t, side, model.get_rcut())
-    halo_graph = _frame_graph(points, owned, model.get_rcut())
+    points, owner, plan = periodic_images(coord_t, side, model.get_rcut())
+    halo_graph = compact_graph(points, owned, model.get_rcut())
     actual = _evaluate(
         model,
         halo_graph,
@@ -157,7 +160,10 @@ def test_further_blocks_with_long_range_read_halo_rows(
         halo_send=plan.send_nodes,
         halo_swaps=plan.swaps,
     )
+    assert not actual["mask"][owned:].any()
+    assert not actual["atom_energy"][owned:].any()
     folded = {
+        "mask": actual["mask"][:owned],
         "energy": actual["energy"],
         "virial": actual["virial"],
         "atom_energy": actual["atom_energy"][:owned],
@@ -166,7 +172,7 @@ def test_further_blocks_with_long_range_read_halo_rows(
         .index_add_(0, owner, actual["force"]),
         "atom_virial": actual["atom_virial"]
         .new_zeros(owned, 3, 3)
-        .index_add_(0, owner, actual["atom_virial"].reshape(-1, 3, 3)),
+        .index_add_(0, owner, actual["atom_virial"]),
     }
     _assert_outputs(folded, expected)
 
@@ -231,5 +237,5 @@ def test_fused_operator_matches_composition(
             patch.setattr(dpa4c_canonical, "long_range_op_available", lambda: False)
             assert resolve_canonical_lower(model).readout is ReadoutMode.COMPOSED
             composed = _evaluate(*inputs, do_atomic_virial)
-        assert set(fused) == set(composed)
+        assert ("atom_virial" in fused) == do_atomic_virial
         _assert_outputs(fused, composed)

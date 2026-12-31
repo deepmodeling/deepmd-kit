@@ -19,10 +19,12 @@ from ...models.dpa4 import (
 from ...paths import (
     model_dir,
 )
+from ..expected import (
+    write_expected_ref,
+)
 from .gen_common import (
     model_record,
     prepare_runtime,
-    write_expected_ref,
 )
 from .native_spin import (
     check_native_spin_metadata,

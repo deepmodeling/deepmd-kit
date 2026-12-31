@@ -125,10 +125,17 @@ class _ValuePathCase:
             0.05 * torch.randn(focus_dim, n_focus, **double),
             0.05 * torch.randn(n_focus, **double),
         )
+
+        # Match the fan-in and fan-out scaling of the SO(2) maps. A fixed
+        # entry variance amplifies the residuals with every wide projection.
+        def weights(depth: int, rows: int, columns: int) -> torch.Tensor:
+            draws = torch.randn(depth, n_focus, rows, columns, **double)
+            return draws / (rows + columns) ** 0.5
+
         tail = (
-            0.2 * torch.randn(n_gated + 1, n_focus, m0, m0, **double),
-            0.2 * torch.randn(n_gated + 1, n_focus, m1, m1, **double),
-            0.3 * torch.randn(n_gated, n_focus, focus_dim, lmax * focus_dim, **double),
+            weights(n_gated + 1, m0, m0),
+            weights(n_gated + 1, m1, m1),
+            weights(n_gated, focus_dim, lmax * focus_dim),
         )
         self.requires_grad = (
             True,

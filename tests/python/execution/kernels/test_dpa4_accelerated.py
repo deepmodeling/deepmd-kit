@@ -255,7 +255,14 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
         expected = self._step(DescrptDPA4.deserialize(data).to(self.device).eval())
         monkeypatch.setenv("DP_CUDA_INFER", "2")
         accelerated = DescrptDPA4.deserialize(data).to(self.device).eval()
+        calls = trace_so2(monkeypatch, accelerated)
         actual = self._step(accelerated)
+        supported = not amp and torch.ops.deepmd.dpa4_so2_conv_supported(
+            degree, 32, 1, rank, True
+        )
+        assert calls.get("_cuda_conv_fn", set()) == (
+            set(range(len(accelerated.blocks))) if supported else set()
+        )
         if amp:
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         else:
@@ -668,7 +675,9 @@ def test_native_spin_cuda_matches_reference_and_symmetry(
 
 
 @requires_cuda
-@pytest.mark.usefixtures("tf32_disabled", "calibrated_so2_device")
+@pytest.mark.usefixtures(
+    "tf32_disabled", "calibrated_so2_device", "deterministic_reductions"
+)
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize(
     "gate,binding,training",
@@ -747,31 +756,30 @@ def test_o3_accelerated_model_matches_dense(
         gold_config["fitting_net"]["precision"] = "float64"
         gold = get_model(gold_config).to("cuda").train()
         gold.load_state_dict(dense.state_dict())
-        gold_args = (atype, spin) if native else (atype,)
-        gold_out = gold(coord, *gold_args)
-        (gold_out["energy"].sum() + gold_out["force"].square().sum()).backward()
-        for out in (expected, actual):
-            (out["energy"].sum() + out["force"].square().sum()).backward()
-        truth, reference, result = [], [], []
-        for (name, p), q, g in zip(
-            dense.named_parameters(), fused.parameters(), gold.parameters(), strict=True
-        ):
-            if p.grad is None:
-                assert q.grad is None and g.grad is None, name
-            else:
-                # Normalize each parameter tensor independently before the joint
-                # model-level comparison, retaining small gradient tensors while
-                # sharing the observed roundoff budget of the complete chain.
-                scale = g.grad.abs().max().clamp_min(1.0)
-                truth.append((g.grad / scale).flatten())
-                reference.append((p.grad / scale).flatten())
-                result.append((q.grad / scale).flatten())
+        # The gold model evaluates exactly the geometry seen by the FP32 pair.
+        gold_args = (atype, spin.float().double()) if native else (atype,)
+        gold_out = gold(coord.float().double(), *gold_args)
+        # Compare the same vector-Jacobian product on all three paths.
+        # The force loss supplies a common, representable upstream gradient.
+        cotangent = 2 * gold_out["force"].detach().float()
+        for out in (gold_out, expected, actual):
+            (out["energy"].sum() + (out["force"] * cotangent).sum()).backward()
+
+        def gradients(module: torch.nn.Module) -> dict[str, torch.Tensor]:
+            return {
+                name: p.grad
+                for name, p in module.named_parameters()
+                if p.grad is not None
+            }
+
+        truth, reference, result = map(gradients, (gold, dense, fused))
+        assert truth and truth.keys() == result.keys() == reference.keys()
         assert_conditioned(
             deviations(
-                ["force-loss parameter gradients"],
-                [torch.cat(truth)],
-                [torch.cat(reference)],
-                [torch.cat(result)],
+                list(truth),
+                list(truth.values()),
+                [reference[name] for name in truth],
+                [result[name] for name in truth],
                 factor=4.0,
                 working_dtype=torch.float32,
             )

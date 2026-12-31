@@ -2,6 +2,9 @@
 from collections.abc import (
     Callable,
 )
+from copy import (
+    deepcopy,
+)
 from typing import (
     Any,
 )
@@ -32,31 +35,35 @@ class ModuleTest:
         self, *args: Any, restored: NativeOP | None = None, **kwargs: Any
     ) -> Any:
         """Compare the complete predictions before and after serialization."""
+        expected = deepcopy(self.forward_wrapper(self.module)(*args, **kwargs))
         if restored is None:
-            restored = self.module.deserialize(self.module.serialize())
-        expected, actual = (
-            self.forward_wrapper(module)(*args, **kwargs)
-            for module in (self.module, restored)
-        )
-        if isinstance(expected, tuple):
-            self._assert_predictions(dict(enumerate(expected)), dict(enumerate(actual)))
-        else:
-            self._assert_predictions(expected, actual)
+            restored = self.module.deserialize(deepcopy(self.module.serialize()))
+        actual = self.forward_wrapper(restored)(*args, **kwargs)
+        self._assert_predictions(expected, actual)
         return expected
 
     def _assert_predictions(
         self,
-        expected: dict,
-        actual: dict,
+        expected: dict | tuple,
+        actual: dict | tuple,
         atol: float = 0.0,
     ) -> None:
+        if isinstance(expected, tuple):
+            self.assertIsInstance(actual, tuple)
+            expected, actual = dict(enumerate(expected)), dict(enumerate(actual))
         self.assertEqual(expected.keys(), actual.keys())
         for key, value in expected.items():
             if value is None:
                 self.assertIsNone(actual[key])
             else:
+                self.assertTrue(np.isfinite(value).all(), key)
                 np.testing.assert_allclose(
-                    value, actual[key], atol=atol, equal_nan=False, err_msg=str(key)
+                    value,
+                    actual[key],
+                    atol=atol,
+                    equal_nan=False,
+                    strict=True,
+                    err_msg=str(key),
                 )
 
 
@@ -76,7 +83,7 @@ class ModelMetadata:
     @classmethod
     def prepare_models(cls, model: NativeOP) -> None:
         cls.module = model
-        cls.restored = model.deserialize(model.serialize())
+        cls.restored = model.deserialize(deepcopy(model.serialize()))
 
     @classmethod
     def tearDownClass(cls) -> None:

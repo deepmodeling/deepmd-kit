@@ -14,9 +14,11 @@ import numpy as np
 from ...data import (
     nio,
 )
+from ..expected import (
+    energy_reference,
+)
 from .gen_common import (
     archive_entries,
-    spin_reference,
 )
 
 if TYPE_CHECKING:
@@ -82,7 +84,7 @@ def nio_reference(
     e, f, v, ae, av, fm, _ = dp.eval(
         coord, cell, nio.ATYPES, atomic=True, spin=nio.SPINS, **conditions
     )
-    arrays = spin_reference(ae, f, fm, v, av)
+    arrays = energy_reference(ae, f, v, av, fm)
     for key, values in (("energy", e), *arrays.items()):
         assert np.isfinite(values).all(), f"{label}: non-finite {key}"
 

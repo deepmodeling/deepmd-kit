@@ -2,9 +2,9 @@
 """Compare fused and eager results against a float64 reference.
 
 Divide each maximum absolute error by max(1, max(abs(reference64))).
-For each quantity the bound is max(factor * eager_error, eps), where eps
-is the machine epsilon of the working dtype. For repeated draws compare
-the median fused error with the median bound.
+Each draw uses its own eager error and the machine epsilon of the working
+dtype. For a sum of independent contributions the error scale also includes
+the root sum of squared residuals before cancellation.
 """
 
 from __future__ import (
@@ -15,9 +15,6 @@ import math
 from dataclasses import (
     dataclass,
 )
-from statistics import (
-    median,
-)
 from typing import (
     TYPE_CHECKING,
 )
@@ -27,7 +24,6 @@ import torch
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
-        Mapping,
         Sequence,
     )
 
@@ -58,7 +54,6 @@ class Deviation:
     bound: float
 
     def __post_init__(self) -> None:
-        # A median can conceal a non-finite error or bound in a single draw.
         if not all(math.isfinite(x) for x in (self.eager, self.fused, self.bound)):
             raise AssertionError(f"Non-finite deviation: {self!r}")
 
@@ -82,7 +77,7 @@ def deviations(
     fused: Sequence[torch.Tensor],
     *,
     factor: float,
-    factor_overrides: Mapping[str, float] | None = None,
+    sum_rows: tuple[str, ...] = (),
     working_dtype: torch.dtype,
     project: Callable[[str, torch.Tensor], torch.Tensor] | None = None,
 ) -> list[Deviation]:
@@ -101,9 +96,10 @@ def deviations(
         The fused operator evaluated in the working precision.
     factor : float
         Multiple of the eager error still attributed to reduction order.
-    factor_overrides : Mapping[str, float], optional
-        Quantity-specific factors for arithmetic with a distinct conditioning
-        bound. Unlisted quantities use ``factor``.
+    sum_rows : tuple[str, ...], optional
+        Quantities whose reference gradients are separate contributions
+        to a shared parameter. The fused result must equal their sum to
+        the precision of that reduction.
     working_dtype : torch.dtype
         Precision of the eager and fused evaluations. Its machine epsilon
         sets the lower limit on the bound for every quantity.
@@ -126,69 +122,38 @@ def deviations(
     epsilon = float(torch.finfo(working_dtype).eps)
     measured = []
     for name, truth, ref, got in zip(names, gold, eager, fused, strict=True):
+        assert truth.shape == ref.shape, name
+        shape = truth.shape[1:] if name in sum_rows else truth.shape
+        assert got.shape == shape, name
         truth, ref, got = (project(name, t) for t in (truth, ref, got))
+        scatter = 0.0
+        residual = ref - truth
+        if name in sum_rows:
+            # For independent row errors the root sum of squares estimates
+            # the scatter of the total. The signed sum also detects coherent
+            # error, but can vanish by cancellation on a particular draw.
+            truth = truth.sum(0)
+            scatter = torch.linalg.vector_norm(residual, dim=0).max().item()
+            residual = residual.sum(0)
         # The scale floor keeps a quantity that is identically zero (an
         # inactive gradient slot) from turning rounding into a large relative
         # error.
         scale = truth.abs().max().clamp_min(1.0).item()
-        eager_error = (ref - truth).abs().max().item() / scale
-        quantity_factor = (
-            factor_overrides.get(name, factor)
-            if factor_overrides is not None
-            else factor
-        )
+        eager_error = residual.abs().max().item() / scale
         measured.append(
             Deviation(
                 name=name,
                 eager=eager_error,
                 fused=(got - truth).abs().max().item() / scale,
-                bound=max(quantity_factor * eager_error, epsilon),
+                bound=max(factor * max(eager_error, scatter / scale), epsilon),
             )
         )
     return measured
 
 
-def median_deviations(runs: Sequence[Sequence[Deviation]]) -> list[Deviation]:
-    """
-    Reduce independent draws of the same comparison to their median.
-
-    Take separate medians of the eager errors, fused errors and bounds.
-
-    Parameters
-    ----------
-    runs : Sequence[Sequence[Deviation]]
-        One deviation table per draw, all listing the same quantities in the
-        same order.
-
-    Returns
-    -------
-    list of Deviation
-        One entry per quantity, holding the median eager error, the median
-        fused error, and the median bound.
-
-    Raises
-    ------
-    ValueError
-        If no draws were given, or the tables disagree on the quantities.
-    """
-    if not runs:
-        raise ValueError("median_deviations needs at least one draw")
-    names = [entry.name for entry in runs[0]]
-    for table in runs[1:]:
-        if [entry.name for entry in table] != names:
-            raise ValueError("the draws report different quantities")
-    return [
-        Deviation(
-            name=name,
-            eager=median(table[index].eager for table in runs),
-            fused=median(table[index].fused for table in runs),
-            bound=median(table[index].bound for table in runs),
-        )
-        for index, name in enumerate(names)
-    ]
-
-
-def assert_conditioned(measured: Sequence[Deviation]) -> None:
+def assert_conditioned(
+    measured: Sequence[Deviation], *, seed: int | None = None
+) -> None:
     """
     Fail with the full deviation table when any quantity exceeds its bound.
 
@@ -196,6 +161,8 @@ def assert_conditioned(measured: Sequence[Deviation]) -> None:
     ----------
     measured : Sequence[Deviation]
         Deviations produced by :func:`deviations`.
+    seed : int, optional
+        The random draw that produced the deviations.
 
     Raises
     ------
@@ -204,9 +171,10 @@ def assert_conditioned(measured: Sequence[Deviation]) -> None:
     """
     failures = [entry for entry in measured if not entry.ok]
     if failures:
+        context = "" if seed is None else f" for seed {seed}"
         table = "\n".join(f"  {entry}" for entry in measured)
         raise AssertionError(
-            f"{len(failures)} quantities exceed the eager conditioning:\n{table}"
+            f"{len(failures)} quantities exceed the eager conditioning{context}:\n{table}"
         )
 
 
@@ -244,6 +212,7 @@ def grad_chain(
         requested) the second-order gradients, all cast to float64. Gradients
         the second order leaves untouched are reported as explicit zeros.
     """
+    assert outputs.shape == cotangent.shape
     create_graph = bool(second_cotangents)
     first = torch.autograd.grad(
         (outputs.double() * cotangent).sum(), leaves, create_graph=create_graph

@@ -320,6 +320,13 @@ struct Batch {
     if (frames == 1) {
       return;
     }
+    // The second frame presents the centers out of order and omits the
+    // first candidate of center zero. Output remains in center order.
+    const int last = 2 * kCenters - 1;
+    std::swap(neighbors.centers[kCenters], neighbors.centers[last]);
+    std::swap(neighbors.rows[kCenters], neighbors.rows[last]);
+    ++neighbors.rows[last];
+    --neighbors.counts[last];
     neighbors.add_neighbor_flags();
     types[0] = -1;
     if (selection.mixed()) {
@@ -374,8 +381,12 @@ struct Batch {
           EXPECT_EQ(output.derivatives[k * 3 + d], 0.);
         }
       }
-      BatchedNeighborRows single;
       for (int frame = 0; frame < frames; ++frame) {
+        BatchedNeighborRows single;
+        if (frame == 1) {
+          ++single.rows[0];
+          --single.counts[0];
+        }
         output.check(cpu(single, frame, 1), frame);
       }
       return;

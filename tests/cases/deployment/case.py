@@ -26,8 +26,10 @@ from ..paths import (
     DEPLOYMENT_EXPECTED,
     DEPLOYMENT_INPUTS,
 )
+from .expected import (
+    inference_reference,
+)
 from .generators.gen_common import (
-    _inference_reference,
     export_yaml,
 )
 
@@ -125,7 +127,7 @@ class Case:
         self.results = []
         for frame in config["results"]:
             if "reference" in frame:
-                frame.update(_inference_reference()[self.key][frame["reference"]])
+                frame.update(inference_reference()[self.key][frame["reference"]])
             self.results.append(Result(frame))
         self.ntypes = config["ntypes"]
         self.rcut = config["rcut"]

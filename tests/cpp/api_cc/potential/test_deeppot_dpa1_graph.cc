@@ -191,7 +191,8 @@ TYPED_TEST(TestInferDpa1Graph, multi_rank_graph_input) {
   std::vector<TypeParam> extended, force, virial;
   this->dp.compute(energy, extended, virial, input.coord, input.types,
                    this->frame.box, input.nall - input.nloc, list, 0);
-  _fold_back(force, extended, input.mapping, input.nloc, input.nall, 3);
+  deepmd_test::fold_back(force, extended, input.mapping, input.nloc, input.nall,
+                         3);
   ExpectedRef file;
   file.load(kRefPath);
   universal::expect_reference(energy, force, virial,

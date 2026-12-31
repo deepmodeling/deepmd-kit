@@ -12,8 +12,6 @@ from deepmd.data.progress import (
     restore_training_data_progress,
 )
 
-from ...support.sampling import preserve_data_rng as preserve_data_rng
-
 pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 

@@ -13,11 +13,13 @@ from ...paths import (
     DEPLOYMENT_INPUTS,
     model_dir,
 )
-from .gen_common import (
+from ..expected import (
     atomic_reference,
     check_reference,
-    prepare_runtime,
     write_expected_ref,
+)
+from .gen_common import (
+    prepare_runtime,
 )
 
 

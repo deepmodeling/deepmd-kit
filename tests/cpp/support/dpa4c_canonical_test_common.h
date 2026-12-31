@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -315,6 +316,9 @@ class TestInferDpa4cCanonical : public ::testing::Test {
                     results.atom_virial, config.coord, config.atype,
                     config.box);
     }
+    const auto& sites = results.atom_energy;
+    EXPECT_NEAR(energy, std::accumulate(sites.begin(), sites.end(), 0.0),
+                kReferenceTolerance * largest(sites));
     return results;
   }
 
@@ -323,7 +327,7 @@ class TestInferDpa4cCanonical : public ::testing::Test {
     const auto expect_close = [&](const std::vector<double>& actual,
                                   const char* key) {
       const std::vector<double> expected = ref.get<double>(section, key);
-      EXPECT_LT(max_difference(actual, expected),
+      EXPECT_LE(max_difference(actual, expected),
                 kReferenceTolerance * largest(expected))
           << section << ": " << key;
     };
@@ -336,6 +340,10 @@ class TestInferDpa4cCanonical : public ::testing::Test {
     }
   }
 
+  static double tolerance(const std::vector<double>& expected) {
+    return Case::kReproducible ? 0.0 : kReferenceTolerance * largest(expected);
+  }
+
   /// Agreement of an evaluation with the host entry points over the outputs
   /// it was asked for: exact for an archive that reproduces its evaluations,
   /// and up to the rounding of the summation order otherwise. NaN, the value
@@ -343,12 +351,11 @@ class TestInferDpa4cCanonical : public ::testing::Test {
   static void expect_agreement(const Results& actual,
                                const Results& expected,
                                const std::string& what) {
-    const double tolerance = Case::kReproducible ? 0.0 : kReferenceTolerance;
     const auto expect_close = [&](const std::vector<double>& actual_values,
                                   const std::vector<double>& expected_values,
                                   const char* output) {
       EXPECT_LE(max_difference(actual_values, expected_values),
-                tolerance * largest(expected_values))
+                tolerance(expected_values))
           << what << ": " << output;
     };
     expect_close(actual.atom_energy, expected.atom_energy, "atom energy");
@@ -369,15 +376,15 @@ class TestInferDpa4cCanonical : public ::testing::Test {
                                  int width) {
       std::vector<double> folded;
       ASSERT_NO_FATAL_FAILURE(
-          _fold_back(folded, values, graph.owner, natoms, nodes(), width));
-      EXPECT_LT(max_difference(folded, expected),
+          fold_back(folded, values, graph.owner, natoms, nodes(), width));
+      EXPECT_LE(max_difference(folded, expected),
                 kReferenceTolerance * largest(expected));
     };
-    EXPECT_LT(max_difference(actual.atom_energy, host.atom_energy),
+    EXPECT_LE(max_difference(actual.atom_energy, host.atom_energy),
               kReferenceTolerance * largest(host.atom_energy));
     check_nodes(actual.force, host.force, 3);
     check_nodes(actual.atom_virial, host.atom_virial, 9);
-    EXPECT_LT(max_difference(actual.virial, host.virial),
+    EXPECT_LE(max_difference(actual.virial, host.virial),
               kReferenceTolerance * largest(host.virial));
     if constexpr (Case::kSpin) {
       check_nodes(actual.force_mag, host.force_mag, 3);
@@ -693,11 +700,13 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_replay_reads_the_inputs_in_place) {
     const Results expected = this->compute_host(this->dp, steps[step]);
     // Each change must alter the results, or a replay that read the inputs
     // of the capture would still match.
-    const double change =
-        std::max({max_difference(expected.atom_energy, previous.atom_energy),
-                  max_difference(expected.force, previous.force),
-                  max_difference(expected.force_mag, previous.force_mag)});
-    ASSERT_GT(change, 1e-6) << "step " << step;
+    const auto changed = [&](const auto& before, const auto& after) {
+      return max_difference(before, after) > this->tolerance(after);
+    };
+    ASSERT_TRUE(changed(previous.atom_energy, expected.atom_energy) ||
+                changed(previous.force, expected.force) ||
+                changed(previous.force_mag, expected.force_mag))
+        << "step " << step;
     ASSERT_NO_FATAL_FAILURE(this->rewrite_in_place(steps[step]));
     for (int call = 0; call < 2; ++call) {
       Results actual;
@@ -758,7 +767,7 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_charge_state_reaches_the_replay) {
   other.set_charge_spin(kOtherChargeSpin);
   const Results other_host = this->compute_host(other, this->system);
   ASSERT_GT(max_difference(other_host.atom_energy, this->host.atom_energy),
-            1e-6)
+            this->tolerance(other_host.atom_energy))
       << "the two charge states must differ, or a replay that kept the "
          "constants of the first state would still match";
   this->expect_reference(other_host, "other_state");

@@ -19,7 +19,6 @@ using deepmd_test::HostBuffer;
 using deepmd_test::opposite_frames;
 using deepmd_test::PeriodicEnvironment;
 using deepmd_test::read_output;
-using deepmd_test::repeat_vector;
 
 constexpr int kFrames = 2;
 using Gradient = decltype(&deepmd::prod_force_grad_r_cpu<double>);
@@ -99,9 +98,16 @@ void check(Basis basis, Kernel forward, Gradient backward) {
   const auto net =
       opposite_frames(decreasing_values(e.nloc * e.ndescrpt, 10., 0.01));
   const auto adjoint = opposite_frames(decreasing_values(e.nloc * 3, 10., 0.1));
-  const Buffer<double> input(net), upstream(adjoint),
-      derivatives(repeat_vector(e.env_deriv, kFrames));
-  const Buffer<int> indices(repeat_vector(e.nlist, kFrames));
+  // The last slot in the second frame connects its final atom to atom
+  // zero. Its only nonzero derivative acts along z.
+  auto values = e.env_deriv;
+  auto neighbors = e.nlist;
+  values.resize(kFrames * values.size());
+  neighbors.resize(kFrames * neighbors.size(), -1);
+  values.back() = 0.5;
+  neighbors.back() = 0;
+  const Buffer<double> input(net), upstream(adjoint), derivatives(values);
+  const Buffer<int> indices(neighbors);
   Buffer<double> output(kFrames * e.nall * 3), gradient(net.size());
   forward(output.data(), input.data(), derivatives.data(), indices.data(),
           e.nloc, e.nall, e.nnei, kFrames);
@@ -109,11 +115,15 @@ void check(Basis basis, Kernel forward, Gradient backward) {
            e.nloc, e.nnei, kFrames);
   const auto force = read_output(output, kFrames * e.nall * 3);
   const auto grad = read_output(gradient, net.size());
-  const auto& expected = basis == Basis::Angular ? kAngular : kRadial;
-  expect_components(force, opposite_frames(expected), 1e-5, 3);
-  expect_components(
-      grad, opposite_frames(gradient_reference(basis, kAngularGradient)), 1e-5,
-      e.ndescrpt);
+  auto expected = basis == Basis::Angular ? kAngular : kRadial;
+  expected.resize(force.size());
+  expected[3 * (e.nall + e.nloc) - 1] = -0.5 * net.back();
+  expected[3 * e.nall + 2] = 0.5 * net.back();
+  auto expected_grad = gradient_reference(basis, kAngularGradient);
+  expected_grad.resize(grad.size());
+  expected_grad.back() = 0.5 * (adjoint[3 * e.nloc + 2] - adjoint.back());
+  expect_components(force, expected, 1e-5, 3);
+  expect_components(grad, expected_grad, 1e-5, e.ndescrpt);
 
   // The adjoint receives local atoms. Contract each image with its owner's
   // gradient, including the second frame's independent sign change.

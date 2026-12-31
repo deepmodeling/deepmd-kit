@@ -8,6 +8,8 @@ reference file includes a six-atom periodic cell and isolated cluster for
 C++ and a larger cell for LAMMPS.
 """
 
+import copy
+
 import numpy as np
 
 from ...data import (
@@ -19,15 +21,52 @@ from ...models.dpa4 import (
 from ...paths import (
     model_dir,
 )
+from ...reference.zbl import (
+    ZBLReference,
+)
+from ..expected import (
+    energy_reference,
+    write_expected_ref,
+)
 from .gen_common import (
     archive_entries,
     model_record,
     prepare_runtime,
-    write_expected_ref,
 )
 
 ZBL_CONFIG = {**nio_model_config(), "bridging_method": "ZBL"}
 _JITTER_SEED = 20260725
+
+
+def gas_phase_energy(record: dict) -> float:
+    """Compare the gas-phase energy increment with an independent pair sum."""
+    from deepmd.dpmodel.model.base_model import (
+        BaseModel,
+    )
+    from deepmd.dpmodel.model.ener_model import (
+        EnergyModel,
+    )
+    from deepmd.dpmodel.model.native_spin_model import (
+        NativeSpinEnergyModel,
+    )
+
+    model = BaseModel.deserialize(copy.deepcopy(record["model"]))
+    learned = model.atomic_model.models[0]
+    inputs = (nio.ZBL_COORDS, nio.ATYPES[None])
+    if model.has_spin():
+        learned_only = NativeSpinEnergyModel(atomic_model_=learned, spin=model.spin)
+        inputs = (*inputs, nio.SPINS)
+    else:
+        learned_only = EnergyModel(atomic_model_=learned)
+    e_bridged = float(model.call(*inputs)["energy"].item())
+    e_learned = float(learned_only.call(*inputs)["energy"].item())
+    delta = e_bridged - e_learned
+    reference = ZBLReference(record["model_def_script"]["type_map"], truncation=1.1)
+    zbl_energy = reference.total(nio.ZBL_COORDS[0], nio.ATYPES)
+    assert abs(e_learned) > 1e-6, f"Weak learned energy {e_learned:.3e}"
+    assert abs(delta) > 1e-3, f"Weak ZBL energy increment {delta:.3e}"
+    np.testing.assert_allclose(delta, zbl_energy, rtol=1e-10, atol=1e-10)
+    return e_bridged
 
 
 def main() -> None:
@@ -59,16 +98,17 @@ def main() -> None:
             assert np.max(np.abs(f)) > 1e-3, (
                 "Expected a nonzero force for the close Ni-Ni pair."
             )
-            sections[name] = {
-                "expected_e": ae[0, :, 0],
-                "expected_f": f[0],
-                "expected_tot_v": v[0],
-                "expected_atom_v": av[0],
-            }
+            sections[name] = energy_reference(ae, f, v, av)
         # The larger LAMMPS cell keeps images outside the ghost cutoff.
         box = (np.eye(3) * 13.0).reshape(1, 9)
         e, f, _, ae, av = dp.eval(nio.ZBL_COORDS, box, nio.ATYPES, atomic=True)
         sections["lammps"] = {"e": e, "f": f, "ae": ae, "av": av}
+    np.testing.assert_allclose(
+        np.sum(sections["nopbc"]["expected_e"]),
+        gas_phase_energy(data),
+        rtol=1e-10,
+        atol=0.0,
+    )
     write_expected_ref(archive.with_suffix(".expected"), sections, __file__)
 
 

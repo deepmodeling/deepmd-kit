@@ -47,7 +47,6 @@ from deepmd.dpmodel.precision import (
 from ....cases.data.lmdb import (
     _create_lmdb,
     _create_lmdb_with_system_ids,
-    _create_mixed_nloc_lmdb,
     _make_frame,
 )
 
@@ -148,13 +147,10 @@ def _expected_mixed_nloc_batch(indices: list[int], nlocs: list[int]) -> dict:
     }
 
 
-@pytest.fixture(scope="module")
-def mixed(tmp_path_factory: pytest.TempPathFactory) -> str:
-    return _create_mixed_nloc_lmdb(str(tmp_path_factory.mktemp("batches") / "mixed"))
-
-
-def test_mixed_atom_counts(mixed: str) -> None:
-    with closing(LmdbDataReader(mixed, ["O", "H"], batch_size="auto")) as reader:
+def test_mixed_atom_counts(mixed_nloc_lmdb: str) -> None:
+    with closing(
+        LmdbDataReader(mixed_nloc_lmdb, ["O", "H"], batch_size="auto")
+    ) as reader:
         np.testing.assert_array_equal(reader.frame_nlocs, [6] * 4 + [9] * 4 + [12] * 2)
         assert set(reader.nloc_groups) == {6, 9, 12}
         for index, count, size in ((0, 6, 6), (4, 9, 4), (8, 12, 3)):
@@ -167,13 +163,15 @@ def test_mixed_atom_counts(mixed: str) -> None:
             assert reader.get_batch_size_for_nloc(count) == size
 
 
-def test_batches_preserve_draw_order_and_pad_only_atoms(mixed: str) -> None:
+def test_batches_preserve_draw_order_and_pad_only_atoms(mixed_nloc_lmdb: str) -> None:
     """Compare the assembled batch with the stored arrays in draw order."""
     for rule, indices, nlocs in (
         (2, [3, 1], [6, 6]),
         ("mix:36", [4, 0, 8], [9, 6, 12]),
     ):
-        with closing(LmdbDataReader(mixed, ["O", "H"], batch_size=rule)) as reader:
+        with closing(
+            LmdbDataReader(mixed_nloc_lmdb, ["O", "H"], batch_size=rule)
+        ) as reader:
             reader.add_data_requirements(
                 [
                     DataRequirementItem("energy", 1, high_prec=True),

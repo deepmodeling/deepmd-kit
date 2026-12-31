@@ -7,9 +7,11 @@ from ...paths import (
     DEPLOYMENT_INPUTS,
     model_dir,
 )
+from ..expected import (
+    write_expected_ref,
+)
 from .gen_common import (
     prepare_runtime,
-    write_expected_ref,
 )
 
 

@@ -236,6 +236,31 @@ class TestPairTab : public ::testing::Test {
   }
 };
 
+TEST(PairTable, ordered_radial_slots_and_cutoff) {
+  // One angular 1->0 slot and a radial 0->1 slot see different linear
+  // potentials, 4r and 2r. Each endpoint receives half of the pair virial.
+  const double info[] = {0., 1., 1., 2.};
+  const double table[] = {0., 0., 0., 0., 0., 0., 2., 0.,
+                          0., 0., 4., 0., 0., 0., 0., 0.};
+  const double scale[] = {1., 2.};
+  const int types[] = {0, 1}, counts[] = {2, 2, 1, 1},
+            neighbors[] = {-1, 1, 0, -1};
+  for (double r : {0.5, 1.}) {
+    const double rij[] = {0., 0., 0., r, 0., 0., -r, 0., 0., 0., 0., 0.};
+    std::vector<double> energy(2), force(6), virial(18);
+    deepmd::pair_tab_cpu(energy.data(), force.data(), virial.data(), info,
+                         table, rij, scale, types, neighbors, counts, {1, 0},
+                         {0, 1});
+    const double active = r < 1. ? 1. : 0.;
+    EXPECT_EQ(energy, (std::vector<double>{active * r, active * 2 * r}));
+    EXPECT_EQ(force,
+              (std::vector<double>{5 * active, 0., 0., -5 * active, 0., 0.}));
+    std::vector<double> expected(18);
+    expected[0] = expected[9] = -2.5 * r * active;
+    EXPECT_EQ(virial, expected);
+  }
+}
+
 TEST(PairTable, physical_endpoints) {
   // The spline represents V(r) = r^2. A single directed pair counts half.
   const int types[] = {0, 0}, neighbor[] = {1}, atoms[] = {1, 2, 1};

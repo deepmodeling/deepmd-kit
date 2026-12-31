@@ -23,7 +23,6 @@ from deepmd.data.sources import (
 from ...cases.paths import (
     EXAMPLES,
 )
-from ..support.sampling import preserve_data_rng as preserve_data_rng
 
 pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 

@@ -69,9 +69,11 @@ TYPED_TEST(TestInferDeepPotA, cpu_lmp_nlist_atomic) {
   EXPECT_TRUE(std::any_of(force_.begin() + nloc * 3, force_.end(), nonzero));
   EXPECT_TRUE(
       std::any_of(atom_vir_.begin() + nloc * 9, atom_vir_.end(), nonzero));
-  _fold_back<VALUETYPE>(force, force_, mapping, nloc, nall, 3);
-  _fold_back<VALUETYPE>(atom_ener, atom_ener_, mapping, nloc, nall, 1);
-  _fold_back<VALUETYPE>(atom_vir, atom_vir_, mapping, nloc, nall, 9);
+  deepmd_test::fold_back<VALUETYPE>(force, force_, mapping, nloc, nall, 3);
+  deepmd_test::fold_back<VALUETYPE>(atom_ener, atom_ener_, mapping, nloc, nall,
+                                    1);
+  deepmd_test::fold_back<VALUETYPE>(atom_vir, atom_vir_, mapping, nloc, nall,
+                                    9);
 
   deepmd_test::universal::expect_atomic_reference(
       ener, force, virial, atom_ener, atom_vir, this->ref,
@@ -88,9 +90,9 @@ TYPED_TEST(TestInferDeepPotA, cpu_lmp_nlist_atomic) {
   ASSERT_EQ(force_.size(), nall * 3);
   ASSERT_EQ(atom_ener_.size(), nall);
   ASSERT_EQ(atom_vir_.size(), nall * 9);
-  _fold_back(force, force_, mapping, nloc, nall, 3);
-  _fold_back(atom_ener, atom_ener_, mapping, nloc, nall, 1);
-  _fold_back(atom_vir, atom_vir_, mapping, nloc, nall, 9);
+  deepmd_test::fold_back(force, force_, mapping, nloc, nall, 3);
+  deepmd_test::fold_back(atom_ener, atom_ener_, mapping, nloc, nall, 1);
+  deepmd_test::fold_back(atom_vir, atom_vir_, mapping, nloc, nall, 9);
   double live_energy;
   std::vector<VALUETYPE> live_virial;
   dp.compute(live_energy, force_, live_virial, atom_ener_, atom_vir_,
@@ -122,7 +124,7 @@ TYPED_TEST(TestInferDeepPotA, cpu_lmp_nlist_oversized) {
   dp.compute(ener, force_, virial, coord_cpy, atype_cpy, box, nall - nloc,
              inlist, 0);
   std::vector<VALUETYPE> force;
-  _fold_back<VALUETYPE>(force, force_, mapping, nloc, nall, 3);
+  deepmd_test::fold_back<VALUETYPE>(force, force_, mapping, nloc, nall, 3);
 
   deepmd_test::universal::expect_reference(ener, force, virial, this->ref,
                                            deepmd_test::epsilon<TypeParam>);
@@ -134,7 +136,7 @@ TYPED_TEST(TestInferDeepPotA, cpu_lmp_nlist_oversized) {
   inlist = rows.view();
   dp.compute(ener, force_, virial, coord_cpy, atype_cpy, box, nall - nloc,
              inlist, 0);
-  _fold_back(force, force_, mapping, nloc, nall, 3);
+  deepmd_test::fold_back(force, force_, mapping, nloc, nall, 3);
   const auto total_v = deepmd_test::total_virial(this->ref);
   bool differs = fabs(ener - deepmd_test::total_energy(this->ref)) > 1e-3;
   for (std::size_t i = 0; i < this->ref.force.size(); ++i) {

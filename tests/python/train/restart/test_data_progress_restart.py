@@ -82,7 +82,6 @@ from ....cases.training.restart import (
     _write_directory,
     _write_lmdb,
 )
-from ...support.sampling import preserve_data_rng as preserve_data_rng
 
 pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 

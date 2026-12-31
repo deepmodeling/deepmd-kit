@@ -7,9 +7,6 @@ from __future__ import (
     annotations,
 )
 
-from dataclasses import (
-    replace,
-)
 from types import (
     SimpleNamespace,
 )
@@ -42,7 +39,6 @@ from .conditioning import (
     DRAW_SEEDS,
     assert_conditioned,
     deviations,
-    median_deviations,
 )
 from .so2 import (
     _ValuePathCase,
@@ -141,13 +137,12 @@ def test_value_path_matches_eager_conditioning(
         pytest.skip("Requires Triton")
     if backend == "cuda" and not op_available():
         pytest.skip("the DPA4 CUDA training operators are unavailable")
-    if amp and parity and not torch.cuda.is_bf16_supported(including_emulation=False):
+    if amp and not torch.cuda.is_bf16_supported(including_emulation=False):
         pytest.skip("Native CUDA bfloat16 is required")
     working = torch.bfloat16 if amp else torch.float32
     # Dense endpoint reductions and shared-weight reductions use different
     # collision rates. All three evaluations see identical indices.
     n_node = 256 if two_source else 32 if parity else 512
-    runs = []
     for seed in DRAW_SEEDS:
         case = _ValuePathCase(
             *shape,
@@ -157,37 +152,33 @@ def test_value_path_matches_eager_conditioning(
             two_source=two_source,
             backend=backend,
         )
+        # Each path sees identical representable inputs and cotangents.
+        case.operands = tuple(value.to(working) for value in case.operands)
+        case.cotangent = case.cotangent.to(working)
+        case.second_cotangents = tuple(
+            (slot, value.to(working)) for slot, value in case.second_cotangents
+        )
         common = {"dtype": torch.float32, "amp": amp, "second": True}
-        runs.append(
+        fused = case.evaluate(fused=True, **common)
+        # Differentiate one bias per edge in the two reference calculations.
+        # Tying these leaves sums their gradients at both derivative orders.
+        case.operands = tuple(
+            value.expand(case.n_edge, -1) if name == "compete_b" else value
+            for name, value in zip(case.leaf_names, case.operands, strict=True)
+        )
+        assert_conditioned(
             deviations(
                 case.quantity_names(second=True),
                 case.evaluate(fused=False, dtype=torch.float64, amp=False, second=True),
                 case.evaluate(fused=False, **common),
-                case.evaluate(fused=True, **common),
-                # Fused and eager contractions accumulate products in
-                # different orders in the forward and both backward passes.
+                fused,
                 factor=4.0,
-                # The competition bias reduces all edge contributions to one
-                # scalar per focus. Cancellation makes this curvature more
-                # sensitive to rounding than the per-edge derivatives.
-                factor_overrides={"d2/d compete_b": 8.0},
+                sum_rows=("d/d compete_b", "d2/d compete_b"),
                 working_dtype=working,
                 project=case.restrict,
-            )
+            ),
+            seed=seed,
         )
-    measured = median_deviations(runs)
-    if amp and shape == NARROW_NORM:
-        # This two-entry bias gradient had a 1.871e-2 fused error on L20
-        # despite a 4.917e-4 eager error. Allow three bfloat16 eps as the
-        # normalized floor for this quantity, retaining the eager term.
-        floor = 3.0 * torch.finfo(working).eps
-        measured = [
-            replace(entry, bound=max(entry.bound, floor))
-            if entry.name == "d/d compete_b"
-            else entry
-            for entry in measured
-        ]
-    assert_conditioned(measured)
 
 
 @pytest.mark.parametrize(
@@ -329,7 +320,7 @@ def test_parity_stack_compiles_force_loss() -> None:
 
     expected = force_loss(*values)
     graph = make_fx(force_loss, tracing_mode="symbolic")(*values)
-    compiled = torch.compile(graph, backend="inductor", dynamic=True)
+    compiled = torch.compile(graph, backend="inductor", dynamic=True, fullgraph=True)
     with torch.no_grad():
         actual = compiled(*values)
     for observed, reference in zip(actual, expected, strict=True):

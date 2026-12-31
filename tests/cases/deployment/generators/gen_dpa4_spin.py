@@ -25,11 +25,13 @@ from ...models.dpa4 import (
 from ...paths import (
     model_dir,
 )
+from ..expected import (
+    write_expected_ref,
+)
 from .gen_common import (
     derive_pair_exclude_pt2,
     model_record,
     prepare_runtime,
-    write_expected_ref,
 )
 from .native_spin import (
     check_native_spin_metadata,
@@ -72,7 +74,7 @@ def main() -> None:
 
     # A descriptor mask could hide a missing exclusion during graph assembly.
     data = model_record(NATIVE_SPIN_CONFIG, jitter_seed=_JITTER_SEED)
-    descrpt_excl = data["model"]["descriptor"].get("exclude_types") or []
+    descrpt_excl = data["model"]["descriptor"]["config"]["exclude_types"]
     assert not descrpt_excl, f"Unexpected descriptor exclusions: {descrpt_excl!r}"
     print(f"Exporting to {base}")  # noqa: T201
     deserialize_to_file(str(base), data, do_atomic_virial=True, lower_kind="graph")

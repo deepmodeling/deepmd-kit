@@ -390,10 +390,6 @@ def test_compiled_mixed_hessian_step(
                 target, parameters, allow_unused=True, retain_graph=retain
             )
             assert any(grad is not None and grad.any() for grad in reference)
-            for p, grad, ref in zip(parameters, actual, reference, strict=True):
-                torch.testing.assert_close(
-                    grad if grad is not None else torch.zeros_like(p),
-                    ref if ref is not None else torch.zeros_like(p),
-                )
+            torch.testing.assert_close(actual, reference)
     finally:
         trainer.close()

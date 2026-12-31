@@ -22,7 +22,6 @@ from deepmd.data.batch import (
 from ....cases.data.columns import (
     write_system,
 )
-from ...support.sampling import preserve_data_rng as preserve_data_rng
 
 pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 

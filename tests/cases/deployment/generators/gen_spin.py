@@ -13,12 +13,14 @@ from ...paths import (
     DEPLOYMENT_INPUTS,
     model_dir,
 )
-from .gen_common import (
+from ..expected import (
     check_reference,
+    energy_reference,
+    write_expected_ref,
+)
+from .gen_common import (
     export_yaml,
     prepare_runtime,
-    spin_reference,
-    write_expected_ref,
 )
 
 
@@ -69,11 +71,18 @@ def _export_baseline() -> None:
                 atomic_energy=ae,
                 atomic_virial=av,
             )
-            sections[section] = spin_reference(ae, f, fm, v, av)
+            sections[section] = energy_reference(ae, f, v, av, fm)
     write_expected_ref(archive.with_suffix(".expected"), sections, __file__)
 
 
-TASKS = {"base": _export_baseline, "dpa3": _export_dpa3}
+def _export_deviation() -> None:
+    """Export the second member of the virtual-spin deviation pair."""
+    source = DEPLOYMENT_INPUTS / "deeppot_dpa_spin_md1.yaml"
+    target = model_dir(create=True) / source.with_suffix(".pt2").name
+    export_yaml(str(source), str(target))
+
+
+TASKS = {"base": _export_baseline, "deviation": _export_deviation, "dpa3": _export_dpa3}
 
 
 def main(task: str) -> None:

@@ -133,5 +133,8 @@ def test_graph_export_sort_compaction_large_axis(tmp_path: Path) -> None:
     )
     loaded = torch._inductor.aoti_load_package(package)
     for size in (17, 40_000):
-        values = torch.ones((size, 2))
+        # Repeated sort keys distinguish stable ordering. Inactive rows
+        # leave holes on both sides of the 16-bit indexing boundary.
+        row = torch.arange(size, dtype=torch.float32)
+        values = torch.stack(((row * 7) % 13, row % 11 - 2), dim=1)
         torch.testing.assert_close(loaded(values), module(values))

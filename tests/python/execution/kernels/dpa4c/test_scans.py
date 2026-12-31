@@ -26,12 +26,14 @@ from deepmd.execution.kernels.dpa4c.tables import (
     build_compression_artifacts,
 )
 
+from ...periodic import (
+    with_guards,
+)
 from ..process import (
     run_in_process,
 )
 from .canonical import (
     _check_canonical_against_reference,
-    _padded_storage,
 )
 from .support import (
     _CLAMP,
@@ -530,7 +532,7 @@ def test_bond_prefetch_leaves_every_output_unchanged(spin: bool) -> None:
             dpa4c_canonical_compress_energy_force(
                 descriptor, fitting, edges, atype, fitting.bias_atom_e[:, 0], moments
             )
-            for edges in (graph, _padded_storage(graph, prefetch_slots - storage))
+            for edges in (graph, with_guards(graph, prefetch_slots - storage))
         ]
         for index, (compact, padded) in enumerate(zip(*outputs, strict=True)):
             assert torch.equal(compact, padded), (node_count, index)

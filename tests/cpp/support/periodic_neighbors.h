@@ -45,9 +45,8 @@ template <typename T>
 struct PeriodicNeighbors {
   int nloc, nall;
   std::vector<T> coord;
-  std::vector<int> types, mapping, cells;
-  std::vector<std::vector<int>> neighbors, outer;
-  SimulationRegion<double> region;
+  std::vector<int> types, mapping;
+  std::vector<std::vector<int>> neighbors;
 
   explicit PeriodicNeighbors(double cutoff)
       : PeriodicNeighbors(
@@ -71,8 +70,9 @@ struct PeriodicNeighbors {
       return;
     }
     std::vector<double> cell(box.begin(), box.end()), extended;
+    SimulationRegion<double> region;
     region.reinitBox(cell.data());
-    std::vector<int> ghosts, begin(3), end(3);
+    std::vector<int> cells, ghosts, begin(3), end(3);
     copy_coord(extended, types, mapping, cells, ghosts,
                std::vector<double>(xyz.begin(), xyz.end()), species, cutoff,
                region);
@@ -81,6 +81,7 @@ struct PeriodicNeighbors {
       begin[d] = -ghosts[d];
       end[d] = cells[d] + ghosts[d];
     }
+    std::vector<std::vector<int>> outer;
     build_nlist(neighbors, outer, extended, nloc, cutoff, cutoff,
                 std::vector<int>(3), cells, begin, end, region, cells);
     coord.assign(extended.begin(), extended.end());

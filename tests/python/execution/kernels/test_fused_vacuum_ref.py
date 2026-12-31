@@ -146,3 +146,11 @@ def test_fused_route_yields_to_autograd_with_fparam(
         single = model(coords, types, fparam=row[None])
         for field in ("energy", "force"):
             torch.testing.assert_close(result[field][i], single[field][0])
+    # Both atoms are isolated, so each condition must subtract its own
+    # vacuum contribution and leave just the element bias.
+    isolated = coords.repeat(2, 1, 1)
+    isolated[:, 1, 0] = 2 * RCUT
+    result = model(isolated, types.repeat(2, 1), fparam=condition)
+    expected = result["atom_energy"].new_tensor(BIAS).expand(2, -1, -1)
+    torch.testing.assert_close(result["atom_energy"], expected, rtol=1e-6, atol=1e-6)
+    assert not result["force"].any()

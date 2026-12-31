@@ -9,15 +9,11 @@ from typing import (
     Any,
 )
 
-import numpy as np
 import pytest
 import torch
 
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
-)
-from deepmd.execution.geometry.communication import (
-    BorderPlan,
 )
 from deepmd.execution.kernels.dpa4c.reference import (
     from_graph,
@@ -29,13 +25,15 @@ from deepmd.execution.kernels.dpa4c.tables import (
 from .....cases.models.dpa4c import (
     activate_blocks,
 )
+from ...periodic import (
+    compact_graph,
+    periodic_images,
+    with_guards,
+)
 from .canonical import (
     _check_canonical_against_reference,
     _check_fused,
     _energy_derivatives,
-    _frame_graph,
-    _padded_storage,
-    _self_images,
     _to_cpu,
 )
 from .support import (
@@ -195,7 +193,7 @@ def test_block_scan_layout_preserves_every_output(
 
     monkeypatch.setenv("DP_NODE_TILE", "0")
     reference = run(graph)
-    padded = run(_padded_storage(graph, 9 * graph.source.shape[0]))
+    padded = run(with_guards(graph, 9 * graph.source.shape[0]))
     for index, (actual, expected) in enumerate(zip(padded, reference, strict=True)):
         assert torch.equal(actual, expected), ("guard slots", index)
     for tile in (16, 256, 600):
@@ -283,45 +281,6 @@ def _assert_outputs_close(
         _assert_close_at_scale(value.cpu().to(reference.dtype), reference, 2e-5, 2e-5)
 
 
-def _border_images(
-    points: np.ndarray, side: float, cut: float
-) -> tuple[np.ndarray, np.ndarray, list[list[int]], list[int]]:
-    """Emulate the border swaps of one process of a LAMMPS brick decomposition.
-
-    Every dimension takes two swaps, as in LAMMPS: the atoms within ``cut`` of
-    the lower face travel as images beyond the upper face, then those within
-    ``cut`` of the upper face as images below the lower face. Both swaps of a
-    dimension choose among the atoms present before its first swap, owned or
-    received in an earlier dimension. Returns the coordinates of every atom,
-    owned first, the owner of every atom, the swap table and the send list.
-    """
-    images = list(points)
-    owner = list(range(len(points)))
-    swaps = []
-    send = []
-    for dimension in range(3):
-        present = len(images)
-        for shift in (side, -side):
-            chosen = [
-                i
-                for i in range(present)
-                if (
-                    images[i][dimension] < cut
-                    if shift > 0
-                    else images[i][dimension] >= side - cut
-                )
-            ]
-            first = len(images)
-            for i in chosen:
-                image = images[i].copy()
-                image[dimension] += shift
-                images.append(image)
-                owner.append(owner[i])
-            swaps.append([0, 0, len(chosen), len(chosen), first])
-            send.extend(chosen)
-    return np.array(images), np.array(owner), swaps, send
-
-
 @_GPU
 @pytest.mark.parametrize(
     ("channels", "lmax", "radial_modes", "rcut", "spin_mode", "clamped", "swaps"),
@@ -363,21 +322,15 @@ def test_halo_rows_match_the_folded_frame(
     )
     local_type = torch.arange(owned, device="cuda") % 2
     cut = max(rcut)
-    if swaps == "self":
-        points, owner, plan = _self_images(local, side, cut)
-    else:
-        images, owner_array, table, send = _border_images(
-            local.cpu().numpy(), side, cut + 0.5
-        )
-        points = torch.as_tensor(images, device="cuda")
-        owner = torch.as_tensor(owner_array, device="cuda")
-        # A placeholder address names a communicator, which an operator
-        # library without MPI never reads.
-        plan = BorderPlan(
-            send_nodes=torch.tensor(send, dtype=torch.int32, device="cuda"),
-            swaps=torch.tensor(table, dtype=torch.int32),
-            communicator=torch.full((1,), int(crossing), dtype=torch.int64),
-        )
+    # LAMMPS exchanges candidates out to the cutoff plus its 0.5 Å skin.
+    points, owner, plan = periodic_images(
+        local,
+        side,
+        cut if swaps == "self" else cut + 0.5,
+        swaps.removesuffix("-crossing"),
+    )
+    if crossing:
+        plan.communicator.fill_(1)
     assert points.shape[0] > owned
     moment = halo_moment = None
     if spin_mode is not None:
@@ -389,7 +342,7 @@ def test_halo_rows_match_the_folded_frame(
             monkeypatch,
             descriptor,
             fitting,
-            _frame_graph(points, owned, cut, owner),
+            compact_graph(points, owned, cut, owner),
             local_type,
             fitting.bias_atom_e[:, 0],
             moment,
@@ -399,7 +352,7 @@ def test_halo_rows_match_the_folded_frame(
         monkeypatch,
         descriptor,
         fitting,
-        _frame_graph(points, owned, cut),
+        compact_graph(points, owned, cut),
         local_type[owner],
         fitting.bias_atom_e[:, 0],
         halo_moment,

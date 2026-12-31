@@ -145,11 +145,11 @@ class TestInferDeepPotDpa4cLongRangeDevice : public ::testing::Test {
     Results results;
     results.atom_energy = host_vector(out.atom_energy);
     results.virial = host_vector(out.virial);
-    _fold_back(results.force, host_vector(out.force), graph.owner, nloc,
-               graph.nodes(), 3);
+    deepmd_test::fold_back(results.force, host_vector(out.force), graph.owner,
+                           nloc, graph.nodes(), 3);
     if (source_csr) {
-      _fold_back(results.atom_virial, host_vector(out.atom_virial), graph.owner,
-                 nloc, graph.nodes(), 9);
+      deepmd_test::fold_back(results.atom_virial, host_vector(out.atom_virial),
+                             graph.owner, nloc, graph.nodes(), 9);
     }
     return results;
   }

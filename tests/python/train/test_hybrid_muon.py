@@ -148,6 +148,37 @@ def cuda_replays(
     return replays
 
 
+def test_fused_matrix_updates_match_strided_gradients(
+    cuda_replays: list[torch.cuda.CUDAGraph],
+) -> None:
+    """Square and rectangular updates match independent momentum and scaling."""
+    shapes = ((4, 4), (2, 3, 4), (4, 3), (4,), (4,))
+    params = [
+        torch.nn.Parameter(torch.full(shape, 0.1 * (i + 1), device="cuda"))
+        for i, shape in enumerate(shapes)
+    ]
+    control = deepcopy(params)
+    fused = HybridMuonOptimizer(params, lr=_LR, weight_decay=_DECAY)
+    reference = HybridMuonOptimizer(control, lr=_LR, weight_decay=_DECAY)
+    roles = ("muon", "muon", "muon", "adam", "adamw")
+    fused.bind_parameters(params, roles)
+    reference.bind_parameters(control, roles)
+    generator = torch.Generator(device="cuda").manual_seed(192)
+    for _ in range(4):
+        for p, q in zip(params, control, strict=True):
+            g = torch.randn(p.shape, device="cuda", generator=generator)
+            p.grad = g
+            # Non-contiguous matrix views select the tensor implementation.
+            q.grad = g.mT.contiguous().mT if g.ndim > 1 else g
+        fused.step()
+        reference.step()
+        assert fused._kernels._cuda is not None and reference._kernels._cuda is None
+        torch.testing.assert_close(params, control)
+        for p, q in zip(params, control, strict=True):
+            torch.testing.assert_close(fused.state[p], reference.state[q])
+    assert cuda_replays
+
+
 def test_cuda_graph_delayed_adam_restart_and_hot_skip(
     cuda_replays: list[torch.cuda.CUDAGraph],
 ) -> None:
