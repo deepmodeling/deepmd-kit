@@ -234,6 +234,12 @@ class TrainingTask:
     conditions: tuple[DataRequirementItem, ...] = field(init=False, default=())
     check_preset: Callable[[np.ndarray], None] | None = field(init=False, default=None)
 
+    def validate_batch(self, batch: dict[str, Any]) -> None:
+        """Check the host data against this task before any device transfer."""
+        if self.check_preset is not None:
+            self.check_preset(batch["atype"])
+        self.loss.validate_batch(batch)
+
     @property
     def may_have_unused_parameters(self) -> bool:
         """Whether the objective can leave trainable model parameters unused."""

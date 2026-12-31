@@ -5,34 +5,14 @@ from typing import (
     Self,
 )
 
-import array_api_compat
-
-from deepmd.data.fields import (
-    DataRequirementItem,
-)
-from deepmd.dpmodel.array_api import (
-    Array,
-)
-from deepmd.evaluation.inputs import (
-    MAGNETIC_FORCE_LABEL,
-)
 from deepmd.evaluation.metrics import (
     SPIN_FULL_VALIDATION_PROFILE,
 )
-from deepmd.evaluation.reduction import (
-    Diagnostic,
-    label_frames,
-)
 from deepmd.train.loss.base import (
     Loss,
-    prefactor,
 )
 from deepmd.train.loss.ener import (
     EnergyLoss,
-)
-from deepmd.train.loss.reduction import (
-    label_atoms,
-    mask_rows,
 )
 
 
@@ -157,43 +137,3 @@ class EnergySpinLoss(EnergyLoss):
             symm_virial=symm_virial,
             _magnetic_weights=magnetic_weights,
         )
-        self._fm = magnetic_weights
-        self.has_fm = any(magnetic_weights)
-
-    def _additional_loss(
-        self,
-        ratio: float,
-        natoms: int,
-        model: dict[str, Array],
-        labels: dict[str, Array],
-        frame_id: Array | None,
-        metrics: dict[str, Array],
-        mae: bool,
-    ) -> Array | None:
-        """Supervise magnetic sites independently of atomic-energy exclusions."""
-        if not self.has_fm:
-            return None
-        xp = array_api_compat.array_namespace(model["force_mag"])
-        frames = label_frames(labels, "force_mag")
-        nodes = label_atoms(frames, model["mask_mag"], natoms, frame_id)
-        diff = xp.reshape(labels["force_mag"], (-1, 3)) - xp.reshape(
-            model["force_mag"], (-1, 3)
-        )
-        return prefactor(*self._fm, ratio) * self._atomic_loss(
-            mask_rows(diff, nodes), nodes, frames, "fm", metrics, mae
-        )
-
-    def _force_metrics(self, prefix: str) -> dict[str, Diagnostic]:
-        """Magnetic and real forces have independent labels and site selections."""
-        metrics = super()._force_metrics(prefix)
-        if self.has_fm:
-            metrics[f"{prefix}_fm"] = Diagnostic("magnetic", ("force_mag",))
-        return metrics
-
-    @property
-    def label_requirement(self) -> list[DataRequirementItem]:
-        """Return data label requirements needed for this loss calculation."""
-        requirements = super().label_requirement
-        if self.has_fm:
-            requirements.append(MAGNETIC_FORCE_LABEL)
-        return requirements

@@ -101,11 +101,11 @@ class BatchPrefetch:
         model: torch.nn.Module,
         *,
         distributed: bool = False,
-        check_preset: Callable[[np.ndarray], None] | None = None,
+        validate_batch: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.data = data
         self.model = model
-        self._check_preset = check_preset
+        self._validate_batch = validate_batch
         # Neighbor search must read buffers broadcast by DDP on the
         # consumer stream. Host decoding and transfers can still overlap.
         self._stage_geometry = not distributed or not reads_broadcast_buffers(model)
@@ -161,8 +161,8 @@ class BatchPrefetch:
         if raw is None:
             return None
         normalized = normalize_batch(raw)
-        if self._check_preset is not None:
-            self._check_preset(normalized["atype"])
+        if self._validate_batch is not None:
+            self._validate_batch(normalized)
         try:
             with torch.cuda.device(env.DEVICE), torch.cuda.stream(self._stream):
                 batch = to_device(normalized, asynchronous=True)

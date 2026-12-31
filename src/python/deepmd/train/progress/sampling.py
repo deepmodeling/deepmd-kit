@@ -186,15 +186,40 @@ def restore_model_rng(
     ranks = progress["ranks"]
     if not any("model_rng" in record for record in ranks):
         return
-    # All ranks inspect the complete record before changing a generator.
-    # A missing rank cannot silently continue from its setup-time stream.
-    for index, record in enumerate(ranks):
-        saved = record.get("model_rng")
-        if not isinstance(saved, dict) or not isinstance(
-            saved.get("cpu"), torch.Tensor
-        ):
+    # Require the same streams on every rank. A CPU-only checkpoint has
+    # no CUDA stream, even when the target run uses a GPU.
+    states = [record.get("model_rng") for record in ranks]
+    for index, state in enumerate(states):
+        if not isinstance(state, Mapping):
             raise ValueError(f"Missing model RNG state for rank {index}.")
-    state = ranks[rank]["model_rng"]
+    streams = ["cpu"]
+    if any("cuda" in state for state in states):
+        streams.append("cuda")
+    for stream in streams:
+        # Validate all streams against independent generators. A failed
+        # restart must leave the process-wide generators untouched.
+        generator = None
+        if stream == "cpu" or device.type == "cuda":
+            generator = torch.Generator(device="cpu" if stream == "cpu" else device)
+        for index, state in enumerate(states):
+            value = state.get(stream)
+            if (
+                not isinstance(value, torch.Tensor)
+                or value.dtype != torch.uint8
+                or value.ndim != 1
+                or value.numel() == 0
+                or not value.is_contiguous()
+                or value.device.type != "cpu"
+            ):
+                raise ValueError(f"Invalid {stream} model RNG state for rank {index}.")
+            if generator is not None:
+                try:
+                    generator.set_state(value)
+                except RuntimeError as exc:
+                    raise ValueError(
+                        f"Invalid {stream} model RNG state for rank {index}."
+                    ) from exc
+    state = states[rank]
     torch.set_rng_state(state["cpu"])
     if device.type == "cuda" and "cuda" in state:
         torch.cuda.set_rng_state(state["cuda"], device)

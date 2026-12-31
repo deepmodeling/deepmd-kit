@@ -123,6 +123,20 @@ def test_exponential_decay_period(decay_rate: float | None) -> None:
     )
 
 
+@pytest.mark.parametrize("ratio, steps", [(0.289, 28), (0.29, 29), (0.291, 29)])
+def test_decimal_phase_boundaries(ratio: float, steps: int) -> None:
+    schedule = LearningRateWSD(
+        start_lr=1e-3,
+        stop_lr=1e-5,
+        num_steps=100,
+        warmup_ratio=ratio,
+        decay_phase_ratio=ratio,
+    )
+    assert schedule.warmup_steps == schedule.decay_phase_steps == steps
+    assert schedule.value(steps - 1) < schedule.value(steps)
+    assert schedule.value(100 - steps) > schedule.value(101 - steps)
+
+
 def test_wsd_decay_is_limited_to_steps_after_warmup() -> None:
     schedule = LearningRateWSD(
         start_lr=1e-3,

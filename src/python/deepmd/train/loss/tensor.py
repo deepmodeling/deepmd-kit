@@ -40,6 +40,7 @@ from deepmd.train.loss.reduction import (
     label_atoms,
     mask_rows,
     observed_mean,
+    work_precision,
 )
 
 
@@ -79,15 +80,22 @@ class _TensorLoss(Loss):
         check_schedule(starter_learning_rate, ((t.start, t.limit) for t in self.terms))
         self.required_outputs = frozenset(term.prediction for term in self.terms)
         self._labels = {}
-        self._metrics = {"rmse": Diagnostic("objective")}
+        self.weighted = enable_atomic_weight and any(t.atomic for t in self.terms)
+        schedule = tuple((t.metric, t.start, t.limit) for t in self.terms)
+        self._metrics = {
+            "rmse": Diagnostic(
+                "objective", convention=(starter_learning_rate, schedule)
+            )
+        }
         for term in self.terms:
             # A spectrum and its cumulative distribution share one label.
             self._labels[term.key] = DataRequirementItem(
                 term.label, width, atomic=term.atomic
             )
             unit = "atom" if term.atomic else "populated"
-            self._metrics[term.metric] = Diagnostic(unit, (term.key,))
-        self.weighted = enable_atomic_weight and any(t.atomic for t in self.terms)
+            self._metrics[term.metric] = Diagnostic(
+                unit, (term.key,), term.atomic and self.weighted
+            )
         if self.weighted:
             self._labels["atom_weight"] = DataRequirementItem(
                 "atomic_weight", 1, atomic=True, default=1.0, source_policy="default"
@@ -122,11 +130,9 @@ class _TensorLoss(Loss):
             frames = label_frames(label_dict, term.key)
             prediction = xp.reshape(model_dict[term.prediction], (-1, self.width))
             target = xp.reshape(label_dict[term.key], prediction.shape)
+            diff = work_precision(prediction) - work_precision(target)
             if term.cumulative:
-                prediction = xp.cumulative_sum(prediction, axis=-1)
-                target = xp.cumulative_sum(target, axis=-1)
-
-            diff = prediction - target
+                diff = xp.cumulative_sum(diff, axis=-1)
             if term.atomic:
                 nodes = label_atoms(frames, model_dict.get("mask"), natoms)
                 diff = mask_rows(diff, nodes)
@@ -136,9 +142,6 @@ class _TensorLoss(Loss):
                 mse = observed_mean(xp.square(diff), nodes)
                 rmse = xp.sqrt(mse)
             else:
-                # Accumulate counts and squares in at least single precision.
-                if xp.finfo(diff.dtype).bits < 32:
-                    diff = xp.astype(diff, xp.float32)
                 counts = frame_atom_counts(model_dict, diff.dtype)
                 valid = frames if counts is None else (counts > 0) & frames
                 diff = mask_rows(diff, valid)

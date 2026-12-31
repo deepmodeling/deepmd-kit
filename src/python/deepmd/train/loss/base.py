@@ -50,7 +50,7 @@ def check_schedule(
 
 def prefactor(start: float, limit: float, ratio: float) -> float:
     """Interpolate along the learning-rate schedule without scaling fixed weights."""
-    return start if start == limit else limit + (start - limit) * ratio
+    return start if start == limit else start * ratio + limit * (1.0 - ratio)
 
 
 class Loss(ABC, PluginRegistry, registry="loss"):
@@ -106,6 +106,9 @@ class Loss(ABC, PluginRegistry, registry="loss"):
     @abstractmethod
     def label_requirement(self) -> list[DataRequirementItem]:
         """Return data label requirements needed for this loss calculation."""
+
+    def validate_batch(self, batch: dict[str, Any]) -> None:
+        """Check objective-specific constraints on the normalized host batch."""
 
     def frame_transform(
         self, type_map: list[str], stream: str = "default", *, validation: bool = False

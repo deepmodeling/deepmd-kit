@@ -6,6 +6,8 @@ Set {ref}`training.validation_data.systems <training/validation_data/systems>` t
 
 With [sharding stages 2 and 3](parallel-training.md#shard-training-state), training skips sampled validation. Otherwise, `lcurve.out` adds `_val` columns beside the training errors at each reporting step. Set `training.disp_freq` to the interval in steps. The first step is also reported. {ref}`numb_btch <training/validation_data/numb_btch>` selects how many batches to draw across the validation data. Sampled errors can fluctuate because the frames change.
 
+Each sampled validation error uses the frames or atoms carrying its labels. The combined `rmse_val` weights each batch objective by the number of supervised atoms before taking the square root. Regrouping the same frames can change this value when the terms have different label coverage.
+
 The training columns in `lcurve.out` report successful updates on rank 0. With independent [task sampling](multi-task-training.md), a task can show `nan` here even if it contributes gradients on another rank. A missing reference label can also produce `nan`. Investigate nonfinite losses on labeled training batches separately.
 
 With `training.disp_avg` enabled, each training column averages the available step metrics in the display interval. A batch with magnetic force labels but no magnetic sites contributes a zero magnetic force term. Validation counts only the observed magnetic force components on active sites.

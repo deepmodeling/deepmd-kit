@@ -44,6 +44,9 @@ from deepmd.data.progress import (
     collect_training_data_progress,
     restore_training_data_progress,
 )
+from deepmd.execution.neighbor.contact_clamp import (
+    ContactClamp,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -54,6 +57,7 @@ from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
 from deepmd.train.progress.sampling import (
+    restore_model_rng,
     validate_task_rng_checkpoint,
 )
 from deepmd.train.run import (
@@ -570,7 +574,9 @@ def test_changed_world_size_preserves_optimizer_without_progress(
     expected_lr = without_progress.scheduler.get_last_lr()
     expected = _record_training(without_progress)
     dp_random.seed(9876)
-    changed = _resume(config, changed_path)
+    source = TrainingSource.load(restart_model=str(changed_path))
+    initial_slots = deepcopy(source.progress.optimizer["state"])
+    changed = get_trainer(*resolve_training(deepcopy(config), source))
     assert "world size changed from 2 to 1" in caplog.text
     assert "Rank-local cursors cannot be remapped" in caplog.text
     assert changed.start_step == 3
@@ -582,12 +588,33 @@ def test_changed_world_size_preserves_optimizer_without_progress(
         if torch.is_tensor(value):
             torch.testing.assert_close(value, changed._unwrapped.state_dict()[key])
     _assert_records_equal(expected, _record_training(changed))
+    torch.testing.assert_close(
+        source.progress.optimizer["state"], initial_slots, atol=0, rtol=0
+    )
     for key, value in without_progress._unwrapped.state_dict().items():
         if torch.is_tensor(value):
             torch.testing.assert_close(value, changed._unwrapped.state_dict()[key])
 
 
-def test_ddp_warmup_preserves_training_progress(tmp_path, monkeypatch) -> None:
+def test_partial_rng_state_cannot_advance_any_rank() -> None:
+    saved = torch.Generator().manual_seed(82).get_state()
+    progress = {
+        "world_size": 2,
+        "ranks": [
+            {"model_rng": {"cpu": saved, "cuda": torch.zeros(16, dtype=torch.uint8)}},
+            {"model_rng": {"cpu": saved}},
+        ],
+    }
+    before = torch.get_rng_state()
+    for rank in (0, 1):
+        with pytest.raises(ValueError, match="cuda model RNG state for rank 1"):
+            restore_model_rng(progress, torch.device("cpu"), rank=rank, world_size=2)
+        assert torch.equal(before, torch.get_rng_state())
+
+
+def test_ddp_warmup_preserves_training_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Exercise the warmup body on CPU without invoking a compiler or NCCL."""
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "data"
@@ -595,8 +622,21 @@ def test_ddp_warmup_preserves_training_progress(tmp_path, monkeypatch) -> None:
     trainer = get_trainer(_config(path, mode="directory"))
     before = collect_training_data_progress(training_readers(trainer.tasks))
 
+    clamp = ContactClamp(["O"], support=1)
+    trainer._contact_clamps = [clamp]
+    contacts, edges = clamp.contacts.clone(), clamp.edges.clone()
+    rng = torch.get_rng_state()
+    observed = []
+
+    def observe(module: torch.nn.Module, inputs: tuple) -> None:
+        torch.rand(1)
+        clamp.adopt(torch.full_like(contacts, 0.1))
+        observed.append(clamp.edges.clone())
+
+    trainer.wrapper.register_forward_pre_hook(observe)
+
     class DDPWrapper:
-        def __init__(self, module):
+        def __init__(self, module: torch.nn.Module) -> None:
             self.module = module
 
     trainer.wrapper = DDPWrapper(trainer.wrapper)
@@ -608,11 +648,18 @@ def test_ddp_warmup_preserves_training_progress(tmp_path, monkeypatch) -> None:
         patch.object(dist, "get_world_size", return_value=2),
         patch.object(dist.distributed_c10d, "_get_default_store") as store,
     ):
-        store.return_value.add.return_value = 2
+        store.return_value.multi_get.return_value = [b"ready", b"ready"]
         trainer._precompile_outside_collectives()
-    assert [call.kwargs["task_key"] for call in get_data.call_args_list] == list(
-        trainer.tasks
-    )
+        assert [call.kwargs["task_key"] for call in get_data.call_args_list] == list(
+            trainer.tasks
+        )
+        store.return_value.multi_get.return_value = [b"ready", b"failed"]
+        with pytest.raises(RuntimeError, match="failed on ranks"):
+            trainer._precompile_outside_collectives()
+    assert observed and not torch.equal(observed[0], edges)
+    torch.testing.assert_close(clamp.contacts, contacts)
+    torch.testing.assert_close(clamp.edges, edges)
+    assert torch.equal(torch.get_rng_state(), rng)
     assert collect_training_data_progress(training_readers(trainer.tasks)) == before
     trainer.close()
 

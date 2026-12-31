@@ -20,6 +20,9 @@ from torch.utils._pytree import (
 from .hybrid_muon import (
     HybridMuonOptimizer,
 )
+from .optimizer_state import (
+    load_local_state,
+)
 
 if TYPE_CHECKING:
     from torch.distributed.optim import (
@@ -118,7 +121,8 @@ def load_optimizer_state(
         for live, saved in zip(local.param_groups, groups, strict=True)
     ]
     state = checkpoint["state"]
-    local.load_state_dict(
+    load_local_state(
+        local,
         {
             "param_groups": local_groups,
             "state": {
@@ -127,7 +131,7 @@ def load_optimizer_state(
                 for i in group["params"]
                 if i in state
             },
-        }
+        },
     )
     for exposed, restored in zip(
         optimizer.param_groups, local.param_groups, strict=True

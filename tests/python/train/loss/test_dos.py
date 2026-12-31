@@ -11,6 +11,19 @@ from deepmd.train.loss import (
 )
 
 
+def test_equal_spectra_have_no_cumulative_gradient() -> None:
+    loss = DOSLoss(1.0, 3, start_pref_cdf=1.0, limit_pref_cdf=1.0)
+    for dtype, magnitude in ((torch.float16, 4e4), (torch.float32, 1e8)):
+        spectrum = torch.tensor(
+            [[magnitude, 1, -magnitude]], dtype=dtype, device=DEVICE, requires_grad=True
+        )
+        labels = {"dos": spectrum.detach().double(), "find_dos": True}
+        value, _ = loss(1.0, 1, {"dos": spectrum}, labels)
+        value.backward()
+        assert value.item() == 0
+        assert torch.count_nonzero(spectrum.grad) == 0
+
+
 def test_cumulative_spectra_follow_bin_order() -> None:
     """Use different frame and atomic selections and interpolate all four weights."""
     loss = DOSLoss(

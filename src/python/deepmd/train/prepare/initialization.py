@@ -101,7 +101,7 @@ from deepmd.train.update.distributed import (
     broadcast_model_stat,
 )
 from deepmd.train.update.gradient import (
-    separate_gradient_storage,
+    register_gradient_clone_hooks,
 )
 
 if TYPE_CHECKING:
@@ -487,7 +487,7 @@ def bind_parameters(
     if wrapper.multi_task:
         # A shared weight and its task increment receive slices of the same
         # backward buffer, but the optimizer updates their gradients separately.
-        separate_gradient_storage(
+        register_gradient_clone_hooks(
             parameter
             for task in wrapper.tasks.values()
             for parameter in branch_local_parameters(task.model)

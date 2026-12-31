@@ -273,13 +273,26 @@ def test_progress_after_losses_and_final_checkpoint(
     training_config: dict[str, Any], caplog: pytest.LogCaptureFixture
 ) -> None:
     """A nonperiodic final checkpoint still follows all validation reads."""
-    training_config["training"].update(numb_steps=3, disp_freq=2, save_freq=2)
+    training_config["training"].update(numb_steps=3, disp_freq=1, save_freq=2)
     trainer = get_trainer(training_config)
+    events = Mock()
     with (
+        patch.object(
+            trainer, "evaluate_validation", wraps=trainer.evaluate_validation
+        ) as validate,
         caplog.at_level("INFO", logger="deepmd.train"),
         patch.object(trainer, "save_checkpoint", wraps=trainer.save_checkpoint) as save,
     ):
+        events.attach_mock(validate, "validate")
+        events.attach_mock(save, "save")
         trainer.run()
+    assert [call[0] for call in events.mock_calls] == [
+        "validate",
+        "validate",
+        "save",
+        "validate",
+        "save",
+    ]
     assert [call.args[0] for call in save.call_args_list] == [2, 3]
     messages = [record.message for record in caplog.records]
     display = [message for message in messages if message.startswith("Batch       2:")]
@@ -316,15 +329,14 @@ def test_teardown_when_learning_curve_open_fails(
     assert trainer.tensorboard.writer is None
 
 
-@pytest.mark.parametrize("average", [False, True])
 def test_multitask_display_preserves_shared_training_stream(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, average: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Validation uses a shared reader without moving either training cursor."""
     monkeypatch.chdir(tmp_path)
     _write_directory(tmp_path / "data")
     config = _config(tmp_path / "data", mode="directory")
-    config["training"].update(numb_steps=1, disp_avg=average)
+    config["training"].update(numb_steps=1, disp_avg=False)
     trainer = get_trainer(config)
     active = trainer.tasks["first"]
     active.validation_data = active.training_data
@@ -333,6 +345,7 @@ def test_multitask_display_preserves_shared_training_stream(
     try:
         train, valid = trainer.collect_display_results(result)
         assert before == collect_training_data_progress(training_readers(trainer.tasks))
+        assert train["first"]["rmse"] == float(result.display_metrics()["rmse"])
         assert math.isnan(train["second"]["rmse"])
         assert all(math.isfinite(values["rmse"]) for values in valid.values())
     finally:

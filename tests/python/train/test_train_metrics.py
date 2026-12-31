@@ -2,6 +2,9 @@
 """Tests for backend-independent training metric windows."""
 
 import math
+from itertools import (
+    pairwise,
+)
 
 import numpy as np
 import pytest
@@ -57,11 +60,16 @@ def test_resume_display_preserves_comparable_tasks() -> None:
     """A relative force residual cannot continue a window measured in eV/Å."""
     physical = EnergyLoss(1.0).training_metrics
     relative = EnergyLoss(1.0, relative_f=0.5).training_metrics
-    previous = TrainingMetricAccumulator({"a": physical, "b": physical})
+    component = EnergyLoss(1.0, loss_func="mae").training_metrics
+    norm = EnergyLoss(1.0, loss_func="mae", f_use_norm=True).training_metrics
+    previous = TrainingMetricAccumulator({"a": physical, "b": physical, "c": component})
     for task in ("a", "b"):
         previous.add(task, {"rmse_f": 2.0})
-    current = TrainingMetricAccumulator({"a": relative, "b": physical})
+    previous.add("c", {"mae_f": 7 / 3})
+    current = TrainingMetricAccumulator({"a": relative, "b": physical, "c": norm})
     current.load_state_dict(previous.state_dict(), device="cpu")
+    current.add("c", {"mae_f": 5.0})
+    assert current.result("c")["mae_f"] == (5.0, 1.0)
     assert current.count("a") == 0
     assert current.result("b")["rmse_f"] == (2.0, 1.0)
 
@@ -91,6 +99,8 @@ def test_unknown_metric_does_not_partially_update_the_window() -> None:
     with pytest.raises(ValueError, match=r"Undeclared display metrics.*mae"):
         accumulator.add("task", {"rmse": 1.0, "mae": 2.0})
     assert accumulator.count("task") == 0
+    accumulator.add("task", {"rmse": 3.0})
+    assert accumulator.result("task") == {"rmse": (3.0, 1.0)}
 
 
 def test_interval_average_counts_labeled_steps_per_metric() -> None:
@@ -184,8 +194,14 @@ def test_validation_weights_physical_atoms_and_valid_frames(metric: str) -> None
     }
 
 
-def test_validation_objective_counts_the_union_of_labeled_frames() -> None:
-    """A frame having two labels counts once and a missing batch counts zero."""
+@pytest.mark.parametrize(
+    "edges, objective",
+    [((0, 2, 3, 4), 20 / 3), ((0, 4), 12), ((0, 1, 2, 3, 4), 16 / 3)],
+)
+def test_validation_objective_counts_the_union_of_labeled_frames(
+    edges: tuple[int, ...], objective: float
+) -> None:
+    """The combined objective pools batch means. Each physical metric pools labels."""
     loss = EnergyLoss(
         1.0,
         start_pref_e=1.0,
@@ -201,7 +217,8 @@ def test_validation_objective_counts_the_union_of_labeled_frames() -> None:
         "force": np.array([1, 1, 0, 0]),
         "hessian": np.array([0, 0, 1, 0]),
     }
-    for rows in (slice(0, 2), slice(2, 3), slice(3, 4)):
+    for start, stop in pairwise(edges):
+        rows = slice(start, stop)
         nframes = rows.stop - rows.start
         pred, labels = {}, {}
         for key, width in (("energy", 1), ("force", 3), ("hessian", 9)):
@@ -216,7 +233,7 @@ def test_validation_objective_counts_the_union_of_labeled_frames() -> None:
         "rmse_e": pytest.approx((2.0, 1.0)),
         "rmse_f": pytest.approx((2.0, 2.0)),
         "rmse_h": pytest.approx((2.0, 1.0)),
-        "rmse": pytest.approx((math.sqrt(20.0 / 3), 3.0)),
+        "rmse": pytest.approx((math.sqrt(objective), 3.0)),
     }
 
 

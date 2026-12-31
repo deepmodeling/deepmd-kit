@@ -22,6 +22,7 @@ from deepmd.train.loss.base import (
 from deepmd.train.loss.reduction import (
     mask_rows,
     observed_mean,
+    work_precision,
 )
 
 
@@ -60,9 +61,7 @@ class GridDensityLoss(ScheduledLoss):
         pred = xp.reshape(pred, (pred.shape[0], -1))
         label = xp.reshape(label_dict["density"], pred.shape)
         frames = label_frames(label_dict)
-        residual = mask_rows(pred - label, frames)
-        if xp.finfo(residual.dtype).bits < 32:
-            residual = xp.astype(residual, xp.float32)
+        residual = mask_rows(work_precision(pred) - work_precision(label), frames)
         mask = model_dict.get("mask")
         if mask is None:
             count = pred.shape[1]
@@ -83,7 +82,12 @@ class GridDensityLoss(ScheduledLoss):
     @property
     def training_metrics(self) -> dict[str, Diagnostic]:
         """Each frame contributes a mean over its own valid query points."""
-        return dict.fromkeys(("rmse", "rmse_d", "mae_d"), Diagnostic("populated"))
+        schedule = (self.starter_learning_rate, self.start_pref_d, self.limit_pref_d)
+        return {
+            "rmse": Diagnostic("populated", convention=schedule),
+            "rmse_d": Diagnostic("populated"),
+            "mae_d": Diagnostic("populated"),
+        }
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:

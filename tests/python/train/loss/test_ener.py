@@ -237,6 +237,28 @@ def test_force_norm_with_padding(mode: str) -> None:
     torch.testing.assert_close(force.grad, grad, rtol=1e-14, atol=0)
 
 
+def test_half_force_norm_preserves_nonzero_gradients() -> None:
+    loss = EnergyLoss(
+        1.0,
+        start_pref_e=0.0,
+        limit_pref_e=0.0,
+        start_pref_f=1.0,
+        f_use_norm=True,
+        loss_func="mae",
+    )
+    force = torch.tensor(
+        [[1e-4, 0, 0], [300.0, 0, 0]],
+        dtype=torch.float16,
+        device=DEVICE,
+        requires_grad=True,
+    )
+    labels = {"force": torch.zeros_like(force), "find_force": True}
+    value, _ = loss(1.0, 2, {"force": force}, labels)
+    value.backward()
+    assert value.item() == pytest.approx(150.00005)
+    torch.testing.assert_close(force.grad, force.new_tensor([[0.5, 0, 0]] * 2))
+
+
 def test_default_force_weights_cover_real_zero_labels() -> None:
     loss = EnergyLoss(
         1.0,
@@ -245,6 +267,7 @@ def test_default_force_weights_cover_real_zero_labels() -> None:
         start_pref_f=0.0,
         limit_pref_f=0.0,
         start_pref_pf=1.0,
+        limit_pref_pf=1e17,
         use_default_pf=True,
     )
     required = {item.key: item for item in loss.label_requirement}
@@ -259,3 +282,14 @@ def test_default_force_weights_cover_real_zero_labels() -> None:
     }
     value, _ = loss(1.0, 1, {"force": force}, labels)
     assert value == pytest.approx(5 / 3)
+
+    batch = {
+        "atype": np.array([[0, 0, -1], [0, 0, 0]]),
+        "find_force": np.array([True, False]),
+        "atom_pref": np.repeat([0.0, 1.0, -1.0, -1.0, np.inf, np.nan], 3),
+    }
+    loss.validate_batch(batch)
+    for bad in (-1.0, np.inf, np.nan):
+        batch["atom_pref"][:3] = bad
+        with pytest.raises(ValueError, match=r"atom_pref.*frame 0"):
+            loss.validate_batch(batch)

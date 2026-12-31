@@ -524,6 +524,39 @@ def _local_moments(trainer: Trainer) -> dict[str, dict[str, torch.Tensor]]:
     }
 
 
+def _worker_sharded_norm(rank: int) -> None:
+    from torch.distributed.device_mesh import (
+        init_device_mesh,
+    )
+    from torch.distributed.tensor import (
+        Replicate,
+        Shard,
+        distribute_tensor,
+    )
+
+    from deepmd.train.update.gradient import (
+        clip_grad_norm_,
+    )
+
+    mesh = init_device_mesh(DEVICE.type, (2,))
+    for dtype, magnitude in ((torch.float32, 1e19), (torch.float64, 1e200)):
+        params = []
+        for size, layout in ((13, Shard(0)), (3, Replicate())):
+            grad = torch.full((size,), magnitude, dtype=dtype, device=DEVICE)
+            param = torch.nn.Parameter(distribute_tensor(grad, mesh, [layout]))
+            param.grad = param.detach().clone()
+            params.append(param)
+        norm = clip_grad_norm_(params, 2.0)
+        assert norm.item() == pytest.approx(4 * magnitude)
+        for p in params:
+            actual = p.grad.full_tensor()
+            torch.testing.assert_close(actual, torch.full_like(actual, 0.5))
+
+
+def test_sharded_norm_counts_replica_once(tmp_path: Path) -> None:
+    spawn_two_ranks(_worker_sharded_norm, tmp_path, device=DEVICE.type)
+
+
 def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
     """Resume the third update from the second step on each rank."""
     # Spawned ranks do not inherit the parent's reduction policy.

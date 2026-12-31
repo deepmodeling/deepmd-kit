@@ -131,11 +131,11 @@ def test_polar_tensor_axes_and_frame_selection() -> None:
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_large_tensor_counts(dtype: torch.dtype) -> None:
     """Accumulate counts above the half-precision finite range."""
-    natoms = 65536
+    natoms = 65537
     loss = TensorLoss("dipole", 3, "dipole", pref=1.0, pref_atomic=1.0)
     mask = torch.ones((1, natoms), dtype=dtype, device=DEVICE)
     pred = {
-        "dipole": mask[..., None].expand(-1, -1, 3),
+        "dipole": (300 * mask[..., None]).expand(-1, -1, 3),
         "global_dipole": mask[:, :3],
         "mask": mask,
     }
@@ -146,9 +146,9 @@ def test_large_tensor_counts(dtype: torch.dtype) -> None:
         "find_dipole": True,
     }
     value, metrics = loss(1.0, natoms, pred, labels)
-    assert value.item() == 2
-    assert metrics["rmse_global_dipole"].item() == 1 / natoms
-    assert metrics["rmse_local_dipole"].item() == 1
+    assert value.item() == pytest.approx(90001)
+    assert metrics["rmse_global_dipole"].item() == pytest.approx(1 / natoms)
+    assert metrics["rmse_local_dipole"].item() == pytest.approx(300)
 
 
 def test_strict_arrays_preserve_visible_nonfinite_values() -> None:

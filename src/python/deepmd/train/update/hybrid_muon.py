@@ -50,18 +50,24 @@ from typing import (
     Any,
 )
 
-import numpy as np
 import torch
 from torch.optim.optimizer import (
     Optimizer,
 )
 
+from deepmd.config.optimization import (
+    validate_update_coefficients,
+)
 from deepmd.execution.kernels.train.muon import (
     ADAM_EPS,
     MuonGroup,
     MuonKernels,
     MuonMatrix,
     damping,
+)
+
+from .optimizer_state import (
+    validate_moments,
 )
 
 if TYPE_CHECKING:
@@ -266,16 +272,24 @@ def _route(
 
 
 def _validate_options(group: dict[str, Any]) -> None:
-    if "muon_mode" not in group or "adam_betas" not in group:
+    required = {
+        "muon_mode",
+        "adam_betas",
+        "momentum",
+        "weight_decay",
+        "lr_adjust",
+        "lr_adjust_coeff",
+    }
+    if not required.issubset(group):
         raise ValueError("Expected a HybridMuon optimizer parameter group")
     _validate_mode(group["muon_mode"])
-    # Group powers are accumulated in FP32. A coefficient that rounds to
-    # one gives a zero denominator in the first bias correction.
-    betas = group["adam_betas"]
-    if len(betas) != 2 or any(not 0 <= b < 1 or np.float32(b) == 1 for b in betas):
-        raise ValueError(
-            f"HybridMuon requires two Adam betas in [0, 1) at FP32 precision, got {betas}"
-        )
+    validate_update_coefficients(
+        momentum=group["momentum"],
+        weight_decay=group["weight_decay"],
+        lr_adjust=group["lr_adjust"],
+        lr_adjust_coeff=group["lr_adjust_coeff"],
+        adam_betas=group["adam_betas"],
+    )
 
 
 def validate_muon_group(
@@ -292,6 +306,7 @@ def validate_muon_group(
             continue
         _, matrix = _route(parameter, group["muon_mode"], roles)
         _check_moments(state[slot], slot, matrix)
+        validate_moments(parameter, slot, state[slot])
         if matrix is None:
             corrections, powers = _parameter_clocks(state[slot])
             if corrections is None and powers is None and shared is None:
@@ -472,14 +487,6 @@ class HybridMuonOptimizer(Optimizer):
                 for name, value in self.state.get(p, {}).items():
                     if not isinstance(value, torch.Tensor):
                         continue
-                    if (
-                        name in ("exp_avg", "exp_avg_sq", "momentum_buffer")
-                        and value.shape != p.shape
-                    ):
-                        raise ValueError(
-                            f"HybridMuon {name} shape {value.shape} differs from "
-                            f"parameter shape {p.shape}"
-                        )
                     source = state_dict["state"][key][name]
                     dtype = p.dtype if name == "momentum_buffer" else torch.float32
                     # Same-device loads can retain the caller's live state tensor.

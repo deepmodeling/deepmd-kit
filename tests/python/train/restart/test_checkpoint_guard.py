@@ -58,6 +58,27 @@ def trainer(tmp_path: Path) -> Iterator[Trainer]:
         yield instance
 
 
+def test_optimizer_group_is_valid_before_the_first_update() -> None:
+    """Empty moments after an overflow do not erase the optimizer's update rule."""
+    from deepmd.train.update.hybrid_muon import (
+        HybridMuonOptimizer,
+    )
+    from deepmd.train.update.optimizer import (
+        OptimizerPlan,
+    )
+
+    model = torch.nn.Linear(2, 2)
+    for kind, other in (("Adam", torch.optim.AdamW), ("AdamW", torch.optim.Adam)):
+        config = {"type": kind, "adam_eps": 1e-8}
+        for algorithm in (other, HybridMuonOptimizer):
+            checkpoint = algorithm(model.parameters(), weight_decay=0.1).state_dict()
+            with pytest.raises(ValueError, match=kind):
+                OptimizerPlan(model, config, checkpoint=checkpoint)
+        with pytest.raises(ValueError, match="adam_eps"):
+            OptimizerPlan(model.half(), config)
+        model.float()
+
+
 @pytest.mark.parametrize("named_slots", [False, True])
 def test_restart_checks_order_and_aliases_before_sharding(
     tmp_path: Path, named_slots: bool

@@ -3,19 +3,47 @@
 
 import unittest
 from unittest.mock import (
+    Mock,
     patch,
 )
 
+import pytest
 import torch
 
 from deepmd.execution.kernels.dispatch import (
     triton_available,
 )
+from deepmd.train.update.distributed import (
+    ElementRowReduction,
+)
 from deepmd.train.update.gradient import (
     NonFiniteGradGuard,
     clip_grad_norm_,
-    compute_grad_norm_,
+    grad_norm_and_scale,
 )
+
+
+def test_failed_gradient_reduction_propagates_to_backward() -> None:
+    """Both packed rows and complete buckets require a successful reduction."""
+    parameter = torch.nn.Parameter(torch.ones(2, 3))
+    reducer = ElementRowReduction([([parameter], [1, 2])], parameter.device)
+    bucket = Mock()
+    bucket.parameters.return_value = [parameter]
+    for active in (None, torch.tensor([True, False])):
+        if active is not None:
+            reducer._select(active)
+        gradient = torch.ones_like(parameter)
+        bucket.gradients.return_value = [gradient]
+        bucket.buffer.return_value = gradient.reshape(-1)
+        failed = torch.futures.Future()
+        failed.set_exception(RuntimeError("failed all-reduce"))
+        with (
+            patch.object(torch.distributed, "get_world_size", return_value=2),
+            patch.object(torch.distributed, "all_reduce") as reduce,
+            pytest.raises(RuntimeError, match="failed all-reduce"),
+        ):
+            reduce.return_value.get_future.return_value = failed
+            reducer.hook(None, bucket).wait()
 
 
 class TestClipGradNorm(unittest.TestCase):
@@ -36,14 +64,12 @@ class TestClipGradNorm(unittest.TestCase):
         empty = torch.nn.Parameter(torch.empty(0, device="cpu"))
         empty.grad = torch.empty(0, device="cpu")
         scalar = torch.nn.Parameter(torch.zeros(1, device="cpu"))
-        for stable in (True, False):
-            with self.subTest(stable=stable):
-                empty_norm = clip_grad_norm_([empty], max_norm=1.0, stable=stable)
-                self.assertEqual(empty_norm.item(), 0.0)
-                scalar.grad = torch.tensor([2.0], device="cpu")
-                norm = clip_grad_norm_([empty, scalar], max_norm=1.0, stable=stable)
-                self.assertAlmostEqual(norm.item(), 2.0, places=5)
-                self.assertAlmostEqual(scalar.grad.item(), 1.0, places=5)
+        empty_norm = clip_grad_norm_([empty], max_norm=1.0)
+        self.assertEqual(empty_norm.item(), 0.0)
+        scalar.grad = torch.tensor([2.0], device="cpu")
+        norm = clip_grad_norm_([empty, scalar], max_norm=1.0)
+        self.assertAlmostEqual(norm.item(), 2.0, places=5)
+        self.assertAlmostEqual(scalar.grad.item(), 1.0, places=5)
 
     def test_stable_norm_survives_float32_overflow(self) -> None:
         # A single parameter whose gradient sum-of-squares overflows float32 is
@@ -53,15 +79,22 @@ class TestClipGradNorm(unittest.TestCase):
             (128,), 1.0e19, dtype=torch.float32, device="cpu", requires_grad=True
         )
 
-        norm, coef = compute_grad_norm_([p], max_norm=2.0)
+        norm, coef = grad_norm_and_scale([p], max_norm=2.0)
         self.assertFalse(norm.requires_grad or coef.requires_grad)
-        total_norm = clip_grad_norm_([p], max_norm=2.0)  # stable=True (default)
+        total_norm = clip_grad_norm_([p], max_norm=2.0)
         self.assertFalse(total_norm.requires_grad)
         clipped_norm = torch.linalg.vector_norm(p.grad.double())
 
         self.assertEqual(total_norm.dtype, torch.float64)
         self.assertTrue(torch.isfinite(total_norm))
         self.assertAlmostEqual(clipped_norm.item(), 2.0, places=5)
+
+        p.grad = torch.zeros_like(p)
+        tiny = torch.nn.Parameter(torch.zeros(1, dtype=torch.float64))
+        tiny.grad = torch.full_like(tiny, 1e-200)
+        total_norm = clip_grad_norm_([p, tiny], max_norm=2.0)
+        self.assertEqual(total_norm.item(), 1e-200)
+        self.assertEqual(tiny.grad.item(), 1e-200)
 
     @unittest.skipUnless(
         triton_available(torch.device("cuda")), "CUDA Triton gradient reduction"
@@ -79,7 +112,7 @@ class TestClipGradNorm(unittest.TestCase):
             for active in (params[-2:], params):
                 grads = [p.grad.double() for p in active]
                 expected = torch.linalg.vector_norm(torch.cat(grads))
-                norm, coef = compute_grad_norm_(active, 2.0)
+                norm, coef = grad_norm_and_scale(active, 2.0)
                 torch.testing.assert_close(norm, expected, rtol=1e-12, atol=0)
                 torch.testing.assert_close(
                     coef, (2.0 / (expected + 1e-6)).clamp_max(1), rtol=1e-12, atol=0
@@ -87,34 +120,31 @@ class TestClipGradNorm(unittest.TestCase):
                 for p, grad in zip(active, grads, strict=True):
                     torch.testing.assert_close(p.grad.double(), grad, rtol=0, atol=0)
                 torch.testing.assert_close(
-                    compute_grad_norm_(active, 2.0)[0], norm, rtol=0, atol=0
+                    grad_norm_and_scale(active, 2.0)[0], norm, rtol=0, atol=0
                 )
         for value in (float("inf"), float("nan")):
             params[1].grad[0] = value
-            norm, _ = compute_grad_norm_(params, 2.0)
+            norm, _ = grad_norm_and_scale(params, 2.0)
             torch.testing.assert_close(norm, norm.new_tensor(value), equal_nan=True)
 
         double = torch.nn.Parameter(torch.empty(2, dtype=torch.float64, device="cuda"))
         double.grad = double.new_tensor([3e200, 4e200])
-        norm, _ = compute_grad_norm_([double], 2.0)
+        norm, _ = grad_norm_and_scale([double], 2.0)
         torch.testing.assert_close(norm, double.new_tensor(5e200))
 
     def test_nonfinite_grad_is_deferred_to_guard(self) -> None:
-        for stable in (True, False):
-            for grad_value in (float("nan"), float("inf")):
-                with self.subTest(stable=stable, grad_value=grad_value):
-                    p = torch.nn.Parameter(torch.zeros(4, device="cpu"))
-                    p.grad = torch.full((4,), grad_value, device="cpu")
+        for grad_value in (float("nan"), float("inf")):
+            with self.subTest(grad_value=grad_value):
+                p = torch.nn.Parameter(torch.zeros(4, device="cpu"))
+                p.grad = torch.full((4,), grad_value, device="cpu")
 
-                    total_norm = clip_grad_norm_([p], max_norm=1.0, stable=stable)
+                total_norm = clip_grad_norm_([p], max_norm=1.0)
 
-                    self.assertFalse(torch.isfinite(total_norm))
-                    guard = NonFiniteGradGuard()
-                    guard.update(total_norm)
-                    with self.assertRaisesRegex(
-                        RuntimeError, r"layer\.weight: grad_norm="
-                    ):
-                        guard.raise_if_nonfinite(lambda: [("layer.weight", p)])
+                self.assertFalse(torch.isfinite(total_norm))
+                guard = NonFiniteGradGuard()
+                guard.update(total_norm)
+                with self.assertRaisesRegex(RuntimeError, r"layer\.weight: grad_norm="):
+                    guard.raise_if_nonfinite(lambda: [("layer.weight", p)])
 
 
 class TestNonFiniteGradGuard(unittest.TestCase):

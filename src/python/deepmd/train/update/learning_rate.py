@@ -20,6 +20,9 @@ from deepmd.config.learning_rate import (
     validate_lr_options,
     validate_wsd_decay,
 )
+from deepmd.config.training import (
+    fraction_steps,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -82,7 +85,7 @@ class BaseLR(ABC, PluginVariant, PluginRegistry, registry="lr"):
             raise ValueError("num_steps must be non-negative")
         self.num_steps = int(num_steps)
         self.warmup_steps = (
-            int(float(warmup_ratio) * self.num_steps)
+            fraction_steps(self.num_steps, warmup_ratio)
             if warmup_ratio is not None
             else int(warmup_steps)
         )
@@ -280,7 +283,11 @@ class LearningRateWSD(BaseLR):
         self.decay_phase_ratio = float(decay_phase_ratio)
         self.decay_type = decay_type
         self.decay_phase_steps = max(
-            1, min(int(self.decay_phase_ratio * self.num_steps), self.decay_num_steps)
+            1,
+            min(
+                fraction_steps(self.num_steps, self.decay_phase_ratio),
+                self.decay_num_steps,
+            ),
         )
         self.stable_steps = self.decay_num_steps - self.decay_phase_steps
 

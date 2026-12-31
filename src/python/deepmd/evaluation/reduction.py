@@ -36,7 +36,7 @@ class Diagnostic:
 
     sample: Literal["frame", "populated", "atom", "magnetic", "step", "objective"]
     labels: tuple[str, ...] = ()
-    convention: float | bool | None = None
+    convention: float | bool | tuple | None = None
 
 
 def as_mask(value: Array | float) -> Array | bool:

@@ -150,7 +150,7 @@ def test_fp16_loss_scale_range() -> None:
 @_CUDA
 @pytest.mark.parametrize("fused", [False, True])
 def test_fp16_scale_saturation(fused: bool) -> None:
-    """A saturated successful step advances the optimizer, and overflow backs off."""
+    """A saturated scale stays at the ceiling on success and backs off on overflow."""
     if torch.cuda.get_device_capability()[0] < 7:
         pytest.skip("FP16 requires compute capability 7.0")
     policy = TrainingAmpPolicy("fp16", torch.device("cuda"))
@@ -164,6 +164,7 @@ def test_fp16_scale_saturation(fused: bool) -> None:
     assert ceiling == 2.0**20 and state["scale"] == 2.0**122
     x = torch.zeros((), device="cuda", requires_grad=True)
     optimizer = torch.optim.SGD([x], lr=1.0)
+    updates = 0
     for finite in (False, True, True, False):
         optimizer.zero_grad(set_to_none=True)
         scaler.scale(x * (1.0 if finite else float("inf"))).backward()
@@ -173,6 +174,8 @@ def test_fp16_scale_saturation(fused: bool) -> None:
         else:
             scaler.step(optimizer)
             applied = policy.update_scale()
+            updates += int(finite)
+            assert x.item() == -updates
         assert applied is finite
         assert scaler.get_scale() == (ceiling if finite else ceiling / 2)
 
@@ -264,6 +267,7 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         assert run.train_step(run.tasks["Default"], 1).step_applied
         assert run.scheduler.last_epoch == 1
     torch.testing.assert_close(batches, [first, second, second], rtol=0, atol=0)
+    assert any(not torch.equal(p, initial) for p, initial in saved.items())
     expected = trainer.optimizer.state_dict()
     actual = resumed.optimizer.state_dict()
     assert actual["param_groups"] == expected["param_groups"]

@@ -56,7 +56,9 @@ def test_virial_projection_gradients(spin: bool, mode: str) -> None:
         .reshape(1, 9)
         .requires_grad_()
     )
-    labels = {"virial": torch.zeros_like(virial), "find_virial": 1.0}
+    target = torch.zeros_like(virial)
+    target[0, 1] = 2
+    labels = {"virial": target, "find_virial": 1.0}
 
     def objective(value: torch.Tensor) -> torch.Tensor:
         prediction = {
@@ -67,6 +69,10 @@ def test_virial_projection_gradients(spin: bool, mode: str) -> None:
 
     assert torch.autograd.gradcheck(objective, (virial,))
     (gradient,) = torch.autograd.grad(objective(virial), virial, create_graph=True)
+    # For two atoms the off-diagonal residual (1 + 3 - 2) / 2 is one.
+    # Both entries contribute to the mean over nine Cartesian components.
+    shear = {"mse": 1 / 9, "mae": 1 / 18, "huber": 0.01 / 18}[mode]
+    assert gradient[0, 1].item() == pytest.approx(shear)
     torch.testing.assert_close(gradient.reshape(3, 3), gradient.reshape(3, 3).T)
     antisymmetric = torch.tensor(
         [[0.0, 2.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0]],

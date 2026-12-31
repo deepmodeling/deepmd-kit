@@ -44,6 +44,14 @@ from deepmd.evaluation.reduction import (
 )
 
 
+def work_precision(value: Array) -> Array:
+    """Promote half precision before taking differences, sums and squares."""
+    xp = array_api_compat.array_namespace(value)
+    if xp.isdtype(value.dtype, "real floating") and xp.finfo(value.dtype).bits < 32:
+        return xp.astype(value, xp.float32)
+    return value
+
+
 def frame_atom_counts(
     model: Mapping[str, Array], dtype: Any, frame_id: Array | None = None
 ) -> Array | None:
@@ -146,6 +154,7 @@ def safe_vector_norm(value: Array, axis: int = -1) -> Array:
     Nonzero vectors retain the exact Euclidean norm without an epsilon offset.
     """
     xp = array_api_compat.array_namespace(value)
+    value = work_precision(value)
     return safe_sqrt(xp.sum(value * value, axis=axis))
 
 

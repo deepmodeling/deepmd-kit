@@ -80,7 +80,10 @@ def test_strided_layouts(layout: str, device: str) -> None:
         with torch.no_grad():
             model.weight.add_(0.25)
             expected.lerp_(model.weight, 0.5)
-        ema.update()
+        before = ema.shadow_params["weight"].clone()
+        ema.update(torch.tensor(True, device=device))
+        torch.testing.assert_close(ema.shadow_params["weight"], before, rtol=0, atol=0)
+        ema.update(torch.tensor(False, device=device))
         torch.testing.assert_close(ema.shadow_params["weight"], expected)
 
 

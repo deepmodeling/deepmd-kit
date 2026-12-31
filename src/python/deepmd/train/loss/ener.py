@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from dataclasses import (
+    astuple,
+)
 from typing import (
     Any,
+    Self,
 )
 
 import array_api_compat
+import numpy as np
 
 from deepmd.config.loss import (
     HVPConfig,
@@ -26,6 +31,7 @@ from deepmd.evaluation.inputs import (
     ATOM_ENER_COEFF,
     ENERGY_LABEL,
     FORCE_LABEL,
+    MAGNETIC_FORCE_LABEL,
     VIRIAL_LABEL,
 )
 from deepmd.evaluation.metrics import (
@@ -54,6 +60,7 @@ from deepmd.train.loss.reduction import (
     mask_rows,
     observed_mean,
     safe_vector_norm,
+    work_precision,
 )
 
 
@@ -218,22 +225,22 @@ class EnergyLoss(ScheduledLoss):
         self._pf = (start_pref_pf, limit_pref_pf)
         self._gf = (start_pref_gf, limit_pref_gf)
         self._h = (start_pref_h, limit_pref_h)
-        check_schedule(
-            starter_learning_rate,
-            (
-                self._e,
-                self._f,
-                self._v,
-                self._ae,
-                self._pf,
-                self._gf,
-                self._h,
-                _magnetic_weights,
-            ),
+        self._fm = _magnetic_weights
+        weights = (
+            self._e,
+            self._f,
+            self._v,
+            self._ae,
+            self._pf,
+            self._gf,
+            self._h,
+            self._fm,
         )
+        check_schedule(starter_learning_rate, weights)
         check_relative_f(relative_f)
         self.has_e = any(self._e)
         self.has_f = any(self._f)
+        self.has_fm = any(self._fm)
         self.has_v = any(self._v)
         self.has_ae = any(self._ae)
         self.has_pf = any(self._pf)
@@ -253,6 +260,7 @@ class EnergyLoss(ScheduledLoss):
         self.use_huber = use_huber
         self.f_use_norm = f_use_norm
         self.use_default_pf = use_default_pf
+        self._included_types: tuple[int, ...] | None = None
         self._pf_labels = ("force",) if use_default_pf else ("force", "atom_pref")
         self.intensive_ener_virial = intensive_ener_virial
         self.symm_virial = symm_virial
@@ -282,8 +290,17 @@ class EnergyLoss(ScheduledLoss):
                 "Set use_huber to false."
             )
 
+        self._objective = (
+            starter_learning_rate,
+            weights,
+            intensive_ener_virial,
+            f_use_norm,
+            tuple(deltas) if use_huber else None,
+            astuple(self.hvp) if self.hvp is not None else None,
+        )
+
         # Bind all fields needed over the complete weight schedule.
-        outputs = {"force_mag", "mask_mag"} if any(_magnetic_weights) else set()
+        outputs = {"force_mag", "mask_mag"} if self.has_fm else set()
         if self.has_e:
             outputs.add("atom_energy" if self.enable_atom_ener_coeff else "energy")
         if self.has_ae:
@@ -297,6 +314,43 @@ class EnergyLoss(ScheduledLoss):
             self.hessian_method = "exact" if self.hvp is None else self.hvp.method
         self.required_outputs = frozenset(outputs)
         self._reference_key = min(outputs)
+
+    @classmethod
+    def from_config(cls, model: Any, start_lr: float, **params: Any) -> Self:
+        """Match force weights to sites included in the model loss."""
+        loss = super().from_config(model, start_lr, **params)
+        if loss.has_pf:
+            types = model.atomic_model.contributing_types()
+            loss._included_types = None if types is None else tuple(types)
+        return loss
+
+    def validate_batch(self, batch: dict[str, Any]) -> None:
+        """Require finite nonnegative weights on supervised Cartesian forces."""
+        if not self.has_pf:
+            return
+        weights = batch["atom_pref"].reshape(-1, 3)
+        invalid = (weights < 0) | ~np.isfinite(weights)
+        if not invalid.any():
+            return
+        types = batch["atype"].reshape(-1)
+        active = types >= 0
+        if self._included_types is not None:
+            active &= np.isin(types, self._included_types)
+        frames = label_frames(batch, *self._pf_labels)
+        sizes = batch["n_node"] if "n_node" in batch else batch["atype"].shape[-1]
+        labeled = np.repeat(frames, sizes) if np.ndim(frames) else frames
+        bad = np.flatnonzero(invalid.any(axis=1) & active & labeled)
+        if bad.size:
+            index = bad[0]
+            frame = (
+                np.searchsorted(np.cumsum(sizes), index, side="right")
+                if np.ndim(sizes)
+                else index // sizes
+            )
+            raise ValueError(
+                f"atom_pref must be finite and nonnegative on supervised atoms. "
+                f"Batch frame {frame}, atom row {index} has {weights[index]}."
+            )
 
     @property
     def supports_ragged_batches(self) -> bool:
@@ -346,7 +400,11 @@ class EnergyLoss(ScheduledLoss):
         if self.has_e or self.has_v or self.has_h:
             # The reciprocal count follows the frame energy precision even
             # when only the atomic contributions are requested from the model.
-            dtype = xp.float64 if self.has_e else reference.dtype
+            dtype = (
+                xp.float64
+                if self.has_e
+                else xp.result_type(reference.dtype, xp.float32)
+            )
             counts = frame_atom_counts(model_dict, dtype, frame_id)
             if counts is None:
                 inverse = 1.0 / natoms
@@ -384,11 +442,16 @@ class EnergyLoss(ScheduledLoss):
             loss += self._force_loss(
                 ratio, natoms, model_dict, label_dict, frame_id, more_loss, mae
             )
-        extra = self._additional_loss(
-            ratio, natoms, model_dict, label_dict, frame_id, more_loss, mae
-        )
-        if extra is not None:
-            loss += extra
+        if self.has_fm:
+            # Magnetic supervision is independent of atomic-energy exclusions.
+            frames = label_frames(label_dict, "force_mag")
+            nodes = label_atoms(frames, model_dict["mask_mag"], natoms, frame_id)
+            target = work_precision(label_dict["force_mag"])
+            prediction = work_precision(model_dict["force_mag"])
+            diff = xp.reshape(target, (-1, 3)) - xp.reshape(prediction, (-1, 3))
+            loss += prefactor(*self._fm, ratio) * self._atomic_loss(
+                mask_rows(diff, nodes), nodes, frames, "fm", more_loss, mae
+            )
         if self.has_v:
             loss += prefactor(*self._v, ratio) * self._extensive_loss(
                 model_dict["virial"],
@@ -403,9 +466,9 @@ class EnergyLoss(ScheduledLoss):
         if self.has_ae:
             frames = label_frames(label_dict, "atom_ener")
             nodes = label_atoms(frames, mask, natoms, frame_id)
-            diff = xp.reshape(label_dict["atom_ener"], (-1, 1)) - xp.reshape(
-                model_dict["atom_energy"], (-1, 1)
-            )
+            target = work_precision(label_dict["atom_ener"])
+            prediction = work_precision(model_dict["atom_energy"])
+            diff = xp.reshape(target, (-1, 1)) - xp.reshape(prediction, (-1, 1))
             loss += prefactor(*self._ae, ratio) * self._atomic_loss(
                 mask_rows(diff, nodes), nodes, frames, "ae", more_loss
             )
@@ -441,6 +504,8 @@ class EnergyLoss(ScheduledLoss):
         valid = frames
         if nonempty is not None:
             valid = nonempty if frames is True else nonempty & frames
+        prediction = work_precision(prediction)
+        target = work_precision(target)
         ncomp = 1 if name == "e" else 9
         if name == "v" and self.symm_virial:
             prediction = symmetrize_virial(prediction)
@@ -486,8 +551,8 @@ class EnergyLoss(ScheduledLoss):
         """Select the Cartesian, weighted and projected force labels independently."""
         xp = array_api_compat.array_namespace(model["force"])
         mask = model.get("mask")
-        target = xp.reshape(labels["force"], (-1, 3))
-        residual = target - xp.reshape(model["force"], (-1, 3))
+        target = xp.reshape(work_precision(labels["force"]), (-1, 3))
+        residual = target - xp.reshape(work_precision(model["force"]), (-1, 3))
         loss = 0
         if self.has_f or self.has_pf:
             # The weighted term can only narrow the Cartesian selection.
@@ -589,7 +654,8 @@ class EnergyLoss(ScheduledLoss):
         """Normalize each observed Hessian by its own Cartesian dimension."""
         mask = model.get("mask")
         if self.hvp is not None:
-            predicted, target = model["hvp"], labels["hvp"]
+            predicted = work_precision(model["hvp"])
+            target = work_precision(labels["hvp"])
             xp = array_api_compat.array_namespace(predicted)
             k = self.hvp.num_probes
             if (
@@ -617,13 +683,15 @@ class EnergyLoss(ScheduledLoss):
             metrics["rmse_hvp"] = xp.sqrt(mse)
             return mse
 
-        hessian = model["hessian"]
+        hessian = work_precision(model["hessian"])
         xp = array_api_compat.array_namespace(hessian)
         frames = label_frames(labels, "hessian")
         found = has_labels(frames)
         valid = frames if nonempty is None else nonempty & frames
         shape = (-1, 3 * natoms, 3 * natoms)
-        diff = xp.reshape(labels["hessian"], shape) - xp.reshape(hessian, shape)
+        diff = xp.reshape(work_precision(labels["hessian"]), shape) - xp.reshape(
+            hessian, shape
+        )
         if mask is None:
             diff = mask_rows(diff, valid)
         else:
@@ -645,38 +713,21 @@ class EnergyLoss(ScheduledLoss):
                 return l1
         return mse
 
-    def _additional_loss(
-        self,
-        ratio: float,
-        natoms: int,
-        model: dict[str, Array],
-        labels: dict[str, Array],
-        frame_id: Array | None,
-        metrics: dict[str, Array],
-        mae: bool,
-    ) -> Array | None:
-        """Return additional terms supplied by specialized energy objectives."""
-        return None
-
-    def _force_metrics(self, prefix: str) -> dict[str, Diagnostic]:
-        if self.has_f:
-            return {
-                f"{prefix}_{self.force_metric}": Diagnostic(
-                    "atom", ("force",), self.relative_f
-                )
-            }
-        return {}
-
     @property
     def training_metrics(self) -> dict[str, Diagnostic]:
         """Declare sampling units after per-frame normalization of extensive terms."""
         prefix = "rmse" if self.loss_func == "mse" else "mae"
-        metrics = {"rmse": Diagnostic("objective")}
+        metrics = {"rmse": Diagnostic("objective", convention=self._objective)}
         if self.has_e:
             metrics[f"{prefix}_e"] = Diagnostic(
                 "populated", ("energy",), self.enable_atom_ener_coeff
             )
-        metrics.update(self._force_metrics(prefix))
+        if self.has_f:
+            metrics[f"{prefix}_{self.force_metric}"] = Diagnostic(
+                "atom", ("force",), (self.relative_f, self.f_use_norm)
+            )
+        if self.has_fm:
+            metrics[f"{prefix}_fm"] = Diagnostic("magnetic", ("force_mag",))
         if self.has_v:
             metrics[f"{prefix}_v"] = Diagnostic(
                 "populated", ("virial",), self.symm_virial
@@ -712,6 +763,8 @@ class EnergyLoss(ScheduledLoss):
             requirements.append(ENERGY_LABEL)
         if self.requires_force:
             requirements.append(FORCE_LABEL)
+        if self.has_fm:
+            requirements.append(MAGNETIC_FORCE_LABEL)
         if self.has_v:
             requirements.append(VIRIAL_LABEL)
         if self.has_ae:

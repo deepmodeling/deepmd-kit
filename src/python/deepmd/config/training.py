@@ -1,9 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Training options shared by input normalization and trainer construction."""
 
+import math
 from collections.abc import (
     Collection,
     Mapping,
+)
+from fractions import (
+    Fraction,
+)
+from numbers import (
+    Real,
 )
 from typing import (
     Any,
@@ -13,6 +20,13 @@ MODEL_PROB_POLICIES = ("native_size", "epoch_length")
 DEFAULT_MODEL_PROB_POLICY = MODEL_PROB_POLICIES[0]
 TASK_SAMPLING_MODES = ("synchronized", "independent")
 DEFAULT_FULL_VAL_START = 0.5
+
+
+def is_finite_number(value: object) -> bool:
+    """Check numerical configuration values without treating flags as coefficients."""
+    return (
+        isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+    )
 
 
 def require_learning_rate(config: Mapping[str, Any]) -> None:
@@ -124,6 +138,13 @@ def validate_full_validation_task(*, multi_task: bool, zero_stage: int) -> None:
         raise ValueError("Full validation requires training.zero_stage < 2.")
 
 
+def fraction_steps(num_steps: int, ratio: float) -> int:
+    """Round a decimal fraction of the training budget down to a whole step."""
+    return int(num_steps * Fraction(str(ratio)))
+
+
 def resolve_full_validation_start_step(full_val_start: float, num_steps: int) -> int:
     """Convert the start of an enabled validation schedule to a step index."""
-    return int(num_steps * full_val_start if full_val_start < 1 else full_val_start)
+    if full_val_start >= 1:
+        return int(full_val_start)
+    return fraction_steps(num_steps, full_val_start)

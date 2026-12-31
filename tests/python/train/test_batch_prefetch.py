@@ -34,7 +34,9 @@ class TestBatchPrefetch(unittest.TestCase):
     def test_prefetch_releases_failed_graph_before_retransfer(self) -> None:
         """Speculative allocations must be gone when the main thread retries."""
         data = Mock(spec=Prefetchable)
-        data.peek_batch.return_value = {"coord": np.zeros((1, 3))}
+        coord = np.array([[0.1, 0.2, 0.3]])
+        data.peek_batch.return_value = {"coord": coord.copy()}
+        transfers = []
         allocated: list[weakref.ReferenceType[torch.Tensor]] = []
 
         def fail_graph(batch: Batch, model: torch.nn.Module) -> None:
@@ -42,6 +44,7 @@ class TestBatchPrefetch(unittest.TestCase):
             raise torch.cuda.OutOfMemoryError("graph allocation failed")
 
         def transfer(raw: dict[str, Any], *, asynchronous: bool = False) -> Batch:
+            transfers.append(asynchronous)
             if not asynchronous:
                 self.assertEqual(len(allocated), 1)
                 self.assertIsNone(allocated[0]())
@@ -65,4 +68,6 @@ class TestBatchPrefetch(unittest.TestCase):
             batch = prefetch.take()
             self.assertIsNotNone(batch)
         data.get_batch.assert_called_once_with()
+        self.assertEqual(transfers, [True, False])
+        torch.testing.assert_close(batch.inputs["coord"], torch.from_numpy(coord))
         self.assertNotIn("prepared_batch", batch.inputs)

@@ -261,11 +261,14 @@ class ElementRowReduction:
             )
         packed.div_(dist.get_world_size())
 
+        whole = packed is buffer
+
         def unpack(future: torch.futures.Future) -> torch.Tensor:
-            if packed is buffer:
-                return buffer
+            reduced = future.value()[0]
+            if whole:
+                return reduced
             for (gradient, rows), values in zip(
-                parts, packed.split(sizes), strict=True
+                parts, reduced.split(sizes), strict=True
             ):
                 if rows is None:
                     gradient.copy_(values.view_as(gradient))

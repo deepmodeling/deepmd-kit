@@ -57,9 +57,6 @@ def log_training_summary() -> None:
     from deepmd.execution.runtime import (
         env,
     )
-    from deepmd.execution.runtime.threads import (
-        get_default_nthreads,
-    )
 
     if not is_node_main_process():
         return
@@ -98,9 +95,8 @@ def log_training_summary() -> None:
         processes += f", {local_size} on this node"
     build_info["Distributed Processes"] = processes
 
-    intra, inter = get_default_nthreads()
-    build_info["Num Intra Threads"] = str(intra)
-    build_info["Num Inter Threads"] = str(inter)
+    build_info["Num Intra Threads"] = str(torch.get_num_threads())
+    build_info["Num Inter Threads"] = str(torch.get_num_interop_threads())
     width = max(map(len, build_info)) + 2
     value_width = max(
         len(line) for value in build_info.values() for line in value.split("\n")

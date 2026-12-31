@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import math
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -19,10 +20,18 @@ from torch.distributed.optim import (
     ZeroRedundancyOptimizer,
 )
 
+from deepmd.config.optimization import (
+    validate_adam_coefficients,
+)
+
 from .hybrid_muon import (
     HybridMuonOptimizer,
     parameter_roles,
     validate_muon_group,
+)
+from .optimizer_state import (
+    load_local_state,
+    validate_moments,
 )
 from .zero import (
     load_optimizer_state,
@@ -62,6 +71,19 @@ class OptimizerPlan:
         )
         if checkpoint is not None:
             self._validate_slots(wrapper, kind, checkpoint)
+        if self.optimizer_class is not HybridMuonOptimizer:
+            eps = (
+                checkpoint["param_groups"][0]["eps"]
+                if checkpoint is not None
+                else config["adam_eps"]
+            )
+            for dtype in {p.dtype for p in wrapper.parameters() if p.requires_grad}:
+                value = torch.tensor(eps, dtype=dtype, device="cpu").item()
+                if not 0 < value < math.inf:
+                    raise ValueError(
+                        f"adam_eps={eps} must be finite and positive in {dtype}. "
+                        "Use a representable epsilon or FP32 parameters with enable_amp."
+                    )
 
     def _validate_slots(
         self, wrapper: torch.nn.Module, kind: str, checkpoint: dict[str, Any]
@@ -72,33 +94,33 @@ class OptimizerPlan:
         if self.optimizer_class is HybridMuonOptimizer:
             roles = dict(zip(wrapper.parameters(), self.roles, strict=True))
             validate_muon_group(wrapper.parameters(), roles, group, state)
-        else:
-            required = {"step", "exp_avg", "exp_avg_sq"}
-            if group.get("amsgrad", False):
-                required.add("max_exp_avg_sq")
-            for slot, values in state.items():
-                missing = required - values.keys()
-                if missing:
-                    raise ValueError(
-                        f"Missing {kind} state for slot {slot}: {sorted(missing)}"
-                    )
-
-        moments = ("exp_avg", "exp_avg_sq", "max_exp_avg_sq", "momentum_buffer")
-        for slot, (name, parameter) in zip(
-            group["params"], wrapper.named_parameters(), strict=True
+            return
+        if not {"betas", "eps", "weight_decay"}.issubset(group):
+            raise ValueError(f"Expected optimizer parameter group for {kind}")
+        validate_adam_coefficients(
+            betas=group["betas"], eps=group["eps"], weight_decay=group["weight_decay"]
+        )
+        # Older checkpoints omit this flag. The two algorithms otherwise
+        # share a slot layout but differ in how they apply weight decay.
+        if "decoupled_weight_decay" in group and group["decoupled_weight_decay"] != (
+            kind == "AdamW"
         ):
-            values = state.get(slot, {})
-            for moment in moments:
-                if moment not in values:
-                    continue
-                value = values[moment]
-                if isinstance(value, torch.Tensor) and value.shape == parameter.shape:
-                    continue
+            raise ValueError(
+                f"Checkpoint weight decay rule is incompatible with {kind}"
+            )
+        required = {"step", "exp_avg", "exp_avg_sq"}
+        if group.get("amsgrad", False):
+            required.add("max_exp_avg_sq")
+        for slot, parameter in zip(group["params"], wrapper.parameters(), strict=True):
+            if slot not in state:
+                continue
+            values = state[slot]
+            missing = required - values.keys()
+            if missing:
                 raise ValueError(
-                    f"Invalid optimizer {moment} for {name!r}. "
-                    f"Expected a tensor of shape {tuple(parameter.shape)}, "
-                    f"got {getattr(value, 'shape', type(value))}."
+                    f"Missing {kind} state for slot {slot}: {sorted(missing)}"
                 )
+            validate_moments(parameter, slot, values)
 
     def bind(
         self,
@@ -191,7 +213,7 @@ def _restore_optimizer(
     # Adam's first real step.
     saved = checkpoint["state"]
     if not sharding.shards_parameters or not saved:
-        optimizer.load_state_dict(checkpoint)
+        load_local_state(optimizer, checkpoint)
         return
 
     # Distributed checkpoint loading associates each moment with a named

@@ -105,6 +105,26 @@ def test_adam_bias_correction_constraints() -> None:
     _step([param], opt, slice(None))
     torch.testing.assert_close(param, torch.full_like(param, 1.0 - _LR))
     state = deepcopy(opt.state_dict())
+    for name, invalid in (
+        ("momentum", float("nan")),
+        ("weight_decay", -1.0),
+        ("lr_adjust", float("inf")),
+        ("lr_adjust_coeff", -1.0),
+    ):
+        with pytest.raises(ValueError, match=name):
+            HybridMuonOptimizer([param], **{name: invalid})
+        saved = deepcopy(state)
+        saved["param_groups"][0][name] = invalid
+        with pytest.raises(ValueError, match=name):
+            opt.load_state_dict(saved)
+    saved = deepcopy(state)
+    saved["state"][0]["exp_avg"] = torch.ones(3)
+    with pytest.raises(ValueError, match="exp_avg"):
+        opt.load_state_dict(saved)
+    assert opt.state_dict()["param_groups"] == state["param_groups"]
+    torch.testing.assert_close(
+        opt.state_dict()["state"], state["state"], rtol=0, atol=0
+    )
     state["state"][0]["bias_correction1"] = torch.tensor(1.0)
     with pytest.raises(ValueError, match="incomplete per-parameter Adam correction"):
         opt.load_state_dict(state)

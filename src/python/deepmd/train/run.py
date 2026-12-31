@@ -171,7 +171,7 @@ from deepmd.train.update.ema import (
 from deepmd.train.update.gradient import (
     NonFiniteGradGuard,
     clip_grad_norm_,
-    compute_grad_norm_,
+    grad_norm_and_scale,
 )
 from deepmd.train.update.learning_rate import (
     make_learning_rate_schedule,
@@ -785,8 +785,7 @@ class Trainer:
                 filter_enabled=task.filter_enabled,
                 task_key=task_key,
             )
-        if task.check_preset is not None:
-            task.check_preset(batch["atype"])
+        task.validate_batch(batch)
         return to_device(batch)
 
     @property
@@ -934,7 +933,7 @@ class Trainer:
             scaler.unscale_(self.optimizer)
         norm = scale = skip = None
         if local is not None:
-            norm, scale = compute_grad_norm_(
+            norm, scale = grad_norm_and_scale(
                 self._step_parameters,
                 self.gradient_max_norm,
                 loss_scale=self.training_amp.device_scale() if fused else None,
@@ -943,11 +942,7 @@ class Trainer:
                 skip = self.training_amp.record_norm(norm, scale)
             local.set_next_grad_scale(scale, skip)
         elif self.gradient_max_norm > 0:
-            norm = clip_grad_norm_(
-                self._step_parameters,
-                self.gradient_max_norm,
-                stable=not self.sharding.shards_parameters,
-            )
+            norm = clip_grad_norm_(self._step_parameters, self.gradient_max_norm)
         try:
             if scaler is None or fused:
                 self.optimizer.step()
@@ -965,7 +960,7 @@ class Trainer:
         if norm is not None:
             self.nonfinite_grad_guard.update(norm)
         elif scaler is None:
-            self.nonfinite_grad_guard.check_local(self._step_parameters)
+            self.nonfinite_grad_guard.accumulate_local_max(self._step_parameters)
         self.scheduler.step()
         return True
 
@@ -1018,30 +1013,41 @@ class Trainer:
         )
         start = time.time()
         inner = self._unwrapped
-        with self._warmup_context():
-            for task in tasks:
-                input_dict, label_dict = self.get_data(is_train=True, task_key=task.key)
-                with self._training_context(task.key):
-                    loss, _, _ = inner(
-                        **input_dict,
-                        cur_lr=self.scheduler.get_last_lr()[0],
-                        label=label_dict,
-                        task_key=task.key,
+        key = f"deepmd/precompile/{generation}"
+        completed = False
+        try:
+            with self._warmup_context():
+                for task in tasks:
+                    input_dict, label_dict = self.get_data(
+                        is_train=True, task_key=task.key
                     )
-                    torch.autograd.grad(loss, self._step_parameters, allow_unused=True)
-        if env.DEVICE.type == "cuda":
-            torch.cuda.synchronize(env.DEVICE)
+                    with self._training_context(task.key):
+                        loss, _, _ = inner(
+                            **input_dict,
+                            cur_lr=self.scheduler.get_last_lr()[0],
+                            label=label_dict,
+                            task_key=task.key,
+                        )
+                        torch.autograd.grad(
+                            loss, self._step_parameters, allow_unused=True
+                        )
+            if env.DEVICE.type == "cuda":
+                torch.cuda.synchronize(env.DEVICE)
+            completed = True
+        finally:
+            # A failed rank must also release peers when the host keeps the
+            # process group alive. Missing ranks are subject to the store timeout.
+            store.set(f"{key}/{self.rank}", "ready" if completed else "failed")
         log.info(
             "Training graphs ready in %.1f s. Waiting for the other ranks.",
             time.time() - start,
             extra={"rank_scope": "all"},
         )
-        key = f"deepmd/precompile_ready/{generation}"
         world_size = dist.get_world_size()
-        ready = int(store.add(key, 1))
-        while ready < world_size:
-            time.sleep(2)
-            ready = int(store.add(key, 0))
+        states = store.multi_get([f"{key}/{rank}" for rank in range(world_size)])
+        failed = [rank for rank, state in enumerate(states) if state != b"ready"]
+        if failed:
+            raise RuntimeError(f"Training graph compilation failed on ranks {failed}.")
         log.info("All %d ranks compiled. Starting optimization.", world_size)
 
     def run(self) -> None:
@@ -1131,7 +1137,7 @@ class Trainer:
                 data,
                 task.model,
                 distributed=self.is_distributed,
-                check_preset=task.check_preset,
+                validate_batch=task.validate_batch,
             )
             _close_on_exit(self._step_resources, self._stop_prefetch, "prefetch")
 
