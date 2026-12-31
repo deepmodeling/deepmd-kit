@@ -4,6 +4,8 @@ from typing import (
     ClassVar,
 )
 
+import torch
+
 from deepmd.dpmodel.descriptor.hybrid import DescrptHybrid as DescrptHybridDP
 from deepmd.execution.descriptors.base_descriptor import (
     BaseDescriptor,
@@ -20,6 +22,29 @@ class DescrptHybrid(DescriptorModule, DescrptHybridDP):
     _descriptor_base = BaseDescriptor
     manages_amp: ClassVar[bool] = True
     _descriptor_amp_context = staticmethod(descriptor_amp_context)
+
+    finetune_constants = ("_child_cutoffs",)
+
+    def _save_to_state_dict(
+        self, destination: dict, prefix: str, keep_vars: bool
+    ) -> None:
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if self._child_cutoffs:
+            destination[prefix + "_child_cutoffs"] = torch.tensor(
+                True, dtype=torch.bool, device="cpu"
+            )
+
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        # Every bounded hybrid stores one index table per child. A partial
+        # weight update without that layout leaves the slot policy intact.
+        if self.nlist_cut_idx is not None and all(
+            f"{prefix}nlist_cut_idx.{i}" in state_dict
+            for i in range(len(self.nlist_cut_idx))
+        ):
+            self._child_cutoffs = bool(state_dict.pop(prefix + "_child_cutoffs", False))
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def share_params(
         self,

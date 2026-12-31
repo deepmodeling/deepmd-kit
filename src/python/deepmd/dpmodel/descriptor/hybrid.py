@@ -131,6 +131,7 @@ class DescrptHybrid(BaseDescriptor):
     """
 
     _descriptor_base = BaseDescriptor
+    _child_cutoffs = False
     _descriptor_amp_context = staticmethod(nullcontext)
 
     def __init__(
@@ -192,6 +193,10 @@ class DescrptHybrid(BaseDescriptor):
             self.nlist_cut_idx = None
             self.sel_no_mixed_types = None
             return
+        parent_rcut = self.get_rcut()
+        self._child_cutoffs = any(
+            child.get_rcut() < parent_rcut for child in self.descrpt_list
+        )
         starts = np.cumsum([0, *self._type_capacities[:-1]]) if by_type else []
         self.sel_no_mixed_types = (
             self._type_capacities if by_type and self.mixed_types() else None
@@ -336,11 +341,25 @@ class DescrptHybrid(BaseDescriptor):
             )
             for child in self.descrpt_list
         ]
-        return type(self)(list=merged)
+        result = type(self)(list=merged)
+        result._child_cutoffs = self._child_cutoffs
+        return result
 
     def get_rcut(self) -> float:
         """Returns the cut-off radius."""
         return max(descrpt.get_rcut() for descrpt in self.descrpt_list)
+
+    @property
+    def block_rcut(self) -> tuple[float, ...]:
+        """Radii applied to the slots before each child evaluates its switch.
+
+        A version 1 bounded descriptor slices the parent's selected rows.
+        Slots beyond a child's own cutoff can still contribute through their
+        normalized channels even when the switch vanishes.
+        """
+        if self._child_cutoffs or self.nlist_cut_idx is None:
+            return tuple(child.get_rcut() for child in self.descrpt_list)
+        return (self.get_rcut(),) * len(self.descrpt_list)
 
     def get_dim_chg_spin(self) -> int:
         """Returns the dimension of charge_spin input (0 if not supported)."""
@@ -571,8 +590,8 @@ class DescrptHybrid(BaseDescriptor):
     ]:
         """Evaluate the children on their selected slots in descriptor order.
 
-        Each child masks neighbors beyond its own cutoff radius before applying
-        its switch and exclusions, and receives ``mapping``, ``comm_dict``,
+        Each child applies its switch and exclusions to the selected slots
+        and receives ``mapping``, ``comm_dict``,
         ``charge_spin`` and any supplied ``fparam``. Negative atom types mark
         padding for children that require complete frames.
 
@@ -597,22 +616,18 @@ class DescrptHybrid(BaseDescriptor):
             if self.requires_complete_frames()
             else atype_ext
         )
-        parent_rcut = self.get_rcut()
-        nlist_dist = (
-            _nlist_distances(coord_ext, nlist)
-            if any(child.get_rcut() < parent_rcut for child in self.descrpt_list)
-            else None
-        )
-        vacant = xp.full_like(nlist, -1) if nlist_dist is not None else None
-        nlists_by_rcut: dict[float, Array] = {parent_rcut: nlist}
+        radii = self.block_rcut
+        nlist_dist = None
+        nlists_by_rcut: dict[float, Array] = {max(radii): nlist}
         grouped_by_rcut: dict[float, Array] = {}
-        for descrpt, nci in zip(self.descrpt_list, self.nlist_cut_idx, strict=True):
-            child_rcut = descrpt.get_rcut()
-            key = child_rcut if child_rcut < parent_rcut else parent_rcut
+        for descrpt, nci, key in zip(
+            self.descrpt_list, self.nlist_cut_idx, radii, strict=True
+        ):
             child_nlist = nlists_by_rcut.get(key)
             if child_nlist is None:
-                assert nlist_dist is not None and vacant is not None
-                child_nlist = xp.where(nlist_dist <= child_rcut, nlist, vacant)
+                if nlist_dist is None:
+                    nlist_dist = _nlist_distances(coord_ext, nlist)
+                child_nlist = xp.where(nlist_dist <= key, nlist, -1)
                 nlists_by_rcut[key] = child_nlist
             # cut the nlist to the correct length
             if self.mixed_types() == descrpt.mixed_types():
@@ -660,34 +675,30 @@ class DescrptHybrid(BaseDescriptor):
         selection. Mixed children take a prefix of the parent row. Species-specific
         children select their own per-type prefixes from the entire row,
         including neighbors beyond the child's total number of slots.
-        Each local child masks edges beyond its own cutoff radius, owns its
-        type embedding, applies its own switch and descriptor exclusions after
-        selection, and receives ``condition`` when it has experts.
+        Each local child owns its type embedding and applies its switch
+        and descriptor exclusions after selection. It receives ``condition``
+        when it has experts.
         """
-        parent_rcut = self.get_rcut()
+        radii = self.block_rcut
+        parent_rcut = max(radii)
         full_views = None
         if self.requires_full_neighbor_list():
             if graph.selection is not None or not self.uses_graph_lower():
                 raise ValueError(
                     "A full neighbor list cannot be combined with bounded selection."
                 )
-            full_views = full_graph_views(
-                graph,
-                parent_rcut,
-                (child.get_rcut() for child in self.descrpt_list),
-            )
+            full_views = full_graph_views(graph, parent_rcut, radii)
         features = []
         views = {}
-        for child in self.descrpt_list:
+        for child, radius in zip(self.descrpt_list, radii, strict=True):
             view = graph
             if full_views is not None:
-                view = full_views[child.get_rcut()]
+                view = full_views[radius]
             elif needs_ranked_view(child):
                 limit = child.get_nsel()
                 prefix = child.mixed_types()
                 precision = child.ranked_edge_precision()
-                child_rcut = child.get_rcut()
-                rcut = child_rcut if child_rcut < parent_rcut else None
+                rcut = radius if radius < parent_rcut else None
                 key = (limit, prefix, precision, rcut)
                 if key not in views:
                     views[key] = ranked_graph_view(
@@ -723,7 +734,7 @@ class DescrptHybrid(BaseDescriptor):
         return {
             "@class": "Descriptor",
             "type": "hybrid",
-            "@version": 1,
+            "@version": 2 if self._child_cutoffs else 1,
             "list": [descrpt.serialize() for descrpt in self.descrpt_list],
         }
 
@@ -735,7 +746,9 @@ class DescrptHybrid(BaseDescriptor):
             raise ValueError(
                 f"Expected Descriptor/hybrid, got {class_name!r}/{class_type!r}."
             )
-        check_version_compatibility(data["@version"], 1, 1)
-        return cls(
-            list=[cls._descriptor_base.deserialize(ii) for ii in data["list"]],
-        )
+        version = data["@version"]
+        check_version_compatibility(version, 2, 1)
+        obj = cls(list=[cls._descriptor_base.deserialize(ii) for ii in data["list"]])
+        if version == 1:
+            obj._child_cutoffs = False
+        return obj

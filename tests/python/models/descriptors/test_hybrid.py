@@ -306,6 +306,35 @@ def test_hybrid_child_cutoff_matches_isolated_dpa1(
         )
 
 
+def test_hybrid_slot_policy_round_trip() -> None:
+    """A type-bearing slot beyond a child cutoff differs from a vacant slot."""
+    child = DescrptDPA1(
+        3.0, 1.0, 1, 2, neuron=[4], axis_neuron=2, attn_layer=0, seed=24
+    )
+    child.se_atten.mean[..., 0].fill_(0.25)
+    wider = DescrptSeR(5.0, 2.0, [1, 1], neuron=[4], seed=68)
+    model = DescrptHybrid(list=[child, wider]).to(env.DEVICE)
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]]], dtype=torch.float64, device=env.DEVICE
+    )
+    atype = torch.tensor([[0, 1]], device=env.DEVICE)
+    graph = build_bounded_graph(
+        coord, atype, None, model.get_rcut(), model.get_nsel(), edge_dtype=coord.dtype
+    )
+    occupied = atype.new_tensor([[[1], [0]]])
+    retained = child(coord, atype, occupied)[0]
+    vacant = child(coord, atype, torch.full_like(occupied, -1))[0]
+    assert not torch.allclose(retained, vacant)
+
+    record = model.serialize()
+    for data, expected in (({**record, "@version": 1}, retained), (record, vacant)):
+        model.load_state_dict(DescrptHybrid.deserialize(data).state_dict())
+        # Updating only the parameters preserves the loaded slot layout.
+        model.load_state_dict(dict(model.named_parameters()), strict=False)
+        actual = model.call_graph(graph, atype.flatten()).invariant
+        torch.testing.assert_close(actual[:, : child.get_dim_out()], expected[0])
+
+
 def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
     """Child cutoffs apply uniformly across SE-A, SE-T-Tebd, holes and Torch graphs."""
     # Species-specific SE-A with exclusions treats beyond-cutoff atoms as vacant.
