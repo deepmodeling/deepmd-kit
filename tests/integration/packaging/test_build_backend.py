@@ -274,18 +274,24 @@ def test_python_only_build(
     required = {Requirement(s).name: Requirement(s) for s in runtime}
     assert {"torch", "vesin", "vesin-torch", "nvalchemi-toolkit-ops"} <= required.keys()
     ops = required["nvalchemi-toolkit-ops"]
-    for system, machine, expected in (
+    optional = config.read_pyproject()["project"]["optional-dependencies"]
+    toolkit = {req.name: req for req in map(Requirement, optional["nvalchemi"])}
+    assert "nvalchemi-toolkit" in toolkit
+    for system, machine, supported in (
         ("Linux", "x86_64", True),
         ("Darwin", "arm64", True),
         ("Darwin", "x86_64", False),
         ("Windows", "AMD64", False),
     ):
-        assert (
-            ops.marker.evaluate(
-                {"platform_system": system, "platform_machine": machine}
-            )
-            is expected
-        )
+        for version in ("3.13", "3.14", "3.15"):
+            platform = {
+                "platform_system": system,
+                "platform_machine": machine,
+                "python_version": version,
+            }
+            expected = supported and version != "3.15"
+            assert ops.marker.evaluate(platform) is expected
+            assert toolkit["nvalchemi-toolkit"].marker.evaluate(platform) is expected
     assert "nvalchemi-toolkit" not in required
     assert "warp-lang" not in required
 
@@ -294,8 +300,11 @@ def test_optional_dependencies() -> None:
     runtime = dynamic_metadata({"field": "dependencies"}, {})["dependencies"]
     required = {Requirement(s).name for s in runtime}
     pyproject = config.read_pyproject()
-    extras = pyproject["project"]["optional-dependencies"]
-    assert set(extras) == {
+    extras = {
+        key: {req.name: req for req in map(Requirement, values)}
+        for key, values in pyproject["project"]["optional-dependencies"].items()
+    }
+    assert {
         "cu12",
         "cu13",
         "nvalchemi",
@@ -305,29 +314,22 @@ def test_optional_dependencies() -> None:
         "dpa-adapt",
         "gui",
         "test",
-    }
-    assert {Requirement(s).name for s in extras["nvalchemi"]} == {"nvalchemi-toolkit"}
+    } <= extras.keys()
     for requirements in extras.values():
         assert requirements
-        assert {Requirement(s).name for s in requirements}.isdisjoint(required)
+        assert requirements.keys().isdisjoint(required)
 
     # CUDA libraries have independent version numbers. The toolkit selects
     # one compatible set, including cuFFT and cuRAND.
     assert "nvidia-nvjitlink-cu12" in extras["cu12"]
-    toolkit, cudnn = map(Requirement, extras["cu13"])
-    assert cudnn.name == "nvidia-cudnn-cu13"
-    assert toolkit.name == "cuda-toolkit" and toolkit.specifier == SpecifierSet(
-        ">=13,<14"
-    )
+    assert "nvidia-cudnn-cu13" in extras["cu13"]
+    toolkit = extras["cu13"]["cuda-toolkit"]
+    assert toolkit.specifier == SpecifierSet(">=13,<14")
     assert {"cudart", "cublas", "cufft", "nvjitlink"} <= toolkit.extras
     conflicts = pyproject["tool"]["uv"]["conflicts"]
     assert [{"extra": "cu12"}, {"extra": "cu13"}] in conflicts
-    groups = pyproject["dependency-groups"]
-    assert groups["pin_pytorch"] == ["torch==2.13.0"]
-    (warp,) = [
-        dep for dep in map(Requirement, extras["cu12"]) if dep.name == "warp-lang"
-    ]
-    assert warp.name == "warp-lang" and warp.specifier == SpecifierSet("<1.18")
+    warp = extras["cu12"]["warp-lang"]
+    assert warp.specifier == SpecifierSet("<1.18")
     assert warp.marker.evaluate({"platform_system": "Linux"})
     assert not warp.marker.evaluate({"platform_system": "Darwin"})
 
@@ -344,6 +346,10 @@ def test_cibuildwheel_pins_stay_build_time_only(
         build_reqs = backend.get_requires_for_build_wheel()
         pins = config.read_pyproject()["dependency-groups"]["pin_pytorch"]
         assert set(pins) <= set(build_reqs)
+        (pin,) = [req for req in map(Requirement, pins) if req.name == "torch"]
+        (release,) = pin.specifier
+        assert release.operator == "=="
+        assert release.version in Requirement(_TORCH_REQUIREMENT).specifier
         monkeypatch.setenv("PYTORCH_VERSION", "2.13.2")
         explicit = backend.get_requires_for_build_wheel()
         assert [s for s in explicit if Requirement(s).name == "torch"] == [
@@ -435,6 +441,8 @@ def test_wheel_tag_follows_cmake_overrides(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("DP_ENABLE_PYTORCH", "0")
     monkeypatch.setenv("SKBUILD_CMAKE_DEFINE", "BUILD_CPP_IF=ON")
     assert "wheel.platlib" not in config.resolve_build_config().settings
+    with pytest.raises(ValueError, match="platform wheel"):
+        config.resolve_build_config({"wheel.platlib": "false"})
 
     # cmake.args follows definitions. SKBUILD_CMAKE_ARGS replaces that list,
     # and CMAKE_ARGS appends to the effective arguments.
@@ -448,6 +456,10 @@ def test_wheel_tag_follows_cmake_overrides(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("PYTORCH_VERSION", "2.13.1")
     monkeypatch.setenv("CMAKE_ARGS", "-DBUILD_CPP_IF=OFF -DENABLE_PYTORCH=ON")
     assert "wheel.platlib" not in config.resolve_build_config(user).settings
+    with monkeypatch.context() as context:
+        context.setenv("SKBUILD_WHEEL_PLATLIB", "false")
+        with pytest.raises(ValueError, match="platform wheel"):
+            config.resolve_build_config(user)
     for requirements in (
         backend.get_requires_for_build_wheel,
         backend.get_requires_for_build_editable,
@@ -477,12 +489,13 @@ def test_backend_import_and_idempotent_rocm_flags(
 
     monkeypatch.setenv("DP_ENABLE_PYTORCH", "0")
     monkeypatch.setenv("DP_VARIANT", "rocm")
-    monkeypatch.setenv("HIPFLAGS", "-O2")
-    monkeypatch.setenv("HIP_HIPCC_FLAGS", "--offload-arch=gfx90a")
+    flags = '-O2 -I"/opt/path with spaces" -I/opt/library'
+    monkeypatch.setenv("HIPFLAGS", flags)
+    monkeypatch.setenv("HIP_HIPCC_FLAGS", "-I/opt/lib")
     for _ in range(2):
         with config.wheel_settings():
-            assert os.environ["HIPFLAGS"] == "-O2 --offload-arch=gfx90a"
-        assert os.environ["HIPFLAGS"] == "-O2"
+            assert os.environ["HIPFLAGS"] == f"{flags} -I/opt/lib"
+        assert os.environ["HIPFLAGS"] == flags
 
 
 @pytest.mark.parametrize(

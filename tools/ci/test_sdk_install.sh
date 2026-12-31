@@ -36,16 +36,45 @@ test ! -e "$python/lib"
 grep -Fxq "INSTALL_PREFIX = $python" "$python/deepmd/lib/run_config.ini"
 grep -Fq "$sdk" "$sdk/include/deepmd/version.h"
 
-# Installing C clients into the SDK prefix preserves the SDK's C++ targets.
-sha256sum "$sdk"/lib/cmake/DeePMD/*.cmake >"$work/exports"
-cmake -S "$source_dir" -B "$work/client" -DDEEPMD_C_ROOT="$sdk" \
-	-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$prefix/lib" \
-	-DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$prefix/bin"
-cmake --install "$work/client" --prefix "$sdk"
-sha256sum --check --quiet "$work/exports"
+# A client reconfiguration of the same build must preserve the SDK it imports.
+find "$sdk" -type f -exec sha256sum {} + >"$work/original"
+cmake -S "$source_dir" -B "$build" -DBUILD_PY_IF=OFF -DDEEPMD_C_ROOT="$sdk"
+cmake --install "$build" --prefix "$sdk"
+cmake --build "$build" --target uninstall
+sha256sum --check --quiet "$work/original"
+
+# Validate both files and their parent directories before installing a client.
+other="$work/standalone"
+mkdir -p "$other/lib/cmake/DeePMD"
+for conflict in "$other/lib/cmake/DeePMD/DeePMDTargets.cmake" "$other/bin"; do
+	echo user >"$conflict"
+	if cmake --install "$build" --prefix "$other" >"$work/conflict.log" 2>&1; then
+		exit 1
+	fi
+	test "$(find "$other" ! -type d)" = "$conflict"
+	grep -Fxq user "$conflict"
+	rm "$conflict"
+done
+
+# Uninstall owns the original directory even if its alias is redirected.
+ln -s "$other" "$work/alias"
+cmake --install "$build" --prefix "$work/alias"
+test -f "$other/bin/dp_ipi"
+test -f "$other/lib/libdeepmd_ipi.so"
+ln -sfn "$sdk" "$work/alias"
+mv "$other" "$work/saved"
+ln -s "$sdk" "$other"
+if cmake --build "$build" --target uninstall >"$work/conflict.log" 2>&1; then
+	exit 1
+fi
+rm "$other"
+mv "$work/saved" "$other"
+cmake --build "$build" --target uninstall
+test -z "$(find "$other" ! -type d)"
+sha256sum --check --quiet "$work/original"
 
 # Reconfiguration changes the default component before the next installation.
-cmake -S "$source_dir" -B "$build" -DBUILD_PY_IF=OFF -DPACKAGE_C=ON
+cmake -S "$source_dir" -B "$build" -UDEEPMD_C_ROOT -DPACKAGE_C=ON
 check_uninstall "$python"
 
 # The native default install also stages an independently owned C package.

@@ -34,15 +34,20 @@ if(DEEPMD_INSTALL_SDK)
     set(imported_targets "${generated_dir}/${targets_export_name}.cmake")
     configure_file(cmake/DeePMDImportedTargets.cmake.in "${imported_targets}"
                    @ONLY)
-    # A plugin installed alongside its SDK must preserve the SDK's C++ exports.
-    # A separate client prefix exposes the selected C library to find_package.
+    if(TARGET deepmd_lmp)
+      set(plugin_files
+          "lib/$<TARGET_FILE_NAME:deepmd_lmp>;lib/deepmd_lmp/dpplugin.so")
+    endif()
+    configure_file(cmake/ClientInstall.cmake.in
+                   "${generated_dir}/client.cmake.in" @ONLY)
+    file(
+      GENERATE
+      OUTPUT "${client_check}"
+      INPUT "${generated_dir}/client.cmake.in")
     string(
       CONFIGURE
         [[
-      file(REAL_PATH "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}" deepmd_destination_prefix)
-      file(REAL_PATH "@DEEPMD_C_ROOT@" deepmd_external_prefix)
-      if(NOT deepmd_destination_prefix STREQUAL deepmd_external_prefix
-         OR NOT EXISTS "@imported_dir@/@targets_export_name@.cmake")
+      if(NOT deepmd_preserve_exports)
         file(INSTALL DESTINATION "${CMAKE_INSTALL_PREFIX}/@cmake_files_install_dir@"
              TYPE FILE FILES "@version_file@" "@config_file@" "@imported_targets@")
       endif()
@@ -80,9 +85,12 @@ if(DEEPMD_INSTALL_SDK)
   install(
     CODE [[
       list(SUBLIST CMAKE_INSTALL_MANIFEST_FILES ${deepmd_sdk_begin} -1 sdk_files)
-      list(TRANSFORM sdk_files PREPEND "$ENV{DESTDIR}")
-      list(JOIN sdk_files "\n" contents)
-      file(WRITE "${CMAKE_CURRENT_LIST_DIR}/sdk_manifest.txt" "${contents}\n")
+      set(contents "")
+      foreach(path IN LISTS sdk_files)
+        deepmd_installed_path("${path}" output)
+        string(APPEND contents "${output}\n")
+      endforeach()
+      file(WRITE "${deepmd_manifest}" "${contents}")
     ]]
     ${DEEPMD_SDK_COMPONENT})
   configure_file(cmake/cmake_uninstall.cmake.in cmake_uninstall.cmake @ONLY)

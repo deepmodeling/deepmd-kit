@@ -1,6 +1,7 @@
 # Keep TorchConfig's nested Caffe2 and library lookups in the selected package.
 # A direct Torch_DIR takes precedence over prefix-based discovery.
-if(Torch_DIR AND EXISTS "${Torch_DIR}/../Caffe2/Caffe2Config.cmake")
+if(Torch_DIR)
+  file(REAL_PATH "${Torch_DIR}" Torch_DIR)
   get_filename_component(Torch_ROOT "${Torch_DIR}/../../.." ABSOLUTE)
 elseif(PYTORCH_ROOT AND NOT Torch_ROOT)
   set(Torch_ROOT "${PYTORCH_ROOT}")
@@ -85,7 +86,13 @@ endif()
 # architectures even for host-only builds. Keep explicit cache entries and limit
 # automatic results to the current configuration.
 get_cmake_property(_cache_before_torch CACHE_VARIABLES)
-find_package(Torch REQUIRED CONFIG)
+if(Torch_DIR)
+  find_package(Torch REQUIRED CONFIG PATHS "${Torch_DIR}" NO_DEFAULT_PATH)
+elseif(Torch_ROOT)
+  find_package(Torch REQUIRED CONFIG PATHS "${Torch_ROOT}" NO_DEFAULT_PATH)
+else()
+  find_package(Torch REQUIRED CONFIG)
+endif()
 if(NOT Torch_VERSION MATCHES "^2[.](13|14)[.][0-9]+([+].*)?$")
   message(
     FATAL_ERROR
@@ -135,6 +142,16 @@ target_compile_features(torch INTERFACE cxx_std_${_torch_standard})
 get_target_property(_torch_location torch LOCATION)
 get_filename_component(PyTorch_LIBRARY_PATH "${_torch_location}" DIRECTORY)
 get_filename_component(_torch_root "${PyTorch_LIBRARY_PATH}" DIRECTORY)
+if(Torch_ROOT)
+  # TorchConfig and its nested Caffe2 lookup must select the same package.
+  file(REAL_PATH "${Torch_ROOT}" _selected_torch)
+  file(REAL_PATH "${_torch_root}" _linked_torch)
+  if(NOT _selected_torch STREQUAL _linked_torch)
+    message(
+      FATAL_ERROR
+        "Selected Torch at ${_selected_torch}, but linked ${_torch_location}.")
+  endif()
+endif()
 
 # CPU packages may ship CUDA headers. Only the linked device libraries support
 # GPU tensors, independently of the native kernels enabled for the SDK.

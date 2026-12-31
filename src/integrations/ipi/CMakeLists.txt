@@ -27,6 +27,11 @@ if(BUILD_PY_IF AND ENABLE_IPI)
     COMPONENT python)
 endif()
 if(DEEPMD_INSTALL_SDK)
+  if(DEEPMD_C_ROOT)
+    install(CODE [[if(deepmd_preserve_ipi)
+      return()
+    endif()]] ${DEEPMD_SDK_COMPONENT})
+  endif()
   install(
     TARGETS ${LIB_DEEPMD_IPI}
     DESTINATION lib

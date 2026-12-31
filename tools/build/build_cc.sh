@@ -52,6 +52,7 @@ read -r -a extra <<<"${CMAKE_ARGS:-}"
 cmake -S "$root" -B "$build" \
 	-DBUILD_CPP_IF=ON -DBUILD_PY_IF=OFF -DBUILD_TESTING="${DP_BUILD_TESTING:-OFF}" \
 	-UUSE_CUDA_TOOLKIT -UUSE_ROCM_TOOLKIT \
+	-UBUILD_NODEJS_IF -UDEEPMD_LAMMPS_KOKKOS -ULAMMPS_DIR -UKokkos_DIR \
 	"${target[@]}" "${runtime[@]}" "${extra[@]}" "$@"
 cmake --build "$build"
 cmake --install "$build" --component "$component"

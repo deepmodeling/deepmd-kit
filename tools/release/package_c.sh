@@ -38,7 +38,9 @@ if (root / "version.py").is_file():
 elif (root / "build-version").is_file():
     version = (root / "build-version").read_text().strip()
 else:
-    version = ""
+    raise SystemExit(f"Missing version.py or build-version in {root}")
+if not version:
+    raise SystemExit(f"Empty LibTorch version in {root}")
 
 variant = version.partition("+")[2]
 url = os.environ.get("PYTORCH_RUNTIME_DOWNLOAD_URL")
@@ -53,8 +55,6 @@ elif not url:
         f"Cannot identify a CPU or CUDA LibTorch release in {root}. "
         "Set PYTORCH_RUNTIME_DOWNLOAD_URL for this build."
     )
-else:
-    version = ""
 Path(sys.argv[2], "libtorch.version").write_text(version)
 print(url)
 PY

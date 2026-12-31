@@ -227,25 +227,27 @@ def _cmake_defaults() -> dict[str, str]:
 
 def _cmake_overrides(
     settings: dict[str, Any], state: BuildState
-) -> tuple[dict[str, str], bool]:
+) -> tuple[dict[str, str], bool | None]:
     """Resolve frontend definitions and ordered -D arguments as passed to CMake."""
     effective = SettingsReader(read_pyproject(), settings, state=state).settings
     env = os.environ.copy()
     set_environment_from_settings(env, effective)
     args = get_cmake_args_from_settings(effective, env)
     parser = ArgumentParser(add_help=False)
-    defaults = [f"{key}={value}" for key, value in effective.cmake.define.items()]
-    parser.add_argument("-D", dest="defines", action="append", default=defaults)
+    parser.add_argument("-D", dest="defines", action="append", default=[])
     options, _ = parser.parse_known_args(args)
-    defines = {}
+    defines = {
+        key.partition(":")[0].strip(): value
+        for key, value in effective.cmake.define.items()
+    }
     for definition in options.defines:
         key, _, value = definition.partition("=")
         defines[key.partition(":")[0].strip()] = value
     # Preload scripts and cache removals can change the selected targets.
-    infer_tag = effective.wheel.platlib is None and not any(
-        arg.startswith(("-C", "-U")) for arg in args
-    )
-    return defines, infer_tag
+    platlib = effective.wheel.platlib
+    if platlib is None and any(arg.startswith(("-C", "-U")) for arg in args):
+        platlib = True
+    return defines, platlib
 
 
 def _cmake_enabled(value: str) -> bool:
@@ -263,7 +265,7 @@ def resolve_build_config(
 ) -> BuildConfig:
     """Resolve CMake options, dependencies and wheel metadata for one PEP 517 hook."""
     settings = config_settings or {}
-    overrides, infer_tag = _cmake_overrides(settings, state)
+    overrides, platlib = _cmake_overrides(settings, state)
     defaults = _cmake_defaults()
     selected = defaults | overrides
     enable_ipi = _cmake_enabled(selected["ENABLE_IPI"])
@@ -285,6 +287,10 @@ def resolve_build_config(
     torch_version = None
     build_requires: list[str] = []
     native_ops = _cmake_enabled(selected["ENABLE_PYTORCH"])
+    if platlib is False and (native_ops or _cmake_enabled(build_cpp)):
+        raise ValueError(
+            "Native libraries require a platform wheel. Remove wheel.platlib=false."
+        )
     if native_ops:
         use_cuda = _cmake_enabled(selected["USE_CUDA_TOOLKIT"])
         if use_cuda and not os.environ.get("CUDA_HOME"):
@@ -296,7 +302,7 @@ def resolve_build_config(
             )
         pt_root = find_torch(overrides)
         torch_version = resolve_torch(pt_root)
-    elif infer_tag and not _cmake_enabled(build_cpp):
+    elif platlib is None and not _cmake_enabled(build_cpp):
         settings = {"wheel.py-api": "py313", "wheel.platlib": "false"} | settings
 
     runtime_requires = torch_runtime(torch_version)
@@ -360,7 +366,7 @@ def wheel_settings(
     config = resolve_build_config(config_settings, state=state)
     original = os.environ.get("HIPFLAGS")
     extra = os.environ.get("HIP_HIPCC_FLAGS", "").strip()
-    append_flags = config.use_rocm and extra and extra not in (original or "")
+    append_flags = config.use_rocm and extra
     token = active_wheel.set(config)
     try:
         if append_flags:

@@ -6,8 +6,32 @@ if(BUILD_PY_IF)
 endif()
 
 if(DEEPMD_INSTALL_SDK)
-  install(CODE [[list(LENGTH CMAKE_INSTALL_MANIFEST_FILES deepmd_sdk_begin)]]
+  # A reused build tree can install clients beside its own earlier SDK.
+  if(DEEPMD_C_ROOT)
+    set(manifest_name client_manifest.txt)
+  else()
+    set(manifest_name sdk_manifest.txt)
+  endif()
+  install(CODE "set(deepmd_manifest [[${PROJECT_BINARY_DIR}/${manifest_name}]])"
           ${DEEPMD_SDK_COMPONENT})
+  install(
+    CODE [[
+      list(LENGTH CMAKE_INSTALL_MANIFEST_FILES deepmd_sdk_begin)
+      # Preserve the physical destination even when a prefix alias changes.
+      # A symlink installed by the SDK is itself an owned file.
+      function(deepmd_installed_path path output)
+        get_filename_component(parent "${path}" DIRECTORY)
+        get_filename_component(name "${path}" NAME)
+        file(REAL_PATH "$ENV{DESTDIR}${parent}" directory)
+        set(${output} "${directory}/${name}" PARENT_SCOPE)
+      endfunction()
+    ]]
+    ${DEEPMD_SDK_COMPONENT})
+  if(DEEPMD_C_ROOT)
+    # Check every requested client component before installing the first one.
+    set(client_check "${PROJECT_BINARY_DIR}/generated/client-$<CONFIG>.cmake")
+    install(SCRIPT "${client_check}" ${DEEPMD_SDK_COMPONENT})
+  endif()
 endif()
 
 # Wheels resolve dependencies in the destination environment. Native installs

@@ -52,7 +52,9 @@ def test_source_build_selection(tmp_path: Path) -> None:
             if line and not line.startswith(("#", "//"))
         }
 
-    imported = configure("-DENABLE_PYTORCH=OFF", DEEPMD_C_ROOT="/opt/prebuilt")
+    imported = configure(
+        "-DENABLE_PYTORCH=OFF", "-DLAMMPS_DIR=/host", DEEPMD_C_ROOT="/opt/prebuilt"
+    )
     assert imported["DEEPMD_C_ROOT"] == "/opt/prebuilt"
     assert imported["ENABLE_PYTORCH"] == "OFF"
     builds = (
@@ -65,6 +67,7 @@ def test_source_build_selection(tmp_path: Path) -> None:
             DP_VARIANT=variant, LAMMPS_SOURCE_ROOT=override, LAMMPS_VERSION=version
         )
         assert not cache.get("DEEPMD_C_ROOT")
+        assert not cache.get("LAMMPS_DIR")
         assert cache["ENABLE_PYTORCH"] in {"TRUE", "ON", "1"}
         for device in ("cuda", "rocm"):
             flag = cache.get(f"USE_{device.upper()}_TOOLKIT")
@@ -78,7 +81,11 @@ def test_source_build_selection(tmp_path: Path) -> None:
             if version:
                 assert cache["LAMMPS_VERSION"] == version
 
+    configure("-DBUILD_NODEJS_IF=ON", "-DDEEPMD_LAMMPS_KOKKOS=ON", "-DKokkos_DIR=/host")
     package = configure("--package-c", DP_VARIANT="cpu", DP_ENABLE_PYTORCH="0")
+    assert not package.get("BUILD_NODEJS_IF")
+    assert not package.get("DEEPMD_LAMMPS_KOKKOS")
+    assert not package.get("Kokkos_DIR")
     assert package["ENABLE_PYTORCH"] == "0"
     assert not package.get("LAMMPS_VERSION")
     assert not package.get("LAMMPS_SOURCE_ROOT")

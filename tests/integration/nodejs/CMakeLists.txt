@@ -8,4 +8,11 @@ add_test(
 if(TARGET deepmd_nodejs_fixture)
   set_tests_properties(test_nodejs PROPERTIES FIXTURES_REQUIRED
                                               deepmd_nodejs_fixture)
+else()
+  set_tests_properties(
+    test_nodejs
+    PROPERTIES
+      REQUIRED_FILES
+      "${DEEPMD_TEST_MODEL_DIR}/deeppot_sea.pt2;${DEEPMD_TEST_MODEL_DIR}/deeptensor_dipole.pt2;${DEEPMD_TEST_MODEL_DIR}/deeppot_dpa_spin.pt2"
+  )
 endif()

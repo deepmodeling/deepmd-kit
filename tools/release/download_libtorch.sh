@@ -5,6 +5,10 @@ set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 destination=${1:-"$root"}
 version=$(cat "$root/libtorch.version")
+if [ -z "$version" ]; then
+	echo "Missing the required LibTorch version in $root/libtorch.version." >&2
+	exit 1
+fi
 mkdir -p "$destination"
 destination=$(CDPATH='' cd -- "$destination" && pwd -P)
 
@@ -19,22 +23,18 @@ check_runtime() {
 			exit 1
 		fi
 	done
-	if [ -n "$version" ] && [ "$(cat "$1/build-version")" != "$version" ]; then
+	if [ "$(cat "$1/build-version")" != "$version" ]; then
 		echo "Expected LibTorch $version at $1. Use an empty destination directory." >&2
 		exit 1
 	fi
 }
 
 if [ -e "$destination/libtorch" ]; then
-	if [ -z "$version" ]; then
-		echo "Cannot verify the existing LibTorch build. Use an empty destination directory." >&2
-		exit 1
-	fi
 	check_runtime "$destination/libtorch"
 else
 	work=$(mktemp -d "$destination/.libtorch.XXXXXX")
 	trap 'rm -rf "$work"' EXIT
-	archive=${LIBTORCH_ARCHIVE:-"$work/libtorch.zip"}
+	archive="$work/libtorch.zip"
 	url=$(cat "$root/libtorch.url")
 	if command -v curl >/dev/null; then
 		curl -fL --retry 3 -o "$archive" "$url"
@@ -52,6 +52,11 @@ else
 fi
 # Escape the destination for a double-quoted, sourceable shell assignment.
 directory=$(printf '%s' "$destination" | sed 's/["$`\\]/\\&/g')
-printf 'export LD_LIBRARY_PATH="%s/libtorch/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n' \
-	"$directory" >"$root/libtorch_env.sh"
+(
+	stage=$(mktemp -d "$root/.libtorch_env.XXXXXX")
+	trap 'rm -rf "$stage"' EXIT
+	printf 'export LD_LIBRARY_PATH="%s/libtorch/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n' \
+		"$directory" >"$stage/libtorch_env.sh"
+	mv -T "$stage/libtorch_env.sh" "$root/libtorch_env.sh"
+)
 echo "Run . \"$root/libtorch_env.sh\" before starting a model client."

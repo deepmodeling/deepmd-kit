@@ -32,6 +32,7 @@ if(NOT DEFINED DEEPMD_INSTALL_SDK)
     set(DEEPMD_INSTALL_SDK ON)
   endif()
 endif()
+option(ENABLE_PYTORCH "Build the PyTorch operators and native model runtime" ON)
 if(DEEPMD_C_ROOT)
   if(NOT DP_USING_C_API
      OR NOT BUILD_CPP_IF
@@ -46,7 +47,6 @@ if(DEEPMD_C_ROOT)
   set(USE_CUDA_TOOLKIT OFF)
   set(USE_ROCM_TOOLKIT OFF)
   set(ENABLE_PYTORCH OFF)
-  return()
 endif()
 
 if(NOT (BUILD_CPP_IF OR BUILD_PY_IF))
@@ -56,10 +56,19 @@ if((DEEPMD_INSTALL_SDK
     OR PACKAGE_C
     OR ENABLE_IPI
     OR BUILD_NODEJS_IF
+    OR LAMMPS_VERSION
+    OR LAMMPS_SOURCE_ROOT
+    OR DEEPMD_LAMMPS_KOKKOS
    )
    AND NOT BUILD_CPP_IF)
   message(
     FATAL_ERROR "The SDK, C package and native clients require BUILD_CPP_IF.")
+endif()
+
+if(DEEPMD_LAMMPS_KOKKOS AND NOT (LAMMPS_VERSION OR LAMMPS_SOURCE_ROOT))
+  message(
+    FATAL_ERROR
+      "DEEPMD_LAMMPS_KOKKOS requires LAMMPS_VERSION or LAMMPS_SOURCE_ROOT.")
 endif()
 
 if(USE_CUDA_TOOLKIT AND USE_ROCM_TOOLKIT)
@@ -70,8 +79,6 @@ endif()
 if(BUILD_PY_IF)
   find_package(Python ${DEEPMD_PYTHON_VERSION} REQUIRED COMPONENTS Interpreter)
 endif()
-
-option(ENABLE_PYTORCH "Build the PyTorch operators and native model runtime" ON)
 
 if(DEFINED DEEPMD_WHEEL_FEATURES)
   foreach(feature IN ITEMS BUILD_PY_IF BUILD_CPP_IF ENABLE_IPI ENABLE_PYTORCH

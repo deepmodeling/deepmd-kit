@@ -1,0 +1,30 @@
+# Client-only builds may add a plugin beside the imported SDK. Reuse the
+# SDK's existing components without claiming them in the client manifest.
+cmake_minimum_required(VERSION 3.25.2)
+file(REAL_PATH "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}" destination)
+file(REAL_PATH "@DEEPMD_C_ROOT@" external)
+if(EXISTS "${deepmd_manifest}")
+  file(STRINGS "${deepmd_manifest}" owned)
+endif()
+
+set(exports
+    "@cmake_files_install_dir@/@version_name@"
+    "@cmake_files_install_dir@/@PROJECT_NAME@Config.cmake"
+    "@cmake_files_install_dir@/@targets_export_name@.cmake")
+set(ipi "lib/$<TARGET_FILE_NAME:@LIB_DEEPMD_IPI@>" "bin/$<TARGET_FILE_NAME:dp_ipi>")
+set(plugins "@plugin_files@")
+foreach(relative IN LISTS exports ipi plugins)
+  get_filename_component(parent "${relative}" DIRECTORY)
+  file(MAKE_DIRECTORY "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/${parent}")
+  deepmd_installed_path("${CMAKE_INSTALL_PREFIX}/${relative}" output)
+  if(output IN_LIST owned OR (NOT EXISTS "${output}" AND NOT IS_SYMLINK "${output}"))
+    continue()
+  endif()
+  if(destination STREQUAL external AND relative IN_LIST exports)
+    set(deepmd_preserve_exports TRUE)
+  elseif(destination STREQUAL external AND relative IN_LIST ipi)
+    set(deepmd_preserve_ipi TRUE)
+  else()
+    message(FATAL_ERROR "Refusing to replace an existing file: ${output}")
+  endif()
+endforeach()
