@@ -144,7 +144,9 @@ class LmdbIndex:
     def _geometry(self) -> LmdbDecodeConfig:
         return self.source.decoder(None)
 
-    def frame_structure(self, raw: bytes, index: int) -> tuple[int, bool]:
+    def frame_structure(
+        self, raw: bytes, index: int
+    ) -> tuple[int, bool, tuple[str, ...] | None]:
         """Check a stored frame before accepting it as part of an atomic dataset."""
         path = self.source.path
         try:
@@ -159,15 +161,17 @@ class LmdbIndex:
                 f"Invalid LMDB frame {index} in {path!r}: expected {self.nlocs[index]} "
                 f"atoms, found {count}"
             )
-        if not np.isfinite(frame["coord"]).all():
-            raise ValueError(
-                f"Non-finite coordinates in LMDB frame {index} of {path!r}"
-            )
-        box = frame.get("box")
-        periodic = _is_periodic(box)
-        if periodic and np.linalg.slogdet(box.reshape(3, 3))[0] == 0:
-            raise ValueError(f"Singular LMDB cell in frame {index} of {path!r}")
-        return count, periodic
+        periodic = _is_periodic(frame.get("box"))
+        names = frame.get("atom_names")
+        if names is not None and self.source.stored_types is None:
+            validate_stored_types(names, path)
+            if self.source.ntypes and len(names) != self.source.ntypes:
+                raise ValueError(
+                    f"LMDB frame {index} in {path!r} has {len(names)} atom_names "
+                    f"but system_info declares {self.source.ntypes} types."
+                )
+            return count, periodic, tuple(names)
+        return count, periodic, None
 
     def atom_counts(self, env: lmdb.Environment) -> np.ndarray:
         """Use the stored counts, scanning the source only if the table is absent."""

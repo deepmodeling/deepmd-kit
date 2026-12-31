@@ -17,6 +17,7 @@ from deepmd.data.batch import (
 )
 from deepmd.data.fields import (
     DataRequirementItem,
+    condition_fields,
 )
 from deepmd.data.lmdb.system import (
     LmdbDataSystem,
@@ -26,9 +27,6 @@ from deepmd.data.samples import (
 )
 from deepmd.data.sources import (
     DataSelection,
-)
-from deepmd.evaluation.inputs import (
-    condition_fields,
 )
 
 from ....cases.data.lmdb import (
@@ -62,12 +60,16 @@ class TestLmdbTrainingData(unittest.TestCase):
                 dim_fparam=0, dim_aparam=0, has_charge_spin=True, has_spin=False
             )
         )
+        data.add_data_requirements([DataRequirementItem("force", 3, atomic=True)])
         return data
 
     def test_unaddressable_charge_state_is_rejected(self) -> None:
         """A stored condition must index a valid row before model execution."""
+        fractional = np.nextafter(np.longdouble(1), np.longdouble(2))
         for state, message in (
-            (np.array([[1.00000001, 1.0]]), "charge must be an integer"),
+            (np.array([[False, True]]), "real integers"),
+            (np.array([[1j, 1.0]]), "real integers"),
+            (np.array([[fractional, 1.0]]), "charge must be an integer"),
             (np.array([[0.0, 100.0]]), r"multiplicity must lie in \[0, 100\)"),
         ):
             with self.subTest(charge_spin=state.tolist()):

@@ -257,6 +257,8 @@ class UniMolFrameTransform(SampledFrameTransform):
         Coordinate noise scale in Å.
     """
 
+    source_fields = frozenset()
+
     def __init__(
         self,
         type_map: Sequence[str],

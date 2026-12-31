@@ -33,6 +33,8 @@ def compute_block_targets(
     auto_prob_style: str,
     nsystems: int,
     system_nframes: list[int],
+    *,
+    system_ids: np.ndarray | None = None,
 ) -> list[tuple[list[int], int]]:
     """Compute target frame count per block from auto_prob config.
 
@@ -50,7 +52,9 @@ def compute_block_targets(
     nsystems : int
         Total number of systems in the LMDB.
     system_nframes : list[int]
-        Number of frames per system.
+        Number of frames per indexed system.
+    system_ids : np.ndarray, optional
+        Sorted original IDs for the compact counts. Omit for dense counts.
 
     Returns
     -------
@@ -58,8 +62,9 @@ def compute_block_targets(
         Each element is ``(system_indices_in_block, target_frame_count)``.
         Returns an empty list if no resampling is needed (all targets == actual).
     """
-    if len(system_nframes) != nsystems:
-        raise ValueError("Expected one frame count per original LMDB system")
+    ids = range(nsystems) if system_ids is None else system_ids.tolist()
+    if len(system_nframes) != len(ids):
+        raise ValueError("Expected one frame count per indexed LMDB system")
     if auto_prob_style == "prob_sys_size":
         return []
     if auto_prob_style == "prob_uniform":
@@ -69,9 +74,11 @@ def compute_block_targets(
         target = (sum(system_nframes) + len(retained) - 1) // len(retained)
         if all(system_nframes[index] == target for index in retained):
             return []
-        return [([index], target) for index in retained]
+        return [([ids[index]], target) for index in retained]
 
-    blocks, probabilities = block_probabilities(auto_prob_style, system_nframes)
+    blocks, probabilities = block_probabilities(
+        auto_prob_style, system_nframes, system_ids=system_ids, nsystems=nsystems
+    )
     # Sum the per-system probabilities in source order. Taking the normalized
     # block weight directly can round differently at ceil and round boundaries
     # and change the integer quotas of a resumed pass.
@@ -87,11 +94,12 @@ def compute_block_targets(
     for start, end, size, probability in quotas:
         if not probability:
             raise ValueError(
-                f"LMDB block [{start}, {end}) needs positive weight to retain all frames."
+                f"LMDB block containing system {ids[start]} needs positive weight "
+                "to retain all frames."
             )
         target = max(size, round(total * probability))
         expanded |= target > size
-        targets.append((list(range(start, end)), target))
+        targets.append((list(ids[start:end]), target))
     return targets if expanded else []
 
 
@@ -144,33 +152,24 @@ def _allocate_block(
     counts: list[int], target: int, rng: np.random.Generator
 ) -> list[int]:
     """Allocate a block quota to its nonempty groups in sampling order."""
+    if len(counts) < 2:
+        return [target] if counts else []
     total = sum(counts)
-    if target < total:
-        # A uniform subset of positions in the concatenated groups gives
-        # each frame the same chance to enter the pass, regardless of group.
-        positions = rng.choice(total, size=target, replace=False)
+    copies, remainder = divmod(target, total)
+    quotas = np.asarray(counts, dtype=np.int64) * copies
+    if remainder:
+        # Sampling positions gives every frame the same inclusion probability
+        # across atom counts and label signatures, even when expanding a block.
+        positions = rng.choice(total, size=remainder, replace=False)
         selected = np.searchsorted(np.cumsum(counts), positions, side="right")
-        return np.bincount(selected, minlength=len(counts)).tolist()
-
-    # Expand by the largest-remainder method, breaking ties by group order.
-    quotients = []
-    remainders = []
-    for count in counts:
-        copies, remainder = divmod(target * count, total)
-        quotients.append(copies)
-        remainders.append(remainder)
-    extra = target - sum(quotients)
-    if extra:
-        order = sorted(range(len(counts)), key=remainders.__getitem__, reverse=True)
-        for index in order[:extra]:
-            quotients[index] += 1
-    return quotients
+        quotas += np.bincount(selected, minlength=len(counts))
+    return quotas.tolist()
 
 
 def _resample_groups(
     groups: list[np.ndarray],
     system_ids: np.ndarray,
-    nsystems: int,
+    retained: np.ndarray,
     targets: list[tuple[list[int], int]],
     rng: np.random.Generator,
 ) -> Iterator[np.ndarray]:
@@ -180,16 +179,24 @@ def _resample_groups(
     shuffles one group before requesting the next, fixing the order of RNG
     draws for continuation from a saved epoch seed.
     """
-    lookup = np.full(nsystems, -1, dtype=np.int64)
-    for block, (systems, _) in enumerate(targets):
-        lookup[systems] = block
+    owners = {
+        system: block
+        for block, (systems, _) in enumerate(targets)
+        for system in systems
+    }
+    lookup = np.fromiter(
+        (owners.get(system, -1) for system in retained),
+        dtype=np.int64,
+        count=len(retained),
+    )
 
     # A block may span several atom counts and label signatures. Keep each
     # partition in source order, including the unweighted block (-1).
     partitions = []
     members: list[list[int]] = [[] for _ in targets]
     for index, group in enumerate(groups):
-        positions = _group_positions_by_value(lookup[system_ids[group]])
+        rows = np.searchsorted(retained, system_ids[group])
+        positions = _group_positions_by_value(lookup[rows])
         partitions.append(positions)
         for block in positions:
             if block >= 0:
@@ -390,7 +397,7 @@ def _build_all_batches(
     sampled: Sequence[np.ndarray] | Iterator[np.ndarray] = groups
     if block_targets and system_ids is not None:
         sampled = _resample_groups(
-            groups, system_ids, reader.nsystems, block_targets, rng
+            groups, system_ids, reader.sampling_systems, block_targets, rng
         )
 
     rows, offsets, rounds = [], [np.zeros(1, dtype=np.int64)], []
@@ -518,7 +525,7 @@ class LmdbBatchSampler:
 
     def sampling_config(self) -> dict[str, Any]:
         """Return the rank-independent sampling identity for a checkpoint."""
-        return {
+        config = {
             "shuffle": self._shuffle,
             "configured_seed": self._configured_seed,
             "world_size": self.world_size,
@@ -526,6 +533,11 @@ class LmdbBatchSampler:
                 msgpack.packb(self._block_targets, use_bin_type=True)
             ).hexdigest(),
         }
+        if self._block_targets:
+            # Quota remainders are sampled across the whole block. A cursor
+            # using a different allocation rule cannot reproduce this pass.
+            config["resampling_version"] = 2
+        return config
 
     def set_seed(self, seed: int) -> None:
         """Restore the effective seed, invalidating any cached pass."""

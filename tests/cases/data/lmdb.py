@@ -70,7 +70,7 @@ def _create_lmdb(path: str, nframes: int = 10, natoms: int = 6) -> str:
     return write_lmdb(path, metadata, (water_frame(natoms, i) for i in range(nframes)))
 
 
-def _create_mixed_nloc_lmdb(path: str) -> str:
+def _create_mixed_nloc_lmdb(path: str, *, seed_offset: int = 0) -> str:
     """Vary atom counts without an explicit frame index in the metadata."""
     sizes = [6] * 4 + [9] * 4 + [12] * 2
     metadata = {
@@ -78,7 +78,8 @@ def _create_mixed_nloc_lmdb(path: str) -> str:
         "frame_idx_fmt": "012d",
         "system_info": {"natoms": _type_counts(sizes[0]), "formula": "mixed"},
     }
-    return write_lmdb(path, metadata, (water_frame(n, i) for i, n in enumerate(sizes)))
+    frames = (water_frame(n, i) for i, n in enumerate(sizes, start=seed_offset))
+    return write_lmdb(path, metadata, frames)
 
 
 def _create_lmdb_with_system_ids(
@@ -86,6 +87,8 @@ def _create_lmdb_with_system_ids(
     system_frames: list[int],
     natoms: int | list[int] = 6,
     type_map: list[str] | None = None,
+    *,
+    seed_offset: int = 0,
 ) -> str:
     """Index frames by system and by the atom count of each system."""
     counts = [natoms] * len(system_frames) if isinstance(natoms, int) else natoms
@@ -100,7 +103,7 @@ def _create_lmdb_with_system_ids(
     }
     if type_map is not None:
         metadata["type_map"] = type_map
-    frames = (water_frame(n, i % 100) for i, n in enumerate(sizes))
+    frames = (water_frame(n, i) for i, n in enumerate(sizes, start=seed_offset))
     return write_lmdb(path, metadata, frames)
 
 

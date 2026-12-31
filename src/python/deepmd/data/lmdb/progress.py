@@ -146,8 +146,6 @@ class BatchCursor:
         """Reject changed sampling, deferring trainer-selected configuration."""
         current = self._sampling_config()
         for key in sorted(current.keys() | config.keys()):
-            if key not in config and key in {"layout", "min_pair_dist"}:
-                continue
             if not final and key in {"ragged", "availability_keys"}:
                 continue
             if config.get(key) != current.get(key):
@@ -170,7 +168,7 @@ class BatchCursor:
             else self._sampling_config()
         )
         return {
-            "version": 1 if self._reader.scalar_groups else 2,
+            "version": 2,
             "epoch": self._epoch,
             "batch_index": self._batch_index,
             "seed": self._sampler.seed,
@@ -190,8 +188,11 @@ class BatchCursor:
         For scheduling, the trainer has registered the final configuration
         and needs epoch zero under the saved grouping rule and effective seed.
         """
-        if state.get("version") not in (1, 2):
-            raise ValueError("Unsupported LMDB data progress version")
+        if state.get("version") != 2:
+            raise ValueError(
+                f"Unsupported LMDB data progress version {state.get('version')!r}. "
+                "Set training.reset_data_progress=true to restart sampling."
+            )
         for key in ("epoch", "batch_index", "seed"):
             if type(state.get(key)) is not int or state[key] < 0:
                 raise ValueError(f"LMDB data progress {key} must be a non-negative int")
@@ -199,11 +200,7 @@ class BatchCursor:
         if not isinstance(config, dict):
             raise ValueError("LMDB data progress is missing its sampling configuration")
         self._check_restore_config(config, final=False)
-        # Version one derived its grouping rule from the source and saved
-        # only the active keys.
-        self._reader.use_scalar_groups(
-            state["version"] == 1, saved_keys=config.get("availability_keys", ())
-        )
+        self._reader.restore_sampling_keys(config.get("availability_keys", ()))
         if initial_epoch:
             self._check_restore_config(config)
         self._sampler.set_seed(state["seed"])

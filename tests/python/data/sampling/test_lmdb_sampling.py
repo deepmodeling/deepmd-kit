@@ -31,6 +31,9 @@ from deepmd.data.lmdb.sampling import (
     _chop_mixed_nloc,
     compute_block_targets,
 )
+from deepmd.data.lmdb.system import (
+    LmdbDataSystem,
+)
 from deepmd.data.lmdb.validation import (
     LmdbTestData,
 )
@@ -40,6 +43,15 @@ from ....cases.data.lmdb import (
 )
 
 pytestmark = pytest.mark.usefixtures("preserve_data_rng")
+
+
+def test_lmdb_batch_size_requires_a_frame_count(mixed_nloc_lmdb: str) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        LmdbDataSystem(mixed_nloc_lmdb, None, batch_size=True, num_workers=0)
+    with closing(
+        LmdbDataSystem(mixed_nloc_lmdb, None, batch_size=1, num_workers=0)
+    ) as data:
+        assert len(data.get_batch()["fid"]) == 1
 
 
 def test_batch_coverage_and_epoch_order(mixed_nloc_lmdb: str) -> None:
@@ -204,7 +216,8 @@ def test_filter_preserves_frame_and_system_ids(
         assert reader.decode_batch([2, 0])["fid"] == [3, 0]
         np.testing.assert_array_equal(reader.frame_nlocs, [6] * 2 + [9] * 6)
         assert reader.nsystems == 4
-        assert reader.system_nframes == [2, 0, 6, 0]
+        np.testing.assert_array_equal(reader.sampling_systems, [0, 2])
+        assert reader.system_nframes == [2, 6]
         assert not len(reader.system_groups.get(3, []))
         for i in (-1, len(reader)):
             with pytest.raises(IndexError):
@@ -213,15 +226,21 @@ def test_filter_preserves_frame_and_system_ids(
         with caplog.at_level("INFO", logger="deepmd.data.sampling"):
             assert (
                 compute_block_targets(
-                    "prob_sys_size;0:3:0.8;3:4:0.2", 4, reader.system_nframes
+                    "prob_sys_size;0:3:0.8;3:4:0.2",
+                    4,
+                    reader.system_nframes,
+                    system_ids=reader.sampling_systems,
                 )
                 == []
             )
         assert "empty blocks" in caplog.text
         targets = compute_block_targets(
-            "prob_sys_size;0:1:0.5;1:4:0.5", 4, reader.system_nframes
+            "prob_sys_size;0:1:0.5;1:4:0.5",
+            4,
+            reader.system_nframes,
+            system_ids=reader.sampling_systems,
         )
-        assert targets == [([0], 6), ([1, 2, 3], 6)]
+        assert targets == [([0], 6), ([2], 6)]
         sampler = LmdbBatchSampler(reader, seed=0, block_targets=targets)
         batches = list(sampler)
         assert all(len(set(reader.frame_nlocs[b])) == 1 for b in batches)
@@ -278,6 +297,40 @@ def test_stored_index_uses_original_frame_positions(tmp_path: Path) -> None:
             for _ in range(len(chunk["type"]))
         ]
         assert flags == [available[i] for i in indices]
+
+
+@pytest.mark.parametrize("uniform", [True, False])
+def test_sparse_systems_match_dense_sampling(tmp_path: Path, uniform: bool) -> None:
+    """A gap changes range endpoints without changing quotas or frame order."""
+    dense = _create_lmdb_with_system_ids(str(tmp_path / "dense"), [2, 5])
+    sparse = _create_lmdb_with_system_ids(str(tmp_path / "sparse"), [2, 5])
+    last = 65535
+    with lmdb.open(sparse) as env, env.begin(write=True) as txn:
+        meta = msgpack.unpackb(txn.get(b"__metadata__"))
+        meta["frame_system_ids"] = [0, 0] + [last] * 5
+        txn.put(b"__metadata__", msgpack.packb(meta))
+
+    with closing(LmdbDataReader(sparse, None)) as reader:
+        assert reader.system_nframes == [2, 5]
+        np.testing.assert_array_equal(reader.sampling_systems, [0, last])
+
+    def system(path: str, end: int) -> LmdbDataSystem:
+        style = "prob_uniform" if uniform else f"prob_sys_size;0:1:0.5;1:{end}:0.5"
+        return LmdbDataSystem(
+            path, None, batch_size=2, auto_prob_style=style, seed=27, num_workers=0
+        )
+
+    with (
+        closing(system(dense, 2)) as reference,
+        closing(system(sparse, last + 1)) as data,
+    ):
+        for _ in range(3):
+            size = reference.get_batch_pass_length(planned=True)
+            expected = [reference.get_batch()["fid"] for _ in range(size)]
+            actual = [data.get_batch()["fid"] for _ in range(size)]
+            assert actual == expected
+            counts = np.bincount(np.concatenate(actual) >= 2)
+            np.testing.assert_array_equal(counts, [4, 4] if uniform else [5, 5])
 
 
 def test_uniform_targets_balance_retained_systems() -> None:
@@ -344,6 +397,46 @@ def test_block_sampling_preserves_unassigned_frames(tmp_path: Path) -> None:
             np.testing.assert_array_equal(multiplicity[10:], np.ones(36))
             draws.add(tuple(multiplicity[:10]))
         assert len(draws) > 1
+
+
+@pytest.mark.parametrize("split_labels", [True, False])
+def test_block_expansion_across_groups_and_restart(
+    tmp_path: Path, split_labels: bool
+) -> None:
+    """The extra draw can land in either group and replays from a mid-pass cursor."""
+    path = _create_lmdb_with_system_ids(
+        str(tmp_path / "groups"), [1, 1, 3], natoms=[6, 6 if split_labels else 9, 12]
+    )
+    if split_labels:
+        _index_force_availability(path, [True, False, True, True, True])
+
+    def system() -> LmdbDataSystem:
+        data = LmdbDataSystem(
+            path,
+            None,
+            batch_size=1,
+            seed=20,
+            auto_prob_style="prob_sys_size;0:2:0.5;2:3:0.5",
+            num_workers=0,
+        )
+        data.add_data_requirements([DataRequirementItem("force", 3, atomic=True)])
+        return data
+
+    with closing(system()) as data, closing(system()) as replay:
+        draws = [data.get_batch()["fid"][0] for _ in range(2)]
+        replay.load_state_dict(data.state_dict())
+        repeated = set()
+        for _ in range(10):
+            while len(draws) < 6:
+                actual = data.get_batch()["fid"]
+                assert actual == replay.get_batch()["fid"]
+                draws.extend(actual)
+            counts = np.bincount(draws, minlength=5)
+            np.testing.assert_array_equal(sorted(counts[:2]), [1, 2])
+            np.testing.assert_array_equal(counts[2:], 1)
+            repeated.add(int(counts.argmax()))
+            draws.clear()
+        assert repeated == {0, 1}
 
 
 def test_sampler_allocates_block_target_across_find_signatures(tmp_path: Path) -> None:

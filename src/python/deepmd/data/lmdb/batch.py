@@ -26,6 +26,7 @@ from .fields import (
     _periodic_cells,
     decode_lmdb_frame,
     require_geometry,
+    validate_cells,
 )
 from .layout import (
     BatchLayout,
@@ -132,9 +133,8 @@ def decode_lmdb_batch(
 ) -> dict[str, Any]:
     """Decode LMDB records directly into preallocated contiguous arrays.
 
-    The function keeps at most one temporary frame alive. It avoids the
-    decode-copy, dtype-copy, Python frame-list, and final ``numpy.stack``
-    sequence used by generic collation.
+    Records are decoded in sampler order and written into their batch layout.
+    Mixed source dtypes may require a wider destination.
 
     Parameters
     ----------
@@ -281,6 +281,8 @@ def decode_lmdb_batch(
         batch["natoms"] = counts
         batch["real_natoms_vec"] = counts.copy()
     if boxes is not None:
+        if config.frame_transform is None:
+            validate_cells(boxes, original_keys, config)
         batch["box"] = boxes
     if frame_mask is not None:
         batch["frame_mask"] = frame_mask

@@ -27,22 +27,14 @@ class _AvailabilityIndex:
 
     ids: np.ndarray
     signature_count: int
-    projection: np.ndarray | None = None
+    projection: np.ndarray
 
     def groups(
         self, indices: np.ndarray, retained_keys: np.ndarray | None = None
     ) -> list[np.ndarray]:
         """Partition a retained subset by active labels, preserving order."""
-        if self.signature_count == 1:
-            return [indices]
-        # Stored signatures cover the original source. A scalar scan already
-        # assigns the active signature to each retained frame.
-        if self.projection is None:
-            signature_ids = self.ids[indices]
-        else:
-            keys = indices if retained_keys is None else retained_keys[indices]
-            signature_ids = self.projection[self.ids[keys]]
-
+        keys = indices if retained_keys is None else retained_keys[indices]
+        signature_ids = self.projection[self.ids[keys]]
         if self.signature_count <= 8:
             groups: list[np.ndarray] = []
             for signature_id in range(self.signature_count):

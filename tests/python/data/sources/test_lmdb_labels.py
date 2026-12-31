@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """LMDB field availability, default values and label signatures."""
 
-import os
 from contextlib import (
     closing,
 )
@@ -23,7 +22,6 @@ from deepmd.data.fields import (
 from deepmd.data.lmdb import (
     availability,
 )
-from deepmd.data.lmdb import legacy as scalar_plans
 from deepmd.data.lmdb.batch import (
     _merge_lmdb_chunks,
 )
@@ -324,11 +322,14 @@ def test_unregistered_force_keeps_mask_and_atom_axes(tmp_path: Path) -> None:
             [DataRequirementItem("energy", 1)], select_fields=True
         )
         for order in ([0, 1, 2], [2, 1, 0]):
-            batch = reader.decode_batch(order)
+            batch = reader.decode_batch(order, include_undeclared=True)
             labeled = np.asarray(order) == 0
             np.testing.assert_array_equal(batch["find_force"], labeled)
             np.testing.assert_array_equal(
-                batch["force"][labeled], reader[0]["force"][None]
+                batch["force"][labeled],
+                np.frombuffer(water_frame(2)["forces"]["data"])
+                .reshape(1, 2, 3)
+                .astype(GLOBAL_NP_FLOAT_PRECISION),
             )
             np.testing.assert_array_equal(batch["force"][~labeled], 0.0)
 
@@ -474,53 +475,6 @@ def test_stored_signature_encoding() -> None:
     for index in ({"version": 1, "signatures": [["energy"]]}, base):
         stored = parse({"label_availability": index}, 2)
         assert stored.project(["missing"]) is None
-
-
-def test_failed_exact_scan_restores_random_read_environment(tmp_path: Path) -> None:
-    """A failed sequential scan leaves the reader usable for training I/O."""
-    path = _create_lmdb(
-        str(tmp_path / "failed_exact_scan.lmdb"),
-        nframes=2,
-        natoms=6,
-    )
-    with lmdb.open(path) as env, env.begin(write=True) as transaction:
-        key = format(1, "012d").encode()
-        frame = msgpack.unpackb(transaction.get(key), raw=False)
-        frame.pop("forces")
-        transaction.put(key, msgpack.packb(frame, use_bin_type=True))
-
-    with closing(LmdbDataReader(path, ["O", "H"], batch_size=1)) as reader:
-        reader.add_data_requirements(
-            [DataRequirementItem("force", 3, atomic=True, must=False)]
-        )
-        reader.use_scalar_groups(True)
-        with mock.patch.object(
-            scalar_plans,
-            "_scan_availability_index",
-            side_effect=RuntimeError("scan failed"),
-        ):
-            with pytest.raises(RuntimeError, match="scan failed"):
-                reader.availability_groups(np.arange(len(reader)))
-
-        assert reader._env is not None
-        assert not reader._env.flags()["readahead"]
-        assert reader[0]["coord"].shape == (6, 3)
-
-
-def test_exact_scan_logs_only_on_node_local_rank_zero() -> None:
-    """Nonzero local ranks suppress duplicate node-local scan progress."""
-    raw = msgpack.packb(water_frame(natoms=6, seed=0), use_bin_type=True)
-    with mock.patch.dict(os.environ, {"LOCAL_RANK": "1"}):
-        with mock.patch.object(scalar_plans.log, "info") as log_info:
-            index = scalar_plans._scan_availability_index(
-                1,
-                lambda _position: raw,
-                {"forces": 1},
-                "ranked.lmdb",
-            )
-
-    assert index.signature_count == 1
-    log_info.assert_not_called()
 
 
 def test_availability_groups_skip_an_empty_group(tmp_path: Path) -> None:

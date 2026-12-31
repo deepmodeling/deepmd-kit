@@ -407,6 +407,9 @@ class LmdbTestData:
         )
         config = self._decode_config
         keys.update(dict.fromkeys(config.data_requirements))
+        # Evaluation exposes atom types under "type". A literal frame label
+        # of the same name is bound to "label:type" by frame_label.
+        keys.pop("type", None)
         for key in keys:
             flag = f"find_{key}"
             if key in config.data_requirements:

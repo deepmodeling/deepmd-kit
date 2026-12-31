@@ -33,6 +33,7 @@ class HVPFrameTransform(SampledFrameTransform):
     original frame key within that stream.
     """
 
+    source_fields = frozenset({"hessian"})
     num_probes: int
     stream: str
     source_index: int = 0

@@ -4,6 +4,7 @@
 import math
 from collections.abc import (
     Callable,
+    Sequence,
 )
 from copy import (
     copy,
@@ -34,6 +35,11 @@ from deepmd.data.fields import (
     frame_type_counts,
     source_columns,
     validate_atom_types,
+)
+from deepmd.dpmodel.charge_state import (
+    CHARGE_STATE_WIDTH,
+    charge_state_values,
+    check_charge_state_cast,
 )
 from deepmd.dpmodel.precision import (
     GLOBAL_ENER_FLOAT_PRECISION,
@@ -99,7 +105,7 @@ _SOURCE_SHAPES = {
     "virial": (9,),
     "atom_ener": (-1, 1),
     "fparam": (-1,),
-    "charge_spin": (2,),
+    "charge_spin": (CHARGE_STATE_WIDTH,),
 }
 
 
@@ -145,8 +151,7 @@ class LmdbDecodeConfig:
         Source element symbols used to identify unsupported atom types in
         frame-level diagnostics.
     select_fields
-        Whether a registered task consumes only standard and declared fields.
-        Readers without a task retain the full record.
+        Limit decoding to the selected task's inputs and labels.
     """
 
     ntypes: int
@@ -187,18 +192,14 @@ class LmdbDecodeConfig:
         fields = self.data_requirements
         if requirements is not None:
             fields = {item.key: item for item in requirements}
-        decoder = replace(
+        return replace(
             self,
             data_requirements=fields,
+            select_fields=self.select_fields or requirements is not None,
             frame_transform=copy(transform)
             if isinstance(transform, SampledFrameTransform)
             else None,
         )
-        if requirements is not None:
-            # Evaluation does not fit biases from alternative label columns.
-            decoder.select_fields = True
-            decoder.batch_fields -= decoder.optional_labels
-        return decoder
 
     def _resolve_source_layouts(self) -> None:
         """Resolve fixed-width columns once, leaving the frame's atom count open."""
@@ -216,9 +217,7 @@ class LmdbDecodeConfig:
         self.optional_labels = (labels | atomic_labels).difference(
             self.data_requirements
         )
-        self.batch_fields = (
-            _STRUCTURAL_KEYS | self.optional_labels | self.data_requirements.keys()
-        )
+        self.batch_fields = _STRUCTURAL_KEYS.union(self.data_requirements)
         self.atom_strides = dict.fromkeys(_PER_ATOM_KEYS | atomic_labels, 1)
         shapes = _SOURCE_SHAPES.copy()
         self.expanded_types = {}
@@ -350,9 +349,8 @@ def _normalize_types(
     names = config.lmdb_type_map
     if names is None:
         names = config.type_map or None
-    validate_atom_types(
-        values, context, len(names) if names is not None else None, dtype=np.int64
-    )
+    limit = len(names) if names is not None else config.ntypes or None
+    validate_atom_types(values, context, limit, dtype=np.int64)
     types = values.reshape(-1).astype(np.int64, copy=False)
     if config.type_rows is None:
         return types
@@ -399,6 +397,19 @@ def _normalize_box(box: np.ndarray, config: LmdbDecodeConfig) -> np.ndarray:
     if not np.isfinite(cell).all():
         raise ValueError(f"Non-finite LMDB cell in {config.dataset}")
     return cell
+
+
+def validate_cells(
+    boxes: np.ndarray, keys: Sequence[int], config: LmdbDecodeConfig
+) -> None:
+    """Require invertible periodic cells, retaining the zero-cell convention."""
+    singular = np.linalg.slogdet(boxes.reshape(-1, 3, 3))[0] == 0
+    if singular.any():
+        invalid = np.flatnonzero(singular & _periodic_cells(boxes))
+        if invalid.size:
+            raise ValueError(
+                f"Singular LMDB cell in frame {keys[invalid[0]]} of {config.dataset}"
+            )
 
 
 def _decode_flag(key: str, value: Any, index: int, dataset: str) -> bool | float:
@@ -449,6 +460,8 @@ def _decode_fields(
                 f"Invalid field name {source!r} in LMDB frame {original_key} of {config.dataset}"
             )
         if source in _RECORD_METADATA:
+            if for_publication and source == "atom_names":
+                frame[source] = value
             continue
         key = config.source_names.get(source)
         if key is None:
@@ -457,8 +470,8 @@ def _decode_fields(
             # Only declared source names may supply a bound field.
             if key.removeprefix("find_") in config.data_requirements:
                 continue
-        # Publication checks fixed aliases even when the label payloads
-        # are not selected. Task decoders compare only the bound columns.
+        # Publication checks fixed aliases independently of task-specific
+        # bindings such as the literal atomic_* frame properties.
         if key in frame or (for_publication and source in _KEY_REMAP and key in record):
             raise ValueError(
                 f"Duplicate {key!r} in LMDB frame {original_key} of {config.dataset}"
@@ -470,8 +483,23 @@ def _decode_fields(
             flag = _decode_flag(key, value, original_key, config.dataset)
             if keep:
                 frame[key] = flag
-        elif selected is None or key in selected:
-            frame[key] = _decode_value(value, copy_arrays=copy_arrays)
+        elif for_publication or selected is None or key in selected:
+            try:
+                decoded = _decode_value(value, copy_arrays=copy_arrays)
+                if (
+                    for_publication
+                    and key in _STANDARD_LABELS
+                    and decoded is not None
+                    and np.asarray(decoded).dtype.kind not in "iuf"
+                ):
+                    raise ValueError("Expected a numeric array.")
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(
+                    f"Invalid LMDB array {source!r} in frame {original_key} "
+                    f"of {config.dataset}: {exc}"
+                ) from exc
+            if selected is None or key in selected:
+                frame[key] = decoded
 
     if frame.get("coord") is not None:
         frame["coord"] = _normalize_coord(frame["coord"], original_key, config)
@@ -479,6 +507,13 @@ def _decode_fields(
         frame["box"] = _normalize_box(frame["box"], config)
     if frame.get("atype") is not None:
         frame["atype"] = _normalize_types(frame["atype"], original_key, config)
+        coord = frame.get("coord")
+        if coord is not None and not np.isfinite(coord).all():
+            types = frame["atype"]
+            if len(types) != len(coord) or not np.isfinite(coord[types >= 0]).all():
+                raise ValueError(
+                    f"Non-finite coordinates in LMDB frame {original_key} of {config.dataset}"
+                )
     return frame
 
 
@@ -504,12 +539,19 @@ def decode_lmdb_geometry(
     config: LmdbDecodeConfig,
     *,
     for_publication: bool = False,
-) -> dict[str, np.ndarray]:
-    """Read physical inputs and optionally validate fixed aliases before publication."""
+) -> dict[str, Any]:
+    """Read geometry, checking every encoded column before raw record publication."""
     frame = _decode_fields(
-        raw, original_key, config, False, _GEOMETRY, for_publication=for_publication
+        raw,
+        original_key,
+        config,
+        False,
+        _GEOMETRY,
+        for_publication=for_publication,
     )
     require_geometry(frame, original_key, config)
+    if frame.get("box") is not None:
+        validate_cells(frame["box"], [original_key], config)
     return frame
 
 
@@ -533,9 +575,8 @@ def decode_lmdb_frame(
     config
         Decoder state independent of the LMDB environment.
     copy_arrays
-        Whether encoded arrays are copied while unpacking. Batch decoding sets
-        this to ``False`` because every value is copied exactly once into its
-        preallocated batch destination.
+        Whether encoded arrays are copied while unpacking. Batch decoding
+        borrows encoded buffers until their values are written to the batch.
     derive
         Set to ``False`` to compute derived fields on the assembled batch.
         Atom counts are still available to frame transforms.
@@ -550,12 +591,17 @@ def decode_lmdb_frame(
     """
     requirements = config.data_requirements
     transform = config.frame_transform
-    # A transform may use undeclared inputs, including the Hessian used to
-    # construct probes. Otherwise discard unrelated arrays before conversion.
-    select = config.select_fields and bool(requirements) and transform is None
-    frame = _decode_fields(
-        raw, original_key, config, copy_arrays, config.batch_fields if select else None
-    )
+    selected = config.batch_fields if config.select_fields else None
+    if selected is not None and transform is not None:
+        extra = (
+            transform.source_fields
+            if isinstance(transform, SampledFrameTransform)
+            else None
+        )
+        selected = None if extra is None else selected | extra
+    frame = _decode_fields(raw, original_key, config, copy_arrays, selected)
+    if derive and frame.get("box") is not None:
+        validate_cells(frame["box"], [original_key], config)
     atype = frame.get("atype")
     frame_natoms = len(atype) if atype is not None else config.natoms
 
@@ -575,9 +621,24 @@ def decode_lmdb_frame(
             # Statistics retain unregistered labels with per-frame masks.
             # Only an unspecified axis needs the stored component count.
             array = np.zeros(np.size(value) if -1 in shape else shape, dtype=dtype)
+        elif key == "charge_spin" and key in requirements:
+            array = charge_state_values(value)
+            check_charge_state_cast(array, dtype)
+            array = array.astype(dtype, copy=False)
         else:
             array = np.asarray(value, dtype=dtype)
         if array.shape != shape:
+            if len(shape) == 2 and array.ndim > 1:
+                # A leading singleton can be the atom axis of a single-site
+                # tensor. Strip a frame axis only if the row spans several sites.
+                axes = array.shape
+                if axes[0] == 1 and array.size != shape[1]:
+                    axes = axes[1:]
+                if len(axes) > 1 and math.prod(axes[1:]) != shape[1]:
+                    raise ValueError(
+                        f"LMDB field {key!r} in frame {original_key} of "
+                        f"{config.dataset} expects shape {shape}, got {array.shape}"
+                    )
             if key in config.expanded_types and array.size != math.prod(shape):
                 # The decoded types are already in model order. A compact
                 # tensor follows the selected sites of this particular frame.
@@ -604,7 +665,7 @@ def decode_lmdb_frame(
     select_fields = config.select_fields and transform is not None
     if isinstance(transform, SampledFrameTransform):
         frame = transform(frame, original_key, dataset=config.dataset, draw=draw)
-        select_fields = True
+        select_fields = config.select_fields or bool(requirements)
     elif transform is not None:
         frame = transform(frame, original_key)
 
@@ -622,9 +683,7 @@ def decode_lmdb_frame(
             continue
         # A null payload cannot establish a column's dtype or shape.
         if frame[key] is None or (
-            select_fields
-            and requirements
-            and key.removeprefix("find_") not in config.batch_fields
+            select_fields and key.removeprefix("find_") not in config.batch_fields
         ):
             del frame[key]
         elif key.startswith("find_"):

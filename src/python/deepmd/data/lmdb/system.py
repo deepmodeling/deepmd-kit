@@ -101,6 +101,7 @@ class LmdbDataSystem:
                     auto_prob_style,
                     self._reader.nsystems,
                     self._reader.system_nframes,
+                    system_ids=self._reader.sampling_systems,
                 )
             )
             if self._reader.frame_system_ids is None:
@@ -225,13 +226,17 @@ class LmdbDataSystem:
         """Return the number of rectangular statistical populations."""
         return len(self._stat_groups)
 
-    def iter_stat_batches(self, sys_idx: int) -> Iterator[dict[str, Any]]:
+    def iter_stat_batches(
+        self, sys_idx: int, *, include_undeclared: bool = True
+    ) -> Iterator[dict[str, Any]]:
         """Read each frame once, retaining a short last batch without padding."""
         nloc, indices = self._stat_groups[sys_idx]
         size = self._reader.get_batch_size_for_nloc(nloc)
         for start in range(0, len(indices), size):
             batch = self._reader.decode_batch(
-                indices[start : start + size], ragged=False
+                indices[start : start + size],
+                ragged=False,
+                include_undeclared=include_undeclared,
             )
             _prepare_model_box(batch)
             yield DataBatch(

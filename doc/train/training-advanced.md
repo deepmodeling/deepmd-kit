@@ -21,10 +21,10 @@ A full checkpoint restores the model and optimizer and resumes the learning-rate
 
 Keep the data, paths, HDF5 groups, batching, sampling rules, seed and number of processes unchanged. With saved sampling state, training resumes after the last consumed batch. DeePMD checks the recorded settings, including task probabilities, `min_pair_dist`, array copy counts and LMDB frame groups. Older checkpoints may omit some of these settings. Keep the original files even if the paths and groups match. The checks cannot detect every change to coordinates or labels.
 
-- If you intentionally move data or change sampling rules, set {ref}`reset_data_progress <training/reset_data_progress>` to `true`. This restarts data and task sampling for every task while retaining training progress. Remove the setting for subsequent restarts.
+- If you move data, change sampling rules or have an incompatible LMDB sampling record, set {ref}`reset_data_progress <training/reset_data_progress>` to `true`. This restarts data and task sampling for every task while retaining training progress. Remove the setting for subsequent restarts.
 - Changing the number of processes starts fresh sampling streams. The same applies to checkpoints without saved data positions. Batches may repeat.
 - Older checkpoints may lack the per-process random state for stochastic model operations. In that case the next update can differ even with the same batch.
-- If the checkpoint lacks the optimizer state or step, use `--init-model` to start a separate run with compatible weights. A successful prediction alone does not establish that a file can resume training.
+- If the checkpoint lacks the optimizer state, its parameter table (`optimizer_parameters`) or the completed step, use `--init-model` to start a separate run with compatible weights. A frozen descriptor that tracks close contacts also needs its saved contact policy (`freeze_descriptor_contacts`) to resume training.
 
 ### Keep checkpoints
 
@@ -36,7 +36,7 @@ For an exponential moving average (EMA) of the parameters, set `training.enable_
 
 ## Choose batches
 
-Set {ref}`training_data.systems <training/training_data/systems>` to a [system](../data/system.md), a parent directory or a list of paths. Directory searches find NumPy systems and LMDB directories. List each HDF5 file or group explicitly. Use `file.hdf5#/train` to exclude other groups in that file. Check the expanded list at startup before assigning per-system settings.
+Set {ref}`training_data.systems <training/training_data/systems>` to a [system](../data/system.md), a parent directory or a list of paths. Directory searches find NumPy systems and LMDB directories. List each [HDF5 file or group](../data/data-conv.md#hdf5) explicitly. Use `file.hdf5#/train` to exclude other groups in that file. Check the expanded list at startup before assigning per-system settings.
 
 Choose {ref}`batch_size <training/training_data/batch_size>` for each process. Let $n$ be the number of atoms in a frame. Use a positive integer $N$ for the frame count or atom budget.
 
@@ -55,7 +55,9 @@ For `"mixed:N"`, the same system can be drawn more than once. If $N>1$, all syst
 
 For `"mix:N"`, concatenated batches count the sum of the stored frame widths (`frame_nlocs`), including existing `-1` padding. Rectangular batches count the number of frames times the largest stored width in the batch. Padding contributes no labels. An atom budget alone cannot bound memory for systems with very different neighbor counts.
 
-Set `training.numb_steps` for a fixed step budget. For a budget in epochs, use `training.numb_epoch` for a single model or [`training.num_epoch_dict`](multi-task-training.md#allocate-the-training-steps) with `model_dict`, even for one named task. Epoch counts can be fractional. Random sampling can revisit a frame before it visits every other frame.
+Set `training.numb_steps` for a fixed step budget. For a budget in epochs, use `training.numb_epoch` for a single model or [`training.num_epoch_dict`](multi-task-training.md#allocate-the-training-steps) with `model_dict`, even for one named task. Epoch counts can be fractional.
+
+An epoch sets a nominal step budget. For each NumPy or HDF5 system with at least one positive copy count, the budget uses the stored set sizes. With two frames and a batch size of one, changing `numb_copy` from `[1, 1]` to `[4, 1]` leaves the budget at two steps. Drawing all copies takes five steps. Random sampling can also revisit a frame before it visits every other frame.
 
 ### Control how often a system contributes
 
@@ -90,7 +92,9 @@ Run `dp train quickstart/dpa4c.json` from the example root. Each batch comes fro
 
 Assigned probabilities must sum to one if every group specifies `prob`. Groups without `prob` divide the remainder in proportion to their batch counts.
 
-A single LMDB can use block weights for its internal system indices. Use nonoverlapping index ranges and positive weights for nonempty blocks. Omit `sys_probs` in any group containing LMDB. With multiple sources in such a group, use `prob_sys_size` or `prob_uniform`. Give an LMDB its own group to assign a separate weight or use its internal indices.
+A single LMDB can use block weights for its internal system indices. Use nonoverlapping index ranges and positive weights for nonempty blocks. Within each block, every retained frame receives the same number of complete copies. Any remaining draws sample uniformly without replacement across the block, independently of frame widths and label groups.
+
+Omit `sys_probs` in any group containing LMDB. With multiple sources in such a group, use `prob_sys_size` or `prob_uniform`. Give an LMDB its own group to assign a separate weight or use its internal indices.
 
 ### Reuse data statistics
 

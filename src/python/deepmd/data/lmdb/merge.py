@@ -45,6 +45,12 @@ def _validate_merge_type_maps(sources: list[LmdbIndex]) -> list[str] | None:
                 f"Frames are copied without remapping: {expected.path!r} uses "
                 f"{expected.stored_types!r}, {source.path!r} uses {source.stored_types!r}."
             )
+        if source.stored_types is None and source.ntypes != expected.ntypes:
+            raise ValueError(
+                f"Cannot merge unnamed LMDB type domains of different widths: "
+                f"{expected.path!r} declares {expected.ntypes} types, "
+                f"{source.path!r} declares {source.ntypes}."
+            )
     return list(expected.stored_types) if expected.stored_types is not None else None
 
 
@@ -57,6 +63,7 @@ class _MergedFrames:
     system_ids: list[int] = field(default_factory=list)
     system_offset: int = 0
     periodic: bool | None = None
+    atom_names: tuple[str, ...] | None = None
     frame_format = "012d"
 
     def append_source(self, entry: LmdbIndex, dst_env: lmdb.Environment) -> None:
@@ -89,7 +96,14 @@ class _MergedFrames:
                 if len(missing_keys) < 5:
                     missing_keys.append(source.frame_key(i).decode())
                 continue
-            nloc, periodic = entry.frame_structure(raw, i)
+            nloc, periodic, names = entry.frame_structure(raw, i)
+            if names is not None:
+                if self.atom_names is not None and self.atom_names != names:
+                    raise ValueError(
+                        f"Cannot merge conflicting atom_names: frame {i} of "
+                        f"{source.path!r} uses {names!r}, expected {self.atom_names!r}"
+                    )
+                self.atom_names = names
             if self.periodic is not None and periodic != self.periodic:
                 raise ValueError(
                     f"Cannot merge periodic and nonperiodic frames: "

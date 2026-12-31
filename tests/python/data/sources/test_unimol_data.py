@@ -103,15 +103,16 @@ class TestUniMolDataConversion(unittest.TestCase):
 
         with closing(LmdbDataReader(dst, list(UNIMOL_ELEMENTS))) as reader:
             self.assertEqual(len(reader), 5)
-            frame = reader[0]
-        coord = np.asarray(frame["coord"]).reshape(-1, 3)
-        np.testing.assert_allclose(
-            coord, self.molecules[0]["coordinates"][0].astype(np.float64), atol=1e-6
-        )
-        symbols = [UNIMOL_ELEMENTS[i] for i in np.asarray(frame["atype"]).reshape(-1)]
-        self.assertEqual(symbols, list(self.molecules[0]["atoms"]))
-        # A missing cell marks each molecular frame as nonperiodic.
-        self.assertNotIn("box", frame)
+            np.testing.assert_array_equal(reader.frame_system_ids, [0, 0, 0, 1, 1])
+            index = 0
+            for molecule in self.molecules[:2]:
+                for coord in molecule["coordinates"]:
+                    frame = reader[index]
+                    symbols = [UNIMOL_ELEMENTS[i] for i in frame["atype"]]
+                    self.assertEqual(symbols, molecule["atoms"])
+                    np.testing.assert_array_equal(frame["coord"], coord)
+                    self.assertNotIn("box", frame)
+                    index += 1
 
     def test_the_objective_supplies_its_own_transform(self) -> None:
         """The mask, padding and target tokens follow the model vocabulary."""
@@ -261,7 +262,10 @@ class TestUniMolDataConversion(unittest.TestCase):
             source,
             [
                 {"atoms": atoms, "coordinates": [coords[:2]]},
-                {"atoms": atoms, "coordinates": [coords[:2], coords, ["invalid"]]},
+                {
+                    "atoms": atoms,
+                    "coordinates": [coords[:2], coords, coords + 100, ["invalid"]],
+                },
             ],
         )
         with lmdb.open(source, subdir=False) as env, env.begin(write=True) as txn:
@@ -270,20 +274,23 @@ class TestUniMolDataConversion(unittest.TestCase):
             source,
             dst,
             max_molecules=1,
-            max_conformers=2,
+            max_conformers=3,
             max_atoms=2,
             map_size=1 << 24,
         )
-        self.assertEqual(counts, {"molecules": 1, "frames": 1, "skipped": 2})
+        self.assertEqual(counts, {"molecules": 1, "frames": 2, "skipped": 2})
         with closing(LmdbDataReader(dst, list(UNIMOL_ELEMENTS))) as reader:
             frame = reader[0]
             rows = [atoms.index(UNIMOL_ELEMENTS[i]) for i in frame["atype"]]
-            np.testing.assert_array_equal(reader.frame_system_ids, [0])
+            np.testing.assert_array_equal(reader.frame_system_ids, [0, 0])
             expected = np.sort(
                 np.random.default_rng(0).choice(len(atoms), 2, replace=False)
             )
             np.testing.assert_array_equal(rows, expected)
             np.testing.assert_array_equal(frame["coord"], coords[rows])
+            second = reader[1]
+            np.testing.assert_array_equal(second["atype"], frame["atype"])
+            np.testing.assert_array_equal(second["coord"], coords[rows] + 100)
 
 
 if __name__ == "__main__":

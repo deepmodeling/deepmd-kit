@@ -64,9 +64,12 @@ def test_reader_standalone(path: str) -> None:
         assert set(reader.nloc_groups) == {6}
         # Per-frame tables must stay compact even at millions of frames.
         assert isinstance(reader.frame_nlocs, np.ndarray)
-        assert isinstance(reader._retained_keys, np.ndarray)
         assert isinstance(reader.nloc_groups[6], np.ndarray)
         np.testing.assert_array_equal(reader.nloc_groups[6], np.arange(10))
+        view = reader.test_data()
+        assert np.shares_memory(view.nloc_groups[6], reader.nloc_groups[6])
+        assert not view.nloc_groups[6].flags.writeable
+        np.testing.assert_array_equal(reader.original_keys([4, 2, 4]), [4, 2, 4])
 
 
 def test_requirements_are_rejected_after_the_first_decode(path: str) -> None:

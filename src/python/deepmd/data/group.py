@@ -333,12 +333,16 @@ class GroupedDataSystem:
     def get_stat_nsystems(self) -> int:
         return sum(child.get_stat_nsystems() for child in self.children)
 
-    def iter_stat_batches(self, sys_idx: int) -> Iterator[dict[str, Any]]:
+    def iter_stat_batches(
+        self, sys_idx: int, *, include_undeclared: bool = True
+    ) -> Iterator[dict[str, Any]]:
         """Forward one child's population with its configured filter."""
         child, local = self._locate(
             sys_idx, [source.get_stat_nsystems() for source in self.children]
         )
-        for batch in self.children[child].iter_stat_batches(local):
+        for batch in self.children[child].iter_stat_batches(
+            local, include_undeclared=include_undeclared
+        ):
             yield self._batch_context(batch, child)
 
     def add_data_requirements(self, requirements: list[DataRequirementItem]) -> None:

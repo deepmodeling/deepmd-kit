@@ -51,7 +51,7 @@ def _stat_batches(
     data: Any, sys_idx: int, filter_enabled: bool, include_undeclared: bool
 ) -> Iterator[dict]:
     """Apply the training filter before inspecting label availability."""
-    for raw in data.iter_stat_batches(sys_idx):
+    for raw in data.iter_stat_batches(sys_idx, include_undeclared=include_undeclared):
         batch = normalize_training_batch(raw, filter_enabled=filter_enabled)
         if batch is None:
             continue

@@ -28,7 +28,9 @@ class _StatDataSystem:
     def get_stat_nsystems(self) -> int:
         return len(self.margins)
 
-    def iter_stat_batches(self, sys_idx: int) -> Iterator[dict]:
+    def iter_stat_batches(
+        self, sys_idx: int, *, include_undeclared: bool = True
+    ) -> Iterator[dict]:
         for frame, margin in enumerate(self.margins[sys_idx]):
             self.cursor[sys_idx] += 1
             yield {

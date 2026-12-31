@@ -35,9 +35,6 @@ from deepmd.data.lmdb import (
     prefetch,
     sampling,
 )
-from deepmd.data.lmdb.reader import (
-    LmdbDataReader,
-)
 from deepmd.data.lmdb.system import (
     LmdbDataSystem,
 )
@@ -55,9 +52,6 @@ from ....cases.data.lmdb import (
     _create_lmdb,
     _create_lmdb_with_system_ids,
     _create_mixed_nloc_lmdb,
-)
-from ....cases.paths import (
-    REFERENCE,
 )
 from ...support.lmdb import (
     phantom_hessians,
@@ -177,52 +171,13 @@ def test_stateful_transform_runs_only_on_consumed_frames(lmdb_path: str) -> None
         )
 
 
-def _v1_progress(name: str, *paths: str) -> dict[str, Any]:
-    """Bind the original scalar-group cursor to the local fixture locations."""
-    state = json.loads((REFERENCE / "lmdb_progress.json").read_text())[name]
-    for child, path in zip(state.get("children", [state]), paths, strict=True):
-        child["config"]["path"] = str(Path(path).resolve())
-    return state
-
-
-def test_restore_scalar_sampler_groups(tmp_path: Path) -> None:
-    """A v1 mid-pass cursor retains its original label-group order."""
-    path = _create_lmdb(str(tmp_path / "mixed.lmdb"), nframes=8)
-    with lmdb.open(path) as environment, environment.begin(write=True) as txn:
-        for index in range(1, 8, 2):
-            key = format(index, "012d").encode()
-            frame = msgpack.unpackb(txn.get(key), raw=False)
-            if index % 4 == 1:
-                frame["atomic_dipole"] = frame["forces"]
-            del frame["forces"]
-            txn.put(key, msgpack.packb(frame, use_bin_type=True))
-
-    with closing(LmdbDataReader(path, ["O", "H"], batch_size=2)) as reader:
-        reader.add_data_requirements(
-            [
-                DataRequirementItem("force", 3, atomic=True),
-                DataRequirementItem("atomic_dipole", 3, atomic=True),
-            ]
-        )
-        sampler = sampling.LmdbBatchSampler(reader, shuffle=False, seed=7)
-        with closing(
-            prefetch.LmdbBatchIterator(reader, sampler, num_workers=0)
-        ) as batches:
-            state = batches.state_dict()
-            assert next(batches)["fid"] == [0, 1]
-            saved = _v1_progress("scalar", path)
-            batches.load_state_dict(saved)
-            batch = next(batches)
-            assert batch["fid"] == [1, 3]
-            np.testing.assert_array_equal(batch["find_atom_dipole"], [1, 0])
-            saved = batches.state_dict()
-            assert next(batches)["fid"] == [4, 6]
-            batches.load_state_dict(saved)
-            assert next(batches)["fid"] == [4, 6]
-            assert next(batches)["fid"] == [5, 7]
-            assert next(batches)["fid"] == [0, 2]
-            batches.load_state_dict(state)
-            assert next(batches)["fid"] == [0, 1]
+def test_scalar_group_cursor_requires_reset(lmdb_path: str) -> None:
+    with closing(_system(lmdb_path)) as data:
+        data.get_batch()
+        state = data.state_dict()
+        with pytest.raises(ValueError, match=r"training\.reset_data_progress"):
+            data.load_state_dict({**state, "version": 1})
+        assert data.state_dict() == state
 
 
 def test_restore_is_lazy_until_trainer_configuration(tmp_path: Path) -> None:
@@ -306,6 +261,7 @@ def _group_snapshot(data: GroupedDataSystem) -> tuple[Any, ...]:
         data.get_batch_pass_length(),
         data.sys_probs.tolist(),
         state,
+        batch["energy"].reshape(-1).tolist(),
     )
 
 
@@ -332,7 +288,7 @@ def test_grouped_ragged_boundary_restart_and_prefetch(
         str(tmp_path / "first.lmdb"), [2, 2], natoms=[2, 3]
     )
     second = _create_lmdb_with_system_ids(
-        str(tmp_path / "second.lmdb"), [2, 2], natoms=[2, 3]
+        str(tmp_path / "second.lmdb"), [2, 2], natoms=[2, 3], seed_offset=4
     )
     configs = [
         {
@@ -382,7 +338,7 @@ def test_nested_grouped_ragged_restart_parity(
     """Flat and nested variable-length LMDB groups match after any restart point."""
     monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
     first = _create_mixed_nloc_lmdb(str(tmp_path / "a.lmdb"))
-    second = _create_mixed_nloc_lmdb(str(tmp_path / "b.lmdb"))
+    second = _create_mixed_nloc_lmdb(str(tmp_path / "b.lmdb"), seed_offset=10)
     configs = [
         {"systems": [first, second], "batch_size": "mix:24", "auto_prob": auto_prob}
     ]
@@ -434,7 +390,7 @@ def test_grouped_checkpoint_resumes_without_replaying_prior_epoch(
         str(tmp_path / "c.lmdb"), [2, 2], natoms=[2, 3]
     )
     second = _create_lmdb_with_system_ids(
-        str(tmp_path / "d.lmdb"), [2, 2], natoms=[2, 3]
+        str(tmp_path / "d.lmdb"), [2, 2], natoms=[2, 3], seed_offset=4
     )
     configs = [
         {
@@ -468,23 +424,23 @@ def test_grouped_checkpoint_resumes_without_replaying_prior_epoch(
 
     # The saved pass length fixes the number of remaining draws even when
     # the next epoch packs fewer batches.
-    legacy_midpass = _v1_progress("grouped", first, second)
     with (
         closing(_bind_ragged_group(configs, seed=6)) as resumed_a,
         closing(_bind_ragged_group(configs, seed=6)) as resumed_b,
     ):
-        resumed_a.load_state_dict(legacy_midpass)
+        resumed_a.load_state_dict(boundary_state)
+        assert resumed_a.get_batch()["fid"] == [2, 1]
         assert [resumed_a.get_batch()["fid"] for _ in range(2)] == [[3, 0], [0, 2]]
         midpoint = resumed_a.state_dict()
-        assert midpoint["pass_length"] == 6
-        assert midpoint["remaining"] == 3
+        assert midpoint["pass_length"] == 4
+        assert midpoint["remaining"] == 1
         tail_a = [_group_snapshot(resumed_a) for _ in range(12)]
         assert [batch[0] for batch in tail_a[:5]] == [
             [2],
             [3, 1],
-            [3, 0],
             [3, 1],
-            [1, 2],
+            [0],
+            [3, 0],
         ]
         resumed_b.load_state_dict(midpoint)
         tail_b = [_group_snapshot(resumed_b) for _ in range(12)]
@@ -634,7 +590,7 @@ def _bind_projections(
     split = "validation" if validation else "training"
     bind_batches(
         dataset,
-        loss.label_requirement,
+        [*loss.label_requirement, DataRequirementItem("atom_energy", 1, atomic=True)],
         ragged=not validation,
         transform=loss.frame_transform(
             dataset.type_map, f"task/{split}", validation=validation
@@ -646,6 +602,12 @@ def _bind_projections(
 def projection_sources(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, str]:
     root = tmp_path_factory.mktemp("projection_sources")
     path = phantom_hessians(root)
+    # A projected task needs the stored Hessian but never consumes auxiliary data.
+    with lmdb.open(path) as env, env.begin(write=True) as txn:
+        key = b"000000000000"
+        frame = msgpack.unpackb(txn.get(key))
+        frame["auxiliary"]["data"] = b"x"
+        txn.put(key, msgpack.packb(frame))
     replica = str(shutil.copytree(path, root / "other" / "renamed.lmdb"))
     return path, replica
 
@@ -676,7 +638,7 @@ def test_projected_labels_follow_the_consumed_draw(
             expected = np.arange(d * d).reshape(d, d) @ z
             np.testing.assert_array_equal(first["hvp"][nodes].reshape(d, 2), expected)
             rows = np.delete(np.arange(n + 1), 1)
-            np.testing.assert_array_equal(first["atom_energy"][nodes], rows)
+            np.testing.assert_array_equal(first["atom_energy"][nodes, 0], rows)
             np.testing.assert_array_equal(
                 first["atom_pref"].reshape(-1, 3)[nodes, 0], rows
             )
@@ -764,6 +726,12 @@ def test_auto_prob_targets_are_reproduced_and_validated(tmp_path: Path) -> None:
         saved = original.state_dict()
         expected = _draw(original, 12)
         with closing(_system(path, auto_prob_style=style)) as resumed:
+            incompatible = copy.deepcopy(saved)
+            del incompatible["config"]["resampling_version"]
+            with pytest.raises(
+                ValueError, match=r"resampling_version.*reset_data_progress"
+            ):
+                resumed.load_state_dict(incompatible)
             resumed.load_state_dict(saved)
             assert _draw(resumed, 12) == expected
         with closing(_system(path, auto_prob_style="prob_sys_size")) as changed:

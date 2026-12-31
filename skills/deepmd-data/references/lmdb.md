@@ -4,9 +4,9 @@ Use one LMDB directory per data split and boundary condition. Each record descri
 
 ## Record layout
 
-Store a MessagePack mapping at key `b"__metadata__"`. Include `nframes`, the ordered `type_map` and `frame_nlocs`, a list of the number of atoms in each record. This list lets the reader obtain atom counts without scanning the records. Use contiguous frame keys starting at `b"000000000000"`. The default `frame_idx_fmt` is `"012d"`. Commit exactly the number of records the metadata advertises.
+Store a MessagePack mapping at key `b"__metadata__"`. Include `nframes`, the ordered `type_map` and `frame_nlocs`, the length of each record's `atom_types` array, including any `-1` padding. Use contiguous frame keys starting at `b"000000000000"`. The default `frame_idx_fmt` is `"012d"`. Commit exactly the number of records the metadata advertises.
 
-Each record is a MessagePack mapping. Store arrays as a mapping of `type` (NumPy dtype string), `shape` (dimensions) and `data` (bytes in C order). For `N` atoms use these fields.
+Each record is a MessagePack mapping. Store arrays as a mapping of `type` (NumPy dtype string), `shape` (dimensions) and `data` (bytes in C order). For `N` atom slots use these fields.
 
 | Field         | Shape    | Quantity                                                                    |
 | ------------- | -------- | --------------------------------------------------------------------------- |
@@ -22,7 +22,7 @@ Use the same atom order for all per-atom fields. For isolated molecules the abse
 
 ## Convert isolated NPY systems
 
-Start with `molecules/train` and `molecules/test` in the working directory. Each system needs `type.raw`, `type_map.raw`, `nopbc` and one `set.000` containing `coord.npy`, `energy.npy`, `force.npy` and `charge_spin.npy`. The data preparation block in `dp skills read deepmd-data references/molecules.md` creates two such systems under `water/`. Run the conversion there before or after training. It uses the `lmdb` and `msgpack` modules installed with DeePMD-kit.
+This example converts one set of fixed atom types per split. Start with `molecules/train` and `molecules/test` in the working directory. Each system needs `type.raw`, `type_map.raw`, `nopbc` and one `set.000` containing `coord.npy`, `energy.npy`, `force.npy` and `charge_spin.npy`. The data preparation block in `dp skills read deepmd-data references/molecules.md` creates two such systems under `water/`. Run the conversion there before or after training. It uses the `lmdb` and `msgpack` modules installed with DeePMD-kit.
 
 ```sh
 python - <<'PY'
@@ -39,19 +39,22 @@ def encode(array: np.ndarray) -> dict:
 for split in ("train", "test"):
     root = Path("molecules") / split
     out = Path(f"{split}.lmdb")
-    out.mkdir()
     block = root / "set.000"
+    assert list(root.glob("set.*")) == [block]
+    assert not (block / "real_atom_types.npy").exists()
     types = np.loadtxt(root / "type.raw", dtype=np.int64, ndmin=1)
     xyz = np.load(block / "coord.npy")
     states = np.load(block / "charge_spin.npy")
-    energy = np.load(block / "energy.npy").reshape(-1)
+    energy = np.load(block / "energy.npy")
     force = np.load(block / "force.npy")
     n = len(xyz)
     assert (root / "nopbc").is_file()
     assert xyz.shape == force.shape == (n, 3 * len(types))
-    assert states.shape == (n, 2) and energy.shape == (n,)
+    assert states.shape == (n, 2) and energy.shape in ((n,), (n, 1))
+    energy = energy.reshape(n)
     meta = {"nframes": n, "frame_nlocs": [len(types)] * n,
             "type_map": (root / "type_map.raw").read_text().split()}
+    out.mkdir()
     with lmdb.open(str(out), map_size=16 << 20) as env:
         with env.begin(write=True) as txn:
             for i in range(n):
@@ -67,14 +70,14 @@ for split in ("train", "test"):
 PY
 ```
 
-For periodic data, replace the boundary assertion with a check of `box.npy`, include `cells` for each frame and carry through any virial labels. Increase `map_size` for larger datasets. When atom lists vary, store each frame's own `atom_types` and record its atom count in `frame_nlocs`.
+For periodic data, replace the boundary assertion with a check of `box.npy`, include `cells` for each frame and carry through any virial labels. Increase `map_size` for larger datasets. For mixed systems, read the types of each frame from `real_atom_types.npy`. If you remove padding, apply the same selection to every atomic field. Record the resulting width in `frame_nlocs`.
 
 ## Compare predictions with NPY (optional)
 
 After the O₂ training and test in the molecule guide, use `molecules/model.ckpt-2.pt` on the converted test set. Compare the reference and prediction columns with `molecules/check.e.out` and `molecules/check.f.out` for four energies and eight force vectors.
 
 ```sh
-dp test -m molecules/model.ckpt-2.pt -s test.lmdb -n 0 -d molecules/db
+dp test -m molecules/model.ckpt-2.pt -s test.lmdb -n 0 -d molecules/db &&
 python - <<'PY'
 import numpy as np
 
@@ -93,7 +96,7 @@ PY
 Use `molecules.json` from the O₂ preparation block in `water/`. Keep the same model and training settings and select the converted training data.
 
 ```sh
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -103,10 +106,10 @@ config["training"].update(
     disp_file="lmdb.out",
     save_ckpt="lmdb/model.ckpt",
 )
-Path("lmdb.json").write_text(json.dumps(config, indent=2))
+with Path("lmdb.json").open("x") as stream:
+    json.dump(config, stream, indent=2)
 PY
-
-dp train lmdb.json -o lmdb.expanded.json
+dp train lmdb.json -o lmdb.expanded.json &&
 dp test -m lmdb/model.ckpt-2.pt -s test.lmdb -n 0
 ```
 
@@ -116,15 +119,17 @@ Check for `lmdb/model.ckpt-1.pt` and `lmdb/model.ckpt-2.pt` and finite energy an
 
 Omit unavailable optional labels. A stored zero force counts as an observation. An explicit `find_force` of zero marks a force unavailable. Set `frame_mask` to `false` to exclude a frame from normalization, output bias fitting, supervised losses and error metrics. The mask defaults to `true`. Supply required fields such as `charge_spin` without a model default for every frame.
 
-A positive integer `batch_size` draws that many frames of a common atom count, subject to available records. For different atom counts in one batch, use `"mix:256"` for a budget of 256 atom slots, including any padding needed by the model. An oversized frame forms a batch by itself. Use `"filter:256"` only if you intend to drop larger frames. The NPY rule `"mixed:4"` counts frames and is unavailable for LMDB.
+A positive integer `batch_size` draws that many frames of a common stored width, subject to available records. For different atom counts in one batch, use `"mix:256"` for a budget of 256 atom slots, including any padding needed by the model. An oversized frame forms a batch by itself. Use `"filter:256"` only if you intend to drop larger frames. The NPY rule `"mixed:4"` counts frames and is unavailable for LMDB.
 
-For a variable-size database, `dp test` groups frames by atom count. `-n 0` tests all groups in full. A positive limit applies to each group. Match reference identities within groups before comparing detail rows to another layout.
+For a variable-size database, `dp test` groups frames by stored width, including padding. Only real atoms count toward the per-atom energy error. `-n 0` tests all groups in full. A positive limit applies to each group. Match reference identities within groups before comparing detail rows to another layout.
 
 For custom `auto_prob` blocks, put the database in its own group. Record one system index per frame in `frame_system_ids` in the metadata. If omitted, all frames belong to one system. Choose nonoverlapping ranges of original system indices, then give each nonempty block positive weight after filtering.
 
 ## Optional label index
 
-For ordinary training you can omit `label_availability`. The index groups frames by available labels, which can change the number of batches per epoch. Keep the index consistent across restarts. When resuming a version 1 sampling record, the reader may scan the database to recover these groups if the index is missing. For example, if all three records have energy and only the first and last have forces, the corresponding metadata entry is
+For ordinary training you can omit `label_availability`. The index groups frames by available labels, which can change the number of batches per epoch. Keep the index consistent across restarts. If the saved LMDB sampling version is incompatible, set `training.reset_data_progress` to `true` for that restart. This restarts sampling across all tasks.
+
+For example, if all three records have energy and only the first and last have forces, the corresponding metadata entry is
 
 ```python
 meta["label_availability"] = {

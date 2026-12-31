@@ -37,6 +37,7 @@ from deepmd.data.lmdb.validation import (
 from ....cases.data.lmdb import (
     _create_lmdb,
     water_frame,
+    write_lmdb,
 )
 
 
@@ -68,6 +69,39 @@ def _merge_source(target: Path, *, reverse: bool = False, legacy: bool = False) 
             }
         txn.put(b"__metadata__", msgpack.packb(meta))
     return path
+
+
+def test_merge_unnamed_sources_preserves_type_identity(tmp_path: Path) -> None:
+    def source(name: str, names: list[str], width: int = 2) -> str:
+        frame = water_frame(width)
+        frame["atom_names"] = names
+        meta = {
+            "nframes": 1,
+            "frame_idx_fmt": "012d",
+            "system_info": {"natoms": [1] * width},
+        }
+        return write_lmdb(tmp_path / name, meta, [frame])
+
+    first = source("first", ["O", "H"])
+    other = source("other", ["O", "H"])
+    dst = merge_lmdb([first, other], str(tmp_path / "target"), map_size=1 << 22)
+    with closing(LmdbDataReader(dst, None)) as reader:
+        assert reader.get_ntypes() == 2
+        for i in range(2):
+            np.testing.assert_array_equal(reader[i]["atype"], [0, 1])
+            np.testing.assert_array_equal(reader[i]["real_natoms_vec"], [2, 2, 1, 1])
+    with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+        original = dict(txn.cursor())
+    for bad, reason in (
+        (source("narrow", ["O"], width=1), "different widths"),
+        (source("missing", ["O"]), "atom_names.*system_info"),
+        (source("reversed", ["H", "O"]), "atom_names"),
+    ):
+        for order in ([first, bad], [bad, first]):
+            with pytest.raises(ValueError, match=reason):
+                merge_lmdb(order, dst, map_size=1 << 22)
+            with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+                assert dict(txn.cursor()) == original
 
 
 def test_bad_label_index_preserves_destination(tmp_path: Path) -> None:
@@ -208,6 +242,9 @@ def test_invalid_source_precedes_output_staging(
         ("count", "frame 1.*second"),
         ("alias", "Duplicate 'coord'"),
         ("energy", "Duplicate 'energy'"),
+        ("forces", "frame 1.*second.*forces"),
+        ("dtype", "frame 1.*second.*forces.*dtype name"),
+        ("text", "frame 1.*second.*forces.*numeric array"),
         ("singular", "Singular LMDB cell"),
         ("axis", "Cartesian triples"),
         ("frame_mask", "frame_mask"),
@@ -240,6 +277,12 @@ def test_invalid_second_source_preserves_destination(
                 frame["coord"] = frame["coords"]
             elif fault == "energy":
                 frame.update(energy=99.0, energies=4.0)
+            elif fault == "forces":
+                frame[fault]["data"] = frame[fault]["data"][:8]
+            elif fault == "dtype":
+                frame["forces"]["type"] = None
+            elif fault == "text":
+                frame["forces"] = "corrupted"
             elif fault == "singular":
                 frame["cells"]["data"] = np.diag([7.0, 7.0, 0.0]).tobytes()
             elif fault == "axis":

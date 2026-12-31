@@ -212,10 +212,31 @@ def test_lmdb_model_conditions(tmp_path: Path) -> None:
         assert {"fparam", "aparam", "spin", "charge_spin"} <= raw.keys()
     with closing(LmdbDataSystem(path, types, batch_size=2, num_workers=0)) as data:
         data.add_data_requirements([DataRequirementItem("fparam", 2)])
-        for batch in (data.get_batch(), next(data.iter_stat_batches(0))):
+        stats = next(data.iter_stat_batches(0))
+        train = data.get_batch()
+        for batch in (train, stats):
             assert not {"aparam", "spin", "charge_spin"} & batch.keys()
-            for key in ("energy", "force", "fparam"):
-                np.testing.assert_array_equal(batch[key], raw[key][batch["fid"]])
+            np.testing.assert_array_equal(batch["fparam"], raw["fparam"][batch["fid"]])
+        for key in ("energy", "force"):
+            assert key not in train and f"find_{key}" not in train
+            np.testing.assert_array_equal(stats[key], raw[key][stats["fid"]])
+
+
+def test_task_ignores_unrelated_observations(tmp_path: Path) -> None:
+    path = _create_lmdb(str(tmp_path / "properties"), nframes=1)
+    with lmdb.open(path) as env, env.begin(write=True) as txn:
+        frame = water_frame()
+        frame["score"] = 0.5
+        frame["energies"] = _array(np.array([1.0, 2.0]))
+        txn.put(b"000000000000", msgpack.packb(frame))
+    with closing(LmdbDataSystem(path, None, num_workers=0)) as data:
+        data.add_data_requirements([DataRequirementItem("score", 1)])
+        (stats,) = make_stat_input(data, 1, include_undeclared=False)
+        for batch in (stats, data.get_batch(), data.data_systems[0].get_test()):
+            assert batch["score"].item() == 0.5
+            assert not {"force", "energy"} & batch.keys()
+        with pytest.raises(ValueError, match=r"energy.*expects shape"):
+            make_stat_input(data, 1)
 
 
 def test_optional_atom_columns_across_batches(tmp_path: Path) -> None:
@@ -268,9 +289,14 @@ def test_optional_atom_columns_across_batches(tmp_path: Path) -> None:
         with closing(
             LmdbDataSystem(path, types, batch_size="mix:5", seed=1, num_workers=workers)
         ) as data:
-            data.add_data_requirements([DataRequirementItem("energy", 1)])
+            data.add_data_requirements(
+                [
+                    DataRequirementItem("energy", 1),
+                    DataRequirementItem("force", 3, atomic=True),
+                ]
+            )
             data.use_ragged_batches(True)
-            assert "force" not in next(data.iter_stat_batches(2))
+            assert not next(data.iter_stat_batches(2))["find_force"]
             batches = [data.get_batch() for _ in range(data.nbatches[0])]
             pair = next(batch for batch in batches if len(batch["fid"]) == 2)
             np.testing.assert_array_equal(

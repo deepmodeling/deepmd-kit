@@ -60,13 +60,18 @@ def _decode_array(obj: dict, *, copy: bool = True) -> np.ndarray:
     dtype_key = "type" if "type" in obj else b"type"
     data_key = "data" if "data" in obj else b"data"
     shape_key = "shape" if "shape" in obj else b"shape"
-    dtype = np.dtype(obj[dtype_key])
+    dtype_name = obj[dtype_key]
+    # NumPy interprets None as the host default floating-point dtype.
+    if not isinstance(dtype_name, (str, bytes)):
+        raise ValueError(f"Expected an LMDB array dtype name, got {dtype_name!r}")
+    dtype = np.dtype(dtype_name)
     data = obj[data_key]
+    array = np.frombuffer(data, dtype=dtype)
     if shape_key in obj:
         shape = tuple(obj[shape_key])
-    else:
-        shape = (len(data) // dtype.itemsize,)
-    array = np.frombuffer(data, dtype=dtype).reshape(shape)
+        array = array.reshape(shape)
+        if array.shape != shape:
+            raise ValueError(f"Invalid LMDB array shape {shape}")
     return array.copy() if copy else array
 
 
@@ -95,12 +100,6 @@ def _snapshot_id(path: str, transaction: lmdb.Transaction) -> tuple[int, int, in
 def _is_lmdb_open(path: str) -> bool:
     """Whether any reader in this process holds the environment."""
     return str(Path(path).resolve()) in _ENV_CACHE
-
-
-def _owns_lmdb(path: str, env: lmdb.Environment) -> bool:
-    """Whether one reader can safely reopen the environment with other flags."""
-    entry = _ENV_CACHE.get(str(Path(path).resolve()))
-    return entry is not None and entry[0] is env and entry[1] == 1
 
 
 def _open_lmdb(path: str, *, sequential: bool = False) -> lmdb.Environment:
