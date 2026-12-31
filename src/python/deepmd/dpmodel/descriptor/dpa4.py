@@ -1359,7 +1359,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         nlist
             Neighbor list with shape (nf, nloc, nnei).
         mapping
-            Extended-to-local mapping with shape (nf, nall), or None.
+            Owner indices with shape (nf, nall). Omit the mapping only when
+            all atoms are local (nall == nloc).
         comm_dict
             Cross-rank communication requires :meth:`call_graph`.
         fparam

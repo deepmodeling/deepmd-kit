@@ -816,8 +816,8 @@ class DescrptDPA4C(BaseDescriptor):
             Neighbor list with shape ``(F, N_local, N_slot)``. Negative
             indices denote padding.
         mapping
-            Extended-to-local owner mapping with shape ``(F, N_all)``. ``None``
-            denotes the identity mapping.
+            Owner indices with shape ``(F, N_all)``. Omit the mapping only when
+            all atoms are local (``N_all == N_local``).
         fparam
             Frame parameters accepted by the common descriptor ABI; unused.
         comm_dict

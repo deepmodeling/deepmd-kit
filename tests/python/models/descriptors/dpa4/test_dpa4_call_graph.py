@@ -21,6 +21,9 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
+from deepmd.dpmodel.precision import (
+    GLOBAL_NP_FLOAT_PRECISION,
+)
 
 from .....cases.data.cluster import (
     build_neighbor_list_np,
@@ -531,7 +534,8 @@ _GOLDEN_CALL_DENSE_A = np.array(
         1.0249648846349062,
         -0.21393771509994333,
         0.3847415726849628,
-    ]
+    ],
+    dtype=GLOBAL_NP_FLOAT_PRECISION,
 ).reshape((2, 6, 16))
 
 _GOLDEN_CALL_DENSE_B = np.array(
@@ -600,7 +604,8 @@ _GOLDEN_CALL_DENSE_B = np.array(
         -0.02032387835522999,
         -0.6476449833730196,
         -0.1611926657032835,
-    ]
+    ],
+    dtype=GLOBAL_NP_FLOAT_PRECISION,
 ).reshape((1, 4, 16))
 
 
@@ -638,8 +643,8 @@ def test_periodic_dense_call() -> None:
         result = descriptor.call(ext_coord, ext_atype, nlist_b, mapping=broken)[0]
         np.testing.assert_array_equal(result, reference)
 
-    # Without a mapping only local indices can identify an owner.
-    local = descriptor.call(ext_coord, ext_atype, nlist_b)[0]
+    # Removing the image rows leaves the same local-only neighborhood.
+    local = descriptor.call(coord_b, atype_b, padded)[0]
     np.testing.assert_array_equal(local, reference)
 
 
