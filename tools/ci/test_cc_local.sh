@@ -15,10 +15,10 @@ if [[ $# == 0 ]]; then
 		settings+=("-DDEEPMD_TEST_MODEL_DIR=$(realpath -m -- "$DEEPMD_TEST_MODEL_DIR")")
 	fi
 	BUILD_TMP_DIR="$build" INSTALL_PREFIX="$prefix" "$root/tools/build/build_cc.sh" "${settings[@]}"
-elif [[ $1 != --installed || $# -gt 2 || ($# == 2 && $2 != cpu && $2 != cuda) ]]; then
-	echo "Usage: $0 [--installed [cpu|cuda]]" >&2
+elif [[ $1 != --installed || $# -gt 2 || ($# == 2 && $2 != cpu && $2 != cuda && $2 != lsan) ]]; then
+	echo "Usage: $0 [--installed [cpu|cuda|lsan]]" >&2
 	echo "--installed skips the SDK rebuild and reuses the configured build tree." >&2
-	echo "Specify a CI device to require the full SDK and its GoogleTest reports." >&2
+	echo "Specify a CI suite to require the full SDK and its GoogleTest reports." >&2
 	echo "Native CTest targets search the build tree first for runtime libraries." >&2
 	exit 2
 fi
@@ -38,16 +38,21 @@ while IFS= read -r model || [[ -n $model ]]; do
 	fi
 done <"$build/tests/models.txt"
 
-export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p "$build/reports"
 report=$(mktemp -d "$build/reports/run.XXXXXX")
 checks=(--strict)
 if [[ $# == 2 ]]; then
 	checks+=(--native "$2")
+	# Discover the complete registration even if a runner has set GTEST_FILTER.
+	for binary in "$build"/tests/cpp/*/runUnitTests_*; do
+		"$binary" --gtest_list_tests '--gtest_filter=*' \
+			--gtest_output="json:$report/${binary##*/}.list.json" >/dev/null
+	done
 	export GTEST_OUTPUT="json:$report/"
 else
 	export GTEST_OUTPUT=${GTEST_OUTPUT:-"json:$report/"}
 fi
+export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ctest --test-dir "$build" -FA '.*' -E '^generate_models_' \
 	--output-on-failure --output-junit "$report/ctest.xml" --no-tests=error
 python "$root/tools/ci/check_reports.py" "${checks[@]}" "$report/ctest.xml"

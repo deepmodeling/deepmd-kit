@@ -70,6 +70,8 @@ jobs:
         with:
           device: cuda
       - run: tools/ci/wheel.sh compile
+      - name: Check periodic neighbor searches without native extensions
+        run: tools/ci/python_tests.sh neighbors
       - run: tools/ci/python_tests.sh compile
       - uses: actions/upload-artifact@v7
         if: always()

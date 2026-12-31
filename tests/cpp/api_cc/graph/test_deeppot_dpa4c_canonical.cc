@@ -5,19 +5,17 @@
 #include <utility>
 #include <vector>
 
+#include "canonical_graph.h"
+#include "graph/node_type_summary.h"
+#ifdef DEEPMD_TORCH_HAS_CUDA
 #include "DeepPot.h"
 #include "DeepSpin.h"
-#include "canonical_graph.h"
 #include "dpa4c_canonical_test_common.h"
-#include "graph/node_type_summary.h"
 #include "model_test_utils.h"
+#endif
 
 namespace deepmd_test {
 namespace dpa4c_canonical {
-
-using ModelError = deepmd::deepmd_exception;
-using PotModel = deepmd::DeepPot;
-using SpinModel = deepmd::DeepSpin;
 
 TEST(CanonicalNodeTypes, padding_preserves_dispatch_and_ghosts_contribute) {
   const auto dispatch = [](std::vector<long> types) {
@@ -42,6 +40,11 @@ TEST(CanonicalNodeBucket, reuses_logical_extent_after_large_shrink) {
   EXPECT_EQ(bucket.update(511, 600), 512);
   EXPECT_EQ(bucket.update(0, 600), 0);
 }
+
+#ifdef DEEPMD_TORCH_HAS_CUDA
+using ModelError = deepmd::deepmd_exception;
+using PotModel = deepmd::DeepPot;
+using SpinModel = deepmd::DeepSpin;
 
 using TestStandaloneCanonical =
     TestInferDpa4cCanonical<Potential<PotModel, ModelError>>;
@@ -85,6 +88,7 @@ INSTANTIATE_TYPED_TEST_SUITE_P(CXX,
                                TestInferDpa4cCanonicalHalo,
                                HaloModels,
                                CaseNames);
+#endif
 
 }  // namespace dpa4c_canonical
 }  // namespace deepmd_test

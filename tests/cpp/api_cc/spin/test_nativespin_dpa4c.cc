@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#ifdef DEEPMD_TORCH_HAS_CUDA
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -22,9 +23,6 @@ class TestInferNativeSpinDpa4c : public ::testing::Test {
   SpinOutput<T> first, second, changed;
 
   void SetUp() override {
-#ifndef DEEPMD_TORCH_HAS_CUDA
-    GTEST_SKIP() << "Native-spin DPA4C requires CUDA operators";
-#endif
     dp.init(DP_TEST_MODELS "/deeppot_dpa4c_spin_graph.pt2");
     ExpectedRef file;
     file.load(DP_TEST_MODELS "/deeppot_dpa4c_spin_graph.expected");
@@ -148,3 +146,4 @@ TYPED_TEST(TestInferNativeSpinDpa4c, Inference) {
   this->check_filtered_empty_fparam();
 }
 }  // namespace
+#endif

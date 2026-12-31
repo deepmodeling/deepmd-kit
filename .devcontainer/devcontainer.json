@@ -8,5 +8,5 @@
     "ghcr.io/devcontainers/features/github-cli:1": {}
   },
   "remoteUser": "vscode",
-  "postCreateCommand": ".devcontainer/setup.sh && prek install --install-hooks"
+  "postCreateCommand": ".devcontainer/setup.sh"
 }

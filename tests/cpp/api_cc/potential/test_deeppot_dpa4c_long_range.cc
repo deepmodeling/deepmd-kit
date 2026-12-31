@@ -121,11 +121,9 @@ TEST(TestInferDeepPotDpa4cLongRange, dpa4_graph_lower) {
   check_explicit<float>(model, ref);
 }
 
+#ifdef DEEPMD_TORCH_HAS_CUDA
 TEST(TestInferDeepPotDpa4cLongRangeCompressed,
      set_charge_spin_follows_the_state) {
-#ifndef DEEPMD_TORCH_HAS_CUDA
-  GTEST_SKIP() << "Compressed DPA4C requires CUDA operators";
-#endif
   deepmd::DeepPot model(kCompressedModelPath);
   ASSERT_TRUE(model.has_long_range());
   ExpectedRef file;
@@ -144,6 +142,7 @@ TEST(TestInferDeepPotDpa4cLongRangeCompressed,
   model.set_charge_spin({0., 1.});
   check("default");
 }
+#endif
 
 // Compare periodic predictions with and without an external neighbor list.
 // Without a cell the same model must recover the isolated cluster.
@@ -202,10 +201,8 @@ TEST(TestInferDeepPotDpa4cLongRangePeriodic, dpa4_graph_lower) {
   check_periodic_model<float>(model, file, tolerance<float>);
 }
 
+#ifdef DEEPMD_TORCH_HAS_CUDA
 TEST(TestInferDeepPotDpa4cLongRangePeriodic, compact_lower) {
-#ifndef DEEPMD_TORCH_HAS_CUDA
-  GTEST_SKIP() << "Compressed DPA4C requires CUDA operators";
-#endif
   deepmd::DeepPot model(kPeriodicCompressedModelPath);
   ASSERT_TRUE(model.has_long_range());
   ExpectedRef file;
@@ -213,6 +210,7 @@ TEST(TestInferDeepPotDpa4cLongRangePeriodic, compact_lower) {
   check_periodic_model<double>(model, file, 1e-4);
   check_periodic_model<float>(model, file, 1e-4);
 }
+#endif
 
 // The mesh reference contains every topology field and needs no archive.
 TEST(TestInferDeepPotDpa4cLongRangeMesh, matches_python_builder) {

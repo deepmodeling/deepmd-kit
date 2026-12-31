@@ -6,18 +6,18 @@ extracted `water/` or a copy of `examples/`. The programs accept a model
 path or open `model.pt2` by default. The model must use the type map
 `["O", "H"]` and take no additional inputs.
 
-Use CMake 3.25.2 or later and C and C++ compilers. Follow
-`dp skills read deepmd-install references/native.md` to set `deepmd_root`
+Use CMake 3.25.2 or later and compilers that support C99 and C++11.
+Follow `dp skills read deepmd-install references/native.md` to set `deepmd_root`
 to the installation prefix and make the runtime libraries available.
 Both the standalone C package and the full SDK support these three clients.
 
 <!-- native-build -->
 
 ```bash
-cmake -S deployment/native -B native-build -DCMAKE_PREFIX_PATH="$deepmd_root"
-cmake --build native-build
-./native-build/infer_water_c model.pt2
-./native-build/infer_water_hpp model.pt2
+cmake -S deployment/native -B native-build -DCMAKE_PREFIX_PATH="$deepmd_root" &&
+cmake --build native-build &&
+./native-build/infer_water_c model.pt2 &&
+./native-build/infer_water_hpp model.pt2 &&
 ./native-build/infer_water_nlist model.pt2
 ```
 
@@ -45,6 +45,6 @@ With the DPA4C quickstart model on CPU, expect an energy near −465.664 eV
 and a first force vector near `[0.07158, 0.19909, 0]` eV/Å.
 
 [The neighbor-list example](infer_water_nlist.cpp) supplies both neighbors
-of each atom. The nearest periodic image lies beyond the 6 Å cutoff in
-this 10 Å cube. Rebuild the list and include any required images when
-changing the geometry or cutoff.
+of each atom. The closest periodic image is about 8.85 Å away in this
+10 Å cube, beyond the model's 6 Å cutoff. Rebuild the list and include
+any required images when changing the geometry or cutoff.

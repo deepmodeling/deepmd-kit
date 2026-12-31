@@ -411,6 +411,12 @@ def test_explicit_torch_root_and_version(
         assert build.settings["cmake.define.DEEPMD_TORCH_VERSION"] == "2.13.2"
         assert build.runtime_requires == ("torch==2.13.2.*", *_vesin_requirements())
 
+    for disabled in ("", "OFF", "Torch_DIR-NOTFOUND"):
+        build = config.resolve_build_config(
+            {"cmake.define.Torch_DIR": disabled, "cmake.define.Torch_ROOT": "FALSE"}
+        )
+        assert build.runtime_requires == ("torch==2.13.1.*", *_vesin_requirements())
+
     # Reusing the build directory must clear higher-priority selectors from
     # the preceding build when only the environment supplies a package.
     settings = config.resolve_build_config().settings
@@ -426,6 +432,27 @@ def test_explicit_torch_root_and_version(
     build = config.resolve_build_config(state="editable")
     assert build.runtime_requires == ("torch==2.13.2.*", *_vesin_requirements())
     assert not build.build_requires
+
+
+def test_libtorch_prefix_selects_wheel_abi(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Explicit LibTorch metadata takes precedence over an installed torch."""
+    (tmp_path / "version.py").write_text('__version__ = "2.13.1+cpu"\n')
+    monkeypatch.setenv("PYTORCH_ROOT", str(tmp_path))
+    prefix = tmp_path / "libtorch"
+    directory = prefix / "share" / "cmake" / "Torch"
+    directory.mkdir(parents=True)
+    version = prefix / "build-version"
+    for name, path in (("Torch_DIR", directory), ("Torch_ROOT", prefix)):
+        options = {f"cmake.define.{name}": str(path)}
+        with pytest.raises(RuntimeError, match=r"version\.py or build-version"):
+            config.resolve_build_config(options)
+        version.write_text("2.13.0+cpu\n")
+        build = config.resolve_build_config(options)
+        assert not build.build_requires
+        assert build.runtime_requires == ("torch==2.13.0.*", *_vesin_requirements())
+        version.unlink()
 
 
 def test_joint_build_respects_explicit_settings(

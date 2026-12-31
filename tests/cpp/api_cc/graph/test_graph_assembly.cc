@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <vector>
 
 #include "graph/assembly.h"
 #include "host/frame.h"
@@ -45,13 +46,22 @@ TEST(GraphAssembly, original_frame_rows_fit_host_indices) {
 }
 
 class TestEdgeTensorPack : public ::testing::TestWithParam<torch::DeviceType> {
+ public:
+  static std::vector<torch::DeviceType> devices() {
+    // Both CUDA and ROCm use kCUDA. Keep the device tests registered on
+    // accelerator builds even when the driver cannot initialize. A host-only
+    // build can also exercise the ATen implementation with GPU PyTorch.
+#if !defined(DEEPMD_TORCH_HAS_CUDA) && !defined(DEEPMD_TORCH_HAS_ROCM)
+    if (!torch::cuda::is_available()) {
+      return {torch::kCPU};
+    }
+#endif
+    return {torch::kCPU, torch::kCUDA};
+  }
 };
 
 TEST_P(TestEdgeTensorPack, compact_host_payload_on_model_device) {
   const auto device = GetParam();
-  if (device == torch::kCUDA && !torch::cuda::is_available()) {
-    GTEST_SKIP();
-  }
   load_op_library();
   SkinTopology topology{{0, 1, 2}, {1, 0}, {1, 0}, 2};
   const auto [index, source_ext] = upload_skin_topology(topology, device);
@@ -96,9 +106,6 @@ TEST_P(TestEdgeTensorPack, compact_host_payload_on_model_device) {
 
 TEST_P(TestEdgeTensorPack, periodic_cutoff_on_cached_images) {
   const auto device = GetParam();
-  if (device == torch::kCUDA && !torch::cuda::is_available()) {
-    GTEST_SKIP();
-  }
   load_op_library();
   const auto types = torch::tensor({0, 1}, torch::kInt64).to(device);
   const auto nodes = torch::tensor({2}, torch::kInt64).to(device);
@@ -171,9 +178,6 @@ TEST(GraphAssembly, compact_rows_and_skin_reuse) {
 }
 
 TEST_P(TestEdgeTensorPack, sorting_preserves_order_within_each_destination) {
-  if (GetParam() == torch::kCUDA && !torch::cuda::is_available()) {
-    GTEST_SKIP() << "CUDA is unavailable";
-  }
   const auto options = torch::TensorOptions().device(GetParam());
   GraphTensorPack graph;
   graph.edge_index =
@@ -209,6 +213,6 @@ TEST_P(TestEdgeTensorPack, sorting_preserves_order_within_each_destination) {
 
 INSTANTIATE_TEST_SUITE_P(Devices,
                          TestEdgeTensorPack,
-                         ::testing::Values(torch::kCPU, torch::kCUDA));
+                         ::testing::ValuesIn(TestEdgeTensorPack::devices()));
 
 }  // namespace deepmd::runtime

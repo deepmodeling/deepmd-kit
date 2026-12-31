@@ -113,13 +113,7 @@ TEST(UniversalDeepPotTest, Inference) {
   deepmd_test::multiframe::check_frames<float>(dp);
 }
 
-struct VariantDeepPotCase {
-  std::string name;
-  bool incompatible_with_lsan = false;
-};
-
-class VariantDeepPotTest : public ::testing::TestWithParam<VariantDeepPotCase> {
-};
+class VariantDeepPotTest : public ::testing::TestWithParam<std::string> {};
 
 template <typename T>
 void check_variant(deepmd::DeepPot& dp,
@@ -140,13 +134,7 @@ void check_variant(deepmd::DeepPot& dp,
 }
 
 TEST_P(VariantDeepPotTest, Inference) {
-  const auto& param = GetParam();
-  const auto path = DP_TEST_MODELS "/deeppot_" + param.name;
-#ifdef DP_TEST_LSAN
-  if (param.incompatible_with_lsan) {
-    GTEST_SKIP() << "AOTInductor backward is incompatible with LeakSanitizer";
-  }
-#endif
+  const auto path = DP_TEST_MODELS "/deeppot_" + GetParam();
   deepmd::DeepPot dp(path + ".pt2");
   deepmd_test::ExpectedRef file;
   file.load(path + ".expected");
@@ -156,18 +144,25 @@ TEST_P(VariantDeepPotTest, Inference) {
   check_variant<float>(dp, periodic, nonperiodic, 1e-4);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ModelVariants,
-    VariantDeepPotTest,
-    ::testing::Values(VariantDeepPotCase{"dpa1"},
-                      VariantDeepPotCase{"dpa1_graph"},
-                      VariantDeepPotCase{"dpa2_graph", true},
-                      VariantDeepPotCase{"dpa2"},
-                      VariantDeepPotCase{"dpa3"},
-                      VariantDeepPotCase{"dpa4_graph", true}),
-    [](const ::testing::TestParamInfo<VariantDeepPotCase>& info) {
-      return info.param.name;
-    });
+const std::string kModelVariants[] = {
+    "dpa1",
+    "dpa1_graph",
+    "dpa2",
+    "dpa3",
+#ifndef DP_TEST_LSAN
+    // The AOTInductor backward kernels in these archives require a build
+    // without LeakSanitizer. The model fixture omits both under LSan.
+    "dpa2_graph",
+    "dpa4_graph",
+#endif
+};
+
+INSTANTIATE_TEST_SUITE_P(ModelVariants,
+                         VariantDeepPotTest,
+                         ::testing::ValuesIn(kModelVariants),
+                         [](const ::testing::TestParamInfo<std::string>& info) {
+                           return info.param;
+                         });
 
 void check_zeroed_outputs(deepmd::DeepPot& dp) {
   const std::vector<double>& coord = deepmd_test::deeppot_coord();

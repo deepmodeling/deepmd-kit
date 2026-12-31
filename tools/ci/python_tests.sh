@@ -39,6 +39,11 @@ collect | run)
 		--ignore="$root/tests/integration/packaging/test_lammps.py" "${options[@]}"
 	if [[ $DEVICE == cpu && $1 == run ]]; then test -s "$COVERAGE_FILE"; fi
 	;;
+neighbors)
+	python -m pytest -q -rs "$root/tests/integration/packaging/test_neighbor_search.py" \
+		--junitxml="$reports/neighbor-search.xml"
+	python "$ci/check_reports.py" --strict "$reports/neighbor-search.xml"
+	;;
 distributed)
 	timeout 300 "$MPI_HOME/bin/mpiexec" -n 4 python "$ci/mpi.py"
 	python -m pytest -q -rs "${options[@]}" -m "$markers" "$root/tests/integration/distributed" --junitxml="$reports/ddp.xml"

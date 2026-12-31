@@ -8,9 +8,8 @@ sdk=$(realpath -e -- "${INSTALL_PREFIX:-$root/build/install}")
 source_dir=$(realpath -e -- "${LAMMPS_SOURCE_ROOT:-$root/build/lammps}")
 native=$(realpath -m -- "${BUILD_TMP_DIR:-$root/build/native}")
 build="$native/hosts/builtin"
-. "$root/tools/ci/model_dir.sh"
 . "$root/tools/build/build_parallel.sh"
-models=$(test_model_directory "$native" "${DEEPMD_TEST_MODEL_DIR:-}")
+water=$(realpath -e -- "${1:?Provide the prepared water example directory}")
 
 # Register the styles after LAMMPS defines its targets and style registry.
 mkdir -p "$build"
@@ -23,15 +22,11 @@ cmake --build "$build" --target lmp
 
 export LD_LIBRARY_PATH="$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 unset LAMMPS_PLUGIN_PATH
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-cd "$work"
-python -m deepmd skills example water
-cd water
+cd "$water"
 for style in {deepmd,dpa4spin}/kk{,/host,/device}; do
 	echo "if \"\$(is_available(pair,$style)) == 0\" then \"quit 1\"" >>check.in
 done
 echo "include deployment/lammps/in.lammps" >>check.in
-"$build/lmp" -in check.in -var model "$models/deeppot_sea.pt2" -var tag static -log static.log
+"$build/lmp" -in check.in -var tag static -log static.log
 python -m deepmd skills read lammps-deepmd assets/check_water.py >check_water.py
-python check_water.py "$models/deeppot_sea.pt2" static
+python check_water.py model.pt2 static

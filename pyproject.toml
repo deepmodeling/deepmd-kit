@@ -184,6 +184,7 @@ sdist.include = [
     "/src/integrations/**",
     "/tools/build_backend/*.py",
     "/tools/build/install_cuda.sh",
+    "/tools/build/torch_library_path.py",
     "/src/python/**/*.py",
     "/src/python/**/*.json",
     "/src/python/**/*.npz",
@@ -222,7 +223,15 @@ sdist.exclude = [
     "*.o", "*.obj", "*.so", "*.so.*", "*.a", "*.dylib", "*.dll", "*.exe",
 ]
 wheel.packages = {deepmd = "src/python/deepmd", dpa_adapt = "src/python/dpa_adapt"}
-wheel.exclude = ["deepmd/_skills/**", "!deepmd/_skills/**/*.md", "!deepmd/_skills/**/*.lammps", "!deepmd/_skills/**/assets/*.py"]
+wheel.exclude = [
+    "deepmd/_skills/**",
+    "!deepmd/_skills/**/*.md",
+    "!deepmd/_skills/**/*.lammps",
+    "!deepmd/_skills/**/assets/*.py",
+    "deepmd/_examples/deployment/lammps/**",
+    "!deepmd/_examples/deployment/lammps/in.lammps",
+    "!deepmd/_examples/deployment/lammps/water.lmp",
+]
 install.components = ["python"]
 build-dir = "build/{wheel_tag}"
 

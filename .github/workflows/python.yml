@@ -41,6 +41,9 @@ jobs:
           tools/ci/python_tests.sh numpy
       - name: Build test wheel
         run: tools/ci/wheel.sh python
+      - name: Check periodic neighbor searches with extended CUDA operators
+        if: inputs.device == 'cuda'
+        run: tools/ci/python_tests.sh neighbors
       - uses: actions/upload-artifact@v7
         if: inputs.device == 'cpu'
         with:

@@ -4,8 +4,24 @@ else()
   set(DEEPMD_RUNTIME_PREFIX "linked runtime")
 endif()
 
-# A source archive may be extracted inside an unrelated Git checkout.
+# A source archive may be extracted inside an unrelated checkout. Use the
+# distribution metadata or the tag expanded by Git's export-subst attribute.
 if(NOT EXISTS "${PROJECT_SOURCE_DIR}/.git")
+  if(EXISTS "${PROJECT_SOURCE_DIR}/PKG-INFO")
+    file(
+      STRINGS "${PROJECT_SOURCE_DIR}/PKG-INFO" source_version
+      LIMIT_COUNT 1
+      REGEX "^Version: ")
+  elseif(EXISTS "${PROJECT_SOURCE_DIR}/.git_archival.txt")
+    file(
+      STRINGS "${PROJECT_SOURCE_DIR}/.git_archival.txt" source_version
+      LIMIT_COUNT 1
+      REGEX "^describe-name: ")
+  endif()
+  if(source_version MATCHES
+     "^(Version|describe-name): (v?[0-9][0-9A-Za-z_.+-]*)$")
+    set(GIT_SUMM "${CMAKE_MATCH_2}")
+  endif()
   return()
 endif()
 

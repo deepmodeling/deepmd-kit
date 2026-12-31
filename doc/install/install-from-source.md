@@ -8,7 +8,7 @@ checkout. Choose the build for the program that will open the model.
 | Train, fine-tune or export                         | [Python with PyTorch](#install-the-python-interface) | Python package, `dp` and native operators                |
 | Read portable weights without compiling extensions | [NumPy reference](#numpy-reference)                  | Python package without compiled extensions               |
 | Embed inference in a native application            | [C and C++ SDK](#install-deepmd-kits-c-interface)    | Headers, shared libraries, model runtime and i-PI client |
-| Use Python and a native client in one process      | [Joint SDK](#use-python-and-the-sdk-in-one-process)  | Python and the SDK sharing one set of operators          |
+| Run Python and an SDK client together on Linux     | [Joint SDK](#use-python-and-the-sdk-in-one-process)  | Python and the SDK sharing one set of operators          |
 | Add a simulator to an existing installation        | [External C library](install-from-c-library.md)      | Clients linked to the installed SDK                      |
 
 ## Install the Python interface
@@ -144,9 +144,9 @@ its own build directory.
 export deepmd_root="$HOME/deepmd"
 cmake -S . -B build/sdk \
     -DCMAKE_INSTALL_PREFIX="$deepmd_root" \
-    -DUSE_PT_PYTHON_LIBS=ON
-cmake --build build/sdk --parallel 4
-cmake --install build/sdk --component sdk
+    -DUSE_PT_PYTHON_LIBS=ON &&
+cmake --build build/sdk --parallel 4 &&
+cmake --install build/sdk --component sdk &&
 "$deepmd_root/bin/dp_ipi"
 ```
 
@@ -164,11 +164,12 @@ Adjust the configure command for these installations.
 
 ### Use Python and the SDK in one process
 
-Install both interfaces together in one build. Prepare the
+On Linux, build both interfaces together. When the SDK loads a model,
+it checks whether it can reuse an operator library already in the
+process. Verify that both clients load a single copy. Prepare the
 [Python environment and PyTorch build](#select-a-pytorch-build) and set
 `PYTORCH_ROOT` to the installed PyTorch package. Choose an installation
 prefix for the SDK, for example `export deepmd_root="$HOME/deepmd"`.
-Both clients should load one set of operators.
 
 The command below builds CPU operators by default. For a GPU build,
 set `DP_VARIANT=cuda` or `DP_VARIANT=rocm` on this pip command as well.
@@ -176,7 +177,7 @@ Use a fresh build directory when switching variants.
 
 ```bash
 CMAKE_ARGS="-DBUILD_CPP_IF=ON -DDEEPMD_INSTALL_SDK=ON" \
-    python -m pip install -Cbuild-dir=build/combined .
+    python -m pip install -Cbuild-dir=build/combined . &&
 cmake --install build/combined --component sdk --prefix "$deepmd_root"
 ```
 

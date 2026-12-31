@@ -52,6 +52,10 @@ Locate `libdeepmd_c` in `lib` or `lib64`. A full SDK also has
 matching model runtime, operators, LibTorch and any required accelerator
 libraries on the machine running the client.
 
+The Linux x86-64 release archive runs CPU `.pt2` models in one process.
+A `build variant: cuda` message describes the core library. For CUDA
+or MPI inference, build the full SDK with the matching libraries.
+
 On Linux, if the archive provides `download_libtorch.sh`, run it inside
 the extracted prefix with network access and source the resulting
 `libtorch_env.sh` in each job. Offline, provide the same LibTorch
@@ -102,28 +106,32 @@ Choose a fresh installation prefix.
 ```bash
 export deepmd_root="$PWD/sdk"
 cmake -S . -B build/sdk -DCMAKE_INSTALL_PREFIX="$deepmd_root" \
-    -DUSE_PT_PYTHON_LIBS=ON
-cmake --build build/sdk --parallel 4
-cmake --install build/sdk --component sdk
+    -DUSE_PT_PYTHON_LIBS=ON &&
+cmake --build build/sdk --parallel 4 &&
+cmake --install build/sdk --component sdk &&
 "$deepmd_root/bin/dp_ipi"
 ```
 
 For standalone LibTorch replace `-DUSE_PT_PYTHON_LIBS=ON` with
 `-DTorch_DIR="$libtorch_root/share/cmake/Torch"`, where `libtorch_root`
 names its prefix. For native GPU kernels add `-DUSE_CUDA_TOOLKIT=ON` or
-`-DUSE_ROCM_TOOLKIT=ON` with the matching toolkit. If one process loads
-both the Python package and the SDK, use a single build of the operators.
-With `PYTORCH_ROOT` set to the active torch package directory and
-`deepmd_root` set to a new prefix, use this combined build instead.
+`-DUSE_ROCM_TOOLKIT=ON` with the matching toolkit.
+
+For Python and the SDK in a single Linux process, set `PYTORCH_ROOT`
+to the active torch package directory and `deepmd_root` to a fresh
+prefix. The combined build below defaults to CPU operators. For GPU
+operators, set `DP_VARIANT=cuda` or `DP_VARIANT=rocm` on the pip command
+with the matching toolkit. Use a fresh build directory for each variant.
 
 ```bash
 CMAKE_ARGS="-DBUILD_CPP_IF=ON -DDEEPMD_INSTALL_SDK=ON" \
-    python -m pip install -Cbuild-dir=build/combined .
+    python -m pip install -Cbuild-dir=build/combined . &&
 cmake --install build/combined --component sdk --prefix "$deepmd_root"
 ```
 
-On Linux, [set the library search path](#use-an-existing-sdk) for the
-combined build. Use `dp skills read deepmd-simulation` to check a prediction
+[Set the library search path](#use-an-existing-sdk) for the combined
+build. Check that both clients load a single `libdeepmd_op_pt.so` in
+the process. Use `dp skills read deepmd-simulation` to check a prediction
 in the installed client. A successful link alone cannot check the model runtime,
 which loads when the client opens a model.
 
@@ -139,13 +147,15 @@ and `lammps_build` to the matching CMake build directory containing
 MPI configuration. If the host uses the old libstdc++ ABI, set
 `export LMP_CXX11_ABI_0=1` before configuring the C API plugin.
 Install the plugin from the unpacked DeePMD-kit source distribution.
+Use a separate build directory for each installation prefix to keep
+the uninstall manifests distinct.
 
 ```bash
 export plugin_root="$PWD/plugin"
 cmake -S . -B build/plugin -DDEEPMD_C_ROOT="$deepmd_root" \
     -DLAMMPS_SOURCE_ROOT="$lammps_root" -DLAMMPS_DIR="$lammps_build" \
-    -DCMAKE_INSTALL_PREFIX="$plugin_root"
-cmake --build build/plugin --parallel 4
+    -DCMAKE_INSTALL_PREFIX="$plugin_root" &&
+cmake --build build/plugin --parallel 4 &&
 cmake --install build/plugin --component sdk
 ```
 

@@ -39,53 +39,83 @@ def test_required_cases(tmp_path: Path) -> None:
 
 
 def test_native_reports(tmp_path: Path) -> None:
-    """A passing CTest process can hide an empty or skipped native suite."""
+    """A successful CTest process must run every applicable registered case."""
     report = tmp_path / "ctest.xml"
-    suites = ("runUnitTests_lib", "runUnitTests_cc", "runUnitTests_c")
+    suites = {
+        "runUnitTests_lib": ["TestEnvMatA.prod_cpu"],
+        "runUnitTests_cc": [
+            "UniversalDeepPotTest.Inference",
+            "Devices/TestEdgeTensorPack.periodic_cutoff_on_cached_images/0",
+        ],
+        "runUnitTests_c": ["DeepPotCTest.Inference", "Suite.Other"],
+    }
     cases = "".join(f'<testcase name="{name}" status="run"/>' for name in suites)
     report.write_text(
         f'<testsuite>{cases}<testcase name="test_ipi_sockets" status="run"/></testsuite>'
     )
-    case = {"name": "example", "status": "RUN", "result": "COMPLETED"}
-    suite = {"name": "unit", "testsuite": [case]}
-    results = {"tests": 1, "failures": 0, "errors": 0, "testsuites": [suite]}
-    for name in suites:
-        (tmp_path / f"{name}.json").write_text(json.dumps(results))
+
+    def write_results(name: str, tests: list[str], **changes: object) -> None:
+        completed = {"status": "RUN", "result": "COMPLETED"}
+        contents = []
+        for test in tests:
+            suite, case = test.split(".")
+            contents.append({"name": suite, "testsuite": [{"name": case, **completed}]})
+        result = {
+            "tests": len(tests),
+            "failures": 0,
+            "errors": 0,
+            "testsuites": contents,
+            **changes,
+        }
+        (tmp_path / f"{name}.json").write_text(json.dumps(result))
+
+    for name, tests in suites.items():
+        write_results(f"{name}.list", tests)
+        write_results(name, tests)
+    check(report, native="lsan")
+    with pytest.raises(ValueError, match="dpa2_graph"):
+        check(report, native="cpu")
+    graph_cases = [
+        *suites["runUnitTests_cc"],
+        "ModelVariants/VariantDeepPotTest.Inference/dpa2_graph",
+        "ModelVariants/VariantDeepPotTest.Inference/dpa4_graph",
+    ]
+    write_results("runUnitTests_cc.list", graph_cases)
+    write_results("runUnitTests_cc", graph_cases)
     check(report, native="cpu")
-    first = tmp_path / "runUnitTests_lib.json"
     with pytest.raises(ValueError, match=r"TestEnvMatA\.prod_gpu"):
         check(report, native="cuda")
-    suite["name"] = "TestEnvMatA"
-    case["name"] = "prod_gpu"
-    first.write_text(json.dumps(results))
-    with pytest.raises(ValueError, match="output_layouts_and_replay"):
-        check(report, native="cuda")
-    first.write_text(json.dumps({**results, "disabled": 1}))
+
+    name = "runUnitTests_c"
+    tests = suites[name]
+    write_results(name, tests, disabled=1)
     with pytest.raises(ValueError, match="disabled"):
         check(report, native="cpu")
-    other = {**case, "name": "other", "status": "NOTRUN"}
-    suite["testsuite"].append(other)
-    results["tests"] = 2
-    first.write_text(json.dumps(results))
-    with pytest.raises(ValueError, match="NOTRUN"):
+    write_results(name, tests, testsuites=[])
+    with pytest.raises(ValueError, match="expected 2 cases"):
         check(report, native="cpu")
-    other.update(status="RUN", result="SKIPPED")
-    first.write_text(json.dumps(results))
-    with pytest.raises(ValueError, match="SKIPPED"):
+    write_results(name, tests * 2)
+    with pytest.raises(ValueError, match="duplicate"):
         check(report, native="cpu")
-    (tmp_path / "runUnitTests_c.json").write_text(json.dumps(results))
-    suite["testsuite"].pop()
-    results["tests"] = 1
-    first.write_text(json.dumps(results))
-    check(report, native="cpu")
-    with pytest.raises(ValueError, match="SKIPPED"):
-        check(report, native="cuda")
-    case["result"] = "SKIPPED"
-    first.write_text(json.dumps(results))
-    with pytest.raises(ValueError, match="SKIPPED"):
+    write_results(name, tests[:1])
+    with pytest.raises(ValueError, match=r"missing .*Suite\.Other"):
         check(report, native="cpu")
-    first.write_text(json.dumps({**results, "tests": 0, "testsuites": []}))
-    with pytest.raises(ValueError, match="no GoogleTest cases passed"):
+    write_results(name, [])
+    with pytest.raises(ValueError, match=r"missing .*DeepPotCTest"):
+        check(report, native="cpu")
+
+    write_results(name, tests)
+    run = tmp_path / f"{name}.json"
+    results = json.loads(run.read_text())
+    case = results["testsuites"][-1]["testsuite"][0]
+    for status, result in (("RUN", "SKIPPED"), ("NOTRUN", "SUPPRESSED")):
+        case.update(status=status, result=result)
+        run.write_text(json.dumps(results))
+        with pytest.raises(ValueError, match=f"{status}/{result}"):
+            check(report, native="cpu")
+
+    write_results(f"{name}.list", tests[1:])
+    with pytest.raises(ValueError, match=r"missing cpu cases .*DeepPotCTest"):
         check(report, native="cpu")
 
 

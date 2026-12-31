@@ -125,16 +125,14 @@ def read_pyproject() -> dict[str, Any]:
 
 def find_torch(overrides: dict[str, str]) -> Path | None:
     """Match CMake's explicit package and prefix choices before auto-discovery."""
-    if directory := overrides.get("Torch_DIR"):
-        prefix = Path(directory).resolve().parent.parent.parent
-        if (prefix / "version.py").is_file():
-            return prefix
-    if root := overrides.get("Torch_ROOT"):
-        prefix = Path(root).resolve()
-        if (prefix / "version.py").is_file():
-            return prefix
-    root = overrides.get("PYTORCH_ROOT", os.environ.get("PYTORCH_ROOT"))
-    if root:
+    directory = overrides.get("Torch_DIR", "")
+    if _cmake_enabled(directory):
+        return Path(directory).resolve().parent.parent.parent
+    root = overrides.get("Torch_ROOT", "")
+    if _cmake_enabled(root):
+        return Path(root).resolve()
+    root = overrides.get("PYTORCH_ROOT", os.environ.get("PYTORCH_ROOT", ""))
+    if _cmake_enabled(root):
         package = Path(root).absolute()
         if not (package / "version.py").is_file():
             raise RuntimeError(
@@ -158,12 +156,16 @@ def resolve_torch(root: Path | None) -> Version | None:
         version = os.environ.get("PYTORCH_VERSION")
         if not version:
             return None
-    else:
+    elif (root / "version.py").is_file():
         # Package replacement can preserve the timestamp and size used to
         # validate bytecode. Read version.py from the selected installation.
         version = runpy.run_path(str(root / "version.py"), run_name="torch.version")[
             "__version__"
         ]
+    elif (root / "build-version").is_file():
+        version = (root / "build-version").read_text(encoding="utf-8").strip()
+    else:
+        raise RuntimeError(f"Expected version.py or build-version in {root}.")
     release = Version(version)
     if not Requirement(default).specifier.contains(release, prereleases=False):
         raise RuntimeError(f"Expected {default}, found torch {version}.")

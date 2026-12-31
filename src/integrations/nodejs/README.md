@@ -5,7 +5,7 @@ Use a `.pt2` model compiled for the device that runs Node.js.
 
 ## Install
 
-Use [Node.js](https://nodejs.org/) with matching headers, npm, Python and a C++ compiler for [node-gyp](https://github.com/nodejs/node-gyp). Run npm commands in the application directory containing your `package.json`.
+On Linux or macOS, use [Node.js](https://nodejs.org/) with matching headers, npm, Python and a C++ compiler for [node-gyp](https://github.com/nodejs/node-gyp). Run npm commands in the application directory containing your `package.json`.
 
 ### Linux x86-64 CPU release
 
@@ -20,13 +20,13 @@ sdk="$(npm root)/deepmd-kit/libdeepmd_c" &&
 
 ### Local SDK
 
-[Build the local package](https://docs.deepmodeling.com/projects/deepmd/en/latest/install/install-nodejs.html) with SWIG and CMake. Set `NODE_PACKAGE` to the absolute path of `integrations/nodejs/package` under your build directory. Keep the linked SDK and its model runtime available after installation.
+[Build the local package](https://docs.deepmodeling.com/projects/deepmd/en/latest/install/install-nodejs.html) with SWIG and CMake. Set `NODE_PACKAGE` to the absolute path of `integrations/nodejs/package` under your build directory. Keep the linked SDK in place. In each application shell, make its model runtime and LibTorch libraries available to the dynamic linker.
 
 ```sh
 npm install --prefix . --install-links "$NODE_PACKAGE"
 ```
 
-For offline installation with Node.js 26 and its matching headers, export `npm_package_config_node_gyp_nodedir` pointing to the prefix containing `include/node/node.h` and add `--offline` to the install command.
+For an offline build with npm 11, set `npm_package_config_node_gyp_nodedir` to the Node.js prefix containing `include/node/node.h` and add `--offline` to the install command.
 
 ## Load a model
 

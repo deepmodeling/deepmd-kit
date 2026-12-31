@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // Run the canonical graph cases through the C API wrappers.
+#ifdef DEEPMD_TORCH_HAS_CUDA
 #include <gtest/gtest.h>
 
 #include "deepmd.hpp"
@@ -34,3 +35,4 @@ INSTANTIATE_TYPED_TEST_SUITE_P(C,
 
 }  // namespace dpa4c_canonical
 }  // namespace deepmd_test
+#endif

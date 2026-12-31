@@ -20,11 +20,10 @@ build:
           - cmake/**/*
           - "{src/cpp,src/integrations,tests}/**/{CMakeLists.txt,*.cmake,*.cmake.in}"
           - pyproject.toml
-          - tools/{build,build_backend,release}/**/*
-          - tools/ci/wheel.sh
+          - tools/{build,build_backend,ci,release}/**/*
           - .devcontainer/**/*
-          - .github/actions/setup-cuda/action.yml
-          - .github/workflows/{ci,native,package_c,python,sdk,wheels}.yml
+          - .github/actions/{setup-cuda,setup-tests}/action.yml
+          - .github/workflows/{ci,cuda,native,package_c,python,sdk,wheels}.yml
 
 # The C SDK includes the header-only C++ client.
 C:
@@ -44,7 +43,7 @@ C++:
 Core:
   - changed-files:
       - any-glob-to-any-file:
-          - src/cpp/ops/core/**/*
+          - src/cpp/ops/{core,runtime}/**/*
           - tests/cpp/lib/**/*
           - tests/cpp/support/{components,device_box,device_buffer,periodic_environment,periodic_images,periodic_neighbors}.h
 OP:
@@ -57,17 +56,22 @@ CUDA:
   - changed-files:
       - any-glob-to-any-file:
           - src/cpp/ops/**/gpu/{nv,shared}/**/*
-          - src/cpp/include/deepmd/{device,gpu_cuda,gpu_common,cuda_execution_stream,graph_replay,graph_resources}.h
+          - src/cpp/include/deepmd/{device,gpu_cuda,gpu_common}.h
+          - src/cpp/ops/torch/workspace/{cuda_execution_stream,graph_replay,graph_resources}.h
           - src/python/deepmd/execution/kernels/**/gpu/nv/**/*
+          - src/python/deepmd/{execution/neighbor,integrations}/nvalchemi/**/*
           - tests/cpp/support/device_buffer.h
+          - tests/python/execution/kernels/!(__init__|test_border_op_backward).py
           - tests/python/execution/kernels/dpa4c/!(__init__|test_cache).py
-          - tests/python/execution/kernels/{conftest,graph,process,so2,test_so2_*,test_wigner}.py
-          - tests/python/execution/kernels/test_{dpa4_accelerated,dpa4_train_paths,edge_env_mat_triton}.py
-          - tests/python/execution/kernels/test_{fitting_*,graph_fitting*,grid_pair*,segment_softmax}.py
           - tests/integration/packaging/test_neighbor_search.py
-          - tests/integration/distributed/test_vesin.py
+          - tests/integration/distributed/test_{nvalchemi,vesin}.py
+          - tests/integration/nvalchemi/**/*.py
           - tests/integration/mpi/**/*.py
           - tools/kernels/**/*.py
+          - tools/build/install_cuda.sh
+          - tools/ci/cuda_version.sh
+          - .github/actions/setup-cuda/action.yml
+          - .github/workflows/cuda.yml
 ROCM:
   - changed-files:
       - any-glob-to-any-file:

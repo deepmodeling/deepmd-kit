@@ -60,6 +60,9 @@ jobs:
             ${{ steps.fingerprint.outputs.models }}
             build/torchinductor/
           key: models-${{ matrix.variant }}-${{ steps.fingerprint.outputs.key }}
+      - name: Check periodic neighbor searches with default CUDA operators
+        if: inputs.device == 'cuda'
+        run: tools/ci/python_tests.sh neighbors
       - name: Run default CUDA dtype and selective-shape tests
         if: inputs.device == 'cuda'
         run: tools/ci/python_tests.sh default
@@ -72,7 +75,28 @@ jobs:
         env:
           CUDA_VISIBLE_DEVICES: ${{ inputs.device == 'cuda' && '0,1' || '' }}
           DP_REUSE_GENERATED_PT_MODELS: ${{ steps.fixtures.outputs.cache-hit == 'true' && '1' || '0' }}
-        run: tools/ci/test_cc_local.sh --installed "$DEVICE"
+          NATIVE_SUITE: ${{ matrix.variant == 'lsan' && 'lsan' || inputs.device }}
+        run: tools/ci/test_cc_local.sh --installed "$NATIVE_SUITE"
+      - name: Train and freeze the installed water example
+        if: matrix.variant == 'regular' && inputs.device == 'cpu'
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/deepmd.XXXXXX")
+          cd "$work"
+          dp skills example water
+          cd water
+          dp train quickstart/dpa4c.json
+          dp freeze -c model.ckpt-2.pt -o model.pt2
+          echo "WATER_DIR=$PWD" >> "$GITHUB_ENV"
+      - name: Build and run the packaged C and C++ water examples
+        if: matrix.variant == 'regular' && inputs.device == 'cpu'
+        run: |
+          sdk="$PWD/build/install"
+          cd "$WATER_DIR"
+          cmake -S deployment/native -B clients -DDeePMD_DIR="$sdk/lib/cmake/DeePMD"
+          cmake --build clients
+          for client in c cc hpp nlist; do
+            "clients/infer_water_$client" model.pt2
+          done
       - uses: actions/checkout@v7
         if: matrix.variant == 'regular'
         with:
@@ -89,7 +113,7 @@ jobs:
         run: tools/ci/hosts.sh
       - name: Check built-in Kokkos styles and water predictions
         if: matrix.variant == 'regular' && inputs.device == 'cpu'
-        run: tools/ci/test_builtin.sh
+        run: tools/ci/test_builtin.sh "$WATER_DIR"
       - uses: actions/setup-node@v6
         if: matrix.variant == 'regular' && inputs.device == 'cpu'
         with:
@@ -99,7 +123,7 @@ jobs:
         if: matrix.variant == 'regular' && inputs.device == 'cpu'
         run: |
           uv pip install swig==4.5.1
-          tools/ci/test_nodejs.sh
+          tools/ci/test_nodejs.sh "$WATER_DIR"
       - name: Check SDK uninstall ownership
         if: matrix.variant == 'regular' && inputs.device == 'cpu'
         run: tools/ci/test_sdk_install.sh build/install

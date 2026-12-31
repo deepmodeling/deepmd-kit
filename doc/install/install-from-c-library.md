@@ -25,8 +25,9 @@ after installing the client.
 ## Supply the model runtime
 
 The Linux archive includes `libdeepmd_runtime.so` and
-`libdeepmd_op_pt.so`. It uses CPU LibTorch for model execution on one
-process. Load a CPU `.pt2` model. For CUDA or MPI model execution,
+`libdeepmd_op_pt.so`. The startup message `build variant: cuda` describes
+the core library. This archive runs CPU `.pt2` models in one process
+with CPU LibTorch. For CUDA or MPI model execution,
 [build the SDK from source](install-from-source.md) with the matching
 LibTorch and communication libraries.
 
@@ -52,9 +53,9 @@ uninstall manifest.
 ```bash
 cmake -S . -B build/client \
     -DDEEPMD_C_ROOT="$deepmd_root" \
-    -DCMAKE_INSTALL_PREFIX="$HOME/deepmd-client"
-cmake --build build/client --parallel 4
-cmake --install build/client --component sdk
+    -DCMAKE_INSTALL_PREFIX="$HOME/deepmd-client" &&
+cmake --build build/client --parallel 4 &&
+cmake --install build/client --component sdk &&
 "$HOME/deepmd-client/bin/dp_ipi"
 ```
 

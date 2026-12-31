@@ -131,8 +131,3 @@ trap 'rm -rf "$work"' EXIT
 cd "$work"
 dp --version
 python "$ci/verify_runtime.py" "$mode"
-if [[ $DEVICE == cuda && $DP_VARIANT != rocm && $mode != shard ]]; then
-	report="$root/build/reports/neighbor-search.xml"
-	python -m pytest -q -rs "$root/tests/integration/packaging/test_neighbor_search.py" --junitxml="$report"
-	python "$ci/check_reports.py" --strict "$report"
-fi

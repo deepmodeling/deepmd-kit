@@ -8,6 +8,7 @@ sdk=$(realpath -e -- "${INSTALL_PREFIX:-$root/build/install}")
 native=$(realpath -e -- "${BUILD_TMP_DIR:-$root/build/native}")
 . "$root/tools/ci/model_dir.sh"
 models=$(test_model_directory "$native" "${DEEPMD_TEST_MODEL_DIR:-}")
+water=$(realpath -e -- "${1:?Provide the prepared water example directory}")
 build="$root/build/nodejs"
 report="$root/build/reports/nodejs.xml"
 headers=$(node -p 'require("node:path").resolve(process.execPath, "../../include/node")')
@@ -52,6 +53,10 @@ for variant in package release; do
 		mv "$module" "$app/relocated"
 		module="$app/relocated"
 		ldd "$module/build/Release/deepmd-kit.node" | grep -F "libdeepmd_c.so => $module/"
+	else
+		cp "$water/deployment/native/predict.cjs" .
+		ln -s "$water/model.pt2" model.pt2
+		node predict.cjs
 	fi
 	test ! -L "$module"
 	node "$root/tests/integration/nodejs/test_deeppot.js" "$models/deeppot_sea.pt2" "$module"

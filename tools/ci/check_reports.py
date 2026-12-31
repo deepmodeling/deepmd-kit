@@ -9,45 +9,77 @@ from pathlib import (
     Path,
 )
 
-_CUDA_CASES = {
-    "runUnitTests_lib": {"TestEnvMatA.prod_gpu"},
-    "runUnitTests_c": {"C/TestInferDpa4cCanonical/Potential.output_layouts_and_replay"},
-    "runUnitTests_cc": {
-        "CXX/TestInferDpa4cCanonical/Potential.output_layouts_and_replay",
-        "GraphReplay.ProducerRecapturesChangedOutputs",
+_REQUIRED_CASES = {
+    "cpu": {
+        "runUnitTests_lib": {"TestEnvMatA.prod_cpu"},
+        "runUnitTests_c": {"DeepPotCTest.Inference"},
+        "runUnitTests_cc": {
+            "UniversalDeepPotTest.Inference",
+            "Devices/TestEdgeTensorPack.periodic_cutoff_on_cached_images/0",
+        },
+    },
+    "cuda": {
+        "runUnitTests_lib": {"TestEnvMatA.prod_gpu"},
+        "runUnitTests_c": {
+            "C/TestInferDpa4cCanonical/Potential.output_layouts_and_replay"
+        },
+        "runUnitTests_cc": {
+            "CXX/TestInferDpa4cCanonical/Potential.output_layouts_and_replay",
+            "Devices/TestEdgeTensorPack.periodic_cutoff_on_cached_images/1",
+            "GraphReplay.ProducerRecapturesChangedOutputs",
+        },
     },
 }
 
 
-def _check_native(path: Path, device: str, programs: set[str]) -> None:
-    """Verify the test processes and their individual GoogleTest results."""
-    missing = {*_CUDA_CASES, "test_ipi_sockets"} - programs
+def _native_cases(path: Path, *, executed: bool) -> set[str]:
+    """Read all registered tests or require a complete, successful GoogleTest run."""
+    data = json.loads(path.read_bytes())
+    if executed:
+        if data["failures"] or data["errors"]:
+            raise ValueError(f"{path}: GoogleTest reported failures or errors")
+        if data.get("disabled"):
+            raise ValueError(f"{path}: disabled GoogleTest cases")
+    names = set()
+    for suite in data["testsuites"]:
+        for case in suite["testsuite"]:
+            test = f"{suite['name']}.{case['name']}"
+            if test in names:
+                raise ValueError(f"{path}: duplicate GoogleTest case {test}")
+            names.add(test)
+            if executed and (case["status"], case["result"]) != ("RUN", "COMPLETED"):
+                raise ValueError(
+                    f"{path}: {test} was {case['status']}/{case['result']}"
+                )
+    if len(names) != data["tests"]:
+        raise ValueError(f"{path}: expected {data['tests']} cases, got {len(names)}")
+    return names
+
+
+def _check_native(path: Path, variant: str, programs: set[str]) -> None:
+    """Check device coverage, registration and execution independently."""
+    required = _REQUIRED_CASES["cpu" if variant == "lsan" else variant]
+    missing = {*required, "test_ipi_sockets"} - programs
     if missing:
         raise ValueError(f"{path}: missing native programs {sorted(missing)}")
 
-    for name, required in _CUDA_CASES.items():
+    for name, cases in required.items():
         report = path.with_name(f"{name}.json")
-        data = json.loads(report.read_bytes())
-        if data["failures"] or data["errors"]:
-            raise ValueError(f"{report}: GoogleTest reported failures or errors")
-        if data.get("disabled"):
-            raise ValueError(f"{report}: disabled GoogleTest cases")
-        # CPU API binaries also register tests requiring a CUDA model.
-        allow_skip = device == "cpu" and name != "runUnitTests_lib"
-        passed = set()
-        for suite in data["testsuites"]:
-            for case in suite["testsuite"]:
-                test = f"{suite['name']}.{case['name']}"
-                status, result = case["status"], case["result"]
-                if status == "RUN" and result == "COMPLETED":
-                    passed.add(test)
-                elif not (allow_skip and status == "RUN" and result == "SKIPPED"):
-                    raise ValueError(f"{report}: {test} was {status}/{result}")
-        if not passed:
-            raise ValueError(f"{report}: no GoogleTest cases passed")
-        if device == "cuda" and (missing := required - passed):
-            raise ValueError(f"{report}: missing CUDA cases {sorted(missing)}")
-        sys.stdout.write(f"{report}: {len(passed)} passed of {data['tests']} cases\n")
+        registered = _native_cases(path.with_name(f"{name}.list.json"), executed=False)
+        if name == "runUnitTests_cc" and variant != "lsan":
+            cases = cases | {
+                "ModelVariants/VariantDeepPotTest.Inference/dpa2_graph",
+                "ModelVariants/VariantDeepPotTest.Inference/dpa4_graph",
+            }
+        if missing := cases - registered:
+            raise ValueError(f"{name}: missing {variant} cases {sorted(missing)}")
+        passed = _native_cases(report, executed=True)
+        if passed != registered:
+            raise ValueError(
+                f"{report}: missing {sorted(registered - passed)}, "
+                f"unexpected {sorted(passed - registered)}"
+            )
+        sys.stdout.write(f"{report}: all {len(passed)} registered cases passed\n")
 
 
 def check(
@@ -85,7 +117,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--count", type=int)
     parser.add_argument("--strict", action="store_true")
-    parser.add_argument("--native", choices=("cpu", "cuda"))
+    parser.add_argument("--native", choices=("cpu", "cuda", "lsan"))
     parser.add_argument("paths", type=Path, nargs="+")
     args = parser.parse_args()
     for path in args.paths:

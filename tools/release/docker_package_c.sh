@@ -60,14 +60,14 @@ if [[ $1 == build ]]; then
     exit 0
 fi
 
-# The C interface must load before LibTorch is installed.
+# A host can link the C interface without LibTorch or a CUDA runtime.
 work=$(mktemp -d)
 tar -xzf build/release/libdeepmd_c.tar.gz -C "$work"
 package=$work/libdeepmd_c
 gcc examples/deployment/native/infer_water.c -std=c99 -L "$package/lib" -I "$package/include" \
     -ldeepmd_c -Wl,-rpath,"$package/lib" -o "$work/infer_water"
 ldd "$work/infer_water" | tee "$work/client.ldd"
-if grep -Eq 'not found|libtorch|libc10' "$work/client.ldd"; then
+if grep -Eq 'not found|libtorch|libc10|libdeepmd_op_cuda|libcuda(rt)?[.]so' "$work/client.ldd"; then
     exit 1
 fi
 if (( ${#torch[@]} == 0 )); then

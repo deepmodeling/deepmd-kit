@@ -3,31 +3,28 @@
 // through the C++ and C wrapper APIs.
 #pragma once
 
+#include <ATen/cuda/Sleep.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "canonical_graph_fixture.h"
 #include "expected_ref.h"
 #include "test_utils.h"
-#ifdef DEEPMD_TORCH_HAS_CUDA
-#include <ATen/cuda/Sleep.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/CUDAStream.h>
-#include <cuda_runtime_api.h>
-
-#include <condition_variable>
-#include <mutex>
-#include <thread>
-#endif
 
 namespace deepmd_test {
 namespace dpa4c_canonical {
@@ -176,7 +173,6 @@ inline double largest(const std::vector<double>& values) {
   return magnitude;
 }
 
-#ifdef DEEPMD_TORCH_HAS_CUDA
 /// A CUDA graph capture that another thread holds open on a stream of its own
 /// from construction until ``close``.
 class CaptureElsewhere {
@@ -235,7 +231,6 @@ class CaptureElsewhere {
   // Declared last, so that the thread starts after the members it uses.
   std::thread thread_;
 };
-#endif
 
 /// A compact canonical graph on the device, with the owner of each node
 /// and, for the spin model, the moment of each node.
@@ -277,9 +272,6 @@ class TestInferDpa4cCanonical : public ::testing::Test {
     if (!torch::cuda::is_available()) {
       GTEST_SKIP() << "Compact canonical inference requires a CUDA device";
     }
-#ifndef DEEPMD_TORCH_HAS_CUDA
-    GTEST_SKIP() << "Compact canonical inference requires CUDA operators";
-#endif
     dp.init(Case::kModelPath);
     ASSERT_TRUE(dp.uses_canonical_graph_inference());
     if constexpr (!Case::kSpin) {
@@ -643,7 +635,6 @@ TYPED_TEST_P(TestInferDpa4cCanonical, output_layouts_and_replay) {
 }
 
 TYPED_TEST_P(TestInferDpa4cCanonical, a_caller_stream_orders_the_evaluation) {
-#ifdef DEEPMD_TORCH_HAS_CUDA
   // The outputs are reset and read back on the caller's stream alone, after
   // the stream is held back, while the current stream of the thread stays
   // another one. A replay enqueued anywhere but on the caller's stream
@@ -665,9 +656,6 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_caller_stream_orders_the_evaluation) {
         this->read_back(), this->host,
         "call " + std::to_string(call) + " on a caller stream");
   }
-#else
-  GTEST_SKIP() << "This case requires the PyTorch CUDA stream API";
-#endif
 }
 
 TYPED_TEST_P(TestInferDpa4cCanonical, a_replay_reads_the_inputs_in_place) {
@@ -733,7 +721,6 @@ TYPED_TEST_P(TestInferDpa4cCanonical,
 }
 
 TYPED_TEST_P(TestInferDpa4cCanonical, a_capture_elsewhere_stays_valid) {
-#ifdef DEEPMD_TORCH_HAS_CUDA
   // Another thread holds a capture of its own open while this thread replays
   // the graph of one rank and evaluates a graph with halo nodes eagerly, both
   // without a caller's stream. Neither waits for the whole device, which is
@@ -754,9 +741,6 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_capture_elsewhere_stays_valid) {
   EXPECT_EQ(capture.close(), cudaSuccess)
       << "an evaluation invalidated the capture of another thread";
   this->expect_folded(eager);
-#else
-  GTEST_SKIP() << "This case requires the PyTorch CUDA stream API";
-#endif
 }
 
 TYPED_TEST_P(TestInferDpa4cCanonical, a_charge_state_reaches_the_replay) {
@@ -773,7 +757,6 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_charge_state_reaches_the_replay) {
   this->expect_reference(other_host, "other_state");
 
   this->check_replay("default state", 3);
-#ifdef DEEPMD_TORCH_HAS_CUDA
   // Warm the caller's allocations without capturing a graph. Alternating
   // tally requests changes the replay key but keeps the workspace live,
   // so the pending call is eager and graph retirement cannot mask a missing
@@ -802,11 +785,8 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_charge_state_reaches_the_replay) {
   // Updating the model may wait for its own evaluation. Device-wide
   // synchronization would invalidate a capture on an unrelated stream.
   CaptureElsewhere capture;
-#endif
   this->dp.set_charge_spin(kOtherChargeSpin);
-#ifdef DEEPMD_TORCH_HAS_CUDA
   EXPECT_EQ(capture.close(), cudaSuccess);
-#endif
   this->host = other_host;
   this->check_replay("changed state", 3);
 }

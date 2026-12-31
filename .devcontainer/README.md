@@ -8,6 +8,11 @@ Setup installs CPU PyTorch, MPICH, LAMMPS, CMake, prek and the test and
 documentation dependencies into this environment.
 See [versions.env](../tools/build/versions.env) for the default tool versions.
 
+Run `prek run` to check staged files. To enable automatic checks, run
+`prek install --install-hooks` where you commit. A bind-mounted checkout
+shares Git hooks with the host. Installing hooks inside the container
+requires `prek` on the host for commits made there.
+
 From the repository root, check the CLI, confirm that Python loads the editable package from `src/python/deepmd/` and list the plugins discovered by the LAMMPS wheel.
 
 ```bash

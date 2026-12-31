@@ -27,7 +27,7 @@ or [installed C library](install-from-c-library.md). Set `deepmd_root` to
 that prefix and ensure the [model runtime](../inference/cxx.md#model-runtime)
 is available on the execution host.
 
-Use a SWIG release supporting your Node.js version. For example,
+Put a compatible `swig` executable on `PATH`. For example,
 Node.js 26 can use SWIG 4.5.1 and C++20. Set
 `NODEJS_INCLUDE_DIRS` to the directory containing `node.h`. Run the build
 from the DeePMD-kit repository root.
@@ -36,6 +36,7 @@ from the DeePMD-kit repository root.
 cmake -S . -B build/node \
     -DDEEPMD_C_ROOT="$deepmd_root" \
     -DBUILD_NODEJS_IF=ON \
+    -DSWIG_EXECUTABLE="$(command -v swig)" \
     -DNODEJS_INCLUDE_DIRS="$NODEJS_INCLUDE_DIRS" \
     -DCMAKE_CXX_STANDARD=20
 cmake --build build/node --target deepmd_nodejs
@@ -48,6 +49,10 @@ In the application directory, install the module.
 ```bash
 npm install --prefix . --install-links "$NODE_PACKAGE"
 ```
+
+For an offline build with npm 11, set
+`npm_package_config_node_gyp_nodedir` to the Node.js prefix containing
+`include/node/node.h` and add `--offline` to the install command.
 
 ## Check the module
 
