@@ -100,8 +100,7 @@ def main() -> None:
         DeepPot,
     )
 
-    # Activate the residual projections and output biases so the fixture
-    # exercises both message passing and the atomic energy offsets.
+    # Nonzero residual projections make the energy sensitive to the edge set.
     config = dpa4_model_config()
     model = get_model(copy.deepcopy(config)).to("cpu").eval()
     weights = jitter_zero_arrays(model.serialize(), np.random.default_rng(20240615))

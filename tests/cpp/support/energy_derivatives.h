@@ -11,16 +11,17 @@
 
 namespace deepmd_test {
 
-template <typename T>
-inline constexpr double derivative_tolerance =
-    std::is_same_v<T, double> ? 1e-6 : 1e-2;
-
+// A central difference balances quadratic truncation and roundoff near
+// the cube root of machine epsilon. A binary step keeps the float
+// displacements symmetric for the coordinates and cells used here.
 template <typename T, typename Evaluate>
 void check_derivatives(const std::vector<T>& coord,
                        const std::vector<T>& box,
                        Evaluate evaluate,
-                       double tolerance = derivative_tolerance<T>,
-                       double step = std::is_same_v<T, double> ? 1e-5 : 1e-2) {
+                       double tolerance = std::is_same_v<T, double> ? 1e-6
+                                                                    : 1e-2,
+                       double step = std::is_same_v<T, double> ? 1e-5
+                                                               : 1.0 / 256) {
   std::vector<T> force, virial;
   evaluate(coord, box, force, virial);
   ASSERT_EQ(force.size(), coord.size());

@@ -15,9 +15,7 @@ namespace {
 using namespace deepmd_test::universal;
 
 template <typename T>
-void check_finite_difference(
-    deepmd::DeepPot& dp,
-    double tolerance = deepmd_test::derivative_tolerance<T>) {
+void check_finite_difference(deepmd::DeepPot& dp) {
   Frame<T> frame;
   const auto evaluate = [&](const auto& xyz, const auto& cell, auto& force,
                             auto& virial) {
@@ -25,14 +23,14 @@ void check_finite_difference(
     dp.compute(energy, force, virial, xyz, frame.types, cell);
     return energy;
   };
-  deepmd_test::check_derivatives(frame.coord, frame.box, evaluate, tolerance);
+  deepmd_test::check_derivatives(frame.coord, frame.box, evaluate);
   frame.box[1] -= 0.4;
   frame.box[2] += 0.5;
   frame.box[4] += 0.2;
   frame.box[3] -= 0.3;
   frame.box[6] -= 0.7;
   frame.box[7] += 0.6;
-  deepmd_test::check_derivatives(frame.coord, frame.box, evaluate, tolerance);
+  deepmd_test::check_derivatives(frame.coord, frame.box, evaluate);
 }
 
 template <typename ValueType>
@@ -118,7 +116,6 @@ TEST(UniversalDeepPotTest, Inference) {
 struct VariantDeepPotCase {
   std::string name;
   bool incompatible_with_lsan = false;
-  double float_finite_difference_tol = deepmd_test::derivative_tolerance<float>;
 };
 
 class VariantDeepPotTest : public ::testing::TestWithParam<VariantDeepPotCase> {
@@ -126,15 +123,12 @@ class VariantDeepPotTest : public ::testing::TestWithParam<VariantDeepPotCase> {
 
 template <typename T>
 void check_variant(deepmd::DeepPot& dp,
-                   const VariantDeepPotCase& param,
                    const deepmd_test::DeepPotRef& ref,
                    const deepmd_test::DeepPotRef& no_pbc_ref,
                    double tol) {
   SCOPED_TRACE((std::is_same<T, float>::value ? "float" : "double"));
   Frame<T> frame;
-  check_finite_difference<T>(dp, std::is_same<T, float>::value
-                                     ? param.float_finite_difference_tol
-                                     : deepmd_test::derivative_tolerance<T>);
+  check_finite_difference<T>(dp);
   check_periodic<deepmd::InputNlist>(dp, frame, ref, tol, {true});
   SCOPED_TRACE("nonperiodic");
   frame.box.clear();
@@ -158,8 +152,8 @@ TEST_P(VariantDeepPotTest, Inference) {
   file.load(path + ".expected");
   const auto periodic = read_reference(file, "pbc");
   const auto nonperiodic = read_reference(file, "nopbc");
-  check_variant<double>(dp, param, periodic, nonperiodic, 1e-10);
-  check_variant<float>(dp, param, periodic, nonperiodic, 1e-4);
+  check_variant<double>(dp, periodic, nonperiodic, 1e-10);
+  check_variant<float>(dp, periodic, nonperiodic, 1e-4);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -170,7 +164,7 @@ INSTANTIATE_TEST_SUITE_P(
                       VariantDeepPotCase{"dpa2_graph", true},
                       VariantDeepPotCase{"dpa2"},
                       VariantDeepPotCase{"dpa3"},
-                      VariantDeepPotCase{"dpa4_graph", true, 3e-2}),
+                      VariantDeepPotCase{"dpa4_graph", true}),
     [](const ::testing::TestParamInfo<VariantDeepPotCase>& info) {
       return info.param.name;
     });
