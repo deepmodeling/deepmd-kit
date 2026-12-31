@@ -159,6 +159,40 @@ void EnergySession::wait() {
   }
 }
 
+namespace {
+
+void check_frame_values(const char* name,
+                        std::size_t size,
+                        std::size_t width,
+                        int frames) {
+  if (!width) {
+    throw deepmd_exception(std::string("This model does not accept ") + name +
+                           ". Leave it empty.");
+  }
+  const auto expected = width * frames;
+  if (size != width && size != expected) {
+    const auto lengths = frames == 1
+                             ? std::to_string(width) + " values for one frame."
+                             : std::to_string(width) + " shared values or " +
+                                   std::to_string(expected) + " values for " +
+                                   std::to_string(frames) + " frames.";
+    throw deepmd_exception(std::string(name) + " has " + std::to_string(size) +
+                           " values. Expected " + lengths);
+  }
+}
+
+}  // namespace
+
+void EnergySession::check_fparam(std::size_t size, int frames) const {
+  if (size) {
+    check_frame_values("fparam", size, dfparam, frames);
+  } else if (dfparam && !has_default_fparam) {
+    throw deepmd_exception(
+        "This model requires fparam. Provide " + std::to_string(dfparam) +
+        " values per frame or freeze the model with a default.");
+  }
+}
+
 void EnergySession::check_condition(const std::vector<double>& condition,
                                     int frames) const {
   if (condition.empty()) {
@@ -170,21 +204,7 @@ void EnergySession::check_condition(const std::vector<double>& condition,
     return;
   }
   const auto width = static_cast<std::size_t>(program.charge_spin_width);
-  const auto expected = width * frames;
-  if (!width) {
-    throw deepmd_exception(
-        "This model does not accept charge_spin. Leave it empty.");
-  }
-  if (condition.size() != width && condition.size() != expected) {
-    const auto lengths = frames == 1
-                             ? std::to_string(width) + " values for one frame."
-                             : std::to_string(width) + " shared values or " +
-                                   std::to_string(expected) + " values for " +
-                                   std::to_string(frames) + " frames.";
-    throw deepmd_exception("charge_spin has " +
-                           std::to_string(condition.size()) +
-                           " values. Expected " + lengths);
-  }
+  check_frame_values("charge_spin", condition.size(), width, frames);
   check_charge_spin_domain(condition);
   if (program.charge_spin_input_width) {
     return;

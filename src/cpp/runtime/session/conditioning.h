@@ -23,45 +23,17 @@
 
 namespace deepmd::runtime {
 
-inline void check_parameter_width(const char* name,
-                                  std::size_t size,
-                                  int width) {
-  if (!width && size) {
-    throw deepmd_exception(std::string("This model does not accept ") + name +
-                           ". Leave it empty.");
-  }
-}
-
-template <typename T>
-void check_fparam_size(const std::vector<T>& input,
-                       const std::vector<double>& defaults,
-                       int width) {
-  if (input.empty()) {
-    if (width && defaults.empty()) {
-      throw deepmd_exception(
-          "This model requires fparam. Provide " + std::to_string(width) +
-          " values per frame or freeze the model with a default.");
-    }
-    return;
-  }
-  if (input.size() != static_cast<std::size_t>(width)) {
-    throw deepmd_exception("fparam has " + std::to_string(input.size()) +
-                           " values. Expected " + std::to_string(width) +
-                           " for one frame.");
-  }
-}
-
-// The compiled forward omits inputs of width zero.
+// The input frame determines the parameter counts before any rows are
+// filtered or padded. The compiled forward omits inputs of width zero.
 template <typename T>
 at::Tensor make_fparam_tensor(const std::vector<T>& input,
                               const std::vector<double>& defaults,
                               int width,
                               const torch::Device& device,
                               torch::ScalarType dtype = torch::kFloat64) {
-  if (!width && input.empty()) {
+  if (!width) {
     return {};
   }
-  check_fparam_size(input, defaults, width);
   if (input.empty()) {
     return torch::from_blob(const_cast<double*>(defaults.data()), {1, width},
                             torch::kFloat64)
@@ -81,13 +53,8 @@ at::Tensor make_aparam_tensor(const std::vector<T>& values,
                               std::int64_t width,
                               const torch::Device& device,
                               torch::ScalarType dtype = torch::kFloat64) {
-  if (!width && values.empty()) {
+  if (!width) {
     return {};
-  }
-  if (static_cast<std::int64_t>(values.size()) != owned * width) {
-    throw deepmd_exception("aparam has " + std::to_string(values.size()) +
-                           " values, but the model expects nloc * daparam = " +
-                           std::to_string(owned * width) + ".");
   }
   const auto options = torch::dtype(dtype).device(device);
   if (!owned) {

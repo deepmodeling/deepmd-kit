@@ -37,11 +37,7 @@ struct EnergySession {
   void check_condition_update(const std::vector<double>& condition) const;
   void set_condition(const std::vector<double>& condition);
   void check_condition(const std::vector<double>& condition, int frames) const;
-  void check_parameters(std::size_t frame_values,
-                        std::size_t atom_values) const {
-    check_parameter_width("fparam", frame_values, dfparam);
-    check_parameter_width("aparam", atom_values, daparam);
-  }
+  void check_fparam(std::size_t size, int frames = 1) const;
 
   // A separate communication program consumes the swap tensors after the
   // graph and any long-range topologies. Both programs read counts last.

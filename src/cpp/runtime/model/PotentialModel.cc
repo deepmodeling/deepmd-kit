@@ -201,14 +201,14 @@ void PotentialModel::compute_frame(FrameResults<T> output,
                         program.bounded);
   const int nloc = frame.owned;
   const auto dtype = program.coord_dtype();
-  const auto fparam_tensor = make_fparam_tensor(
-      fparam, session_.default_fparam, session_.dfparam, device, dtype);
   std::vector<T> local_aparam;
   const auto& params =
       frame.local_field("aparam", aparam, session_.daparam, local_aparam);
   if (!nloc) {
     return FrameOutputs::zero(atype.size(), output);
   }
+  const auto fparam_tensor = make_fparam_tensor(
+      fparam, session_.default_fparam, session_.dfparam, device, dtype);
   const auto aparam_tensor =
       make_aparam_tensor(params, nloc, nloc, session_.daparam, device, dtype);
   const auto condition = session_.condition_tensor(charge_spin);
@@ -441,7 +441,11 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
           "For periodic systems, provide a host neighbor list and cell. "
           "For multiple ranks, use a compact canonical archive.");
     }
-    session_.check_parameters(fparam.size(), aparam.size());
+    // A frame can have no nodes or only ghost nodes. Its frame parameters
+    // still apply, while only owned rows supply atomic parameters.
+    session_.check_fparam(fparam.size());
+    check_frame_size("aparam", aparam.size(),
+                     static_cast<std::size_t>(nloc) * session_.daparam);
     const auto require = [](const void* pointer, const char* name) {
       if (!pointer) {
         throw deepmd::deepmd_exception(

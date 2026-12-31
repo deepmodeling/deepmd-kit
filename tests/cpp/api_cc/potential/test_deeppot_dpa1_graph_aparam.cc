@@ -9,6 +9,7 @@
 
 #include "DeepPot.h"
 #include "deeppot_multiframe_test_common.h"
+#include "model_test_utils.h"
 
 namespace {
 using namespace deepmd_test;
@@ -49,5 +50,19 @@ TEST(TestInferDpa1GraphAparam, two_columns_per_atom) {
   const auto ref = universal::read_reference(file, "pbc");
   check_parameters<double>(dp, ref);
   check_parameters<float>(dp, ref);
+}
+
+TEST(TestInferDpa1GraphAparam, empty_device_graph_has_no_atomic_rows) {
+  deepmd::DeepPot dp(DP_TEST_MODELS "/deeppot_dpa1_graph_aparam.pt2");
+  const auto evaluate = [&](const std::vector<double>& aparam) {
+    dp.compute_edges_gpu(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                         static_cast<const double*>(nullptr), 0, 0, {}, aparam);
+  };
+  expect_error([&] { evaluate({0.1, 0.2}); }, "aparam");
+  if (dp.supports_device_edge_inference()) {
+    EXPECT_NO_THROW(evaluate({}));
+  } else {
+    expect_error([&] { evaluate({}); }, "CUDA device");
+  }
 }
 }  // namespace

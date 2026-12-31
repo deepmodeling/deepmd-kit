@@ -79,7 +79,6 @@ struct ExternalDomain {
       if (world) {
         output.prepare(input.atype.size());
       }
-      check_fparam_size(input.fparam, session.default_fparam, session.dfparam);
       if (separate) {
         if (program.spin_scheme == SpinScheme::Native) {
           throw deepmd_exception(
@@ -206,7 +205,7 @@ class EnergyModel : public Interface {
                     int frames) const {
     check_atomic_virial(outputs.atomic.virial,
                         session_.program.do_atomic_virial);
-    session_.check_parameters(inputs.fparam.size(), inputs.aparam.size());
+    session_.check_fparam(inputs.fparam.size(), frames);
     session_.check_condition(inputs.charge_spin, frames);
   }
 

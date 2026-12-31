@@ -98,7 +98,6 @@ void NativeSpinModel::compute_frame(FrameResults<T> output,
   const auto& params =
       frame.local_field("aparam", aparam, session_.daparam, local_aparam);
   if (!nloc) {
-    check_fparam_size(fparam, session_.default_fparam, session_.dfparam);
     return FrameOutputs::zero(atype.size(), output);
   }
   const HostGraph model{program, session_.pair_keep_host,

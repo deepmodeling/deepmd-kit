@@ -194,9 +194,8 @@ class CanonicalExecution {
                              std::to_string(ntypes) + ")");
     }
     wait();
-    retire_workspace();
+    reset_workspace();
     species.tables.reset();
-    workspace = {};
     species.generation = generation;
     species.types.clear();
     if (count) {
@@ -289,8 +288,7 @@ class CanonicalExecution {
     if (halo_ && !halo_->same_partition(world)) {
       // Per-device workspace budgets can differ between partitions of
       // identical local extent.
-      retire_workspace();
-      workspace = {};
+      reset_workspace();
     } else {
       invalidate(GraphReplay::Pool::Retain);
     }
@@ -354,9 +352,7 @@ class CanonicalExecution {
     const auto& graph = submission.call.graph;
     const auto stream = submission.call.context.stream;
     if (submission.empty_domain && layout_.program) {
-      retire_workspace();
-      workspace = {};
-      layout_ = {};
+      reset_workspace();
     }
     if (graph.total && !graph.source_row_ptr &&
         !source_placeholder_.defined()) {
@@ -635,7 +631,7 @@ class CanonicalExecution {
 
   // Eager submissions can still be using field storage when there is no
   // graph to drain. A changed shape retires all tally variants together.
-  void retire_workspace(GraphReplay::Pool pool = GraphReplay::Pool::Release) {
+  void retire_workspace(GraphReplay::Pool pool) {
     invalidate(pool);
     if (workspace.storage ||
         (workspace.field && pool == GraphReplay::Pool::Release)) {
@@ -644,6 +640,14 @@ class CanonicalExecution {
     if (pool == GraphReplay::Pool::Release) {
       workspace.field.reset();
     }
+  }
+
+  // The layout describes the live workspace, including replica policy and
+  // row bounds. Equal geometry alone cannot restore these after a reset.
+  void reset_workspace() {
+    retire_workspace(GraphReplay::Pool::Release);
+    workspace = {};
+    layout_ = {};
   }
 
   Layout layout_{};

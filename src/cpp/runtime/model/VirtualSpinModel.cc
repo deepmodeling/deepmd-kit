@@ -111,7 +111,6 @@ void VirtualSpinModel::compute_frame(FrameResults<T> output,
   const auto& params =
       frame.local_field("aparam", aparam, session_.daparam, local_aparam);
   if (!frame.owned) {
-    check_fparam_size(fparam, session_.default_fparam, session_.dfparam);
     return FrameOutputs::zero(atype.size(), output);
   }
 
