@@ -396,12 +396,16 @@ def _inherit_default_chg_spin(
 
 
 def _inherit_native_spin_fitting_widths(
-    target: dict[str, Any], pretrained: Mapping[str, Any]
+    target: dict[str, Any], pretrained: Mapping[str, Any], rule: FinetuneRuleItem
 ) -> None:
     """Resolve automatic target widths against the pretrained fitting layout."""
     target_learned = _learned_model_config(target)
     source_learned = _learned_model_config(pretrained)
     if target_learned is None or source_learned is None:
+        return
+    if rule.fresh_fitting(
+        has_experts=target_learned.get("fitting_net", {}).get("moe") is not None
+    ):
         return
     target_widths = resolve_fitting_widths(dict(target_learned), resolve_auto=False)
     if target_widths is None or 0 not in target_widths:
@@ -449,6 +453,10 @@ class FinetuneRuleItem:
             self.indices, self.has_new_type = get_index_between_two_maps(
                 self.source_types, self.type_map
             )
+
+    def fresh_fitting(self, *, has_experts: bool) -> bool:
+        """A new expert task inherits the shared readout with fresh task-local state."""
+        return self.random_fitting and not has_experts
 
     def warn_config_mismatch(
         self, target: Mapping[str, Any], pretrained: Mapping[str, Any]
@@ -628,8 +636,8 @@ def inherit_task(
         log.info("Applying pretrained branch '%s' settings to task '%s'.", head, task)
     else:
         _inherit_default_chg_spin(target, source)
-    if convert and not random_fitting:
-        _inherit_native_spin_fitting_widths(target, source)
+    if convert:
+        _inherit_native_spin_fitting_widths(target, source, rule)
     return rule
 
 

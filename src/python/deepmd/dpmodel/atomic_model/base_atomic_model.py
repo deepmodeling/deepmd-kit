@@ -47,9 +47,9 @@ from deepmd.dpmodel.elements.output_bias import (
     remap_preset_out_bias,
 )
 from deepmd.dpmodel.elements.type_map import (
-    get_index_between_two_maps,
     map_atom_exclude_types,
     map_pair_exclude_types,
+    type_indices,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
     AtomExcludeMask,
@@ -612,7 +612,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         statistics, unseen rows inherit the target calibration when supplied
         and otherwise start with zero bias and unit standard deviation.
         """
-        remap_index, has_new_type = get_index_between_two_maps(self.type_map, type_map)
+        remap_index = type_indices(self.type_map, type_map)
         self.type_map = list(type_map)
         # Each component remaps its own exclusions from its original type order.
         BaseAtomicModel.reinit_atom_exclude(
@@ -622,17 +622,26 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             map_pair_exclude_types(self.pair_exclude_types, remap_index)
         )
         self.preset_out_bias = remap_preset_out_bias(self.preset_out_bias, remap_index)
+        target = model_with_new_type_stat
+        if target is not None and target.get_type_map() != type_map:
+            target = None
+        bias, std = self.remapped_output_stats(remap_index, target)
+        set_buffer(self, "out_bias", bias)
+        set_buffer(self, "out_std", std)
+
+    def remapped_output_stats(
+        self, remap_index: list[int], target: Any | None
+    ) -> tuple[Array, Array]:
+        """Gather output moments, filling unseen rows from the aligned target."""
         bias, std = self.out_bias, self.out_std
         if not self.get_compute_stats_distinguish_types():
-            remap_index = [0] * len(type_map)
-        elif has_new_type:
+            remap_index = [0] * len(remap_index)
+        elif any(index < 0 for index in remap_index):
             xp = array_api_compat.array_namespace(bias)
-            shape = (bias.shape[0], len(type_map), *bias.shape[2:])
+            shape = (bias.shape[0], len(remap_index), *bias.shape[2:])
             device = array_api_compat.device(bias)
-            target = model_with_new_type_stat
             if (
                 target is not None
-                and target.get_type_map() == type_map
                 and target.bias_keys == self.bias_keys
                 and target.out_bias.shape == shape
             ):
@@ -645,8 +654,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
                 extend_std = xp.ones(shape, dtype=std.dtype, device=device)
             bias = xp.concat([bias, extend_bias], axis=1)
             std = xp.concat([std, extend_std], axis=1)
-        set_buffer(self, "out_bias", bias[:, remap_index, :])
-        set_buffer(self, "out_std", std[:, remap_index, :])
+        return bias[:, remap_index, :], std[:, remap_index, :]
 
     def forward_common_atomic(
         self,

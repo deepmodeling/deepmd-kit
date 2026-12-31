@@ -107,6 +107,7 @@ from deepmd.train.update.gradient import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterable,
         Mapping,
     )
 
@@ -678,8 +679,9 @@ def _assign_case_codes(
     *,
     inherited: tuple[str, ...] = (),
     group: str | None = None,
+    charge: bool = False,
 ) -> None:
-    """Assign distinct one-hot columns while preserving inherited task identities."""
+    """Keep distinct initial codes and reserve inherited columns on each network."""
     parts = {
         key: [
             part
@@ -701,23 +703,29 @@ def _assign_case_codes(
     if not dimension:
         return
 
-    codes = [
-        to_numpy_array(part.fitting_net.case_embd).tolist()
-        for key in inherited
-        for part in parts[key]
-    ]
-    # A lone fine-tuning task can keep its initial zero vector when no
-    # inherited head uses it. Multiple tasks may select the same source head.
-    if group is not None and len(fresh) == 1 and [0.0] * dimension not in codes:
-        return
+    def codes(keys: Iterable[str]) -> set[tuple[float, ...]]:
+        result = set()
+        for key in keys:
+            for part in parts[key]:
+                head = part.long_range.charge_net if charge else part.fitting_net
+                result.add(tuple(to_numpy_array(head.case_embd).tolist()))
+        return result
+
+    reserved = codes(inherited)
+    # A fresh charge network starts with its local fitting's task code.
+    # The two networks can be shared by different groups of tasks.
+    if group is not None:
+        initial = codes(fresh)
+        if len(initial) == len(fresh) and reserved.isdisjoint(initial):
+            return
     occupied = {
         code.index(1.0)
-        for code in codes
+        for code in reserved
         if code.count(0.0) == dimension - 1 and 1.0 in code
     }
     required = len(fresh) + len(occupied)
     if required > dimension:
-        label = f"shared fitting {group!r}" if group is not None else "the model"
+        label = f"shared readout {group!r}" if group is not None else "the model"
         raise ValueError(
             f"dim_case_embd={dimension} is too small for {label}. "
             f"At least {required} columns are required for distinct case indices."
@@ -726,7 +734,8 @@ def _assign_case_codes(
     for key in sorted(fresh):
         index = next(available)
         for part in parts[key]:
-            part.set_case_embd(index)
+            owner = part.long_range if charge else part
+            owner.set_case_embd(index)
 
 
 def _finetune_binding(
@@ -746,6 +755,7 @@ def _finetune_binding(
     long_range = {key for key, fresh in readouts.items() if fresh.long_range}
     new_tasks = {key for key, rule in rules.items() if rule.random_fitting}
     merge = {}
+    charge_groups = []
     for name, group in (groups or {}).items():
         links = group["links"]
         if len(links) < 2:
@@ -779,6 +789,8 @@ def _finetune_binding(
                 _assign_case_codes(
                     models, fresh, inherited=tuple(candidates), group=name
                 )
+            else:
+                charge_groups.append((name, fresh, tuple(candidates)))
             if candidates:
                 pending.difference_update(fresh)
                 chosen = _first_owner(links, candidates)
@@ -786,6 +798,12 @@ def _finetune_binding(
                     owners[name] = chosen
             elif fresh[0] in pending:
                 merge[name] = group
+    # Resolve charge readouts after all local codes, on every training rank.
+    for readout in readouts.values():
+        for owner in readout.long_range:
+            owner.long_range.copy_case_embd(owner.fitting_net.case_embd)
+    for name, fresh, inherited in charge_groups:
+        _assign_case_codes(models, fresh, inherited=inherited, group=name, charge=True)
     return _FinetuneBinding(owners, spin, fitting, long_range, merge)
 
 
@@ -800,12 +818,12 @@ def _initialize_finetune_readouts(
     # Initialization for new elements already collects fitting moments.
     for key, task in wrapper.tasks.items():
         if key in binding.fitting and not rules[key].has_new_type:
+            sampler = task.model.fitting_stat_sampler(task.sample)
             for part in readouts[key].fitting:
                 part.fitting_net.compute_input_stats(
-                    task.sample, protection=part.data_stat_protect
+                    sampler, protection=part.data_stat_protect
                 )
         for owner in readouts[key].long_range:
-            owner.long_range.copy_case_embd(owner.fitting_net.case_embd)
             if key in binding.long_range and not rules[key].has_new_type:
                 owner.compute_long_range_network_stat(task.sample)
     if binding.merge:

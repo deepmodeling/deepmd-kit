@@ -64,6 +64,10 @@ from deepmd.dpmodel.spin import (
 from deepmd.dpmodel.stats import (
     get_hash,
 )
+from deepmd.dpmodel.stats.samples import (
+    StatSampler,
+    map_stat_sampler,
+)
 
 if TYPE_CHECKING:
     from ase.neighborlist import (
@@ -227,9 +231,25 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         )
         return xp.concat((aparam, padding), axis=1)
 
+    def _fitting_stat_sample(self, sample: dict[str, Any]) -> dict[str, Any]:
+        """Include a zero parameter row per virtual site and omit both padding rows."""
+        if "aparam" not in sample:
+            return sample
+        atype = sample["atype"]
+        xp = array_api_compat.array_namespace(atype)
+        aparam = sample["aparam"]
+        if aparam.ndim == 2:
+            aparam = xp.reshape(aparam, (*atype.shape, -1))
+        real = atype >= 0
+        return {
+            **sample,
+            "aparam": self.expand_aparam(aparam, 2 * atype.shape[1]),
+            "aparam_mask": xp.concat((real, real), axis=1),
+        }
+
     def _spin_stat_sample(self, sample: dict[str, Any]) -> dict[str, Any]:
         """Supply site offsets to the descriptor while retaining physical labels."""
-        row = _spin_bias_sample(sample)
+        row = _spin_bias_sample(self._fitting_stat_sample(sample))
         atype = row["atype"]
         xp = array_api_compat.array_namespace(atype)
         spin = xp.reshape(row["spin"], (*atype.shape, 3))
@@ -237,13 +257,15 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         row["site_offsets"] = self.virtual_displacement(
             spin, atype, self.virtual_scale_mask
         )
-        if "aparam" in row:
-            row["aparam"] = self.expand_aparam(row["aparam"], 2 * atype.shape[1])
-            # Virtual sites receive zero-valued parameters. Both sites of a
-            # padded atom are absent from the fitting input distribution.
-            real = atype >= 0
-            row["aparam_mask"] = xp.concat((real, real), axis=1)
         return row
+
+    def fitting_stat_sampler(
+        self, sampled_func: Callable[[], list[dict]] | list[dict]
+    ) -> StatSampler:
+        """Expose the paired fitting sites without constructing descriptor geometry."""
+        return super().fitting_stat_sampler(
+            map_stat_sampler(sampled_func, self._fitting_stat_sample)
+        )
 
     def compute_or_load_stat(
         self,
@@ -262,10 +284,6 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         preset_observed_type
             The preset observed types.
         """
-        from deepmd.dpmodel.stats.samples import (
-            map_stat_sampler,
-        )
-
         if stat_file_path is not None:
             # Identical backbone types can have different site displacements.
             stat_file_path /= get_hash({"paired_sites": self.spin.serialize()})
@@ -341,10 +359,6 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         pass an empty dictionary to fit all outputs. Before residual fitting,
         recover only nonfinite cells covered by the checkpoint preset.
         """
-        from deepmd.dpmodel.stats.samples import (
-            map_stat_sampler,
-        )
-
         preset_out_bias = project_preset_out_bias(
             preset_out_bias, self.get_type_map(), self.backbone_model.get_type_map()
         )

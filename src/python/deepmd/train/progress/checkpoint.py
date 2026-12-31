@@ -129,14 +129,22 @@ def _task_type_table(name: str) -> bool:
 
 def iter_finetune_weights(
     state: Mapping[str, torch.Tensor],
+    *,
+    target: torch.nn.Module | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Select transferable weights in the source branch's local namespace.
+    """Select transferable state after aligning the source and target paths.
 
-    Child type mappings and exclusion masks belong to the target configuration.
-    They remain persistent for checkpoint restoration.
+    Type tables follow the target task on initialization and fine-tuning.
+    Fine-tuning also preserves the physical inputs declared by the target
+    components. All of these buffers remain persistent for restoration.
     """
+    constants = set()
+    if target is not None:
+        for path, component in target.named_modules(remove_duplicate=False):
+            for field in getattr(component, "finetune_constants", ()):
+                constants.add(f"{path}.{field}" if path else field)
     for name, value in state.items():
-        if not _task_type_table(name):
+        if name not in constants and not _task_type_table(name):
             yield name, value
 
 

@@ -73,6 +73,8 @@ class DipoleFitting(FittingModule, dp.DipoleFitting):
 class PolarFitting(FittingModule, dp.PolarFitting):
     """Project polarizabilities onto the descriptor basis."""
 
+    finetune_constants = (*FittingModule.finetune_constants, "scale")
+
 
 class UniMolPretrainFitting(Module, dp.UniMolPretrainFitting):
     """PyTorch pretraining heads for Uni-Mol."""

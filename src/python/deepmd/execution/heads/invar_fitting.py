@@ -34,6 +34,7 @@ from deepmd.execution.neighbor.exclude_mask import (
 class FittingModule(Module):
     """Bind the network, type mask and optional routing state of a readout."""
 
+    finetune_constants = ("default_fparam_tensor",)
     _network_collection = NetworkCollection
     _atom_exclude_mask_cls = AtomExcludeMask
     router_cls = ConditionRouter
@@ -42,6 +43,24 @@ class FittingModule(Module):
 
 class InvariantFittingModule(FittingModule):
     """Share a compatible invariant network and its input statistics across tasks."""
+
+    def input_projection(self, index: int) -> NativeLayer:
+        """Return the affine map that reads the descriptor and its conditions."""
+        return self.nets[index].layers[0]
+
+    def input_weights(self, index: int) -> dict[str, torch.Tensor]:
+        """Matrices with the fitting input on the penultimate axis."""
+        layer = self.input_projection(index)
+        weights = {"w": layer.w}
+        if self.has_experts():
+            # A fitting with experts owns one mixed-type network. Its first
+            # task increment acts on the same features as the shared map.
+            weights["task_weight"] = self.task_weight[0]
+            if layer.element_weight is not None:
+                weights["element_weight"] = layer.element_weight
+            if layer.expert_weight is not None:
+                weights["expert_weight"] = layer.expert_weight
+        return weights
 
     def _check_shared_fitting(self, base: Any) -> None:
         """Check the input partition and the realized network before any mutation."""

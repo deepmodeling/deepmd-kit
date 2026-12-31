@@ -14,6 +14,7 @@ from deepmd.config.factory import (
     expand_model_composition,
 )
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
+    LinearEnergyAtomicModel,
     learned_atomic_models,
 )
 from deepmd.dpmodel.model.expert_merge import (
@@ -142,24 +143,20 @@ def _pretrained_model(
     # A type change mutates the descriptor, statistics and fitting in place.
     # Each target starts with the original source order, including when it
     # restores a type that a different target drops.
-    if rule.indices is not None:
-        new_types = rule.has_new_type
-        if new_types:
-            # The parent obtains new rows from the target at the same child
-            # index and in the parent type order.
-            parts = learned_parts(target)
-            if parts.keys() != learned_parts(pretrained).keys() or any(
-                part is not target.atomic_model
-                and part.get_type_map() != target.get_type_map()
-                for part in parts.values()
-            ):
-                raise ValueError(
-                    "Adding elements during fine-tuning requires matching learned "
-                    "sub-model paths and the parent's type_map on each target child."
-                )
+    if rule.has_new_type:
+        if learned_parts(target).keys() != learned_parts(pretrained).keys():
+            raise ValueError(
+                "Adding elements during fine-tuning requires matching learned "
+                "sub-model paths."
+            )
+    # A composition transfers its learned terms and parent statistics
+    # independently. Its source tables need not cover new target elements.
+    if rule.indices is not None and not isinstance(
+        pretrained.atomic_model, LinearEnergyAtomicModel
+    ):
         pretrained.change_type_map(
             rule.type_map,
-            model_with_new_type_stat=target if new_types else None,
+            model_with_new_type_stat=target if rule.has_new_type else None,
         )
     return pretrained
 
@@ -181,7 +178,7 @@ def transfer_finetune_weights(
     fresh_fitting = {
         path: part
         for path, part in learned_parts(target).items()
-        if rule.random_fitting and not part.fitting_net.has_experts()
+        if rule.fresh_fitting(has_experts=part.fitting_net.has_experts())
     }
     local = set()
     if rule.random_fitting:
@@ -214,7 +211,7 @@ def transfer_finetune_weights(
         for path in fresh_fitting
         for suffix in ("fitting_net.", "long_range.", "out_bias", "out_std")
     )
-    for key, value in iter_finetune_weights(state):
+    for key, value in iter_finetune_weights(state, target=target):
         if id(value) in local or key.startswith(fresh_keys) or key not in weights:
             if ".long_range." in key and isinstance(value, torch.nn.Parameter):
                 owner = key.partition(".long_range.")[0]

@@ -576,7 +576,7 @@ class TestFinetuneComposition(unittest.TestCase):
                 torch.testing.assert_close(result[key], reference[key])
 
     def test_finetune_pair_table_order(self) -> None:
-        """Reversing a table's type order preserves the O-O potential and slope."""
+        """The same replacement O-O table gives the same force in either order."""
         workdir = tempfile.TemporaryDirectory()
         self.addCleanup(workdir.cleanup)
         distance = np.linspace(0.0, 3.0, 13)
@@ -584,7 +584,7 @@ class TestFinetuneComposition(unittest.TestCase):
         values = np.column_stack((distance, energy, distance - 3.0, 2 * energy))
 
         def composition(names: list[str], columns: np.ndarray) -> dict:
-            path = Path(workdir.name) / names[0]
+            path = Path(workdir.name) / "-".join(names)
             np.savetxt(path, columns)
             table = {
                 "type": "pairtab",
@@ -604,16 +604,32 @@ class TestFinetuneComposition(unittest.TestCase):
         source = TrainingSource(
             "", "finetune", params, ModelState(original, params).state_dict()
         )
-        swapped = composition(["H", "O"], values[:, [0, 3, 2, 1]])
-        target, rules = get_finetune_rules(source, swapped, change_model_params=False)
-        tuned = get_model(target).to(DEVICE).eval()
-        transfer_finetune_weights(source, tuned, target, rules["Default"])
         coord = original.get_out_bias().new_tensor([[[0, 0, 0], [1, 0, 0]]])
         types = torch.zeros((1, 2), dtype=torch.long, device=DEVICE)
-        reference = original(coord, types)
-        result = tuned(coord, types)
+        prior = original(coord, types)
+
+        def transfer(target: dict) -> dict[str, torch.Tensor]:
+            params, rules = get_finetune_rules(
+                source, target, change_model_params=False
+            )
+            tuned = get_model(params).to(DEVICE).eval()
+            transfer_finetune_weights(source, tuned, params, rules["Default"])
+            return tuned(coord, types)
+
+        # Only the O-O column changes. Each of the two terms has weight 1/2.
+        values[:, 1] *= 3
+        result = transfer(composition(["O", "H"], values))
+        swapped = transfer(composition(["H", "O"], values[:, [0, 3, 2, 1]]))
+        # Only the target table needs to cover the added species. Parent,
+        # learned term and fixed table each use a different element order.
+        extended = composition(["H", "B", "O"], values[:, [0, 3, 2, 2, 3, 2, 1]])
+        extended["type_map"] = ["O", "H", "B"]
+        extended["models"][0]["type_map"] = ["B", "H", "O"]
+        expanded = transfer(extended)
+        self.assertGreater((result["force"] - prior["force"]).abs().max().item(), 1.0)
         for key in ("energy", "force", "virial"):
-            torch.testing.assert_close(result[key], reference[key])
+            torch.testing.assert_close(result[key], swapped[key])
+            torch.testing.assert_close(result[key], expanded[key])
 
     def test_finetune_reordered_bridge(self) -> None:
         """A learned child's exclusion applies to its own bias after reordering."""
@@ -828,6 +844,48 @@ class TestFinetuneComposition(unittest.TestCase):
         long_range = trainer.tasks["Default"].model.atomic_model.long_range
         self.assertTrue(torch.all(long_range.k_grid_bounds > 0))
         trainer.run()
+
+    def test_finetune_shared_charge_inputs(self) -> None:
+        """Shared charges retain the target conditions and distinct task inputs."""
+        workdir = tempfile.TemporaryDirectory()
+        self.addCleanup(workdir.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir.name)
+        params = self._long_range_model()
+        params["long_range"]["kernel"]["alpha"] = 0.25
+        params["long_range"]["k_grid_bounds"] = [8, 9, 10]
+        params["fitting_net"].update(
+            dim_case_embd=2, numb_fparam=1, default_fparam=[5.0]
+        )
+        model = get_model(deepcopy(params))
+        source = TrainingSource(
+            "", "finetune", params, ModelState(model, params).state_dict()
+        )
+        config = _make_multitask_config(params["descriptor"])
+        config["model"]["shared_dict"]["charges"] = {
+            **params["long_range"],
+            "k_grid_bounds": [11, 12, 13],
+        }
+        for name, head, value in (
+            ("model_1", "Default", 1.0),
+            ("model_2", "RANDOM", 2.0),
+        ):
+            task = config["model"]["model_dict"][name]
+            task["long_range"] = "charges"
+            task["finetune_head"] = head
+            task["fitting_net"] = {**params["fitting_net"], "default_fparam": [value]}
+        with closing(get_trainer(*resolve_training(config, source))) as trainer:
+            left, right = (task.model.atomic_model for task in trainer.tasks.values())
+            self.assertIs(
+                left.long_range.kernel.log_alpha, right.long_range.kernel.log_alpha
+            )
+            for atom, value in ((left, 1.0), (right, 2.0)):
+                self.assertEqual(atom.long_range.k_grid_bounds.tolist(), [11, 12, 13])
+                for net in (atom.fitting_net, atom.long_range.charge_net):
+                    self.assertEqual(net.default_fparam_tensor.tolist(), [value])
+            # The inherited charge network already uses the zero code.
+            self.assertEqual(left.long_range.charge_net.case_embd.tolist(), [0, 0])
+            self.assertEqual(right.long_range.charge_net.case_embd.tolist(), [1, 0])
 
     def test_frozen_descriptor_contact_clamp_policy(self) -> None:
         """A frozen descriptor freezes branch-local contact clamps unless a legacy restart omits the policy."""

@@ -23,9 +23,11 @@ from deepmd.dpmodel.descriptor.dpa4c import (
 from deepmd.dpmodel.fitting.dpa4_ener import (
     GLUFittingNet,
 )
+from deepmd.dpmodel.nn.expert_linear import (
+    is_expert_parameter,
+)
 from deepmd.dpmodel.nn.network import (
-    FittingNet,
-    NativeLayer,
+    residual_copies,
 )
 from deepmd.train.prepare.weights import (
     check_element_slots,
@@ -102,11 +104,11 @@ def get_native_spin_finetune_state(
         )
 
     check_element_slots(learned, source, path, fresh_fitting=random_fitting)
+    if not random_fitting:
+        _validate_fitting_networks(source.fitting_net, learned.fitting_net)
     expanded = _expanded_spin_state(
         descriptor, source, learned, random_fitting=random_fitting
     )
-    if not random_fitting:
-        _validate_fitting_networks(source.fitting_net, learned.fitting_net)
     state = model.state_dict()
     transfer_outputs = (
         not random_fitting
@@ -128,7 +130,7 @@ def get_native_spin_finetune_state(
         if source.fitting_net.vacuum_ref:
             source = deepcopy(source).eval()
             source.fold_vacuum_reference()
-    for key, value in iter_finetune_weights(source.state_dict()):
+    for key, value in iter_finetune_weights(source.state_dict(), target=learned):
         target_key = path + key
         if target_key not in state or key in {"out_bias", "out_std"}:
             continue
@@ -386,25 +388,6 @@ def _expanded_dpa4c_state(
     return expanded
 
 
-@singledispatch
-def _fitting_input_projection(network: object) -> NativeLayer:
-    """Return the affine layer that reads the fitting input."""
-    raise ValueError(
-        "Spin-free input expansion is not registered for fitting network "
-        f"{type(network).__name__}."
-    )
-
-
-@_fitting_input_projection.register(FittingNet)
-def _mlp_input_projection(network: FittingNet) -> NativeLayer:
-    return network.layers[0]
-
-
-@_fitting_input_projection.register(GLUFittingNet)
-def _glu_input_projection(network: GLUFittingNet) -> NativeLayer:
-    return network.hidden_layers[0] if network.hidden_layers else network.output_layer
-
-
 def _expanded_fitting_input_state(
     source: torch.nn.Module,
     target: torch.nn.Module,
@@ -416,49 +399,33 @@ def _expanded_fitting_input_state(
     """Expand fitting input projections without changing their residual semantics."""
     if source.nets.ndim != target.nets.ndim:
         raise ValueError("Spin-free transfer requires the same fitting type layout.")
-    expanded: dict[int, torch.Tensor] = {}
+    expanded: dict[torch.Tensor, torch.Tensor] = {}
     for index in range(target.nets.ntypes**target.nets.ndim):
-        source_net, target_net = source.nets[index], target.nets[index]
-        if type(source_net) is not type(target_net):
-            raise ValueError(
-                "Spin-free transfer requires matching fitting network types: "
-                f"source={type(source_net).__name__}, "
-                f"target={type(target_net).__name__}."
+        target_weights = target.input_weights(index)
+        for name, value in source.input_weights(index).items():
+            weight = target_weights[name]
+            expanded[weight] = _insert_spin_block(
+                f"fitting_net.nets[{index}].input_projection.{name}",
+                value,
+                weight,
+                axis=-2,
+                start=start,
+                width=width,
+                zero_inserted=zero_inserted,
             )
-        source_layer = _fitting_input_projection(source_net)
-        target_layer = _fitting_input_projection(target_net)
-        # NativeLayer derives its residual and timestep from the input/output
-        # widths. An inserted input block changes an identity or duplicated
-        # residual, which cannot in general be absorbed into the nonlinear
-        # branch's weights. Reject that structural change before loading state.
-        for layer in (source_layer, target_layer):
-            if layer.resnet and layer.dim_out() in (
-                layer.dim_in(),
-                2 * layer.dim_in(),
-            ):
-                raise ValueError(
-                    "Spin-free transfer cannot preserve the first fitting layer's "
-                    "residual connection when its input expands from "
-                    f"{source_layer.dim_in()} to {target_layer.dim_in()} "
-                    f"with output width {target_layer.dim_out()}. "
-                    "Use a compatible pretrained fitting architecture or select "
-                    "finetune_head='RANDOM' to initialize a fresh fitting network."
+        source_net = source.nets[index]
+        if isinstance(source_net, GLUFittingNet) and source_net.case_film is not None:
+            expanded.update(
+                target.nets[index].case_film.expanded_input_weights(
+                    source_net.case_film, slice(start, start + width)
                 )
-        expanded[id(target_layer)] = _insert_spin_block(
-            f"fitting_net.nets[{index}].input_projection.w",
-            source_layer.w,
-            target_layer.w,
-            axis=0,
-            start=start,
-            width=width,
-            zero_inserted=zero_inserted,
-        )
-    # Network collections expose multiple state-dict paths for the same layer.
-    # Every alias refers to the same expanded weight, computed once per network.
+            )
+    # Preserve every alias of an input weight, including frozen layers
+    # whose weights are registered as buffers.
     return {
-        f"fitting_net.{name}.w": expanded[id(module)]
-        for name, module in target.named_modules(remove_duplicate=False)
-        if id(module) in expanded
+        f"fitting_net.{name}": expanded[weight]
+        for name, weight in target.state_dict(keep_vars=True).items()
+        if weight in expanded
     }
 
 
@@ -471,19 +438,46 @@ def _validate_fitting_networks(
             "Spin-free transfer requires matching fitting network types: "
             f"source={type(source).__name__}, target={type(target).__name__}."
         )
-    # Root buffers hold output biases, statistics and runtime defaults, not
-    # the learned network layout. Frozen network weights remain in state_dict.
+    # Identity and duplicated residuals depend on the input width. Changing
+    # them cannot in general be absorbed into the nonlinear branch.
+    if source.dim_descrpt != target.dim_descrpt:
+        for fitting in (source, target):
+            layer = fitting.input_projection(0)
+            if layer.resnet and residual_copies(*layer.w.shape):
+                raise ValueError(
+                    "Spin-free transfer cannot preserve the first fitting layer's "
+                    f"residual connection with input width {layer.dim_in()} "
+                    f"and output width {layer.dim_out()}. "
+                    "Use a compatible pretrained fitting architecture or a fresh readout."
+                )
+    # Expert task increments and the router belong to the fitting, outside
+    # the network collection. Frozen weights also define the network layout.
     source_keys, target_keys = (
-        {key for key in fitting.state_dict() if key.startswith("nets.")}
+        {
+            key
+            for key in fitting.state_dict()
+            if key.startswith("nets.") or is_expert_parameter(key)
+        }
         for fitting in (source, target)
     )
+    if not source.has_experts() and target.has_experts():
+        # A plain network initializes the shared maps of an expert fitting.
+        # The target's task, element and expert increments start at zero.
+        target_keys = {key for key in target_keys if not is_expert_parameter(key)}
     if source_keys != target_keys:
         raise ValueError(
             "Spin-free transfer requires matching fitting network state keys: "
             f"source-only={sorted(source_keys - target_keys)}, "
             f"target-only={sorted(target_keys - source_keys)}. "
-            "Use a compatible fitting architecture or select finetune_head='RANDOM'."
+            "Use a compatible fitting architecture or a fresh readout."
         )
+    for name in ("neuron", "numb_fparam", "numb_aparam", "dim_case_embd"):
+        old, new = getattr(source, name), getattr(target, name)
+        if old != new:
+            raise ValueError(
+                f"Incompatible spin-free transfer for fitting_net.{name}. "
+                f"Expected {old}, got {new}."
+            )
 
 
 def _check_shape(

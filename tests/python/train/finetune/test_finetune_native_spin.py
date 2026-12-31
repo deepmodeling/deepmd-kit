@@ -621,15 +621,26 @@ def test_spin_free_transfer_preserves_target_default_fparam() -> None:
     torch.testing.assert_close(fitting.default_fparam_tensor, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("fitting_type", ["ener", "dpa4_ener"])
+@pytest.mark.parametrize(
+    "fitting_type, conditioning",
+    [
+        ("ener", {"moe": {"n_experts": 2, "mat_prob": 0.0}}),
+        ("dpa4_ener", {"dim_case_embd": 2, "case_film_embd": True}),
+    ],
+)
 def test_dpa4c_spin_transfer_preserves_fitting_parameter_tail(
-    fitting_type: str,
+    fitting_type: str, conditioning: dict
 ) -> None:
     source_config = _config("dpa4c", False)
-    source_config["fitting_net"].update(type=fitting_type, numb_fparam=2, numb_aparam=1)
+    source_config["fitting_net"].update(
+        type=fitting_type, numb_fparam=2, numb_aparam=1, **conditioning
+    )
     target_config = deepcopy(source_config)
+    target_config["fitting_net"]["trainable"] = False
     target_config["spin"] = {"scheme": "native", "use_spin": [True, False]}
     source = _pretrained(source_config)
+    if "dim_case_embd" in conditioning:
+        _learned(source).set_case_embd(1)
     target = _build(target_config)
     target.load_state_dict(get_native_spin_finetune_state(target, source))
     inputs = _inputs()
@@ -642,6 +653,9 @@ def test_dpa4c_spin_transfer_preserves_fitting_parameter_tail(
     actual = target(**inputs, spin=spin)
     for key in ("energy", "force", "virial"):
         torch.testing.assert_close(actual[key], expected[key], rtol=1e-11, atol=1e-11)
+    if "dim_case_embd" in conditioning:
+        _learned(target).set_case_embd(0)
+        assert (target(**inputs, spin=spin)["energy"] - actual["energy"]).abs() > 1e-8
 
 
 @pytest.mark.parametrize("grade", ["nano", "air"])
@@ -779,16 +793,15 @@ def _prepare_spin_transfer(
     auto_width: bool,
     multitask: bool,
     steps: int,
-    with_moe: bool = False,
+    expert_components: tuple[str, ...] = (),
 ) -> tuple[torch.nn.Module, dict, dict[str, torch.Tensor], torch.Tensor]:
     """Build one checkpoint, the corresponding native-spin task and its labels."""
     params = _config(descriptor, False)
     params["fitting_net"]["type"] = fitting_type
     if auto_width:
         params["fitting_net"].pop("neuron")
-    if with_moe:
-        for section in ("descriptor", "fitting_net"):
-            params[section]["moe"] = {"n_experts": 2}
+    for section in expert_components:
+        params[section]["moe"] = {"n_experts": 2}
     source = _pretrained(params)
     wrapper = ModelState(
         {"magnetic": source} if multitask else source,
@@ -838,22 +851,30 @@ def _run_spin_transfer(config: dict, options: list[str]) -> None:
 
 
 @pytest.mark.parametrize(
-    "descriptor,multitask",
-    [("dpa4c", False), ("dpa4", True), ("dpa4", False)],
+    "descriptor,multitask,expert_components",
+    [
+        ("dpa4c", False, ()),
+        ("dpa4c", True, ("fitting_net",)),
+        ("dpa4", True, ("descriptor", "fitting_net")),
+        ("dpa4", False, ("descriptor", "fitting_net")),
+    ],
 )
 def test_random_spin_head_initialization(
-    descriptor: str, multitask: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    descriptor: str,
+    multitask: bool,
+    expert_components: tuple[str, ...],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Inspect RANDOM before an optimizer update can change the transferred head."""
     monkeypatch.chdir(tmp_path)
-    with_moe = descriptor == "dpa4"
     source, config, inputs, _ = _prepare_spin_transfer(
         descriptor,
         "dpa4_ener",
-        auto_width=not with_moe,
+        auto_width=descriptor == "dpa4c",
         multitask=multitask,
         steps=0,
-        with_moe=with_moe,
+        expert_components=expert_components,
     )
     if multitask:
         config["model"]["model_dict"]["magnetic"]["finetune_head"] = "RANDOM"
@@ -865,7 +886,7 @@ def test_random_spin_head_initialization(
         trained = trainer.tasks["magnetic" if multitask else "Default"].model
         fitting = dict(_learned(trained).fitting_net.named_parameters())
         assert fitting
-        if with_moe:
+        if expert_components:
             task = branch_local_parameters(trained)
             assert task and all(not bool(value.any()) for value in task)
             task_ids = {id(value) for value in task}
@@ -877,6 +898,12 @@ def test_random_spin_head_initialization(
             assert any("expert_weight" in key for key in shared)
             pretrained = dict(_learned(source).fitting_net.named_parameters())
             for key, value in shared.items():
+                if value.shape != pretrained[key].shape:
+                    block = trained.get_descriptor().spin_output_slice()
+                    value = torch.cat(
+                        (value[..., : block.start, :], value[..., block.stop :, :]),
+                        dim=-2,
+                    )
                 torch.testing.assert_close(value, pretrained[key], rtol=0, atol=0)
         else:
             initial = _learned(_build(config["model"])).fitting_net

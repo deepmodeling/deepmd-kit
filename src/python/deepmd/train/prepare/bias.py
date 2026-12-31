@@ -51,6 +51,9 @@ if TYPE_CHECKING:
         Iterable,
     )
 
+    from deepmd.execution.bindings.state import (
+        ModelState,
+    )
     from deepmd.train.tasks import (
         TrainingTask,
     )
@@ -108,37 +111,26 @@ def change_model_out_bias_by_task(tasks: Iterable[TrainingTask]) -> None:
         change_model_out_bias(task.model, task.sample)
 
 
-def _update_changed_model_tensors(
-    target_state_dict: dict[str, Any],
-    source_state_dict: dict[str, Any],
-) -> None:
-    """Copy changed tensors into an existing state dict without breaking aliases."""
+def _store_task_calibration(state: dict[str, Any], task: ModelState) -> None:
+    """Write task-local statistics while preserving checkpoint storage aliases."""
     import torch
 
-    for key, source_value in source_state_dict.items():
-        if key == "_extra_state":
+    # A single task's sample cannot replace the moments pooled across tasks.
+    # The restored model is independent, but the checkpoint retains the
+    # actual buffer aliases of the fitting and long-range networks.
+    persistent = task.state_dict(keep_vars=True)
+    shared = {
+        tensor.data_ptr()
+        for key, tensor in state.items()
+        if key not in persistent and torch.is_tensor(tensor)
+    }
+    for key, value in task.named_buffers(remove_duplicate=False):
+        target = state.get(key)
+        if key not in persistent or target is None or target.data_ptr() in shared:
             continue
-        if key not in target_state_dict:
-            target_state_dict[key] = (
-                source_value.detach().clone()
-                if torch.is_tensor(source_value)
-                else source_value
-            )
-            continue
-        target_value = target_state_dict[key]
-        if torch.is_tensor(target_value) and torch.is_tensor(source_value):
-            # The checkpoint keeps the device it was loaded to.
-            source_value = source_value.to(target_value.device)
-            if (
-                target_value.shape == source_value.shape
-                and target_value.dtype == source_value.dtype
-            ):
-                if not torch.equal(target_value, source_value):
-                    target_value.copy_(source_value)
-            else:
-                target_state_dict[key] = source_value.detach().clone()
-        elif target_value != source_value:
-            target_state_dict[key] = source_value
+        value = value.to(target.device)
+        if not torch.equal(target, value):
+            target.copy_(value)
 
 
 def _bias_labels(atomic_model: Any) -> list[DataRequirementItem]:
@@ -293,7 +285,7 @@ def change_bias(
     wrapper = ModelState(
         model_to_change if branch is None else {branch: model_to_change}
     )
-    _update_changed_model_tensors(model_state_dict, wrapper.state_dict())
+    _store_task_calibration(model_state_dict, wrapper)
     updated = (
         model_state_dict
         if run_state is None

@@ -44,6 +44,9 @@ from deepmd.train.prepare.bias import (
     change_model_out_bias,
     change_model_out_bias_by_task,
 )
+from deepmd.train.progress.checkpoint import (
+    TrainingSource,
+)
 from deepmd.train.tasks import (
     TrainingTask,
 )
@@ -52,6 +55,9 @@ from deepmd.train.workflow import (
     resolve_training,
 )
 
+from ...cases.data.columns import (
+    write_system,
+)
 from ...cases.paths import (
     EXAMPLES,
 )
@@ -285,11 +291,18 @@ def test_physical_spin_bias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     model = get_model(config)
     bias = model.get_out_bias()
     bias[0, 2:, 0] = bias.new_tensor([8.0, 9.0])
-    torch.save(ModelState(model, config).state_dict(), original)
+    state = ModelState(model, config).state_dict()
+    # The spin mask comes from the configuration. Calibration must leave
+    # ignored checkpoint entries intact even if their shapes differ.
+    mask = "model.Default.spin_mask"
+    state[mask] = torch.tensor([0])
+    torch.save(state, original)
     initial = original.read_bytes()
     args = ["change-bias", str(original), "-b", "1", "-2"]
     main(args)
-    edited = _load_model(str(output))
+    updated = load_model_state(str(output))
+    torch.testing.assert_close(updated[mask], state[mask])
+    edited = restore_model_state(updated)
     torch.testing.assert_close(edited.get_out_bias()[0, 2:], bias[0, 2:])
     coords = bias.new_tensor([[[0, 0, 0], [0, 1, 0], [1, 0, 0]]])
     types = torch.tensor([[0, 1, 1]], device=bias.device)
@@ -360,6 +373,49 @@ def test_bias_adjustment_with_frame_parameters() -> None:
         )
 
 
+def test_spin_fitting_statistics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bias refit and a fresh fitting both include one virtual zero per atom."""
+    monkeypatch.chdir(tmp_path)
+    options = _water_config()
+    config = options["model"]
+    config["spin"] = {"use_spin": [True, False], "virtual_scale": [0.314]}
+    config["fitting_net"]["numb_aparam"] = 1
+    checkpoint = tmp_path / "spin.pt"
+    torch.save(ModelState(get_model(config), config).state_dict(), checkpoint)
+    data = write_system(
+        tmp_path / "sites",
+        np.array([0, 1]),
+        [
+            {
+                "coord": np.array([[0, 0, 0, 1, 0, 0]], dtype=float),
+                "box": np.eye(3).reshape(1, 9) * 7,
+                "spin": np.array([[0, 0, 1, 0, 0, 0]], dtype=float),
+                "aparam": np.array([[2.0, 4.0]]),
+                "energy": np.array([4.0]),
+            }
+        ],
+    )
+    main(["change-bias", str(checkpoint), "-m", "set", "-s", data])
+    calibrated = _load_model(str(tmp_path / "spin_updated.pt"))
+    options["training"]["training_data"]["systems"] = [data]
+    source = TrainingSource.load(finetune_model=str(checkpoint))
+    trainer = get_trainer(*resolve_training(options, source, model_branch="RANDOM"))
+    sites = [2.0, 4.0, 0.0, 0.0]
+    try:
+        for model in (calibrated, trainer.tasks["Default"].model):
+            fitting = model.get_fitting_net()
+            np.testing.assert_allclose(
+                to_numpy_array(fitting.aparam_avg), np.mean(sites)
+            )
+            np.testing.assert_allclose(
+                to_numpy_array(fitting.aparam_inv_std), 1 / np.std(sites)
+            )
+    finally:
+        trainer.close()
+
+
 class TestChangeBiasMultiTask(unittest.TestCase):
     """Test dp change-bias on one branch of a multi-task checkpoint."""
 
@@ -368,7 +424,12 @@ class TestChangeBiasMultiTask(unittest.TestCase):
         cls.tmpdir = tempfile.mkdtemp()
         cls.addClassCleanup(shutil.rmtree, cls.tmpdir)
         cls.data_file = str(_WATER)
-        config = _make_multitask_config(_descriptor_se_e2_a, data_dir=cls.data_file)
+        config = _make_multitask_config(
+            _descriptor_se_e2_a, data_dir=cls.data_file, share_fitting=True
+        )
+        config["model"]["shared_dict"]["my_fitting"].update(
+            numb_fparam=1, default_fparam=[1.0]
+        )
         for data in config["training"]["data_dict"].values():
             del data["validation_data"], data["stat_file"]
         _train(config, cls.tmpdir)
@@ -412,14 +473,18 @@ class TestChangeBiasMultiTask(unittest.TestCase):
         )
 
     def test_data_changes_one_branch(self) -> None:
+        """Both fits retain the normalization pooled across the two tasks."""
         output_path = os.path.join(self.tmpdir, "model_data_bias.pt")
-        # ``--model-branch`` and ``--head`` are aliases of ``--task``.
+        calibration = Path(self.tmpdir) / "calibration"
+        shutil.copytree(self.data_file, calibration)
+        np.save(calibration / "set.000" / "fparam.npy", [[2.0], [6.0]])
         args = ["change-bias", self.model_path, "--model-branch", "model_2"]
-        main([*args, "-s", self.data_file, "-o", output_path])
-        changed = self._changed(output_path)
-        self.assertIn("model.model_2.atomic_model.out_bias", changed)
-        for key in changed:
-            self.assertTrue(key.startswith("model.model_2.atomic_model.out_"), key)
+        for mode in ("change", "set"):
+            main([*args, "-s", str(calibration), "-m", mode, "-o", output_path])
+            changed = self._changed(output_path)
+            self.assertIn("model.model_2.atomic_model.out_bias", changed)
+            for key in changed:
+                self.assertTrue(key.startswith("model.model_2.atomic_model.out_"), key)
 
     def test_branch_is_required(self) -> None:
         output_path = os.path.join(self.tmpdir, "model_refused.pt")

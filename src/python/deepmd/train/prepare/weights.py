@@ -9,6 +9,9 @@ from deepmd.dpmodel.atomic_model.dp_atomic_model import (
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
 )
+from deepmd.dpmodel.elements.type_map import (
+    type_indices,
+)
 from deepmd.dpmodel.model.expert_merge import (
     check_slot_elements,
 )
@@ -72,19 +75,24 @@ def aligned_finetune_state(
         for key, value in pretrained.state_dict().items()
         if not key.startswith("atomic_model.models.")
     }
+
+    def copy_statistics(
+        prefix: str, source: torch.nn.Module, child: torch.nn.Module
+    ) -> None:
+        rows = type_indices(source.get_type_map(), child.get_type_map())
+        bias, std = source.remapped_output_stats(rows, child)
+        aligned[prefix + "out_bias"] = bias
+        aligned[prefix + "out_std"] = std
+
+    if pretrained.get_type_map() != target.get_type_map():
+        copy_statistics("atomic_model.", pretrained.atomic_model, target.atomic_model)
     for name, source in sources.items():
         path = next(iter(targets)) if moved else name
         child = targets[path]
         check_element_slots(child, source, path, fresh_fitting=path in fresh_fitting)
-        old_types, new_types = source.get_type_map(), child.get_type_map()
-        if old_types != new_types:
-            if sorted(old_types) != sorted(new_types):
-                raise ValueError(
-                    "Fine-tuning requires the same elements in corresponding learned "
-                    f"sub-models after parent type_map alignment, got {old_types} "
-                    f"and {new_types}."
-                )
-            source.change_type_map(new_types)
+        types = child.get_type_map()
+        if source.get_type_map() != types:
+            source.change_type_map(types, model_with_new_type_stat=child)
         if source is pretrained.atomic_model and child is target.atomic_model:
             continue
         if source is pretrained.atomic_model or child is target.atomic_model:
@@ -97,14 +105,11 @@ def aligned_finetune_state(
         else:
             source.state_dict(destination=aligned, prefix=path)
 
-    # Analytical terms have their own element order even if no learned term
-    # changes position. Match them separately before transferring their tables.
+    # Analytical output statistics belong to the child's element order.
+    # Its input table is part of the target potential.
     for (_, source_part), (prefix, target_part) in zip(
         _analytical_parts(pretrained), _analytical_parts(target), strict=False
     ):
-        if (
-            type(source_part) is type(target_part)
-            and source_part.get_type_map() == target_part.get_type_map()
-        ):
-            source_part.state_dict(destination=aligned, prefix=prefix)
+        if type(source_part) is type(target_part):
+            copy_statistics(prefix, source_part, target_part)
     return aligned

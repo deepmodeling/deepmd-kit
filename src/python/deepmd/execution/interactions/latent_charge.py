@@ -48,6 +48,11 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
     charge_net: LatentChargeFitting
     kernel: LESKernel | SOGKernel
 
+    @property
+    def finetune_constants(self) -> tuple[str, ...]:
+        """Only an unsized fixed grid can inherit the source's sampled bounds."""
+        return () if self.needs_grid_stats() else ("k_grid_bounds",)
+
     def topology_params(self) -> dict[str, dict[str, Any]]:
         """Reuse the host grid parameters while the kernel and bounds are unchanged."""
         bounds = self.k_grid_bounds
