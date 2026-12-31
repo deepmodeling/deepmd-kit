@@ -21,6 +21,7 @@ from typing import (
 import torch
 
 from deepmd.dpmodel.neighbor.graph import (
+    PME_MESH,
     frame_id_from_n_node,
     node_validity_mask,
     unordered_pair_index,
@@ -102,6 +103,13 @@ def interaction_arguments(
     coord = coord.to(torch.float64).contiguous()
     total, channel = module.operator_constraint(frames, coord, charge_spin)
     kernel, coefficient = kernel_operator_arguments(module.kernel)
+    spacing = 1.0
+    if module.periodic:
+        spacing = (
+            module.topology_params()[PME_MESH]["spacing"]
+            if module.k_grid_mode == "pme"
+            else module.mesh_spacing()
+        )
     return InteractionArguments(
         coord,
         box if module.periodic else None,
@@ -110,7 +118,7 @@ def interaction_arguments(
         kernel,
         channel,
         module.pme_order,
-        module.mesh_spacing() if module.periodic else 1.0,
+        spacing,
         COULOMB_CONSTANT,
     )
 

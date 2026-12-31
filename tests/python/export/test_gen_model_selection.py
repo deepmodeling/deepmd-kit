@@ -37,18 +37,18 @@ def test_spin_artifacts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
         read_archive,
         write_pt2_entries,
     )
+    from deepmd.execution.programs.metadata import (
+        program_metadata,
+    )
     from deepmd.export import (
         serialization,
-    )
-    from deepmd.export.metadata import (
-        archive_metadata,
     )
 
     # Exercise the production records and the eager evaluation of their
     # weights. Compiling the native programs belongs to the SDK build.
     def export(path: str, record: dict, *, do_atomic_virial: bool) -> None:
         assert not Path(path).exists()
-        metadata = archive_metadata(deserialize_export_model(record))
+        metadata = program_metadata(deserialize_export_model(record))
         metadata["do_atomic_virial"] = do_atomic_virial
         files, _ = archive_extra_files(record, metadata)
         write_pt2_entries(path, files, {})

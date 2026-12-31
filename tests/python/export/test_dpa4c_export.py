@@ -23,6 +23,11 @@ from deepmd.execution.programs.contract import (
     CanonicalStatus,
     resolve_canonical_lower,
 )
+from deepmd.execution.programs.metadata import (
+    Communication,
+    communication,
+    program_metadata,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -34,11 +39,6 @@ from deepmd.execution.runtime.device import (
 )
 from deepmd.export.compress import (
     can_auto_compress,
-)
-from deepmd.export.metadata import (
-    Communication,
-    archive_metadata,
-    communication,
 )
 from deepmd.export.snapshot import (
     compressed_export_unsupported_reason,
@@ -84,7 +84,7 @@ def test_multiblock_communication_is_specific_to_the_lower(
     monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
     monkeypatch.setattr(profile, "cuda_shape_available", lambda _: True)
     monkeypatch.setattr(
-        "deepmd.export.metadata.supports_exchange",
+        "deepmd.execution.programs.metadata.supports_exchange",
         lambda device, *, compact: device == nvidia_target and not compact,
     )
     for kind, needs_sibling in (
@@ -96,9 +96,8 @@ def test_multiblock_communication_is_specific_to_the_lower(
             model.get_descriptor().enable_compression(0.5)
         data = {"model": model.serialize()}
         snapshot = resolve_export("model.pt2", data, kind, device=nvidia_target)
-        metadata = archive_metadata(
+        metadata = program_metadata(
             snapshot.model,
-            lower_kind=kind,
             canonical_route=snapshot.route,
             device=snapshot.target_device,
         )

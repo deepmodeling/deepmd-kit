@@ -46,7 +46,7 @@ def test_communication_artifact_is_optional(
 
     monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
     monkeypatch.setattr(
-        "deepmd.export.metadata.supports_exchange",
+        "deepmd.execution.programs.metadata.supports_exchange",
         lambda device, *, compact: device.type == "cpu" and not compact,
     )
     data = {"model": get_model(dpa4_model_config()).serialize()}

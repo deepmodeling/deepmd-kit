@@ -7,6 +7,7 @@ from __future__ import (
 
 from dataclasses import (
     dataclass,
+    field,
 )
 from enum import (
     IntEnum,
@@ -22,14 +23,21 @@ from deepmd.dpmodel.output_def import (
     OutputVariableCategory,
     OutputVariableDef,
 )
+from deepmd.execution.bindings.module import (
+    TensorVersions,
+    tensor_versions,
+)
 from deepmd.execution.kernels.dispatch import (
     cuda_device,
+    kernel_target,
 )
 from deepmd.execution.programs.archive import (
     load_package,
 )
 from deepmd.execution.programs.contract import (
     CanonicalInputs,
+    CanonicalRoute,
+    resolve_canonical_lower,
 )
 from deepmd.execution.runtime import (
     torch,
@@ -45,6 +53,9 @@ from deepmd.execution.runtime.submission import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+    )
+    from contextlib import (
+        AbstractContextManager,
     )
 
     from torch._inductor.package import (
@@ -74,6 +85,71 @@ class LiveGraph:
 
     model: torch.nn.Module
     compile_eval: bool
+    route: CanonicalRoute | None = None
+
+    _shared: bool = field(default=False, init=False)
+    _versions: TensorVersions | None = field(default=None, init=False)
+
+    def bind_weights(
+        self, route: CanonicalRoute, precision: MatmulPrecisionPolicy
+    ) -> None:
+        """Pack live weights on their target under the session's precision."""
+        assert route.device is not None
+        with (
+            torch.no_grad(),
+            kernel_target(route.device),
+            precision.applied(training=False),
+        ):
+            self.route = route.prepare_weights(snapshot=False)
+
+    def share_model(self) -> torch.nn.Module:
+        """Track live constants once another owner can update their storage."""
+        if not self._shared and (self.route is not None or self.compile_eval):
+            self._versions = self._weight_versions()
+            self._shared = True
+        return self.model
+
+    def _weight_versions(self) -> TensorVersions | None:
+        return tensor_versions(self.model, track_updates=self.route is not None)
+
+    def refresh_weights(
+        self,
+        precision: MatmulPrecisionPolicy,
+        release: Callable[[], None],
+    ) -> None:
+        """Retire captures before replacing their modules or packed weights."""
+        if not self._shared:
+            return
+        versions = self._weight_versions()
+        if versions is not None and versions == self._versions:
+            return
+        if self.route is None:
+            self.__dict__.pop("executor", None)
+        else:
+            # A replacement may change the descriptor and fitting references.
+            # The session retains the kernel policy selected when it opened.
+            route = resolve_canonical_lower(
+                self.model, device=self.route.device, live=True
+            )
+            if (
+                route.engine is not self.route.engine
+                or route.readout != self.route.readout
+            ):
+                raise ValueError(
+                    "The model layout changed. Open a new inference session."
+                )
+            release()
+            self.bind_weights(route, precision)
+        self._versions = versions
+
+    @torch.no_grad()
+    def canonical(
+        self, inputs: CanonicalInputs, do_atomic_virial: bool
+    ) -> dict[str, torch.Tensor]:
+        """Submit the bound native call in the same field order as deployment."""
+        return self.model._evaluate_canonical_graph(
+            self.route, **inputs._asdict(), do_atomic_virial=do_atomic_virial
+        )
 
     @cached_property
     def executor(self) -> ModelExecutor | None:
@@ -198,6 +274,16 @@ class GraphRequest:
     def atomic_virial(self) -> bool:
         return self.tally == _Tally.ATOMIC
 
+    def matmul_scope(
+        self, program: LiveGraph | BoxedGraph | torch.nn.Module
+    ) -> AbstractContextManager[None]:
+        """A compiled package preserves the host's external BLAS settings."""
+        return (
+            host_matmul_precision()
+            if isinstance(program, BoxedGraph)
+            else self.precision.applied(training=False)
+        )
+
     def evaluate(
         self,
         program: LiveGraph | BoxedGraph | torch.nn.Module,
@@ -207,28 +293,28 @@ class GraphRequest:
         batch_size: AutoBatchSize | None = None,
     ) -> dict[str, torch.Tensor]:
         """Limit live derivatives without changing an exported program's ABI."""
-        # AOTInductor fixes generated kernels at compilation. External BLAS
-        # calls in the package still read the host's matmul precision.
-        if isinstance(program, BoxedGraph):
-            with host_matmul_precision():
-                if not bind_tally:
-                    return program._run(*inputs)
-                return self._submit(program._run, inputs, inputs, batch_size)
-
-        with self.precision.applied(training=False):
-            if isinstance(program, LiveGraph):
-                with torch.set_grad_enabled(self.tally != _Tally.ENERGY_ONLY):
-                    return program(
-                        *inputs,
-                        request=self.requested,
-                        do_atomic_virial=self.atomic_virial,
-                    )
-            args = (
-                inputs.tensor_args() if isinstance(inputs, CanonicalInputs) else inputs
-            )
+        with self.matmul_scope(program):
+            if isinstance(program, BoxedGraph):
+                run, args = program._run, inputs
+            elif isinstance(program, LiveGraph):
+                if program.route is None:
+                    with torch.set_grad_enabled(self.tally != _Tally.ENERGY_ONLY):
+                        return program(
+                            *inputs,
+                            request=self.requested,
+                            do_atomic_virial=self.atomic_virial,
+                        )
+                run, args = program.canonical, (inputs, self.atomic_virial)
+            else:
+                run = program
+                args = (
+                    inputs.tensor_args()
+                    if isinstance(inputs, CanonicalInputs)
+                    else inputs
+                )
             if not bind_tally:
-                return program(*args)
-            return self._submit(program, inputs, args, batch_size)
+                return run(*args)
+            return self._submit(run, inputs, args, batch_size)
 
     def _submit(
         self,

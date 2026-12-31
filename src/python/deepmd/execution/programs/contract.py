@@ -22,17 +22,8 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.charge_state import (
-    CHARGE_STATE_TABLE_RANGES,
-)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
-)
-from deepmd.dpmodel.model.native_spin_model import (
-    NativeSpinModelBase,
-)
-from deepmd.dpmodel.model.spin_model import (
-    SpinModelBase,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -42,7 +33,6 @@ from deepmd.dpmodel.precision import (
 )
 from deepmd.dpmodel.serialization import (
     CANONICAL_LOWER_KIND,
-    model_constants,
 )
 from deepmd.execution.geometry.communication import (
     supports_exchange,
@@ -128,70 +118,6 @@ class CanonicalInputs(NamedTuple):
     def tensor_args(self) -> tuple[torch.Tensor, ...]:
         """Flatten the active slots at the program call boundary."""
         return tuple(value for value in self if value is not None)
-
-
-def collect_common_graph_metadata(
-    model: torch.nn.Module,
-    *,
-    lower_kind: str,
-) -> dict[str, Any]:
-    """Bind the physical model interface to a live or exported lower."""
-    meta = model_constants(model)
-    meta["supports_embedding"] = model_supports_embedding(model)
-    meta["ntypes"] = len(meta["type_map"])
-    meta["full_neighbor_list"] = model.atomic_model.requires_full_neighbor_list()
-    meta["has_default_chg_spin"] = meta["default_chg_spin"] is not None
-    # Embedding-table row ranges let native runtimes check the state before
-    # the condition reaches an unchecked gather.
-    if meta["has_chg_spin_ebd"]:
-        meta["chg_spin_table_ranges"] = [
-            list(bounds) for bounds in CHARGE_STATE_TABLE_RANGES
-        ]
-    meta["lower_input_kind"] = lower_kind
-    meta["graph_edge_dtype"] = graph_edge_dtype(model, lower_kind)
-    if meta["is_spin"]:
-        meta["ntypes_spin"] = model.spin.get_ntypes_spin()
-        if isinstance(model, NativeSpinModelBase):
-            meta["spin_scheme"] = "native"
-        elif isinstance(model, SpinModelBase):
-            meta["spin_scheme"] = "deepspin"
-            meta["virtual_scale"] = model.spin.get_virtual_scale_mask().tolist()
-        else:
-            raise TypeError(f"Unknown spin scheme for {type(model).__name__}.")
-    atomic = model.atomic_model
-    if meta["bounded_neighbors"]:
-        # A descriptor rounds each endpoint before subtraction. A mixed
-        # consumer needs the source images to perform each rounding itself.
-        # A virtual pair always has separate physical strain displacements.
-        meta["graph_coord_dtype"] = RESERVED_PRECISION_DICT[
-            model.global_np_float_precision
-        ]
-        meta["graph_reads_coord"] = atomic.requires_complete_frames()
-        if meta["graph_reads_coord"]:
-            meta["min_frame_size"] = atomic.min_frame_size()
-            meta["max_frame_size"] = atomic.max_frame_size()
-        if "graph_selection_limit" in meta:
-            paired = meta.get("spin_scheme") == "deepspin"
-            rounded = meta["graph_edge_dtype"] != meta["graph_coord_dtype"]
-            meta["graph_reads_displacements"] = paired or rounded
-            meta["graph_reads_sources"] = atomic.ranked_edge_precision() is None or (
-                paired and rounded
-            )
-    if atomic.requires_global_count:
-        meta["graph_reads_n_global"] = True
-        meta["graph_neutral_requires_n_global"] = atomic.neutral_requires_global_count
-    # Feeders apply model-level pair exclusions before invoking the lower.
-    # Descriptor-level exclusions are part of the traced program.
-    meta["pair_exclude_types"] = [
-        [int(ti), int(tj)] for ti, tj in atomic.get_pair_exclude_types()
-    ]
-    # Topologies the lower reads beside the neighbor graph, and the parameters
-    # they are built with; absent when the model reads none.
-    topologies = atomic.required_topologies()
-    if topologies:
-        meta["topologies"] = list(topologies)
-        meta["topology_params"] = atomic.topology_params()
-    return meta
 
 
 def graph_edge_dtype(model: Any, lower_kind: str) -> str:
@@ -351,6 +277,7 @@ def resolve_canonical_lower(
     *,
     device: torch.device | None = None,
     as_compressed: bool = False,
+    live: bool = False,
 ) -> CanonicalRoute:
     """Resolve whether and how a model runs on the compact canonical lower.
 
@@ -368,6 +295,9 @@ def resolve_canonical_lower(
         configured backend device.
     as_compressed : bool, default: False
         Evaluate eligibility for the post-compression state of the model.
+    live : bool, default: False
+        Select only engines that can run the current weights directly, without
+        changing the neighborhood, folding parameters or tracing the model.
 
     Returns
     -------
@@ -376,18 +306,18 @@ def resolve_canonical_lower(
         reason, and deployment flags.
     """
     target = backend_device(device)
-    # A compact descriptor can serve several heads. The physical model must
-    # own the tracing interface, including any wrapper transformations.
-    can_trace = callable(getattr(type(model), "trace_canonical_graph", None))
+    # A compact descriptor can serve several heads. The enclosing model
+    # owns the output transformations even when a native engine needs no FX.
+    interface = "_evaluate_canonical_graph" if live else "trace_canonical_graph"
+    can_evaluate = callable(getattr(type(model), interface, None))
     reason = None
-    if not can_trace:
+    if not can_evaluate and not live:
         reason = f"{type(model).__name__} has no compact canonical export interface"
     atomic = getattr(model, "atomic_model", None)
     if atomic is None or model_uses_bounded_neighbors(model):
         return CanonicalRoute(status=CanonicalStatus.FALLBACK, reason=reason)
 
-    exportable = can_trace and model_exports_graph_lower(model)
-    parts = atomic.fused_decomposition() if exportable else None
+    parts = atomic.fused_decomposition() if can_evaluate else None
     if parts is not None and parts[0] is not None:
         descriptors = (parts[0].descriptor,)
     else:
@@ -410,17 +340,18 @@ def resolve_canonical_lower(
                 descriptor=descriptor,
                 device=target,
                 as_compressed=as_compressed,
+                live=live,
             )
         if check.status is CanonicalStatus.REJECTED:
             return check
         if check.status is not CanonicalStatus.SELECTED:
             reason = reason or check.reason
             continue
-        if not exportable:
+        if not can_evaluate:
             if check.required:
                 return CanonicalRoute(
                     status=CanonicalStatus.REJECTED,
-                    reason=f"Compressed {engine.NAME} requires a graph export interface.",
+                    reason=f"Compressed {engine.NAME} requires a compact graph interface.",
                 )
             continue
         return replace(
@@ -432,7 +363,9 @@ def resolve_canonical_lower(
         )
 
     if (
-        exportable
+        not live
+        and can_evaluate
+        and model_exports_graph_lower(model)
         and is_nvidia(target)
         and bool(atomic.supports_canonical_graph())
         and model.get_dim_fparam() == 0

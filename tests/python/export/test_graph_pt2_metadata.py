@@ -29,8 +29,8 @@ from deepmd.execution.programs.archive import (
 from deepmd.execution.programs.contract import (
     graph_edge_dtype,
 )
-from deepmd.export.metadata import (
-    archive_metadata,
+from deepmd.execution.programs.metadata import (
+    program_metadata,
 )
 from deepmd.export.serialization import (
     deserialize_to_file,
@@ -211,9 +211,8 @@ def test_dpa4_cuda_export_layout(
         with pytest.raises(NotImplementedError, match="no compact canonical export"):
             resolve_export("model.pt2", data, "dpa_canonical", device=nvidia_target)
     else:
-        metadata = archive_metadata(
+        metadata = program_metadata(
             snapshot.model,
-            lower_kind=snapshot.lower_kind,
             canonical_route=snapshot.route,
             device=snapshot.target_device,
         )
@@ -254,7 +253,7 @@ def test_virtual_spin_metadata(
     config = copy.deepcopy(source)
     config["spin"]["virtual_scale"] = scale
     model = get_model(config)
-    meta = archive_metadata(model, lower_kind="graph")
+    meta = program_metadata(model)
     assert meta["bounded_neighbors"] is True
     assert meta["graph_selection_limit"] == model.backbone_model.get_nsel()
     assert meta["graph_selection_limit"] == limit

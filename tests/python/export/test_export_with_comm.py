@@ -31,17 +31,17 @@ from deepmd.execution.geometry.batch import (
 from deepmd.execution.graph import (
     GraphInputs,
 )
+from deepmd.execution.programs.metadata import (
+    Communication,
+    communication,
+    program_metadata,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
 from deepmd.export.inputs import (
     TraceInputs,
     graph_inputs,
-)
-from deepmd.export.metadata import (
-    Communication,
-    archive_metadata,
-    communication,
 )
 from deepmd.export.serialization import (
     deserialize_to_file,
@@ -246,7 +246,7 @@ def test_communication_by_lower(
             # Without the environment seed the first block needs only atom types.
             config["descriptor"].update(n_blocks=1, use_env_seed=False)
         model = get_model(config)
-        metadata = archive_metadata(model, lower_kind="graph")
+        metadata = program_metadata(model)
         assert metadata["has_message_passing"] is (model_kind == "dpa4")
     elif model_kind == "dpa1":
         model = get_model(copy.deepcopy(DPA1_CONFIG))

@@ -556,7 +556,7 @@ class GraphAdapter:
 
     @property
     def _embedding_spec(self) -> tuple[int, torch.dtype]:
-        model = self._model.feature_model("compute_embeddings")
+        model = self._model._weights("compute_embeddings")
         return model.atomic_model.get_embedding_spec(torch, self._embedding_edge_dtype)
 
     @property

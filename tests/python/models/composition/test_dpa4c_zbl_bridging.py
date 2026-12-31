@@ -54,15 +54,15 @@ from deepmd.execution.neighbor.canonical_graph import (
 from deepmd.execution.programs.contract import (
     CanonicalInputs,
 )
+from deepmd.execution.programs.metadata import (
+    Communication,
+    communication,
+)
 from deepmd.execution.runtime import (
     env,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
-)
-from deepmd.export.metadata import (
-    Communication,
-    communication,
 )
 from deepmd.export.snapshot import (
     resolve_export,

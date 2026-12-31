@@ -11,6 +11,7 @@ from functools import (
 )
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
 import numpy as np
@@ -98,11 +99,13 @@ class InputBuilder:
         )
         self._periodic = has_periodic_topology(self._topologies)
         self._validated_cells: bytes | None = None
-        self._topology_params = (
-            model.atomic_model.topology_params
-            if self._periodic and model is not None
-            else None
-        )
+        self._model = model
+
+    def _topology_params(self, boxes: np.ndarray | None) -> dict[str, dict[str, Any]]:
+        """Resolve the grid from the current model or the frozen program."""
+        if boxes is not None and self._periodic and self._model is not None:
+            return self._model.atomic_model.topology_params()
+        return self.metadata.get("topology_params", {})
 
     @cached_property
     def _border(self) -> BorderPlan:
@@ -429,13 +432,20 @@ class InputBuilder:
 
     def _canonical_cell(
         self, frames: int, cells: np.ndarray | None, session: GraphSession | None
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | None:
         """Supply host cells to a compact readout, with zeros for isolated frames."""
         boxes = cells.reshape(frames, 9) if cells is not None else None
         if not self._periodic:
             check_complete_frames(boxes)
+            if self.eager:
+                return None
         if session is not None:
-            return session.long_range_cell(frames, boxes)
+            spacing = (
+                self._topology_params(boxes)[PME_MESH]["spacing"]
+                if PME_MESH in self._topologies
+                else None
+            )
+            return session.long_range_cell(frames, boxes, spacing)
         if boxes is None:
             return torch.zeros(frames, 9, dtype=torch.float64, device="cpu")
         # Each row has nine FP64 entries in the validation precision. The
@@ -491,11 +501,7 @@ class InputBuilder:
         nframes = n_node.shape[0]
         edge_dtype = self.search.edge_dtype
         device = self.device
-        params = (
-            self._topology_params()
-            if box_input is not None and self._topology_params is not None
-            else self.metadata.get("topology_params")
-        )
+        params = self._topology_params(box_input)
         pme = PME_MESH in self._topologies
         if session is not None and self.pair_excl is None and pme:
             mesh = session.mesh_inputs(

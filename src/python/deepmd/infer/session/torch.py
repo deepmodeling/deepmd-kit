@@ -215,14 +215,18 @@ class InferenceSession(ModelEvaluator):
         if not self.eager:
             raise ValueError("A live model or training checkpoint is required.")
         with kernel_target(self.device):
-            record = serialize_model(self.get_model(), self._selected_params)
+            record = serialize_model(self._weights("export"), self._selected_params)
         # A deployment limit can change a descriptor's neighborhood without
         # changing the source network's feature interface.
         record["supports_embedding"] = self._supports_embedding
         return record
 
     def feature_model(self, feature: str) -> torch.nn.Module:
-        """Restore archived weights only when an operation needs the network."""
+        """Expose the live or reconstructed network to a feature consumer."""
+        return self.get_model() if self.eager else self._weights(feature)
+
+    def _weights(self, feature: str) -> torch.nn.Module:
+        """Read session-owned weights, restoring an archive only on first use."""
         if self._model is not None:
             return self._model
         if self._graph is None:
@@ -345,24 +349,24 @@ class InferenceSession(ModelEvaluator):
 
     def get_model_size(self) -> dict[str, int]:
         """Count unique parameters in the selected branch, excluding buffers."""
-        return count_parameters(self.feature_model("get_model_size"))
+        return count_parameters(self._weights("get_model_size"))
 
     def get_observed_types(self) -> dict:
         """Read selected-branch metadata, consulting the bias mask if absent."""
         return observed_types(
-            self._selected_params, lambda: self.feature_model("get_observed_types")
+            self._selected_params, lambda: self._weights("get_observed_types")
         )
 
     def serialize(self) -> dict[str, Any]:
         """Return the checkpoint or archived weights independently of the active state."""
         if self._model_json:
             return decode_model_record(self._model_json)["model"]
-        return self.feature_model("serialize").serialize()
+        return self._weights("serialize").serialize()
 
     def get_model(self) -> Any:
         """Return the live model or the loaded deployment program."""
         runner = self.graph.runner
-        return runner.model if isinstance(runner, LiveGraph) else runner
+        return runner.share_model() if isinstance(runner, LiveGraph) else runner
 
     @torch.no_grad()
     def eval_typeebd(self) -> np.ndarray:
@@ -381,7 +385,7 @@ class InferenceSession(ModelEvaluator):
         NotImplementedError
             If the archive was loaded in metadata-only mode.
         """
-        model = self.feature_model("eval_typeebd")
+        model = self._weights("eval_typeebd")
         with kernel_target(self.device), self.graph.precision.applied(training=False):
             tables = list(_element_tables(model.atomic_model))
         if not tables:
@@ -423,7 +427,7 @@ class InferenceSession(ModelEvaluator):
             raise NotImplementedError(
                 "Feature extraction is not supported for spin models."
             )
-        model = self.feature_model("eval_embedding")
+        model = self._weights("eval_embedding")
         if output == "all" and not self._supports_embedding:
             raise NotImplementedError(
                 "eval_embedding requires neighbor-graph access to both a learned "

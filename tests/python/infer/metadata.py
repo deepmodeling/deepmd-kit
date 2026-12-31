@@ -15,7 +15,6 @@ import pytest
 import torch
 
 from deepmd.dpmodel.serialization import (
-    CANONICAL_LOWER_KIND,
     model_to_array_records,
 )
 from deepmd.execution.programs.archive import (
@@ -24,8 +23,8 @@ from deepmd.execution.programs.archive import (
 from deepmd.execution.programs.contract import (
     CanonicalRoute,
 )
-from deepmd.export.metadata import (
-    archive_metadata,
+from deepmd.execution.programs.metadata import (
+    program_metadata,
 )
 from deepmd.infer import (
     DeepPot,
@@ -109,9 +108,7 @@ def canonical_evaluator(
     model: torch.nn.Module, config: dict, route: CanonicalRoute, *, method: str
 ) -> DeepPot:
     """Bind a compact archive's interface and weights with a recording lower."""
-    metadata = archive_metadata(
-        model, lower_kind=CANONICAL_LOWER_KIND, canonical_route=route
-    )
+    metadata = program_metadata(model, canonical_route=route)
     metadata["do_atomic_virial"] = True
     encoded = json.dumps(model_to_array_records({"model": model.serialize()}))
     records = ArchiveRecords(metadata, encoded, config)

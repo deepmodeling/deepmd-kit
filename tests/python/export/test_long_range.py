@@ -653,11 +653,8 @@ def test_canonical_operator_requirements(
     nvidia_target: torch.device, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Only the explicit long-range composition needs the source CSR and pullback."""
-    from deepmd.dpmodel.serialization import (
-        CANONICAL_LOWER_KIND,
-    )
-    from deepmd.export.metadata import (
-        archive_metadata,
+    from deepmd.execution.programs.metadata import (
+        program_metadata,
     )
 
     config = _compressible_config("les")
@@ -694,11 +691,7 @@ def test_canonical_operator_requirements(
         assert route.evaluator == "dpa4c"
         assert route.readout is expected
         assert route.requires_source_csr is (expected is ReadoutMode.COMPOSED)
-        metadata = archive_metadata(
-            model,
-            lower_kind=CANONICAL_LOWER_KIND,
-            canonical_route=route,
-        )
+        metadata = program_metadata(model, canonical_route=route)
         assert metadata["canonical_requires_source_csr"] is (
             expected is ReadoutMode.COMPOSED
         )

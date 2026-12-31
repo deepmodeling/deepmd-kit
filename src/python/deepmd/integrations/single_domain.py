@@ -90,13 +90,28 @@ def _export_input(
     if (path is None and not freeze) or potential.metadata["bounded_neighbors"]:
         return None
 
+    from deepmd.execution.kernels.dispatch import (
+        kernel_target,
+    )
     from deepmd.execution.programs.contract import (
+        CanonicalStatus,
         model_exports_graph_lower,
+        resolve_canonical_lower,
+    )
+    from deepmd.export.compress import (
+        can_auto_compress,
     )
 
-    model = potential.session.feature_model("single-domain export")
-    if not model_exports_graph_lower(model):
-        return None
+    model = potential.session._weights("single-domain export")
+    device = potential.session.device
+    with kernel_target(device):
+        compress = freeze and can_auto_compress(model)
+        if not model_exports_graph_lower(model):
+            route = resolve_canonical_lower(
+                model, device=device, as_compressed=compress
+            )
+            if route.status is not CanonicalStatus.SELECTED:
+                return None
     if not freeze:
         logger.warning(
             "Direct checkpoint inference skips export but can be slower on "
@@ -106,16 +121,6 @@ def _export_input(
         )
         return None
 
-    from deepmd.execution.kernels.dispatch import (
-        kernel_target,
-    )
-    from deepmd.export.compress import (
-        can_auto_compress,
-    )
-
-    device = potential.session.device
-    with kernel_target(device):
-        compress = can_auto_compress(model)
     return potential.session.eager_record(), compress
 
 

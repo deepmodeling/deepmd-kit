@@ -43,7 +43,12 @@ from deepmd.execution.programs.archive import (
     read_archive,
 )
 from deepmd.execution.programs.contract import (
-    collect_common_graph_metadata,
+    CanonicalStatus,
+    resolve_canonical_lower,
+)
+from deepmd.execution.programs.metadata import (
+    input_metadata,
+    program_metadata,
 )
 from deepmd.execution.runtime import (
     torch,
@@ -126,11 +131,24 @@ def load_model(
             model = deepcopy(source)
 
         model = model.to(target).eval()
-        metadata = collect_common_graph_metadata(model, lower_kind="graph")
+        compile_eval = infer_compile_enabled()
+        route = None
+        if not compile_eval:
+            candidate = resolve_canonical_lower(model, device=target, live=True)
+            if (
+                candidate.status is CanonicalStatus.SELECTED
+                and candidate.engine.live_enabled()
+            ):
+                route = candidate
+        metadata = (
+            input_metadata(model)
+            if route is None
+            else program_metadata(model, canonical_route=route)
+        )
         if support is not None:
             metadata["supports_embedding"] = support
         return ModelBinding(
-            runner=LiveGraph(model, infer_compile_enabled()),
+            runner=LiveGraph(model, compile_eval, route),
             device=target,
             metadata=metadata,
             output_def=model.model_output_def(),

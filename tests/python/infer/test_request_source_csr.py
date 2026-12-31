@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Request-aware source CSR omission for compact canonical inference."""
 
+import copy
 import json
 import zipfile
 from pathlib import (
@@ -43,6 +44,9 @@ from deepmd.execution.runtime.env import (
 )
 from deepmd.export.compress import (
     compress_model,
+)
+from deepmd.export.serialization import (
+    serialize_from_file,
 )
 from deepmd.infer import (
     DeepPot,
@@ -228,6 +232,38 @@ def frozen_dpa4c_archive(
     if native_spin:
         assert metadata["spin_scheme"] == "native"
     return archive, native_spin
+
+
+@_GPU
+def test_live_canonical_weights(
+    frozen_dpa4c_archive: tuple[Path, bool], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live engine reproduces the package and follows a replaced bias."""
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
+    archive, native_spin = frozen_dpa4c_archive
+    coord, atype, spin, _ = four_atom_spin_inputs()
+    moments = spin if native_spin else None
+    record = serialize_from_file(str(archive))
+    with (
+        DeepPot(str(archive), neighbor_graph_method="vesin") as frozen,
+        DeepPot(record, neighbor_graph_method="vesin", neighbor_skin=0.5) as live,
+    ):
+        assert live.metadata["canonical_evaluator"] == "dpa4c"
+        expected = frozen.predict(coord, None, atype, atomic=True, spin=moments)
+        for _ in range(5):
+            result = live.predict(coord, None, atype, atomic=True, spin=moments)
+        for name, value in expected.items():
+            np.testing.assert_allclose(result[name], value, atol=1e-6, rtol=1e-5)
+
+        model = live.get_model()
+        atomic = copy.deepcopy(model.atomic_model)
+        atomic.fitting_net.bias_atom_e = atomic.fitting_net.bias_atom_e + 0.5
+        model.atomic_model = atomic
+        updated = live.predict(coord, None, atype, atomic=True, spin=moments)
+        np.testing.assert_allclose(
+            updated["energy"], result["energy"] + 0.5 * atype.size
+        )
+        np.testing.assert_allclose(updated["force"], result["force"])
 
 
 @_GPU

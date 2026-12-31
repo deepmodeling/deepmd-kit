@@ -29,8 +29,8 @@ from deepmd.execution.bindings.models import (
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
 )
-from deepmd.export.metadata import (
-    archive_metadata,
+from deepmd.execution.programs.metadata import (
+    program_metadata,
 )
 
 from ....cases.models.bridging import (
@@ -479,5 +479,5 @@ def test_bridged_metadata_carries_charge_spin_dim() -> None:
     config = copy.deepcopy(ZBL_CONFIG)
     config["descriptor"]["add_chg_spin_ebd"] = True
     model = get_model(config).to(torch.device("cpu")).eval()
-    meta = archive_metadata(model, lower_kind="graph")
+    meta = program_metadata(model)
     assert meta["dim_chg_spin"] == 2

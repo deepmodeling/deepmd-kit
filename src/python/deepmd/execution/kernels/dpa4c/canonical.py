@@ -12,9 +12,13 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.neighbor.graph import (
+    K_GRID,
+)
 from deepmd.execution.kernels.dispatch import (
     backend_device_type,
     bind_operator,
+    fused_energy_force_enabled,
     operator_available,
 )
 from deepmd.execution.neighbor.canonical_graph import (
@@ -60,6 +64,7 @@ if TYPE_CHECKING:
 
 NAME = "dpa4c"
 RUNTIME_CONSTANT_FOLDING = True
+live_enabled = fused_energy_force_enabled
 
 
 def _canonical_layout(
@@ -214,6 +219,7 @@ def check_canonical(
     descriptor: Any,
     device: torch.device,
     as_compressed: bool,
+    live: bool = False,
 ) -> CanonicalRoute:
     """Resolve compact canonical selection, fallback, or rejection for DPA4C.
 
@@ -233,6 +239,8 @@ def check_canonical(
         Deployment target.
     as_compressed
         Judge the model in its post-compression state.
+    live
+        Respect the inference kernel policy and the original reciprocal grid.
 
     Returns
     -------
@@ -250,6 +258,10 @@ def check_canonical(
         return CanonicalRoute(status=CanonicalStatus.FALLBACK)
 
     atomic = model.atomic_model
+    # The compact periodic readout uses PME. An explicit reciprocal sum
+    # switches to a mesh only when the model is frozen.
+    if live and K_GRID in atomic.required_topologies():
+        return CanonicalRoute(status=CanonicalStatus.FALLBACK)
     if (reason := atomic.compression_feature_error()) is not None:
         return CanonicalRoute(
             status=CanonicalStatus.REJECTED,

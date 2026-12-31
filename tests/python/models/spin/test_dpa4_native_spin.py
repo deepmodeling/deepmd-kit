@@ -18,12 +18,12 @@ from deepmd.execution.bindings.models import (
     BaseModel,
     NativeSpinEnergyModel,
 )
+from deepmd.execution.programs.metadata import (
+    program_metadata,
+)
 from deepmd.execution.runtime import env as _env
 from deepmd.export.graph import (
     trace_graph,
-)
-from deepmd.export.metadata import (
-    archive_metadata,
 )
 from deepmd.train.update.hybrid_muon import (
     parameter_roles,
@@ -348,7 +348,7 @@ def test_spin_pair_exclusions() -> None:
     coord, atype, spin, box = _spin_frame()
     for model, pairs in ((excluded, [[0, 1]]), (baseline, [])):
         assert not model.atomic_model.descriptor.exclude_types
-        meta = archive_metadata(model, lower_kind="graph")
+        meta = program_metadata(model)
         assert meta["spin_scheme"] == "native"
         assert "virtual_scale" not in meta
         assert meta["pair_exclude_types"] == pairs

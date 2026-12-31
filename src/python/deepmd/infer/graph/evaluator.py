@@ -85,6 +85,8 @@ class GraphEvaluator:
     ) -> None:
         self.runner = runner
         self.precision = MatmulPrecisionPolicy(False, device=device)
+        if isinstance(runner, LiveGraph) and runner.route is not None:
+            runner.bind_weights(runner.route, self.precision)
         self.device = device
         self.outputs = outputs
         self._requests: dict[tuple[str, ...], GraphRequest] = {}
@@ -156,6 +158,8 @@ class GraphEvaluator:
 
     def request(self, keys: tuple[str, ...]) -> GraphRequest:
         """Reuse the resolved tally and output axes while the request stays constant."""
+        if isinstance(self.runner, LiveGraph):
+            self.runner.refresh_weights(self.precision, self.invalidate)
         if keys not in self._requests:
             self._requests[keys] = GraphRequest.select(
                 keys, self.outputs, self.precision

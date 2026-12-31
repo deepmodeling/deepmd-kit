@@ -280,7 +280,8 @@ def test_dpa4_cuda_aoti_trace_sample(
     config["fitting_net"]["precision"] = "float32"
     # Exercise the symbolic inputs independently of the host build.
     monkeypatch.setattr(
-        "deepmd.export.metadata.supports_exchange", lambda device, *, compact: True
+        "deepmd.execution.programs.metadata.supports_exchange",
+        lambda device, *, compact: True,
     )
     monkeypatch.setattr(
         "deepmd.execution.geometry.communication.ensure_comm_registered", lambda: None

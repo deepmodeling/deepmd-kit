@@ -23,7 +23,6 @@ from torch.utils._python_dispatch import (
 
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
-    PME_MESH,
     MeshGrid,
     NeighborGraph,
     check_periodic_cells,
@@ -41,9 +40,6 @@ from deepmd.dpmodel.neighbor.region import (
 )
 from deepmd.dpmodel.serialization import (
     CANONICAL_LOWER_KIND,
-)
-from deepmd.execution.runtime.precision import (
-    host_matmul_precision,
 )
 from deepmd.execution.runtime.submission import (
     GraphSubmission,
@@ -155,18 +151,15 @@ class GraphSession:
         self._canonical = metadata["lower_input_kind"] == CANONICAL_LOWER_KIND
         self._profile = metadata.get("canonical_checkpoint", {})
         self._topologies = tuple(metadata.get("topologies", ()))
-        self._spacing = (
-            metadata["topology_params"][PME_MESH]["spacing"]
-            if PME_MESH in self._topologies
-            else None
-        )
+        self._spacing: float | None = None
         self._cell: torch.Tensor | None = None
         self._mesh: tuple[tuple[int, int, int], ...] | None = None
         self._grid: MeshGrid | None = None
         self._grid_inputs: dict[str, Topology] = {}
-        self._replayable: bool | None = (
-            None if isinstance(runner, BoxedGraph) else False
+        self._native = isinstance(runner, BoxedGraph) or (
+            isinstance(runner, LiveGraph) and runner.route is not None
         )
+        self._replayable: bool | None = None if self._native else False
         self._inputs: dict[str, torch.Tensor] = {}
         self._borrowed: dict[str, tuple[torch.Size, int]] = {}
         self._bindings: tuple[GraphSource, Callable] | None = None
@@ -306,7 +299,9 @@ class GraphSession:
         self.types = None
         self._condition = None
 
-    def long_range_cell(self, frames: int, cells: np.ndarray | None) -> torch.Tensor:
+    def long_range_cell(
+        self, frames: int, cells: np.ndarray | None, spacing: float | None
+    ) -> torch.Tensor:
         """Bind a complete host snapshot after the preceding submission finishes.
 
         The scalar PME operator plans each frame separately. The sequence of
@@ -314,7 +309,7 @@ class GraphSession:
         operator. A change of periodicity switches the device algorithm.
         """
         box = self._cell
-        if box is not None and box.shape[0] == frames:
+        if spacing == self._spacing and box is not None and box.shape[0] == frames:
             if cells is None and self._mesh is None:
                 return box
             if (
@@ -327,7 +322,7 @@ class GraphSession:
         if cells is not None:
             cells = np.asarray(cells, dtype=np.float64)
             check_periodic_cells(cells)
-            mesh = tuple(mesh_dims_of_cells(h, self._spacing) for h in cells)
+            mesh = tuple(mesh_dims_of_cells(h, spacing) for h in cells)
         if self._stream is not None and box is not None:
             # The mapped host memory is outside the CUDA allocator. A stream
             # wait alone does not order an overwrite issued by the host.
@@ -342,7 +337,8 @@ class GraphSession:
             box.zero_()
         else:
             np.copyto(box.numpy(), cells)
-        if mesh != self._mesh:
+        if mesh != self._mesh or spacing != self._spacing:
+            self._spacing = spacing
             # The field workspace and its FFT plans belong to this mesh.
             self.invalidate()
             self._mesh = mesh
@@ -476,7 +472,7 @@ class GraphSession:
             )
         else:
             self._stable_steps += 1
-        if self._engine is None and isinstance(self.runner, BoxedGraph):
+        if self._engine is None and self._native:
             self._engine = graph_session_type()(
                 [] if self._types is None else np.unique(self._types).tolist(),
                 self._profile,
@@ -532,7 +528,7 @@ class GraphSession:
                     # native capture lock. Replaying a bound graph invokes no
                     # Python program or host BLAS dispatch.
                     with (
-                        host_matmul_precision()
+                        request.matmul_scope(self.runner)
                         if changed or self._bindings is None
                         else nullcontext()
                     ):

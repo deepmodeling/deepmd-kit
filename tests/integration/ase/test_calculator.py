@@ -90,7 +90,7 @@ def file_freezer(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
             self.model_path = model_file
             self.head = head
 
-        def feature_model(self, feature: str) -> torch.nn.Module:
+        def _weights(self, feature: str) -> torch.nn.Module:
             return model
 
         def eager_record(self) -> dict:

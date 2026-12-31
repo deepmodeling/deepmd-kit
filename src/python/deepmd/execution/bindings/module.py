@@ -15,6 +15,9 @@ from typing import (
 
 import numpy as np
 import torch
+from torch.utils.weak import (
+    WeakIdRef,
+)
 
 from deepmd.dpmodel.array_api import (
     NativeOP,
@@ -64,18 +67,27 @@ def _state_device(obj: torch.nn.Module, name: str) -> torch.device:
     return parameter_device() if existing is None else existing.device
 
 
-def _tensor_versions(module: torch.nn.Module) -> list[tuple[int, int]] | None:
-    """Identify the current parameters and buffers without reading device data.
+type TensorVersions = list[tuple[WeakIdRef, int, int]]
 
-    Replacing a tensor changes its identity and an in-place update advances
-    its version. Inference tensors have no version counter and cannot
-    participate in a cache of derived weights.
+
+def tensor_versions(
+    module: torch.nn.Module, *, track_updates: bool = True
+) -> TensorVersions | None:
+    """Match tensor replacements and storage changes without retaining old weights.
+
+    Derived constants depend on tensor values. A compiled program with live
+    inputs can reuse its bindings across in-place updates.
     """
+    from torch._subclasses.fake_tensor import (
+        is_fake,
+    )
+
     versions = []
     for tensor in chain(module.parameters(), module.buffers()):
-        if tensor.is_inference():
+        if (track_updates and tensor.is_inference()) or is_fake(tensor):
             return None
-        versions.append((id(tensor), tensor._version))
+        version = tensor._version if track_updates else 0
+        versions.append((WeakIdRef(tensor), tensor.data_ptr(), version))
     return versions
 
 
@@ -91,7 +103,7 @@ def cached_inference_weights[Packed](
     The layout identifies non-tensor choices, including requested
     features. The derived tensors stay outside the persistent state.
     """
-    versions = None if owner.training else _tensor_versions(owner)
+    versions = None if owner.training else tensor_versions(owner)
     if versions is None:
         owner.__dict__.pop("_inference_weights", None)
         return prepare()
@@ -161,6 +173,12 @@ class Module(torch.nn.Module):
         self, items: Iterable, trainable: bool
     ) -> torch.nn.ParameterList:
         return torch.nn.ParameterList([self._weight(item, trainable) for item in items])
+
+    def __getstate__(self) -> dict[str, Any]:
+        """A copy derives its own weights from its own tensors."""
+        state = super().__getstate__()
+        state.pop("_inference_weights", None)
+        return state
 
     def _clear_inference_weights(self) -> None:
         """Discard inference tensors derived from the current weights."""

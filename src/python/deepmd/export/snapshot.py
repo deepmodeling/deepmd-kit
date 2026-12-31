@@ -285,7 +285,13 @@ def resolve_export(
         route = resolve_canonical_lower(model, device=target)
         if route.status is CanonicalStatus.REJECTED:
             raise ValueError(route.reason)
-        if not model_exports_graph_lower(model):
+        if automatic:
+            lower_kind = (
+                CANONICAL_LOWER_KIND
+                if aoti and route.status is CanonicalStatus.SELECTED
+                else "graph"
+            )
+        if lower_kind != CANONICAL_LOWER_KIND and not model_exports_graph_lower(model):
             if model.atomic_model.requires_full_neighbor_list():
                 raise ValueError(
                     f"{type(model).__name__} requires all neighbors within the cutoff "
@@ -294,12 +300,6 @@ def resolve_export(
             raise NotImplementedError(
                 f"{type(model).__name__} cannot export this graph on {target}."
             )
-    if automatic:
-        lower_kind = (
-            CANONICAL_LOWER_KIND
-            if aoti and route.status is CanonicalStatus.SELECTED
-            else "graph"
-        )
     if lower_kind != CANONICAL_LOWER_KIND and route.required:
         raise ValueError(
             f"This compressed {route.evaluator} model requires the compact canonical "
@@ -380,8 +380,8 @@ def prepare_model(
     from deepmd.execution.kernels.launch.autotune import (
         run_autotune,
     )
-    from deepmd.export.metadata import (
-        archive_metadata,
+    from deepmd.execution.programs.metadata import (
+        program_metadata,
     )
 
     model, route = snapshot.model, snapshot.route
@@ -425,9 +425,8 @@ def prepare_model(
             if canonical and hasattr(module, "set_export_checkpointing"):
                 units.append(module)
 
-    metadata = archive_metadata(
+    metadata = program_metadata(
         model,
-        lower_kind=snapshot.lower_kind,
         canonical_route=route,
         with_comm=with_comm and snapshot.aoti,
         device=target,

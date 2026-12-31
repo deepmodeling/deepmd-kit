@@ -142,8 +142,8 @@ def test_dpa1_serialization_keeps_pair_exclusion_metadata(
     from deepmd.execution.bindings.records import (
         deserialize_export_model,
     )
-    from deepmd.export.metadata import (
-        archive_metadata,
+    from deepmd.execution.programs.metadata import (
+        program_metadata,
     )
 
     from ...cases.models.dpa1 import (
@@ -160,7 +160,7 @@ def test_dpa1_serialization_keeps_pair_exclusion_metadata(
             {"model": copy.deepcopy(serialized), "bounded_neighbors": bounded}
         )
         assert restored.serialize()["pair_exclude_types"] == exclude_types
-        metadata = json.loads(json.dumps(archive_metadata(restored)))
+        metadata = json.loads(json.dumps(program_metadata(restored)))
         assert metadata["pair_exclude_types"] == exclude_types
         assert metadata["lower_input_kind"] == "graph"
         assert metadata["bounded_neighbors"] is bounded
