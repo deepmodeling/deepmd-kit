@@ -6,6 +6,9 @@ from __future__ import (
 )
 
 import copy
+from contextlib import (
+    nullcontext,
+)
 from typing import (
     TYPE_CHECKING,
 )
@@ -454,11 +457,14 @@ def test_verlet_replay(spin_archive: Path) -> None:
     cache = dp.session.graph.inputs.search.verlet
     assert cache is not None
     outputs = []
-    for step, ratio in enumerate((0.35, 0.35, 0.328, 0.328)):
+    profile = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU])
+    for step, ratio in enumerate((0.35, 0.35, 0.328, 0.328, 0.328)):
         spacing = dp.get_rcut() * ratio
         xyz, box = grid * spacing, np.eye(3) * (4 * spacing)
         condition["spin"][0, 0] += 0.05
-        result = dp.eval(xyz, box, types, **condition)
+        # The last step changes only spin after the larger layout is captured.
+        with profile if step == 4 else nullcontext():
+            result = dp.eval(xyz, box, types, **condition)
         expected = fresh.eval(xyz, box, types, **condition)
         for actual, reference in zip(result, expected, strict=True):
             np.testing.assert_allclose(actual, reference, atol=1e-5, rtol=1e-5)
@@ -472,6 +478,10 @@ def test_verlet_replay(spin_archive: Path) -> None:
             assert cache.reference_cell is first_cell
             assert cache.pairs.generation is generation
             assert dp.session.graph._session._capacity >= 7808
+    events = {event.name for event in profile.events()}
+    assert "deepmd::canonical_graph_replay" in events
+    assert "deepmd::_graph_submit" not in events
+    assert not np.array_equal(outputs[-1], outputs[-2])
     np.testing.assert_array_equal(outputs[0], initial)
     assert not np.array_equal(outputs[-1], initial)
     empty = dp.eval(
