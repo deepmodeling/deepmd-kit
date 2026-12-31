@@ -17,6 +17,7 @@ from deepmd.execution.kernels.dpa4c.reference import (
     _table_lookup,
 )
 from deepmd.execution.kernels.dpa4c.tables import (
+    _radial_knots,
     _radial_tables,
     build_compression_artifacts,
 )
@@ -116,17 +117,20 @@ def test_low_rank_table_reconstructs_the_radial_table(
     the degree-one channels and the mode profiles are tabulated unchanged.
     """
     descriptor = _build_descriptor(channels, lmax, radial_modes, device="cpu")
-    first = descriptor_profile(channels, lmax).degree_channels[1]
-    # Power-of-two copies have exact rank eight before and after storage.
-    # A rounded mixture can have independent errors in the knot values
-    # amplified by the inverse fifth power of the interval width.
-    weight = descriptor.radial_embedding.layers[-1].w
+    profile = descriptor_profile(channels, lmax)
+    first = profile.degree_channels[1]
+    stride = 0.002
+    # Impose rank eight on the knot data. Rounding in independent dot
+    # products can be amplified by the inverse fifth power of the stride.
     columns = torch.arange(channels - first)
-    with torch.no_grad():
-        weight[:, first:] = torch.ldexp(weight[:, first + columns % 8], -(columns // 8))
-    artifacts = build_compression_artifacts(descriptor)
-    basis_table, basis_matrix = artifacts["basis_table"], artifacts["basis_matrix"]
-    direct = artifacts["data"]
+    knots = _radial_knots(descriptor, stride)
+    for data in knots:
+        data[:, first:channels] = torch.ldexp(
+            data[:, first + columns % 8], -(columns // 8)
+        )
+    direct, _, basis_table, basis_matrix = _radial_tables(
+        descriptor, profile, stride, knots
+    )
     basis = basis_matrix.shape[0]
     assert basis_matrix.shape == (32, channels - first)
     direct_coefficients = _channel_coefficients(
