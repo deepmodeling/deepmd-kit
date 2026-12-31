@@ -90,7 +90,26 @@ class _SplitHessian(torch.nn.Module):
     def forward(self, *inputs: torch.Tensor | None) -> dict[str, torch.Tensor]:
         i = self.direction_arg
         values, tape = self.prepare(*inputs[:i], *inputs[i + 1 :])
-        values.update(self.project(inputs[i], *tape))
+        directions = inputs[i]
+        assert directions is not None
+        width = directions.shape[0]
+        block_size = 32
+        # A training backward retains all direction-dependent intermediates.
+        # During evaluation only the current projection needs to stay live.
+        if torch.is_grad_enabled() or width <= block_size:
+            values.update(self.project(directions, *tape))
+            return values
+
+        # Inductor specializes the vmap batch size. Pad the final block to
+        # avoid recompiling the pullback for each Cartesian remainder.
+        products = []
+        for block in directions.split(block_size):
+            if block.shape[0] < block_size:
+                block = torch.nn.functional.pad(
+                    block, (0, 0, 0, 0, 0, 0, 0, block_size - block.shape[0])
+                )
+            products.append(self.project(block, *tape)["hessian"])
+        values["hessian"] = torch.cat(products, dim=-1)[..., :width]
         return values
 
 

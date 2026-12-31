@@ -186,6 +186,13 @@ class TestDpa1GraphLower:
             dtype=torch.float64,
             device=atype.device,
         )
+        # The second frame places its final real atom across the direction
+        # block boundary. Vacancies must contribute zero rows and columns.
+        positions = coord.new_zeros((2, 12, 3))
+        types = atype.new_full((2, 12), -1)
+        positions[0, :3], positions[1, -3:] = coord[0], coord[0]
+        types[0, :3], types[1, -3:] = atype[0], atype[0]
+        coord, atype = positions, types
         for positions in (coord, coord * 1.3):
             expected = forward_graph(model, positions, atype, compute_hessian=True)[
                 "hessian"
