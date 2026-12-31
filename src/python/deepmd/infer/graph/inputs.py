@@ -96,7 +96,7 @@ class InputBuilder:
         self.canonical = metadata["lower_input_kind"] == CANONICAL_LOWER_KIND
         self._moment_dtype = torch.float32 if self.canonical else torch.float64
         self._topologies = tuple(metadata.get("topologies", ()))
-        self._frame_geometry = (
+        self.reads_positions = (
             metadata["canonical_has_long_range"]
             if self.canonical
             else bool(self._topologies)
@@ -256,7 +256,7 @@ class InputBuilder:
             host_tensor(coords, dtype=torch.float64, device=self.device).reshape(
                 coords.shape[0], -1, 3
             )
-            if self._frame_geometry
+            if self.reads_positions
             else None
         )
         if self.metadata["bounded_neighbors"]:
@@ -376,7 +376,7 @@ class InputBuilder:
         Direct calls supply tensor fields on the model device. A replay
         session stages mutable host or device fields at stable addresses.
         """
-        if self._frame_geometry and positions is None:
+        if self.reads_positions and positions is None:
             raise ValueError("Long-range graph evaluation requires atom positions.")
         if moments is not None:
             if session is not None:
@@ -390,7 +390,7 @@ class InputBuilder:
         condition = self.charge_spin(charge_spin, session)
         if self.canonical:
             coord = box = None
-            if self._frame_geometry:
+            if self.reads_positions:
                 assert positions is not None
                 coord = positions.reshape(-1, 3)
                 box = self._canonical_cell(counts.numel(), cells, session)

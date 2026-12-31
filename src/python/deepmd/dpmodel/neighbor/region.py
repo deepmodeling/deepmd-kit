@@ -63,7 +63,10 @@ def cell_indices(coord: Array, inverse: Array) -> Array:
     # A masked atom may have a nonfinite placeholder coordinate. Its
     # discrete offset must be finite for zero cell gradients to stay zero.
     # The Cartesian input retains any nonfinite value on a real atom.
-    coord = xp.where(xp.isfinite(coord), coord, xp.zeros_like(coord))
+    if array_api_compat.is_torch_array(coord):
+        coord = xp.nan_to_num(coord, nan=0.0, posinf=0.0, neginf=0.0)
+    else:
+        coord = xp.where(xp.isfinite(coord), coord, xp.zeros_like(coord))
     fractional = coord @ inverse
     nearest = xp.round(fractional)
     # Near a face, allow roundoff from the fractional dot product.

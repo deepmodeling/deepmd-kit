@@ -50,9 +50,9 @@ if TYPE_CHECKING:
 class VerletCache:
     """Keep image shifts and both CSR orderings until a pair can enter the cutoff.
 
-    Host coordinates are unwrapped and use row lattice vectors. A change of
-    periodicity or node count starts a separate candidate set. Species do not
-    enter the geometric search.
+    The host supplies unwrapped coordinates and row lattice vectors. Each
+    shell fixes an image of every atom at construction. Subsequent frames
+    follow these same images through motion and cell deformation.
     """
 
     def __init__(
@@ -75,6 +75,7 @@ class VerletCache:
         """Forget the candidate shell and the geometry used for its motion bound."""
         self._filtered_types: np.ndarray | None = None
         self.reference: np.ndarray | None = None
+        self._winding: np.ndarray | None = None
         self.inverse: np.ndarray | None = None
         self.reference_cell: np.ndarray | None = None
         self._misses = 0
@@ -101,12 +102,14 @@ class VerletCache:
         # shell and includes the cutoff itself. Both bounds differ here.
         return method == "ase"
 
-    def reusable(self, positions: np.ndarray, cell: np.ndarray | None) -> bool:
-        """Bound the closest omitted image after affine and residual motion."""
+    def _reuse_positions(
+        self, positions: np.ndarray, cell: np.ndarray | None
+    ) -> np.ndarray | None:
+        """Return positions relative to the shell if no omitted pair can enter."""
         ref = self.reference
         h = self.reference_cell
         if ref is None or ref.shape != positions.shape or (h is None) != (cell is None):
-            return False
+            return None
         allowance = self.skin
         if h is not None and cell is not None and cell is not h:
             # Every image displacement transforms by the same matrix F.
@@ -115,10 +118,14 @@ class VerletCache:
             sigma = np.linalg.svd(transform, compute_uv=False)[-1]
             allowance = sigma * (self.rcut + self.skin) - self.rcut
             if allowance <= 0:
-                return False
+                return None
             ref = ref @ transform
+        if self._winding is not None and cell is not None:
+            positions = positions - self._winding @ cell
         delta = positions - ref
-        return 4 * np.einsum("ij,ij->i", delta, delta).max(initial=0) <= allowance**2
+        if 4 * np.einsum("ij,ij->i", delta, delta).max(initial=0) <= allowance**2:
+            return positions
+        return None
 
     def update(
         self,
@@ -127,6 +134,8 @@ class VerletCache:
         cell_version: object | None,
         with_source_csr: bool,
         types: np.ndarray | None = None,
+        *,
+        reads_positions: bool = False,
     ) -> VerletPairs | None:
         """Stage a reusable frame, declining unrelated single-point requests."""
         positions = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
@@ -138,45 +147,59 @@ class VerletCache:
             if ref is not None and ref.tobytes() == cell.tobytes():
                 cell = ref
                 cell_version = ref
-        hit = self.reusable(positions, cell)
-        self._misses = 0 if hit else self._misses + 1
+        local = self._reuse_positions(positions, cell)
+        self._misses = 0 if local is not None else self._misses + 1
         if self._misses >= 3:
             # Only the reference survives until adjacent frames are close again.
             self.release_pairs()
             self._remember(positions, cell)
             return None
+        pairs = self.pairs
         if (
-            self.pairs is None
-            or self.pairs.positions.shape != positions.shape
-            or (self.pairs.cell is None) != (cell is None)
+            pairs is None
+            or pairs.positions.shape != positions.shape
+            or (pairs.cell is None) != (cell is None)
         ):
-            self.pairs = VerletPairs(
-                self.device, len(positions), self.rcut, self.method
-            )
-            hit = False
+            pairs = VerletPairs(self.device, len(positions), self.rcut, self.method)
+            local = None
         # Type-dependent exclusions apply to the entire candidate shell.
-        # Changing an element in a purely geometric search leaves it valid.
         if self.pair_excl is not None:
             assert types is not None
             if not np.array_equal(types, self._filtered_types):
                 self._filtered_types = types.copy()
-                hit = False
-        pairs = self.pairs
-        pairs.upload(positions, cell, cell_version)
-        if not hit:
-            if not pairs.rebuild(self.skin, self.pair_excl, self._filtered_types):
-                self.release_pairs()
-                return None
-            self._remember(positions, cell)
+                local = None
+        rebuild = local is None
+        if local is None:
+            # Interrupted searches must not leave a reusable shell.
+            self.release_pairs()
+            local = self._remember(positions, cell)
+        frame = positions if reads_positions and self._winding is not None else None
+        pairs.upload(local, cell, cell_version, frame)
+        if rebuild and not pairs.rebuild(
+            self.skin, self.pair_excl, self._filtered_types
+        ):
+            return None
         if with_source_csr and pairs.source_order is None:
             pairs.order_sources()
+        self.pairs = pairs
         return pairs
 
-    def _remember(self, positions: np.ndarray, cell: np.ndarray | None) -> None:
-        self.reference = positions.copy()
+    def _remember(self, positions: np.ndarray, cell: np.ndarray | None) -> np.ndarray:
         if cell is not self.reference_cell:
-            self.reference_cell = None if cell is None else cell.copy()
             self.inverse = None if cell is None else np.linalg.inv(cell)
+            self.reference_cell = None if cell is None else cell.copy()
+        # Keep a fixed representative in the reference cell. Subtracting
+        # extended endpoints before removing whole lattice translations
+        # can erase a small separation at the cutoff.
+        self._winding = None
+        if cell is not None:
+            winding = np.floor(positions @ self.inverse)
+            if winding.any():
+                self._winding = winding
+                self.reference = positions - winding @ cell
+                return self.reference
+        self.reference = positions.copy()
+        return self.reference
 
 
 class VerletPairs:
@@ -190,14 +213,7 @@ class VerletPairs:
         self.device = device
         self.rcut = rcut
         self.search = VesinNeighborSearch() if method == "vesin" else None
-        self._host = torch.empty(
-            (nodes, 3),
-            dtype=torch.float64,
-            device="cpu",
-            pin_memory=device.type == "cuda",
-        )
-        self._positions = self._host.numpy()
-        self.positions = torch.empty_like(self._host, device=device)
+        self._allocate_positions(nodes, 1)
         self.n_node = self.n_local = torch.tensor(
             [nodes], device=device, dtype=torch.int64
         )
@@ -205,6 +221,18 @@ class VerletPairs:
         self._cell_version: object | None = None
         self.source_order: torch.Tensor | None = None
         self.capacity = 0
+
+    def _allocate_positions(self, nodes: int, planes: int) -> None:
+        self._host = torch.empty(
+            (planes, nodes, 3),
+            dtype=torch.float64,
+            device="cpu",
+            pin_memory=self.device.type == "cuda",
+        )
+        self._host_positions = self._host.numpy()
+        self._coordinates = torch.empty_like(self._host, device=self.device)
+        self.positions = self._coordinates[0]
+        self.frame_positions = self._coordinates[-1]
         self.generation = object()
 
     def upload(
@@ -212,10 +240,18 @@ class VerletPairs:
         positions: np.ndarray,
         cell: np.ndarray | None,
         cell_version: object | None,
+        frame: np.ndarray | None,
     ) -> None:
-        """Use stable device addresses for the changing geometry."""
-        np.copyto(self._positions, positions)
-        self.positions.copy_(self._host, non_blocking=True)
+        """Transfer the shell and physical frame at stable addresses."""
+        # A long-range atomic virial uses the original Cartesian centers.
+        # Allocate a separate plane only when a shell translates some atoms.
+        # Retain both addresses for replay even after the atoms return.
+        if frame is not None and len(self._host_positions) == 1:
+            self._allocate_positions(len(positions), 2)
+        self._host_positions[0] = positions
+        if len(self._host_positions) == 2:
+            self._host_positions[1] = positions if frame is None else frame
+        self._coordinates.copy_(self._host, non_blocking=True)
         if cell is None:
             return
         if self.cell is None or (
@@ -251,7 +287,9 @@ class VerletPairs:
             )
 
             arrays = ase_search_ijs(
-                self._positions, self._last_cell if box is not None else None, radius
+                self._host_positions[0],
+                self._last_cell if box is not None else None,
+                radius,
             )
             dst, src, shifts = (
                 torch.as_tensor(a, dtype=torch.int64, device=self.device)

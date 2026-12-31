@@ -46,6 +46,9 @@ from ...cases.training.checkpoints import (
 from ..support.energy import (
     _assert_energy_outputs,
 )
+from ..support.long_range import (
+    _periodic_model,
+)
 
 
 def _build_system(
@@ -311,14 +314,67 @@ def test_graph_evaluator_physical_frame_counts() -> None:
     assert len(plain) == len(padded) - 1
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_verlet_image_motion_and_source_order(device: str) -> None:
-    """Strain admits a new image only after the cached shell becomes unsafe."""
-    if not VerletCache.supports("vesin", torch.device(device)) or (
-        device == "cuda" and not torch.cuda.is_available()
+@pytest.fixture(params=["cpu", "cuda"])
+def verlet_device(request: pytest.FixtureRequest) -> torch.device:
+    device = torch.device(request.param)
+    if not VerletCache.supports("vesin", device) or (
+        device.type == "cuda" and not torch.cuda.is_available()
     ):
         pytest.skip(f"Vesin Verlet search is unavailable on {device}")
-    cache = VerletCache(6.0, 1.0, torch.device(device))
+    return device
+
+
+def test_verlet_unwrapped_images(verlet_device: torch.device) -> None:
+    """A distant image preserves motion across the cutoff within one shell."""
+    points = np.zeros((2, 3))
+    box = np.diag([8.0, 8.0, 8.0])
+    points[1, 0] = 1.25 - 8.0 * (2**32 + 7)
+    cache = VerletCache(1.0, 0.5, verlet_device)
+    for x in (0.3, 0.25 + np.spacing(1.0), 0.25, 0.25 - np.spacing(1.0)):
+        points[0, 0] = x
+        pairs = cache.update(points, box, None, False)
+        assert pairs is not None
+        graph = pairs.compact(False, canonical=False, dtype=torch.float64)
+        distance = 1.25 - x
+        expected = [distance, -distance] if distance < 1 else []
+        assert graph.edge_vec[graph.edge_mask, 0].tolist() == expected
+    assert cache.reference is not None and cache.reference[0, 0] == 0.3
+
+
+@pytest.mark.skipif(
+    not VerletCache.supports("vesin", DEVICE), reason="Requires a Vesin candidate shell"
+)
+def test_verlet_long_range_atomic_virial() -> None:
+    """A lattice translation changes the moment arm of a long-range atomic virial."""
+    model = _periodic_model("les", mode="pme")
+    xyz, cells, types = _build_system()
+    shifted = xyz.copy()
+    shifted[0, 0, 0] -= cells[0, 0]
+    with (
+        DeepPot(model, neighbor_graph_method="vesin") as direct,
+        DeepPot(model, neighbor_graph_method="vesin", neighbor_skin=0.5) as cached,
+    ):
+        original, translated = (
+            direct.predict(frame, cells, types, atomic=True)["atom_virial"]
+            for frame in (xyz, shifted)
+        )
+        assert not np.allclose(original, translated)
+        # Reuse the translated shell before returning to the original centers.
+        for frame, expected in (
+            (xyz, original),
+            (shifted, translated),
+            (shifted, translated),
+            (xyz, original),
+        ):
+            actual = cached.predict(frame, cells, types, atomic=True)
+            np.testing.assert_allclose(
+                actual["atom_virial"], expected, atol=1e-9, rtol=1e-9
+            )
+
+
+def test_verlet_image_motion_and_source_order(verlet_device: torch.device) -> None:
+    """Strain admits a new image only after the cached shell becomes unsafe."""
+    cache = VerletCache(6.0, 1.0, verlet_device)
     cell = np.array([[2.35, 0.0, 0.0], [0.3, 12.0, 0.0], [0.4, 0.5, 13.0]])
     points = np.array([[0.0, 0.0, 0.0], [0.3, 5.9, 0.4], [1.1, 9.0, 1.2]])
     for i, length in enumerate((2.35, 2.31, 1.95)):

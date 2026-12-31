@@ -219,6 +219,7 @@ class GraphEvaluator:
                 versions.cell_version,
                 self.inputs.wants_source_csr(atomic),
                 atom_types.reshape(-1),
+                reads_positions=self.inputs.reads_positions,
             )
         if pairs is None:
             self._release_graph()
@@ -274,7 +275,7 @@ class GraphEvaluator:
                     nframes, fparam, aparam, spins, session=session
                 ),
                 charge_spin=charge_spin,
-                positions=pairs.positions,
+                positions=pairs.frame_positions,
                 cells=cells,
             )
         return result
