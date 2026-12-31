@@ -393,7 +393,7 @@ def _frozen_route_kernels(directory: str) -> dict[str, Any]:
         archive = os.path.join(directory, f"{name}.pt2")
         # Inspect the very program compiled for deployment.
         with patch.object(
-            package, "compile_programs", wraps=package.compile_programs
+            package, "compile_lower_package", wraps=package.compile_lower_package
         ) as compile_calls:
             deserialize_to_file(
                 archive,
@@ -403,7 +403,7 @@ def _frozen_route_kernels(directory: str) -> dict[str, Any]:
                 with_comm=False,
             )
         compile_calls.assert_called_once()
-        lower = compile_calls.call_args.args[2]
+        program = compile_calls.call_args.args[0]
         # The table is the ``fitting_routes`` argument of the schema; a call
         # that leaves it to its default of no table records none.
         schema = torch.ops.deepmd.dpa4c_canonical_compress_energy_force.default._schema
@@ -414,7 +414,7 @@ def _frozen_route_kernels(directory: str) -> dict[str, Any]:
             node.args[position]
             if len(node.args) > position
             else node.kwargs.get("fitting_routes")
-            for node in lower.program.graph_module.graph.nodes
+            for node in program.graph_module.graph.nodes
             if "dpa4c_canonical_compress_energy_force" in str(node.target)
         ]
         runner = aoti_load_package(archive)

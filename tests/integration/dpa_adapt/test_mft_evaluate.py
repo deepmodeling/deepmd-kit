@@ -97,7 +97,7 @@ def test_joint_training_and_evaluation(
                 tuner.freeze(rejected_dir / f"property{suffix}")
         assert not rejected_dir.exists()
         path = tuner.freeze()
-        assert path == str((tmp_path / "frozen_model.pte").absolute())
+        assert path == str((tmp_path / "frozen_model.pt2").absolute())
         with DeepEval(path) as frozen:
             np.testing.assert_allclose(
                 frozen.eval(coords, cells, [0, 1], fparam=fparam)[0], expected
@@ -113,7 +113,7 @@ def test_joint_training_and_evaluation(
         with pytest.raises(RuntimeError, match="only supported"):
             tuner.predict(systems_npy)
         path = tuner.freeze(tmp_path / "downstream.001")
-        assert path == str((tmp_path / "downstream.001.pte").absolute())
+        assert path == str((tmp_path / "downstream.001.pt2").absolute())
         with DeepEval(path) as frozen:
             np.testing.assert_allclose(frozen.eval(coords, cells, [0, 1])[0], expected)
 

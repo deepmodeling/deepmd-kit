@@ -92,13 +92,12 @@ def test_freeze_preserves_dpa1_neighborhood(
     wrapper = ModelState(model, model_params=config)
     torch.save({"model": wrapper.state_dict()}, checkpoint)
     output = str(tmp_path / "model.001.pte")
-    destination = output.removesuffix(".pte") if checkpoint_bounded else output
     args = [
         "freeze",
         "-c",
         str(checkpoint),
         "-o",
-        destination,
+        output,
         "--lower-kind",
         lower_kind,
     ]

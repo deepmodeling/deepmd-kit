@@ -5,6 +5,7 @@ Verifies the full pipeline:
     model.serialize() → deserialize_to_file(.pte) → DeepPot(.pte) → eval()
 """
 
+import json
 import os
 import sys
 import tempfile
@@ -15,6 +16,9 @@ from dataclasses import (
 )
 from pathlib import (
     Path,
+)
+from typing import (
+    Any,
 )
 from unittest import (
     mock,
@@ -453,6 +457,21 @@ def test_metadata_only_pt2(
     )
 
 
+def test_pt2_output_order(compiled_sea: Path, tmp_path: Path) -> None:
+    """A program cannot bind a reordered list of physical outputs."""
+    path = tmp_path / "reordered.pt2"
+    with zipfile.ZipFile(compiled_sea) as source, zipfile.ZipFile(path, "w") as target:
+        for entry in source.infolist():
+            data = source.read(entry)
+            if entry.filename == "model/extra/metadata.json":
+                metadata = json.loads(data)
+                metadata["output_keys"].reverse()
+                data = json.dumps(metadata).encode()
+            target.writestr(entry, data)
+    with pytest.raises(ValueError, match="output_keys"):
+        DeepPot(path)
+
+
 def test_pt2_vs_pte_consistency(
     compiled_sea: Path, sea: EnergyArchive, tmp_path: Path
 ) -> None:
@@ -461,9 +480,9 @@ def test_pt2_vs_pte_consistency(
     os.link(compiled_sea, path)
     load = loader.load_package
 
-    def unpublish(package: str, device: torch.device) -> object:
+    def unpublish(*args: Any, **kwargs: Any) -> object:
         path.unlink()
-        return load(package, device)
+        return load(*args, **kwargs)
 
     with (
         mock.patch.object(loader, "load_package", unpublish),

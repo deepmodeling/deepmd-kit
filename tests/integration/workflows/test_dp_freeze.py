@@ -69,14 +69,15 @@ def test_freeze_bounded(
     bounded_checkpoint: Path, bounded_pte: Path, tmp_path: Path
 ) -> None:
     """Default and explicit graph exports preserve the checkpoint's selection."""
-    compiled = str(tmp_path / "model.pt2")
+    prefix = str(tmp_path / "model.001")
+    compiled = prefix + ".pt2"
     main(
         [
             "freeze",
             "-c",
             str(bounded_checkpoint),
             "-o",
-            compiled,
+            prefix,
             "--lower-kind",
             "graph",
         ]

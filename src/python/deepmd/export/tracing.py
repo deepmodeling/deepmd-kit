@@ -222,7 +222,7 @@ def trace_lower(
 
     if prepared.charge_state is not None:
         metadata["charge_state_constants"] = prepared.charge_state.constants(program)
-    if host and not snapshot.aoti:
+    if host and not snapshot.package:
         metadata["host_inputs"] = sorted(host)
     if snapshot.target_device.type != "cpu":
         program = place_program(program, snapshot.target_device, host)

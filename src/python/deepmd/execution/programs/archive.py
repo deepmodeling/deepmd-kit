@@ -17,8 +17,8 @@ from collections.abc import (
     Mapping,
 )
 from contextlib import (
+    ExitStack,
     contextmanager,
-    nullcontext,
 )
 from dataclasses import (
     dataclass,
@@ -34,6 +34,8 @@ from typing import (
     Any,
 )
 
+import numpy as np
+
 from deepmd.dpmodel.neighbor.graph import (
     PME_MESH,
 )
@@ -42,9 +44,12 @@ from deepmd.dpmodel.output_def import (
     ModelOutputDef,
     OutputVariableDef,
 )
+from deepmd.dpmodel.precision import (
+    VALID_PRECISION,
+)
 from deepmd.dpmodel.serialization import (
     CANONICAL_LOWER_KIND,
-    model_to_array_records,
+    array_to_record,
     read_saved_min_nbor_dist,
     record_to_array,
     traverse_model_dict,
@@ -58,11 +63,11 @@ if TYPE_CHECKING:
     from contextlib import (
         AbstractContextManager,
     )
+    from typing import (
+        BinaryIO,
+    )
 
     import torch
-    from torch._inductor.package import (
-        AOTICompiledModel,
-    )
 
 LOWER_INPUT_KINDS = frozenset({"graph", CANONICAL_LOWER_KIND})
 COMPACT_INDEX_LAYOUT = {
@@ -96,12 +101,21 @@ def archive_extra_files(data: dict, metadata: dict) -> tuple[dict[str, str], lis
     # when the archive stores tables solely for conversion.
     if data.get("auxiliary_tables"):
         metadata = {**metadata, "auxiliary_tables": True}
+
+    # The JSON encoder accepts some NumPy scalars as Python numbers, losing
+    # their dtype. Preserve those leaves explicitly. Expanding each array
+    # only on demand limits the lifetime of Python lists to a single tensor.
+    def scalar_record(value: Any) -> Any:
+        return array_to_record(value) if isinstance(value, np.generic) else value
+
     keys = model_citation_keys(snapshot["model"])
     files = {
         "metadata.json": json.dumps({**metadata, "citation_keys": keys}),
         "model_def_script.json": json.dumps(data.get("model_def_script") or {}),
         "model.json": json.dumps(
-            model_to_array_records(snapshot), separators=(",", ":")
+            traverse_model_dict(snapshot, scalar_record),
+            default=array_to_record,
+            separators=(",", ":"),
         ),
     }
     return files, keys
@@ -113,11 +127,24 @@ def write_pt2_entries(
     programs: Mapping[str, Path],
 ) -> None:
     """Append text records and nested binary programs to the staged archive."""
-    with zipfile.ZipFile(package, "a") as archive:
+    # Keep executable entries directly accessible. Compress JSON in bounded
+    # blocks to avoid a second full-size byte string for the portable weights.
+    block = 1 << 20
+    with zipfile.ZipFile(
+        package, "a", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+    ) as archive:
         for name, data in extra_files.items():
-            archive.writestr(PT2_EXTRA_PREFIX + name, data)
+            with archive.open(
+                PT2_EXTRA_PREFIX + name,
+                "w",
+                force_zip64=len(data) >= zipfile.ZIP64_LIMIT,
+            ) as stream:
+                for start in range(0, len(data), block):
+                    stream.write(data[start : start + block].encode())
         for name, program in programs.items():
-            archive.write(program, PT2_BINARY_PREFIX + name)
+            archive.write(
+                program, PT2_BINARY_PREFIX + name, compress_type=zipfile.ZIP_STORED
+            )
 
 
 @dataclass(frozen=True)
@@ -125,10 +152,11 @@ class ArchiveRecords:
     """Deployment metadata, encoded portable weights and optional nested programs."""
 
     metadata: dict[str, Any]
-    model_json: str | bytes
+    model_json: str | bytes | ArchiveMember
     model_def_script: dict[str, Any] | None
-    checkpoint: bytes | None = None
-    charge_state: bytes | None = None
+    package: PackageFile | None = None
+    checkpoint: ArchiveMember | None = None
+    charge_state: ArchiveMember | None = None
 
     def model_record(self, *, deployment: bool = False) -> dict[str, Any]:
         """Restore portable weights with the program's declared interface.
@@ -191,12 +219,15 @@ def pme_mesh_spacing(
 
 
 def decode_model_record(
-    model_json: str | bytes,
+    model_json: str | bytes | ArchiveMember,
     metadata: Mapping[str, Any] | None = None,
     *,
     deployment: bool = False,
 ) -> dict[str, Any]:
     """Decode portable weights with the deployment program's interface."""
+    if isinstance(model_json, ArchiveMember):
+        with model_json.open() as stream:
+            model_json = stream.read()
     record = traverse_model_dict(json.loads(model_json), record_to_array)
     if metadata is not None:
         # The executable defines the neighborhood and feature interface.
@@ -319,27 +350,135 @@ def _descriptor_path(fd: int) -> str | None:
         return None
 
 
-@contextmanager
-def package_file(source: str | bytes) -> Iterator[str]:
-    """Keep one archive generation available through all AOTInductor opens.
+class PackageFile:
+    """Pin a published package for primary execution and deferred member reads.
 
-    Linux can reopen a descriptor independently of its published name.
-    Otherwise, stream a private copy with bounded memory. The write handle
-    must close before the native loader can reopen the package on Windows.
+    Independent opens give each thread and forked process a separate cursor.
+    A descriptor path remains valid after atomic replacement on Linux. Other
+    platforms use a private copy whose lifetime includes deferred loads.
     """
-    if isinstance(source, str) and sys.platform == "linux":
-        with open(source, "rb") as stream:
+
+    def __init__(self, source: str) -> None:
+        self._files = ExitStack()
+        stream = self._files.enter_context(open(source, "rb"))
+        if sys.platform == "linux":
             descriptor = _descriptor_path(stream.fileno())
             if descriptor is not None:
-                yield descriptor
+                self.path = descriptor
                 return
-    with tempfile.TemporaryDirectory() as directory:
-        package = Path(directory) / "model.pt2"
-        if isinstance(source, bytes):
-            package.write_bytes(source)
-        else:
-            shutil.copyfile(source, package)
-        yield str(package)
+        # A forked child may close its inherited session independently.
+        # Only the process that owns the copy removes the backing file.
+        owner = os.getpid()
+
+        def remove_copy(path: str) -> None:
+            if os.getpid() == owner:
+                Path(path).unlink(missing_ok=True)
+
+        with tempfile.NamedTemporaryFile(suffix=".pt2", delete=False) as copy_file:
+            self.path = copy_file.name
+            self._files.callback(remove_copy, self.path)
+            shutil.copyfileobj(stream, copy_file, length=1 << 20)
+        stream.close()
+
+    def __del__(self) -> None:
+        self._files.close()
+
+
+@dataclass(frozen=True)
+class ArchiveMember:
+    """One deferred record of a specific package generation."""
+
+    package: PackageFile
+    name: str
+
+    @contextmanager
+    def open(self) -> Iterator[BinaryIO]:
+        """Keep the package available while the member stream is open."""
+        with (
+            zipfile.ZipFile(self.package.path) as archive,
+            archive.open(self.name) as stream,
+        ):
+            yield stream
+
+
+def _check_programs(metadata: Mapping[str, Any], label: str) -> None:
+    """Validate tensor order, output arity and device before binding a program."""
+    primary = metadata.get("program_layout")
+    device = primary.get("device") if isinstance(primary, dict) else None
+    if device not in ("cpu", "cuda"):
+        raise ValueError(
+            f"Expected a CPU or CUDA deployment target for {label!r}, "
+            f"got {device!r}. Re-freeze the model with the current DeePMD-kit."
+        )
+    keys = metadata.get("output_keys")
+    if (
+        not isinstance(keys, list)
+        or not keys
+        or not all(isinstance(key, str) and key for key in keys)
+        or len(set(keys)) != len(keys)
+    ):
+        raise ValueError(f"Invalid .pt2 output_keys in {label!r}.")
+    edge_dtype = metadata.get("graph_edge_dtype")
+    if not isinstance(edge_dtype, str) or edge_dtype not in VALID_PRECISION - {
+        "default"
+    }:
+        raise ValueError(f"Invalid graph_edge_dtype in {label!r}.")
+    compact = metadata["lower_input_kind"] == CANONICAL_LOWER_KIND
+    graph = (
+        ("atype", "int64"),
+        ("n_node", "int64"),
+        ("n_local", "int64"),
+        ("source", "uint8") if compact else ("edge_index", "int64"),
+        ("edge_vec", edge_dtype),
+    )
+
+    def check(name: str, required: tuple[tuple[str, str], ...], count: int) -> None:
+        layout = metadata.get(name)
+        if not isinstance(layout, dict) or layout.get("device") != device:
+            raise ValueError(f"Expected {name}.device={device!r} in {label!r}.")
+        fields = layout.get("inputs")
+        if (
+            not isinstance(fields, list)
+            or len(fields) < len(required)
+            or (name == "charge_state_layout" and len(fields) != 1)
+            or not all(
+                isinstance(x, dict) and isinstance(x.get("name"), str) for x in fields
+            )
+        ):
+            raise ValueError(f"Invalid {name}.inputs in {label!r}.")
+        for slot, (key, dtype) in zip(fields, required, strict=False):
+            tensor = slot.get("tensor")
+            if (
+                slot["name"] != key
+                or not isinstance(tensor, dict)
+                or tensor.get("dtype") != dtype
+                or tensor.get("device") != device
+            ):
+                raise ValueError(
+                    f"Invalid {name}.inputs in {label!r}: expected {key} "
+                    f"with dtype {dtype} on {device}."
+                )
+        outputs = layout.get("outputs")
+        if not isinstance(outputs, list) or len(outputs) != count:
+            raise ValueError(f"Expected {count} {name}.outputs in {label!r}.")
+
+    check("program_layout", graph, len(keys))
+    if metadata.get("canonical_checkpoint"):
+        check("checkpoint_layout", graph, len(keys))
+    if "charge_state_constants" in metadata:
+        if not metadata.get("default_chg_spin"):
+            raise ValueError(
+                f"Invalid .pt2 file '{label}': a charge-state fold "
+                "requires default_chg_spin to define the charge-state width"
+            )
+        constants = metadata["charge_state_constants"]
+        if (
+            not isinstance(constants, list)
+            or not constants
+            or not all(isinstance(name, str) for name in constants)
+        ):
+            raise ValueError(f"Invalid charge_state_constants in {label!r}.")
+        check("charge_state_layout", (("charge_spin", "float32"),), len(constants))
 
 
 def read_archive(
@@ -347,89 +486,69 @@ def read_archive(
     *,
     for_inference: bool = False,
     metadata_only: Callable[[dict[str, Any]], bool] | None = None,
-    label: str | None = None,
 ) -> ArchiveRecords:
     """Read the requested deployment records without deserializing a program.
 
-    Prediction accepts packages without weights and reads any declared
-    auxiliary programs. For inspection, the metadata_only predicate can
-    finish the read when the stored model definition answers the request.
-    Conversion and training require portable weights. A private snapshot
-    retains the original path as the diagnostic label.
+    Prediction binds the portable weights and nested programs to the same
+    generation as the executable. The records are read only when requested.
+    Inspection can stop at the model definition. Conversion and training
+    require the portable weights.
     """
-    label = label or model_file
-    suffix = Path(label).suffix
+    suffix = Path(model_file).suffix
     if suffix not in (".pt2", ".pte"):
-        raise ValueError(f"Expected a .pt2 or .pte archive, got {label!r}.")
-    with zipfile.ZipFile(model_file) as archive:
+        raise ValueError(f"Expected a .pt2 or .pte archive, got {model_file!r}.")
+    package = PackageFile(model_file) if for_inference and suffix == ".pt2" else None
+    with zipfile.ZipFile(
+        package.path if package is not None else model_file
+    ) as archive:
         names = set(archive.namelist())
         prefix = (
-            _pte_extra_prefix(names, label) if suffix == ".pte" else PT2_EXTRA_PREFIX
+            _pte_extra_prefix(names, model_file)
+            if suffix == ".pte"
+            else PT2_EXTRA_PREFIX
         )
 
         def read(entry: str, *, required: bool = True) -> bytes:
             data = archive.read(entry) if entry in names else b""
             if required and not data:
-                raise ValueError(f"Invalid {suffix} file '{label}': missing '{entry}'")
+                raise ValueError(
+                    f"Invalid {suffix} file '{model_file}': missing '{entry}'"
+                )
             return data
 
-        metadata = _deployment_metadata(read(prefix + "metadata.json"), label)
+        metadata = _deployment_metadata(read(prefix + "metadata.json"), model_file)
         raw_script = read(prefix + "model_def_script.json", required=False)
-        script = _model_script(raw_script, label)
+        script = _model_script(raw_script, model_file)
         if metadata_only is not None and metadata_only(script or {}):
             return ArchiveRecords(metadata, b"", script)
         if for_inference:
-            _check_program_inputs(metadata, label)
-        model = read(prefix + "model.json", required=not for_inference)
-        checkpoint = None
-        charge_state = None
-        if for_inference and metadata.get("canonical_checkpoint"):
-            checkpoint = read(PT2_BINARY_PREFIX + CHECKPOINT_PROGRAM)
-        if for_inference and "charge_state_constants" in metadata:
-            # The lower consumes folded tables, so the default condition
-            # defines the input width of the separate rebuild program.
-            if not metadata.get("default_chg_spin"):
-                raise ValueError(
-                    f"Invalid .pt2 file '{label}': a charge-state fold "
-                    "requires default_chg_spin to define the charge-state width"
-                )
-            charge_state = read(PT2_BINARY_PREFIX + CHARGE_STATE_PROGRAM)
+            _check_program_inputs(metadata, model_file)
+        model_name = prefix + "model.json"
+        if package is None:
+            return ArchiveRecords(
+                metadata, read(model_name, required=not for_inference), script
+            )
+        _check_programs(metadata, model_file)
+
+        def member(name: str, *, required: bool = True) -> ArchiveMember | None:
+            if name in names and archive.getinfo(name).file_size:
+                return ArchiveMember(package, name)
+            if required:
+                raise ValueError(f"Invalid .pt2 file '{model_file}': missing '{name}'")
+            return None
+
         return ArchiveRecords(
             metadata,
-            model,
+            member(model_name, required=False) or b"",
             script,
-            checkpoint,
-            charge_state,
+            package=package,
+            checkpoint=member(PT2_BINARY_PREFIX + CHECKPOINT_PROGRAM)
+            if metadata.get("canonical_checkpoint")
+            else None,
+            charge_state=member(PT2_BINARY_PREFIX + CHARGE_STATE_PROGRAM)
+            if "charge_state_constants" in metadata
+            else None,
         )
-
-
-def load_package(source: str | bytes, device: torch.device) -> AOTICompiledModel:
-    """Bind the AOTInductor program in a pinned archive or a nested package."""
-    from torch.export.pt2_archive import (
-        PT2ArchiveReader,
-        constants,
-    )
-    from torch.export.pt2_archive._package import (
-        _load_aoti,
-    )
-
-    from deepmd.execution.kernels.dispatch import (
-        cuda_device,
-    )
-
-    package = package_file(source) if isinstance(source, bytes) else nullcontext(source)
-    with package as path, cuda_device(device):
-        # PT2ArchiveReader checks the format. The program loader checks the
-        # execution device without decoding the portable weights a second time.
-        with open(path, "rb") as stream, PT2ArchiveReader(stream) as archive:
-            version = archive.read_string(constants.ARCHIVE_VERSION_PATH)
-            if version != constants.ARCHIVE_VERSION_VALUE:
-                raise ValueError(
-                    f"Expected PT2 archive version {constants.ARCHIVE_VERSION_VALUE}, "
-                    f"got {version}"
-                )
-        index = device.index if device.index is not None else -1
-        return _load_aoti(path, "model", True, 1, index)
 
 
 def load_pte(model_file: str) -> tuple[torch.export.ExportedProgram, ArchiveRecords]:

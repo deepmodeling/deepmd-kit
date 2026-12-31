@@ -8,7 +8,9 @@ license: LGPL-3.0-or-later
 
 Keep the training checkpoint (`.pt`) for future exports, training and
 feature extraction. You can test it directly. For deployment, choose the
-target machine and output suffix before freezing.
+target machine before freezing. The default output is `frozen_model.pt2`.
+A bare or numbered output prefix selects `.pt2`. Use an explicit `.pte`
+suffix for an exported PyTorch program.
 
 | Output | Use                                                   | Requirements                                                            |
 | ------ | ----------------------------------------------------- | ----------------------------------------------------------------------- |
@@ -60,9 +62,8 @@ with your filenames and the intended `DEVICE`.
   the intended task, elements and electronic state before freezing.
   See `dp skills read deepmd-finetune references/dpa4.md`.
 - Keep `--lower-kind auto` to preserve the neighborhood and let the
-  exporter choose the layout. Without a suffix, bounded neighborhoods
-  produce `.pte` and full neighborhoods produce `.pt2`. Explicit
-  `graph` keeps the neighborhood and requests the standard layout.
+  exporter choose the layout. Explicit `graph` keeps the neighborhood
+  and requests the standard layout.
   The `nlist` option imposes neighbor limits where supported and can
   change predictions. DPA4, DPA4.5 and DPA4C require full neighborhoods.
 - Keep the defaults for multi-rank MPI. Use `--single-rank` only for a

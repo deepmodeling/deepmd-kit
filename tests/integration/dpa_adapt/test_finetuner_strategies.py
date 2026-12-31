@@ -198,7 +198,7 @@ def test_frozen_contact_geometry(
             expected_prop = fitted.eval(coords, None, [0, 1, 1])[0]
     np.testing.assert_allclose(after, before, rtol=1e-10, atol=1e-12)
     if canonical:
-        frozen_path = tuner.freeze(tmp_path / "dpa4c_head")
+        frozen_path = tuner.freeze(tmp_path / "dpa4c_head.pte")
         assert frozen_path == str((tmp_path / "dpa4c_head.pte").absolute())
         with DeepEval(frozen_path) as frozen:
             np.testing.assert_allclose(

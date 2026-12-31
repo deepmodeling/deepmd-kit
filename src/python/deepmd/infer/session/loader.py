@@ -12,6 +12,9 @@ from copy import (
 from dataclasses import (
     dataclass,
 )
+from functools import (
+    partial,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -35,10 +38,12 @@ from deepmd.execution.kernels.dispatch import (
     backend_device,
     kernel_target,
 )
-from deepmd.execution.programs.archive import (
+from deepmd.execution.programs.aoti import (
     load_package,
+)
+from deepmd.execution.programs.archive import (
+    ArchiveMember,
     load_pte,
-    package_file,
     place_program,
     read_archive,
 )
@@ -84,7 +89,7 @@ class ModelBinding:
     output_def: ModelOutputDef
     script: dict[str, Any]
     params: dict[str, Any]
-    model_json: str | bytes = b""
+    model_json: str | bytes | ArchiveMember = b""
     charge_state_fold: ChargeStateFold | None = None
 
 
@@ -164,14 +169,9 @@ def load_model(
 
 
 def _package_device(
-    path: str, target: str | None, device: torch.device | None
+    path: str, target: str, device: torch.device | None
 ) -> torch.device:
     """Keep the portable feature weights on the compiled program's device."""
-    if target not in ("cpu", "cuda"):
-        raise ValueError(
-            f"Expected a CPU or CUDA deployment target for {path!r}, "
-            f"got {target!r}. Re-freeze the model with the current DeePMD-kit."
-        )
     if device is None:
         device = torch.device("cpu") if target == "cpu" else backend_device()
     if device.type != target:
@@ -201,26 +201,36 @@ def _load_archive(path: str, device: torch.device | None) -> ModelBinding:
             )
         runner = program.module()
     else:
-        with package_file(path) as snapshot:
-            records = read_archive(snapshot, for_inference=True, label=path)
-            target = records.metadata.get("program_layout", {}).get("device")
-            device = _package_device(path, target, device)
-            if device.type == "cuda":
-                register_archive_kernels()
-            package = load_package(snapshot, device)
-        if records.charge_state is not None:
-            fold = ChargeStateFold(
-                records.metadata,
-                package,
-                load_package(records.charge_state, device),
-                device,
-            )
-        runner = BoxedGraph(
-            package,
-            device,
-            tuple(records.metadata["output_keys"]),
-            records.checkpoint,
+        records = read_archive(path, for_inference=True)
+        assert records.package is not None
+        device = _package_device(
+            path, records.metadata["program_layout"]["device"], device
         )
+        if device.type == "cuda":
+            register_archive_kernels()
+        keys = tuple(records.metadata["output_keys"])
+
+        package = load_package(
+            records.package.path, device, records.metadata["program_layout"], keys
+        )
+        if records.charge_state is not None:
+            rebuild = load_package(
+                records.charge_state,
+                device,
+                records.metadata["charge_state_layout"],
+                None,
+            )
+            fold = ChargeStateFold(records.metadata, package, rebuild, device)
+        checkpoint = None
+        if records.checkpoint is not None:
+            checkpoint = partial(
+                load_package,
+                records.checkpoint,
+                device,
+                records.metadata["checkpoint_layout"],
+                keys,
+            )
+        runner = BoxedGraph(package, device, keys, checkpoint)
 
     script = records.model_def_script or {}
     return ModelBinding(

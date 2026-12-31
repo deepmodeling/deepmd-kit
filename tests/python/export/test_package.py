@@ -89,7 +89,6 @@ def test_communication_artifact_is_optional(
             archive.writestr("model/data.pkl", b"")
 
     monkeypatch.setattr(snapshot, "prepare_model", prepare_with_profile)
-    monkeypatch.setattr(tracing, "trace_lower", trace)
     monkeypatch.setattr(package, "trace_lower", trace)
     output = tmp_path / "model.pt2"
     original = b"existing model"

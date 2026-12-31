@@ -75,9 +75,9 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "-o",
         "--output",
         default="frozen_model",
-        help="Write a compiled .pt2 package or an exported .pte program. "
-        "Without a suffix, full neighborhoods use .pt2 and bounded neighborhoods "
-        "use .pte. The prefix defaults to %(default)s.",
+        help="Write a compiled package (default %(default)s.pt2). "
+        "Bare and numbered prefixes select .pt2. "
+        "Use an explicit .pte suffix for a Python-only PyTorch export.",
     )
     task_option(freeze, help="Task name or alias, required for multi-task checkpoints.")
     freeze.add_argument(

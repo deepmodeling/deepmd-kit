@@ -105,7 +105,11 @@ def compile_lower_package(
 
 def compiler_options(model: PreparedModel) -> dict[str, Any]:
     """Return model-specific compiler options shared by all packaged programs."""
-    options: dict[str, Any] = {}
+    from deepmd.execution.programs.compat import (
+        configure_inductor,
+    )
+
+    options = configure_inductor(aoti=True)
     profile = model.cuda_profile
     if profile is not None:
         # Slot indices depend on the number of centers in each frame. Tune

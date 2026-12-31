@@ -6,16 +6,12 @@ from pathlib import (
     Path,
 )
 
-from deepmd.dpmodel.model.base_model import (
-    model_uses_bounded_neighbors,
-)
 from deepmd.execution.bindings.records import (
     serialize_model,
 )
 from deepmd.export import (
-    check_export_path,
+    resolve_export_path,
     serialization,
-    with_default_suffix,
 )
 from deepmd.files import (
     check_output_paths,
@@ -60,8 +56,8 @@ def export_checkpoint(
     model
         Training checkpoint or directory containing ``model.ckpt.pt``.
     output
-        Destination path. Without an explicit suffix, bounded neighborhoods
-        select ``.pte`` and full neighborhoods select ``.pt2``.
+        Destination path. Bare and numbered prefixes select ``.pt2``.
+        Specify ``.pte`` for a Python-only PyTorch export.
     head
         Task to freeze. Required for a multi-task checkpoint.
     lower_kind
@@ -74,11 +70,9 @@ def export_checkpoint(
         Tabulate the loaded model before exporting its inference program.
     """
     checkpoint = _resolve_checkpoint(model)
-    module, params = serialization.restore_export_head(checkpoint, head)
-    bounded = lower_kind == "nlist" or model_uses_bounded_neighbors(module)
-    output = with_default_suffix(output, ".pte" if bounded else ".pt2")
-    check_export_path(output)
+    output = resolve_export_path(output)
     check_output_paths([output, *log_destinations(1)], [checkpoint])
+    module, params = serialization.restore_export_head(checkpoint, head)
 
     if compress:
         from deepmd.export.compress import (

@@ -513,7 +513,8 @@ def test_compact_canonical_freeze(
     assert "canonical_slab" not in metadata
     checkpoint = tmp_path / "checkpoint.pt2"
     assert records.checkpoint
-    checkpoint.write_bytes(records.checkpoint)
+    with records.checkpoint.open() as stream:
+        checkpoint.write_bytes(stream.read())
     profile = metadata["canonical_checkpoint"]
     for schedule in ("standard", "checkpoint"):
         assert profile[f"{schedule}_bytes_per_node"] > 0

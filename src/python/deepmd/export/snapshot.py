@@ -211,7 +211,7 @@ class ExportSnapshot:
     lower_kind: str
     target_device: torch.device
     route: CanonicalRoute | None
-    aoti: bool
+    package: bool
     levels: dict[str, str]
     descriptors: tuple[str, ...]
     dpa4: bool
@@ -227,13 +227,6 @@ class ExportSnapshot:
             yield
 
 
-def _export_model(record: dict) -> torch.nn.Module:
-    """Fold case columns before checking fitting layouts or packing any weights."""
-    model = deserialize_export_model(record)
-    _fold_case_embeddings(model)
-    return model.eval()
-
-
 def resolve_export(
     model_file: str,
     data: dict,
@@ -242,7 +235,7 @@ def resolve_export(
     device: torch.device | None = None,
 ) -> ExportSnapshot:
     """Preserve the source neighborhood and select the target graph layout."""
-    aoti = model_file.endswith(".pt2")
+    package = model_file.endswith(".pt2")
     automatic = lower_kind in (None, "auto")
     if lower_kind == "nlist":
         # The CLI accepts an explicit request for selection-limited physics.
@@ -269,26 +262,31 @@ def resolve_export(
     )
 
     bounded = bounded_neighbors(data)
-    levels = kernel_levels(dpa4=dpa4, aoti=aoti, bounded=bool(bounded), device=target)
+    levels = kernel_levels(
+        dpa4=dpa4, aoti=package, bounded=bool(bounded), device=target
+    )
     with _kernel_levels(levels, target):
-        model = _export_model(data)
+        model = deserialize_export_model(data).eval()
     if bounded is None and model_uses_bounded_neighbors(model):
         # An unmarked portable record resolves its neighborhood at construction.
         # Rebind its operators only if the target policy differs.
-        selected = kernel_levels(dpa4=dpa4, aoti=aoti, bounded=True, device=target)
+        selected = kernel_levels(dpa4=dpa4, aoti=package, bounded=True, device=target)
         if levels != selected:
             levels = selected
             with _kernel_levels(levels, target):
-                model = _export_model(data)
+                model = deserialize_export_model(data).eval()
 
     with _kernel_levels(levels, target):
+        # Case columns change the fitting width used to select the evaluator.
+        _reject_unmerged_experts(model)
+        _fold_case_embeddings(model)
         route = resolve_canonical_lower(model, device=target)
         if route.status is CanonicalStatus.REJECTED:
             raise ValueError(route.reason)
         if automatic:
             lower_kind = (
                 CANONICAL_LOWER_KIND
-                if aoti and route.status is CanonicalStatus.SELECTED
+                if package and route.status is CanonicalStatus.SELECTED
                 else "graph"
             )
         if lower_kind != CANONICAL_LOWER_KIND and not model_exports_graph_lower(model):
@@ -321,7 +319,7 @@ def resolve_export(
         lower_kind,
         target,
         route if lower_kind == CANONICAL_LOWER_KIND else None,
-        aoti,
+        package,
         levels,
         descriptors,
         dpa4,
@@ -357,7 +355,8 @@ def compressed_export_unsupported_reason(
     target = backend_device(device)
     if _case_fittings(model):
         with _kernel_levels({}, target):
-            model = _export_model(serialize_model(model, None))
+            model = deserialize_export_model(serialize_model(model, None)).eval()
+            _fold_case_embeddings(model)
     route = resolve_canonical_lower(model, device=target, as_compressed=True)
     return route.reason if route.status is CanonicalStatus.REJECTED else None
 
@@ -385,7 +384,6 @@ def prepare_model(
     )
 
     model, route = snapshot.model, snapshot.route
-    _reject_unmerged_experts(model)
     # The mesh evaluation of a periodic frame follows its cell, independently
     # of the reciprocal summation selected for training.
     enable_mesh_evaluation(model)
@@ -397,7 +395,7 @@ def prepare_model(
 
     target = snapshot.target_device
     profile = None
-    if is_nvidia(target) and (snapshot.aoti or route is not None):
+    if is_nvidia(target) and (snapshot.package or route is not None):
         profile = prepare_cuda_freeze(model)
     set_dpa4_export_device(model, target)
     if route is not None:
@@ -417,20 +415,27 @@ def prepare_model(
     units = []
     graph_kernels = route is None or route.engine is None
     canonical = graph_kernels and profile is not None and route is not None
-    if canonical or (graph_kernels and snapshot.dpa4):
-        for module in model.modules():
+    for module in model.modules():
+        # Activation retention for a live prediction is independent of the
+        # checkpointed program selected by the deployment workspace budget.
+        if hasattr(module, "set_activation_checkpointing"):
+            if canonical:
+                units.append(module)
+            else:
+                module.set_activation_checkpointing(False)
+        if canonical or (graph_kernels and snapshot.dpa4):
             prepare = getattr(module, "prepare_export_weights", None)
             if prepare is not None:
                 prepare(target, canonical=canonical)
-            if canonical and hasattr(module, "set_activation_checkpointing"):
-                units.append(module)
 
     metadata = program_metadata(
         model,
         canonical_route=route,
-        with_comm=with_comm and snapshot.aoti,
+        with_comm=with_comm and snapshot.package,
         device=target,
     )
-    metadata["do_atomic_virial"] = do_atomic_virial
-    fold = ChargeStateRebuild.for_model(snapshot, metadata) if snapshot.aoti else None
+    metadata["do_atomic_virial"] = do_atomic_virial or not metadata["bounded_neighbors"]
+    fold = (
+        ChargeStateRebuild.for_model(snapshot, metadata) if snapshot.package else None
+    )
     return PreparedModel(snapshot, metadata, profile, tuple(units), fold)

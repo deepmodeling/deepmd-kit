@@ -26,7 +26,7 @@ from deepmd.execution.programs.archive import (
     write_pt2_entries,
 )
 from deepmd.export import (
-    check_export_path,
+    resolve_export_path,
 )
 from deepmd.pretrained import (
     resolve_model_path,
@@ -84,7 +84,7 @@ def deserialize_to_file(
     Parameters
     ----------
     model_file : str
-        The model file to be saved (.pte or .pt2).
+        The model file to be saved (.pt2 by default or an explicit .pte).
     data : dict
         A portable record with weights in ``model``. Include ``model_def_script``
         to retain the selected training configuration for fine-tuning.
@@ -106,26 +106,18 @@ def deserialize_to_file(
     list[str]
         Ordered method citation keys embedded in the exported artifact.
     """
-    check_export_path(model_file)
+    model_file = resolve_export_path(model_file)
     if "model_dict" in data["model"]:
         raise ValueError(
             "Export requires a single model. Use freeze --task to select a branch."
         )
 
-    import torch
-
-    from deepmd.dpmodel.model.base_model import (
-        model_uses_bounded_neighbors,
-    )
     from deepmd.export.package import (
-        compile_programs,
+        generate_programs,
     )
     from deepmd.export.snapshot import (
         prepare_model,
         resolve_export,
-    )
-    from deepmd.export.tracing import (
-        trace_lower,
     )
 
     snapshot = resolve_export(model_file, data, lower_kind)
@@ -135,23 +127,14 @@ def deserialize_to_file(
         ", ".join(snapshot.descriptors) or "none",
         snapshot.lower_kind,
     )
-    with snapshot.kernel_policy():
-        prepared = prepare_model(
-            snapshot,
-            do_atomic_virial=do_atomic_virial
-            or not model_uses_bounded_neighbors(snapshot.model),
-            with_comm=with_comm,
-        )
-        lower = trace_lower(prepared)
-        # PyTorch derives its ZIP root from the staged filename. The primary
-        # program and all supplemental entries must share the same root.
-        with staged_model_path(model_file, filename="model.pt2") as path:
-            programs = (
-                compile_programs(Path(path), prepared, lower) if snapshot.aoti else {}
+    # PyTorch derives the common root of the program and records from the
+    # staged filename. Encoding and publication do not use compiler state.
+    with staged_model_path(model_file, filename="model.pt2") as path:
+        with snapshot.kernel_policy():
+            prepared = prepare_model(
+                snapshot, do_atomic_virial=do_atomic_virial, with_comm=with_comm
             )
-            records, keys = archive_extra_files(data, lower.metadata)
-            if snapshot.aoti:
-                write_pt2_entries(path, records, programs)
-            else:
-                torch.export.save(lower.program, path, extra_files=records)
+            metadata, programs = generate_programs(Path(path), prepared)
+        records, keys = archive_extra_files(data, metadata)
+        write_pt2_entries(path, records, programs)
     return keys

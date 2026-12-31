@@ -107,8 +107,8 @@ def _freeze_graph(config: dict, output: Path) -> torch.nn.Module:
     return model
 
 
-@pytest.mark.parametrize(("sel", "output"), [([1, 1], "model"), ([1, 0], "model.pte")])
-def test_ranked_graph_pte(tmp_path: Path, sel: list[int], output: str) -> None:
+@pytest.mark.parametrize("sel", [[1, 1], [1, 0]])
+def test_ranked_graph_pte(tmp_path: Path, sel: list[int]) -> None:
     """Freeze bounded graphs to .pte and preserve selection even with zero quotas."""
     config = {
         "type_map": ["O", "H"],
@@ -123,9 +123,9 @@ def test_ranked_graph_pte(tmp_path: Path, sel: list[int], output: str) -> None:
         },
         "fitting_net": {"neuron": [8, 8], "seed": 1},
     }
-    path = tmp_path / output
+    path = tmp_path / "model.pte"
     model = _freeze_graph(config, path)
-    dp = DeepPot(str(path.with_suffix(".pte")), auto_batch_size=False)
+    dp = DeepPot(str(path), auto_batch_size=False)
     assert dp.metadata["lower_input_kind"] == "graph"
     assert dp.metadata["bounded_neighbors"]
     assert dp.metadata["graph_selection_limit"] == sum(sel)

@@ -20,7 +20,7 @@ from deepmd.dpmodel.serialization import (
     save_dp_model,
 )
 from deepmd.export import (
-    check_export_path,
+    resolve_export_path,
     with_default_suffix,
 )
 from deepmd.files import (
@@ -48,13 +48,17 @@ log = logging.getLogger(__name__)
 
 def can_auto_compress(model: BaseModel) -> bool:
     """Select stat-free compression only when both snapshot and export are supported."""
+    from deepmd.execution.programs.contract import (
+        ModelParts,
+    )
+
     if model.compression_needs_min_nbor_dist():
         return False
-    parts = model.atomic_model.fused_decomposition()
-    if parts is None or parts[0] is None:
+    parts = ModelParts.resolve(model.atomic_model)
+    if parts is None:
         return False
     # A descriptor without a statistics pass need not implement compression.
-    descriptor = parts[0].descriptor
+    descriptor = parts.learned.descriptor
     check = getattr(descriptor, "auto_compression_ineligibility_reason", None)
     if check is None or getattr(descriptor, "compress", False):
         return False
@@ -237,7 +241,7 @@ def compress_model(
     )
 
     # === Step 1. Resolve the domain required by the compression tables. ===
-    check_export_path(output)
+    output = resolve_export_path(output)
     _check_tabulation(output, training_script, stride)
     source_features = model_supports_embedding(model)
     if lower_kind == "nlist":

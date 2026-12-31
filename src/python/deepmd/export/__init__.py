@@ -12,7 +12,9 @@ def with_default_suffix(output: str, default: str) -> str:
     return output + default if not suffix or suffix[1:].isdecimal() else output
 
 
-def check_export_path(output: str) -> None:
-    """Require a deployment format before modifying the model for export."""
-    if not output.endswith((".pt2", ".pte")):
-        raise ValueError(f"Expected a .pt2 or .pte output path, got {output!r}.")
+def resolve_export_path(output: str) -> str:
+    """Select a compiled package unless an exported program is requested."""
+    path = with_default_suffix(output, ".pt2")
+    if not path.endswith((".pt2", ".pte")):
+        raise ValueError(f"Expected a .pte or .pt2 output path, got {output!r}.")
+    return path

@@ -9,7 +9,7 @@ Use `dp freeze` to export one task from a training checkpoint. Keep the original
 | `.pt2` | Compiled inference in Python, [C and C++](../inference/cxx.md), [Node.js](../inference/nodejs.md) or [LAMMPS](../third-party/lammps-command.md) | A C++ compiler at export time and a compatible runtime on the target device |
 | `.pte` | An exported PyTorch program for Python inference                                                                                                | Python with the corresponding PyTorch and DeePMD-kit operators              |
 
-Specify the suffix explicitly. With a bare output prefix, the default is `.pte` for a bounded neighborhood and `.pt2` for a full neighborhood. Export a compiled package on the intended device type. When changing the deployment environment, check [model compatibility](../troubleshooting/model-compatibility.md) and rebuild the package from the checkpoint as needed.
+`dp freeze` writes `frozen_model.pt2` by default. It appends `.pt2` to a bare or numbered prefix such as `water.001`. Use the explicit `.pte` suffix to export a PyTorch program for Python. Compile a `.pt2` package on the intended device type. When changing the deployment environment, check [model compatibility](../troubleshooting/model-compatibility.md) and rebuild the package from the checkpoint as needed.
 
 For [multi-block DPA4C compression](../model/representations/dpa4c.md#check-whether-the-model-can-be-compressed) on NVIDIA GPUs, use `.pt2` and keep `--lower-kind auto`. An explicit `--lower-kind graph` prevents selection of the required compact layout.
 

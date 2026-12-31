@@ -379,8 +379,8 @@ class DPAFineTuner:
         ----------
         output_path : str or path-like, optional
             Path to the scikit-learn bundle (default ``frozen_model.pth``) or
-            exported DeePMD model (default ``frozen_model.pte``; bare and
-            numbered prefixes also default to ``.pte``).
+            compiled DeePMD package (default ``frozen_model.pt2``). Use
+            ``.pte`` for a Python-only PyTorch export.
 
         Returns
         -------
@@ -397,16 +397,14 @@ class DPAFineTuner:
             )
 
         from deepmd.export import (
-            with_default_suffix,
+            resolve_export_path,
         )
         from deepmd.export.checkpoint import (
             export_checkpoint,
         )
 
         target = os.fspath(output_path) if output_path else "frozen_model"
-        path = Path(with_default_suffix(target, ".pte")).absolute()
-        if path.suffix not in {".pte", ".pt2"}:
-            raise ValueError("Use a .pte or .pt2 output path for a DeePMD model.")
+        path = Path(resolve_export_path(target)).absolute()
         path.parent.mkdir(parents=True, exist_ok=True)
         export_checkpoint(
             self._trained_task.checkpoint,

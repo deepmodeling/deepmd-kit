@@ -55,14 +55,19 @@ def _canonical_workspace(path: Path, lower: TracedLower) -> tuple[int, int]:
     """
     import math
 
-    from torch._inductor import (
-        aoti_load_package,
+    from deepmd.execution.programs.aoti import (
+        load_package,
     )
 
-    runner = aoti_load_package(str(path), run_single_threaded=True)
     inputs = lower.program.example_inputs[0]
     values = dict(zip(lower.input_names, inputs, strict=True))
     device = values["atype"].device
+    runner = load_package(
+        str(path),
+        device,
+        lower.metadata["program_layout"],
+        tuple(lower.metadata["output_keys"]),
+    )
     source = values["source"]
     sparse = values.copy()
     for key in ("source", "edge_vec"):
@@ -172,16 +177,24 @@ def _compile_checkpoint(
     return path
 
 
-def compile_programs(
-    destination: Path, prepared: PreparedModel, lower: TracedLower
-) -> dict[str, Path]:
-    """Compile into the staging directory and return the nested program files."""
+def generate_programs(
+    destination: Path, prepared: PreparedModel
+) -> tuple[dict[str, Any], dict[str, Path]]:
+    """Write the selected program and return its layout and staged companions.
+
+    A native operator can be part of a larger tensor computation. The generated
+    program also owns any remaining readout, halo and output transformations.
+    """
+    snapshot = prepared.snapshot
+    lower = trace_lower(prepared)
+    if not snapshot.package:
+        torch.export.save(lower.program, destination)
+        return lower.metadata, {}
+
     from deepmd.execution.programs.compat import (
         aoti_graph_layout_guards,
-        configure_inductor,
     )
 
-    snapshot = prepared.snapshot
     metadata, profile = lower.metadata, prepared.cuda_profile
     if profile is not None:
         # The descriptor profile precedes program-specific compiler choices.
@@ -191,8 +204,7 @@ def compile_programs(
         )
         metadata["autotune_gemm"] = profile.autotune_gemm
 
-    options = configure_inductor(aoti=True)
-    options.update(compiler_options(prepared))
+    options = compiler_options(prepared)
     primary = lower_options(prepared, options)
     log.debug("Primary AOTInductor options: %s", primary)
     log.info(
@@ -230,4 +242,4 @@ def compile_programs(
         path = destination.with_name(CHARGE_STATE_PROGRAM)
         compile_lower_package(state, str(path), options, device=device)
         programs[CHARGE_STATE_PROGRAM] = path
-    return programs
+    return metadata, programs

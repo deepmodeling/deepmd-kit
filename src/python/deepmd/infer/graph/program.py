@@ -31,9 +31,6 @@ from deepmd.execution.kernels.dispatch import (
     cuda_device,
     kernel_target,
 )
-from deepmd.execution.programs.archive import (
-    load_package,
-)
 from deepmd.execution.programs.contract import (
     CanonicalInputs,
     CanonicalRoute,
@@ -168,7 +165,7 @@ class BoxedGraph:
         package: AOTICompiledModel,
         device: torch.device,
         output_keys: tuple[str, ...],
-        checkpoint: bytes | None = None,
+        checkpoint: Callable[[], AOTICompiledModel] | None = None,
     ) -> None:
         self._checkpoint = checkpoint
         self.device = device
@@ -194,7 +191,7 @@ class BoxedGraph:
         """Load the lower-memory program on the first frame that needs it."""
         if self._checkpoint is None:
             raise RuntimeError("The graph has no checkpointed program")
-        runner = load_package(self._checkpoint, self.device)
+        runner = self._checkpoint()
         self._checkpoint = None
         return BoxedGraph(runner, self.device, self.output_keys)
 
