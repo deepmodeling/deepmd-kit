@@ -568,6 +568,9 @@ class _ContractLongRange(BaseLongRange):
     def required_topologies(self) -> tuple[str, ...]:
         return self._topologies
 
+    def requires_invariant(self) -> bool:
+        return False
+
     def requires_l1(self) -> bool:
         return self._l1
 
@@ -607,6 +610,38 @@ class _ContractLongRange(BaseLongRange):
 
     def serialize(self) -> dict:
         return {"type": "contract_probe"}
+
+
+def test_vector_only_readout() -> None:
+    """The pair response needs no scalar features or scalar cotangents."""
+    from deepmd.execution.programs.long_range import (
+        prepare_long_range,
+    )
+
+    model = _model("les")
+    learned = model.atomic_model
+    learned.long_range = _ContractLongRange(l1=True)
+    coord = _tensor(np.array([[[0.0, 0.0, 0.0], [1.35, 0.1, 0.2]]]))
+    atype = _tensor(np.array([[0, 1]]), torch.int64)
+    graph, types, _ = build_batch_graph(model, "dense", coord, atype, None, None)
+    topology = learned.build_topologies(coord[0], graph.n_node, None, atype=types)
+    batch = prepare_long_range(
+        learned, graph, types, types >= 0, None, None, None, topology
+    )
+    vectors = _tensor(np.array([[0.1, 0.3, 0.5], [0.7, 0.5, 0.4]])).requires_grad_()
+    result = batch.evaluate(vectors.new_zeros((2, 4)), vectors.unsqueeze(-1))
+    r = (coord[0, 1] - coord[0, 0]).requires_grad_()
+    p, q = vectors.unbind()
+    energy = torch.exp(-0.1 * r.dot(r)) * (p.dot(q) + 0.3 * p.dot(r) * q.dot(r))
+    g, grad = torch.autograd.grad(energy, (r, vectors), create_graph=True)
+    assert result.invariant is None
+    torch.testing.assert_close(result.l1, grad.unsqueeze(-1))
+    torch.testing.assert_close(result.force, torch.stack((g, -g)))
+    torch.testing.assert_close(result.virial, -torch.outer(g, r).reshape(1, 9))
+    torch.testing.assert_close(
+        torch.autograd.grad(result.force.square().sum(), vectors),
+        torch.autograd.grad(2 * g.square().sum(), vectors),
+    )
 
 
 def test_long_range_public_support_and_contracts(

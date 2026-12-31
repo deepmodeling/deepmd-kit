@@ -197,13 +197,13 @@ def test_fused_operator_matches_composition(
     """
     shape = FUSED_LAYOUTS[layout]
     monkeypatch.setenv("DP_NODE_TILE", str(tile))
-    model = _perturbed_model(
-        _fused_config(kernel, periodic, width=shape["width"], charge=shape["charge"])
+    config = _fused_config(
+        kernel, periodic, width=shape["width"], charge=shape["charge"]
     )
     if periodic:
-        model.atomic_model.long_range.use_mesh_evaluation()
+        config["long_range"]["k_grid_mode"] = "ragged"
+    model = _perturbed_model(config)
     model.atomic_model.enable_compression(0.5)
-    assert resolve_canonical_lower(model).readout is ReadoutMode.FUSED
     frames = shape["frames"]
     rng = np.random.default_rng(3)
     box = np.array([[[12.0, 0.0, 0.0], [0.8, 11.0, 0.0], [-0.5, 0.6, 13.0]]] * frames)
@@ -220,6 +220,11 @@ def test_fused_operator_matches_composition(
     _check_fitting_layout(model, atype_t.shape[0], tile, layout)
 
     inputs = (model, graph, atype_t, coord_t, box_t)
+    if periodic:
+        with pytest.raises(ValueError, match="Explicit reciprocal sums"):
+            _evaluate(*inputs)
+        model.atomic_model.long_range.use_mesh_evaluation()
+    assert resolve_canonical_lower(model).readout is ReadoutMode.FUSED
     for do_atomic_virial in (True, False):
         fused = _evaluate(*inputs, do_atomic_virial)
         with monkeypatch.context() as patch:

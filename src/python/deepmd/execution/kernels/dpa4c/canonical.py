@@ -270,7 +270,11 @@ def check_canonical(
     # The compact periodic readout uses PME. An explicit reciprocal sum
     # switches to a mesh only when the model is frozen.
     if live and K_GRID in atomic.required_topologies():
-        return CanonicalRoute(status=CanonicalStatus.FALLBACK)
+        return CanonicalRoute(
+            status=CanonicalStatus.FALLBACK,
+            reason="Explicit reciprocal sums require the ordinary graph. "
+            "Use a PME model for compact evaluation.",
+        )
     if (reason := atomic.compression_feature_error()) is not None:
         return CanonicalRoute(
             status=CanonicalStatus.REJECTED,
@@ -282,7 +286,9 @@ def check_canonical(
     )
     if isinstance(layout, CanonicalRoute):
         return layout
-    if required:
+    # Live evaluation can use the original network at its bound charge
+    # state. A deployment must be able to rebuild and consume the tables.
+    if required and not live:
         if descriptor.has_message_passing():
             feature = "multiple message-passing blocks (`n_blocks` > 1)"
         else:

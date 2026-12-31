@@ -129,7 +129,7 @@ class CanonicalEnergy(EnergyOutput):
             Public energy-model outputs on the flat node axis.
         """
         return self._evaluate_canonical_graph(
-            resolve_canonical_lower(self),
+            resolve_canonical_lower(self, device=edge_vec.device, live=True),
             atype,
             n_node=n_node,
             n_local=n_local,
@@ -181,7 +181,8 @@ class CanonicalEnergy(EnergyOutput):
             raise ValueError(route.reason)
         if route.status is not CanonicalStatus.SELECTED:
             raise ValueError(
-                "This model is not eligible for compact canonical deployment."
+                route.reason
+                or "This model is not eligible for a compact canonical graph."
             )
         graph = CanonicalGraph(**graph_inputs)
         validate_canonical_graph_shapes(graph, atype.shape[0])

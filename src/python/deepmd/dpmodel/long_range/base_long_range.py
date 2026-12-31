@@ -53,6 +53,10 @@ class BaseLongRange(NativeOP, PluginVariant, PluginRegistry, registry="long rang
         """The build parameters of the topologies, by name; none by default."""
         return {}
 
+    def requires_invariant(self) -> bool:
+        """Whether the interaction energy depends on the scalar node features."""
+        return True
+
     def requires_l1(self) -> bool:
         """Whether the interaction reads Cartesian features of shape (N, 3, C)."""
         return False

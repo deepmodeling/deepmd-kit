@@ -145,10 +145,11 @@ def load_model(
 
         model = model.to(target).eval()
         candidate = resolve_canonical_lower(model, device=target, live=True)
+        if candidate.status is CanonicalStatus.REJECTED:
+            raise ValueError(candidate.reason)
         route = (
             candidate
-            if candidate.status is CanonicalStatus.SELECTED
-            and candidate.engine.live_enabled()
+            if candidate.engine is not None and candidate.engine.live_enabled()
             else None
         )
         metadata = (

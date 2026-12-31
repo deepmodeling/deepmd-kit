@@ -104,7 +104,10 @@ def _evaluate(
     active, leaves = active_topology_leaves(
         tuple(topologies.values()), compute_virial=virial
     )
-    features = (invariant,) if l1 is None else (invariant, l1)
+    scalar = module.requires_invariant()
+    features = (invariant,) if scalar else ()
+    if l1 is not None:
+        features += (l1,)
     gradients = torch.autograd.grad(
         energy.sum(), (*features, *leaves), create_graph=True
     )
@@ -117,8 +120,8 @@ def _evaluate(
     )
     return _Result(
         energy,
-        gradients[0],
-        gradients[1] if l1 is not None else None,
+        gradients[0] if scalar else None,
+        gradients[len(features) - 1] if l1 is not None else None,
         direct if force else None,
         stress.reshape(-1, 9) if stress is not None else None,
     )

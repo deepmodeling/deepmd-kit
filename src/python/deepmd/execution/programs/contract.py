@@ -337,8 +337,8 @@ def resolve_canonical_lower(
     as_compressed : bool, default: False
         Evaluate eligibility for the post-compression state of the model.
     live : bool, default: False
-        Select only engines that can run the current weights directly, without
-        changing the neighborhood, folding parameters or tracing the model.
+        Preserve the live model's geometry and reciprocal-space method. A
+        compact input can still supply the ordinary graph implementation.
 
     Returns
     -------
@@ -404,9 +404,8 @@ def resolve_canonical_lower(
         )
 
     if (
-        not live
-        and can_evaluate
-        and model_exports_graph_lower(model)
+        can_evaluate
+        and (live or model_exports_graph_lower(model))
         and is_nvidia(target)
         and bool(atomic.supports_canonical_graph())
         and model.get_dim_fparam() == 0
