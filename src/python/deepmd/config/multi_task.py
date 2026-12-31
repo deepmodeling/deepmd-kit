@@ -10,6 +10,7 @@ from copy import (
 )
 from typing import (
     Any,
+    NamedTuple,
 )
 
 # References to a component in ``shared_dict`` bind its parameters across
@@ -23,6 +24,76 @@ def split_shared_reference(reference: str) -> tuple[str, str | None]:
     """Split a shared name and its optional level before resolving the component."""
     name, separator, level = reference.partition(":")
     return name, level if separator else None
+
+
+class SharedReference(NamedTuple):
+    """A task's use of a shared field or one member of a hybrid descriptor."""
+
+    task: str
+    field: str
+    index: int | None
+    level: int
+
+    def recorded_value(self, tasks: dict[str, Any]) -> Any:
+        """Read the corresponding component of an expanded task record."""
+        value = tasks.get(self.task, {}).get(self.field)
+        if self.index is None:
+            return value
+        children = value.get("list", ()) if isinstance(value, dict) else ()
+        if self.index >= len(children):
+            raise ValueError(
+                f"Task {self.task!r} has no recorded hybrid descriptor at "
+                f"index {self.index}."
+            )
+        return children[self.index]
+
+    def link(self) -> dict[str, Any]:
+        """Encode the component location and sharing level for the model state."""
+        kind = self.field
+        if self.index is not None:
+            kind += f"_hybrid_{self.index}"
+        return {"model_key": self.task, "shared_type": kind, "shared_level": self.level}
+
+
+def shared_references(
+    branches: dict[str, Any],
+) -> dict[str, list[SharedReference]]:
+    """Group direct and hybrid references by declaration, in input order."""
+    groups: dict[str, list[SharedReference]] = {}
+
+    def add(task: str, field: str, reference: str, index: int | None = None) -> None:
+        name, level = split_shared_reference(reference)
+        group = groups.setdefault(name, [])
+        if group and group[0].field != field:
+            raise ValueError(
+                f"Shared entry {name!r} cannot supply both {group[0].field} and {field}."
+            )
+        sharing_level = 0
+        if level is not None and field in SHARED_COMPONENTS:
+            try:
+                sharing_level = int(level)
+            except ValueError as error:
+                raise ValueError(
+                    f"Task {task!r} has an invalid sharing level in "
+                    f"{field}={reference!r}. Use name or name:integer."
+                ) from error
+        group.append(SharedReference(task, field, index, sharing_level))
+
+    for task, branch in branches.items():
+        if not isinstance(branch, dict):
+            continue
+        for field, value in branch.items():
+            if field in SHARED_ENTRIES and isinstance(value, str):
+                add(task, field, value)
+            elif (
+                field == "descriptor"
+                and isinstance(value, dict)
+                and value.get("type") == "hybrid"
+            ):
+                for index, item in enumerate(value["list"]):
+                    if isinstance(item, str):
+                        add(task, field, item, index)
+    return groups
 
 
 def parse_shared_type(name: str) -> tuple[str, int | None]:
@@ -76,58 +147,43 @@ def preprocess_shared_params(
         If a reference is missing, a sharing level is invalid or tasks do
         not define the same type map in the same order.
     """
+    from deepmd.config.model import (
+        fitting_type_of,
+    )
+
     cascade_top_level_defaults(model_config)
     branches = model_config["model_dict"]
     shared_dict = model_config.get("shared_dict", {})
     shared_links: dict[str, Any] = {}
 
-    def resolve(reference: str, task: str, field: str, suffix: str = "") -> Any:
-        name, level = split_shared_reference(reference)
+    for name, references in shared_references(branches).items():
+        field = references[0].field
         if name not in shared_dict:
             raise ValueError(
-                f"Task {task!r} references {field} {name!r} missing from shared_dict."
+                f"Task {references[0].task!r} references {field} {name!r} "
+                "missing from shared_dict."
             )
-        if field in SHARED_COMPONENTS:
-            try:
-                sharing_level = 0 if level is None else int(level)
-            except ValueError as error:
+        for ref in references:
+            branch = branches[ref.task]
+            value = deepcopy(shared_dict[name])
+            if ref.index is None:
+                branch[field] = value
+            else:
+                branch[field]["list"][ref.index] = value
+        if field not in SHARED_COMPONENTS:
+            continue
+        if field == "fitting_net":
+            types = {fitting_type_of(branches[ref.task]) for ref in references}
+            if len(types) > 1:
                 raise ValueError(
-                    f"Task {task!r} has an invalid sharing level in "
-                    f"{field}={reference!r}. Use name or name:integer."
-                ) from error
-            group = shared_links.setdefault(name, {"links": []})
-            group["links"].append(
-                {
-                    "model_key": task,
-                    "shared_type": field + suffix,
-                    "shared_level": sharing_level,
-                }
-            )
-        return deepcopy(shared_dict[name])
+                    f"Tasks infer different fitting types {sorted(types)} for {name!r}. "
+                    "Specify the fitting type in shared_dict."
+                )
 
-    for task, branch in branches.items():
-        for field, value in branch.items():
-            if field not in SHARED_ENTRIES:
-                continue
-            if isinstance(value, str):
-                branch[field] = resolve(value, task, field)
-            elif isinstance(value, dict) and value.get("type") == "hybrid":
-                value["list"] = [
-                    resolve(item, task, field, f"_hybrid_{index}")
-                    if isinstance(item, str)
-                    else item
-                    for index, item in enumerate(value["list"])
-                ]
-
-    # Spin models provide more general type embeddings and precede other
-    # branches when selecting the base for parameter sharing.
-    for group in shared_links.values():
-        group["links"].sort(
-            key=lambda link: (
-                "spin" not in branches[link["model_key"]],
-                link["shared_level"],
-            )
-        )
+        # Spin models provide more general type embeddings and precede other
+        # branches when selecting the base for parameter sharing.
+        references.sort(key=lambda ref: ("spin" not in branches[ref.task], ref.level))
+        shared_links[name] = {"links": [ref.link() for ref in references]}
     type_maps = [params.get("type_map") for params in branches.values()]
     if (
         not type_maps

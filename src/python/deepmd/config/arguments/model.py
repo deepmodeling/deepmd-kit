@@ -191,13 +191,20 @@ def _term_fields() -> list[Argument]:
     ]
 
 
-def _stat_protection() -> Argument:
+def _stat_protection(*, default: float | None = None) -> Argument:
+    # A missing component value inherits the task setting. An explicit value
+    # can equal the global default even when the task uses another floor.
     return Argument(
         "data_stat_protect",
         float,
         optional=True,
-        default=learned_model_defaults()["data_stat_protect"],
-        doc="Lower bound on the standard deviations used to normalize fitting inputs.",
+        doc=(
+            "Lower bound on the standard deviations used to normalize fitting inputs. "
+            "A learned term in a linear model inherits the model setting by default. "
+            "For an analytical bridge, the two levels must agree if both specify "
+            "non-default values."
+        ),
+        **({} if default is None else {"default": default}),
     )
 
 
@@ -213,7 +220,7 @@ def _model_fields() -> list[Argument]:
             default=defaults["data_stat_nbatch"],
             doc="Maximum batches sampled per system for model statistics.",
         ),
-        _stat_protection(),
+        _stat_protection(default=defaults["data_stat_protect"]),
         Argument(
             "use_srtab",
             str,

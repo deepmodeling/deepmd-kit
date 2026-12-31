@@ -317,6 +317,8 @@ class ModelFactory:
         child = self._prepare_learned(
             child, composition_pairs=composition_pairs_for_child(parent, child)
         )
+        if "data_stat_protect" in parent:
+            child.setdefault("data_stat_protect", parent["data_stat_protect"])
         if not owns_vacuum_reference(child):
             child["preset_out_bias"] = project_preset_out_bias(
                 parent.get("preset_out_bias"), parent["type_map"], child["type_map"]

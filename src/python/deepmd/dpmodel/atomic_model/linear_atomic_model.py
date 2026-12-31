@@ -162,7 +162,9 @@ def _remap_input_samples(sampler: StatSampler, type_ids: list[int]) -> StatSampl
 class LinearEnergyAtomicModel(BaseAtomicModel):
     r"""Combine per-atom energies from mixed-type models.
 
-    For atom :math:`i`, the atomic energy is :math:`E_i=\sum_k w_k E_{ik}`.
+    For atom :math:`i`, the atomic energy is :math:`E_i=b_{t_i}+\sum_k w_k E_{ik}`.
+    A child's exclusions apply only to its own term. The parent mask determines
+    which atoms can contribute after the composition adds its output bias.
 
     Parameters
     ----------
@@ -976,26 +978,6 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             (m.get_default_fparam() for m in self.models if m.get_dim_fparam() > 0),
             continuous=True,
         )
-
-    def contributing_types(self) -> set[int] | None:
-        """Map contributing child types to the external element order."""
-        selected: set[int] = set()
-        for model in self.models:
-            active = model.contributing_types()
-            if active is None:
-                # Every component covers the entire parent type map.
-                if not self.atom_exclude_types:
-                    return None
-                selected = set(range(self.get_ntypes()))
-                break
-            ids = self._child_type_indices(model.get_type_map())
-            selected.update(i for i, child_id in enumerate(ids) if child_id in active)
-        return selected.difference(self.atom_exclude_types)
-
-    def get_sel_type(self) -> list[int]:
-        """Preserve the all-types shorthand of unrestricted components."""
-        selected = self.contributing_types()
-        return [] if selected is None else sorted(selected)
 
 
 @BaseAtomicModel.register("zbl")

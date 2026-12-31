@@ -298,29 +298,18 @@ def test_multi_task_preset_passes_shared_param_preprocessing(
     """The expansion runs before multi-task preprocessing and argument check."""
     model = {
         "preset": f"{family}-nano-v20260911",
-        "shared_dict": {
-            "type_map": ["O", "H"],
-            "descriptor": {"type": family, "rcut": 6.0},
-        },
+        "descriptor": "embedding",
+        "shared_dict": {"embedding": {"type": family, "rcut": 6.0}},
         "model_dict": {
-            "water_1": {
-                "type_map": "type_map",
-                "descriptor": "descriptor",
-                "fitting_net": {"seed": 1},
-            },
-            "water_2": {
-                "type_map": "type_map",
-                "descriptor": "descriptor",
-                "fitting_net": {"seed": 2},
-            },
+            "water_1": {"fitting_net": {"seed": 1}},
+            "water_2": {"fitting_net": {"seed": 2}},
         },
     }
-    if not shared_type_map:
-        del model["shared_dict"]["type_map"]
-        for branch in model["model_dict"].values():
-            del branch["type_map"]
+    if shared_type_map:
+        model["type_map"] = "elements"
+        model["shared_dict"]["elements"] = ["O", "H"]
     processed, shared_links = preprocess_shared_params(expand_model_preset(model))
-    assert set(shared_links) == {"descriptor"}
+    assert set(shared_links) == {"embedding"}
     nano = get_model_preset(model["preset"])
     for branch in processed["model_dict"].values():
         assert branch.get("type", "standard") == nano.get("type", "standard")
@@ -455,6 +444,62 @@ def test_shared_dict_entries_take_the_top_level_preset_as_base() -> None:
         },
     }
     assert expand_model_preset(branch_only)["shared_dict"] == branch_only["shared_dict"]
+
+
+def test_shared_descriptor_has_one_definition_inside_and_outside_hybrids() -> None:
+    name = "dpa4c-nano-v20261111"
+    descriptor = get_model_preset(name)["descriptor"]
+    hybrid = {"type": "hybrid", "list": [descriptor, "emb:0"]}
+    model = {
+        "preset": name,
+        "type_map": ["O", "H"],
+        "shared_dict": {"emb": {"type": "dpa4c", "seed": 7}},
+        "model_dict": {"a": {"descriptor": hybrid}, "b": {"descriptor": hybrid}},
+    }
+    original, _ = preprocess_shared_params(expand_model_preset(model))
+    task = original["model_dict"]["a"]
+    assert task["descriptor"]["list"][1] == {**descriptor, "seed": 7}
+    model["model_dict"]["c"] = {"descriptor": "emb"}
+    expanded, links = preprocess_shared_params(expand_model_preset(model))
+    assert expanded["model_dict"]["a"] == task
+    assert [link["shared_type"] for link in links["emb"]["links"]] == [
+        "descriptor_hybrid_1",
+        "descriptor_hybrid_1",
+        "descriptor",
+    ]
+
+    # Without a saved declaration, every occurrence identifies the same
+    # shared component even if the task stores it at a different position.
+    del expanded["shared_dict"]
+    restored = expand_model_preset(model, recorded=expanded)
+    assert restored["shared_dict"] == original["shared_dict"]
+    expanded["model_dict"]["c"]["descriptor"]["rcut"] = 4.0
+    with pytest.raises(ValueError, match=r"different defaults.*emb"):
+        expand_model_preset(model, recorded=expanded)
+    model["shared_dict"]["emb"]["rcut"] = descriptor["rcut"]
+    assert expand_model_preset(model, recorded=expanded) == restored
+
+
+def test_shared_fitting_requires_an_unambiguous_default() -> None:
+    name = "dpa4-nano-v20260911"
+    model = {
+        "type_map": ["O", "H"],
+        "descriptor": "backbone",
+        "shared_dict": {
+            "backbone": get_model_preset(name)["descriptor"],
+            "readout": {"seed": 7},
+        },
+        "model_dict": {
+            "a": {"preset": name, "fitting_net": "readout"},
+            "b": {"preset": "dpa4c-nano-v20261111", "fitting_net": "readout"},
+        },
+    }
+    with pytest.raises(ValueError, match="Specify the fitting type"):
+        preprocess_shared_params(expand_model_preset(model))
+    model["shared_dict"]["readout"]["type"] = "dpa4_ener"
+    processed, _ = preprocess_shared_params(expand_model_preset(model))
+    for task in processed["model_dict"].values():
+        assert normalize_model(task)["fitting_net"]["type"] == "dpa4_ener"
 
 
 def test_multi_task_shared_settings_match_inline_entries() -> None:

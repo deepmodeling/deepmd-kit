@@ -92,6 +92,23 @@ def _preset_pattern(names: list[str]) -> str:
     return "^(?:" + "|".join(alternatives) + r")(?![\s\S])"
 
 
+def _allow_reference(field: dict[str, Any]) -> dict[str, Any]:
+    """A shared component may be supplied inline or by name."""
+    return {"anyOf": [field, {"type": "string"}]}
+
+
+def _shared_hybrid_schema(model: dict[str, Any]) -> None:
+    """Allow named children only in a task's own hybrid descriptor."""
+    for variant in model["allOf"]:
+        fields = variant.get("then", {}).get("properties", {})
+        descriptor = fields.get("descriptor", {})
+        for clause in descriptor.get("allOf", ()):
+            cases = clause.get("if", {}).get("oneOf", ())
+            if any(case["properties"]["type"]["const"] == "hybrid" for case in cases):
+                children = clause["then"]["properties"]["list"]
+                children["items"] = _allow_reference(children["items"])
+
+
 def _with_defaults(
     schema: dict[str, Any],
     defaults: dict[str, Any],
@@ -124,7 +141,7 @@ def _with_defaults(
         else:
             properties[name] = {"$ref": pointer}
         if multi_task and merge_regions and name in SHARED_ENTRIES:
-            properties[name] = {"anyOf": [properties[name], {"type": "string"}]}
+            properties[name] = _allow_reference(properties[name])
     result["properties"] = properties
     result["required"] = [
         name for name in schema.get("required", []) if name not in defaults
@@ -273,6 +290,7 @@ def with_model_presets(
     }
     _linear_model_schema(base)
     if multi_task:
+        _shared_hybrid_schema(base)
         branches = {
             "type": "object",
             "description": model["properties"]["model_dict"].get("description", ""),

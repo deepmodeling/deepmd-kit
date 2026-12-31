@@ -249,6 +249,25 @@ def test_multi_task_branch_preset_and_shared_references(
     assert not validators[True].is_valid(_input(model, multi_task=True))
 
 
+def test_hybrid_references_are_task_local(
+    validators: dict[bool, Draft202012Validator],
+) -> None:
+    local = {"type": "dpa4c", "seed": 1}
+    hybrid = {"type": "hybrid", "list": ["emb:0", local]}
+    model = {
+        "type_map": ["O", "H"],
+        "shared_dict": {"emb": {"type": "dpa4c"}},
+        "model_dict": {"a": {"descriptor": hybrid, "fitting_net": {}}},
+    }
+    _assert_valid(validators[True], _input(model, multi_task=True))
+    model["preset"] = "dpa4c-nano-v20261111"
+    _assert_valid(validators[True], _input(model, multi_task=True))
+    single = {"preset": model["preset"], "descriptor": hybrid}
+    assert not validators[False].is_valid(_input(single))
+    local["seed"] = "invalid"
+    assert not validators[True].is_valid(_input(model, multi_task=True))
+
+
 @pytest.mark.parametrize(
     "descriptor,scheme", [("dpa4", "native:soc"), ("dpa4c", "native:nonsoc")]
 )

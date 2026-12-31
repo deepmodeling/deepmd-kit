@@ -24,7 +24,8 @@ from deepmd.config.model import (
     canonical_fields,
 )
 from deepmd.config.multi_task import (
-    split_shared_reference,
+    SHARED_ENTRIES,
+    shared_references,
 )
 from deepmd.config.preset_data import (
     MODEL_PRESETS,
@@ -39,10 +40,6 @@ __all__ = [
 ]
 
 _PRESET_REGIONS = ("type", "type_map", "descriptor", "fitting_net", *BRIDGING_OPTIONS)
-
-# Preset regions whose explicit string value names an entry of ``shared_dict``
-# in a multi-task configuration rather than a literal option value.
-_SHARED_REF_REGIONS = ("type_map", "descriptor", "fitting_net")
 
 _TYPE_ALIASES = {
     "descriptor": DESCRIPTOR_TYPE_ALIASES,
@@ -98,7 +95,7 @@ def _merge_region(
     region: str, preset_value: Any, explicit: Any, overrides: list[str]
 ) -> Any:
     """Replace lists as a whole and omit shared references from override logs."""
-    if region in ("descriptor", "fitting_net") and isinstance(explicit, dict):
+    if region in _TYPE_ALIASES and isinstance(explicit, dict):
         base = preset_value.get("type")
         selected = explicit.get("type", base)
         if selected != base:
@@ -114,7 +111,7 @@ def _merge_region(
             if key in preset_value and value != preset_value[key]
         )
         return {**preset_value, **explicit}
-    if isinstance(explicit, str) and region in _SHARED_REF_REGIONS:
+    if isinstance(explicit, str) and region in SHARED_ENTRIES:
         return explicit
     if explicit != preset_value:
         overrides.append(region)
@@ -167,33 +164,38 @@ def _expand_shared_dict(
     """Restore shared declarations separately from normalized task settings."""
     saved = recorded.get("shared_dict", {}) if recorded else {}
     tasks = recorded.get("model_dict", {}) if recorded else {}
-    roles = {}
-    for task, branch in branches.items():
-        if not isinstance(branch, dict):
+    expanded = shared_dict.copy()
+    for key, references in shared_references(branches).items():
+        region = references[0].field
+        entry = shared_dict.get(key)
+        if region not in _TYPE_ALIASES or not isinstance(entry, dict):
             continue
-        for region in ("descriptor", "fitting_net"):
-            reference = branch.get(region)
-            if isinstance(reference, str):
-                roles.setdefault(split_shared_reference(reference)[0], (task, region))
-    expanded: dict[str, Any] = {}
-    for key, entry in shared_dict.items():
-        if key in roles and isinstance(entry, dict):
-            task, region = roles[key]
-            # The stored declaration excludes defaults added to each task during
-            # normalization. A checkpoint without that declaration records the
-            # effective component in its expanded task instead.
-            base = saved.get(key, tasks.get(task, default).get(region))
-            if isinstance(base, dict):
-                overrides: list[str] = []
-                entry = _merge_region(region, deepcopy(base), entry, overrides)
-                if overrides:
-                    _log_expansion(
-                        name,
-                        overrides,
-                        f"Shared entry {key!r}",
-                        recorded=bool(recorded),
-                    )
-        expanded[key] = entry
+        # Only a model-wide preset supplies defaults for a shared declaration.
+        # A checkpoint without the declaration has an effective definition in
+        # each task. Explicit fields must resolve any disagreement between them.
+        bases = (
+            [ref.recorded_value(tasks) for ref in references]
+            if recorded and key not in saved
+            else [saved.get(key, default.get(region))]
+        )
+        for index, base in enumerate(bases):
+            overrides: list[str] = []
+            value = (
+                _merge_region(region, deepcopy(base), entry, overrides)
+                if isinstance(base, dict)
+                else entry
+            )
+            if index and value != expanded[key]:
+                raise ValueError(
+                    f"Tasks {references[0].task!r} and {references[index].task!r} "
+                    f"record different defaults for {region} {key!r}. "
+                    "Specify the conflicting fields in shared_dict."
+                )
+            expanded[key] = value
+            if not index and overrides:
+                _log_expansion(
+                    name, overrides, f"Shared entry {key!r}", recorded=bool(recorded)
+                )
     return expanded
 
 

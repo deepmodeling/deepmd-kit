@@ -21,11 +21,8 @@ from deepmd.dpmodel.neighbor.default import (
 from deepmd.dpmodel.serialization import (
     model_constants,
 )
-from deepmd.execution.bindings.atomic_model import (
-    InnerPotentialAtomicModel,
-)
-from deepmd.execution.bindings.atomic_model import (
-    LinearEnergyAtomicModel as PTLinearEnergyAtomicModel,
+from deepmd.dpmodel.stats import (
+    DEFAULT_STAT_PROTECT,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
@@ -53,6 +50,9 @@ from ....cases.models.dpa4 import (
 from ....cases.models.dpa4c import _config as dpa4c_config
 from ....cases.seed import (
     GLOBAL_SEED,
+)
+from ....cases.training.config import (
+    normalize_model,
 )
 from ...export.export_helpers import (
     check_graph_export,
@@ -246,7 +246,7 @@ class TestLinearEnerWeights(unittest.TestCase):
             )
 
     def test_selected_types_and_exclusions(self) -> None:
-        """Map selected types before combining components and masking the parent."""
+        """Only parent exclusions suppress both the child and the output bias."""
         child = (
             get_model({**_child(1), "type_map": ["H", "O"], "atom_exclude_types": [0]})
             .to(self.device)
@@ -259,70 +259,36 @@ class TestLinearEnerWeights(unittest.TestCase):
             .to(self.device)
             .eval()
         )
-        self.assertEqual(model_constants(model)["sel_type"], [0])
-        self.assertEqual(
-            LinearEnergyModel.deserialize(model.serialize()).get_sel_type(), [0]
-        )
         coord, atype, box = periodic_geometry([0, 1, 0, 1], self.device, seed=20)
         box = box.reshape(1, 9)
-        actual = model(coord, atype, box)
         expected = child(coord, 1 - atype, box)
-        for key in ("energy", "atom_energy", "force", "virial"):
-            torch.testing.assert_close(
-                actual[key], expected[key], rtol=1e-10, atol=1e-10
-            )
-        self.assertTrue(torch.all(actual["atom_energy"][atype == 1] == 0.0))
-        self.assertTrue(torch.all(actual["atom_energy"][atype == 0] != 0.0))
-
-        # Only B contributes to this nested term. Neither parent element does.
-        extra = InnerPotentialAtomicModel(
-            type_map=["B", "H", "O"], rcut=3.0, atom_exclude_types=[1, 2]
+        self.assertTrue(torch.all(expected["atom_energy"][atype == 1] == 0.0))
+        self.assertTrue(torch.all(expected["atom_energy"][atype == 0] != 0.0))
+        model.atomic_model.out_bias[0, 1, 0] = 2.0
+        self.assertEqual(model_constants(model)["sel_type"], [])
+        actual = model(coord, atype, box)
+        self.assertTrue(torch.all(actual["mask"] == 1))
+        torch.testing.assert_close(actual["energy"], expected["energy"] + 4.0)
+        bias = 2.0 * atype[..., None].to(actual["atom_energy"])
+        torch.testing.assert_close(
+            actual["atom_energy"], expected["atom_energy"] + bias
         )
-        nested = PTLinearEnergyAtomicModel(models=[extra], type_map=_type_map)
-        combined = LinearEnergyModel(
-            models=[nested, child.atomic_model], type_map=_type_map
-        )
-        self.assertEqual(combined.get_sel_type(), [0])
-
-        all_types = InnerPotentialAtomicModel(type_map=["H", "O"], rcut=3.0)
-        masked = (
-            LinearEnergyModel(
-                models=[all_types, child.atomic_model],
-                type_map=_type_map,
-                weights="sum",
-                atom_exclude_types=[0],
-            )
-            .to(self.device)
-            .eval()
-        )
-        self.assertEqual(masked.get_sel_type(), [1])
-        pair = torch.tensor(
-            [[[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]]],
-            device=self.device,
-            dtype=env.GLOBAL_PT_FLOAT_PRECISION,
-        )
-        out = masked(pair, atype[:, :2])
-        self.assertEqual(out["mask"].tolist(), [[0, 1]])
-        self.assertEqual(out["atom_energy"][0, 0, 0].item(), 0.0)
-        self.assertGreater(out["atom_energy"][0, 1, 0].item(), 0.0)
-        masked.atomic_model.reinit_atom_exclude([])
-        self.assertEqual(masked.get_sel_type(), [])
-
-        # Exchange the excluded element in the child's reversed type order.
-        child.atomic_model.reinit_atom_exclude([1])
-        self.assertEqual(child.get_sel_type(), [0])
+        model.atomic_model.reinit_atom_exclude([0])
         self.assertEqual(model.get_sel_type(), [1])
+        torch.testing.assert_close(model(coord, atype, box)["atom_energy"], bias)
+
+        model.atomic_model.reinit_atom_exclude([1])
+        self.assertEqual(model.get_sel_type(), [0])
         restored = (
             LinearEnergyModel.deserialize(model.serialize()).to(self.device).eval()
         )
-        torch.testing.assert_close(
-            model(coord, atype, box)["atom_energy"],
-            restored(coord, atype, box)["atom_energy"],
-        )
-        restored.change_type_map(["O", "H", "B"])
+        restored.change_type_map(["H", "O", "B"])
         self.assertEqual(restored.get_sel_type(), [1, 2])
-        child.atomic_model.reinit_atom_exclude([])
-        self.assertEqual(combined.get_sel_type(), [0, 1])
+        masked = restored(coord, 1 - atype, box)
+        for key in ("energy", "atom_energy", "force", "virial", "mask"):
+            torch.testing.assert_close(
+                masked[key], expected[key], rtol=1e-10, atol=1e-10
+            )
 
     def test_ranked_child_neighborhoods(self) -> None:
         """Parent and child exclusions act on opposite sides of prefix selection."""
@@ -420,6 +386,27 @@ class TestLinearEnerWeights(unittest.TestCase):
 
 
 class TestLinearEnergyInputs(unittest.TestCase):
+    def test_component_parameter_scales(self) -> None:
+        """Constant inputs distinguish inherited and explicit scale floors."""
+        first = _child(1)
+        first["fitting_net"]["numb_fparam"] = 1
+        second = {**first, "data_stat_protect": DEFAULT_STAT_PROTECT}
+        config = {
+            "type": "linear_ener",
+            "type_map": _type_map,
+            "models": [first, second],
+            "weights": "sum",
+            "data_stat_protect": 0.125,
+        }
+        model = get_model(normalize_model(config)).atomic_model
+        model.compute_fitting_input_stats(
+            [{"fparam": torch.ones(2, 1), "find_fparam": 1.0}]
+        )
+        scales = (0.125, DEFAULT_STAT_PROTECT)
+        for term, scale in zip(model.models, scales, strict=True):
+            actual = term.fitting_net.fparam_inv_std
+            torch.testing.assert_close(actual, torch.full_like(actual, 1 / scale))
+
     def test_rejects_non_energy_fittings(self) -> None:
         """A scalar property named energy does not supply energy derivatives."""
         for fitting in (
