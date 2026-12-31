@@ -79,7 +79,7 @@ def test_lpt_respects_durations_and_collection_order(pytester: pytest.Pytester) 
         _split_items(items * 2, durations, splits=2)
 
 
-def test_partition_reports(tmp_path: Path) -> None:
+def test_partition_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Check the collected union, skipped cases and exit status through pytest."""
     script = REPO_ROOT / "tools/ci/ci_split.py"
     suite = tmp_path / "test_sample.py"
@@ -110,11 +110,23 @@ def test_partition_reports(tmp_path: Path) -> None:
         ).returncode
 
     assert invoke("collect", 2) == 0
+    with monkeypatch.context() as other:
+        other.setenv("CI_WHEEL_ID", "other-wheel")
+        assert invoke("run", 1) == pytest.ExitCode.USAGE_ERROR
+    broken = tmp_path / "test_broken.py"
+    broken.write_text(
+        "import pytest\npytest.skip('unavailable', allow_module_level=True)\n"
+    )
+    assert invoke("run", 1, str(broken)) == pytest.ExitCode.USAGE_ERROR
     assert invoke("run", 1) == 0
     with pytest.raises(ValueError, match="missing"):
         _merge(tmp_path)
     assert invoke("run", 2) == 0
     _merge(tmp_path)
+    with monkeypatch.context() as other:
+        other.setenv("GITHUB_SHA", "other-commit")
+        with pytest.raises(ValueError, match="another commit"):
+            _merge(tmp_path)
     timings = json.loads((tmp_path / "durations.json").read_text())
     assert set(timings) == {
         f"test_sample.py::test_{name}" for name in ("one", "two", "zero")
@@ -137,7 +149,7 @@ def test_partition_reports(tmp_path: Path) -> None:
     assert invoke("collect", 2, "-k", "absent") == pytest.ExitCode.USAGE_ERROR
     with pytest.raises(FileNotFoundError, match=r"plan\.json"):
         _merge(tmp_path)
-    broken = tmp_path / "test_broken.py"
+    assert invoke("collect", 2) == 0
     broken.write_text("raise ImportError('missing dependency')\n")
     assert invoke("collect", 2, str(broken)) == pytest.ExitCode.INTERRUPTED
     with pytest.raises(FileNotFoundError, match=r"plan\.json"):
@@ -151,6 +163,14 @@ def test_partition_reports(tmp_path: Path) -> None:
     suite.write_text("import pytest\ndef test_one(): pytest.skip('no device')\n")
     assert invoke("run", 1) == pytest.ExitCode.USAGE_ERROR
     assert invoke("collect", 1) == 0
-    assert invoke("run", 1) != 0
+    second.unlink()
+    assert invoke("run", 1) == pytest.ExitCode.NO_TESTS_COLLECTED
+    with pytest.raises(ValueError, match="failed with status 5"):
+        _merge(tmp_path)
+    report = json.loads(first.read_text())
+    report["exitstatus"] = pytest.ExitCode.OK
+    first.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="no passes"):
+        _merge(tmp_path)
     suite.write_text("def test_one(): assert False\n")
     assert invoke("run", 1) == pytest.ExitCode.TESTS_FAILED

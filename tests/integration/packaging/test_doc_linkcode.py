@@ -11,6 +11,7 @@ from doc import (
 )
 
 
+@pytest.mark.cpu_ci
 def test_source_links(monkeypatch: pytest.MonkeyPatch) -> None:
     revision = "1f94e04b7f596c309b7efab4e7630ed78e85a1f1"
     monkeypatch.setattr(conf, "_revision", lambda: revision)

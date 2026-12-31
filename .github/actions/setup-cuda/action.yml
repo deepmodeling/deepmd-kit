@@ -19,10 +19,13 @@ runs:
           version=${toolkit/./-}
           packages=("cuda-cudart-dev-$version" "cuda-nvcc-$version" "cuda-cccl-$version")
         else
-          sudo apt-get install -y wget unzip
           os_name="ubuntu$(lsb_release -rs | tr -d '.')"
           toolkit=$(tools/ci/cuda_version.sh)
           packages=("cuda-toolkit-${toolkit/./-}" "cudnn9-cuda-${toolkit%%.*}")
+        fi
+        if ! command -v wget >/dev/null; then
+          sudo apt-get update
+          sudo apt-get install -y wget
         fi
         keyring="$RUNNER_TEMP/cuda-keyring.deb"
         wget -O "$keyring" "https://developer.download.nvidia.com/compute/cuda/repos/${os_name}/x86_64/cuda-keyring_1.1-1_all.deb"

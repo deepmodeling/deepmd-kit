@@ -43,7 +43,6 @@ runs:
           echo "DP_VARIANT=${{ inputs.device }}"
           echo "DEVICE=${{ inputs.device }}"
           echo "OMP_NUM_THREADS=1"
-          echo "NUM_WORKERS=0"
         } >> "$GITHUB_ENV"
         echo "$venv/bin" >> "$GITHUB_PATH"
     - name: Install the host compiler for extension builds and Inductor

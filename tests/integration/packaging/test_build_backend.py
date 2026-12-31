@@ -38,6 +38,8 @@ if TYPE_CHECKING:
         Path,
     )
 
+pytestmark = pytest.mark.cpu_ci
+
 _TORCH_REQUIREMENT = "torch>=2.13,<2.15"
 
 

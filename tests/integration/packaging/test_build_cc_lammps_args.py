@@ -15,10 +15,13 @@ from ...cases.paths import (
     REPO_ROOT,
 )
 
-pytestmark = pytest.mark.skipif(
-    sys.platform not in {"linux", "darwin"} or not shutil.which("cmake"),
-    reason="Requires Linux or macOS and CMake",
-)
+pytestmark = [
+    pytest.mark.cpu_ci,
+    pytest.mark.skipif(
+        sys.platform not in {"linux", "darwin"} or not shutil.which("cmake"),
+        reason="Requires Linux or macOS and CMake",
+    ),
+]
 
 
 def test_source_build_selection(tmp_path: Path) -> None:

@@ -30,6 +30,8 @@ from ...cases.paths import (
     REPO_ROOT,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def test_read_offline(tmp_path: Path) -> None:
     """Reading an installed guide needs neither a runtime nor a home cache."""
@@ -136,7 +138,6 @@ def test_water_example(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert guide.read_text() == "user notes"
 
 
-@pytest.mark.cpu_ci
 def test_water_restart_and_details(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -145,17 +146,23 @@ def test_water_restart_and_details(
         DeepPot,
     )
 
+    # Each CLI invocation owns its logging handlers and random streams.
+    def dp(*args: str) -> None:
+        subprocess.run([sys.executable, "-m", "deepmd", *args], check=True)
+
     monkeypatch.chdir(tmp_path)
-    main(["skills", "example", "water"])
+    dp("skills", "example", "water")
     monkeypatch.chdir("water")
     train = ["train", "quickstart/dpa4c.json"]
-    main(train)
+    dp(*train)
     curve = np.loadtxt("lcurve.out")
     np.testing.assert_array_equal(curve[:, 0], [1, 2])
     assert np.isfinite(curve).all()
     Path("model.ckpt-2.pt").rename("selected.pt")
-    main([*train, "--restart", "model.ckpt-1.pt"])
-    np.testing.assert_allclose(np.loadtxt("lcurve.out")[-1], curve[-1])
+    dp(*train, "--restart", "model.ckpt-1.pt")
+    resumed_curve = np.loadtxt("lcurve.out")
+    np.testing.assert_array_equal(resumed_curve[:, 0], [1, 2, 2])
+    np.testing.assert_allclose(resumed_curve[-1], curve[-1])
     assert Path("model.ckpt-2.pt").is_file()
 
     # Each frame must reach the same detail file even across chunk boundaries.
@@ -186,7 +193,7 @@ def test_water_restart_and_details(
     np.save(labels, second)
     details = Path("details/selected")
     prefix = str(details / "system_001")
-    main(["test", "-m", "model.ckpt-2.pt", "-s", str(system), "-d", prefix])
+    dp("test", "-m", "model.ckpt-2.pt", "-s", str(system), "-d", prefix)
     original = np.loadtxt(details / "system_000.e.out")
     resumed = np.loadtxt(details / "system_001.e.out")
     np.testing.assert_allclose(original[:, 0], np.load(data / "set.000/energy.npy"))
@@ -196,8 +203,8 @@ def test_water_restart_and_details(
     assert forces.shape == (2 * 192, 6)
     np.testing.assert_allclose(forces, np.loadtxt(details / "system_001.f.out"))
 
-    main(["freeze", "-c", "model.ckpt-2.pt", "-o", "model.pt2"])
-    main(["test", "-m", "model.pt2", "-s", str(data), "-n", "1"])
+    dp("freeze", "-c", "model.ckpt-2.pt", "-o", "model.pt2")
+    dp("test", "-m", "model.pt2", "-s", str(data), "-n", "1")
     coord = np.load(data / "set.000/coord.npy")[:1]
     box = np.load(data / "set.000/box.npy")[:1]
     types = np.loadtxt(data / "type.raw", dtype=int)
