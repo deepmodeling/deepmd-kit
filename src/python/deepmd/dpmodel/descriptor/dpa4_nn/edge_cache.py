@@ -231,7 +231,7 @@ def restrict_edge_cache(
     src, dst = select(cache.src), select(cache.dst)
     edge_vec = select(cache.edge_vec)
     mask = xp.concat((retained, xp.zeros((guards,), dtype=xp.bool, device=device)))
-    weight = xp.astype(mask[:, None], edge_vec.dtype)
+    weight = xp.astype(mask[:, None], edge_vec.dtype, copy=False)
     zeros = xp.zeros((weight.shape[0], 2), dtype=edge_vec.dtype, device=device)
     edge_vec = edge_vec + xp.concat((zeros, 1.0 - weight), axis=1)
     # A coincident pair has a zero direction but a nonzero clamped radius.
@@ -333,15 +333,15 @@ def _edge_cache_from_arrays(
     xp = array_api_compat.array_namespace(type_ebed, edge_index, edge_vec)
     device = array_api_compat.device(edge_vec)
     n_nodes = type_ebed.shape[0]
-    src = xp.astype(edge_index[0, ...], xp.int64)
-    dst = xp.astype(edge_index[1, ...], xp.int64)
+    src = xp.astype(edge_index[0, ...], xp.int64, copy=False)
+    dst = xp.astype(edge_index[1, ...], xp.int64, copy=False)
 
     # === Step 1. Normalize mask ===
-    edge_keep = xp.astype(edge_mask, xp.bool)
+    edge_keep = xp.astype(edge_mask, xp.bool, copy=False)
 
     # === Step 2. Promote geometry dtype ===
-    edge_vec = xp.astype(edge_vec, compute_dtype)
-    edge_keep_f = xp.astype(edge_keep, compute_dtype)[:, None]
+    edge_vec = xp.astype(edge_vec, compute_dtype, copy=False)
+    edge_keep_f = xp.astype(edge_keep, compute_dtype, copy=False)[:, None]
     edge_vec = edge_vec * edge_keep_f
     # Masked-out edges (zeroed above) are assigned the canonical +z direction so the
     # length normalization and quaternion construction remain finite. Padding the
@@ -373,7 +373,9 @@ def _edge_cache_from_arrays(
 
     # === Step 5. Edge type features ===
     edge_type_feat = xp.take(type_ebed, src, axis=0) + xp.take(type_ebed, dst, axis=0)
-    edge_type_feat = edge_type_feat * xp.astype(edge_keep_f, edge_type_feat.dtype)
+    edge_type_feat = edge_type_feat * xp.astype(
+        edge_keep_f, edge_type_feat.dtype, copy=False
+    )
 
     return _finalize_edge_cache(
         n_nodes=n_nodes,
@@ -450,7 +452,7 @@ def _build_edge_wigner(
         if gamma is None:
             gamma = xp_uniform(edge_quat, edge_quat.shape[0], 0.0, 2.0 * math.pi)
         gamma = xp.astype(
-            xp_asarray_nodetach(xp, gamma, device=device), edge_quat.dtype
+            xp_asarray_nodetach(xp, gamma, device=device), edge_quat.dtype, copy=False
         )
         edge_quat = quaternion_multiply(quaternion_z_rotation(gamma), edge_quat)
 
@@ -486,7 +488,7 @@ def _finalize_edge_cache(
     device = array_api_compat.device(edge_vec)
     # === Step 1. Build smooth destination degrees ===
     deg = xp.zeros((n_nodes,), dtype=edge_vec.dtype, device=device)  # (N,)
-    env_flat = xp.astype(edge_env[..., 0], edge_vec.dtype)
+    env_flat = xp.astype(edge_env[..., 0], edge_vec.dtype, copy=False)
     deg = xp_add_at(deg, dst, env_flat * env_flat)
     inv_sqrt_deg = xp.reshape(
         1.0 / xp.sqrt(deg + deg_norm_floor), (n_nodes, 1, 1)
@@ -530,7 +532,9 @@ def edge_cache_to_dtype(cache: EdgeCache, dtype: Any) -> EdgeCache:
         edge_rbf=cast(cache.edge_rbf),
         edge_env=cast(cache.edge_env),
         deg=cast(cache.deg),
-        inv_sqrt_deg=cast(cache.inv_sqrt_deg),
+        # A sparse neighborhood can have a normalization factor outside
+        # the storage range of a half-precision interaction block.
+        inv_sqrt_deg=cache.inv_sqrt_deg,
         D_full=cast(cache.D_full),
         Dt_full=cast(cache.Dt_full),
         D_to_m_cache=None if cache.D_to_m_cache is None else {},

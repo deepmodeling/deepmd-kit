@@ -49,6 +49,9 @@ from deepmd.dpmodel.serialization import (
 from .activation import (
     GatedActivation,
 )
+from .ffn import (
+    EquivariantFFN,
+)
 from .so2 import (
     SO2Linear,
 )
@@ -58,6 +61,7 @@ from .so3 import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Iterator,
     )
 
@@ -490,65 +494,41 @@ def _iter_named_modules(
                     yield from _iter_named_modules(item, child, memo)
 
 
-def _iter_named_parameters(
+def _replace_projections(
     root: NativeOP,
-) -> Iterator[tuple[str, NativeOP, np.ndarray]]:
-    """Yield ``(dotted_name, owner, array)`` for every numpy-array parameter.
-
-    A dpmodel "parameter" is a ``numpy`` array stored as a module attribute (or
-    a ``numpy`` element of a ``list``/``tuple`` attribute, the equivalent of an
-    ``nn.ParameterList``).  ``owner`` is the module holding the array; because
-    the dpmodel tracks trainability per module (``module.trainable``) rather
-    than per tensor, callers toggle ``owner.trainable`` where the PyTorch code
-    toggles ``param.requires_grad``.
-    """
-    for mod_name, mod in _iter_named_modules(root):
-        base = mod_name + "." if mod_name else ""
-        for attr, value in vars(mod).items():
-            if isinstance(value, np.ndarray):
-                yield base + attr, mod, value
-            elif isinstance(value, (list, tuple)):
-                for i, item in enumerate(value):
-                    if isinstance(item, np.ndarray):
-                        yield f"{base}{attr}.{i}", mod, item
-
-
-def _module_state_dict(root: NativeOP) -> dict[str, np.ndarray]:
-    """Flat dotted ``{name: array}`` dict over the whole module tree."""
-    return {name: value for name, _owner, value in _iter_named_parameters(root)}
-
-
-def _get_submodule_or_none(root: NativeOP, path: str) -> Any:
-    if not path:
-        return root
-    obj: Any = root
-    for part in path.split("."):
-        if part.isdigit() and isinstance(obj, (list, tuple)):
-            index = int(part)
-            obj = obj[index] if index < len(obj) else None
+    kinds: tuple[type, ...],
+    replace: Callable[[Any], NativeOP],
+) -> None:
+    """Replace every owning slot while preserving shared projections."""
+    if type(root) in kinds:
+        raise ValueError("A projection must be held by an enclosing module.")
+    replacements = {}
+    slots = []
+    for _, parent in _iter_named_modules(root):
+        for name, value in vars(parent).items():
+            entries = (
+                enumerate(value)
+                if isinstance(value, (list, tuple))
+                else [(name, value)]
+            )
+            for key, child in entries:
+                if type(child) not in kinds:
+                    continue
+                if isinstance(value, tuple):
+                    raise ValueError(
+                        f"Cannot replace a projection in immutable field {name!r}."
+                    )
+                if id(child) not in replacements:
+                    replacements[id(child)] = replace(child)
+                owner = value if isinstance(key, int) else parent
+                slots.append((owner, key, replacements[id(child)]))
+    for owner, key, projection in slots:
+        if isinstance(key, int):
+            owner[key] = projection
         else:
-            obj = getattr(obj, part, None)
-        if obj is None:
-            return None
-    return obj
-
-
-def _swap_submodule(parent: Any, attr: str, new_module: NativeOP) -> None:
-    """Replace ``parent.attr`` with ``new_module``.
-
-    Numeric attribute names address ``list``/``tuple`` children (the dpmodel
-    analogue of ``nn.ModuleList`` / ``nn.ParameterList`` elements) and are
-    assigned by index; every other name is a plain attribute assignment.
-    """
-    if attr.isdigit() and isinstance(parent, (list, tuple)):
-        parent[int(attr)] = new_module
-    else:
-        setattr(parent, attr, new_module)
-
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
+            setattr(owner, key, projection)
+            if isinstance(owner, EquivariantFFN):
+                owner._clear_folded_weights()
 
 
 def has_lora(module: NativeOP) -> bool:
@@ -586,13 +566,8 @@ def apply_lora_to_sezm(
     NativeOP
         The same ``model`` after injection (returned for chaining).
     """
-    # Replace only plain projections. Existing adapters keep their factors.
-    replacements: list[tuple[Any, str, NativeOP]] = []
-    for name, mod in list(_iter_named_modules(model)):
-        if type(mod) not in (SO3Linear, SO2Linear):
-            continue
-        parent_name, _, attr = name.rpartition(".")
-        parent = _get_submodule_or_none(model, parent_name)
+
+    def adapt(mod: SO3Linear | SO2Linear) -> LoRASO3 | LoRASO2:
         options = {
             "lmax": mod.lmax,
             "in_channels": mod.in_channels,
@@ -612,16 +587,18 @@ def apply_lora_to_sezm(
             new_mod.weight_m0 = mod.weight_m0
             new_mod.bias0 = mod.bias0
             new_mod.weight_m = list(mod.weight_m)
-        replacements.append((parent, attr, new_mod))
-    for parent, attr, new_mod in replacements:
-        _swap_submodule(parent, attr, new_mod)
+        return new_mod
 
+    _replace_projections(model, (SO3Linear, SO2Linear), adapt)
     # Resolve the selection relative to each component, whether the root
     # is a complete model, a descriptor or an individual block.
     frozen_gates = set()
     for path, mod in _iter_named_modules(model):
         if isinstance(mod, GatedActivation):
             frozen_gates.update(id(child) for _, child in _iter_named_modules(mod))
+        # Fittings own per-layer trainability lists in their model records.
+        if not isinstance(getattr(mod, "trainable", None), bool):
+            continue
         fields = {
             name
             for name, value in vars(mod).items()
@@ -662,7 +639,8 @@ def build_merged_state_dict(
         Its parameters are unchanged.
     state_dict
         Flat dictionary of arrays to update in place. If omitted, the
-        function copies the arrays from ``module``.
+        function copies the effective variables of a flat descriptor or
+        layer. Use ``model.serialize()`` for a complete model record.
     prefix
         Prefix to prepend to every LoRA submodule name when looking keys
         up in ``state_dict``.  Use this when the caller has state keyed
@@ -675,11 +653,12 @@ def build_merged_state_dict(
     """
     if state_dict is None:
         read = getattr(module, "_variables", None)
-        if read is not None:
-            return deepcopy(read())
-        state = deepcopy(_module_state_dict(module))
-    else:
-        state = state_dict
+        if read is None:
+            raise ValueError(
+                "Expected a flat variable record. Use model.serialize() for a complete model."
+            )
+        return deepcopy(read())
+    state = state_dict
     for name, mod in _iter_named_modules(module):
         key_prefix = prefix + name + "." if name else prefix
         if isinstance(mod, LoRASO3):
@@ -716,14 +695,7 @@ def merge_lora_into_base(model: NativeOP) -> NativeOP:
     Use :func:`build_merged_state_dict` to obtain merged arrays while
     retaining the adapters in the original object.
     """
-    replacements: list[tuple[Any, str, NativeOP]] = []
-    for name, mod in list(_iter_named_modules(model)):
-        if isinstance(mod, (LoRASO3, LoRASO2)):
-            parent_name, _, attr = name.rpartition(".")
-            parent = (
-                _get_submodule_or_none(model, parent_name) if parent_name else model
-            )
-            replacements.append((parent, attr, mod.merge_into_base()))
-    for parent, attr, new_mod in replacements:
-        _swap_submodule(parent, attr, new_mod)
+    _replace_projections(
+        model, (LoRASO3, LoRASO2), lambda layer: layer.merge_into_base()
+    )
     return model

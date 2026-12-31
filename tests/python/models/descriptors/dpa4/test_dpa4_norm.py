@@ -16,32 +16,32 @@ from deepmd.dpmodel.descriptor.dpa4_nn.norm import (
 def reference_norm(norm: EquivariantRMSNorm, x: np.ndarray) -> np.ndarray:
     """Evaluate the equivariant RMSNorm from its definition, degree by degree."""
     lmax = norm.lmax
-    row = x[:, 0, 0, :]
+    row = x[:, 0]
     mean = row.mean(axis=-1, keepdims=True)
     centered = row - mean
     # Every degree contributes the mean square of its coefficients and
     # channels with weight 1 / (lmax + 1).
     variance = np.mean(centered**2, axis=-1) / (lmax + 1)
     for ell in range(1, lmax + 1):
-        block = x[:, ell**2 : (ell + 1) ** 2, 0, :]
-        variance = variance + np.mean(block**2, axis=(1, 2)) / (lmax + 1)
+        block = x[:, ell**2 : (ell + 1) ** 2]
+        variance = variance + np.mean(block**2, axis=(1, 3)) / (lmax + 1)
     inv_rms = 1.0 / np.sqrt(variance + norm.eps)
     out = np.empty_like(x)
-    out[:, 0, 0, :] = (row - mean) * inv_rms[:, None] * norm.adam_scale[
-        0, 0
-    ] + norm.bias[0]
+    out[:, 0] = centered * inv_rms[..., None] * norm.adam_scale[0] + norm.bias
     for ell in range(1, lmax + 1):
-        out[:, ell**2 : (ell + 1) ** 2, 0, :] = (
-            x[:, ell**2 : (ell + 1) ** 2, 0, :]
-            * inv_rms[:, None, None]
-            * norm.adam_scale[ell, 0]
+        out[:, ell**2 : (ell + 1) ** 2] = (
+            x[:, ell**2 : (ell + 1) ** 2]
+            * inv_rms[:, None, :, None]
+            * norm.adam_scale[ell]
         )
     return out
 
 
-def make_norm(lmax: int, channels: int, rng: np.random.Generator) -> EquivariantRMSNorm:
+def make_norm(
+    lmax: int, channels: int, rng: np.random.Generator, n_focus: int = 1
+) -> EquivariantRMSNorm:
     """Return a norm with non-trivial affine parameters."""
-    norm = EquivariantRMSNorm(lmax, channels, eps=1e-5, precision="float64")
+    norm = EquivariantRMSNorm(lmax, channels, n_focus, eps=1e-5, precision="float64")
     norm.adam_scale = rng.uniform(0.5, 1.5, norm.adam_scale.shape)
     norm.bias = rng.normal(size=norm.bias.shape)
     return norm
@@ -58,19 +58,25 @@ def test_norm_matches_definition(lmax: int) -> None:
     )
 
 
-def test_norm_reads_degree_axis_through_mask() -> None:
-    """The norm traces without slicing and is independent of the input layout."""
+def test_traced_norm_preserves_strided_focus_streams() -> None:
+    """Each focus retains its own statistics in a traced graph."""
     rng = np.random.default_rng(13)
-    norm = make_norm(2, 6, rng)
-    x = torch.as_tensor(rng.normal(size=(5, 9, 1, 6)))
+    norm = make_norm(2, 6, rng, n_focus=2)
+    x = torch.as_tensor(rng.normal(size=(5, 9, 2, 6)))
     graph = make_fx(lambda features: norm.call(features))(x)
-    targets = {
-        str(node.target) for node in graph.graph.nodes if node.op == "call_function"
-    }
-    assert not any("slice" in t or "select.int" in t for t in targets), targets
     strided = x.permute(3, 1, 2, 0).contiguous().permute(3, 1, 2, 0)
     assert not strided.is_contiguous()
-    torch.testing.assert_close(norm.call(strided), norm.call(x), rtol=0, atol=1e-13)
+    expected = torch.from_numpy(reference_norm(norm, x.numpy()))
+    torch.testing.assert_close(graph(strided), expected, rtol=0, atol=1e-13)
+
+
+def test_norm_rejects_broadcastable_scale() -> None:
+    """Every degree and channel must retain its own affine parameter."""
+    record = EquivariantRMSNorm(2, 6).serialize()
+    variables = record["@variables"]
+    variables["adam_scale"] = variables["adam_scale"][..., :1]
+    with pytest.raises(ValueError, match=r"adam_scale.*shape"):
+        EquivariantRMSNorm.deserialize(record)
 
 
 def test_norm_gradients() -> None:

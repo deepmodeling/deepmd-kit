@@ -157,11 +157,16 @@ class TestExpertModel:
             ATYPE,
             (BOX.reshape(2, 3, 3) @ rotation.T).reshape(2, 9),
         )
-        np.testing.assert_allclose(rotated, reference, atol=1e-10)
-        np.testing.assert_allclose(energy(model, -COORD), reference, atol=1e-10)
+        np.testing.assert_allclose(rotated, reference, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(
+            energy(model, -COORD), reference, rtol=1e-10, atol=1e-10
+        )
         order = np.random.default_rng(5).permutation(6)
         np.testing.assert_allclose(
-            energy(model, COORD[:, order], ATYPE[:, order]), reference, atol=1e-10
+            energy(model, COORD[:, order], ATYPE[:, order]),
+            reference,
+            rtol=1e-10,
+            atol=1e-10,
         )
         restored = BaseModelDP.deserialize(model.serialize())
         np.testing.assert_array_equal(energy(restored), reference)
@@ -183,7 +188,10 @@ class TestExpertModel:
                 not np.any(value) for value in component.branch_local_parameters()
             )
         np.testing.assert_allclose(
-            energy(merged, key="energy"), energy(model, key="energy"), atol=1e-12
+            energy(merged, key="energy"),
+            energy(model, key="energy"),
+            rtol=1e-12,
+            atol=1e-12,
         )
 
     @pytest.mark.parametrize("variant", sorted(VARIANTS))
@@ -204,7 +212,9 @@ class TestExpertModel:
             assert set(record) == set(reference)
         # It is the model on frames that use no element-specific weight.
         expected = mat_energy(model, key="energy")
-        np.testing.assert_allclose(energy(merged, key="energy"), expected, atol=1e-12)
+        np.testing.assert_allclose(
+            energy(merged, key="energy"), expected, rtol=1e-12, atol=1e-12
+        )
 
     @pytest.mark.parametrize("variant", ["full", "listed", "task", "element"])
     def test_reference_removes_the_moe_weights_of_isolated_atoms(
@@ -225,7 +235,7 @@ class TestExpertModel:
         randomize_experts(model, 10)
         merged = merged_copy(model, elements=() if variant == "task" else ALL_ELEMENTS)
         for actual in (isolated(model), isolated(model, mat_energy), isolated(merged)):
-            np.testing.assert_allclose(actual, expected, atol=1e-10)
+            np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)
         graph, types, _ = build_batch_graph(
             model.atomic_model, coord, atype, box, bounded_neighbors=False
         )
@@ -255,7 +265,9 @@ class TestExpertModel:
         state = np.array([[1.0, 2.0]] * 2)
         reference = mat_energy(model, charge_spin=state)
         for kwargs in ({}, {"charge_spin": state}):
-            np.testing.assert_allclose(energy(merged, **kwargs), reference, atol=1e-12)
+            np.testing.assert_allclose(
+                energy(merged, **kwargs), reference, rtol=1e-12, atol=1e-12
+            )
 
     @pytest.mark.parametrize(
         ("variant", "options", "message"),
@@ -320,7 +332,7 @@ class TestConditions:
             )
 
         reference = coefficients(0)
-        np.testing.assert_allclose(reference.sum(axis=-1), 1.0, atol=1e-12)
+        np.testing.assert_allclose(reference.sum(axis=-1), 1.0, rtol=1e-12, atol=1e-12)
         # The coefficients follow the state of the frame, the element and the task.
         assert np.abs(coefficients(1) - reference).max() > 1e-6
         assert np.abs(reference[1:] - reference[:1]).max() > 1e-6
@@ -345,12 +357,12 @@ class TestConditions:
                 draws=draws[frame : frame + 1],
                 charge_spin=state[frame : frame + 1],
             )
-            np.testing.assert_allclose(batch[frame], single[0], atol=1e-12)
+            np.testing.assert_allclose(batch[frame], single[0], rtol=1e-12, atol=1e-12)
         # The first frame runs without its element weights, the second with them.
         dropped = mat_energy(model, charge_spin=state)
         kept = energy(model, charge_spin=state)
-        np.testing.assert_allclose(batch[0], dropped[0], atol=1e-12)
-        np.testing.assert_allclose(batch[1], kept[1], atol=1e-12)
+        np.testing.assert_allclose(batch[0], dropped[0], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(batch[1], kept[1], rtol=1e-12, atol=1e-12)
         assert np.abs(dropped - kept).min() > 1e-6
 
     def test_kept_elements_compute_the_model_on_their_atoms(self) -> None:
@@ -362,12 +374,18 @@ class TestConditions:
             assert component.moe["n_experts"] == 0
         atype = np.array([[0, 2, 2, 0, 0, 0], [2, 2, 0, 0, 2, 2]])
         np.testing.assert_allclose(
-            energy(merged, atype=atype), energy(model, atype=atype), atol=1e-12
+            energy(merged, atype=atype),
+            energy(model, atype=atype),
+            rtol=1e-12,
+            atol=1e-12,
         )
         # Carbon uses the weights shared by the elements.
         assert np.abs(energy(merged) - energy(model)).max() > 1e-6
         np.testing.assert_allclose(
-            energy(merged_copy(merged)), energy(merged_copy(model)), atol=1e-12
+            energy(merged_copy(merged)),
+            energy(merged_copy(model)),
+            rtol=1e-12,
+            atol=1e-12,
         )
 
     def test_merged_model_folds_its_vacuum_reference(self) -> None:
@@ -376,11 +394,15 @@ class TestConditions:
         merged = merged_copy(model, elements=("H", "O"))
         atype = np.array([[0, 2, 2, 0, 0, 0], [2, 2, 0, 0, 2, 2]])
         reference = energy(merged, atype=atype)
-        np.testing.assert_allclose(reference, energy(model, atype=atype), atol=1e-12)
+        np.testing.assert_allclose(
+            reference, energy(model, atype=atype), rtol=1e-12, atol=1e-12
+        )
         # Without a router the reference of an atom depends on its type alone.
         merged.atomic_model.fold_vacuum_reference()
         assert not merged.atomic_model.fitting_net.needs_vacuum_descriptor()
-        np.testing.assert_allclose(energy(merged, atype=atype), reference, atol=1e-12)
+        np.testing.assert_allclose(
+            energy(merged, atype=atype), reference, rtol=1e-12, atol=1e-12
+        )
 
     def test_merge_refuses_what_it_cannot_keep_or_drop(self, caplog) -> None:
         # The descriptor of this model has weights for H and O, the fitting for C.
@@ -473,6 +495,7 @@ class TestConditions:
         np.testing.assert_allclose(
             changed.call(descriptor, np.array([[2, 3, 0]]))["energy"],
             fitting.call(descriptor, np.array([[0, 1, 2]]))["energy"],
+            rtol=1e-12,
             atol=1e-12,
         )
 
@@ -511,7 +534,7 @@ def test_native_spin_merge_keeps_the_moment_input() -> None:
     expected = model.call(coord, atype, spin, box=box, charge_spin=state)
     actual = merged.call(coord, atype, spin, box=box)
     np.testing.assert_allclose(
-        actual["atom_energy"], expected["atom_energy"], atol=1e-12
+        actual["atom_energy"], expected["atom_energy"], rtol=1e-12, atol=1e-12
     )
     flipped = merged.call(coord, atype, 2.0 * spin, box=box)
     assert np.abs(flipped["energy"] - actual["energy"]).max() > 1e-8

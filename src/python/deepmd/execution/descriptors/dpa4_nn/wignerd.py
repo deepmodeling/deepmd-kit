@@ -98,11 +98,15 @@ class WignerDCalculator(Module, WignerDCalculatorDP):
             return monomials
         return super()._monomial_matrix(edge_quaternion, exp_name, max_power)
 
-    def _compute_l2_block(self, edge_quaternion: torch.Tensor) -> torch.Tensor:
+    def _compute_l2_block(
+        self, edge_quaternion: torch.Tensor, *, zonal: bool
+    ) -> torch.Tensor:
         """Project the 35 degree-four monomials or contract the dense tensor."""
         monomials = self._accelerated_monomials(edge_quaternion, "exp_l2", 4)
         if monomials is None:
-            return super()._compute_l2_block(edge_quaternion)
+            return super()._compute_l2_block(edge_quaternion, zonal=zonal)
         coeff = self._l2_monomial_coeff.to(monomials)
+        if zonal:
+            return torch.matmul(monomials, coeff[:, 10:15])
         flat = torch.matmul(monomials, coeff)
         return flat.view(edge_quaternion.shape[0], 5, 5)

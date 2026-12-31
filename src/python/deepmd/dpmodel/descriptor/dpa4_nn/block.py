@@ -13,7 +13,6 @@ from __future__ import (
 
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
 
 import array_api_compat
@@ -36,10 +35,6 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
     get_promoted_dtype,
-    precision_name,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .attn_res import (
@@ -99,178 +94,8 @@ class SeZMInteractionBlock(NativeOP):
     `SO2Convolution` internally handles the real multi-focus expansion, so this
     block keeps a singleton-focus backbone layout `(N, D, 1, C)` at boundaries.
 
-    Parameters
-    ----------
-    lmax
-        Maximum message-passing spherical harmonic degree.
-    node_lmax
-        Maximum node representation degree. If None, equals `lmax`.
-    mmax
-        Maximum SO(2) order (|m|) mixed inside SO(2) convolution.
-    kmax
-        Maximum Wigner-D frame order (|k|) used by SO(3) grid branches.
-    channels
-        Total channels per (l, m) coefficient.
-    n_focus
-        Number of multi-focus streams used only by the internal SO(2) branch.
-    focus_dim
-        Hidden width per focus stream used inside the SO(2) branch.
-        ``focus_dim=0`` means using ``channels``.
-    focus_compete
-        If True, enable cross-focus softmax competition in SO(2) convolution.
-    focus_norm
-        If True, RMS-normalize the cross-focus competition scalars before the
-        softmax. The envelope suppresses each aggregated message at the
-        cutoff independently of the focus scores.
-    so2_norm
-        If True, apply intermediate ReducedEquivariantRMSNorm between SO(2) mixing layers.
-        When False (default), no normalization is applied between layers.
-    mixing_layers
-        Number of learnable edge mixing layers. With zero layers the SO(2)
-        path skips rotations only for ``radial_so2_mode="none"`` without a
-        node-wise grid product. The Cartesian path retains one tensor product.
-    so2_attn_res
-        Depth-wise attention residual mode across the internal SO(2) layer
-        history. Must be one of ``"none"``, ``"independent"``, or
-        ``"dependent"``.
-    radial_so2_mode
-        Dynamic radial degree mixer mode inside SO(2) convolution. ``"none"``
-        applies elementwise radial modulation, ``"degree"`` uses a
-        channel-shared edge-conditioned cross-degree kernel, and
-        ``"degree_channel"`` uses a per-channel cross-degree kernel.
-    radial_so2_rank
-        Low-rank channel factorization rank for
-        ``radial_so2_mode="degree_channel"``. ``0`` uses the full
-        per-channel dynamic degree kernel.
-    edge_cartesian
-        If True, replace the per-edge SO(2) rotation-frame tensor product inside
-        ``SO2Convolution`` with the global-frame Cartesian rank-2 tensor
-        product. Requires ``lmax`` in ``{1, 2}``.
-    node_cartesian
-        Per-node global-frame Cartesian rank-2 tensor product on the aggregated
-        message inside ``SO2Convolution``, configured by a ``"<mode>:<layers>"``
-        string (``mode`` is ``"default"`` or ``"parity"``); a bare integer ``N``
-        is shorthand for ``"default:N"``, and ``"none"`` disables it. Requires
-        ``lmax`` in ``{1, 2}`` and is orthogonal to ``edge_cartesian``.
-    n_atten_head
-        Number of attention heads when aggregating messages in SO(2) convolution.
-        0 means no attention is used; >0 enables envelope-gated grouped softmax
-        attention with output-side head gate.
-    atten_null_mass
-        Initial null mass of the attention denominator, or ``None`` for a null
-        mass of about one (see ``SO2Convolution``).
-    atten_f_mix
-        If True, merge SO(2) focus streams into one attention stream after
-        rotate-back. This gives each attention head access to the full
-        multi-focus hidden width.
-    atten_v_proj
-        If True, apply an explicit degree-aware value projection inside SO(2)
-        attention.
-    atten_o_proj
-        If True, apply an explicit degree-aware output projection inside SO(2)
-        attention.
-    so2_pre_norm
-        If True, apply pre-norm before SO(2) convolution.
-    so2_post_norm
-        If True, apply post-norm on SO(2) output before the residual add.
-    so2_post_norm_eps
-        Variance floor for the SO(2) post-norm. A value of ``1`` preserves small
-        residual messages instead of amplifying them by ``1/sqrt(eps)``. Other
-        normalization sites retain their own RMSNorm floors.
-    ffn_pre_norm
-        If True, apply pre-norm before each FFN subblock.
-    ffn_post_norm
-        If True, apply post-norm on each FFN subblock output before the residual add.
-    ffn_neurons
-        Hidden dimension for each FFN subblock.
-    node_wise_grid_mlp
-        If True, select the polynomial grid MLP operation for the SO(2)
-        convolution node-wise cross-grid path.
-    node_wise_grid_branch
-        Number of scalar-routed polynomial product branches for the node-wise
-        cross-grid path. ``0`` disables branch mixing; positive values take
-        precedence over ``node_wise_grid_mlp``.
-    message_node_grid_mlp
-        If True, select the polynomial grid MLP operation for the SO(2)
-        convolution message-node cross-grid path.
-    message_node_grid_branch
-        Number of scalar-routed polynomial product branches for the
-        message-node cross-grid path. ``0`` disables branch mixing; positive
-        values take precedence over ``message_node_grid_mlp``.
-    ffn_grid_mlp
-        If True, select the polynomial grid MLP operation for the
-        block-internal FFN grid path.
-    ffn_grid_branch
-        Number of scalar-routed polynomial product branches for the FFN grid
-        path. ``0`` disables branch mixing; positive values take precedence
-        over ``ffn_grid_mlp``.
-    ffn_blocks
-        Number of FFN subblocks per block.
-    layer_scale
-        If True, apply learnable LayerScale (init 1e-3) on residual branches:
-        - SO(2) branch: per-focus-channel scales `(n_focus, focus_dim)`
-          on each SO(2) mixing layer.
-        - FFN branch: per-channel scales `(channels,)` on each FFN subblock.
-    full_attn_res
-        Descriptor-level full attention residual mode for this block wrapper.
-        When enabled, the block uses external unit history to build the SO(2)
-        input and the input of each FFN unit.
-    block_attn_res
-        Descriptor-level block attention residual mode for this block wrapper.
-        When enabled, the block uses external block history plus an intra-block
-        partial sum to build the SO(2) input and the input of each FFN unit.
-    so2_s2_activation
-        If True, enable the merged scalar/grid SwiGLU-S2 activation in the SO(2)
-        branch.
-    node_wise_s2
-        If True, enable the edge-local source-destination S2 product branch in
-        the SO(2) convolution.
-    node_wise_so3
-        If True, enable the corresponding edge-local SO(3) Wigner-D grid branch
-        in the SO(2) convolution.
-    message_node_s2
-        If True, enable the post-aggregation message-node S2 product branch in
-        the SO(2) convolution.
-    message_node_so3
-        If True, enable the corresponding post-aggregation SO(3) Wigner-D grid
-        branch in the SO(2) convolution.
-    ffn_s2_activation
-        If True, enable the merged scalar/grid SwiGLU-S2 activation in the
-        default FFN activation path.
-    ffn_so3_grid
-        If True, use the SO(3) Wigner-D grid in the block-internal FFN. This
-        takes precedence over ``ffn_s2_activation``.
-    so2_lebedev_quadrature
-        If True, use Lebedev quadrature for the SO(2) S2 activation projector.
-    ffn_lebedev_quadrature
-        If True, use Lebedev quadrature for the FFN S2 activation projector.
-    so2_activation_function
-        Activation function for the block-internal SO(2) l=0 gated activation
-        path when ``so2_s2_activation=False``.
-    ffn_activation_function
-        Activation function for the block-internal FFN l=0 components.
-    ffn_glu_activation
-        If True, use GLU-style gating in the block-internal FFN
-        (e.g., silu -> swiglu, gelu -> geglu).
-    mlp_bias
-        Whether to use bias in equivariant layers. Controls:
-        - SO3Linear: l=0 bias
-        - SO2Linear: l=0 bias
-        - GatedActivation: gate linear bias
-    eps
-        Small epsilon for numerical stability.
-    precision
-        Parameter precision.
-    experts
-        Number of experts and of element increments ``(n_experts, n_elements)``
-        of the maps of every FFN subblock (see
-        :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`); None
-        builds plain subblocks. Every subblock is a unit of the route with
-        coefficients of its own.
-    seed
-        Random seed for weight initialization.
-    trainable
-        Whether parameters are trainable.
+    The descriptor owns the interaction schedule and the construction
+    settings. Each block records only the variables of its active units.
     """
 
     _equivariant_norm_cls = EquivariantRMSNorm
@@ -680,7 +505,12 @@ class SeZMInteractionBlock(NativeOP):
         return variables
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        restore_module_variables(self, variables, self._CONV_MODULES, self._FFN_LISTS)
+        restore_module_variables(
+            self,
+            variables,
+            self._CONV_MODULES + self._ATTENTION_MODULES,
+            self._FFN_LISTS + self._ATTENTION_LISTS,
+        )
         if self.adam_ffn_layer_scales is not None:
             scales = [
                 np.asarray(
@@ -692,85 +522,3 @@ class SeZMInteractionBlock(NativeOP):
             self.adam_ffn_layer_scales = parameter_list(
                 self, scales, trainable=self.trainable
             )
-        restore_module_variables(
-            self, variables, self._ATTENTION_MODULES, self._ATTENTION_LISTS
-        )
-
-    def serialize(self) -> dict[str, Any]:
-        """Store a standalone block with its construction settings and flat variables."""
-        return {
-            "@class": "SeZMInteractionBlock",
-            "@version": 1,
-            "config": {
-                "lmax": self.lmax,
-                "parity": self.parity,
-                "node_lmax": self.node_lmax,
-                "mmax": self.so2_conv.mmax,
-                "kmax": self.kmax,
-                "channels": self.channels,
-                "n_focus": self.so2_conv.n_focus,
-                "focus_dim": self.so2_conv.focus_dim,
-                "focus_compete": self.so2_conv.focus_compete,
-                "focus_norm": self.so2_conv.focus_norm,
-                "so2_norm": self.so2_conv.so2_norm,
-                "mixing_layers": self.so2_conv.mixing_layers,
-                "so2_attn_res": self.so2_conv.so2_attn_res_mode,
-                "radial_so2_mode": self.so2_conv.radial_so2_mode,
-                "radial_so2_rank": self.so2_conv.radial_so2_rank,
-                "edge_cartesian": self.so2_conv.edge_cartesian,
-                "node_cartesian": self.so2_conv.node_cartesian,
-                "n_atten_head": self.so2_conv.n_atten_head,
-                "atten_f_mix": self.so2_conv.atten_f_mix,
-                "atten_v_proj": self.so2_conv.use_atten_v_proj,
-                "atten_o_proj": self.so2_conv.use_atten_o_proj,
-                "so2_pre_norm": self.so2_pre_norm,
-                "so2_post_norm": self.so2_post_norm,
-                "so2_post_norm_eps": self.so2_post_norm_eps,
-                "ffn_pre_norm": self.ffn_pre_norm,
-                "ffn_post_norm": self.ffn_post_norm,
-                "ffn_neurons": self.ffn_neurons,
-                "node_wise_grid_mlp": self.so2_conv.node_wise_grid_mlp,
-                "node_wise_grid_branch": self.so2_conv.node_wise_grid_branch,
-                "message_node_grid_mlp": self.so2_conv.message_node_grid_mlp,
-                "message_node_grid_branch": self.so2_conv.message_node_grid_branch,
-                "ffn_grid_mlp": self.ffn_grid_mlp,
-                "ffn_grid_branch": self.ffn_grid_branch,
-                "ffn_blocks": self.ffn_blocks,
-                "full_attn_res": self.full_attn_res_mode,
-                "block_attn_res": self.block_attn_res_mode,
-                "so2_s2_activation": self.so2_conv.s2_activation,
-                "node_wise_s2": self.so2_conv.node_wise_s2,
-                "node_wise_so3": self.so2_conv.node_wise_so3,
-                "message_node_s2": self.so2_conv.message_node_s2,
-                "message_node_so3": self.so2_conv.message_node_so3,
-                "ffn_s2_activation": self.ffn_s2_activation,
-                "ffn_so3_grid": self.ffn_so3_grid,
-                "so2_lebedev_quadrature": self.so2_conv.lebedev_quadrature,
-                "ffn_lebedev_quadrature": self.ffn_lebedev_quadrature,
-                "so2_activation_function": self.so2_conv.activation_function,
-                "ffn_activation_function": self.ffn_activation_function,
-                "ffn_glu_activation": self.ffn_glu_activation,
-                "mlp_bias": self.mlp_bias,
-                "layer_scale": self.layer_scale,
-                "eps": self.eps,
-                "precision": precision_name(self.precision),
-                "experts": self.experts,
-                "trainable": self.trainable,
-                "seed": None,
-            },
-            "@variables": self._variables(),
-        }
-
-    @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> SeZMInteractionBlock:
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "SeZMInteractionBlock":
-            raise ValueError(f"Invalid class for SeZMInteractionBlock: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
-        obj = cls(**config)
-        obj._load_variables(variables)
-        return obj

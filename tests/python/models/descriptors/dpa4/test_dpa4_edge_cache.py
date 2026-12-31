@@ -18,6 +18,28 @@ from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
     edge_cache_to_dtype,
     restrict_edge_cache,
 )
+from deepmd.dpmodel.descriptor.dpa4_nn.radial import (
+    RadialBasis,
+)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_bessel_curvature_at_contact(precision: str) -> None:
+    """The Bessel limit sin(kr)/r has first derivative zero and curvature -k³/3."""
+    import torch
+
+    basis = RadialBasis(6.0, n_radial=1, exponent=0, precision=precision)
+    radius = torch.tensor(
+        [[0.0], [1.0e-7]], dtype=getattr(torch, precision), requires_grad=True
+    )
+    value = basis(radius)
+    (slope,) = torch.autograd.grad(value.sum(), radius, create_graph=True)
+    (curvature,) = torch.autograd.grad(slope.sum(), radius)
+    limit = -((np.pi / 6.0) ** 3) / 3
+    torch.testing.assert_close(slope, limit * radius, rtol=1e-6, atol=0)
+    torch.testing.assert_close(
+        curvature, torch.full_like(radius, limit), rtol=1e-6, atol=0
+    )
 
 
 def test_fused_builders_replace_reference_and_initialize_step_cache() -> None:

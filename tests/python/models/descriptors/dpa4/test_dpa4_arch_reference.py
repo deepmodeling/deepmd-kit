@@ -72,9 +72,16 @@ def test_identical_list_reproduces_integer_path() -> None:
     np.testing.assert_equal(
         as_list.serialize()["@variables"], as_integer.serialize()["@variables"]
     )
+    as_integer, as_list = (
+        DescrptDPA4.deserialize(
+            jitter_zero_arrays(model.serialize(), np.random.default_rng(22))
+        )
+        for model in (as_integer, as_list)
+    )
     inputs = make_inputs(ntypes=2, nf=1, nnei=12)
     assert np.array_equal(run_forward(as_list, inputs), run_forward(as_integer, inputs))
     as_list.share_params(as_integer, shared_level=0)
+    assert as_list.blocks[1].ffns[1] is as_integer.blocks[1].ffns[1]
 
 
 def test_moe_routes_follow_the_per_block_schedule(

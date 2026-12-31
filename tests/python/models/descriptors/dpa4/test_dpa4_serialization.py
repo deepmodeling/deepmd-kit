@@ -14,6 +14,9 @@ from deepmd.config.arguments.descriptor.dpa4 import (
 )
 from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4DP
 
+from .....cases.models.dpa4 import (
+    jitter_zero_arrays,
+)
 from ....support.descriptor_parity import (
     DescriptorTest,
 )
@@ -48,12 +51,8 @@ class TestDPA4(DescriptorTest, unittest.TestCase):
     ]
 
     def pass_data_to_cls(self, cls: type, data: dict) -> DescrptDPA4DP:
-        model = cls(**data)
-        # The environment projection starts at zero. Activate it to distinguish
-        # a complete neighborhood from a single nearest neighbor.
-        weight = model.env_seed_embedding.output_proj.w
-        weight[...] = np.random.default_rng(17).normal(0, 0.05, size=weight.shape)
-        return model
+        record = jitter_zero_arrays(cls(**data).serialize(), np.random.default_rng(17))
+        return cls.deserialize(record)
 
     @property
     def data(self) -> dict:

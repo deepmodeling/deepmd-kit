@@ -102,8 +102,10 @@ from .utils import (
     normalize_mode,
 )
 from .variables import (
+    check_layout,
     collect_module_variables,
     restore_module_variables,
+    restore_weights,
 )
 
 if TYPE_CHECKING:
@@ -138,12 +140,12 @@ class SO2Linear(NativeOP):
         [  m=0: l=0..lmax  |  m=1: (l,-1) then (l,+1)  |  ...  |  m=mmax: ... ]
          |___ lmax+1 ____|   |_______ 2*(lmax) ________|
 
-    Each |m| group is contiguous, enabling a single block-diagonal matmul.
+    Each |m| group is contiguous and contracts independently.
 
     Block-diagonal weight structure
     -------------------------------
-    The full weight matrix W has shape ``(F, D_m_trunc*Cout, D_m_trunc*Cin)``
-    and is block-diagonal over |m| groups::
+    For column vectors, the map at each focus has shape
+    ``(D_m_trunc*Cout, D_m_trunc*Cin)`` and is block-diagonal over |m| groups::
 
         W = diag[W_m0, B_m1, B_m2, ..., B_mmax]
 
@@ -160,8 +162,8 @@ class SO2Linear(NativeOP):
       SO(2) equivariance: rotating the input by angle phi around z
       rotates the output by the same angle.
 
-    The reference path assembles the order blocks from folded two-dimensional
-    parameters. Reflection-preserving layers apply the shared real block
+    The implementation right-multiplies row vectors by the transposes of
+    these blocks, with input channels first and focus folded into output. Reflection-preserving layers apply the shared real block
     directly. The focus-major layout (F, E, D_m, Cf) keeps the focus stream
     as the batch axis of each contraction.
 
@@ -217,42 +219,17 @@ class SO2Linear(NativeOP):
         self.mlp_bias = bool(mlp_bias)
         prec = PRECISION_DICT[self.precision.lower()]
 
-        # === Step 1. Build m-major coefficient layout ===
-        # Map each |m| group to contiguous index ranges in the flattened axis.
-        # Example for lmax=2, mmax=2:
-        #   m=0 : indices [0, 1, 2]        (l=0,1,2)
-        #   m=1-: indices [3, 4]            (l=1,2 with -m)
-        #   m=1+: indices [5, 6]            (l=1,2 with +m)
-        #   m=2-: index  [7]               (l=2   with -m)
-        #   m=2+: index  [8]               (l=2   with +m)
-        #   => reduced_dim = 9
-        m0_size = self.lmax + 1
-        set_buffer(self, "m0_idx", np.arange(m0_size, dtype=np.int64))
-
-        pos_indices_list: list[np.ndarray] = []
-        neg_indices_list: list[np.ndarray] = []
-        # A nonzero order occupies consecutive negative and positive rows.
-        self._m_ranges: list[tuple[int, int]] = []
-        offset = m0_size
-        for m in range(1, self.mmax + 1):
-            num_l = self.lmax - m + 1
-            neg_start = offset
-            pos_start = offset + num_l
-            neg_idx = np.arange(neg_start, neg_start + num_l, dtype=np.int64)
-            pos_idx = np.arange(pos_start, pos_start + num_l, dtype=np.int64)
-            neg_indices_list.append(neg_idx)
-            pos_indices_list.append(pos_idx)
-            self._m_ranges.append((neg_start, num_l))
-            offset += 2 * num_l
-
-        self.reduced_dim = int(offset)
-
-        if len(pos_indices_list) > 0:
-            set_buffer(self, "pos_indices", np.concatenate(pos_indices_list))
-            set_buffer(self, "neg_indices", np.concatenate(neg_indices_list))
-        else:
-            set_buffer(self, "pos_indices", np.empty(0, dtype=np.int64))
-            set_buffer(self, "neg_indices", np.empty(0, dtype=np.int64))
+        # Each signed order occupies consecutive rows in the m-major layout.
+        blocks = compact_degree_kernel_blocks(self.lmax, self.mmax)
+        self._m_ranges = [(row, count) for row, _, count in blocks[1::2]]
+        self.reduced_dim = blocks[-1][0] + blocks[-1][2]
+        for name, group in (
+            ("m0_idx", blocks[:1]),
+            ("neg_indices", blocks[1::2]),
+            ("pos_indices", blocks[2::2]),
+        ):
+            rows = [i for row, _, count in group for i in range(row, row + count)]
+            set_buffer(self, name, np.asarray(rows, dtype=np.int64))
 
         # === Step 2. Learnable weight parameters ===
         # weight_m0: folded (num_l*Cin, F*num_l*Cout) storage — (in, out) convention.
@@ -286,7 +263,7 @@ class SO2Linear(NativeOP):
         # weight_m[i]: folded (num_l*Cin, F*2*num_l*Cout) storage — (in, out) convention.
         #   Runtime view: (num_l*Cin, F, 2*num_l*Cout).
         #   The factor of 2 comes from storing W_u and W_v concatenated along the
-        #   output axis. _build_so2_weight() splits them and fills the 2x2 block.
+        #   output axis. _weight_blocks() fills the real 2x2 coupling.
         #   Scaling by 1/sqrt(2) compensates for the doubled parameter count.
         #   Reflection-preserving layers store only W_u: W_v couples opposite
         #   reflection parities within each real +/-m pair and is absent.
@@ -320,7 +297,7 @@ class SO2Linear(NativeOP):
                 )
             )
 
-    def call(self, x: Array) -> Array:
+    def call(self, x: Array, bias_factor: Array | None = None) -> Array:
         """
         Parameters
         ----------
@@ -328,6 +305,8 @@ class SO2Linear(NativeOP):
             Input with shape (F, E, D_m_trunc, Cin), where F is the focus stream
             (the matmul batch axis), E the edge count, and D_m_trunc the
             coefficient dimension of the m-major layout truncated by `mmax`.
+        bias_factor
+            Optional radial modulation of the scalar bias with shape (F, E, Cout).
 
         Returns
         -------
@@ -343,9 +322,8 @@ class SO2Linear(NativeOP):
             x_flat = xp.reshape(
                 x, (n_focus, n_edge, self.reduced_dim * self.in_channels)
             )
-            weight = self._build_so2_weight(xp, device)
             out = xp.reshape(
-                self._block_diagonal_matmul(x_flat, weight),
+                self._block_diagonal_matmul(x_flat),
                 (n_focus, n_edge, self.reduced_dim, self.out_channels),
             )
 
@@ -355,9 +333,14 @@ class SO2Linear(NativeOP):
                 xp_asarray_nodetach(xp, self.bias0[...], device=device),
                 (self.n_focus, self.out_channels),
             )
+            bias = bias0[:, None, :]
+            if bias_factor is not None:
+                bias = bias * bias_factor
             out = xp.concat(
                 [
-                    xp.astype(out[:, :, :1, :] + bias0[:, None, None, :], out.dtype),
+                    xp.astype(
+                        out[:, :, :1, :] + bias[:, :, None, :], out.dtype, copy=False
+                    ),
                     out[:, :, 1:, :],
                 ],
                 axis=2,
@@ -400,150 +383,91 @@ class SO2Linear(NativeOP):
         xp = array_api_compat.array_namespace(x)
         device = array_api_compat.device(x)
         n_focus, n_edge = x.shape[:2]
-        m0 = self.lmax + 1
-        weight, weights_m = self._order_weights(xp, device)
-        weight = xp.permute_dims(
-            xp.reshape(
-                weight, (m0 * self.in_channels, n_focus, m0 * self.out_channels)
-            ),
-            (1, 0, 2),
-        )
-        scalar = xp.reshape(x[:, :, :m0, ...], (n_focus, n_edge, m0 * self.in_channels))
-        blocks = [
-            xp.reshape(
-                xp_matmul(scalar, weight),
-                (n_focus, n_edge, m0, self.out_channels),
+        weights = self._weight_blocks(xp, device, compact_parity=True)
+        blocks = []
+        for m, (weight, (start, stop, _, _)) in enumerate(
+            zip(weights, self._block_diag_slices, strict=True)
+        ):
+            first, last = start // self.in_channels, stop // self.in_channels
+            signs = 1 if m == 0 else 2
+            rows = xp.reshape(
+                x[:, :, first:last, :], (n_focus, n_edge * signs, weight.shape[0])
             )
-        ]
-        for (negative, count), weight in zip(self._m_ranges, weights_m, strict=True):
-            weight = xp.permute_dims(
-                xp.reshape(
-                    weight,
-                    (count * self.in_channels, n_focus, count * self.out_channels),
-                ),
-                (1, 0, 2),
-            )
-            pair = xp.reshape(
-                x[:, :, negative : negative + 2 * count, ...],
-                (n_focus, n_edge * 2, count * self.in_channels),
-            )
+            mixed = xp_matmul(rows, xp.permute_dims(weight, (1, 0, 2)))
             blocks.append(
-                xp.reshape(
-                    xp_matmul(pair, weight),
-                    (n_focus, n_edge, 2 * count, self.out_channels),
-                )
+                xp.reshape(mixed, (n_focus, n_edge, last - first, self.out_channels))
             )
         return xp.concat(blocks, axis=2)
 
-    def _build_so2_weight(self, xp: Any = None, device: Any = None) -> Array:
+    def _weight_blocks(
+        self, xp: Any = None, device: Any = None, *, compact_parity: bool = False
+    ) -> list[Array]:
+        """Return one (input, focus, output) block per absolute order.
+
+        Compact parity storage omits the repeated real block of a
+        reflection-preserving map. Both signs then use the same matrix.
         """
-        Assemble the per-focus block-diagonal SO(2) weight matrix.
-
-        The flattened weight has shape ``(D_m*Cin, F, D_m*Cout)`` (in, out)
-        where both axes follow the same m-major coefficient ordering.
-        Off-diagonal blocks (cross-|m|) are zero, enforcing SO(2) equivariance.
-
-        Parameters
-        ----------
-        xp : Any, optional
-            The array namespace. When ``None``, both the namespace and device
-            are derived from ``self.weight_m0``.
-        device : Any, optional
-            The target device. ``None`` uses the array namespace default.
-
-        Returns
-        -------
-        Array
-            Weight with shape (D_m*Cin, F, D_m*Cout).
-        """
-        if xp is None:
-            xp = array_api_compat.array_namespace(self.weight_m0[...])
-            device = array_api_compat.device(self.weight_m0[...])
-        out_total = self.reduced_dim * self.out_channels
-        _, num_in_m0, _, num_out_m0 = self._block_diag_slices[0]
         weight_m0, weights_m = self._order_weights(xp, device)
-        weight_m0 = xp.reshape(weight_m0, (num_in_m0, self.n_focus, num_out_m0))
+        if xp is None:
+            xp = array_api_compat.array_namespace(weight_m0)
+        _, rows, _, cols = self._block_diag_slices[0]
+        blocks = [xp.reshape(weight_m0, (rows, self.n_focus, cols))]
+        for (_, count), weight in zip(self._m_ranges, weights_m, strict=True):
+            rows = count * self.in_channels
+            cols = count * self.out_channels
+            neg = xp.reshape(weight, (rows, self.n_focus, -1))
+            if self.parity and compact_parity:
+                blocks.append(neg)
+                continue
+            if self.parity:
+                neg = xp.concat((neg, xp.zeros_like(neg)), axis=2)
+            # For row vectors, the negative and positive input rows carry
+            # [W_u, W_v] and [-W_v, W_u], respectively.
+            pos = xp.concat((-neg[:, :, cols:], neg[:, :, :cols]), axis=2)
+            blocks.append(xp.concat((neg, pos), axis=0))
+        return blocks
 
-        # m=0 block: (Cin_blk, F, Cout_blk) — (in, out) convention. The m=0 input
-        # rows carry the m=0 output block followed by zero pads spanning the
-        # |m|>0 output columns.
-        row_blocks = [
-            xp.concat(
-                [
-                    weight_m0,
-                    xp.zeros(
-                        (num_in_m0, self.n_focus, out_total - num_out_m0),
-                        dtype=weight_m0.dtype,
-                        device=device,
+    def _build_so2_weight(self, xp: Any = None, device: Any = None) -> Array:
+        """Assemble a dense block diagonal matrix for kernels that require it."""
+        blocks = self._weight_blocks(xp, device)
+        if len(blocks) == 1:
+            return blocks[0]
+        if xp is None:
+            xp = array_api_compat.array_namespace(blocks[0])
+            device = array_api_compat.device(blocks[0])
+        width = self.reduced_dim * self.out_channels
+        rows = []
+        for block, (_, _, left, stop) in zip(
+            blocks, self._block_diag_slices, strict=True
+        ):
+            shape = block.shape[:2]
+            rows.append(
+                xp.concat(
+                    (
+                        xp.zeros((*shape, left), dtype=block.dtype, device=device),
+                        block,
+                        xp.zeros(
+                            (*shape, width - stop), dtype=block.dtype, device=device
+                        ),
                     ),
-                ],
-                axis=2,
+                    axis=2,
+                )
             )
-        ]
+        return xp.concat(rows, axis=0)
 
-        # |m|>0 blocks: fill the 2x2 SO(2) coupling structure.
-        # The folded output axis contains W_u and, for unconstrained maps, W_v.
-        for (start, count), w in zip(self._m_ranges, weights_m, strict=True):
-            ib = count * self.in_channels
-            ob = count * self.out_channels
-            left = start * self.out_channels
-            w = xp.reshape(w, (ib, self.n_focus, (1 if self.parity else 2) * ob))
-            w_u = w[:, :, :ob]  # (in_blk, F, out_blk)
-            w_v = xp.zeros_like(w_u) if self.parity else w[:, :, ob:]
-            # Fill the 2x2 coupling:
-            #   Row = input (neg/pos), Col = output (neg/pos).
-            #   [ W_u^T, -W_v^T ]^T  =>  row=neg_in: W_u to neg_out, W_v to pos_out
-            #   [ W_v^T,  W_u^T ]^T  =>  row=pos_in: -W_v to neg_out, W_u to pos_out
-            # The two signs occupy adjacent output columns between zero pads.
-            left_pad = xp.zeros((ib, self.n_focus, left), dtype=w.dtype, device=device)
-            right_pad = xp.zeros(
-                (ib, self.n_focus, out_total - left - 2 * ob),
-                dtype=w.dtype,
-                device=device,
-            )
-            neg_row = xp.concat([left_pad, w_u, w_v, right_pad], axis=2)
-            pos_row = xp.concat([left_pad, -w_v, w_u, right_pad], axis=2)
-            row_blocks.append(neg_row)  # neg_in -> [neg_out, pos_out]
-            row_blocks.append(pos_row)  # pos_in -> [neg_out, pos_out]
-        return xp.concat(row_blocks, axis=0)
-
-    def _block_diagonal_matmul(self, x_flat: Array, weight: Array) -> Array:
-        """Contract only the diagonal ``|m|`` blocks of the assembled weight.
-
-        ``weight`` is block-diagonal over ``|m|`` (cross-``|m|`` blocks are
-        exactly zero), so concatenating the per-group matmuls reproduces the
-        dense contraction over the full ``(D_m*Cin, D_m*Cout)`` matrix while
-        skipping the structural zeros. The result is fp32-equivalent to the
-        dense path up to the matmul reduction order.
-
-        The focus stream is the batch axis of the per-block ``bmm``: the input
-        already carries it as ``(F, E, .)`` and the assembled weight is presented
-        as ``(F, D_m*Cin, D_m*Cout)``, so no edge-axis transpose is needed on
-        either operand and each block writes directly into the concatenated
-        output. The weight view is transient. Stored parameters are two-dimensional.
-
-        Parameters
-        ----------
-        x_flat : Array
-            Flattened input with shape ``(F, E, D_m*Cin)``.
-        weight : Array
-            Assembled block-diagonal weight with shape ``(D_m*Cin, F, D_m*Cout)``.
-
-        Returns
-        -------
-        Array
-            Flattened output with shape ``(F, E, D_m*Cout)``.
-        """
+    def _block_diagonal_matmul(self, x_flat: Array) -> Array:
+        """Contract independent order blocks with the focus as batch axis."""
         xp = array_api_compat.array_namespace(x_flat)
-        weight = xp.permute_dims(weight, (1, 0, 2))  # (F, D_m*Cin, D_m*Cout)
-        blocks = [
-            xp_matmul(
-                x_flat[:, :, in0:in1],
-                weight[:, in0:in1, out0:out1],
-            )
-            for in0, in1, out0, out1 in self._block_diag_slices
-        ]
-        return xp.concat(blocks, axis=-1)
+        weights = self._weight_blocks(xp, array_api_compat.device(x_flat))
+        return xp.concat(
+            [
+                xp_matmul(x_flat[:, :, start:stop], xp.permute_dims(w, (1, 0, 2)))
+                for w, (start, stop, _, _) in zip(
+                    weights, self._block_diag_slices, strict=True
+                )
+            ],
+            axis=-1,
+        )
 
     def serialize(self) -> dict[str, Any]:
         variables = {
@@ -589,31 +513,10 @@ class SO2Linear(NativeOP):
         return obj
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        check_layout(self, variables, "m0_idx", "pos_indices", "neg_indices")
+        names = ("weight_m0", "bias0") if self.mlp_bias else ("weight_m0",)
+        restore_weights(self, variables, *names)
         prec = PRECISION_DICT[self.precision.lower()]
-        set_buffer(self, "m0_idx", np.asarray(variables["m0_idx"], dtype=np.int64))
-        set_buffer(
-            self,
-            "pos_indices",
-            np.asarray(variables["pos_indices"], dtype=np.int64),
-        )
-        set_buffer(
-            self,
-            "neg_indices",
-            np.asarray(variables["neg_indices"], dtype=np.int64),
-        )
-        set_parameter(
-            self,
-            "weight_m0",
-            np.asarray(variables["weight_m0"], dtype=prec),
-            trainable=self.trainable,
-        )
-        if self.mlp_bias:
-            set_parameter(
-                self,
-                "bias0",
-                np.asarray(variables["bias0"], dtype=prec),
-                trainable=self.trainable,
-            )
         weights = [
             np.asarray(variables[f"weight_m.{i}"], dtype=prec) for i in range(self.mmax)
         ]
@@ -725,14 +628,13 @@ class DynamicRadialDegreeMixer(NativeOP):
         self.precision = precision
         prec = PRECISION_DICT[self.precision.lower()]
 
-        # m-major reduced layout: m=0 block followed by (-m, +m) blocks.
-        self.reduced_dim = (self.lmax + 1) + sum(
-            2 * (self.lmax - m + 1) for m in range(1, self.mmax + 1)
-        )
-        self.degree_kernel_size = compact_degree_kernel_size(self.lmax, self.mmax)
+        self._kernel_blocks = compact_degree_kernel_blocks(self.lmax, self.mmax)
+        row, slot, count = self._kernel_blocks[-1]
+        self.reduced_dim = row + count
+        self.degree_kernel_size = slot + count * count
         self.input_dim = (self.lmax + 1) * self.channels
-        width = 1 if self.mode == "degree" else self.rank or self.channels
-        self.proj_out_dim = self.degree_kernel_size * width
+        self._kernel_width = 1 if self.mode == "degree" else self.rank or self.channels
+        self.proj_out_dim = self.degree_kernel_size * self._kernel_width
 
         weight = np.empty((self.input_dim, self.proj_out_dim), dtype=prec)
         init_trunc_normal_fan_in_out(weight, child_seed(seed, 0))
@@ -830,56 +732,50 @@ class DynamicRadialDegreeMixer(NativeOP):
                 f"got {x_local.shape[1:]}"
             )
 
-        kernel_flat = self._project_radial(radial_feat)
-        if self.mode == "degree":
-            kernel = self._scatter_degree_kernel(kernel_flat)
-            return xp_matmul(kernel, x_local)
+        compact = xp.reshape(
+            self._project_radial(radial_feat),
+            (x_local.shape[0], self.degree_kernel_size, self._kernel_width),
+        )
+        return self._mix_compact(compact, x_local)
 
-        if self.rank > 0:
-            compact = xp.reshape(kernel_flat, (-1, self.degree_kernel_size, self.rank))
-            return self._mix_rank_compact(compact, x_local)
+    def _order_inputs(
+        self, compact: Array, x_local: Array
+    ) -> list[tuple[Array, Array]]:
+        """Pair each signed order with its compact kernel slots."""
+        return [
+            (
+                x_local[:, row : row + count, :],
+                compact[:, slot : slot + count * count, :],
+            )
+            for row, slot, count in self._kernel_blocks
+        ]
 
-        compact = xp.reshape(kernel_flat, (-1, self.degree_kernel_size, self.channels))
-        kernel = self._scatter_degree_kernel(compact)
-        # einsum("eoic,eic->eoc"): contract l_in i per channel c (no channel mix).
-        return xp.sum(kernel * x_local[:, None, :, :], axis=2)
-
-    def _mix_rank_compact(self, compact: Array, x_local: Array) -> Array:
-        """
-        Mix the reduced features by the low-rank dynamic degree kernel.
-
-        Parameters
-        ----------
-        compact : Array
-            Projected per-edge degree kernels with shape
-            (E, degree_kernel_size, R).
-        x_local : Array
-            Edge-local reduced features with shape (E, D_m, C).
-
-        Returns
-        -------
-        Array
-            Mixed features with shape (E, D_m, C).
-        """
+    def _mix_compact(self, compact: Array, x_local: Array) -> Array:
+        """Apply the per-order degree kernels, sharing slots across both signs."""
         xp = array_api_compat.array_namespace(compact)
-        device = array_api_compat.device(compact)
-        kernel = self._scatter_degree_kernel(compact)
-        # einsum("eoir,eic->eorc"): contract l_in i, batched over (l_out, rank)
-        # via a single matmul, then weight the rank channels by channel_basis.
-        kernel_or = xp.reshape(
-            xp.permute_dims(kernel, (0, 1, 3, 2)),
-            (-1, self.reduced_dim * self.rank, self.reduced_dim),
+        basis = (
+            xp_asarray_nodetach(
+                xp, self.channel_basis[...], device=array_api_compat.device(compact)
+            )
+            if self.channel_basis is not None
+            else None
         )
-        mixed = xp_matmul(kernel_or, x_local)
-        mixed = xp.reshape(
-            mixed,
-            (-1, self.reduced_dim, self.rank, self.channels),
-        )
-        channel_basis = xp.reshape(
-            xp_asarray_nodetach(xp, self.channel_basis[...], device=device),
-            (1, 1, self.rank, self.channels),
-        )
-        return xp.sum(mixed * channel_basis, axis=2)
+        n_edge, _, width = compact.shape
+        blocks = []
+        for x, kernel in self._order_inputs(compact, x_local):
+            count = x.shape[1]
+            if self.mode == "degree_channel" and basis is None:
+                kernel = xp.reshape(kernel, (n_edge, count, count, width))
+                mixed = xp.sum(kernel * x[:, :, None, :], axis=1)
+            else:
+                # Contract l_in for all (l_out, rank) pairs in a single matmul.
+                kernel = xp.reshape(kernel, (n_edge, count, count * width))
+                mixed = xp_matmul(xp.matrix_transpose(kernel), x)
+                if basis is not None:
+                    mixed = xp.reshape(mixed, (n_edge, count, width, self.channels))
+                    mixed = xp.sum(mixed * basis, axis=2)
+            blocks.append(mixed)
+        return xp.concat(blocks, axis=1)
 
     def _variables(self) -> dict[str, np.ndarray]:
         variables = {
@@ -923,30 +819,9 @@ class DynamicRadialDegreeMixer(NativeOP):
         return obj
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        prec = PRECISION_DICT[self.precision.lower()]
-        set_parameter(
-            self,
-            "weight",
-            np.asarray(variables["weight"], dtype=prec),
-            trainable=self.trainable,
-        )
-        set_buffer(
-            self,
-            "kernel_compact_index",
-            np.asarray(variables["kernel_compact_index"], dtype=np.int64),
-        )
-        set_buffer(
-            self,
-            "kernel_dense_index",
-            np.asarray(variables["kernel_dense_index"], dtype=np.int64),
-        )
-        if self.channel_basis is not None:
-            set_parameter(
-                self,
-                "channel_basis",
-                np.asarray(variables["channel_basis"], dtype=prec),
-                trainable=self.trainable,
-            )
+        check_layout(self, variables, "kernel_compact_index", "kernel_dense_index")
+        basis = ("channel_basis",) if self.channel_basis is not None else ()
+        restore_weights(self, variables, "weight", *basis)
 
 
 def _parse_node_cartesian(spec: str) -> tuple[bool, int]:
@@ -1738,8 +1613,8 @@ class SO2Convolution(NativeOP):
             inputs, the cache also carries the destination projection.
             Standalone masks require degrees computed over the valid edges.
         radial_feat
-            Per-edge radial features with shape (E, lmax+1, C), already fused
-            with edge type features.
+            Radial and endpoint type features with shape (E, lmax+1, C).
+            With ``radial_preprojected=True``, the last axis has width C_wide.
 
         Returns
         -------
@@ -1797,7 +1672,7 @@ class SO2Convolution(NativeOP):
         edge_cache : EdgeCache
             Precomputed edge cache.
         radial_feat : Array
-            Per-edge radial features with shape (E, lmax+1, C).
+            Per-edge radial and type features as in :meth:`call`.
 
         Returns
         -------
@@ -2104,7 +1979,7 @@ class SO2Convolution(NativeOP):
         edge_cache : EdgeCache
             Precomputed edge cache.
         radial_feat : Array
-            Per-edge radial features with shape (E, lmax+1, C).
+            Per-edge radial and type features as in :meth:`call`.
 
         Returns
         -------
@@ -2121,7 +1996,11 @@ class SO2Convolution(NativeOP):
 
         # === Step 2. Optional focus mixing for the attention stream ===
         if self.attn_focus_mix is not None:
-            x_message = self.attn_focus_mix(x_message[:, :, None, :])[:, :, 0, :]
+            xp = array_api_compat.array_namespace(x_message)
+            projected = xp.astype(
+                x_message, get_xp_precision(xp, self.compute_precision), copy=False
+            )
+            x_message = self.attn_focus_mix(projected[:, :, None, :])[:, :, 0, :]
         return x_message, rad_feat
 
     def _global_message(
@@ -2178,7 +2057,7 @@ class SO2Convolution(NativeOP):
         edge_cache : EdgeCache
             Precomputed edge cache.
         radial_feat : Array
-            Per-edge radial features with shape (E, lmax+1, C).
+            Per-edge radial and type features as in :meth:`call`.
 
         Returns
         -------
@@ -2237,14 +2116,12 @@ class SO2Convolution(NativeOP):
                 )
                 x_local = xp.permute_dims(x_edge, (1, 0, 2, 3))
             residual = x_local
-            x_local = so2_linear(inter_norm(x_local))
+            bias_factor = None
             if layer_idx == 0 and so2_linear.bias0 is not None:
-                x_local = self._correct_scalar_bias(
-                    x_local,
-                    so2_linear,
-                    rad_feat[:, 0, :],
-                    edge_cache.edge_env,
+                bias_factor = self._scalar_bias_factor(
+                    so2_linear, rad_feat[:, 0, :], edge_cache.edge_env
                 )
+            x_local = so2_linear(inter_norm(x_local), bias_factor)
             x_local = non_linear(x_local)
             if self.layer_scale:
                 scale = xp.reshape(
@@ -2271,28 +2148,16 @@ class SO2Convolution(NativeOP):
 
         return xp.permute_dims(x_local, (1, 0, 2, 3)), rad_feat
 
-    def _correct_scalar_bias(
-        self, local: Array, layer: SO2Linear, radial: Array, envelope: Array
+    def _scalar_bias_factor(
+        self, layer: SO2Linear, radial: Array, envelope: Array
     ) -> Array:
-        """Replace the first layer's constant bias with its radial modulation."""
-        xp = array_api_compat.array_namespace(local)
+        """Modulate the first scalar bias before adding it to the projection."""
+        xp = array_api_compat.array_namespace(radial)
         radial = xp.reshape(radial, (radial.shape[0], self.n_focus, self.so2_focus_dim))
         if layer.out_channels == 2 * self.so2_focus_dim:
             # Both operands of the intermediate grid GLU use the same factors.
             radial = xp.concat([radial, radial], axis=-1)
-        elif layer.out_channels != self.so2_focus_dim:
-            raise RuntimeError("Unexpected SO2Linear output width in bias correction")
-        bias = xp.reshape(
-            xp_asarray_nodetach(
-                xp, layer.bias0[...], device=array_api_compat.device(local)
-            ),
-            (self.n_focus, layer.out_channels),
-        )
-        # Convert edge-major radial weights to the focus-major layout.
-        factor = xp.permute_dims(radial, (1, 0, 2)) * xp.reshape(envelope, (1, -1, 1))
-        correction = bias[:, None, :] * (factor - 1.0)
-        scalar = xp.astype(local[:, :, :1, :] + correction[:, :, None, :], local.dtype)
-        return xp.concat([scalar, local[:, :, 1:, :]], axis=2)
+        return xp.permute_dims(radial, (1, 0, 2)) * xp.reshape(envelope, (1, -1, 1))
 
     def _rotate_to_local(
         self, x: Array, edge_cache: EdgeCache
@@ -2354,7 +2219,7 @@ class SO2Convolution(NativeOP):
         edge_cache : EdgeCache
             Precomputed edge cache.
         radial_feat : Array
-            Per-edge radial features with shape (E, lmax+1, C).
+            Per-edge radial and type features as in :meth:`call`.
 
         Returns
         -------

@@ -12,6 +12,12 @@ from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
     expand_degree_axis,
     map_degree_idx,
 )
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+    DynamicRadialDegreeMixer,
+)
+from deepmd.dpmodel.descriptor.dpa4_nn.so3 import (
+    SO3Linear,
+)
 
 
 @pytest.mark.parametrize(
@@ -47,11 +53,27 @@ def test_degree_expansion_matches_index_map(
     np.testing.assert_array_equal(actual, expected)
 
 
-def test_gated_activation_rejects_inconsistent_serialized_layout() -> None:
+@pytest.mark.parametrize(
+    "layer,key",
+    [
+        (GatedActivation(lmax=2, mmax=1, channels=2), "expand_index"),
+        (
+            SO3Linear(lmax=2, in_channels=2, out_channels=2, seed=3, trainable=True),
+            "expand_index",
+        ),
+        (
+            DynamicRadialDegreeMixer(
+                lmax=2, mmax=1, channels=2, mode="degree", seed=3, trainable=True
+            ),
+            "kernel_dense_index",
+        ),
+    ],
+)
+def test_rejects_inconsistent_serialized_layout(
+    layer: GatedActivation | SO3Linear | DynamicRadialDegreeMixer, key: str
+) -> None:
     """Stored structural indices must describe the configured coefficient order."""
-    layer = GatedActivation(lmax=2, mmax=1, channels=2, precision="float64")
     data = layer.serialize()
-    GatedActivation.deserialize(data)
-    data["@variables"]["expand_index"] = data["@variables"]["expand_index"][::-1]
-    with pytest.raises(ValueError, match=r"expand_index.*degree layout"):
-        GatedActivation.deserialize(data)
+    data["@variables"][key] = data["@variables"][key][::-1]
+    with pytest.raises(ValueError, match=rf"{key}.*degree layout"):
+        type(layer).deserialize(data)

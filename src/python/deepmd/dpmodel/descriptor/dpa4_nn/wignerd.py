@@ -14,13 +14,15 @@ import math
 from dataclasses import (
     dataclass,
 )
+from functools import (
+    cache,
+)
 from itertools import (
     permutations,
     product,
 )
 from typing import (
     Any,
-    ClassVar,
 )
 
 import array_api_compat
@@ -319,8 +321,6 @@ class WignerDCalculator(NativeOP):
     and degree-one convention when restoring the calculator.
     """
 
-    _SMALL_ORDER_CACHE_CPU_FP64: ClassVar[dict[str, np.ndarray] | None] = None
-
     def __init__(
         self,
         lmax: int,
@@ -379,7 +379,9 @@ class WignerDCalculator(NativeOP):
         set_buffer(self, "full_gather_idx", full_idx)
 
         if self.lmax >= 2:
-            kernels = self._get_small_order_cache_cpu_fp64(self.lmax)
+            kernels = {}
+            for degree in range(2, min(self.lmax + 1, _POLY_LMIN)):
+                kernels.update(self._degree_tables(degree))
             self._set_small_order_kernels(kernels)
 
     def call(self, edge_quaternion: Any) -> tuple[Any, Any]:
@@ -458,8 +460,7 @@ class WignerDCalculator(NativeOP):
                 dtype=get_xp_precision(xp, self.precision),
                 device=array_api_compat.device(edge_quaternion),
             )
-        blocks, poly = self._rotation_blocks(edge_quaternion, lmin)
-        zonal = [block[:, degree, :] for degree, block in enumerate(blocks, lmin)]
+        zonal, poly = self._rotation_blocks(edge_quaternion, lmin)
         if poly is not None:
             for degree in range(max(lmin, self.poly_lmin), self.lmax + 1):
                 offset = degree * degree - self.poly_offset
@@ -470,19 +471,22 @@ class WignerDCalculator(NativeOP):
     def _rotation_blocks(
         self, edge_quaternion: Any, lmin: int
     ) -> tuple[list[Any], Any | None]:
-        """Evaluate individual low degrees and one packed high-degree matrix."""
+        """Evaluate full low-degree blocks or their central rows when lmin > 0."""
         xp = array_api_compat.array_namespace(edge_quaternion)
         dtype = get_xp_precision(xp, self.precision)
         device = array_api_compat.device(edge_quaternion)
-        q = quaternion_normalize(xp.astype(edge_quaternion, dtype), eps=self.eps)
+        q = quaternion_normalize(
+            xp.astype(edge_quaternion, dtype, copy=False), eps=self.eps
+        )
         n_edge = q.shape[0]
         blocks = []
         if lmin == 0:
             blocks.append(xp.ones((n_edge, 1, 1), dtype=dtype, device=device))
         if lmin <= 1 <= self.lmax:
-            blocks.append(self._compute_l1_block(q))
+            vector = self._compute_l1_block(q)
+            blocks.append(vector[:, 1, :] if lmin else vector)
         if lmin <= 2 <= self.lmax:
-            blocks.append(self._compute_l2_block(q))
+            blocks.append(self._compute_l2_block(q, zonal=bool(lmin)))
 
         for group in self._groups:
             last = group.degrees[-1]
@@ -495,15 +499,26 @@ class WignerDCalculator(NativeOP):
                 dtype=dtype,
                 device=device,
             )
-            flat = xp_matmul(monomials, xp.permute_dims(coeff, (1, 0)))
-            offset = 0
-            for degree in group.degrees:
-                width = 2 * degree + 1
-                end = offset + width * width
-                if degree >= lmin:
-                    block = xp.reshape(flat[:, offset:end], (n_edge, width, width))
-                    blocks.append(block)
-                offset = end
+            if lmin:
+                # The central row of D is the m=0 column of its transpose.
+                offset = 0
+                for degree in group.degrees:
+                    width = 2 * degree + 1
+                    if degree >= lmin:
+                        start = offset + degree * width
+                        rows = coeff[start : start + width, :]
+                        blocks.append(xp_matmul(monomials, xp.matrix_transpose(rows)))
+                    offset += width * width
+            else:
+                flat = xp_matmul(monomials, xp.matrix_transpose(coeff))
+                offset = 0
+                for degree in group.degrees:
+                    width = 2 * degree + 1
+                    end = offset + width * width
+                    blocks.append(
+                        xp.reshape(flat[:, offset:end], (n_edge, width, width))
+                    )
+                    offset = end
 
         poly = None
         if self.lmax >= self.poly_lmin:
@@ -514,17 +529,6 @@ class WignerDCalculator(NativeOP):
             )
         return blocks, poly
 
-    @classmethod
-    def _get_small_order_cache_cpu_fp64(cls, lmax: int) -> dict[str, np.ndarray]:
-        """Generate the required low-order kernel coefficients on CPU fp64."""
-        target_lmax = min(lmax, _POLY_LMIN - 1)
-        if cls._SMALL_ORDER_CACHE_CPU_FP64 is None:
-            cls._SMALL_ORDER_CACHE_CPU_FP64 = {}
-        cache = cls._SMALL_ORDER_CACHE_CPU_FP64
-        if f"exp_l{target_lmax}" not in cache:
-            cache.update(cls._generate_small_order_cache_cpu_fp64(target_lmax))
-        return cache
-
     def _set_small_order_kernels(self, kernels: dict[str, np.ndarray]) -> None:
         """Bind only the tables for the configured degrees on the calculator."""
         set_buffer(self, "_small_order_C_l2", kernels["C_l2"], persistent=False)
@@ -534,75 +538,42 @@ class WignerDCalculator(NativeOP):
                     self, f"_small_order_{name}", kernels[name], persistent=False
                 )
 
-    @classmethod
-    def _generate_small_order_cache_cpu_fp64(cls, lmax: int) -> dict[str, np.ndarray]:
-        """Fit float64 monomial coefficients to generic Wigner blocks.
+    @staticmethod
+    @cache
+    def _degree_tables(degree: int) -> dict[str, np.ndarray]:
+        """Fit the monomial projection of one degree on CPU in float64.
 
-        The fit uses a seeded sample of unit quaternions. The cache retains
-        both odd-degree projections and paired projections so that smaller
-        angular cutoffs can reuse the tables.
+        Each fit depends only on its degree. Odd-degree projections also
+        serve as the first part of the following even-degree table.
         """
         rng = np.random.default_rng(20260404)
-
-        max_monomials = math.comb(2 * lmax + 3, 3)
-        n_fit = min(2048, max(128, 2 * max_monomials))
+        terms = generate_monomials(4, 2 * degree)
+        exponents = np.array(terms, dtype=np.int64)
+        n_fit = min(2048, max(128, 2 * len(terms)))
         q_fit = rng.standard_normal((n_fit, 4))
         q_fit = quaternion_normalize(q_fit, eps=float(np.finfo(np.float64).eps))
-        ref_blocks = cls._compute_generic_reference_blocks(q_fit, lmax=lmax)
 
-        monomials: dict[int, list[tuple[int, ...]]] = {}
-        cache: dict[str, np.ndarray] = {}
-        for degree in range(2, lmax + 1):
-            terms = generate_monomials(4, 2 * degree)
-            monomials[degree] = terms
-            exponents = np.array(terms, dtype=np.int64)
-            coeff = cls._solve_monomial_coefficients(
-                q_fit, ref_blocks[degree], exponents
-            )
-            if degree == 2:
-                # Descending exponent order follows the first occurrence of
-                # each monomial in a row-major fourfold quaternion product.
-                cache["exp_l2"] = np.ascontiguousarray(exponents[::-1])
-                cache["C_l2"], cache["C_l2_monomial"] = cls._build_l2_tables(
-                    coeff[:, ::-1], cache["exp_l2"]
-                )
-            else:
-                cache[f"exp_l{degree}"] = exponents
-                cache[f"C_l{degree}"] = coeff
+        calc = WignerDCalculator
+        coeffs = calc._precompute_wigner_coefficients(degree, lmin=degree)
+        basis = calc._assemble_block_diagonal_real_basis(lmin=degree, lmax=degree)
+        reference = calc._polynomial_blocks(q_fit, coeffs, basis)
+        coeff = calc._solve_monomial_coefficients(q_fit, reference, exponents)
+        if degree == 2:
+            # The dense fourfold quaternion product uses descending exponents.
+            exponents = np.ascontiguousarray(exponents[::-1])
+            dense, compact = calc._build_l2_tables(coeff[:, ::-1], exponents)
+            return {"exp_l2": exponents, "C_l2": dense, "C_l2_monomial": compact}
+        if degree % 2:
+            return {f"exp_l{degree}": exponents, f"C_l{degree}": coeff}
 
-        for group in _monomial_groups(lmax):
-            if len(group.degrees) == 2:
-                odd, even = group.degrees
-                cache[group.coefficient_name] = cls._combine_monomial_coefficients(
-                    cache[f"C_l{odd}"],
-                    cache.pop(f"C_l{even}"),
-                    monomials[odd],
-                    monomials[even],
-                )
-        return cache
-
-    @classmethod
-    def _compute_generic_reference_blocks(
-        cls,
-        edge_quaternion: Any,
-        *,
-        lmax: int,
-    ) -> dict[int, np.ndarray]:
-        """Evaluate the generic SeZM polynomial path and extract per-degree blocks."""
-        coeffs = cls._precompute_wigner_coefficients(
-            lmax,
-            lmin=2,
+        odd = degree - 1
+        combined = calc._combine_monomial_coefficients(
+            calc._degree_tables(odd)[f"C_l{odd}"],
+            coeff,
+            generate_monomials(4, 2 * odd),
+            terms,
         )
-        basis = cls._assemble_block_diagonal_real_basis(lmin=2, lmax=lmax)
-        D_ref = cls._polynomial_blocks(edge_quaternion, coeffs, basis)
-        ref_blocks: dict[int, np.ndarray] = {}
-        offset = 0
-        for ell in range(2, lmax + 1):
-            block_size = 2 * ell + 1
-            block_end = offset + block_size
-            ref_blocks[ell] = D_ref[:, offset:block_end, offset:block_end]
-            offset = block_end
-        return ref_blocks
+        return {f"exp_l{degree}": exponents, f"C_combined_l{odd}l{degree}": combined}
 
     @classmethod
     def _solve_monomial_coefficients(
@@ -614,9 +585,13 @@ class WignerDCalculator(NativeOP):
         """Solve the flattened monomial coefficient matrix for one low-order block."""
         max_power = int(monomial_exponents.sum(axis=1).max())
         powers = cls._precompute_powers(edge_quaternion, max_power)
-        M = cls._build_monomial_matrix(powers, monomial_exponents)
-        Y = np.reshape(D_block, (edge_quaternion.shape[0], -1))
-        return np.ascontiguousarray(np.linalg.lstsq(M, Y, rcond=None)[0].T)
+        matrix = cls._build_monomial_matrix(powers, monomial_exponents)
+        target = np.reshape(D_block, (edge_quaternion.shape[0], -1))
+        # Mixed high powers can be several orders of magnitude smaller than
+        # pure powers. Fit columns of unit norm, then undo the scaling.
+        scale = np.linalg.norm(matrix, axis=0)
+        coefficients = np.linalg.lstsq(matrix / scale, target, rcond=None)[0]
+        return np.ascontiguousarray(coefficients.T / scale)
 
     @staticmethod
     def _build_l2_tables(
@@ -738,7 +713,7 @@ class WignerDCalculator(NativeOP):
         )
         return rot_perm * sign
 
-    def _compute_l2_block(self, edge_quaternion: Any) -> Any:
+    def _compute_l2_block(self, edge_quaternion: Any, *, zonal: bool) -> Any:
         """Compute the ``l=2`` block from the degree-4 quaternion contraction."""
         xp = array_api_compat.array_namespace(edge_quaternion)
         device = array_api_compat.device(edge_quaternion)
@@ -754,7 +729,9 @@ class WignerDCalculator(NativeOP):
         # einsum "nabcd,ijabcd->nij" as a flattened matmul over the (a, b, c, d) axes.
         q4_flat = xp.reshape(q4, (n_edge, 256))
         c_flat = xp.reshape(c_l2, (25, 256))
-        out = xp_matmul(q4_flat, xp.permute_dims(c_flat, (1, 0)))
+        if zonal:
+            return xp_matmul(q4_flat, xp.matrix_transpose(c_flat[10:15, :]))
+        out = xp_matmul(q4_flat, xp.matrix_transpose(c_flat))
         return xp.reshape(out, (n_edge, 5, 5))
 
     @staticmethod

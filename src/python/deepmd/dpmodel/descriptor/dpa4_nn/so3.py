@@ -53,6 +53,10 @@ from .indexing import (
 from .utils import (
     init_trunc_normal_fan_in_out,
 )
+from .variables import (
+    check_layout,
+    restore_weights,
+)
 
 
 def _channel_weight(
@@ -113,12 +117,8 @@ class _AffineMap(NativeOP):
         set_parameter(self, "bias", bias, trainable=self.trainable)
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        prec = PRECISION_DICT[self.precision.lower()]
-        weight = np.asarray(variables["weight"], dtype=prec)
-        set_parameter(self, "weight", weight, trainable=self.trainable)
-        if self.bias is not None:
-            bias = np.asarray(variables["bias"], dtype=prec)
-            set_parameter(self, "bias", bias, trainable=self.trainable)
+        names = ("weight", "bias") if self.bias is not None else ("weight",)
+        restore_weights(self, variables, *names)
 
     def serialize(self) -> dict[str, Any]:
         """Store the plain affine map before any expert or adapter terms."""
@@ -485,12 +485,8 @@ class SO3Linear(_AffineMap):
         return data
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        check_layout(self, variables, "expand_index")
         super()._load_variables(variables)
-        set_buffer(
-            self,
-            "expand_index",
-            np.asarray(variables["expand_index"], dtype=np.int64),
-        )
 
 
 class ExpertChannelLinear(ExpertWeights, ChannelLinear):

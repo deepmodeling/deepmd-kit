@@ -85,6 +85,7 @@ from deepmd.dpmodel.spin import (
     validate_spin_mode,
 )
 from deepmd.dpmodel.stats.envelope import (
+    checked_envelope_mass,
     load_or_measure_envelope_mass,
     merge_envelope_mass,
     store_envelope_mass,
@@ -172,32 +173,34 @@ def _flags(
     name: str,
     value: list[bool],
     labels: tuple[str, ...],
-    *,
-    coerce: bool = False,
 ) -> list[bool]:
-    """Validate positional flags, preserving options that accept truth values."""
+    """Validate the length and type of positional flags."""
     if (
         not isinstance(value, list)
         or len(value) != len(labels)
-        or (not coerce and any(not isinstance(flag, bool) for flag in value))
+        or any(not isinstance(flag, bool) for flag in value)
     ):
         raise ValueError(
             f"`{name}` must be a list[bool] of length {len(labels)}: "
             f"[{', '.join(labels)}]"
         )
-    return [bool(flag) for flag in value]
+    return list(value)
 
 
 def _block_depths(
     name: str, value: int | list[int], count: int, minimum: int
 ) -> tuple[int | list[int], list[int]]:
     """Keep the configured scalar or list and resolve a depth for each block."""
-    if isinstance(value, int):
+    if isinstance(value, int) and not isinstance(value, bool):
         if value < minimum:
             raise ValueError(f"`{name}` must be >= {minimum}")
         depth = int(value)
         return depth, [depth] * count
-    schedule = [int(depth) for depth in value]
+    if not isinstance(value, (list, tuple)) or any(
+        not isinstance(depth, int) or isinstance(depth, bool) for depth in value
+    ):
+        raise ValueError(f"`{name}` must be an integer or a list of integers")
+    schedule = list(value)
     if len(schedule) != count:
         raise ValueError(
             f"`{name}` must be an integer or hold one entry per block, "
@@ -221,16 +224,18 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
     .. math::
 
         \mathbf q_{ji}^{(l)} =
-        \mathbf D(\hat{\mathbf r}_{ji})^{-1}\mathbf h_j^{(l)},
+        \mathbf D(\hat{\mathbf r}_{ji})\mathbf h_j^{(l)},
         \qquad
         \mathbf m_{ji}^{(l)} =
-        \mathbf D(\hat{\mathbf r}_{ji})
+        \mathbf D(\hat{\mathbf r}_{ji})^{\mathsf T}
         \operatorname{SO2Conv}\!\left(
-        \mathbf q_{ji}^{(l)},\boldsymbol\rho(r_{ji})\right),
+        \mathbf q_{ji}^{(l)},\boldsymbol\rho_{ji}\right),
 
-    where :math:`\mathbf D` contains Wigner-D rotation blocks and
-    :math:`\boldsymbol\rho` is the radial embedding multiplied by a smooth
-    cutoff envelope.  In the baseline residual path, the aggregated message is
+    where :math:`\mathbf D` maps global coefficients to the edge frame, and
+    :math:`\boldsymbol\rho_{ji}` combines the radial embedding with the types
+    of both endpoints. The message weights include the cutoff envelope.
+    The equations omit channel projections and normalization. In the
+    baseline residual path, the aggregated message is
     first added directly to the node state, after which every equivariant FFN
     subblock applies its own residual update:
 
@@ -247,9 +252,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         \!\left(\mathbf u_i^{(l,r-1)}\right),\qquad
         \mathbf h_i^{(l+1)}=\mathbf u_i^{(l,B)}.
 
-    Consequently, one FFN subblock gives
-    :math:`\mathbf h_i^{(l+1)}=\mathbf h_i^{(l)}+\mathbf M_i^{(l)}+
-    \operatorname{FFN}_{\mathrm{eq}}(\mathbf h_i^{(l)}+\mathbf M_i^{(l)})`.
     The AttnRes modes replace these baseline shortcuts with selective
     depth-wise aggregation before the SO(2) and/or FFN units.
 
@@ -727,7 +729,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 )
             self.env_exp = [int(x) for x in env_exp]
             edge_env_exp = self.env_exp[1]
-        self.eps = float(eps)
         # Ratio of the neighborhood-normalization floor to the measured mean
         # envelope mass of the training data (``_density_floor``).
         if density_floor is not None and not 0.0 < density_floor < math.inf:
@@ -772,7 +773,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             "sandwich_norm",
             sandwich_norm,
             ("so2_pre", "so2_post", "ffn_pre", "ffn_post"),
-            coerce=True,
         )
         (
             self.so2_pre_norm,
@@ -830,6 +830,15 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         self.compute_precision = str(
             np.dtype(get_promoted_dtype(PRECISION_DICT[self.precision])).name
         )
+        self.eps = float(eps)
+        # The squared radius floor enters the geometry in compute precision.
+        with np.errstate(over="ignore", under="ignore"):
+            squared_floor = PRECISION_DICT[self.compute_precision](self.eps * self.eps)
+        if not (self.eps > 0 and 0 < squared_floor < math.inf):
+            raise ValueError(
+                f"`eps` must be positive with a finite, nonzero square in "
+                f"{self.compute_precision}, got {eps}"
+            )
         self.mlp_bias = bool(mlp_bias)
         self.layer_scale = bool(layer_scale)
         self.trainable = bool(trainable)
@@ -909,7 +918,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             set_buffer(
                 self,
                 "envelope_mass",
-                np.ones(len(self.block_rcut), dtype=PRECISION_DICT[self.precision]),
+                checked_envelope_mass(
+                    np.ones(len(self.block_rcut), dtype=np.float64),
+                    self.density_floor,
+                    dtype=PRECISION_DICT[self.compute_precision],
+                    size=len(self.block_rcut),
+                ),
             )
             # Number of atoms the measured mass averages; it weights the masses
             # of replicas merged by ``share_params``.
@@ -946,7 +960,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             "grid_mlp",
             grid_mlp if isinstance(grid_mlp, list) else [grid_mlp] * 3,
             ("node_wise", "message_node", "ffn"),
-            coerce=True,
         )
         if not isinstance(grid_branch, list):
             grid_branch = [grid_branch] * 3
@@ -1141,12 +1154,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         )
 
         # === Edge-aligned Wigner-D calculator ===
-        block_edge_cartesian = [
-            self.edge_cartesian and l_b in (1, 2) for l_b in self.l_schedule
-        ]
-        block_node_cartesian = [
-            self.node_cartesian if l_b in (1, 2) else "none" for l_b in self.l_schedule
-        ]
         self.wigner_calc = self._wigner_cls(
             lmax=self.mp_init_lmax,
             eps=self.eps,
@@ -1197,8 +1204,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                     so2_attn_res=self.so2_attn_res_mode,
                     radial_so2_mode=self.radial_so2_mode,
                     radial_so2_rank=self.radial_so2_rank,
-                    edge_cartesian=block_edge_cartesian[block_idx],
-                    node_cartesian=block_node_cartesian[block_idx],
+                    edge_cartesian=self.edge_cartesian and l_b in (1, 2),
+                    node_cartesian=self.node_cartesian if l_b in (1, 2) else "none",
                     ffn_neurons=self.block_ffn_neurons,
                     node_wise_grid_mlp=self.node_wise_grid_mlp,
                     node_wise_grid_branch=self.node_wise_grid_branch,
@@ -2540,14 +2547,24 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             set_buffer(
                 self,
                 "envelope_mass",
-                np.asarray(variables["envelope_mass"], dtype=prec),
+                checked_envelope_mass(
+                    variables["envelope_mass"],
+                    self.density_floor,
+                    dtype=compute_prec,
+                    size=len(self.block_rcut),
+                ),
             )
         # === Contact record and data edges (bridged descriptors only) ===
         if self.contact_clamp is not None:
             self.contact_clamp._load_variables(
                 variables_with_prefix(variables, "contact_clamp.")
             )
-        restore_module_variables(self, variables, self._VARIABLE_MODULES)
+        restore_module_variables(
+            self,
+            variables,
+            (*self._VARIABLE_MODULES, "output_ffn"),
+            self._VARIABLE_LISTS,
+        )
         if self.use_env_seed:
             for name in ("film_scale_strength_log", "film_shift_strength_log"):
                 set_parameter(
@@ -2559,8 +2576,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         self.radial_embedding._load_variables(
             variables_with_prefix(variables, "radial_embedding.net.")
         )
-        restore_module_variables(self, variables, (), self._VARIABLE_LISTS)
-        restore_module_variables(self, variables, ("output_ffn",))
         # === Task increments and router of the MoE (optional) ===
         self._load_task_and_router(variables)
 

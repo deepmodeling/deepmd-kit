@@ -240,6 +240,12 @@ def xp_einsum(subscripts: str, *operands: Array) -> Array:
 
         return torch.einsum(subscripts, *operands)
     if array_api_compat.is_numpy_array(operands[0]):
+        # NumPy has no bfloat16 einsum loop. Accumulate the products in
+        # float32 and round once to the operand precision.
+        if all(value.dtype == ml_dtypes.bfloat16 for value in operands):
+            return np.einsum(subscripts, *operands, dtype=np.float32).astype(
+                ml_dtypes.bfloat16
+            )
         return np.einsum(subscripts, *operands)
     return _xp_einsum_fallback(subscripts, *operands)
 

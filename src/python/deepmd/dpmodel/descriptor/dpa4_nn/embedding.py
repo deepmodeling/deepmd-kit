@@ -192,7 +192,9 @@ class GeometricInitialEmbedding(NativeOP):
         edge_mask = edge_cache.edge_mask
         if edge_mask is not None:
             non_scalar_message = non_scalar_message * xp.astype(
-                xp.reshape(edge_mask, (n_edge, 1, 1)), non_scalar_message.dtype
+                xp.reshape(edge_mask, (n_edge, 1, 1)),
+                non_scalar_message.dtype,
+                copy=False,
             )
         non_scalar_out = xp_add_at(
             xp.zeros(
@@ -214,8 +216,8 @@ class GeometricInitialEmbedding(NativeOP):
             ],
             axis=1,
         )  # (N, D, C)
-        out = out * xp.astype(edge_cache.inv_sqrt_deg, out.dtype)
-        return xp.astype(out, dtype)
+        out = out * xp.astype(edge_cache.inv_sqrt_deg, out.dtype, copy=False)
+        return xp.astype(out, dtype, copy=False)
 
     def serialize(self) -> dict[str, Any]:
         return {
@@ -342,10 +344,10 @@ class _MagneticEmbedding(NativeOP):
         mask = xp_asarray_nodetach(
             xp, self.spin_mask, device=array_api_compat.device(spin)
         )
-        index = xp.astype(atype, xp.int64)
+        index = xp.astype(atype, xp.int64, copy=False)
         rows = xp.where((index >= 0) & (index < self.ntypes), index, self.ntypes)
         return (
-            xp.astype(spin, get_xp_precision(xp, self.precision))
+            xp.astype(spin, get_xp_precision(xp, self.precision), copy=False)
             * xp.take(mask, rows, axis=0)[:, None]
         )
 
@@ -433,9 +435,9 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
         element_prior: ElementPrior | None = None,
     ) -> None:
         # === Validate parameters ===
-        if axis_dim >= embed_dim:
+        if not 1 <= axis_dim <= embed_dim:
             raise ValueError(
-                f"`axis_dim` ({axis_dim}) must be < `embed_dim` ({embed_dim})"
+                f"`axis_dim` must be between 1 and `embed_dim` ({embed_dim}), got {axis_dim}"
             )
 
         self.ntypes = int(ntypes)
@@ -601,7 +603,7 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
             device = array_api_compat.device(edge_vec)
             if spin is not None:
                 # Mask the source moment so a nonmagnetic atom has zero magnetic force.
-                spin_src = self.conditioned_spin(xp.take(spin, src, axis=0), atype_src)
+                spin_src = xp.take(self.conditioned_spin(spin, atype_flat), src, axis=0)
                 spin_chan = edge_env * spin_environment_coordinates(spin_src)
             else:
                 spin_chan = xp.zeros(
@@ -632,7 +634,7 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
         edge_mask = edge_cache.edge_mask
         if edge_mask is not None:
             outer_flat = outer_flat * xp.astype(
-                xp.reshape(edge_mask, (n_edge, 1)), outer_flat.dtype
+                xp.reshape(edge_mask, (n_edge, 1)), outer_flat.dtype, copy=False
             )
         env_agg = xp_add_at(
             xp.zeros(
@@ -650,7 +652,9 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
         # === Step 4. Smooth normalization by envelope-squared degree ===
         # Reuse the cache's inverse-sqrt degree so the version-aware
         # ``deg_norm_floor`` is applied consistently with GIE.
-        env_agg = env_agg * xp.astype(edge_cache.inv_sqrt_deg, env_agg.dtype)
+        env_agg = env_agg * xp.astype(
+            edge_cache.inv_sqrt_deg, env_agg.dtype, copy=False
+        )
 
         # === Step 5. D matrix construction: D = env_agg^T @ env_agg[:,:,:axis_dim] ===
         # Each family contracts independently: geometric invariants retain
@@ -892,8 +896,8 @@ def spin_pair_invariants(
     the signed exchange correlation distinguishes parallel and antiparallel spins.
     """
     xp = array_api_compat.array_namespace(moment)
-    si = xp.take(moment, xp.astype(dst, xp.int64), axis=0)
-    sj = xp.take(moment, xp.astype(src, xp.int64), axis=0)
+    si = xp.take(moment, xp.astype(dst, xp.int64, copy=False), axis=0)
+    sj = xp.take(moment, xp.astype(src, xp.int64, copy=False), axis=0)
     features = [
         xp.sum(si * si, axis=-1),
         xp.sum(sj * sj, axis=-1),

@@ -25,6 +25,11 @@ class DescriptorModule(Module):
 
     forward = DescriptorOp.__call__
 
+    @property
+    def may_have_unused_parameters(self) -> bool:
+        """Whether a forward can bypass registered descriptor parameters."""
+        return False
+
     def bind_calibration_parameters(self, source: "DescriptorModule") -> None:
         """Environment statistics use the input geometry alone by default."""
 

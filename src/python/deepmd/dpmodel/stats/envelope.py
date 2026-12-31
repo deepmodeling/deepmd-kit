@@ -29,6 +29,9 @@ from deepmd.dpmodel.neighbor.cutoff import (
 from deepmd.dpmodel.neighbor.exclusions import (
     pair_keep_table,
 )
+from deepmd.dpmodel.precision import (
+    numpy_dtype,
+)
 from deepmd.dpmodel.sharing import (
     merge_statistic,
 )
@@ -118,9 +121,9 @@ def mean_envelope_mass(
 ) -> tuple[np.ndarray, int]:
     """Mean envelope mass of the sampled neighborhoods at every cutoff.
 
-    The envelope mass of atom ``i`` at cutoff ``r_c`` is the degree that the
-    neighborhood normalization reads, ``m_i = sum_j E(r_ij; r_c)^2``, with
-    ``E`` the C^3 edge envelope. The neighbors are those of the neighbor
+    The reference mass of atom ``i`` at cutoff ``r_c`` is
+    ``m_i = sum_j E(r_ij; r_c)^2``, where ``E`` is the C^3 edge envelope and
+    ``r_ij`` is the unclamped distance. The neighbors are those of the neighbor
     graph the descriptor reads: every atom within the largest cutoff, with no
     capacity limit, after the model-level and descriptor-level pair
     exclusions. The mean runs over the real atoms; padding atoms (negative
@@ -313,7 +316,31 @@ def load_or_measure_envelope_mass(
     return mass, count
 
 
-def store_envelope_mass(descriptor: Any, mass: np.ndarray, count: int) -> None:
+def checked_envelope_mass(
+    mass: np.ndarray,
+    density_floor: float,
+    *,
+    dtype: Any,
+    size: int,
+) -> np.ndarray:
+    """Return the stored mass if it gives a finite positive normalization floor."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        stored = np.asarray(mass, dtype=dtype)
+        scale = np.asarray(density_floor, dtype=dtype)
+        floor = np.asarray(scale * stored, dtype=dtype)
+    if stored.shape != (size,):
+        raise ValueError(
+            f"Expected envelope_mass with shape ({size},), got {stored.shape}."
+        )
+    if not np.all(np.isfinite(floor) & (floor > 0)):
+        raise ValueError(
+            f"density_floor * envelope_mass must be positive and finite in "
+            f"{stored.dtype}, got {density_floor} * {stored}."
+        )
+    return stored
+
+
+def store_envelope_mass(descriptor: Any, mass: np.ndarray, count: float) -> None:
     """Write a measured mean envelope mass into a descriptor's buffer.
 
     The buffer is a backend array, so the stored value takes its dtype and
@@ -331,11 +358,13 @@ def store_envelope_mass(descriptor: Any, mass: np.ndarray, count: int) -> None:
     count
         Number of atoms averaged.
     """
-    xp = array_api_compat.array_namespace(descriptor.envelope_mass)
-    descriptor.envelope_mass[...] = xp.asarray(
-        mass,
-        dtype=descriptor.envelope_mass.dtype,
-        device=array_api_compat.device(descriptor.envelope_mass),
+    buffer = descriptor.envelope_mass
+    mass = checked_envelope_mass(
+        mass, descriptor.density_floor, dtype=numpy_dtype(buffer), size=buffer.shape[0]
+    )
+    xp = array_api_compat.array_namespace(buffer)
+    buffer[...] = xp.asarray(
+        mass, dtype=buffer.dtype, device=array_api_compat.device(buffer)
     )
     descriptor.envelope_count = float(count)
 
@@ -360,10 +389,12 @@ def merge_envelope_mass(descriptor: Any, replica: Any, weight: float | None) -> 
     total = merge_statistic(descriptor.envelope_count, replica.envelope_count, weight)
     if total == 0.0:
         return
+    # The weighted sum can exceed the range of the stored mean.
     mass = merge_statistic(
-        descriptor.envelope_count * descriptor.envelope_mass,
-        replica.envelope_count * replica.envelope_mass,
+        descriptor.envelope_count
+        * to_numpy_array(descriptor.envelope_mass).astype(np.float64),
+        replica.envelope_count
+        * to_numpy_array(replica.envelope_mass).astype(np.float64),
         weight,
     )
-    descriptor.envelope_mass[...] = mass / total
-    descriptor.envelope_count = total
+    store_envelope_mass(descriptor, mass / total, total)

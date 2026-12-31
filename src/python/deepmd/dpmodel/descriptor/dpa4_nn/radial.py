@@ -223,8 +223,8 @@ def parse_basis_type(basis_type: str) -> tuple[str, bool]:
     ValueError
         If the basis type is not one of the four supported values.
     """
-    family, _, suffix = str(basis_type).lower().partition("/")
-    if family not in ("bessel", "gaussian") or suffix not in ("", "fix"):
+    family, separator, suffix = str(basis_type).lower().partition("/")
+    if family not in ("bessel", "gaussian") or (separator and suffix != "fix"):
         raise ValueError(
             "`basis_type` must be 'bessel', 'gaussian', 'bessel/fix' or "
             f"'gaussian/fix', got '{basis_type}'"
@@ -244,7 +244,7 @@ class RadialBasis(NativeOP):
 
     where ``sinc(z) = sin(π*z) / (π*z)``. This is mathematically
     equivalent to the standard form ``sin(w_n * r) / r``. At zero the
-    guarded denominator gives the finite limit and zero radial derivative.
+    even series gives the finite limit and the analytic radial derivatives.
 
     The ``r -> 0`` limit is finite::
 
@@ -305,7 +305,6 @@ class RadialBasis(NativeOP):
         self.precision = precision
         self.exponent = int(exponent)
         prec = PRECISION_DICT[self.precision.lower()]
-        self.pi_tensor = math.pi
 
         # Bessel frequencies or Gaussian centers are shared across all edges.
         if self.basis_family == "bessel":
@@ -349,17 +348,16 @@ class RadialBasis(NativeOP):
         # === Step 1. Radial basis ===
         # Shape: (N, 1) * (1, n_radial) -> (N, n_radial)
         if self.basis_family == "bessel":
-            # phi_n(r) = w_n * sinc(w_n * r / π)
-            x = r * freqs  # (N, n_rbf)
-            # sinc(z) = sin(π z) / (π z) with sinc(0) = 1. The array API
-            # has no sinc, so evaluate it directly with a guarded denominator so
-            # the r -> 0 limit and its gradient stay finite.
-            z = x / self.pi_tensor
-            pz = self.pi_tensor * z
-            zero = z == 0.0
-            safe_pz = xp.where(zero, xp.ones_like(pz), pz)
-            sinc = xp.where(zero, xp.ones_like(pz), xp.sin(safe_pz) / safe_pz)
-            raw = freqs * sinc  # (N, n_rbf)
+            # Near the origin the direct quotient loses both its slope
+            # and its curvature to cancellation. The even series also
+            # gives sinc''(0) = -1/3 in the frequency-scaled coordinate.
+            t = r * freqs
+            small = xp.abs(t) < (0.03125 if t.dtype == xp.float64 else 0.25)
+            x = xp.where(small, t, xp.zeros_like(t))
+            x2 = x * x
+            series = 1.0 - x2 * (1 / 6 - x2 * (1 / 120 - x2 * (1 / 5040 - x2 / 362880)))
+            denominator = xp.where(small, xp.ones_like(t), t)
+            raw = freqs * xp.where(small, series, xp.sin(t) / denominator)
         else:
             dr = r - freqs  # (N, n_rbf)
             raw = xp.exp(dr * dr * self.gaussian_coeff)  # (N, n_rbf)

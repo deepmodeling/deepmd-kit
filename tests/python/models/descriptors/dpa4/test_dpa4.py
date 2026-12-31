@@ -197,6 +197,40 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
             assert (dd0.readout_norm is not None) is options["readout_norm"]
         self._assert_consistent(dd0, True, str(options))
 
+    @pytest.mark.parametrize(
+        ("precision", "options"),
+        [
+            ("float16", {"node_wise_so3": True, "message_node_so3": True}),
+            (
+                "bfloat16",
+                {
+                    "edge_cartesian": True,
+                    "n_focus": 2,
+                    "focus_dim": 8,
+                    "atten_f_mix": True,
+                },
+            ),
+        ],
+    )
+    def test_low_precision_messages(self, precision: str, options: dict) -> None:
+        """Explicit low-precision maps support evaluation and force gradients."""
+        descriptor = active_descriptor(
+            self.nt, self.sel_mix, self.rcut, precision=precision, **options
+        ).to(self.device)
+        coord, atype, nlist = self._inputs()
+        coord.requires_grad_()
+        output = descriptor(coord, atype, nlist)[0]
+        (gradient,) = torch.autograd.grad(output.sum(), coord)
+        assert torch.isfinite(gradient).all()
+        reference = DPDescrptDPA4.deserialize(descriptor.serialize())
+        expected = reference(self.coord_ext, self.atype_ext, self.nlist)[0]
+        np.testing.assert_allclose(
+            output.detach().float().cpu().numpy(),
+            expected.astype(np.float32),
+            rtol=0.05,
+            atol=0.05,
+        )
+
     def test_environment_seed_width_is_independent_of_node_width(self) -> None:
         """The environment seed keeps its FiLM output width with a narrower edge MLP."""
         descriptor = active_descriptor(

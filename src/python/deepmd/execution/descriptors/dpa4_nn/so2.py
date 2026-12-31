@@ -22,6 +22,7 @@ from typing import (
     Any,
 )
 
+import array_api_compat
 import torch
 
 from deepmd.dpmodel.descriptor.dpa4_nn import (
@@ -123,26 +124,25 @@ class SO2Linear(Module, SO2LinearDP):
         """Select the block-diagonal contraction for non-CPU deployments."""
         self._force_block_diag_matmul = device.type != "cpu"
 
-    def _block_diagonal_matmul(
-        self, x_flat: torch.Tensor, weight: torch.Tensor
-    ) -> torch.Tensor:
+    def _block_diagonal_matmul(self, x_flat: torch.Tensor) -> torch.Tensor:
         # Dense CPU contraction avoids the AVX2 Inductor lowering of
         # concatenated blocks. An export may trace a non-CPU target on CPU.
         if self._force_block_diag_matmul is None:
             use_block_diag = not x_flat.is_cpu
         else:
             use_block_diag = self._force_block_diag_matmul
+        if use_block_diag and (
+            self._block_diag_gemm is None or active_triton_level(self) < 1
+        ):
+            return super()._block_diagonal_matmul(x_flat)
+        weight = self._build_so2_weight(
+            array_api_compat.array_namespace(x_flat), x_flat.device
+        )
         if not use_block_diag:
             return torch.einsum("fei,ifo->feo", x_flat, weight)
-        if self._block_diag_gemm is not None and active_triton_level(self) >= 1:
-            # The fused GEMM consumes the ``(F, D_m*Cin, D_m*Cout)`` presentation
-            # directly from the strided weight, so the permute is applied here and
-            # the contiguity copy the dpmodel ``bmm`` cat path would need is
-            # skipped. The eager fallback permutes ``weight`` internally, so it is
-            # passed the stored ``(D_m*Cin, F, D_m*Cout)`` layout untouched.
-            weight = weight.permute(1, 0, 2)  # (F, D_m*Cin, D_m*Cout)
-            return self._block_diag_gemm(x_flat, weight, self._block_diag_slices)
-        return super()._block_diagonal_matmul(x_flat, weight)
+        return self._block_diag_gemm(
+            x_flat, weight.permute(1, 0, 2), self._block_diag_slices
+        )
 
 
 class DynamicRadialDegreeMixer(Module, DynamicRadialDegreeMixerDP):
@@ -166,14 +166,24 @@ class DynamicRadialDegreeMixer(Module, DynamicRadialDegreeMixerDP):
 
             self._radial_mix_block = radial_mix_block
 
-    def _mix_rank_compact(
+    def _order_inputs(
+        self, compact: torch.Tensor, x_local: torch.Tensor
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Split each operand once so backward joins the block gradients directly."""
+        counts = [count for _, _, count in self._kernel_blocks]
+        rows = x_local.split(counts, dim=1)
+        slots = [count * count for count in counts[:1] + counts[1::2]]
+        kernels = compact.split(slots, dim=1)
+        return [(x, kernels[(i + 1) // 2]) for i, x in enumerate(rows)]
+
+    def _mix_compact(
         self, compact: torch.Tensor, x_local: torch.Tensor
     ) -> torch.Tensor:
         if self._radial_mix_block is not None and active_triton_level(self) >= 1:
             return self._radial_mix_block(
                 compact, x_local, self.channel_basis, self.lmax
             )
-        return super()._mix_rank_compact(compact, x_local)
+        return super()._mix_compact(compact, x_local)
 
 
 class EdgeCartesianTensorProduct(Module, cartesian.EdgeCartesianTensorProduct):

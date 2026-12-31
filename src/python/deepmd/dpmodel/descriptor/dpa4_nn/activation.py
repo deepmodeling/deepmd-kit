@@ -57,6 +57,7 @@ from .so3 import (
     FocusLinear,
 )
 from .variables import (
+    check_layout,
     collect_module_variables,
     restore_module_variables,
 )
@@ -215,7 +216,7 @@ class GatedActivation(ExpertContainer, NativeOP):
             return x0
 
         input_dtype = source.dtype
-        source = xp.astype(source, get_xp_precision(xp, self.precision))
+        source = xp.astype(source, get_xp_precision(xp, self.precision), copy=False)
         if self.layout == "fndc":
             source = xp.permute_dims(source, (1, 0, 2))
         gate_logits = (
@@ -231,7 +232,7 @@ class GatedActivation(ExpertContainer, NativeOP):
     def _apply_vector_gate(self, values: Any, logits: Any, dtype: Any) -> Any:
         """Apply per-degree sigmoid gates in their prescribed storage dtype."""
         xp = array_api_compat.array_namespace(values)
-        gates = self._expand_gates(xp.astype(xp_sigmoid(logits), dtype))
+        gates = self._expand_gates(xp.astype(xp_sigmoid(logits), dtype, copy=False))
         return values * gates
 
     def _expand_gates(self, gating_scalars: Any) -> Any:
@@ -289,10 +290,7 @@ class GatedActivation(ExpertContainer, NativeOP):
         return obj
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        if not np.array_equal(
-            variables["expand_index"], to_numpy_array(self.expand_index)
-        ):
-            raise ValueError("expand_index must match the configured degree layout")
+        check_layout(self, variables, "expand_index")
         if self.lmax > 0:
             restore_module_variables(self, variables, ("gate_linear",))
 

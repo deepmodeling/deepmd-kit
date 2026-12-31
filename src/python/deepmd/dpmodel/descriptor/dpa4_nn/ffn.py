@@ -451,7 +451,8 @@ class EquivariantFFN(ExpertContainer, NativeOP):
     def _has_foldable_input(self) -> bool:
         """Whether the branch input projections compose with ``so3_linear_1``."""
         return (
-            self.use_grid_net
+            type(self.so3_linear_1) is self._linear_cls
+            and self.use_grid_net
             and self.use_grid_branch
             and self.experts is None
             and np.dtype(PRECISION_DICT[self.precision])

@@ -73,6 +73,14 @@ def validate_model_precision(precision: str) -> None:
         raise ValueError(f"Model precision must be floating point, got {precision!r}.")
 
 
+def numpy_dtype(array: Array) -> np.dtype:
+    """Return a buffer's host dtype without transferring any values."""
+    if array_api_compat.is_numpy_array(array):
+        return array.dtype
+    _, names = precision_maps(array_api_compat.array_namespace(array))
+    return np.dtype(PRECISION_DICT[names[array.dtype]])
+
+
 def precision_name(precision: str) -> str:
     """Resolve a configured precision to a concrete dtype name for storage."""
     return RESERVED_PRECISION_DICT[PRECISION_DICT[precision.lower()]]

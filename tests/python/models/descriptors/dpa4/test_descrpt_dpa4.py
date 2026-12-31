@@ -7,6 +7,9 @@ import pytest
 from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
 )
+from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
+    EdgeCache,
+)
 
 from .....cases.data.cluster import (
     make_inputs,
@@ -178,26 +181,43 @@ class TestDescrptDPA4:
 
     def test_pre_spin_record_preserves_the_radial_convention(self) -> None:
         """A fractional edge envelope distinguishes versions 1.0 and 1.1."""
-        data = jitter_zero_arrays(
-            make_descriptor().serialize(), np.random.default_rng(88)
-        )
-        coord = np.array([[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]])
-        atype = np.array([[0, 1]])
-        nlist = np.array([[[1], [0]]])
-        data["@version"] = 1.0
-        original = DescrptDPA4.deserialize(data)
-        assert original.version == 1.0
-        expected = original(coord, atype, nlist)[0]
-        restored = DescrptDPA4.deserialize(original.serialize())
-        np.testing.assert_array_equal(restored(coord, atype, nlist)[0], expected)
-        data["@version"] = 1.1
-        current = DescrptDPA4.deserialize(data)
-        assert not np.allclose(current(coord, atype, nlist)[0], expected)
+        data = make_descriptor().serialize()
+        distance = np.array([[2.0]])
+        for version, floor in ((1.0, 1.0e-7), (1.1, 0.25)):
+            data["@version"] = version
+            descriptor = DescrptDPA4.deserialize(data)
+            assert (descriptor.serialize()["@version"] < 1.1) == (version < 1.1)
+            assert descriptor._density_floor(descriptor.rcut) == floor
+            envelope = descriptor.edge_envelope(distance)
+            assert 0.0 < envelope.item() < 1.0
+            edge = EdgeCache(
+                src=np.array([1]),
+                dst=np.array([0]),
+                edge_vec=np.array([[2.0, 0.0, 0.0]]),
+                edge_len=distance,
+                edge_rbf=descriptor.radial_basis(distance),
+                edge_env=envelope,
+                edge_type_feat=None,
+                deg=None,
+                inv_sqrt_deg=None,
+            )
+            features = descriptor._cutoff_features(edge, np.array([0, 1]), None)
+            _, radial = features[descriptor.rcut]
+            expected = descriptor.radial_embedding(edge.edge_rbf)
+            if version == 1.1:
+                expected = expected * envelope
+            np.testing.assert_array_equal(radial.reshape(expected.shape), expected)
 
     @pytest.mark.parametrize(
         ("options", "field"),
         [
             ({"n_blocks": -1}, "n_blocks"),
+            ({"eps": 0.0}, "eps"),
+            ({"eps": np.inf}, "eps"),
+            ({"eps": 1e-30, "precision": "float32"}, "eps"),
+            ({"basis_type": "bessel/"}, "basis_type"),
+            ({"mixing_layers": [1, 1.5]}, "mixing_layers"),
+            ({"ffn_blocks": True}, "ffn_blocks"),
             ({"kmax": 4, "lmax": 3}, "kmax"),
             ({"l_schedule": [2, 2], "m_schedule": [3, 1]}, "m_schedule"),
             ({"l_schedule": [2, 3], "full_attn_res": "independent"}, "l_schedule"),

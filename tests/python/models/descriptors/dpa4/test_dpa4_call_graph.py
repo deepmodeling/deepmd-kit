@@ -101,12 +101,20 @@ def test_conditioned_features_match_dense(condition: str) -> None:
         control = {}
     else:
         descriptor = make_message_sensitive_descriptor(add_chg_spin_ebd=True)
-        values = np.array([[0.3, -0.7], [1.0, 0.2]])
+        values = np.array([[0.0, 1.0], [1.0, 2.0]])
         flat = values
         control = {"charge_spin": values + np.array([1.0, 0.0])}
-    expected = descriptor.call(
-        coord.reshape(nf, -1), atype, nlist, **{condition: values}
-    )[0]
+    expected = np.concatenate(
+        [
+            descriptor.call(
+                coord[i : i + 1],
+                atype[i : i + 1],
+                nlist[i : i + 1],
+                **{condition: values[i : i + 1]},
+            )[0]
+            for i in range(nf)
+        ]
+    )
     actual = descriptor.call_graph(
         graph, atype.reshape(-1), **{condition: flat}
     ).invariant
@@ -148,6 +156,12 @@ def test_call_graph_exclude_types_matches_dense() -> None:
         out_graph.reshape(nf, nloc, -1), out_dense, rtol=1e-10, atol=1e-12
     )
     dd.reinit_exclude([])
+    center = atype[:, :, None]
+    neighbor = atype[np.arange(nf)[:, None, None], nlist]
+    excluded = ((center == 0) & (neighbor == 1)) | ((center == 1) & (neighbor == 0))
+    filtered = np.where(excluded, -1, nlist)
+    expected = _run_graph(dd, coord, atype, filtered)
+    np.testing.assert_allclose(out_graph, expected, rtol=1e-10, atol=1e-12)
     out_noexcl = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
     assert not np.allclose(out_dense, out_noexcl, rtol=1e-6, atol=1e-8)
 

@@ -449,9 +449,9 @@ class GridBranch(ExpertContainer, NativeOP):
         """
         Apply the branch input projections to the two coefficient operands.
 
-        Both maps are channel-only and bias-free, so they commute with the
-        degree-wise input map that produces the operands; a frozen network can
-        compose them into that map (see
+        Both maps act only on the channel axis and have no bias. A frozen
+        network can compose each map with the preceding degree-wise input
+        projection in evaluation order (see
         :meth:`~deepmd.dpmodel.descriptor.dpa4_nn.ffn.EquivariantFFN.prepare_inference_weights`).
 
         Parameters
@@ -847,12 +847,6 @@ class BaseGridNet(ExpertContainer, NativeOP):
             mmax=projector.mmax,
             coefficient_layout=projector.coefficient_layout,
         )
-        if matrices is None:
-            matrices = (
-                to_numpy_array(projector.to_grid_mat),
-                to_numpy_array(projector.from_grid_mat),
-            )
-        to_grid, from_grid = matrices
         self._project_inversion = antipodal_half or project_inversion
         slot_parity = np.repeat(degree_index % 2, projector.n_frames)
         even = np.flatnonzero(slot_parity == 0)
@@ -863,15 +857,22 @@ class BaseGridNet(ExpertContainer, NativeOP):
         self._grid_even_count = int(even.shape[0])
         set_buffer(self, "_grid_order", order, persistent=False)
         set_buffer(self, "_grid_restore", np.argsort(order), persistent=False)
-        set_buffer(self, "_to_grid_mat", to_grid, persistent=False)
-        set_buffer(self, "_from_grid_mat", from_grid, persistent=False)
-        self._grid_size = int(to_grid.shape[0])
-        set_buffer(
-            self,
-            "_from_grid_t",
-            np.ascontiguousarray(from_grid.T),
-            persistent=False,
-        )
+        synthesis, analysis = (None, None) if matrices is None else matrices
+        set_buffer(self, "_custom_synthesis", synthesis, persistent=False)
+        set_buffer(self, "_custom_analysis", analysis, persistent=False)
+        self._grid_size = int(self._to_grid_mat.shape[0])
+
+    @property
+    def _to_grid_mat(self) -> Any:
+        if self._custom_synthesis is not None:
+            return self._custom_synthesis
+        return self.projector.to_grid_mat
+
+    @property
+    def _from_grid_mat(self) -> Any:
+        if self._custom_analysis is not None:
+            return self._custom_analysis
+        return self.projector.from_grid_mat
 
     def _expert_members(self) -> list[str]:
         return ["scalar_gate", "grid_op"]
@@ -964,11 +965,13 @@ class BaseGridNet(ExpertContainer, NativeOP):
                 f"op_type={self.op_type!r}"
             )
         xp = array_api_compat.array_namespace(left)
-        scalar_pair = xp.astype(scalar_pair, get_xp_precision(xp, self.precision))
+        scalar_pair = xp.astype(
+            scalar_pair, get_xp_precision(xp, self.precision), copy=False
+        )
         out = self._apply_pair(
             left, right, scalar_pair, None, scalar_only=scalar_only, projected=True
         )
-        return xp.astype(out, left.dtype)
+        return xp.astype(out, left.dtype, copy=False)
 
     def _forward(
         self,
@@ -1077,16 +1080,10 @@ class BaseGridNet(ExpertContainer, NativeOP):
             return query, context_ndfc, scalar_pair
 
         xp = array_api_compat.array_namespace(query)
-        scalar_pair = xp.astype(
-            xp.concat(
-                [
-                    query[:, 0, :, :],
-                    context_ndfc[:, 0, :, :],
-                ],
-                axis=-1,
-            ),
-            get_xp_precision(xp, self.precision),
-        )
+        dtype = get_xp_precision(xp, self.precision)
+        query = xp.astype(query, dtype, copy=False)
+        context_ndfc = xp.astype(context_ndfc, dtype, copy=False)
+        scalar_pair = xp.concat((query[:, 0, ...], context_ndfc[:, 0, ...]), axis=-1)
         return (
             self.frame_expand(query),
             self.frame_expand(context_ndfc),
@@ -1112,7 +1109,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
         residual_scale = xp_asarray_nodetach(
             xp, self.residual_scale[...], device=array_api_compat.device(coeff)
         )
-        residual_scale = xp.astype(residual_scale, coeff.dtype)
+        residual_scale = xp.astype(residual_scale, coeff.dtype, copy=False)
         return coeff * xp.reshape(
             residual_scale,
             (1, 1, self.n_focus, self.output_channels),
@@ -1209,6 +1206,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
                 axis=-1,
             ),
             get_xp_precision(xp, self.precision),
+            copy=False,
         )
 
     def _extract_scalar(self, coeff: Any) -> Any:
@@ -1346,7 +1344,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
         to_grid = xp_asarray_nodetach(
             xp, self._to_grid_mat[...], device=array_api_compat.device(coeff)
         )
-        to_grid = xp.astype(to_grid, coeff.dtype)
+        to_grid = xp.astype(to_grid, coeff.dtype, copy=False)
         # einsum "gdk,ndfkc->ngfc" (with to_grid reshaped (G, D, K)) as a
         # broadcast batched matmul: the contracted (d, k) axes are flattened
         # (d outer, k inner) and to_grid is already stored as (G, D*K).
@@ -1369,7 +1367,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
         )
         if scalar_only:
             from_grid = from_grid[: self.n_frames, :]
-        from_grid = xp.astype(from_grid, grid.dtype)
+        from_grid = xp.astype(from_grid, grid.dtype, copy=False)
         # einsum "dkg,ngfc->ndfkc" (with from_grid reshaped (D, K, G)) as a
         # broadcast batched matmul, then a reshape to (N, D, F, K*C). from_grid
         # is already stored as (D*K, G); the matmul output is reshaped/permuted.
@@ -1392,7 +1390,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
         weight = xp_asarray_nodetach(
             xp, weight[...], device=array_api_compat.device(left)
         )
-        weight = xp.astype(weight, left.dtype)
+        weight = xp.astype(weight, left.dtype, copy=False)
         n_batch, coeff_dim, n_focus, n_channels = left.shape
         frame_shape = (
             n_batch,
@@ -1662,7 +1660,7 @@ class SO3GridNet(BaseGridNet):
         )
         frame_expand = None
         frame_contract = None
-        if mode == "cross":
+        if mode.lower() == "cross":
             frame_expand = self._frame_expand_cls(
                 lmax=lmax,
                 mmax=projector.mmax,

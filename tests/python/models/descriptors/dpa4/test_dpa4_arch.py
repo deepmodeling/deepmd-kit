@@ -214,7 +214,11 @@ def test_pretrained_element_subset(preset: str, pair_prior: bool) -> None:
         elif name.endswith("adamw_element_prior"):
             value.fill_(0.01)
     if preset == "dpa4.5-nano":
-        assert "type_embedding.element_prior.prior_features" in expected
+        assert expected.keys() == {
+            f"{stream}.element_prior.{field}"
+            for stream in ("type_embedding", "env_seed_embedding.env_type_embed")
+            for field in ("prior_features", "prior_mean", "prior_scale")
+        }
     elif pair_prior:
         torch.testing.assert_close(
             source.pair_film.periodic_prior, torch.as_tensor(table), rtol=0, atol=0

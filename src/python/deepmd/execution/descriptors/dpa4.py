@@ -96,6 +96,16 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
     _contact_clamp_cls = ContactClamp
     _pair_exclude_mask_cls = PairExcludeMask
 
+    @property
+    def may_have_unused_parameters(self) -> bool:
+        # The first depth-attention query and key see only one source. Their
+        # parameters occupy fixed checkpoint slots but do not enter the graph.
+        return (
+            self.use_full_attn_res
+            or self.use_block_attn_res
+            or any(block.so2_conv.so2_layer_attn_res for block in self.blocks)
+        )
+
     def set_export_device(self, device: torch.device) -> None:
         """Select fused edge geometry for the deployed device during tracing."""
         self._force_fused_geometry = is_nvidia(device)

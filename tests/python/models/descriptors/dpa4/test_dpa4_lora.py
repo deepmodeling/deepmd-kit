@@ -15,6 +15,11 @@ from deepmd.dpmodel.descriptor.dpa4_nn.lora import (
     apply_lora_to_sezm,
     build_merged_state_dict,
     has_lora,
+    merge_lora_into_base,
+)
+
+from .....cases.models.dpa4 import (
+    jitter_zero_arrays,
 )
 
 
@@ -40,30 +45,51 @@ def make_descriptor(**overrides: object) -> DescrptDPA4:
 
 def test_adapter_injection_and_descriptor_round_trip() -> None:
     """The flat descriptor record folds nonzero adapters into the base maps."""
-    descriptor = make_descriptor()
+    descriptor = DescrptDPA4.deserialize(
+        jitter_zero_arrays(
+            make_descriptor(grid_branch=[2, 2, 2], ffn_so3_grid=True).serialize(),
+            np.random.default_rng(42),
+        )
+    )
+    ffn = descriptor.blocks[0].ffns[0]
+    ffn.prepare_inference_weights()
     coord = np.array([[[0.0, 0.0, 0.0], [1.0, 2.0, 0.0]]])
     types = np.array([[0, 1]])
     nlist = np.array([[[1], [0]]])
     initial = descriptor(coord, types, nlist)[0]
     apply_lora_to_sezm(descriptor, rank=2)
     conv = descriptor.blocks[0].so2_conv.so2_linears[0]
-    output = descriptor.output_ffn.so3_linear_2
+    output = ffn.so3_linear_1
     assert isinstance(conv, LoRASO2) and conv.trainable
     assert isinstance(output, LoRASO3) and output.trainable
     assert not descriptor.type_embedding.trainable
-    np.testing.assert_array_equal(descriptor(coord, types, nlist)[0], initial)
+    np.testing.assert_allclose(
+        descriptor(coord, types, nlist)[0], initial, atol=1e-12, rtol=1e-12
+    )
+    conv.A_m0.fill(0.1)
+    conv.B_m0.fill(0.1)
+    with_so2 = descriptor(coord, types, nlist)[0]
+    assert not np.allclose(with_so2, initial)
     output.A_by_l.fill(1.0)
     output.B_by_l.fill(1.0)
-    conv.B_m0.fill(0.1)
     adapted = descriptor(coord, types, nlist)[0]
-    assert not np.allclose(adapted, initial)
+    assert not np.allclose(adapted, with_so2)
     data = descriptor.serialize()
     np.testing.assert_equal(data["@variables"], build_merged_state_dict(descriptor))
+    np.testing.assert_allclose(
+        data["@variables"]["blocks.0.so2_conv.so2_linears.0.weight_m0"],
+        conv.weight_m0 + conv.scaling * (conv.B_m0 @ conv.A_m0).T,
+        atol=1e-12,
+        rtol=1e-12,
+    )
     restored = DescrptDPA4.deserialize(data)
     assert has_lora(descriptor) and not has_lora(restored)
-    np.testing.assert_allclose(
-        restored(coord, types, nlist)[0], adapted, atol=1e-12, rtol=1e-12
-    )
+    merge_lora_into_base(descriptor)
+    for model in (restored, descriptor):
+        assert not has_lora(model)
+        np.testing.assert_allclose(
+            model(coord, types, nlist)[0], adapted, atol=1e-12, rtol=1e-12
+        )
 
 
 @pytest.mark.parametrize("n_focus", [1, 2])

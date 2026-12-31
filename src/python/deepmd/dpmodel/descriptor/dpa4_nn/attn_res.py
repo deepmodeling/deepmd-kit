@@ -22,6 +22,7 @@ from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
+    xp_softmax,
 )
 from deepmd.dpmodel.binding import (
     set_parameter,
@@ -45,6 +46,7 @@ from .so3 import (
 from .variables import (
     collect_module_variables,
     restore_module_variables,
+    restore_weights,
 )
 
 if TYPE_CHECKING:
@@ -191,7 +193,9 @@ class DepthAttnRes(NativeOP):
         if self.input_dependent:
             current_x_scalar = scalar_extractor(current_x)
             query = self.query_proj(
-                xp.astype(current_x_scalar, get_xp_precision(xp, self.precision))
+                xp.astype(
+                    current_x_scalar, get_xp_precision(xp, self.precision), copy=False
+                )
             )
         else:
             query = xp.broadcast_to(
@@ -206,7 +210,9 @@ class DepthAttnRes(NativeOP):
         raw_keys = xp.stack(
             [
                 xp.astype(
-                    scalar_extractor(source), get_xp_precision(xp, self.precision)
+                    scalar_extractor(source),
+                    get_xp_precision(xp, self.precision),
+                    copy=False,
                 )
                 for source in sources
             ],
@@ -214,8 +220,7 @@ class DepthAttnRes(NativeOP):
         )  # (B, S, C)
         keys = self.key_norm(raw_keys)
         logits = xp.sum(query[:, None, :] * keys, axis=-1)
-        alpha = xp.exp(logits - xp.max(logits, axis=1, keepdims=True))
-        alpha = alpha / xp.sum(alpha, axis=1, keepdims=True)  # (B, S)
+        alpha = xp_softmax(logits)
 
         # === Step 3. Broadcast scalar weights to equivariant values ===
         # The weighted sum runs over the sources one by one, so no stacked copy
@@ -228,7 +233,7 @@ class DepthAttnRes(NativeOP):
         for index in range(1, source_count):
             value = xp.astype(sources[index], prec, copy=False)
             aggregated = aggregated + xp.reshape(alpha[:, index], broadcast) * value
-        return xp.astype(aggregated, value_dtype)
+        return xp.astype(aggregated, value_dtype, copy=False)
 
     def _checkpoint_modules(self) -> tuple[str, ...]:
         return ("key_norm", "query_proj") if self.input_dependent else ("key_norm",)
@@ -272,10 +277,4 @@ class DepthAttnRes(NativeOP):
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
         restore_module_variables(self, variables, self._checkpoint_modules())
         if not self.input_dependent:
-            prec = PRECISION_DICT[self.precision.lower()]
-            set_parameter(
-                self,
-                "adamw_pseudo_query",
-                np.asarray(variables["adamw_pseudo_query"], dtype=prec),
-                trainable=self.trainable,
-            )
+            restore_weights(self, variables, "adamw_pseudo_query")

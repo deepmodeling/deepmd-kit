@@ -39,6 +39,9 @@ from deepmd.train.workflow import (
     resolve_training,
 )
 
+from ...cases.models.dpa4 import (
+    dpa4_model_config,
+)
 from ...cases.paths import (
     REFERENCE,
     WATER_TRAIN,
@@ -197,6 +200,15 @@ def test_ddp_multitask_gradient(data: tuple[str, str]) -> None:
     first, second = _check_updates(config)
     assert first == second
     assert set(first) == {"model_1", "model_2"}
+
+
+def test_ddp_depth_attention(data: tuple[str, str]) -> None:
+    """Single-source attention leaves unused weights on consecutive steps."""
+    model = dpa4_model_config()
+    model["descriptor"].update(
+        so2_attn_res="independent", mixing_layers=2, random_gamma=False
+    )
+    _check_updates(_make_config(*data, numb_steps=2, model=model))
 
 
 def test_ddp_population() -> None:

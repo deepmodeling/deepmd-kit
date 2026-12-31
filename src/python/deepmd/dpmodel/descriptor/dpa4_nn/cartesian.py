@@ -219,6 +219,8 @@ class _CartesianTensorProduct(NativeOP):
         ``n_focus * focus_dim``.
     n_layers : int
         Number of stacked tensor-product layers.
+    parity : bool
+        Whether to enforce inversion parity.
     activation_function : str
         Activation function for the intermediate gated nonlinearities.
     mlp_bias : bool
@@ -401,9 +403,8 @@ class EdgeCartesianTensorProduct(_CartesianTensorProduct):
     ``T_e = f_iso I / sqrt(3) + f_aniso A + f_sym S``, whose per-degree radial
     weights ``f_*`` carry the edge condition. The product is evaluated through
     channel-shared packed operators (see the module docstring) so no ``3x3``
-    matrix is materialized per channel. Stacking ``n_layers`` such products
-    supplies the cross-degree mixing that the local-frame ``SO2Linear`` provided,
-    but in the global frame and without any Wigner-D rotation.
+    matrix is materialized per channel. Stacking ``n_layers`` products mixes
+    degrees in the global frame without Wigner-D rotations.
 
     ``parity=True`` uses the projected anticommutator operator, so the
     output obeys the natural inversion parity of each angular degree.
@@ -469,14 +470,18 @@ class EdgeCartesianTensorProduct(_CartesianTensorProduct):
         # ``W[p, d, k, j] = sum_i B[p, i, j] B[d, i, k]`` that maps an edge
         # component to its channel-shared packed operator (see ``call``).
         basis = build_cartesian_basis(
-            self.lmax, dtype=PRECISION_DICT[self.precision.lower()]
+            self.lmax, dtype=PRECISION_DICT[self.compute_precision]
         )
         projection = np.einsum("pij,dik->pdkj", basis, basis)
         if self.parity:
             # Inversion transposes the Cartesian tensor. The projected
             # anticommutator preserves this law without doubling runtime work.
             projection = 0.5 * (projection + np.einsum("pki,dji->pdkj", basis, basis))
-        set_buffer(self, "right_mult_proj", projection)
+        set_buffer(
+            self,
+            "right_mult_proj",
+            projection.astype(PRECISION_DICT[self.precision], copy=False),
+        )
 
     def call(
         self,

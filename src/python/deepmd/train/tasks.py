@@ -246,6 +246,10 @@ class TrainingTask:
         """Whether the objective can leave trainable model parameters unused."""
         return self.loss.may_have_unused_parameters or any(
             part.has_unused_additive_energy()
+            or any(
+                leaf.may_have_unused_parameters
+                for leaf in part.descriptor.iter_leaf_descriptors()
+            )
             for part in learned_atomic_models(self.model.atomic_model)
         )
 

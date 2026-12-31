@@ -33,6 +33,7 @@ from .....cases.models.dpa4 import (
 from ....support.dpa4_kernels import portable_baseline  # noqa: F401
 from ....support.dpa4_kernels import (
     assert_gradients_close,
+    disable_kernel_levels,
     parameter_gradients,
     trace_so2,
 )
@@ -431,7 +432,9 @@ def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> 
             focus_dim=32,
         )
         config["fitting_net"]["precision"] = "float32"
-    reference = get_model(copy.deepcopy(config)).to(env.DEVICE).train()
+    with pytest.MonkeyPatch.context() as baseline:
+        disable_kernel_levels(baseline)
+        reference = get_model(copy.deepcopy(config)).to(env.DEVICE).train()
     generator = torch.Generator(device=env.DEVICE).manual_seed(15)
     with torch.no_grad():
         for parameter in reference.parameters():
@@ -451,33 +454,43 @@ def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> 
             assert block.so2_conv._cuda_value_train is not None
             assert block.so2_conv._segment_softmax_fn is not None
     compiled = ModelExecutor(model)
-    cases = [(1, 1.0), (2, 1.3), (3, 4.0)]
+    cases = [([1.0], 1), ([1.3] * 2, 1), ([4.0] * 3, 1)]
     compact_edge_counts = []
     if fused:
-        cases.append((6000, 1.0))
+        # Distinct compact edge counts and geometries straddle the int16 limit.
+        cases.append(([0.75, 1.0, 1.28], 2000))
 
         def capture_edges(module: torch.nn.Module, args: tuple) -> None:
             compact_edge_counts.append(args[1].src.shape[0] - 2)
 
         reference.get_descriptor().blocks[-1].register_forward_pre_hook(capture_edges)
-    for frames, scale in cases:
-        coord, atype, _ = system(scale)
-        coord, atype = coord.repeat(frames, 1, 1), atype.repeat(frames, 1)
+    for scales, repeats in cases:
+        frames = [system(scale) for scale in scales]
+        coord = torch.cat([frame[0] for frame in frames])
+        atype = torch.cat([frame[1] for frame in frames])
         outputs = []
         gradients = []
-        for owner, executor in ((reference, None), (model, compiled)):
+        for owner, executor, copies in (
+            (reference, None, 1),
+            (model, compiled, repeats),
+        ):
             owner.zero_grad(set_to_none=True)
-            output = forward_graph(owner, coord, atype, executor=executor)
-            # The per-frame objective gives gradient tolerances consistent units.
+            output = forward_graph(
+                owner,
+                coord.repeat(copies, 1, 1),
+                atype.repeat(copies, 1),
+                executor=executor,
+            )
+            # A mean over frames has the same gradient for any repetition count.
             loss = (
                 output["energy"].square().sum() + output["force"].square().sum()
-            ) / frames
+            ) / (copies * len(scales))
             loss.backward()
             outputs.append(output)
             gradients.append(parameter_gradients(owner))
         for key in ("energy", "force", "virial"):
             torch.testing.assert_close(
-                outputs[0][key],
+                outputs[0][key].repeat((repeats,) + (1,) * (outputs[0][key].ndim - 1)),
                 outputs[1][key],
                 rtol=2e-4 if fused else 1e-8,
                 atol=2e-5 if fused else 1e-9,
@@ -486,7 +499,7 @@ def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> 
             *gradients, rtol=2e-3 if fused else 1e-7, atol=1e-4 if fused else 1e-8
         )
     if fused:
-        assert compact_edge_counts[-1] > 32_766
+        assert compact_edge_counts[-1] * repeats > 32_766
 
 
 def test_compiled_cutoff_model() -> None:

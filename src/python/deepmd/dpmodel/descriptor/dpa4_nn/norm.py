@@ -39,6 +39,10 @@ from deepmd.dpmodel.serialization import (
 from .indexing import (
     map_degree_idx,
 )
+from .variables import (
+    check_layout,
+    restore_weights,
+)
 
 
 def _channel_rms(x: Any, scale: Any, precision: str, eps: float) -> Any:
@@ -46,9 +50,9 @@ def _channel_rms(x: Any, scale: Any, precision: str, eps: float) -> Any:
     xp = array_api_compat.array_namespace(x)
     scale = xp_asarray_nodetach(xp, scale[...], device=array_api_compat.device(x))
     dtype = x.dtype
-    x = xp.astype(x, get_xp_precision(xp, precision))
+    x = xp.astype(x, get_xp_precision(xp, precision), copy=False)
     inv_rms = 1.0 / xp.sqrt(xp.mean(x * x, axis=-1, keepdims=True) + eps)
-    return xp.astype(x * inv_rms * scale, dtype)
+    return xp.astype(x * inv_rms * scale, dtype, copy=False)
 
 
 def _balance_weights(
@@ -159,13 +163,7 @@ class RMSNorm(NativeOP):
         return obj
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        prec = PRECISION_DICT[self.precision.lower()]
-        set_parameter(
-            self,
-            "adam_scale",
-            np.asarray(variables["adam_scale"], dtype=prec),
-            trainable=self.trainable,
-        )
+        restore_weights(self, variables, "adam_scale")
 
 
 class EquivariantRMSNorm(NativeOP):
@@ -268,7 +266,7 @@ class EquivariantRMSNorm(NativeOP):
         xp = array_api_compat.array_namespace(x)
         device = array_api_compat.device(x)
         in_dtype = x.dtype
-        x = xp.astype(x, get_xp_precision(xp, self.precision))
+        x = xp.astype(x, get_xp_precision(xp, self.precision), copy=False)
         scalar_mask = xp_asarray_nodetach(xp, self.scalar_mask, device=device)
         balance_weight = xp_asarray_nodetach(xp, self.balance_weight, device=device)
 
@@ -291,7 +289,7 @@ class EquivariantRMSNorm(NativeOP):
         expanded_scale = xp.take(adam_scale, expand_index, axis=0)  # (D, F, C)
         bias = xp_asarray_nodetach(xp, self.bias[...], device=device)
         out = x * inv_rms * expanded_scale + scalar_mask * bias
-        return xp.astype(out, in_dtype)
+        return xp.astype(out, in_dtype, copy=False)
 
     def serialize(self) -> dict[str, Any]:
         return {
@@ -328,28 +326,9 @@ class EquivariantRMSNorm(NativeOP):
         return obj
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        prec = PRECISION_DICT[self.precision.lower()]
-        set_parameter(
-            self,
-            "adam_scale",
-            np.asarray(variables["adam_scale"], dtype=prec),
-            trainable=self.trainable,
-        )
-        set_parameter(
-            self,
-            "bias",
-            np.asarray(variables["bias"], dtype=prec),
-            trainable=self.trainable,
-        )
-        set_buffer(
-            self,
-            "expand_index",
-            np.asarray(variables["expand_index"], dtype=np.int64),
-        )
-        set_buffer(
-            self,
-            "balance_weight",
-            np.asarray(variables["balance_weight"], dtype=prec),
+        check_layout(self, variables, "expand_index")
+        restore_weights(
+            self, variables, "adam_scale", "bias", buffers=("balance_weight",)
         )
 
 
@@ -449,7 +428,7 @@ class ReducedEquivariantRMSNorm(NativeOP):
         xp = array_api_compat.array_namespace(x)
         device = array_api_compat.device(x)
         in_dtype = x.dtype
-        x = xp.astype(x, get_xp_precision(xp, self.precision))
+        x = xp.astype(x, get_xp_precision(xp, self.precision), copy=False)
         x0 = x[:, :, :1, :]  # (F, E, 1, C)
         xt = x[:, :, 1:, :]  # (F, E, D_m_trunc-1, C)
 
@@ -487,7 +466,7 @@ class ReducedEquivariantRMSNorm(NativeOP):
         x0 = x0 + bias0
 
         out = x0 if xt.shape[2] == 0 else xp.concat([x0, xt], axis=2)
-        out = xp.astype(out, in_dtype)
+        out = xp.astype(out, in_dtype, copy=False)
         return out
 
     def serialize(self) -> dict[str, Any]:
@@ -526,35 +505,13 @@ class ReducedEquivariantRMSNorm(NativeOP):
         # readers. The checkpoint buffer determines the actual layout.
         config["degree_index_m"] = variables["degree_index_m"]
         obj = cls(**config)
-        obj._load_affine_and_balance(variables)
+        obj._load_variables(variables)
         return obj
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        set_buffer(
-            self,
-            "degree_index_m",
-            np.asarray(variables["degree_index_m"], dtype=np.int64),
-        )
-        self._load_affine_and_balance(variables)
-
-    def _load_affine_and_balance(self, variables: dict[str, np.ndarray]) -> None:
-        prec = PRECISION_DICT[self.precision.lower()]
-        set_buffer(
-            self,
-            "balance_weight",
-            np.asarray(variables["balance_weight"], dtype=prec),
-        )
-        set_parameter(
-            self,
-            "adam_scale",
-            np.asarray(variables["adam_scale"], dtype=prec),
-            trainable=self.trainable,
-        )
-        set_parameter(
-            self,
-            "bias0",
-            np.asarray(variables["bias0"], dtype=prec),
-            trainable=self.trainable,
+        check_layout(self, variables, "degree_index_m")
+        restore_weights(
+            self, variables, "adam_scale", "bias0", buffers=("balance_weight",)
         )
 
 
@@ -647,10 +604,4 @@ class ScalarRMSNorm(NativeOP):
         return obj
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        prec = PRECISION_DICT[self.precision.lower()]
-        set_parameter(
-            self,
-            "adam_scale",
-            np.asarray(variables["adam_scale"], dtype=prec),
-            trainable=self.trainable,
-        )
+        restore_weights(self, variables, "adam_scale")

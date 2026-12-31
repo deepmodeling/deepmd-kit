@@ -212,6 +212,18 @@ class _GridNet(Module):
         self._combine_grid_projection = self.projector.coeff_dim // self.n_frames <= 25
         self._bind_grid_pair()
 
+    def _set_grid_projection(
+        self,
+        matrices: tuple[np.ndarray, np.ndarray] | None = None,
+        *,
+        antipodal_half: bool = False,
+    ) -> None:
+        """Pack the analysis table in grid-major order for fused kernels."""
+        super()._set_grid_projection(matrices, antipodal_half=antipodal_half)
+        self.register_buffer(
+            "_from_grid_t", self._from_grid_mat.mT.contiguous(), persistent=False
+        )
+
     def _bind_grid_pair(self) -> None:
         """Select operators for the number of coefficient slots including frames."""
         self._grid_pair_fn = None

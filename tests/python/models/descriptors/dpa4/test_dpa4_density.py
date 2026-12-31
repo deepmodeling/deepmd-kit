@@ -82,6 +82,22 @@ def config(rcut: float | list[float], density_floor: float | None = 2.0) -> dict
     }
 
 
+def test_half_precision_preserves_sparse_mass() -> None:
+    """Distant neighbors have a positive mass below the smallest FP16 value."""
+    descriptor = ExportDescriptor(**{**config(6.0), "precision": "float16"})
+    coord = np.array([[0.0, 0.0, 0.0, 5.9, 0.0, 0.0]])
+    atype = np.array([[0, 1]])
+    descriptor.compute_input_stats([{"coord": coord, "atype": atype, "box": None}])
+    mass = to_numpy_array(descriptor.envelope_mass)
+    assert np.all((mass > 0.0) & (mass < np.finfo(np.float16).smallest_subnormal))
+    restored = DPDescriptor.deserialize(descriptor.serialize())
+    np.testing.assert_array_equal(restored.envelope_mass, mass)
+    for separation in (5.9, 6.1):
+        coord[0, 3] = separation
+        features = restored(coord, atype, np.array([[[1], [0]]]))[0]
+        assert np.isfinite(features).all()
+
+
 def test_envelope_mass_matches_periodic_sum() -> None:
     """The measured mass is the mean squared-envelope sum over all images."""
     data = sample()

@@ -120,7 +120,7 @@ class BaseGridProjector(NativeOP):
         to_grid_mat = xp_asarray_nodetach(
             xp, self.to_grid_mat[...], device=array_api_compat.device(embedding)
         )
-        to_grid_mat = xp.astype(to_grid_mat, embedding.dtype)
+        to_grid_mat = xp.astype(to_grid_mat, embedding.dtype, copy=False)
         # Broadcasting the projector to a per-node batch would turn one GEMM
         # into N of them; stating the contraction lets the backend fold the
         # node axis into the GEMM instead.
@@ -132,7 +132,7 @@ class BaseGridProjector(NativeOP):
         from_grid_mat = xp_asarray_nodetach(
             xp, self.from_grid_mat[...], device=array_api_compat.device(grid)
         )
-        from_grid_mat = xp.astype(from_grid_mat, grid.dtype)
+        from_grid_mat = xp.astype(from_grid_mat, grid.dtype, copy=False)
         return xp_einsum("jg,ngc->njc", from_grid_mat, grid)
 
     def sphere_projection_matrices(
@@ -399,13 +399,11 @@ class SO3GridProjector(BaseGridProjector):
         edge_quaternion = np.repeat(edge_quaternion, self.n_gamma, axis=0)
         gamma_quaternion = np.tile(quaternion_z_rotation(gamma), (points.shape[0], 1))
         grid_quaternion = quaternion_multiply(gamma_quaternion, edge_quaternion)
-        wigner_grid, _ = WignerDCalculator(self.lmax, precision="float64")(
+        _, wigner_grid = WignerDCalculator(self.lmax, precision="float64")(
             grid_quaternion
         )
-        # ``build_edge_quaternion`` follows SeZM's global-to-local convention.
-        # The transpose below stores the local m=0 column in the same layout
-        # as ``WignerDCalculator.forward_zonal`` and extends it to k != 0.
-        wigner_grid = np.ascontiguousarray(np.swapaxes(wigner_grid, -1, -2))
+        # The inverse rotation supplies the local frame columns in the
+        # global basis, including the zonal column for k = 0.
         haar_weight = np.repeat(weights, self.n_gamma) / float(self.n_gamma)
 
         grid_size = int(grid_quaternion.shape[0])
