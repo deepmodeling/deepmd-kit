@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "prod_force_grad.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+
+#include "utilities.h"
 
 namespace {
 
@@ -15,36 +16,24 @@ void assemble_force_grad(T* grad_net,
                          int nloc,
                          int nnei,
                          int nframes) {
-  const std::size_t width = std::size_t(nnei) * Components;
   const std::int64_t rows = std::int64_t(nframes) * nloc;
 #pragma omp parallel for
   for (std::int64_t row = 0; row < rows; ++row) {
-    const std::size_t offset = row * width;
-    for (std::size_t a = offset; a < offset + width; ++a) {
-      T value = 0;
-      for (int d = 0; d < 3; ++d) {
-        value -= grad[row * 3 + d] * env_deriv[a * 3 + d];
-      }
-      grad_net[a] = value;
-    }
-
-    // The incoming force gradient contains only local atoms. Periodic
-    // copies repeat the local atom order within each frame.
+    // Periodic copies repeat the local order. Subtract before contracting
+    // so a site's own image contributes exactly zero in every component.
     const T* frame = grad + (row / nloc) * nloc * 3;
     for (int k = 0; k < nnei; ++k) {
       const std::size_t slot = row * nnei + k;
-      int j = nlist[slot];
-      if (j < 0) {
-        continue;
-      }
-      if (j >= nloc) {
-        j %= nloc;
+      const int j = nlist[slot];
+      const int owner = j < nloc ? j : j % nloc;
+      T delta[3];
+      for (int d = 0; d < 3; ++d) {
+        const T other = j < 0 ? T(0) : frame[std::size_t(owner) * 3 + d];
+        delta[d] = other - grad[row * 3 + d];
       }
       for (int c = 0; c < Components; ++c) {
         const std::size_t a = slot * Components + c;
-        for (int d = 0; d < 3; ++d) {
-          grad_net[a] += frame[std::size_t(j) * 3 + d] * env_deriv[a * 3 + d];
-        }
+        grad_net[a] = deepmd::dot3(delta, env_deriv + a * 3);
       }
     }
   }

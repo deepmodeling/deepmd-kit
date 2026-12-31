@@ -8,9 +8,8 @@
 //
 // Positions are relative to the first active node in each frame. Storing
 // a float32 head and residual preserves the precision of small pair
-// displacements far from the origin. The erf far field uses the heads
-// alone (far_batch). Scaling positions by alpha removes that coefficient
-// from the pair loop. The final reduction restores physical units.
+// displacements far from the origin. Scaling positions by alpha removes that
+// coefficient from the pair loop. The final reduction restores physical units.
 
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
@@ -42,15 +41,9 @@ constexpr int kNarrowTile = 32;
 constexpr int kBatch = 4;
 // Fills of the resident block slots of the device that one launch aims for.
 constexpr int kWaves = 8;
-// Tiles per chunk of wide tiles where a frame that spans every partner takes
-// the most chunks it may: pair_launch rounds the chunk count up from its tile
-// count over this.
 constexpr int kWideChunkTiles = 2;
-// Tiles of a chunk of narrow tiles: two, so that a chunk that holds a tile
-// entirely past the partners of a frame holds at most one tile with partners
-// of that frame. The compensated sum of one tile carries no error, so that
-// the zero sums of the tiles past the frame leave it unchanged, as the frame
-// on its own would.
+// A partial narrow chunk has just one active tile. Its compensation is zero,
+// so appending a zero tile leaves the sum identical to a standalone frame.
 constexpr int kNarrowChunkTiles = 2;
 
 // Sums of one node: the potential of every channel, the force direction and
@@ -143,12 +136,8 @@ __global__ void prepare_nodes(const double* __restrict__ coord,
 // Beyond x^2 = kFarSquared the float32 kernel equals 1 / x and its slope
 // -1 / x^3 bit for bit: exp(-x^2) and erfc(x) fall below half a unit in the
 // last place of the terms they would correct. A warp whose batch lies there
-// entirely skips the evaluation of erf, which most pairs of a large system
-// do, and forms the displacements of the batch from the heads alone. The
-// omitted tails move a displacement by at most 2^-24 (|x_i| + |x_j|), with x
-// the alpha-scaled offset from the first active node of the frame.
-// For distances of at least sqrt(kFarSquared) = 4.5, the relative error
-// of the displacement stays below 2^-24 (|x_i| + |x_j|) / 4.5.
+// entirely skips the evaluation of erf. Both branches use the full position
+// difference so the distance is independent of the other pairs in the warp.
 //
 // The sum of Gaussians evaluates sum_k a_k 2^(-c_k r^2) and its slope
 // sum_k s_k 2^(-c_k r^2), s_k = -2 ln(2) c_k a_k, from the staged
@@ -169,21 +158,15 @@ __device__ __forceinline__ float even_series(const float (&c)[kTerms],
   return sum;
 }
 
-// Whether every pair of the batch of every thread of the warp lies in the far
-// field of the erf kernel, judged from the head displacements, whose squared
-// lengths it writes to ``r2``. The sum of Gaussians has no far field.
+// The sum of Gaussians has no far field.
 template <int kKernel>
-__device__ __forceinline__ bool far_batch(const float (&dx)[kBatch],
-                                          const float (&dy)[kBatch],
-                                          const float (&dz)[kBatch],
-                                          float (&r2)[kBatch]) {
+__device__ __forceinline__ bool far_batch(const float (&r2)[kBatch]) {
   if constexpr (kKernel == kSog) {
     return false;
   } else {
     float nearest = std::numeric_limits<float>::infinity();
 #pragma unroll
     for (int b = 0; b < kBatch; ++b) {
-      r2[b] = fmaf(dx[b], dx[b], fmaf(dy[b], dy[b], dz[b] * dz[b]));
       nearest = fminf(nearest, r2[b]);
     }
     return __all_sync(0xffffffffu, nearest >= kFarSquared);
@@ -310,13 +293,15 @@ __device__ __forceinline__ void accumulate_tile(
 #pragma unroll
     for (int b = 0; b < kBatch; ++b) {
       const float4 other_head = tile_head[base + b];
-      dx[b] = own.head.x - other_head.x;
-      dy[b] = own.head.y - other_head.y;
-      dz[b] = own.head.z - other_head.z;
+      const float4 other_tail = tile_tail[base + b];
+      dx[b] = (own.head.x - other_head.x) + (own.tail.x - other_tail.x);
+      dy[b] = (own.head.y - other_head.y) + (own.tail.y - other_tail.y);
+      dz[b] = (own.head.z - other_head.z) + (own.tail.z - other_tail.z);
+      r2[b] = fmaf(dx[b], dx[b], fmaf(dy[b], dy[b], dz[b] * dz[b]));
     }
     float value[kBatch];
     float slope[kBatch];
-    if (far_batch<kKernel>(dx, dy, dz, r2)) {
+    if (far_batch<kKernel>(r2)) {
 #pragma unroll
       for (int b = 0; b < kBatch; ++b) {
         const float inverse = rsqrtf(r2[b]);
@@ -324,16 +309,6 @@ __device__ __forceinline__ void accumulate_tile(
         slope[b] = -inverse * (inverse * inverse);
       }
     } else {
-#pragma unroll
-      for (int b = 0; b < kBatch; ++b) {
-        const float4 other_tail = tile_tail[base + b];
-        dx[b] += own.tail.x - other_tail.x;
-        dy[b] += own.tail.y - other_tail.y;
-        dz[b] += own.tail.z - other_tail.z;
-        // Both kernels are finite at r2 = 0, which a node paired with itself
-        // and coincident padding nodes reach with a zero weight.
-        r2[b] = fmaf(dx[b], dx[b], fmaf(dy[b], dy[b], dz[b] * dz[b]));
-      }
       evaluate_kernel<kKernel>(r2, gaussians, gaussian_count, value, slope);
     }
 #pragma unroll
@@ -684,6 +659,7 @@ struct DirectSumBuffers {
   const int* frame;
   const int64_t* frame_ptr;
   int node_count;
+  int frame_count;
   const double* coefficient;
   int gaussian_count;
   float* potential;
@@ -708,22 +684,28 @@ struct PairLaunch {
 // to hide the latency of the pair loop.
 PairLaunch pair_launch(int owner_count,
                        int partner_count,
+                       int frame_count,
                        int resident_blocks_per_multiprocessor) {
   const int multiprocessors =
       at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
   const int owner_blocks = (owner_count + kWideTile - 1) / kWideTile;
   const int partner_tiles = (partner_count + kWideTile - 1) / kWideTile;
-  const int64_t wanted_blocks = static_cast<int64_t>(kWaves) *
-                                resident_blocks_per_multiprocessor *
-                                multiprocessors;
+  const int64_t slots =
+      int64_t{resident_blocks_per_multiprocessor} * multiprocessors;
+  const int64_t wanted_blocks = kWaves * slots;
   const int wanted =
       static_cast<int>((wanted_blocks + owner_blocks - 1) / owner_blocks);
   const int chunk_limit =
       (partner_tiles + kWideChunkTiles - 1) / kWideChunkTiles;
   const int chunk_count = std::max(1, std::min(wanted, chunk_limit));
-  if (3 * int64_t{owner_blocks} * chunk_count >=
-      int64_t{resident_blocks_per_multiprocessor} * multiprocessors) {
-    return {false, chunk_count, 0};
+  if (3 * int64_t{owner_blocks} * chunk_count >= slots) {
+    // Size the workspace for a typical frame, retaining a wave of blocks
+    // for a long frame mixed with short ones. Each block divides its actual
+    // partner range evenly, independent of this estimate.
+    const int per_frame = 1 + (chunk_limit - 1) / frame_count;
+    const int wave =
+        static_cast<int>((slots + owner_blocks - 1) / owner_blocks);
+    return {false, std::min(chunk_count, std::max(per_frame, wave)), 0};
   }
   const int narrow_tiles = (partner_count + kNarrowTile - 1) / kNarrowTile;
   return {
@@ -790,7 +772,7 @@ void launch(const DirectSumBuffers& buffers,
   // Use one chunk partition for every output request. Changing the order
   // of the compensated sums would also change energies and forces.
   const PairLaunch pair =
-      pair_launch(owner_count, buffers.node_count,
+      pair_launch(owner_count, buffers.node_count, buffers.frame_count,
                   resident_blocks_per_multiprocessor<kKernel, kChannels>());
   const auto submit = [&](auto terms) {
     constexpr int kTerms = decltype(terms)::value;
@@ -922,6 +904,7 @@ FieldResponse ChargeEvaluation::direct_sum(const ChargeRows& rows) const {
         frame,
         frame_ptr,
         node_count,
+        frame_count,
         coefficient.data_ptr<double>(),
         gaussians,
         potential,

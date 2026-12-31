@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -254,6 +255,9 @@ void search_extended(const Search& search,
   };
   visit_cells(local.begin, local.end, [&](const Index& center) {
     const int i = index(center);
+    if (cells[i].empty()) {
+      return;
+    }
     visit_neighbors(center, search.radius, [&](const Index& target) {
       const int j = index(target);
       if (j < i && local.contains(target)) {
@@ -304,6 +308,10 @@ void deepmd::build_open_neighbors(Rows& neighbors,
                                   const std::vector<double>& coord,
                                   double cutoff) {
   const int atoms = coord.size() / 3;
+  if (!atoms) {
+    neighbors.clear();
+    return;
+  }
   // Translation rounds each endpoint independently. Bin the shifted
   // positions but evaluate the cutoff on the original displacements.
   std::vector<double> bin_positions(coord.size());
@@ -321,16 +329,28 @@ void deepmd::build_open_neighbors(Rows& neighbors,
   }
   SimulationRegion<double> region;
   region.reinitBox(box);
-  const geometry::CellGrid grid(region, cutoff);
-  const std::vector<int> cells(grid.cells.begin(), grid.cells.end());
+  // The box is an indexing aid. Coarsen its longest axes until storage
+  // scales with the atom count, independently of any vacuum between sites.
+  std::vector<int> cells(3);
+  for (int d = 0; d < 3; ++d) {
+    const double length = box[4 * d];
+    const double width =
+        cutoff + 16 * std::numeric_limits<double>::epsilon() * length;
+    cells[d] =
+        std::max(1, static_cast<int>(std::min<double>(atoms, length / width)));
+  }
+  while (cells[0] > atoms / cells[1] / cells[2]) {
+    auto& longest = *std::max_element(cells.begin(), cells.end());
+    longest = 1 + (longest - 1) / 2;
+  }
   const CellRange local(cells);
+  const Search search(neighbors, nullptr, atoms, cutoff, cutoff, region,
+                      local.end);
   CellRange extended = local;
   for (int d = 0; d < 3; ++d) {
-    extended.begin[d] -= grid.radius[d];
-    extended.end[d] += grid.radius[d];
+    extended.begin[d] -= search.radius[d];
+    extended.end[d] += search.radius[d];
   }
-  const Search search(neighbors, nullptr, atoms, cutoff, cutoff, region,
-                      grid.cells);
   search_extended(search, coord, bin_positions, local, extended, region, cells);
 }
 
@@ -347,8 +367,9 @@ void deepmd::build_image_neighbors(Rows& neighbors,
     extended.begin[d] -= ghosts[d];
     extended.end[d] += ghosts[d];
   }
-  const Search search(neighbors, nullptr, nloc, cutoff, cutoff, region,
-                      local.end);
+  Search search(neighbors, nullptr, nloc, cutoff, cutoff, region, local.end);
+  // The halo depth includes endpoint rounding in fractional coordinates.
+  std::copy_n(ghosts.begin(), 3, search.radius.begin());
   search_extended(search, coord, coord, local, extended, region, cells);
 }
 
@@ -474,14 +495,32 @@ void copy_coord(std::vector<double>& out_c,
   const deepmd::geometry::CellGrid grid(region, rc);
   ncell.assign(grid.cells.begin(), grid.cells.end());
   ngcell.assign(grid.halo.begin(), grid.halo.end());
-  const std::size_t estimate =
-      static_cast<std::size_t>(grid.total_count / grid.local_count) * nloc + 10;
-  out_c.reserve(estimate * 6);
-  out_t.reserve(estimate * 2);
-  mapping.reserve(estimate * 2);
-
   const CellRange local(ncell);
   const Rows cells = group_by_cell(in_c, nloc, region, ncell, local, local);
+  // Count copies of each occupied cell on both sides of every face before
+  // allocating coordinates. The extended atom index must fit the list ABI.
+  std::int64_t total = 0;
+  for (int i = 0; i < grid.local_count; ++i) {
+    if (cells[i].empty()) {
+      continue;
+    }
+    Index cell;
+    expand_index(cell.data(), i, ncell.data());
+    std::int64_t copies = cells[i].size();
+    for (int d = 0; d < 3; ++d) {
+      const int left = (ngcell[d] + cell[d]) / ncell[d];
+      const int right = (ngcell[d] + ncell[d] - 1 - cell[d]) / ncell[d];
+      copies *= 1 + left + right;
+    }
+    total += copies;
+  }
+  if (total > std::numeric_limits<int>::max()) {
+    throw deepmd::deepmd_exception_nlist_capacity(
+        "The number of periodic images exceeds the integer index range.");
+  }
+  out_c.reserve(total * 3);
+  out_t.reserve(total);
+  mapping.reserve(total);
   // Preserve the original order and map each subsequent image to its owner.
   out_c = in_c;
   out_t = in_t;
@@ -549,7 +588,7 @@ int deepmd::build_nlist_cpu(InputNlist& nlist,
   const int mem_size = mem_size_;
   *max_list_size = 0;
   nlist.inum = neighbor_row_count(nframes, nloc);
-  FPTYPE rcut2 = rcut * rcut;
+  const FPTYPE rcut2 = FPTYPE(rcut) * rcut;
   std::vector<int> jlist;
   jlist.reserve(mem_size);
   for (int ii = 0; ii < nlist.inum; ++ii) {

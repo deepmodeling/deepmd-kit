@@ -195,6 +195,22 @@ def test_matches_float64_pair_sum(
     _assert_close(actual, expected, padding=padding)
 
 
+@_requires_cuda
+def test_les_preserves_far_pair_displacement() -> None:
+    """The two directions of a distant pair use the same position residuals."""
+    system = _system([36], 1, 0, 0, 0.0)
+    coord, charge, mask, *_ = system
+    mask.fill_(True)
+    coord.zero_()
+    coord[1, 0] = 2048.0
+    coord[32:, 0] = 2052.50012
+    charge.zero_()
+    charge[[1, 33]] = 1
+    actual, expected = _evaluate(system, LESKernel(alpha=1.0), -1)
+    _assert_close(actual, expected)
+    torch.testing.assert_close(actual[2][1], -actual[2][33], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(("alpha", "channel"), [(1e-3, 0), (0.03, -1), (0.3, 0)])
 @_requires_cuda
 def test_les_matches_float64_pair_sum_at_small_alpha_r(
@@ -472,9 +488,12 @@ def test_mesh_orders(order: int) -> None:
         ),
         pytest.param(
             5,
-            torch.tensor([[53, 0, 0, 3, 53, 0, -1, 2, 53]], dtype=torch.float64),
+            torch.tensor(
+                [[69, 0, 0, 3, 53, 0, -1, 2, 69], [68, 0, 0, -2, 53, 0, 1, 1, 68]],
+                dtype=torch.float64,
+            ),
             1.0,
-            (54, 54, 54),
+            (70, 54, 70),
             None,
             id="factored-transform",
         ),
@@ -501,7 +520,8 @@ def test_external_multipoles(
         build_topologies,
     )
 
-    coord, moments, valid, counts, _ = _system([9], 4, 0, 15, 0.0)
+    frames = 1 if cell is None else len(cell)
+    coord, moments, valid, counts, _ = _system([9] * frames, 4, 0, 15, 0.0)
     coord[2] = coord[1]
     periodic = cell is not None
     if periodic:
@@ -513,7 +533,7 @@ def test_external_multipoles(
     source = moments.double().requires_grad_()
     kernel = LESKernel(alpha=0.8, precision="float64").to(coord.device)
     code, coefficient = kernel_operator_arguments(kernel)
-    frame = torch.zeros_like(valid, dtype=torch.int64)
+    frame = torch.arange(frames, device=coord.device).repeat_interleave(9)
     topologies = build_topologies(
         (ALL_PAIRS, PME_MESH),
         coord,
@@ -523,7 +543,7 @@ def test_external_multipoles(
         atype=frame,
         topology_params={PME_MESH: {"spacing": spacing}},
     )
-    strain = coord.new_zeros((1, 3, 3), requires_grad=True)
+    strain = coord.new_zeros((frames, 3, 3), requires_grad=True)
     topologies[PME_MESH].strain = strain
     mesh = (
         prepare_reciprocal(
@@ -557,14 +577,14 @@ def test_external_multipoles(
         field, gradient, *stress = torch.autograd.grad(
             energy.sum(), inputs, retain_graph=True
         )
-        virial = -stress[0] if periodic else -gradient.mT @ coord
-        for size in (9,) if periodic else (9, 4097):
+        virial = (-stress[0] if periodic else -gradient.mT @ coord).reshape(frames, 9)
+        for size in (len(valid),) if periodic else (9, 4097):
             mask = expand(valid, size)
             values, response, force, atomic, total = torch.ops.deepmd.multipole_sum(
                 expand(coord, size),
                 expand(source, size),
                 mask,
-                counts.new_tensor([size]),
+                counts if periodic else counts.new_tensor([size]),
                 cell,
                 coefficient,
                 torch.zeros(1, dtype=torch.int64, device="cpu"),
@@ -573,14 +593,15 @@ def test_external_multipoles(
                 spacing,
                 None if left is None else expand(left, size),
             )
+            atomic_sum = atomic.reshape(frames, -1, 9).sum(1)
             torch.testing.assert_close(
-                (values.flatten(), response, force, total.flatten(), atomic.sum(0)),
+                (values.flatten(), response, force, total, atomic_sum),
                 (
                     expand(energy, size),
                     expand(field, size),
                     expand(-gradient, size),
-                    virial.flatten(),
-                    virial.flatten(),
+                    virial,
+                    virial,
                 ),
                 atol=2e-10,
                 rtol=2e-10,

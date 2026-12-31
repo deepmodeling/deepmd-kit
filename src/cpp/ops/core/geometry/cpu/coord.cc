@@ -82,7 +82,7 @@ void deepmd::compute_cell_info(int* cell_info,
     cell_info[CellInfo::extended_end + d] = grid.cells[d] + grid.halo[d];
     cell_info[CellInfo::halo + d] = grid.halo[d];
     cell_info[CellInfo::origin_shift + d] = grid.halo[d];
-    cell_info[CellInfo::search_radius + d] = grid.radius[d];
+    cell_info[CellInfo::search_radius + d] = grid.halo[d];
   }
   cell_info[CellInfo::local_count] = grid.local_count;
   cell_info[CellInfo::total_count] = grid.total_count;

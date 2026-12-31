@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <limits>
 #include <vector>
 
 #include "coord.h"
 #include "device.h"
+#include "errors.h"
 #include "geometry/cell_grid.h"
 #include "utilities.h"
 
@@ -144,9 +146,15 @@ __global__ void copy_atoms(FPTYPE* out_c,
     return;
   }
 
-  int cell = 0;
-  while (cell < total && atom >= image_offsets[cell + 1]) {
-    ++cell;
+  // Prefix sums can repeat for empty image cells.
+  int cell = 0, end = total;
+  while (cell + 1 < end) {
+    const int mid = cell + (end - cell) / 2;
+    if (image_offsets[mid] <= atom) {
+      cell = mid;
+    } else {
+      end = mid;
+    }
   }
   const int rank = atom - image_offsets[cell];
   const int source = local_atoms[local_offsets[source_cells[cell]] + rank];
@@ -231,7 +239,12 @@ int copy_coord_gpu(FPTYPE* out_c,
   }
   images[0] = nloc;
   for (int i = 0; i < total_cellnum; ++i) {
-    images[i + 1] = images[i] + sizes[loc_cellnum + i];
+    const int count = sizes[std::size_t(loc_cellnum) + i];
+    if (count > std::numeric_limits<int>::max() - images[i]) {
+      throw deepmd_exception_nlist_capacity(
+          "The number of periodic images exceeds the integer index range.");
+    }
+    images[i + 1] = images[i] + count;
   }
   *nall = images[total_cellnum];
   if (*nall > mem_nall) {

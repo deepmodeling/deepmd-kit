@@ -73,12 +73,12 @@ FieldResponse evaluate_across_domains(const ChargeEvaluation& evaluation,
   // The prepared partition communicates a fixed prefix, including its
   // validity bits. Arbitrary tensor callers compact their mask on the device.
   const auto prefix = domain_rows(communicator);
+  const auto in_frame =
+      torch::arange(node_count, n_node_per_frame.options()) < n_node_per_frame;
+  const auto active = node_mask & in_frame;
   torch::Tensor index;
   if (prefix < 0) {
-    const auto in_frame =
-        torch::arange(node_count, n_node_per_frame.options()) <
-        n_node_per_frame;
-    index = torch::nonzero(node_mask & in_frame).squeeze(1);
+    index = torch::nonzero(active).squeeze(1);
   }
   const auto select = [&](const torch::Tensor& field) {
     return prefix < 0 ? field.index_select(0, index)
@@ -86,7 +86,7 @@ FieldResponse evaluate_across_domains(const ChargeEvaluation& evaluation,
   };
   const auto rows = prefix < 0 ? torch::cat({select(coord), select(charge)}, 1)
                                : torch::cat({select(coord), select(charge),
-                                             select(node_mask).unsqueeze(1)},
+                                             select(active).unsqueeze(1)},
                                             1);
   const auto [partners, owner_begin] = gather_domain_rows(communicator, rows);
   const int64_t partner_count = partners.size(0);

@@ -131,7 +131,7 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
     const int last_layer_size,
     const bool is_sorted) {
   bool enable_se_atten = two_embed != nullptr;
-  GPU_DYNAMIC_SHARED_MEM_DECL(int, _data);
+  GPU_DYNAMIC_SHARED_MEM_DECL(double, _data);
   const int_64 block_idx = blockIdx.x;  // nloc
   const int thread_idx = threadIdx.x;
   const int warp_idx = thread_idx / WARP_SIZE;
@@ -139,7 +139,7 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
   __shared__ int breakpoint;
   const FPTYPE* iteratorA = dy + block_idx * MTILE * last_layer_size;
   if (CACHE_DY) {
-    FPTYPE* shared_dy = (FPTYPE*)&_data[0];
+    FPTYPE* shared_dy = reinterpret_cast<FPTYPE*>(_data);
     for (int ii = 0; ii < MTILE; ii++) {
       for (int jj = thread_idx; jj < last_layer_size; jj += blockDim.x) {
         shared_dy[ii * last_layer_size + jj] =
@@ -334,12 +334,12 @@ __global__ void tabulate_fusion_se_t_grad_fifth_order_polynomial(
     const int nnei_i,
     const int nnei_j,
     const int last_layer_size) {
-  GPU_DYNAMIC_SHARED_MEM_DECL(int, _data);
+  GPU_DYNAMIC_SHARED_MEM_DECL(double, _data);
   const int_64 block_idx = blockIdx.x;  // nloc
   const int thread_idx = threadIdx.x;
   const int warp_idx = thread_idx / WARP_SIZE;
   const int lane_idx = thread_idx % WARP_SIZE;
-  FPTYPE* iteratorA = (FPTYPE*)&_data[0];  // dy
+  FPTYPE* iteratorA = reinterpret_cast<FPTYPE*>(_data);  // dy
   for (int ii = thread_idx; ii < last_layer_size; ii += blockDim.x) {
     iteratorA[ii] = dy[block_idx * last_layer_size + ii];
   }

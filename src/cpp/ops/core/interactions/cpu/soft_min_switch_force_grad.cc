@@ -2,6 +2,7 @@
 #include "soft_min_switch_force_grad.h"
 
 #include <algorithm>
+#include <cstddef>
 
 template <typename FPTYPE>
 void deepmd::soft_min_switch_force_grad_cpu(FPTYPE* grad_net,
@@ -12,7 +13,8 @@ void deepmd::soft_min_switch_force_grad_cpu(FPTYPE* grad_net,
                                             const int nnei) {
   std::fill_n(grad_net, nloc, FPTYPE(0));
   for (int i = 0; i < nloc; ++i) {
-    for (int slot = i * nnei; slot < (i + 1) * nnei; ++slot) {
+    const std::size_t end = std::size_t(i + 1) * nnei;
+    for (std::size_t slot = end - nnei; slot < end; ++slot) {
       const int j = nlist[slot];
       if (j < 0) {
         continue;
@@ -20,10 +22,9 @@ void deepmd::soft_min_switch_force_grad_cpu(FPTYPE* grad_net,
       const FPTYPE* deriv = sw_deriv + 3 * slot;
       const int owner = j >= nloc ? j % nloc : j;
       for (int d = 0; d < 3; ++d) {
-        grad_net[i] += grad[3 * i + d] * deriv[d];
-      }
-      for (int d = 0; d < 3; ++d) {
-        grad_net[i] -= grad[3 * owner + d] * deriv[d];
+        const auto delta =
+            grad[3 * std::size_t(i) + d] - grad[3 * std::size_t(owner) + d];
+        grad_net[i] += delta * deriv[d];
       }
     }
   }

@@ -11,6 +11,7 @@
 #include "coord.h"
 #include "device_box.h"
 #include "device_buffer.h"
+#include "errors.h"
 #include "periodic_images.h"
 
 namespace {
@@ -159,6 +160,20 @@ void check_copy_cpu(const CopyCase& input, int capacity, int expected_status) {
   if (result == 0) {
     check_atoms(input, coordinates, types, owners);
   }
+}
+
+TEST(TestCopyCoord, rejects_image_index_overflow) {
+  const double box[] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  deepmd::Region<double> region;
+  deepmd::init_region_cpu(region, box);
+  constexpr int n = 1200;
+  const std::vector<double> coord(3 * n);
+  const std::vector<int> types(n);
+  int count;
+  EXPECT_THROW(deepmd::copy_coord_cpu<double>(nullptr, nullptr, nullptr, &count,
+                                              coord.data(), types.data(), n, 0,
+                                              60.f, region),
+               deepmd::deepmd_exception_nlist_capacity);
 }
 
 TEST(TestCopyCoord, cpu_capacity_boundary) {

@@ -7,6 +7,17 @@
 namespace deepmd {
 namespace detail {
 
+// SE-T assigns one thread to each output column. Other kernels tile columns.
+inline int checked_width(int width, bool se_t = false) {
+  if (width <= 0 || (se_t && width > 1024)) {
+    throw deepmd_exception(
+        std::string("GPU tabulation requires last_layer_size ") +
+        (se_t ? "between 1 and 1024" : "greater than zero") + ", got " +
+        std::to_string(width));
+  }
+  return width;
+}
+
 // Each launch borrows the caller's stream and device storage. The interpolation
 // bounds in table_info are read on the host before the launch returns.
 template <typename FPTYPE>
@@ -24,8 +35,8 @@ struct TabulateSeAGpu {
   int ndescrpt;
 
   const spline::Layout<spline::Grid::Radial, FPTYPE> layout =
-      spline::Layout<spline::Grid::Radial, FPTYPE>::from_info(table_info,
-                                                              last_layer_size);
+      spline::Layout<spline::Grid::Radial, FPTYPE>::from_info(
+          table_info, checked_width(last_layer_size));
 
   void forward(FPTYPE* out) const;
   void grad(FPTYPE* dy_dem_x,
@@ -65,8 +76,8 @@ struct TabulateSeTGpu {
   int last_layer_size;
 
   const spline::Layout<spline::Grid::Angular, FPTYPE> layout =
-      spline::Layout<spline::Grid::Angular, FPTYPE>::from_info(table_info,
-                                                               last_layer_size);
+      spline::Layout<spline::Grid::Angular, FPTYPE>::from_info(
+          table_info, checked_width(last_layer_size, true));
 
   void forward(FPTYPE* out) const;
   void grad(FPTYPE* dy_dem_x, FPTYPE* dy_dem, const FPTYPE* dy) const;
@@ -86,7 +97,7 @@ struct TabulatePointsGpu {
   int width;
 
   const spline::Layout<grid, T> layout =
-      spline::Layout<grid, T>::from_info(table_info, width);
+      spline::Layout<grid, T>::from_info(table_info, checked_width(width));
 
   void forward(T* out) const;
   void grad(T* dx, const T* dy) const;

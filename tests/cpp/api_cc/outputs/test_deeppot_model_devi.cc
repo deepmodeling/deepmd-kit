@@ -79,6 +79,14 @@ TEST(DeepPotModelDevi, frame_and_atom_parameters) {
   check_statistics<double>(members, ensemble, reference, 1e-7);
   check_statistics<float>(members, ensemble, reference, 1e-4);
 
+  std::vector<std::vector<double>> rows{{1., 2., 3.}, {3., 4., 5.}};
+  std::vector<double> mean{2., 3., 4.};
+  ensemble.compute_std_f(mean, mean, rows);
+  ASSERT_EQ(mean.size(), 1);
+  EXPECT_DOUBLE_EQ(mean.front(), std::sqrt(3.));
+  ensemble.compute_avg(rows[0], rows);
+  EXPECT_EQ(rows.front(), (std::vector<double>{2., 3., 4.}));
+
   double energy = 3;
   std::vector<double> result{4};
   EXPECT_THROW(ensemble.compute_avg(energy, {1.}), deepmd::deepmd_exception);

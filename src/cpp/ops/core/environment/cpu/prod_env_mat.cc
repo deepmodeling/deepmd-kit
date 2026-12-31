@@ -43,6 +43,14 @@ void produce_environment(T* em,
     int* neighbors = nlist + output * nnei;
     T* values = em + output * width;
     T* deriv = em_deriv + output * width * 3;
+    const int t = type[frame * nall + center];
+    if (t < 0) {
+      std::fill_n(values, width, T(0));
+      std::fill_n(deriv, width * 3, T(0));
+      std::fill_n(neighbors, nnei, -1);
+      std::fill_n(rij + output * nnei * 3, 3 * int_64(nnei), T(0));
+      continue;
+    }
     deepmd::environment::format_row(
         neighbors, positions, selection_type + frame * nall, center,
         inlist.firstneigh[row], inlist.numneigh[row], rcut, sec, inlist.mask);
@@ -52,12 +60,6 @@ void produce_environment(T* em,
 
     // Normalization uses the physical center type, including when all
     // neighbors share one selection quota. Empty slots contribute -avg/std.
-    const int t = type[frame * nall + center];
-    if (t < 0) {
-      std::fill_n(values, width, T(0));
-      std::fill_n(deriv, width * 3, T(0));
-      continue;
-    }
     const int_64 offset = int_64(t) * width;
     for (int_64 k = 0; k < width; ++k) {
       values[k] = (values[k] - avg[offset + k]) / stddev[offset + k];

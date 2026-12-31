@@ -72,20 +72,18 @@ void assemble_virial(FPTYPE* virial,
   if (nall > 0) {
     DPErrcheck(gpuMemset(atom_virial, 0, sizeof(FPTYPE) * 9 * nall));
   }
-  if (nloc == 0 || nnei == 0) {
-    return;
-  }
+  if (nloc && nnei) {
+    constexpr int LEN = 16;
+    int nblock = (nnei + LEN - 1) / LEN;
+    dim3 block_grid(nloc, nblock);
+    dim3 thread_grid(LEN, 9);
+    virial_deriv_wrt_neighbors<Components><<<block_grid, thread_grid>>>(
+        atom_virial, net_deriv, in_deriv, rij, nlist, nnei);
+    DPErrcheck(gpuGetLastError());
 
-  constexpr int LEN = 16;
-  int nblock = (nnei + LEN - 1) / LEN;
-  dim3 block_grid(nloc, nblock);
-  dim3 thread_grid(LEN, 9);
-  virial_deriv_wrt_neighbors<Components><<<block_grid, thread_grid>>>(
-      atom_virial, net_deriv, in_deriv, rij, nlist, nnei);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  atom_virial_reduction<FPTYPE, TPB><<<9, TPB>>>(virial, atom_virial, nall);
-  DPErrcheck(gpuGetLastError());
+    atom_virial_reduction<FPTYPE, TPB><<<9, TPB>>>(virial, atom_virial, nall);
+    DPErrcheck(gpuGetLastError());
+  }
   DPErrcheck(gpuDeviceSynchronize());
 }
 

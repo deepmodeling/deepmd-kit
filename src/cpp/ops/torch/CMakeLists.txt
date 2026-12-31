@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
-option(
-  DEEPMD_CUDA_PORTABLE_PTX
-  "Embed a lowest-supported PTX fallback in the PyTorch CUDA operator library"
-  ON)
+option(DEEPMD_CUDA_PORTABLE_PTX
+       "Embed a lowest-supported PTX fallback in the CUDA operator libraries"
+       ON)
 
 add_library(deepmd_op_pt MODULE tabulation/ops.cc
                                 workspace/cpu/allocator_policy.cc)
@@ -56,8 +55,8 @@ if(DEEPMD_PT_CUDA)
       list(APPEND _architectures "75-virtual")
     endif()
     list(REMOVE_DUPLICATES _architectures)
-    set_property(TARGET deepmd_op_pt PROPERTY CUDA_ARCHITECTURES
-                                              ${_architectures})
+    set_property(TARGET deepmd_op_pt deepmd_op_cuda PROPERTY CUDA_ARCHITECTURES
+                                                             ${_architectures})
   endif()
 
   # Missing explicit instantiations must fail at link time, before dlopen.

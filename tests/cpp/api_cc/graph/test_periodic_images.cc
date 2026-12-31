@@ -154,3 +154,23 @@ TEST(TestNeighborList, RankedCoordinates) {
   const auto dx = static_cast<float>(coord[3]) - static_cast<float>(coord[0]);
   EXPECT_TRUE(graph.edge_vec.select(1, 0).equal(torch::tensor({dx, -dx})));
 }
+
+TEST(TestNeighborList, CellBoundaryPairs) {
+  using Rows = std::vector<std::vector<int>>;
+  const deepmd::runtime::StandaloneFrame cluster(
+      std::vector<double>{0., 0., 0., 24., 0., 0., 29.999999999999996, 0., 0.,
+                          126.00000000000001, 0., 0.},
+      {0, 0, 0, 0}, {}, 1, 6., true);
+  EXPECT_EQ(cluster.neighbors, (Rows{{}, {2}, {1}, {}}));
+  const deepmd::runtime::StandaloneFrame sparse(
+      std::vector<double>{0., 0., 0., 1., 0., 0., 10000., 10000., 10000.},
+      {0, 0, 0}, {}, 1, 6., true);
+  EXPECT_EQ(sparse.neighbors, (Rows{{1}, {0}, {}}));
+
+  // Fractional projections can place a pair almost one cutoff apart
+  // on opposite sides of two consecutive cell faces.
+  const deepmd::runtime::StandaloneFrame periodic(
+      std::vector<double>{48.000000000000007, 3., 3., 54., 3., 3.}, {0, 0},
+      {294.00000000000006, 0., 0., 0., 12.2, 0., 0., 0., 12.2}, 1, 6., true);
+  EXPECT_EQ(periodic.neighbors, (Rows{{1}, {0}}));
+}

@@ -130,6 +130,13 @@ void check(Basis basis, Kernel forward, Gradient backward) {
   EXPECT_NEAR(work,
               std::inner_product(net.begin(), net.end(), grad.begin(), 0.),
               1e-10);
+
+  // A self image cancels exactly, even at disparate component scales.
+  const Buffer<double> large(std::vector<double>{1e16, 1., 0.});
+  const Buffer<double> unit(std::vector<double>(3 * e.ndescrpt / e.nnei, 1.));
+  const Buffer<int> image(std::vector<int>{1});
+  backward(gradient.data(), large.data(), unit.data(), image.data(), 1, 1, 1);
+  EXPECT_EQ(read_output(gradient, 1)[0], 0.);
 }
 
 TEST(TestProdForceA, cpu) {

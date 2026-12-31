@@ -73,6 +73,29 @@ TYPED_TEST(TestEwaldDerivatives, force_and_virial_match_energy_derivatives) {
   }
 }
 
+TEST(TestEwald, single_precision_periodic_translation) {
+  const float box[] = {13, 0, 0, 0, 13, 0, 0, 0, 13};
+  deepmd::Region<float> region;
+  deepmd::init_region_cpu(region, box);
+  std::vector<float> x = {1.25f, 2.5f, 3.75f, 4.f, 5.f, 6.f};
+  float energy, shifted;
+  std::vector<float> force, virial, translated_force, translated_virial;
+  deepmd::ewald_recp(energy, force, virial, x, {1, -1}, region, {});
+  for (int d = 0; d < 3; ++d) {
+    x[d] += 13000.f;
+  }
+  deepmd::ewald_recp(shifted, translated_force, translated_virial, x, {1, -1},
+                     region, {});
+  EXPECT_FLOAT_EQ(energy, shifted);
+  for (int d = 0; d < 3; ++d) {
+    EXPECT_FLOAT_EQ(force[d], translated_force[d]);
+    EXPECT_NEAR(translated_force[d] + translated_force[3 + d], 0.f, 1e-6);
+  }
+  for (int d = 0; d < 9; ++d) {
+    EXPECT_FLOAT_EQ(virial[d], translated_virial[d]);
+  }
+}
+
 TEST(TestEwald, validates_inputs_and_grid_overflow) {
   auto expect_rejected = [](const std::vector<double>& coord,
                             const std::vector<double>& charge,

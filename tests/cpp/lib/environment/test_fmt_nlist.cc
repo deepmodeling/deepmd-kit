@@ -39,6 +39,18 @@ struct Quota {
 
 const Quota kQuotas[] = {{{0, 10, 20}, -1}, {{0, 2, 4}, 1}};
 
+TEST(TestFormatNlist, skips_inactive_candidates) {
+  const std::vector<double> positions{0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0};
+  std::vector<int> angular, radial;
+  const SimulationRegion<double> region;
+  EXPECT_EQ(
+      format_nlist_i_fill_a(angular, radial, positions, 1, {0, -1, 0, 0},
+                            region, false, 0, {1, 3}, {2}, 4., {0, 1}, {0, 1}),
+      -1);
+  EXPECT_EQ(angular, (std::vector<int>{2}));
+  EXPECT_EQ(radial, (std::vector<int>{3}));
+}
+
 TEST(TestFormatNlist, cpu) {
   const auto& coord = two_cells.expected_coordinates;
   const auto& types = two_cells.expected_types;
@@ -175,29 +187,52 @@ TEST(FormatNlistGpu, close_distances) {
   EXPECT_EQ(selected, 1);
 }
 
-TEST(TestEncodingDecodingNborInfo, valid_nbor_info_gpu) {
-  const std::vector<int> valid_type = {0, 127};
-  const std::vector<double> valid_dist = {0., 128. - 0x1p-26};
-  const std::vector<int> valid_index = {0, (1 << 24) - 1};
-  const std::vector<uint_64> expect_key = {0, static_cast<uint_64>(-1)};
+TEST(FormatNlistGpu, distinguishes_full_key_from_padding) {
+  constexpr int capacity = deepmd_test::kRowCapacity;
+  constexpr int nall = 1 << 24;
+  int center = 0, count = 1, index = nall - 1;
+  int* row = &index;
+  deepmd::InputNlist input(1, &center, &count, &row);
+  std::vector<int> sections(129, 0);
+  sections.back() = 2;
+  const deepmd::NeighborSortWorkspace layout(1, 1, sections.size(), capacity);
+  deepmd_test::DeviceNeighbors rows(input, capacity, layout);
+  DeviceBuffer<double> positions(nall * 3);
+  DeviceBuffer<int> types(nall), result(2);
+  deepmd::memcpy_host_to_device(types.data(), &center, 1);
+  deepmd::memcpy_host_to_device(types.data() + index, std::vector<int>{127});
+  deepmd::memcpy_host_to_device(positions.data(), std::vector<double>(3, 0.));
+  const std::vector<double> point = {128. - 0x1p-26, 0., 0.};
+  deepmd::memcpy_host_to_device(positions.data() + index * 3, point);
+  const auto format = [&] {
+    deepmd::format_nbor_list_gpu(result.data(), positions.data(), types.data(),
+                                 rows.list, rows.scratch.data(),
+                                 rows.keys.data(), capacity, 1, nall, 128.f,
+                                 sections);
+  };
+  format();
+  EXPECT_EQ(deepmd_test::read_output(result, 2), (std::vector<int>{index, -1}));
+  deepmd::memcpy_host_to_device(types.data() + index, std::vector<int>{128});
+  EXPECT_THROW(format(), deepmd::deepmd_exception);
+}
 
-  const int count = valid_type.size();
-  DeviceBuffer<int> types(valid_type), indices(valid_index);
-  DeviceBuffer<double> distances(valid_dist);
-  DeviceBuffer<int> decoded_types(count), decoded_indices(count);
-  DeviceBuffer<uint_64> keys(count);
-  deepmd::test_encoding_decoding_nbor_info_gpu(
-      keys.data(), decoded_types.data(), decoded_indices.data(), types.data(),
-      distances.data(), indices.data(), count);
-
-  std::vector<int> out_type(count), out_index(count);
-  std::vector<uint_64> key(count);
-  deepmd::memcpy_device_to_host(keys.data(), key);
-  deepmd::memcpy_device_to_host(decoded_types.data(), out_type);
-  deepmd::memcpy_device_to_host(decoded_indices.data(), out_index);
-  EXPECT_EQ(key, expect_key);
-  EXPECT_EQ(out_type, valid_type);
-  EXPECT_EQ(out_index, valid_index);
+TEST(FormatNlistGpu, rejects_overflow_before_filtering) {
+  constexpr int capacity = deepmd_test::kRowCapacity;
+  int center = 0, count = capacity + 1;
+  std::vector<int> neighbors(count, 1);
+  neighbors.back() = 2;
+  int* row = neighbors.data();
+  deepmd::InputNlist input(1, &center, &count, &row);
+  const deepmd::NeighborSortWorkspace layout(1, 1, 2, capacity);
+  deepmd_test::DeviceNeighbors rows(input, count, layout);
+  DeviceBuffer<double> positions(
+      std::vector<double>{0, 0, 0, 2, 0, 0, 1, 0, 0});
+  DeviceBuffer<int> types(std::vector<int>(3, 0)), result(1);
+  EXPECT_THROW(
+      deepmd::format_nbor_list_gpu(
+          result.data(), positions.data(), types.data(), rows.list,
+          rows.scratch.data(), rows.keys.data(), capacity, 1, 3, 2.f, {0, 1}),
+      deepmd::deepmd_exception_nlist_capacity);
 }
 #endif
 

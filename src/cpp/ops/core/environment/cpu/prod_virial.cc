@@ -26,19 +26,22 @@ void assemble_virial(T* virial,
       if (j < 0) {
         continue;
       }
-      // Each pair contributes the outer product of force and displacement
-      // to the neighbor's atomic virial and to the frame total.
-      for (int c = 0; c < Components; ++c) {
-        const std::size_t a = slot * Components + c;
-        for (int d = 0; d < 9; ++d) {
-          const T value =
+      // Accumulate one outer product per edge before writing shared atoms.
+      for (int d = 0; d < 9; ++d) {
+        T value = 0;
+        for (int c = 0; c < Components; ++c) {
+          const std::size_t a = slot * Components + c;
+          value +=
               net_deriv[a] * rij[slot * 3 + d % 3] * env_deriv[a * 3 + d / 3];
-#pragma omp atomic
-          virial[d] += value;
-#pragma omp atomic
-          atom_virial[std::size_t(j) * 9 + d] += value;
         }
+#pragma omp atomic
+        atom_virial[std::size_t(j) * 9 + d] += value;
       }
+    }
+  }
+  for (int j = 0; j < nall; ++j) {
+    for (int d = 0; d < 9; ++d) {
+      virial[d] += atom_virial[std::size_t(j) * 9 + d];
     }
   }
 }

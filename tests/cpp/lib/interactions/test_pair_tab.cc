@@ -7,6 +7,7 @@
 
 #include "components.h"
 #include "energy_derivatives.h"
+#include "errors.h"
 #include "fmt_nlist.h"
 #include "pair_tab.h"
 #include "periodic_neighbors.h"
@@ -234,6 +235,33 @@ class TestPairTab : public ::testing::Test {
     return result;
   }
 };
+
+TEST(PairTable, physical_endpoints) {
+  // The spline represents V(r) = r^2. A single directed pair counts half.
+  const int types[] = {0, 0}, neighbor[] = {1}, atoms[] = {1, 2, 1};
+  const double scale[] = {1.};
+  const auto check = [&](double lower, int count, double r) {
+    const double info[] = {lower, 0.1, double(count), 1.};
+    std::vector<double> table;
+    for (int k = 0; k < count; ++k) {
+      const double a = lower + 0.1 * k;
+      table.insert(table.end(), {0., 0.01, 0.2 * a, a * a});
+    }
+    const double rij[] = {r, 0., 0.};
+    double energy, force[6], virial[18];
+    deepmd::pair_tab_cpu(&energy, force, virial, info, table.data(), rij, scale,
+                         types, neighbor, atoms, {1}, {0});
+    const double active = r < lower + count * 0.1 ? r : 0.;
+    EXPECT_NEAR(energy, 0.5 * active * active, 1e-15);
+    EXPECT_NEAR(force[0], active, 1e-15);
+    EXPECT_NEAR(force[3], -active, 1e-15);
+    EXPECT_NEAR(virial[0] + virial[9], -active * active, 1e-15);
+  };
+  check(0., 3, 0.);
+  check(0., 3, 0.3);
+  check(0.5, 1, 0.6);
+  EXPECT_THROW(check(0.5, 1, 0.), deepmd::deepmd_exception);
+}
 
 TEST_F(TestPairTab, atomic_energy_force_and_virial) {
   const std::vector<double> unit(atype.size(), 1.);

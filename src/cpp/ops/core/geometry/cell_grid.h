@@ -46,7 +46,6 @@ inline int search_radius(double cutoff, double cell_size) {
 struct CellGrid {
   std::array<int, 3> cells;
   std::array<int, 3> halo;
-  std::array<int, 3> radius;
   int local_count = 1;
   int total_count = 1;
 
@@ -65,17 +64,19 @@ struct CellGrid {
       }
       cells[d] = std::max(1, static_cast<int>(extent));
       const double cell_size = height[d] / cells[d];
-      const double depth = cutoff / cell_size;
+      // The two independently projected endpoints can round to opposite
+      // sides of cell faces. Include the next layer within roundoff of an
+      // integral depth. The physical pair test still uses the exact cutoff.
+      const double depth =
+          cutoff / cell_size + 16 * std::numeric_limits<double>::epsilon() *
+                                   (cells[d] + cutoff / cell_size);
       const int max_halo = (limit / total_count - cells[d]) / 2;
       if (!(depth < max_halo)) {
         throw deepmd_exception(
             "The neighbor grid including periodic images exceeds the integer "
             "index range.");
       }
-      // The halo includes a full extra cell at an exact multiple. The
-      // search itself needs only the cells covering the cutoff.
       halo[d] = static_cast<int>(depth) + 1;
-      radius[d] = search_radius(cutoff, cell_size);
       total_count *= 2 * halo[d] + cells[d];
       local_count *= cells[d];
     }

@@ -89,22 +89,19 @@ void assemble_force(FPTYPE* force,
   if (output_size > 0) {
     DPErrcheck(gpuMemset(force, 0, output_size));
   }
-  if (nframes == 0 || nloc == 0 || nnei == 0) {
-    return;
+  if (nframes && nloc && nnei) {
+    force_deriv_wrt_center_atom<FPTYPE, TPB><<<nframes * nloc, TPB>>>(
+        force, net_deriv, in_deriv, ndescrpt, nloc, nall);
+    DPErrcheck(gpuGetLastError());
+
+    constexpr int LEN = 64;
+    const int nblock = (nnei + LEN - 1) / LEN;
+    dim3 block_grid(nframes * nloc, nblock);
+    dim3 thread_grid(LEN, 3);
+    force_deriv_wrt_neighbors<Components><<<block_grid, thread_grid>>>(
+        force, net_deriv, in_deriv, nlist, nloc, nall, nnei);
+    DPErrcheck(gpuGetLastError());
   }
-
-  force_deriv_wrt_center_atom<FPTYPE, TPB><<<nframes * nloc, TPB>>>(
-      force, net_deriv, in_deriv, ndescrpt, nloc, nall);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-
-  constexpr int LEN = 64;
-  const int nblock = (nnei + LEN - 1) / LEN;
-  dim3 block_grid(nframes * nloc, nblock);
-  dim3 thread_grid(LEN, 3);
-  force_deriv_wrt_neighbors<Components><<<block_grid, thread_grid>>>(
-      force, net_deriv, in_deriv, nlist, nloc, nall, nnei);
-  DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
 }
 

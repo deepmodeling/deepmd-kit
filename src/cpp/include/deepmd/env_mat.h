@@ -38,7 +38,9 @@ void env_mat_r_cpu(std::vector<FPTYPE>& values,
 
 }  // namespace deepmd
 
-// With b_pbc enabled, use the nearest periodic image from region.
+// With b_pbc, wrap each fractional displacement component by at most one
+// period. Supply explicit images for a general triclinic cutoff search.
+// Within each type segment negative indices follow all valid neighbors.
 void env_mat_a(std::vector<double>& values,
                std::vector<double>& deriv,
                std::vector<double>& rij,

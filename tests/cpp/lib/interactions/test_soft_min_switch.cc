@@ -236,6 +236,13 @@ TEST(TestSoftMinSwitchForceGrad, cpu) {
                                          input.derivative.data(),
                                          e.nlist.data(), e.nloc, e.nnei);
   expect_components(grad_net, expected_grad_net);
+
+  const float upstream[] = {1e8f, 1.f, 0.f}, derivative[] = {1.f, 1.f, 0.f};
+  const int image = 1;
+  float self;
+  deepmd::soft_min_switch_force_grad_cpu(&self, upstream, derivative, &image, 1,
+                                         1);
+  EXPECT_EQ(self, 0.f);
 }
 
 TEST(TestSoftMinSwitchVirial, cpu) {

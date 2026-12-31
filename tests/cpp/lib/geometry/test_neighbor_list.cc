@@ -125,6 +125,23 @@ TEST_F(TestNeighborList, cpu_multiple_frames) {
   check_cpu(10);
 }
 
+TEST(TestNeighborListStandalone, cutoff_squared_in_coordinate_precision) {
+  constexpr float cutoff = 1.1f;
+  const double inside = std::nextafter(double(cutoff), 0.);
+  const std::vector<double> coord{0., 0., 0., inside, 0., 0., -cutoff, 0., 0.};
+  int center = 0, count, selected, maximum;
+  int* row = &selected;
+  deepmd::InputNlist list(1, &center, &count, &row);
+  ASSERT_EQ(
+      deepmd::build_nlist_cpu(list, &maximum, coord.data(), 1, 3, 1, cutoff, 1),
+      0);
+  ASSERT_EQ(count, 1);
+  EXPECT_EQ(selected, 1);
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
+  check_gpu(coord, 1, 3, cutoff, 3, {{1}}, 1);
+#endif
+}
+
 TEST(TestNeighborListStandalone, cpu_empty_axes) {
   deepmd::InputNlist list(1, nullptr, nullptr, nullptr);
   int max_size = -1;

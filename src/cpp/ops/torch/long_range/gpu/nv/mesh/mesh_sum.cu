@@ -150,8 +150,8 @@ interpolate(const AxisStencil<kOrder, Real>* axes,
   return deepmd::warp_reduce(phi);
 }
 
-// Resolution of the fixed-point charge mesh: 2^-40 e, far below the float32
-// precision of the raw charges, for a sum of at most 2^23 e at a point.
+// Each contribution is rounded to a multiple of 2^-40 e. The signed mesh
+// sum at each point must lie in [-2^23, 2^23) e.
 constexpr float kFixedScaleFloat = 1099511627776.f;  // 2^40
 
 // Writes, one thread per node and axis, the stencils of the charged nodes

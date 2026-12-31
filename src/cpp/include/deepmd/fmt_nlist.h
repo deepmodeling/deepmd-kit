@@ -42,7 +42,9 @@ struct NeighborSortWorkspace {
         key_count(nframes * nloc * capacity) {}
 };
 
-/// Choose max_nbor_size from NeighborSortWorkspace::capacities. For
+/// Choose max_nbor_size from NeighborSortWorkspace::capacities to fit every
+/// input row before filtering. Selected neighbors require a type below 128
+/// and sec.size() - 1, distance below 128, and index below 2^24. For
 /// NeighborSortWorkspace(nframes, nloc, sec.size(), max_nbor_size), allocate
 /// int_count device integers in array_int and key_count device uint_64
 /// entries in array_longlong. GPU selection ranks distances computed in the
@@ -76,15 +78,6 @@ inline void format_nbor_list_gpu(int* nlist,
   format_nbor_list_gpu(nlist, coord, type, gpu_inlist, array_int,
                        array_longlong, max_nbor_size, nloc, nall, 1, rcut, sec);
 }
-
-template <typename FPTYPE>
-void test_encoding_decoding_nbor_info_gpu(uint_64* key,
-                                          int* out_type,
-                                          int* out_index,
-                                          const int* in_type,
-                                          const FPTYPE* in_dist,
-                                          const int* in_index,
-                                          const int size_of_array);
 #endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 
 }  // namespace deepmd

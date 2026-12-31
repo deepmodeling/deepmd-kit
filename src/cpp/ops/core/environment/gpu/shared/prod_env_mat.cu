@@ -10,6 +10,7 @@ namespace cub = hipcub;
 #error "GPU neighbor formatting requires CUDA or HIP"
 #endif
 
+#include <algorithm>
 #include <iterator>
 #include <string>
 
@@ -33,15 +34,6 @@ __device__ inline uint_64 encoding_nbor_info(const int type,
                                              const int index) {
   // The sortable key stores the type in 7 bits, distance in 33 bits
   // (7 integer and 26 fractional bits), and the neighbor index in 24 bits.
-  if (type >= 128 || dist >= (FPTYPE)128.0 || index >= (1 << 24)) {
-#if DEEPMD_USE_CUDA
-    asm("trap;");
-#elif DEEPMD_USE_ROCM
-    __builtin_trap();
-#else
-#error "GPU neighbor formatting requires CUDA or HIP"
-#endif
-  }
   return ((uint_64)type << 57) +
          (uint_64)((double)dist * ((uint_64)1 << 50)) / (1 << 24) * (1 << 24) +
          index;
@@ -56,10 +48,13 @@ __device__ inline void decoding_nbor_info(int& type,
   index = key & 0xFFFFFF;
 }
 
+enum RowError { InvalidKey = 1, InvalidCapacity = 2 };
+
 template <typename T>
 struct Candidates {
   const T* coord;
   const int* type;
+  const int* selection_type;
   const int* ilist;
   const int* numneigh;
   int* const* firstneigh;
@@ -67,6 +62,8 @@ struct Candidates {
   float rcut;
   int nloc;
   int nall;
+  int ntypes;
+  int* error;
 };
 
 // Each block reads one input row. A valid type, distance and index can set
@@ -88,6 +85,16 @@ __launch_bounds__(Threads) __global__
   const T* origin = input.coord + 3 * (offset + center);
   const int* neighbors = input.firstneigh[row];
   const int size = input.numneigh[row];
+  const bool overflow = size < 0 || size > Threads * Items;
+  if (overflow || input.type[offset + center] < 0) {
+    if (threadIdx.x == 0) {
+      counts[output] = 0;
+      if (overflow) {
+        atomicMax(input.error, int(InvalidCapacity));
+      }
+    }
+    return;
+  }
   uint_64 keys[Items];
   int valid = 0;
 #pragma unroll
@@ -98,7 +105,11 @@ __launch_bounds__(Threads) __global__
       continue;
     }
     const int j = neighbors[column] & input.mask;
-    const int type = input.type[offset + j];
+    if (j < 0 || j >= input.nall) {
+      atomicMax(input.error, int(InvalidKey));
+      continue;
+    }
+    const int type = input.selection_type[offset + j];
     if (type < 0) {
       continue;
     }
@@ -107,6 +118,11 @@ __launch_bounds__(Threads) __global__
                       pos[2] - origin[2]};
     const T distance = _sqrt(deepmd::dot3(diff, diff));
     if (distance <= input.rcut) {
+      if (type >= input.ntypes || type >= 128 || distance >= T(128) ||
+          j >= (1 << 24)) {
+        atomicMax(input.error, int(InvalidKey));
+        continue;
+      }
       keys[k] = encoding_nbor_info(type, distance, j);
       ++valid;
     }
@@ -160,23 +176,6 @@ __global__ void write_neighbors(int* nlist,
   if (slot < sec[type + 1]) {
     nlist[row * nnei + slot] = index;
   }
-}
-
-template <typename FPTYPE>
-__global__ void encoding_decoding_nbor_info(uint_64* key,
-                                            int* out_type,
-                                            int* out_index,
-                                            const int* in_type,
-                                            const FPTYPE* in_dist,
-                                            const int* in_index,
-                                            const int size_of_array) {
-  const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= size_of_array) {
-    return;
-  }
-
-  key[idx] = encoding_nbor_info(in_type[idx], in_dist[idx], in_index[idx]);
-  decoding_nbor_info(out_type[idx], out_index[idx], key[idx]);
 }
 
 template <typename T, int Capacity, int ItemsPerThread>
@@ -272,20 +271,28 @@ __global__ void compute_env_mat(T* em,
 
 namespace deepmd {
 
+namespace {
+
 template <typename FPTYPE>
-void format_nbor_list_gpu(int* nlist,
-                          const FPTYPE* coord,
-                          const int* type,
-                          const deepmd::InputNlist& gpu_inlist,
-                          int* array_int,
-                          uint_64* array_longlong,
-                          const int max_nbor_size,
-                          const int nloc,
-                          const int nall,
-                          const int nframes,
-                          const float rcut,
-                          const std::vector<int> sec) {
+void format_rows(int* nlist,
+                 const FPTYPE* coord,
+                 const int* type,
+                 const int* selection_type,
+                 const deepmd::InputNlist& gpu_inlist,
+                 int* array_int,
+                 uint_64* array_longlong,
+                 const int max_nbor_size,
+                 const int nloc,
+                 const int nall,
+                 const int nframes,
+                 const float rcut,
+                 const std::vector<int>& sec) {
   const auto sort = select_row_sort<FPTYPE>(max_nbor_size);
+  if (sec.empty() || sec.front() != 0 ||
+      !std::is_sorted(sec.begin(), sec.end())) {
+    throw deepmd_exception(
+        "Expected nondecreasing neighbor sections from zero.");
+  }
   const int_64 nrows = int_64(nframes) * nloc;
   const int nnei = sec.back();
   if (nrows == 0 || nnei == 0) {
@@ -302,15 +309,22 @@ void format_nbor_list_gpu(int* nlist,
   DPErrcheck(gpuMemcpy(sec_dev, sec.data(), sizeof(int) * sec.size(),
                        gpuMemcpyHostToDevice));
 
+  // Each starts row has one entry per section boundary. Its last entry
+  // is unused since there are sec.size() - 1 types.
+  int* error = starts + sec.size() - 1;
+  DPErrcheck(gpuMemset(error, 0, sizeof(int)));
   const Candidates<FPTYPE> input{coord,
                                  type,
+                                 selection_type,
                                  gpu_inlist.ilist,
                                  gpu_inlist.numneigh,
                                  gpu_inlist.firstneigh,
                                  gpu_inlist.mask,
                                  rcut,
                                  nloc,
-                                 nall};
+                                 nall,
+                                 static_cast<int>(sec.size()) - 1,
+                                 error};
   sort(input, sorted, counts, nrows);
   nborErrcheck(gpuGetLastError());
 
@@ -321,10 +335,21 @@ void format_nbor_list_gpu(int* nlist,
   write_neighbors<<<grid, threads>>>(nlist, nnei, sorted, counts, max_nbor_size,
                                      sec_dev, sec.size(), starts);
   DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
+  int status;
+  memcpy_device_to_host(error, &status, 1);
+  if (status == InvalidCapacity) {
+    throw deepmd_exception_nlist_capacity(
+        "A raw neighbor row exceeds the selected GPU sort capacity of " +
+        std::to_string(max_nbor_size));
+  }
+  if (status == InvalidKey) {
+    throw deepmd_exception(
+        "Invalid GPU neighbor key. The type must fit the slot table and 7 "
+        "bits, "
+        "the distance must be below 128, and the index must fit nall and 24 "
+        "bits.");
+  }
 }
-
-namespace {
 
 template <int Components, typename T>
 void produce_environment(T* em,
@@ -346,9 +371,8 @@ void produce_environment(T* em,
                          float rcut,
                          float rcut_smth,
                          const std::vector<int>& sec) {
-  format_nbor_list_gpu(nlist, coord, selection_type, inlist, array_int,
-                       array_longlong, max_nbor_size, nloc, nall, nframes, rcut,
-                       sec);
+  format_rows(nlist, coord, type, selection_type, inlist, array_int,
+              array_longlong, max_nbor_size, nloc, nall, nframes, rcut, sec);
   const int nnei = sec.back();
   const int_64 nrows = int_64(nframes) * nloc;
   if (nrows == 0 || nnei == 0) {
@@ -366,6 +390,23 @@ void produce_environment(T* em,
 }
 
 }  // namespace
+
+template <typename FPTYPE>
+void format_nbor_list_gpu(int* nlist,
+                          const FPTYPE* coord,
+                          const int* type,
+                          const deepmd::InputNlist& gpu_inlist,
+                          int* array_int,
+                          uint_64* array_longlong,
+                          const int max_nbor_size,
+                          const int nloc,
+                          const int nall,
+                          const int nframes,
+                          const float rcut,
+                          const std::vector<int> sec) {
+  format_rows(nlist, coord, type, type, gpu_inlist, array_int, array_longlong,
+              max_nbor_size, nloc, nall, nframes, rcut, sec);
+}
 
 template <typename FPTYPE>
 void prod_env_mat_a_gpu(FPTYPE* em,
@@ -415,21 +456,6 @@ void prod_env_mat_r_gpu(FPTYPE* em,
   produce_environment<1>(em, em_deriv, rij, nlist, coord, type, type,
                          gpu_inlist, array_int, array_longlong, max_nbor_size,
                          avg, std, nloc, nall, nframes, rcut, rcut_smth, sec);
-}
-
-template <typename FPTYPE>
-void test_encoding_decoding_nbor_info_gpu(uint_64* key,
-                                          int* out_type,
-                                          int* out_index,
-                                          const int* in_type,
-                                          const FPTYPE* in_dist,
-                                          const int* in_index,
-                                          const int size_of_array) {
-  const int nblock = (size_of_array + TPB - 1) / TPB;
-  encoding_decoding_nbor_info<<<nblock, TPB>>>(
-      key, out_type, out_index, in_type, in_dist, in_index, size_of_array);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
 }
 
 template void prod_env_mat_a_gpu<float>(float* em,
@@ -530,18 +556,4 @@ template void format_nbor_list_gpu<double>(int* nlist,
                                            const int nframes,
                                            const float rcut,
                                            const std::vector<int> sec);
-template void test_encoding_decoding_nbor_info_gpu(uint_64* key,
-                                                   int* out_type,
-                                                   int* out_index,
-                                                   const int* in_type,
-                                                   const float* in_dist,
-                                                   const int* in_index,
-                                                   const int size_of_array);
-template void test_encoding_decoding_nbor_info_gpu(uint_64* key,
-                                                   int* out_type,
-                                                   int* out_index,
-                                                   const int* in_type,
-                                                   const double* in_dist,
-                                                   const int* in_index,
-                                                   const int size_of_array);
 }  // namespace deepmd

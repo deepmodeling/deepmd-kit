@@ -108,6 +108,18 @@ TEST_F(TestTabulateSeT, tabulate_fusion_se_t_gpu) {
   expect_components(result, expected, 1e-5, channels);
 }
 
+TEST_F(TestTabulateSeT, gpu_launch_width) {
+  DeviceBuffer<double> output(1024);
+  const auto empty = [&](int width) {
+    deepmd::tabulate_fusion_se_t_gpu<double>(
+        output.data(), nullptr, info.data(), nullptr, nullptr, 1, 0, 0, width);
+  };
+  EXPECT_THROW(empty(0), deepmd::deepmd_exception);
+  EXPECT_THROW(empty(1025), deepmd::deepmd_exception);
+  empty(1024);
+  EXPECT_EQ(deepmd_test::read_output(output, 1024), std::vector<double>(1024));
+}
+
 TEST_F(TestTabulateSeT, tabulate_fusion_se_t_grad_gpu) {
   DeviceBuffer<double> coefficients(table), points(x), multipliers(weights),
       upstream(dy), dx(x.size()), dw(weights.size());

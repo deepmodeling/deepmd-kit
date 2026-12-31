@@ -27,12 +27,8 @@ int domain_rank(const torch::Tensor& communicator);
 // contiguous float64 matrix of shape (M_r, W) on the CUDA device, with the
 // same W on every rank. Returns the rows of all ranks, of shape (sum_r M_r,
 // W) on the device of ``rows``, and the index of the first row of this rank.
-// Omit gathered to allocate the result. To reuse storage, pass a contiguous
-// float64 matrix of shape (sum_r M_r, W) on the same device as rows.
 std::pair<torch::Tensor, std::int64_t> gather_domain_rows(
-    const torch::Tensor& communicator,
-    const torch::Tensor& rows,
-    torch::Tensor gathered = {});
+    const torch::Tensor& communicator, const torch::Tensor& rows);
 
 // A prepared partition owns a fixed prefix of node slots. A negative
 // extent denotes a caller that supplies only a device ownership mask.

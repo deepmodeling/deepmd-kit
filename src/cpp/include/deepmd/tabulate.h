@@ -237,6 +237,8 @@ void tabulate_fusion_se_t_tebd_grad_grad_cpu(FPTYPE* dz_dy,
                                              const int last_layer_size);
 
 #if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
+// GPU calls require a positive last_layer_size. SE-T uses one thread per
+// column, limiting its width to 1024. SE-A, SE-R and SE-T-TEBD tile columns.
 template <typename FPTYPE>
 void tabulate_fusion_se_a_gpu(FPTYPE* out,
                               const FPTYPE* table,

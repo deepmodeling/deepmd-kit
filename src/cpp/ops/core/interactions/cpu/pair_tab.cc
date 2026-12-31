@@ -19,33 +19,36 @@ struct PairTable {
   double minimum;
   double inverse_step;
   int intervals;
+  double maximum;
   int types;
 
   explicit PairTable(const double* info)
       : minimum(info[0]),
         inverse_step(1. / info[1]),
         intervals(static_cast<int>(info[2] + 0.1)),
+        maximum(minimum + intervals * info[1]),
         types(static_cast<int>(info[3] + 0.1)) {}
 
   void evaluate(double& energy,
                 double& force,
                 const double* coefficients,
                 double distance) const {
-    const double position = (distance - minimum) * inverse_step;
-    if (position < 0) {
+    if (distance < minimum) {
       std::ostringstream message;
       message << std::setprecision(std::numeric_limits<double>::max_digits10)
               << "Pair distance " << distance
               << " is below the minimum tabulated distance " << minimum << '.';
       throw deepmd::deepmd_exception(message.str());
     }
-    if (position >= intervals) {
+    if (distance >= maximum) {
       energy = force = 0;
       return;
     }
-    const int index = static_cast<int>(position);
+    // An interior distance can round up to the normalized grid endpoint.
+    const double position = (distance - minimum) * inverse_step;
+    const int index = std::min(static_cast<int>(position), intervals - 1);
     const double x = position - index;
-    const double* c = coefficients + 4 * index;
+    const double* c = coefficients + 4 * std::size_t(index);
     const double partial = (c[0] * x + c[1]) * x + c[2];
     energy = partial * x + c[3];
     force = ((2. * c[0] * x + c[1]) * x + partial) * -inverse_step;
@@ -70,14 +73,14 @@ void deepmd::pair_tab_cpu(FPTYPE* energy,
   const PairTable table(p_table_info);
   const int nloc = natoms[0];
   const int nall = natoms[1];
-  const int nnei = std::accumulate(sel_a.begin(), sel_a.end(), 0) +
-                   std::accumulate(sel_r.begin(), sel_r.end(), 0);
+  const auto nnei = std::accumulate(sel_a.begin(), sel_a.end(), std::size_t{}) +
+                    std::accumulate(sel_r.begin(), sel_r.end(), std::size_t{});
   std::fill_n(energy, nloc, FPTYPE(0));
-  std::fill_n(force, 3 * nall, FPTYPE(0));
-  std::fill_n(virial, 9 * nall, FPTYPE(0));
+  std::fill_n(force, 3 * std::size_t(nall), FPTYPE(0));
+  std::fill_n(virial, 9 * std::size_t(nall), FPTYPE(0));
 
-  const auto accumulate = [&](int i, int slot, int neighbor_type,
-                              const double* coefficients) {
+  const auto accumulate = [&](std::size_t i, std::size_t slot,
+                              int neighbor_type, const double* coefficients) {
     const int j = nlist[slot];
     if (j < 0) {
       return;
@@ -87,17 +90,21 @@ void deepmd::pair_tab_cpu(FPTYPE* energy,
     const double distance = std::sqrt(dot3(dr, dr));
     double value, radial_force;
     table.evaluate(value, radial_force, coefficients, distance);
-    const double inverse = 1. / distance;
     energy[i] += 0.5 * value;
+    // A coincident pair has no preferred direction.
+    if (distance == 0.) {
+      return;
+    }
+    const auto neighbor = static_cast<std::size_t>(j);
+    const double inverse = 1. / distance;
     for (int d = 0; d < 3; ++d) {
       const double f = radial_force * dr[d] * inverse * 0.5 * scale[i];
       force[3 * i + d] -= f;
-      force[3 * j + d] += f;
+      force[3 * neighbor + d] += f;
       for (int k = 0; k < 3; ++k) {
-        const double v =
-            0.5 * radial_force * dr[d] * dr[k] * inverse * 0.5 * scale[i];
+        const double v = 0.5 * f * dr[k];
         virial[9 * i + 3 * d + k] += v;
-        virial[9 * j + 3 * d + k] += v;
+        virial[9 * neighbor + 3 * d + k] += v;
       }
     }
   };
@@ -105,12 +112,12 @@ void deepmd::pair_tab_cpu(FPTYPE* energy,
   // Slots are grouped by type within each angular or radial section.
   const auto accumulate_row = [&](int i, int center_type) {
     assert(type[i] == center_type);
-    int slot = i * nnei;
+    std::size_t slot = i * nnei;
     for (const auto* counts : {&sel_a, &sel_r}) {
       for (std::size_t u = 0; u < counts->size(); ++u) {
         const double* coefficients =
             p_table_data +
-            (center_type * table.types + u) * 4 * table.intervals;
+            (std::size_t(center_type) * table.types + u) * 4 * table.intervals;
         for (int k = 0; k < (*counts)[u]; ++k, ++slot) {
           accumulate(i, slot, u, coefficients);
         }

@@ -2493,8 +2493,8 @@ EnergyOutputs evaluate_energy_force(
           tally};
       const lr::DescriptorLayout layout{widths.output_width, stride, run};
       const auto apply = [&](const lr::FeatureReadout& response) {
-        evaluate_frame(response, owned, run, gradients, energy_fitting,
-                       descriptor.data_ptr<float>(), stride);
+        evaluate_frame(response, owned, layout, gradients, energy_fitting,
+                       descriptor.data_ptr<float>());
       };
       charge->head.evaluate(frame, layout, charge->interaction, terms,
                             std::move(charge->routes), apply);

@@ -5,48 +5,30 @@
 
 namespace {
 
-template <typename FPTYPE>
-__global__ void force_grad_wrt_center_atom(FPTYPE* grad_net,
-                                           const FPTYPE* grad,
-                                           const FPTYPE* env_deriv,
-                                           const int ndescrpt) {
-  __shared__ FPTYPE grad_one[3];
-  int_64 center_idx = blockIdx.x;
-  unsigned int tid = threadIdx.x;
-  if (tid < 3) {
-    grad_one[tid] = grad[center_idx * 3 + tid];
-  }
-  __syncthreads();
-  unsigned int descrpt_idx = blockIdx.y * blockDim.x + tid;
-  if (descrpt_idx < ndescrpt) {
-    grad_net[center_idx * ndescrpt + descrpt_idx] -= deepmd::dot3(
-        grad_one, env_deriv + center_idx * ndescrpt * 3 + descrpt_idx * 3);
-  }
-}
-
 template <int Components, typename T>
-__global__ void force_grad_wrt_neighbors(T* grad_net,
-                                         const T* grad,
-                                         const T* env_deriv,
-                                         const int* nlist,
-                                         int nloc,
-                                         int nnei,
-                                         int nframes) {
-  const int_64 row = blockIdx.x * blockDim.x + threadIdx.x;
-  if (row >= int_64(nframes) * nloc) {
+__global__ void force_grad(T* grad_net,
+                           const T* grad,
+                           const T* env_deriv,
+                           const int* nlist,
+                           int nloc,
+                           int nnei,
+                           int_64 count) {
+  const int_64 a = int_64(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (a >= count) {
     return;
   }
-  const int_64 slot = row * nnei + blockIdx.y;
-  int j = nlist[slot];
-  if (j < 0) {
-    return;
+  const int_64 slot = a / Components;
+  const int_64 row = slot / nnei;
+  const int j = nlist[slot];
+  const int_64 owner = row / nloc * nloc + (j < nloc ? j : j % nloc);
+  // The two endpoints of a periodic self edge have the same gradient.
+  T delta[3];
+#pragma unroll
+  for (int d = 0; d < 3; ++d) {
+    const T other = j < 0 ? T(0) : grad[owner * 3 + d];
+    delta[d] = other - grad[row * 3 + d];
   }
-  if (j >= nloc) {
-    j %= nloc;
-  }
-  const int_64 a = slot * Components + threadIdx.y;
-  const int_64 neighbor = row / nloc * nloc + j;
-  grad_net[a] += deepmd::dot3(grad + neighbor * 3, env_deriv + a * 3);
+  grad_net[a] = deepmd::dot3(delta, env_deriv + a * 3);
 }
 
 template <int Components, typename FPTYPE>
@@ -59,26 +41,12 @@ void assemble_force_grad(FPTYPE* grad_net,
                          const int nframes) {
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
-  const int ndescrpt = nnei * Components;
-  const size_t output_size =
-      sizeof(FPTYPE) * static_cast<size_t>(nframes) * nloc * ndescrpt;
-  if (output_size == 0) {
+  const int_64 count = int_64(nframes) * nloc * nnei * Components;
+  if (count == 0) {
     return;
   }
-  DPErrcheck(gpuMemset(grad_net, 0, output_size));
-  const int nblock = (ndescrpt + TPB - 1) / TPB;
-  dim3 block_grid(nframes * nloc, nblock);
-  dim3 thread_grid(TPB, 1);
-  force_grad_wrt_center_atom<<<block_grid, thread_grid>>>(grad_net, grad,
-                                                          env_deriv, ndescrpt);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-
-  constexpr int threads = 128;
-  const dim3 grid((nframes * nloc + threads - 1) / threads, nnei);
-  const dim3 block(threads, Components);
-  force_grad_wrt_neighbors<Components>
-      <<<grid, block>>>(grad_net, grad, env_deriv, nlist, nloc, nnei, nframes);
+  force_grad<Components><<<(count + TPB - 1) / TPB, TPB>>>(
+      grad_net, grad, env_deriv, nlist, nloc, nnei, count);
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
 }

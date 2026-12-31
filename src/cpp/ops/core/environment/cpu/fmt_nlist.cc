@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "environment_cpu.h"
+#include "errors.h"
 
 using deepmd::environment::NeighborInfo;
 
@@ -32,6 +33,10 @@ int format_nlist_i_fill_a(std::vector<int>& fmt_nei_idx_a,
   fill(fmt_nei_idx_a.begin(), fmt_nei_idx_a.end(), -1);
   fill(fmt_nei_idx_r.begin(), fmt_nei_idx_r.end(), -1);
 
+  if (type[i_idx] < 0) {
+    return -1;
+  }
+
   // Rank both sets together before assigning angular and radial slots.
   std::vector<int> nei_idx(nei_idx_a);
   nei_idx.insert(nei_idx.end(), nei_idx_r.begin(), nei_idx_r.end());
@@ -41,6 +46,13 @@ int format_nlist_i_fill_a(std::vector<int>& fmt_nei_idx_a,
   for (std::size_t kk = 0; kk < nei_idx.size(); ++kk) {
     double diff[3];
     const int j_idx = nei_idx[kk];
+    if (j_idx < 0 || type[j_idx] < 0) {
+      continue;
+    }
+    if (type[j_idx] >= ntypes) {
+      throw deepmd::deepmd_exception(
+          "Neighbor type is outside the slot table.");
+    }
     const auto neighbor = std::size_t(j_idx) * 3;
     if (b_pbc) {
       region.diffNearestNeighbor(

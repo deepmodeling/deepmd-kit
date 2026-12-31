@@ -149,17 +149,14 @@ int domain_count(const torch::Tensor& communicator) {
 }
 
 std::pair<torch::Tensor, std::int64_t> gather_domain_rows(
-    const torch::Tensor& communicator,
-    const torch::Tensor& rows,
-    torch::Tensor gathered) {
+    const torch::Tensor& communicator, const torch::Tensor& rows) {
 #ifdef USE_MPI
   TORCH_CHECK(rows.is_cuda() && rows.dim() == 2 &&
                   rows.scalar_type() == torch::kFloat64 && rows.is_contiguous(),
               "gather_domain_rows: rows must be a contiguous float64 CUDA "
               "matrix");
   const auto* plan = prepared(communicator);
-  const auto address = communicator_address(communicator, kOperator);
-  const auto comm = communicator_from_address(address, kOperator);
+  MPI_Comm comm = MPI_COMM_NULL;
   int rank;
   const int64_t local = rows.size(0), width = rows.size(1);
   std::vector<int64_t> dynamic;
@@ -168,6 +165,8 @@ std::pair<torch::Tensor, std::int64_t> gather_domain_rows(
     TORCH_CHECK(local == plan->offsets[rank + 1] - plan->offsets[rank],
                 "The owner extent differs from the prepared partition.");
   } else {
+    const auto address = communicator_address(communicator, kOperator);
+    comm = communicator_from_address(address, kOperator);
     int size;
     MPI_Comm_size(comm, &size);
     MPI_Comm_rank(comm, &rank);
@@ -178,20 +177,18 @@ std::pair<torch::Tensor, std::int64_t> gather_domain_rows(
   const int size = static_cast<int>(offsets.size() - 1);
   const auto total = offsets.back();
   const auto offset = offsets[rank];
-  TORCH_CHECK(width > 0 && total <= std::numeric_limits<int>::max() / width,
-              "gather_domain_rows: the rows exceed the MPI count range");
-  if (!gathered.defined()) {
-    gathered = torch::empty({total, width}, rows.options());
-  }
-  TORCH_CHECK(gathered.sizes() == at::IntArrayRef({total, width}) &&
-                  gathered.scalar_type() == torch::kFloat64 &&
-                  gathered.device() == rows.device() &&
-                  gathered.is_contiguous(),
-              "Invalid destination for gathered domain rows");
+  TORCH_CHECK(width > 0 && total <= std::numeric_limits<int>::max(),
+              "gather_domain_rows: invalid width or too many domain rows");
+  auto gathered = torch::empty({total, width}, rows.options());
   if (plan && border_exchange_rows(plan->swaps, rows.data_ptr<double>(),
                                    gathered.data_ptr<double>(), offsets.data(),
                                    width, RowExchange::Gather)) {
     return {gathered, offset};
+  }
+  TORCH_CHECK(total <= std::numeric_limits<int>::max() / width,
+              "gather_domain_rows: the rows exceed the MPI count range");
+  if (plan) {
+    comm = communicator_from_address(plan->address, kOperator);
   }
   std::vector<int> receive_counts(size);
   std::vector<int> displacements(size);

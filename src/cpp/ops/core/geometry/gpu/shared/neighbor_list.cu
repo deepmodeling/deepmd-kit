@@ -194,7 +194,7 @@ int build_nlist_gpu(InputNlist& nlist,
   DPErrcheck(gpuMemset(nlist_data, -1, sizeof(int) * 2 * nrows * mem_size));
   int* temp_nlist = nlist_data;  // nrows*mem_size
   int* nei_order = temp_nlist + nrows * mem_size;
-  FPTYPE rcut2 = rcut * rcut;
+  const FPTYPE rcut2 = FPTYPE(rcut) * rcut;
 
   dim3 block_grid(nrows, nblock);
   dim3 thread_grid(1, TPB);

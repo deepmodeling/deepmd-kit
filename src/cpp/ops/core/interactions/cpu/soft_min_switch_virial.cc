@@ -2,6 +2,7 @@
 #include "soft_min_switch_virial.h"
 
 #include <algorithm>
+#include <cstddef>
 
 template <typename FPTYPE>
 void deepmd::soft_min_switch_virial_cpu(FPTYPE* virial,
@@ -14,9 +15,10 @@ void deepmd::soft_min_switch_virial_cpu(FPTYPE* virial,
                                         const int nall,
                                         const int nnei) {
   std::fill_n(virial, 9, FPTYPE(0));
-  std::fill_n(atom_virial, 9 * nall, FPTYPE(0));
+  std::fill_n(atom_virial, 9 * std::size_t(nall), FPTYPE(0));
   for (int i = 0; i < nloc; ++i) {
-    for (int slot = i * nnei; slot < (i + 1) * nnei; ++slot) {
+    const std::size_t end = std::size_t(i + 1) * nnei;
+    for (std::size_t slot = end - nnei; slot < end; ++slot) {
       const int j = nlist[slot];
       if (j < 0) {
         continue;
@@ -26,7 +28,7 @@ void deepmd::soft_min_switch_virial_cpu(FPTYPE* virial,
         for (int k = 0; k < 3; ++k) {
           const FPTYPE contribution = du[i] * deriv[d] * rij[3 * slot + k];
           virial[3 * d + k] -= contribution;
-          atom_virial[9 * j + 3 * d + k] -= contribution;
+          atom_virial[9 * std::size_t(j) + 3 * d + k] -= contribution;
         }
       }
     }

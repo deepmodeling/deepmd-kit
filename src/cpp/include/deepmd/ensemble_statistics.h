@@ -21,17 +21,21 @@ void check_model_count(std::size_t rows, std::size_t count) {
 }
 
 template <class Error, class T>
-void check_model_rows(const std::vector<std::vector<T>>& rows,
+bool check_model_rows(const std::vector<std::vector<T>>& rows,
                       std::size_t count,
-                      std::size_t width) {
+                      std::size_t width,
+                      const std::vector<T>& output) {
+  bool aliases = false;
   check_model_count<Error>(rows.size(), count);
   for (const auto& row : rows) {
+    aliases |= &row == &output;
     if (row.size() != width) {
       throw Error("Expected " + std::to_string(width) +
                   " components per model, got " + std::to_string(row.size()) +
                   ".");
     }
   }
+  return aliases;
 }
 
 template <class Error>
@@ -49,15 +53,20 @@ void ensemble_mean(std::vector<T>& mean,
                    const std::vector<std::vector<T>>& rows,
                    std::size_t count) {
   const auto width = rows.empty() ? 0 : rows.front().size();
-  check_model_rows<Error>(rows, count, width);
-  mean.assign(width, T{});
+  const bool aliases = check_model_rows<Error>(rows, count, width, mean);
+  std::vector<T> temporary;
+  auto& result = aliases ? temporary : mean;
+  result.assign(width, T{});
   for (const auto& row : rows) {
-    for (std::size_t i = 0; i < mean.size(); ++i) {
-      mean[i] += row[i];
+    for (std::size_t i = 0; i < width; ++i) {
+      result[i] += row[i];
     }
   }
-  for (auto& value : mean) {
+  for (auto& value : result) {
     value /= static_cast<T>(count);
+  }
+  if (aliases) {
+    mean.swap(temporary);
   }
 }
 
@@ -68,19 +77,26 @@ void ensemble_deviation(std::vector<T>& deviation,
                         const std::vector<std::vector<T>>& rows,
                         std::size_t count,
                         int stride) {
-  check_model_rows<Error>(rows, count, mean.size());
-  deviation.assign(group_count<Error>(mean.size(), stride), T{});
+  const bool aliases =
+      check_model_rows<Error>(rows, count, mean.size(), deviation) ||
+      &deviation == &mean;
+  std::vector<T> temporary;
+  auto& result = aliases ? temporary : deviation;
+  result.assign(group_count<Error>(mean.size(), stride), T{});
   for (const auto& row : rows) {
     std::size_t i = 0;
-    for (auto& value : deviation) {
+    for (auto& value : result) {
       for (int j = 0; j < stride; ++j, ++i) {
         const T delta = row[i] - mean[i];
         value += delta * delta;
       }
     }
   }
-  for (auto& value : deviation) {
+  for (auto& value : result) {
     value = std::sqrt(value / static_cast<T>(count));
+  }
+  if (aliases) {
+    deviation.swap(temporary);
   }
 }
 

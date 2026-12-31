@@ -321,6 +321,7 @@ struct Batch {
       return;
     }
     neighbors.add_neighbor_flags();
+    types[0] = -1;
     if (selection.mixed()) {
       std::fill(types.begin() + kCenters, types.begin() + kAtoms, 0);
       std::fill_n(types.begin() + kAtoms, kCenters, 1);
@@ -360,6 +361,19 @@ struct Batch {
 
   void check_output(const Environment& output) const {
     if (frames > 1) {
+      // Physical center types determine row validity under mixed quotas.
+      for (int k = 0; k < selection.sections.back(); ++k) {
+        EXPECT_EQ(output.slots[k], -1);
+        for (int d = 0; d < 3; ++d) {
+          EXPECT_EQ(output.rij[k * 3 + d], 0.);
+        }
+      }
+      for (int k = 0; k < selection.width(); ++k) {
+        EXPECT_EQ(output.values[k], 0.);
+        for (int d = 0; d < 3; ++d) {
+          EXPECT_EQ(output.derivatives[k * 3 + d], 0.);
+        }
+      }
       BatchedNeighborRows single;
       for (int frame = 0; frame < frames; ++frame) {
         output.check(cpu(single, frame, 1), frame);
@@ -430,18 +444,6 @@ void check_cpu(const Selection& selection) {
 TEST(TestEnvMatA, prod_cpu) { check_cpu(kAngular); }
 TEST(TestEnvMatAMix, prod_cpu) { check_cpu(kAngularMixed); }
 TEST(TestEnvMatR, prod_cpu) { check_cpu(kRadial); }
-
-TEST(TestEnvMatR, prod_cpu_negative_center_type) {
-  Batch batch(kRadial, 1);
-  batch.types[0] = -1;
-  const auto output = batch.cpu(batch.neighbors, 0, 1);
-  for (int k = 0; k < kRadial.width(); ++k) {
-    EXPECT_EQ(output.values[k], 0.);
-    for (int d = 0; d < 3; ++d) {
-      EXPECT_EQ(output.derivatives[3 * k + d], 0.);
-    }
-  }
-}
 
 #if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 using deepmd_test::DeviceBuffer;
