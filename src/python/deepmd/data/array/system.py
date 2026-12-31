@@ -29,6 +29,7 @@ from deepmd.data.config import (
     BatchRule,
     array_source,
     check_type_map_consistency,
+    is_batch_count,
 )
 from deepmd.data.fields import (
     DataRequirementItem,
@@ -113,8 +114,8 @@ class DeepmdDataSystem:
         self.mixed_systems = False
         is_auto_bs = False
         if isinstance(batch_size, list):
-            if len(batch_size) != len(self.data_systems) or any(
-                not isinstance(size, int) or size <= 0 for size in batch_size
+            if len(batch_size) != len(self.data_systems) or not all(
+                map(is_batch_count, batch_size)
             ):
                 raise ValueError(
                     "Each system requires one positive integer batch size."
@@ -147,13 +148,17 @@ class DeepmdDataSystem:
 
         self.set_sys_probs(sys_probs, auto_prob_style)
         if not is_auto_bs and not self.mixed_systems:
-            for system, size in zip(self.data_systems, self.batch_size, strict=True):
+            for system, size, probability in zip(
+                self.data_systems, self.batch_size, self.sys_probs, strict=True
+            ):
+                if probability == 0:
+                    continue
                 short = system.check_batch_size(size)
                 if short is not None:
                     path, available = short
                     warnings.warn(
-                        f"{path} contains fewer frames ({available}) than the "
-                        f"requested batch size ({size})."
+                        f"The frame count in {path} after applying numb_copy "
+                        f"({available}) is below the requested batch size ({size})."
                     )
 
     @cached_property
@@ -338,8 +343,10 @@ class DeepmdDataSystem:
         """Each system defines one statistical population, including all sets."""
         return self.nsystems
 
-    def iter_stat_batches(self, sys_idx: int) -> Iterator[dict[str, Any]]:
-        """Yield this system's finite, rectangular statistics stream."""
+    def iter_stat_batches(
+        self, sys_idx: int, *, include_undeclared: bool = True
+    ) -> Iterator[dict[str, Any]]:
+        """Yield rectangular statistics batches. Arrays load declared fields only."""
         counts = self.natoms_vec[sys_idx].astype(np.int32, copy=False)
         system = self.data_systems[sys_idx]
         for batch in system.iter_stat_batches(self.batch_size[sys_idx]):

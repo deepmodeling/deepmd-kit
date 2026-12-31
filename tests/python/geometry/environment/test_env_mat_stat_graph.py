@@ -145,6 +145,24 @@ def test_input_stats_match_dense_environment(
     _check_input_stats(descriptor_type, exclude_types, pair_exclude_types)
 
 
+@pytest.mark.parametrize(
+    "invalid", [[1, 2], [1, np.nan, 3], [0, 1, 0], [-1, 0, 2], [3, 2, -1]]
+)
+def test_invalid_environment_statistics(tmp_path: Path, invalid: list[float]) -> None:
+    """A malformed row invalidates the group, including other cached types."""
+    path = DPPath(str(tmp_path), "a")
+    block = DescrptSeR(4.0, 2.0, [2, 2])
+    expected = EnvMatStat(block)
+    expected.load_or_compute_stats([_sample()], path)
+    (path / "r_0").save_numpy(np.array(invalid))
+    (path / "r_1").save_numpy(np.zeros(3))
+    with pytest.raises(ValueError, match="r_0"):
+        EnvMatStat(block).load_or_compute_stats([], DPPath(str(tmp_path), "r"))
+    measured = EnvMatStat(block)
+    measured.load_or_compute_stats([_sample()], path)
+    assert measured.stats == expected.stats
+
+
 def test_cached_statistics_distinguish_radial_parameters(tmp_path: Path) -> None:
     """Each block sharing a cache must use its own cutoff and denominator."""
     sample = {

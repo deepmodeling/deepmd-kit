@@ -17,11 +17,11 @@ from deepmd.data.batch import (
     normalize_batch,
     split_batch,
 )
+from deepmd.data.fields import (
+    condition_fields,
+)
 from deepmd.dpmodel.charge_state import (
     validate_charge_states,
-)
-from deepmd.evaluation.inputs import (
-    condition_fields,
 )
 
 pytestmark = pytest.mark.usefixtures("preserve_data_rng")
@@ -31,6 +31,8 @@ UNADDRESSABLE_STATES = (
     ([], "complete"),
     ([1.0], "complete"),
     ([True, 2], "integers"),
+    (["0", "1"], "integers"),
+    (np.array([0, 1], dtype="timedelta64[D]"), "integers"),
     (np.array([[1 + 2j, 2]]), "integers"),
     ([[np.nan, 1.0]], "charge must be an integer"),
     ([[0.0, np.inf]], "multiplicity must be an integer"),
@@ -70,6 +72,16 @@ class TestNormalizeBatchChargeState(unittest.TestCase):
         batch = normalize_batch(self._batch([[-1.0, 3.0], [2.0, 0.0]], nframes=2))
         inputs, _ = split_batch(batch)
         np.testing.assert_array_equal(inputs["charge_spin"], [[-1.0, 3.0], [2.0, 0.0]])
+
+    def test_frame_axis_precedes_the_condition_axis(self) -> None:
+        batch = self._batch([[0, 1], [1, 2], [0, 3]], nframes=3)
+        states = batch["charge_spin"]
+        batch["charge_spin"] = states.ravel()
+        np.testing.assert_array_equal(normalize_batch(batch)["charge_spin"], states)
+        for invalid in (states.T, states[:1]):
+            batch["charge_spin"] = invalid
+            with self.assertRaisesRegex(ValueError, "charge_spin"):
+                normalize_batch(batch)
 
     def test_an_unclaimed_condition_is_left_alone(self) -> None:
         # ``find_charge_spin`` false means the frame carries a placeholder the
@@ -114,8 +126,13 @@ class TestStandardDatasetChargeState(unittest.TestCase):
         return data.get_batch(1)
 
     def test_an_unaddressable_state_is_rejected(self) -> None:
+        fractional = np.nextafter(np.longdouble(1), np.longdouble(2))
         with self.assertRaisesRegex(ValueError, "charge must be an integer"):
-            normalize_batch(self._batch([1.00000001, 1.0]))
+            normalize_batch(self._batch([fractional, 1.0]))
+
+    def test_condition_dtype_is_checked_before_conversion(self) -> None:
+        with self.assertRaisesRegex(ValueError, "real integers"):
+            self._batch([False, True])
 
     def test_an_addressable_state_survives(self) -> None:
         batch = normalize_batch(self._batch([-1.0, 3.0]))

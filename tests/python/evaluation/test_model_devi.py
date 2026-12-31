@@ -142,15 +142,19 @@ def test_real_error_mixed_frames(tmp_path: Path) -> None:
         _save_pt_checkpoint(get_model(params), params, second)
         with DeepPot(second) as other:
             a, b = [m.eval(coords, None, types) for m in (dp, other)]
-            spread = calc_model_devi(coords, None, types, [dp, other], atomic=True)
             counts = (types >= 0).sum(axis=1)
-            np.testing.assert_allclose(
-                spread[:, 7], np.abs(a[0] - b[0]).ravel() / (2 * counts)
-            )
-            force_spread = np.linalg.norm(a[1] - b[1], axis=2) / 2
-            np.testing.assert_allclose(
-                spread[:, 8:], np.where(types >= 0, force_spread, 0)
-            )
+            for models, factor in (
+                ([dp, other], 0.5),
+                ([dp, other, dp], np.sqrt(2) / 3),
+            ):
+                spread = calc_model_devi(coords, None, types, models, atomic=True)
+                np.testing.assert_allclose(
+                    spread[:, 7], factor * np.abs(a[0] - b[0]).ravel() / counts
+                )
+                force_spread = factor * np.linalg.norm(a[1] - b[1], axis=2)
+                np.testing.assert_allclose(
+                    spread[:, 8:], np.where(types >= 0, force_spread, 0)
+                )
         with pytest.raises(ValueError, match="force reference shape"):
             calc_model_devi(coords, None, types, [dp], real_data={"force": forces[:1]})
         empty = calc_model_devi(coords[:, :0], None, types[:, :0], [dp])

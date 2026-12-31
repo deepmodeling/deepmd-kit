@@ -21,6 +21,7 @@ from deepmd.dpmodel.neighbor.neighbor_stat import (
     reduce_cells,
 )
 from deepmd.dpmodel.neighbor.region import (
+    inverse_cell,
     normalize_coord,
 )
 
@@ -209,7 +210,7 @@ def _scan_frame(
     if box is not None:
         raw_cell = np.asarray(box, dtype=np.float64).reshape(1, 3, 3)
         cell = reduce_cells(raw_cell)[0]
-        inverse = np.linalg.inv(cell)
+        inverse = inverse_cell(cell)
         real_coord = normalize_coord(real_coord, cell, inverse=inverse)
         lattice = (cell, inverse)
         half_shifts = _active_half_shifts(cell)
@@ -235,7 +236,10 @@ def _scan_frame(
             d2 = _refine_voronoi_d2(diff, d2, shifts)
             d2[rows, start + rows] = np.inf
             minimum = min(minimum, float(d2.min()))
-        if minimum == 0.0 or (screened and minimum < cutoff_sq):
+        # A squared distance below threshold**2 can still round to the
+        # threshold after the square root. Only the returned margin can
+        # establish rejection before the remaining blocks are scanned.
+        if minimum == 0.0 or (screened and math.sqrt(minimum) / threshold < 1.0):
             break
 
     return math.sqrt(minimum) / threshold
@@ -441,7 +445,7 @@ def _min_pair_margin_block(
         extent = np.ptp(coord, axis=1)
     else:
         cell = reduce_cells(np.asarray(box, dtype=np.float64))
-        inverse = np.linalg.inv(cell)
+        inverse = inverse_cell(cell)
         coord = normalize_coord(coord, cell, inverse=inverse)
         # Perpendicular width of each family of lattice planes: a fractional
         # separation of one along an axis is this distance in space.
@@ -501,14 +505,14 @@ def _min_pair_margin_block(
                     minima[refine_frames], refined_d2.min(axis=1)
                 )
 
-        pending = minima[active]
-        if screened:
-            # Windows only have to reach the threshold or the closest pair
-            # already found, whichever distance is smaller.
-            pending = np.minimum(pending, cutoff_sq)
         advance = projection[active, partner] - projection[active, head]
-        reach = advance * spacing[active, axis, np.newaxis]
-        settled = np.all(reach**2 >= pending[:, np.newaxis], axis=1)
+        reach = advance.min(axis=1) * spacing[active, axis]
+        if screened:
+            # Stop on a proven violation or when every remaining window
+            # starts at or beyond the threshold.
+            settled = (np.sqrt(minima[active]) / threshold < 1.0) | (reach >= threshold)
+        else:
+            settled = reach**2 >= minima[active]
         active = active[~settled]
         shift += 1
     return np.sqrt(minima) / threshold

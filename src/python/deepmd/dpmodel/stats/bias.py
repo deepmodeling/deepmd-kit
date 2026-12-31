@@ -77,6 +77,13 @@ def collect_observed_types(sampled: list[dict], type_map: list[str]) -> list[str
     return sort_element_type(observed_types)
 
 
+def _condition(system: dict, name: str) -> np.ndarray | None:
+    """Ignore unresolved placeholders while preserving explicit zero values."""
+    return (
+        to_numpy_array(system.get(name)) if system.get(f"find_{name}", True) else None
+    )
+
+
 def _predict_samples(
     sampled: list[dict],
     keys: list[str],
@@ -88,9 +95,9 @@ def _predict_samples(
         coord = to_numpy_array(system["coord"])
         atype = to_numpy_array(system["atype"])
         box = to_numpy_array(system.get("box"))
-        fparam = to_numpy_array(system.get("fparam"))
+        fparam = _condition(system, "fparam")
         aparam = to_numpy_array(system.get("aparam"))
-        charge_spin = to_numpy_array(system.get("charge_spin"))
+        charge_spin = _condition(system, "charge_spin")
         # A moment conditions the descriptor or displaces a virtual site.
         # In both cases it belongs to the physical atom carrying the label.
         spin = to_numpy_array(system.get("spin"))

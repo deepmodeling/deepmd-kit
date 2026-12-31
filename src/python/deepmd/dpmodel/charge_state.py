@@ -18,6 +18,10 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_asarray_nodetach,
 )
+from deepmd.numeric import (
+    is_real_dtype,
+    is_real_scalar,
+)
 
 #: Rows of the charge table, covering integer charges in ``[-100, 99]``.
 CHARGE_TABLE_ROWS = 200
@@ -45,22 +49,31 @@ CHARGE_STATE_TABLE_RANGES = (CHARGE_RANGE, MULTIPLICITY_RANGE)
 CHARGE_STATE_WIDTH = len(CHARGE_STATE_FIELDS)
 
 
-def charge_state_values(charge_spin: Any) -> np.ndarray:
-    """Keep boolean and complex conditions distinguishable before conversion."""
-    raw = (
-        charge_spin
-        if isinstance(charge_spin, np.ndarray)
-        else np.asarray(charge_spin, dtype=object)
-    )
-    if raw.dtype.kind in "bc" or (
-        raw.dtype.kind == "O"
-        and any(
-            isinstance(v, (bool, np.bool_, complex, np.complexfloating))
-            for v in raw.flat
-        )
-    ):
+def check_charge_state_layout(shape: tuple[int, ...], *, real: bool) -> int:
+    """Count flat or frame-major pairs before reshaping or converting inputs."""
+    if not real:
         raise ValueError("Charge and multiplicity must be real integers.")
-    return np.asarray(raw, dtype=np.float64)
+    if len(shape) == 1 and shape[0] and shape[0] % CHARGE_STATE_WIDTH == 0:
+        return shape[0] // CHARGE_STATE_WIDTH
+    if len(shape) == 2 and shape[0] and shape[1] == CHARGE_STATE_WIDTH:
+        return shape[0]
+    raise ValueError(
+        "Expected complete [charge, multiplicity] pairs in a flat array or "
+        f"charge_spin with shape (nframes, {CHARGE_STATE_WIDTH}), got {shape}."
+    )
+
+
+def charge_state_values(charge_spin: Any) -> np.ndarray:
+    """Keep input scalar types distinguishable until both columns are checked."""
+    raw = np.asarray(
+        charge_spin, dtype=None if isinstance(charge_spin, np.ndarray) else object
+    )
+    # NumPy promotes [False, 1] to integers and accepts numeric strings
+    # when converting directly to a floating-point array.
+    if raw.dtype.kind == "O" and all(map(is_real_scalar, raw.flat)):
+        raw = np.asarray(raw.tolist())
+    check_charge_state_layout(raw.shape, real=is_real_dtype(raw.dtype))
+    return raw
 
 
 def validate_charge_state(charge_spin: Any) -> list[float]:
@@ -69,7 +82,7 @@ def validate_charge_state(charge_spin: Any) -> list[float]:
     Parameters
     ----------
     charge_spin
-        A pair ``[charge, multiplicity]``, in any sequence form.
+        One ``[charge, multiplicity]`` pair with shape (2,) or (1, 2).
 
     Returns
     -------
@@ -90,14 +103,19 @@ def validate_charge_state(charge_spin: Any) -> list[float]:
     return states[0].tolist()
 
 
-def validate_charge_states(charge_spin: Any) -> np.ndarray:
+def validate_charge_states(
+    charge_spin: Any, *, nframes: int | None = None, width: int = CHARGE_STATE_WIDTH
+) -> np.ndarray:
     """Read a batch of charge states and check the embedding indices.
 
     Parameters
     ----------
     charge_spin
-        One ``[charge, multiplicity]`` pair per frame, in any shape holding a
-        whole number of pairs.
+        One ``[charge, multiplicity]`` pair per row, optionally flattened.
+    nframes
+        Require exactly one row per frame when supplied.
+    width
+        Number of columns declared by the model.
 
     Returns
     -------
@@ -110,13 +128,16 @@ def validate_charge_states(charge_spin: Any) -> np.ndarray:
         If the batch is empty or incomplete, or any charge or multiplicity
         is not an integer within its table's range.
     """
-    values = charge_state_values(charge_spin)
-    if values.size == 0 or values.size % CHARGE_STATE_WIDTH:
+    if width != CHARGE_STATE_WIDTH:
         raise ValueError(
-            "Expected one or more complete [charge, multiplicity] pairs, "
-            f"got {values.size} values."
+            f"Expected charge states of width {CHARGE_STATE_WIDTH}, got {width}"
         )
-    states = values.reshape(-1, CHARGE_STATE_WIDTH)
+    states = charge_state_values(charge_spin).reshape(-1, width)
+    if nframes is not None and len(states) != nframes:
+        raise ValueError(
+            f"charge_spin must hold one charge state per frame: expected "
+            f"{nframes} states of width {width}, got {len(states)}."
+        )
     integral = np.isfinite(states) & (states == np.floor(states))
     for column, (name, (low, high)) in enumerate(
         zip(CHARGE_STATE_FIELDS, CHARGE_STATE_TABLE_RANGES, strict=True)
@@ -124,13 +145,22 @@ def validate_charge_states(charge_spin: Any) -> np.ndarray:
         values = states[:, column]
         offending = values[~integral[:, column]]
         if offending.size:
-            raise ValueError(f"The {name} must be an integer, got {offending[0]}")
+            raise ValueError(f"The {name} must be an integer, got {offending[0]!s}")
         outside = values[(values < low) | (values >= high)]
         if outside.size:
             raise ValueError(
                 f"The {name} must lie in [{low}, {high}), got {outside[0]:.0f}"
             )
-    return states
+    return states.astype(np.float64, copy=False)
+
+
+def check_charge_state_cast(values: np.ndarray, dtype: np.dtype) -> None:
+    """Check indices before a narrowing reader cast can hide fractions.
+
+    A lossless conversion defers validation to the assembled host batch.
+    """
+    if not np.can_cast(values.dtype, dtype):
+        validate_charge_states(values)
 
 
 def canonicalize_charge_spin(

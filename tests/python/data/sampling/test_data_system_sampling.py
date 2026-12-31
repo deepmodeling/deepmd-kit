@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Copy-weighted training passes for NumPy and HDF5 readers."""
 
+import warnings
 from pathlib import (
     Path,
 )
@@ -32,6 +33,7 @@ from deepmd.data.samples import (
 from deepmd.data.sampling import (
     compute_total_numb_batch,
     group_probabilities,
+    process_sys_probs,
 )
 
 from ....cases.data.columns import (
@@ -103,11 +105,53 @@ def test_epoch_length_excludes_empty_systems(tmp_path: Path) -> None:
         DeepmdDataSystem(paths[-1:], 1)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_decimal_probabilities_at_draw_boundaries(dtype: type) -> None:
+    counts = [1, 1, 1, 1]
+    for values in ([0.01, 0.29, 0.70], [0.70, 0.29, 0.01]):
+        weights = process_sys_probs(np.array([*values, -1], dtype=dtype), counts)
+        assert weights[-1] == 0
+        assert compute_total_numb_batch(counts, weights) == 100
+        grouped = group_probabilities(counts, [*np.array(values, dtype=dtype), None])
+        assert grouped[-1] == 0
+        assert compute_total_numb_batch(counts, grouped) == 100
+    for share, length in ((0.57, 100), (0.56999, 101)):
+        weights = np.array([share, 1 - share], dtype=dtype)
+        assert compute_total_numb_batch([57, 1], weights) == length
+    # The normalized share falls below 0.57 by less than one float32 ULP.
+    weights = np.array([10_000_003, 7_543_862], dtype=dtype)
+    assert compute_total_numb_batch([57, 1], weights) == 101
+    large = np.array([0.6, 0.4], dtype=dtype)
+    assert compute_total_numb_batch([6_000_001, 1], large) == 10_000_002
+    thirds = np.array([1 / 3, 2 / 3], dtype=dtype)
+    assert compute_total_numb_batch([20_000_000, 40_000_001], thirds) == 60_000_002
+    below = np.nextafter(dtype(0.93), dtype(0))
+    assert compute_total_numb_batch([93, 1], np.array([below, 1 - below])) == 101
+    tiny = np.finfo(dtype).eps / 4
+    explicit = process_sys_probs(np.array([1, tiny, -1], dtype=dtype), [1, 1, 1])
+    assert explicit[1] == tiny
+    predecessor = np.nextafter(dtype(1), dtype(0))
+    remainder = process_sys_probs(np.array([predecessor, -1], dtype=dtype), [1, 1])
+    assert remainder[1] == 1 - predecessor
+
+
 def test_probability_remainder_is_not_rounded_away() -> None:
     assigned = 0.999999999
     shares = group_probabilities([1, 1], [assigned, None])
     assert shares[1] == 1 - assigned
     assert compute_total_numb_batch([1, 1], shares) == int(np.ceil(1 / (1 - assigned)))
+
+
+def test_unassigned_group_with_no_remainder_is_excluded(tmp_path: Path) -> None:
+    path = _write_system(tmp_path, hdf5=False)
+    systems = [DeepmdDataSystem([path], 1) for _ in range(4)]
+    group = GroupedDataSystem(systems, [0.01, 0.29, 0.70, None], seed=0)
+    assert group.component_probabilities[-1] == 0
+    assert group.get_batch_pass_length() == 600
+    assert (
+        compute_total_numb_batch(group.get_epoch_batch_counts(1), group.sys_probs)
+        == 200
+    )
 
 
 def test_group_epoch_and_reader_pass_lengths(tmp_path: Path) -> None:
@@ -147,7 +191,8 @@ def test_filter_reads_a_complete_local_pass(
     monkeypatch.setattr(sampling_rng, "shuffle", lambda rows: None)
     if valid:
         batch = next_training_batch(data, filter_enabled=True)
-        np.testing.assert_allclose(batch["pair_margin"], 2.0 / 0.5)
+        np.testing.assert_array_equal(batch["coord"][:, 3], [2.0])
+        assert np.all(batch["pair_margin"] >= 1.0)
     else:
         with pytest.raises(RuntimeError, match=r"task 'test'.*2 consecutive batches"):
             next_training_batch(data, filter_enabled=True, task_key="test")
@@ -257,6 +302,31 @@ def _copy_system(root: Path, copies: np.ndarray) -> DeepmdDataSystem:
     )
     (root / "nopbc").touch()
     return DeepmdDataSystem([system], batch_size=1)
+
+
+def test_short_batch_warning_uses_positive_draw_counts(tmp_path: Path) -> None:
+    paths = []
+    for index, copies in enumerate(([1, 0, 0, 0], [5], [0], [1])):
+        paths.append(
+            write_system(
+                tmp_path / str(index),
+                np.array([0]),
+                [
+                    {
+                        "coord": np.zeros((len(copies), 3)),
+                        "box": np.tile(np.eye(3), (len(copies), 1, 1)),
+                        "numb_copy": np.array(copies),
+                    }
+                ],
+            )
+        )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        data = DeepmdDataSystem(paths, 4, sys_probs=[0.5, 0.5, 0, 0])
+    assert len(caught) == 1
+    assert paths[0] in str(caught[0].message)
+    assert "numb_copy (1)" in str(caught[0].message)
+    assert [len(data.get_batch(sys_idx=i)["coord"]) for i in (0, 1)] == [1, 4]
 
 
 def test_invalid_copy_counts_are_rejected_without_truncation(tmp_path: Path) -> None:

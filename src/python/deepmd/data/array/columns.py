@@ -32,9 +32,16 @@ from deepmd.data.fields import (
     expand_atomic_labels,
     frame_point_count,
 )
+from deepmd.dpmodel.charge_state import (
+    check_charge_state_cast,
+    check_charge_state_layout,
+)
 from deepmd.files.paths import (
     DPH5Path,
     DPPath,
+)
+from deepmd.numeric import (
+    is_real_dtype,
 )
 
 
@@ -246,7 +253,11 @@ class SetRows:
         else:
             path, array = column
             self._check_shape(path, array, (ndof,))
-            values = self.read(array).reshape(self.count, ndof)
+            values = self.read(array)
+            if key == "charge_spin":
+                check_charge_state_layout(array.shape, real=is_real_dtype(array.dtype))
+                check_charge_state_cast(values, dtype)
+            values = values.reshape(self.count, ndof)
 
         if requirement.repeat != 1:
             values = np.repeat(values, requirement.repeat, axis=-1)

@@ -15,12 +15,14 @@ from deepmd.config.precision import (
 from deepmd.config.training import (
     MODEL_PROB_POLICIES,
     TASK_SAMPLING_MODES,
-    is_finite_number,
     training_budget,
     validate_ema_stage,
 )
 from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
+)
+from deepmd.numeric import (
+    is_finite_number,
 )
 
 from .data import (

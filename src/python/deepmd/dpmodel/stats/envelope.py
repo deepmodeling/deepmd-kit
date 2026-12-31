@@ -168,7 +168,8 @@ def mean_envelope_mass(
     """
     rcut = max(radii)
     envelope = C3CutoffEnvelope(rcut=rcut, exponent=exponent)
-    mass_sum = np.zeros(len(radii), dtype=np.float64)
+    cutoffs, inverse = np.unique(radii, return_inverse=True)
+    mass_sum = np.zeros(len(cutoffs), dtype=np.float64)
     atom_count = 0
     for system in sampled:
         atype = to_numpy_array(system["atype"]).astype(np.int64)
@@ -206,14 +207,14 @@ def mean_envelope_mass(
         # Every edge ends at a real atom, so the sum of the squared envelopes
         # over the edges is the sum of the degrees over the real atoms.
         atom_count += int(counts[frames].sum())
-        for index, radius in enumerate(radii):
+        for index, radius in enumerate(cutoffs):
             mass_sum[index] += float(np.sum(envelope.call(distance, rcut=radius) ** 2))
     if atom_count == 0:
         raise ValueError(
             "The statistics sample contains no real atoms. "
             "Check the atom types in the sampled frames."
         )
-    mass = mass_sum / atom_count
+    mass = mass_sum[inverse] / atom_count
     failed = ~_finite_positive(mass)
     if failed.any():
         raise ValueError(

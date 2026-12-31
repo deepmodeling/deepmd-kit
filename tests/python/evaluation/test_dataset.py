@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Dataset evaluation across model heads, storage formats and source boundaries."""
 
+import logging
 from pathlib import (
     Path,
 )
@@ -18,20 +19,31 @@ from deepmd.data.array.reader import (
 from deepmd.data.fields import (
     DataRequirementItem,
 )
+from deepmd.dpmodel.precision import (
+    GLOBAL_NP_FLOAT_PRECISION,
+)
 from deepmd.evaluation.compare import (
     evaluate_dataset,
+)
+from deepmd.evaluation.model_devi import (
+    calc_model_devi,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
 )
 from deepmd.infer import (
     DeepEval,
+    DeepPot,
+)
+from deepmd.loggers import (
+    set_log_handles,
 )
 
 from ...cases.data.columns import (
     write_system,
 )
 from ...cases.data.lmdb import (
+    _create_lmdb,
     _create_mixed_nloc_lmdb,
 )
 from ...cases.training.checkpoints import (
@@ -56,6 +68,7 @@ def multi_pt(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return path
 
 
+@pytest.mark.usefixtures("isolated_logging")
 def test_multiple_sources(
     multi_pt: Path,
     tmp_path: Path,
@@ -63,18 +76,38 @@ def test_multiple_sources(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Only metrics with the same physical denominator can be pooled."""
-    coord_a = np.array([[0.0, 0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.1, 0.0]])
+    coord_a = np.array(
+        [[0.0, 0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.1, 0.0]],
+        dtype=GLOBAL_NP_FLOAT_PRECISION,
+    )
     coord_b = np.array(
         [
             [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, 0.0, 0.0, 1.1, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, 0.0, 0.0, 1.2, 0.0, 1.0, 0.0],
-        ]
+        ],
+        dtype=GLOBAL_NP_FLOAT_PRECISION,
     )
-    box_b = np.tile(np.diag([10.0, 10.0, 10.0]).reshape(1, 9), (3, 1))
+    box_b = np.tile(
+        (np.eye(3, dtype=GLOBAL_NP_FLOAT_PRECISION) * 10).reshape(1, 9), (3, 1)
+    )
+
+    def shifted_labels(
+        prediction: np.ndarray, shift: float
+    ) -> tuple[np.ndarray, float]:
+        # The stored shift can differ from the requested one after rounding.
+        label = (prediction + shift).astype(GLOBAL_NP_FLOAT_PRECISION)
+        error = label.astype(np.float64) - prediction
+        return label, float(np.abs(error).mean())
+
     with DeepEval(str(multi_pt), head="water", device="cpu") as water:
         pred_a = water.predict(coord_a, None, [0, 1], atomic=True)
         pred_b = water.predict(coord_b, box_b, [0, 1, 1], atomic=True)
+        force, force_error = shifted_labels(pred_a["force"], 0.5)
+        atom_a, atom_error_a = shifted_labels(pred_a["atom_energy"], 0.25)
+        atom_b, atom_error_b = shifted_labels(pred_b["atom_energy"], 0.5)
+        virial, virial_error = shifted_labels(pred_b["virial"], 2.0)
+        stress_error = virial_error / 10**3
         sys_a = tmp_path / "sys_a"
         write_system(
             sys_a,
@@ -83,8 +116,8 @@ def test_multiple_sources(
                 {
                     "coord": coord_a,
                     "energy": pred_a["energy"] + np.array([[1.0], [3.0]]),
-                    "force": pred_a["force"] + 0.5,
-                    "atom_ener": pred_a["atom_energy"] + 0.25,
+                    "force": force,
+                    "atom_ener": atom_a,
                 }
             ],
             type_map=["O", "H"],
@@ -99,8 +132,8 @@ def test_multiple_sources(
                     "coord": coord_b,
                     "box": box_b,
                     "energy": pred_b["energy"],
-                    "virial": pred_b["virial"] + 2.0,
-                    "atom_ener": pred_b["atom_energy"] + 0.5,
+                    "virial": virial,
+                    "atom_ener": atom_b,
                 }
             ],
             type_map=["O", "H"],
@@ -110,8 +143,17 @@ def test_multiple_sources(
 
     monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "2")
     report = evaluate_dataset(
-        multi_pt, [sys_a, sys_b], head="h2o", atomic=True, device="cpu"
+        multi_pt,
+        [sys_a, sys_b],
+        head="h2o",
+        atomic=True,
+        device="cpu",
+        detail_file=tmp_path / "detail",
     )
+    detail = tmp_path / "detail.f.out"
+    lines = detail.read_text().splitlines()
+    assert str(sys_a) in lines[0] and str(sys_b) in lines[5]
+    assert np.loadtxt(detail).shape == (13, 6)
     assert (report.model, report.head, report.output_kind, report.readout) == (
         str(multi_pt),
         "water",
@@ -129,13 +171,13 @@ def test_multiple_sources(
 
     assert entries(src_a.metrics, ("mae_e", "mae_f", "mae_ae")) == {
         "mae_e": (pytest.approx(2.0, abs=1e-12), 2.0, "eV"),
-        "mae_f": (pytest.approx(0.5, abs=1e-12), 12.0, "eV/Å"),
-        "mae_ae": (pytest.approx(0.25, abs=1e-12), 4.0, "eV"),
+        "mae_f": (pytest.approx(force_error, abs=1e-12), 12.0, "eV/Å"),
+        "mae_ae": (pytest.approx(atom_error_a, abs=1e-12), 4.0, "eV"),
     }
     assert entries(src_b.metrics, ("mae_e", "mae_s", "mae_ae")) == {
         "mae_e": (pytest.approx(0.0, abs=1e-12), 3.0, "eV"),
-        "mae_s": (pytest.approx(0.002, abs=1e-12), 27.0, "eV/Å³"),
-        "mae_ae": (pytest.approx(0.5, abs=1e-12), 9.0, "eV"),
+        "mae_s": (pytest.approx(stress_error, abs=1e-12), 27.0, "eV/Å³"),
+        "mae_ae": (pytest.approx(atom_error_b, abs=1e-12), 9.0, "eV"),
     }
     assert "mae_v" not in src_a.metrics and "mae_f" not in src_b.metrics
     assert "mae_ae" not in report.metrics and "rmse_ae" not in report.metrics
@@ -145,9 +187,9 @@ def test_multiple_sources(
         "mae_e": (pytest.approx(0.8, abs=1e-12), 5.0, "eV"),
         "rmse_e": (pytest.approx(np.sqrt(2.0), abs=1e-12), 5.0, "eV"),
         "mae_ea": (pytest.approx(0.4, abs=1e-12), 5.0, "eV"),
-        "mae_f": (pytest.approx(0.5, abs=1e-12), 12.0, "eV/Å"),
-        "mae_v": (pytest.approx(2.0, abs=1e-12), 27.0, "eV"),
-        "mae_s": (pytest.approx(0.002, abs=1e-12), 27.0, "eV/Å³"),
+        "mae_f": (pytest.approx(force_error, abs=1e-12), 12.0, "eV/Å"),
+        "mae_v": (pytest.approx(virial_error, abs=1e-12), 27.0, "eV"),
+        "mae_s": (pytest.approx(stress_error, abs=1e-12), 27.0, "eV/Å³"),
     }
 
     # dp test CLI consumes the same pooled evaluation and excludes per-system atomic energy.
@@ -246,6 +288,64 @@ def test_details_preserve_source_columns(
         )
 
 
+@pytest.mark.usefixtures("isolated_logging")
+def test_future_output_case_matches_volume(
+    multi_pt: Path, pair: str, tmp_path: Path
+) -> None:
+    target = tmp_path / "set.000" / "virial.NPY"
+    logs = tmp_path / "Report.E.OUT"
+    detail = tmp_path / "report"
+    commands = [
+        ["neighbor-stat", "-s", pair, "-r", "3", "-l", str(target)],
+        ["test", "-m", str(multi_pt), "-s", pair, "-l", str(logs), "-d", str(detail)],
+    ]
+    if (tmp_path / "TYPE.RAW").exists():
+        for command in commands:
+            with pytest.raises(ValueError, match="conflicts"):
+                main(command)
+        assert not target.exists() and not logs.exists()
+    else:
+        for command in commands:
+            main(command)
+        assert target.is_file() and logs.is_file()
+        assert not logs.samefile(detail.with_suffix(".e.out"))
+
+
+@pytest.mark.usefixtures("isolated_logging")
+def test_python_results_preserve_active_log(
+    multi_pt: Path, pair: str, tmp_path: Path
+) -> None:
+    log = tmp_path / "detail.e.out"
+    set_log_handles(logging.INFO, log)
+    logger = logging.getLogger("deepmd")
+    logger.info("begin")
+    alias = tmp_path / "deviation"
+    alias.hardlink_to(log)
+    with DeepPot(multi_pt, head="water", device="cpu") as model:
+        with pytest.raises(ValueError, match="conflicts"):
+            evaluate_dataset(model, pair, detail_file=tmp_path / "detail")
+        with pytest.raises(ValueError, match="conflicts"):
+            calc_model_devi(np.zeros((1, 1, 3)), None, [0], [model], fname=str(alias))
+    logger.info("end")
+    assert log.samefile(alias)
+    text = log.read_text()
+    assert "begin" in text and "end" in text and "max_devi" not in text
+
+
+def test_empty_lmdb_preserves_results(
+    multi_pt: Path, pair: str, tmp_path: Path
+) -> None:
+    empty = _create_lmdb(str(tmp_path / "empty.lmdb"), nframes=0)
+    target = tmp_path / "detail.e.out"
+    target.write_bytes(b"original")
+    with DeepEval(multi_pt, head="water", device="cpu") as model:
+        for systems in ([pair, empty], [empty]):
+            with pytest.raises(RuntimeError, match=r"empty\.lmdb"):
+                evaluate_dataset(model, systems, detail_file=tmp_path / "detail")
+            assert target.read_bytes() == b"original"
+
+
+@pytest.mark.usefixtures("isolated_logging")
 def test_failed_second_system_preserves_results(
     multi_pt: Path, pair: str, tmp_path: Path
 ) -> None:

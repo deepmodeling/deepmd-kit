@@ -26,6 +26,9 @@ from deepmd.data.array.system import (
 from deepmd.data.fields import (
     DataRequirementItem,
 )
+from deepmd.files.paths import (
+    DPPath,
+)
 
 from ....cases.data.columns import (
     write_system,
@@ -50,6 +53,35 @@ def test_relative_readers_hold_distinct_files(tmp_path: Path, name: str) -> None
     assert readers[0].system_path.path == str(tmp_path / "1" / name)
     separator = "#/" if name.endswith(".h5") else "/"
     assert readers[0].state_dict()["identity"]["sets"] == [f"{name}{separator}set.000"]
+
+
+@pytest.mark.parametrize("name", ["data.h5", "data"])
+def test_only_directories_and_groups_are_sets(tmp_path: Path, name: str) -> None:
+    path = write_system(
+        tmp_path / name,
+        np.array([0]),
+        [{"coord": np.ones((1, 3)), "box": np.eye(3)}],
+    )
+    root = DPPath(path, mode="a")
+    (root / "set.000.zip").save_numpy(np.zeros(1))
+    (root / "archive.000").save_numpy(np.zeros(1))
+    (root / "incomplete.000").mkdir()
+    np.testing.assert_array_equal(DeepmdData(path).get_batch(1)["coord"], 1)
+    with pytest.raises(FileNotFoundError, match=r"directories or groups.*archive"):
+        DeepmdData(path, set_prefix="archive")
+    with pytest.raises((FileNotFoundError, KeyError), match=r"coord\.npy"):
+        DeepmdData(path, set_prefix="incomplete")
+
+
+@pytest.mark.parametrize("batch_size", [True, [True]])
+def test_batch_size_excludes_booleans(
+    tmp_path: Path, batch_size: int | list[int]
+) -> None:
+    path = write_system(
+        tmp_path, np.array([0]), [{"coord": np.ones((1, 3)), "box": np.eye(3)}]
+    )
+    with pytest.raises(ValueError, match="positive integer"):
+        DeepmdDataSystem([path], batch_size)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows locks mapped files")
@@ -93,8 +125,9 @@ def test_cached_numpy_set_applies_copy_weights_once(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("hdf5", [False, True])
-def test_shuffled_test_labels_follow_source_frames(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hdf5: bool
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_labels_follow_source_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hdf5: bool, shuffle: bool
 ) -> None:
     """Copy weights, shuffling and truncation apply equally to every label."""
     sets = []
@@ -121,7 +154,7 @@ def test_shuffled_test_labels_follow_source_frames(
     )
 
     monkeypatch.setattr(sampling_rng, "shuffle", np.random.RandomState(1).shuffle)
-    data = DeepmdData(str(path), shuffle_test=True)
+    data = DeepmdData(str(path), shuffle_test=shuffle)
     data.add_data_requirements(
         [
             DataRequirementItem("atomic_volume", 1, must=True),
@@ -132,7 +165,11 @@ def test_shuffled_test_labels_follow_source_frames(
             DataRequirementItem("hessian", 1),
         ]
     )
-    order = np.random.RandomState(1).permutation([0, 1, 1, 2, 3, 4, 5])[:6]
+    order = (
+        np.random.RandomState(1).permutation([0, 1, 1, 2, 3, 4, 5])[:6]
+        if shuffle
+        else np.arange(6)
+    )
     axes = [3, 4, 5, 0, 1, 2]
     labelled = order // 2 != 1
     expected = np.stack((order + 1, order), axis=1)

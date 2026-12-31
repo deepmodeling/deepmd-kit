@@ -5,7 +5,7 @@ import pickle
 
 import numpy as np
 
-from deepmd.dpmodel.precision import (
+from deepmd.numeric import (
     is_real_dtype,
 )
 

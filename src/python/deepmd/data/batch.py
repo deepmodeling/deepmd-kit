@@ -221,7 +221,8 @@ def normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
             out[key] = val
 
     if out.get("charge_spin") is not None and bool(out.get("find_charge_spin", True)):
-        validate_charge_states(out["charge_spin"])
+        nframes = batch["n_node" if "n_node" in batch else "coord"].shape[0]
+        out["charge_spin"] = validate_charge_states(out["charge_spin"], nframes=nframes)
 
     return out
 

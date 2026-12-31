@@ -38,31 +38,56 @@ def shuffled_rows(
 class FrameSelection:
     """Map each sampled occurrence to its set and local row.
 
-    Availability, grid extents and Cartesian matrix presence are indexed
-    by set. The row indices preserve shuffled and repeated frames.
+    Sequential selections store only the cumulative set boundaries. A shuffle
+    records the set and local row of every sampled occurrence, including copies.
+    Availability, grid extents and Hessian presence are indexed by set.
     """
 
-    sets: np.ndarray
-    rows: np.ndarray
+    boundaries: np.ndarray
+    shuffled: tuple[np.ndarray, np.ndarray] | None
     flags: tuple[np.ndarray, ...]
     extents: np.ndarray
     hessian: np.ndarray
 
+    def __len__(self) -> int:
+        return (
+            int(self.boundaries[-1]) if self.shuffled is None else len(self.shuffled[0])
+        )
+
+    def rows(self, start: int, stop: int) -> tuple[np.ndarray, np.ndarray]:
+        """Resolve just the requested interval into set indices and local rows."""
+        if self.shuffled is not None:
+            sets, rows = self.shuffled
+            return sets[start:stop], rows[start:stop]
+        order = np.arange(start, stop, dtype=np.int64)
+        sets = np.searchsorted(self.boundaries[1:], order, side="right")
+        return sets, order - self.boundaries[sets]
+
     def batches(
         self, natoms: int, chunk_atoms: int, numb_test: float, hessian_output: bool
-    ) -> Iterator[np.ndarray]:
+    ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
         """Split the selected prefix into bounded runs of uniform availability."""
-        sets = self.sets[: int(numb_test)] if np.isfinite(numb_test) else self.sets
-        if not len(sets):
+        count = min(len(self), int(numb_test)) if np.isfinite(numb_test) else len(self)
+        if count <= 0:
             return
+        if self.shuffled is None:
+            # Availability can change only between nonempty sets.
+            sets = np.flatnonzero(np.diff(self.boundaries))
+        else:
+            sets = self.shuffled[0][:count]
         changes = np.zeros(len(sets) - 1, dtype=bool)
         for flags in self.flags:
             if np.any(flags != flags[0]):
                 present = flags[sets]
                 changes |= present[1:] != present[:-1]
-        start = 0
-        for stop in np.append(np.flatnonzero(changes) + 1, len(sets)):
-            source = sets[start]
+        start = first = 0
+        for end in np.append(np.flatnonzero(changes) + 1, len(sets)):
+            source = sets[first]
+            stop = (
+                end
+                if self.shuffled is not None
+                else min(count, self.boundaries[sets[end - 1] + 1])
+            )
             step = frames_per_test_chunk(
                 chunk_atoms,
                 natoms,
@@ -70,5 +95,7 @@ class FrameSelection:
                 frame_extent=int(self.extents[source]),
             )
             for begin in range(start, stop, step):
-                yield np.arange(begin, min(begin + step, stop), dtype=np.int64)
-            start = stop
+                yield self.rows(begin, min(begin + step, stop))
+            if stop == count:
+                break
+            start, first = stop, end

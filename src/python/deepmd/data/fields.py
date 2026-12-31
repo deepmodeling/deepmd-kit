@@ -14,11 +14,15 @@ from dataclasses import (
 )
 from typing import (
     Any,
+    ClassVar,
     Literal,
 )
 
 import numpy as np
 
+from deepmd.dpmodel.charge_state import (
+    CHARGE_STATE_WIDTH,
+)
 from deepmd.dpmodel.precision import (
     GLOBAL_ENER_FLOAT_PRECISION,
     GLOBAL_NP_FLOAT_PRECISION,
@@ -117,6 +121,45 @@ class DataRequirementItem:
         return np.dtype(
             GLOBAL_ENER_FLOAT_PRECISION if self.high_prec else GLOBAL_NP_FLOAT_PRECISION
         )
+
+
+ENERGY_LABEL = DataRequirementItem("energy", 1, high_prec=True)
+FORCE_LABEL = DataRequirementItem("force", 3, atomic=True)
+VIRIAL_LABEL = DataRequirementItem("virial", 9)
+MAGNETIC_FORCE_LABEL = DataRequirementItem("force_mag", 3, atomic=True)
+ENERGY_LABELS = (ENERGY_LABEL, FORCE_LABEL, VIRIAL_LABEL)
+POPULATION_LABEL = DataRequirementItem(
+    "atom_population", 2, atomic=True, must=True, high_prec=True
+)
+QUERY_GRID = DataRequirementItem(
+    "grid", 3, must=True, high_prec=True, special_shape="frame_major"
+)
+DENSITY_LABEL = DataRequirementItem(
+    "density", 1, must=True, high_prec=True, special_shape="frame_major"
+)
+ATOM_ENER_COEFF = DataRequirementItem(
+    "atom_ener_coeff", 1, atomic=True, default=1.0, source_policy="default"
+)
+
+
+def condition_fields(
+    *, dim_fparam: int, dim_aparam: int, has_charge_spin: bool, has_spin: bool
+) -> tuple[DataRequirementItem, ...]:
+    """Describe the model inputs before a workflow applies its missing-data policy."""
+    fields = []
+    if dim_fparam > 0:
+        fields.append(DataRequirementItem("fparam", dim_fparam, must=True))
+    if dim_aparam > 0:
+        fields.append(DataRequirementItem("aparam", dim_aparam, atomic=True, must=True))
+    if has_charge_spin:
+        fields.append(
+            DataRequirementItem(
+                "charge_spin", CHARGE_STATE_WIDTH, must=True, high_prec=True
+            )
+        )
+    if has_spin:
+        fields.append(DataRequirementItem("spin", 3, atomic=True, must=True))
+    return tuple(fields)
 
 
 def canonical_data_key(key: str, *, atomic: bool = True) -> str:
@@ -300,7 +343,11 @@ class SampledFrameTransform(ABC):
 
     Prefetchers provide a draw identifier so repeated decoding gives the
     same result. Direct reads without a draw may advance local state.
+    ``source_fields`` names stored inputs needed in addition to the task's
+    columns and geometry. Leave it unspecified to receive the full record.
     """
+
+    source_fields: ClassVar[frozenset[str] | None] = None
 
     @abstractmethod
     def for_source(self, index: int) -> "SampledFrameTransform":

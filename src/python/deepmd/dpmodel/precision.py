@@ -73,18 +73,6 @@ def validate_model_precision(precision: str) -> None:
         raise ValueError(f"Model precision must be floating point, got {precision!r}.")
 
 
-def is_real_dtype(dtype: np.dtype) -> bool:
-    """Accept real numeric arrays, including NumPy's extension type for bfloat16."""
-    return dtype.kind in "iuf" or dtype == ml_dtypes.bfloat16
-
-
-def is_real_scalar(value: object) -> bool:
-    """Check input values before array promotion can turn flags into numbers."""
-    return type(value) in (int, float) or (
-        isinstance(value, np.generic) and is_real_dtype(value.dtype)
-    )
-
-
 def numpy_dtype(array: Array) -> np.dtype:
     """Return a buffer's host dtype without transferring any values."""
     if array_api_compat.is_numpy_array(array):

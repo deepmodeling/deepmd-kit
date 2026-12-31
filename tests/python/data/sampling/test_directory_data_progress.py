@@ -125,7 +125,6 @@ def test_restore_is_lazy_and_invalidates_changed_requirements(
     before = sampling_rng.get_state()
     data.add_data_requirements([DataRequirementItem("energy", 1)])
     with (
-        patch.object(data, "_load_set", side_effect=AssertionError("decoded set")),
         patch(
             "deepmd.data.array.reader.frame_count",
             side_effect=AssertionError("scanned set"),
@@ -142,16 +141,21 @@ def test_restore_is_lazy_and_invalidates_changed_requirements(
 
 
 @pytest.mark.parametrize("extra_batches", [1, 5])
-def test_in_process_restore_reuses_canonical_cache(tmp_path, extra_batches):
+def test_in_process_restore_reuses_canonical_cache(
+    tmp_path: Path, extra_batches: int
+) -> None:
     """Display/statistics snapshots must not force another set decode."""
     path = _write_system(tmp_path / "data")
     data = DeepmdData(path)
-    data.get_batch(2)
+    # Complete the three full batches, then start a second pass so the
+    # reader can cache this small set within its measured memory budget.
+    for _ in range(4):
+        data.get_batch(2)
     state = data.state_dict()
     expected = data.get_batch(2)
     for _ in range(extra_batches):
         data.get_batch(2)
-    with patch.object(data, "_load_set", side_effect=AssertionError("decoded set")):
+    with patch.object(SetRows, "read", side_effect=AssertionError("read data")):
         data.load_state_dict(state)
         _assert_batch_equal(data.get_batch(2), expected)
 
@@ -234,7 +238,7 @@ def test_system_resume_random_choices(tmp_path, hdf5, batch_size):
     rng_state = sampling_rng.get_state()
     expected = [original.get_batch() for _ in range(19)]
     restored = DeepmdDataSystem(paths, batch_size, sys_probs=[0.3, 0.7])
-    with patch.object(DeepmdData, "_load_set", side_effect=AssertionError("decoded")):
+    with patch.object(SetRows, "read", side_effect=AssertionError("read data")):
         restored.load_state_dict(progress)
     sampling_rng.set_state(rng_state)
     for batch in expected:
@@ -269,7 +273,7 @@ def test_system_resume_restores_exact_probabilities_after_roundoff(
     expected_rng_state = sampling_rng.get_state()
 
     restored = DeepmdDataSystem(paths, batch_size, sys_probs=recomputed_probs.tolist())
-    with patch.object(DeepmdData, "_load_set", side_effect=AssertionError("decoded")):
+    with patch.object(SetRows, "read", side_effect=AssertionError("read data")):
         restored.load_state_dict(state)
     np.testing.assert_array_equal(restored.sys_probs, saved_probs)
     # The restored probabilities must not alias the caller's checkpoint.

@@ -37,7 +37,6 @@ from deepmd.files.paths import (
 
 if TYPE_CHECKING:
     from collections.abc import (
-        Callable,
         Iterator,
         Sequence,
     )
@@ -204,6 +203,22 @@ def open_stat_file(
         owner.close()
 
 
+def valid_moments(values: np.ndarray, shape: tuple[int, ...]) -> bool:
+    """Check cached count, first moment and square sum for each component.
+
+    Both raw and centered statistics represent a component with no
+    observations by an all-zero row.
+    """
+    if values.shape != (*shape, 3) or values.dtype.kind not in "fiu":
+        return False
+    count, _, squared = np.moveaxis(values, -1, 0)
+    return bool(
+        np.isfinite(values).all()
+        and (squared >= 0).all()
+        and ((count > 0) | ~values.any(axis=-1)).all()
+    )
+
+
 def load_required_items(
     path: DPPath | None,
     names: Sequence[str],
@@ -264,7 +279,8 @@ def save_items(path: DPPath | None, items: Mapping[str, np.ndarray]) -> None:
             path, list(items), list(items.items()), _INPUT_TRANSACTION_MARKER
         )
         return
-    path.mkdir(parents=True, exist_ok=True)
+    if isinstance(path, DPOSPath):
+        path.mkdir(parents=True, exist_ok=True)
     for name, values in items.items():
         item = path / name
         if isinstance(item, DPOSPath):
@@ -407,17 +423,13 @@ def _replace_items(
     """Replace validated datasets using the cache's recoverable transaction."""
     if path.mode == "r":
         raise ValueError("Cannot write to a read-only statistics cache.")
-    path.mkdir(parents=True, exist_ok=True)
     if isinstance(path, DPH5Path):
-        _replace_h5_items(
-            path.writable_file(),
-            path._connect_path,
-            requested_names,
-            ordered_items,
-            marker_key,
-        )
+        entries: dict[str, np.ndarray | None] = dict.fromkeys(requested_names)
+        entries.update(ordered_items)
+        path.replace_datasets(entries, marker=marker_key)
         return
     if isinstance(path, DPOSPath):
+        path.mkdir(parents=True, exist_ok=True)
         _replace_os_items(
             path,
             requested_names,
@@ -426,31 +438,6 @@ def _replace_items(
         )
         return
     raise TypeError(f"Unsupported statistics-cache path type: {type(path).__name__}.")
-
-
-def _replace_h5_items(
-    file: h5py.File,
-    connect_path: Callable[[str], str],
-    requested_names: Sequence[str],
-    ordered_items: Sequence[tuple[str, np.ndarray]],
-    marker_key: str,
-) -> None:
-    """Replace HDF5 datasets while retaining an interruption marker."""
-    marker_name = connect_path(marker_key)
-    if marker_name not in file:
-        file.create_dataset(marker_name, data=np.array([1], dtype=np.uint8))
-    file.flush()
-
-    for name in requested_names:
-        item_name = connect_path(name)
-        if item_name in file:
-            del file[item_name]
-    for name, value in ordered_items:
-        file.create_dataset(connect_path(name), data=value)
-    file.flush()
-
-    del file[marker_name]
-    file.flush()
 
 
 def _replace_os_items(

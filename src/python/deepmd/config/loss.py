@@ -3,7 +3,7 @@ from dataclasses import (
     dataclass,
 )
 
-from deepmd.config.training import (
+from deepmd.numeric import (
     is_finite_number,
 )
 

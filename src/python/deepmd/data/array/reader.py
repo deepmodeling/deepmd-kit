@@ -96,10 +96,14 @@ class DeepmdData:
         if not root.is_dir():
             raise FileNotFoundError(f"System {sys_path} is not found!")
         self.system_path = SystemPath(str(Path(sys_path).absolute()), set_prefix + ".*")
-        self.dirs = root.glob(self.system_path.pattern)
-        if not len(self.dirs):
-            raise FileNotFoundError(f"No {set_prefix}.* is found in {sys_path}")
-        self.dirs.sort()
+        self.dirs = sorted(
+            path for path in root.glob(self.system_path.pattern) if path.is_dir()
+        )
+        if not self.dirs:
+            raise FileNotFoundError(
+                f"No directories or groups matching {self.system_path.pattern!r} "
+                f"in {sys_path}."
+            )
         # Progress identifies sets by their configured names. Deferred reads
         # and output protection must stay bound to the original directory.
         self._set_names = [str(path) for path in self.dirs]
@@ -221,10 +225,11 @@ class DeepmdData:
         self._cache_capacity = 0
 
     def check_batch_size(self, batch_size: int) -> tuple[DPPath, int] | None:
-        """Return the first set smaller than a batch, if any."""
-        for directory, size in self._set_sizes.items():
-            if size < batch_size:
-                return directory, size
+        """Return the first active set that supplies fewer draws than a batch."""
+        sizes, _ = self._sampling_layout
+        for directory, size in zip(self.dirs, sizes, strict=True):
+            if 0 < size < batch_size:
+                return directory, int(size)
         return None
 
     def _columns(self, directory: DPPath) -> SetColumns:
@@ -532,9 +537,9 @@ class DeepmdData:
         A ``find_*`` flag is a scalar when the field is uniformly present or
         absent and a vector with shape (nframes,) for mixed availability.
         """
-        total = len(self.test_set.sets)
+        total = len(self.test_set)
         count = total if ntests == -1 else min(ntests, total)
-        return self._test_batch(np.arange(count, dtype=np.int64), include_missing=True)
+        return self._test_batch(*self.test_set.rows(0, count), include_missing=True)
 
     def iter_test(
         self,
@@ -565,15 +570,15 @@ class DeepmdData:
         dict
             One chunk of test data, keyed as :meth:`get_test`.
         """
-        for idx in self.test_set.batches(
+        for sets, rows in self.test_set.batches(
             self.natoms, chunk_atoms, numb_test, hessian_output
         ):
-            yield self._test_batch(idx)
+            yield self._test_batch(sets, rows)
 
-    def _test_batch(self, idx: np.ndarray, *, include_missing: bool = False) -> dict:
+    def _test_batch(
+        self, sets: np.ndarray, rows: np.ndarray, *, include_missing: bool = False
+    ) -> dict:
         """Gather each set once and restore the sampled frame order."""
-        sets = self.test_set.sets[idx]
-        rows = self.test_set.rows[idx]
         if not len(sets) or np.all(sets == sets[0]):
             directory = self.dirs[sets[0] if len(sets) else 0]
             return self._read_test_rows(directory, rows, include_missing)
@@ -762,14 +767,10 @@ class DeepmdData:
             start = stop
         return weights
 
-    def _sample_test_rows(self) -> tuple[np.ndarray, np.ndarray]:
+    def _sample_test_rows(self) -> tuple[np.ndarray, np.ndarray] | None:
         """Fix the test permutation independently of the selected label columns."""
-        if self._test_rows is None:
-            order = (
-                shuffled_rows(self.nframes, self._test_copy_counts())
-                if self.shuffle_test
-                else np.arange(self.nframes, dtype=np.int64)
-            )
+        if self.shuffle_test and self._test_rows is None:
+            order = shuffled_rows(self.nframes, self._test_copy_counts())
             boundaries = np.asarray([0, *self.prefix_sum])
             sets = np.searchsorted(boundaries[1:], order, side="right")
             self._test_rows = sets, order - boundaries[sets]
@@ -817,8 +818,13 @@ class DeepmdData:
                     )
                 extent = np.maximum(extent, extents)
 
-        sets, rows = self._sample_test_rows()
-        return FrameSelection(sets, rows, tuple(flags), extent, hessian)
+        return FrameSelection(
+            np.asarray([0, *self.prefix_sum]),
+            self._sample_test_rows(),
+            tuple(flags),
+            extent,
+            hessian,
+        )
 
     def _load_set(
         self,

@@ -9,8 +9,12 @@ from abc import (
     ABC,
     abstractmethod,
 )
+from contextlib import (
+    ExitStack,
+)
 from pathlib import (
     Path,
+    PurePosixPath,
 )
 from typing import (
     TYPE_CHECKING,
@@ -34,6 +38,10 @@ from deepmd.files import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Mapping,
+    )
+
     from numpy.typing import (
         DTypeLike,
     )
@@ -180,6 +188,28 @@ class DPOSPath(DPPath):
         self.path.mkdir(parents=parents, exist_ok=exist_ok)
 
 
+def _check_dataset_path(file: h5py.File, name: str) -> None:
+    """Reject indirect writes through links and replacement of non-datasets."""
+    parts = PurePosixPath(name.lstrip("/")).parts
+    if not parts:
+        raise ValueError(f"Expected a dataset path inside {file.filename}.")
+    parent: h5py.Group = file
+    for index, part in enumerate(parts):
+        link = parent.get(part, getlink=True)
+        if link is None:
+            return
+        expected = h5py.Dataset if index == len(parts) - 1 else h5py.Group
+        if (
+            not isinstance(link, h5py.HardLink)
+            or parent.get(part, getclass=True) is not expected
+        ):
+            raise ValueError(
+                f"Expected a local HDF5 dataset path, got {file.filename}#{name}."
+            )
+        if expected is h5py.Group:
+            parent = parent[part]
+
+
 # Several systems may share one HDF5 file. Its readers own the handle,
 # so releasing the last live path also releases the file descriptor.
 _readers: WeakValueDictionary[FileIdentity, h5py.File] = WeakValueDictionary()
@@ -234,11 +264,55 @@ class DPH5Path(DPPath):
         return np.array(values, ndmin=ndmin, copy=False)
 
     def save_numpy(self, arr: np.ndarray) -> None:
+        parent, _, name = self._name.rpartition("/")
+        self._at(parent).replace_datasets({name: arr})
+
+    def replace_datasets(
+        self, items: Mapping[str, np.ndarray | None], *, marker: str | None = None
+    ) -> None:
+        """Replace dataset links as a group, retiring entries with no value.
+
+        The optional interruption marker remains visible until all changes
+        reach the file. A later reader can then reject an incomplete group.
+        """
+        self._check_writable()
+        targets = {self._connect_path(key): value for key, value in items.items()}
+        for name in targets:
+            _check_dataset_path(self.root, name)
+        if marker is not None:
+            marker = self._connect_path(marker)
+            if marker in targets:
+                raise ValueError(f"Dataset path {marker} is the transaction marker.")
+            _check_dataset_path(self.root, marker)
+
+        # The anonymous group keeps all new values off the visible paths.
+        # Retained dataset handles keep unlinked originals alive for rollback.
         file = self.writable_file()
-        if self._name in file:
-            del file[self._name]
-        file.create_dataset(self._name, data=arr)
-        file.flush()
+        staged = file.create_group(None)
+        updates = {
+            name: staged.create_dataset(name.lstrip("/"), data=value)
+            for name, value in targets.items()
+            if value is not None
+        }
+        # Staging failures leave the previous cache readable. Only link
+        # replacement can expose a mixture of current and previous values.
+        if marker is not None and marker not in file:
+            file.create_dataset(marker, data=np.array([1], dtype=np.uint8))
+            file.flush()
+        with ExitStack() as restore:
+            for name in targets:
+                if name in file:
+                    original = file[name]
+                    del file[name]
+                    restore.callback(file.__setitem__, name, original)
+                if name in updates:
+                    file[name] = updates[name]
+                    restore.callback(file.__delitem__, name)
+            file.flush()
+            restore.pop_all()
+        if marker is not None:
+            del file[marker]
+            file.flush()
 
     def descendant_names(self) -> list[str]:
         """List descendant names in HDF5 traversal order."""

@@ -140,7 +140,8 @@ def staged_results(
             return
         if targets is None:
             check_output_paths(
-                files, chain(inputs, system_files(systems, outputs=files))
+                files,
+                chain(inputs, log_destinations(), system_files(systems, outputs=files)),
             )
         for target in files:
             if target.exists() and not target.is_file():
@@ -219,6 +220,7 @@ class ChunkContext:
     detail_path: Path | None
     frame_offset: int = 0
     detail_group: int = 0
+    _written: set[Path] = field(default_factory=set, init=False)
 
     def write_detail(
         self,
@@ -229,8 +231,9 @@ class ChunkContext:
         """Write a header at the first available observation of each quantity."""
         blocks = (data,) if isinstance(data, np.ndarray) else data
         with path.open("a", encoding="utf-8") as stream:
-            if stream.tell():
+            if path in self._written:
                 header = ""
+            self._written.add(path)
             for block in blocks:
                 np.savetxt(stream, block, header=header)
                 header = ""
@@ -260,10 +263,11 @@ class ChunkContext:
                 if not valid.any():
                     continue
                 ref, pred = ref[valid], pred[valid]
-            self.write_detail(
+            np.savetxt(
                 self.path(f".{suffix}.out", frame=frame),
                 np.column_stack((ref.ravel(), pred.ravel())),
                 header=f"{self.system} - {frame}: data_{suffix} pred_{suffix}",
+                encoding="utf-8",
             )
 
 

@@ -17,6 +17,11 @@ from typing import (
     Literal,
 )
 
+from deepmd.files import (
+    FileIdentity,
+    case_sensitive,
+    file_identity,
+)
 from deepmd.files.paths import (
     DPH5Path,
     DPOSPath,
@@ -61,8 +66,27 @@ class SystemPath:
     pattern: str = "set.*"
 
 
+def _is_array_name(name: str, directory: Path) -> bool:
+    return name.endswith(".npy") or (
+        name.lower().endswith(".npy") and not case_sensitive(directory)
+    )
+
+
+def _is_system_entry(path: Path, pattern: str) -> bool:
+    if path.name in _SYSTEM_MARKERS or path.match(pattern):
+        return True
+    return (
+        path.name.casefold() in _SYSTEM_MARKERS
+        or path.match(pattern, case_sensitive=False)
+    ) and not case_sensitive(path.parent)
+
+
 def _array_inputs(
-    path: Path, pattern: str, columns: dict[Path, list[Path]], *, include_regular: bool
+    path: Path,
+    pattern: str,
+    columns: dict[FileIdentity, list[Path]],
+    *,
+    include_regular: bool,
 ) -> Iterator[Path]:
     """Find aliases, including dangling links to a proposed output."""
     for name in _SYSTEM_MARKERS:
@@ -72,14 +96,14 @@ def _array_inputs(
     for directory in path.glob(pattern):
         if columns:
             # A set can link to a directory with an unrelated name.
-            yield from columns.get(directory.resolve(), ())
+            yield from columns.get(file_identity(directory), ())
         if not directory.is_dir():
             continue
         with os.scandir(directory) as entries:
             for entry in entries:
-                if entry.name.endswith(".npy") and (
-                    include_regular or entry.is_symlink()
-                ):
+                if not include_regular and not entry.is_symlink():
+                    continue
+                if _is_array_name(entry.name, directory):
                     yield Path(entry.path)
 
 
@@ -98,21 +122,20 @@ def system_files(
     )
     patterns = {source.pattern for source in sources}
     include_regular = outputs is None
-    columns: dict[Path, list[Path]] = {}
-    new_entries: dict[tuple[Path, str], list[Path]] = {}
+    columns: dict[FileIdentity, list[Path]] = {}
+    new_entries: dict[tuple[FileIdentity, str], list[Path]] = {}
     if outputs is not None:
         for target in map(Path, outputs):
             resolved = target.resolve()
             # Recursive directory creation visits missing parents even when
             # a later ".." removes them from the resolved destination.
             for part in (resolved, *resolved.parents, *target.parents):
-                if part.suffix == ".npy":
-                    columns.setdefault(part.parent.resolve(), []).append(resolved)
+                if _is_array_name(part.name, part.parent):
+                    columns.setdefault(file_identity(part.parent), []).append(resolved)
                 for pattern in patterns:
-                    if part.name in _SYSTEM_MARKERS or part.match(pattern):
-                        if not part.exists():
-                            key = part.parent.resolve(), pattern
-                            new_entries.setdefault(key, []).append(resolved)
+                    if _is_system_entry(part, pattern) and not part.exists():
+                        key = file_identity(part.parent), pattern
+                        new_entries.setdefault(key, []).append(resolved)
             if resolved.exists():
                 include_regular = True
     for source in sources:
@@ -125,7 +148,7 @@ def system_files(
             yield path / "lock.mdb"
         else:
             if new_entries:
-                yield from new_entries.get((path.resolve(), source.pattern), ())
+                yield from new_entries.get((file_identity(path), source.pattern), ())
             yield from _array_inputs(
                 path, source.pattern, columns, include_regular=include_regular
             )

@@ -93,7 +93,7 @@ def stress_scale(box: np.ndarray) -> np.ndarray:
     A singular cell has undefined stress. It retains a NaN row in the
     detail file and contributes no components to the reported errors.
     """
-    volume = np.abs(np.linalg.det(np.asarray(box).reshape(-1, 3, 3)))
+    volume = np.abs(np.linalg.det(np.asarray(box, dtype=np.float64).reshape(-1, 3, 3)))
     return -1.0 / np.where(volume > 0, volume, np.nan)[:, None]
 
 
@@ -240,8 +240,8 @@ def compute_energy_type_metrics(
 
     selected = observed_frames(test_data, "virial") & has_pbc
     if selected.any() or (detail is not None and "virial" in prediction):
-        pred = prediction["virial"].reshape(nframes, 9)
-        ref = test_data["virial"].reshape(nframes, 9)
+        pred = np.asarray(prediction["virial"], dtype=np.float64).reshape(nframes, 9)
+        ref = np.asarray(test_data["virial"], dtype=np.float64).reshape(nframes, 9)
         if symm_virial:
             pred, ref = symmetrize_virial(pred), symmetrize_virial(ref)
         extensive("virial", pred, ref, selected, counts)

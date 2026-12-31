@@ -219,7 +219,10 @@ def iter_test_systems(
     sources retain the frame selection and requirements bound at setup.
     """
     if not isinstance(source, str):
-        for system in getattr(source, "data_systems", (source,)):
+        systems = getattr(source, "data_systems", (source,))
+        if not systems:
+            raise RuntimeError(f"No test systems found in {source}.")
+        for system in systems:
             if type_map:
                 check_type_map_consistency([type_map, system.get_type_map()])
             yield system, system.source_name
@@ -243,6 +246,8 @@ def iter_test_systems(
         source, type_map=type_map, shuffle_test=shuffle_test, max_frames=numb_test
     )
     groups = data.nloc_groups
+    if not groups:
+        raise RuntimeError(f"No test frames found in system {source}.")
     if len(groups) > 1:
         sizes = {n: len(indices) for n, indices in sorted(groups.items())}
         log.info("# mixed-nloc LMDB: testing %d groups: %s", len(groups), sizes)

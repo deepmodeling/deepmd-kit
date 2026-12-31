@@ -127,13 +127,15 @@ def descriptor_files(systems: Sequence[str], output: str) -> dict[Path, str]:
 def _feature_systems(paths: Sequence[str]) -> dict[str, str]:
     """Give repeated source names distinct output names."""
     systems = {}
+    next_suffix: dict[str, int] = {}
     for path in paths:
         base = Path(path).name or "system"
         name = base
-        index = 1
+        index = next_suffix.get(base, 1)
         while name in systems:
             name = f"{base}_{index}"
             index += 1
+        next_suffix[base] = index
         systems[name] = path
     return systems
 

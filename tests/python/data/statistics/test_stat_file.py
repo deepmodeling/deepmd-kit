@@ -23,6 +23,8 @@ from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
     load_required_items,
     open_stat_file,
+    save_items,
+    save_observed_types,
     stat_file_specs_by_task,
 )
 from deepmd.dpmodel.stats.samples import (
@@ -30,6 +32,7 @@ from deepmd.dpmodel.stats.samples import (
 )
 from deepmd.files.paths import (
     DPH5Path,
+    DPOSPath,
     DPPath,
 )
 
@@ -112,6 +115,52 @@ def test_existing_update_cache_promotes_on_first_write(tmp_path: Path) -> None:
     with h5py.File(target, "r") as file:
         assert file["existing"][:].tolist() == [1.0]
         assert file["added"][:].tolist() == [2.0]
+
+
+@pytest.mark.parametrize(
+    "name", ["observed_type", "second", "__deepmd_input_stat_transaction__"]
+)
+def test_hdf5_cache_preserves_conflicting_groups(tmp_path: Path, name: str) -> None:
+    target = tmp_path / "stat.hdf5"
+    with h5py.File(target, "w") as file:
+        file["first"] = [1]
+        file[f"{name}/old_label"] = [2]
+    original = target.read_bytes()
+    with open_stat_file(StatFileSpec(str(target))) as path:
+        with pytest.raises(ValueError, match=name):
+            if name == "observed_type":
+                save_observed_types(path, ["O", "H"])
+            else:
+                save_items(path, {"first": np.arange(3), "second": np.arange(4)})
+    assert target.read_bytes() == original
+
+
+def test_hdf5_cache_stages_replacements(tmp_path: Path) -> None:
+    target = tmp_path / "stat.hdf5"
+    with h5py.File(target, "w") as file:
+        file["first"] = [1]
+        file["second"] = [2]
+        file["link"] = h5py.SoftLink("/first")
+        file["alias"] = h5py.SoftLink("/group")
+        file["group/value"] = [2]
+    with open_stat_file(StatFileSpec(str(target))) as path:
+        assert path is not None
+        for name in ("link", "alias/value"):
+            with pytest.raises(ValueError, match=name):
+                (path / name).save_numpy(np.arange(3))
+        invalid = np.array(["unsupported"])
+        with pytest.raises(TypeError):
+            (path / "first").save_numpy(invalid)
+        with pytest.raises(TypeError):
+            save_items(path, {"first": np.arange(3), "second": invalid})
+    with open_stat_file(StatFileSpec(str(target), "read")) as path:
+        np.testing.assert_equal(
+            load_required_items(path, ["first", "second"]),
+            {"first": [1], "second": [2]},
+        )
+    with h5py.File(target, "r") as file:
+        np.testing.assert_array_equal(file["alias/value"][:], [2])
+        assert isinstance(file.get("link", getlink=True), h5py.SoftLink)
 
 
 def test_dpmodel_energy_cache_round_trip_uses_fitting_outputs_only(
@@ -202,14 +251,28 @@ def test_update_mode_recomputes_partial_output_group(tmp_path: Path) -> None:
     sampled[0]["property"] = np.array([[1.0], [3.0]], dtype=np.float64)
     sampled[0]["find_property"] = np.float32(1.0)
 
+    labels = frozenset({"energy", "property"})
+    keys = ["energy", "property"]
     with open_stat_file(StatFileSpec(str(target))) as path:
         assert path is not None
-        compute_output_stats(sampled, 2, "energy", path)
-        sampler = StatSampler(
-            lambda: sampled, label_keys=frozenset({"energy", "property"})
+        compute_output_stats(
+            StatSampler(lambda: sampled, label_keys=labels),
+            2,
+            "energy",
+            path,
+            atom_exclude_types=[],
         )
-        expected = compute_output_stats(sampler, 2, ["energy", "property"], path)
+        read = Mock(return_value=sampled)
+        expected = compute_output_stats(
+            StatSampler(read, label_keys=labels), 2, keys, path, atom_exclude_types=[]
+        )
+        read.assert_called_once_with()
         np.testing.assert_array_equal(expected[0]["property"], [[0.5], [1.5]])
+        cached = Mock(return_value=sampled)
+        compute_output_stats(
+            StatSampler(cached, label_keys=labels), 2, keys, path, atom_exclude_types=[]
+        )
+        cached.assert_not_called()
 
     with h5py.File(target, "r+") as file:
         del file["std_atom_property"]
@@ -217,17 +280,11 @@ def test_update_mode_recomputes_partial_output_group(tmp_path: Path) -> None:
             file[name][...] = 100.0
 
     with open_stat_file(StatFileSpec(str(target))) as path:
-        sampler = Mock(return_value=sampled)
-
+        read = Mock(return_value=sampled)
         bias, std = compute_output_stats(
-            sampler,
-            ntypes=2,
-            keys=["energy", "property"],
-            stat_file_path=path,
-            atom_exclude_types=[],
+            StatSampler(read, label_keys=labels), 2, keys, path, atom_exclude_types=[]
         )
-
-        sampler.assert_called_once_with()
+        read.assert_called_once_with()
         assert set(bias) == {"energy", "property"}
         assert set(std) == {"energy", "property"}
 
@@ -285,6 +342,66 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
     assert target.read_bytes() == original
 
 
+@pytest.mark.parametrize("name", ["stat", "stat.hdf5"])
+def test_interrupted_input_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """An interrupted write can leave all items present but uncommitted."""
+    target = str(tmp_path / name)
+    items = {"r_0": np.array([1.0]), "a_0": np.array([2.0])}
+    names = list(items)
+    with open_stat_file(StatFileSpec(target)) as path:
+        assert path is not None
+        owner, method = (
+            (Path, "unlink")
+            if isinstance(path, DPOSPath)
+            else (h5py.File, "__delitem__")
+        )
+        remove = getattr(owner, method)
+
+        def interrupt_commit(*args: Any, **kwargs: Any) -> None:
+            if all((path / item).is_file() for item in names):
+                raise OSError("interrupted input statistics")
+            remove(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, method, interrupt_commit)
+            with pytest.raises(OSError, match="interrupted input statistics"):
+                save_items(path, items)
+
+    with open_stat_file(StatFileSpec(target, "read")) as path:
+        assert path is not None
+        np.testing.assert_equal(
+            {key: (path / key).load_numpy() for key in names}, items
+        )
+        with pytest.raises(FileNotFoundError, match=r"incomplete.*transaction"):
+            load_required_items(path, names)
+    repaired = {key: values + 1 for key, values in items.items()}
+    with open_stat_file(StatFileSpec(target)) as path:
+        assert load_required_items(path, names) is None
+        save_items(path, repaired)
+    with open_stat_file(StatFileSpec(target, "read")) as path:
+        np.testing.assert_equal(load_required_items(path, names), repaired)
+
+
+def test_interrupted_directory_item_keeps_previous_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write = DPOSPath.save_numpy
+
+    def interrupted_write(path: DPOSPath, value: np.ndarray) -> None:
+        write(path, value)
+        raise OSError("interrupted write")
+
+    with open_stat_file(StatFileSpec(str(tmp_path))) as path:
+        original = {"observed_type": np.asarray([b"H"])}
+        save_items(path, original)
+        monkeypatch.setattr(DPOSPath, "save_numpy", interrupted_write)
+        with pytest.raises(OSError, match="interrupted write"):
+            save_items(path, {"observed_type": np.asarray([b"O"])})
+        np.testing.assert_equal(load_required_items(path, ["observed_type"]), original)
+
+
 @pytest.mark.parametrize("field", ["std_atom_energy", "preset_bias_energy"])
 def test_interrupted_output_write_requires_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
@@ -292,16 +409,16 @@ def test_interrupted_output_write_requires_recovery(
     target = str(tmp_path / "stat.hdf5")
     sampled = energy_stat_sample()
     preset = {"energy": [None, [1.0]]}
-    create_dataset = h5py.Group.create_dataset
+    publish = h5py.File.__setitem__
 
-    def interrupted_write(group: h5py.Group, name: str, **kwargs: Any) -> h5py.Dataset:
+    def interrupted_write(file: h5py.File, name: str, dataset: h5py.Dataset) -> None:
         if name.endswith(field):
             raise OSError("output write interrupted")
-        return create_dataset(group, name, **kwargs)
+        publish(file, name, dataset)
 
     with open_stat_file(StatFileSpec(target)) as path:
         with monkeypatch.context() as patch:
-            patch.setattr(h5py.Group, "create_dataset", interrupted_write)
+            patch.setattr(h5py.File, "__setitem__", interrupted_write)
             with pytest.raises(OSError, match="output write interrupted"):
                 compute_output_stats(sampled, 2, ["energy"], path, preset_bias=preset)
     with open_stat_file(StatFileSpec(target, "read")) as path:

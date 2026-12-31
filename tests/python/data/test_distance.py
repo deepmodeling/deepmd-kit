@@ -353,6 +353,22 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
             )
             np.testing.assert_array_equal(margins >= 1.0, coord[:, 1, 0] >= cutoff)
 
+    def test_boundary_pair_does_not_hide_a_later_violation(self) -> None:
+        """The first block reaches the threshold, the last can violate it."""
+        grid = np.arange(9) * 2.0
+        positions = np.stack(np.meshgrid(grid, grid, grid), axis=-1).reshape(-1, 3)
+        # The square of 0.8 rounds above the sum of these two squares.
+        positions[1] = [0.48, 0.64, 0.0]
+        coords = np.tile(np.vstack((positions, np.zeros(3))), (8, 1, 1))
+        coords[::2, -2] = positions[-2] + [0.0, 0.0, 0.2]
+        types = np.zeros(coords.shape[:2], dtype=np.int64)
+        types[:, -1] = -1
+        for nframes in (7, 8):
+            margins = compute_min_pair_margin_batch(
+                coords[:nframes], None, types[:nframes], 0.8, screened=True
+            )
+            np.testing.assert_array_equal(margins >= 1.0, np.arange(nframes) % 2 == 1)
+
     def test_frames_without_a_pair_carry_infinity(self) -> None:
         coords, boxes, types = self._frames([1] * 3, seed=7)
         got = compute_min_pair_margin_batch(
@@ -491,20 +507,48 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
         np.testing.assert_array_equal(screened < 1.0, expected_arr < 1.0)
 
     def test_nonfinite_inputs(self) -> None:
-        """Both single-frame and vectorized scans reject invalid physical rows."""
-        for size in (7, 8):
-            types = np.zeros((size, 2), dtype=np.int64)
-            coords = np.zeros((size, 2, 3))
+        """Only real atoms and cell vectors must be finite in every layout."""
+        for value in (np.nan, np.inf, -np.inf):
+            with self.assertRaisesRegex(ValueError, "min_pair_dist must be finite"):
+                DataSelection({"systems": "unused", "min_pair_dist": value}).open(["H"])
+            types = np.zeros((2, 2), dtype=np.int64)
+            coords = np.zeros((2, 2, 3))
             coords[:, 1, 0] = 2.0
-            for value in (np.nan, np.inf, -np.inf):
-                with self.assertRaisesRegex(ValueError, "min_pair_dist must be finite"):
-                    config = {"systems": "unused", "min_pair_dist": value}
-                    DataSelection(config).open(["H"])
-                coords[0, 0, 0] = value
+            coords[0, 0, 0] = value
+            boxes = np.tile(np.eye(3).reshape(9), (2, 1))
+            boxes[0, 0] = value
+            for scan, coord, atoms, cell, kwargs, expected in (
+                (
+                    compute_min_pair_margin_single,
+                    coords[0],
+                    types[0],
+                    boxes[0],
+                    {},
+                    np.inf,
+                ),
+                (
+                    compute_min_pair_margin_batch,
+                    coords,
+                    types,
+                    boxes,
+                    {},
+                    [np.inf, 4.0],
+                ),
+                (
+                    compute_min_pair_margin_batch,
+                    coords.reshape(-1, 3),
+                    types.ravel(),
+                    boxes,
+                    {"n_node": np.array([2, 2])},
+                    [np.inf, 4.0],
+                ),
+            ):
                 with self.assertRaisesRegex(ValueError, "Non-finite atom coordinates"):
-                    compute_min_pair_margin_batch(coords, None, types, 1.0)
-                types[0, 0] = -1
-                margins = compute_min_pair_margin_batch(coords, None, types, 0.5)
-                self.assertEqual(margins[0], np.inf)
-                np.testing.assert_array_equal(margins[1:], 4.0)
-                types[0, 0] = 0
+                    scan(coord, None, atoms, 0.5, **kwargs)
+                masked = atoms.copy()
+                masked.flat[0] = -1
+                np.testing.assert_array_equal(
+                    scan(coord, None, masked, 0.5, **kwargs), expected
+                )
+                with self.assertRaisesRegex(ValueError, "Non-finite cell"):
+                    scan(coord, cell, masked, 0.5, **kwargs)

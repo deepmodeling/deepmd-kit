@@ -156,7 +156,7 @@ def _test(args: argparse.Namespace) -> None:
         if args.rand_seed is not None:
             sampling_rng.seed(args.rand_seed % (2**32))
         details = (
-            DetailFiles(Path(args.detail_file), (*manifests, *logs))
+            DetailFiles(Path(args.detail_file), tuple(manifests))
             if args.detail_file is not None
             else None
         )
@@ -247,7 +247,9 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--model",
         default="frozen_model",
         help="Checkpoint (.pt), frozen archive (.pte or .pt2), portable model "
-        "(.dp, .yaml or .yml) or unambiguous model prefix. Defaults to %(default)s.",
+        "(.dp, .yaml or .yml) or unambiguous model prefix. Defaults to %(default)s. "
+        "Portable models use NumPy. Testing force labels or periodic virial "
+        "labels requires a PyTorch model with the corresponding outputs.",
     )
     data = data_options(test)
     data.add_argument(
@@ -276,8 +278,9 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--numb-test",
         default=0,
         type=int,
-        help="Maximum frames per system, or per atom count in an LMDB dataset. "
-        "Zero selects all frames (default).",
+        help="Zero selects all frames (default). A positive limit applies per "
+        "system or, in LMDB, per group of frames with the same number of "
+        "atom slots, including padding.",
     )
     test.add_argument(
         "--shuffle-test", action="store_true", help="Shuffle frames before selection."

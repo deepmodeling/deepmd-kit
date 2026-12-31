@@ -128,7 +128,8 @@ def system_option(
         "-s",
         "--system",
         default=".",
-        help="Search this path recursively. Defaults to the current directory.",
+        help="Search recursively from this path (default: current directory). "
+        "To search HDF5, specify the file or group explicitly.",
     )
 
 

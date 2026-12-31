@@ -2,7 +2,6 @@
 """Format-independent configuration of training data groups."""
 
 import logging
-import math
 from collections.abc import (
     Mapping,
     Sequence,
@@ -28,10 +27,18 @@ from deepmd.data.sampling import (
 from deepmd.files.paths import (
     DPPath,
 )
+from deepmd.numeric import (
+    is_finite_number,
+)
 
 type DataConfig = Mapping[str, Any] | list[Mapping[str, Any]]
 type BatchSize = int | str | list[int]
 log = logging.getLogger(__name__)
+
+
+def is_batch_count(size: object) -> bool:
+    """Check a positive frame count or atom budget, excluding booleans."""
+    return isinstance(size, int) and not isinstance(size, bool) and size > 0
 
 
 @dataclass(frozen=True)
@@ -53,7 +60,7 @@ class BatchRule:
             size = int(value) if value.isdecimal() else 0
         else:
             mode, size = "fixed", spec
-        if not isinstance(size, int) or size <= 0:
+        if not is_batch_count(size):
             raise ValueError(f"batch_size requires a positive integer, got {spec!r}")
         return cls(mode, size)
 
@@ -102,10 +109,20 @@ def data_group_configs(config: DataConfig) -> list[Mapping[str, Any]]:
         )
     if any(not isinstance(group, Mapping) for group in groups):
         raise ValueError("Every data group must be a dictionary.")
-    for group in groups:
+    for index, group in enumerate(groups):
+        batch_size = group.get("batch_size", "auto")
+        if not isinstance(batch_size, str):
+            counts = batch_size if isinstance(batch_size, list) else [batch_size]
+            if not counts or not all(map(is_batch_count, counts)):
+                raise ValueError(
+                    f"Data group {index} batch_size requires a positive integer "
+                    f"per system, got {batch_size!r}."
+                )
         threshold = group.get("min_pair_dist", 0.0)
-        if not math.isfinite(float(threshold)):
-            raise ValueError(f"min_pair_dist must be finite, got {threshold!r}.")
+        if not is_finite_number(threshold):
+            raise ValueError(
+                f"Data group {index} min_pair_dist must be finite, got {threshold!r}."
+            )
     group_probabilities([1] * len(groups), [group.get("prob") for group in groups])
     return groups
 

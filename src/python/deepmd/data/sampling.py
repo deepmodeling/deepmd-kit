@@ -7,11 +7,17 @@ import os
 from collections.abc import (
     Sequence,
 )
+from fractions import (
+    Fraction,
+)
 
 import numpy as np
 
 from deepmd import (
     sampling_rng,
+)
+from deepmd.numeric import (
+    is_finite_number,
 )
 
 log = logging.getLogger(__name__)
@@ -35,11 +41,18 @@ def process_sys_probs(
         raise ValueError("Sampling probabilities must be finite.")
     assigned = probabilities >= 0
     assigned_sum = math.fsum(probabilities[assigned])
-    tolerance = max(1e-8, float(np.finfo(probabilities.dtype).eps))
+    precision = float(np.finfo(probabilities.dtype).eps)
+    tolerance = max(1e-8, precision)
     if assigned_sum > 1.0 + tolerance:
         raise ValueError("The sum of assigned probabilities must not exceed 1.")
     result = np.where(assigned, probabilities, 0.0)
     remaining = max(0.0, 1.0 - assigned_sum)
+    # A rounded sum just below one can create a spurious sampled source
+    # whose reciprocal probability dominates the entire epoch. Check the
+    # round-trip decimals only at this boundary, preserving explicit weights.
+    if 0 < remaining <= precision and not assigned.all():
+        if sum(Fraction(str(p)) for p in probabilities[assigned]) >= 1:
+            remaining = 0.0
     if remaining > 0 and (remaining > tolerance or not assigned.all()):
         sizes = np.asarray(nbatch, dtype=np.float64)
         if probabilities.shape != sizes.shape:
@@ -56,18 +69,25 @@ def process_sys_probs(
                 "The remaining probability requires at least one unassigned, "
                 "nonempty dataset."
             )
-    if result.size == 0 or result.sum() <= 0:
+    total = math.fsum(result)
+    if total <= 0:
         raise ValueError("Sampling probabilities must contain a positive entry.")
-    return result / result.sum()
+    # Preserve absolute probabilities that already sum to one at input
+    # precision. Renormalizing them can move an exact draw boundary.
+    return result if abs(total - 1.0) <= precision else result / total
 
 
 def block_probabilities(
-    auto_prob: str, sizes: Sequence[int] | np.ndarray
+    auto_prob: str,
+    sizes: Sequence[int] | np.ndarray,
+    *,
+    system_ids: np.ndarray | None = None,
+    nsystems: int | None = None,
 ) -> tuple[list[tuple[int, int]], np.ndarray]:
     """Distribute block weights over systems in their original index order.
 
-    Array readers count batches. LMDB readers count retained frames and keep
-    zero counts for systems removed by the atom limit. Empty blocks receive
+    Array readers count batches. LMDB readers count retained frames in
+    a compact table indexed by the sorted original system IDs. Empty blocks receive
     no weight. The remaining half-open ranges share unit probability.
     """
     style, *specs = auto_prob.split(";")
@@ -83,29 +103,35 @@ def block_probabilities(
     blocks = []
     weights = []
     empty = []
-    assigned = np.zeros(len(counts), dtype=bool)
+    extent = len(counts) if nsystems is None else nsystems
+    ranges = []
     for spec in specs:
         first, last, value = spec.split(":")
         start, end, weight = int(first), int(last), float(value)
-        if not 0 <= start < end <= len(counts):
+        if not 0 <= start < end <= extent:
             raise ValueError(
-                f"Expected a nonempty system range within [0, {len(counts)}), "
-                f"got {spec!r}."
+                f"Expected a nonempty system range within [0, {extent}), got {spec!r}."
             )
         if not np.isfinite(weight) or weight < 0:
             raise ValueError(
                 f"Expected a finite non-negative block weight, got {spec!r}."
             )
-        if assigned[start:end].any():
-            raise ValueError(
-                f"Overlapping sampling block [{start}, {end}) in {auto_prob!r}."
-            )
-        assigned[start:end] = True
+        ranges.append((start, end))
+        if system_ids is not None:
+            start, end = np.searchsorted(system_ids, [start, end]).tolist()
         if not counts[start:end].any():
             empty.append(spec)
             continue
         blocks.append((start, end))
         weights.append(weight)
+    # Empty and filtered ranges still participate in overlap checks.
+    previous = 0
+    for start, end in sorted(ranges):
+        if start < previous:
+            raise ValueError(
+                f"Overlapping sampling block [{start}, {end}) in {auto_prob!r}."
+            )
+        previous = end
     if empty:
         log.info("Ignoring empty blocks %s when normalizing sampling weights.", empty)
     probabilities = np.zeros(len(counts), dtype=np.float64)
@@ -168,20 +194,22 @@ def group_probabilities(
     """Assign group probabilities, sharing any remainder by group size."""
     if len(sizes) != len(probabilities):
         raise ValueError("Group sizes and probabilities must have the same length.")
-    if any(
-        probability is not None and probability < 0 for probability in probabilities
-    ):
-        raise ValueError("A group's prob must be non-negative or omitted.")
-    resolved = process_sys_probs(
-        np.asarray(
-            [
-                -1.0 if probability is None else probability
-                for probability in probabilities
-            ],
-            dtype=np.float64,
-        ),
-        sizes,
-    )
+    weights = []
+    for index, probability in enumerate(probabilities):
+        if probability is None:
+            weights.append(-1.0)
+            continue
+        if not is_finite_number(probability) or probability < 0:
+            raise ValueError(
+                f"Data group {index} prob must be finite and non-negative "
+                f"or omitted, got {probability!r}."
+            )
+        # Group probabilities are stored as doubles. Preserve the round-trip
+        # decimal of lower-precision inputs before combining them with -1.0.
+        if isinstance(probability, np.floating):
+            probability = float(str(probability))
+        weights.append(probability)
+    resolved = process_sys_probs(weights, sizes)
     if np.any((np.asarray(sizes) == 0) & (resolved > 0)):
         raise ValueError("A data group with positive probability must contain batches.")
     return resolved
@@ -233,7 +261,8 @@ def compute_total_numb_batch(
     Training epochs use the possibly fractional workload per rank. A reader
     pass counts actual local draws, including copies and short batches.
     """
-    weights = np.asarray(sampler_weights, dtype=np.float64)
+    supplied = np.asarray(sampler_weights)
+    weights = supplied.astype(np.float64, copy=False)
     if weights.ndim != 1:
         raise ValueError("Sampler weights must be 1D.")
     if weights.size == 0:
@@ -242,9 +271,18 @@ def compute_total_numb_batch(
         raise ValueError("Sampler weights must be finite.")
     if np.any(weights < 0.0):
         raise ValueError("Sampler weights must be non-negative.")
-    weight_sum = float(np.sum(weights))
+    weight_sum = math.fsum(weights)
     if weight_sum <= 0.0:
         raise ValueError("Sampler weights must sum to a positive value.")
+    # A short decimal probability such as 0.57 can straddle an integer draw
+    # boundary after conversion to float32. Recover the round-trip decimals
+    # only when they form a complete distribution. For rounded fractions
+    # such as float32 thirds, normalization must retain the original ratio.
+    if supplied.dtype.kind == "f" and supplied.dtype.itemsize < weights.dtype.itemsize:
+        decimal = supplied.astype(str).astype(np.float64)
+        decimal_sum = math.fsum(decimal)
+        if abs(decimal_sum - 1.0) <= np.finfo(np.float64).eps:
+            weights, weight_sum = decimal, decimal_sum
     probs = weights / weight_sum
     nbatches = np.asarray(numb_batches, dtype=np.float64)
     if nbatches.ndim != 1:
@@ -263,20 +301,26 @@ def compute_total_numb_batch(
             "Sampler probabilities must contain at least one positive entry."
         )
     work = nbatches[valid]
+    if len(work) == 1:
+        return math.ceil(work[0])
     total = math.fsum(work)
     # For size-proportional sampling every stream takes the same number
     # of draws in expectation. Dividing back by a rounded probability can
     # put that integer just above the boundary for the next draw.
-    if (
-        len(work) > 1
-        and total
-        and np.allclose(
-            probs[valid], work / total, rtol=4 * np.finfo(np.float64).eps, atol=0
-        )
+    if total and np.allclose(
+        probs[valid], work / total, rtol=4 * np.finfo(np.float64).eps, atol=0
     ):
         # Per-rank workloads can each carry a division rounding error.
         nearest = round(total)
         if nearest and abs(total - nearest) <= math.ulp(total):
             return nearest
         return math.ceil(total)
-    return math.ceil(np.max(work / probs[valid]))
+    # Division can round in either direction at an integer boundary.
+    # For example, 57 / 0.57 rounds above 100.
+    shares = probs[valid]
+    draws = np.max(work / shares)
+    candidate = math.floor(draws)
+    if not candidate:
+        return math.ceil(draws)
+    covered = np.all(work / candidate <= shares)
+    return candidate if covered else candidate + 1

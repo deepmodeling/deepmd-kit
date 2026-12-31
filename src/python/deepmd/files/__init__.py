@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """File identity and publication of files and complete datasets."""
 
+import errno
 import os
 import shutil
 import stat
@@ -22,11 +23,60 @@ from typing import (
     BinaryIO,
 )
 
-type FileIdentity = tuple[int, int] | Path
+type FileIdentity = tuple[int, int] | tuple[int, int, str]
+
+
+def case_sensitive(directory: Path) -> bool:
+    """Check name lookup in the target directory without creating a probe file.
+
+    A missing or empty directory inherits the nearest observable parent rule.
+    The probe uses a directory entry, so a mount point's own spelling on its
+    parent volume does not determine the rule inside the mounted filesystem.
+    """
+    directory = directory.absolute()
+    for parent in (directory, *directory.parents):
+        if not parent.is_dir():
+            continue
+        if "PC_CASE_SENSITIVE" in getattr(os, "pathconf_names", {}):
+            try:
+                value = os.pathconf(parent, "PC_CASE_SENSITIVE")
+            except OSError as error:
+                if error.errno not in (errno.EINVAL, errno.ENOTSUP, errno.ENOSYS):
+                    raise
+            else:
+                if value != -1:
+                    return bool(value)
+        try:
+            listing = os.scandir(parent)
+        except PermissionError:
+            continue
+        with listing:
+            for entry in listing:
+                alternate = entry.name.swapcase()
+                if alternate == entry.name:
+                    continue
+                try:
+                    other = (parent / alternate).lstat()
+                except FileNotFoundError:
+                    return True
+                except OSError as error:
+                    if error.errno != errno.ENAMETOOLONG:
+                        raise
+                    continue
+                # Two distinct spellings can also be hard links. A separate
+                # entry would follow the first name with a change of case.
+                return not os.path.samestat(
+                    entry.stat(follow_symlinks=False), other
+                ) or (
+                    other.st_nlink > 1
+                    and not stat.S_ISDIR(other.st_mode)
+                    and any(e.name == alternate for e in listing)
+                )
+    return True
 
 
 def file_identity(path: str | Path) -> FileIdentity:
-    """Identify hard links by inode and future files by their resolved path."""
+    """Identify existing files by inode and future names by their nearest parent."""
     path = Path(path)
     try:
         info = path.stat()
@@ -34,10 +84,19 @@ def file_identity(path: str | Path) -> FileIdentity:
         # Recursive directory creation can make "missing/.." lead to an
         # existing file, including a hard link under a different name.
         resolved = path.resolve()
-        try:
-            info = resolved.stat()
-        except FileNotFoundError:
-            return resolved
+        for parent in (resolved, *resolved.parents):
+            try:
+                info = parent.stat()
+            except FileNotFoundError:
+                continue
+            if parent == resolved:
+                break
+            name = str(resolved.relative_to(parent))
+            if not case_sensitive(parent):
+                name = name.casefold()
+            return info.st_dev, info.st_ino, name
+        else:
+            raise
     return info.st_dev, info.st_ino
 
 

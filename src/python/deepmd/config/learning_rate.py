@@ -8,7 +8,7 @@ from typing import (
     Any,
 )
 
-from deepmd.config.training import (
+from deepmd.numeric import (
     is_finite_number,
 )
 

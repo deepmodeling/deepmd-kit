@@ -30,9 +30,6 @@ from typing import (
 
 import numpy as np
 
-from deepmd.config.training import (
-    is_finite_number,
-)
 from deepmd.data.fields import (
     SampledFrameTransform,
 )
@@ -42,6 +39,9 @@ from deepmd.dpmodel.descriptor.unimol import (
 )
 from deepmd.dpmodel.nn.seed import (
     stream_entropy,
+)
+from deepmd.numeric import (
+    is_finite_number,
 )
 
 __all__ = ["UniMolFrameTransform", "center_coordinates", "mask_points"]

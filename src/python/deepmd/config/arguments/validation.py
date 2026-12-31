@@ -12,7 +12,6 @@ from dargs import (
 from deepmd.config.training import (
     DEFAULT_FULL_VAL_START,
     full_validation_modes,
-    is_finite_number,
     validate_full_validation_task,
 )
 from deepmd.metrics.errors import (
@@ -20,6 +19,9 @@ from deepmd.metrics.errors import (
     FULL_VALIDATION_PROFILES,
     SPIN_FULL_VALIDATION_PROFILE,
     normalize_full_validation_metric,
+)
+from deepmd.numeric import (
+    is_finite_number,
 )
 
 

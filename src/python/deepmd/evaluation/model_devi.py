@@ -6,6 +6,9 @@ from __future__ import (
 )
 
 import math
+from itertools import (
+    chain,
+)
 from pathlib import (
     Path,
 )
@@ -20,11 +23,13 @@ import numpy as np
 from deepmd.data.array.reader import (
     DeepmdData,
 )
+from deepmd.data.fields import (
+    ENERGY_LABELS,
+)
 from deepmd.evaluation.dataset import (
     staged_results,
 )
 from deepmd.evaluation.inputs import (
-    ENERGY_LABELS,
     evaluate_batch,
     evaluation_batches,
     model_conditions,
@@ -33,9 +38,13 @@ from deepmd.files import (
     append_file,
     check_output_paths,
 )
+from deepmd.loggers import (
+    log_destinations,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Iterable,
         Mapping,
         Sequence,
     )
@@ -106,7 +115,16 @@ def calc_model_devi_f(
         fs = fs[:, mask]
         if real_f is not None:
             real_f = real_f[mask]
-    components, center = _component_deviation(fs, real_f)
+    return _force_statistics(*_component_deviation(fs, real_f), relative, atomic, mask)
+
+
+def _force_statistics(
+    components: np.ndarray,
+    center: np.ndarray,
+    relative: float | None,
+    atomic: bool,
+    mask: np.ndarray | None,
+) -> tuple[np.ndarray, ...]:
     deviation = np.linalg.norm(components, axis=-1)
     if relative is not None:
         deviation /= _relative_norm(center, relative, "relative (eV/Å)")
@@ -149,7 +167,12 @@ def calc_model_devi_v(
     deviations, divide by each frame's reference norm plus the finite positive
     level ``relative`` in eV per atom.
     """
-    vs_devi, center = _component_deviation(vs, real_v)
+    return _virial_statistics(*_component_deviation(vs, real_v), relative)
+
+
+def _virial_statistics(
+    vs_devi: np.ndarray, center: np.ndarray, relative: float | None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if relative is not None:
         # All nine components share the norm of their own frame.
         vs_devi /= _relative_norm(center, relative, "relative_v (eV/atom)")[:, None]
@@ -163,6 +186,7 @@ def write_model_devi_out(
     devi: np.ndarray, fname: str, header: str | None = "", atomic: bool = False
 ) -> np.ndarray:
     """Append frame statistics, omitting the heading for continuation chunks."""
+    check_output_paths([fname], log_destinations())
     with append_file(Path(fname)) as stream:
         _write_rows(stream, devi, header, atomic)
     return devi
@@ -322,9 +346,8 @@ def calc_model_devi(
     """
     _ensemble_inputs(models, frequency)
     if fname:
-        check_output_paths(
-            [fname], (m.session.source_file for m in models if m.session.source_file)
-        )
+        sources = (m.session.source_file for m in models if m.session.source_file)
+        check_output_paths([fname], chain(sources, log_destinations()))
     devi = _deviations(
         coord,
         box,
@@ -366,15 +389,17 @@ def _deviations(
         for key in ("energy", "force", "virial")
         if real_data is None or key in real_data
     )
+    predictions = (
+        model.predict(coord, box, atype, output=fields, **conditions)
+        for model in models
+    )
     if fields:
-        predictions = [
-            model.predict(coord, box, atype, output=fields, **conditions)
-            for model in models
-        ]
-        nframes = len(predictions[0][fields[0]])
+        first = next(predictions)
+        nframes = len(first[fields[0]])
+        ensemble = chain((first,), predictions)
+        del first
     else:
         # No label requests a prediction. Keep a row for each trajectory frame.
-        predictions = []
         nframes = (
             len(np.asarray(coord).reshape(-1, natoms, 3)) if natoms else len(coord)
         )
@@ -383,6 +408,8 @@ def _deviations(
     valid = slice(None) if counts.all() else counts[:, 0] > 0
     devi = np.full((nframes, 8 + (natoms if atomic else 0)), np.nan, dtype=np.float64)
     devi[:, 0] = np.arange(nframes, dtype=np.int64) * frequency
+    if not fields:
+        return devi
     # A missing key has no measurement. A present key with value None
     # requests deviation from the ensemble mean.
     reference = {
@@ -391,31 +418,67 @@ def _deviations(
         else _reference(key, real_data[key], nframes, natoms)[valid]
         for key in fields
     }
-    if "virial" in reference:
-        virials = np.stack(
-            [pred["virial"][valid] for pred in predictions], dtype=np.float64
-        )
-        virials /= counts[valid]
+    atom_mask = mask[valid] if np.any(counts != natoms) else None
+    if atom_mask is not None and reference.get("force") is not None:
+        reference["force"] = reference["force"][atom_mask]
+    spread = _ensemble_deviations(ensemble, reference, valid, counts[valid], atom_mask)
+    if "virial" in spread:
         devi[valid, 1:4] = np.column_stack(
-            calc_model_devi_v(virials, reference["virial"], relative_v)
+            _virial_statistics(*spread["virial"], relative_v)
         )
-    if "force" in reference and natoms > 0:
-        forces = np.stack([pred["force"][valid] for pred in predictions])
-        atom_mask = mask[valid] if np.any(counts != natoms) else None
-        stats = calc_model_devi_f(
-            forces, reference["force"], relative, atomic=atomic, mask=atom_mask
-        )
+    if "force" in spread and natoms > 0:
+        stats = _force_statistics(*spread["force"], relative, atomic, atom_mask)
         devi[valid, 4:7] = np.column_stack(stats[:3])
         if atomic:
             devi[:, 8:] = 0
             devi[valid, 8:] = stats[3]
-    if "energy" in reference:
-        energies = np.stack(
-            [pred["energy"][valid] for pred in predictions], dtype=np.float64
-        )
-        energies /= counts[valid]
-        devi[valid, 7] = calc_model_devi_e(energies, reference["energy"])
+    if "energy" in spread:
+        devi[valid, 7] = spread["energy"][0].squeeze(-1)
     return devi
+
+
+def _ensemble_deviations(
+    predictions: Iterable[dict[str, np.ndarray]],
+    reference: Mapping[str, np.ndarray | None],
+    valid: slice | np.ndarray,
+    counts: np.ndarray,
+    mask: np.ndarray | None,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Accumulate componentwise RMS and centers without retaining the ensemble."""
+    centers: dict[str, np.ndarray] = {}
+    squared: dict[str, np.ndarray] = {}
+    for count, prediction in enumerate(predictions, 1):
+        for name, target in reference.items():
+            values = prediction[name][valid]
+            if name != "force":
+                values = np.divide(values, counts, dtype=np.float64)
+            elif mask is not None:
+                values = values[mask]
+            if count == 1:
+                centers[name] = (
+                    np.array(values, dtype=np.float64)
+                    if target is None
+                    else np.asarray(target, dtype=np.float64)
+                )
+                squared[name] = np.zeros(values.shape, dtype=np.float64)
+            center = centers[name]
+            if values.shape != center.shape:
+                raise ValueError(
+                    f"Expected {name} with shape {center.shape}, got {values.shape}."
+                )
+            delta = np.subtract(values, center, dtype=np.float64)
+            if target is None:
+                # Welford's increment is (n - 1) / n times the squared
+                # difference from the previous mean.
+                center += delta / count
+                np.square(delta, out=delta)
+                delta *= (count - 1) / count
+            else:
+                np.square(delta, out=delta)
+            squared[name] += delta
+    return {
+        name: (np.sqrt(total / count), centers[name]) for name, total in squared.items()
+    }
 
 
 def _references(data: dict[str, Any]) -> dict[str, np.ndarray]:

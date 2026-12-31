@@ -48,6 +48,7 @@ from deepmd.dpmodel.stats import (
 from deepmd.dpmodel.stats.cache import (
     load_required_items,
     save_items,
+    valid_moments,
 )
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
@@ -296,6 +297,25 @@ class EnvMatStat:
             f"{component}_{type_i}" for type_i in centers for component in components
         ]
 
+    def _load_moments(self, path: DPPath) -> dict[str, StatItem] | None:
+        """Reject a malformed observation before constructing any defaulted fields."""
+        items = load_required_items(path, self._keys())
+        if items is None:
+            return None
+        moments = {}
+        for key, row in items.items():
+            if valid_moments(row, ()):
+                moments[key] = StatItem(*row)
+            elif path.mode == "r":
+                raise ValueError(
+                    f"Invalid environment statistics {path / key}: expected finite "
+                    "count, sum and squared sum with nonnegative count and squared "
+                    "sum and an all-zero row for an absent type."
+                )
+            else:
+                return None
+        return moments
+
     def load_or_compute_stats(
         self,
         data: Callable[[], list[dict]] | list[dict],
@@ -319,13 +339,15 @@ class EnvMatStat:
         FileNotFoundError
             If a read-only cache is missing its statistics group or any
             required dataset.
+        ValueError
+            If a read-only cache contains malformed moments.
         """
         if self.stats:
             raise ValueError("The statistics have already been computed.")
         center_type = None
-        items = load_required_items(path, self._keys())
-        if items is not None:
-            self.stats = {key: StatItem(*values) for key, values in items.items()}
+        moments = self._load_moments(path) if path is not None else None
+        if moments is not None:
+            self.stats = moments
             log.info("Loaded environment statistics from %s.", path)
             # Only query centers require observations for every component.
             center_type = data.query_type if isinstance(data, StatSampler) else None
