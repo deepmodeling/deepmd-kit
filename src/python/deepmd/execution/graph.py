@@ -267,16 +267,9 @@ class GraphInputs(NamedTuple):
         graph = self.graph
         if n_global is None:
             n_global = graph.n_global
+        second = probes is not None or hessian_layout is not None
         route = None
-        if (
-            model.training
-            and graph.selection is None
-            and graph.coord is None
-            and n_global is None
-            and comm_dict is None
-            and probes is None
-            and hessian_layout is None
-        ):
+        if model.training and n_global is None and comm_dict is None:
             if training_call is not None:
                 route = training_call.engine
             else:
@@ -286,13 +279,25 @@ class GraphInputs(NamedTuple):
                     request=request,
                     compute_virial=compute_virial,
                     do_atomic_virial=do_atomic_virial,
+                    second_derivatives=second,
                 )
-        if route is not None and route.accepts(
-            model, self, topologies, request, do_atomic_virial, compute_virial
+        if (
+            route is not None
+            and route.task.model is model
+            and route.task.device == graph.edge_vec.device
+            and route.task.keys == request
+            and route.task.compute_virial == compute_virial
+            and route.task.do_atomic_virial == do_atomic_virial
+            and route.task.fields.second == second
+            and route.accepts(
+                self, topologies, probes=probes, hessian_layout=hessian_layout
+            )
         ):
             result = route.evaluate(
                 self,
                 topologies,
+                probes=probes,
+                hessian_layout=hessian_layout,
                 compiler=executor.region(route.scope) if executor is not None else None,
             )
         elif (
