@@ -7,6 +7,9 @@ import torch
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
+from deepmd.execution.bindings.records import (
+    serialize_model,
+)
 from deepmd.execution.graph import (
     GraphInputs,
 )
@@ -64,10 +67,7 @@ def test_graph_export_aparam_flat_node_axis() -> None:
     """
     model = dpa1_graph_model(torch.device("cpu"), numb_aparam=2).eval()
 
-    lower = trace_model(
-        {"model": model.serialize()},
-        lower_kind="graph",
-    )
+    lower = trace_model(serialize_model(model, None), lower_kind="graph")
     loaded = lower.program.module()
     model.to(env.DEVICE)
 

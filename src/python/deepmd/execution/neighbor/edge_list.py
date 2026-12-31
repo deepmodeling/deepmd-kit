@@ -20,7 +20,6 @@ from deepmd.dpmodel.neighbor.graph.builder import (
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
     rank_candidate_rows,
-    requires_candidate_ranking,
 )
 
 if TYPE_CHECKING:
@@ -84,12 +83,6 @@ def image_offsets(
 
 
 @torch.no_grad()
-def _image_distances(edges: ImageEdges) -> torch.Tensor:
-    return torch.linalg.vector_norm(
-        edges.images - edges.centers.index_select(0, edges.dst), dim=-1
-    )
-
-
 def rank_image_rows(
     edges: ImageEdges,
     shifts: torch.Tensor | None,
@@ -101,7 +94,9 @@ def rank_image_rows(
     width: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return original candidate indices and their slots after distance ranking."""
-    distance = _image_distances(edges)
+    distance = torch.linalg.vector_norm(
+        edges.images - edges.centers.index_select(0, edges.dst), dim=-1
+    )
     owners = edges.src
     group = None
     if not destination_sorted:
@@ -121,45 +116,27 @@ def select_image_edges(
     shifts: torch.Tensor | None,
     counts: torch.Tensor,
     rcut: float,
-    sel: list[int],
+    limit: int,
     *,
     destination_sorted: bool,
-    mixed_types: bool,
-    require_order: bool,
     width: int | None = None,
 ) -> ImageEdges:
     """Select bounded images, preserving the derivative of each chosen position.
 
-    A matrix search supplies its width. For a variable-length search the
-    largest count is read once for both quota selection and row ranking.
+    Slot-specific normalization makes the distance order observable even
+    when every candidate fits in the row.
     """
     if not edges.dst.numel():
         return edges
-    if width is None:
-        width = int(counts.max())
-    if requires_candidate_ranking(
-        width, sel, mixed_types=mixed_types, require_order=require_order
-    ):
-        ids, _ = rank_image_rows(
-            edges,
-            shifts,
-            counts,
-            rcut,
-            sum(sel),
-            destination_sorted=destination_sorted,
-            width=width,
-        )
-    else:
-        # A nonbinding quota needs only the cutoff and stable center grouping.
-        keep = _image_distances(edges) <= rcut
-        if bool(keep.all()):
-            if destination_sorted:
-                return edges
-            ids = torch.argsort(edges.dst, stable=True)
-        else:
-            ids = torch.nonzero(keep).flatten()
-            if not destination_sorted:
-                ids = ids[torch.argsort(edges.dst[ids], stable=True)]
+    ids, _ = rank_image_rows(
+        edges,
+        shifts,
+        counts,
+        rcut,
+        limit,
+        destination_sorted=destination_sorted,
+        width=width,
+    )
     return ImageEdges(
         edges.centers,
         edges.dst.index_select(0, ids),

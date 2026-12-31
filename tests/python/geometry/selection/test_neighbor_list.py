@@ -532,6 +532,8 @@ def test_canonical_tie_break_by_shift_shell_and_owner(backend: str) -> None:
 
     cases = [
         (unwrapped, atype, box, 2.5, [1, 1], False, False),
+        # With room for every image, rank still selects the statistics slot.
+        (unwrapped, atype, box, 2.5, [12], True, False),
         (skew_coord, skew_type, skew, 2.25, [3], True, False),
         (thin_coord, thin_type, thin, 5.1, [31], True, True),
         (

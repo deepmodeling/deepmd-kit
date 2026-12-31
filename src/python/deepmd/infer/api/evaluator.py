@@ -72,10 +72,10 @@ class DeepEval(ModelInfo):
         counts as one atom. A positive ``DP_INFER_BATCH_SIZE`` overrides the
         initial budget. Pass a compatible AutoBatchSize to reuse its budget.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        Pass an ASE neighbor-list instance for a model that supports external
-        bounded searches. Evaluation updates the instance's cached neighbors
-        and may adjust its cutoffs and pair options. Use a dedicated instance.
-        Live NumPy models and grid models build their own lists.
+        Pass a dedicated ASE neighbor-list instance for a bounded local term.
+        Evaluation updates its cached neighbors and may adjust its cutoffs and
+        pair options. Complete molecules without local terms, live NumPy models
+        and grid models do not accept external lists.
     nlist_backend : str, default: "auto"
         For bounded PyTorch searches, choose ``"auto"``, ``"native"``, ``"vesin"``
         or ``"nv"``. The default selects a search for the device. Grid and

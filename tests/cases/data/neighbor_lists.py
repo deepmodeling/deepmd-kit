@@ -16,7 +16,7 @@ def _permuted_frames(
 
 
 class TestCaseSingleFrameWithNlist:
-    def setUp(self) -> None:
+    def setUp(self, permutation: tuple[int, ...] = (2, 0, 1, 3)) -> None:
         self.nloc = 3
         self.nall = 4
         self.nf, self.nt = 2, 2
@@ -38,7 +38,7 @@ class TestCaseSingleFrameWithNlist:
         )
         self.rcut = 2.2
         self.rcut_smth = 0.4
-        self.perm = np.array([2, 0, 1, 3], dtype=np.int32)
+        self.perm = np.array(permutation, dtype=np.int32)
         self.coord_ext, self.atype_ext, self.nlist = _permuted_frames(
             coord, atype, nlist, self.perm
         )

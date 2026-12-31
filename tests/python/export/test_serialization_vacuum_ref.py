@@ -15,9 +15,6 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.bindings.models import (
     BaseModel,
 )
-from deepmd.execution.bindings.records import (
-    restore_neighborhood,
-)
 from deepmd.execution.kernels.dispatch import (
     backend_device_type,
     kernel_setting,
@@ -258,7 +255,7 @@ def test_reference_descriptor_preserves_selected_slots(
     am = model.atomic_model
     descriptor = am.descriptor
     with torch.no_grad():
-        restore_neighborhood(model, True)
+        model.restore_neighborhood(True)
         zero_mean = am.vacuum_descriptor()
         descriptor.se_atten.mean.fill_(0.3)
         expected = am.vacuum_descriptor()

@@ -69,9 +69,9 @@ class ReferenceSession(ModelEvaluator):
         Host atom budget as in :class:`deepmd.infer.DeepEval`. The reference
         evaluator does not automatically grow the budget after a successful batch.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        Supply an ASE neighbor-list instance only when loading a portable
-        file that supports bounded neighborhoods. Live NumPy models build
-        their own lists.
+        Supply an ASE neighbor-list instance only for a portable model with
+        a bounded local term. Grid queries and live NumPy models do not
+        accept external lists.
     """
 
     def __init__(
@@ -85,9 +85,7 @@ class ReferenceSession(ModelEvaluator):
         resolve_checkpoint_head(None, head)
         if isinstance(model_file, str):
             self.model_path = model_file
-            model = deserialize_model(
-                load_dp_model(model_file), external_neighbors=neighbor_list is not None
-            )
+            model = deserialize_model(load_dp_model(model_file))
         else:
             if neighbor_list is not None:
                 raise ValueError("A live NumPy model builds its own neighbor list.")
@@ -97,7 +95,7 @@ class ReferenceSession(ModelEvaluator):
         self.neighbor_list = neighbor_list
         self.output_def = model.model_output_def()
         self.metadata = model_constants(model)
-        self._bind_interface(self.get_model_def_script())
+        self._bind_interface(self.get_model_def_script(), neighbor_list)
         self.auto_batch_size = AutoBatchSize.from_option(auto_batch_size)
 
     def close(self) -> None:

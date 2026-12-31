@@ -22,6 +22,9 @@ from deepmd.dpmodel.neighbor.graph.selection import (
 from deepmd.execution.bindings.factory import (
     get_model,
 )
+from deepmd.execution.bindings.records import (
+    serialize_model,
+)
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
@@ -258,7 +261,7 @@ def test_graph_with_comm_n_local_is_separate_device_input() -> None:
     config["fitting_net"]["numb_aparam"] = 1
     model = get_model(config).eval()
     lower = trace_model(
-        {"model": model.serialize()},
+        serialize_model(model, config),
         with_comm=True,
         do_atomic_virial=True,
         lower_kind="graph",

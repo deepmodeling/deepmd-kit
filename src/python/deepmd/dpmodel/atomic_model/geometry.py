@@ -16,6 +16,7 @@ from deepmd.dpmodel.array_api import (
     Array,
 )
 from deepmd.dpmodel.neighbor.graph import (
+    PME_MESH,
     KGrid,
     MeshGrid,
     NeighborGraph,
@@ -33,6 +34,9 @@ from deepmd.dpmodel.neighbor.graph.frames import (
 )
 from deepmd.dpmodel.neighbor.graph.graph import (
     owned_node_indices,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    needs_ranked_view,
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
@@ -139,6 +143,25 @@ def grid_input_coordinates(
     return coord, box, xp.astype(grid, coord.dtype, copy=False)
 
 
+def topology_cell(
+    atomic: "BaseAtomicModel", box: Array | None, local_box: Array | None
+) -> Array | None:
+    """Keep the physical lattice for mesh selection across a local geometry cast."""
+    if box is not local_box and PME_MESH in atomic.required_topologies():
+        return box
+    return local_box
+
+
+def check_external_neighbors(atomic: "BaseAtomicModel") -> None:
+    """Require a local term that can use externally selected neighbor rows."""
+    atomic.check_bounded_neighbors()
+    if not needs_ranked_view(atomic):
+        raise ValueError(
+            "This model uses complete molecules without local neighbors. "
+            "Omit neighbor_list."
+        )
+
+
 def build_ranked_graph(
     atomic: "BaseAtomicModel",
     coord: Array,
@@ -237,9 +260,10 @@ def build_batch_graph(
     """
     xp = array_api_compat.array_namespace(atype)
     flat = xp.reshape(atype, (-1,))
+    if neighbor_list is not None:
+        check_external_neighbors(atomic)
     if not bounded_neighbors or atomic.requires_full_neighbor_list():
         if neighbor_list is not None:
-            atomic.check_bounded_neighbors()
             raise ValueError(
                 "neighbor_list cannot be combined with a full neighbor graph."
             )

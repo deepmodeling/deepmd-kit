@@ -41,6 +41,8 @@ if TYPE_CHECKING:
         Iterable,
     )
 
+    import ase.neighborlist
+
     from deepmd.dpmodel.output_def import (
         ModelOutputDef,
     )
@@ -166,8 +168,29 @@ class ModelEvaluator(ModelInfo, ABC):
 
     head: str | None
 
-    def _bind_interface(self, params: dict[str, Any], *, hessian: bool = False) -> None:
-        """Prepare the selected head's public fields and common frame requests."""
+    def _bind_interface(
+        self,
+        params: dict[str, Any],
+        neighbor_list: ase.neighborlist.NewPrimitiveNeighborList | None,
+        *,
+        hessian: bool = False,
+    ) -> None:
+        """Validate the head's neighbor input and prepare its public readouts."""
+        if neighbor_list is not None:
+            if not self.metadata["bounded_neighbors"]:
+                raise ValueError(
+                    "neighbor_list cannot be used with a full neighborhood. "
+                    "Omit neighbor_list to retain all neighbors within the cutoff."
+                )
+            if self.metadata["has_grid"]:
+                raise ValueError(
+                    "Grid queries do not accept an external neighbor_list."
+                )
+            if "graph_selection_limit" not in self.metadata:
+                raise ValueError(
+                    "This model uses complete molecules without local neighbors. "
+                    "Omit neighbor_list."
+                )
         task = params.get("task")
         self.head = task if isinstance(task, str) and task else None
         self.graph_outputs = self.output_def.translated(

@@ -63,6 +63,10 @@ def model_constants(model: Any) -> dict[str, Any]:
     from deepmd.dpmodel.model.base_model import (
         get_property_var_name,
         model_output_kind,
+        model_uses_bounded_neighbors,
+    )
+    from deepmd.dpmodel.neighbor.graph.selection import (
+        needs_ranked_view,
     )
 
     def values(default: Any) -> list[float] | None:
@@ -77,6 +81,7 @@ def model_constants(model: Any) -> dict[str, Any]:
         "rcut": model.get_rcut(),
         "sel": list(model.get_sel()),
         "sel_type": [int(t) for t in model.get_sel_type()],
+        "bounded_neighbors": model_uses_bounded_neighbors(model),
         "mixed_types": model.mixed_types(),
         "dim_fparam": model.get_dim_fparam(),
         "dim_aparam": model.get_dim_aparam(),
@@ -93,6 +98,9 @@ def model_constants(model: Any) -> dict[str, Any]:
     }
     if metadata["is_spin"]:
         metadata["use_spin"] = [bool(value) for value in model.spin.use_spin]
+    # Complete molecules need no local rows unless a second term consumes them.
+    if metadata["bounded_neighbors"] and needs_ranked_view(model.atomic_model):
+        metadata["graph_selection_limit"] = int(model.atomic_model.get_nsel())
     return metadata
 
 
@@ -189,31 +197,15 @@ def read_saved_min_nbor_dist(model: Any | None, model_dict: dict) -> float | Non
     return None
 
 
-def deserialize_model(record: dict, *, external_neighbors: bool = False) -> "BaseModel":
-    """Restore an Array API model with the neighborhood recorded for prediction.
-
-    An unbound record keeps the model's default. External neighbor lists
-    require the bounded interface and cannot replace a saved full graph.
-    """
+def deserialize_model(record: dict) -> "BaseModel":
+    """Restore an Array API model with the neighborhood recorded for prediction."""
     from deepmd.dpmodel.model.base_model import (
         BaseModel,
     )
 
     bounded = bounded_neighbors(record)
     model = BaseModel.deserialize(execution_model(record))
-    if bounded is False:
-        if external_neighbors:
-            raise ValueError(
-                "A model saved with a full cutoff graph cannot be combined "
-                "with an external neighbor_list."
-            )
-        if not model.can_use_full_neighbors():
-            raise ValueError(
-                f"{type(model).__name__} cannot evaluate the recorded full neighborhood."
-            )
-        model.full_graph_head = True
-    elif bounded or external_neighbors:
-        model.atomic_model.check_bounded_neighbors()
+    model.restore_neighborhood(bounded)
     model.model_def_script = json.dumps(record.get("model_def_script") or {})
     minimum = read_saved_min_nbor_dist(model, record)
     if minimum is not None:

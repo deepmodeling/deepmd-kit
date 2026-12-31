@@ -8,10 +8,9 @@ in ``nvalchemiops``.
 
 Toolkit-Ops returns a dense ``[total_atoms, max_neighbors]`` neighbor matrix over
 the flattened batch of real atoms. Candidates follow the canonical bounded image
-order (distance, lattice shell, lexicographic shift, owner) whenever row order
-or a neighbor quota can bind. The search runs on detached coordinates, while
-image positions are rebuilt from the wrapped differentiable coordinates and
-cells so force and virial gradients propagate unchanged.
+order (distance, lattice shell, lexicographic shift, owner). The search uses
+detached coordinates. Reconstructing images from differentiable positions
+and cells preserves force and virial gradients.
 """
 
 from __future__ import (
@@ -89,24 +88,19 @@ class NvNeighborList(NeighborList):
         atype: torch.Tensor,
         box: torch.Tensor | None,
         rcut: float,
-        sel: list[int],
-        *,
-        mixed_types: bool = True,
-        require_order: bool = True,
+        limit: int,
     ) -> ImageEdges:
         """Select real Toolkit-Ops images in canonical distance-shift-owner order."""
         centers, cell, dst, src, shift, counts, width = _nv_candidates(
-            coords, atype, box, rcut, sum(sel)
+            coords, atype, box, rcut, limit
         )
         return select_image_edges(
             _nv_images(centers, cell, dst, src, shift),
             shift,
             counts,
             rcut,
-            sel,
+            limit,
             destination_sorted=True,
-            mixed_types=mixed_types,
-            require_order=require_order,
             width=width,
         )
 

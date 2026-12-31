@@ -137,13 +137,9 @@ class VesinNeighborList(NeighborList):
         atype: torch.Tensor,
         box: torch.Tensor | None,
         rcut: float,
-        sel: list[int],
-        *,
-        mixed_types: bool = True,
-        require_order: bool = True,
+        limit: int,
     ) -> ImageEdges:
         """Select real Vesin images in canonical distance-shift-owner order."""
-        limit = sum(sel)
         nf, nloc = atype.shape
         coords = coords.reshape(nf, nloc, 3)
         if box is not None:
@@ -169,10 +165,8 @@ class VesinNeighborList(NeighborList):
                 shifts,
                 torch.bincount(dst, minlength=nloc),
                 rcut,
-                sel,
+                limit,
                 destination_sorted=self._search.sorted,
-                mixed_types=mixed_types,
-                require_order=require_order,
             )
             offset = frame * nloc
             frames.append((edges.dst + offset, edges.src + offset, edges.images))

@@ -12,9 +12,6 @@ import torch
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.bindings.records import (
-    restore_neighborhood,
-)
 from deepmd.execution.programs.archive import (
     load_pte,
 )
@@ -120,7 +117,7 @@ class TestExportPipeline:
             lower_kind="nlist",
             do_atomic_virial=True,
         )
-        restore_neighborhood(model, True)
+        model.restore_neighborhood(True)
         program, records = load_pte(path)
         loaded = program.module()
 

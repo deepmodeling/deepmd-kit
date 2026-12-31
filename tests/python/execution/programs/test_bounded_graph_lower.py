@@ -76,8 +76,8 @@ def _se_system(
     # A mixed cap of two leaves the other species absent even after exclusions.
     # Site 3 loses its first neighbor but retains the second in its original
     # slot for SE-T-Tebd.
-    # Site 0 is isolated in the first frame and padding in the second, while
-    # vacant slots in SE-T-Tebd use the dedicated padding embedding.
+    # Site 0 is isolated in the first frame and padding in the second.
+    # SE-T-Tebd vacancies therefore read distinct types in the two frames.
     coord = torch.tensor(
         [[5, 0, 0], [0, 0, 0], [0.9, 0.1, 0.2], [0, 1.2, 0.3], [-1.3, 1.2, 0.3]],
         dtype=torch.float64,

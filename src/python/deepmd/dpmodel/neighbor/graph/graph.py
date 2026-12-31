@@ -53,11 +53,7 @@ class NeighborSelection:
     sources: Array | None = None
     """Image positions for children evaluating geometry at different precisions."""
     vacant_type: int = -1
-    """Embedding type of vacant mixed slots.
-
-    Ordinary neighborhoods use the padding ID -1. Query neighborhoods
-    assign the reserved query type to vacancies in all rows.
-    """
+    """Reserved query type for vacant slots, or -1 for the descriptor's default."""
 
 
 @dataclass

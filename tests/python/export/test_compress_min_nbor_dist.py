@@ -24,7 +24,6 @@ from deepmd.execution.bindings.factory import (
     get_model,
 )
 from deepmd.execution.bindings.records import (
-    restore_neighborhood,
     serialize_model,
 )
 from deepmd.export import compress as compress_mod
@@ -71,7 +70,7 @@ def _run_compression(
     # The bounded DPA1 program omits atomic virials. The full DPA4C
     # program includes them. Compression preserves both output contracts.
     if needs:
-        restore_neighborhood(model, True)
+        model.restore_neighborhood(True)
     record = serialize_model(model, None)
     record["do_atomic_virial"] = not record["bounded_neighbors"]
     if saved is not None:

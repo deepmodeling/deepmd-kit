@@ -176,6 +176,7 @@ class TestLinearEnergyModelTorch(TorchModelTest, AutodiffTest, unittest.TestCase
     @classmethod
     def build_model(cls) -> LinearEnergyModel:
         cls.aprec_dict["test_smooth"] = 1e-5
+        cls.expected_sel_type = []
         ds, ft = cls.make_components(cls.expected_type_map, cls.expected_sel)
         model = DPAtomicModel(ds, ft, type_map=cls.expected_type_map)
         return LinearEnergyModel(

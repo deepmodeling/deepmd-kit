@@ -25,6 +25,10 @@ from deepmd.dpmodel.atomic_model.geometry import (
     grid_input_coordinates,
     prepare_graph_fields,
     restore_model_output,
+    topology_cell,
+)
+from deepmd.dpmodel.atomic_model.linear_atomic_model import (
+    learned_atomic_models,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
@@ -63,6 +67,9 @@ from deepmd.dpmodel.sharing import (
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.update_sel import (
         UpdateSel,
+    )
+    from deepmd.dpmodel.stats.samples import (
+        StatSampler,
     )
 
 
@@ -116,6 +123,36 @@ class DPModelBase:
     def can_use_full_neighbors(self) -> bool:
         """Check both the physical sites and the shared atomic neighborhood."""
         return self.allows_full_neighbors and self.atomic_model.can_use_full_neighbors()
+
+    def restore_neighborhood(self, bounded: bool | None) -> None:
+        """Bind the neighborhood of a portable record before evaluating its weights.
+
+        An unmarked record uses the saved selection limits unless a term
+        requires the full cutoff. Construction defaults for live models do
+        not determine the meaning of a saved record.
+        """
+        if self.atomic_model.requires_full_neighbor_list():
+            if bounded:
+                raise ValueError(
+                    f"{type(self).__name__} requires all neighbors within the cutoff."
+                )
+            return
+        if bounded is None:
+            bounded = True
+        # A composition can already have the recorded neighborhood through
+        # independent child choices. Preserve those choices when they agree.
+        if bounded == model_uses_bounded_neighbors(self):
+            return
+        if bounded:
+            for term in learned_atomic_models(self.atomic_model):
+                term.descriptor.disable_graph_lower()
+        elif self.can_use_full_neighbors():
+            self.full_graph_head = True
+        if bounded != model_uses_bounded_neighbors(self):
+            neighborhood = "bounded" if bounded else "full"
+            raise ValueError(
+                f"{type(self).__name__} cannot evaluate the recorded {neighborhood} neighborhood."
+            )
 
     def get_numb_dos(self) -> int:
         """Return the spectral width, or zero for a non-DOS model."""
@@ -176,8 +213,7 @@ class DPModelBase:
     ) -> dict[str, Array]:
         """Evaluate local atoms using the model's neighborhood contract.
 
-        A backend may accept a custom neighbor builder for models with a
-        bounded neighborhood.
+        A custom neighbor builder requires a bounded local term.
         """
         result = self.call_common(
             coord,
@@ -229,17 +265,19 @@ class DPModelBase:
             raise ValueError("The model has no learned descriptor.")
         return descriptor
 
-    def compute_fitting_input_stats(
-        self, sampled_func: Callable[[], list[dict]]
-    ) -> None:
-        """Recompute the input statistics of the fitting network from a sample.
+    def fitting_stat_sampler(
+        self, sampled_func: Callable[[], list[dict]] | list[dict]
+    ) -> "StatSampler":
+        """Prepare the model's site parameters for fresh or recalibrated readouts."""
+        return self.atomic_model.prepare_stat_sampler(sampled_func)
 
-        Parameters
-        ----------
-        sampled_func
-            The lazy sampled function to get data frames from different data systems.
-        """
-        self.atomic_model.compute_fitting_input_stats(sampled_func)
+    def compute_fitting_input_stats(
+        self, sampled_func: Callable[[], list[dict]] | list[dict]
+    ) -> None:
+        """Recompute the input statistics of all learned readouts."""
+        self.atomic_model.compute_fitting_input_stats(
+            self.fitting_stat_sampler(sampled_func)
+        )
 
 
 class ArrayModel(AtomicModelBinding, NativeOP, BaseModel):
@@ -405,7 +443,7 @@ class DPModel(DPModelBase, ArrayModel):
                 raise ValueError("Grid queries cannot use spin.")
             coord, box, grid = grid_input_coordinates(coord, box, grid, aparam)
             coord, atype = prepare_grid(coord, atype, grid, self.get_ntypes() - 1)
-        coord, box, fparam, aparam, charge_spin, spin, input_prec = (
+        coord, local_box, fparam, aparam, charge_spin, spin, input_prec = (
             self._input_type_cast(coord, box, fparam, aparam, charge_spin, spin)
         )
         atomic = self.atomic_model
@@ -416,7 +454,7 @@ class DPModel(DPModelBase, ArrayModel):
             atomic,
             coord,
             atype,
-            box,
+            local_box,
             bounded_neighbors=bounded,
             method=neighbor_graph_method,
             neighbor_list=neighbor_list,
@@ -428,7 +466,7 @@ class DPModel(DPModelBase, ArrayModel):
             types,
             index,
             coord,
-            box,
+            topology_cell(atomic, box, local_box),
             aparam,
             spin,
             embedding_output=embedding_output,

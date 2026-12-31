@@ -39,7 +39,6 @@ from deepmd.dpmodel.neighbor.graph.env import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     TypeSlots,
     mixed_slots,
-    vacant_neighbor_types,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -70,6 +69,7 @@ from .features import (
 from .se import (
     TypeEmbeddingBlock,
     remap_type_embedding,
+    vacant_neighbor_types,
 )
 from .se_angular import (
     AngularRows,
@@ -97,15 +97,12 @@ def _row_neighbors(
     if rows.index is None:
         return neigh, sw
     xp = array_api_compat.array_namespace(src)
-    if rows.multiplicity is None:
-        return xp_take_rows(neigh, rows.index), xp_take_rows(sw, rows.index)
-
-    # A vacant slot has a zero switch even when its angular mean is nonzero.
-    vacant = vacant_neighbor_types(graph, atype, 1)
-    neigh = xp_take_rows(xp.concat((neigh, vacant)), rows.index)
-    zero = xp.zeros((1, 1), dtype=sw.dtype, device=array_api_compat.device(sw))
-    sw = xp.concat((sw, zero))
-    return neigh, xp_take_rows(sw, rows.index)
+    if rows.vacant_owner is not None:
+        # A vacant slot has a zero switch even when its angular mean is nonzero.
+        vacant = vacant_neighbor_types(graph, atype, rows.vacant_owner)
+        neigh = xp.concat((neigh, vacant))
+        sw = xp.concat((sw, xp.zeros_like(vacant[:, None], dtype=sw.dtype)))
+    return xp_take_rows(neigh, rows.index), xp_take_rows(sw, rows.index)
 
 
 class DescrptBlockSeTTebd(TypeEmbeddingBlock):
@@ -702,7 +699,7 @@ class DescrptSeTTebd(BaseDescriptor):
 
         The graph preserves the distance order of the capped neighborhood,
         including the positions of pairs masked by the model. Vacant slots
-        use the padding type unless the graph specifies a query type.
+        use the frame's first type unless the graph specifies a query type.
         The invariants have shape (N, dim_out) and no rotation matrix.
         """
         xp = array_api_compat.array_namespace(atype)

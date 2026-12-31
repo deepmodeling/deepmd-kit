@@ -28,7 +28,9 @@ def _descriptor_options(config: dict, **options: Any) -> dict:
 
 class DescriptorTestCase(TestCaseSingleFrameWithNlist):
     def setUp(self) -> None:
-        super().setUp()
+        # OOH and OHO permute every center while preserving the type used
+        # by mixed slot embeddings for vacant rows with nonzero statistics.
+        super().setUp(permutation=(1, 2, 0, 3))
         params, self.module_class = self.param
         self.input_dict = params(self.rcut, self.rcut_smth, self.sel, ["O", "H"])
         self.module = self.module_class(**self.input_dict)
@@ -66,8 +68,6 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
         features = self.assert_round_trip(
             self.coord_ext, self.atype_ext, self.nlist, mapping=self.mapping
         )[0]
-        # A permutation changes the first atom's element while preserving the
-        # neighbors of every center, including slots with nonzero offsets.
         np.testing.assert_allclose(features[0, self.perm[: self.nloc]], features[1])
         if self._can_change_types():
             elements = ["H", "C", "N", "O"]

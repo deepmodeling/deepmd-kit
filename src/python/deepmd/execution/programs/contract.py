@@ -37,9 +37,6 @@ from deepmd.dpmodel.model.spin_model import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
-from deepmd.dpmodel.neighbor.graph.selection import (
-    needs_ranked_view,
-)
 from deepmd.dpmodel.precision import (
     RESERVED_PRECISION_DICT,
 )
@@ -151,7 +148,6 @@ def collect_common_graph_metadata(
             list(bounds) for bounds in CHARGE_STATE_TABLE_RANGES
         ]
     meta["lower_input_kind"] = lower_kind
-    meta["bounded_neighbors"] = model_uses_bounded_neighbors(model)
     meta["graph_edge_dtype"] = graph_edge_dtype(model, lower_kind)
     if meta["is_spin"]:
         meta["ntypes_spin"] = model.spin.get_ntypes_spin()
@@ -174,10 +170,9 @@ def collect_common_graph_metadata(
         if meta["graph_reads_coord"]:
             meta["min_frame_size"] = atomic.min_frame_size()
             meta["max_frame_size"] = atomic.max_frame_size()
-        if needs_ranked_view(atomic):
+        if "graph_selection_limit" in meta:
             paired = meta.get("spin_scheme") == "deepspin"
             rounded = meta["graph_edge_dtype"] != meta["graph_coord_dtype"]
-            meta["graph_selection_limit"] = int(atomic.get_nsel())
             meta["graph_reads_displacements"] = paired or rounded
             meta["graph_reads_sources"] = atomic.ranked_edge_precision() is None or (
                 paired and rounded

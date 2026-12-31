@@ -220,7 +220,6 @@ def compress_model(
         Method citation keys of the compressed model.
     """
     from deepmd.execution.bindings.records import (
-        restore_neighborhood,
         serialize_model,
         unfolded_bias,
     )
@@ -242,7 +241,7 @@ def compress_model(
     _check_tabulation(output, training_script, stride)
     source_features = model_supports_embedding(model)
     if lower_kind == "nlist":
-        restore_neighborhood(model, bounded=True)
+        model.restore_neighborhood(bounded=True)
     model.atomic_model.check_compression_features()
     model.min_nbor_dist = _resolve_min_nbor_dist(
         model,

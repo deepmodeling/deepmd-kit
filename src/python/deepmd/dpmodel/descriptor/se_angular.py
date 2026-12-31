@@ -27,7 +27,7 @@ class AngularRows(NamedTuple):
     """Center-grouped direction vectors and optional vacant-row multiplicities.
 
     After filtering or adding vacancies, ``index`` gathers companion
-    edge features from the real rows followed by a single vacant row.
+    edge features from the real rows followed by the grouped vacant rows.
     """
 
     dst: Array
@@ -35,6 +35,7 @@ class AngularRows(NamedTuple):
     vector: Array
     multiplicity: Array | None
     index: Array | None
+    vacant_owner: Array | None = None
 
 
 def angular_terms(dot: Array, embedding: Array) -> Array:
@@ -116,12 +117,11 @@ def angular_rows(
     if extra is None:
         return AngularRows(dst, count, vectors, None, index)
 
-    # Real rows precede vacant rows within each center. Companion features
-    # use one sentinel at the end of the original edge axis.
+    # Each vacant run has its own companion features before center sorting.
     owner, empty, multiplicity, _ = extra
     if index is None:
         index = xp_index_iota(dst)
-    index = xp.concat((index, xp.full_like(owner, env.shape[0])))
+    index = xp.concat((index, env.shape[0] + xp_index_iota(owner)))
     centers = xp.concat((dst, owner))
     order = xp.argsort(centers, stable=True)
     weights = xp.concat((xp.ones_like(dst), multiplicity))
@@ -131,6 +131,7 @@ def angular_rows(
         xp_take_rows(xp.concat((vectors, empty), axis=0), order),
         xp_take_rows(weights, order),
         xp_take_rows(index, order),
+        owner,
     )
 
 

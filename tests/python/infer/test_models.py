@@ -1,9 +1,19 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
+from pathlib import (
+    Path,
+)
 
 import ase.neighborlist
 import numpy as np
+import pytest
 
+from deepmd.config.factory import (
+    get_model,
+)
+from deepmd.dpmodel.serialization import (
+    save_dp_model,
+)
 from deepmd.infer import (
     DeepEval,
     DeepPot,
@@ -11,6 +21,9 @@ from deepmd.infer import (
 
 from ...cases.deployment.case import (
     get_cases,
+)
+from ...cases.models.bounded_descriptors import (
+    se_e2_a_child,
 )
 from ..support.parameterized import (
     parameterized_cases,
@@ -168,3 +181,39 @@ def test_portable_model_identity() -> None:
         assert evaluator.get_model() is model
         assert model.get_type_map() == case.type_map
         assert model.get_rcut() == case.rcut
+
+
+def test_molecular_neighbor_list(tmp_path: Path) -> None:
+    """Only a local term of a molecular model consumes the ASE rows."""
+    molecule = {
+        "type": "unimol",
+        "encoder_layers": 1,
+        "encoder_embed_dim": 8,
+        "encoder_ffn_embed_dim": 8,
+        "encoder_attention_heads": 2,
+        "seed": 3,
+    }
+    local = se_e2_a_child()
+
+    def sources(descriptor: dict) -> tuple[Path | dict, ...]:
+        config = {"type_map": ["C", "N"], "fitting_net": {"neuron": [4], "seed": 5}}
+        model = get_model({**config, "descriptor": descriptor})
+        record = {"model": model.serialize()}
+        path = tmp_path / f"{descriptor['type']}.dp"
+        save_dp_model(str(path), record)
+        return (path, record) if INSTALLED_TORCH else (path,)
+
+    for source in sources(molecule):
+        neighbors = ase.neighborlist.NewPrimitiveNeighborList(local["rcut"])
+        with pytest.raises(ValueError, match="neighbor_list"):
+            DeepPot(source, neighbor_list=neighbors)
+
+    coord = np.array([[0.0, 0, 0], [1.0, 0, 0], [0, 1.0, 0]])
+    for source in sources({"type": "hybrid", "list": [molecule, local]}):
+        neighbors = ase.neighborlist.NewPrimitiveNeighborList(local["rcut"])
+        with DeepPot(source, neighbor_list=neighbors) as dp:
+            actual = dp.predict(coord, None, [0, 1, 0], output="energy")
+        assert neighbors.nupdates > 0
+        with DeepPot(source) as native:
+            expected = native.predict(coord, None, [0, 1, 0], output="energy")
+        np.testing.assert_allclose(actual["energy"], expected["energy"])

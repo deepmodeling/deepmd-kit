@@ -22,9 +22,6 @@ from deepmd.dpmodel.serialization import (
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.bindings.records import (
-    restore_neighborhood,
-)
 from deepmd.execution.bindings.state import (
     ModelState,
 )
@@ -89,7 +86,7 @@ def test_freeze_preserves_dpa1_neighborhood(
     config["descriptor"].update(tebd_input_mode="strip", sel=1, precision="float64")
     model = get_model(config)
     if checkpoint_bounded:
-        restore_neighborhood(model, True)
+        model.restore_neighborhood(True)
     model.min_nbor_dist = 0.5
     checkpoint = tmp_path / "model.pt"
     wrapper = ModelState(model, model_params=config)
@@ -120,7 +117,7 @@ def test_freeze_preserves_dpa1_neighborhood(
     # Each atom has two neighbors, so the one-neighbor limit changes the energy.
     coord = np.array([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [-0.3, 0.8, 0.0]]])
     atype = np.array([[0, 1, 1]])
-    restore_neighborhood(model, bounded)
+    model.restore_neighborhood(bounded)
     reference = model.eval()(
         torch.from_numpy(coord), torch.from_numpy(atype), do_atomic_virial=True
     )

@@ -184,16 +184,7 @@ def build_ranked_graph(
             sort_neighbors=sort_neighbors,
             mixed_types=mixed_types,
         )
-    has_pair_excl = pair_excl is not None and bool(pair_excl.get_exclude_types())
-    edges = neighbor_list.ranked_edges(
-        coords,
-        atype,
-        box,
-        rcut,
-        sel,
-        mixed_types=mixed_types,
-        require_order=sort_neighbors or has_pair_excl,
-    )
+    edges = neighbor_list.ranked_edges(coords, atype, box, rcut, sum(sel))
     return ranked_image_graph(
         edges,
         atype,

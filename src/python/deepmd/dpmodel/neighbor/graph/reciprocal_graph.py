@@ -544,10 +544,14 @@ def mesh_grid_of_dims(
     """
     xp = array_api_compat.array_namespace(box)
     device = array_api_compat.device(box)
+    # Mesh dimensions and volume use the supplied cell. Only the packed
+    # fields take the precision of the program's coordinates.
+    volume = xp.astype(cell_volume(box), coord.dtype, copy=False)
+    box = xp.astype(box, coord.dtype, copy=False)
     mode_1, mode_2, mode_3 = (_mesh_modes(xp, n, box.dtype, device) for n in dims)
     return MeshGrid(
         box=box,
-        volume=xp.astype(cell_volume(box), box.dtype),
+        volume=volume,
         coord=coord,
         strain=_zero_strain(box),
         mask=mask,
@@ -559,6 +563,9 @@ def mesh_grid_of_dims(
 
 def build_mesh_grid(box: Array, spacing: float, coord: Array) -> MeshGrid:
     """Pack the cells of the periodic frames and their shared mesh.
+
+    The original cells determine the mesh dimensions and volumes. The
+    resulting geometry uses the precision and device of the coordinates.
 
     Parameters
     ----------
@@ -577,9 +584,13 @@ def build_mesh_grid(box: Array, spacing: float, coord: Array) -> MeshGrid:
         periodic.
     """
     xp = array_api_compat.array_namespace(box)
-    box = _cells(box)
-    mask = xp.ones((box.shape[0],), dtype=xp.bool, device=array_api_compat.device(box))
-    return mesh_grid_of_dims(box, coord, mesh_dims_of_cells(box, spacing), mask)
+    box = xp.astype(_cells(box), xp.float64, copy=False)
+    dims = mesh_dims_of_cells(box, spacing)
+    device = array_api_compat.device(coord)
+    if array_api_compat.device(box) != device:
+        box = array_api_compat.to_device(box, device)
+    mask = xp.ones((box.shape[0],), dtype=xp.bool, device=device)
+    return mesh_grid_of_dims(box, coord, dims, mask)
 
 
 def empty_mesh_grid(nf: int, coord: Array) -> MeshGrid:

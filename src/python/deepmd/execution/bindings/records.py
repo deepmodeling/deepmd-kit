@@ -131,7 +131,7 @@ def _bind_eager_state(
     deployment_evaluation: bool = True,
 ) -> None:
     """Restore the selected neighborhood, evaluation policy and distance statistic."""
-    restore_neighborhood(model, bounded_neighbors(record))
+    model.restore_neighborhood(bounded_neighbors(record))
     if deployment_evaluation:
         restore_deployment_evaluation(model, record)
     minimum = read_saved_min_nbor_dist(model, record)
@@ -159,38 +159,6 @@ def _deserialize_weights(
     if declared is False:
         model.embedding_enabled = False
     return model
-
-
-def restore_neighborhood(model: torch.nn.Module, bounded: bool | None) -> None:
-    """Apply a program's selection to the head before folding or tabulation."""
-    from deepmd.dpmodel.model.base_model import (
-        model_uses_bounded_neighbors,
-    )
-    from deepmd.execution.descriptors.base_descriptor import (
-        GraphLowerState,
-    )
-
-    # A composition can already have the declared neighborhood with
-    # independent child choices. Only an explicit override needs rebinding.
-    if bounded is None or bounded == model_uses_bounded_neighbors(model):
-        return
-    if bounded and model.atomic_model.requires_full_neighbor_list():
-        raise ValueError(
-            f"{type(model).__name__} requires all neighbors within the cutoff "
-            "and cannot use lower_kind='nlist'."
-        )
-    if bounded:
-        for descriptor in model.modules():
-            if (
-                isinstance(descriptor, GraphLowerState)
-                and descriptor.uses_graph_lower()
-            ):
-                descriptor.disable_graph_lower()
-    if bounded != model_uses_bounded_neighbors(model):
-        neighborhood = "bounded" if bounded else "full"
-        raise ValueError(
-            f"{type(model).__name__} cannot evaluate the recorded {neighborhood} neighborhood."
-        )
 
 
 def restore_feature_model(record: dict[str, Any]) -> tuple[torch.nn.Module, bool]:

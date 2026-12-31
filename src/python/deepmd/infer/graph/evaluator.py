@@ -93,10 +93,12 @@ class GraphEvaluator:
             metadata,
             device,
             ntypes=ntypes,
+            # Frozen programs apply their own slot policy to masked ranks.
+            # Compacting excluded neighbors here would lose their positions.
             sort_neighbors=(
-                not isinstance(runner, LiveGraph)
-                or not metadata["bounded_neighbors"]
-                or runner.model.need_sorted_nlist_for_lower()
+                isinstance(runner, LiveGraph)
+                and metadata["bounded_neighbors"]
+                and runner.model.need_sorted_nlist_for_lower()
             ),
             neighbor_list=neighbor_list,
             nlist_backend=nlist_backend,

@@ -77,22 +77,6 @@ def nearest_neighbors(dst: Array, distance: Array, n_nodes: int, limit: int) -> 
     return xp_take_rows(order, xp.nonzero(rank < limit)[0])
 
 
-def requires_candidate_ranking(
-    max_candidates: int,
-    sel: Sequence[int],
-    *,
-    mixed_types: bool = True,
-    require_order: bool = False,
-) -> bool:
-    """Whether candidate rows must be distance-ranked before selection.
-
-    Ranking is required when row order is observable (for example, child prefix
-    slices or hole-preserving pair exclusions), when species quotas apply, or
-    when any center exceeds the mixed limit.
-    """
-    return require_order or not mixed_types or len(sel) > 1 or max_candidates > sum(sel)
-
-
 def _tie_break_order(
     edges: Array,
     group: Array,
@@ -526,20 +510,6 @@ def subslots(graph: NeighborGraph, slots: TypeSlots, keep: Array) -> TypeSlots:
     dst = xp_take_rows(graph.edge_index[1, :], edges)
     rows = _row_ptr(dst, slots.count.shape[0])
     return TypeSlots(edges, xp_take_rows(slots.slot, ids), rows[1:] - rows[:-1])
-
-
-def vacant_neighbor_types(graph: NeighborGraph, atype: Array, count: int) -> Array:
-    """Return type indices for vacant rows, independent of atom order.
-
-    Atomic neighborhoods use the padding row of the type embedding.
-    Query neighborhoods override the padding index with their reserved
-    query type, including at centers whose features propagate to queries.
-    """
-    xp = array_api_compat.array_namespace(atype)
-    index = graph.selection.vacant_type if graph.selection is not None else -1
-    return xp.full(
-        (count,), index, dtype=atype.dtype, device=array_api_compat.device(atype)
-    )
 
 
 def _vacant_intervals(

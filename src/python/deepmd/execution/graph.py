@@ -17,6 +17,7 @@ import torch
 
 from deepmd.dpmodel.atomic_model.geometry import (
     grid_input_coordinates,
+    topology_cell,
 )
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
@@ -418,8 +419,8 @@ def internal_graph_output(
     if hessian and n_node is not None:
         raise NotImplementedError(_HESSIAN_AXIS_ERROR)
     coord, box, grid = grid_input_coordinates(coord, box, grid, aparam)
-    coord, box, fparam, aparam, charge_spin, spin, precision = model._input_type_cast(
-        coord, box, fparam, aparam, charge_spin, spin
+    coord, local_box, fparam, aparam, charge_spin, spin, precision = (
+        model._input_type_cast(coord, box, fparam, aparam, charge_spin, spin)
     )
 
     # Graph storage is local to evaluation. Only the restored fields need
@@ -429,7 +430,7 @@ def internal_graph_output(
             model,
             coord,
             atype,
-            box,
+            local_box,
             n_node,
             fparam,
             aparam,
@@ -440,9 +441,10 @@ def internal_graph_output(
             neighbor_list=neighbor_list,
         )
         width = atype.shape[1] if n_node is None else 0
+        cell = topology_cell(model.atomic_model, box, local_box)
         result = inputs.evaluate(
             model,
-            batch.topologies(model.atomic_model, coord, box),
+            batch.topologies(model.atomic_model, coord, cell),
             internal=True,
             request=request,
             do_atomic_virial=do_atomic_virial,

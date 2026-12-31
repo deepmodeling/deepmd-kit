@@ -56,7 +56,6 @@ from deepmd.dpmodel.neighbor.graph.env import (
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
     TypeSlots,
-    vacant_neighbor_types,
     vacant_rows,
 )
 from deepmd.dpmodel.nn.seed import (
@@ -82,6 +81,7 @@ from .descriptor import (
 from .se import (
     TypeEmbeddingBlock,
     project_edges,
+    vacant_neighbor_types,
 )
 
 _ATTENTION_SHIFT = 20.0
@@ -1190,7 +1190,7 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
         # Vacant slots have zero switch and higher moments, but their four
         # normalized channels can contribute through the type embedding.
         owner, empty, multiplicity, _ = extra
-        vacant = vacant_neighbor_types(graph, atype, owner.shape[0])
+        vacant = vacant_neighbor_types(graph, atype, owner)
         nei_type = xp.concat((vacant, nei_type))
         weight = xp.concat((multiplicity, xp.ones_like(dst)))
         dst = xp.concat((owner, dst))

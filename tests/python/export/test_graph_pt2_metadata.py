@@ -20,6 +20,9 @@ from deepmd.dpmodel.model.base_model import (
 from deepmd.execution.bindings.factory import (
     get_model,
 )
+from deepmd.execution.bindings.records import (
+    serialize_model,
+)
 from deepmd.execution.programs.archive import (
     read_archive,
 )
@@ -318,5 +321,6 @@ def test_compressed_graph_uses_compute_precision_edge_geometry(
     model = get_model(config).eval()
     model.get_descriptor().enable_compression(0.5)
     assert graph_edge_dtype(model, "graph") == precision
-    target = resolve_export("model.pte", {"model": model.serialize()}, "graph")
+    target = resolve_export("model.pte", serialize_model(model, config), "graph")
+    assert not model_uses_bounded_neighbors(target.model)
     assert graph_edge_dtype(target.model, target.lower_kind) == precision

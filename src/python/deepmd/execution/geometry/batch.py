@@ -14,6 +14,7 @@ import torch
 
 from deepmd.dpmodel.atomic_model.geometry import (
     build_ranked_graph,
+    check_external_neighbors,
     check_single_domain_ownership,
     restore_model_output,
 )
@@ -276,7 +277,7 @@ def build_batch_graph(
     # An explicit provider supplies selected rows even when the model
     # ordinarily evaluates every neighbor inside the cutoff.
     if neighbor_list is not None:
-        atomic.check_bounded_neighbors()
+        check_external_neighbors(atomic)
     elif not model_uses_bounded_neighbors(model):
         return _build_full_batch_graph(
             model,

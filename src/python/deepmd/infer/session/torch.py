@@ -158,7 +158,7 @@ class InferenceSession(ModelEvaluator):
             and self.output_kind == "ener"
             and self._model.do_grad_r("energy")
         )
-        self._bind_interface(binding.params, hessian=hessian)
+        self._bind_interface(binding.params, neighbor_list, hessian=hessian)
 
         self.charge_state_fold = binding.charge_state_fold
         self._feature_charge_state: tuple[float, ...] | None = None

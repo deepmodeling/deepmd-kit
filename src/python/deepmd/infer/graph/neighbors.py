@@ -144,11 +144,6 @@ class NeighborSearch:
         """Validate the lower contract before selecting a persistent search strategy."""
         validate_nlist_backend(nlist_backend)
         if not self.metadata["bounded_neighbors"]:
-            if self.neighbor_list is not None:
-                raise ValueError(
-                    "neighbor_list cannot be used with a full neighborhood. "
-                    "Use neighbor_graph_method='ase' for ASE-based graph construction."
-                )
             if nlist_backend != "auto":
                 raise ValueError(
                     f"nlist_backend={nlist_backend!r} only applies to "
@@ -157,11 +152,13 @@ class NeighborSearch:
                 )
             self._nlist_builder = None
             return
-        if self.metadata["has_grid"]:
-            if self.neighbor_list is not None or nlist_backend not in (
-                "auto",
-                "native",
-            ):
+        if self.metadata["has_grid"] or "graph_selection_limit" not in self.metadata:
+            if nlist_backend not in ("auto", "native"):
+                if not self.metadata["has_grid"]:
+                    raise ValueError(
+                        f"nlist_backend={nlist_backend!r} requires local neighbor rows. "
+                        "Omit nlist_backend for a complete molecule."
+                    )
                 raise ValueError(
                     "A grid requires the native search with atoms as the only "
                     "neighbor sources. Omit neighbor_list and use nlist_backend='native'."

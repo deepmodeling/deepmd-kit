@@ -154,7 +154,11 @@ def test_empty_frame_gradients(kernel: str, mode: str) -> None:
 def test_periodic_serialization_round_trip(kernel: str, mode: str) -> None:
     """The portable record preserves the topology and the energy of each grid mode."""
     coord, atype, box = _periodic_case()
-    options = {"pme_order": 6} if mode == "pme" else {}
+    options = {"pme_order": 6, "pme_spacing": 1.2} if mode == "pme" else {}
+    if mode == "pme":
+        # Changing the coordinate precision must not change the mesh.
+        box[0, 2, 2] = 9.6
+        coord = coord.astype(np.float32)
     model = _periodic_model(kernel, mode, boxes=box, **options)
     topologies = (ALL_PAIRS, PME_MESH if mode == "pme" else K_GRID)
     assert model.atomic_model.required_topologies() == topologies
@@ -171,6 +175,9 @@ def test_periodic_serialization_round_trip(kernel: str, mode: str) -> None:
     args = (_tensor(coord), _tensor(atype, torch.int64))
     cell = _tensor(box)
     expected = model(*args, box=cell)
+    if mode == "pme":
+        mixed = model(args[0].float(), args[1], box=cell)
+        torch.testing.assert_close(mixed["energy"], expected["energy"])
     if mode == "fixed":
         # Loading the state dict sizes a fresh grid without input statistics.
         restored = _periodic_model(kernel, mode)

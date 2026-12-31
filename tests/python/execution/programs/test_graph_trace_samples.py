@@ -12,6 +12,9 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.execution.bindings.factory import (
     get_model,
 )
+from deepmd.execution.bindings.records import (
+    serialize_model,
+)
 from deepmd.execution.geometry.batch import (
     BatchGraph,
 )
@@ -263,7 +266,7 @@ def test_graph_export_high_type_sparse_runtime(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("DP_TRITON_INFER", "0")
     monkeypatch.setenv("DP_CUTILE_INFER", "0")
     lower = trace_model(
-        {"model": model.serialize()},
+        serialize_model(model, config),
         lower_kind="graph",
         do_atomic_virial=True,
         aoti=True,

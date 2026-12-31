@@ -161,12 +161,10 @@ class TypeEmbeddingBlock(DescriptorBlock):
         atype_ext: Array,
         atype_embd_ext: Array | None,
     ) -> Array:
-        """Gather the type inputs of mixed slots without borrowing a real atom.
+        """Gather mixed slot types or embeddings at frame-local indices.
 
-        For concat mode the padding embedding is the zero vector. In strip
-        mode the index -1 selects that same row before the type network.
-        The returned shape is (nf * nloc, nnei) with a final tebd_dim axis
-        for the embeddings.
+        Vacant slots use index zero in their own frame. Their normalized
+        environment can contribute even when the raw geometry is zero.
         """
         xp = array_api_compat.array_namespace(nlist, atype_ext)
         nf, nloc, nnei = nlist.shape
@@ -174,17 +172,14 @@ class TypeEmbeddingBlock(DescriptorBlock):
         indices = xp.reshape(
             xp.where(valid, nlist, xp.zeros_like(nlist)), (nf, nloc * nnei)
         )
-        mask = xp.reshape(valid, (nf * nloc, nnei))
         if self.tebd_input_mode == "strip":
             types = xp_take_along_axis(atype_ext, indices, axis=1)
-            types = xp.reshape(types, mask.shape)
-            return xp.where(mask, types, xp.full_like(types, -1))
+            return xp.reshape(types, (nf * nloc, nnei))
 
         assert atype_embd_ext is not None
         index = xp.broadcast_to(indices[..., None], (nf, nloc * nnei, self.tebd_dim))
         values = xp_take_along_axis(atype_embd_ext, index, axis=1)
-        values = xp.reshape(values, (nf * nloc, nnei, self.tebd_dim))
-        return xp.where(mask[..., None], values, xp.zeros_like(values))
+        return xp.reshape(values, (nf * nloc, nnei, self.tebd_dim))
 
     def get_sel(self) -> list[int]:
         """Return the capacities whose sum limits the mixed neighborhood."""
@@ -276,6 +271,20 @@ class TypeEmbeddingBlock(DescriptorBlock):
             if embeddings_strip is None:
                 raise ValueError("Missing type embedding network for strip mode.")
             self.embeddings_strip = collection.deserialize(embeddings_strip)
+
+
+def vacant_neighbor_types(graph: NeighborGraph, atype: Array, owner: Array) -> Array:
+    """Resolve the type of each vacant mixed slot in its owner's frame.
+
+    Explicit neighbor lists address the first atom of the frame. Query
+    neighborhoods prescribe a single reserved type for all vacancies.
+    """
+    xp = array_api_compat.array_namespace(atype)
+    if graph.selection is not None and graph.selection.vacant_type >= 0:
+        return xp.full_like(owner, graph.selection.vacant_type, dtype=atype.dtype)
+    offsets = xp.cumulative_sum(graph.n_node, include_initial=True)
+    frames = xp.searchsorted(offsets[1:-1], owner, side="right")
+    return xp_take_rows(atype, xp_take_rows(offsets, frames))
 
 
 def refresh_type_table(descriptor: Any, block: TypeEmbeddingBlock) -> None:

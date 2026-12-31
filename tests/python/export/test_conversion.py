@@ -23,9 +23,6 @@ from deepmd.dpmodel.serialization import (
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.bindings.records import (
-    restore_neighborhood,
-)
 from deepmd.execution.programs.archive import (
     read_archive,
 )
@@ -37,6 +34,9 @@ from deepmd.export.snapshot import (
     resolve_export,
 )
 
+from ...cases.data.graphs import (
+    atomic_energy_reference,
+)
 from ...cases.deployment.generators.gen_common import (
     model_record,
 )
@@ -105,10 +105,11 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
         DeepPot,
     )
 
-    data = model_record(DPA1_CONFIG)
+    data = model_record({**DPA1_CONFIG, "pair_exclude_types": [[0, 1]]})
     descriptor_variables = data["model"]["descriptor"]["@variables"]
     descriptor_variables["davg"] = np.full_like(descriptor_variables["davg"], 0.01)
-    data["lower_input_kind"] = "nlist"
+    # An excluded nearest neighbor leaves the surviving pair in a later slot.
+    descriptor_variables["davg"][:, 0, :] *= 2
     source_model = tmp_path / "model.dp"
     converted_model = tmp_path / "model.pt2"
     save_dp_model(str(source_model), data)
@@ -122,6 +123,8 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="nlist_backend"):
         DeepPot(str(converted_model), neighbor_graph_method="vesin")
 
+    # Each frame supplies its own first atom's type to vacant concat slots.
+    order = np.array([[0, 1, 2, 3], [1, 0, 2, 3]])
     coord = np.array(
         [
             [0.0, 0.0, 0.0],
@@ -130,10 +133,13 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
             [1.2, 1.1, 0.8],
         ],
         dtype=np.float64,
-    )[None, ...]
-    atype = np.array([[0, 1, 0, 1]], dtype=np.int32)
+    )[order]
+    atype = np.array([0, 1, 0, 1], dtype=np.int32)[order]
     reference = EnergyModel.deserialize(load_dp_model(str(source_model))["model"])
-    expected_energy = reference(coord, atype)["energy"]
+    expected_energy = atomic_energy_reference(reference, coord, atype, None)[
+        "energy_redu"
+    ]
+    assert abs(expected_energy[0, 0] - expected_energy[1, 0]) > 1e-6
     # Dropping vacant slots changes the energy well beyond the parity tolerance.
     full_energy = reference.call_common(coord, atype, neighbor_graph_method="dense")[
         "energy_redu"
@@ -141,25 +147,20 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     assert np.max(np.abs(expected_energy - full_energy)) > 1e-6
 
     step = 5e-5
-    shifts = np.eye(coord.size, dtype=np.float64).reshape(-1, *coord.shape[1:])
-    displaced = coord + np.concatenate([shifts, -shifts]) * step
-    displaced_energy = reference(displaced, np.repeat(atype, len(displaced), axis=0))[
-        "energy"
-    ].reshape(2, -1)
+    shifts = np.eye(coord[0].size).reshape(-1, *coord.shape[1:])
+    delta = np.concatenate([shifts, -shifts]) * step
+    displaced = (coord[:, None] + delta).reshape(-1, *coord.shape[1:])
+    displaced_energy = atomic_energy_reference(
+        reference, displaced, np.repeat(atype, len(delta), axis=0), None
+    )["energy_redu"].reshape(len(coord), 2, -1)
     expected_force = (
-        (displaced_energy[1] - displaced_energy[0]) / (2.0 * step)
+        (displaced_energy[:, 1] - displaced_energy[:, 0]) / (2.0 * step)
     ).reshape(coord.shape)
 
     potential = DeepPot(str(converted_model), auto_batch_size=False)
     energy, force, _ = potential.eval(coord, None, atype)
     np.testing.assert_allclose(energy, expected_energy, rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(force, expected_force, rtol=1e-10, atol=1e-10)
-
-    # Vacant slots use dedicated padding rather than the first column's element.
-    order = [1, 0, 2, 3]
-    perm_energy, perm_force, _ = potential.eval(coord[:, order], None, atype[:, order])
-    np.testing.assert_allclose(perm_energy, energy, rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(perm_force, force[:, order], rtol=1e-10, atol=1e-10)
 
 
 def test_dpa4_through_dp_preserves_graph(tmp_path: Path) -> None:
@@ -209,7 +210,7 @@ def test_dpa4_through_dp_preserves_graph(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("descriptor", ["dpa1", "dpa4"])
 def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
-    """Property programs preserve the selected or full neighborhood of the source."""
+    """An unmarked portable model uses its limits unless it needs every neighbor."""
     from deepmd.infer import (
         DeepProperty,
     )
@@ -225,24 +226,29 @@ def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
     }
     config["descriptor"]["sel"] = 1
     model = get_model(config).eval()
-    bounded = descriptor == "dpa1"
-    restore_neighborhood(model, bounded)
     source_model = tmp_path / "property.dp"
     converted_model = tmp_path / "property.pte"
     save_dp_model(str(source_model), {"model": model.serialize()})
 
-    deserialize_to_file(str(converted_model), load_dp_model(str(source_model)))
+    source = load_dp_model(str(source_model))
+    deserialize_to_file(str(converted_model), source)
     record = serialize_from_file(str(converted_model))
+    bounded = descriptor == "dpa1"
     assert record["lower_input_kind"] == "graph"
     assert record["bounded_neighbors"] is bounded
 
+    # All four atoms have three neighbors inside the cutoff.
     coord, atype, _, _ = four_atom_spin_inputs()
+    if bounded:
+        model.get_descriptor().disable_graph_lower()
     expected = model.cpu()(torch.from_numpy(coord), torch.from_numpy(atype))
-    actual = DeepProperty(str(converted_model)).eval(coord, None, atype[0], atomic=True)
-    for result, key in zip(actual, ("property", "atom_property"), strict=True):
-        np.testing.assert_allclose(
-            result, expected[key].detach().numpy(), rtol=1e-10, atol=1e-10
-        )
+    for item in (str(source_model), source, str(converted_model)):
+        with DeepProperty(item) as evaluator:
+            actual = evaluator.eval(coord, None, atype[0], atomic=True)
+        for result, key in zip(actual, ("property", "atom_property"), strict=True):
+            np.testing.assert_allclose(
+                result, expected[key].detach().numpy(), rtol=1e-10, atol=1e-10
+            )
 
 
 def test_native_spin_auto_pte_preserves_full_graph(tmp_path: Path) -> None:
