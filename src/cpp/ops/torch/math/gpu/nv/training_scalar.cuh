@@ -35,12 +35,8 @@ __device__ inline D sqrt_s(D x) {
   float y = sqrtf(x.v);
   return {y, x.d / (2.f * y)};
 }
-__device__ inline float rsqrt_s(float x) { return rsqrtf(x); }
-__device__ inline D rsqrt_s(D x) {
-  // Apply the direction before the repeated inverse factors.
-  float y = rsqrtf(x.v);
-  return {y, -0.5f * x.d * y * y * y};
-}
+__device__ inline float rsqrt_s(float x) { return reciprocal_norm(x); }
+__device__ inline D rsqrt_s(D x) { return reciprocal_norm(x); }
 __device__ inline float sigmoid_s(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ inline D sigmoid_s(D x) {
   float y = sigmoid_s(x.v);

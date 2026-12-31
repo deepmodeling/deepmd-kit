@@ -89,17 +89,21 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
         )
         self.atomic_bias = torch.arange(6, dtype=torch.float64, device=self.device)
 
-    def _route_rule(self, run_nodes):
+    def _route_rule(self, run_nodes: int, activation: int) -> int:
         """Return the route selected by ``graph_fitting_energy_gradient(..., tile=0)``."""
-        return int(torch.ops.deepmd.graph_fitting_route_rule(self.weights, run_nodes))
+        return int(
+            torch.ops.deepmd.graph_fitting_route_rule(
+                self.weights, run_nodes, activation
+            )
+        )
 
-    def _uses_fused_route(self, run_nodes):
+    def _uses_fused_route(self, run_nodes: int) -> bool:
         """Return whether ``graph_fitting_energy_gradient`` takes the fused kernel."""
-        return self._route_rule(run_nodes) != PER_LAYER
+        return all(self._route_rule(run_nodes, act) != PER_LAYER for act in (0, 1))
 
-    def _require_fused_route(self, run_nodes):
+    def _require_fused_route(self, run_nodes: int, activation: int = 1) -> int:
         """Assert that ``graph_fitting_energy_gradient`` selects a fused shape key."""
-        route = self._route_rule(run_nodes)
+        route = self._route_rule(run_nodes, activation)
         self.assertGreater(
             route,
             0,
@@ -158,7 +162,7 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
     ):
         """Evaluate the in-place energy/gradient route and verify it uses the fused kernel."""
         if check_route:
-            self._require_fused_route(x.shape[0])
+            self._require_fused_route(x.shape[0], activation)
         gradient = x if in_place else x.clone()
         energy = torch.ops.deepmd.graph_fitting_energy_gradient(
             gradient,

@@ -87,10 +87,10 @@ def _check_fitting_layout(
         model.atomic_model.fitting_net,
         model.atomic_model.long_range.charge_net,
     )
-    weights = [fitting_operator_arguments(network).weights for network in networks]
+    arguments = [fitting_operator_arguments(network) for network in networks]
     routes = [
-        int(torch.ops.deepmd.graph_fitting_route_rule(ws, n))
-        for ws in weights
+        int(torch.ops.deepmd.graph_fitting_route_rule(net.weights, n, net.activation))
+        for net in arguments
         for n in runs
     ]
     if layout == "fused" and PER_LAYER in routes:

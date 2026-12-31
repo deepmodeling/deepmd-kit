@@ -251,12 +251,26 @@ __global__ __launch_bounds__(kThreads) void grid_pair_bwd_kernel(
       macro(27, 18) macro(36, 15) macro(48, 18) macro(49, 28) macro(75, 45) \
           macro(108, 45) macro(147, 84)
 
+// One thread per coefficient constructs the inverse permutation. Atomic
+// exchange gives duplicate indices a single owner even for malformed input.
+__global__ void check_parity_order(const int64_t* order) {
+  extern __shared__ int inverse[];
+  const int index = threadIdx.x;
+  const int64_t slot = order[index];
+  CUDA_KERNEL_ASSERT(slot >= 0 && slot < blockDim.x);
+  atomicExch(inverse + slot, index);
+  __syncthreads();
+  CUDA_KERNEL_ASSERT(inverse[slot] == index);
+}
+
 template <bool Reverse>
 void dispatch_parity(int slots,
                      deepmd::grid::ParityProduct product,
                      cudaStream_t stream) {
   using deepmd::grid::launch_parity;
   using deepmd::grid::Layout;
+  check_parity_order<<<1, slots, slots * sizeof(int), stream>>>(product.order);
+  dpa4::check_launch("dpa4_grid_pair parity order");
 #define DPA4_PARITY_LAUNCH(P, E)                                     \
   case P:                                                            \
     launch_parity<P, E, Layout::Separate, Reverse>(product, stream); \

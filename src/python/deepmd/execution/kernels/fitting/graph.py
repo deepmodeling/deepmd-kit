@@ -37,7 +37,6 @@ from deepmd.execution.runtime.device import (
 __all__ = [
     "FittingArguments",
     "FittingLayout",
-    "energy_and_input_gradient",
     "fitting_energy_and_gradient",
     "fitting_layout",
     "fitting_operator_arguments",
@@ -337,7 +336,7 @@ def _backward_fake(
     act: int,
 ) -> torch.Tensor:
     total_width = sum(int(w.shape[1]) for w in ws)
-    n_node = saved.shape[0] // total_width
+    n_node = saved.numel() // total_width
     return saved.new_empty(n_node, ws[0].shape[0])
 
 
@@ -376,61 +375,9 @@ bind_operator("graph_fitting_backward", _backward_fake)
 bind_operator("graph_fitting_energy_gradient", _energy_gradient_fake)
 
 
-def energy_and_input_gradient(
-    network: FittingArguments,
-    descriptor: torch.Tensor,
-    atype: torch.Tensor,
-    ownership: torch.Tensor,
-    atom_bias: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-node energy and descriptor cotangent of an inference step.
-
-    Inference seeds the fitting backward with the ownership mask, which is
-    known before the forward runs, so both directions are evaluated together
-    over node tiles without storing all hidden rows at once. The
-    cotangent is returned in the descriptor's own storage, which inference no
-    longer needs once the forward has consumed it.
-
-    Parameters
-    ----------
-    network : FittingArguments
-        Validated and packed fitting layers.
-    descriptor : torch.Tensor
-        Flat descriptor with shape (N, nd), fp32 and contiguous.
-    atype : torch.Tensor
-        Flat node atom types with shape (N,), int64.
-    ownership : torch.Tensor
-        Mask selecting energy-contributing nodes with shape (N,).
-    atom_bias : torch.Tensor
-        Combined atomic energy bias with shape (ntypes,).
-
-    Returns
-    -------
-    atom_energy : torch.Tensor
-        Per-node energy with shape (N, 1), fp64, before the ownership mask.
-    descriptor_gradient : torch.Tensor
-        Cotangent of the descriptor with shape (N, nd), fp32. This is the
-        descriptor tensor itself, overwritten in place.
-    """
-    energy = torch.ops.deepmd.graph_fitting_energy_gradient(
-        descriptor,
-        atype,
-        network.weights,
-        network.biases,
-        network.residuals,
-        network.head_weight,
-        network.head_bias,
-        atom_bias.to(torch.float64).contiguous(),
-        network.activation,
-        ownership.to(torch.float64).reshape(-1).contiguous(),
-        node_tile(),
-    )
-    return energy, descriptor
-
-
 def fitting_energy_and_gradient(
     network: FittingArguments,
-    node_descriptor: torch.Tensor,
+    descriptor: torch.Tensor,
     atype: torch.Tensor,
     ownership: torch.Tensor,
     atom_bias: torch.Tensor,
@@ -441,10 +388,21 @@ def fitting_energy_and_gradient(
     Its raw energy includes all nodes, so the graph readout applies the same
     mask to the energy before reducing it over a frame.
     """
-    energy, gradient = energy_and_input_gradient(
-        network, node_descriptor, atype, ownership, atom_bias
+    seed = ownership.to(torch.float64).reshape(-1).contiguous()
+    energy = torch.ops.deepmd.graph_fitting_energy_gradient(
+        descriptor,
+        atype,
+        network.weights,
+        network.biases,
+        network.residuals,
+        network.head_weight,
+        network.head_bias,
+        atom_bias.to(torch.float64).contiguous(),
+        network.activation,
+        seed,
+        node_tile(),
     )
-    return energy * ownership[:, None].to(energy.dtype), gradient
+    return energy * seed[:, None], descriptor
 
 
 def graph_fitting(

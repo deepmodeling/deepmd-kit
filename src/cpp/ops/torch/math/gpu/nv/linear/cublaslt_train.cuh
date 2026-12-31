@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -112,9 +113,11 @@ struct Plan {
   Shape shape{};
   cublasLtMatmulDescOpaque_t operation;
   cublasLtMatrixLayoutOpaque_t a, b, c, d;
-  cublasLtMatmulAlgo_t algorithm;
-  bool valid = false;
-  bool tuned = false;
+  struct Algorithm {
+    cublasLtMatmulAlgo_t value;
+    bool tuned;
+  };
+  std::optional<Algorithm> algorithm;
   bool single_choice = false;
   bool unsupported = false;
 
@@ -274,13 +277,14 @@ inline bool multiply(cublasLtHandle_t handle,
     plan.shape = shape;
     plan.unsupported = false;
     plan.single_choice = false;
-    if (plan.valid) {
+    if (plan.algorithm) {
       cublasLtMatmulHeuristicResult_t verified;
-      plan.valid =
-          cublasLtMatmulAlgoCheck(handle, &plan.operation, &plan.a, &plan.b,
-                                  &plan.c, &plan.d, &plan.algorithm,
-                                  &verified) == CUBLAS_STATUS_SUCCESS &&
-          verified.workspaceSize <= p.workspace_bytes;
+      if (cublasLtMatmulAlgoCheck(handle, &plan.operation, &plan.a, &plan.b,
+                                  &plan.c, &plan.d, &plan.algorithm->value,
+                                  &verified) != CUBLAS_STATUS_SUCCESS ||
+          verified.workspaceSize > p.workspace_bytes) {
+        plan.algorithm.reset();
+      }
     }
   }
   if (plan.unsupported) {
@@ -288,17 +292,19 @@ inline bool multiply(cublasLtHandle_t handle,
   }
   // A heuristic used during capture or for a small ragged batch does not
   // settle the algorithm for a later tunable shape in the same bucket.
-  bool search = eligible && !plan.tuned && !plan.single_choice;
+  bool search = eligible && !plan.single_choice &&
+                (!plan.algorithm || !plan.algorithm->tuned);
   if (search) {
     cudaStreamCaptureStatus capture;
     check(cudaStreamIsCapturing(stream, &capture));
     search = capture == cudaStreamCaptureStatusNone;
   }
-  if (!search && plan.valid &&
-      execute(plan.algorithm, d, p.workspace_bytes) == CUBLAS_STATUS_SUCCESS) {
+  if (!search && plan.algorithm &&
+      execute(plan.algorithm->value, d, p.workspace_bytes) ==
+          CUBLAS_STATUS_SUCCESS) {
     return true;
   }
-  plan.valid = false;
+  plan.algorithm.reset();
   cublasLtMatmulPreferenceOpaque_t pref;
   check(cublasLtMatmulPreferenceInit(&pref));
   check(cublasLtMatmulPreferenceSetAttribute(
@@ -333,17 +339,19 @@ inline bool multiply(cublasLtHandle_t handle,
   }
   check(status);
   plan.single_choice = count == 1;
+  bool tuned = false;
   if (count > 1 && search) {
     benchmark([&](void* output, size_t available) {
-      plan.tuned = tune(stream, candidates, count, execute, output, available);
+      tuned = tune(stream, candidates, count, execute, output, available);
     });
   }
   for (int i = 0; i < count; ++i) {
     auto& choice = candidates[i];
     if (choice.state == CUBLAS_STATUS_SUCCESS &&
         execute(choice.algo, d, p.workspace_bytes) == CUBLAS_STATUS_SUCCESS) {
-      plan.algorithm = choice.algo;
-      plan.valid = true;
+      // Only the winning algorithm at the front of the list was selected
+      // by timing. A later successful fallback is still a heuristic.
+      plan.algorithm = Plan::Algorithm{choice.algo, tuned && i == 0};
       return true;
     }
   }

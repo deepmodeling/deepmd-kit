@@ -65,9 +65,12 @@ using deepmd::kFittingRules;
     TORCH_CHECK(err == cudaSuccess, what, ": ", cudaGetErrorString(err)); \
   } while (0)
 
-// Evaluate sigmoid as (1 + tanh(z / 2)) / 2 to avoid the expf slow path.
-__device__ __forceinline__ float sigmoid(float z) {
-  return 0.5f * (1.f + tanhf(0.5f * z));
+// The negative tail retains its relative precision without an overflowing
+// exponential or cancellation against a saturated hyperbolic tangent.
+__device__ __forceinline__ float fitting_sigmoid(float z) {
+  const float t = expf(-fabsf(z));
+  // For finite z the divisor lies in [1, 2].
+  return __fdividef(z < 0.f ? t : 1.f, 1.f + t);
 }
 
 // Value and derivative are separate because the forward needs only the former
@@ -77,7 +80,7 @@ __device__ __forceinline__ float act_value(float z) {
   if constexpr (ACT == kFittingTanh) {
     return tanhf(z);
   }
-  return z * sigmoid(z);
+  return z * fitting_sigmoid(z);
 }
 
 template <int ACT>
@@ -86,7 +89,7 @@ __device__ __forceinline__ float act_derivative(float z) {
     const float a = tanhf(z);
     return 1.f - a * a;
   }
-  const float s = sigmoid(z);
+  const float s = fitting_sigmoid(z);
   return s * (1.f + z * (1.f - s));
 }
 
@@ -660,7 +663,7 @@ struct SwiGLUPair {
   float sigmoid;
 
   __device__ SwiGLUPair(float v, float g)
-      : value(v), gate(g), sigmoid(1.f / (1.f + expf(-g))) {}
+      : value(v), gate(g), sigmoid(fitting_sigmoid(g)) {}
 
   __device__ float activation() const { return value * (gate * sigmoid); }
 
@@ -1512,7 +1515,8 @@ __global__ void __launch_bounds__(S::threads, fused_min_blocks<S>())
   const int rows = (int)min((long)S::rows, p.nodes - row0);
   const int last = p.n_layer - 1;
   const long sheet = p.nodes * S::width;
-  float* const buffer = Gradient ? p.saved + last * sheet : p.saved;
+  float* const buffer =
+      Gradient && S::cluster > 1 ? p.saved + last * sheet : p.saved;
   const PanelExchange<S> exchange(buffer, row0, rows, rank);
   Accumulators<S> acc;
 
@@ -1683,7 +1687,14 @@ __global__ void __launch_bounds__(S::threads, fused_min_blocks<S>())
       float4 pre[S::tm][S::tn / 4];
       const auto load_operands = [&](int i, int g) {
         const int n = n0 + accumulator_col<S>(o, g);
-        const long mc = row0 + min(accumulator_row<S>(o, i), rows - 1);
+        // Only the lane that owns a real row may read its saved projection
+        // before replacing it with the cotangent.
+        const int r = accumulator_row<S>(o, i);
+        if (r >= rows) {
+          factor[i][g] = pre[i][g] = zero4();
+          return;
+        }
+        const long mc = row0 + r;
         factor[i][g] = !p.residual[l] ? zero4()
                        : l == last
                            ? load4_ro(p.w_head + n)
@@ -2141,110 +2152,80 @@ cudaError_t set_fused_attributes(void (*kernel)(FusedNetwork)) {
       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)S::bytes);
 }
 
-/// `set_fused_attributes` for a launch, which fails when the device refuses
-/// them.
-template <class S>
-void configure_fused_kernel(void (*kernel)(FusedNetwork)) {
-  const cudaError_t error = set_fused_attributes<S>(kernel);
-  if (error != cudaSuccess) {
-    // The refusal is cleared, so that no later launch check reports it.
-    (void)cudaGetLastError();
-    TORCH_CHECK(false,
-                "graph_fitting fused network: cannot configure "
-                "clusters of ",
-                S::cluster, " CTAs with ", S::bytes,
-                " bytes of dynamic shared memory: ", cudaGetErrorString(error));
-  }
-}
-
-/// What the current device runs of shape S, which no run changes and which
-/// each device therefore answers once.
-struct FusedCapacity {
-  /// Lower virtual architecture of the code that the device runs for the two
-  /// activations: that of the native code it selected, which may be an
-  /// earlier minor revision of its own (compute_80 on sm_86), or the PTX
-  /// target that the driver compiled from.
-  int version;
-  /// Clusters of the shape that the device keeps resident at once for both
-  /// activations; zero for a single-CTA shape, and zero unless the device
-  /// launches clusters, the images were compiled for compute_90 or later, and
-  /// it launches clusters of S::cluster CTAs of this kernel, which a device or
-  /// partition with fewer multiprocessors per GPC may not. The runtime counts
-  /// the resident clusters against the multiprocessors of each GPC and seats
-  /// several CTAs on one multiprocessor where their registers and shared
-  /// memory allow, which the narrow network does.
-  int clusters;
-  /// CTAs of a single-CTA shape that a multiprocessor keeps resident at once
-  /// for both activations, which sets the waves in which a run of its panels
-  /// passes; zero for a cluster shape and where the device refuses the query.
-  int resident;
+struct FusedVariant {
+  int64_t activation;
+  bool gradient;
 };
 
+struct FusedCapacity {
+  int version = 0;
+  // Single CTAs per SM or clusters per device. A clustered launch requires
+  // every panel to be resident at once.
+  int resident = 0;
+
+  template <class S>
+  bool runs(long nodes) const {
+    return resident > 0 &&
+           (S::cluster == 1 || resident >= ceil_div(nodes, S::rows));
+  }
+};
+
+// The activation and derivative select distinct CUDA functions. Bind their
+// attributes and occupancy once on the device that will launch the run.
 template <class S>
-FusedCapacity fused_capacity() {
+FusedCapacity query_capacity(void (*kernel)(FusedNetwork), int device) {
+  using deepmd::cuda_query_supported;
+  cudaFuncAttributes attributes{};
+  if (S::bytes > deepmd::current_device_caps().max_smem_optin ||
+      !cuda_query_supported(cudaFuncGetAttributes(&attributes, kernel)) ||
+      attributes.ptxVersion < (S::cluster == 1 ? 70 : 90) ||
+      !cuda_query_supported(set_fused_attributes<S>(kernel))) {
+    return {};
+  }
+  int resident = 0;
+  if constexpr (S::cluster == 1) {
+    if (!cuda_query_supported(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &resident, kernel, S::threads, S::bytes))) {
+      return {};
+    }
+  } else {
+    cudaLaunchAttribute cluster;
+    const auto config = fused_launch_config<S>(1, nullptr, &cluster);
+    int supported = 0, largest = 0;
+    if (!cuda_query_supported(cudaDeviceGetAttribute(
+            &supported, cudaDevAttrClusterLaunch, device)) ||
+        !supported ||
+        !cuda_query_supported(
+            cudaOccupancyMaxPotentialClusterSize(&largest, kernel, &config)) ||
+        largest < S::cluster ||
+        !cuda_query_supported(
+            cudaOccupancyMaxActiveClusters(&resident, kernel, &config))) {
+      return {};
+    }
+  }
+  return {attributes.ptxVersion, resident};
+}
+
+template <class S>
+FusedCapacity fused_capacity(FusedVariant variant) {
+  using Key = std::tuple<c10::DeviceIndex, int64_t, bool>;
   static std::mutex mutex;
-  static std::map<c10::DeviceIndex, FusedCapacity> capacities;
-  const c10::DeviceIndex device = c10::cuda::current_device();
+  static std::map<Key, FusedCapacity> capacities;
+  const auto device = c10::cuda::current_device();
+  const Key key{device, variant.activation, variant.gradient};
   const std::lock_guard<std::mutex> lock(mutex);
-  const auto known = capacities.find(device);
+  const auto known = capacities.find(key);
   if (known != capacities.end()) {
     return known->second;
   }
-  // A query the device or the driver refuses reads as a version of zero or as
-  // no resident cluster, so the shape is not used and the per-layer kernels
-  // serve the run instead of the call failing.
-  FusedCapacity capacity{std::numeric_limits<int>::max(), 0,
-                         S::cluster == 1 ? std::numeric_limits<int>::max() : 0};
-  for (const auto act : {kFittingTanh, kFittingSilu}) {
-    dispatch_fitting_activation(act, [&](auto tag) {
-      constexpr int kAct = decltype(tag)::value;
-      const auto kernel = fused_network_kernel<S, kAct>;
-      cudaFuncAttributes attributes{};
-      const bool known = deepmd::cuda_query_supported(
-          cudaFuncGetAttributes(&attributes, kernel));
-      capacity.version =
-          std::min(capacity.version, known ? attributes.ptxVersion : 0);
-      if constexpr (S::cluster == 1) {
-        int resident = 0;
-        if (!deepmd::cuda_query_supported(set_fused_attributes<S>(kernel)) ||
-            !deepmd::cuda_query_supported(
-                cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                    &resident, kernel, S::threads, S::bytes))) {
-          resident = 0;
-        }
-        capacity.resident = std::min(capacity.resident, resident);
-      }
-    });
-  }
-  int cluster_launch = 0;
-  const bool launches_clusters =
-      deepmd::cuda_query_supported(cudaDeviceGetAttribute(
-          &cluster_launch, cudaDevAttrClusterLaunch, device)) &&
-      cluster_launch != 0;
-  if (S::cluster > 1 && launches_clusters && capacity.version >= 90) {
-    capacity.clusters = std::numeric_limits<int>::max();
-    for (const auto act : {kFittingTanh, kFittingSilu}) {
-      dispatch_fitting_activation(act, [&](auto tag) {
-        constexpr int kAct = decltype(tag)::value;
-        const auto kernel = fused_network_kernel<S, kAct>;
-        cudaLaunchAttribute cluster;
-        const cudaLaunchConfig_t config =
-            fused_launch_config<S>(1, nullptr, &cluster);
-        int largest = 0;
-        int clusters = 0;
-        if (!deepmd::cuda_query_supported(set_fused_attributes<S>(kernel)) ||
-            !deepmd::cuda_query_supported(cudaOccupancyMaxPotentialClusterSize(
-                &largest, kernel, &config)) ||
-            largest < S::cluster ||
-            !deepmd::cuda_query_supported(
-                cudaOccupancyMaxActiveClusters(&clusters, kernel, &config))) {
-          clusters = 0;
-        }
-        capacity.clusters = std::min(capacity.clusters, clusters);
-      });
-    }
-  }
-  capacities.emplace(device, capacity);
+  FusedCapacity capacity;
+  dispatch_fitting_activation(variant.activation, [&](auto tag) {
+    constexpr int act = decltype(tag)::value;
+    const auto kernel = variant.gradient ? fused_network_kernel<S, act, true>
+                                         : fused_network_kernel<S, act, false>;
+    capacity = query_capacity<S>(kernel, device);
+  });
+  capacities.emplace(key, capacity);
   return capacity;
 }
 
@@ -2359,31 +2340,32 @@ long fitting_sm_count() {
 /// wider panels win once they fill two waves or require fewer waves.
 /// At widths divisible by the large tile width, prefer per-layer execution
 /// when the FP32 ridge falls below the hidden layer intensity (width / 4).
-template <typename Fn>
-bool dispatch_fused_shape(long width, long run_nodes, Fn&& launch) {
+int64_t default_fused_route(long width,
+                            long run_nodes,
+                            FusedVariant variant,
+                            bool tail = false) {
   const long sms = fitting_sm_count();
   const long panels = ceil_div(run_nodes, 32);
   const bool latency = panels <= sms;
   if (!latency && width % LargeTile::cols == 0 &&
       deepmd::fp32_ridge() < width / 4.0) {
-    return false;
+    return kFittingPerLayer;
   }
-  const auto& raw = deepmd::current_device_caps().raw;
-  C10_CUDA_CHECK(raw.smem_optin_status);
+  int64_t route = kFittingPerLayer;
   const auto take = [&](auto shape) {
     using S = decltype(shape);
-    if (S::bytes > static_cast<size_t>(raw.smem_optin)) {
+    const auto capacity = fused_capacity<S>(variant);
+    // Latency shapes rely on asynchronous copies. A short tail of a
+    // standalone fused run may occupy fewer SMs but must still be runnable.
+    if (!capacity.template runs<S>(run_nodes) ||
+        (latency && capacity.version < 80) ||
+        (!tail && S::cluster == 1 && 4 * panels < S::serve_quarters * sms)) {
       return false;
     }
-    if constexpr (S::cluster > 1) {
-      if (fused_capacity<S>().clusters < panels) {
-        return false;
-      }
-    }
-    launch(shape);
+    route = S::key;
     return true;
   };
-  return with_fused_shapes(width, [&](auto shapes) {
+  with_fused_shapes(width, [&](auto shapes) {
     using Shapes = decltype(shapes);
     if (latency) {
       return visit_shapes(typename Shapes::Latency{}, take);
@@ -2391,15 +2373,14 @@ bool dispatch_fused_shape(long width, long run_nodes, Fn&& launch) {
     if constexpr (std::is_same_v<Shapes, FusedShapes<96>>) {
       using WidePanels = typename Shapes::WidePanels;
       using NarrowPanels = typename Shapes::NarrowPanels;
-      // Panels of each shape that one wave of the device holds.
-      const long wide_wave = fused_capacity<WidePanels>().resident * sms;
-      const long narrow_wave = fused_capacity<NarrowPanels>().resident * sms;
+      const long wide_wave = fused_capacity<WidePanels>(variant).resident * sms;
+      const long narrow_wave =
+          fused_capacity<NarrowPanels>(variant).resident * sms;
       if (wide_wave > 0 &&
-          (run_nodes >= 2 * wide_wave * WidePanels::rows ||
-           (narrow_wave > 0 &&
-            ceil_div(ceil_div(run_nodes, WidePanels::rows), wide_wave) <
-                ceil_div(ceil_div(run_nodes, NarrowPanels::rows),
-                         narrow_wave)))) {
+          (!narrow_wave || run_nodes >= 2 * wide_wave * WidePanels::rows ||
+           ceil_div(ceil_div(run_nodes, WidePanels::rows), wide_wave) <
+               ceil_div(ceil_div(run_nodes, NarrowPanels::rows),
+                        narrow_wave))) {
         return take(WidePanels{});
       }
       return take(NarrowPanels{});
@@ -2407,6 +2388,7 @@ bool dispatch_fused_shape(long width, long run_nodes, Fn&& launch) {
       return visit_shapes(typename Shapes::Throughput{}, take);
     }
   });
+  return route;
 }
 
 // Workspace sizing and execution use the same shape chosen by the plan.
@@ -2422,23 +2404,6 @@ void with_fused_route(long width, long run_nodes, int64_t route, Fn&& launch) {
   TORCH_CHECK(launched, "No fused fitting kernel supports ", run_nodes,
               " nodes, width ", width, " and route ", route,
               " on this device.");
-}
-
-/// Whether the device runs shape S on a run of ``run_nodes`` nodes: an image
-/// of compute_70 or later whose shared memory the device admits and, for a
-/// cluster shape, a cluster per panel resident at once. A single-CTA shape
-/// runs a run of any size, in as many waves as it takes.
-template <class S>
-bool fused_shape_runs(long run_nodes) {
-  const FusedCapacity capacity = fused_capacity<S>();
-  if (capacity.version < 70) {
-    return false;
-  }
-  if constexpr (S::cluster > 1) {
-    return capacity.clusters >= ceil_div(run_nodes, S::rows);
-  } else {
-    return capacity.resident > 0;
-  }
 }
 
 /// CTAs of the per-layer kernels of ``Tile`` that a multiprocessor of the
@@ -2555,33 +2520,6 @@ bool fused_network_eligible(const FittingLayerPlan& plan,
          });
 }
 
-int64_t elementwise_rule(const FittingLayerPlan& plan,
-                         const std::vector<torch::Tensor>& ws,
-                         long run_nodes) {
-  if (!fused_network_eligible(plan, ws)) {
-    return kFittingPerLayer;
-  }
-  const long width = plan.width_max;
-  const long sms = fitting_sm_count();
-  int64_t key = kFittingPerLayer;
-  dispatch_fused_shape(width, run_nodes, [&](auto shape) {
-    using S = decltype(shape);
-    // A single panel per SM relies on asynchronous copies (compute_80).
-    // Other panels can hide load latency on throughput shapes (compute_70).
-    // Single-CTA panels must occupy the fraction of SMs set by the shape.
-    const long panels = ceil_div(run_nodes, 32);
-    if (fused_capacity<S>().version >= (panels <= sms ? 80 : 70) &&
-        (S::cluster > 1 || 4 * panels >= S::serve_quarters * sms)) {
-      key = S::key;
-    }
-  });
-  // Standalone inference keeps the full run's decision for a shorter
-  // tail. The single-CTA latency shape must also serve a single panel.
-  return key > 0 && dispatch_fused_shape(width, 1, [](auto) {})
-             ? key
-             : kFittingPerLayer;
-}
-
 // A zero table entry denotes a rule, even when it resolves to a particular
 // panel. The plan keeps the panel key so subsequent runs need no device query.
 struct FittingRoute {
@@ -2592,7 +2530,8 @@ struct FittingRoute {
 FittingRoute fitting_route(const FittingLayerPlan& plan,
                            const std::vector<torch::Tensor>& ws,
                            long run_nodes,
-                           c10::ArrayRef<int64_t> table) {
+                           c10::ArrayRef<int64_t> table,
+                           FusedVariant variant) {
   const int64_t choice = table_choice(table, run_nodes);
   if (plan.gated()) {
     if (supports_swiglu_rows(SwiGLUPanels{}, choice) ||
@@ -2603,15 +2542,17 @@ FittingRoute fitting_route(const FittingLayerPlan& plan,
     return {kFittingRules, swiglu_rule(run_nodes, plan.hidden_width(),
                                        ws[0].size(0) % 4 == 0)};
   }
-  if (choice == kFittingPerLayer ||
-      (choice > 0 && fused_network_eligible(plan, ws) &&
-       visit_fused_shapes(plan.width_max, [&](auto shape) {
-         using S = decltype(shape);
-         return S::key == choice && fused_shape_runs<S>(run_nodes);
-       }))) {
+  if (choice == kFittingPerLayer || !fused_network_eligible(plan, ws)) {
+    return {kFittingPerLayer, kFittingPerLayer};
+  }
+  if (choice > 0 && visit_fused_shapes(plan.width_max, [&](auto shape) {
+        using S = decltype(shape);
+        return S::key == choice &&
+               fused_capacity<S>(variant).template runs<S>(run_nodes);
+      })) {
     return {choice, choice};
   }
-  const int64_t key = elementwise_rule(plan, ws, run_nodes);
+  const int64_t key = default_fused_route(plan.width_max, run_nodes, variant);
   return {key == kFittingPerLayer ? kFittingPerLayer : kFittingRules, key};
 }
 
@@ -2686,7 +2627,8 @@ torch::Tensor bind_transposes(cudaStream_t stream,
 FittingChunkPlan fitting_chunk_plan(const FittingNetwork& fitting,
                                     long nodes,
                                     long run,
-                                    c10::ArrayRef<int64_t> table) {
+                                    c10::ArrayRef<int64_t> table,
+                                    bool gradients) {
   TORCH_CHECK(nodes >= 0 && run > 0,
               "Expected a nonnegative node count and a positive fitting run, ",
               "got ", nodes, " and ", run);
@@ -2696,34 +2638,38 @@ FittingChunkPlan fitting_chunk_plan(const FittingNetwork& fitting,
   run = std::min(nodes, run);
   const long tail = nodes % run;
   const auto choose = [&](long count) {
-    return fitting_route(fitting.plan, fitting.ws, count, table).launch;
+    return fitting_route(fitting.plan, fitting.ws, count, table,
+                         {fitting.act, gradients})
+        .launch;
   };
   const auto full_route = choose(run);
   return {nodes, run, tail, full_route, tail ? choose(tail) : full_route};
 }
 
-// Without a pullback, only cluster exchanges and tiled SwiGLU projections
-// require global workspace. Both run sizes share one allocation.
-long fitting_output_workspace(const FittingLayerPlan& plan,
-                              const FittingChunkPlan& chunk) {
+// A fused backward consumes the last projection in registers. Only
+// clustered kernels need an additional sheet for communication. Tiled
+// SwiGLU projections use both sheets even without a pullback.
+long fitting_workspace(const FittingLayerPlan& plan,
+                       const FittingChunkPlan& chunk,
+                       bool gradients) {
   const auto size = [&](long nodes, int64_t route) -> long {
     if (!nodes || route == kFittingPerLayer) {
-      return 0;
+      return gradients ? nodes * plan.saved_width() : 0;
     }
     if (plan.gated()) {
-      // An unaligned descriptor can only reduce this upper bound by
-      // selecting a scalar panel instead of a tiled projection.
       return supports_swiglu_rows(SwiGLUTiles{}, route)
                  ? nodes * plan.saved_width()
-                 : 0;
+             : gradients ? nodes * plan.width_max
+                         : 0;
     }
+    const int saved = gradients ? plan.n_layer - 1 : 0;
     bool exchange = false;
-    if (plan.n_layer > 1) {
+    if (gradients || plan.n_layer > 1) {
       with_fused_route(plan.width_max, nodes, route, [&](auto shape) {
         exchange = decltype(shape)::cluster > 1;
       });
     }
-    return exchange ? nodes * plan.width_max : 0;
+    return nodes * plan.width_max * (saved + exchange);
   };
   return std::max(size(chunk.run, chunk.full_route),
                   size(chunk.tail, chunk.tail_route));
@@ -2746,7 +2692,8 @@ FittingRuns::FittingRuns(cudaStream_t stream,
                                      node_count,
                                      run,
                                      table ? c10::ArrayRef<int64_t>(*table)
-                                           : c10::ArrayRef<int64_t>{}),
+                                           : c10::ArrayRef<int64_t>{},
+                                     derivative != Derivative::None),
                   f32,
                   derivative) {}
 
@@ -2785,9 +2732,9 @@ FittingRuns::FittingRuns(cudaStream_t stream,
     // on a 16-byte boundary even with a short final run.
     saved_stride_ = plan.saved_width();
   }
-  const long rows = saved_stride_ ? chunks.nodes : chunks.run;
-  const long elements = gradients ? rows * plan.saved_width()
-                                  : fitting_output_workspace(plan, chunks);
+  const long elements = saved_stride_
+                            ? chunks.nodes * saved_stride_
+                            : fitting_workspace(plan, chunks, gradients);
   if (elements) {
     saved_ = torch::empty({elements}, f32);
   }
@@ -2835,7 +2782,6 @@ void FittingRuns::forward(cudaStream_t stream,
       constexpr int kAct = decltype(tag)::value;
       const auto kernel = d_x ? fused_network_kernel<S, kAct, true>
                               : fused_network_kernel<S, kAct, false>;
-      configure_fused_kernel<S>(kernel);
       cudaLaunchAttribute cluster;
       const cudaLaunchConfig_t config =
           fused_launch_config<S>(ceil_div(count, S::rows), stream, &cluster);
@@ -2991,17 +2937,16 @@ torch::Tensor fitting_energy_gradient(torch::Tensor x,
   const long run = tile > 0 ? std::min<long>(tile, nodes) : nodes;
   FittingChunkPlan chunks;
   if (plan.gated() || !routes.empty()) {
-    chunks = fitting_chunk_plan(fitting, nodes, run, routes);
+    chunks = fitting_chunk_plan(fitting, nodes, run, routes, true);
   } else {
     // A standalone elementwise network decides once whether to fuse.
     // The tail still chooses a kernel shape for its actual row count.
-    const auto route = elementwise_rule(plan, ws, run);
+    const FusedVariant variant{act, true};
+    const auto route = fitting_route(plan, ws, run, {}, variant).launch;
     chunks = {nodes, run, nodes % run, route, route};
     if (chunks.tail && route > 0) {
-      const bool found = dispatch_fused_shape(
-          plan.width_max, chunks.tail,
-          [&](auto shape) { chunks.tail_route = decltype(shape)::key; });
-      TORCH_INTERNAL_ASSERT(found);
+      chunks.tail_route =
+          default_fused_route(plan.width_max, chunks.tail, variant, true);
     }
   }
   const auto stream = at::cuda::getCurrentCUDAStream();
@@ -3078,7 +3023,7 @@ std::vector<int64_t> graph_fitting_route_choices(
   std::vector<int64_t> keys;
   visit_compared_shapes(width, ceil_div(run_nodes, 32) <= sms, [&](auto shape) {
     using S = decltype(shape);
-    if (fused_shape_runs<S>(run_nodes)) {
+    if (fused_capacity<S>({act, true}).template runs<S>(run_nodes)) {
       keys.push_back(S::key);
     }
     return false;
@@ -3093,7 +3038,9 @@ int64_t graph_fitting_route_rule(std::vector<torch::Tensor> ws,
   TORCH_CHECK(!ws.empty() && ws[0].is_cuda(),
               "graph_fitting_route_rule: the weights must be CUDA tensors");
   const c10::cuda::CUDAGuard device_guard(ws[0].device());
-  return fitting_route(fitting_layer_plan(ws, act), ws, run_nodes, {}).launch;
+  return fitting_route(fitting_layer_plan(ws, act), ws, run_nodes, {},
+                       {act, true})
+      .launch;
 }
 
 /// The route that the fused energy-force operator takes for the
@@ -3107,7 +3054,8 @@ int64_t graph_fitting_route_resolve(std::vector<torch::Tensor> ws,
   TORCH_CHECK(!ws.empty() && ws[0].is_cuda(),
               "graph_fitting_route_resolve: the weights must be CUDA tensors");
   const c10::cuda::CUDAGuard device_guard(ws[0].device());
-  return fitting_route(fitting_layer_plan(ws, act), ws, run_nodes, table)
+  return fitting_route(fitting_layer_plan(ws, act), ws, run_nodes, table,
+                       {act, true})
       .choice;
 }
 
@@ -3156,9 +3104,9 @@ std::vector<int64_t> graph_fitting_route_bands(int64_t device,
   add(latency_nodes);
   visit_compared_shapes(width, true, [&](auto shape) {
     using S = decltype(shape);
-    const FusedCapacity capacity = fused_capacity<S>();
+    const FusedCapacity capacity = fused_capacity<S>({act, true});
     if constexpr (S::cluster > 1) {
-      add(std::min<int64_t>(capacity.clusters * S::rows, latency_nodes));
+      add(std::min<int64_t>(capacity.resident * S::rows, latency_nodes));
     } else {
       add(32 * (ceil_div(S::serve_quarters * sms, 4) - 1));
     }
@@ -3167,7 +3115,8 @@ std::vector<int64_t> graph_fitting_route_bands(int64_t device,
   visit_compared_shapes(width, false, [&](auto shape) {
     using S = decltype(shape);
     const int64_t wave =
-        static_cast<int64_t>(fused_capacity<S>().resident) * sms * S::rows;
+        static_cast<int64_t>(fused_capacity<S>({act, true}).resident) * sms *
+        S::rows;
     for (int64_t nodes = wave; wave > 0 && nodes < max_nodes; nodes += wave) {
       if (nodes > latency_nodes) {
         add(nodes);

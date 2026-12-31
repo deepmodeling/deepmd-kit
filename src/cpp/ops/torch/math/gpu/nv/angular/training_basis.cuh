@@ -169,9 +169,8 @@ __device__ __forceinline__ void eval_basis_jvp(
   }
 }
 
-// Exact 1st-order VJP: accumulate g_u += sum_{m=1}^{(LMAX+1)^2-1} gB[m] *
-// dB[m]/du. Uses exact Cartesian polynomial derivatives (differentiating r2 =
-// x^2+y^2+z^2).
+// The VJP sets g_u = sum_m gB[m] dB[m]/du using Cartesian polynomial
+// derivatives, including the dependence on r2 = x^2 + y^2 + z^2.
 template <typename T, int LMAX>
 __device__ __forceinline__ void basis_vjp(
     T x, T y, T z, const T* gB, T& gx, T& gy, T& gz) {

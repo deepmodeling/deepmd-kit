@@ -15,6 +15,8 @@ from deepmd.execution.kernels.dispatch import (
     backend_device_type,
 )
 from deepmd.execution.kernels.fitting.graph import (
+    ACT_CODES,
+    FittingArguments,
     fitting_operator_arguments,
     op_available,
 )
@@ -86,6 +88,34 @@ def test_energy_and_descriptor_gradient(
     torch.testing.assert_close(gradient, reference, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.skipif(not op_available(), reason="Requires native graph fitting")
+def test_silu_negative_tail() -> None:
+    """A small negative SiLU must survive the reduction over hidden channels."""
+    x = torch.full((1, 1), -18.0, dtype=torch.float32, device=DEVICE)
+    width = 256
+    empty = x.new_empty(0)
+    layers = ([x.new_ones(1, width)], [empty], [0], x.new_ones(width))
+    types = torch.zeros(1, dtype=torch.long, device=DEVICE)
+    bias = x.new_zeros(1, dtype=torch.float64)
+    args = (types, *layers, empty, bias, ACT_CODES["silu"])
+    ref = x.double().requires_grad_()
+    expected = width * torch.nn.functional.silu(ref)
+    (gradient,) = torch.autograd.grad(expected.sum(), ref)
+    seed = torch.ones_like(expected)
+    energy, saved = torch.ops.deepmd.graph_fitting(x, *args)
+    dx = torch.ops.deepmd.graph_fitting_backward(
+        seed, saved, *layers, ACT_CODES["silu"]
+    )
+    joint = torch.ops.deepmd.graph_fitting_energy_gradient(x, *args, seed, 0)
+    for output, target in (
+        (energy, expected),
+        (joint, expected),
+        (dx, gradient),
+        (x, gradient),
+    ):
+        torch.testing.assert_close(output.double(), target, atol=1e-9, rtol=1e-5)
+
+
 def test_unsupported_networks_reject_conversion() -> None:
     """Argument conversion must preserve all network terms and parameter precision."""
     for fit in (
@@ -123,42 +153,52 @@ def test_joint_energy_gradient_matches_layer_kernels(
 
     fit = _fitting(inputs, width, depth, activation)
     network = fitting_operator_arguments(fit)
+    sms = torch.cuda.get_device_properties(DEVICE).multi_processor_count
+    # The 96-wide projection switches between 32- and 64-row panels. The
+    # one-panel-per-SM boundary also separates latency and throughput routes.
+    runs = ((32 * sms - 1, 1), (48 * sms + 17, 17), (96 * sms + 17, 31))
+    fused = False
+    for tile, tail in runs:
+        route = torch.ops.deepmd.graph_fitting_route_rule(
+            network.weights, tile, network.activation
+        )
+        if route != PER_LAYER:
+            fused = True
+            _check_joint(network, fit.bias_atom_e[:, 0], tile, tail, biased=biased)
+    if not fused:
+        pytest.skip("The selected device serves this network with layer kernels")
+
+
+def _check_joint(
+    network: FittingArguments,
+    bias: torch.Tensor,
+    tile: int,
+    tail: int,
+    *,
+    biased: bool,
+) -> None:
+    nodes = 2 * tile + tail
+    inputs = network.weights[0].shape[0]
     empty = network.head_weight.new_empty(0)
-    biases = network.biases if biased else [empty] * depth
+    biases = network.biases if biased else [empty] * len(network.weights)
     head_bias = network.head_bias if biased else empty
     weights = network.weights
     layers = (weights, biases, network.residuals, network.head_weight)
     generator = torch.Generator(device=DEVICE).manual_seed(11)
-    sms = torch.cuda.get_device_properties(DEVICE).multi_processor_count
-    # The 96-wide projection switches between 32- and 64-row panels. The
-    # one-panel-per-SM boundary also separates latency and throughput routes.
-    runs = (32 * sms - 1, 48 * sms + 17, 96 * sms + 17)
-    fused = False
-    for tile in runs:
-        route = torch.ops.deepmd.graph_fitting_route_rule(
-            weights, tile, network.activation
-        )
-        if route == PER_LAYER:
-            continue
-        fused = True
-        nodes = tile + 37
-        x = torch.randn(
-            nodes, inputs, generator=generator, device=DEVICE, dtype=torch.float32
-        )
-        atype = torch.randint(0, 2, (nodes,), generator=generator, device=DEVICE)
-        seed = torch.rand(
-            nodes, generator=generator, device=DEVICE, dtype=torch.float64
-        )
-        args = (atype, *layers, head_bias, fit.bias_atom_e[:, 0], network.activation)
-        energy, saved = torch.ops.deepmd.graph_fitting(x, *args)
-        gradient = torch.ops.deepmd.graph_fitting_backward(
-            seed[:, None], saved, *layers, network.activation
-        )
-        joint = torch.ops.deepmd.graph_fitting_energy_gradient(x, *args, seed, tile)
-        torch.testing.assert_close(joint, energy, atol=0, rtol=0)
-        torch.testing.assert_close(x, gradient, atol=0, rtol=0)
-    if not fused:
-        pytest.skip("The selected device serves this network with layer kernels")
+    x = torch.randn(
+        nodes, inputs, generator=generator, device=DEVICE, dtype=torch.float32
+    )
+    atype = torch.arange(nodes, device=DEVICE) % 2
+    seed = torch.rand(nodes, generator=generator, device=DEVICE, dtype=torch.float64)
+    args = (atype, *layers, head_bias, bias, network.activation)
+    energy, saved = torch.ops.deepmd.graph_fitting(x, *args)
+    gradient = torch.ops.deepmd.graph_fitting_backward(
+        seed[:, None], saved, *layers, network.activation
+    )
+    joint = torch.ops.deepmd.graph_fitting_energy_gradient(x, *args, seed, tile)
+    tolerance = 1e-6 if x.device.type == "cpu" else 0.0
+    torch.testing.assert_close(joint, energy, atol=tolerance, rtol=tolerance)
+    torch.testing.assert_close(x, gradient, atol=tolerance, rtol=tolerance)
 
 
 @pytest.mark.skipif(
@@ -167,7 +207,9 @@ def test_joint_energy_gradient_matches_layer_kernels(
 )
 def test_cpu_fitting_input_contract() -> None:
     """Check input shapes, type bounds, empty rows and tanh saturation."""
-    network = fitting_operator_arguments(_fitting(inputs=24, width=32))
+    fit = _fitting(inputs=24, width=32)
+    network = fitting_operator_arguments(fit)
+    _check_joint(network, fit.bias_atom_e[:, 0], 4, 3, biased=True)
     descriptor = torch.full((4, 24), 1e8, dtype=torch.float32)
     atype = torch.arange(4) % 2
     bias = torch.zeros(2, dtype=torch.float64)
@@ -226,3 +268,7 @@ def test_cpu_fitting_input_contract() -> None:
         atol=0,
         rtol=0,
     )
+    network.weights[0] = network.weights[0][:16]
+    network.residuals[0] = 1
+    with pytest.raises(RuntimeError, match="width-doubling residual"):
+        evaluate(values[:, :16].contiguous(), atype, bias)

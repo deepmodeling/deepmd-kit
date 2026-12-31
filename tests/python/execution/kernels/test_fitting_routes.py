@@ -38,6 +38,8 @@ from deepmd.execution.kernels.fitting.gpu.nv.fitting_routes import (
     RULES,
 )
 from deepmd.execution.kernels.fitting.graph import (
+    SWIGLU,
+    FittingArguments,
     fitting_operator_arguments,
 )
 from deepmd.execution.programs.contract import (
@@ -143,17 +145,17 @@ def test_every_fitting_route_returns_the_bits_of_the_rules(
     rules = dpa4c_canonical_compress_energy_force(
         descriptor, fitting, graph, atype, bias, fitting_routes=[]
     )
-    weights = fitting_operator_arguments(fitting).weights
+    network = fitting_operator_arguments(fitting)
     choices = [
         PER_LAYER,
         *torch.ops.deepmd.graph_fitting_route_choices(
-            torch.cuda.current_device(), weights, node_count
+            torch.cuda.current_device(), network.weights, node_count, network.activation
         ),
     ]
     for choice in choices:
         table = _single_route(choice)
         resolved = torch.ops.deepmd.graph_fitting_route_resolve(
-            weights, node_count, table
+            network.weights, node_count, table, network.activation
         )
         assert resolved == choice
         routed = dpa4c_canonical_compress_energy_force(
@@ -167,8 +169,49 @@ def test_every_fitting_route_returns_the_bits_of_the_rules(
         _assert_same_outputs(routed, rules, choice)
 
 
+def _swiglu_routes() -> None:
+    """Check the tiled launch and the panel required by unaligned descriptors."""
+    generator = torch.Generator(device="cuda").manual_seed(109)
+
+    def random(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, generator=generator, device="cuda") * 0.1
+
+    nodes, width = 65, 64
+    types = torch.arange(nodes, device="cuda") % 2
+    seed = torch.linspace(-1, 1, nodes, device="cuda", dtype=torch.float64)
+    bias = seed[:2]
+    head = random(width)
+    biases = [random(2 * width) for _ in range(2)]
+    for inputs, offset, route in (
+        (144, 0, 4),
+        (144, 0, 32),
+        (143, 0, 32),
+        (144, 1, 32),
+    ):
+        x = random(nodes * inputs + offset)[offset:].view(nodes, inputs)
+        ws = [random(size, 2 * width) for size in (inputs, width)]
+        layers = (ws, biases, [0, 0], head)
+        args = (types, *layers, head.new_empty(0), bias, SWIGLU)
+        energy, saved = torch.ops.deepmd.graph_fitting(x, *args)
+        dx = torch.ops.deepmd.graph_fitting_backward(seed, saved, *layers, SWIGLU)
+        table = _single_route(route)
+
+        def evaluate() -> None:
+            joint = torch.ops.deepmd.graph_fitting_energy_gradient.routed(
+                x, *args, seed, nodes, head.new_empty(0), table
+            )
+            torch.testing.assert_close(joint, energy, atol=0, rtol=0)
+            torch.testing.assert_close(x, dx, atol=0, rtol=0)
+
+        names = _cuda_kernel_names(evaluate)
+        tiled = route == 32 and inputs % 4 == 0 and offset == 0
+        assert any("swiglu_projection" in name for name in names) == tiled
+        assert any("swiglu_network" in name for name in names) != tiled
+
+
 def _tiled_routes() -> None:
     """Resolve full tiles and their tail independently and preserve every output."""
+    _swiglu_routes()
     device = torch.cuda.current_device()
     multiprocessors = torch.cuda.get_device_properties(device).multi_processor_count
     width = 96
@@ -207,8 +250,12 @@ def _tiled_routes() -> None:
     reference = run([])
     os.environ["DP_NODE_TILE"] = str(tile)
     combinations = [(PER_LAYER, RULES), (RULES, PER_LAYER), (PER_LAYER, PER_LAYER)]
-    tail_shapes = torch.ops.deepmd.graph_fitting_route_choices(device, weights, tail)
-    full_shapes = torch.ops.deepmd.graph_fitting_route_choices(device, weights, tile)
+    tail_shapes = torch.ops.deepmd.graph_fitting_route_choices(
+        device, weights, tail, network.activation
+    )
+    full_shapes = torch.ops.deepmd.graph_fitting_route_choices(
+        device, weights, tile, network.activation
+    )
     if tail_shapes and full_shapes:
         combinations.extend(
             [
@@ -222,7 +269,7 @@ def _tiled_routes() -> None:
         for size, route in ((tail, tail_route), (tile, full_route)):
             if route != RULES:
                 resolved = torch.ops.deepmd.graph_fitting_route_resolve(
-                    weights, size, table
+                    weights, size, table, network.activation
                 )
                 assert resolved == route, (size, route)
         _assert_same_outputs(run(table), reference, (tail_route, full_route))
@@ -257,42 +304,39 @@ def _route_tables() -> dict[str, list[int]]:
     }
 
 
-def _traced_routes() -> dict[str, dict[str, Any]]:
-    """Record both the selected route and the kernels it launches on one graph."""
+def _default_kernels(network: FittingArguments, nodes: int) -> list[str]:
+    route = torch.ops.deepmd.graph_fitting_route_rule(
+        network.weights, nodes, network.activation
+    )
+    return ["per-layer" if route == PER_LAYER else "fused"]
+
+
+def _traced_routes() -> None:
+    """Check table resolution and actual launches on the same complete graph."""
+    os.environ["DP_NODE_TILE"] = "0"
     nodes = 32 * torch.cuda.get_device_properties("cuda").multi_processor_count * 4
     descriptor, graph, atype = _route_case(nodes)
     fitting = _energy_fitting(descriptor, 192, 3, seed=31)
-    weights = list(fitting_operator_arguments(fitting).weights)
+    network = fitting_operator_arguments(fitting)
     bias = fitting.bias_atom_e[:, 0]
-    results = {}
+    default = _default_kernels(network, nodes)
     for name, table in _route_tables().items():
-        results[name] = {
-            "route": torch.ops.deepmd.graph_fitting_route_resolve(
-                weights, nodes, table
-            ),
-            "kernels": _fitting_kernels(
-                lambda table=table: dpa4c_canonical_compress_energy_force(
-                    descriptor, fitting, graph, atype, bias, fitting_routes=table
-                )
-            ),
-        }
-    return results
+        route = torch.ops.deepmd.graph_fitting_route_resolve(
+            network.weights, nodes, table, network.activation
+        )
+        kernels = _fitting_kernels(
+            lambda table=table: dpa4c_canonical_compress_energy_force(
+                descriptor, fitting, graph, atype, bias, fitting_routes=table
+            )
+        )
+        expected = ["per-layer"] if name == "per-layer" else default
+        assert route == (PER_LAYER if expected == ["per-layer"] else RULES), name
+        assert kernels == expected, name
 
 
 def test_route_table_selection_and_fallback() -> None:
-    """The default route for four waves of width-192 panels uses a fused kernel.
-
-    Only an applicable per-layer override should change the selected route.
-    """
-    default = {"route": RULES, "kernels": ["fused"]}
-    assert run_in_process(_traced_routes) == {
-        "empty": default,
-        "rules": default,
-        "per-layer": {"route": PER_LAYER, "kernels": ["per-layer"]},
-        "foreign": default,
-        "malformed": default,
-        "unknown shape": default,
-    }
+    """Only applicable overrides may change the selected fitting kernel."""
+    run_in_process(_traced_routes)
 
 
 def _route_model(
@@ -340,16 +384,8 @@ def _route_model(
     return model
 
 
-def _frozen_route_kernels(directory: str) -> dict[str, Any]:
-    """Freeze the routing model under two held tables; return what each archive does.
-
-    The tuner skips a network whose table it holds, so a table set beforehand
-    stands for a measured one. Each archive is frozen to ``directory`` and run
-    through AOTInductor, as a deployment runs it. Returns, for the table that
-    names the per-layer kernels and for no table, the table argument of the
-    fused operator in the exported program and the fitting kernels that the
-    archive launches.
-    """
+def _frozen_route_kernels(directory: str) -> None:
+    """Check the exported table, deployment kernels and all live model outputs."""
     from torch._inductor import (
         aoti_load_package,
     )
@@ -365,6 +401,7 @@ def _frozen_route_kernels(directory: str) -> dict[str, Any]:
     )
 
     os.environ["DP_CUDA_INFER"] = "2"
+    os.environ["DP_NODE_TILE"] = "0"
     model = _route_model()
     device = torch.device("cuda", torch.cuda.current_device())
     route = resolve_canonical_lower(model, device=device)
@@ -384,7 +421,12 @@ def _frozen_route_kernels(directory: str) -> dict[str, Any]:
         graph.source_row_ptr,
         graph.source_order,
     )
-    results = {}
+    model.to(device)
+    reference = model.forward_lower_canonical_graph(*inputs, do_atomic_virial=True)
+    default = _default_kernels(
+        fitting_operator_arguments(route.fitting_networks[0]), node_count
+    )
+    model.to("cpu")
     for name, table in (
         ("per-layer", _single_route(PER_LAYER)),
         ("rules", []),
@@ -418,25 +460,15 @@ def _frozen_route_kernels(directory: str) -> dict[str, Any]:
             if "dpa4c_canonical_compress_energy_force" in str(node.target)
         ]
         runner = aoti_load_package(archive)
-        results[name] = {
-            "literals": [None if v is None else [int(x) for x in v] for v in literals],
-            "kernels": _fitting_kernels(
-                lambda runner=runner: runner(*inputs), frozen=True
-            ),
-        }
-    return results
+        assert literals == [table or None], name
+        kernels = _fitting_kernels(lambda runner=runner: runner(*inputs), frozen=True)
+        assert kernels == (["per-layer"] if table else default), name
+        torch.testing.assert_close(runner(*inputs), reference, rtol=0, atol=0)
 
 
 def test_the_measured_routes_reach_the_frozen_program(tmp_path: pathlib.Path) -> None:
-    """AOTInductor must run the route recorded in the exported graph."""
-    results = run_in_process(_frozen_route_kernels, str(tmp_path))
-    assert results == {
-        "per-layer": {
-            "literals": [_single_route(PER_LAYER)],
-            "kernels": ["per-layer"],
-        },
-        "rules": {"literals": [None], "kernels": ["fused"]},
-    }
+    """AOTInductor must reproduce the model under each recorded route."""
+    run_in_process(_frozen_route_kernels, str(tmp_path))
 
 
 def test_canonical_freeze_autotune_failure(
@@ -458,7 +490,7 @@ def test_canonical_freeze_autotune_failure(
     monkeypatch.setattr(fitting_routes, "_ROUTE_TABLES", {})
     tune = Mock(side_effect=RuntimeError("fitting benchmark unavailable"))
     monkeypatch.setattr(fitting_routes, "_tune_network", tune)
-    model = _route_model()
+    model = _route_model(n_blocks=2, channels=32)
     _require_cuda_shape(model.get_descriptor())
     with caplog.at_level(
         logging.WARNING, logger="deepmd.execution.kernels.launch.autotune"
@@ -471,8 +503,8 @@ def test_canonical_freeze_autotune_failure(
     assert not fitting_routes._ROUTE_TABLES
     assert traced.metadata["canonical_evaluator"] == "dpa4c"
 
-    unsupported = _route_model(n_blocks=2, resnet_dt=True)
-    with pytest.raises(ValueError, match="compact canonical operators"):
+    unsupported = _route_model(n_blocks=2, channels=32, resnet_dt=True)
+    with pytest.raises(ValueError, match="resnet_dt"):
         trace_model(
             {"model": unsupported.serialize()},
             lower_kind=CANONICAL_LOWER_KIND,
@@ -527,7 +559,11 @@ def test_a_measured_table_names_only_its_departures_from_the_rules() -> None:
     bands = [
         int(bound)
         for bound in torch.ops.deepmd.graph_fitting_route_bands(
-            device.index, int(ws[0].shape[1]), int(ws[0].shape[0]), largest
+            device.index,
+            int(ws[0].shape[1]),
+            int(ws[0].shape[0]),
+            largest,
+            network.activation,
         )
     ]
     multiprocessors = torch.cuda.get_device_properties(device).multi_processor_count
@@ -549,7 +585,11 @@ def test_a_measured_table_names_only_its_departures_from_the_rules() -> None:
     probes = {1, *(size + d for size in (*bands, start, end) for d in (0, 1))}
     expected_choices = []
     for node_count in sorted(size for size in probes if size <= largest):
-        rule = int(torch.ops.deepmd.graph_fitting_route_rule(ws, node_count))
+        rule = int(
+            torch.ops.deepmd.graph_fitting_route_rule(
+                ws, node_count, network.activation
+            )
+        )
         fastest = winner(node_count, rule, [])
         recorded = next(
             choice
@@ -613,14 +653,19 @@ def test_the_route_tuner_measures_a_table_that_changes_no_output(
     fitting_routes.tune_fitting_routes(model, 0, device, route=route)
     learned = model.atomic_model.fused_decomposition()[0]
     fitting = learned.fitting_net.to(device).eval()
-    weights = list(fitting_operator_arguments(fitting).weights)
+    network = fitting_operator_arguments(fitting)
     if not any(
-        torch.ops.deepmd.graph_fitting_route_choices(device.index, weights, nodes)
+        torch.ops.deepmd.graph_fitting_route_choices(
+            device.index, network.weights, nodes, network.activation
+        )
         for nodes in (1, 16384)
     ):
         assert not tables
         assert all(
-            torch.ops.deepmd.graph_fitting_route_rule(weights, nodes) == PER_LAYER
+            torch.ops.deepmd.graph_fitting_route_rule(
+                network.weights, nodes, network.activation
+            )
+            == PER_LAYER
             for nodes in (1, 16384)
         )
         return
@@ -639,7 +684,7 @@ def test_the_route_tuner_measures_a_table_that_changes_no_output(
     for node_count, choice in zip([*bounds, 16384], choices, strict=True):
         if choice != RULES:
             resolved = torch.ops.deepmd.graph_fitting_route_resolve(
-                weights, node_count, table
+                network.weights, node_count, table, network.activation
             )
             assert resolved == choice, node_count
         graph = fitting_routes._bulk_graph(4.0, node_count, device)

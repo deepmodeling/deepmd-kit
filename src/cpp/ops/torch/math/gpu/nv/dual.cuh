@@ -120,7 +120,8 @@ __device__ inline double reciprocal_norm(double a) { return rsqrt(a); }
 template <class T>
 __device__ Dual<T> reciprocal_norm(Dual<T> a) {
   const T inv = reciprocal_norm(a.v);
-  return {inv, T(-0.5) * inv * inv * inv * a.d};
+  // Apply the tangent before repeated inverse factors can overflow.
+  return {inv, T(-0.5) * a.d * inv * inv * inv};
 }
 
 template <class T>
@@ -131,7 +132,7 @@ __device__ T reciprocal(T a) {
 template <class T>
 __device__ Dual<T> reciprocal(Dual<T> a) {
   const T inv = reciprocal(a.v);
-  return {inv, T(-1) * inv * inv * a.d};
+  return {inv, -a.d * inv * inv};
 }
 
 template <class T>

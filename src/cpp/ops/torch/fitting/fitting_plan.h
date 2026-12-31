@@ -128,6 +128,8 @@ inline void check_fitting_parameters(const FittingLayerPlan& plan,
            t.scalar_type() == torch::kFloat32;
   };
   for (size_t l = 0; l < ws.size(); ++l) {
+    TORCH_CHECK(!resnets[l] || ws[l].size(1) != 2 * ws[l].size(0),
+                "Fitting layer ", l, " cannot fuse a width-doubling residual");
     TORCH_CHECK(valid(ws[l]), "Expected contiguous fp32 fitting weights on ",
                 device, " at layer ", l);
     TORCH_CHECK(
