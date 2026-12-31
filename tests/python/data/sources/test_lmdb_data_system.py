@@ -40,7 +40,7 @@ from ....cases.data.lmdb import (
     _create_lmdb,
     _create_lmdb_with_extra_keys,
     _create_mixed_nloc_lmdb,
-    _make_frame,
+    water_frame,
 )
 from ...support.lmdb import (
     incomplete_atomic_labels,
@@ -117,7 +117,7 @@ def test_unavailable_bias_labels(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "labels.lmdb"), nframes=2)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for i in range(2):
-            frame = _make_frame(seed=i)
+            frame = water_frame(seed=i)
             frame["find_energy"] = 0.0
             txn.put(format(i, "012d").encode(), msgpack.packb(frame, use_bin_type=True))
 
@@ -162,15 +162,15 @@ def test_optional_energy_across_stat_batches(tmp_path: Path) -> None:
     """Fit only valid frames of batches with a complete optional column."""
     path = _create_lmdb(str(tmp_path / "global.lmdb"), nframes=4, natoms=2)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
-        frame = _make_frame(2, seed=1)
+        frame = water_frame(2, seed=1)
         del frame["energies"]
         frame["find_energy"] = 0.0
         txn.put(b"000000000001", msgpack.packb(frame))
-        labeled = _make_frame(2, seed=2)
+        labeled = water_frame(2, seed=2)
         labeled["energies"]["data"] = np.array([7.0]).tobytes()
         labeled["find_energy"] = _array(np.array([1.0]))
         txn.put(b"000000000002", msgpack.packb(labeled))
-        masked = _make_frame(2, seed=3)
+        masked = water_frame(2, seed=3)
         masked["frame_mask"] = False
         masked["energies"]["data"] = np.array([27.0]).tobytes()
         txn.put(b"000000000003", msgpack.packb(masked))
@@ -186,7 +186,7 @@ def test_filtered_bias_labels(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "filtered.lmdb"), nframes=2, natoms=2)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for index, distance in enumerate((0.5, 2.0)):
-            frame = _make_frame(2, seed=index)
+            frame = water_frame(2, seed=index)
             frame["coords"]["data"] = np.array([[0, 0, 0], [distance, 0, 0]]).tobytes()
             frame["find_energy"] = float(index == 0)
             txn.put(format(index, "012d").encode(), msgpack.packb(frame))
@@ -223,7 +223,7 @@ def test_optional_atom_columns_across_batches(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "columns.lmdb"), nframes=3, natoms=5)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for i, nloc in enumerate((5, 2, 3)):
-            frame = _make_frame(nloc, seed=i)
+            frame = water_frame(nloc, seed=i)
             if i == 0:
                 del frame["forces"]
             else:
@@ -236,7 +236,7 @@ def test_optional_atom_columns_across_batches(tmp_path: Path) -> None:
         assert "force" not in reader.decode_batch([0])
         raw = {
             i: np.frombuffer(
-                _make_frame(nloc, i)["forces"]["data"], dtype=np.float64
+                water_frame(nloc, i)["forces"]["data"], dtype=np.float64
             ).reshape(nloc, 3)
             for i, nloc in ((1, 2), (2, 3))
         }
@@ -304,7 +304,7 @@ def test_ragged_batches_statistics_and_chunked_validation(tmp_path: Path) -> Non
 
         expected = {
             size: [
-                np.frombuffer(_make_frame(size, i)["energies"]["data"])[0] for i in rows
+                np.frombuffer(water_frame(size, i)["energies"]["data"])[0] for i in rows
             ]
             for size, rows in ((6, range(4)), (9, range(4, 8)), (12, range(8, 10)))
         }

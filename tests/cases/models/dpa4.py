@@ -9,6 +9,14 @@ from typing import (
 import numpy as np
 
 
+def expert_geometry() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return two periodic frames with different H, C and O populations."""
+    coord = np.random.default_rng(0).uniform(0.0, 7.0, (2, 6, 3))
+    atype = np.array([[0, 1, 2, 0, 1, 0], [1, 1, 0, 0, 2, 2]])
+    box = np.tile((np.eye(3) * 7.0).reshape(1, 9), (2, 1))
+    return coord, atype, box
+
+
 def four_atom_spin_inputs() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return coordinates, types, spins and complete non-self neighbour rows.
 

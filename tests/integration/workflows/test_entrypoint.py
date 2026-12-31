@@ -33,6 +33,9 @@ from deepmd.train.workflow import (
     train,
 )
 
+from ...cases.data.columns import (
+    write_system,
+)
 from ...cases.data.neighbor_batches import (
     write_neighbor_batches,
 )
@@ -40,7 +43,7 @@ from ...cases.models.energy import (
     energy_model_params,
 )
 from ...cases.paths import (
-    WATER_SINGLE,
+    WATER_VALIDATION,
 )
 
 
@@ -68,6 +71,17 @@ def test_train_and_resume_from_prefix(
 ) -> None:
     """The resolved input and checkpoint preserve the selected neighborhood."""
     monkeypatch.chdir(tmp_path)
+    source = Path(WATER_VALIDATION)
+    frame = {
+        key: np.load(source / "set.000" / f"{key}.npy")[:1]
+        for key in ("box", "coord", "energy", "force")
+    }
+    system = write_system(
+        tmp_path / "water",
+        np.loadtxt(source / "type.raw", dtype=np.int64),
+        [frame],
+        type_map=(source / "type_map.raw").read_text().split(),
+    )
     model = energy_model_params()
     model["descriptor"]["sel"] = "auto"
     model["fitting_net"] = {"type": "ener", "neuron": [8]}
@@ -76,7 +90,7 @@ def test_train_and_resume_from_prefix(
         "learning_rate": {"start_lr": 1e-3, "stop_lr": 1e-6, "decay_steps": 50},
         "loss": {"type": "ener"},
         "training": {
-            "training_data": {"systems": [WATER_SINGLE], "batch_size": 1},
+            "training_data": {"systems": [system], "batch_size": 1},
             "numb_steps": 1,
             "save_freq": 1,
             "enable_compile": False,
@@ -165,7 +179,7 @@ def test_full_neighbor_presets_need_no_survey(
             "learning_rate": {"start_lr": 0.001, "decay_steps": 1},
             "loss": {"type": "ener"},
             "training": {
-                "training_data": {"systems": [WATER_SINGLE], "batch_size": 1},
+                "training_data": {"systems": [WATER_VALIDATION], "batch_size": 1},
                 "numb_steps": 1,
             },
         }

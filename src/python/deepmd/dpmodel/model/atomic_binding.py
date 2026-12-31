@@ -358,11 +358,15 @@ class AtomicModelBinding:
         return self.atomic_model.get_type_map()
 
     def get_nsel(self) -> int:
-        """Returns the total number of selected neighboring atoms in the cut-off radius."""
+        """Return the configured neighbor capacity per center.
+
+        Full-neighborhood models can use this value for normalization
+        without limiting the number of contributing neighbors.
+        """
         return self.atomic_model.get_nsel()
 
     def get_sel(self) -> list[int]:
-        """Returns the number of selected atoms for each type."""
+        """Return per-species capacities or one shared capacity for mixed types."""
         return self.atomic_model.get_sel()
 
     def mixed_types(self) -> bool:

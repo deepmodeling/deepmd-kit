@@ -50,11 +50,11 @@ def _dp_atomic_model(descriptor) -> DPAtomicModel:
 
 
 def _dpa4_descriptor(bridging: bool) -> DescrptDPA4:
-    kwargs = dict(ZBL_CONFIG["descriptor"])
+    kwargs = dict(ZBL_CONFIG["descriptor"], type_map=TYPE_MAP)
     del kwargs["type"]
     kwargs["ntypes"] = len(TYPE_MAP)
     if bridging:
-        kwargs.update(type_map=TYPE_MAP, contact_clamp=0.75)
+        kwargs["contact_clamp"] = 0.75
     return DescrptDPA4(**kwargs)
 
 
@@ -87,9 +87,12 @@ def test_hybrid_descriptor_aggregates_communication() -> None:
     from deepmd.dpmodel.descriptor.hybrid import (
         DescrptHybrid,
     )
+    from deepmd.dpmodel.descriptor.unimol import (
+        DescrptUniMol,
+    )
 
     dpa4 = _dpa4_descriptor(bridging=False)
-    sea = DescrptSeA(rcut=4.0, rcut_smth=3.5, sel=[8, 8])
+    sea = DescrptSeA(rcut=4.0, rcut_smth=3.5, sel=[8, 8], type_map=TYPE_MAP)
 
     with pytest.raises(ValueError, match="cannot update the contact clamp"):
         DescrptHybrid(list=[_dpa4_descriptor(bridging=True), sea])
@@ -97,8 +100,19 @@ def test_hybrid_descriptor_aggregates_communication() -> None:
     assert not mixed.uses_graph_lower()
     assert mixed.has_message_passing_across_ranks()
     assert mixed.supports_edge_parallel()
-    local = DescrptHybrid(list=[sea, DescrptSeA(rcut=4.0, rcut_smth=3.5, sel=[8, 8])])
-    assert not local.has_message_passing_across_ranks()
+    global_attention = DescrptUniMol(
+        type_map=TYPE_MAP,
+        encoder_layers=1,
+        encoder_embed_dim=8,
+        encoder_attention_heads=1,
+        encoder_ffn_embed_dim=8,
+        gaussian_kernels=4,
+    )
+    for children in ([dpa4, global_attention], [global_attention, dpa4]):
+        hybrid = DescrptHybrid(list=children)
+        assert hybrid.has_message_passing_across_ranks()
+        assert not hybrid.supports_edge_parallel()
+    assert not DescrptHybrid(list=[sea]).has_message_passing_across_ranks()
 
 
 def test_bridged_graph_capabilities() -> None:

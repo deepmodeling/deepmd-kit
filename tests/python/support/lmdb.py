@@ -12,7 +12,7 @@ import numpy as np
 from ...cases.data.lmdb import (
     _create_lmdb,
     _create_mixed_nloc_lmdb,
-    _make_frame,
+    water_frame,
 )
 
 
@@ -21,7 +21,7 @@ def incomplete_atomic_labels(tmp_path: Path) -> str:
     path = _create_lmdb(str(tmp_path / "atomic.lmdb"), nframes=2, natoms=2)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for index in range(2):
-            frame = _make_frame(2, seed=index)
+            frame = water_frame(2, seed=index)
             frame["energies"]["data"] = np.array([2.0 + 2 * index]).tobytes()
             if index == 0:
                 frame["atomic_energy"] = {

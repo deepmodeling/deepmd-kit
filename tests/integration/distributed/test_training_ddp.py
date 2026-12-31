@@ -39,6 +39,9 @@ from deepmd.train.workflow import (
     resolve_training,
 )
 
+from ...cases.data.lmdb import (
+    write_training_lmdb,
+)
 from ...cases.models.dpa4 import (
     dpa4_model_config,
 )
@@ -49,9 +52,6 @@ from ...cases.paths import (
 from ...cases.training.config import (
     _create_small_system,
     _make_config,
-)
-from ...cases.training.lmdb_training import (
-    _create_test_lmdb,
 )
 from ...cases.training.multitask import (
     _descriptor_se_e2_a,
@@ -878,7 +878,7 @@ def _holds_tensor(value: Any) -> bool:
 
 def test_zero_stage_1_keeps_weights_out_of_optimizer_state(tmp_path: Path) -> None:
     data = tmp_path / "train.lmdb"
-    _create_test_lmdb(str(data), nframes=8, natoms=6)
+    write_training_lmdb(str(data), nframes=8, natoms=6)
     for rank in run_two_ranks(_worker_zero_stage_muon, data, shared=True):
         assert rank["tensor_keys"] == [
             "beta1_pow_device",

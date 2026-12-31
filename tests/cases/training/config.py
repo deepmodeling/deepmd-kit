@@ -142,15 +142,15 @@ def _create_small_system(
     write_system(Path(path), types, [arrays], type_map=["O", "H"])
 
 
-def native_spin_training_config(numb_steps: int = 2) -> dict:
-    """Train a NiO model with both mechanical and magnetic force labels."""
-    model = {
+def native_spin_model(type_map: list[str], *, rcut: float, sel: int) -> dict:
+    """Return a two-species DPA4 model with a magnetic first species."""
+    return {
         "type": "dpa4",
-        "type_map": ["Ni", "O"],
+        "type_map": type_map,
         "descriptor": {
             "type": "dpa4",
-            "rcut": 4.0,
-            "sel": 40,
+            "rcut": rcut,
+            "sel": sel,
             "channels": 8,
             "n_radial": 4,
             "lmax": 1,
@@ -167,8 +167,11 @@ def native_spin_training_config(numb_steps: int = 2) -> dict:
         },
         "spin": {"use_spin": [True, False], "scheme": "native"},
     }
-    config = _make_config(NIO_SINGLE, NIO_SINGLE, numb_steps=numb_steps, model=model)
-    config["loss"] = {
+
+
+def spin_loss() -> dict:
+    """Supervise energy and both mechanical and magnetic forces."""
+    return {
         "type": "ener_spin",
         "start_pref_e": 0.02,
         "limit_pref_e": 1,
@@ -177,5 +180,12 @@ def native_spin_training_config(numb_steps: int = 2) -> dict:
         "start_pref_fm": 1000,
         "limit_pref_fm": 1,
     }
+
+
+def native_spin_training_config(numb_steps: int = 2) -> dict:
+    """Train a NiO model with both mechanical and magnetic force labels."""
+    model = native_spin_model(["Ni", "O"], rcut=4.0, sel=40)
+    config = _make_config(NIO_SINGLE, NIO_SINGLE, numb_steps=numb_steps, model=model)
+    config["loss"] = spin_loss()
     config["training"]["disp_freq"] = 1
     return config

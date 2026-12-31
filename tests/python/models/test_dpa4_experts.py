@@ -91,6 +91,7 @@ from deepmd.train.update.hybrid_muon import (
 )
 
 from ...cases.models.dpa4 import (
+    expert_geometry,
     expert_model_config,
     jitter_zero_arrays,
 )
@@ -213,13 +214,19 @@ def assert_same_output(actual: dict, expected: dict, atol: float = 1e-10) -> Non
         torch.testing.assert_close(actual[key], expected[key], atol=atol, rtol=1e-7)
 
 
-rng = np.random.default_rng(0)
-COORD = torch.tensor(rng.uniform(0.0, 7.0, (2, 18)), device=DEVICE)
-ATYPE = torch.tensor([[0, 1, 2, 0, 1, 0], [1, 1, 0, 0, 2, 2]], device=DEVICE)
-BOX = torch.tensor(np.tile((np.eye(3) * 7.0).reshape(1, 9), (2, 1)), device=DEVICE)
+COORD, ATYPE, BOX = expert_geometry()
+
+
+def _inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.tensor(COORD.reshape(len(COORD), -1), device=DEVICE),
+        torch.tensor(ATYPE, device=DEVICE),
+        torch.tensor(BOX, device=DEVICE),
+    )
 
 
 def test_parity_with_dpmodel_and_forces() -> None:
+    batch = _inputs()
     model = get_model(model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
     parameters = expert_parameters(model)
     expected = {
@@ -237,11 +244,11 @@ def test_parity_with_dpmodel_and_forces() -> None:
     assert all(parameter.requires_grad for parameter in parameters.values())
     assert not any(is_expert_parameter(name) for name, _ in model.named_buffers())
     trained_like(model)
-    out = model(COORD, ATYPE, BOX)
+    out = model(*batch)
     reference = BaseModelDP.deserialize(model.serialize()).call_common(
-        COORD.cpu().numpy(),
-        ATYPE.cpu().numpy(),
-        BOX.cpu().numpy(),
+        COORD,
+        ATYPE,
+        BOX,
         neighbor_graph_method="dense",
     )
     np.testing.assert_allclose(
@@ -250,10 +257,11 @@ def test_parity_with_dpmodel_and_forces() -> None:
         atol=1e-10,
     )
     step = 1e-5
-    shifted = [COORD.clone(), COORD.clone()]
+    coord, atype, box = batch
+    shifted = [coord.clone(), coord.clone()]
     shifted[0][0, 4] += step
     shifted[1][0, 4] -= step
-    upper, lower = (model(c, ATYPE, BOX)["energy"][0, 0].item() for c in shifted)
+    upper, lower = (model(c, atype, box)["energy"][0, 0].item() for c in shifted)
     assert out["force"].abs().max().item() > 1e-6
     np.testing.assert_allclose(
         -(upper - lower) / (2 * step),
@@ -264,7 +272,7 @@ def test_parity_with_dpmodel_and_forces() -> None:
     # A state dict restores the model.
     restored = get_model(model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
     restored.load_state_dict(model.state_dict())
-    assert_same_output(restored(COORD, ATYPE, BOX), out)
+    assert_same_output(restored(*batch), out)
 
 
 @pytest.mark.parametrize(
@@ -281,13 +289,14 @@ def test_absent_elements_train_no_row(
     descriptor: dict | None, fitting: dict | None, vacuum_ref: bool
 ) -> None:
     """The element rows of the types absent from a batch have zero gradient."""
+    coord, types, box = _inputs()
     params = model_params(descriptor, fitting)
     params["fitting_net"]["vacuum_ref"] = vacuum_ref
     model = trained_like(get_model(params).to(DEVICE)).train()
     # Neither H nor C occurs, and one atom of every frame is padding.
-    atype = torch.full_like(ATYPE, 2)
+    atype = torch.full_like(types, 2)
     atype[:, -1] = -1
-    out = model(COORD, atype, BOX)
+    out = model(coord, atype, box)
     (out["energy"].sum() + out["force"].square().sum()).backward()
     components = element_banks(model)
     assert len(components) == (descriptor is not None) + (fitting is not None)
@@ -306,14 +315,15 @@ def test_merge_aware_training_acts_in_training_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Both components must drop their element weights on the same frames."""
+    batch = _inputs()
     moe = {"n_experts": 2, "mat_prob": 0.5}
     model = trained_like(get_model(model_params(moe, moe)).to(DEVICE)).eval()
-    full = model(COORD, ATYPE, BOX)["energy"].detach()
+    full = model(*batch)["energy"].detach()
 
     merged = BaseModelDP.deserialize(model.serialize())
     merge_experts(merged, ExpertScenario())
     dropped = BaseModel.deserialize(merged.serialize()).to(DEVICE).eval()
-    plain = dropped(COORD, ATYPE, BOX)["energy"].detach()
+    plain = dropped(*batch)["energy"].detach()
     assert torch.all((plain - full).abs() > 1e-8)
 
     draws = iter(((0.25, 0.75), (0.75, 0.25)))
@@ -330,17 +340,16 @@ def test_merge_aware_training_acts_in_training_only(
         torch.stack([plain[0], full[1]]),
         torch.stack([full[0], plain[1]]),
     ):
-        actual = model(COORD, ATYPE, BOX)["energy"]
+        actual = model(*batch)["energy"]
         torch.testing.assert_close(actual, expected, rtol=0, atol=1e-8)
     assert next(draws, None) is None
     model.eval()
-    torch.testing.assert_close(
-        model(COORD, ATYPE, BOX)["energy"], full, rtol=0, atol=1e-12
-    )
+    torch.testing.assert_close(model(*batch)["energy"], full, rtol=0, atol=1e-12)
 
 
 def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """A model in training mode fits its bias to the energies it evaluates."""
+    batch = _inputs()
     monkeypatch.setattr(
         "deepmd.dpmodel.atomic_model.dp_atomic_model.xp_uniform",
         lambda like, nframes: like.new_zeros(nframes),
@@ -350,14 +359,14 @@ def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -
     # Without a preset, the bias follows the statistics of the model.
     params.pop("preset_out_bias")
     model = trained_like(get_model(params).to(DEVICE)).eval()
-    energy = model(COORD, ATYPE, BOX)["energy"].detach().cpu().numpy()
+    energy = model(*batch)["energy"].detach().cpu().numpy()
     energy += np.array([[0.5], [-1.25]])
     sample = [
         {
-            "coord": COORD[frame : frame + 1].cpu().numpy(),
-            "atype": ATYPE[frame : frame + 1].cpu().numpy(),
-            "box": BOX[frame : frame + 1].cpu().numpy(),
-            "natoms": np.array([[6, 6, *np.bincount(ATYPE[frame].cpu().numpy())]]),
+            "coord": COORD[frame : frame + 1].reshape(1, -1),
+            "atype": ATYPE[frame : frame + 1],
+            "box": BOX[frame : frame + 1],
+            "natoms": np.array([[6, 6, *np.bincount(ATYPE[frame])]]),
             "energy": energy[frame : frame + 1],
             "find_energy": np.float32(1.0),
         }
@@ -371,18 +380,19 @@ def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -
     assert [module.training for module in model.modules()] == modes
     model.change_out_bias(lambda: sample, bias_adjust_mode="change-by-statistic")
     assert [module.training for module in model.modules()] == modes
-    calibrated = model.eval()(COORD, ATYPE, BOX)["energy"].detach().cpu().numpy()
+    calibrated = model.eval()(*batch)["energy"].detach().cpu().numpy()
     np.testing.assert_allclose(calibrated, energy, atol=1e-8, rtol=0)
 
 
 def test_merge_entry_point(tmp_path: Path) -> None:
     """Merging preserves the selected state or the model default if omitted."""
+    batch = _inputs()
     params = model_params(EXPERTS, EXPERTS)
     model = trained_like(get_model(copy.deepcopy(params)).to(DEVICE).eval())
     checkpoint = tmp_path / "moe.pt"
     save_checkpoint(checkpoint, model, params)
     state_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
-    expected = model(COORD, ATYPE, BOX, charge_spin=state_cs)
+    expected = model(*batch, charge_spin=state_cs)
 
     # Keeping the weights of every element reproduces the model.
     args = ["moe-merge", str(checkpoint), "--charge-spin", "1", "2"]
@@ -393,7 +403,7 @@ def test_merge_entry_point(tmp_path: Path) -> None:
         assert merged_params[key]["moe"]["element"] == ["H", "C", "O"]
     assert merged_params["descriptor"]["default_chg_spin"] == [1.0, 2.0]
     for kwargs in ({}, {"charge_spin": state_cs}):
-        assert_same_output(merged(COORD, ATYPE, BOX, **kwargs), expected)
+        assert_same_output(merged(*batch, **kwargs), expected)
 
     # The selected charge state must not replace the preset's reference state.
     np.testing.assert_array_equal(
@@ -403,15 +413,16 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     np.testing.assert_array_equal(
         restored.atomic_model.vacuum_charge_spin.cpu().numpy(), [[0.0, 1.0]] * 3
     )
-    assert_same_output(restored(COORD, ATYPE, BOX), expected)
+    assert_same_output(restored(*batch), expected)
 
     # Selected elements keep their weights on systems containing only those species.
     main([*args, "--elements", "H", "O", "-o", str(tmp_path / "ho.pt")])
     merged, merged_params = load_checkpoint(tmp_path / "ho.pt")
     assert merged_params["descriptor"]["moe"]["element"] == ["H", "O"]
     atype = torch.tensor([[0, 2, 2, 0, 0, 0], [2, 2, 0, 0, 2, 2]], device=DEVICE)
+    coord, _, box = batch
     assert_same_output(
-        merged(COORD, atype, BOX), model(COORD, atype, BOX, charge_spin=state_cs)
+        merged(coord, atype, box), model(coord, atype, box, charge_spin=state_cs)
     )
     _check_merged_freeze(tmp_path / "ho.pt", merged, suffix=".pt2")
 
@@ -439,15 +450,16 @@ def _check_merged_freeze(
     merged_file: Path, merged: BaseModel, *, suffix: str = ".pte"
 ) -> None:
     """Deployment retains a vacuum reference with or without element experts."""
+    batch = _inputs()
     assert merged.atomic_model.fitting_net.needs_vacuum_descriptor()
-    expected = merged(COORD, ATYPE, BOX)
+    expected = merged(*batch)
     frozen_file = merged_file.with_suffix(suffix)
     export_checkpoint(str(merged_file), str(frozen_file), with_comm=False)
     with DeepPot(str(frozen_file)) as potential:
         result = potential.eval(
-            COORD.cpu().numpy(),
-            BOX.cpu().numpy(),
-            ATYPE.cpu().numpy(),
+            COORD,
+            BOX,
+            ATYPE,
             mixed_type=True,
         )
     _assert_energy_outputs(result, expected, atomic=False, tol=1e-9)
@@ -499,6 +511,7 @@ def _assert_task_sharing(models: dict[str, BaseModel]) -> None:
 @pytest.mark.parametrize("hybrid", [False, True])
 def test_merge_selects_the_task_of_the_head(tmp_path: Path, hybrid: bool) -> None:
     """Each task merges its own increments into the shared leaf networks."""
+    batch = _inputs()
     models, params = _hybrid_tasks() if hybrid else multitask_models()
     _assert_task_sharing(models)
     for seed, model in enumerate(models.values()):
@@ -536,8 +549,8 @@ def test_merge_selects_the_task_of_the_head(tmp_path: Path, hybrid: bool) -> Non
         )
         merged, merged_params = load_checkpoint(merged_file)
         assert merged_params["task"] == head
-        expected = models[head](COORD, ATYPE, BOX)
-        actual = merged(COORD, ATYPE, BOX)
+        expected = models[head](*batch)
+        actual = merged(*batch)
         assert_same_output(actual, expected, atol=1e-10 if hybrid else 1e-5)
         energies[head] = actual["energy"][0].item()
     assert abs(energies["gas"] - energies["bulk"]) > 1e-4
@@ -674,13 +687,14 @@ def test_task_increments_take_the_adam_path() -> None:
 )
 def test_growing_experts_preserves_energy_and_force(source: dict | None) -> None:
     """Only the extra expert increments start at zero during weight transfer."""
+    batch = _inputs()
     original = trained_like(get_model(model_params(source, source)).to(DEVICE)).eval()
     with torch.no_grad():
         original.atomic_model.fitting_net.nets[()].output_layer.w.add_(0.25)
     state = original.state_dict()
-    expected = original(COORD, ATYPE, BOX)
+    expected = original(*batch)
     target = get_model(model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
-    assert not torch.allclose(target(COORD, ATYPE, BOX)["energy"], expected["energy"])
+    assert not torch.allclose(target(*batch)["energy"], expected["energy"])
     with pytest.raises(RuntimeError, match="Missing key"):
         copy.deepcopy(target).load_state_dict(state)
     missing, unexpected = target.load_state_dict(state, strict=False)
@@ -689,7 +703,7 @@ def test_growing_experts_preserves_energy_and_force(source: dict | None) -> None
     for name, parameter in target.named_parameters():
         if name in missing and ".expert_router." not in name:
             assert not torch.count_nonzero(parameter), name
-    assert_same_output(target(COORD, ATYPE, BOX), expected)
+    assert_same_output(target(*batch), expected)
 
     if source is None:
         with pytest.raises(ValueError, match="entries absent from the target model"):
@@ -718,6 +732,7 @@ def _hybrid_expert_params(
 
 def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
     """A single-leaf hybrid DPA4 MoE matches standalone semantics through merge and freeze."""
+    batch = _inputs()
     standalone_cfg = expert_model_config(EXPERTS, EXPERTS, vacuum_ref=True)
     standalone_cfg["type"] = "standard"
     standalone_params = normalize(minimal_input(standalone_cfg))["model"]
@@ -746,12 +761,12 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
     assert len(desc.element_banks()[0]) == len(leaf.element_banks()[0])
 
     state_cs = torch.tensor([[1.0, 2.0], [0.0, 1.0]], device=DEVICE)
-    actual = hybrid(COORD, ATYPE, BOX, charge_spin=state_cs)
-    assert_same_output(actual, standalone(COORD, ATYPE, BOX, charge_spin=state_cs))
+    actual = hybrid(*batch, charge_spin=state_cs)
+    assert_same_output(actual, standalone(*batch, charge_spin=state_cs))
     reference = BaseModelDP.deserialize(hybrid.serialize()).call_common(
-        COORD.cpu().numpy(),
-        ATYPE.cpu().numpy(),
-        BOX.cpu().numpy(),
+        COORD,
+        ATYPE,
+        BOX,
         charge_spin=state_cs.cpu().numpy(),
         neighbor_graph_method="dense",
     )
@@ -767,7 +782,7 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
     checkpoint = tmp_path / "hybrid_moe.pt"
     save_checkpoint(checkpoint, hybrid, hybrid_params)
     fixed_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
-    expected_fixed = hybrid(COORD, ATYPE, BOX, charge_spin=fixed_cs)
+    expected_fixed = hybrid(*batch, charge_spin=fixed_cs)
 
     merged_all = tmp_path / "hybrid_all.pt"
     moe_merge(str(checkpoint), str(merged_all), ["all"], charge_spin=[1.0, 2.0])
@@ -778,7 +793,7 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
     assert leaf_params["moe"]["n_experts"] == 0
     assert leaf_params["moe"]["element"] == ["H", "C", "O"]
     assert leaf_params["default_chg_spin"] == [1.0, 2.0]
-    assert_same_output(merged(COORD, ATYPE, BOX), expected_fixed)
+    assert_same_output(merged(*batch), expected_fixed)
     _check_merged_freeze(merged_all, merged)
 
     merged_plain = tmp_path / "hybrid_plain.pt"
@@ -791,6 +806,7 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
 
 def test_hybrid_expert_slots() -> None:
     """Each leaf follows its own slot order through merging and fine-tuning."""
+    batch = _inputs()
     second_leaf = expert_model_config(
         {"n_experts": 0, "element": ["O", "H"]}, vacuum_ref=True
     )["descriptor"]
@@ -811,7 +827,7 @@ def test_hybrid_expert_slots() -> None:
     fixed_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
     record = jitter_zero_arrays(two_model.serialize(), np.random.default_rng(11))
     original = BaseModel.deserialize(record).to(DEVICE).eval()
-    expected = original(COORD, ATYPE, BOX, charge_spin=fixed_cs)
+    expected = original(*batch, charge_spin=fixed_cs)
     dp_two = BaseModelDP.deserialize(record)
     merge_experts(dp_two, ExpertScenario(charge_spin=[1.0, 2.0], elements=ALL_ELEMENTS))
     merged_two = BaseModel.deserialize(dp_two.serialize()).to(DEVICE).eval()
@@ -820,8 +836,8 @@ def test_hybrid_expert_slots() -> None:
         merged_two.atomic_model.preset_out_bias["@charge_spin"],
         original.atomic_model.preset_out_bias["@charge_spin"],
     )
-    assert_same_output(merged_two(COORD, ATYPE, BOX), expected)
-    assert_same_output(merged_two(COORD, ATYPE, BOX, charge_spin=fixed_cs), expected)
+    assert_same_output(merged_two(*batch), expected)
+    assert_same_output(merged_two(*batch, charge_spin=fixed_cs), expected)
 
     swapped_leaf = copy.deepcopy(second_leaf)
     swapped_leaf["moe"] = {"n_experts": 0, "element": ["H", "O"]}

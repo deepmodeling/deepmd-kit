@@ -20,7 +20,7 @@ TYPE_MAP = ["H", "C", "O"]
 
 
 @pytest.mark.parametrize("resnet_dt", [False, True])
-def test_energy_fitting_network_has_moe(resnet_dt: bool) -> None:
+def test_merge_experts_preserves_selected_elements(resnet_dt: bool) -> None:
     options = {
         "ntypes": len(TYPE_MAP),
         "dim_descrpt": 8,
@@ -35,8 +35,8 @@ def test_energy_fitting_network_has_moe(resnet_dt: bool) -> None:
     descriptor = rng.normal(size=(2, 7, 8))
     atype = rng.integers(0, len(TYPE_MAP), size=(2, 7))
 
-    def output(fitting: EnergyFittingNet, types: np.ndarray = atype) -> np.ndarray:
-        return fitting.call(descriptor, types)["energy"]
+    def output(fitting: EnergyFittingNet) -> np.ndarray:
+        return fitting.call(descriptor, atype)["energy"]
 
     plain = EnergyFittingNet(**options)
     fitting = EnergyFittingNet(**options, moe={"n_experts": 2})
@@ -58,25 +58,15 @@ def test_energy_fitting_network_has_moe(resnet_dt: bool) -> None:
     merged = fitting.merge_experts(ExpertScenario(elements=ALL_ELEMENTS))
     assert merged.has_experts() and not merged.has_expert_router()
     np.testing.assert_allclose(output(merged), reference, atol=1e-12)
-    # One element kept: its atoms keep their output and the others change.
+    # In a mixed batch only hydrogen retains its expert contribution.
     hydrogen = fitting.merge_experts(ExpertScenario(elements=("H",)))
-    only_hydrogen = np.zeros_like(atype)
-    np.testing.assert_allclose(
-        output(hydrogen, only_hydrogen), output(fitting, only_hydrogen), atol=1e-12
-    )
-    assert np.abs(output(hydrogen) - reference).max() > 1e-6
-    # No element kept: the record of the fitting built without MoE,
-    # which computes what the kept-hydrogen fitting computes for other atoms.
     dropped = fitting.merge_experts(ExpertScenario())
     assert not dropped.has_experts()
     record, expected = dropped.serialize(), plain.serialize()
     assert record["nets"]["network_type"] == expected["nets"]["network_type"]
     assert set(record["@variables"]) == set(expected["@variables"])
-    np.testing.assert_allclose(
-        output(dropped, np.full_like(atype, 1)),
-        output(hydrogen, np.full_like(atype, 1)),
-        atol=1e-12,
-    )
+    selected = np.where(atype[..., None] == 0, reference, output(dropped))
+    np.testing.assert_allclose(output(hydrogen), selected, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize(

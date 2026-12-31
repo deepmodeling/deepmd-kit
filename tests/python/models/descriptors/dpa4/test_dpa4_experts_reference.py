@@ -42,6 +42,7 @@ from deepmd.dpmodel.serialization import (
 )
 
 from .....cases.models.dpa4 import (
+    expert_geometry,
     expert_model_config,
     jitter_zero_arrays,
     native_spin_config,
@@ -70,9 +71,7 @@ VARIANTS = {
         {"n_experts": 2, "element": ["C"]},
     ),
 }
-COORD = np.random.default_rng(0).uniform(0.0, 7.0, (2, 6, 3))
-ATYPE = np.array([[0, 1, 2, 0, 1, 0], [1, 1, 0, 0, 2, 2]])
-BOX = np.tile((np.eye(3) * 7.0).reshape(1, 9), (2, 1))
+COORD, ATYPE, BOX = expert_geometry()
 
 
 def components(model):

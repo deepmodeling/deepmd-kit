@@ -39,10 +39,8 @@ from ..data.columns import (
     write_system,
 )
 from ..data.lmdb import (
+    training_array,
     write_lmdb,
-)
-from .lmdb_training import (
-    _encode_array,
 )
 
 
@@ -79,17 +77,17 @@ def _write_lmdb(
             frame = {
                 "atom_numbs": [1, nloc - 1],
                 "atom_names": ["O", "H"],
-                "atom_types": _encode_array(np.array([0] + [1] * (nloc - 1))),
-                "orig": _encode_array(np.zeros(3)),
-                "coords": _encode_array(rng.uniform(0.5, 2.5, (nloc, 3))),
-                "energies": _encode_array(np.array(index * 0.01)),
-                "forces": _encode_array(rng.normal(size=(nloc, 3)) * 0.01),
+                "atom_types": training_array(np.array([0] + [1] * (nloc - 1))),
+                "orig": training_array(np.zeros(3)),
+                "coords": training_array(rng.uniform(0.5, 2.5, (nloc, 3))),
+                "energies": training_array(np.array(index * 0.01)),
+                "forces": training_array(rng.normal(size=(nloc, 3)) * 0.01),
             }
             if periodic:
-                frame["cells"] = _encode_array(np.eye(3) * 8)
+                frame["cells"] = training_array(np.eye(3) * 8)
             if mixed:
-                frame["virials"] = _encode_array(np.eye(3) * 0.05)
-                frame["hessian"] = _encode_array(
+                frame["virials"] = training_array(np.eye(3) * 0.05)
+                frame["hessian"] = training_array(
                     np.eye(nloc * 3, dtype=np.float32).ravel()
                 )
             yield frame

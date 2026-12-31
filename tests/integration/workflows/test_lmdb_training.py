@@ -52,16 +52,16 @@ from deepmd.train.workflow import (
 )
 
 from ...cases.data.lmdb import (
+    training_array,
+    training_frame,
     write_lmdb,
+    write_mixed_lmdb,
+    write_training_lmdb,
 )
 from ...cases.training.config import (
     _make_config,
-)
-from ...cases.training.lmdb_training import (
-    _create_test_lmdb,
-    _encode_array,
-    _make_frame,
-    write_mixed_lmdb,
+    native_spin_model,
+    spin_loss,
 )
 
 
@@ -81,7 +81,7 @@ def _create_partially_labeled_lmdb(path: str, *, indexed: bool = False) -> None:
             "signatures": [["energy"], ["force"]],
             "frame_ids": bytes(index % 2 for index in range(nframes)),
         }
-    frames = [_make_frame(natoms, index) for index in range(nframes)]
+    frames = [training_frame(natoms, index) for index in range(nframes)]
     for index, frame in enumerate(frames):
         del frame["forces" if index % 2 == 0 else "energies"]
     write_lmdb(path, metadata, frames)
@@ -93,7 +93,8 @@ def _create_mixed_nloc_test_lmdb(
     """Write equal numbers of six-atom and nine-atom frames."""
     sizes = [6] * frames_per_size + [9] * frames_per_size
     frames = (
-        _make_frame(nloc, i, include_spin=include_spin) for i, nloc in enumerate(sizes)
+        training_frame(nloc, i, include_spin=include_spin)
+        for i, nloc in enumerate(sizes)
     )
     write_mixed_lmdb(path, sizes, frames)
 
@@ -105,9 +106,9 @@ class TestLmdbLossInputs(unittest.TestCase):
     def test_default_atom_pref_does_not_partition_training_data(self) -> None:
         """Unit defaults keep mixed atom_pref frames compatible."""
         path = os.path.join(self.tmpdir, "default_atom_pref.lmdb")
-        frames = [_make_frame(6, i) for i in range(8)]
+        frames = [training_frame(6, i) for i in range(8)]
         for frame in frames[::2]:
-            frame["atom_pref"] = _encode_array(np.full(6, 2.0))
+            frame["atom_pref"] = training_array(np.full(6, 2.0))
         metadata = {
             "nframes": 8,
             "frame_idx_fmt": "012d",
@@ -293,8 +294,8 @@ class TestLmdbTrainingLoop(_TrainingDirectory):
     def _make_lmdb_config(self, numb_steps: int = 3) -> dict:
         self.lmdb_path = os.path.abspath("train.lmdb")
         self.val_lmdb_path = os.path.abspath("val.lmdb")
-        _create_test_lmdb(self.lmdb_path, nframes=8, natoms=6)
-        _create_test_lmdb(self.val_lmdb_path, nframes=4, natoms=6)
+        write_training_lmdb(self.lmdb_path, nframes=8, natoms=6)
+        write_training_lmdb(self.val_lmdb_path, nframes=4, natoms=6)
         config = _make_config(numb_steps=numb_steps)
         training = config["training"]
         training["training_data"]["systems"] = self.lmdb_path
@@ -310,8 +311,8 @@ class TestLmdbTrainingLoop(_TrainingDirectory):
         )
 
         first, second = os.path.abspath("first.lmdb"), os.path.abspath("second.lmdb")
-        _create_test_lmdb(first, nframes=2, natoms=6)
-        _create_test_lmdb(second, nframes=8, natoms=8)
+        write_training_lmdb(first, nframes=2, natoms=6)
+        write_training_lmdb(second, nframes=8, natoms=8)
         script = _make_multitask_config(_descriptor_se_e2_a, numb_steps=10)
         training = script["training"]
         del training["model_prob"]
@@ -332,6 +333,7 @@ class TestLmdbTrainingLoop(_TrainingDirectory):
 
     def test_get_trainer_runs_weighted_lmdb_groups(self) -> None:
         config = self._make_lmdb_config(numb_steps=2)
+        config["training"]["seed"] = 12
         config["training"]["training_data"] = [
             {
                 "systems": self.lmdb_path,
@@ -346,9 +348,15 @@ class TestLmdbTrainingLoop(_TrainingDirectory):
             self.val_lmdb_path,
         ]
         trainer = self._trainer(*resolve_training(config))
-        data = trainer.tasks["Default"].training_data
-        np.testing.assert_allclose(data.sys_probs, [0.6, 0.4])
-        trainer.run()
+        sizes = []
+
+        def observe(module: torch.nn.Module, args: tuple, kwargs: dict) -> None:
+            if module.training:
+                sizes.append(len(kwargs["label"]["energy"]))
+
+        with trainer.wrapper.register_forward_pre_hook(observe, with_kwargs=True):
+            trainer.run()
+        self.assertCountEqual(sizes, [1, 2])
 
     def test_numb_epoch_counts_passes_over_the_lmdb(self) -> None:
         """One epoch is one pass over the frames of the LMDB."""
@@ -362,12 +370,12 @@ class TestLmdbTrainingLoop(_TrainingDirectory):
 
     def test_partial_preset_covers_types_outside_the_statistics_sample(self) -> None:
         """A cached sample of O2 alone cannot establish coverage of OH."""
-        oxygen = _make_frame(2, 0)
-        oxygen.update(atom_numbs=[2, 0], atom_types=_encode_array(np.array([0, 0])))
+        oxygen = training_frame(2, 0)
+        oxygen.update(atom_numbs=[2, 0], atom_types=training_array(np.array([0, 0])))
         path = write_lmdb(
             "pairs.lmdb",
             {"nframes": 2, "frame_idx_fmt": "012d", "type_map": ["O", "H"]},
-            [oxygen, _make_frame(2, 1)],
+            [oxygen, training_frame(2, 1)],
         )
         config = _make_config(numb_steps=2)
         del config["training"]["validation_data"]
@@ -472,7 +480,12 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
         return resolve_training(config)[0]
 
     def _config(
-        self, descriptor: dict, *, lmdb_path: str | None = None, **model_options: Any
+        self,
+        descriptor: dict,
+        *,
+        lmdb_path: str | None = None,
+        loss: dict | None = None,
+        **model_options: Any,
     ) -> dict:
         return self._config_for_model(
             {
@@ -486,6 +499,7 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
                 "data_stat_nbatch": 1,
                 **model_options,
             },
+            loss=loss,
             lmdb_path=lmdb_path,
         )
 
@@ -527,70 +541,15 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
             "seed": 1,
         }
 
-    @staticmethod
-    def _dpa4_native_spin_model() -> dict:
-        return {
-            "type": "dpa4",
-            "type_map": ["O", "H"],
-            "descriptor": {
-                "type": "dpa4",
-                "sel": 20,
-                "rcut": 3.0,
-                "channels": 8,
-                "n_radial": 4,
-                "lmax": 1,
-                "mmax": 1,
-                "n_blocks": 1,
-                "precision": "float64",
-                "seed": 1,
-            },
-            "fitting_net": {
-                "type": "dpa4_ener",
-                "neuron": [8],
-                "precision": "float64",
-                "seed": 1,
-            },
-            "spin": {"use_spin": [True, False], "scheme": "native"},
-            "data_stat_nbatch": 1,
-        }
-
-    def _virtual_spin_model(self) -> dict:
-        return {
-            "type_map": ["O", "H"],
-            "descriptor": self._se_e2_a(),
-            "fitting_net": {
-                "neuron": [8, 8],
-                "precision": "float64",
-                "seed": 1,
-            },
-            "spin": {
-                "use_spin": [True, False],
-                "virtual_scale": [0.314],
-            },
-            "data_stat_nbatch": 1,
-        }
-
-    @staticmethod
-    def _spin_loss() -> dict:
-        return {
-            "type": "ener_spin",
-            "start_pref_e": 0.02,
-            "limit_pref_e": 1,
-            "start_pref_fr": 1000,
-            "limit_pref_fr": 1,
-            "start_pref_fm": 1000,
-            "limit_pref_fm": 1,
-        }
-
     def _run(self, config: dict) -> tuple[Trainer, dict]:
         """Run two updates and return the first training batch."""
         trainer = self._trainer(config)
         return trainer, self._training_batch(trainer)
 
-    def _spin_config(self, model: dict) -> dict:
+    def _spin_data(self) -> str:
         path = os.path.abspath("mixed-spin.lmdb")
         _create_mixed_nloc_test_lmdb(path, include_spin=True, frames_per_size=1)
-        return self._config_for_model(model, self._spin_loss(), lmdb_path=path)
+        return path
 
     def test_min_pair_dist_filters_ragged_batches(self) -> None:
         """Removing a short pair drops exactly its frame and aligned node labels."""
@@ -605,10 +564,10 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
                 coord[1, 0] = 0.25
             force = np.arange(nloc * 3, dtype=float).reshape(nloc, 3) + 100 * index
             energy = float(index + 1)
-            frame = _make_frame(nloc, index)
-            frame["coords"] = _encode_array(coord)
-            frame["energies"] = _encode_array(np.array(energy))
-            frame["forces"] = _encode_array(force)
+            frame = training_frame(nloc, index)
+            frame["coords"] = training_array(coord)
+            frame["energies"] = training_array(np.array(energy))
+            frame["forces"] = training_array(force)
             frames.append(frame)
             if index != 1:
                 expected[nloc] = coord, energy, force
@@ -732,7 +691,11 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
 
     def test_native_spin_trains_on_a_flat_node_axis(self) -> None:
         """Native spin carries moments and magnetic labels through ragged training."""
-        _, batch = self._run(self._spin_config(self._dpa4_native_spin_model()))
+        model = native_spin_model(["O", "H"], rcut=3.0, sel=20)
+        model["data_stat_nbatch"] = 1
+        _, batch = self._run(
+            self._config_for_model(model, spin_loss(), lmdb_path=self._spin_data())
+        )
 
         self.assertEqual(batch["coord"].ndim, 2)
         self.assertEqual(batch["spin"].shape, batch["coord"].shape)
@@ -743,7 +706,13 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
 
     def test_virtual_spin_trains_on_a_rectangular_node_axis(self) -> None:
         """Virtual-atom spin keeps mixed-size training rectangular and masked."""
-        _, batch = self._run(self._spin_config(self._virtual_spin_model()))
+        config = self._config(
+            self._se_e2_a(),
+            lmdb_path=self._spin_data(),
+            loss=spin_loss(),
+            spin={"use_spin": [True, False], "virtual_scale": [0.314]},
+        )
+        _, batch = self._run(config)
 
         self.assertEqual(batch["coord"].ndim, 3)
         self.assertEqual(batch["spin"].shape, batch["coord"].shape)

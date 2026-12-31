@@ -84,17 +84,17 @@ def _mixed_cells(scale: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 @pytest.mark.parametrize(
-    ("kernel", "mode", "scale", "options", "rtol"),
+    ("kernel", "mode", "scale", "options", "refines_mesh"),
     [
-        ("sog", "ragged", 1.1, {}, 1e-10),
-        ("les", "fixed", 1.1, {}, 1e-10),
-        ("sog", "pme", 1.1, {"pme_spacing": 2.0}, 1e-10),
-        ("sog", "pme", 1.0, {}, 1e-10),
-        ("sog", "pme", 1.3, {}, 1e-6),
+        ("sog", "ragged", 1.1, {}, False),
+        ("les", "fixed", 1.1, {}, False),
+        ("sog", "pme", 1.1, {"pme_spacing": 2.0}, False),
+        ("sog", "pme", 1.0, {}, False),
+        ("sog", "pme", 1.3, {}, True),
     ],
 )
 def test_periodic_frames_are_independent(
-    kernel: str, mode: str, scale: float, options: dict, rtol: float
+    kernel: str, mode: str, scale: float, options: dict, refines_mesh: bool
 ) -> None:
     """A larger cell may refine a shared mesh within PME accuracy."""
     positions, atype, cells = _mixed_cells(scale)
@@ -104,9 +104,15 @@ def test_periodic_frames_are_independent(
     for index in range(len(types)):
         frame = slice(index, index + 1)
         alone = model(coord[frame], types[frame], box=box[frame])
-        torch.testing.assert_close(
-            alone["energy"][0], batched["energy"][index], rtol=rtol, atol=1e-10
-        )
+        if refines_mesh:
+            torch.testing.assert_close(
+                alone["energy"][0], batched["energy"][index], rtol=1e-6, atol=1e-10
+            )
+        else:
+            for key in ("energy", "force", "virial"):
+                torch.testing.assert_close(
+                    alone[key][0], batched[key][index], rtol=1e-10, atol=1e-10
+                )
 
 
 @pytest.mark.parametrize(

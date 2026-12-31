@@ -45,7 +45,7 @@ from ....cases.data.lmdb import (
     _array,
     _create_lmdb,
     _create_lmdb_with_extra_keys,
-    _make_frame,
+    water_frame,
 )
 from ...support.lmdb import (
     incomplete_atomic_labels,
@@ -72,11 +72,11 @@ def test_mandatory_fields_require_available_payloads(tmp_path: Path) -> None:
     """Mandatory inputs fail on decode even if an availability flag is set."""
     path = _create_lmdb(str(tmp_path / "mandatory_spin.lmdb"), nframes=3)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
-        frame = _make_frame(seed=1)
+        frame = water_frame(seed=1)
         frame["spin"] = frame["forces"]
         frame["find_spin"] = 0.0
         txn.put(b"000000000001", msgpack.packb(frame))
-        frame = _make_frame(seed=2)
+        frame = water_frame(seed=2)
         frame["find_spin"] = 1.0
         txn.put(b"000000000002", msgpack.packb(frame))
 
@@ -104,7 +104,7 @@ def test_sparse_labels_follow_frame_order_across_chunks(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "sparse.lmdb"), nframes=4)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for index in range(4):
-            frame = _make_frame(seed=index)
+            frame = water_frame(seed=index)
             if index == 0:
                 frame["forces"]["data"] = np.zeros((6, 3)).tobytes()
             elif index == 1:
@@ -125,7 +125,7 @@ def test_sparse_labels_follow_frame_order_across_chunks(tmp_path: Path) -> None:
             assert len(LmdbBatchSampler(reader)) == 1
 
         order = [1, 0, 2, 0, 3]
-        raw = np.frombuffer(_make_frame(seed=3)["forces"]["data"])
+        raw = np.frombuffer(water_frame(seed=3)["forces"]["data"])
         expected = raw.reshape(6, 3).astype(GLOBAL_NP_FLOAT_PRECISION)
         for batch in (
             reader.decode_batch(order),
@@ -152,7 +152,7 @@ def test_valid_default_does_not_trigger_exact_partition(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "defaults"), nframes=3)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for index in (0, 2):
-            frame = _make_frame(seed=index)
+            frame = water_frame(seed=index)
             frame["atom_pref"] = {
                 "type": "<f8",
                 "shape": (6,),
@@ -268,7 +268,7 @@ def test_default_labels_follow_the_grid_and_hessian_extents(tmp_path: Path) -> N
     path = _create_lmdb(str(tmp_path / "defaults"), nframes=2, natoms=2)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for index in range(2):
-            frame = _make_frame(2, seed=index)
+            frame = water_frame(2, seed=index)
             frame["grid"] = {
                 "type": "<f8",
                 "shape": (4, 3),
@@ -313,7 +313,7 @@ def test_unregistered_force_keeps_mask_and_atom_axes(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "masked.lmdb"), nframes=3, natoms=2)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for index, shape in enumerate(((1, 2, 3), (6,)), start=1):
-            frame = _make_frame(natoms=2, seed=index)
+            frame = water_frame(natoms=2, seed=index)
             frame["forces"]["shape"] = shape
             frame["forces"]["data"] = np.full(shape, np.nan).tobytes()
             frame["find_force"] = 0.0
@@ -509,7 +509,7 @@ def test_failed_exact_scan_restores_random_read_environment(tmp_path: Path) -> N
 
 def test_exact_scan_logs_only_on_node_local_rank_zero() -> None:
     """Nonzero local ranks suppress duplicate node-local scan progress."""
-    raw = msgpack.packb(_make_frame(natoms=6, seed=0), use_bin_type=True)
+    raw = msgpack.packb(water_frame(natoms=6, seed=0), use_bin_type=True)
     with mock.patch.dict(os.environ, {"LOCAL_RANK": "1"}):
         with mock.patch.object(scalar_plans.log, "info") as log_info:
             index = scalar_plans._scan_availability_index(

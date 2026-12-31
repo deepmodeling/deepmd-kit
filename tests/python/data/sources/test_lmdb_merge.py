@@ -36,7 +36,7 @@ from deepmd.data.lmdb.validation import (
 
 from ....cases.data.lmdb import (
     _create_lmdb,
-    _make_frame,
+    water_frame,
 )
 
 
@@ -55,7 +55,7 @@ def _merge_source(target: Path, *, reverse: bool = False, legacy: bool = False) 
             if reverse and j == 0:
                 txn.delete(key)
                 continue
-            frame = _make_frame(natoms, seed=j)
+            frame = water_frame(natoms, seed=j)
             del frame["forces" if rows[index] == ["energy"] else "energies"]
             txn.put(key, msgpack.packb(frame))
         meta = msgpack.unpackb(txn.get(b"__metadata__"))
@@ -113,7 +113,7 @@ def test_merge_label_availability(
             np.testing.assert_array_equal(batch["atype"][2], [1, 0, 0, -1, -1, -1])
         with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
             for i, (nloc, key) in enumerate(((6, 0), (6, 1), (3, 1), (3, 2))):
-                frame = _make_frame(nloc, key)
+                frame = water_frame(nloc, key)
                 del frame["forces" if i in (0, 3) else "energies"]
                 assert txn.get(f"{i:012d}".encode()) == msgpack.packb(frame)
 
@@ -438,7 +438,7 @@ class TestMergeDestination:
                 b"__metadata__", msgpack.packb({"nframes": 12, "frame_idx_fmt": ".0e"})
             )
             for i in range(12):
-                txn.put(format(i, ".0e").encode(), msgpack.packb(_make_frame()))
+                txn.put(format(i, ".0e").encode(), msgpack.packb(water_frame()))
             txn.put(b"notes", b"keep")
         with pytest.raises(ValueError, match="LMDB frame key"):
             merge_lmdb([lmdb_dir], dst)
@@ -601,7 +601,7 @@ class TestMergeDestination:
         "record",
         [
             {"coord": [1, 2, 3], "note": "point"},
-            {"coords": _make_frame()["coords"]},
+            {"coords": water_frame()["coords"]},
             {"notes": "keep"},
             {"coord": None},
             {"coords": "keep"},

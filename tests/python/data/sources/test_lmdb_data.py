@@ -44,7 +44,7 @@ from deepmd.dpmodel.precision import (
 from ....cases.data.lmdb import (
     _create_lmdb,
     _create_lmdb_with_system_ids,
-    _make_frame,
+    water_frame,
 )
 
 
@@ -160,7 +160,7 @@ def _subset_frames(
     with lmdb.open(str(path)) as env, env.begin(write=True) as txn:
         txn.put(b"__metadata__", msgpack.packb(meta))
         for index, last in enumerate(last_types):
-            frame = _make_frame(3, seed=index)
+            frame = water_frame(3, seed=index)
             types = np.array([0, -1, last])
             frame["atom_types"].update(type=types.dtype.str, data=types.tobytes())
             if index == 0:

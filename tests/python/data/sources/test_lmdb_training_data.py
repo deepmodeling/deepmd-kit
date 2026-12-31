@@ -33,13 +33,11 @@ from deepmd.evaluation.inputs import (
 )
 
 from ....cases.data.lmdb import (
+    training_array,
+    training_frame,
     write_lmdb,
-)
-from ....cases.training.lmdb_training import (
-    _create_test_lmdb,
-    _encode_array,
-    _make_frame,
     write_mixed_lmdb,
+    write_training_lmdb,
 )
 
 
@@ -50,8 +48,8 @@ class TestLmdbTrainingData(unittest.TestCase):
 
     def _charge_data(self, charge_spin: np.ndarray) -> LmdbDataSystem:
         path = os.path.join(self.tmpdir, f"charge-{charge_spin[0, 0]}.lmdb")
-        frame = _make_frame(6, 0)
-        frame["charge_spin"] = _encode_array(charge_spin)
+        frame = training_frame(6, 0)
+        frame["charge_spin"] = training_array(charge_spin)
         metadata = {
             "nframes": 1,
             "frame_idx_fmt": "012d",
@@ -89,7 +87,7 @@ class TestLmdbTrainingData(unittest.TestCase):
 
     def test_parallel_prefetch_matches_serial_order(self) -> None:
         """Worker processes preserve sampler order and values across epochs."""
-        _create_test_lmdb(self.lmdb_path, nframes=8, natoms=256)
+        write_training_lmdb(self.lmdb_path, nframes=8, natoms=256)
         readers = []
         for workers in (0, 2):
             reader = LmdbDataSystem(
@@ -118,7 +116,7 @@ class TestLmdbTrainingData(unittest.TestCase):
 
     def test_missing_mandatory_model_input_is_rejected(self) -> None:
         """A required model input cannot silently become a zero-filled batch."""
-        _create_test_lmdb(self.lmdb_path, nframes=8, natoms=6)
+        write_training_lmdb(self.lmdb_path, nframes=8, natoms=6)
         ds = LmdbDataSystem(
             lmdb_path=self.lmdb_path,
             type_map=["O", "H"],
@@ -143,12 +141,12 @@ class TestLmdbTrainingData(unittest.TestCase):
         sizes = [6] * 4 + [9] * 4 + [12] * 2
         frames = []
         for index, natoms in enumerate(sizes):
-            frame = _make_frame(natoms, index)
+            frame = training_frame(natoms, index)
             coord = np.zeros((natoms, 3))
             if index == 3:
                 coord[:, 0] = np.arange(natoms)
-            frame["coords"] = _encode_array(coord)
-            frame["cells"] = _encode_array(20.0 * np.eye(3))
+            frame["coords"] = training_array(coord)
+            frame["cells"] = training_array(20.0 * np.eye(3))
             frames.append(frame)
         write_mixed_lmdb(self.lmdb_path, sizes, frames)
         for workers in (0, 2):
@@ -183,10 +181,10 @@ class TestLmdbTrainingData(unittest.TestCase):
         """Discarded frames have a different boundary condition and no Hessian."""
         path = os.path.join(self.tmpdir, "filtered.lmdb")
         nlocs = [4, 3, 4, 3, 4, 3]
-        frames = [_make_frame(nloc, i) for i, nloc in enumerate(nlocs)]
+        frames = [training_frame(nloc, i) for i, nloc in enumerate(nlocs)]
         for index, frame in enumerate(frames):
             if nlocs[index] == 3:
-                frame["hessian"] = _encode_array(np.eye(9) * index)
+                frame["hessian"] = training_array(np.eye(9) * index)
             else:
                 del frame["cells"]
         write_mixed_lmdb(path, nlocs, frames)
@@ -209,7 +207,7 @@ class TestLmdbTrainingData(unittest.TestCase):
     def test_stat_batches_cover_each_atom_count_independently(self) -> None:
         """Both partial tails survive, and the next pass begins at frame zero."""
         sizes = [6] * 5 + [9] * 5
-        frames = [_make_frame(nloc, i) for i, nloc in enumerate(sizes)]
+        frames = [training_frame(nloc, i) for i, nloc in enumerate(sizes)]
         write_mixed_lmdb(self.lmdb_path, sizes, frames)
         data = LmdbDataSystem(self.lmdb_path, ["O", "H"], batch_size=2, seed=0)
         self.addCleanup(data.close)

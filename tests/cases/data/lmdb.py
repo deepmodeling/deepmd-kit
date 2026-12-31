@@ -35,12 +35,17 @@ def _array(values: np.ndarray, *, named_type: bool = False) -> dict:
     }
 
 
+def training_array(values: np.ndarray) -> dict:
+    """Encode the NumPy metadata carried by training datasets."""
+    return {"nd": None, "kind": "", **_array(values, named_type=True)}
+
+
 def _type_counts(natoms: int) -> list[int]:
     oxygen = max(1, natoms // 3)
     return [oxygen, natoms - oxygen]
 
 
-def _make_frame(natoms: int = 6, seed: int = 0) -> dict:
+def water_frame(natoms: int = 6, seed: int = 0) -> dict:
     """Create one binary system with roughly one oxygen for two hydrogens."""
     rng = np.random.RandomState(seed)
     counts = _type_counts(natoms)
@@ -62,7 +67,7 @@ def _create_lmdb(path: str, nframes: int = 10, natoms: int = 6) -> str:
         "frame_idx_fmt": "012d",
         "system_info": {"natoms": _type_counts(natoms), "formula": "test"},
     }
-    return write_lmdb(path, metadata, (_make_frame(natoms, i) for i in range(nframes)))
+    return write_lmdb(path, metadata, (water_frame(natoms, i) for i in range(nframes)))
 
 
 def _create_mixed_nloc_lmdb(path: str) -> str:
@@ -73,7 +78,7 @@ def _create_mixed_nloc_lmdb(path: str) -> str:
         "frame_idx_fmt": "012d",
         "system_info": {"natoms": _type_counts(sizes[0]), "formula": "mixed"},
     }
-    return write_lmdb(path, metadata, (_make_frame(n, i) for i, n in enumerate(sizes)))
+    return write_lmdb(path, metadata, (water_frame(n, i) for i, n in enumerate(sizes)))
 
 
 def _create_lmdb_with_system_ids(
@@ -95,7 +100,7 @@ def _create_lmdb_with_system_ids(
     }
     if type_map is not None:
         metadata["type_map"] = type_map
-    frames = (_make_frame(n, i % 100) for i, n in enumerate(sizes))
+    frames = (water_frame(n, i % 100) for i, n in enumerate(sizes))
     return write_lmdb(path, metadata, frames)
 
 
@@ -113,10 +118,69 @@ def _create_lmdb_with_extra_keys(
     def frames() -> Iterator[dict]:
         rng = np.random.RandomState(0)
         for index in range(nframes):
-            frame = _make_frame(natoms, index)
+            frame = water_frame(natoms, index)
             for name, (shape, dtype) in (extra_keys or {}).items():
                 values = rng.rand(*shape(natoms)).astype(dtype)
                 frame[name] = _array(values, named_type=True)
             yield frame
 
     return write_lmdb(path, metadata, frames())
+
+
+def training_frame(natoms: int, seed: int, *, include_spin: bool = False) -> dict:
+    """Synthetic LMDB frame matching the on-disk schema used by LmdbDataReader."""
+    rng = np.random.RandomState(seed)
+    half = natoms // 2
+    frame = {
+        "atom_numbs": [half, natoms - half],
+        "atom_names": ["O", "H"],
+        "atom_types": training_array(
+            np.array([0] * half + [1] * (natoms - half), dtype=np.int64)
+        ),
+        "orig": training_array(np.zeros(3, dtype=np.float64)),
+        "cells": training_array((np.eye(3) * 10.0).astype(np.float64)),
+        "coords": training_array((rng.rand(natoms, 3) * 10.0).astype(np.float64)),
+        "energies": training_array(np.array(rng.randn(), dtype=np.float64)),
+        "forces": training_array(rng.randn(natoms, 3).astype(np.float64)),
+    }
+    if include_spin:
+        spin = rng.randn(natoms, 3).astype(np.float64)
+        spin[half:] = 0.0
+        force_mag = rng.randn(natoms, 3).astype(np.float64)
+        force_mag[half:] = 0.0
+        frame["spin"] = training_array(spin)
+        frame["force_mag"] = training_array(force_mag)
+    return frame
+
+
+def write_training_lmdb(path: str, nframes: int, natoms: int) -> None:
+    """Write a minimal LMDB containing *nframes* frames of *natoms* atoms each."""
+    metadata = {
+        "nframes": nframes,
+        "frame_idx_fmt": "012d",
+        "system_info": {
+            "formula": f"O{natoms // 2}H{natoms - natoms // 2}",
+            "natoms": [natoms // 2, natoms - natoms // 2],
+            "nframes": nframes,
+        },
+    }
+    write_lmdb(path, metadata, (training_frame(natoms, i) for i in range(nframes)))
+
+
+def write_mixed_lmdb(
+    path: str | Path, frame_nlocs: list[int], frames: Iterable[dict]
+) -> None:
+    """Index heterogeneous frames using the first training system's type counts."""
+    half = frame_nlocs[0] // 2
+    metadata = {
+        "nframes": len(frame_nlocs),
+        "frame_idx_fmt": "012d",
+        "frame_nlocs": frame_nlocs,
+        "type_map": ["O", "H"],
+        "system_info": {
+            "formula": "mixed",
+            "natoms": [half, frame_nlocs[0] - half],
+            "nframes": len(frame_nlocs),
+        },
+    }
+    write_lmdb(path, metadata, frames)

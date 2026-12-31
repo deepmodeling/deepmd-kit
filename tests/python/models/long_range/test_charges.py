@@ -129,27 +129,37 @@ def test_atomic_reductions_and_padding() -> None:
     out = model(coord, atype, do_atomic_virial=True)
     torch.testing.assert_close(out["atom_energy"].sum(1), out["energy"])
     torch.testing.assert_close(out["atom_virial"].sum(1), out["virial"])
-    assert out["force"][1, 3:].abs().max() == 0
+    atomic = ("force", "atom_energy", "atom_virial")
+    keep = atype >= 0
+    for key in atomic:
+        assert not out[key][~keep].count_nonzero()
     moved = coord.clone()
-    moved[1, 3:] += 50.0
+    moved[~keep] += 50.0
     moved_out = model(moved, atype)
     torch.testing.assert_close(moved_out["energy"], out["energy"], rtol=0, atol=0)
 
-    for frame, nloc in enumerate((6, 3, 5)):
-        alone = model(coord[frame : frame + 1, :nloc], atype[frame : frame + 1, :nloc])
-        torch.testing.assert_close(alone["energy"][0], out["energy"][frame])
-        torch.testing.assert_close(
-            alone["force"][0], out["force"][frame, :nloc], atol=1e-12, rtol=0
+    counts = (6, 3, 5)
+    for frame, nloc in enumerate(counts):
+        alone = model(
+            coord[frame : frame + 1, :nloc],
+            atype[frame : frame + 1, :nloc],
+            do_atomic_virial=True,
         )
+        for key in OUTPUT_NAMES:
+            expected = out[key][frame]
+            if key in atomic:
+                expected = expected[:nloc]
+            torch.testing.assert_close(alone[key][0], expected, atol=1e-12, rtol=0)
 
-    keep = atype.reshape(-1) >= 0
     ragged = model.forward_ragged(
-        coord.reshape(-1, 3)[keep],
-        atype.reshape(-1)[keep],
-        torch.tensor([6, 3, 5], device=env.DEVICE),
+        coord[keep],
+        atype[keep],
+        torch.tensor(counts, device=env.DEVICE),
+        do_atomic_virial=True,
     )
-    torch.testing.assert_close(ragged["energy"], out["energy"])
-    torch.testing.assert_close(ragged["force"], out["force"].reshape(-1, 3)[keep])
+    for key in OUTPUT_NAMES:
+        expected = out[key][keep] if key in atomic else out[key]
+        torch.testing.assert_close(ragged[key], expected)
 
 
 def test_empty_and_single_atom_frames() -> None:
@@ -192,29 +202,29 @@ def test_permutation_and_rigid_motion_invariance() -> None:
 @pytest.mark.parametrize("source", ["charge_spin", "fparam"])
 def test_constraint_default_matches_explicit_target(source: str) -> None:
     """An omitted frame condition takes its default for the constraint as well."""
-    config = _config("les", constraint={"source": source, "fparam_index": 0})
+    column = 0 if source == "charge_spin" else 1
+    config = _config("les", constraint={"source": source, "fparam_index": column})
     if source == "charge_spin":
-        config["descriptor"]["add_chg_spin_ebd"] = True
-        config["descriptor"]["default_chg_spin"] = [2.0, 1.0]
-        explicit = {"charge_spin": _tensor(np.array([[2.0, 1.0], [2.0, 1.0]]))}
-        other = {"charge_spin": _tensor(np.array([[0.0, 1.0], [0.0, 1.0]]))}
+        default = [2.0, 1.0]
+        config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=default)
     else:
-        config["fitting_net"]["numb_fparam"] = 1
-        config["fitting_net"]["default_fparam"] = [2.0]
-        explicit = {"fparam": _tensor(np.array([[2.0], [2.0]]))}
-        other = {"fparam": _tensor(np.array([[0.0], [0.0]]))}
+        default = [5.0, 2.0]
+        config["fitting_net"].update(numb_fparam=2, default_fparam=default)
+    explicit = _tensor(np.array([default, default]))
+    other = explicit.clone()
+    other[1, column] = 0.0
     model = get_model(config).to(env.DEVICE).eval()
     _set_constant_charges(model.atomic_model, [0.0, 0.0])
     coord, atype = _batch()
     coord, atype = coord[:2], atype[:2]
     implicit_out = model(coord, atype)
-    explicit_out = model(coord, atype, **explicit)
-    torch.testing.assert_close(implicit_out["energy"], explicit_out["energy"])
-    torch.testing.assert_close(implicit_out["force"], explicit_out["force"])
-    other_out = model(coord, atype, **other)
+    explicit_out = model(coord, atype, **{source: explicit})
+    other_out = model(coord, atype, **{source: other})
     assert implicit_out["energy"].abs().min() > 1e-6
-    assert not other_out["energy"].count_nonzero()
-    assert not other_out["force"].count_nonzero()
+    for key in ("energy", "force"):
+        torch.testing.assert_close(implicit_out[key], explicit_out[key])
+        torch.testing.assert_close(other_out[key][0], implicit_out[key][0])
+        assert not other_out[key][1].count_nonzero()
 
 
 def _assert_excluded_pair(model: torch.nn.Module, charge: float) -> None:

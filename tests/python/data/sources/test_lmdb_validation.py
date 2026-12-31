@@ -50,7 +50,7 @@ from ....cases.data.lmdb import (
     _array,
     _create_lmdb,
     _create_mixed_nloc_lmdb,
-    _make_frame,
+    water_frame,
     write_lmdb,
 )
 
@@ -86,7 +86,7 @@ def test_validation_frames_by_atom_count(tmp_path: Path) -> None:
     chunks = list(view.iter_test(chunk_atoms=9))
     assert len(chunks) == len(selected)
     expected = np.stack(
-        [np.frombuffer(_make_frame(9, seed=i)["coords"]["data"]) for i in selected]
+        [np.frombuffer(water_frame(9, seed=i)["coords"]["data"]) for i in selected]
     ).astype(GLOBAL_NP_FLOAT_PRECISION)
     streamed = np.concatenate([c["coord"] for c in chunks])
     for result in (view.get_test()["coord"], streamed):
@@ -110,7 +110,7 @@ def test_neighbor_stat_data_interface(tmp_path: Path) -> None:
     """Geometry sampling respects the model type map and the frame limit."""
     frames = []
     for i in range(12):
-        frame = _make_frame(seed=i)
+        frame = water_frame(seed=i)
         coord = np.zeros((6, 3))
         coord[:, 0] = i * 0.1 + np.arange(6)
         if i < 2:
@@ -151,7 +151,7 @@ def test_neighbor_stat_data_interface(tmp_path: Path) -> None:
 def test_probe_uses_batch_precision(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "precision"), nframes=1)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
-        frame = _make_frame()
+        frame = water_frame()
         frame["cells"]["data"] = (np.eye(3) * 1.00000001e-8).tobytes()
         txn.put(b"000000000000", msgpack.packb(frame, use_bin_type=True))
     with mock.patch.object(fields, "GLOBAL_NP_FLOAT_PRECISION", np.float32):
@@ -176,7 +176,7 @@ def test_mixed_periodicity_is_rejected(tmp_path: Path) -> None:
     for missing, zero in ((0, False), (1, True)):
         path = _create_lmdb(str(tmp_path / f"mixed{missing}{zero}"), nframes=2)
         with lmdb.open(path) as env, env.begin(write=True) as txn:
-            frame = _make_frame()
+            frame = water_frame()
             if zero:
                 frame["cells"]["data"] = bytes(len(frame["cells"]["data"]))
             else:
@@ -210,7 +210,7 @@ def test_optional_hessian_runs_follow_selected_frames(tmp_path: Path) -> None:
         meta["frame_nlocs"] = [2] * 7
         txn.put(b"__metadata__", msgpack.packb(meta))
         for index in range(6):
-            frame = _make_frame(natoms=2, seed=index)
+            frame = water_frame(natoms=2, seed=index)
             frame["hessian"] = {
                 "type": "<f8",
                 "shape": (6, 6),
@@ -268,7 +268,7 @@ def test_frame_major_runs_use_the_selected_grid_extent(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "grid"), nframes=5, natoms=2)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for index, points in enumerate((5, 5, 5, 6, 6)):
-            frame = _make_frame(natoms=2, seed=index)
+            frame = water_frame(natoms=2, seed=index)
             frame["grid"] = {
                 "type": "<f8",
                 "shape": (points, 3) if index else (points * 3,),
@@ -314,7 +314,7 @@ def test_missing_structure_names_original_frame(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "incomplete"), nframes=3)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for index, key in enumerate(("coords", "atom_types"), start=1):
-            frame = _make_frame(seed=index)
+            frame = water_frame(seed=index)
             del frame[key]
             txn.put(f"{index:012d}".encode(), msgpack.packb(frame))
     data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
@@ -337,16 +337,16 @@ def test_missing_frame_keys_diagnostics_distinguish_labels_and_zeros(
         meta["frame_nlocs"] = [6] * 4
         txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
 
-        zero_frame = _make_frame(natoms=6, seed=0)
+        zero_frame = water_frame(natoms=6, seed=0)
         zero_frame["energies"]["data"] = np.array([0.0], dtype=np.float64).tobytes()
         zero_frame["forces"]["data"] = np.zeros((6, 3), dtype=np.float64).tobytes()
         txn.put(b"000000000000", msgpack.packb(zero_frame, use_bin_type=True))
 
-        no_energy = _make_frame(natoms=6, seed=1)
+        no_energy = water_frame(natoms=6, seed=1)
         del no_energy["energies"]
         txn.put(b"000000000001", msgpack.packb(no_energy, use_bin_type=True))
 
-        masked_force = _make_frame(natoms=6, seed=2)
+        masked_force = water_frame(natoms=6, seed=2)
         masked_force["energies"]["data"] = np.array([-5.0], dtype=np.float64).tobytes()
         masked_force["find_force"] = 0.0
         txn.put(b"000000000002", msgpack.packb(masked_force, use_bin_type=True))

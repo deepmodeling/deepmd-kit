@@ -29,8 +29,8 @@ from deepmd.data.sources import (
     get_neighbor_stat_data,
 )
 
-from ....cases.training.lmdb_training import (
-    _create_test_lmdb,
+from ....cases.data.lmdb import (
+    write_training_lmdb,
 )
 
 
@@ -42,8 +42,8 @@ class TestLmdbDatasetGroups(unittest.TestCase):
         self.parent = os.path.join(self.directory, "nested")
         os.mkdir(self.parent)
         self.second = os.path.join(self.parent, "second.lmdb")
-        _create_test_lmdb(self.first, nframes=2, natoms=6)
-        _create_test_lmdb(self.second, nframes=8, natoms=8)
+        write_training_lmdb(self.first, nframes=2, natoms=6)
+        write_training_lmdb(self.second, nframes=8, natoms=8)
         workers = patch.dict(os.environ, {"DP_LMDB_NUM_WORKERS": "0"})
         workers.start()
         self.addCleanup(workers.stop)
@@ -117,7 +117,7 @@ class TestLmdbDatasetGroups(unittest.TestCase):
             os.path.join(self.directory, f"tiny_{index}.lmdb") for index in range(2)
         ]
         for path in paths:
-            _create_test_lmdb(path, nframes=1, natoms=6)
+            write_training_lmdb(path, nframes=1, natoms=6)
         for rank in (0, 1):
             data = get_data(
                 {"systems": paths, "batch_size": 1},

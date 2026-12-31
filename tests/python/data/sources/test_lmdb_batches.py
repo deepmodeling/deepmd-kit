@@ -47,7 +47,7 @@ from deepmd.dpmodel.precision import (
 from ....cases.data.lmdb import (
     _create_lmdb,
     _create_lmdb_with_system_ids,
-    _make_frame,
+    water_frame,
 )
 
 
@@ -55,7 +55,7 @@ def test_batch_dtype_and_field_order_are_chunk_independent(tmp_path: Path) -> No
     path = _create_lmdb(str(tmp_path / "dtype"), nframes=2)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for index, dtype in enumerate((np.float32, np.float64)):
-            frame = _make_frame(seed=index)
+            frame = water_frame(seed=index)
             values = np.array([1.25 * (index + 1)], dtype=dtype)
             frame["custom"] = {
                 "type": str(values.dtype),
@@ -79,7 +79,7 @@ def test_parallel_batch_consistency_guards(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "inconsistent"), nframes=3)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for index, (count, width) in enumerate(((6, 1), (7, 1), (6, 2))):
-            frame = _make_frame(count, seed=index)
+            frame = water_frame(count, seed=index)
             frame["custom"] = {
                 "type": "<f8",
                 "shape": (width,),
@@ -121,7 +121,7 @@ def _expected_mixed_nloc_batch(indices: list[int], nlocs: list[int]) -> dict:
     box = np.empty((size, 9), dtype=GLOBAL_NP_FLOAT_PRECISION)
     counts = np.empty((size, 4), dtype=np.int64)
     for row, (index, nloc) in enumerate(zip(indices, nlocs, strict=True)):
-        frame = _make_frame(nloc, seed=index)
+        frame = water_frame(nloc, seed=index)
         atype[row, :nloc] = np.frombuffer(frame["atom_types"]["data"], dtype=np.int64)
         coord[row, :nloc] = np.frombuffer(frame["coords"]["data"]).reshape(nloc, 3)
         force[row, :nloc] = np.frombuffer(frame["forces"]["data"]).reshape(nloc, 3)
@@ -248,7 +248,7 @@ def test_frame_fields_of_ambiguous_shape(tmp_path: Path) -> None:
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         txn.put(b"__metadata__", msgpack.packb(meta))
         for i, nloc in enumerate(nlocs):
-            frame = _make_frame(nloc, seed=i)
+            frame = water_frame(nloc, seed=i)
             for name, width in (("virials", 9), ("fparam", 2), ("homo_energy", 2)):
                 frame[name] = {
                     "type": "<f8",
@@ -290,7 +290,7 @@ def test_derived_pair_margin_uses_frame_geometry(tmp_path: Path) -> None:
     # With open boundaries the closest pair includes the third site.
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for index in range(6):
-            frame = _make_frame(3, seed=index)
+            frame = water_frame(3, seed=index)
             x = 9.5 - index / 4
             coords = np.array([[0, 0, 0], [x, 0, 0], [0, 3, 4]], dtype=np.float64)
             frame["coords"]["data"] = coords.tobytes()
@@ -332,7 +332,7 @@ def test_derived_pair_margin_uses_frame_geometry(tmp_path: Path) -> None:
 
 
 def test_pair_margin_requirement_defaults_without_atype() -> None:
-    raw_frame = _make_frame(natoms=6, seed=0)
+    raw_frame = water_frame(natoms=6, seed=0)
     raw_frame.pop("atom_types")
     requirement = DataRequirementItem(
         "pair_margin",

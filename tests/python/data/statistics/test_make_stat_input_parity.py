@@ -50,7 +50,7 @@ from ....cases.data.columns import (
 )
 from ....cases.data.lmdb import (
     _create_lmdb,
-    _make_frame,
+    water_frame,
 )
 from ....cases.paths import (
     DATA,
@@ -174,7 +174,7 @@ def sparse_sources(tmp_path: Path) -> tuple[str, str, str]:
                 values["atom_ener"] = np.array([[2.0, -2.0], [6.0, 2.0]])
             sets.append(values)
             for i, frame_id in enumerate(ids):
-                frame = _make_frame(2)
+                frame = water_frame(2)
                 if "atom_ener" in values:
                     frame["atom_ener"] = {
                         "type": "<f8",
